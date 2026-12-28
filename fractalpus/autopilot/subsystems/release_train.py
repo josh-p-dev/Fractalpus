@@ -333,6 +333,71 @@ def check_main_ci_green(
     }
 
 
+def _check_release_workflow_terminal_failure(
+    repo_root: Path,
+    tag: str,
+    *,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Check whether ``release.yml`` for ``tag`` ended in a terminal failure.
+
+    Fail-open-safe toward staying ``pending``: any ``gh`` error, parse failure,
+    missing run, or non-completed run returns ``terminal_failure=False``.
+    """
+    try:
+        wf_proc = subprocess.run(
+            [
+                "gh",
+                "run",
+                "list",
+                "--workflow",
+                "release.yml",
+                "--branch",
+                tag,
+                "--json",
+                "status,conclusion",
+                "--limit",
+                "1",
+            ],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except Exception:
+        return {"ok": False, "reason": "publication_not_found"}
+    if wf_proc.returncode != 0:
+        return {"ok": False, "reason": "publication_not_found"}
+    try:
+        runs = json.loads(wf_proc.stdout or "[]")
+    except json.JSONDecodeError:
+        return {"ok": False, "reason": "publication_not_found"}
+    if not isinstance(runs, list) or not runs or not isinstance(runs[0], dict):
+        return {"ok": False, "reason": "publication_not_found"}
+    latest = runs[0]
+    status = str(latest.get("status") or "").strip().lower()
+    conclusion = str(latest.get("conclusion") or "").strip().lower()
+    if status == "completed" and conclusion in {"failure", "cancelled", "timed_out"}:
+        return {
+            "ok": False,
+            "terminal_failure": True,
+            "status": status,
+            "conclusion": conclusion,
+            "tag": tag,
+            "reason": f"publication_workflow_{conclusion}",
+        }
+    return {
+        "ok": False,
+        "status": status or "unknown",
+        "conclusion": conclusion or None,
+        "reason": "publication_not_found",
+    }
+
+
 def _default_publication_checker(
     repo_root: Path,
     version: str,
@@ -356,7 +421,11 @@ def _default_publication_checker(
     except Exception as exc:
         return {"ok": False, "reason": f"publication_check_error:{type(exc).__name__}"}
     if proc.returncode != 0:
-        return {"ok": False, "reason": "publication_not_found"}
+        return _check_release_workflow_terminal_failure(
+            repo_root,
+            tag,
+            timeout=timeout,
+        )
     try:
         data = json.loads(proc.stdout or "{}")
     except json.JSONDecodeError:
@@ -564,8 +633,28 @@ def _collect_git_snapshot(
         if log_proc.returncode == 0:
             commits = parse_commits(log_proc.stdout)
 
+    all_tags_proc = _run_git(
+        repo_root,
+        ["tag", "--list", "v[0-9]*.[0-9]*.[0-9]*"],
+    )
+    max_existing_semver_tag: str | None = None
+    if all_tags_proc.returncode == 0 and all_tags_proc.stdout.strip():
+        tag_candidates = [
+            line.strip()
+            for line in all_tags_proc.stdout.splitlines()
+            if line.strip()
+        ]
+        max_existing_ver = _max_semver(*tag_candidates)
+        if max_existing_ver is not None:
+            max_existing_semver_tag = f"v{max_existing_ver}"
+
     pyproject_version = _read_pyproject_version(repo_root)
-    base_version = _max_semver(latest_tag, last_released_version, pyproject_version)
+    base_version = _max_semver(
+        latest_tag,
+        max_existing_semver_tag,
+        last_released_version,
+        pyproject_version,
+    )
     uf = compute_unreleased_user_facing_age(commits, now_epoch=now_ts)
     oldest_uf_minutes = round(float(uf.get("age_hours", 0.0)) * 60.0, 2)
 
@@ -574,6 +663,7 @@ def _collect_git_snapshot(
         "target_sha": target_sha,
         "is_dirty": is_dirty,
         "latest_tag": latest_tag,
+        "max_existing_semver_tag": max_existing_semver_tag,
         "last_tag_epoch": last_tag_epoch,
         "last_released_version": last_released_version,
         "last_released_sha": checkpoint_sha,
@@ -817,6 +907,12 @@ def run_release_train_tick(
                 prev_state["last_cut_epoch"] = prev_state.get("last_cut_epoch") or now_ts
                 prev_state["pending_version"] = None
                 prev_state["pending_sha"] = None
+            elif pub_res.get("terminal_failure") is True:
+                prev_state["publication_state"] = "failed"
+                prev_state["last_failed_version"] = pending_version
+                prev_state["last_failed_tag"] = f"v{pending_version}"
+                prev_state["pending_version"] = None
+                prev_state["pending_sha"] = None
             else:
                 pending_receipt: dict[str, Any] = {
                     **prev_state,
@@ -1014,6 +1110,8 @@ def run_release_train_tick(
             "publication_state": new_publication_state,
             "pending_version": new_pending_version,
             "pending_sha": new_pending_sha,
+            "last_failed_version": prev_state.get("last_failed_version"),
+            "last_failed_tag": prev_state.get("last_failed_tag"),
             "unreleased_commits": snap["unreleased_commits"],
             "user_facing_commits": snap["user_facing_commits"],
             "oldest_user_facing_age_minutes": snap["oldest_user_facing_age_minutes"],

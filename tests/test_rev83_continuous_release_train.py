@@ -455,3 +455,213 @@ def test_cli_release_train_end_to_end(tmp_path: Path, capsys: pytest.CaptureFixt
     assert dis["config"]["enabled"] is False
     persisted = json.loads(cfg_path.read_text(encoding="utf-8"))
     assert persisted["preserve_key"] == "keep_me"
+
+
+def test_side_branch_immutable_semver_tag_skipped_in_status_and_tick(
+    tmp_path: Path,
+) -> None:
+    now = 1_700_000_000
+    repo = _init_repo(tmp_path, tag="v5.3.2", version="5.3.2", tag_epoch=now - 3600)
+    base_sha = _git(repo, "rev-parse", "HEAD")
+    main_sha = _add_commit(repo, "fix: main work", epoch=now - 1800)
+
+    # Cut an immutable release tag on a side branch not merged into origin/main.
+    _git(repo, "checkout", "-b", "release/v5.3.3", base_sha)
+    _add_commit(
+        repo,
+        "chore(release): bump version to 5.3.3",
+        epoch=now - 1200,
+        filename="side_bump.txt",
+        advance_origin_main=False,
+    )
+    _git(repo, "tag", "v5.3.3")
+    _git(repo, "checkout", "main")
+
+    rt_sub.save_release_train_config(repo, {"enabled": True, "min_commits": 1})
+    st = rt_sub.get_release_train_status(repo, clock=lambda: now)
+    assert st["ok"] is True
+    assert st["latest_tag"] == "v5.3.2"
+    assert st["unreleased_commits"] == 1
+    assert st["next_version"] == "5.3.4"
+    assert st["next_tag"] == "v5.3.4"
+
+    tk = rt_sub.run_release_train_tick(
+        repo,
+        dry_run=True,
+        clock=lambda: now,
+        ci_checker=_green_ci,
+    )
+    assert tk["action_taken"] == "dry_run_would_cut"
+    assert tk["target_sha"] == main_sha
+    assert tk["next_version"] == "5.3.4"
+    assert tk["next_tag"] == "v5.3.4"
+
+
+def test_publication_pending_clears_on_terminal_failure_and_advances(
+    tmp_path: Path,
+) -> None:
+    now = 1_700_000_000
+    repo = _init_repo(tmp_path, tag="v5.3.2", version="5.3.2", tag_epoch=now - 7200)
+    base_sha = _git(repo, "rev-parse", "HEAD")
+    main_sha = _add_commit(repo, "fix: main change after v5.3.2", epoch=now - 3600)
+
+    # Create immutable side-branch tag v5.3.3 whose release.yml failed.
+    _git(repo, "checkout", "-b", "release/v5.3.3", base_sha)
+    _add_commit(
+        repo,
+        "chore(release): bump version to 5.3.3",
+        epoch=now - 2000,
+        filename="side_bump.txt",
+        advance_origin_main=False,
+    )
+    _git(repo, "tag", "v5.3.3")
+    _git(repo, "checkout", "main")
+
+    rt_sub.save_release_train_config(
+        repo,
+        {"enabled": True, "min_commits": 1, "cooldown_minutes": 10},
+    )
+    state_path = repo / rt_sub.STATE_REL_PATH
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(
+        json.dumps(
+            {
+                "publication_state": "pending",
+                "pending_version": "5.3.3",
+                "pending_sha": main_sha,
+                "last_released_version": "5.3.2",
+                "last_released_sha": base_sha,
+                "last_cut_epoch": now - 1800,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    executed: list[tuple[str, str]] = []
+
+    def _exec_cut(_r: Path, version: str, target_sha: str) -> dict[str, object]:
+        executed.append((version, target_sha))
+        return {"ok": True, "version": version, "publication_verified": True}
+
+    res = rt_sub.run_release_train_tick(
+        repo,
+        dry_run=False,
+        clock=lambda: now,
+        ci_checker=_green_ci,
+        publication_checker=lambda _r, _v, _s: {
+            "ok": False,
+            "terminal_failure": True,
+            "conclusion": "failure",
+            "reason": "publication_workflow_failure",
+        },
+        release_executor=_exec_cut,
+        organ_wiring_checker=lambda _r, **_kw: {"ok": True, "reason": "ok"},
+    )
+    assert executed == [("5.3.4", main_sha)]
+    assert res["action_taken"] == "release_cut"
+    assert res["next_version"] == "5.3.4"
+    assert res["last_failed_version"] == "5.3.3"
+    assert res["last_failed_tag"] == "v5.3.3"
+    assert res["last_released_version"] == "5.3.4"
+    assert res["pending_version"] is None
+    assert res["pending_sha"] is None
+
+    # Verify failed state is persisted without advancing last_released_version when cut doesn't happen.
+    state_path.write_text(
+        json.dumps(
+            {
+                "publication_state": "pending",
+                "pending_version": "5.3.3",
+                "pending_sha": main_sha,
+                "last_released_version": "5.3.2",
+                "last_released_sha": base_sha,
+                "last_cut_epoch": now - 60,
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_cd = rt_sub.run_release_train_tick(
+        repo,
+        dry_run=False,
+        clock=lambda: now,
+        ci_checker=_green_ci,
+        publication_checker=lambda _r, _v, _s: {
+            "ok": False,
+            "terminal_failure": True,
+            "conclusion": "cancelled",
+            "reason": "publication_workflow_cancelled",
+        },
+        organ_wiring_checker=lambda _r, **_kw: {"ok": True, "reason": "ok"},
+    )
+    assert res_cd["publication_state"] == "failed"
+    assert res_cd["last_failed_version"] == "5.3.3"
+    assert res_cd["last_failed_tag"] == "v5.3.3"
+    assert res_cd["last_released_version"] == "5.3.2"
+    assert res_cd["last_released_sha"] == base_sha
+    assert res_cd["pending_version"] is None
+    assert res_cd["pending_sha"] is None
+    assert res_cd["skip_reason"] == "cooldown_active"
+
+
+def test_default_publication_checker_distinguishes_in_progress_failed_and_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _fake_runner(wf_result: object):
+        def _run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["gh", "release", "view"]:
+                return subprocess.CompletedProcess(cmd, 1, "", "release not found")
+            if isinstance(wf_result, Exception):
+                raise wf_result
+            rc, stdout = wf_result  # type: ignore[misc]
+            return subprocess.CompletedProcess(cmd, rc, stdout, "")
+
+        return _run
+
+    # Terminal failure -> terminal_failure=True
+    monkeypatch.setattr(
+        rt_sub.subprocess,
+        "run",
+        _fake_runner((0, json.dumps([{"status": "completed", "conclusion": "failure"}]))),
+    )
+    fail_res = rt_sub._default_publication_checker(tmp_path, "5.3.3", "a" * 40)
+    assert fail_res["ok"] is False
+    assert fail_res.get("terminal_failure") is True
+    assert fail_res["conclusion"] == "failure"
+
+    # Terminal cancelled -> terminal_failure=True
+    monkeypatch.setattr(
+        rt_sub.subprocess,
+        "run",
+        _fake_runner((0, json.dumps([{"status": "completed", "conclusion": "cancelled"}]))),
+    )
+    cancel_res = rt_sub._default_publication_checker(tmp_path, "5.3.3", "a" * 40)
+    assert cancel_res["ok"] is False
+    assert cancel_res.get("terminal_failure") is True
+    assert cancel_res["conclusion"] == "cancelled"
+
+    # In-progress -> stays pending (no terminal_failure)
+    monkeypatch.setattr(
+        rt_sub.subprocess,
+        "run",
+        _fake_runner((0, json.dumps([{"status": "in_progress", "conclusion": None}]))),
+    )
+    prog_res = rt_sub._default_publication_checker(tmp_path, "5.3.3", "a" * 40)
+    assert prog_res["ok"] is False
+    assert prog_res.get("terminal_failure") is not True
+
+    # gh error -> stays pending (fail-open-safe)
+    monkeypatch.setattr(rt_sub.subprocess, "run", _fake_runner((1, "")))
+    err_res = rt_sub._default_publication_checker(tmp_path, "5.3.3", "a" * 40)
+    assert err_res["ok"] is False
+    assert err_res.get("terminal_failure") is not True
+
+    # timeout -> stays pending (fail-open-safe)
+    monkeypatch.setattr(
+        rt_sub.subprocess,
+        "run",
+        _fake_runner(subprocess.TimeoutExpired(["gh"], 15)),
+    )
+    to_res = rt_sub._default_publication_checker(tmp_path, "5.3.3", "a" * 40)
+    assert to_res["ok"] is False
+    assert to_res.get("terminal_failure") is not True

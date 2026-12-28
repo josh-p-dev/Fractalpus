@@ -47,8 +47,6 @@ except ModuleNotFoundError:
                 and _local_pkg_dir not in _existing_pkg.__path__
             ):
                 _existing_pkg.__path__.insert(0, _local_pkg_dir)
-    elif str(_repo_root_path) not in sys.path:
-        sys.path.insert(0, str(_repo_root_path))
     import fractalpus.docs_sync.s0_facts as _s0_facts
 
 from fractalpus.docs_sync.pipeline import run_living_docs_pipeline  # noqa: E402
@@ -65,6 +63,7 @@ from fractalpus.docs_sync.s0_facts import (  # noqa: E402
     _apply_doc_rewrites,
     _atomic_write_lf,
     _check_anti_theater_invariants,
+    _collect_capability_index,
     _compile_marker_pattern,
     _default_repo_root,
     _extract_cli_cell_register_parser_subcommands_ast,
@@ -75,6 +74,8 @@ from fractalpus.docs_sync.s0_facts import (  # noqa: E402
     _make_mismatch,
     _normalize_newlines,
     _normalize_version,
+    _read_config_defaults,
+    _render_config_defaults,
     check_s0_doc_content as _check_doc_content,
     collect_canonical_facts,
     discover_blood_crates,

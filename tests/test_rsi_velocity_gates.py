@@ -17,6 +17,7 @@ import os
 import subprocess
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -798,29 +799,168 @@ def _is_nightly_or_manual_only_if(expr: object) -> bool:
     return bool(terms) and all(re.sub(r"\s+", " ", t) in allowed_exact for t in terms)
 
 
-def test_ci_pr_fast_path_blocks_whole_repo_bloat_creep() -> None:
-    """Anti-creep gate (#3622): whole-repo audits must stay off pull_request fast path."""
-    import yaml
+def _find_git_bash() -> str | None:
+    import shutil
 
+    if os.name == "nt":
+        for cand in (r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files\Git\usr\bin\bash.exe"):
+            if Path(cand).is_file():
+                return cand
+    found = shutil.which("bash")
+    if found and "system32" not in found.lower():
+        return found
+    return None
+
+
+def _parse_workflow_jobs_stdlib(workflow_path: Path) -> dict[str, Any]:
+    """Pure-stdlib parser for top-level triggers and jobs/steps in GitHub Actions YAML.
+
+    Avoids requiring undeclared PyYAML in clean dev/matrix environments.
+    """
+    lines = workflow_path.read_text(encoding="utf-8").splitlines()
+    triggers: set[str] = set()
+    jobs: dict[str, dict[str, Any]] = {}
+
+    section: str | None = None
+    cur_job: dict[str, Any] | None = None
+    cur_step: dict[str, Any] | None = None
+    block_target: tuple[dict[str, Any], str, int, bool] | None = None  # (dict, key, indent, folded)
+
+    def _strip_quotes(val: str) -> str:
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            return val[1:-1]
+        return val
+
+    for raw in lines:
+        stripped = raw.strip()
+        indent = len(raw) - len(raw.lstrip(" "))
+
+        if block_target is not None:
+            b_dict, b_key, b_indent, b_folded = block_target
+            if not stripped or indent > b_indent:
+                piece = raw[b_indent + 2 :] if len(raw) > b_indent + 2 else ("" if not stripped else stripped)
+                sep = " " if b_folded else "\n"
+                if b_dict.get(b_key):
+                    b_dict[b_key] = f"{b_dict[b_key]}{sep}{piece.strip() if b_folded else piece}"
+                else:
+                    b_dict[b_key] = piece.strip() if b_folded else piece
+                continue
+            block_target = None
+
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        if indent == 0 and stripped.endswith(":"):
+            key = stripped[:-1].strip()
+            section = key if key in ("on", "jobs") else None
+            cur_job = None
+            cur_step = None
+            continue
+
+        if section == "on" and indent == 2 and ":" in stripped:
+            triggers.add(stripped.split(":", 1)[0].strip())
+            continue
+
+        if section != "jobs":
+            continue
+
+        if indent == 2 and stripped.endswith(":"):
+            job_id = stripped[:-1].strip()
+            cur_job = {"steps": []}
+            jobs[job_id] = cur_job
+            cur_step = None
+            continue
+
+        if cur_job is None:
+            continue
+
+        if indent == 4 and ":" in stripped:
+            key, val = stripped.split(":", 1)
+            key = key.strip()
+            val = val.strip()
+            if key == "steps":
+                cur_step = None
+            elif val in ("|", "|-", ">", ">-"):
+                cur_job[key] = ""
+                block_target = (cur_job, key, indent, val.startswith(">"))
+            else:
+                cur_job[key] = _strip_quotes(val)
+            continue
+
+        if indent == 6 and stripped.startswith("- "):
+            cur_step = {}
+            cur_job["steps"].append(cur_step)
+            rest = stripped[2:].strip()
+            if ":" in rest:
+                k, v = rest.split(":", 1)
+                k = k.strip()
+                v = v.strip()
+                if v in ("|", "|-", ">", ">-"):
+                    cur_step[k] = ""
+                    block_target = (cur_step, k, indent + 2, v.startswith(">"))
+                else:
+                    cur_step[k] = _strip_quotes(v)
+            continue
+
+        if cur_step is not None and indent == 8 and ":" in stripped:
+            k, v = stripped.split(":", 1)
+            k = k.strip()
+            v = v.strip()
+            if v in ("|", "|-", ">", ">-"):
+                cur_step[k] = ""
+                block_target = (cur_step, k, indent, v.startswith(">"))
+            else:
+                cur_step[k] = _strip_quotes(v)
+
+    return {"triggers": triggers, "jobs": jobs}
+
+
+def _contains_all(text: str, required_fragments: tuple[str, ...]) -> bool:
+    return all(fragment in text for fragment in required_fragments)
+
+
+def test_ci_pr_fast_path_blocks_whole_repo_bloat_creep(tmp_path: Path) -> None:
+    """Anti-creep gate (#3622): whole-repo audits stay off PR fast path; diff-scoped checks stay on."""
     ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
-    wf = yaml.safe_load(ci_path.read_text(encoding="utf-8"))
+    wf = _parse_workflow_jobs_stdlib(ci_path)
     jobs = wf["jobs"]
 
     # Branch-protection required check names must stay exact, with no job-level if on fast-gate-static.
     assert jobs["fast-gate-static"]["name"] == "Fast gate static (ubuntu-latest / Python 3.12)"
-    assert "if" not in jobs["fast-gate-static"]
+    assert jobs["fast-gate-static"].get("if") is None
     assert jobs["fast-gate"]["name"] == "Fast gate (ubuntu-latest / Python 3.12)"
 
-    # classify-risk emit_defaults must not fall back to 4-shard whole-repo pytest tests/ on PRs.
+    # classify-risk must fail closed (exit non-zero) on router failure rather than dropping PR coverage.
     classify_script = next(
         step["run"]
         for step in jobs["classify-risk"]["steps"]
         if step.get("id") == "classify"
     )
-    assert 'if [ "$EVENT_NAME" = "pull_request" ] && [ "$FRACTALPUS_CI_FULL" != "true" ]; then' in classify_script
-    emit_block = classify_script.split("emit_defaults() {", 1)[1].split("if [ \"$EVENT_NAME\" = \"pull_request\" ] && [ \"$FRACTALPUS_CI_FULL\" != \"true\" ]; then", 2)[1].split("else", 1)[0]
-    assert "pytest_targets=tests\n" not in emit_block
-    assert "shard_matrix=[1]" in emit_block
+    bash = _find_git_bash()
+    if bash is not None:
+        out_file = tmp_path / "gh_output.txt"
+        out_file.write_text("", encoding="utf-8")
+        proc = subprocess.run(
+            [bash, "-c", classify_script],
+            cwd=str(tmp_path),
+            env={
+                **os.environ,
+                "EVENT_NAME": "pull_request",
+                "FRACTALPUS_CI_FULL": "false",
+                "BASE_SHA": "0000000",
+                "HEAD_SHA": "1111111",
+                "GITHUB_OUTPUT": str(out_file),
+                "RUNNER_TEMP": str(tmp_path),
+            },
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode != 0, (
+            f"classify-risk must fail loudly when ci_router fails on PR, got rc=0: {proc.stdout}{proc.stderr}"
+        )
 
     bloated_pr_tokens = (
         "borax_stub_audit.py",
@@ -853,14 +993,16 @@ def test_ci_pr_fast_path_blocks_whole_repo_bloat_creep() -> None:
                     f"CI bloat creep (#3622): step {step_name!r} executes {token!r} on pull_request "
                     f"(if={step_if!r}). Gate it to schedule/workflow_dispatch only."
                 )
-            assert "ci-local-receipt" not in step_name, (
+            assert not _contains_all(step_name, ("ci-local-receipt",)), (
                 f"CI bloat creep (#3622): step {step_name!r} must be gated to schedule/workflow_dispatch only."
             )
             if "wheel_smoke_gate.py" in step_run:
-                assert "FULL_MATRIX_REQUIRED" not in step_run, (
+                assert not _contains_all(step_run, ("FULL_MATRIX_REQUIRED",)), (
                     "wheel_smoke_gate.py must not be forced on PRs by FULL_MATRIX_REQUIRED"
                 )
-                assert "PACKAGING_CHANGED" in step_run
+                assert _contains_all(step_run, ("PACKAGING_CHANGED",)), (
+                    "wheel_smoke_gate.py must be gated by PACKAGING_CHANGED"
+                )
 
     combined_nightly_runs = "\n".join(nightly_static_runs)
     for token in bloated_pr_tokens:
@@ -869,42 +1011,37 @@ def test_ci_pr_fast_path_blocks_whole_repo_bloat_creep() -> None:
         )
 
     combined_pr_runs = "\n".join(pr_static_runs)
-    assert "fractalpus.hook_isolation_canary" in combined_pr_runs
-    assert "fractalpus.rsi.immutable_rails" in combined_pr_runs
-    assert "--tdd-slop-guard" in combined_pr_runs and "--diff-base" in combined_pr_runs
+    required_pr_fragments = (
+        "fractalpus.hook_isolation_canary",
+        "fractalpus.rsi.immutable_rails",
+        "--tdd-slop-guard",
+        "--diff-base",
+        "scripts/check_organ_wiring.py",
+    )
+    assert _contains_all(combined_pr_runs, required_pr_fragments), (
+        f"Missing required fast PR gate fragment(s): {required_pr_fragments}"
+    )
 
     # Dedicated oss-shield workflow stays intact on pull_request.
-    oss_wf = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "oss-shield.yml").read_text(encoding="utf-8"))
-    assert "pull_request" in oss_wf.get(True, oss_wf.get("on", {}))
-    assert "oss-shield" in oss_wf["jobs"]
+    oss_wf = _parse_workflow_jobs_stdlib(REPO_ROOT / ".github" / "workflows" / "oss-shield.yml")
+    assert oss_wf["triggers"].issuperset({"pull_request"})
+    assert isinstance(oss_wf["jobs"].get("oss-shield"), dict)
 
 
 def test_ci_native_blood_interop_not_forced_by_full_matrix_on_pr() -> None:
     """Anti-creep gate (#3622): native-blood-interop only runs on PRs when native_interop_required=='true'."""
-    import shutil
-    import yaml
-
     ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
-    wf = yaml.safe_load(ci_path.read_text(encoding="utf-8"))
+    wf = _parse_workflow_jobs_stdlib(ci_path)
     jobs = wf["jobs"]
 
     native_if = str(jobs["native-blood-interop"].get("if", ""))
-    assert "native_interop_required == 'true'" in native_if
-    assert "full_matrix_required" not in native_if
-    assert "pytest_targets" not in native_if
+    assert _contains_all(native_if, ("native_interop_required == 'true'",)), native_if
+    assert not _contains_all(native_if, ("full_matrix_required",)), native_if
+    assert not _contains_all(native_if, ("pytest_targets",)), native_if
 
     fast_gate_step = jobs["fast-gate"]["steps"][0]
     fast_gate_script = fast_gate_step["run"]
-    bash: str | None = None
-    if os.name == "nt":
-        for cand in (r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files\Git\usr\bin\bash.exe"):
-            if Path(cand).is_file():
-                bash = cand
-                break
-    if bash is None:
-        found = shutil.which("bash")
-        if found and "system32" not in found.lower():
-            bash = found
+    bash = _find_git_bash()
     if bash is None:
         pytest.skip("bash unavailable to execute fast-gate script")
 

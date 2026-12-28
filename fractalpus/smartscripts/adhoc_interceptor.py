@@ -56,9 +56,15 @@ __all__ = [
     "SmartScriptHealthCache",
     "InterceptionRule",
     "InterceptionDecision",
+    "CommandSegment",
+    "CommandFacts",
+    "ThreeGearRouteReceipt",
     "clear_health_cache",
     "get_smartscript_health",
     "strip_quoted_message_args",
+    "extract_command_facts",
+    "load_adhoc_intent_router_dag",
+    "route_command_3gear",
     "build_interception_decision_receipt",
     "evaluate_shell_command",
     "suggest_smartscript_for_command",
@@ -704,138 +710,507 @@ _INPUT_TARGET_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Already-canonical Fractalpus invocations.
-_CANONICAL_FRACTALPUS_RE = re.compile(
-    r"""(?ix)
-    ^\s*
-    (?:(?:[A-Z_][A-Z0-9_]*=[^\s]+\s+)*)?
-    (?:(?:python3?|py)\s+-m\s+)?
-    fractalpus\s+
-    (?:
-        (?:evolve\s+)?smartscripts\s+run\b
-        | status\b
-        | architect\b
-        | board\b
-        | memory\b
-        | bus\s+(?:directory|inbox)\b
-    )
+# ---------------------------------------------------------------------------
+# 2b. S0 Pure-Python Quote-Aware Lexical Parser (Zero Semantic Intent Regex)
+# ---------------------------------------------------------------------------
+
+_CANONICAL_SINGLE_SUBCMDS: frozenset[str] = frozenset({"status", "architect", "board", "memory"})
+_SIMPLE_EVERYDAY_CMDS: frozenset[str] = frozenset(
+    {"git", "pytest", "cargo", "blood", "godot", "ls", "dir", "cat", "rg", "mkdir", "cp", "mv", "rm", "echo", "pwd"}
+)
+_SIMPLE_PS_READ_CMDS: frozenset[str] = frozenset({"get-childitem", "get-content"})
+_LOOP_TOKENS: frozenset[str] = frozenset({"for", "foreach", "foreach-object", "while", "until"})
+_SLEEP_TOKENS: frozenset[str] = frozenset({"sleep", "start-sleep", "time.sleep"})
+_SENSITIVE_OPS_MARKERS: tuple[str, ...] = (
+    ".ops/shifts",
+    ".ops/graveyard",
+    ".ops/memory",
+    "done.json",
+    "current.md",
+    "mission.json",
+    "pcp_card",
+    "harvested_scars",
+)
+_MEMORY_PATH_MARKERS: tuple[str, ...] = (
+    ".ops/graveyard",
+    ".ops/memory",
+    "harvested_scars",
+)
+_STATUS_ARTIFACT_MARKERS: tuple[str, ...] = (
+    ".ops/shifts",
+    "current.md",
+    "mission.json",
+    "done.json",
+    "pcp_card",
+)
+_SHIFT_MUTATE_MARKERS: tuple[str, ...] = (
+    ".ops/shifts",
+    "shift_handoff",
+    "pcp_card.json",
+)
+_SHIFT_WRITE_TOKENS: tuple[str, ...] = (
+    "json.dump",
+    "write_text",
+    "set-content",
+    "out-file",
+    "convertto-json",
+)
+_CODE_GLOB_EXTS: tuple[str, ...] = (
+    "*.py",
+    "*.ts",
+    "*.tsx",
+    "*.js",
+    "*.jsx",
+    "*.rs",
+    "*.go",
+    "*.blood",
+)
+_ARCH_INTENT_WORDS: frozenset[str] = frozenset(
+    {"monolith", "godfile", "loc", "lines", "imports", "symbol", "symbols", "coupling"}
+)
+_READONLY_SEARCH_CMDS: frozenset[str] = frozenset({"rg", "grep", "select-string", "findstr"})
+_READONLY_GIT_SUBCMDS: frozenset[str] = frozenset({"grep", "log", "diff", "show"})
+_GIT_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "-C",
+        "-c",
+        "--git-dir",
+        "--work-tree",
+        "--namespace",
+        "--super-prefix",
+        "--config-env",
+        "--attr-source",
+    }
+)
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+@dataclass(frozen=True)
+class CommandSegment:
+    raw: str
+    tokens: tuple[str, ...]
+    executable: str
+    subcommand: str
+    args: tuple[str, ...]
+    is_piped_from_prev: bool = False
+
+
+@dataclass(frozen=True)
+class CommandFacts:
+    raw: str
+    stripped: str
+    segments: tuple[CommandSegment, ...]
+    has_chain_sep: bool
+    has_pipe: bool
+    has_newline: bool
+    has_loop: bool
+    has_sleep: bool
+    has_inline_interpreter: bool
+    has_python_inline: bool
+    is_canonical_fractalpus: bool
+    is_readonly_search: bool
+    is_simple_everyday: bool
+    is_simple_python_script: bool
+    is_simple_ps_read: bool
+    touches_memory_path: bool
+    touches_sensitive_ops_path: bool
+    inline_bodies: tuple[str, ...]
+    words: tuple[str, ...] = ()
+    norm_stripped: str = ""
+
+
+def _norm_exe(token: str) -> str:
+    exe = token.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if exe.endswith(".exe"):
+        exe = exe[:-4]
+    return exe
+
+
+def _norm_slashes(text: str) -> str:
+    return text.replace("\\", "/").lower()
+
+
+def _iter_word_tokens(text: str) -> list[str]:
+    """Pure-Python identifier/word tokenizer (zero regex)."""
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch.isalnum() or ch in "_-":
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] in "_-"):
+                j += 1
+            out.append(text[i:j].lower())
+            i = j
+        else:
+            i += 1
+    return out
+
+
+def _iter_code_tokens(text: str) -> list[str]:
+    """Pure-Python token stream yielding words or single punctuation chars."""
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch.isalnum() or ch == "_":
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            out.append(text[i:j].lower())
+            i = j
+        else:
+            out.append(ch)
+            i += 1
+    return out
+
+
+def _tokenize_segment(seg: str) -> list[str]:
+    """Quote-aware tokenizer preserving literal arguments cleanly."""
+    tokens: list[str] = []
+    n = len(seg)
+    j = 0
+    while j < n:
+        while j < n and seg[j].isspace():
+            j += 1
+        if j >= n:
+            break
+        buf: list[str] = []
+        tok_quote: str | None = None
+        while j < n:
+            ch = seg[j]
+            if tok_quote is not None:
+                if tok_quote == '"' and ch == "\\" and j + 1 < n:
+                    buf.append(seg[j + 1])
+                    j += 2
+                    continue
+                if ch == tok_quote:
+                    tok_quote = None
+                else:
+                    buf.append(ch)
+                j += 1
+                continue
+            if ch.isspace():
+                break
+            if ch in ("'", '"'):
+                tok_quote = ch
+                j += 1
+                continue
+            buf.append(ch)
+            j += 1
+        tokens.append("".join(buf))
+    return tokens
+
+
+def _split_lexical_segments(command: str) -> tuple[list[tuple[str, bool]], bool, bool, bool, bool]:
+    """Quote-aware split on unquoted ``;``, ``&&``, ``||``, ``|``, ``&``, newlines.
+
+    Returns ``(segments_with_pipe_flag, has_chain_sep, has_pipe, has_newline, unclosed_quote)``.
     """
-)
+    segments: list[tuple[str, bool]] = []
+    has_chain_sep = False
+    has_pipe = False
+    has_newline = False
+    quote: str | None = None
+    start = 0
+    next_piped = False
+    n = len(command)
+    i = 0
+    while i < n:
+        ch = command[i]
+        if quote is not None:
+            if quote == '"' and ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch in ("\r", "\n"):
+            has_chain_sep = True
+            has_newline = True
+            part = command[start:i].strip()
+            if part:
+                segments.append((part, next_piped))
+            i += 1
+            start = i
+            next_piped = False
+            continue
+        if ch == ";":
+            has_chain_sep = True
+            part = command[start:i].strip()
+            if part:
+                segments.append((part, next_piped))
+            i += 1
+            start = i
+            next_piped = False
+            continue
+        if ch == "&":
+            has_chain_sep = True
+            part = command[start:i].strip()
+            if part:
+                segments.append((part, next_piped))
+            i += 2 if (i + 1 < n and command[i + 1] == "&") else 1
+            start = i
+            next_piped = False
+            continue
+        if ch == "|":
+            has_chain_sep = True
+            is_or = i + 1 < n and command[i + 1] == "|"
+            if not is_or:
+                has_pipe = True
+            part = command[start:i].strip()
+            if part:
+                segments.append((part, next_piped))
+            i += 2 if is_or else 1
+            start = i
+            next_piped = not is_or
+            continue
+        i += 1
 
-# Simple everyday single-command allowlist (no chaining, no inline -c, no loops).
-_CHAIN_OR_LOOP_RE = re.compile(
-    r"(?:[&;|\r\n]|\b(?:for|foreach|while|until|ForEach-Object)\b|-(?:c|Command)\b)",
-    re.IGNORECASE,
-)
-_SIMPLE_EVERYDAY_CMD_RE = re.compile(
-    r"""(?ix)
-    ^\s*
-    (?:
-        git|pytest|cargo|blood|godot|ls|dir|cat|rg|mkdir|cp|mv|rm|echo|pwd
-    )
-    (?:\s|$)
+    tail = command[start:].strip()
+    if tail:
+        segments.append((tail, next_piped))
+    return segments, has_chain_sep, has_pipe, has_newline, (quote is not None)
+
+
+def _strip_env_prefix(tokens: Sequence[str]) -> int:
+    idx = 0
+    while idx < len(tokens) and _ENV_ASSIGN_RE.match(tokens[idx]):
+        idx += 1
+    return idx
+
+
+def _extract_git_subcommand(tokens: Sequence[str], start_idx: int) -> str:
+    k = start_idx + 1
+    while k < len(tokens):
+        tok = tokens[k]
+        if tok in _GIT_VALUE_FLAGS:
+            k += 2
+            continue
+        if tok.startswith("-"):
+            k += 1
+            continue
+        return tok.lower()
+    return ""
+
+
+def _is_canonical_fractalpus_segment(seg: CommandSegment) -> bool:
+    idx = _strip_env_prefix(seg.tokens)
+    if idx >= len(seg.tokens):
+        return False
+    exe = _norm_exe(seg.tokens[idx])
+    if exe in ("python", "python3", "py") and idx + 2 < len(seg.tokens) and seg.tokens[idx + 1] == "-m":
+        idx += 2
+        exe = _norm_exe(seg.tokens[idx])
+    if exe != "fractalpus":
+        return False
+    rest = [t.lower() for t in seg.tokens[idx + 1 :]]
+    if not rest:
+        return False
+    if rest[0] in _CANONICAL_SINGLE_SUBCMDS:
+        return True
+    if rest[0] == "bus" and len(rest) >= 2 and rest[1] in ("directory", "inbox"):
+        return True
+    if rest[0] == "smartscripts" and len(rest) >= 2 and rest[1] == "run":
+        return True
+    if rest[0] == "evolve" and len(rest) >= 3 and rest[1] == "smartscripts" and rest[2] == "run":
+        return True
+    return False
+
+
+def _is_readonly_search_command(
+    raw_segments: Sequence[tuple[str, bool]],
+    parsed_segments: Sequence[CommandSegment],
+    has_non_pipe_chain: bool,
+    unclosed_quote: bool,
+    touches_memory_path: bool,
+) -> bool:
+    """Return True for standalone read-only search/inspect commands (non-memory).
+
+    Prevents quoted search literals like ``git grep "rotate-shift"`` from
+    triggering semantic operational rules such as ``shift-rotate``.
     """
-)
-_SIMPLE_PS_READ_RE = re.compile(
-    r"^\s*(?:Get-ChildItem|Get-Content)\b",
-    re.IGNORECASE,
-)
-_SENSITIVE_OPS_PATHS_RE = re.compile(
-    r"(?:\.ops[/\\](?:shifts|graveyard|memory)|DONE\.json|CURRENT\.md|MISSION\.json|pcp_card|harvested_scars)",
-    re.IGNORECASE,
-)
-_SIMPLE_PYTHON_SCRIPT_RE = re.compile(
-    r"^\s*(?:python3?|py)\s+(?!-c\b)[^\s;&|]+\.py(?:\s|$)",
-    re.IGNORECASE,
-)
+    if touches_memory_path or has_non_pipe_chain or unclosed_quote or not parsed_segments:
+        return False
+    lead = parsed_segments[0]
+    if not lead.tokens:
+        return False
+    if lead.executable in _READONLY_SEARCH_CMDS:
+        return True
+    if lead.executable == "git" and lead.subcommand in _READONLY_GIT_SUBCMDS:
+        return True
+    return False
 
-# Common building-block regexes for rules
-_INLINE_INTERPRETER_RE = re.compile(
-    r"(?i)\b(?:python3?|py)\s+-c\b|\b(?:powershell|pwsh)\s+(?:-c|-Command)\b|\bForEach-Object\b|\bsubprocess\b"
-)
-_LOOP_RE = re.compile(r"(?i)\b(?:for|foreach|ForEach-Object|while|until)\b")
-_SLEEP_RE = re.compile(r"(?i)\b(?:sleep|Start-Sleep|time\.sleep)\b")
-_CHAIN_SEP_RE = re.compile(r"[&;|\r\n]")
 
-# Rule 1: merge-closeout
-_GH_PR_MERGE_RE = re.compile(r"(?i)\bgh\s+pr\s+merge\b")
-_PR_MERGE_INLINE_RE = re.compile(
-    r"""(?i)\b(?:gh(?:\s+|['"]\s*,\s*['"])pr(?:\s+|['"]\s*,\s*['"])merge|pr(?:\s+|['"]\s*,\s*['"])merge)\b"""
-)
-_MERGE_CLOSEOUT_COMPANION_RE = re.compile(
-    r"(?i)(?:\bgit\s+worktree\s+(?:remove|prune)\b|\bgit\s+pull\b|\bgh\s+issue\s+close\b|\bgit\s+branch\s+-[dD]\b|\bbus\s+retire\b)"
-)
-_MERGE_CLOSEOUT_INLINE_COMPANION_RE = re.compile(
-    r"(?i)(?:\bworktree\b|\bissue\s+close\b|\bbranch\s+-[dD]\b|\bbus\s+retire\b)"
-)
+def extract_command_facts(command: str) -> CommandFacts:
+    """Parse ``command`` into structured S0 lexical facts (zero semantic regexes)."""
+    stripped = strip_quoted_message_args(command) if command else ""
+    raw_segs, has_chain_sep, has_pipe, has_newline, unclosed_quote = _split_lexical_segments(stripped)
 
-# Rule 2: retire-and-prune
-_BUS_RETIRE_RE = re.compile(r"(?i)\bbus\s+retire\b")
-_WORKTREE_PRUNE_RE = re.compile(r"(?i)\b(?:git\s+)?worktree\s+(?:remove|prune)\b")
-_RETIRE_WORD_RE = re.compile(r"(?i)\bretire\b")
-_PRUNE_OR_BRANCH_RE = re.compile(
-    r"(?i)(?:\bworktree\s+(?:remove|prune)\b|\bbranch\s+-[dD]\b)"
-)
+    parsed_segs: list[CommandSegment] = []
+    inline_bodies: list[str] = []
+    has_python_inline = False
+    has_inline_interpreter = False
+    has_loop = False
+    has_sleep = False
 
-# Rule 3: seed-epic-tree
-_GH_ISSUE_CREATE_RE = re.compile(r"(?i)\bgh\s+issue\s+create\b")
-_SUB_ISSUE_HINT_RE = re.compile(r"(?i)\b(?:sub_issues|addSubIssue|sub-issue|epic)\b")
+    norm_full = _norm_slashes(stripped)
+    touches_memory_path = any(m in norm_full for m in _MEMORY_PATH_MARKERS)
+    touches_sensitive_ops_path = any(m in norm_full for m in _SENSITIVE_OPS_MARKERS)
 
-# Rule 4: pre-pr-verify
-_ANTI_THEATER_RE = re.compile(r"(?i)\banti_theater(?:_guard)?\b")
-_PUBLIC_HYGIENE_RE = re.compile(r"(?i)\b(?:check_)?public_hygiene\b")
-_PYTEST_RE = re.compile(r"(?i)\bpytest\b")
-_LINT_VERIFY_RE = re.compile(r"(?i)\b(?:ruff|mypy|flake8|pre[-_]pr)\b")
+    for seg_raw, is_piped in raw_segs:
+        toks = _tokenize_segment(seg_raw)
+        idx = _strip_env_prefix(toks)
+        exe = _norm_exe(toks[idx]) if idx < len(toks) else ""
+        if exe == "git":
+            subcmd = _extract_git_subcommand(toks, idx)
+        elif idx + 1 < len(toks):
+            subcmd = toks[idx + 1].lower()
+        else:
+            subcmd = ""
+        seg = CommandSegment(
+            raw=seg_raw,
+            tokens=tuple(toks),
+            executable=exe,
+            subcommand=subcmd,
+            args=tuple(toks[idx + 1 :]),
+            is_piped_from_prev=is_piped,
+        )
+        parsed_segs.append(seg)
 
-# Rule 5: ci-unblock
-_GH_CI_VIEW_RE = re.compile(r"(?i)\bgh\s+(?:run\s+view|pr\s+checks|run\s+list)\b")
-_GH_RUN_RERUN_RE = re.compile(r"(?i)\bgh\s+run\s+rerun\b")
+        # Detect inline interpreter invocations & collect body text
+        low_toks = [t.lower() for t in toks[idx:]]
+        if exe in ("python", "python3", "py") and len(low_toks) >= 2 and low_toks[1] == "-c":
+            has_python_inline = True
+            has_inline_interpreter = True
+            if len(toks[idx:]) >= 3:
+                inline_bodies.append(toks[idx + 2])
+        elif exe in ("powershell", "pwsh") and any(t in ("-c", "-command") for t in low_toks[1:4]):
+            has_inline_interpreter = True
+            for k in range(1, len(toks[idx:])):
+                if low_toks[k] in ("-c", "-command") and k + 1 < len(toks[idx:]):
+                    inline_bodies.append(toks[idx + k + 1])
+                    break
+        elif any(t == "foreach-object" for t in low_toks):
+            has_inline_interpreter = True
 
-# Rule 6: shift-rotate
-_SHIFT_MUTATE_RE = re.compile(
-    r"(?i)(?:\.ops[/\\]shifts|SHIFT_HANDOFF|pcp_card\.json)"
-)
-_SHIFT_WRITE_OP_RE = re.compile(
-    r"(?i)(?:\bjson\.dump\b|\bwrite_text\b|\bSet-Content\b|\bOut-File\b|\bConvertTo-Json\b|open\s*\([^)]*['\"][wa])"
-)
-_BUS_LAUNCH_OR_RETIRE_RE = re.compile(r"(?i)\bbus\s+(?:launch|retire)\b")
+        # Detect loop / sleep tokens at command/word level
+        if exe in _LOOP_TOKENS or any(t in _LOOP_TOKENS for t in low_toks):
+            has_loop = True
+        if exe in _SLEEP_TOKENS or any(t in _SLEEP_TOKENS for t in low_toks):
+            has_sleep = True
 
-# Rule 7: fractalpus-status
-_PYTHON_INLINE_RE = re.compile(r"(?i)\b(?:python3?|py)\s+-c\b")
-_PY_READ_STATUS_RE = re.compile(
-    r"(?i)(?:\bjson\.loads?\b|\bread_text\b|\bopen\s*\()"
-)
-_STATUS_ARTIFACT_RE = re.compile(
-    r"(?i)(?:\.ops[/\\]shifts|\bshifts\b|CURRENT\.md|MISSION\.json|DONE\.json|pcp_card)"
-)
-_PS_STATUS_INSPECT_RE = re.compile(
-    r"(?i)(?:\b(?:Get-Content|gc|cat)\b.*(?:shifts|DONE\.json|CURRENT\.md|MISSION\.json|pcp_card).*ConvertFrom-Json|(?:shifts|DONE\.json|CURRENT\.md|MISSION\.json|pcp_card).*\b(?:Get-Content|gc|cat)\b.*ConvertFrom-Json)"
-)
-_POLL_STATUS_TARGET_RE = re.compile(r"(?i)(?:DONE\.json|\.ops[/\\]shifts)")
+    if not has_loop:
+        seg_words = _iter_word_tokens(" ".join(inline_bodies)) if inline_bodies else []
+        if any(w in _LOOP_TOKENS for w in seg_words):
+            has_loop = True
+    if not has_sleep:
+        low_s = stripped.lower()
+        if "start-sleep" in low_s or "time.sleep" in low_s:
+            has_sleep = True
+        elif any(w == "sleep" for w in (_iter_word_tokens(" ".join(inline_bodies)) if inline_bodies else [])):
+            has_sleep = True
+    if not has_inline_interpreter and "subprocess" in stripped.lower():
+        has_inline_interpreter = True
 
-# Rule 8: fractalpus-architect-scan
-_LINE_COUNT_RE = re.compile(r"(?i)\b(?:Measure-Object\s+-Line|wc\s+-l)\b")
-_ARCH_SCAN_TOOL_RE = re.compile(r"(?i)\b(?:ast\.parse\b|os\.walk\b|rglob\s*\()")
-_ARCH_SCAN_INTENT_RE = re.compile(
-    r"(?i)(?:\bmonolith|\bgod[-_ ]?file|\bloc\b|\blines\b|\bimports\b|\bimport\s+ast\b|\bast\.parse\b|\bsymbol|\bcoupling)"
-)
-_PY_NEWLINE_COUNT_RE = re.compile(r"""(?i)\.\s*count\s*\(\s*['"]\\n['"]\s*\)""")
-_PY_LOC_TOKEN_RE = re.compile(r"\w+|\S")
-_CODE_GLOB_RE = re.compile(r"(?i)\*\.(?:py|ts|tsx|js|jsx|rs|go|blood)\b")
+    # Identify non-pipe chaining (``;``, ``&&``, ``||``, ``&``, newline)
+    has_non_pipe_chain = has_newline
+    if not has_non_pipe_chain and has_chain_sep:
+        has_non_pipe_chain = any(not is_piped for _, is_piped in raw_segs[1:])
+
+    lead_seg = parsed_segs[0] if parsed_segs else None
+    is_canonical = bool(lead_seg and _is_canonical_fractalpus_segment(lead_seg))
+    is_readonly = _is_readonly_search_command(
+        raw_segs, parsed_segs, has_non_pipe_chain, unclosed_quote, touches_memory_path
+    )
+    is_single_no_loop = (not has_chain_sep) and (not has_loop) and (not has_inline_interpreter)
+    is_simple_everyday = bool(
+        is_single_no_loop and lead_seg is not None and lead_seg.executable in _SIMPLE_EVERYDAY_CMDS
+    )
+    is_simple_ps_read = bool(
+        is_single_no_loop and lead_seg is not None and lead_seg.executable in _SIMPLE_PS_READ_CMDS
+    )
+    is_simple_py_script = False
+    if is_single_no_loop and lead_seg is not None and lead_seg.executable in ("python", "python3", "py"):
+        if lead_seg.args and lead_seg.args[0].lower() != "-c" and lead_seg.args[0].lower().endswith(".py"):
+            is_simple_py_script = True
+
+    # Lazy: only compute full word list when needed by matchers (keeps fast-allow ultra-cheap)
+    return CommandFacts(
+        raw=command,
+        stripped=stripped,
+        segments=tuple(parsed_segs),
+        has_chain_sep=has_chain_sep,
+        has_pipe=has_pipe,
+        has_newline=has_newline,
+        has_loop=has_loop,
+        has_sleep=has_sleep,
+        has_inline_interpreter=has_inline_interpreter,
+        has_python_inline=has_python_inline,
+        is_canonical_fractalpus=is_canonical,
+        is_readonly_search=is_readonly,
+        is_simple_everyday=is_simple_everyday,
+        is_simple_python_script=is_simple_py_script,
+        is_simple_ps_read=is_simple_ps_read,
+        touches_memory_path=touches_memory_path,
+        touches_sensitive_ops_path=touches_sensitive_ops_path,
+        inline_bodies=tuple(inline_bodies),
+        words=(),
+        norm_stripped=norm_full,
+    )
+
+
+def _has_phrase(tokens: Sequence[str], phrase: tuple[str, ...]) -> bool:
+    """Return True if consecutive ``phrase`` words appear in ``tokens``."""
+    plen = len(phrase)
+    if plen == 0 or len(tokens) < plen:
+        return False
+    first = phrase[0]
+    for i in range(len(tokens) - plen + 1):
+        if tokens[i] == first and tuple(tokens[i : i + plen]) == phrase:
+            return True
+    return False
+
+
+def _count_phrase(tokens: Sequence[str], phrase: tuple[str, ...]) -> int:
+    plen = len(phrase)
+    if plen == 0 or len(tokens) < plen:
+        return 0
+    first = phrase[0]
+    count = 0
+    i = 0
+    limit = len(tokens) - plen
+    while i <= limit:
+        if tokens[i] == first and tuple(tokens[i : i + plen]) == phrase:
+            count += 1
+            i += plen
+        else:
+            i += 1
+    return count
 
 
 def _counts_python_lines(command: str) -> bool:
     """Recognize line sources inside their own counter in a single linear pass."""
-    if _PY_NEWLINE_COUNT_RE.search(command):
+    low = command.lower()
+    if ".count('\\n')" in low or '.count("\\n")' in low:
+        return True
+    if ".count( '\\n' )" in low or '.count( "\\n" )' in low:
         return True
 
-    # Only inspect the current nesting level. In particular, a file counter
-    # like sum(1 for p in ... if ... in p.read_text()) counts paths, not lines.
     stack: list[str] = []
     previous = ""
     line_source = False
-    for match in _PY_LOC_TOKEN_RE.finditer(command):
-        token = match.group().lower()
+    for token in _iter_code_tokens(command):
         if line_source and token in (")", "for", "if"):
             return True
         line_source = False
@@ -845,8 +1220,6 @@ def _counts_python_lines(command: str) -> bool:
         elif token in (")", "]", "}") and stack:
             call = stack.pop()
             parent = stack[-1] if stack else ""
-            # Check the next token before accepting: p.open().read() yields
-            # characters when iterated, whereas p.open() yields lines.
             if call in ("splitlines", "readlines"):
                 line_source = parent in ("len", "sum:for")
             elif call == "open":
@@ -864,103 +1237,183 @@ def _counts_python_lines(command: str) -> bool:
     return False
 
 
-# Rule 9: fractalpus-memory-query
-_MEMORY_PATH_RE = re.compile(
-    r"(?i)(?:\.ops[/\\](?:graveyard|memory)|harvested_scars)"
-)
-_MEMORY_SCAN_CMD_RE = re.compile(
-    r"(?i)(?:\b(?:python3?|py)\s+-c\b|\b(?:powershell|pwsh)\s+(?:-c|-Command)\b|\bGet-Content\b|\bSelect-String\b|\bGet-ChildItem\b)"
-)
+def _facts_for(stripped: str, raw: str, facts: CommandFacts | None = None) -> CommandFacts:
+    return facts if facts is not None else extract_command_facts(raw or stripped)
 
 
-def _match_merge_closeout(stripped: str, _raw: str) -> bool:
-    if _GH_PR_MERGE_RE.search(stripped) and _CHAIN_SEP_RE.search(stripped):
-        if _MERGE_CLOSEOUT_COMPANION_RE.search(stripped):
+def _all_words(facts: CommandFacts) -> Sequence[str]:
+    return facts.words if facts.words else _iter_word_tokens(facts.stripped)
+
+
+def _has_open_write_mode(text: str) -> bool:
+    low = text.lower()
+    idx = 0
+    while True:
+        pos = low.find("open(", idx)
+        if pos == -1:
+            pos = low.find("open (", idx)
+        if pos == -1:
+            return False
+        end = low.find(")", pos)
+        if end == -1:
+            end = len(low)
+        snippet = low[pos:end]
+        if any(tok in snippet for tok in ("'w", '"w', "'a", '"a')):
             return True
-    if _INLINE_INTERPRETER_RE.search(stripped) and _PR_MERGE_INLINE_RE.search(stripped):
-        if _MERGE_CLOSEOUT_INLINE_COMPANION_RE.search(stripped):
+        idx = pos + 5
+
+
+def _match_merge_closeout(stripped: str, raw: str, facts: CommandFacts | None = None) -> bool:
+    f = _facts_for(stripped, raw, facts)
+    words = _all_words(f)
+    has_gh_pr_merge = _has_phrase(words, ("gh", "pr", "merge"))
+    if has_gh_pr_merge and f.has_chain_sep:
+        if (
+            _has_phrase(words, ("git", "worktree", "remove"))
+            or _has_phrase(words, ("git", "worktree", "prune"))
+            or _has_phrase(words, ("git", "pull"))
+            or _has_phrase(words, ("gh", "issue", "close"))
+            or _has_phrase(words, ("git", "branch", "-d"))
+            or _has_phrase(words, ("bus", "retire"))
+        ):
+            return True
+    if f.has_inline_interpreter and (has_gh_pr_merge or _has_phrase(words, ("pr", "merge"))):
+        if (
+            "worktree" in words
+            or _has_phrase(words, ("issue", "close"))
+            or _has_phrase(words, ("branch", "-d"))
+            or _has_phrase(words, ("bus", "retire"))
+        ):
             return True
     return False
 
 
-def _match_retire_and_prune(stripped: str, _raw: str) -> bool:
-    if _BUS_RETIRE_RE.search(stripped) and _WORKTREE_PRUNE_RE.search(stripped):
+def _match_retire_and_prune(stripped: str, raw: str, facts: CommandFacts | None = None) -> bool:
+    f = _facts_for(stripped, raw, facts)
+    words = _all_words(f)
+    has_wt_prune = _has_phrase(words, ("worktree", "remove")) or _has_phrase(words, ("worktree", "prune"))
+    if _has_phrase(words, ("bus", "retire")) and has_wt_prune:
         return True
-    if (_INLINE_INTERPRETER_RE.search(stripped) or _LOOP_RE.search(stripped)) and _RETIRE_WORD_RE.search(stripped):
-        if _PRUNE_OR_BRANCH_RE.search(stripped):
+    if (f.has_inline_interpreter or f.has_loop) and "retire" in words:
+        if has_wt_prune or _has_phrase(words, ("branch", "-d")):
             return True
     return False
 
 
-def _match_seed_epic_tree(stripped: str, _raw: str) -> bool:
-    matches = _GH_ISSUE_CREATE_RE.findall(stripped)
-    if len(matches) >= 2:
+def _match_seed_epic_tree(stripped: str, raw: str, facts: CommandFacts | None = None) -> bool:
+    f = _facts_for(stripped, raw, facts)
+    words = _all_words(f)
+    count = _count_phrase(words, ("gh", "issue", "create"))
+    if count >= 2:
         return True
-    if matches:
-        if _LOOP_RE.search(stripped):
+    if count >= 1:
+        if f.has_loop:
             return True
-        if _INLINE_INTERPRETER_RE.search(stripped) and _SUB_ISSUE_HINT_RE.search(stripped):
+        if f.has_inline_interpreter and any(
+            w in words for w in ("sub_issues", "addsubissue", "sub-issue", "epic")
+        ):
             return True
     return False
 
 
-def _match_pre_pr_verify(stripped: str, _raw: str) -> bool:
-    has_theater = bool(_ANTI_THEATER_RE.search(stripped))
-    has_hygiene = bool(_PUBLIC_HYGIENE_RE.search(stripped))
-    has_pytest = bool(_PYTEST_RE.search(stripped))
-    has_lint = bool(_LINT_VERIFY_RE.search(stripped))
+def _match_pre_pr_verify(stripped: str, raw: str, facts: CommandFacts | None = None) -> bool:
+    f = _facts_for(stripped, raw, facts)
+    words = _all_words(f)
+    word_set = set(words)
+    has_theater = ("anti_theater" in word_set) or ("anti_theater_guard" in word_set)
+    has_hygiene = ("public_hygiene" in word_set) or ("check_public_hygiene" in word_set)
+    has_pytest = "pytest" in word_set
+    has_lint = any(w in word_set for w in ("ruff", "mypy", "flake8", "pre-pr", "pre_pr"))
 
-    # Multi-step chain combining 2+ verification tools (never plain pytest alone)
     if (has_theater and has_hygiene) or (has_theater and has_pytest) or (has_hygiene and has_pytest):
         return True
-    if _INLINE_INTERPRETER_RE.search(stripped):
+    if f.has_inline_interpreter:
         score = int(has_theater) + int(has_hygiene) + int(has_pytest) + int(has_lint)
         if score >= 2:
             return True
     return False
 
 
-def _match_ci_unblock(stripped: str, _raw: str) -> bool:
-    if _GH_CI_VIEW_RE.search(stripped) and _GH_RUN_RERUN_RE.search(stripped):
+def _match_ci_unblock(stripped: str, raw: str, facts: CommandFacts | None = None) -> bool:
+    f = _facts_for(stripped, raw, facts)
+    words = _all_words(f)
+    has_ci_view = (
+        _has_phrase(words, ("gh", "run", "view"))
+        or _has_phrase(words, ("gh", "pr", "checks"))
+        or _has_phrase(words, ("gh", "run", "list"))
+    )
+    if has_ci_view and _has_phrase(words, ("gh", "run", "rerun")):
         return True
-    if _LOOP_RE.search(stripped) and _SLEEP_RE.search(stripped) and _GH_CI_VIEW_RE.search(stripped):
-        return True
-    return False
-
-
-def _match_shift_rotate(stripped: str, _raw: str) -> bool:
-    if not _SHIFT_MUTATE_RE.search(stripped):
-        return False
-    if not _BUS_LAUNCH_OR_RETIRE_RE.search(stripped):
-        return False
-    return bool(_INLINE_INTERPRETER_RE.search(stripped) or _SHIFT_WRITE_OP_RE.search(stripped))
-
-
-def _match_fractalpus_status(stripped: str, _raw: str) -> bool:
-    if _PYTHON_INLINE_RE.search(stripped) and _PY_READ_STATUS_RE.search(stripped) and _STATUS_ARTIFACT_RE.search(stripped):
-        return True
-    if _PS_STATUS_INSPECT_RE.search(stripped):
-        return True
-    if _LOOP_RE.search(stripped) and _SLEEP_RE.search(stripped) and _POLL_STATUS_TARGET_RE.search(stripped):
+    if f.has_loop and f.has_sleep and has_ci_view:
         return True
     return False
 
 
-def _match_fractalpus_architect_scan(stripped: str, _raw: str) -> bool:
-    if _MEMORY_PATH_RE.search(stripped):
+def _match_shift_rotate(stripped: str, raw: str, facts: CommandFacts | None = None) -> bool:
+    f = _facts_for(stripped, raw, facts)
+    norm = _norm_slashes(f.stripped)
+    if not any(m in norm for m in _SHIFT_MUTATE_MARKERS):
         return False
-    if _LINE_COUNT_RE.search(stripped):
-        return bool(_ARCH_SCAN_INTENT_RE.search(stripped) or _CODE_GLOB_RE.search(stripped))
-    if _INLINE_INTERPRETER_RE.search(stripped) and _ARCH_SCAN_TOOL_RE.search(stripped):
-        if _ARCH_SCAN_INTENT_RE.search(stripped) or _counts_python_lines(stripped):
+    words = _all_words(f)
+    if not (_has_phrase(words, ("bus", "launch")) or _has_phrase(words, ("bus", "retire"))):
+        return False
+    if f.has_inline_interpreter:
+        return True
+    return any(tok in norm for tok in _SHIFT_WRITE_TOKENS) or _has_open_write_mode(f.stripped)
+
+
+def _match_fractalpus_status(stripped: str, raw: str, facts: CommandFacts | None = None) -> bool:
+    f = _facts_for(stripped, raw, facts)
+    norm = _norm_slashes(f.stripped)
+    has_status_artifact = (
+        any(m in norm for m in _STATUS_ARTIFACT_MARKERS)
+        or "shifts" in _iter_word_tokens(f.stripped)
+    )
+    if f.has_python_inline and has_status_artifact:
+        if any(tok in norm for tok in ("json.load", "json.loads", "read_text", "open(")):
+            return True
+    # PowerShell status inspection: Get-Content/gc/cat + status artifact + ConvertFrom-Json
+    if has_status_artifact and "convertfrom-json" in norm:
+        words = _all_words(f)
+        if any(w in words for w in ("get-content", "gc", "cat")):
+            return True
+    if f.has_loop and f.has_sleep and ("done.json" in norm or ".ops/shifts" in norm):
+        return True
+    return False
+
+
+def _match_fractalpus_architect_scan(stripped: str, raw: str, facts: CommandFacts | None = None) -> bool:
+    f = _facts_for(stripped, raw, facts)
+    if f.touches_memory_path:
+        return False
+    norm = _norm_slashes(f.stripped)
+    words = _all_words(f)
+    has_line_count = _has_phrase(words, ("measure-object", "-line")) or _has_phrase(words, ("wc", "-l"))
+    has_code_glob = any(ext in norm for ext in _CODE_GLOB_EXTS)
+    has_arch_intent = (
+        any(w in _ARCH_INTENT_WORDS for w in words)
+        or "god-file" in norm
+        or "god_file" in norm
+        or "god file" in norm
+        or "import ast" in norm
+        or "ast.parse" in norm
+    )
+    if has_line_count:
+        return has_arch_intent or has_code_glob
+    if f.has_inline_interpreter and any(tok in norm for tok in ("ast.parse", "os.walk", "rglob(")):
+        if has_arch_intent or _counts_python_lines(f.stripped):
             return True
     return False
 
 
-def _match_fractalpus_memory_query(stripped: str, _raw: str) -> bool:
-    if not _MEMORY_PATH_RE.search(stripped):
+def _match_fractalpus_memory_query(stripped: str, raw: str, facts: CommandFacts | None = None) -> bool:
+    f = _facts_for(stripped, raw, facts)
+    if not f.touches_memory_path:
         return False
-    return bool(_MEMORY_SCAN_CMD_RE.search(stripped))
+    if f.has_inline_interpreter:
+        return True
+    words = _all_words(f)
+    return any(w in words for w in ("get-content", "select-string", "get-childitem"))
 
 
 @dataclass(frozen=True)
@@ -975,6 +1428,19 @@ class InterceptionRule:
     estimated_tokens_saved: int = 0
     estimated_ms_saved: int = 0
     advisory_only: bool = False
+
+
+_FACT_AWARE_MATCHERS: frozenset[Any] = frozenset({
+    _match_merge_closeout,
+    _match_retire_and_prune,
+    _match_seed_epic_tree,
+    _match_pre_pr_verify,
+    _match_ci_unblock,
+    _match_shift_rotate,
+    _match_fractalpus_status,
+    _match_fractalpus_architect_scan,
+    _match_fractalpus_memory_query,
+})
 
 
 INTERCEPTION_RULES: tuple[InterceptionRule, ...] = (
@@ -1240,142 +1706,21 @@ def _check_explicit_bypass(
     return None
 
 
-_READONLY_SEARCH_CMDS: frozenset[str] = frozenset(
-    {"rg", "grep", "select-string", "findstr"}
-)
-_READONLY_GIT_SUBCMDS: frozenset[str] = frozenset({"grep", "log", "diff", "show"})
-_GIT_VALUE_FLAGS: frozenset[str] = frozenset(
-    {
-        "-C",
-        "-c",
-        "--git-dir",
-        "--work-tree",
-        "--namespace",
-        "--super-prefix",
-        "--config-env",
-        "--attr-source",
-    }
-)
-_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-
-
 def _is_readonly_search_or_inspect_command(command: str) -> bool:
-    """Return True for standalone read-only search/inspect commands (non-memory).
+    """Return True for standalone read-only search/inspect commands (non-memory)."""
+    return extract_command_facts(command).is_readonly_search
 
-    Quote-aware scanning rejects unquoted chaining separators (``;``, ``&&``,
-    ``||``, ``\\r``, ``\\n``) while permitting ``|`` inside quotes (regex
-    alternation) and single-pipe inspection chains. Memory/graveyard paths are
-    excluded so ``fractalpus-memory-query`` rules continue to evaluate.
-    """
-    if not command or _MEMORY_PATH_RE.search(command):
-        return False
 
-    n = len(command)
-    quote: str | None = None
-    first_seg_end = n
-    i = 0
-    while i < n:
-        ch = command[i]
-        if quote is not None:
-            if quote == '"' and ch == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if ch == quote:
-                quote = None
-            i += 1
-            continue
-        if ch in ("'", '"'):
-            quote = ch
-            i += 1
-            continue
-        if ch in (";", "\r", "\n"):
-            return False
-        if ch == "&" and i + 1 < n and command[i + 1] == "&":
-            return False
-        if ch == "|":
-            if i + 1 < n and command[i + 1] == "|":
-                return False
-            if first_seg_end == n:
-                first_seg_end = i
-        i += 1
-
-    if quote is not None:
-        return False
-
-    # Tokenize the leading command segment before any unquoted pipe.
-    tokens: list[str] = []
-    seg = command[:first_seg_end]
-    m = len(seg)
-    j = 0
-    while j < m:
-        while j < m and seg[j].isspace():
-            j += 1
-        if j >= m:
-            break
-        buf: list[str] = []
-        tok_quote: str | None = None
-        while j < m:
-            ch = seg[j]
-            if tok_quote is not None:
-                if tok_quote == '"' and ch == "\\" and j + 1 < m:
-                    buf.append(seg[j + 1])
-                    j += 2
-                    continue
-                if ch == tok_quote:
-                    tok_quote = None
-                else:
-                    buf.append(ch)
-                j += 1
-                continue
-            if ch.isspace():
-                break
-            if ch in ("'", '"'):
-                tok_quote = ch
-                j += 1
-                continue
-            buf.append(ch)
-            j += 1
-        tokens.append("".join(buf))
-
-    idx = 0
-    while idx < len(tokens) and _ENV_ASSIGN_RE.match(tokens[idx]):
-        idx += 1
-    if idx >= len(tokens):
-        return False
-
-    exe = tokens[idx].replace("\\", "/").rsplit("/", 1)[-1].lower()
-    if exe.endswith(".exe"):
-        exe = exe[:-4]
-
-    if exe in _READONLY_SEARCH_CMDS:
+def _is_fast_allowed(command: str, facts: CommandFacts | None = None) -> bool:
+    f = facts if facts is not None else extract_command_facts(command)
+    if f.is_canonical_fractalpus:
+        return not f.has_chain_sep
+    if f.is_readonly_search:
         return True
-
-    if exe == "git":
-        k = idx + 1
-        while k < len(tokens):
-            tok = tokens[k]
-            if tok in _GIT_VALUE_FLAGS:
-                k += 2
-                continue
-            if tok.startswith("-"):
-                k += 1
-                continue
-            return tok.lower() in _READONLY_GIT_SUBCMDS
-    return False
-
-
-def _is_fast_allowed(command: str) -> bool:
-    if _CANONICAL_FRACTALPUS_RE.match(command):
-        return not _CHAIN_SEP_RE.search(command)
-    if _is_readonly_search_or_inspect_command(command):
+    if f.is_simple_everyday or f.is_simple_python_script:
         return True
-    if not _CHAIN_OR_LOOP_RE.search(command):
-        if _SIMPLE_EVERYDAY_CMD_RE.match(command):
-            return True
-        if _SIMPLE_PYTHON_SCRIPT_RE.match(command):
-            return True
-        if _SIMPLE_PS_READ_RE.match(command) and not _SENSITIVE_OPS_PATHS_RE.search(command):
-            return True
+    if f.is_simple_ps_read and not f.touches_sensitive_ops_path:
+        return True
     return False
 
 
@@ -1438,13 +1783,8 @@ def _build_replacement_command(rule: InterceptionRule, command: str) -> str:
         repo_val = _first_match_value(_INPUT_REPO_ROOT_RE, command)
         if repo_val:
             formatted_repo = _format_input_arg("repo_root", repo_val)
-            if re.search(r"--input\s+repo_root=\.(?=\s|$)", cmd):
-                cmd = re.sub(
-                    r"--input\s+repo_root=\.(?=\s|$)",
-                    lambda _m: formatted_repo,
-                    cmd,
-                    count=1,
-                )
+            if "--input repo_root=." in cmd:
+                cmd = cmd.replace("--input repo_root=.", formatted_repo, 1)
                 existing_keys.add("repo_root")
             else:
                 _add("repo_root", repo_val)
@@ -1481,11 +1821,14 @@ def evaluate_shell_command(
     payload: dict[str, Any] | None = None,
     env: Mapping[str, str] | None = None,
     write_ledger: bool = True,
+    enable_live_s1: bool = False,
+    enable_live_s2: bool = False,
 ) -> InterceptionDecision:
     """Evaluate a shell command against SmartScript & CLI organ interception rules.
 
-    Strictly fail-open: any internal error returns ``action="allow"``.
-    Zero disk writes occur on normal non-matching allowed commands.
+    Hot path uses S0 pure-Python lexical parsing (<2ms median). Set
+    ``enable_live_s1=True`` / ``enable_live_s2=True`` to invoke the 3-Gear
+    SmartScript v2 DAG for ambiguous commands. Strictly fail-open.
     """
     t0 = time.perf_counter()
     try:
@@ -1507,8 +1850,11 @@ def evaluate_shell_command(
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
 
+        # S0 lexical parse once per command (zero semantic intent regexes)
+        facts = extract_command_facts(command)
+
         # Fast pre-filter before any heavy matching or disk I/O
-        if _is_fast_allowed(command):
+        if _is_fast_allowed(command, facts=facts):
             eff_mode = _resolve_mode(mode, active_env, ops_path)
             return InterceptionDecision(
                 action="allow",
@@ -1538,11 +1884,39 @@ def evaluate_shell_command(
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
 
-        stripped = strip_quoted_message_args(command)
+        stripped = facts.stripped
+        # Populate words once for all rule matchers instead of re-parsing 9x.
+        eval_facts = CommandFacts(
+            raw=facts.raw,
+            stripped=facts.stripped,
+            segments=facts.segments,
+            has_chain_sep=facts.has_chain_sep,
+            has_pipe=facts.has_pipe,
+            has_newline=facts.has_newline,
+            has_loop=facts.has_loop,
+            has_sleep=facts.has_sleep,
+            has_inline_interpreter=facts.has_inline_interpreter,
+            has_python_inline=facts.has_python_inline,
+            is_canonical_fractalpus=facts.is_canonical_fractalpus,
+            is_readonly_search=facts.is_readonly_search,
+            is_simple_everyday=facts.is_simple_everyday,
+            is_simple_python_script=facts.is_simple_python_script,
+            is_simple_ps_read=facts.is_simple_ps_read,
+            touches_memory_path=facts.touches_memory_path,
+            touches_sensitive_ops_path=facts.touches_sensitive_ops_path,
+            inline_bodies=facts.inline_bodies,
+            words=tuple(_iter_word_tokens(stripped)),
+            norm_stripped=facts.norm_stripped,
+        )
 
         matched_rule: InterceptionRule | None = None
         for rule in INTERCEPTION_RULES:
-            if rule.matcher(stripped, command):
+            matcher_fn = rule.matcher
+            if matcher_fn in _FACT_AWARE_MATCHERS:
+                if matcher_fn(stripped, command, eval_facts):  # type: ignore[call-arg]
+                    matched_rule = rule
+                    break
+            elif matcher_fn(stripped, command):
                 matched_rule = rule
                 break
 
@@ -1555,6 +1929,31 @@ def evaluate_shell_command(
                 matched_rule = _coerce_curated_portal_rule(portal_match)
 
         if matched_rule is None:
+            if enable_live_s1 and not facts.is_readonly_search:
+                route = route_command_3gear(
+                    command,
+                    ws_root=ws_root,
+                    ops_dir=ops_dir,
+                    mode=eff_mode,
+                    env=active_env,
+                    enable_s1=True,
+                    enable_s2=enable_live_s2,
+                    _skip_s0=True,
+                    _facts=facts,
+                )
+                if route.matched and route.target_id:
+                    return InterceptionDecision(
+                        action=route.action,
+                        matched=True,
+                        rule_id=route.rule_id or route.target_id,
+                        target_id=route.target_id,
+                        replacement_command=route.replacement_command,
+                        mcp_tool=None,
+                        reason=route.reason,
+                        mode=eff_mode,
+                        bypass_reason=None,
+                        latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
             return InterceptionDecision(
                 action="allow",
                 matched=False,
@@ -1720,6 +2119,681 @@ def _list_healthy_smartscript_ids(ops_dir: Path | None) -> list[str]:
     return healthy
 
 
+# ---------------------------------------------------------------------------
+# 4. 3-Gear SmartScript v2 Router (S0 Lexical -> S1 Jev -> S2 OpenRouter)
+# ---------------------------------------------------------------------------
+
+_ROUTER_DAG_REL_PATH = Path("smartscripts") / "adhoc_intent_router.smartscript.json"
+_REPO_ROOT_FALLBACK = Path(__file__).resolve().parents[2]
+
+
+@dataclass(frozen=True)
+class ThreeGearRouteReceipt:
+    engine: str
+    dag_id: str
+    action: str  # "allow" | "deny" | "advisory"
+    matched: bool
+    rule_id: str | None
+    target_id: str | None
+    replacement_command: str | None
+    reason: str
+    gear_used: str  # "s0_lexical" | "s0_exact" | "s1_jev" | "s2_openrouter" | "none"
+    latency_ms: float
+    jev_call_id: str | None = None
+    jev_model: str | None = None
+    jev_latency_ms: float | None = None
+    jev_choice: str | None = None
+    jev_confidence: float | None = None
+    openrouter_model: str | None = None
+    cache_hit: bool = False
+    s2_explanation: str | None = None
+    s2_suggestion: str | None = None
+    tool_calls: tuple[dict[str, Any], ...] = ()
+    fallback_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "engine": self.engine,
+            "dag_id": self.dag_id,
+            "action": self.action,
+            "matched": self.matched,
+            "rule_id": self.rule_id,
+            "target_id": self.target_id,
+            "replacement_command": self.replacement_command,
+            "reason": self.reason,
+            "gear_used": self.gear_used,
+            "latency_ms": self.latency_ms,
+            "jev_call_id": self.jev_call_id,
+            "jev_model": self.jev_model,
+            "jev_latency_ms": self.jev_latency_ms,
+            "jev_choice": self.jev_choice,
+            "jev_confidence": self.jev_confidence,
+            "openrouter_model": self.openrouter_model,
+            "cache_hit": self.cache_hit,
+            "s2_explanation": self.s2_explanation,
+            "s2_suggestion": self.s2_suggestion,
+            "tool_calls": list(self.tool_calls),
+            "fallback_reason": self.fallback_reason,
+        }
+
+
+def load_adhoc_intent_router_dag(repo_root: Path | str | None = None) -> dict[str, Any]:
+    """Load the ``smartscripts/adhoc_intent_router.smartscript.json`` DAG definition."""
+    candidates: list[Path] = []
+    if repo_root is not None:
+        candidates.append(Path(repo_root) / _ROUTER_DAG_REL_PATH)
+    candidates.append(_REPO_ROOT_FALLBACK / _ROUTER_DAG_REL_PATH)
+    for path in candidates:
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    raise FileNotFoundError(f"SmartScript DAG not found: {_ROUTER_DAG_REL_PATH}")
+
+
+def _resolve_jev_model() -> str:
+    """Resolve hosted Jev model slug from SSOT (zero hardcoded model literals)."""
+    try:
+        from scripts import config_loader as _cfg_loader
+
+        slug = getattr(_cfg_loader, "MODEL_SLUG_JEV_1_16_0", None)
+        if isinstance(slug, str) and slug.strip():
+            return slug.strip()
+        load_cfg = getattr(_cfg_loader, "load_config", None)
+        if callable(load_cfg):
+            cfg = load_cfg()
+            if isinstance(cfg, Mapping):
+                jev_cfg = cfg.get("jev")
+                if isinstance(jev_cfg, Mapping):
+                    cfg_model = jev_cfg.get("model")
+                    if isinstance(cfg_model, str) and cfg_model.strip():
+                        return cfg_model.strip()
+    except Exception:
+        pass
+    try:
+        from fractalpus import jev_adapter as _ja
+
+        return str(getattr(_ja, "DEFAULT_MODEL", "")).strip()
+    except Exception:
+        return ""
+
+
+def _resolve_openrouter_floor_model() -> str:
+    """Resolve OpenRouter floor model slug from SSOT (zero hardcoded model literals)."""
+    from fractalpus.intel.openrouter_client import OPENROUTER_DEEPSEEK_V41_1214_MODEL
+
+    base = str(OPENROUTER_DEEPSEEK_V41_1214_MODEL).strip()
+    return base if base.endswith(":floor") else f"{base}:floor"
+
+
+def _run_s1_jev_gate(
+    command: str,
+    facts: CommandFacts,
+    healthy_ids: list[str],
+    ops_dir: Path | None,
+) -> dict[str, Any]:
+    """Invoke hosted Jev S1 ``noul`` + ``choice`` gate for ambiguous shell commands."""
+    t0 = time.perf_counter()
+    model = _resolve_jev_model()
+    if not healthy_ids:
+        return {
+            "ok": False,
+            "jev_model": model or None,
+            "fallback_reason": "no_healthy_smartscripts",
+            "latency_ms": (time.perf_counter() - t0) * 1000.0,
+        }
+    try:
+        from fractalpus import jev_adapter as _ja
+    except Exception as exc:
+        return {
+            "ok": False,
+            "jev_model": model or None,
+            "fallback_reason": f"jev_adapter_unavailable:{type(exc).__name__}",
+            "latency_ms": (time.perf_counter() - t0) * 1000.0,
+        }
+
+    criteria: dict[str, str] = {
+        "none_benign": "Read-only search, inspection, build, or ordinary single dev command that should NOT be redirected."
+    }
+    for sid in healthy_ids:
+        criteria[sid] = f"Operational workflow matching the '{sid}' SmartScript."
+
+    state = {
+        "task": "adhoc_intent_router_s1",
+        "command": _redact_text(command)[:2000],
+        "executable": facts.segments[0].executable if facts.segments else "",
+        "subcommand": facts.segments[0].subcommand if facts.segments else "",
+        "has_chain_sep": facts.has_chain_sep,
+        "has_loop": facts.has_loop,
+        "has_inline_interpreter": facts.has_inline_interpreter,
+        "is_readonly_search": facts.is_readonly_search,
+    }
+    questions = [
+        {
+            "id": "is_operational_workflow",
+            "type": "noul",
+            "instructions": (
+                "Is this shell command performing a multi-step operational workflow "
+                "that should be routed to a compiled SmartScript rather than a benign command?"
+            ),
+        },
+        {
+            "id": "target_smartscript",
+            "type": "choice",
+            "instructions": "Select the best matching healthy SmartScript or none_benign.",
+            "criteria": criteria,
+        },
+    ]
+    ledger_path = (ops_dir / "jev_receipts.jsonl") if ops_dir is not None else None
+    try:
+        decision = _ja.ask_pack(
+            state,
+            questions,
+            model=model or None,
+            caller_scope="fractalpus.smartscripts.adhoc_intent_router.s1",
+            receipt_ledger_path=ledger_path,
+            emit_receipt=ledger_path is not None,
+        )
+    except Exception as exc:
+        return {
+            "ok": False,
+            "jev_model": model or None,
+            "fallback_reason": f"jev_call_failed:{type(exc).__name__}",
+            "latency_ms": (time.perf_counter() - t0) * 1000.0,
+        }
+
+    elapsed = (time.perf_counter() - t0) * 1000.0
+    if getattr(decision, "status", None) != "ok":
+        return {
+            "ok": False,
+            "jev_model": getattr(decision, "model", None) or model or None,
+            "jev_call_id": getattr(decision, "call_id", None),
+            "fallback_reason": (
+                getattr(decision, "fallback_reason", None)
+                or getattr(decision, "error_code", None)
+                or f"jev_status_{getattr(decision, 'status', 'unknown')}"
+            ),
+            "latency_ms": elapsed,
+        }
+
+    raw_answer = getattr(decision, "answer", None)
+    if isinstance(raw_answer, Mapping) and isinstance(raw_answer.get("answers"), Mapping):
+        answers: Mapping[str, Any] = raw_answer["answers"]
+    elif isinstance(raw_answer, Mapping):
+        answers = raw_answer
+    else:
+        fallback_answers = getattr(decision, "answers", None)
+        answers = fallback_answers if isinstance(fallback_answers, Mapping) else {}
+    op_ans = answers.get("is_operational_workflow")
+    ch_ans = answers.get("target_smartscript")
+
+    choice_val: str | None = None
+    choice_conf: float | None = None
+    raw_top_conf = getattr(decision, "confidence", None)
+    if isinstance(raw_top_conf, (int, float)) and not isinstance(raw_top_conf, bool):
+        choice_conf = float(raw_top_conf)
+
+    if isinstance(ch_ans, str) and ch_ans.strip():
+        choice_val = ch_ans.strip()
+    elif isinstance(ch_ans, Mapping):
+        raw_c = ch_ans.get("choice") or ch_ans.get("value") or ch_ans.get("label")
+        if isinstance(raw_c, str):
+            choice_val = raw_c.strip()
+        raw_conf = ch_ans.get("confidence") or ch_ans.get("probability")
+        if isinstance(raw_conf, (int, float)) and not isinstance(raw_conf, bool):
+            choice_conf = float(raw_conf)
+    elif hasattr(ch_ans, "choice"):
+        choice_val = str(getattr(ch_ans, "choice") or "").strip() or None
+        raw_conf = getattr(ch_ans, "probability", None) or getattr(ch_ans, "confidence", None)
+        if isinstance(raw_conf, (int, float)) and not isinstance(raw_conf, bool):
+            choice_conf = float(raw_conf)
+
+    is_op = False
+    if isinstance(op_ans, bool):
+        is_op = op_ans
+    elif isinstance(op_ans, (int, float)) and not isinstance(op_ans, bool):
+        is_op = float(op_ans) >= 0.5
+    elif isinstance(op_ans, str):
+        s_op = op_ans.strip().lower()
+        try:
+            is_op = float(s_op) >= 0.5
+        except ValueError:
+            is_op = s_op in {"yes", "true", "1"}
+    elif isinstance(op_ans, Mapping):
+        noul_val = op_ans.get("noul")
+        prob = noul_val if isinstance(noul_val, (int, float)) and not isinstance(noul_val, bool) else op_ans.get("probability")
+        val = op_ans.get("value")
+        is_op = bool(val is True or (isinstance(prob, (int, float)) and not isinstance(prob, bool) and float(prob) >= 0.5))
+    elif hasattr(op_ans, "noul"):
+        noul_val = getattr(op_ans, "noul", None)
+        is_op = bool(isinstance(noul_val, (int, float)) and not isinstance(noul_val, bool) and float(noul_val) >= 0.5)
+    elif hasattr(op_ans, "probability"):
+        prob = getattr(op_ans, "probability", None)
+        is_op = bool(isinstance(prob, (int, float)) and not isinstance(prob, bool) and float(prob) >= 0.5)
+
+    escalate_s2 = bool(
+        is_op and (choice_val is None or choice_val == "none_benign" or (choice_conf is not None and choice_conf < 0.75))
+    )
+    resolved_model = (
+        getattr(decision, "answered_model", None)
+        or getattr(decision, "requested_model", None)
+        or getattr(decision, "model", None)
+        or model
+        or None
+    )
+    return {
+        "ok": True,
+        "jev_call_id": getattr(decision, "call_id", None),
+        "jev_model": resolved_model,
+        "jev_latency_ms": float(getattr(decision, "latency_ms", None) or elapsed),
+        "jev_choice": choice_val,
+        "jev_confidence": choice_conf,
+        "is_operational": is_op,
+        "escalate_s2": escalate_s2,
+        "latency_ms": elapsed,
+    }
+
+
+def _collect_architectural_context(
+    ws_root: Path | None,
+    ops_dir: Path | None,
+    healthy_ids: list[str],
+) -> dict[str, Any]:
+    """Assemble cross-file neighborhood context for curious S2 reasoning."""
+    ctx: dict[str, Any] = {
+        "healthy_smartscripts": list(healthy_ids),
+        "dag_loaded": False,
+        "recent_git_log": [],
+    }
+    try:
+        dag = load_adhoc_intent_router_dag(ws_root)
+        ctx["dag_loaded"] = True
+        ctx["dag_id"] = dag.get("id")
+        ctx["dag_nodes"] = [n.get("id") for n in dag.get("nodes", []) if isinstance(n, Mapping)]
+    except Exception:
+        pass
+    if ops_dir is not None:
+        idx_path = ops_dir / "smartscripts" / "capability_index.json"
+        if idx_path.is_file():
+            try:
+                ctx["capability_index"] = json.loads(idx_path.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+    if ws_root is not None and (ws_root / ".git").exists():
+        import subprocess
+
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(ws_root), "log", "-n", "10", "--oneline"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if proc.returncode == 0:
+                ctx["recent_git_log"] = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+        except Exception:
+            pass
+    return ctx
+
+
+def _build_curiosity_tools(ws_root: Path | None) -> dict[str, Callable[..., Any]]:
+    """Build repo-scoped read-only exploration tools for curious S2."""
+    root = ws_root.resolve() if ws_root is not None else _REPO_ROOT_FALLBACK.resolve()
+
+    def _safe_path(rel: str) -> Path | None:
+        try:
+            cand = (root / rel).resolve()
+            if cand == root or root in cand.parents:
+                return cand
+        except Exception:
+            pass
+        return None
+
+    def read_file(path: str, max_chars: int = 8000) -> str:
+        p = _safe_path(path)
+        if p is None or not p.is_file():
+            return f"error: unreadable path {path}"
+        return p.read_text(encoding="utf-8", errors="replace")[:max_chars]
+
+    def list_files(subdir: str = ".") -> list[str]:
+        p = _safe_path(subdir)
+        if p is None or not p.is_dir():
+            return []
+        return sorted(child.name for child in p.iterdir())[:200]
+
+    def search_code(query: str, subdir: str = ".") -> list[str]:
+        p = _safe_path(subdir)
+        if p is None or not query:
+            return []
+        hits: list[str] = []
+        q_low = query.lower()
+        for f in p.rglob("*.py"):
+            try:
+                text = f.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for idx, line in enumerate(text.splitlines(), 1):
+                if q_low in line.lower():
+                    hits.append(f"{f.relative_to(root)}:{idx}: {line.strip()[:160]}")
+                    if len(hits) >= 40:
+                        return hits
+        return hits
+
+    def git_log(limit: int = 10) -> list[str]:
+        import subprocess
+
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(root), "log", "-n", str(max(1, min(limit, 50))), "--oneline"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            return proc.stdout.splitlines() if proc.returncode == 0 else []
+        except Exception:
+            return []
+
+    return {
+        "read_file": read_file,
+        "list_files": list_files,
+        "search_code": search_code,
+        "git_log": git_log,
+    }
+
+
+def _run_s2_openrouter_explain(
+    command: str,
+    facts: CommandFacts,
+    healthy_ids: list[str],
+    ws_root: Path | None,
+    ops_dir: Path | None,
+    s1_verdict: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Delegate to SmartScriptAgenticEngine if available; else thin OpenRouterClient shim."""
+    t0 = time.perf_counter()
+    # 1. DRY Composability: delegate to shared engine when landed on main.
+    try:
+        from fractalpus.smartscripts.agentic_engine import (  # type: ignore[import-not-found]
+            SmartScriptAgenticEngine,
+        )
+
+        engine = SmartScriptAgenticEngine(repo_root=ws_root or _REPO_ROOT_FALLBACK)
+        dag = load_adhoc_intent_router_dag(ws_root)
+        res = engine.run(
+            dag,
+            inputs={
+                "command": _redact_text(command),
+                "healthy_smartscripts": healthy_ids,
+                "s1_verdict": dict(s1_verdict or {}),
+            },
+        )
+        if isinstance(res, Mapping):
+            return {
+                "ok": True,
+                "openrouter_model": res.get("openrouter_model"),
+                "cache_hit": bool(res.get("cache_hit", False)),
+                "s2_explanation": res.get("explanation") or res.get("s2_explanation"),
+                "s2_suggestion": res.get("suggestion") or res.get("s2_suggestion"),
+                "tool_calls": list(res.get("tool_calls") or []),
+                "latency_ms": (time.perf_counter() - t0) * 1000.0,
+            }
+    except ImportError:
+        pass
+    except Exception:
+        pass
+
+    # 2. Thin adapter shim over OpenRouterClient with SHA-256 disk cache + curiosity tools.
+    try:
+        from fractalpus.intel.openrouter_client import OpenRouterClient
+    except Exception as exc:
+        return {
+            "ok": False,
+            "fallback_reason": f"openrouter_unavailable:{type(exc).__name__}",
+            "latency_ms": (time.perf_counter() - t0) * 1000.0,
+        }
+
+    model = _resolve_openrouter_floor_model()
+    cache_dir = (ops_dir / "cache") if ops_dir is not None else (_REPO_ROOT_FALLBACK / ".ops" / "cache")
+    client = OpenRouterClient(
+        default_model=model,
+        cache_path=cache_dir / "adhoc_intent_router_s2.sqlite",
+    )
+    if not client.has_api_key():
+        return {
+            "ok": False,
+            "openrouter_model": model,
+            "fallback_reason": "openrouter_api_key_missing",
+            "latency_ms": (time.perf_counter() - t0) * 1000.0,
+        }
+
+    arch_ctx = _collect_architectural_context(ws_root, ops_dir, healthy_ids)
+    tools = _build_curiosity_tools(ws_root)
+    tool_calls_log: list[dict[str, Any]] = []
+    if facts.is_readonly_search is False and ws_root is not None:
+        # Ground context with one deterministic read-only peek so S2 sees live repo state.
+        recent = tools["git_log"](5)
+        tool_calls_log.append({"tool": "git_log", "args": {"limit": 5}, "count": len(recent)})
+
+    prompt = json.dumps(
+        {
+            "task": "Classify whether this shell command should route to a healthy SmartScript.",
+            "command": _redact_text(command)[:2000],
+            "s0_executable": facts.segments[0].executable if facts.segments else "",
+            "s0_subcommand": facts.segments[0].subcommand if facts.segments else "",
+            "s1_verdict": dict(s1_verdict or {}),
+            "healthy_smartscripts": healthy_ids,
+            "architectural_context": arch_ctx,
+            "response_schema": {
+                "target_id": "string or null",
+                "explanation": "string",
+                "suggestion": "string",
+            },
+        },
+        ensure_ascii=False,
+    )
+    try:
+        resp = client.chat_json(
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are the Fractalpus 3-Gear Ad-Hoc Intent Router S2 explainer. "
+                        "Distinguish read-only searches and quoted literals from real operational workflows. "
+                        "Return strict JSON matching response_schema."
+                    ),
+                },
+                {"role": "user", "content": prompt},
+            ],
+            model=model,
+        )
+    except Exception as exc:
+        return {
+            "ok": False,
+            "openrouter_model": model,
+            "fallback_reason": f"openrouter_call_failed:{type(exc).__name__}",
+            "tool_calls": tool_calls_log,
+            "latency_ms": (time.perf_counter() - t0) * 1000.0,
+        }
+
+    parsed = getattr(resp, "parsed", None) if not isinstance(resp, Mapping) else resp.get("parsed")
+    if not isinstance(parsed, Mapping):
+        parsed = resp if isinstance(resp, Mapping) else {}
+    raw_cache_hit = (
+        getattr(resp, "cache_hit", False)
+        if not isinstance(resp, Mapping)
+        else bool(resp.get("cache_hit", False))
+    )
+    return {
+        "ok": True,
+        "openrouter_model": getattr(resp, "model", None) or model,
+        "cache_hit": bool(raw_cache_hit),
+        "s2_explanation": parsed.get("explanation"),
+        "s2_suggestion": parsed.get("suggestion"),
+        "target_id": parsed.get("target_id"),
+        "tool_calls": tool_calls_log,
+        "latency_ms": (time.perf_counter() - t0) * 1000.0,
+    }
+
+
+def route_command_3gear(
+    command: str,
+    *,
+    ws_root: Path | str | None = None,
+    ops_dir: Path | str | None = None,
+    mode: str | None = None,
+    env: Mapping[str, str] | None = None,
+    enable_s1: bool = True,
+    enable_s2: bool = False,
+    s1_runner: Callable[[str, CommandFacts, list[str], Path | None], Mapping[str, Any]] | None = None,
+    s2_runner: Callable[..., Mapping[str, Any]] | None = None,
+    _skip_s0: bool = False,
+    _facts: CommandFacts | None = None,
+) -> ThreeGearRouteReceipt:
+    """Execute the 3-Gear ``adhoc-intent-router`` SmartScript DAG (S0 -> S1 -> S2)."""
+    t0 = time.perf_counter()
+    active_env: Mapping[str, str] = os.environ if env is None else env
+    root_path, ops_path = _resolve_paths(ws_root, ops_dir)
+    facts = _facts if _facts is not None else extract_command_facts(command)
+
+    if not _skip_s0:
+        s0 = evaluate_shell_command(
+            command,
+            ws_root=ws_root,
+            ops_dir=ops_dir,
+            mode=mode,
+            env=active_env,
+            write_ledger=False,
+        )
+        if s0.matched or s0.bypass_reason is not None:
+            return ThreeGearRouteReceipt(
+                engine="3gear_smartscript_v2",
+                dag_id="adhoc-intent-router",
+                action=s0.action,
+                matched=s0.matched,
+                rule_id=s0.rule_id,
+                target_id=s0.target_id,
+                replacement_command=s0.replacement_command,
+                reason=s0.reason,
+                gear_used="s0_exact",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+
+    if facts.is_readonly_search:
+        return ThreeGearRouteReceipt(
+            engine="3gear_smartscript_v2",
+            dag_id="adhoc-intent-router",
+            action="allow",
+            matched=False,
+            rule_id=None,
+            target_id=None,
+            replacement_command=None,
+            reason="readonly search/inspect isolated by S0 lexical parser",
+            gear_used="s0_lexical",
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+
+    eff_mode = _resolve_mode(mode, active_env, ops_path)
+    if eff_mode == "off" or not enable_s1:
+        return ThreeGearRouteReceipt(
+            engine="3gear_smartscript_v2",
+            dag_id="adhoc-intent-router",
+            action="allow",
+            matched=False,
+            rule_id=None,
+            target_id=None,
+            replacement_command=None,
+            reason="no S0 rule matched",
+            gear_used="s0_lexical",
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+
+    healthy_ids = _list_healthy_smartscript_ids(ops_path)
+    runner_s1 = s1_runner or _run_s1_jev_gate
+    s1_res = dict(runner_s1(command, facts, healthy_ids, ops_path) or {})
+
+    s1_ok = bool(s1_res.get("ok"))
+    jev_choice = s1_res.get("jev_choice")
+    jev_call_id = s1_res.get("jev_call_id")
+    jev_model = s1_res.get("jev_model")
+    jev_latency_ms = s1_res.get("jev_latency_ms")
+    jev_confidence = s1_res.get("jev_confidence")
+    fallback_reason = s1_res.get("fallback_reason")
+
+    if s1_ok and isinstance(jev_choice, str) and jev_choice in healthy_ids and s1_res.get("is_operational"):
+        repl = f"fractalpus smartscripts run {jev_choice} --input repo_root=."
+        act = "advisory" if eff_mode == "advisory" else "deny"
+        return ThreeGearRouteReceipt(
+            engine="3gear_smartscript_v2",
+            dag_id="adhoc-intent-router",
+            action=act,
+            matched=True,
+            rule_id=jev_choice,
+            target_id=jev_choice,
+            replacement_command=repl,
+            reason=f"S1 Jev routed command to healthy SmartScript '{jev_choice}': `{repl}`",
+            gear_used="s1_jev",
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            jev_call_id=jev_call_id,
+            jev_model=jev_model,
+            jev_latency_ms=jev_latency_ms,
+            jev_choice=jev_choice,
+            jev_confidence=jev_confidence,
+        )
+
+    if enable_s2 and (s1_res.get("escalate_s2") or not s1_ok):
+        runner_s2 = s2_runner or _run_s2_openrouter_explain
+        s2_res = dict(runner_s2(command, facts, healthy_ids, root_path, ops_path, s1_res) or {})
+        if s2_res.get("ok"):
+            s2_target = s2_res.get("target_id")
+            matched_s2 = isinstance(s2_target, str) and s2_target in healthy_ids
+            repl = f"fractalpus smartscripts run {s2_target} --input repo_root=." if matched_s2 else None
+            return ThreeGearRouteReceipt(
+                engine="3gear_smartscript_v2",
+                dag_id="adhoc-intent-router",
+                action=("advisory" if matched_s2 else "allow"),
+                matched=matched_s2,
+                rule_id=s2_target if matched_s2 else None,
+                target_id=s2_target if matched_s2 else None,
+                replacement_command=repl,
+                reason=str(s2_res.get("s2_explanation") or "S2 explained command"),
+                gear_used="s2_openrouter",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                jev_call_id=jev_call_id,
+                jev_model=jev_model,
+                jev_latency_ms=jev_latency_ms,
+                jev_choice=jev_choice,
+                jev_confidence=jev_confidence,
+                openrouter_model=s2_res.get("openrouter_model"),
+                cache_hit=bool(s2_res.get("cache_hit", False)),
+                s2_explanation=s2_res.get("s2_explanation"),
+                s2_suggestion=s2_res.get("s2_suggestion"),
+                tool_calls=tuple(s2_res.get("tool_calls") or ()),
+                fallback_reason=fallback_reason,
+            )
+        fallback_reason = s2_res.get("fallback_reason") or fallback_reason
+
+    return ThreeGearRouteReceipt(
+        engine="3gear_smartscript_v2",
+        dag_id="adhoc-intent-router",
+        action="allow",
+        matched=False,
+        rule_id=None,
+        target_id=None,
+        replacement_command=None,
+        reason="S1 Jev classified command as benign" if s1_ok else f"fail-open ({fallback_reason})",
+        gear_used="s1_jev" if s1_ok else "s0_lexical",
+        latency_ms=(time.perf_counter() - t0) * 1000.0,
+        jev_call_id=jev_call_id,
+        jev_model=jev_model,
+        jev_latency_ms=jev_latency_ms,
+        jev_choice=jev_choice,
+        jev_confidence=jev_confidence,
+        fallback_reason=fallback_reason,
+    )
+
+
 def suggest_smartscript_for_command(
     command: str,
     *,
@@ -1727,8 +2801,10 @@ def suggest_smartscript_for_command(
     ops_dir: Path | str | None = None,
     semantic_matcher: Callable[[str, list[str]], Mapping[str, Any] | None] | None = None,
     env: Mapping[str, str] | None = None,
+    use_s1_jev: bool = False,
+    use_s2_openrouter: bool = False,
 ) -> dict[str, Any]:
-    """Suggest a healthy SmartScript for ``command``: S0 exact (<1ms) first, then optional semantic hook."""
+    """Suggest a healthy SmartScript for ``command``: S0 exact (<1ms), optional S1 Jev/S2, or semantic hook."""
     t0 = time.perf_counter()
     decision = evaluate_shell_command(
         command,
@@ -1745,6 +2821,31 @@ def suggest_smartscript_for_command(
             "rule_id": decision.rule_id,
             "target_id": decision.target_id,
             "replacement_command": decision.replacement_command,
+            "latency_ms": (time.perf_counter() - t0) * 1000.0,
+        }
+
+    if use_s1_jev and isinstance(command, str) and command.strip():
+        route = route_command_3gear(
+            command,
+            ws_root=ws_root,
+            ops_dir=ops_dir,
+            mode="advisory",
+            env=env,
+            enable_s1=True,
+            enable_s2=use_s2_openrouter,
+            _skip_s0=True,
+        )
+        return {
+            "matched": route.matched,
+            "match_tier": route.gear_used,
+            "rule_id": route.rule_id,
+            "target_id": route.target_id,
+            "replacement_command": route.replacement_command,
+            "confidence": route.jev_confidence,
+            "jev_call_id": route.jev_call_id,
+            "jev_model": route.jev_model,
+            "openrouter_model": route.openrouter_model,
+            "s2_explanation": route.s2_explanation,
             "latency_ms": (time.perf_counter() - t0) * 1000.0,
         }
 

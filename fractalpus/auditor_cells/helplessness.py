@@ -25,6 +25,7 @@ from fractalpus.auditor_cells._constants import (
 )
 from fractalpus.auditor_cells.config_and_io import (
     _display_path,
+    _iter_pruned_files,
     _paragraph_bounds,
     _read_text_safe,
     _sentence_for_span,
@@ -274,12 +275,11 @@ def scan_artifacts_for_helplessness(
         files.append(candidate)
 
     if target_paths is None:
-        for path in sorted(root.rglob("*")):
-            if not path.is_file():
-                continue
-            rel_parts = path.relative_to(root).parts
-            if any(part in _DEFAULT_HELPLESSNESS_SKIP_DIRS for part in rel_parts):
-                continue
+        for path in _iter_pruned_files(
+            root,
+            _DEFAULT_HELPLESSNESS_SKIP_DIRS,
+            suffixes=frozenset({".md", ".json"}),
+        ):
             if path.name in ("deliverable.md", "DONE.json"):
                 _add(path)
     else:
@@ -289,14 +289,12 @@ def scan_artifacts_for_helplessness(
             if candidate.is_file():
                 _add(candidate)
             elif candidate.is_dir():
-                for path in sorted(candidate.rglob("*")):
-                    if not path.is_file():
-                        continue
-                    rel_parts = path.relative_to(candidate).parts
-                    if any(part in _SKIP_DIRS for part in rel_parts):
-                        continue
-                    if path.suffix.lower() in (".md", ".txt", ".json"):
-                        _add(path)
+                for path in _iter_pruned_files(
+                    candidate,
+                    _SKIP_DIRS,
+                    suffixes=frozenset({".md", ".txt", ".json"}),
+                ):
+                    _add(path)
 
     detect_fn = _facade_attr("detect_learned_helplessness_defers", detect_learned_helplessness_defers)
     findings: list[SandbagFinding] = []

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import contextvars
+import dataclasses
 import importlib.util
 import json
 import pathlib
@@ -154,6 +155,78 @@ _BASE_BUILD_PARSER = _cli_cell._fractalpus_orig_build_parser
 _BASE_CMD_CREATE = _lifecycle_cell._fractalpus_orig_cmd_create
 
 
+def _scrub_mega_epic_plan(plan: Any, gh_portal: Any) -> Any:
+    """Scrub epic and sub-issue titles/bodies before validation, output, or mutation."""
+    epic_title = getattr(plan, "epic_title", None)
+    epic_body = getattr(plan, "epic_body", None)
+    if isinstance(epic_title, str) and isinstance(epic_body, str):
+        scrubbed_epic = gh_portal.scrub_issue_payload(epic_title, epic_body)
+        clean_epic_title = scrubbed_epic.title
+        clean_epic_body = scrubbed_epic.body
+    else:
+        clean_epic_title = (
+            gh_portal.scrub_issue_payload(epic_title, "").title
+            if isinstance(epic_title, str)
+            else epic_title
+        )
+        clean_epic_body = (
+            gh_portal.scrub_issue_payload("", epic_body).body
+            if isinstance(epic_body, str)
+            else epic_body
+        )
+
+    raw_subs = getattr(plan, "sub_issues", None)
+    scrubbed_subs: list[Any] = []
+    if isinstance(raw_subs, (list, tuple)):
+        for sub in raw_subs:
+            sub_title = getattr(sub, "title", None)
+            sub_body = getattr(sub, "body", None)
+            if isinstance(sub_title, str) and isinstance(sub_body, str):
+                scrubbed_sub = gh_portal.scrub_issue_payload(sub_title, sub_body)
+                clean_sub_title = scrubbed_sub.title
+                clean_sub_body = scrubbed_sub.body
+            else:
+                clean_sub_title = (
+                    gh_portal.scrub_issue_payload(sub_title, "").title
+                    if isinstance(sub_title, str)
+                    else sub_title
+                )
+                clean_sub_body = (
+                    gh_portal.scrub_issue_payload("", sub_body).body
+                    if isinstance(sub_body, str)
+                    else sub_body
+                )
+            if dataclasses.is_dataclass(sub) and not isinstance(sub, type):
+                scrubbed_subs.append(
+                    dataclasses.replace(sub, title=clean_sub_title, body=clean_sub_body)
+                )
+            else:
+                try:
+                    sub.title = clean_sub_title
+                    sub.body = clean_sub_body
+                except Exception:
+                    pass
+                scrubbed_subs.append(sub)
+
+    if dataclasses.is_dataclass(plan) and not isinstance(plan, type):
+        replace_kwargs: dict[str, Any] = {
+            "epic_title": clean_epic_title,
+            "epic_body": clean_epic_body,
+        }
+        if isinstance(raw_subs, (list, tuple)):
+            replace_kwargs["sub_issues"] = tuple(scrubbed_subs)
+        return dataclasses.replace(plan, **replace_kwargs)
+
+    try:
+        plan.epic_title = clean_epic_title
+        plan.epic_body = clean_epic_body
+        if isinstance(raw_subs, (list, tuple)):
+            plan.sub_issues = tuple(scrubbed_subs)
+    except Exception:
+        pass
+    return plan
+
+
 def cmd_plan_epic(args: argparse.Namespace) -> int:
     """Plan (and optionally mint) a Mega-Epic via ``fractalpus.board.gh_portal``."""
     from fractalpus.board import gh_portal
@@ -183,9 +256,11 @@ def cmd_plan_epic(args: argparse.Namespace) -> int:
             existing = []
 
     plan = gh_portal.plan_mega_epic(raw_intent, existing_issues=existing)
+    plan = _scrub_mega_epic_plan(plan, gh_portal)
     errors = gh_portal.validate_mega_epic_plan(plan)
     if errors:
-        print(json.dumps({"ok": False, "validation_errors": errors}, indent=2, sort_keys=True))
+        clean_errors = [gh_portal.scrub_issue_payload(str(err), "").title for err in errors]
+        print(json.dumps({"ok": False, "validation_errors": clean_errors}, indent=2, sort_keys=True))
         return 2
 
     if bool(getattr(args, "mint", False)) and not dry_run:
@@ -194,17 +269,16 @@ def cmd_plan_epic(args: argparse.Namespace) -> int:
         )
         atomicity_blocked: list[dict[str, Any]] = []
         for idx, sub_issue in enumerate(getattr(plan, "sub_issues", []) or []):
-            scrubbed_sub = gh_portal.scrub_issue_payload(sub_issue.title, sub_issue.body)
             quality = gh_portal.score_atomicity_and_priority_jev(
-                scrubbed_sub.title,
-                scrubbed_sub.body,
+                sub_issue.title,
+                sub_issue.body,
                 disjoint_files=getattr(sub_issue, "disjoint_files", None),
             )
             if quality.split_recommended:
                 atomicity_blocked.append(
                     {
                         "index": idx,
-                        "title": scrubbed_sub.title,
+                        "title": sub_issue.title,
                         "split_recommendation": quality.split_recommendation,
                     }
                 )
@@ -232,7 +306,7 @@ def cmd_plan_epic(args: argparse.Namespace) -> int:
                         {
                             "ok": False,
                             "error": "repo_resolution_failed",
-                            "detail": str(exc),
+                            "detail": gh_portal.scrub_issue_payload(str(exc), "").title,
                             "plan": plan.to_dict(),
                         },
                         indent=2,

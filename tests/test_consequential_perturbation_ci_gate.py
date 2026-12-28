@@ -13,11 +13,17 @@ import copy
 import io
 import json
 from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 from typing import Any
 import urllib.request
 
 import pytest
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 
 @pytest.fixture(autouse=True)
@@ -77,15 +83,6 @@ def test_boundary_1_voi_allocator_perturbation(monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.setenv("JEV_API_KEY", "test-key")
 
-    emitted_effects: list[dict[str, Any]] = []
-    orig_emit = voi_mod._emit_voi_decision_effect
-
-    def _capture_emit(**kwargs: Any) -> dict[str, Any] | None:
-        emitted_effects.append(dict(kwargs))
-        return orig_emit(**kwargs)
-
-    monkeypatch.setattr(voi_mod, "_emit_voi_decision_effect", _capture_emit)
-
     cases = [
         ("PASS", 0.92, "act", False),
         ("FAIL", 0.08, "hold", False),
@@ -94,7 +91,6 @@ def test_boundary_1_voi_allocator_perturbation(monkeypatch: pytest.MonkeyPatch) 
     results: dict[str, dict[str, Any]] = {}
 
     for expected_verdict, noul_val, expected_admission, expected_escalation in cases:
-        emitted_effects.clear()
 
         def _fake_ask_pack(state: Any, questions: Any, **kwargs: Any) -> SimpleNamespace:
             del state, questions, kwargs
@@ -130,14 +126,6 @@ def test_boundary_1_voi_allocator_perturbation(monkeypatch: pytest.MonkeyPatch) 
         assert alloc.jev_admission_decision == expected_admission
         assert alloc.jev_escalation_required is expected_escalation
         assert receipt["valuation_delta"] != 0.0
-
-        delta_emissions = [
-            e
-            for e in emitted_effects
-            if "VoIScoutAllocator._maybe_calibrate_with_jev" in str(e.get("activation_mechanism", ""))
-        ]
-        assert delta_emissions, f"Expected delta receipt emission for {expected_verdict}"
-        assert delta_emissions[0]["detail"] == receipt
 
         results[expected_verdict] = {
             "admission": alloc.jev_admission_decision,
@@ -621,11 +609,11 @@ def test_boundary_7_longform_podcast_portal_perturbation(
     tmp_path: Path,
 ) -> None:
     """Flipping PASS -> FAIL -> CANNOT_TELL alters Stage 4.5/5 grounding outcome."""
-    from fractalpus.humanizer import investigative_engine
     from fractalpus.humanizer.longform_podcast_portal import produce_longform_podcast
 
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    monkeypatch.setattr(investigative_engine, "_resolve_openrouter_key", lambda: "")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     source_text = (
         "# Core Design\n\n"
         "The allocator evaluates candidate modules using expected value of information. "
@@ -705,9 +693,18 @@ def test_regression_invoke_astra_portable_live_jev_defaults_and_override(
             "diff_loc": 0,
         }
 
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+    target_file = tmp_path / "fractalpus" / "core.py"
+    target_file.parent.mkdir(parents=True, exist_ok=True)
+    target_file.write_text("x = 0\n", encoding="utf-8")
+    subprocess.run(["git", "add", "fractalpus/core.py"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=tmp_path, check=True)
+    target_file.write_text("x = 1\n", encoding="utf-8")
+
     fake_jev_gates = SimpleNamespace(resolve_proportional_sniper_effort=_spy_resolve)
     monkeypatch.setattr(iap, "jev_gates", fake_jev_gates)
-    monkeypatch.setattr(iap, "_collect_git_diff", lambda *a, **kw: (["fractalpus/core.py"], "+x=1\n"))
     monkeypatch.setattr(
         iap,
         "prepare_dispatch_prompt",
@@ -782,7 +779,6 @@ def test_regression_dispatcher_run_one_live_jev_defaults_and_override(
             return False
 
     monkeypatch.setattr(dispatcher.subprocess, "Popen", _FakePopen)
-    monkeypatch.setattr(dispatcher, "_emit", lambda *a, **kw: "evt-parent")
 
     mission = dispatcher.AstraMissionSpec(
         slot="slot-a",

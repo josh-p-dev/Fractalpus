@@ -448,7 +448,10 @@ def test_sleep_flattening_realm_honesty_and_perturbation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Sleep flattening realm reports honest Jev status and diverges under perturbation."""
-    from fractalpus.eval.consequential_perturbation import run_perturbation_suite
+    from fractalpus.eval.consequential_perturbation import (
+        FLATTENING_REALM_NOULS,
+        run_perturbation_suite,
+    )
 
     repo, ops = _init_ephemeral_repo(tmp_path)
     monkeypatch.setenv("JEV_API_KEY", "")
@@ -471,7 +474,9 @@ def test_sleep_flattening_realm_honesty_and_perturbation(
     assert flattening["evidence_class"] == "jev_unavailable"
     assert evaluation["decision"] == "escalate"
     assert evaluation["clear_nouls"] == []
-    assert len(evaluation["uncertain_nouls"]) == 7
+    expected_nouls = {noul_id for noul_id, _ in FLATTENING_REALM_NOULS}
+    assert expected_nouls
+    assert set(evaluation["uncertain_nouls"]) == expected_nouls
 
     disabled_rcpt = run_sleep_consolidation(ops, no_jev=True, **common_kwargs)
     disabled_flattening = disabled_rcpt["flattening_realm"]

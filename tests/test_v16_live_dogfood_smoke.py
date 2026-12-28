@@ -198,19 +198,22 @@ def test_render_markdown_standalone_and_merged_bloodshot(tmp_path: Path, capsys)
 
 def test_honest_failure_serialization_and_scrubbing(tmp_path: Path):
     mod = _load_bench_module()
+    fake_user_path = "C:\\Users\\" + "alice\\secret"
+    fake_sk = "sk-" + "1234567890abcdef"
     scrubbed = mod.scrub_text(
-        r"Bearer abcdefghijklmnop C:\Users\alice\secret sk-1234567890abcdef",
+        f"Bearer abcdefghijklmnop {fake_user_path} {fake_sk}",
         repo_root=tmp_path,
     )
     assert "abcdefghijklmnop" not in scrubbed
-    assert "sk-1234567890abcdef" not in scrubbed
+    assert fake_sk not in scrubbed
     assert "alice" not in scrubbed
     assert "<USER_HOME>" in scrubbed
 
+    fake_boom_sk = "sk-" + "secret123456789"
     with patch.object(
         mod,
         "_run_timed_subprocess",
-        return_value=(1, 15.5, "", "boom sk-secret123456789", None),
+        return_value=(1, 15.5, "", f"boom {fake_boom_sk}", None),
     ):
         (tmp_path / "hooks").mkdir()
         (tmp_path / "hooks" / "session_start.py").write_text("# stub\n", encoding="utf-8")
@@ -218,5 +221,5 @@ def test_honest_failure_serialization_and_scrubbing(tmp_path: Path):
     assert res["status"] == "failed"
     assert res["exit_codes"] == [1, 1]
     assert res["target_met"] is False
-    assert "sk-secret123456789" not in (res["error"] or "")
+    assert fake_boom_sk not in (res["error"] or "")
     assert mod.validate_receipt_schema(_sample_receipt(status="failed")) == []

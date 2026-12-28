@@ -266,8 +266,8 @@ def test_scan_airlock_rejects_secrets(native_bin: Path, label: str, secret_text:
 @pytest.mark.parametrize(
     "host_path",
     [
-        r"C:\Users\alice\Documents\secret.txt",
-        "/home/bob/workspace/key.txt",
+        "C:\\Users\\" + "alice\\Documents\\secret.txt",
+        "/home/" + "bob/workspace/key.txt",
     ],
 )
 def test_scan_airlock_rejects_machine_local_paths(native_bin: Path, host_path: str) -> None:

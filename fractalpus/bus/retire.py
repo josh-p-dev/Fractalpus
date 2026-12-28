@@ -3758,7 +3758,7 @@ def cmd_rotate_shift(args: argparse.Namespace) -> int:
     if archive_arg is None:
         args.archive = True
     if recursive_arg is None:
-        args.recursive = False if auto_archive else True
+        args.recursive = False
     rc = ob.org_bus_supervisor.cmd_rotate_shift(
         args,
         normalize_bus_level_fn=ob.normalize_bus_level,
@@ -3812,13 +3812,42 @@ def cmd_rotate_shift(args: argparse.Namespace) -> int:
             else (pathlib.Path(str(getattr(args, "repo_root", "") or pathlib.Path.cwd())) / ".ops")
         )
         _cap_repo_root = pathlib.Path(str(getattr(args, "repo_root", "") or pathlib.Path.cwd()))
+        _cap_invariants = [{"text": episode_summary[:240], "depends_on": []}]
+        try:
+            from fractalpus.supervisor.lifecycle import collect_board_and_autopilot_health
+            _health = collect_board_and_autopilot_health(_cap_ops_dir)
+            if isinstance(_health, dict):
+                _board = _health.get("board_audit") if isinstance(_health.get("board_audit"), dict) else {}
+                _auto = _health.get("autopilot") if isinstance(_health.get("autopilot"), dict) else {}
+                _subsystems = _auto.get("active_subsystems") or _auto.get("subsystems")
+                _subsystems_str = ",".join(str(s) for s in _subsystems) if isinstance(_subsystems, (list, tuple)) else str(_subsystems or "")
+                _cap_invariants.append({
+                    "text": (
+                        f"board_audit: findings={_board.get('total_findings', _board.get('findings'))} "
+                        f"stale_in_progress={_board.get('stale_in_progress')} "
+                        f"starved_mega_epics={_board.get('starved_mega_epics')} "
+                        f"age_s={_board.get('age_seconds', _board.get('age_s'))} stale={_board.get('stale')}"
+                    ),
+                    "depends_on": [],
+                })
+                _cap_invariants.append({
+                    "text": (
+                        f"autopilot: status={_auto.get('status')} "
+                        f"alive={_auto.get('alive')} pid={_auto.get('pid')} "
+                        f"subsystems={_subsystems_str} "
+                        f"(lights-out default; no manual multi-CoS farms)"
+                    ),
+                    "depends_on": [],
+                })
+        except Exception:
+            pass
         ob._build_and_save_shift_capsule(
             ops_dir=_cap_ops_dir,
             repo_root=_cap_repo_root,
             scope_id=shift_id,
             wave_id=str(getattr(args, "wave_id", "") or shift_id),
             covered_files=[],
-            invariants=[{"text": episode_summary[:240], "depends_on": []}],
+            invariants=_cap_invariants,
             memory_query=intent or shift_id,
         )
         blind_queue = str(getattr(args, "blind_excerpt_queue", "") or "").strip()

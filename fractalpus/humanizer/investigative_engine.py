@@ -490,9 +490,11 @@ def _http_openrouter_call(
     if not key:
         raise RuntimeError("No OpenRouter API key configured")
 
+    outbound_payload = dict(payload)
+    outbound_payload.setdefault("provider", {"sort": "price", "allow_fallbacks": True})
     req = urllib.request.Request(
         api_url,
-        data=json.dumps(payload).encode("utf-8"),
+        data=json.dumps(outbound_payload).encode("utf-8"),
         headers={
             "Authorization": f"Bearer {key}",
             "Content-Type": "application/json",

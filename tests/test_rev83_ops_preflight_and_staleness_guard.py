@@ -89,7 +89,7 @@ def test_pre_invocation_runs_shift_staleness_guard_even_when_native_certified_s0
     artifact_dir.mkdir()
     transcript = tmp_path / "transcript.jsonl"
     transcript.write_text(
-        json.dumps({"role": "SYSTEM", "type": "CHECKPOINT", "status": "DONE"}) + "\n",
+        json.dumps({"source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE"}) + "\n",
         encoding="utf-8",
     )
 
@@ -108,6 +108,7 @@ def test_pre_invocation_runs_shift_staleness_guard_even_when_native_certified_s0
 
     monkeypatch.setattr(native_cutover, "try_native_hook_phase", _fake_native_phase)
     monkeypatch.setattr(native_cutover, "is_double_check_s0_enabled", lambda: False)
+    monkeypatch.setenv("FRACTALPUS_USER_CONFIG", os.devnull)
     monkeypatch.delenv("FRACTALPUS_DISABLE_SHIFT_STALENESS_BLOCK", raising=False)
 
     payload = {

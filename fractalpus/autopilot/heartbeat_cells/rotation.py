@@ -725,6 +725,47 @@ class _RotationMixin:
         except Exception:
             pass
 
+    def _is_cid_in_bus_directory_previous_cids(self, cid: str) -> bool:
+        """Return True if ``cid`` already appears in any ``entries.*.previous_cids`` in bus_directory.json.
+
+        Fail-open on missing, unreadable, or corrupt JSON so supervisor ticks never crash.
+        """
+        norm_cid = str(cid or "").strip().lower()
+        if not norm_cid:
+            return False
+        read_json = _f("_read_json", _read_json)
+        candidate_ops_dirs: list[Path] = []
+        configured_ops = getattr(self, "ops_dir", None)
+        if configured_ops:
+            candidate_ops_dirs.append(Path(configured_ops))
+        repo_ops = self.repo_root / ".ops"
+        if repo_ops not in candidate_ops_dirs:
+            candidate_ops_dirs.append(repo_ops)
+
+        for ops_dir in candidate_ops_dirs:
+            dir_path = ops_dir / "bus_directory.json"
+            if not dir_path.is_file():
+                continue
+            try:
+                data = read_json(dir_path, None)
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            entries = data.get("entries")
+            if not isinstance(entries, dict):
+                continue
+            for entry in entries.values():
+                if not isinstance(entry, dict):
+                    continue
+                prev = entry.get("previous_cids")
+                if not isinstance(prev, list):
+                    continue
+                for prev_cid in prev:
+                    if isinstance(prev_cid, str) and prev_cid.strip().lower() == norm_cid:
+                        return True
+        return False
+
     def _auto_execute_red_shift_rotation(
         self,
         cid: str,
@@ -746,6 +787,10 @@ class _RotationMixin:
 
         # Idempotent guard: NEVER double-rotate a CID.
         if lane_state.get("auto_rotated_to_cid") or card.get("successor_cid") or card.get("auto_rotated_to_cid"):
+            return None
+        if self._is_entry_completed_or_inactive(card):
+            return None
+        if self._is_cid_in_bus_directory_previous_cids(cid):
             return None
         last_attempt = lane_state.get("last_auto_rotation_attempt_at")
         if isinstance(last_attempt, (int, float)) and (now - float(last_attempt)) < retry_cooldown:

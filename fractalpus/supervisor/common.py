@@ -9,6 +9,7 @@ import json
 import math
 import os
 import pathlib
+import random
 import re
 import subprocess
 import tempfile
@@ -575,20 +576,39 @@ def _read_json_dict_quiet(path: pathlib.Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def _atomic_write_text(path: pathlib.Path, content: str) -> None:
+_RETRYABLE_WINDOWS_REPLACE_ERRORS = frozenset({5, 32})
+
+
+def _is_retryable_windows_replace_error(exc: OSError) -> bool:
+    winerror = getattr(exc, "winerror", None)
+    if winerror is not None:
+        return winerror in _RETRYABLE_WINDOWS_REPLACE_ERRORS
+    return isinstance(exc, PermissionError)
+
+
+def _atomic_write_text(
+    path: pathlib.Path,
+    content: str,
+    *,
+    max_attempts: int = 12,
+    base_delay_s: float = 0.015,
+    max_delay_s: float = 0.25,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    attempts = max(1, int(max_attempts))
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(content)
-        for attempt in range(5):
+        for attempt in range(attempts):
             try:
                 os.replace(tmp, str(path))
                 break
-            except PermissionError:
-                if attempt >= 4:
+            except OSError as exc:
+                if not _is_retryable_windows_replace_error(exc) or attempt + 1 >= attempts:
                     raise
-                time.sleep(0.02 * (attempt + 1))
+                delay = min(max_delay_s, base_delay_s * (2**attempt) * (0.5 + random.random()))
+                time.sleep(delay)
     except BaseException:
         try:
             os.unlink(tmp)

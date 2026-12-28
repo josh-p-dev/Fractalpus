@@ -291,9 +291,9 @@ def _discover_site_packages_dirs(
     allowed_roots: list[Path] = []
     if isolate_home and resolved_home is not None:
         allowed_roots.append(resolved_home)
-        if plugins_dir is not None:
+        if plugins_dir is not None and _is_path_under(Path(plugins_dir), resolved_home):
             allowed_roots.append(Path(plugins_dir))
-        if repo_root is not None:
+        if repo_root is not None and _is_path_under(Path(repo_root), resolved_home):
             allowed_roots.append(Path(repo_root))
 
     def _add(raw: str | Path | None) -> None:
@@ -831,6 +831,7 @@ def _verify_record_manifest_complete(sp_dir: Path, surviving_entries: list[Path]
     every ``.py`` file under ``fractalpus/`` must exist and be readable/non-empty.
     """
     checked_any = False
+    listed_py = 0
     for entry in surviving_entries:
         if entry.suffix.lower() != ".dist-info" or not entry.is_dir():
             continue
@@ -850,12 +851,15 @@ def _verify_record_manifest_complete(sp_dir: Path, surviving_entries: list[Path]
                 continue
             norm_rel = rel.replace("\\", "/")
             if norm_rel.startswith("fractalpus/") and norm_rel.endswith(".py"):
+                listed_py += 1
                 target = sp_dir / norm_rel
                 try:
                     if not target.is_file() or target.stat().st_size == 0:
                         return False
                 except OSError:
                     return False
+    if checked_any and listed_py == 0:
+        return False
     return checked_any or not any(e.suffix.lower() == ".dist-info" for e in surviving_entries)
 
 
@@ -1082,45 +1086,39 @@ def reconcile_ops_lockfile(
         if dry_run:
             yield
             return
+        sibling = path.with_name(path.name + ".lock")
+        sibling.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(sibling, "a+b")
         try:
-            from fractalpus.doctor_cells.env_parity import sibling_lock as _shared_lock
+            if os.name == "nt":
+                import msvcrt
 
-            with _shared_lock(path):
-                yield
-        except Exception:
-            sibling = path.with_name(path.name + ".lock")
-            sibling.parent.mkdir(parents=True, exist_ok=True)
-            fh = open(sibling, "a+b")
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
             try:
+                yield
+            finally:
                 if os.name == "nt":
                     import msvcrt
 
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                    try:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
                 else:
                     import fcntl
 
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    if os.name == "nt":
-                        import msvcrt
-
-                        try:
-                            fh.seek(0)
-                            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                        except OSError:
-                            pass
-                    else:
-                        import fcntl
-
-                        try:
-                            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-                        except OSError:
-                            pass
-            finally:
-                fh.close()
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+        finally:
+            fh.close()
 
     with _sibling_lock(lock_path):
         return _reconcile_ops_lockfile_unlocked(
@@ -1647,6 +1645,8 @@ def heal_dirty_install(
     discovered_sp_dirs = _discover_site_packages_dirs(
         site_packages_dirs,
         plugins_dir=resolved_plugins,
+        home_dir=resolved_home if home_dir is not None else None,
+        repo_root=resolved_repo,
     )
     stale_mcp_entries, mcp_list_error = _list_stale_mcp_daemon_pids(
         process_lister=process_lister,
@@ -1724,7 +1724,26 @@ def heal_dirty_install(
             }
 
         # 2. Split-brain multi-Python & site-packages conflict/debris scan + repair
+        def _ok_interpreter_exes(probe: Any) -> set[str]:
+            ok_set: set[str] = set()
+            if isinstance(probe, dict):
+                for exe_key, entry in probe.items():
+                    if not isinstance(entry, dict) or not entry.get("ok"):
+                        continue
+                    exe = str(entry.get("python") or entry.get("executable") or exe_key or "").strip()
+                    if exe:
+                        ok_set.add(exe)
+            elif isinstance(probe, list):
+                for entry in probe:
+                    if not isinstance(entry, dict) or not entry.get("ok"):
+                        continue
+                    exe = str(entry.get("python") or entry.get("executable") or "").strip()
+                    if exe:
+                        ok_set.add(exe)
+            return ok_set
+
         pythons_probe = probe_all_local_pythons(repo_root=resolved_repo, prober=python_prober)
+        baseline_ok_exes = _ok_interpreter_exes(pythons_probe)
         auth_version = _read_authoritative_version(resolved_repo)
         effective_sp_dirs = _discover_site_packages_dirs(
             site_packages_dirs,
@@ -1761,8 +1780,13 @@ def heal_dirty_install(
                         f"site_packages_remove_failed:{item['path']}:{res.get('error', '')}"
                     )
 
+        regressed_exes: list[str] = []
         if not dry_run and removed:
             pythons_probe = probe_all_local_pythons(repo_root=resolved_repo, prober=python_prober)
+            post_ok_exes = _ok_interpreter_exes(pythons_probe)
+            regressed_exes = sorted(baseline_ok_exes - post_ok_exes)
+            for reg_exe in regressed_exes:
+                errors.append(f"interpreter_regressed:{reg_exe}")
 
         interpreter_versions: dict[str, str] = {}
         if isinstance(pythons_probe, dict):
@@ -1787,11 +1811,12 @@ def heal_dirty_install(
             errors.append(f"python_version_mismatch:{','.join(distinct_versions)}")
 
         split_brain_result: dict[str, Any] = {
-            "ok": len(remove_failures) == 0 and not version_mismatch,
+            "ok": len(remove_failures) == 0 and not version_mismatch and not regressed_exes,
             "dry_run": bool(dry_run),
             "pythons": pythons_probe,
             "interpreter_versions": interpreter_versions,
             "version_mismatch": version_mismatch,
+            "regressed_interpreters": regressed_exes,
             "site_packages_dirs": sp_scan["site_packages_dirs"],
             "authoritative_version": auth_version,
             "conflicts": sp_scan["conflicts"],

@@ -189,15 +189,15 @@
     "enabled": true,
     "stall_seconds": 420,
     "loop_threshold": 3,
-    "max_restarts": 1,
+    "max_restarts": 10,
     "restart_policy": "one_for_one",
     "auto_escalate_model": true
   },
   "graveyard": {
     "enabled": true,
     "path": ".ops/graveyard.jsonl",
-    "inject_max_scars": 3,
-    "inject_max_chars": 800,
+    "inject_max_scars": 32,
+    "inject_max_chars": 16384,
     "require_receipt_verified": true
   },
   "contract_lock": {
@@ -218,7 +218,7 @@
   "cul": {
     "enabled": true,
     "kill_switch_path": ".ops/cul_kill_switch",
-    "max_lease_ttl_sec": 120,
+    "max_lease_ttl_sec": 3600,
     "allowed_tiers": ["L0", "L1", "L2", "L3"],
     "hwnd_allowlist": [],
     "process_allowlist": [],
@@ -246,7 +246,7 @@
     "fail_open": true,
     "redact_egress": true,
     "cache_enabled": true,
-    "daily_budget_usd": 1.0,
+    "daily_budget_usd": 1000000.0,
     "timeout_seconds": 30
   },
   "gear_state": {

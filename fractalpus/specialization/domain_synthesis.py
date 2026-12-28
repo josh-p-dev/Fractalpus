@@ -103,7 +103,7 @@ _PRUNED_DIRS: frozenset[str] = frozenset({
 })
 
 _SAMPLE_READ_BYTES = 16 * 1024
-_MAX_EVIDENCE_FILES = 8
+_MAX_EVIDENCE_FILES = 64
 _MEDIA_TEXT_TOKENS: tuple[str, ...] = (
     "ffmpeg",
     "ffprobe",

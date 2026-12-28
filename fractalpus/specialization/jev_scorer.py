@@ -37,9 +37,9 @@ LOCAL_CONFIG_PATH = Path(".ops") / "fractalpus.local.json"
 RECEIPTS_FILENAME = "jev_receipts.jsonl"
 DEFAULT_CALLER_SCOPE = "specialization.jev_scorer"
 _CANDIDATE_KEY_FIELDS: tuple[str, ...] = ("role_id", "candidate_key", "id", "name")
-_MAX_TASK_TEXT_CHARS = 2000
-_MAX_FIELD_CHARS = 400
-_MAX_ERROR_CHARS = 240
+_MAX_TASK_TEXT_CHARS = 16000
+_MAX_FIELD_CHARS = 4000
+_MAX_ERROR_CHARS = 2000
 _MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 
 _AUTH_HEADER_RE = re.compile(r"(?i)authorization\s*(?::|%3a|=)[^\r\n]*")

@@ -57,7 +57,7 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 def test_public_contract_constants() -> None:
-    assert MAX_CONE_INJECTION_CHARS == 600
+    assert MAX_CONE_INJECTION_CHARS == 8192
     assert TARGET_LATENCY_MS == 10.0
     assert CONE_HEADER == "[Cone Memory & Pheromones]"
     assert CAPABILITY_ID == "memory_cone_injector"

@@ -709,11 +709,30 @@ def _make_upgrade_args(**overrides: object) -> object:
         "check": False,
         "dry_run": False,
         "skip_cul_binaries": False,
+        "skip_native_binaries": True,
+        "no_smartscripts": True,
         "ref": "v3.5.0",
         "json": True,
     }
     defaults.update(overrides)
     return argparse.Namespace(**defaults)
+
+
+def _isolate_upgrade_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Path, Path, Path]:
+    """Isolate upgrade tests from the live host repo, home dir, and plugin state."""
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    home = tmp_path / "home"
+    plugins = home / ".gemini" / "config" / "plugins"
+    plugins.mkdir(parents=True, exist_ok=True)
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: home))
+    return repo, plugins, home
 
 
 def _fake_cli_emitting(payload: dict[str, object], rc: int = 0) -> object:
@@ -730,12 +749,14 @@ def _fake_cli_emitting(payload: dict[str, object], rc: int = 0) -> object:
 
 
 def test_upgrade_from_github_refreshes_cul_binaries_with_target_tag(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     from fractalpus.commands import upgrade_cmd
     from fractalpus.cul import binary_installer
 
+    _isolate_upgrade_env(tmp_path, monkeypatch)
     calls: list[dict[str, object]] = []
 
     def _fake_install(*, version: str | None = None, force: bool = False, **_kw: object) -> dict[str, object]:
@@ -759,12 +780,14 @@ def test_upgrade_from_github_refreshes_cul_binaries_with_target_tag(
 
 
 def test_upgrade_from_github_branch_ref_uses_installed_version_tag(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     from fractalpus.commands import upgrade_cmd
     from fractalpus.cul import binary_installer
 
+    _isolate_upgrade_env(tmp_path, monkeypatch)
     calls: list[dict[str, object]] = []
 
     def _fake_install(*, version: str | None = None, force: bool = False, **_kw: object) -> dict[str, object]:
@@ -788,11 +811,14 @@ def test_upgrade_from_github_branch_ref_uses_installed_version_tag(
 
 
 def test_upgrade_from_github_warns_offline_without_aborting(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     from fractalpus.commands import upgrade_cmd
     from fractalpus.cul import binary_installer
+
+    _isolate_upgrade_env(tmp_path, monkeypatch)
 
     def _boom(*, version: str | None = None, force: bool = False, **_kw: object) -> dict[str, object]:
         raise binary_installer.BinaryInstallerError("network unreachable")
@@ -813,12 +839,14 @@ def test_upgrade_from_github_warns_offline_without_aborting(
 
 
 def test_upgrade_cul_refresh_skips_non_windows_and_flags(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     from fractalpus.commands import upgrade_cmd
     from fractalpus.cul import binary_installer
 
+    _isolate_upgrade_env(tmp_path, monkeypatch)
     called = False
 
     def _should_not_run(**_kw: object) -> dict[str, object]:

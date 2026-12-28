@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import lru_cache
 import json
 import math
 import os
@@ -67,6 +68,147 @@ _PLUMBING_CS_RECEIPT_IDS: frozenset[str] = frozenset(
 
 INTEGRATION_BACKLOG_FILENAME = "integration_backlog.json"
 INTEGRATION_BACKLOG_SCHEMA_VERSION = "1.0"
+
+LEDGER_PREV_FILENAME = "capability_ledger.prev.jsonl"
+MAX_LEDGER_BYTES = 5 * 1024 * 1024  # 5 MiB bounded rotation threshold
+HIGH_FREQ_PLUMBING_PHASES: frozenset[str] = frozenset(
+    {
+        "infra:acquire_permit",
+        "infra:record_success",
+        "bus_cells:call_cs",
+    }
+)
+_SUPPRESSIBLE_PLUMBING_STATES: frozenset[str] = frozenset(
+    {
+        "invoked",
+        "effective",
+        "executed",
+        "delivered",
+        "consumed",
+        "outcome_verified",
+    }
+)
+_FAILURE_AFTER_PREFIXES: tuple[str, ...] = (
+    "denied:",
+    "error",
+    "fail",
+    "rpc_err",
+    "timeout",
+    "breaker_open",
+    "circuit_open",
+    "open",
+)
+
+
+@lru_cache(maxsize=512)
+def _find_git_root_str(start_str: str) -> str | None:
+    """Walk parents looking for a `.git` directory or worktree gitfile without spawning git."""
+    cur = start_str
+    while True:
+        if os.path.exists(os.path.join(cur, ".git")):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None
+        cur = parent
+
+
+def anchor_ops_dir(candidate: Path | str | None = None) -> Path:
+    """Anchor an `.ops` directory to the outermost `.ops` ancestor or git repo root.
+
+    Prevents nested `.ops/shifts/.../.ops/` directories when a child process runs
+    with `cwd` or `output_dir` inside `.ops/`.
+    """
+    raw = candidate if candidate is not None else Path.cwd() / ".ops"
+    raw_str = os.fspath(raw)
+    if not os.path.isabs(raw_str):
+        raw_str = os.path.abspath(raw_str)
+    else:
+        raw_str = os.path.normpath(raw_str)
+
+    # Preserve caller's Path class (safe when tests monkeypatch os.name="posix" on Windows).
+    path_cls = type(raw) if isinstance(raw, Path) else Path
+    parts = path_cls(raw_str).parts
+    if ".ops" in parts:
+        # Walk up to the OUTERMOST `.ops` directory component so nested
+        # `<repo>/.ops/shifts/wave10/.../.ops` collapses to `<repo>/.ops`.
+        first_idx = parts.index(".ops")
+        return path_cls(*parts[: first_idx + 1])
+
+    git_root_str = _find_git_root_str(raw_str)
+    if git_root_str is not None:
+        return path_cls(git_root_str) / ".ops"
+    return path_cls(raw_str)
+
+
+def should_suppress_plumbing_event(
+    phase: str,
+    event_type: str,
+    *,
+    detail: Mapping[str, Any] | None = None,
+    decision_effect: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True if a high-frequency successful RPC/permit plumbing event should be suppressed.
+
+    Always preserves failures, errors, denied permits, circuit-breaker opens, and state
+    transitions so resilience telemetry stays 100% honest.
+    """
+    norm_phase = str(phase or "").strip()
+    if norm_phase not in HIGH_FREQ_PLUMBING_PHASES:
+        return False
+    norm_event = str(event_type or "").strip().lower()
+    if norm_event not in _SUPPRESSIBLE_PLUMBING_STATES:
+        return False
+
+    det = detail if isinstance(detail, Mapping) else {}
+    de = decision_effect if isinstance(decision_effect, Mapping) else {}
+    containers = (det, de)
+
+    if _has_crash_evidence(list(containers)):
+        return False
+    if any(src.get("permanently_failed") is True for src in containers):
+        return False
+    if any(src.get("error") or src.get("reason") for src in containers):
+        # Allow benign plumbing detail without error/reason; preserve denied/error reasons.
+        return False
+    if norm_phase == "infra:record_success" and det.get("transitioned") is True:
+        # Circuit breaker state recovery (e.g. HALF_OPEN -> CLOSED) is meaningful telemetry.
+        return False
+
+    state_val = str(det.get("state") or "").strip().lower()
+    if state_val in {"open", "half_open", "permanently_failed"}:
+        return False
+
+    bd = de.get("behavioral_delta")
+    if isinstance(bd, Mapping):
+        after_val = str(bd.get("after") or "").strip().lower()
+        if any(after_val.startswith(prefix) for prefix in _FAILURE_AFTER_PREFIXES):
+            return False
+
+    after_det = str(det.get("after") or "").strip().lower()
+    if any(after_det.startswith(prefix) for prefix in _FAILURE_AFTER_PREFIXES):
+        return False
+
+    return True
+
+
+def rotate_ledger_if_needed(
+    path: Path | str,
+    *,
+    max_bytes: int = MAX_LEDGER_BYTES,
+    prev_name: str = LEDGER_PREV_FILENAME,
+) -> bool:
+    """Rotate `path` to `path.parent / prev_name` when size reaches or exceeds `max_bytes`."""
+    ledger_path = Path(path)
+    try:
+        st = os.stat(ledger_path)
+        if st.st_size < max_bytes:
+            return False
+        prev_path = ledger_path.parent / prev_name
+        os.replace(ledger_path, prev_path)
+        return True
+    except OSError:
+        return False
 
 STATUS_UNREALIZED_POTENTIAL = "UNREALIZED_POTENTIAL"
 STATUS_INTEGRATION_GAP = "INTEGRATION_GAP"
@@ -951,7 +1093,7 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             json.dump(payload, fh, indent=2, sort_keys=True)
             fh.write("\n")
             fh.flush()

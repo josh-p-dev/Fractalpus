@@ -878,13 +878,16 @@ def rebind_logical_role(
 
     dir_path = _directory_path(ops_dir)
     prior_cid = ""
+    slot_source_keys: list[str] = []
     with _file_lock(_directory_lock_path(ops_dir)):
         directory = load_directory(ops_dir)
         existing = directory["entries"].get(clean_key)
         now = _utc_now_iso()
+        prior_slot = ""
 
         if isinstance(existing, dict):
             entry = dict(existing)
+            prior_slot = str(entry.get("slot") or "").strip()
             previous_cids = [str(c) for c in entry.get("previous_cids", []) if c]
             prior = str(entry.get("conversation_id") or "").strip()
             prior_cid = redact_secret_text(prior or str(old_cid or "").strip(), max_len=240)
@@ -922,14 +925,33 @@ def rebind_logical_role(
                 "updated_at_utc": now,
             }
 
+        if prior_slot and clean_slot is not None and clean_slot != prior_slot:
+            prior_slot_lower = prior_slot.lower()
+            slot_shared = any(
+                other_key != clean_key
+                and isinstance(other_entry, dict)
+                and str(other_entry.get("slot") or "").strip().lower() == prior_slot_lower
+                for other_key, other_entry in directory["entries"].items()
+            )
+            if not slot_shared:
+                lane_key = (
+                    prior_slot
+                    if prior_slot_lower.startswith("@lane:")
+                    else f"@lane:{prior_slot}"
+                )
+                slot_source_keys.append(lane_key)
+                lane_key_lower = lane_key.lower()
+                if lane_key_lower != lane_key:
+                    slot_source_keys.append(lane_key_lower)
+
         directory["entries"][clean_key] = entry
         directory["updated_at_utc"] = now
         _atomic_write_json(dir_path, directory)
 
-    # 2. Gather source keys (previous_cids + clean_key, excluding clean_new_cid)
+    # 2. Gather source keys (previous_cids + clean_key + uniquely owned prior slot, excluding clean_new_cid)
     source_keys: list[str] = []
     seen_sources: set[str] = set()
-    for sk in [*previous_cids, clean_key]:
+    for sk in [*previous_cids, clean_key, *slot_source_keys]:
         clean_sk = str(sk or "").strip()
         if clean_sk and clean_sk != clean_new_cid and clean_sk not in seen_sources:
             seen_sources.add(clean_sk)
@@ -1468,7 +1490,7 @@ def _read_jsonl_records(path: Path) -> list[dict[str, Any]]:
         text = path.read_text(encoding="utf-8-sig")
     except OSError:
         return []
-    for line in text.splitlines():
+    for line in text.split("\n"):
         stripped = line.strip()
         if not stripped:
             continue

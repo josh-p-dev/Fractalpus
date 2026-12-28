@@ -254,3 +254,77 @@ def test_cli_directory_rebind_persists_slot_and_parent_cid(tmp_path: Path) -> No
     assert journal[0]["parent_cid"] == "parent-s9"
     assert journal[1]["slot"] == "l0_shift9_gen2"
     assert journal[1]["parent_cid"] == "parent-s9"
+
+
+def test_rebind_logical_role_migrates_uniquely_owned_previous_slot_queue(tmp_path: Path) -> None:
+    ops_dir = tmp_path / ".ops"
+    # Unique previous slot handoff migrates across slot rename.
+    spool_to_inbox(
+        "@lane:s6",
+        {
+            "to": "@lane:s6",
+            "idempotency_key": "idem-slot-s6",
+            "kind": "PR_READY",
+            "message": "lane handoff s6",
+        },
+        ops_dir=ops_dir,
+    )
+    register_entry("@l0", "cid-a", slot="s6", ops_dir=ops_dir)
+    rebound = rebind_logical_role("@l0", "cid-b", old_cid="cid-a", slot="s9", ops_dir=ops_dir)
+    assert rebound["migrated_count"] == 1
+    assert [m["idempotency_key"] for m in list_inbox(["cid-b"], ops_dir=ops_dir)] == ["idem-slot-s6"]
+    assert list_inbox(["@lane:s6"], ops_dir=ops_dir) == []
+
+    # Case-only slot rename also migrates the prior-case lane queue.
+    spool_to_inbox(
+        "@lane:s9",
+        {
+            "to": "@lane:s9",
+            "idempotency_key": "idem-slot-case",
+            "kind": "PR_READY",
+            "message": "case handoff",
+        },
+        ops_dir=ops_dir,
+    )
+    rebind_case = rebind_logical_role("@l0", "cid-c", old_cid="cid-b", slot="S9", ops_dir=ops_dir)
+    assert rebind_case["migrated_count"] == 2
+    migrated_idems = {m["idempotency_key"] for m in list_inbox(["cid-c"], ops_dir=ops_dir)}
+    assert {"idem-slot-s6", "idem-slot-case"} <= migrated_idems
+
+    # Shared slot queue owned by another entry must NOT be consumed.
+    register_entry("@lane:one", "cid-one", slot="shared_s", ops_dir=ops_dir)
+    register_entry("@lane:two", "cid-two", slot="shared_s", ops_dir=ops_dir)
+    spool_to_inbox(
+        "@lane:shared_s",
+        {
+            "to": "@lane:shared_s",
+            "idempotency_key": "idem-shared",
+            "kind": "PR_READY",
+            "message": "shared queue",
+        },
+        ops_dir=ops_dir,
+    )
+    rebind_shared = rebind_logical_role(
+        "@lane:one",
+        "cid-one-new",
+        old_cid="cid-one",
+        slot="private_s",
+        ops_dir=ops_dir,
+    )
+    assert rebind_shared["migrated_count"] == 0
+    assert [m["idempotency_key"] for m in list_inbox(["@lane:shared_s"], ops_dir=ops_dir)] == [
+        "idem-shared"
+    ]
+
+
+def test_rebind_rotation_journal_survives_unicode_line_separator(tmp_path: Path) -> None:
+    ops_dir = tmp_path / ".ops"
+    register_entry("@l0", "cid-u0", slot="init", ops_dir=ops_dir)
+    rebind_logical_role("@l0", "cid-u1", old_cid="cid-u0", slot="shift\u20289", ops_dir=ops_dir)
+    rebind_logical_role("@l0", "cid-u2", old_cid="cid-u1", slot="safe", ops_dir=ops_dir)
+
+    journal = get_rotation_journal(ops_dir=ops_dir, role_key="@l0")
+    assert len(journal) == 2
+    assert [r["rotation_seq"] for r in journal] == [1, 2]
+    assert journal[0]["slot"] == "shift\u20289"
+    assert journal[1]["slot"] == "safe"

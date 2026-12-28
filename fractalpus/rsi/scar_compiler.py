@@ -196,7 +196,7 @@ _CODE = re.compile(
 )
 _REMEDIATION_CLAUSE_RE = re.compile(
     r"(?is)(?:"
-    r"\*\*(?:fix|remediation|recommendation|resolution|expected behavior)\s*:?\*\*"
+    r"\*{1,2}(?:fix|remediation|recommendation|resolution|expected behavior)\s*:?\*{1,2}"
     r"|(?:^|\s)(?:[-*]\s*)?(?:#{1,6}\s*)?(?:fix|remediation|recommendation|resolution|expected behavior)\s*:"
     r"|\b(?:instead,\s*use|replace\s+with)\b"
     r").*$"
@@ -217,9 +217,16 @@ def _has_self_package_import_inversion(
     pkg = pattern.removeprefix("ast:import:").split(":", 1)[0].strip()
     if not pkg:
         return False
+    probe = f"{pkg}/__init__.py"
     for glob in affected_globs:
         norm = str(glob).replace("\\", "/").lstrip("./")
-        if norm == pkg or norm.startswith(pkg + "/"):
+        if (
+            norm == pkg
+            or norm.startswith(pkg + "/")
+            or f"/{pkg}/" in norm
+            or norm.endswith("/" + pkg)
+            or fnmatchcase(probe, norm)
+        ):
             return True
     return False
 
@@ -278,8 +285,9 @@ def parse_astra_findings(
         if severity not in ("P0", "P1") or not title:
             return
         raw = "\n".join([title, *body])
+        scope_lines = [ln for ln in raw.splitlines() if _SCOPE_LABEL.match(ln)]
         raw = _strip_remediation_clauses(raw)
-        paths = _paths(raw)
+        paths = _paths("\n".join([raw, *scope_lines]))
         full = re.sub(r"\x00(\d+)\x00", lambda m: fences[int(m[1])], raw)
         example, language = _example(full)
         item = dict(
@@ -675,17 +683,21 @@ def synthesize_candidate_rule(
     if explicit:
         pattern = str(finding[explicit] or "")
     else:
+        stripped_title = _strip_remediation_clauses(title)
         stripped_reason = _strip_remediation_clauses(reason)
-        remediation_tail = reason[len(stripped_reason) :]
-        code_clean = _strip_remediation_clauses(code)
+        remediation_tail = (
+            title[len(stripped_title) :] + "\n" + reason[len(stripped_reason) :]
+        )
+        code_clean = code
         if (
             code_clean.strip()
-            and remediation_tail
+            and remediation_tail.strip()
             and code_clean.strip() in remediation_tail
             and code_clean.strip() not in stripped_reason
+            and code_clean.strip() not in stripped_title
         ):
             code_clean = ""
-        context = "\n".join([title, stripped_reason, code_clean, *paths])
+        context = "\n".join([stripped_title, stripped_reason, code_clean, *paths])
         snippet, tag = _example(code_clean)
         if not snippet and not code_clean:
             snippet, tag = _example(context)

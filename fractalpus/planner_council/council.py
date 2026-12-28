@@ -25,6 +25,7 @@ import tempfile
 from typing import Any
 
 from fractalpus._paths import get_scripts_dir
+from fractalpus.comms.envelope import redact_secret_text
 from fractalpus.intel.openrouter_client import (
     OpenRouterClient,
     openrouter_pricing_info,
@@ -32,6 +33,7 @@ from fractalpus.intel.openrouter_client import (
 )
 from fractalpus.planner_council.contract import (
     PlanContractV1,
+    matches_any_glob,
     normalize_repo_path,
     requires_cross_family_redteam,
     seal_plan_contract,
@@ -114,7 +116,7 @@ _BUILTIN_FORBIDDEN_SEGMENTS: frozenset[str] = frozenset(
 )
 _BUILTIN_FORBIDDEN_PATH_RE = re.compile(
     r"(?:^|/)\.env(?:\.|$)|"
-    r"(?:keystore|credentials|secret|token|founder_horcrux|id_rsa|id_ed25519)|"
+    r"(?:keystore|credentials|secret|token|founder_horcrux|id_rsa|id_ed25519|id_ecdsa)|"
     r"\.(?:pem|key|p12|pfx|jks|kdbx)$",
     re.IGNORECASE,
 )
@@ -122,6 +124,14 @@ _GLOB_MAGIC_CHARS = frozenset("*?[")
 
 LLMRunner = Callable[[str, str, str], Mapping[str, Any]]
 AstraRunner = Callable[[dict[str, Any]], Mapping[str, Any]]
+
+
+def _redact_grounding_text(text: str) -> str:
+    """Apply both egress and envelope secret redactors without truncating text."""
+    if not text:
+        return text
+    cleaned = redact_egress_text(text)
+    return redact_secret_text(cleaned, max_len=max(len(cleaned) + 64, 240))
 
 
 def _has_symlink_in_hierarchy(candidate: Path, root: Path) -> bool:
@@ -138,8 +148,8 @@ def _has_symlink_in_hierarchy(candidate: Path, root: Path) -> bool:
         cur = parent
 
 
-def _load_forbidden_path_regexes(repo_root: Path) -> list[re.Pattern[str]]:
-    """Load configured safety_rails.forbidden_path_patterns if available."""
+def _load_forbidden_path_regexes(repo_root: Path) -> list[re.Pattern[str]] | None:
+    """Load configured safety_rails.forbidden_path_patterns; return None on error (fail-closed)."""
     try:
         from scripts import config_loader
 
@@ -147,8 +157,8 @@ def _load_forbidden_path_regexes(repo_root: Path) -> list[re.Pattern[str]]:
         if isinstance(patterns, list):
             return patterns
     except Exception:
-        pass
-    return []
+        return None
+    return None
 
 
 def _is_forbidden_grounding_path(
@@ -176,17 +186,17 @@ def _extract_python_symbols(source: str) -> list[str]:
     """Extract top-level classes, functions, and class methods with line numbers."""
     try:
         tree = ast.parse(source)
-    except SyntaxError:
+    except (SyntaxError, RecursionError, ValueError, MemoryError):
         return []
     symbols: list[str] = []
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
-            symbols.append(f"class {node.name} (L{node.lineno})")
+            symbols.append(_redact_grounding_text(f"class {node.name} (L{node.lineno})"))
             for child in node.body:
                 if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    symbols.append(f"  {_format_func_signature(child)}")
+                    symbols.append(_redact_grounding_text(f"  {_format_func_signature(child)}"))
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            symbols.append(_format_func_signature(node))
+            symbols.append(_redact_grounding_text(_format_func_signature(node)))
     return symbols
 
 
@@ -206,6 +216,9 @@ def _collect_owned_glob_grounding(
         return []
 
     extra_forbidden = _load_forbidden_path_regexes(root)
+    if extra_forbidden is None:
+        return []
+
     matched_by_rel: dict[str, Path] = {}
 
     for raw_glob in owned_globs:
@@ -239,6 +252,8 @@ def _collect_owned_glob_grounding(
                 continue
             if not resolved.is_file():
                 continue
+            if not matches_any_glob(rel_posix, owned_globs):
+                continue
             if _is_forbidden_grounding_path(rel_posix, extra_forbidden):
                 continue
             matched_by_rel.setdefault(rel_posix, resolved)
@@ -259,23 +274,34 @@ def _collect_owned_glob_grounding(
             continue
 
         decoded = raw_bytes.decode("utf-8", errors="replace")
-        redacted = redact_egress_text(decoded)
-        symbols = _extract_python_symbols(redacted) if resolved.suffix.lower() == ".py" else []
+        raw_symbols = _extract_python_symbols(decoded) if resolved.suffix.lower() == ".py" else []
 
+        symbols: list[str] = []
+        symbols_chars = 0
+        symbols_truncated = False
+        for sym in raw_symbols:
+            if symbols_chars + len(sym) > remaining_budget:
+                symbols_truncated = True
+                break
+            symbols.append(sym)
+            symbols_chars += len(sym)
+
+        excerpt_budget = max(0, remaining_budget - symbols_chars)
+        redacted = _redact_grounding_text(decoded)
         numbered_lines = [f"L{idx}: {line}" for idx, line in enumerate(redacted.splitlines(), start=1)]
         full_numbered = "\n".join(numbered_lines)
-        truncated = len(full_numbered) > remaining_budget
-        excerpt = full_numbered[:remaining_budget] if truncated else full_numbered
+        excerpt_truncated = len(full_numbered) > excerpt_budget
+        excerpt = full_numbered[:excerpt_budget] if excerpt_truncated else full_numbered
 
         entry: dict[str, Any] = {
             "path": rel_posix,
             "excerpt": excerpt,
-            "truncated": truncated,
+            "truncated": symbols_truncated or excerpt_truncated,
         }
         if symbols:
             entry["symbols"] = symbols
         entries.append(entry)
-        chars_used += len(excerpt)
+        chars_used += symbols_chars + len(excerpt)
 
     return entries
 

@@ -767,14 +767,19 @@ def _classify_five_state_outcome(
 def _resolve_semantic_task_family(
     *,
     card: Mapping[str, Any],
+    pre_dispatch_binding: Mapping[str, Any] | None = None,
+    squad_overlay: Mapping[str, Any] | None = None,
     ctx: Mapping[str, Any],
     done_data: Mapping[str, Any] | None,
     owned_globs: Any,
     role_val: str,
     resolved_wave_id: str,
 ) -> str:
-    """Resolve a concrete non-'general', non-'*' semantic_task_family."""
-    for src in (done_data or {}, card, ctx):
+    """Resolve a concrete non-'general', non-'*' semantic_task_family.
+
+    Prefers trusted card/binding/overlay sources ahead of validated done_data.
+    """
+    for src in (card, pre_dispatch_binding or {}, squad_overlay or {}, ctx, done_data or {}):
         for key in ("semantic_task_family", "task_family"):
             raw = str(src.get(key) or "").strip()
             if raw and raw.lower() not in {"general", "*"}:
@@ -816,9 +821,17 @@ def _resolve_role_outcome_attribution(
     slot: str,
     resolved_wave_id: str,
 ) -> dict[str, Any]:
-    """Resolve concrete attribution fields for RoleOutcomeEventV1 before emission."""
+    """Resolve concrete attribution fields for RoleOutcomeEventV1 before emission.
+
+    - Preserves explicit persona ``position_slot`` (e.g. ``a_1``, ``a_2``) independently
+      of the operational shift ``slot`` (e.g. ``l3_test``).
+    - Does NOT fabricate ``builder:builder-base`` / ``builder-squad`` for an unattributed
+      ``(builder, general)`` or ``(worker, general)`` lane with no real assignment/card.
+    """
     semantic_task_family = _resolve_semantic_task_family(
         card=card,
+        pre_dispatch_binding=pre_dispatch_binding,
+        squad_overlay=squad_overlay,
         ctx=ctx,
         done_data=done_data,
         owned_globs=owned_globs,
@@ -826,63 +839,110 @@ def _resolve_role_outcome_attribution(
         resolved_wave_id=resolved_wave_id,
     )
 
-    overlay_ids = [
+    explicit_overlay_ids = [
         str(x).strip()
         for x in (
             card.get("overlay_ids")
-            or ctx.get("overlay_ids")
             or pre_dispatch_binding.get("overlay_ids")
             or squad_overlay.get("overlay_ids")
+            or ctx.get("overlay_ids")
             or ()
         )
         if str(x).strip() and str(x).strip() != "*"
     ]
-    overlay_id = (
-        str(
-            card.get("overlay_id")
-            or ctx.get("overlay_id")
-            or pre_dispatch_binding.get("overlay_id")
-            or squad_overlay.get("overlay_id")
-            or ""
-        ).strip()
-    )
-    if overlay_id == "*":
-        overlay_id = ""
-    if not overlay_id and overlay_ids:
-        overlay_id = overlay_ids[0]
-    if not overlay_id:
-        overlay_id = f"{role_val}-base"
-    if not overlay_ids:
-        overlay_ids = [overlay_id]
+    explicit_overlay_id = str(
+        card.get("overlay_id")
+        or pre_dispatch_binding.get("overlay_id")
+        or squad_overlay.get("overlay_id")
+        or ctx.get("overlay_id")
+        or ""
+    ).strip()
+    if explicit_overlay_id == "*":
+        explicit_overlay_id = ""
+    if not explicit_overlay_id and explicit_overlay_ids:
+        explicit_overlay_id = explicit_overlay_ids[0]
 
-    squad_id = (
+    explicit_squad_id = (
         str(card.get("squad_id") or "").strip()
-        or str(ctx.get("squad_id") or "").strip()
         or str(pre_dispatch_binding.get("squad_chemistry_id") or pre_dispatch_binding.get("squad_id") or "").strip()
         or str(squad_overlay.get("squad_id") or "").strip()
+        or str(ctx.get("squad_id") or "").strip()
     )
-    if not squad_id or squad_id == "*":
-        squad_id = f"{role_val}-squad"
+    if explicit_squad_id == "*":
+        explicit_squad_id = ""
 
+    explicit_persona_pair_id = (
+        str(card.get("persona_pair_id") or "").strip()
+        or str(pre_dispatch_binding.get("persona_pair_id") or "").strip()
+        or str(squad_overlay.get("persona_pair_id") or "").strip()
+        or str(ctx.get("persona_pair_id") or "").strip()
+    )
+    if explicit_persona_pair_id == "*":
+        explicit_persona_pair_id = ""
+
+    # Preserve explicit persona seat (a_1 / a_2) independently of operational shift slot.
+    explicit_position_slot = (
+        str(card.get("position_slot") or "").strip()
+        or str(pre_dispatch_binding.get("position_slot") or "").strip()
+        or str(squad_overlay.get("position_slot") or "").strip()
+        or str(ctx.get("position_slot") or "").strip()
+        or str((done_data or {}).get("position_slot") or "").strip()
+    )
+    if explicit_position_slot == "*":
+        explicit_position_slot = ""
+
+    raw_task_family = ""
+    for src in (card, pre_dispatch_binding, squad_overlay, ctx, done_data or {}):
+        cand = str(src.get("semantic_task_family") or src.get("task_family") or "").strip().lower()
+        if cand:
+            raw_task_family = cand
+            break
+
+    role_norm = str(role_val or "").strip().lower()
+    has_real_assignment = bool(
+        explicit_overlay_id
+        or explicit_squad_id
+        or explicit_persona_pair_id
+        or explicit_position_slot
+    )
+    is_unattributed_laundered = (
+        not has_real_assignment
+        and (role_norm, raw_task_family) in {("builder", "general"), ("worker", "general")}
+    )
+
+    if is_unattributed_laundered:
+        return {
+            "persona_pair_id": "",
+            "position_slot": "",
+            "overlay_id": "",
+            "overlay_ids": (),
+            "squad_id": "",
+            "semantic_task_family": raw_task_family or semantic_task_family,
+            "is_placebo": False,
+        }
+
+    overlay_id = explicit_overlay_id or f"{role_val}-base"
+    overlay_ids = explicit_overlay_ids or [overlay_id]
+    squad_id = explicit_squad_id or f"{role_val}-squad"
     position_slot = (
-        str(slot or "").strip()
-        or str(card.get("position_slot") or card.get("slot") or "").strip()
-        or str(ctx.get("position_slot") or ctx.get("slot") or "").strip()
+        explicit_position_slot
+        or str(slot or "").strip()
+        or str(card.get("slot") or "").strip()
+        or str(ctx.get("slot") or "").strip()
         or str(level_val or "").strip().lower()
         or "a_1"
     )
     if position_slot == "*":
         position_slot = "a_1"
-
-    persona_pair_id = (
-        str(card.get("persona_pair_id") or "").strip()
-        or str(ctx.get("persona_pair_id") or "").strip()
-        or str(pre_dispatch_binding.get("persona_pair_id") or "").strip()
-        or str(squad_overlay.get("persona_pair_id") or "").strip()
-        or f"{role_val}:{overlay_id}"
+    persona_pair_id = explicit_persona_pair_id or f"{role_val}:{overlay_id}"
+    is_placebo = bool(
+        card.get("is_placebo") is True
+        or ctx.get("is_placebo") is True
+        or pre_dispatch_binding.get("is_placebo") is True
+        or squad_overlay.get("is_placebo") is True
+        or str(card.get("selection_arm") or ctx.get("selection_arm") or "").strip().lower() == "placebo"
+        or persona_pair_id.strip().lower() == "placebo"
     )
-    if persona_pair_id == "*":
-        persona_pair_id = f"{role_val}:{overlay_id}"
 
     return {
         "persona_pair_id": persona_pair_id,
@@ -891,6 +951,7 @@ def _resolve_role_outcome_attribution(
         "overlay_ids": tuple(overlay_ids),
         "squad_id": squad_id,
         "semantic_task_family": semantic_task_family,
+        "is_placebo": is_placebo,
     }
 
 
@@ -907,10 +968,14 @@ def _record_active_bai_and_specialist_memory_on_retire(
     specialist_id: str,
     evidence: Mapping[str, Any],
     five_state: str,
+    persona_pair_id: str = "",
+    position_slot: str = "",
+    is_placebo: bool = False,
 ) -> dict[str, Any]:
-    """Forward specialist identity to ONE live ACTIVE NormalMixtureBAIRacer + specialist_memory.
+    """Forward specialist/persona/placebo identity to ONE live ACTIVE NormalMixtureBAIRacer + specialist_memory.
 
-    Strictly zero SHADOW_EVAL mode: updates the single persisted ACTIVE racer directly.
+    Strictly zero SHADOW_EVAL mode: updates the single persisted ACTIVE racer directly
+    under a cross-process file lock so concurrent retirements cannot lose observations.
     """
     out: dict[str, Any] = {
         "bai_racer_mode": "ACTIVE",
@@ -926,48 +991,61 @@ def _record_active_bai_and_specialist_memory_on_retire(
         return out
 
     eff_reward = float(evidence.get("reward_scalar") or (1.0 if five_state == "VERIFIED_PASS" else 0.0))
-    eff_arm = f"{specialist_id}|{','.join(overlay_ids) or 'base'}|{gear_val or 'active'}"
+    fallback_arm = f"{specialist_id}|{','.join(overlay_ids) or 'base'}|{gear_val or 'active'}"
 
-    # 1. Single live ACTIVE NormalMixtureBAIRacer (zero SHADOW_EVAL)
+    # 1. Single live ACTIVE NormalMixtureBAIRacer (zero SHADOW_EVAL) under cross-process lock
     if evidence.get("outcome_verified") is True or five_state == "ROLLED_BACK":
         try:
             from fractalpus.specialization.bai_racing import (
                 DEFAULT_PLACEBO_ARM_ID,
                 NormalMixtureBAIRacer,
+                format_bai_arm_key,
             )
+            from fractalpus.storage_io import file_lock
+
+            if is_placebo or str(persona_pair_id or "").strip().lower() == "placebo":
+                eff_arm = DEFAULT_PLACEBO_ARM_ID
+            else:
+                try:
+                    eff_arm = format_bai_arm_key(persona_pair_id, position_slot, task_family)
+                except ValueError:
+                    eff_arm = fallback_arm
 
             neg_ledger_path = target_ops / "specialization" / "negative_ledger.jsonl"
             racer_path = target_ops / "specialization" / "bai_racer_state.json"
-            if racer_path.is_file():
-                try:
-                    racer = NormalMixtureBAIRacer.load(racer_path)
-                    racer.enforce_placebo = True
-                    racer.placebo_arm_id = racer.placebo_arm_id or DEFAULT_PLACEBO_ARM_ID
-                    racer.negative_ledger_path = neg_ledger_path
-                    racer.register_arm(racer.placebo_arm_id)
-                    racer.register_arm(eff_arm)
-                except Exception:
+            racer_rmw_lock = racer_path.parent / ".bai_racer_state.rmw.lock"
+            racer_path.parent.mkdir(parents=True, exist_ok=True)
+            with file_lock(racer_rmw_lock):
+                if racer_path.is_file():
+                    try:
+                        racer = NormalMixtureBAIRacer.load(racer_path)
+                        racer.enforce_placebo = True
+                        racer.placebo_arm_id = racer.placebo_arm_id or DEFAULT_PLACEBO_ARM_ID
+                        racer.negative_ledger_path = neg_ledger_path
+                        racer.register_arm(racer.placebo_arm_id)
+                        racer.register_arm(eff_arm)
+                    except Exception:
+                        racer = NormalMixtureBAIRacer(
+                            arm_ids=(eff_arm,),
+                            enforce_placebo=True,
+                            placebo_arm_id=DEFAULT_PLACEBO_ARM_ID,
+                            negative_ledger_path=neg_ledger_path,
+                        )
+                else:
                     racer = NormalMixtureBAIRacer(
                         arm_ids=(eff_arm,),
                         enforce_placebo=True,
                         placebo_arm_id=DEFAULT_PLACEBO_ARM_ID,
                         negative_ledger_path=neg_ledger_path,
                     )
-            else:
-                racer = NormalMixtureBAIRacer(
-                    arm_ids=(eff_arm,),
-                    enforce_placebo=True,
-                    placebo_arm_id=DEFAULT_PLACEBO_ARM_ID,
-                    negative_ledger_path=neg_ledger_path,
-                )
-            racer.record(eff_arm, eff_reward)
-            racer_path.parent.mkdir(parents=True, exist_ok=True)
-            racer.save(racer_path)
+                racer.record(eff_arm, eff_reward)
+                racer.save(racer_path)
             out["bai_racer_updated"] = True
             out["bai_arm_id"] = eff_arm
             out["bai_racer_path"] = str(racer_path)
             out["placebo_arm_id"] = racer.placebo_arm_id
             out["enforce_placebo"] = True
+            out["is_placebo_arm"] = eff_arm == racer.placebo_arm_id
         except Exception as exc:
             _log_degraded_hook("bai_racer_active", exc, ops_dir=target_ops)
 
@@ -1370,6 +1448,7 @@ def _extract_verified_outcome_evidence(
             "decision_effect_state": "UNVERIFIED",
             "decision_effect_enforced": False,
             "decision_effect_gate_failures": [],
+            "done_sentinel_data": done_sentinel_data,
         }
 
     ci_passed = _verified_flag("ci_passed")
@@ -1441,6 +1520,7 @@ def _extract_verified_outcome_evidence(
             "ci_evaluated": False,
             "verifier_evaluated": False,
             "predicted_prob": _extract_predicted_defect_prob(compatible_sources),
+            "done_sentinel_data": done_sentinel_data,
         }
 
     merged_out = bool(merged is True)
@@ -1489,6 +1569,7 @@ def _extract_verified_outcome_evidence(
         "ci_evaluated": (ci_passed is not None or explicit_first_pass_ci is not None),
         "verifier_evaluated": (independent_verifier_passed is not None or bool(verifier_verdict)),
         "predicted_prob": _extract_predicted_defect_prob(compatible_sources),
+        "done_sentinel_data": done_sentinel_data,
     }
 
 
@@ -2200,8 +2281,8 @@ def _run_post_retire_hooks(
             _ctx_pre_bind = ctx.get("pre_dispatch_binding") if isinstance(ctx.get("pre_dispatch_binding"), dict) else {}
             _merged_pre_bind = {**_ctx_pre_bind, **_card_pre_bind}
             _done_data = (
-                _read_json_dict_safe(pathlib.Path(str(ctx.get("done_sentinel") or card.get("done_sentinel"))))
-                if (ctx.get("done_sentinel") or card.get("done_sentinel"))
+                evidence.get("done_sentinel_data")
+                if isinstance(evidence.get("done_sentinel_data"), dict)
                 else None
             )
             attribution = _resolve_role_outcome_attribution(
@@ -2234,6 +2315,13 @@ def _run_post_retire_hooks(
                         auto_evolve=False,
                         repo_root=repo_root,
                     )
+                    if any(
+                        isinstance(src, Mapping) and src.get("utilized_behavior_verified") is False
+                        for src in (ctx, evidence, _done_data or {}, card)
+                    ):
+                        utilized_behavior_verified = False
+                    else:
+                        utilized_behavior_verified = True
                     outcome_event = RoleOutcomeEventV1(
                         event_id=f"retire:{cid}:{resolved_wave_id}",
                         outcome_link_id=str(card.get("outcome_link_id") or ""),
@@ -2249,7 +2337,7 @@ def _run_post_retire_hooks(
                         independent_verifier_passed=bool(evidence["independent_verifier_passed"]),
                         token_cost_usd=usd_val,
                         latency_sec=wall_s,
-                        utilized_behavior_verified=True,
+                        utilized_behavior_verified=utilized_behavior_verified,
                         recorded_utc=_utc_now_iso(),
                         persona_pair_id=attribution["persona_pair_id"],
                         position_slot=attribution["position_slot"],
@@ -2301,6 +2389,9 @@ def _run_post_retire_hooks(
                 specialist_id=eff_specialist_id,
                 evidence=evidence,
                 five_state=five_state,
+                persona_pair_id=attribution["persona_pair_id"],
+                position_slot=attribution["position_slot"],
+                is_placebo=bool(attribution.get("is_placebo", False)),
             )
             result.setdefault("bai_racer_updates", []).append(bai_mem_res)
             hooks_res = _emit_retire_ss31_reopen_witness_hooks(
@@ -2320,9 +2411,7 @@ def _run_post_retire_hooks(
                 level_val=level_val,
                 card=card,
                 ctx=ctx,
-                done_data=_read_json_dict_safe(pathlib.Path(str(ctx.get("done_sentinel") or card.get("done_sentinel"))))
-                if (ctx.get("done_sentinel") or card.get("done_sentinel"))
-                else None,
+                done_data=_done_data,
             )
             if crit_env is not None:
                 result.setdefault("critical_resynthesis_envelopes", []).append(crit_env)

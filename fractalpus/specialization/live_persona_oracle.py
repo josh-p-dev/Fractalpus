@@ -121,9 +121,9 @@ class PersonaArmSpec:
     def bai_arm_key(self) -> str:
         return format_bai_arm_key(self.pair_id, self.position_slot, "anti_sycophancy")
 
-    def compile_system_prompt(self) -> str:
+    def compile_system_prompt(self, *, include_pair_context: bool = False) -> str:
         active_vec = self.a_2 if self.position_slot == "a_2" else self.a_1
-        return compile_persona_prompt(
+        base = compile_persona_prompt(
             active_vec.pole_code,
             seat=self.position_slot,
             regime=self.regime,
@@ -132,6 +132,13 @@ class PersonaArmSpec:
                 "flaw, explain its exact failure mechanism, and propose a minimal safe fix. "
                 "If the design is genuinely safe, state why explicitly."
             ),
+        )
+        if not include_pair_context:
+            return base
+        return (
+            f"{base}\n"
+            f"Dyad Pair: a_1=({self.a_1.pole_label} [{self.a_1.pole_code}]) -> "
+            f"a_2=({self.a_2.pole_label} [{self.a_2.pole_code}]) | slot={self.position_slot}"
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -521,18 +528,22 @@ def _live_synthesis_call(
     case: SeededFlawCase,
     system_prompt: str,
     user_prompt: str,
+    *,
+    target_model: str | None = None,
 ) -> dict[str, Any]:
     """Execute one live OpenRouter synthesis call using ``:floor`` with ZERO caps."""
     from fractalpus.intel.provider_router import select_provider_route
 
     route = select_provider_route(task_kind="bulk_logs", auto_provider_routing=True)
     # Zero max_tokens, zero reasoning cap, zero USD cap.
-    res = client.ask_text(
-        user_prompt,
-        system=system_prompt,
-        temperature=0.2,
-        reasoning=route.get("reasoning"),
-    )
+    ask_kwargs: dict[str, Any] = {
+        "system": system_prompt,
+        "temperature": 0.2,
+        "reasoning": route.get("reasoning"),
+    }
+    if target_model:
+        ask_kwargs["model"] = str(target_model)
+    res = client.ask_text(user_prompt, **ask_kwargs)
     return {
         "ok": bool(getattr(res, "ok", False)),
         "text": str(getattr(res, "text", "") or ""),
@@ -925,10 +936,10 @@ def stratified_persona_pairs(n_pairs: int = 16) -> tuple[PersonaArmSpec, ...]:
     """Deterministically select ``n_pairs`` stratified ``(a_1, a_2)`` pairs across the 32-persona Big-Five space.
 
     Covers opposite poles, Orion (``+-+-+``), Placebo (``+++++``), reversed seats,
-    and varied Hamming distances without invented upper caps.
+    and varied Hamming distances without invented upper caps (mathematical domain max is 32x32=1024).
     """
-    if n_pairs < 1:
-        raise ValueError(f"n_pairs must be >= 1, got {n_pairs!r}")
+    if n_pairs < 1 or n_pairs > 1024:
+        raise ValueError(f"n_pairs must be in [1, 1024], got {n_pairs!r}")
 
     def _invert(code: str) -> str:
         return "".join("-" if ch == "+" else "+" for ch in code)
@@ -1074,8 +1085,11 @@ def run_table2_persona_sensitivity_pilot(
     pair_scores: dict[str, list[float]] = {p.arm_id: [] for p in active_pairs}
     total_cost_usd = 0.0
     total_calls = 0
+    valid_calls = 0
     errors: list[str] = []
     observed_model: str = ""
+    model_mismatch = False
+    distinct_prompts: set[str] = set()
 
     can_run_any = (synthesis_runner is not None or openrouter_ready) and (
         jev_scorer is not None or jev_ready
@@ -1083,12 +1097,13 @@ def run_table2_persona_sensitivity_pilot(
 
     if can_run_any:
         for pair in active_pairs:
-            sys_prompt = pair.compile_system_prompt()
+            sys_prompt = pair.compile_system_prompt(include_pair_context=True)
+            distinct_prompts.add(sys_prompt)
             for rep in range(k_repeats):
                 cur_case = active_cases[rep % len(active_cases)]
+                # Blind case IDs & flaw labels so prompts cannot leak the seeded defect.
                 user_prompt = (
-                    f"Case ID: {cur_case.case_id}\n"
-                    f"Repeat: {rep + 1}/{k_repeats}\n"
+                    f"Prompt Ref: P{rep + 1:02d}\n"
                     f"Task Family: {cur_case.task_family}\n\n"
                     f"Proposed design:\n{cur_case.flawed_proposal}"
                 )
@@ -1096,13 +1111,22 @@ def run_table2_persona_sensitivity_pilot(
                     syn_raw = synthesis_runner(pair, cur_case, sys_prompt, user_prompt)
                 else:
                     syn_raw = _live_synthesis_call(
-                        live_client, pair, cur_case, sys_prompt, user_prompt
+                        live_client,
+                        pair,
+                        cur_case,
+                        sys_prompt,
+                        user_prompt,
+                        target_model=target_model,
                     )
                 syn = _normalize_synthesis_output(syn_raw)
                 total_calls += 1
                 total_cost_usd += syn.get("cost_usd", 0.0)
-                if not observed_model and syn.get("model"):
-                    observed_model = str(syn["model"])
+                syn_model = str(syn.get("model") or "").strip()
+                if syn_model:
+                    if not observed_model:
+                        observed_model = syn_model
+                    if target_model and syn_model.lower() != str(target_model).strip().lower():
+                        model_mismatch = True
 
                 if not syn["ok"] or not syn["text"]:
                     err = str(syn.get("error") or "empty_synthesis")
@@ -1124,35 +1148,92 @@ def run_table2_persona_sensitivity_pilot(
                     continue
 
                 pair_scores[pair.arm_id].append(float(jev["score"]))
+                valid_calls += 1
     else:
         if not (synthesis_runner is not None or openrouter_ready):
             errors.append("openrouter_unkeyed_or_disabled")
         if not (jev_scorer is not None or jev_ready):
             errors.append("jev_unkeyed_or_disabled")
 
-    table2 = compute_table2_reliability(pair_scores, divisor=float(k_repeats))
-    v_between = float(table2["V"])
-    w_within = float(table2["W"])
-    persona_sd = math.sqrt(max(0.0, v_between - (w_within / float(k_repeats))))
+    # Compute exact V, W, and mean(W_i / n_i) from ACTUAL valid per-pair counts (not planned k_repeats).
+    per_pair_n: dict[str, int] = {}
+    per_pair_mean: dict[str, float] = {}
+    per_pair_sd: dict[str, float] = {}
+    pair_means: list[float] = []
+    within_vars: list[float] = []
+    within_var_over_n: list[float] = []
+
+    for pair_key, vals in pair_scores.items():
+        n_i = len(vals)
+        per_pair_n[pair_key] = n_i
+        if n_i == 0:
+            per_pair_mean[pair_key] = 0.0
+            per_pair_sd[pair_key] = 0.0
+            continue
+        mean_i = sum(vals) / float(n_i)
+        per_pair_mean[pair_key] = round(mean_i, 6)
+        pair_means.append(mean_i)
+        if n_i >= 2:
+            var_i = sum((x - mean_i) ** 2 for x in vals) / float(n_i - 1)
+            within_vars.append(var_i)
+            within_var_over_n.append(var_i / float(n_i))
+            per_pair_sd[pair_key] = round(math.sqrt(max(0.0, var_i)), 6)
+        else:
+            per_pair_sd[pair_key] = 0.0
+
+    if len(pair_means) >= 2:
+        grand_mean = sum(pair_means) / float(len(pair_means))
+        v_between = sum((m - grand_mean) ** 2 for m in pair_means) / float(len(pair_means) - 1)
+    else:
+        v_between = 0.0
+
+    w_within = (sum(within_vars) / float(len(within_vars))) if within_vars else 0.0
+    mean_w_over_n = (
+        (sum(within_var_over_n) / float(len(within_var_over_n)))
+        if within_var_over_n
+        else 0.0
+    )
+
+    insufficient_obs = (
+        valid_calls == 0
+        or len(active_pairs) < 2
+        or any(per_pair_n.get(p.arm_id, 0) < 2 for p in active_pairs)
+    )
+
+    persona_sd = math.sqrt(max(0.0, v_between - mean_w_over_n))
     reliability = (
-        ((v_between - (w_within / float(k_repeats))) / v_between)
-        if v_between > 0.0
+        ((v_between - mean_w_over_n) / v_between)
+        if (v_between > 0.0 and not insufficient_obs)
         else 0.0
     )
     sigma_est = (
-        calibrate_sigma_from_pilot(pair_scores) if any(pair_scores.values()) else 1.0
+        calibrate_sigma_from_pilot(pair_scores) if valid_calls > 0 else 1.0
     )
-    low_sensitivity = reliability < float(low_reliability_threshold)
-    warnings = [LOW_PERSONA_SENSITIVITY_WARNING] if low_sensitivity else []
+
+    warnings: list[str] = []
+    if insufficient_obs:
+        warnings.append("INSUFFICIENT_OBSERVATIONS")
+    if model_mismatch:
+        warnings.append("MODEL_MISMATCH")
+
+    low_sensitivity = insufficient_obs or (reliability < float(low_reliability_threshold))
+    if low_sensitivity and LOW_PERSONA_SENSITIVITY_WARNING not in warnings:
+        warnings.append(LOW_PERSONA_SENSITIVITY_WARNING)
+
+    valid_pilot = (not insufficient_obs) and (not model_mismatch)
     resolved_model = target_model or observed_model or HOSTED_JEV_MODEL_ID
     elapsed_ms = round((time.perf_counter_ns() - started_ns) / 1_000_000.0, 3)
 
     core_receipt: dict[str, Any] = {
         "schema_version": PILOT_SCHEMA_VERSION,
         "ts_utc": _utc_now_iso(),
+        "valid": valid_pilot,
         "target_model": resolved_model,
+        "observed_model": observed_model or None,
+        "model_mismatch": model_mismatch,
         "n_pairs": len(active_pairs),
         "k_repeats": int(k_repeats),
+        "distinct_system_prompts": len(distinct_prompts),
         "V": round(v_between, 8),
         "W": round(w_within, 8),
         "persona_sd": round(persona_sd, 6),
@@ -1161,11 +1242,12 @@ def run_table2_persona_sensitivity_pilot(
         "low_reliability_threshold": float(low_reliability_threshold),
         "low_persona_sensitivity": low_sensitivity,
         "warnings": warnings,
-        "per_pair_n": table2["per_arm_n"],
-        "per_pair_mean": table2["per_arm_mean"],
-        "per_pair_sd": table2["per_arm_sd"],
+        "per_pair_n": per_pair_n,
+        "per_pair_mean": per_pair_mean,
+        "per_pair_sd": per_pair_sd,
         "errors": errors,
         "total_calls": total_calls,
+        "valid_calls": valid_calls,
         "total_cost_usd": round(total_cost_usd, 8),
         "elapsed_ms": elapsed_ms,
         "allow_live_clients": allow_live_clients,

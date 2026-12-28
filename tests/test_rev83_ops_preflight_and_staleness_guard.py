@@ -399,3 +399,72 @@ def test_contrib_ship_cell_uses_worktree_ops_remove_worktree_safe_and_propagates
     assert payload_fail["steps"]["worktree_cleanup"]["ok"] is False
     assert "HEAD is not an ancestor of origin/main" in payload_fail["steps"]["worktree_cleanup"]["error"]
     assert any("worktree cleanup failed:" in w for w in payload_fail["warnings"])
+
+
+def test_release_train_build_and_attest_uses_strict_wiring_not_strict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ReleaseTrainController.build_and_attest() must use strict_wiring=True (matching preflight & release.yml)."""
+    import zipfile
+    from fractalpus import organ_activation_audit
+
+    now = int(time.time()) - 3600
+    repo = _init_repo(tmp_path, tag="v5.3.2", version="5.3.2", tag_epoch=now)
+    dist = tmp_path / "dist"
+    ops = tmp_path / "ops"
+    dist.mkdir()
+    ops.mkdir()
+
+    # Sentinel file so ReleaseTrainController invokes the organ audit gate.
+    pkg = repo / "fractalpus"
+    pkg.mkdir()
+    (pkg / "organ_activation_audit.py").write_text("# sentinel\n", encoding="utf-8")
+
+    captured: list[dict[str, Any]] = []
+
+    def _fake_audit(repo_root: Path | str | None = None, **kwargs: Any) -> dict[str, Any]:
+        captured.append({"repo_root": repo_root, **kwargs})
+        if kwargs.get("strict"):
+            return {
+                "ok": False,
+                "failing_organs": ["auto_transmission"],
+                "summary": {"strict_mode": True},
+            }
+        return {
+            "ok": True,
+            "failing_organs": [],
+            "summary": {"strict_wiring": bool(kwargs.get("strict_wiring"))},
+        }
+
+    monkeypatch.setattr(organ_activation_audit, "run_organ_activation_audit", _fake_audit)
+
+    def _fake_runner(cmd: list[str], cwd: str | None = None) -> release_train.CommandResult:
+        if any("build" in str(part) for part in cmd):
+            whl = dist / "fractalpus-5.3.3-py3-none-any.whl"
+            with zipfile.ZipFile(whl, "w") as zf:
+                zf.writestr(
+                    "fractalpus-5.3.3.dist-info/METADATA",
+                    "Metadata-Version: 2.1\nName: fractalpus\nVersion: 5.3.3\n",
+                )
+        return release_train.CommandResult(returncode=0, stdout="", stderr="")
+
+    ctrl = release_train.ReleaseTrainController(
+        release_train.ReleaseTrainConfig(
+            version="5.3.3",
+            repo_root=repo,
+            dist_dir=dist,
+            ops_dir=ops,
+            dry_run=True,
+            skip_canary=True,
+        ),
+        runner=_fake_runner,
+    )
+    ctrl.commit_sha = "a" * 40
+    ctrl.build_and_attest()
+
+    assert len(captured) == 1
+    assert captured[0]["strict"] is False
+    assert captured[0]["strict_wiring"] is True
+    assert captured[0]["include_downstream_init"] is True
+

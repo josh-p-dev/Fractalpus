@@ -744,7 +744,8 @@ class ReleaseTrainController:
                 ) from exc
             organ_res = _organ_audit.run_organ_activation_audit(
                 root,
-                strict=True,
+                strict=False,
+                strict_wiring=True,
                 include_downstream_init=True,
             )
             if not organ_res.get("ok"):

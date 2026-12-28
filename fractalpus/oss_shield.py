@@ -1258,6 +1258,15 @@ class ForkTrustVerdict:
         return "\n".join(lines) + "\n"
 
 
+def _normalize_contributor_tier(raw_tier: Any) -> tuple[int, str | None]:
+    """Validate contributor tier strictly against ``{0, 1, 2}``; fail closed to ``0``."""
+    if isinstance(raw_tier, int) and not isinstance(raw_tier, bool):
+        if raw_tier in _TIER_LABELS:
+            return raw_tier, None
+        return 0, f"invalid_contributor_tier_out_of_range:{raw_tier}"
+    return 0, f"invalid_contributor_tier_type:{type(raw_tier).__name__}"
+
+
 def classify_fork_trust(
     verdict: RiskVerdict,
     *,
@@ -1266,13 +1275,16 @@ def classify_fork_trust(
     is_fork: bool = True,
 ) -> ForkTrustVerdict:
     """Classify a RiskVerdict with contributor tier/reputation into a ForkTrustVerdict."""
-    tier = max(0, min(2, int(contributor_tier)))
+    tier, tier_err = _normalize_contributor_tier(contributor_tier)
     tier_label = _TIER_LABELS[tier]
 
     reasons: list[str] = [
         f"contributor_tier={tier} ({tier_label})",
         f"is_fork={is_fork}",
     ]
+    if tier_err is not None:
+        reasons.append(tier_err)
+        reasons.append("contributor_tier_fail_closed_to_tier_0")
     if contributor_reputation is not None:
         reasons.append(f"contributor_reputation={contributor_reputation:.2f}")
     reasons.append(f"risk_verdict={verdict.verdict}")

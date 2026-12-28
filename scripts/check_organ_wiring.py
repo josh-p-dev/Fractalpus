@@ -28,6 +28,7 @@ from datetime import date, datetime, timezone
 import json
 import os
 from pathlib import Path
+import pickle
 import re
 import subprocess
 import sys
@@ -83,14 +84,28 @@ def _add_exact_module(by_target: dict[str, set[str]], target: str, mod_id: str) 
         by_target[target].add(mod_id)
 
 
+_AMBIGUOUS_IMPORT_RE = re.compile(
+    r"(?m)(?:\\\r?\n[ \t]*import\b|\bimport\b[^\n]*\([^)]*#[^\n]*\)|\b(?:from|import)\b[^\n#]*(?:[ \t]\.|\.[ \t]))"
+)
+
+
 def _build_import_mention_index(
     sources: dict[str, str],
     rel_paths: dict[str, str],
     all_nodes: set[str],
-) -> dict[str, set[str]]:
-    """Build a sound regex reverse-index mapping exact target module IDs -> candidate importers."""
+) -> tuple[dict[str, set[str]], set[str]]:
+    """Build a sound regex reverse-index mapping exact target module IDs -> candidate importers.
+
+    Also returns ``ambiguous_importers`` containing files whose import syntax uses
+    backslash continuations before ``import``, ``)`` inside comments within parenthesized
+    imports, or whitespace around dotted module components — those are AST-verified as a
+    sound fallback whenever the fast index does not already prove reachability.
+    """
     by_target: dict[str, set[str]] = defaultdict(set)
+    ambiguous_importers: set[str] = set()
     for mod_id, src in sources.items():
+        if "import" in src and _AMBIGUOUS_IMPORT_RE.search(src):
+            ambiguous_importers.add(mod_id)
         rel = rel_paths.get(mod_id, "")
         cand_pkg = _module_package(rel, mod_id)
         for m in _IMPORT_STMT_RE.finditer(src):
@@ -149,7 +164,7 @@ def _build_import_mention_index(
                     resolved = _resolve_target_module(lit, all_nodes)
                     if resolved:
                         _add_exact_module(by_target, resolved, mod_id)
-    return by_target
+    return by_target, ambiguous_importers
 _EXEMPT_TAG_RE = re.compile(r"#\s*wiring-exempt\s*:(.*)$", re.IGNORECASE)
 _EXEMPT_FIELDS_RE = re.compile(
     r"reason\s*=\s*(?P<reason>.+?)\s+expiry\s*=\s*(?P<expiry>\d{4}-\d{2}-\d{2})\b"
@@ -1182,7 +1197,11 @@ def discover_blood_workspace(repo_root: Path) -> dict[str, Any]:
                 members.add("." if norm in {"", "."} else norm)
 
     path_to_crate_dir: dict[Path, str] = {}
-    for pkg_file in _iter_files_pruned(native_root, suffix="package.blood"):
+    for pkg_file in _iter_files_pruned(
+        native_root,
+        suffix="package.blood",
+        excluded_dirs=_EXCLUDED_BLOOD_DIRS,
+    ):
         if pkg_file.name != "package.blood":
             continue
         raw = _strip_blood_comments(pkg_file.read_text(encoding="utf-8", errors="ignore"))
@@ -1490,7 +1509,9 @@ def _build_python_graph(
         # shortest-path BFS outward from each target organ, AST-parsing ONLY
         # candidates on candidate paths until a real consumed live entrypoint
         # (and runtime autonomic entrypoint if applicable) is verified.
-        import_index = _build_import_mention_index(sources, rel_paths, all_nodes)
+        import_index, ambiguous_importers = _build_import_mention_index(
+            sources, rel_paths, all_nodes
+        )
         need_full_eps = full_entrypoints_for or set()
 
         def _has_verified_consumed_root(org_id: str) -> bool:
@@ -1578,7 +1599,12 @@ def _build_python_graph(
                             frontier.append(parent_pkg)
 
                 # Prioritize direct live entrypoint candidates before deeper hops.
-                cands = import_index.get(tgt, ())
+                cands = set(import_index.get(tgt, ()))
+                # Sound fallback: include any ambiguous-syntax importer that mentions tgt's leaf name.
+                tgt_leaf = tgt.rsplit(".", 1)[-1]
+                for amb_id in ambiguous_importers:
+                    if amb_id != tgt and amb_id not in cands and tgt_leaf in sources.get(amb_id, ""):
+                        cands.add(amb_id)
                 ep_cands = [c for c in cands if c in entrypoint_roots]
                 other_cands = [c for c in cands if c not in entrypoint_roots]
                 if need_runtime:
@@ -1642,7 +1668,7 @@ def _build_python_graph(
                         for chunk_res in pool.map(_analyze_chunk_worker, chunks)
                         for row in chunk_res
                     ]
-            except (OSError, PermissionError, RuntimeError, ValueError):
+            except (OSError, PermissionError, RuntimeError, ValueError, pickle.PicklingError):
                 results = None
 
         if results is not None:
@@ -2294,7 +2320,11 @@ def audit_organ_wiring(
         native_dir = root / "fractalpus-native"
         candidate_blood_tests = [
             p.relative_to(root).as_posix()
-            for p in _iter_files_pruned(native_dir, suffix="_tests.blood")
+            for p in _iter_files_pruned(
+                native_dir,
+                suffix="_tests.blood",
+                excluded_dirs=_EXCLUDED_BLOOD_DIRS,
+            )
         ]
 
     # Evaluate Python organs (RULE 1 + Pillar 6 + RULE 3)

@@ -289,6 +289,16 @@ def test_mixed_reachable_and_unreachable_consumers_check_reachable_only(tmp_path
     assert g["reachable_from"].get("fractalpus.target") == ["scripts.init_org"]
     assert cow._has_real_downstream_consumption("fractalpus.target", g) is True
 
+    # Negative control: when ONLY the unreachable consumer uses the target, consumption must be False.
+    _write(
+        repo / "scripts" / "init_org.py",
+        "from fractalpus.unused_live import *\n"
+        "def main(v: int) -> int:\n"
+        "    return v\n",
+    )
+    g_neg = cow._build_python_graph(repo, target_organs_hint={"fractalpus.target"}, compute_rule24=False)
+    assert cow._has_real_downstream_consumption("fractalpus.target", g_neg) is False
+
 
 def test_rule3_accepts_test_invoking_second_live_entrypoint(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
@@ -340,6 +350,7 @@ def test_windows_worker_limit_and_serial_full_audit_equivalence(tmp_path: Path, 
     _init_synthetic_repo(repo, noise_modules=70)
 
     captured_max_workers: list[int] = []
+    map_calls: list[int] = []
     real_executor = cow.ProcessPoolExecutor
 
     class _SpyExecutor:
@@ -359,7 +370,9 @@ def test_windows_worker_limit_and_serial_full_audit_equivalence(tmp_path: Path, 
             return self._inner.__exit__(*args)
 
         def map(self, fn, iterable):
-            return self._inner.map(fn, iterable)
+            res = list(self._inner.map(fn, iterable))
+            map_calls.append(len(res))
+            return res
 
     monkeypatch.setattr(cow.os, "cpu_count", lambda: 64)
     monkeypatch.setattr(cow.sys, "platform", "win32")
@@ -367,8 +380,9 @@ def test_windows_worker_limit_and_serial_full_audit_equivalence(tmp_path: Path, 
 
     par_report = cow.audit_organ_wiring(repo, full_audit=True, emit_ledger=False)
     assert captured_max_workers and captured_max_workers[0] <= 61
+    assert map_calls and map_calls[0] > 0, "parallel executor map() must have executed without silent fallback"
 
-    # Compare against forced serial fallback.
+    # Compare against forced serial fallback (also verifying ValueError / PicklingError are caught).
     def _fail_pool(**_kwargs):
         raise ValueError("force serial")
 
@@ -376,3 +390,44 @@ def test_windows_worker_limit_and_serial_full_audit_equivalence(tmp_path: Path, 
     ser_report = cow.audit_organ_wiring(repo, full_audit=True, emit_ledger=False)
     assert par_report["counts"] == ser_report["counts"]
     assert par_report["findings"] == ser_report["findings"]
+
+
+def test_native_build_dir_crate_is_still_enforced(tmp_path: Path) -> None:
+    cow = _load_gate_module()
+    repo = tmp_path / "repo"
+    _write(repo / "fractalpus-native" / "workspace.blood", 'members: ["cli"]\n')
+    _write(repo / "fractalpus-native" / "cli" / "package.blood", 'name: "cli"\ndeps: []\n')
+    _write(repo / "fractalpus-native" / "build" / "package.blood", 'name: "build_crate"\ndeps: []\n')
+
+    ws = cow.discover_blood_workspace(repo)
+    assert "build" in ws["crates"], "fractalpus-native/build/package.blood must not be pruned"
+
+
+def test_ambiguous_python_import_forms_are_still_indexed(tmp_path: Path) -> None:
+    cow = _load_gate_module()
+    cases = {
+        "backslash": "from fractalpus.target \\\nimport go\ndef run():\n    return go()\n",
+        "paren_comment": "from fractalpus.target import ( # close )\n    go,\n)\ndef run():\n    return go()\n",
+        "dotted_space": "from fractalpus . target import go\ndef run():\n    return go()\n",
+    }
+    for name, body in cases.items():
+        repo = tmp_path / name
+        _write(repo / "fractalpus" / "__init__.py", "")
+        _write(repo / "fractalpus" / "target.py", "def go() -> int:\n    return 5\n")
+        _write(repo / "scripts" / "init_org.py", body)
+        g = cow._build_python_graph(repo, target_organs_hint={"fractalpus.target"}, compute_rule24=False)
+        assert g["reachable_from"].get("fractalpus.target") == ["scripts.init_org"], f"missed {name}"
+
+
+def test_dynamic_loader_full_audit_falls_back_on_pickling_error(tmp_path: Path) -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("cow_dynamic_pickling_test", GATE_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    dyn_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dyn_mod)
+
+    repo = tmp_path / "repo"
+    _init_synthetic_repo(repo, noise_modules=70)
+    report = dyn_mod.audit_organ_wiring(repo, full_audit=True, emit_ledger=False)
+    assert report["counts"]["organs_checked"] >= 70

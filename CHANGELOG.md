@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.3.7] - 2026-12-28
+
+Immutable append-only SemVer patch release **Fractalpus v5.3.7 — "Downstream Unblock, Gen-2 Living Docs & Autonomic Release Parity"**.
+
+### Added, Changed & Fixed (Since v5.3.2)
+- **P0 Downstream Auto-Gate Unblock (`#3668-A` `#3674`, `#3668-B` `#3672`):** Made Codex/Astra, pre-PR receipt, and plan-contract gates opt-in for downstream repos, with graceful Astra skip when `codex` is not installed. Removed temporary `.ops/plan_contract_override.json`.
+- **P4-A Gen-2 README & Living Docs SSOT (`#3611` `#3689`):** Updated repository README and living-doc headers/references to Gen-2 architecture and current CLI/role/skill counts.
+- **P0 Daemon & Release-Train Hardening (`#3615` `#3671`, `#3694`):** Added daemon lock eviction and hardened `pr_eval_worktrees` teardown retry and stale reaper.
+- **W1-A/C/E/I Gen-2 Autonomic Organs & Fast PR CI (`#3622` `#3691`, `#3670` `#3690`, `#3685`):** Landed live FOOM wave gauntlet/scorecard/scoreboard publisher (`#3308`/`#3317`), Jev 7-Noul parser fix (`#3656` `#3669`), Auditor Turbo pruned `os.walk` (`#3660` `#3666`), merge-closeout `expected_head_sha` fix (`#3650` `#3673`), and dynamic artifact root / uncapped Jev defaults (`#3651` `#3652`).
+- **Synced Living Docs & Version Bump:** Bumped `plugin.json` and `pyproject.toml` from `5.3.2` -> `5.3.7` (previous `v5.3.4`–`v5.3.6` tags did not carry the bump on `main`) and regenerated all living docs via `sync_living_docs.py --write`.
+
 ## [5.3.2] - 2026-12-28
 
 Immutable append-only SemVer patch release **Fractalpus v5.3.2 — "The Autonomic Brain, Zero-Shadow Specialization & Runtime Wiring"**.

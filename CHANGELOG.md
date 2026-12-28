@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.3.1] - 2026-12-28
+
+Immutable append-only SemVer patch release **Fractalpus v5.3.1 — "The Autonomic Brain, Zero-Shadow Specialization & Full-Organism Uncorking"**.
+
+> **Release Note:** Tag `v5.3.0` never published a GitHub Release due to concurrent `Core Python Modules` (`960 -> 962`) living-docs drift during the PR `#3517` merge window. **`v5.3.1` is the first published `v5.3.x` release**, consolidating all `v5.3.0` Rev-76..82 upgrades plus latest `main` merges (`SW-04`, `W0-03`, and synced living docs).
+
+### Added & Synced (Since v5.3.0)
+- **Synced Living Docs & Release Parity:** Regenerated all living documentation headers, badges, wheel URLs, module metrics, and CLI command tables for `v5.3.1` (`check_release_parity.py --dry-run` 100% green).
+
+## [5.3.0] - 2026-12-28
+
+Minor release **Fractalpus v5.3.0 — "The Autonomic Brain, Zero-Shadow Specialization & Full-Organism Uncorking"**.
+
+### Added, Changed & Fixed (Since v5.2.0)
+- **Rev 82 Autonomic Brain & Forced Metacognition (`#3394`, `#3347`, `#3419`, `#3420`):** Forced Metacognition Gravity-Well Engine, Autonomic SmartScript Hunter & in-the-moment Composition Reflex (`/hunt-smartscripts`, `/compose-now`), background autonomic organ wiring (`reopen_radar`, `blind_witness`, `faculty_formation`, `smartscripts_hunter` in `autopilot/daemon_supervisor.py`), AmbitionMaxxing Planner Council & pure-stdlib `PlanContractV1` verifier.
+- **Rev 80 Lean Helium-First Defaults & 4-Tier Pre-Compaction Shift Rotation (`#3137`, `#3087`, `#3263`):** Permanent `gemini-4-neon-xhigh` L0 + Helium-first lean gearing, autonomic 4-tier pre-compaction shift rotation, Antigravity urgent-inbox rescue, universal OpenRouter `sort="price"` `:floor` routing with persistent hook cache & zero artificial caps, and legacy SQLite cap purge.
+- **Rev 79 Vision Un-Hollowing & Downstream Pilot Skills (`#3397`, `#3348`, `#3134`, `#3135`, `#3140`, `#3413`, `#3398`, `#3399`):** `/recover-intent` brownfield prompt archaeology & wave execution, universal consent-first disabled-organ discovery, holistic Fractalpus-native upgrades across all core skills, unified Portal/SmartScript/GhostHands stack, native Blood control-plane unification & parity honesty, and GeniusCapsule & CognitiveTriad live escalation.
+- **Rev 77 Operation Into the Light & Specialist Evolution (`#3071`, `#3080`, `#3081`, `#3133`, `#3416`):** Abolished `SHADOW_EVAL` purgatory and hardcoded `shadow_mode=True` bandits, shipped first-class specialist roles & squad chemistry, lean persistent specialist deltas, additive role Hats, and independent-uplift anti-LARP gate.
+- **Rev 76 Standing Authority, Quality & Evaluation Rigor (`#3069`, `#3063`, `#3084`, `#3412`, `#3417`, `#3254`, `#3260`, `#3309`, `#3303`, `#3247`, `#3249`, `#3400`, `#3402`, `#3136`):** Code-enforced `StandingAuthorityEnvelope`, fail-closed `DeliverableQAGate`, 4-System Semantic Sandbag Inquisitor, SS-09..SS-11 perturbation CI gate, SS-31 intervention-aware credit, autonomous faculty formation, blind-witness fault attribution, consumer-specific `ContextMembraneReceiptV1`, sub-3m self-assimilation reflex, Native Blood Counterfactual Constitution, all-PR trusted-base CI guard, and doc placeholder leak gate.
+- **Hardware, Capsules, Blood & Living Docs (`#3054`, `#3055`, `#3046`, `#3047`, `#3050`, `#3051`, `#3058`, `#3079`, `#3082`, `#3396`, `#3418`, `#3415`):** RTX 4070 Ada CUDA TTS Turbo, signed `GeniusCapsuleV1`, cross-OS multi-Python GPU discovery, native Blood typed-effect schema coercion & PR-gate cures, `rubric_self_optimizer` Strangler-Fig split, and synced living docs.
+
 ## [5.2.0] - 2026-12-27
 
 Minor release **Fractalpus v5.2.0 — "Apple Silicon Native, Bulletproof Hooks & Wave N+5/N+6 Autonomy"**.

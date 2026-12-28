@@ -4,11 +4,27 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 from fractalpus.autopilot.ci_triage_v2 import CITriageSniperV2
 from fractalpus.autopilot.heartbeat_supervisor import HeartbeatSupervisorDaemon
 from fractalpus.commands import CommandSpec, register_command
+
+
+def _resolve_repo_root(repo_root: Path | None = None) -> Path:
+    origin = (repo_root or Path.cwd()).resolve()
+    for candidate in (origin, *origin.parents):
+        if (candidate / ".ops").exists() or (candidate / ".git").exists():
+            return candidate
+    return origin
+
+
+def _default_shifts_dir(repo_root: Path | None = None) -> Path:
+    env_root = os.environ.get("FRACTALPUS_OPS_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).expanduser() / "shifts"
+    return _resolve_repo_root(repo_root) / ".ops" / "shifts"
 
 
 def register_supervisor_daemon_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentParser:
@@ -22,7 +38,12 @@ def register_supervisor_daemon_parser(subparsers: argparse._SubParsersAction) ->
     p.add_argument("--interval", type=int, default=15, help="Polling interval in seconds (default: 15).")
     p.add_argument("--nudge-sec", type=int, default=120, help="Silence seconds before auto-nudge (default: 120).")
     p.add_argument("--rescue-sec", type=int, default=240, help="Silence seconds before rescue+retire (default: 240).")
-    p.add_argument("--shifts-dir", type=str, default="D:/Fractalpus-ops/shifts", help="Directory containing active shift cards.")
+    p.add_argument(
+        "--shifts-dir",
+        type=str,
+        default=None,
+        help="Directory containing active shift cards (defaults to $FRACTALPUS_OPS_ROOT/shifts or <repo_root>/.ops/shifts).",
+    )
     p.add_argument("--dry-run", action="store_true", help="Evaluate without mutating state or invoking bus commands.")
     p.add_argument("--json", action="store_true", help="Emit JSON output.")
     p.set_defaults(func=cmd_supervisor_daemon)
@@ -30,8 +51,11 @@ def register_supervisor_daemon_parser(subparsers: argparse._SubParsersAction) ->
 
 
 def cmd_supervisor_daemon(args: argparse.Namespace) -> int:
+    repo_root = _resolve_repo_root()
+    shifts_dir = Path(args.shifts_dir) if args.shifts_dir else _default_shifts_dir(repo_root)
     daemon = HeartbeatSupervisorDaemon(
-        shifts_dir=Path(args.shifts_dir),
+        repo_root=repo_root,
+        shifts_dir=shifts_dir,
         interval=args.interval,
         nudge_sec=args.nudge_sec,
         rescue_sec=args.rescue_sec,

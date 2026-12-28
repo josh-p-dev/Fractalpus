@@ -682,6 +682,28 @@ def test_cmd_launch_runs_architect_cones_and_records_capability_ledger(
         encoding="utf-8",
     )
 
+    from datetime import datetime, timedelta, timezone
+    from fractalpus.planner_council.contract import default_contract_path, seal_plan_contract
+
+    _contract = seal_plan_contract(
+        work_id="manifest_cones",
+        repo="josh-p-dev/Fractalpus",
+        base_sha="e5814998",
+        owned_globs=["src/alpha.py", "src/beta.py"],
+        intent="test multi-lane architect cones",
+        alternatives_rejected=["skip"],
+        invariants=["disjoint globs"],
+        verification=["pytest"],
+        consumer_wiring_proof={"producer_paths": ["src/alpha.py"], "runtime_callers": ["cmd_launch"], "autonomic_trigger": "bus launch"},
+        council_seats=["a1_proposer", "a2_skeptic"],
+        independent_verifier="codex",
+        a2_skeptic_verdict="SEALED",
+        expiry=(datetime.now(timezone.utc) + timedelta(days=7)).isoformat().replace("+00:00", "Z"),
+    )
+    _cpath = default_contract_path(repo, "manifest_cones")
+    _cpath.parent.mkdir(parents=True, exist_ok=True)
+    _cpath.write_text(json.dumps(_contract.to_dict()), encoding="utf-8")
+
     monkeypatch.setattr(
         sys,
         "argv",

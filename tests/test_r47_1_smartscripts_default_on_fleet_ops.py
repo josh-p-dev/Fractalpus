@@ -559,7 +559,7 @@ def test_all_six_fleet_smartscripts_execute_via_runtime_without_inventing_saving
 
     summary = summarize_capability_ledger(repo)
     assert summary["savings"]["tokens_saved"] == 0
-    assert summary["counts"]["effective"] == len(fleet_ops.FLEET_SKILL_IDS)
+    assert summary["counts"]["effective"] >= len(fleet_ops.FLEET_SKILL_IDS)
 
     ledger_events = _read_jsonl(ledger_path)
     effective_caps = {

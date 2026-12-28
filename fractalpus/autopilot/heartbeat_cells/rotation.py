@@ -143,37 +143,152 @@ class _RotationMixin:
         return defaults
 
     def _read_persisted_shift_state(self, cid: str, card: dict[str, Any]) -> dict[str, Any]:
+        """Consolidate ALL per-CID state files monotonically so first-match never masks fresher evidence."""
+        clean_cid = str(cid or "").strip()
+        if not clean_cid or clean_cid.lower() in ("default", "unknown"):
+            return {}
         safe_cid_fn = _f("_safe_inbox_cid", _safe_inbox_cid)
         read_json = _f("_read_json", _read_json)
         candidates: list[Path] = []
+        seen_paths: set[str] = set()
+
+        def _add_cand(p: Path) -> None:
+            norm = os.path.normcase(str(p))
+            if norm not in seen_paths:
+                seen_paths.add(norm)
+                candidates.append(p)
+
         for key in ("artifact_dir", "artifactDirectoryPath"):
             raw = card.get(key)
             if isinstance(raw, str) and raw.strip():
-                candidates.append(Path(raw.strip()) / "scratch" / ".fractalpus_shift_state.json")
-        candidates.append(self.brain_dir / cid / "scratch" / ".fractalpus_shift_state.json")
-        candidates.append(Path(tempfile.gettempdir()) / f"fractalpus_shift_state_{safe_cid_fn(cid)}.json")
+                _add_cand(Path(raw.strip()) / "scratch" / ".fractalpus_shift_state.json")
+        _add_cand(self.brain_dir / clean_cid / "scratch" / ".fractalpus_shift_state.json")
+        _add_cand(Path(tempfile.gettempdir()) / f"fractalpus_shift_state_{safe_cid_fn(clean_cid)}.json")
+
+        zone_rank = {"unknown": -1, "green": 0, "yellow": 1, "red": 2}
+        merged: dict[str, Any] = {}
+        best_rank = -1
+        best_mtime = -1.0
+        best_reasons: list[str] = []
+        max_steps = 0
+        max_compactions = 0
+        found_any = False
+
         for cand in candidates:
+            if not cand.is_file():
+                continue
             data = read_json(cand, None)
-            if isinstance(data, dict):
-                entry = data.get(cid)
-                if isinstance(entry, dict):
-                    return entry
-        return {}
+            if not isinstance(data, dict):
+                continue
+            entry = data.get(clean_cid)
+            if not isinstance(entry, dict):
+                continue
+            found_any = True
+            try:
+                mtime = cand.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+
+            def _to_nonneg(v: Any) -> int:
+                if isinstance(v, bool):
+                    return 0
+                if isinstance(v, (int, float)):
+                    return max(0, int(v))
+                return 0
+
+            max_steps = max(max_steps, _to_nonneg(entry.get("max_steps")))
+            max_compactions = max(
+                max_compactions,
+                _to_nonneg(entry.get("compactions")),
+                _to_nonneg(entry.get("max_compactions")),
+            )
+
+            entry_zone = "unknown"
+            entry_rank = -1
+            for zkey in ("level", "last_zone", "zone"):
+                zval = str(entry.get(zkey) or "").strip().lower()
+                r = zone_rank.get(zval, -1)
+                if r > entry_rank:
+                    entry_rank = r
+                    entry_zone = zval
+
+            raw_reasons = entry.get("last_reasons") or entry.get("reasons")
+            entry_reasons = (
+                [str(r) for r in raw_reasons if str(r).strip()]
+                if isinstance(raw_reasons, list)
+                else []
+            )
+            if entry_rank > best_rank or (entry_rank == best_rank and mtime >= best_mtime):
+                best_rank = entry_rank
+                best_mtime = mtime
+                merged = dict(entry)
+                if entry_zone != "unknown":
+                    merged["last_zone"] = entry_zone
+                    merged["level"] = entry_zone
+                if entry_reasons:
+                    best_reasons = list(dict.fromkeys(entry_reasons))
+            elif entry_rank == best_rank and entry_reasons:
+                best_reasons = list(dict.fromkeys(best_reasons + entry_reasons))
+
+        if not found_any:
+            return {}
+        merged["max_steps"] = max_steps
+        merged["compactions"] = max_compactions
+        if best_reasons:
+            merged["last_reasons"] = best_reasons
+        return merged
 
     def _evaluate_card_zone(
         self,
         cid: str,
         card: dict[str, Any],
     ) -> tuple[str, list[str], int]:
-        """Evaluate whether an active shift card (L0..L3) is in GREEN, YELLOW, or RED staleness."""
+        """Evaluate whether an active shift card (L0..L3) is in GREEN, YELLOW, RED, or UNKNOWN."""
+        clean_cid = str(cid or "").strip()
+        if not clean_cid or clean_cid.lower() in ("default", "unknown"):
+            return "UNKNOWN", ["identity_unavailable"], 0
+
+        # Canonical identity conflict check against card artifact/transcript paths AND resolved transcript path
+        resolved_tr = self._resolve_transcript_path(clean_cid, card)
+        try:
+            from hooks import _hook_envelope as _env_mod
+
+            check_payload: dict[str, Any] = {"conversationId": clean_cid}
+            for pk in ("artifactDirectoryPath", "artifact_dir", "transcriptPath", "transcript_path"):
+                if isinstance(card.get(pk), str) and str(card.get(pk)).strip():
+                    check_payload[pk] = card[pk]
+            if isinstance(card.get("transcript"), str) and str(card.get("transcript")).strip():
+                ident_t = _env_mod.resolve_canonical_identity(
+                    {"conversationId": clean_cid, "transcriptPath": card["transcript"]},
+                    allow_session_binding=False,
+                )
+                if ident_t.status == "conflict":
+                    return "UNKNOWN", [f"identity_conflict: {ident_t.reason}"], 0
+            if resolved_tr is not None:
+                ident_r = _env_mod.resolve_canonical_identity(
+                    {"conversationId": clean_cid, "transcriptPath": str(resolved_tr)},
+                    allow_session_binding=False,
+                )
+                if ident_r.status == "conflict":
+                    return "UNKNOWN", [f"identity_conflict: {ident_r.reason}"], 0
+            ident = _env_mod.resolve_canonical_identity(check_payload, allow_session_binding=False)
+            if ident.status == "conflict":
+                return "UNKNOWN", [f"identity_conflict: {ident.reason}"], 0
+        except Exception:
+            pass
+
         explicit_yellow_reasons: list[str] = []
+        has_explicit_zone = False
         for zkey in ("watchdog_zone", "staleness_zone", "zone"):
             raw_z = str(card.get(zkey) or "").strip().upper()
             if raw_z == "RED":
                 comp = int(card.get("compactions") or 0) if isinstance(card.get("compactions"), (int, float)) and not isinstance(card.get("compactions"), bool) else 0
                 return "RED", [f"{zkey}=RED"], max(0, comp)
             if raw_z == "YELLOW":
+                has_explicit_zone = True
                 explicit_yellow_reasons.append(f"{zkey}=YELLOW")
+            elif raw_z == "GREEN":
+                has_explicit_zone = True
 
         lvl = str(card.get("level") or "").strip().upper() or "L1"
         thresholds = self._resolve_shift_budgets_for_level(lvl)
@@ -310,6 +425,16 @@ class _RotationMixin:
         if yellow_reasons:
             deduped = list(dict.fromkeys(yellow_reasons))
             return "YELLOW", deduped, compactions
+        has_any_telemetry = (
+            has_transcript
+            or eff_steps > 0
+            or real_turns > 0
+            or compactions > 0
+            or bool(persisted)
+            or has_explicit_zone
+        )
+        if not has_any_telemetry:
+            return "UNKNOWN", ["telemetry_unavailable"], compactions
         return "GREEN", [], compactions
 
     def _evaluate_card_red_zone(

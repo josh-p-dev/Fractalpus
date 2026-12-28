@@ -1909,4 +1909,397 @@ def test_r4_p1_4_comma_separated_remediation_vs_prohibition_clauses(
     assert mixed.active_rules[0].ast_predicate == "import:pickle"
 
 
+# ---------------------------------------------------------------------------
+# RSI-2 Follow-Up Hardening (#3639): 7 P1 Counterexample Regressions
+# ---------------------------------------------------------------------------
+
+
+def test_r5_p1_1_taste_sauce_cannot_tell_status_never_maps_to_act() -> None:
+    from fractalpus.smartscripts.taste_sauce_crystallizer import partition_step_to_rung
+
+    # Top-level decision status == "cannot-tell" even with optimistic payload.
+    optimistic_answer = {
+        "answers": {
+            "rung_choice": {"choice": RUNG_0_BLOOD_DETERMINISTIC},
+            "determinism_score": {"score": 4},
+            "safety_veto": {"noul": 0.05},
+        }
+    }
+    assignment = partition_step_to_rung(
+        {"tool_name": "run_command", "command_skeleton": "echo safe"},
+        ask_pack_fn=lambda *a, **kw: {
+            "status": "cannot-tell",
+            "answer": optimistic_answer,
+        },
+    )
+    assert assignment.gate_decision == "escalate"
+    assert assignment.gate_decision != "act"
+    assert assignment.rung != RUNG_0_BLOOD_DETERMINISTIC
+
+    # Nested cannot-tell status on determinism_score or safety_veto.
+    nested_det_uncertain = {
+        "answers": {
+            "rung_choice": {"choice": RUNG_0_BLOOD_DETERMINISTIC},
+            "determinism_score": {"status": "cannot-tell", "score": 4},
+            "safety_veto": {"noul": 0.05},
+        }
+    }
+    _, _, _, unc_det = _extract_jev_fields(nested_det_uncertain)
+    assert unc_det is True
+
+    nested_veto_uncertain = {
+        "answers": {
+            "rung_choice": {"choice": RUNG_0_BLOOD_DETERMINISTIC},
+            "determinism_score": {"score": 4},
+            "safety_veto": {"status": "cannot-tell", "noul": 0.05},
+        }
+    }
+    _, _, _, unc_veto = _extract_jev_fields(nested_veto_uncertain)
+    assert unc_veto is True
+
+
+@pytest.mark.parametrize(
+    "bad_probs",
+    [
+        {"0": 0.0, "1": 0.0, "2": 0.0, "3": 0.0, "4": 0.0},
+        {"3": 0.5, "5": 0.5},
+        {"4": 1.2, "0": -0.2},
+        {"-1": 0.5, "4": 0.5},
+    ],
+)
+def test_r5_p1_2_taste_sauce_rejects_zero_mass_and_out_of_rubric_ordinal_probs(
+    bad_probs: dict[str, float],
+) -> None:
+    from fractalpus.smartscripts.taste_sauce_crystallizer import partition_step_to_rung
+
+    payload = {
+        "answers": {
+            "rung_choice": {"choice": RUNG_0_BLOOD_DETERMINISTIC},
+            "determinism_score": {"probabilities": bad_probs},
+            "safety_veto": {"noul": 0.05},
+        }
+    }
+    _, conf, _, uncertain = _extract_jev_fields(payload)
+    assert conf is None
+    assert uncertain is True
+
+    assignment = partition_step_to_rung(
+        {"tool_name": "run_command", "command_skeleton": "echo probs"},
+        ask_pack_fn=lambda *a, **kw: {"answer": payload},
+    )
+    assert assignment.gate_decision == "escalate"
+    assert assignment.gate_decision != "act"
+    assert assignment.rung != RUNG_0_BLOOD_DETERMINISTIC
+
+
+@pytest.mark.parametrize("status", ["running", "skipped", "in_progress", "pending", "unknown"])
+def test_r5_p1_3_taste_sauce_running_and_skipped_steps_not_success_evidence(
+    status: str,
+) -> None:
+    from fractalpus.smartscripts.taste_sauce_crystallizer import _is_row_succeeded
+
+    step = {
+        "tool_name": "run_command",
+        "command_skeleton": "pytest tests/unit",
+        "status": status,
+        "stdout_sha256": "deadbeef1234",
+    }
+    assert _is_row_succeeded(step) is False
+    assert _extract_io_vectors(step, [step]) == []
+
+
+def test_r5_p1_4_taste_sauce_blocks_portal_promotion_from_partial_multistep_evidence() -> None:
+    from fractalpus.smartscripts.taste_sauce_crystallizer import crystallize_traces
+
+    # Direct equivalence API blocks promotion when step chain is incomplete.
+    partial_vecs = [
+        {
+            "input": {"tool_name": "run_command", "command_skeleton": "step0"},
+            "output": {"status": "ok", "exit_code": 0, "stdout_sha256": "aaa111"},
+            "candidate_output": {"status": "ok", "exit_code": 0, "stdout_sha256": "aaa111"},
+            "step_index": 0,
+        }
+        for _ in range(10)
+    ]
+    ver = verify_portal_equivalence(
+        recorded_io_vectors=partial_vecs,
+        expected_step_count=2,
+        e_value_threshold=20.0,
+    )
+    assert ver.auto_promoted is False
+    assert ver.promotion_status == "candidate_unverified"
+    assert ver.reason == "incomplete_multi_step_evidence"
+
+    # End-to-end crystallize_traces blocks promotion when step 1 is skipped/running.
+    traj = {
+        "trajectory_id": "traj-partial-1",
+        "succeeded": True,
+        "expensive": True,
+        "steps": [
+            {
+                "tool_name": "run_command",
+                "command_skeleton": "echo step0",
+                "status": "ok",
+                "exit_code": 0,
+                "stdout_sha256": "aaa111",
+            },
+            {
+                "tool_name": "run_command",
+                "command_skeleton": "echo step1",
+                "status": "skipped",
+            },
+        ],
+    }
+    report = crystallize_traces(
+        traces_path=None,
+        records=[traj, dict(traj, trajectory_id="traj-partial-2")],
+        min_occurrences=2,
+        offline=True,
+        promote=True,
+        e_value_threshold=20.0,
+        candidate_fn=lambda inp: {"status": "ok", "exit_code": 0, "stdout_sha256": "aaa111"},
+    )
+    assert report.auto_promoted_count == 0
+    assert report.portals
+    assert report.portals[0]["verification"]["auto_promoted"] is False
+    assert report.portals[0]["verification"]["reason"] == "incomplete_multi_step_evidence"
+
+
+def test_r5_p1_5_daemon_dry_run_records_do_not_suppress_subsequent_live_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fractalpus.evolution.gepa_dgm_daemon import (
+        EvolutionDaemonConfig,
+        _load_retryable_deferred_keys,
+        run_evolution_daemon,
+    )
+
+    ops_dir = tmp_path / ".ops"
+    state_dir = ops_dir / "evolution_daemon"
+    ledger_path = ops_dir / "evolution_daemon_ledger.jsonl"
+    after_text = "guidance: dry run must not suppress live run\n"
+    prop = _make_stub_proposal(proposal_id="prop-dry-then-live", after_text=after_text)
+    monkeypatch.setattr(gepa_evolve_loop, "propose_reflective_mutation", lambda *a, **kw: prop)
+
+    base_receipt = _make_frontier_receipt(0.60, latency=100.0, cost=0.05)
+    fav_receipt = _make_frontier_receipt(0.95, latency=50.0, cost=0.01)
+
+    common_kwargs: dict[str, Any] = {
+        "repo_root": tmp_path,
+        "ops_dir": ops_dir,
+        "state_dir": state_dir,
+        "ledger_path": ledger_path,
+        "generations": 1,
+        "e_value_threshold": 1.0,
+        "no_jev": True,
+        "evaluator": lambda *a, **kw: fav_receipt,
+        "baseline_receipt": base_receipt,
+        "rails_checker": lambda: {"ok": True, "passed": 5, "total": 5, "details": {}},
+        "target_path": "pcp/roles/builder.md",
+        "candidate_after_texts": (after_text,),
+        "candidate_paired_samples": (
+            tuple({"baseline_score": 0.6, "candidate_score": 0.95} for _ in range(12)),
+        ),
+    }
+
+    dry_report = run_evolution_daemon(EvolutionDaemonConfig(dry_run=True, **common_kwargs))
+    assert dry_report.promoted_count == 1
+    assert dry_report.receipts[0].dry_run is True
+
+    # Live retry loader ignores dry_run receipts.
+    assert _load_retryable_deferred_keys(ledger_path, include_dry_run=False) == frozenset()
+
+    # Subsequent live run must execute and NOT be suppressed as archive_duplicate_skip.
+    live_report = run_evolution_daemon(EvolutionDaemonConfig(dry_run=False, **common_kwargs))
+    assert live_report.promoted_count == 1
+    assert live_report.deferred_count == 0
+    assert live_report.receipts[0].dry_run is False
+    assert live_report.receipts[0].reason != "archive_duplicate_skip"
+
+
+def test_r5_p1_6_daemon_interrupted_cycle_crash_recovery_preserves_accounting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fractalpus.evolution.gepa_dgm_daemon import EvolutionDaemonConfig, run_evolution_daemon
+    from fractalpus.rsi._io import read_jsonl_safe
+
+    ops_dir = tmp_path / ".ops"
+    state_dir = ops_dir / "evolution_daemon"
+    ledger_path = ops_dir / "evolution_daemon_ledger.jsonl"
+    state_dir.mkdir(parents=True, exist_ok=True)
+
+    # Part A: Stale in_flight marker from a hard crash is recovered cleanly without wedging.
+    cycle_state_path = state_dir / "cycle_state.json"
+    cycle_state_path.write_text(
+        json.dumps(
+            {
+                "cycle_id": "cycle-crashed-1",
+                "status": "in_flight",
+                "pid": 99999,
+                "started_utc": "2026-06-01T10:00:00Z",
+                "last_candidate_id": "prop-prev",
+                "completed_receipt_ids": ["evo-prev-1"],
+                "promoted_count": 1,
+                "rejected_count": 0,
+                "deferred_count": 2,
+                "auto_reverted_count": 0,
+                "total_cost_usd": 0.01,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    text_a = "guidance: recovery candidate a\n"
+    text_b = "guidance: recovery candidate b\n"
+    props = [
+        _make_stub_proposal(proposal_id="prop-rec-a", after_text=text_a),
+        _make_stub_proposal(proposal_id="prop-rec-b", after_text=text_b),
+    ]
+    prop_idx = {"i": 0}
+
+    def _next_prop(*args: Any, **kwargs: Any) -> MutationProposalRecord:
+        p = props[prop_idx["i"] % len(props)]
+        prop_idx["i"] += 1
+        return p
+
+    monkeypatch.setattr(gepa_evolve_loop, "propose_reflective_mutation", _next_prop)
+    base_receipt = _make_frontier_receipt(0.60, latency=100.0, cost=0.05)
+    fav_receipt = _make_frontier_receipt(0.95, latency=50.0, cost=0.01)
+
+    report = run_evolution_daemon(
+        EvolutionDaemonConfig(
+            repo_root=tmp_path,
+            ops_dir=ops_dir,
+            state_dir=state_dir,
+            ledger_path=ledger_path,
+            generations=1,
+            e_value_threshold=1.0,
+            dry_run=True,
+            no_jev=True,
+            evaluator=lambda *a, **kw: fav_receipt,
+            baseline_receipt=base_receipt,
+            rails_checker=lambda: {"ok": True, "passed": 5, "total": 5, "details": {}},
+            target_path="pcp/roles/builder.md",
+            candidate_after_texts=(text_a,),
+        )
+    )
+    assert report.recovered_cycle is not None
+    assert report.recovered_cycle["previous_cycle_id"] == "cycle-crashed-1"
+    assert report.recovered_cycle["completed_receipt_ids"] == ["evo-prev-1"]
+    assert report.recovered_cycle["promoted_count"] == 1
+    assert report.recovered_cycle["deferred_count"] == 2
+
+    final_state = json.loads(cycle_state_path.read_text(encoding="utf-8"))
+    assert final_state["status"] == "completed"
+
+    recovery_log = read_jsonl_safe(state_dir / "cycle_recovery_log.jsonl")
+    assert any(e.get("previous_cycle_id") == "cycle-crashed-1" for e in recovery_log)
+
+    # Part B: Mid-cycle exception persists interrupted status and in-flight accounting.
+    crash_props = [
+        _make_stub_proposal(proposal_id="prop-crash-1", after_text="guidance: crash cand 1\n"),
+        _make_stub_proposal(proposal_id="prop-crash-2", after_text="guidance: crash cand 2\n"),
+    ]
+    crash_prop_idx = {"i": 0}
+
+    def _next_crash_prop(*args: Any, **kwargs: Any) -> MutationProposalRecord:
+        p = crash_props[crash_prop_idx["i"] % len(crash_props)]
+        crash_prop_idx["i"] += 1
+        return p
+
+    monkeypatch.setattr(gepa_evolve_loop, "propose_reflective_mutation", _next_crash_prop)
+    crash_calls = {"n": 0}
+
+    def _crash_on_second(state: Any) -> dict[str, Any]:
+        crash_calls["n"] += 1
+        if crash_calls["n"] == 2:
+            raise KeyboardInterrupt("simulated mid-cycle interruption")
+        return {"verdict": "PASS"}
+
+    with pytest.raises(KeyboardInterrupt, match="simulated mid-cycle interruption"):
+        run_evolution_daemon(
+            EvolutionDaemonConfig(
+                repo_root=tmp_path,
+                ops_dir=ops_dir,
+                state_dir=state_dir,
+                ledger_path=ledger_path,
+                generations=2,
+                e_value_threshold=1.0,
+                dry_run=True,
+                no_jev=True,
+                jev_judge=_crash_on_second,
+                evaluator=lambda *a, **kw: fav_receipt,
+                baseline_receipt=base_receipt,
+                rails_checker=lambda: {"ok": True, "passed": 5, "total": 5, "details": {}},
+                target_path="pcp/roles/builder.md",
+                candidate_after_texts=(
+                    "guidance: crash cand 1\n",
+                    "guidance: crash cand 2\n",
+                ),
+            )
+        )
+
+    interrupted_state = json.loads(cycle_state_path.read_text(encoding="utf-8"))
+    assert interrupted_state["status"] == "interrupted"
+    assert interrupted_state["error_type"] == "KeyboardInterrupt"
+    assert len(interrupted_state["completed_receipt_ids"]) == 1
+
+
+def test_r5_p1_7_antibody_compiler_requires_receipt_verified_for_v2_scars(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    graveyard = tmp_path / ".ops" / "graveyard.jsonl"
+    graveyard.parent.mkdir(parents=True, exist_ok=True)
+
+    scars = [
+        # Missing receipt_verified flag on v2 scar -> rejected
+        {
+            "scar_id": "scar-v2-missing-flag",
+            "schema_version": "2.0",
+            "antibody_state": "active",
+            "falsifying_receipt_sha256": "1" * 64,
+            "reason": "Avoid import pickle",
+            "created_at": "2026-05-01T00:00:00Z",
+        },
+        # trust_tier=receipt_verified alone without receipt_verified=True on v2 scar -> rejected
+        {
+            "scar_id": "scar-v2-tier-only",
+            "schema_version": "2.0",
+            "antibody_state": "active",
+            "trust_tier": "receipt_verified",
+            "falsifying_receipt_sha256": "2" * 64,
+            "reason": "Avoid import marshal",
+            "created_at": "2026-05-01T00:00:00Z",
+        },
+        # Explicit receipt_verified=False -> rejected
+        {
+            "scar_id": "scar-v2-false-flag",
+            "schema_version": "2.0",
+            "antibody_state": "active",
+            "receipt_verified": False,
+            "falsifying_receipt_sha256": "3" * 64,
+            "reason": "Avoid import shelve",
+            "created_at": "2026-05-01T00:00:00Z",
+        },
+        # Properly receipt_verified=True v2 scar -> promoted
+        {
+            "scar_id": "scar-v2-verified",
+            "schema_version": "2.0",
+            "antibody_state": "active",
+            "trust_tier": "receipt_verified",
+            "receipt_verified": True,
+            "falsifying_receipt_sha256": "4" * 64,
+            "reason": "Avoid import telnetlib",
+            "created_at": "2026-05-01T00:00:00Z",
+        },
+    ]
+    graveyard.write_text("\n".join(json.dumps(s) for s in scars) + "\n", encoding="utf-8")
+
+    compiled = compile_graveyard_scars(graveyard, now=now)
+    active_ids = {r.rule_id for r in compiled.active_rules}
+    assert active_ids == {"scar-v2-verified"}
+
+
+
 

@@ -1,24 +1,24 @@
 """Behavioral regression tests for W3-B (#3411).
 
 Covers:
-1. Non-fatal vs. fatal circuit-breaker taxonomy in ``fractalpus.native_cutover.circuit_breaker``.
+1. Non-fatal vs. fatal circuit-breaker taxonomy in ``fractalpus.native_cutover.circuit_breaker``
+   (verified against real persisted breaker state and real ``capability_ledger.jsonl`` output).
 2. Per-retry permit/budget re-check, HTTP ``Retry-After`` honoring, and opaque key-fingerprint
    telemetry (``llm_retry`` / ``llm_error`` / ``llm_circuit_open``) in
-   ``fractalpus.intel.openrouter_client``.
+   ``fractalpus.intel.openrouter_client`` (verified over a real loopback HTTP server and real
+   ``BudgetLedger`` boundary).
 3. Negation-preserving truncation in chronological order with ``history_was_truncated=True``
    tagging in ``fractalpus.intel.hook_accelerators``.
 """
 
 from __future__ import annotations
 
-from email.message import Message
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, HTTPServer
-import io
 import json
 from pathlib import Path
 import threading
 from typing import Any
-from urllib import error as urllib_error
 
 import pytest
 
@@ -31,13 +31,79 @@ from fractalpus.infra.resilience import (
 )
 from fractalpus.intel import hook_accelerators as ha
 from fractalpus.intel.openrouter_client import OpenRouterClient, key_fingerprint
-from fractalpus.native_cutover import circuit_breaker as cb
 from fractalpus.native_cutover.circuit_breaker import (
     FATAL_ERROR_CATEGORIES,
     NON_FATAL_ERROR_CATEGORIES,
     CircuitState,
     NativeCircuitBreaker,
 )
+
+
+class _LoopbackOpenRouterServer:
+    """Real loopback HTTP server driving OpenRouterClient through actual urllib HTTP I/O."""
+
+    def __init__(self, handler_fn: Callable[[int, dict[str, Any]], tuple[int, dict[str, str], dict[str, Any]]]) -> None:
+        self._handler_fn = handler_fn
+        self.requests: list[dict[str, Any]] = []
+        parent = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode("utf-8", errors="replace")
+                body = json.loads(raw) if raw else {}
+                attempt_idx = len(parent.requests)
+                parent.requests.append(body)
+                status, headers, payload = parent._handler_fn(attempt_idx, body)
+                encoded = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                for k, v in headers.items():
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        self._server = HTTPServer(("127.0.0.1", 0), _Handler)
+        self.url = f"http://127.0.0.1:{self._server.server_address[1]}/api/v1/chat/completions"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    def __enter__(self) -> _LoopbackOpenRouterServer:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=2.0)
+
+
+class _CountingBudgetLedger(BudgetLedger):
+    """Real SQLite-backed BudgetLedger recording reserve/rollback/commit counts."""
+
+    def __init__(self, db_path: Path, *, fail_on_reserve_call: int | None = None) -> None:
+        super().__init__(db_path)
+        self.reserve_calls = 0
+        self.rollback_calls = 0
+        self.commit_calls = 0
+        self._fail_on_reserve_call = fail_on_reserve_call
+
+    def reserve(self, *args: Any, **kwargs: Any) -> Any:
+        self.reserve_calls += 1
+        if self._fail_on_reserve_call is not None and self.reserve_calls == self._fail_on_reserve_call:
+            raise InsufficientBudgetError("daily_budget_exceeded: test limit")
+        return super().reserve(*args, **kwargs)
+
+    def rollback(self, *args: Any, **kwargs: Any) -> Any:
+        self.rollback_calls += 1
+        return super().rollback(*args, **kwargs)
+
+    def commit(self, *args: Any, **kwargs: Any) -> Any:
+        self.commit_calls += 1
+        return super().commit(*args, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -64,15 +130,12 @@ def test_non_fatal_categories_never_increment_or_open_breaker(
     monkeypatch: pytest.MonkeyPatch,
     category: str,
 ) -> None:
-    emitted: list[dict[str, Any]] = []
-
-    def _capture_emit(**kwargs: Any) -> dict[str, Any]:
-        emitted.append(kwargs)
-        return kwargs
-
-    monkeypatch.setattr(cb, "_emit_circuit_breaker_decision_effect", _capture_emit)
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir()
+    monkeypatch.delenv("FRACTALPUS_OPS_DIR", raising=False)
+    monkeypatch.delenv("FRACTALPUS_DISABLE_LEDGER", raising=False)
     breaker = NativeCircuitBreaker(
-        tmp_path / "breaker.json",
+        ops_dir / "breaker.json",
         failure_threshold=2,
         cooldown_seconds=60.0,
     )
@@ -88,12 +151,17 @@ def test_non_fatal_categories_never_increment_or_open_breaker(
         assert state.state == CircuitState.CLOSED
         assert breaker.allow_native("lane_target") is True
 
-    assert emitted
-    last = emitted[-1]
-    assert last["action"] == "non_fatal_failure_ignored"
-    assert last["effective"] is False
-    assert last["detail"]["fatal"] is False
-    assert last["detail"]["error_category"] == category.strip().lower()
+    ledger_path = ops_dir / "capability_ledger.jsonl"
+    assert ledger_path.is_file()
+    entries = [json.loads(line) for line in ledger_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert entries
+    last = entries[-1]
+    assert last["event_type"] == "invoked"
+    detail = last["detail"]
+    assert detail["action"] == "non_fatal_failure_ignored"
+    assert detail["fatal"] is False
+    assert detail["error_category"] == category.strip().lower()
+    assert detail["decision_effect"]["behavioral_delta"]["changed"] is False
 
 
 @pytest.mark.parametrize(
@@ -124,19 +192,6 @@ def test_fatal_categories_increment_and_trip_open(
 # ---------------------------------------------------------------------------
 
 
-def _make_http_error(code: int, retry_after: str | None = None, body: str = "error") -> urllib_error.HTTPError:
-    hdrs = Message()
-    if retry_after is not None:
-        hdrs["Retry-After"] = retry_after
-    return urllib_error.HTTPError(
-        url="https://openrouter.ai/api/v1/chat/completions",
-        code=code,
-        msg=body,
-        hdrs=hdrs,
-        fp=io.BytesIO(body.encode("utf-8")),
-    )
-
-
 def test_key_fingerprint_is_opaque_and_never_exposes_prefix() -> None:
     raw_key = "sk-or-" + "v1-SUPERSECRET9876543210ABCDEF"
     fp = key_fingerprint(raw_key)
@@ -151,14 +206,11 @@ def test_key_fingerprint_is_opaque_and_never_exposes_prefix() -> None:
 
 def test_openrouter_retry_honors_retry_after_rechecks_permit_and_budget(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     raw_key = "sk-or-" + "v1-RETRYSECRET1234567890"
     expected_fp = key_fingerprint(raw_key)
     events: list[tuple[str, dict[str, Any]]] = []
     sleeps: list[float] = []
-    payloads: list[dict[str, Any]] = []
-    attempts = {"count": 0}
 
     now = [100.0]
     registry = CircuitRegistry(clock=lambda: now[0])
@@ -168,68 +220,48 @@ def test_openrouter_retry_honors_retry_after_rechecks_permit_and_budget(
         sleeps.append(delay_s)
         now[0] += delay_s
 
-    ledger = BudgetLedger(tmp_path / "budget.sqlite")
-    reserve_calls = {"count": 0}
-    rollback_calls = {"count": 0}
-    commit_calls = {"count": 0}
-    orig_reserve = ledger.reserve
-    orig_rollback = ledger.rollback
-    orig_commit = ledger.commit
+    ledger = _CountingBudgetLedger(tmp_path / "budget.sqlite")
 
-    def _wrapped_reserve(*args: Any, **kwargs: Any) -> Any:
-        reserve_calls["count"] += 1
-        return orig_reserve(*args, **kwargs)
+    def _respond(attempt_idx: int, body: dict[str, Any]) -> tuple[int, dict[str, str], dict[str, Any]]:
+        if attempt_idx == 0:
+            return 429, {"Retry-After": "1.75"}, {"error": "rate limited"}
+        return (
+            200,
+            {},
+            {
+                "model": body["model"],
+                "choices": [{"message": {"role": "assistant", "content": "ok-after-retry"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            },
+        )
 
-    def _wrapped_rollback(*args: Any, **kwargs: Any) -> Any:
-        rollback_calls["count"] += 1
-        return orig_rollback(*args, **kwargs)
-
-    def _wrapped_commit(*args: Any, **kwargs: Any) -> Any:
-        commit_calls["count"] += 1
-        return orig_commit(*args, **kwargs)
-
-    monkeypatch.setattr(ledger, "reserve", _wrapped_reserve)
-    monkeypatch.setattr(ledger, "rollback", _wrapped_rollback)
-    monkeypatch.setattr(ledger, "commit", _wrapped_commit)
-
-    client = OpenRouterClient(
-        api_key=raw_key,
-        cache_enabled=False,
-        budget_ledger=ledger,
-        circuit_registry=registry,
-        max_retries=2,
-        retry_backoff_s=0.1,
-        telemetry_callback=lambda ev, data: events.append((ev, data)),
-        sleep_fn=_advance_sleep,
-    )
-
-    def _fake_post(payload: dict[str, Any], *, api_key: str) -> dict[str, Any]:
-        payloads.append(dict(payload))
-        attempts["count"] += 1
-        if attempts["count"] == 1:
-            raise _make_http_error(429, retry_after="1.75", body="rate limited")
-        return {
-            "model": payload["model"],
-            "choices": [{"message": {"role": "assistant", "content": "ok-after-retry"}}],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
-        }
-
-    monkeypatch.setattr(client, "_post_chat_completions", _fake_post)
-
-    res = client.ask_text("hello retry")
+    with _LoopbackOpenRouterServer(_respond) as server:
+        client = OpenRouterClient(
+            api_key=raw_key,
+            endpoint=server.url,
+            cache_enabled=False,
+            budget_ledger=ledger,
+            circuit_registry=registry,
+            max_retries=2,
+            retry_backoff_s=0.1,
+            telemetry_callback=lambda ev, data: events.append((ev, data)),
+            sleep_fn=_advance_sleep,
+        )
+        res = client.ask_text("hello retry")
+        recorded_payloads = list(server.requests)
     ledger.close()
 
     assert res.ok is True
     assert res.text == "ok-after-retry"
-    assert attempts["count"] == 2
+    assert len(recorded_payloads) == 2
     assert sleeps == [1.75]
     # Budget must be reserved on each attempt, rolled back on retry, committed on success.
-    assert reserve_calls["count"] == 2
-    assert rollback_calls["count"] == 1
-    assert commit_calls["count"] == 1
+    assert ledger.reserve_calls == 2
+    assert ledger.rollback_calls == 1
+    assert ledger.commit_calls == 1
 
     # Verify zero invented caps in payload.
-    for body in payloads:
+    for body in recorded_payloads:
         assert "max_tokens" not in body
         assert body.get("reasoning") is None
 
@@ -241,13 +273,10 @@ def test_openrouter_retry_honors_retry_after_rechecks_permit_and_budget(
     assert raw_key[:10] not in json.dumps(events)
 
 
-def test_openrouter_circuit_open_emits_telemetry_without_http_call(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_openrouter_circuit_open_emits_telemetry_without_http_call() -> None:
     raw_key = "sk-or-" + "v1-OPENSECRET000011112222"
     expected_fp = key_fingerprint(raw_key)
     events: list[tuple[str, dict[str, Any]]] = []
-    http_called = {"count": 0}
 
     registry = CircuitRegistry()
     breaker = registry.register("openrouter", CircuitConfig.for_provider(failure_threshold=1, timeout_s=300.0))
@@ -255,25 +284,24 @@ def test_openrouter_circuit_open_emits_telemetry_without_http_call(
     breaker.record_failure(ErrorClass.TRANSIENT, key=expected_fp, permit=permit)
     assert breaker.state() == InfraCircuitState.OPEN
 
-    client = OpenRouterClient(
-        api_key=raw_key,
-        cache_enabled=False,
-        circuit_registry=registry,
-        max_retries=2,
-        telemetry_callback=lambda ev, data: events.append((ev, data)),
-        sleep_fn=lambda _: None,
-    )
-
-    def _should_not_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        http_called["count"] += 1
+    def _unexpected_call(attempt_idx: int, body: dict[str, Any]) -> tuple[int, dict[str, str], dict[str, Any]]:
         raise AssertionError("HTTP should not be invoked when circuit is OPEN")
 
-    monkeypatch.setattr(client, "_post_chat_completions", _should_not_run)
-    res = client.ask_text("should short-circuit")
+    with _LoopbackOpenRouterServer(_unexpected_call) as server:
+        client = OpenRouterClient(
+            api_key=raw_key,
+            endpoint=server.url,
+            cache_enabled=False,
+            circuit_registry=registry,
+            max_retries=2,
+            telemetry_callback=lambda ev, data: events.append((ev, data)),
+            sleep_fn=lambda _: None,
+        )
+        res = client.ask_text("should short-circuit")
+        assert server.requests == []
 
     assert res.ok is False
     assert res.error is not None and "llm_circuit_open" in res.error
-    assert http_called["count"] == 0
     open_events = [d for ev, d in events if ev == "llm_circuit_open"]
     assert len(open_events) == 1
     assert open_events[0]["key_fingerprint"] == expected_fp
@@ -282,72 +310,63 @@ def test_openrouter_circuit_open_emits_telemetry_without_http_call(
 
 def test_openrouter_budget_failure_on_retry_releases_permit_without_opening(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     raw_key = "sk-or-" + "v1-BUDGETSECRET99998888"
     events: list[tuple[str, dict[str, Any]]] = []
     registry = CircuitRegistry()
     breaker = registry.register("openrouter", CircuitConfig.for_provider(failure_threshold=2))
+    ledger = _CountingBudgetLedger(tmp_path / "budget.sqlite", fail_on_reserve_call=2)
 
-    reserve_attempts = {"count": 0}
-    client = OpenRouterClient(
-        api_key=raw_key,
-        cache_enabled=False,
-        daily_budget_usd=1.0,
-        circuit_registry=registry,
-        max_retries=2,
-        telemetry_callback=lambda ev, data: events.append((ev, data)),
-        sleep_fn=lambda _: None,
-    )
+    def _always_503(attempt_idx: int, body: dict[str, Any]) -> tuple[int, dict[str, str], dict[str, Any]]:
+        return 503, {}, {"error": "unavailable"}
 
-    def _reserve_once_then_fail(*args: Any, **kwargs: Any) -> tuple[float, str | None]:
-        reserve_attempts["count"] += 1
-        if reserve_attempts["count"] == 1:
-            return 0.01, "res-1"
-        raise InsufficientBudgetError("daily_budget_exceeded: test limit")
+    with _LoopbackOpenRouterServer(_always_503) as server:
+        client = OpenRouterClient(
+            api_key=raw_key,
+            endpoint=server.url,
+            cache_enabled=False,
+            budget_ledger=ledger,
+            daily_budget_usd=1.0,
+            circuit_registry=registry,
+            max_retries=2,
+            telemetry_callback=lambda ev, data: events.append((ev, data)),
+            sleep_fn=lambda _: None,
+        )
+        res = client.ask_text("retry budget check")
+        assert len(server.requests) == 1
+    ledger.close()
 
-    monkeypatch.setattr(client, "_reserve_budget", _reserve_once_then_fail)
-    monkeypatch.setattr(
-        client,
-        "_post_chat_completions",
-        lambda *a, **kw: (_ for _ in ()).throw(_make_http_error(503, body="unavailable")),
-    )
-
-    res = client.ask_text("retry budget check")
     assert res.ok is False
     assert res.error is not None and "daily_budget_exceeded" in res.error
-    assert reserve_attempts["count"] == 2
+    assert ledger.reserve_calls == 2
+    assert ledger.rollback_calls == 1
     assert breaker.state() == InfraCircuitState.CLOSED
     err_events = [d for ev, d in events if ev == "llm_error"]
     assert len(err_events) == 1
     assert err_events[0]["error_category"] == "budget_exceeded"
 
 
-def test_openrouter_permanent_error_emits_llm_error_no_retry_no_prefix(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_openrouter_permanent_error_emits_llm_error_no_retry_no_prefix() -> None:
     raw_key = "sk-or-" + "v1-PERMSECRET44445555"
     expected_fp = key_fingerprint(raw_key)
     events: list[tuple[str, dict[str, Any]]] = []
-    calls = {"count": 0}
 
-    client = OpenRouterClient(
-        api_key=raw_key,
-        cache_enabled=False,
-        max_retries=3,
-        telemetry_callback=lambda ev, data: events.append((ev, data)),
-        sleep_fn=lambda _: None,
-    )
+    def _fail_401(attempt_idx: int, body: dict[str, Any]) -> tuple[int, dict[str, str], dict[str, Any]]:
+        return 401, {}, {"error": f"unauthorized for {raw_key}"}
 
-    def _fail_401(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        calls["count"] += 1
-        raise _make_http_error(401, body=f"unauthorized for {raw_key}")
-
-    monkeypatch.setattr(client, "_post_chat_completions", _fail_401)
-    res = client.ask_text("auth fail")
+    with _LoopbackOpenRouterServer(_fail_401) as server:
+        client = OpenRouterClient(
+            api_key=raw_key,
+            endpoint=server.url,
+            cache_enabled=False,
+            max_retries=3,
+            telemetry_callback=lambda ev, data: events.append((ev, data)),
+            sleep_fn=lambda _: None,
+        )
+        res = client.ask_text("auth fail")
+        assert len(server.requests) == 1
 
     assert res.ok is False
-    assert calls["count"] == 1
     err_events = [d for ev, d in events if ev == "llm_error"]
     assert len(err_events) == 1
     assert err_events[0]["key_fingerprint"] == expected_fp
@@ -398,7 +417,6 @@ def test_truncate_preserving_negations_keeps_newest_when_block_overflows() -> No
     assert truncated is True
     assert "history_was_truncated=True" in out
     assert newest_neg in out
-    # Newest appears after older surviving negations in the preserved block.
     marker_idx = out.index("preserved_negations")
     block = out[marker_idx:]
     assert block.rstrip().endswith(f"- {newest_neg}")
@@ -416,31 +434,18 @@ def test_summarize_spooled_output_sends_preserved_negations_and_tags_result(
 ) -> None:
     captured_prompts: list[str] = []
 
-    class _Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:  # noqa: N802
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length).decode("utf-8", errors="replace")
-            body = json.loads(raw)
-            captured_prompts.append(body["messages"][1]["content"])
-            resp = {
+    def _capture(attempt_idx: int, body: dict[str, Any]) -> tuple[int, dict[str, str], dict[str, Any]]:
+        captured_prompts.append(body["messages"][1]["content"])
+        return (
+            200,
+            {},
+            {
                 "choices": [{"message": {"role": "assistant", "content": "digest ok"}}],
                 "usage": {"prompt_tokens": 50, "completion_tokens": 5},
-            }
-            data = json.dumps(resp).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+            },
+        )
 
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            return
-
-    server = HTTPServer(("127.0.0.1", 0), _Handler)
-    url = f"http://127.0.0.1:{server.server_address[1]}/api/v1/chat/completions"
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
+    with _LoopbackOpenRouterServer(_capture) as server:
         pad = ("A" * 100 + "\n") * 120
         neg = "USER: Never drop the newest negation during truncation."
         big_log = pad + neg + "\n" + pad
@@ -448,13 +453,9 @@ def test_summarize_spooled_output_sends_preserved_negations_and_tags_result(
             big_log,
             cache_dir=tmp_path / "cache",
             api_key="sk-or-" + "v1-testkey1234567890",
-            base_url=url,
+            base_url=server.url,
             enabled=True,
         )
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2.0)
 
     assert result["history_was_truncated"] is True
     assert captured_prompts

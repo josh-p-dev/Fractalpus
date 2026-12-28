@@ -237,33 +237,22 @@ pub fn route_task(req: RouteRequest) -> RouteDecision fails { RouterError } {
         .None => select_model_for_tier(req.level, req.gear),
     }
 
-    let effective_sniper_max = if req.sniper_max_files == 0u64 {
-        20u64
-    } else {
-        req.sniper_max_files
-    }
+    // Programs vs Intelligence (#3692): route topology from structural/semantic
+    // risk, coupling, and multi-subsystem flags — never hardcoded file-count cliffs.
+    let _ = req.files
+    let _ = req.sniper_max_files
 
     let is_isolated_single = req.subsystems <= 1u64
         && !req.shared_contracts
         && !req.risk_high
-        && req.files <= effective_sniper_max
 
     if is_isolated_single {
-        if req.files <= 2u64 {
-            return RouteDecision {
-                topology: TopologyArm.SingleAgent,
-                modality: ModalityTier.CliApi,
-                selected_model: move selected_model,
-                use_sniper_fast_lane: true,
-                reason: "isolated_single_subsystem_sniper_small",
-            }
-        }
         return RouteDecision {
-            topology: TopologyArm.TwoTierLean,
+            topology: TopologyArm.SingleAgent,
             modality: ModalityTier.CliApi,
             selected_model: move selected_model,
             use_sniper_fast_lane: true,
-            reason: "isolated_single_subsystem_sniper_lean",
+            reason: "isolated_single_subsystem_sniper",
         }
     }
 
@@ -271,10 +260,8 @@ pub fn route_task(req: RouteRequest) -> RouteDecision fails { RouterError } {
         "multi_subsystem_requires_4tier"
     } else if req.shared_contracts {
         "shared_contracts_requires_4tier"
-    } else if req.risk_high {
-        "high_risk_requires_4tier"
     } else {
-        "file_count_exceeds_sniper_threshold"
+        "high_risk_requires_4tier"
     }
 
     RouteDecision {

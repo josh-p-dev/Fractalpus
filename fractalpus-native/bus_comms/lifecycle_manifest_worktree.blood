@@ -627,12 +627,12 @@ pub fn read_sniper_max_files(ops_dir: str, repo_root: str) -> u64 needs { std.sy
     DEFAULT_SNIPER_MAX_FILES
 }
 
-/// Validates that sniper target count is in `1..=max_files`.
+/// Validates that sniper target count is non-empty (`file_count >= 1`).
+/// Programs vs Intelligence (#3692): System-0 never blocks a disjoint sniper
+/// on hardcoded integer file counts (`max_files` is advisory telemetry only).
 pub fn check_sniper_limit(file_count: u64, max_files: u64) fails { BusError } {
+    let _ = max_files
     if file_count == 0u64 {
         fail BusError.InvalidInput { detail: "launch-sniper requires at least 1 explicit --sniper-file target (got 0)" }
-    }
-    if file_count > max_files {
-        fail BusError.SniperLimitExceeded { file_count: file_count, max_files: max_files }
     }
 }

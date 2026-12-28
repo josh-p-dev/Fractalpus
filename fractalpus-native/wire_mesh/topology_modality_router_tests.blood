@@ -232,11 +232,12 @@ test "modality budget constants and next_modality_tier escalation" {
 // 5. route_task Topology, Sniper Threshold & Error Handling
 // ============================================================================
 
-test "route_task sniper fast-lane SingleAgent and TwoTierLean with default and custom thresholds" {
+test "route_task sniper fast-lane SingleAgent without hardcoded file-count cliffs" {
     let L2 = wire_mesh.topology_modality_router.TierLevel.L2
     let cruise = wire_mesh.topology_modality_router.GearMode.Cruise
 
-    // files <= 2 -> SingleAgent, fast-lane, CliApi
+    // Isolated single-subsystem low-risk tasks stay eligible for SingleAgent sniper fast-lane
+    // regardless of file count (1, 2, 25, or 200 files).
     let d1 = wire_mesh.topology_modality_router.route_task(
         make_req(1u64, 1u64, false, false, 0u64, false, .None, L2, cruise),
     )?
@@ -251,35 +252,31 @@ test "route_task sniper fast-lane SingleAgent and TwoTierLean with default and c
     assert d2.topology == wire_mesh.topology_modality_router.TopologyArm.SingleAgent
     assert d2.use_sniper_fast_lane
 
-    // files 3..=20 (default threshold 20 when sniper_max_files == 0) -> TwoTierLean
-    let d3 = wire_mesh.topology_modality_router.route_task(
-        make_req(3u64, 1u64, false, false, 0u64, false, .None, L2, cruise),
+    // 25 files (above legacy 20 threshold) stays SingleAgent sniper fast-lane
+    let d25 = wire_mesh.topology_modality_router.route_task(
+        make_req(25u64, 1u64, false, false, 0u64, false, .None, L2, cruise),
     )?
-    assert d3.topology == wire_mesh.topology_modality_router.TopologyArm.TwoTierLean
-    assert d3.modality == wire_mesh.topology_modality_router.ModalityTier.CliApi
-    assert d3.use_sniper_fast_lane
+    assert d25.topology == wire_mesh.topology_modality_router.TopologyArm.SingleAgent
+    assert d25.modality == wire_mesh.topology_modality_router.ModalityTier.CliApi
+    assert d25.use_sniper_fast_lane
 
-    let d20 = wire_mesh.topology_modality_router.route_task(
-        make_req(20u64, 1u64, false, false, 0u64, false, .None, L2, cruise),
+    // 200 files (large coherent mechanical codemod) stays SingleAgent sniper fast-lane
+    let d200 = wire_mesh.topology_modality_router.route_task(
+        make_req(200u64, 1u64, false, false, 20u64, false, .None, L2, cruise),
     )?
-    assert d20.topology == wire_mesh.topology_modality_router.TopologyArm.TwoTierLean
-    assert d20.use_sniper_fast_lane
+    assert d200.topology == wire_mesh.topology_modality_router.TopologyArm.SingleAgent
+    assert d200.modality == wire_mesh.topology_modality_router.ModalityTier.CliApi
+    assert d200.use_sniper_fast_lane
 
-    // custom sniper_max_files = 5
-    let d5 = wire_mesh.topology_modality_router.route_task(
-        make_req(5u64, 1u64, false, false, 5u64, false, .None, L2, cruise),
-    )?
-    assert d5.topology == wire_mesh.topology_modality_router.TopologyArm.TwoTierLean
-    assert d5.use_sniper_fast_lane
-
+    // Custom sniper_max_files = 5 does NOT force 4-tier escalation on a 6-file isolated task
     let d6 = wire_mesh.topology_modality_router.route_task(
         make_req(6u64, 1u64, false, false, 5u64, false, .None, L2, cruise),
     )?
-    assert d6.topology == wire_mesh.topology_modality_router.TopologyArm.Heterogeneous4Tier
-    assert !d6.use_sniper_fast_lane
+    assert d6.topology == wire_mesh.topology_modality_router.TopologyArm.SingleAgent
+    assert d6.use_sniper_fast_lane
 }
 
-test "route_task escalates to Heterogeneous4Tier on multi-subsystem, shared_contracts, risk_high, and >20 files" {
+test "route_task escalates to Heterogeneous4Tier on multi-subsystem, shared_contracts, and risk_high" {
     let L1 = wire_mesh.topology_modality_router.TierLevel.L1
     let high = wire_mesh.topology_modality_router.GearMode.High
 
@@ -304,13 +301,6 @@ test "route_task escalates to Heterogeneous4Tier on multi-subsystem, shared_cont
     )?
     assert r.topology == wire_mesh.topology_modality_router.TopologyArm.Heterogeneous4Tier
     assert !r.use_sniper_fast_lane
-
-    // Exceeds default sniper_max_files (20)
-    let f = wire_mesh.topology_modality_router.route_task(
-        make_req(21u64, 1u64, false, false, 0u64, false, .None, L1, high),
-    )?
-    assert f.topology == wire_mesh.topology_modality_router.TopologyArm.Heterogeneous4Tier
-    assert !f.use_sniper_fast_lane
 }
 
 test "route_task requested_model accepts valid and hard-rejects banned and out-of-range models" {

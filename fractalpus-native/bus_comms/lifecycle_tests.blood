@@ -566,7 +566,7 @@ test "lifecycle manifest disjoint globs, overlap rejection, DiskSpace mock, PCP 
     }
 }
 
-test "lifecycle launch-sniper accepts <= 20 files and rejects > 20 files" {
+test "lifecycle launch-sniper permits 21+ and 200+ disjoint files while rejecting empty scope" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-sniper-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
@@ -574,34 +574,32 @@ test "lifecycle launch-sniper accepts <= 20 files and rejects > 20 files" {
         let ops_dir = std.path.join(root, ".ops")
         std.sys.Fs.make_dir_all(ops_dir)?
 
-        // Pure helper check
+        // Pure helper check: 20, 21, and 200 files MUST succeed (no hardcoded file-count cliff)
         bus_comms.lifecycle.check_sniper_limit(20u64, 20u64)?
-        let exceeded = match try bus_comms.lifecycle.check_sniper_limit(21u64, 20u64) {
-            .Err(bus_comms.lifecycle.BusError.SniperLimitExceeded { file_count, max_files }) => {
-                file_count == 21u64 && max_files == 20u64
-            },
+        bus_comms.lifecycle.check_sniper_limit(21u64, 20u64)?
+        bus_comms.lifecycle.check_sniper_limit(200u64, 20u64)?
+
+        // Empty scope (0 files) MUST still fail closed with InvalidInput
+        let empty_rejected = match try bus_comms.lifecycle.check_sniper_limit(0u64, 20u64) {
+            .Err(bus_comms.lifecycle.BusError.InvalidInput { .. }) => true,
             _ => false,
         }
-        assert exceeded
+        assert empty_rejected
 
-        // CLI check: 21 files MUST fail closed without hitting ConnectRPC
-        let too_many_args: Vec<str> = [
+        // CLI check: 0 files MUST fail closed without hitting ConnectRPC
+        let empty_args: Vec<str> = [
             "launch-sniper",
-            "--slot", "sniper-too-big",
+            "--slot", "sniper-empty",
             "--model", "gemini-helium-medium",
             "--ops-dir", ops_dir.clone(),
             "--repo-root", root.clone(),
         ]
-        for i in 0u64..21u64 {
-            too_many_args.push("--sniper-file")
-            too_many_args.push("src/f_$i.blood")
+        let rc_empty = provide { MockRpcEnv("127.0.0.1:1", "csrf-unused") } {
+            bus_comms.lifecycle.cmd_bus_lifecycle(empty_args)
         }
-        let rc_over = provide { MockRpcEnv("127.0.0.1:1", "csrf-unused") } {
-            bus_comms.lifecycle.cmd_bus_lifecycle(too_many_args)
-        }
-        assert rc_over != 0u8
+        assert rc_empty != 0u8
 
-        // CLI check: 20 files succeeds against real TCP mock ConnectRPC
+        // CLI check: 21 explicit files succeeds against real TCP mock ConnectRPC
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -609,19 +607,19 @@ test "lifecycle launch-sniper accepts <= 20 files and rejects > 20 files" {
 
         let ok_args: Vec<str> = [
             "launch-sniper",
-            "--slot", "sniper-ok",
-            "--title", "Focused Fix",
+            "--slot", "sniper-ok-21",
+            "--title", "Focused Mechanical Codemod",
             "--model", "gemini-helium-medium",
             "--ops-dir", ops_dir.clone(),
             "--repo-root", root.clone(),
         ]
-        for i in 0u64..20u64 {
+        for i in 0u64..21u64 {
             ok_args.push("--sniper-file")
             ok_args.push("src/ok_$i.blood")
         }
 
         let replies: Vec<str> = [
-            http_json_reply("200 OK", "{\"conversation\":{\"id\":\"cid-sniper-20\",\"model\":\"gemini-helium-medium\"}}"),
+            http_json_reply("200 OK", "{\"conversation\":{\"id\":\"cid-sniper-21\",\"model\":\"gemini-helium-medium\"}}"),
             http_json_reply("200 OK", "{\"ok\":true}"),
         ]
 
@@ -636,7 +634,7 @@ test "lifecycle launch-sniper accepts <= 20 files and rejects > 20 files" {
             let _ = std.tasks.Task.join(move srv)?
         }
         assert rc_ok == 0u8
-        assert path_exists_quiet(std.path.join(std.path.join(ops_dir, "shifts"), "cid-sniper-20.json"))
+        assert path_exists_quiet(std.path.join(std.path.join(ops_dir, "shifts"), "cid-sniper-21.json"))
     }
 }
 

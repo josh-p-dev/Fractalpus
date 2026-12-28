@@ -501,6 +501,16 @@ def _validate_launch_manifest_schema(manifest: Any) -> dict[str, Any] | None:
                 "example": _MINIMAL_MANIFEST_EXAMPLE,
                 "hint": _MINIMAL_MANIFEST_HINT,
             }
+    raw_tags = manifest.get("tags")
+    if raw_tags is not None and (
+        not isinstance(raw_tags, list) or not all(isinstance(t, str) for t in raw_tags)
+    ):
+        return {
+            "error": "Invalid manifest schema: 'tags' must be a list of strings when provided.",
+            "field": "tags",
+            "example": _MINIMAL_MANIFEST_EXAMPLE,
+            "hint": _MINIMAL_MANIFEST_HINT,
+        }
     return None
 
 

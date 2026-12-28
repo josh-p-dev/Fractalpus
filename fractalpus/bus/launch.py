@@ -95,10 +95,10 @@ def _enforce_plan_contract_gate(
 
     norm_paths = sorted({normalize_repo_path(p) for p in (*target_paths, *planned_globs) if str(p).strip()})
     norm_role = str(role or "").strip().lower()
-    is_single_lane_scout = lane_count <= 1 and norm_role in _READ_ONLY_SCOUT_ROLES and not bool(touches_architecture)
-    is_read_only_manifest = bool(read_only) and not norm_paths and not bool(touches_architecture)
+    is_single_lane_scout = lane_count <= 1 and norm_role in _READ_ONLY_SCOUT_ROLES and touches_architecture is not True
+    is_read_only_manifest = (read_only is True) and not norm_paths and touches_architecture is not True
     is_read_only_scout = is_single_lane_scout or is_read_only_manifest
-    is_red_handoff = bool(red_handoff)
+    is_red_handoff = red_handoff is True
     if is_read_only_scout:
         return {"ok": True, "skipped": True, "reason": "read_only_scout"}
     if is_red_handoff:
@@ -108,7 +108,7 @@ def _enforce_plan_contract_gate(
     exceeds_file_threshold = len(norm_paths) > FAST_PATH_MAX_CUMULATIVE_FILES
     has_repo_tree = (repo_root / "fractalpus").is_dir() or (repo_root / ".git").exists()
     has_new_organ = any(is_new_package_or_organ(p, repo_root=repo_root) for p in norm_paths) if has_repo_tree else False
-    needs_contract = is_multi_lane or exceeds_file_threshold or has_new_organ or bool(touches_architecture)
+    needs_contract = is_multi_lane or exceeds_file_threshold or has_new_organ or (touches_architecture is True)
     if not needs_contract:
         return {"ok": True, "skipped": True, "reason": "fast_path_within_threshold"}
 
@@ -1484,6 +1484,21 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         needs_retry = False
         with ob._manifest_file_lock(spec_path):
             manifest = json.loads(spec_path.read_text(encoding="utf-8-sig"))
+            reloaded_schema_err = ob._validate_launch_manifest_schema(manifest)
+            if reloaded_schema_err is not None:
+                _emit_bus_decision_effect(
+                    action="cmd_launch",
+                    consumer_id="org_bus.batch_launch_consumer",
+                    activation_mechanism="fractalpus.bus.launch:cmd_launch",
+                    before=f"manifest:{spec_path.stem}:pending",
+                    after="blocked:schema_error",
+                    receipt_id=f"launch:{spec_path.stem}:schema_error",
+                    effective=False,
+                    ops_dir=(resolved_cwd / ".ops") if resolved_cwd else None,
+                    detail={"reason": "reloaded_schema_error"},
+                )
+                print(json.dumps(reloaded_schema_err), file=sys.stderr, flush=True)
+                return 2
             proj_id = ob.resolve_project_id(args.project_id, manifest=manifest, cwd=resolved_cwd) if not snap_proj_id else (
                 str(manifest.get("project_id") or "").strip() or snap_proj_id
             )
@@ -1745,14 +1760,21 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         or spec_path.stem
     ).strip()
     _manifest_contract_path = manifest.get("plan_contract_path") or getattr(args, "plan_contract", None)
-    _manifest_red_handoff = bool(manifest.get("red_handoff", False)) or bool(getattr(args, "red_handoff", False))
-    _manifest_touches_arch = bool(manifest.get("touches_architecture", False))
-    manifest_tags = {str(t).strip().lower() for t in (manifest.get("tags") or ()) if str(t).strip()}
+    _manifest_red_handoff = (manifest.get("red_handoff") is True) or (getattr(args, "red_handoff", False) is True)
+    _manifest_touches_arch = manifest.get("touches_architecture") is True
+    raw_tags = manifest.get("tags")
+    manifest_tags = (
+        {str(t).strip().lower() for t in raw_tags if str(t).strip()}
+        if isinstance(raw_tags, list)
+        else set()
+    )
     all_scout_roles = bool(prepared_lanes) and all(
         str(ln.get("pcp_role") or "").strip().lower() in _READ_ONLY_SCOUT_ROLES for ln in prepared_lanes
     )
+    raw_read_only = manifest.get("read_only")
     is_strict_read_only = (
-        (manifest.get("read_only") is True or ("read-only" in manifest_tags) or all_scout_roles)
+        (raw_read_only is not False)
+        and (raw_read_only is True or ("read-only" in manifest_tags) or all_scout_roles)
         and not _all_manifest_globs
         and not _manifest_touches_arch
     )
@@ -2713,9 +2735,9 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         lane_count=1,
         role=pcp_role,
         contract_path=getattr(args, "plan_contract", None),
-        read_only=bool(getattr(args, "read_only", False)),
-        red_handoff=bool(getattr(args, "red_handoff", False)),
-        touches_architecture=bool(getattr(args, "touches_architecture", False)),
+        read_only=getattr(args, "read_only", False) is True,
+        red_handoff=getattr(args, "red_handoff", False) is True,
+        touches_architecture=getattr(args, "touches_architecture", False) is True,
     )
     budget_ledger = ob.get_budget_ledger(budget_ops_dir)
     budget_handle: Any | None = None

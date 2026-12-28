@@ -5,7 +5,6 @@ import ast
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
-import warnings
 
 from fractalpus.auditor_cells._constants import (
     CHECK_KIND,
@@ -18,7 +17,7 @@ from fractalpus.auditor_cells.config_and_io import (
     _display_path,
     _read_text_safe,
 )
-from fractalpus.auditor_cells.hard_cap_ast import _NAME_SPLIT_RE
+from fractalpus.auditor_cells.hard_cap_ast import _NAME_SPLIT_RE, parse_python_ast_quiet
 
 _TDD_THEATER_INVENTORY_TOKENS: frozenset[str] = frozenset({
     "skills",
@@ -104,9 +103,7 @@ def extract_tdd_theater_ast_evidence(
     if not isinstance(source, str) or not source.strip():
         return []
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", SyntaxWarning)
-            tree = ast.parse(source, filename=path)
+        tree = parse_python_ast_quiet(source, filename=path)
     except (SyntaxError, ValueError):
         return []
 

@@ -22,11 +22,13 @@ import math
 from pathlib import Path
 import re
 from typing import Any
-import warnings
 
 from fractalpus.auditor_cells._constants import _ANTI_SPOON_EXEMPT_RE, _SKIP_DIRS
 from fractalpus.auditor_cells.config_and_io import _display_path, _read_text_safe
-from fractalpus.auditor_cells.hard_cap_ast import extract_hard_cap_ast_evidence
+from fractalpus.auditor_cells.hard_cap_ast import (
+    extract_hard_cap_ast_evidence,
+    parse_python_ast_quiet,
+)
 
 CAP_ERADICATION_DETECTOR = "INVENTED_CAP"
 
@@ -290,9 +292,7 @@ def _scan_python_source(
     if not source.strip():
         return [], None
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", SyntaxWarning)
-            tree = ast.parse(source, filename=path)
+        tree = parse_python_ast_quiet(source, filename=path)
     except (SyntaxError, ValueError) as exc:
         return [], {
             "path": path,

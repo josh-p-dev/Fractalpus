@@ -15,6 +15,7 @@ Covers:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -300,3 +301,322 @@ def test_auditor_ast_extractors_suppress_syntax_warnings_on_invalid_escapes() ->
             extractor(sample_source)
         syntax_warnings = [w for w in caught if issubclass(w.category, SyntaxWarning)]
         assert not syntax_warnings
+
+
+# ---------------------------------------------------------------------------
+# Astra Findings #1-#6: Adversarial Peer-Review Regression Tests (Issue #3606)
+# ---------------------------------------------------------------------------
+
+
+def test_antigravity_hydration_rejects_assistant_record_at_same_index(tmp_path: Path) -> None:
+    repo = tmp_path / "target-repo"
+    repo.mkdir()
+    brain_root = tmp_path / "brain"
+    session_dir = _make_session_dir(brain_root, "sess-hydrate-assistant")
+    logs_dir = session_dir / ".system_generated" / "logs"
+
+    compact_records = [
+        {"role": "system", "workspace_root": str(repo)},
+        {
+            "role": "user",
+            "content": "Truncated human...",
+            "truncated_fields": ["content"],
+            "timestamp": "2026-12-28T02:00:00Z",
+        },
+        {
+            "role": "user",
+            "content": "",
+            "timestamp": "2026-12-28T02:01:00Z",
+        },
+    ]
+    full_records = [
+        {"role": "system", "workspace_root": str(repo)},
+        {
+            "role": "assistant",
+            "content": "ASSISTANT_SECRET_TEXT_SHOULD_NOT_BE_HARVESTED_1",
+            "timestamp": "2026-12-28T02:00:00Z",
+        },
+        {
+            "role": "assistant",
+            "content": "ASSISTANT_SECRET_TEXT_SHOULD_NOT_BE_HARVESTED_2",
+            "timestamp": "2026-12-28T02:01:00Z",
+        },
+    ]
+    _write_jsonl(logs_dir / "transcript.jsonl", compact_records)
+    _write_jsonl(logs_dir / "transcript_full.jsonl", full_records)
+
+    result = harvest_antigravity(repo, roots=[brain_root])
+    texts = {p.text for p in result.prompts}
+    assert "ASSISTANT_SECRET_TEXT_SHOULD_NOT_BE_HARVESTED_1" not in texts
+    assert "ASSISTANT_SECRET_TEXT_SHOULD_NOT_BE_HARVESTED_2" not in texts
+
+
+def test_antigravity_hydration_rejects_foreign_workspace_record_at_same_index(tmp_path: Path) -> None:
+    repo = tmp_path / "target-repo"
+    foreign = tmp_path / "foreign-repo"
+    repo.mkdir()
+    foreign.mkdir()
+    brain_root = tmp_path / "brain"
+    session_dir = _make_session_dir(brain_root, "sess-hydrate-foreign")
+    logs_dir = session_dir / ".system_generated" / "logs"
+
+    compact_records = [
+        {"role": "system", "workspace_root": str(repo)},
+        {
+            "role": "user",
+            "content": "Truncated local prompt...",
+            "truncated_fields": ["content"],
+            "timestamp": "2026-12-28T02:02:00Z",
+        },
+    ]
+    full_records = [
+        {"role": "system", "workspace_root": str(repo)},
+        {
+            "role": "user",
+            "content": "FOREIGN_WORKSPACE_PROMPT_MUST_NOT_LEAK",
+            "cwd": str(foreign),
+            "workspace_root": str(foreign),
+            "timestamp": "2026-12-28T02:02:00Z",
+        },
+    ]
+    _write_jsonl(logs_dir / "transcript.jsonl", compact_records)
+    _write_jsonl(logs_dir / "transcript_full.jsonl", full_records)
+
+    result = harvest_antigravity(repo, roots=[brain_root])
+    texts = {p.text for p in result.prompts}
+    assert "FOREIGN_WORKSPACE_PROMPT_MUST_NOT_LEAK" not in texts
+
+
+@pytest.mark.parametrize(
+    ("identity_field", "compact_value", "full_value"),
+    [
+        ("step_index", 2, 99),
+        ("id", "msg-compact-2", "msg-full-99"),
+        ("timestamp", "2026-12-28T02:03:00Z", "2026-12-28T09:59:59Z"),
+    ],
+)
+def test_antigravity_hydration_rejects_mismatched_identity_field(
+    tmp_path: Path,
+    identity_field: str,
+    compact_value: object,
+    full_value: object,
+) -> None:
+    repo = tmp_path / "target-repo"
+    repo.mkdir()
+    brain_root = tmp_path / "brain"
+    session_dir = _make_session_dir(brain_root, f"sess-hydrate-id-{identity_field}")
+    logs_dir = session_dir / ".system_generated" / "logs"
+
+    compact_records = [
+        {"role": "system", "workspace_root": str(repo)},
+        {
+            "role": "user",
+            "content": "Truncated identity prompt...",
+            "truncated_fields": ["content"],
+            identity_field: compact_value,
+        },
+    ]
+    full_records = [
+        {"role": "system", "workspace_root": str(repo)},
+        {
+            "role": "user",
+            "content": "MISMATCHED_IDENTITY_TEXT_MUST_NOT_HYDRATE",
+            identity_field: full_value,
+        },
+    ]
+    _write_jsonl(logs_dir / "transcript.jsonl", compact_records)
+    _write_jsonl(logs_dir / "transcript_full.jsonl", full_records)
+
+    result = harvest_antigravity(repo, roots=[brain_root])
+    texts = {p.text for p in result.prompts}
+    assert "MISMATCHED_IDENTITY_TEXT_MUST_NOT_HYDRATE" not in texts
+
+
+def test_plan_contract_gate_explicit_read_only_false_overrides_scout_role(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    with pytest.raises(RuntimeError, match="PLAN_CONTRACT_REQUIRED"):
+        _enforce_plan_contract_gate(
+            repo_root=repo,
+            ops_dir=None,
+            work_id="explicit-read-only-false",
+            target_paths=[],
+            planned_globs=[],
+            lane_count=2,
+            role="researcher",
+            read_only=False,
+            touches_architecture=False,
+        )
+
+
+def test_cmd_launch_explicit_read_only_false_overrides_read_only_tag(tmp_path: Path) -> None:
+    import argparse
+    from fractalpus.bus.launch import cmd_launch
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    brief_a = tmp_path / "brief_a.md"
+    brief_b = tmp_path / "brief_b.md"
+    brief_a.write_text("Inspect module A.\n", encoding="utf-8")
+    brief_b.write_text("Inspect module B.\n", encoding="utf-8")
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "work_id": "explicit-false-overrides-tag",
+                "read_only": False,
+                "tags": ["read-only"],
+                "conversations": [
+                    {
+                        "slot": "scout-a",
+                        "role": "researcher",
+                        "brief_path": str(brief_a),
+                    },
+                    {
+                        "slot": "scout-b",
+                        "role": "verifier",
+                        "brief_path": str(brief_b),
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    args = argparse.Namespace(
+        manifest=str(manifest_path),
+        repo_root=str(repo),
+        ops_dir=None,
+        dry_run=True,
+        work_id="explicit-false-overrides-tag",
+        project_id="",
+        slot="",
+        shifts_dir=None,
+        no_gh_issue=True,
+        allow_peer_takeover=False,
+    )
+    with pytest.raises(RuntimeError, match="PLAN_CONTRACT_REQUIRED"):
+        cmd_launch(args)
+
+
+@pytest.mark.parametrize("field", ["read_only", "red_handoff", "touches_architecture"])
+def test_manifest_schema_rejects_false_string_control_flags(field: str) -> None:
+    manifest = {
+        "conversations": [{"slot": "scout", "brief": "Inspect repository state."}],
+        field: "false",
+    }
+    err = _validate_launch_manifest_schema(manifest)
+    assert isinstance(err, dict)
+    assert err.get("field") == field
+    assert "boolean" in str(err.get("error", "")).lower()
+
+
+@pytest.mark.parametrize(
+    ("read_only", "red_handoff", "touches_architecture"),
+    [
+        ("false", False, False),
+        (False, "false", False),
+        (False, False, "false"),
+    ],
+)
+def test_plan_contract_gate_does_not_coerce_false_string_to_true(
+    tmp_path: Path,
+    read_only: object,
+    red_handoff: object,
+    touches_architecture: object,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    with pytest.raises(RuntimeError, match="PLAN_CONTRACT_REQUIRED"):
+        _enforce_plan_contract_gate(
+            repo_root=repo,
+            ops_dir=None,
+            work_id="string-false-flag-launch",
+            target_paths=[],
+            planned_globs=[],
+            lane_count=2,
+            role="researcher",
+            read_only=read_only,  # type: ignore[arg-type]
+            red_handoff=red_handoff,  # type: ignore[arg-type]
+            touches_architecture=touches_architecture,  # type: ignore[arg-type]
+        )
+
+
+def test_antigravity_falls_back_to_full_when_compact_transcript_is_empty(tmp_path: Path) -> None:
+    repo = tmp_path / "target-repo"
+    repo.mkdir()
+    brain_root = tmp_path / "brain"
+    session_dir = _make_session_dir(brain_root, "sess-empty-compact")
+    logs_dir = session_dir / ".system_generated" / "logs"
+
+    (logs_dir / "transcript.jsonl").write_text("", encoding="utf-8")
+    _write_jsonl(
+        logs_dir / "transcript_full.jsonl",
+        [
+            {"role": "system", "workspace_root": str(repo)},
+            {
+                "role": "user",
+                "content": "Lossless fallback prompt when compact transcript is 0 bytes.",
+                "timestamp": "2026-12-28T02:10:00Z",
+            },
+        ],
+    )
+
+    result = harvest_antigravity(repo, roots=[brain_root])
+    assert result.matching_sessions == 1
+    assert any(
+        p.text == "Lossless fallback prompt when compact transcript is 0 bytes."
+        for p in result.prompts
+    )
+
+
+def test_auditor_ast_extractors_preserve_syntax_warning_filters_under_concurrency() -> None:
+    sample_source = 'REGEX = "\\d+\\s+\\w+"\nWINDOWS_PATH = "C:\\projects\\data\\report.txt"\n'
+    extractors = (
+        lambda src: extract_hard_cap_ast_evidence(src, path="sample.py"),
+        lambda src: extract_tdd_theater_ast_evidence(src, path="sample.py"),
+        lambda src: extract_tdd_slop_guard_evidence(src, path="sample.py"),
+        lambda src: scan_cap_source(src, path="sample.py"),
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", SyntaxWarning)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(ext, sample_source) for ext in extractors for _ in range(4)]
+            for fut in futures:
+                fut.result()
+
+        ast_syntax_warnings = [w for w in caught if issubclass(w.category, SyntaxWarning)]
+        assert not ast_syntax_warnings
+
+        has_always_syntax_filter = any(
+            entry[0] == "always" and entry[2] is SyntaxWarning
+            for entry in warnings.filters
+        )
+        assert has_always_syntax_filter
+
+        warnings.warn("probe-syntax-warning", SyntaxWarning)
+        probe_warnings = [
+            w for w in caught
+            if issubclass(w.category, SyntaxWarning) and "probe-syntax-warning" in str(w.message)
+        ]
+        assert len(probe_warnings) == 1
+
+
+@pytest.mark.parametrize("bad_tags", [1, "read-only", ["ok", 42]])
+def test_manifest_schema_rejects_malformed_tags(bad_tags: object) -> None:
+    manifest = {
+        "conversations": [{"slot": "scout", "brief": "Inspect repository state."}],
+        "tags": bad_tags,
+    }
+    err = _validate_launch_manifest_schema(manifest)
+    assert isinstance(err, dict)
+    assert err.get("field") == "tags"
+
+
+@pytest.mark.parametrize("valid_tags", [["read-only", "council"], None])
+def test_manifest_schema_accepts_valid_tags_or_none(valid_tags: object) -> None:
+    manifest = {
+        "conversations": [{"slot": "scout", "brief": "Inspect repository state."}],
+        "tags": valid_tags,
+    }
+    assert _validate_launch_manifest_schema(manifest) is None

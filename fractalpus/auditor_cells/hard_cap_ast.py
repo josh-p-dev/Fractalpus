@@ -5,8 +5,19 @@ import ast
 from collections.abc import Mapping
 import math
 import re
+import threading
 from typing import Any
 import warnings
+
+_AST_PARSE_WARNING_LOCK = threading.Lock()
+
+
+def parse_python_ast_quiet(source: str, *, filename: str = "<memory>") -> ast.Module:
+    """Parse Python source with thread-safe, scoped SyntaxWarning suppression."""
+    with _AST_PARSE_WARNING_LOCK:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            return ast.parse(source, filename=filename)
 
 from fractalpus.auditor_cells._constants import (
     CHECK_KIND,
@@ -291,9 +302,7 @@ def extract_hard_cap_ast_evidence(
     if not isinstance(source, str) or not source.strip():
         return []
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", SyntaxWarning)
-            tree = ast.parse(source, filename=path)
+        tree = parse_python_ast_quiet(source, filename=path)
     except (SyntaxError, ValueError):
         return []
 

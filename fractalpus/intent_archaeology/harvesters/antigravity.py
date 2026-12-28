@@ -271,6 +271,99 @@ def _hydrate_lines_from_full(full_path: Path, needed_indices: set[int]) -> dict[
     return hydrated
 
 
+_IDENTITY_FIELDS: tuple[str, ...] = (
+    "step_index",
+    "id",
+    "message_id",
+    "role",
+    "timestamp",
+    "timestamp_utc",
+    "created_at",
+    "time",
+)
+
+
+def _can_hydrate_record(
+    compact_rec: Mapping[str, Any],
+    full_rec: Mapping[str, Any],
+    resolved_root: Path,
+) -> bool:
+    """Validate that a hydrated full record is safe to substitute for a compact record."""
+    if not _is_direct_human_turn(full_rec):
+        return False
+    for key in _IDENTITY_FIELDS:
+        if key in compact_rec and key in full_rec:
+            c_val = compact_rec[key]
+            f_val = full_rec[key]
+            if c_val is not None and f_val is not None:
+                if key == "role":
+                    if str(c_val).strip().lower() != str(f_val).strip().lower():
+                        return False
+                elif c_val != f_val:
+                    return False
+    full_paths = _extract_workspace_paths_from_record(full_rec, allow_text_scan=False)
+    if any(not path_belongs_to_repo(p, resolved_root) for p in full_paths):
+        return False
+    return True
+
+
+def _scan_transcript_file(
+    transcript_path: Path,
+    *,
+    full_path: Path | None,
+    resolved_root: Path,
+    initial_workspace_candidates: Sequence[str],
+) -> tuple[int, list[tuple[int, dict[str, Any], bool]], list[str], bool, float] | None:
+    """Scan a single transcript JSONL file and return parsed metadata and human turns."""
+    try:
+        mtime = transcript_path.stat().st_mtime
+    except OSError:
+        return None
+
+    workspace_candidates = list(initial_workspace_candidates)
+    human_turn_entries: list[tuple[int, dict[str, Any], bool]] = []
+    valid_json_records = 0
+    foreign_workspace_found = False
+    try:
+        with transcript_path.open("r", encoding="utf-8-sig", errors="replace") as fh:
+            for line_idx, line in enumerate(fh):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if not _should_parse_line(stripped):
+                    continue
+                try:
+                    obj = json.loads(stripped)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                valid_json_records += 1
+                if _is_authoritative_workspace_record(obj):
+                    new_paths = _extract_workspace_paths_from_record(obj, allow_text_scan=True)
+                    if new_paths:
+                        workspace_candidates.extend(new_paths)
+                        if any(not path_belongs_to_repo(cand, resolved_root) for cand in new_paths):
+                            foreign_workspace_found = True
+                            break
+                if _is_direct_human_turn(obj):
+                    # Reject turn if per-record workspace metadata conflicts with target repo
+                    rec_paths = _extract_workspace_paths_from_record(obj, allow_text_scan=False)
+                    if rec_paths and any(not path_belongs_to_repo(p, resolved_root) for p in rec_paths):
+                        continue
+                    has_trunc = bool(obj.get("truncated_fields"))
+                    raw_payload = _extract_raw_payload(obj)
+                    needs_hydration = bool(
+                        full_path is not None
+                        and full_path != transcript_path
+                        and (has_trunc or not _extract_content_text(raw_payload).strip())
+                    )
+                    human_turn_entries.append((line_idx, obj, needs_hydration))
+    except OSError:
+        return None
+    return valid_json_records, human_turn_entries, workspace_candidates, foreign_workspace_found, mtime
+
+
 def harvest_antigravity(
     repo_root: str | Path,
     *,
@@ -288,54 +381,41 @@ def harvest_antigravity(
     for root_dir in scan_roots:
         for session_id, session_dir, transcript_path, full_path in _select_transcript_entries(root_dir):
             files_scanned += 1
-            workspace_candidates: list[str] = _read_session_sidecar_paths(session_dir)
-            if any(not path_belongs_to_repo(cand, resolved_root) for cand in workspace_candidates):
+            sidecar_candidates: list[str] = _read_session_sidecar_paths(session_dir)
+            if any(not path_belongs_to_repo(cand, resolved_root) for cand in sidecar_candidates):
                 skipped_other_repo_sessions += 1
                 continue
 
-            try:
-                mtime = transcript_path.stat().st_mtime
-            except OSError:
+            active_transcript_path = transcript_path
+            active_full_path = full_path
+            scan_result = _scan_transcript_file(
+                active_transcript_path,
+                full_path=active_full_path,
+                resolved_root=resolved_root,
+                initial_workspace_candidates=sidecar_candidates,
+            )
+            if scan_result is None:
                 continue
+            valid_json_records, human_turn_entries, workspace_candidates, foreign_workspace_found, mtime = scan_result
 
-            human_turn_entries: list[tuple[int, dict[str, Any], bool]] = []
-            foreign_workspace_found = False
-            try:
-                with transcript_path.open("r", encoding="utf-8-sig", errors="replace") as fh:
-                    for line_idx, line in enumerate(fh):
-                        stripped = line.strip()
-                        if not stripped:
-                            continue
-                        if not _should_parse_line(stripped):
-                            continue
-                        try:
-                            obj = json.loads(stripped)
-                        except ValueError:
-                            continue
-                        if not isinstance(obj, dict):
-                            continue
-                        if _is_authoritative_workspace_record(obj):
-                            new_paths = _extract_workspace_paths_from_record(obj, allow_text_scan=True)
-                            if new_paths:
-                                workspace_candidates.extend(new_paths)
-                                if any(not path_belongs_to_repo(cand, resolved_root) for cand in new_paths):
-                                    foreign_workspace_found = True
-                                    break
-                        if _is_direct_human_turn(obj):
-                            # Reject turn if per-record workspace metadata conflicts with target repo
-                            rec_paths = _extract_workspace_paths_from_record(obj, allow_text_scan=False)
-                            if rec_paths and any(not path_belongs_to_repo(p, resolved_root) for p in rec_paths):
-                                continue
-                            has_trunc = bool(obj.get("truncated_fields"))
-                            raw_payload = _extract_raw_payload(obj)
-                            needs_hydration = bool(
-                                full_path is not None
-                                and full_path != transcript_path
-                                and (has_trunc or not _extract_content_text(raw_payload).strip())
-                            )
-                            human_turn_entries.append((line_idx, obj, needs_hydration))
-            except OSError:
-                continue
+            # Fall back to transcript_full.jsonl if compact transcript yielded 0 valid JSON records
+            if (
+                valid_json_records == 0
+                and not foreign_workspace_found
+                and full_path is not None
+                and full_path != transcript_path
+            ):
+                active_transcript_path = full_path
+                active_full_path = None
+                fallback_result = _scan_transcript_file(
+                    active_transcript_path,
+                    full_path=None,
+                    resolved_root=resolved_root,
+                    initial_workspace_candidates=sidecar_candidates,
+                )
+                if fallback_result is None:
+                    continue
+                valid_json_records, human_turn_entries, workspace_candidates, foreign_workspace_found, mtime = fallback_result
 
             # Authoritative session ownership: at least one workspace matches AND no conflicting foreign workspace
             if (
@@ -349,14 +429,19 @@ def harvest_antigravity(
 
             matching_sessions += 1
             hydrated_by_idx: dict[int, dict[str, Any]] = {}
-            if full_path is not None and full_path != transcript_path:
+            if active_full_path is not None and active_full_path != active_transcript_path:
                 needed_indices = {idx for idx, _rec, needs in human_turn_entries if needs}
                 if needed_indices:
-                    hydrated_by_idx = _hydrate_lines_from_full(full_path, needed_indices)
+                    hydrated_by_idx = _hydrate_lines_from_full(active_full_path, needed_indices)
 
             for line_idx, rec, _needs in human_turn_entries:
-                effective_rec = hydrated_by_idx.get(line_idx, rec)
-                source_file = full_path.as_posix() if (line_idx in hydrated_by_idx and full_path is not None) else transcript_path.as_posix()
+                candidate_full = hydrated_by_idx.get(line_idx)
+                if candidate_full is not None and _can_hydrate_record(rec, candidate_full, resolved_root):
+                    effective_rec = candidate_full
+                    source_file = active_full_path.as_posix() if active_full_path is not None else active_transcript_path.as_posix()
+                else:
+                    effective_rec = rec
+                    source_file = active_transcript_path.as_posix()
                 raw_payload = _extract_raw_payload(effective_rec)
                 raw_text = _extract_content_text(raw_payload)
                 cleaned = _clean_user_text(raw_text)

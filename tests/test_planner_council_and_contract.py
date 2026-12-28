@@ -291,13 +291,23 @@ def test_astra_findings_regressions(tmp_path: Path) -> None:
     assert state_data["cumulative_count"] == 6
 
     # P1: Verify council.py invokes a valid mode accepted by invoke_astra_portable.py.
-    from scripts import invoke_astra_portable
+    import importlib.util
+
+    astra_path = REPO_ROOT / "scripts" / "invoke_astra_portable.py"
+    astra_spec = importlib.util.spec_from_file_location("invoke_astra_portable_ci", astra_path)
+    assert astra_spec is not None and astra_spec.loader is not None
+    astra_mod = importlib.util.module_from_spec(astra_spec)
+    sys.modules["invoke_astra_portable_ci"] = astra_mod
+    try:
+        astra_spec.loader.exec_module(astra_mod)
+    finally:
+        sys.modules.pop("invoke_astra_portable_ci", None)
 
     council_src = (REPO_ROOT / "fractalpus" / "planner_council" / "council.py").read_text(
         encoding="utf-8"
     )
     assert '"--mode",\n                    "audit",' in council_src
-    assert "audit" in invoke_astra_portable.VALID_MODES
+    assert "audit" in astra_mod.VALID_MODES
 
 
 def test_architectural_and_new_package_triggers(tmp_path: Path) -> None:

@@ -1746,12 +1746,23 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 str(ln.get("pcp_role") or "").strip().lower() in _READ_ONLY_SCOUT_ROLES for ln in prepared_lanes
             )
             raw_read_only = manifest.get("read_only")
-            is_strict_read_only = (
-                all_scout_roles
-                and (raw_read_only is not False)
-                and not _all_manifest_globs
-                and not _manifest_touches_arch
-            )
+            if len(prepared_lanes) > 1:
+                effective_read_only: bool | None = (
+                    (raw_read_only is True or ("read-only" in manifest_tags))
+                    and (raw_read_only is not False)
+                    and all_scout_roles
+                    and not _all_manifest_globs
+                    and not _manifest_touches_arch
+                )
+            elif raw_read_only is None:
+                effective_read_only = None
+            else:
+                effective_read_only = (
+                    (raw_read_only is True)
+                    and all_scout_roles
+                    and not _all_manifest_globs
+                    and not _manifest_touches_arch
+                )
             _enforce_plan_contract_gate(
                 repo_root=effective_repo_root,
                 ops_dir=budget_ops_dir,
@@ -1761,7 +1772,7 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 lane_count=len(prepared_lanes),
                 role=str(prepared_lanes[0].get("pcp_role", "")) if len(prepared_lanes) == 1 else "",
                 contract_path=_manifest_contract_path,
-                read_only=is_strict_read_only,
+                read_only=effective_read_only,
                 red_handoff=_manifest_red_handoff,
                 touches_architecture=_manifest_touches_arch,
             )

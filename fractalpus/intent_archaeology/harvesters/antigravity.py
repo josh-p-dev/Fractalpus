@@ -247,16 +247,10 @@ def _select_transcript_files(brain_root: Path) -> list[tuple[str, Path, Path]]:
 def _has_foreign_authoritative_workspace(full_path: Path, resolved_root: Path) -> bool:
     """Fast streaming check on ``full_path`` for any foreign authoritative workspace record.
 
-    Uses a fast substring pre-filter to skip non-authoritative / user / assistant / tool
-    lines without calling ``json.loads()``. Fails closed (returns True) on OSError.
+    Uses a fast workspace-token pre-filter without skipping lines based on nested role
+    substrings, so top-level role is always evaluated via ``_is_authoritative_workspace_record``.
+    Fails closed (returns True) on OSError.
     """
-    _SKIP_ROLE_HINTS = (
-        '"role":"user"',
-        '"role": "user"',
-        '"role":"human"',
-        '"role": "human"',
-        *_NON_HUMAN_ROLE_HINTS,
-    )
     try:
         with full_path.open("r", encoding="utf-8-sig", errors="replace") as full_fh:
             for line in full_fh:
@@ -265,8 +259,6 @@ def _has_foreign_authoritative_workspace(full_path: Path, resolved_root: Path) -
                     continue
                 low = stripped.lower()
                 if not any(tok in low for tok in _WORKSPACE_HINT_TOKENS):
-                    continue
-                if any(tok in low for tok in _SKIP_ROLE_HINTS):
                     continue
                 try:
                     obj = json.loads(stripped)
@@ -311,18 +303,27 @@ def _hydrate_lines_from_full(
     full_path: Path,
     needed_indices: set[int],
     resolved_root: Path,
-) -> tuple[dict[int, dict[str, Any]], bool]:
-    """Stream ``full_path`` line-by-line, hydrate requested indices, and check workspace ownership."""
-    if not needed_indices:
-        return {}, False
+    *,
+    all_human_indices: set[int] | None = None,
+) -> tuple[dict[int, dict[str, Any]], set[int], bool]:
+    """Stream ``full_path`` line-by-line, hydrate requested indices, and check workspace ownership.
+
+    Also inspects every index in ``all_human_indices`` (including untruncated compact turns)
+    so any turn whose corresponding full record carries a foreign per-record workspace path
+    is returned in ``foreign_turn_indices`` and dropped.
+    """
+    check_indices = needed_indices | (all_human_indices or set())
+    if not check_indices:
+        return {}, set(), False
     hydrated: dict[int, dict[str, Any]] = {}
+    foreign_turn_indices: set[int] = set()
     try:
         with full_path.open("r", encoding="utf-8-sig", errors="replace") as full_fh:
             for idx, line in enumerate(full_fh):
                 stripped = line.strip()
                 if not stripped:
                     continue
-                if idx not in needed_indices and not _should_parse_line(stripped):
+                if idx not in check_indices and not _should_parse_line(stripped):
                     continue
                 try:
                     obj = json.loads(stripped)
@@ -333,12 +334,16 @@ def _hydrate_lines_from_full(
                 if _is_authoritative_workspace_record(obj):
                     new_paths = _extract_workspace_paths_from_record(obj, allow_text_scan=True)
                     if new_paths and any(not path_belongs_to_repo(cand, resolved_root) for cand in new_paths):
-                        return {}, True
+                        return {}, set(), True
+                if idx in check_indices:
+                    rec_paths = _extract_workspace_paths_from_record(obj, allow_text_scan=False)
+                    if rec_paths and any(not path_belongs_to_repo(p, resolved_root) for p in rec_paths):
+                        foreign_turn_indices.add(idx)
                 if idx in needed_indices:
                     hydrated[idx] = obj
     except OSError:
-        return {}, True
-    return hydrated, False
+        return {}, set(), True
+    return hydrated, foreign_turn_indices, False
 
 
 _IDENTITY_FIELDS: tuple[str, ...] = (
@@ -497,7 +502,7 @@ def harvest_antigravity(
             else:
                 valid_json_records, human_turn_entries, workspace_candidates, foreign_workspace_found, mtime = scan_result
                 if (
-                    (valid_json_records == 0 or len(human_turn_entries) == 0)
+                    (valid_json_records == 0 or len(human_turn_entries) == 0 or not workspace_candidates)
                     and not foreign_workspace_found
                     and full_path is not None
                     and full_path != transcript_path
@@ -529,13 +534,22 @@ def harvest_antigravity(
                 continue
 
             hydrated_by_idx: dict[int, dict[str, Any]] = {}
+            full_turn_foreign_indices: set[int] = set()
+            full_mtime: float | None = None
             if active_full_path is not None and active_full_path != active_transcript_path:
+                try:
+                    full_mtime = active_full_path.stat().st_mtime
+                except OSError:
+                    skipped_other_repo_sessions += 1
+                    continue
                 needed_indices = {idx for idx, _rec, needs in human_turn_entries if needs}
-                if needed_indices:
-                    hydrated_by_idx, full_foreign_found = _hydrate_lines_from_full(
+                all_human_indices = {idx for idx, _rec, _needs in human_turn_entries}
+                if all_human_indices:
+                    hydrated_by_idx, full_turn_foreign_indices, full_foreign_found = _hydrate_lines_from_full(
                         active_full_path,
                         needed_indices,
                         resolved_root,
+                        all_human_indices=all_human_indices,
                     )
                     if full_foreign_found:
                         skipped_other_repo_sessions += 1
@@ -547,13 +561,17 @@ def harvest_antigravity(
             matching_sessions += 1
 
             for line_idx, rec, _needs in human_turn_entries:
+                if line_idx in full_turn_foreign_indices:
+                    continue
                 candidate_full = hydrated_by_idx.get(line_idx)
                 if candidate_full is not None and _can_hydrate_record(rec, candidate_full, resolved_root):
                     effective_rec = candidate_full
                     source_file = active_full_path.as_posix() if active_full_path is not None else active_transcript_path.as_posix()
+                    effective_mtime = full_mtime if full_mtime is not None else mtime
                 else:
                     effective_rec = rec
                     source_file = active_transcript_path.as_posix()
+                    effective_mtime = mtime
                 raw_payload = _extract_raw_payload(effective_rec)
                 raw_text = _extract_content_text(raw_payload)
                 cleaned = _clean_user_text(raw_text)
@@ -565,7 +583,7 @@ def harvest_antigravity(
                     or effective_rec.get("timestamp_utc")
                     or effective_rec.get("created_at")
                     or effective_rec.get("time"),
-                    fallback_mtime=mtime,
+                    fallback_mtime=effective_mtime,
                 )
                 pid = make_prompt_id("antigravity", session_id, ts, cleaned)
                 prompts.append(

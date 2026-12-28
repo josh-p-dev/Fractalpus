@@ -920,8 +920,9 @@ def test_hydrate_lines_from_full_fails_closed_on_oserror(
 
     monkeypatch.setattr(Path, "open", _failing_open)
 
-    hydrated, foreign_hit = _hydrate_lines_from_full(full_path, {1}, repo)
+    hydrated, foreign_turns, foreign_hit = _hydrate_lines_from_full(full_path, {1}, repo)
     assert hydrated == {}
+    assert foreign_turns == set()
     assert foreign_hit is True
 
 
@@ -1166,3 +1167,230 @@ def test_cmd_launch_rejects_mutating_roles_with_read_only_tag(tmp_path: Path) ->
     )
     with pytest.raises(RuntimeError, match="PLAN_CONTRACT_REQUIRED"):
         cmd_launch(args)
+
+
+# ---------------------------------------------------------------------------
+# Astra Audit Pass-Zero Seal: 3 P1 + 3 P2 Regression Tests (Issue #3606)
+# ---------------------------------------------------------------------------
+
+
+def test_antigravity_nested_role_substring_does_not_bypass_foreign_workspace_check(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    repo = tmp_path / "target-repo"
+    foreign = tmp_path / "foreign-repo"
+    repo.mkdir()
+    foreign.mkdir()
+    brain_root = tmp_path / "brain"
+    session_dir = _make_session_dir(brain_root, "sess-nested-role-foreign")
+    logs_dir = session_dir / ".system_generated" / "logs"
+
+    compact_records = [
+        {"role": "system", "workspace_root": str(repo)},
+        {"role": "user", "content": "Untruncated local turn.", "timestamp": "2026-12-28T06:00:00Z"},
+    ]
+    full_records = [
+        {
+            "role": "system",
+            "workspace_root": str(foreign),
+            "metadata": {"role": "assistant", "note": "nested role substring"},
+        },
+        {"role": "user", "content": "Untruncated local turn.", "timestamp": "2026-12-28T06:00:00Z"},
+    ]
+    full_path = logs_dir / "transcript_full.jsonl"
+    compact_path = logs_dir / "transcript.jsonl"
+    _write_jsonl(full_path, full_records)
+    _write_jsonl(compact_path, compact_records)
+    os.utime(full_path, (1_700_000_000, 1_700_000_000))
+    os.utime(compact_path, (1_700_000_010, 1_700_000_010))
+
+    result = harvest_antigravity(repo, roots=[brain_root])
+    assert result.matching_sessions == 0
+    assert result.skipped_other_repo_sessions == 1
+    assert not result.prompts
+
+
+def test_antigravity_untruncated_compact_turn_dropped_when_full_record_has_foreign_workspace(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    repo = tmp_path / "target-repo"
+    foreign = tmp_path / "foreign-repo"
+    repo.mkdir()
+    foreign.mkdir()
+    brain_root = tmp_path / "brain"
+    session_dir = _make_session_dir(brain_root, "sess-untruncated-foreign-turn")
+    logs_dir = session_dir / ".system_generated" / "logs"
+
+    compact_records = [
+        {"role": "system", "workspace_root": str(repo)},
+        {"role": "user", "content": "Local turn should stay.", "timestamp": "2026-12-28T06:01:00Z"},
+        {"role": "user", "content": "Foreign turn must drop.", "timestamp": "2026-12-28T06:02:00Z"},
+    ]
+    full_records = [
+        {"role": "system", "workspace_root": str(repo)},
+        {"role": "user", "content": "Local turn should stay.", "timestamp": "2026-12-28T06:01:00Z"},
+        {
+            "role": "user",
+            "content": "Foreign turn must drop.",
+            "cwd": str(foreign),
+            "timestamp": "2026-12-28T06:02:00Z",
+        },
+    ]
+    full_path = logs_dir / "transcript_full.jsonl"
+    compact_path = logs_dir / "transcript.jsonl"
+    _write_jsonl(full_path, full_records)
+    _write_jsonl(compact_path, compact_records)
+    os.utime(full_path, (1_700_000_000, 1_700_000_000))
+    os.utime(compact_path, (1_700_000_010, 1_700_000_010))
+
+    result = harvest_antigravity(repo, roots=[brain_root])
+    texts = {p.text for p in result.prompts}
+    assert result.matching_sessions == 1
+    assert "Local turn should stay." in texts
+    assert "Foreign turn must drop." not in texts
+
+
+def test_cmd_launch_multi_lane_omitted_read_only_requires_plan_contract(tmp_path: Path) -> None:
+    import argparse
+    from fractalpus.bus.launch import cmd_launch
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    brief_a = tmp_path / "brief_scout_a.md"
+    brief_b = tmp_path / "brief_scout_b.md"
+    brief_a.write_text("Scout lane A.\n", encoding="utf-8")
+    brief_b.write_text("Scout lane B.\n", encoding="utf-8")
+    manifest_path = tmp_path / "manifest_omitted_ro.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "work_id": "multi-lane-omitted-read-only",
+                "conversations": [
+                    {
+                        "slot": "scout-a",
+                        "title": "Scout A",
+                        "role": "researcher",
+                        "brief_path": str(brief_a),
+                    },
+                    {
+                        "slot": "scout-b",
+                        "title": "Scout B",
+                        "role": "skeptic",
+                        "brief_path": str(brief_b),
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    args = argparse.Namespace(
+        manifest=str(manifest_path),
+        repo_root=str(repo),
+        ops_dir=None,
+        dry_run=True,
+        work_id="multi-lane-omitted-read-only",
+        project_id="",
+        slot="",
+        shifts_dir=None,
+        no_gh_issue=True,
+        allow_peer_takeover=False,
+    )
+    with pytest.raises(RuntimeError, match="PLAN_CONTRACT_REQUIRED"):
+        cmd_launch(args)
+
+
+def test_antigravity_falls_back_to_full_when_compact_has_zero_workspace_metadata(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    repo = tmp_path / "target-repo"
+    repo.mkdir()
+    brain_root = tmp_path / "brain"
+    session_dir = _make_session_dir(brain_root, "sess-compact-no-ws")
+    logs_dir = session_dir / ".system_generated" / "logs"
+
+    compact_records = [
+        {"role": "assistant", "content": "No workspace metadata in compact."},
+        {"role": "user", "content": "Recover via full workspace metadata.", "timestamp": "2026-12-28T06:03:00Z"},
+    ]
+    full_records = [
+        {"role": "system", "workspace_root": str(repo)},
+        {"role": "user", "content": "Recover via full workspace metadata.", "timestamp": "2026-12-28T06:03:00Z"},
+    ]
+    full_path = logs_dir / "transcript_full.jsonl"
+    compact_path = logs_dir / "transcript.jsonl"
+    _write_jsonl(full_path, full_records)
+    _write_jsonl(compact_path, compact_records)
+    os.utime(full_path, (1_700_000_000, 1_700_000_000))
+    os.utime(compact_path, (1_700_000_020, 1_700_000_020))
+
+    result = harvest_antigravity(repo, roots=[brain_root])
+    assert result.matching_sessions == 1
+    assert any(p.text == "Recover via full workspace metadata." for p in result.prompts)
+
+
+def test_antigravity_hydrated_prompt_id_stable_across_compact_mtime_changes(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    repo = tmp_path / "target-repo"
+    repo.mkdir()
+    brain_root = tmp_path / "brain"
+    session_dir = _make_session_dir(brain_root, "sess-stable-hydrated-pid")
+    logs_dir = session_dir / ".system_generated" / "logs"
+
+    compact_records = [
+        {"role": "system", "workspace_root": str(repo)},
+        {
+            "role": "user",
+            "content": "Hydrated prompt...",
+            "truncated_fields": ["content"],
+        },
+    ]
+    full_records = [
+        {"role": "system", "workspace_root": str(repo)},
+        {
+            "role": "user",
+            "content": "Hydrated prompt with full details and no explicit timestamp.",
+        },
+    ]
+    full_path = logs_dir / "transcript_full.jsonl"
+    compact_path = logs_dir / "transcript.jsonl"
+    _write_jsonl(full_path, full_records)
+    _write_jsonl(compact_path, compact_records)
+    os.utime(full_path, (1_700_000_000, 1_700_000_000))
+    os.utime(compact_path, (1_700_000_010, 1_700_000_010))
+
+    res_first = harvest_antigravity(repo, roots=[brain_root])
+    assert len(res_first.prompts) == 1
+    pid_first = res_first.prompts[0].prompt_id
+
+    os.utime(compact_path, (1_700_000_500, 1_700_000_500))
+    res_second = harvest_antigravity(repo, roots=[brain_root])
+    assert len(res_second.prompts) == 1
+    pid_second = res_second.prompts[0].prompt_id
+
+    assert pid_first == pid_second
+
+
+def test_cmd_launch_single_lane_omitted_read_only_preserves_none_parity(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    receipt = _enforce_plan_contract_gate(
+        repo_root=repo,
+        ops_dir=None,
+        work_id="single-lane-omitted-ro",
+        target_paths=["fractalpus/bus/launch.py"],
+        planned_globs=["fractalpus/bus/launch.py"],
+        lane_count=1,
+        role="researcher",
+        read_only=None,
+        touches_architecture=False,
+    )
+    assert receipt["ok"] is True

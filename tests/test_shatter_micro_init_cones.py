@@ -312,7 +312,7 @@ def test_worktree_handoff_collision_free_and_fail_closed(tmp_path: Path) -> None
     th = res["train_handoff"]
     assert th["ready"] is True
     assert th["prs"] == ["3471", "3473"]
-    assert th["command"] == "fractalpus train run --prs 3471,3473"
+    assert th["command"] == "fractalpus train stream --prs 3471,3473"
 
     # Overlapping slices fail closed
     colliding_slices = [
@@ -359,7 +359,7 @@ def test_run_handoff_and_run_dispatch_telemetry_isolation(
     assert disp["dispatched"] is False
     assert disp["reflex"]["decision"] == "act"
     assert disp["worktree_handoff"]["collision_free"] is True
-    assert disp["train_handoff"]["command"] == "fractalpus train run --prs 3471,3473"
+    assert disp["train_handoff"]["command"] == "fractalpus train stream --prs 3471,3473"
 
     # Persist a plan and run_handoff with dry_run=True (no telemetry written to repo/.ops)
     plan_path = repo / ".ops" / "shatter_plan.json"
@@ -391,6 +391,153 @@ def test_run_handoff_and_run_dispatch_telemetry_isolation(
     )
     assert live_handoff["ok"] is True
     assert live_handoff["collision_free"] is True
-    assert live_handoff["train_handoff"]["command"] == "fractalpus train run --prs 3471,3473"
+    assert live_handoff["train_handoff"]["command"] == "fractalpus train stream --prs 3471,3473"
     live_files = list((repo / ".ops").rglob("*.jsonl")) + list(ops_dir.rglob("*.jsonl"))
     assert len(live_files) >= 1
+
+
+def test_duplicate_slice_ids_and_path_aliases_fail_closed(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    # Duplicate slice IDs must fail closed
+    dup_slices = [
+        {"slice_id": "dup", "files": ["pkg/a.py"], "owned_globs": ["pkg/a.py"]},
+        {"slice_id": "dup", "files": ["pkg/b.py"], "owned_globs": ["pkg/b.py"]},
+    ]
+    dup_res = plan_collision_free_worktree_handoff(
+        repo, slices=dup_slices, wave_id="w-dup", worktree_root=tmp_path / "wt", dry_run=True, emit_ledger=False
+    )
+    assert dup_res["ok"] is False
+    assert dup_res["collision_free"] is False
+    assert any(o.get("type") == "duplicate_slot" for o in dup_res["overlaps"])
+
+    # Path aliases (pkg/./x.py, pkg/../x.py) must normalize and collide
+    alias_slices = [
+        {"slice_id": "s-1", "files": ["pkg/x.py"], "owned_globs": ["pkg/x.py"]},
+        {"slice_id": "s-2", "files": ["pkg/./x.py"], "owned_globs": ["pkg/./x.py"]},
+    ]
+    alias_res = plan_collision_free_worktree_handoff(
+        repo, slices=alias_slices, wave_id="w-alias", worktree_root=tmp_path / "wt", dry_run=True, emit_ledger=False
+    )
+    assert alias_res["ok"] is False
+    assert alias_res["collision_free"] is False
+
+    dotdot_slices = [
+        {"slice_id": "s-1", "files": ["x.py"], "owned_globs": ["x.py"]},
+        {"slice_id": "s-2", "files": ["pkg/../x.py"], "owned_globs": ["pkg/../x.py"]},
+    ]
+    dotdot_res = plan_collision_free_worktree_handoff(
+        repo, slices=dotdot_slices, wave_id="w-dotdot", worktree_root=tmp_path / "wt", dry_run=True, emit_ledger=False
+    )
+    assert dotdot_res["ok"] is False
+    assert dotdot_res["collision_free"] is False
+
+
+def test_p1_1_nested_init_sys_path_cross_lane_import_rejected_for_concurrent_dispatch(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    rel_files = [
+        "pkg/__init__.py",
+        "pkg/mod.py",
+        "libdir/lib.py",
+    ]
+    _write_file(
+        repo / "pkg/__init__.py",
+        "import sys\nsys.path.insert(0, 'libdir')\nimport lib\n",
+    )
+    _write_file(repo / "pkg/mod.py", "VALUE = 1\n")
+    _write_file(repo / "libdir/lib.py", "LIB_VALUE = 2\n")
+
+    report = shatter_wave(repo, scope=rel_files, granularity="micro", dry_run=True, emit_ledger=False)
+    assert report["ok"] is False
+    assert "concurrent" in str(report.get("error") or "").lower() or "cross-lane" in str(report.get("error") or "").lower()
+
+    reflex = evaluate_autonomic_shatter_reflex(
+        repo, scope=rel_files, granularity="micro", dry_run=True, emit_ledger=False
+    )
+    assert reflex["decision"] == "hold"
+    assert reflex["ok"] is False
+
+
+def test_p2_7_colliding_handoff_with_prs_is_not_train_ready(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    colliding_with_prs = [
+        {"slice_id": "s-1", "files": ["pkg/x.py"], "owned_globs": ["pkg/x.py"], "pr_number": 3471},
+        {"slice_id": "s-2", "files": ["pkg/x.py"], "owned_globs": ["pkg/x.py"], "pr_number": 3473},
+    ]
+    res = plan_collision_free_worktree_handoff(
+        repo,
+        slices=colliding_with_prs,
+        wave_id="w-p27",
+        worktree_root=tmp_path / "wt",
+        pr_numbers=["3471", "3473"],
+        dry_run=True,
+        emit_ledger=False,
+    )
+    assert res["ok"] is False
+    assert res["collision_free"] is False
+    assert res["overlap_count"] >= 1
+    assert res["train_handoff"]["ready"] is False
+
+
+def test_p2_8_jev_scorer_exception_escalates_instead_of_act(tmp_path: Path) -> None:
+    repo, rel_files = _make_multi_package_repo(tmp_path)
+
+    def _boom(_summary: dict[str, Any]) -> dict[str, Any]:
+        raise ZeroDivisionError("division by zero")
+
+    res = evaluate_autonomic_shatter_reflex(
+        repo,
+        scope=rel_files,
+        granularity="micro",
+        dry_run=True,
+        emit_ledger=False,
+        jev_scorer=_boom,
+    )
+    assert res["jev_status"] == "error"
+    assert res["decision"] == "escalate"
+    assert res["decision"] != "act"
+    assert "jev_scorer failed" in res["reason"]
+
+
+def test_p1_3_worktree_handoff_preserves_compiler_slot_ids_for_dependencies(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    rel_files = [
+        "pkg_core/__init__.py",
+        "pkg_core/core.py",
+        "pkg_consumer/__init__.py",
+        "pkg_consumer/consumer.py",
+    ]
+    _write_file(repo / "pkg_core/__init__.py", "from .core import CORE_VAL\n")
+    _write_file(repo / "pkg_core/core.py", "CORE_VAL = 42\n")
+    _write_file(repo / "pkg_consumer/__init__.py", "from .consumer import run\n")
+    _write_file(
+        repo / "pkg_consumer/consumer.py",
+        "from pkg_core import CORE_VAL\n\ndef run():\n    return CORE_VAL\n",
+    )
+
+    compiled = compile_parallel_wave(repo, target_files=rel_files, granularity="micro", dry_run=True, emit_ledger=False)
+    assert compiled["ok"] is True
+    handoff = plan_collision_free_worktree_handoff(
+        repo,
+        lanes=compiled["micro_lanes"],
+        wave_id="w-p13",
+        worktree_root=tmp_path / "wt",
+        dry_run=True,
+        emit_ledger=False,
+    )
+    assert handoff["ok"] is True
+    emitted_slots = {wt["slot"] for wt in handoff["worktrees"]}
+    compiler_slots = {ln["slot"] for ln in compiled["micro_lanes"]}
+    assert emitted_slots == compiler_slots
+    deps_seen = 0
+    for wt in handoff["worktrees"]:
+        for dep in wt["dependencies"]:
+            deps_seen += 1
+            assert dep in emitted_slots, f"Dependency {dep} missing from emitted worktrees {emitted_slots}"
+    assert deps_seen >= 1

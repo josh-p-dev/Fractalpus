@@ -124,7 +124,7 @@ def _extract_slices(report: Mapping[str, Any]) -> list[dict[str, Any]]:
         owned = [str(g).replace("\\", "/") for g in (raw.get("owned_globs") or []) if str(g).strip()]
         files = [str(f).replace("\\", "/") for f in (raw.get("files") or []) if str(f).strip()]
         deps = [str(d) for d in (raw.get("dependencies") or raw.get("depends_on") or []) if str(d).strip()]
-        slice_id = str(raw.get("lane_id") or raw.get("id") or raw.get("slug") or f"slice-{idx:02d}")
+        slice_id = str(raw.get("slot") or raw.get("lane_id") or raw.get("id") or raw.get("slug") or f"slice-{idx:02d}")
         title = str(raw.get("title") or raw.get("label") or slice_id)
         role = str(raw.get("role") or raw.get("specialist_role") or "builder")
         return {
@@ -315,6 +315,12 @@ def run_dispatch(
         dry_run=not execute,
         emit_ledger=bool(emit_ledger and execute),
     )
+    if not report.get("ok", True) or not report.get("disjoint_verified", True):
+        reflex["ok"] = False
+        reflex["decision"] = "hold"
+        reflex["disjoint_verified"] = False
+        compiler_err = str(report.get("error") or "wave compiler rejected plan")
+        reflex["reason"] = f"compiler rejected plan: {compiler_err}"
     worktree_handoff = plan_collision_free_worktree_handoff(
         root,
         slices=plan["slices"],

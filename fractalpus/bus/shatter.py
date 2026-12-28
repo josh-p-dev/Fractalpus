@@ -9,6 +9,7 @@ from graphlib import CycleError, TopologicalSorter
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import sys
 import tempfile
@@ -333,8 +334,13 @@ def _dispatch_error(root: Path, report: Mapping[str, Any]) -> str:
     if len(lanes) > 1 and report["stage2_contention"]["ast_edge_count"]:
         owner = {file: lane["slot"] for lane in lanes for file in lane["files"]}
         for src, dst in sorted(_extract_regex_import_edges(root, sorted(owner))):
-            if owner[src] != owner[dst] and owner[dst] not in predecessors[owner[src]]:
-                return f"Unserialized inter-lane import: {src} ({owner[src]}) imports {dst} ({owner[dst]})"
+            if owner[src] != owner[dst]:
+                if owner[dst] not in predecessors[owner[src]]:
+                    return f"Unserialized inter-lane import: {src} ({owner[src]}) imports {dst} ({owner[dst]})"
+                return (
+                    "Cross-lane import requires sequential depends_on ordering unsupported by "
+                    f"concurrent bus launch: {src} ({owner[src]}) imports {dst} ({owner[dst]})"
+                )
     return ""
 
 
@@ -686,9 +692,14 @@ def shatter_wave(
 
 def _normalize_path_token(raw: str) -> str:
     text = str(raw or "").strip().replace("\\", "/")
-    while text.startswith("./"):
-        text = text[2:]
-    return text.rstrip("/") if text not in ("", "/") else text
+    if not text:
+        return ""
+    norm = posixpath.normpath(text)
+    if norm == ".":
+        return ""
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.rstrip("/") if norm not in ("", "/") else norm
 
 
 def _normalize_lane_specs(items: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -726,11 +737,23 @@ def _collect_cross_lane_overlaps(normalized_lanes: Sequence[Mapping[str, Any]]) 
     from fractalpus.architect.wave_partitioner import _verify_all_lanes_disjoint
 
     overlaps: list[dict[str, Any]] = []
+    seen_slots: set[str] = set()
+    duplicate_slots: set[str] = set()
     file_owners: dict[str, set[str]] = {}
     for lane in normalized_lanes:
         slot = str(lane.get("slot") or "")
+        if slot in seen_slots:
+            duplicate_slots.add(slot)
+        else:
+            seen_slots.add(slot)
+        for fpath in list(lane.get("files") or ()) + list(lane.get("owned_globs") or ()):
+            f_str = str(fpath)
+            if f_str == ".." or f_str.startswith("../") or f_str.startswith("/"):
+                overlaps.append({"type": "invalid_path", "path": f_str, "slot": slot})
         for fpath in lane.get("files") or ():
             file_owners.setdefault(str(fpath), set()).add(slot)
+    for slot in sorted(duplicate_slots):
+        overlaps.append({"type": "duplicate_slot", "slot": slot})
     for fpath in sorted(file_owners):
         owners = sorted(file_owners[fpath])
         if len(owners) > 1:
@@ -853,9 +876,9 @@ def evaluate_autonomic_shatter_reflex(
                 elif high_risk_pairs or conflict_pairs:
                     decision = "hold"
                     reason = "stage2_cone_audit reported high_risk_pairs or conflict_pairs"
-                elif report.get("ok") is False and file_count > 1:
+                elif report.get("ok") is False:
                     decision = "hold"
-                    reason = str(report.get("error") or "wave compilation failed on multi-file scope")
+                    reason = str(report.get("error") or "wave compilation failed")
                 elif high_risk:
                     decision = "escalate"
                     reason = "high_risk=True requires review"
@@ -897,6 +920,9 @@ def evaluate_autonomic_shatter_reflex(
         except Exception as exc:  # noqa: BLE001
             jev_status = "error"
             jev_result = {"error": str(exc)}
+            if decision == "act":
+                decision = "escalate"
+                reason = f"jev_scorer failed: {exc}"
 
     result = {
         "schema_version": "AutonomicShatterReflexV1",
@@ -978,11 +1004,11 @@ def plan_collision_free_worktree_handoff(
     train_handoff = {
         "prs": prs,
         "command": (
-            f"fractalpus train run --prs {','.join(prs)}"
+            f"fractalpus train stream --prs {','.join(prs)}"
             if prs
-            else "fractalpus train run --prs <green_subset>"
+            else "fractalpus train stream --prs <green_subset>"
         ),
-        "ready": bool(prs),
+        "ready": bool(prs) and len(overlaps) == 0,
         "strategy": "stream_merge_green_disjoint_prs",
     }
 

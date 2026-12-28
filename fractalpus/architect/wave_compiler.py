@@ -1888,6 +1888,7 @@ def compile_parallel_wave(
             file_to_micro_slot[f] = slot
 
     micro_deps: dict[str, set[str]] = {slot: set() for slot in micro_slots}
+    unserialized_barrel_edges: list[tuple[str, str]] = []
 
     def _would_create_cycle(src_slot: str, tgt_slot: str) -> bool:
         if src_slot == tgt_slot:
@@ -1920,6 +1921,8 @@ def compile_parallel_wave(
         if src_is_barrel or tgt_is_barrel:
             if not _would_create_cycle(src_slot, tgt_slot):
                 micro_deps[src_slot].add(tgt_slot)
+            else:
+                unserialized_barrel_edges.append((src, tgt))
 
     for idx, group in enumerate(micro_groups, start=1):
         globs = compiled_globs[s0_offset + idx - 1]
@@ -2009,6 +2012,14 @@ def compile_parallel_wave(
             "overall_risk_band": "unknown",
             "error": f"{type(exc).__name__}: {exc}",
         }
+
+    if unserialized_barrel_edges:
+        stage2_cone_audit["safe_for_parallel_dispatch"] = False
+        edge_labels = [f"{s} -> {t}" for s, t in unserialized_barrel_edges]
+        stage2_cone_audit["unserialized_barrel_edges"] = edge_labels
+        prev_err = str(stage2_cone_audit.get("error") or "").strip()
+        detail = f"cyclic cross-lane barrel edges cannot be serialized: {edge_labels}"
+        stage2_cone_audit["error"] = f"{prev_err}; {detail}" if prev_err else detail
 
     # Squad binding summary
     unique_squads: list[str] = []

@@ -304,6 +304,12 @@
           "required": false
         },
         {
+          "id": "top_level_cli_heading",
+          "pattern": "(?m)^## \\d+ Top-Level CLI Commands \\(`?scripts/fractalpus_cli\\.py`?\\)$",
+          "replacement": "## {cli_count} Top-Level CLI Commands (`scripts/fractalpus_cli.py`)",
+          "required": false
+        },
+        {
           "id": "pcp_matrix_intro",
           "pattern": "`\\d+x\\d+` DRY PCP context recovery",
           "replacement": "`{level_count}x{role_count}` DRY PCP context recovery",

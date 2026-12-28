@@ -273,6 +273,37 @@ def _resolve_quarantine_meta(
     return tier, meta
 
 
+def _propagate_restrictive_quarantine_markers(
+    target: dict[str, Any],
+    *sources: Any,
+) -> None:
+    """Copy restrictive quarantine markers from source mappings onto target."""
+    flat_sources: list[Mapping[str, Any]] = []
+    for src in sources:
+        if isinstance(src, Mapping):
+            flat_sources.append(src)
+            nested_ctx = src.get("context")
+            if isinstance(nested_ctx, Mapping):
+                flat_sources.append(nested_ctx)
+    if not flat_sources:
+        return
+    _, resolved = _resolve_quarantine_meta(
+        {},
+        paused_tier_b_count=0,
+        extra_contexts=flat_sources,
+    )
+    raw_bucket = str(resolved.get("bucket") or "").strip()
+    if raw_bucket and raw_bucket.upper() in _RESTRICTIVE_BUCKET_VALUES:
+        target["bucket"] = raw_bucket
+    if resolved.get("tier_b_quarantined") is True:
+        target["tier_b_quarantined"] = True
+    if resolved.get("requires_human_handoff") is True:
+        target["requires_human_handoff"] = True
+    raw_tier = str(resolved.get("tier") or "").strip()
+    if raw_tier and raw_tier.upper().startswith("TIER_B"):
+        target["tier"] = raw_tier
+
+
 def _payload_has_affirmative_browser_success(
     raw_payload: Any,
     *,
@@ -1728,6 +1759,7 @@ class GhostHands:
                     entry["title"] = raw_payload["title"]
                 if "error" in raw_payload and raw_payload["error"] is not None:
                     entry["error"] = raw_payload["error"]
+            _propagate_restrictive_quarantine_markers(entry, tab, raw_payload)
             if not tab_ok and tab_error is not None and "error" not in entry:
                 entry["error"] = tab_error
             return idx, backend_name, entry, False, not tab_ok
@@ -1822,7 +1854,7 @@ class GhostHands:
             traj_meta.get("tier_b_quarantined")
             or traj_meta.get("requires_human_handoff")
             or str(traj_meta.get("bucket") or "").upper() in _RESTRICTIVE_BUCKET_VALUES
-            or traj_tier.upper() in {"TIER_B_HUMAN_CONFIRM", "TIER_B_QUARANTINED"}
+            or traj_tier.upper().startswith("TIER_B")
         )
         outcome_verified = bool(
             ok
@@ -1853,6 +1885,7 @@ class GhostHands:
                     inputs={"mode": effective_mode, "tab_count": len(final_tabs)},
                     outputs={"executed_count": executed_count},
                     verified=outcome_verified,
+                    metadata=traj_meta,
                 )
 
         if not _skip_outcome_log:
@@ -1877,7 +1910,9 @@ class GhostHands:
                     if t.get("status") == "ok"
                 ]
                 traj_tier, traj_meta = _resolve_quarantine_meta(
-                    base_context, paused_tier_b_count=paused_tier_b_count
+                    base_context,
+                    paused_tier_b_count=paused_tier_b_count,
+                    extra_contexts=browser_extra_contexts,
                 )
                 if (
                     base_context.get("is_local_or_staging")
@@ -2797,6 +2832,7 @@ class GhostHands:
                 "output": output,
                 "policy": decision.to_dict(),
             }
+            _propagate_restrictive_quarantine_markers(step_entry, output)
             if vision_grounding is not None:
                 step_entry["vision_grounding"] = vision_grounding
             if vision_abstained and reason is not None:
@@ -2952,6 +2988,12 @@ class GhostHands:
                     res_ctx = res_item.get("context")
                     if isinstance(res_ctx, Mapping):
                         desktop_extra_contexts.append(res_ctx)
+                    res_out = res_item.get("output")
+                    if isinstance(res_out, Mapping):
+                        desktop_extra_contexts.append(res_out)
+                        res_out_ctx = res_out.get("context")
+                        if isinstance(res_out_ctx, Mapping):
+                            desktop_extra_contexts.append(res_out_ctx)
             desktop_traj_tier, desktop_traj_meta = _resolve_quarantine_meta(
                 base_context,
                 paused_tier_b_count=paused_tier_b_count,
@@ -2962,8 +3004,7 @@ class GhostHands:
                 or desktop_traj_meta.get("requires_human_handoff")
                 or str(desktop_traj_meta.get("bucket") or "").upper()
                 in _RESTRICTIVE_BUCKET_VALUES
-                or desktop_traj_tier.upper()
-                in {"TIER_B_HUMAN_CONFIRM", "TIER_B_QUARANTINED"}
+                or desktop_traj_tier.upper().startswith("TIER_B")
             )
             outcome_verified = bool(
                 ok

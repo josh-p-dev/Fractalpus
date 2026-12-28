@@ -31,17 +31,17 @@ STOP_PUSH_HOOK_PATH = HOOKS_DIR / "_stop_push_hook.py"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from fractalpus.comms.directory import (
+from fractalpus.comms.directory import (  # noqa: E402
     drain_inbox_for_session_start,
     get_inbox_cursor,
     list_inbox,
     rebind_logical_role,
     register_entry,
 )
-from fractalpus.comms.envelope import CommsEnvelopeV1, make_envelope
-from fractalpus.comms.router import send_comms_message
-from hooks import _stop_push_hook
-from hooks import pre_tool_use_dispatcher as pre_disp
+from fractalpus.comms.envelope import CommsEnvelopeV1, make_envelope  # noqa: E402
+from fractalpus.comms.router import send_comms_message  # noqa: E402
+from hooks import _stop_push_hook  # noqa: E402
+from hooks import pre_tool_use_dispatcher as pre_disp  # noqa: E402
 
 REQUIRED_CURSOR_KEYS = {
     "schema_version",
@@ -351,12 +351,15 @@ def test_http_404_fault_injection_spools_and_subprocess_drains_urgent_only(
         cwd=warm_dir,
     )
 
-    # Real subprocess invocation against the spooled inbox.
+    # Real subprocess invocation against the spooled inbox (Codex envelope carries additionalContext).
     hook_payload = json.dumps(
         {
-            "conversationId": cid,
+            "hook_event_name": "PreToolUse",
+            "codex": True,
+            "session_id": cid,
             "cwd": str(tmp_path),
-            "toolCall": {"name": "read_file", "args": {"Path": "README.md"}},
+            "tool_name": "Read",
+            "tool_input": {"file_path": "README.md"},
         }
     )
     proc1, elapsed1_ms = _run_hook_subprocess(
@@ -429,11 +432,14 @@ def test_in_process_urgent_drain_latency_sub_5ms(
     cid = "cid-inproc-drain-1"
     ops_dir = tmp_path / ".ops"
 
-    # Warm module cache once.
+    # Warm module cache once (Codex envelope carries additionalContext).
     warm_payload = {
-        "conversationId": cid,
+        "hook_event_name": "PreToolUse",
+        "codex": True,
+        "session_id": cid,
         "cwd": str(tmp_path),
-        "toolCall": {"name": "read_file", "args": {"Path": "README.md"}},
+        "tool_name": "Read",
+        "tool_input": {"file_path": "README.md"},
     }
     pre_disp.dispatch_pre_tool_use(warm_payload)
 
@@ -568,15 +574,29 @@ def test_native_handoff_allow_merges_urgent_inbox(
     monkeypatch.setenv("FRACTALPUS_NATIVE_HOOK_BIN", str(shim))
 
     payload = {
-        "conversationId": cid,
+        "hook_event_name": "PreToolUse",
+        "codex": True,
+        "session_id": cid,
         "cwd": str(tmp_path),
-        "toolCall": {"name": "read_file", "args": {"Path": "README.md"}},
+        "tool_name": "Read",
+        "tool_input": {"file_path": "README.md"},
     }
     resp = pre_disp.dispatch_pre_tool_use(payload)
     assert not _is_deny(resp)
     ctx = _extract_additional_context(resp)
     assert "[COMMS-V2-INBOX]" in ctx
     assert "Urgent alert merged into native allow" in ctx
+
+    # Antigravity strict protojson PreToolUse omits non-protojson additionalContext keys.
+    ag_resp = pre_disp.dispatch_pre_tool_use(
+        {
+            "conversationId": cid,
+            "cwd": str(tmp_path),
+            "toolCall": {"name": "read_file", "args": {"Path": "README.md"}},
+        }
+    )
+    assert not _is_deny(ag_resp)
+    assert set(ag_resp.keys()) <= {"decision", "reason", "permissionOverrides", "overwrite"}
 
 
 def test_native_handoff_deny_propagates_immediately(
@@ -903,9 +923,12 @@ def test_end_to_end_cross_lane_triad_http404_hook_drain_rotate_session_start(
     # 2. Real subprocess hooks/pre_tool_use_dispatcher.py drains URGENT mid-session and updates old_cid cursor.
     hook_payload = json.dumps(
         {
-            "conversationId": old_cid,
+            "hook_event_name": "PreToolUse",
+            "codex": True,
+            "session_id": old_cid,
             "cwd": str(tmp_path),
-            "toolCall": {"name": "read_file", "args": {"Path": "README.md"}},
+            "tool_name": "Read",
+            "tool_input": {"file_path": "README.md"},
         }
     )
     proc, _ = _run_hook_subprocess(

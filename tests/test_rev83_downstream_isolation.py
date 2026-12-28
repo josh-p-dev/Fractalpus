@@ -355,7 +355,7 @@ def test_invoke_astra_rejects_skip_and_invalid_effort_and_respects_model_lock(
     )
     monkeypatch.setenv("FRACTALPUS_MODEL_LOCK", "1")
     model_locked, effort_locked = astra._resolve_target_model_and_effort(downstream, policy_root)
-    assert model_locked == "gpt-6.3-astra"
+    assert model_locked == astra.config_loader.resolve_model("peer_sniper", cwd=policy_root)
     assert effort_locked != "max"
     assert effort_locked == (astra.config_loader.load_config(policy_root).get("models") or {}).get("peer_sniper_effort")
     monkeypatch.delenv("FRACTALPUS_MODEL_LOCK", raising=False)

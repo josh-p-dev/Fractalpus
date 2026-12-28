@@ -244,25 +244,22 @@ def test_plan_contract_gate_corrupt_shift_card_fails_closed_to_multi_lane(
     assert plan_contract_gate.REASON_CONTRACT_MISSING in deny["reason"]
 
 
-def test_plan_contract_gate_non_mapping_card_and_envelope_error_fail_closed(
+def test_plan_contract_gate_non_mapping_card_and_unreadable_bytes_fail_closed(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ws = tmp_path
     cid = "44444444-4444-4444-4444-444444444444"
     shifts_dir = ws / ".ops" / "shifts"
     shifts_dir.mkdir(parents=True, exist_ok=True)
-    (shifts_dir / f"{cid}.json").write_text('["not", "a", "mapping"]', encoding="utf-8")
+    card_path = shifts_dir / f"{cid}.json"
+    card_path.write_text('["not", "a", "mapping"]', encoding="utf-8")
 
     payload = {"cwd": str(ws), "conversationId": cid}
     assert plan_contract_gate._resolve_wave_kind(payload, ws) == "multi_lane"
 
-    # Unexpected exception from _load_hook_envelope must also fail closed
-    def _boom():
-        raise RuntimeError("envelope exploded")
-
-    monkeypatch.setattr(plan_contract_gate, "_load_hook_envelope", _boom)
-    assert plan_contract_gate._resolve_wave_kind({"cwd": str(ws)}, ws) == "multi_lane"
+    # Invalid UTF-8 bytes (UnicodeDecodeError on real filesystem read) must also fail closed
+    card_path.write_bytes(b"\xff\xfe\x80\x81")
+    assert plan_contract_gate._resolve_wave_kind(payload, ws) == "multi_lane"
 
 
 # ---------------------------------------------------------------------------
@@ -387,16 +384,17 @@ def test_spooled_filter_malformed_timeout_does_not_disable_spooling(
         encoding="utf-8",
     )
 
+    expected_output = "A" * 30_000
     payload = {
         "cwd": str(tmp_path),
         "toolName": "run_command",
-        "toolResult": {"stdout": "A" * 30_000, "exit_code": 0},
+        "toolResult": {"stdout": expected_output, "exit_code": 0},
     }
     res = spooled_filter.handle_post_tool_use(payload, offline=True)
     assert res is not None
     spools = list((ops_dir / "tool_spools").glob("*.txt"))
     assert len(spools) == 1
-    assert len(spools[0].read_text(encoding="utf-8")) == 30_000
+    assert spools[0].read_text(encoding="utf-8") == expected_output
 
 
 # ---------------------------------------------------------------------------

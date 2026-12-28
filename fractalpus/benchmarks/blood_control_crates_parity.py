@@ -20,8 +20,6 @@ Design rules:
 
 from __future__ import annotations
 
-# wiring-exempt: reason=standalone SW06 paired Python-vs-Blood benchmark CLI invoked via python -m and pytest; CLI wiring deferred outside SW06 disjoint scope expiry=2027-03-31
-
 import argparse
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
@@ -259,7 +257,10 @@ def audit_crate_hazards(crate_dir: Path) -> list[str]:
         if "negative_compile" in path.parts:
             continue
         code = strip_blood_comments(path.read_text(encoding="utf-8", errors="replace"))
-        rel = path.relative_to(NATIVE_ROOT).as_posix()
+        try:
+            rel = path.relative_to(NATIVE_ROOT).as_posix()
+        except ValueError:
+            rel = path.relative_to(crate_dir).as_posix()
         if "std.Unsafe" in code:
             violations.append(f"{rel}: forbidden std.Unsafe reference")
         for token in UNAIDITED_CRYPTO_TOKENS:

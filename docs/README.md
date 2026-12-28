@@ -60,6 +60,7 @@ Welcome to the **Fractalpus** documentation hub. Every document follows the **Ho
 | [`guide/CI-LOCAL-MIRROR.md`](guide/CI-LOCAL-MIRROR.md) | Running local CI mirrors before opening PRs. |
 | [`guide/INCREMENTAL_CI.md`](guide/INCREMENTAL_CI.md) | Incremental CI checks for fast feedback loops. |
 | [`guide/GH-ROADMAPPING-CLI.md`](guide/GH-ROADMAPPING-CLI.md) | GitHub board and roadmapping CLI workflows. |
+| [`BLOODSHOT.md`](BLOODSHOT.md) | Portable Bloodshot 2D/3D film toolchain, `BS001`–`BS018` parity linter, Windows/Linux WGSL vs. MetalRT matrix, and known gaps. |
 
 ---
 

@@ -636,7 +636,13 @@ def build_session2_inherited_context(repo_root: Path) -> str:
     graveyard = ops_dir / "graveyard.jsonl"
     if graveyard.is_file():
         try:
-            for line in graveyard.read_text(encoding="utf-8-sig", errors="replace").splitlines()[-8:]:
+            with graveyard.open("rb") as _gfh:
+                _gsize = graveyard.stat().st_size
+                if _gsize > 16384:
+                    _gfh.seek(_gsize - 16384)
+                    _gfh.readline()
+                _gtext = _gfh.read().decode("utf-8-sig", errors="replace")
+            for line in _gtext.splitlines()[-8:]:
                 line = line.strip()
                 if not line:
                     continue

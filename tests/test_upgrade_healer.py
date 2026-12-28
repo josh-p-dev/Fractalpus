@@ -1163,7 +1163,14 @@ def test_pass2_finding_12_env_parity_classifies_missing_lockfile_as_missing(
     lock_path = ops / "fractalpus.lock.json"
     lock_path.write_text("{}", encoding="utf-8")
 
-    monkeypatch.setattr(env_parity, "_read_json", lambda _p: (None, "missing"))
+    orig_read_text = Path.read_text
+
+    def disappearing_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self.resolve() == lock_path.resolve():
+            raise FileNotFoundError(2, "No such file or directory", str(self))
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", disappearing_read_text)
     chk = env_parity._check_parity_ops_lock_json(repo, {"apply_fix": False})
     assert chk["evidence"]["issue"] == "missing"
 

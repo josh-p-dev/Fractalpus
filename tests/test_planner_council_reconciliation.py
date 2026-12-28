@@ -318,19 +318,212 @@ def test_persistent_contested_fails_closed_without_calling_astra(tmp_path: Path)
     assert "a2_skeptic_not_sealed:CONTESTED" in res.errors
 
 
-def test_invalid_max_rounds_fails_closed(tmp_path: Path) -> None:
+@pytest.mark.parametrize("bad_rounds", [0, 1, -1])
+def test_invalid_max_rounds_fails_closed(tmp_path: Path, bad_rounds: int) -> None:
     engine = PlannerCouncilEngine(repo_root=tmp_path, allow_live_clients=False)
     res = engine.run_council(
         work_id="swc01-bad-rounds",
         repo="josh-p-dev/Fractalpus",
         base_sha=BASE_SHA,
         owned_globs=["fractalpus/planner_council/council.py"],
-        intent="Reject non-positive max_rounds.",
-        max_rounds=0,
+        intent="Reject max_rounds below 2.",
+        max_rounds=bad_rounds,
     )
     assert res.ok is False
     assert res.contract is None
-    assert res.errors == ("invalid_max_rounds:0",)
+    assert res.errors == (f"invalid_max_rounds:{bad_rounds}",)
+
+
+def test_default_max_rounds_converges_on_round_3_after_round_2_critique(tmp_path: Path) -> None:
+    seen_rounds: list[tuple[str, int]] = []
+
+    def fake_llm(seat: str, _sys: str, user_prompt: str) -> dict[str, Any]:
+        payload = json.loads(user_prompt)
+        round_idx = int(payload["round"])
+        seen_rounds.append((seat, round_idx))
+
+        if seat == "a_1":
+            if round_idx == 1:
+                return _concrete_proposal(intent="Round 1 initial proposal.")
+            if round_idx == 2:
+                assert payload.get("reconciled_proposal") is True
+                assert "missing rollback" in payload["a2_feedback"]["critique"]
+                return _concrete_proposal(intent="Round 2 proposal adding rollback.")
+            assert payload.get("reconciled_proposal") is True
+            assert "missing atomic rename" in payload["a2_feedback"]["critique"]
+            final = _concrete_proposal(intent="Round 3 converged proposal with rollback and atomic rename.")
+            final["invariants"] = [
+                "Zero network calls in hook verification path.",
+                "Rollback cleanly on failure.",
+                "Use atomic rename when persisting contract.",
+            ]
+            return final
+
+        if round_idx == 1:
+            return {
+                **_concrete_proposal(),
+                "verdict": "CONTESTED",
+                "critique": "P0 gap: missing rollback path on write failure.",
+            }
+        if round_idx == 2:
+            return {
+                **_concrete_proposal(),
+                "verdict": "CONTESTED",
+                "critique": "P0 gap: missing atomic rename guarantee.",
+            }
+        return {
+            **payload["a1_proposal"],
+            "verdict": "SEALED",
+            "critique": "All Round 1 and Round 2 objections resolved in Round 3.",
+        }
+
+    engine = PlannerCouncilEngine(
+        repo_root=tmp_path,
+        llm_runner=fake_llm,
+        allow_live_clients=False,
+    )
+    out_path = tmp_path / ".ops" / "plan_contracts" / "converge-r3.json"
+    res = engine.run_council(
+        work_id="converge-r3",
+        repo="josh-p-dev/Fractalpus",
+        base_sha=BASE_SHA,
+        owned_globs=["fractalpus/planner_council/council.py"],
+        intent="Converge on Round 3 by default.",
+        output_path=out_path,
+    )
+
+    assert res.ok is True
+    assert res.rounds == 3
+    assert seen_rounds == [("a_1", 1), ("a_2", 1), ("a_1", 2), ("a_2", 2), ("a_1", 3), ("a_2", 3)]
+    assert res.contract is not None
+    assert "Round 3 converged proposal" in res.contract.intent
+
+
+@pytest.mark.parametrize("configured_rounds", [2, 3, 4])
+def test_configurable_max_rounds_runs_up_to_limit(tmp_path: Path, configured_rounds: int) -> None:
+    seen_rounds: list[tuple[str, int]] = []
+
+    def fake_llm(seat: str, _sys: str, user_prompt: str) -> dict[str, Any]:
+        payload = json.loads(user_prompt)
+        round_idx = int(payload["round"])
+        seen_rounds.append((seat, round_idx))
+        if seat == "a_1":
+            return _concrete_proposal(intent=f"Proposal round {round_idx}.")
+        return {
+            **_concrete_proposal(intent=f"Contested round {round_idx}."),
+            "verdict": "CONTESTED",
+            "critique": f"Still contested in round {round_idx}.",
+        }
+
+    res = PlannerCouncilEngine(
+        repo_root=tmp_path,
+        llm_runner=fake_llm,
+        allow_live_clients=False,
+    ).run_council(
+        work_id=f"cfg-rounds-{configured_rounds}",
+        repo="josh-p-dev/Fractalpus",
+        base_sha=BASE_SHA,
+        owned_globs=["fractalpus/planner_council/council.py"],
+        intent="Respect configured max_rounds.",
+        max_rounds=configured_rounds,
+    )
+
+    assert res.ok is False
+    assert res.rounds == configured_rounds
+    assert max(r for _, r in seen_rounds) == configured_rounds
+    assert "a2_skeptic_not_sealed:CONTESTED" in res.errors
+
+
+def test_cli_seal_max_rounds_default_and_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import argparse
+
+    from fractalpus.commands import planner_council_cmd
+    from fractalpus.planner_council.council import CouncilRunResult
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd")
+    planner_council_cmd.register_parser(sub)
+
+    ns_default = parser.parse_args(
+        [
+            "plan-council",
+            "seal",
+            "--work-id",
+            "cli-r-default",
+            "--repo",
+            "josh-p-dev/Fractalpus",
+            "--base-sha",
+            BASE_SHA,
+            "--owned-glob",
+            "fractalpus/planner_council/council.py",
+            "--intent",
+            "Check default max-rounds.",
+        ]
+    )
+    assert ns_default.max_rounds == 3
+
+    ns_custom = parser.parse_args(
+        [
+            "plan-council",
+            "seal",
+            "--work-id",
+            "cli-r-4",
+            "--repo",
+            "josh-p-dev/Fractalpus",
+            "--base-sha",
+            BASE_SHA,
+            "--owned-glob",
+            "fractalpus/planner_council/council.py",
+            "--intent",
+            "Check custom max-rounds.",
+            "--max-rounds",
+            "4",
+        ]
+    )
+    assert ns_custom.max_rounds == 4
+
+    observed_max_rounds: list[int] = []
+
+    def _spy_run_council(self: PlannerCouncilEngine, **kwargs: Any) -> CouncilRunResult:
+        observed_max_rounds.append(int(kwargs["max_rounds"]))
+        return CouncilRunResult(ok=False, contract=None, rounds=0, errors=("spy_stop",))
+
+    monkeypatch.setattr(PlannerCouncilEngine, "run_council", _spy_run_council)
+
+    ns_custom.repo_root = str(tmp_path)
+    rc_custom = planner_council_cmd.cmd_plan_council(ns_custom)
+    assert rc_custom == 1
+    assert observed_max_rounds == [4]
+    capsys.readouterr()
+
+    ns_bad = parser.parse_args(
+        [
+            "plan-council",
+            "seal",
+            "--work-id",
+            "cli-r-1",
+            "--repo",
+            "josh-p-dev/Fractalpus",
+            "--base-sha",
+            BASE_SHA,
+            "--owned-glob",
+            "fractalpus/planner_council/council.py",
+            "--intent",
+            "Reject max-rounds < 2.",
+            "--max-rounds",
+            "1",
+        ]
+    )
+    ns_bad.repo_root = str(tmp_path)
+    rc_bad = planner_council_cmd.cmd_plan_council(ns_bad)
+    assert rc_bad == 2
+    err_payload = json.loads(capsys.readouterr().out)
+    assert err_payload["ok"] is False
+    assert err_payload["error"] == "invalid_max_rounds:1"
 
 
 def test_a2_placeholder_critique_and_empty_override_fail_closed(tmp_path: Path) -> None:

@@ -424,12 +424,12 @@ class PlannerCouncilEngine:
         expiry_hours: float = 72.0,
         output_path: str | Path | None = None,
         now_utc: datetime | None = None,
-        max_rounds: int = 2,
+        max_rounds: int = 3,
     ) -> CouncilRunResult:
         """Execute bounded a_1 -> a_2 reconciliation (+ Astra when triggered) and seal PlanContractV1."""
         norm_globs = sorted({normalize_repo_path(g) for g in owned_globs})
         needs_cf = requires_cross_family_redteam(norm_globs)
-        if max_rounds < 1:
+        if max_rounds < 2:
             return CouncilRunResult(
                 ok=False,
                 contract=None,

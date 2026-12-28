@@ -396,6 +396,40 @@ def test_plugin_check_only_honors_create_skills_key(tmp_path: Path) -> None:
     assert "skills" not in json.loads(plugin_path.read_text(encoding="utf-8"))
 
 
+def test_directory_target_fails_fast_without_deadlock(tmp_path: Path) -> None:
+    repo = _make_synthetic_repo(tmp_path, skills=("alpha",))
+    report = verify_skills_sync_drift(repo, plugin_path=repo)
+    assert report.ok is False
+    assert any("directory" in err.lower() for err in report.errors)
+
+
+def test_preflight_prevents_partial_publication_on_bad_plugin(tmp_path: Path) -> None:
+    repo = _make_synthetic_repo(tmp_path, skills=("alpha", "beta"))
+    agents_path = repo / "rules" / "AGENTS.md"
+    plugin_path = repo / "plugin.json"
+    agents_before = agents_path.read_bytes()
+    plugin_path.write_text("{corrupt json", encoding="utf-8")
+
+    report = sync_skills_surface(repo)
+    assert report.ok is False
+    assert report.errors
+    assert agents_path.read_bytes() == agents_before
+
+
+def test_bundled_command_identity_independent_of_include_local_ops(
+    tmp_path: Path,
+) -> None:
+    repo = _make_synthetic_repo(tmp_path, skills=("alpha",))
+    # Divergent frontmatter name on a bundled skill must keep directory name.
+    (repo / "skills" / "alpha" / "SKILL.md").write_text(
+        "---\nname: alias\n---\n\n# alpha\n", encoding="utf-8"
+    )
+    without_local = discover_slash_commands(repo, include_local_ops=False)
+    with_local = discover_slash_commands(repo, include_local_ops=True)
+    assert without_local == ["/alpha"]
+    assert with_local == ["/alpha"]
+
+
 def test_check_mode_and_default_apply_agree_and_missing_repo_fails(
     tmp_path: Path,
 ) -> None:

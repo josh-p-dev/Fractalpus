@@ -31,7 +31,7 @@ END_MARKER = "<!-- FRACTALPUS:AUTOGEN:SLASH_COMMANDS:END -->"
 _SLASH_COMMAND_ENTRY_RE = re.compile(r"`(/[^`\s]+)`")
 _VALID_COMMAND_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _PATH_LOCKS_GUARD = threading.Lock()
-_PATH_LOCKS: dict[str, threading.Lock] = {}
+_PATH_LOCKS: dict[str, threading.RLock] = {}
 
 __all__ = [
     "SCHEMA_VERSION",
@@ -106,12 +106,12 @@ class SkillSyncDriftReport:
         }
 
 
-def _lock_for_path(path: Path) -> threading.Lock:
+def _lock_for_path(path: Path) -> threading.RLock:
     key = str(path.resolve())
     with _PATH_LOCKS_GUARD:
         lock = _PATH_LOCKS.get(key)
         if lock is None:
-            lock = threading.Lock()
+            lock = threading.RLock()
             _PATH_LOCKS[key] = lock
         return lock
 
@@ -244,9 +244,9 @@ def _discover_skills_with_diagnostics(
         else:
             frontmatter_name = None
 
-        # Match scripts/sync_living_docs.py for bundled skills by using the
-        # canonical skill directory name when include_local_ops is False.
-        if scope == "bundled" and not include_local_ops:
+        # Match scripts/sync_living_docs.py: bundled repo skills always keep their
+        # canonical directory name independently of include_local_ops.
+        if scope == "repo":
             skill_name = skill_path.parent.name.strip()
         elif frontmatter_name is not None:
             skill_name = frontmatter_name
@@ -767,6 +767,64 @@ def sync_skills_surface(
             resolved_plugin = default_plugin if default_plugin.is_file() else None
         else:
             resolved_plugin = Path(plugin_path)
+
+        # Reject non-file targets (including repo-root aliases / directories)
+        # before acquiring target locks or attempting any writes.
+        target_errors: list[str] = []
+        for agent_target in resolved_agents:
+            if agent_target.is_dir():
+                target_errors.append(f"{agent_target}: target path is a directory, not a file")
+        if resolved_plugin is not None and resolved_plugin.is_dir():
+            target_errors.append(f"{resolved_plugin}: target path is a directory, not a file")
+        if target_errors:
+            return SkillSyncDriftReport(
+                schema_version=SCHEMA_VERSION,
+                repo_root=str(root),
+                ok=False,
+                drifted=False,
+                check_only=check_only,
+                discovered_skills=tuple(bare_skills),
+                discovered_commands=tuple(slash_commands),
+                results=(),
+                errors=tuple(target_errors),
+                diagnostics=tuple(diagnostics),
+            )
+
+        # Preflight all targets before mutating any file so a broken sibling
+        # target cannot cause partial publication.
+        if not check_only:
+            preflight_results: list[SkillSyncResult] = []
+            preflight_errors: list[str] = []
+            for agent_target in resolved_agents:
+                pre = sync_agents_slash_commands(
+                    agent_target, slash_commands, check_only=True
+                )
+                preflight_results.append(pre)
+                if not pre.ok and not pre.changed and pre.error:
+                    preflight_errors.append(f"{pre.target_path}: {pre.error}")
+            if resolved_plugin is not None:
+                pre = sync_plugin_manifest(
+                    resolved_plugin,
+                    bare_skills,
+                    check_only=True,
+                    create_skills_key=create_skills_key,
+                )
+                preflight_results.append(pre)
+                if not pre.ok and not pre.changed and pre.error:
+                    preflight_errors.append(f"{pre.target_path}: {pre.error}")
+            if preflight_errors:
+                return SkillSyncDriftReport(
+                    schema_version=SCHEMA_VERSION,
+                    repo_root=str(root),
+                    ok=False,
+                    drifted=False,
+                    check_only=check_only,
+                    discovered_skills=tuple(bare_skills),
+                    discovered_commands=tuple(slash_commands),
+                    results=tuple(preflight_results),
+                    errors=tuple(preflight_errors),
+                    diagnostics=tuple(diagnostics),
+                )
 
         results: list[SkillSyncResult] = []
         errors: list[str] = []

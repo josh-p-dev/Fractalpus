@@ -539,3 +539,27 @@ def test_oversized_json_integer_is_isolated_fail_open(tmp_path: Path) -> None:
     assert summary.total_events == 1
     assert summary.malformed_line_count == 1
     assert set(summary.by_capability) == {"alpha"}
+
+
+def test_outcome_improved_correlates_with_consumed_source_and_ignores_attempted(
+    tmp_path: Path,
+) -> None:
+    path = _ledger_path(tmp_path)
+    ledger = SkillsMeshTelemetryLedger(path=path)
+
+    # Same trace: A->T and B->T delivered, B->T explicitly consumed, then T improved.
+    ledger.record_handoff("A", "T", stage="delivered", trace_id="t-corr")
+    ledger.record_handoff("B", "T", stage="delivered", trace_id="t-corr")
+    ledger.record_stage_transition("T", "consumed", source_capability="B", trace_id="t-corr")
+    ledger.record_stage_transition("T", "outcome_improved", trace_id="t-corr")
+
+    # Attempted (undelivered) handoff must NOT be credited as consumed.
+    ledger.record_handoff("U", "V", stage="attempted", trace_id="t-undeliv")
+    ledger.record_stage_transition("V", "consumed", source_capability="U", trace_id="t-undeliv")
+
+    summary = ledger.summarize()
+    assert summary.handoff_conversions["A->T"]["consumed"] == 0
+    assert summary.handoff_conversions["A->T"]["outcome_improved"] == 0
+    assert summary.handoff_conversions["B->T"]["consumed"] == 1
+    assert summary.handoff_conversions["B->T"]["outcome_improved"] == 1
+    assert summary.handoff_conversions["U->V"]["consumed"] == 0

@@ -15,7 +15,6 @@ import json
 import os
 import threading
 import uuid
-from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -496,8 +495,8 @@ class SkillsMeshTelemetryLedger:
 
         cap_accum: dict[str, dict[str, Any]] = {}
         handoff_edges: dict[str, dict[str, Any]] = {}
-        pending_by_trace: dict[tuple[str, str, str], deque[str]] = {}
-        pending_no_trace: dict[tuple[str, str], deque[str]] = {}
+        # Each record: {"edge": str, "trace_id": str | None, "state": "delivered"|"consumed"|"outcome_improved"}
+        handoff_records: list[dict[str, Any]] = []
 
         def _resolve_model_label(model_counts: Mapping[str, int]) -> str:
             if not model_counts:
@@ -518,24 +517,34 @@ class SkillsMeshTelemetryLedger:
                 }
             return edge_key
 
-        def _pop_and_credit(
-            q: deque[str] | None,
-            stage: str,
+        def _advance_record(
             *,
-            only_edge: str | None = None,
+            target_cap: str,
+            stage: str,
+            trace_id: str | None,
+            only_edge: str | None,
         ) -> bool:
-            if not q or stage not in ("consumed", "outcome_improved"):
+            if stage not in ("consumed", "outcome_improved"):
                 return False
-            if only_edge is None:
-                edge_key = q.popleft()
-                handoff_edges[edge_key][stage] += 1
-                return True
-            try:
-                q.remove(only_edge)
-            except ValueError:
-                return False
-            handoff_edges[only_edge][stage] += 1
-            return True
+            # Prefer advancing an already-consumed record for outcome_improved
+            # so outcome credit stays correlated with the consumed source edge.
+            eligible_states = (
+                ("consumed", "delivered") if stage == "outcome_improved" else ("delivered",)
+            )
+            for want_state in eligible_states:
+                for rec in handoff_records:
+                    if rec["state"] != want_state:
+                        continue
+                    if rec["target"] != target_cap:
+                        continue
+                    if rec["trace_id"] != trace_id:
+                        continue
+                    if only_edge is not None and rec["edge"] != only_edge:
+                        continue
+                    rec["state"] = stage
+                    handoff_edges[rec["edge"]][stage] += 1
+                    return True
+            return False
 
         for event in events:
             stage_counts[event.stage] += 1
@@ -573,26 +582,22 @@ class SkillsMeshTelemetryLedger:
             ):
                 edge_key = _ensure_edge(event.source_capability, event.target_capability)
                 handoff_edges[edge_key]["handed_off"] += 1
-                for pending_stage in ("consumed", "outcome_improved"):
-                    if event.trace_id is not None:
-                        pending_by_trace.setdefault(
-                            (event.trace_id, event.target_capability, pending_stage),
-                            deque(),
-                        ).append(edge_key)
-                    else:
-                        pending_no_trace.setdefault(
-                            (event.target_capability, pending_stage),
-                            deque(),
-                        ).append(edge_key)
-                if event.stage in ("consumed", "outcome_improved"):
-                    q = (
-                        pending_by_trace.get(
-                            (event.trace_id, event.target_capability, event.stage)
-                        )
-                        if event.trace_id is not None
-                        else pending_no_trace.get((event.target_capability, event.stage))
+                if event.stage in ("delivered", "consumed", "outcome_improved"):
+                    handoff_records.append(
+                        {
+                            "edge": edge_key,
+                            "target": event.target_capability,
+                            "trace_id": event.trace_id,
+                            "state": "delivered",
+                        }
                     )
-                    _pop_and_credit(q, event.stage, only_edge=edge_key)
+                    if event.stage in ("consumed", "outcome_improved"):
+                        _advance_record(
+                            target_cap=event.target_capability,
+                            stage=event.stage,
+                            trace_id=event.trace_id,
+                            only_edge=edge_key,
+                        )
             elif (
                 event.event_kind in ("stage_transition", "dispatch")
                 and event.stage in ("consumed", "outcome_improved")
@@ -607,12 +612,12 @@ class SkillsMeshTelemetryLedger:
                     if event.source_capability is not None
                     else None
                 )
-                q = (
-                    pending_by_trace.get((event.trace_id, target_cap, event.stage))
-                    if event.trace_id is not None
-                    else pending_no_trace.get((target_cap, event.stage))
+                _advance_record(
+                    target_cap=target_cap,
+                    stage=event.stage,
+                    trace_id=event.trace_id,
+                    only_edge=only_edge,
                 )
-                _pop_and_credit(q, event.stage, only_edge=only_edge)
 
         by_capability: dict[str, dict[str, Any]] = {}
         for capability in sorted(cap_accum):

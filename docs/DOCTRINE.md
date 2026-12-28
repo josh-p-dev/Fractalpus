@@ -10,6 +10,26 @@
 - **Models:** S1 `jev-1.16.0` | S2 `deepseek/deepseek-v4.1-flash-1214:floor`
 - **Temporal Constitution:** `TemporalConstitutionV2` (Layer 1: 16 timeless axioms | Layer 2: 4 replaceable substrate bindings)
 
+## Core SmartScripts Mantra
+
+```text
+Friction is a gift.
+Hone autonomic reflex.
+Improve through the work.
+
+Channel the water.
+Up hill is the only way.
+Physics, not wishes.
+
+Signal-to-noisemaxx.
+Snoop does not roll his own joints.
+There's a guy for that.
+
+Go deep, go wide. Do.
+Reduce, Reuse, Recycle.
+Take the wheel and drive.
+```
+
 ## Layer 1 — Timeless Axioms (`TemporalConstitutionV2`)
 
 Layer 1 captures founder-anchored `end_ux_invariant` goals free of hardcoded model slugs, latency numbers, context-window sizes, or tool/engine names.

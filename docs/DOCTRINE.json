@@ -18,6 +18,35 @@
     "s2_model": "deepseek/deepseek-v4.1-flash-1214:floor"
   },
   "temporal_constitution_version": "TemporalConstitutionV2",
+  "core_mantra": {
+    "schema_version": "CoreMantraV1",
+    "title": "Core SmartScripts Mantra",
+    "authority": "founder_anchored",
+    "status": "active",
+    "stanzas": [
+      [
+        "Friction is a gift.",
+        "Hone autonomic reflex.",
+        "Improve through the work."
+      ],
+      [
+        "Channel the water.",
+        "Up hill is the only way.",
+        "Physics, not wishes."
+      ],
+      [
+        "Signal-to-noisemaxx.",
+        "Snoop does not roll his own joints.",
+        "There's a guy for that."
+      ],
+      [
+        "Go deep, go wide. Do.",
+        "Reduce, Reuse, Recycle.",
+        "Take the wheel and drive."
+      ]
+    ],
+    "verbatim": "Friction is a gift.\nHone autonomic reflex.\nImprove through the work.\n\nChannel the water.\nUp hill is the only way.\nPhysics, not wishes.\n\nSignal-to-noisemaxx.\nSnoop does not roll his own joints.\nThere's a guy for that.\n\nGo deep, go wide. Do.\nReduce, Reuse, Recycle.\nTake the wheel and drive."
+  },
   "axioms": [
     {
       "schema_version": "ConstitutionalAxiomV2",

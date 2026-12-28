@@ -144,3 +144,44 @@ def test_doctrine_md_matches_doctrine_json() -> None:
         assert item["doctrine_id"] in md_text, f"Missing {item['doctrine_id']} in DOCTRINE.md"
         assert item["title"] in md_text, f"Missing title for {item['doctrine_id']} in DOCTRINE.md"
         assert item["audit_question"] in md_text, f"Missing audit_question for {item['doctrine_id']} in DOCTRINE.md"
+
+
+def test_core_mantra_verbatim_sync() -> None:
+    expected_stanzas = [
+        [
+            "Friction is a gift.",
+            "Hone autonomic reflex.",
+            "Improve through the work.",
+        ],
+        [
+            "Channel the water.",
+            "Up hill is the only way.",
+            "Physics, not wishes.",
+        ],
+        [
+            "Signal-to-noisemaxx.",
+            "Snoop does not roll his own joints.",
+            "There's a guy for that.",
+        ],
+        [
+            "Go deep, go wide. Do.",
+            "Reduce, Reuse, Recycle.",
+            "Take the wheel and drive.",
+        ],
+    ]
+    expected_verbatim = "\n\n".join("\n".join(stanza) for stanza in expected_stanzas)
+
+    data = _load_doctrine()
+    assert "core_mantra" in data, "Missing core_mantra in DOCTRINE.json"
+    mantra = data["core_mantra"]
+    assert mantra["schema_version"] == "CoreMantraV1"
+    assert mantra["authority"] == "founder_anchored"
+    assert mantra["status"] == "active"
+    assert mantra["stanzas"] == expected_stanzas
+    assert len(mantra["stanzas"]) == 4
+    assert sum(len(s) for s in mantra["stanzas"]) == 12
+    assert mantra["verbatim"] == expected_verbatim
+
+    md_text = DOCTRINE_MD.read_text(encoding="utf-8").replace("\r\n", "\n")
+    assert mantra["title"] in md_text
+    assert expected_verbatim in md_text

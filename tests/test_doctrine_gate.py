@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.doctrine.gate import (
+    ALIGNMENT_VERDICTS,
     DoctrineExplorationTools,
     evaluate_plan_or_diff_against_doctrine,
     load_active_doctrine,
@@ -417,7 +418,7 @@ def test_live_ask_s1_pack_signature_and_real_call_id(tmp_path: Path, monkeypatch
     q = first["questions"][0]
     assert q["id"] == "doctrine_verdict"
     assert q["type"] == "choice"
-    assert set(q["criteria"].keys()) == {"ALIGNED", "VIOLATION", "ESCALATE"}
+    assert set(q["criteria"].keys()) == set(ALIGNMENT_VERDICTS)
     assert first["caller_scope"] == "fractalpus.doctrine.gate"
 
 

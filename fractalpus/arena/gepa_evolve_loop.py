@@ -35,6 +35,7 @@ from fractalpus.arena.frontier_tasks import (
     get_axis_names,
 )
 from fractalpus.arena.pareto_archive import (
+    DuplicateContentError,
     ParetoArchive,
     ParetoArchiveNode,
     ParetoMetrics,
@@ -389,6 +390,8 @@ class GepaEvolveConfig:
     initial_text: str = ""
     candidate_after_texts: tuple[str, ...] = ()
     candidate_target_paths: tuple[str, ...] = ()
+    retry_patch_hashes: frozenset[str] = frozenset()
+    retry_content_keys: frozenset[tuple[str, str]] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -505,7 +508,45 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
     negative_ledger_path = work_dir / "negative_ledger.jsonl"
     receipt_ledger_path = work_dir / "jev_receipts.jsonl"
 
+    eval_provenance = "real" if config.evaluator is not None else "synthetic"
+
+    def _node_eval_provenance(node: ParetoArchiveNode) -> str:
+        prov = str(node.metadata.get("eval_provenance", "")).strip()
+        return prov if prov else "synthetic"
+
+    retry_patch_hashes: set[str] = set(config.retry_patch_hashes)
+    retry_content_keys: set[tuple[str, str]] = set(config.retry_content_keys)
+
+    def _is_retry_exempt(t_path: str, p_sha: str) -> bool:
+        if not p_sha:
+            return False
+        return (t_path, p_sha) in retry_content_keys or p_sha in retry_patch_hashes
+
+    def _consume_retry_exemption(t_path: str, p_sha: str) -> None:
+        retry_content_keys.discard((t_path, p_sha))
+        retry_patch_hashes.discard(p_sha)
+
+    def _build_existing_archive_content_keys(
+        nodes: Sequence[ParetoArchiveNode],
+    ) -> dict[tuple[str, str, str, str], str]:
+        return {
+            (
+                node.artifact_kind,
+                node.target_path,
+                node.patch_sha256,
+                _node_eval_provenance(node),
+            ): node.candidate_id
+            for node in nodes
+            if node.patch_sha256
+            and not _is_retry_exempt(node.target_path, node.patch_sha256)
+        }
+
     archive = ParetoArchive(work_dir, max_archive_size=config.max_archive_size)
+    existing_nodes = archive.nodes()
+    existing_archive_hashes: dict[str, str] = {
+        node.candidate_id: node.patch_sha256 for node in existing_nodes
+    }
+    existing_archive_content_keys = _build_existing_archive_content_keys(existing_nodes)
     rejected_hashes = load_rejected_patch_hashes(negative_ledger_path)
 
     baseline_receipt = (
@@ -576,9 +617,12 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
         def _make_outcome(
             verdict_str: str, *, evaluated: bool, e_value: float | None = None,
             metrics_dict: dict[str, Any] | None = None,
+            candidate_id: str | None = None,
         ) -> GenerationOutcome:
             return GenerationOutcome(
-                generation=gen, candidate_id=proposal.proposal_id, parent_id=parent_id,
+                generation=gen,
+                candidate_id=proposal.proposal_id if candidate_id is None else candidate_id,
+                parent_id=parent_id,
                 target_path=proposal.target_path, artifact_kind=proposal.artifact_kind,
                 patch_sha256=proposal.patch_sha256, verdict=verdict_str, evaluated=evaluated,
                 e_value=e_value, jev_evidence_class=refl.evidence_class, jev_call_id=refl.call_id,
@@ -603,6 +647,47 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
             outcomes.append(_make_outcome("DUPLICATE_SKIPPED", evaluated=False))
             continue
 
+        def _resolve_candidate_id(
+            cand_id: str,
+            patch_sha256: str,
+            content_key: tuple[str, str, str, str],
+            generation_idx: int,
+        ) -> tuple[str | None, str]:
+            """Return (resolved_id, skip_id). resolved_id is None if duplicate."""
+            if patch_sha256 and content_key in existing_archive_content_keys:
+                return None, existing_archive_content_keys[content_key]
+            if cand_id in existing_archive_hashes:
+                disambiguated = f"{cand_id}-g{generation_idx}-{patch_sha256[:8]}"
+                suffix_idx = 1
+                while disambiguated in existing_archive_hashes:
+                    disambiguated = f"{cand_id}-g{generation_idx}-{patch_sha256[:8]}-{suffix_idx}"
+                    suffix_idx += 1
+                return disambiguated, ""
+            return cand_id, ""
+
+        content_key = (
+            proposal.artifact_kind,
+            proposal.target_path,
+            proposal.patch_sha256,
+            eval_provenance,
+        )
+        effective_candidate_id, dup_id = _resolve_candidate_id(
+            proposal.proposal_id,
+            proposal.patch_sha256,
+            content_key,
+            gen,
+        )
+        if effective_candidate_id is None:
+            duplicate_skipped_count += 1
+            outcomes.append(
+                _make_outcome(
+                    "ARCHIVE_DUPLICATE_SKIP",
+                    evaluated=False,
+                    candidate_id=dup_id,
+                )
+            )
+            continue
+
         cand_receipt = evaluate_candidate_on_holdout(
             proposal, generation=gen, base_receipt=baseline_receipt,
             evaluator=config.evaluator, repo_root=repo_root,
@@ -612,38 +697,166 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
         raw_e_value = comparison.get("e_value")
         e_value = None if raw_e_value is None else float(raw_e_value)
         pareto_metrics = receipt_to_pareto_metrics(cand_receipt, char_budget_delta=proposal.char_budget_delta)
-        node_meta = {"e_value": e_value, "verdict": verdict, "receipt_sha256": cand_receipt.receipt_sha256}
+        node_meta = {
+            "e_value": e_value,
+            "verdict": verdict,
+            "receipt_sha256": cand_receipt.receipt_sha256,
+            "eval_provenance": eval_provenance,
+        }
+
+        if verdict == "AUTO_REVERT":
+            node_status = "auto_reverted"
+        elif verdict == "PROMOTE":
+            node_status = "promoted"
+        else:
+            node_status = "archived_frontier"
+
+        inserted = False
+        duplicate_existing_id: str | None = None
+        while not inserted:
+            # Refresh archive content keys right before add_node so concurrent
+            # writers proposing identical content under a different ID are caught.
+            refreshed_pre = archive.nodes()
+            existing_archive_hashes = {
+                node.candidate_id: node.patch_sha256 for node in refreshed_pre
+            }
+            existing_archive_content_keys = _build_existing_archive_content_keys(
+                refreshed_pre
+            )
+            resolved_pre_id, dup_pre_id = _resolve_candidate_id(
+                proposal.proposal_id,
+                proposal.patch_sha256,
+                content_key,
+                gen,
+            )
+            if resolved_pre_id is None:
+                duplicate_existing_id = dup_pre_id
+                break
+            effective_candidate_id = resolved_pre_id
+            try:
+                archive.add_node(
+                    candidate_id=effective_candidate_id, parent_id=parent_id, artifact_kind=proposal.artifact_kind,
+                    target_path=proposal.target_path, patch_sha256=proposal.patch_sha256, metrics=pareto_metrics,
+                    status=node_status, jev_call_id=refl.call_id, rationale=proposal.rationale,
+                    generation=gen, metadata=node_meta, dedup_content_key=content_key,
+                )
+                inserted = True
+            except DuplicateContentError as exc:
+                duplicate_existing_id = exc.existing_candidate_id or effective_candidate_id
+                break
+            except ValueError as exc:
+                if "Duplicate candidate_id in archive" not in str(exc):
+                    raise
+                refreshed_nodes = archive.nodes()
+                existing_archive_hashes = {
+                    node.candidate_id: node.patch_sha256 for node in refreshed_nodes
+                }
+                existing_archive_content_keys = _build_existing_archive_content_keys(
+                    refreshed_nodes
+                )
+                resolved_id, dup_id = _resolve_candidate_id(
+                    proposal.proposal_id,
+                    proposal.patch_sha256,
+                    content_key,
+                    gen,
+                )
+                if resolved_id is None:
+                    duplicate_existing_id = dup_id
+                    break
+                effective_candidate_id = resolved_id
+
+        if not inserted:
+            dup_cand_id = duplicate_existing_id or effective_candidate_id
+            if verdict == "AUTO_REVERT":
+                # Never erase critical regression evidence when a concurrent writer
+                # inserted the same content while we were evaluating.
+                _consume_retry_exemption(proposal.target_path, proposal.patch_sha256)
+                auto_reverted_count += 1
+                record_negative_ledger_entry(
+                    negative_ledger_path, patch_sha256=proposal.patch_sha256, target_path=proposal.target_path,
+                    reason=f"AUTO_REVERT e_value={e_value} regressions={comparison.get('critical_regressions', [])}",
+                    verdict=verdict, e_value=e_value, candidate_id=dup_cand_id,
+                    metadata={"generation": gen, "axis_deltas": comparison.get("axis_deltas", {}), "receipt_sha256": cand_receipt.receipt_sha256},
+                )
+                rejected_hashes.add(proposal.patch_sha256)
+                failed_diagnostics.append({
+                    "generation": gen, "candidate_id": dup_cand_id, "target_path": proposal.target_path,
+                    "verdict": verdict, "e_value": e_value,
+                    "critical_regressions": comparison.get("critical_regressions", []),
+                    "axis_deltas": comparison.get("axis_deltas", {}),
+                })
+                outcomes.append(
+                    _make_outcome(
+                        verdict,
+                        evaluated=True,
+                        e_value=e_value,
+                        metrics_dict=pareto_metrics.to_dict(),
+                        candidate_id=dup_cand_id,
+                    )
+                )
+            elif _is_retry_exempt(proposal.target_path, proposal.patch_sha256):
+                # Previously deferred (e.g. transient judge timeout): allow a SINGLE
+                # re-adjudication downstream, then consume the exemption so identical
+                # proposals in subsequent generations of this run are skipped as dupes.
+                _consume_retry_exemption(proposal.target_path, proposal.patch_sha256)
+                if proposal.patch_sha256:
+                    existing_archive_content_keys[content_key] = dup_cand_id
+                if verdict == "PROMOTE":
+                    promoted_count += 1
+                    baseline_receipt = cand_receipt
+                outcomes.append(
+                    _make_outcome(
+                        verdict,
+                        evaluated=True,
+                        e_value=e_value,
+                        metrics_dict=pareto_metrics.to_dict(),
+                        candidate_id=dup_cand_id,
+                    )
+                )
+            else:
+                duplicate_skipped_count += 1
+                outcomes.append(
+                    _make_outcome(
+                        "ARCHIVE_DUPLICATE_SKIP",
+                        evaluated=False,
+                        candidate_id=dup_cand_id,
+                    )
+                )
+            continue
+
+        _consume_retry_exemption(proposal.target_path, proposal.patch_sha256)
+        existing_archive_hashes[effective_candidate_id] = proposal.patch_sha256
+        if proposal.patch_sha256:
+            existing_archive_content_keys[content_key] = effective_candidate_id
 
         if verdict == "AUTO_REVERT":
             auto_reverted_count += 1
             record_negative_ledger_entry(
                 negative_ledger_path, patch_sha256=proposal.patch_sha256, target_path=proposal.target_path,
                 reason=f"AUTO_REVERT e_value={e_value} regressions={comparison.get('critical_regressions', [])}",
-                verdict=verdict, e_value=e_value, candidate_id=proposal.proposal_id,
+                verdict=verdict, e_value=e_value, candidate_id=effective_candidate_id,
                 metadata={"generation": gen, "axis_deltas": comparison.get("axis_deltas", {}), "receipt_sha256": cand_receipt.receipt_sha256},
             )
             rejected_hashes.add(proposal.patch_sha256)
             failed_diagnostics.append({
-                "generation": gen, "candidate_id": proposal.proposal_id, "target_path": proposal.target_path,
+                "generation": gen, "candidate_id": effective_candidate_id, "target_path": proposal.target_path,
                 "verdict": verdict, "e_value": e_value,
                 "critical_regressions": comparison.get("critical_regressions", []),
                 "axis_deltas": comparison.get("axis_deltas", {}),
             })
-            node_status = "auto_reverted"
         elif verdict == "PROMOTE":
             promoted_count += 1
             baseline_receipt = cand_receipt
-            node_status = "promoted"
-        else:
-            node_status = "archived_frontier"
 
-        archive.add_node(
-            candidate_id=proposal.proposal_id, parent_id=parent_id, artifact_kind=proposal.artifact_kind,
-            target_path=proposal.target_path, patch_sha256=proposal.patch_sha256, metrics=pareto_metrics,
-            status=node_status, jev_call_id=refl.call_id, rationale=proposal.rationale,
-            generation=gen, metadata=node_meta,
+        outcomes.append(
+            _make_outcome(
+                verdict,
+                evaluated=True,
+                e_value=e_value,
+                metrics_dict=pareto_metrics.to_dict(),
+                candidate_id=effective_candidate_id,
+            )
         )
-        outcomes.append(_make_outcome(verdict, evaluated=True, e_value=e_value, metrics_dict=pareto_metrics.to_dict()))
 
     if config.dominated_ttl_seconds is not None:
         archive.prune_stale_dominated(

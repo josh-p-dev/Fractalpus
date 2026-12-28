@@ -73,6 +73,25 @@ def defer_day0_awakening() -> Iterator[None]:
         _DEFER_DAY0_AWAKENING.reset(token)
 
 
+class _HealFlagAction(argparse.Action):
+    """Argparse action for ``--heal`` that also suppresses SmartScripts/Day-0 side effects."""
+
+    def __init__(self, option_strings: Any, dest: str, **kwargs: Any) -> None:
+        kwargs["nargs"] = 0
+        super().__init__(option_strings, dest, **kwargs)
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        _ = (parser, values, option_string)
+        setattr(namespace, self.dest, True)
+        setattr(namespace, "no_smartscripts", True)
+
+
 def _refresh_plugin_install(*args: Any, **kwargs: Any) -> Any:
     return get_cli_module()._refresh_plugin_install(*args, **kwargs)
 
@@ -367,6 +386,7 @@ def _should_run_day0_awakening(args: argparse.Namespace) -> bool:
     """Return True when ``args`` should run idempotent Day-0 awakening."""
     return not (
         _DEFER_DAY0_AWAKENING.get()
+        or getattr(args, "heal", False)
         or getattr(args, "dry_run", False)
         or getattr(args, "check", False)
         or getattr(args, "no_smartscripts", False)
@@ -486,6 +506,8 @@ def _resolve_plugins_dir(args: argparse.Namespace) -> Path:
     raw = getattr(args, "plugins_dir", None)
     if raw:
         return Path(raw).expanduser().resolve()
+    if getattr(args, "home_dir", None):
+        return _resolve_home_dir(args) / ".gemini" / "config" / "plugins"
     return Path.home() / ".gemini" / "config" / "plugins"
 
 
@@ -694,7 +716,12 @@ def _finalize_github_activation(
     _ = target_ref
     info: dict[str, Any] = {}
     if plugins_dir.is_dir():
-        info["shadow_eviction"] = evict_shadow_plugin_dirs_resilient(plugins_dir)
+        eviction = evict_shadow_plugin_dirs_resilient(plugins_dir)
+        info["shadow_eviction"] = eviction
+        if not eviction.get("ok", True):
+            info["ok"] = False
+            info["shadow_eviction_failed"] = True
+            return info
 
     plugin_dir = plugins_dir / "fractalpus"
     if plugin_dir.is_dir():
@@ -855,6 +882,122 @@ def _emit_local_main_result(
 
 
 def cmd_upgrade(args: argparse.Namespace) -> int:
+    if getattr(args, "heal", False):
+        incompatible_flags = [
+            flag
+            for attr, flag in (
+                ("check", "--check"),
+                ("all_repos", "--all-repos"),
+                ("local_main", "--local-main"),
+                ("from_github", "--from-github"),
+                ("latest", "--latest"),
+                ("auto_upgrade", "--auto-upgrade"),
+            )
+            if getattr(args, attr, False)
+        ]
+        if incompatible_flags:
+            msg = f"--heal cannot be combined with {', '.join(incompatible_flags)}."
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": False, "error": msg, "errors": [msg]}, indent=2))
+            else:
+                print(f"[upgrade --heal] ERROR: {msg}", file=sys.stderr)
+            return 2
+
+        from fractalpus.upgrade_cells.dirty_install_healer import heal_dirty_install
+
+        resolved_repo = _resolve_repo_root(args)
+        resolved_plugins = _resolve_plugins_dir(args)
+        resolved_home = _resolve_home_dir(args)
+        dry_run = bool(getattr(args, "dry_run", False))
+        try:
+            report = heal_dirty_install(
+                repo_root=resolved_repo,
+                plugins_dir=resolved_plugins,
+                home_dir=resolved_home,
+                dry_run=dry_run,
+            )
+        except OSError as exc:
+            err_msg = f"heal_io_error:{exc}"
+            report = {
+                "ok": False,
+                "dry_run": dry_run,
+                "repo_root": str(resolved_repo),
+                "plugins_dir": str(resolved_plugins),
+                "errors": [err_msg],
+                "error": err_msg,
+            }
+
+        if getattr(args, "verify_live_release", False) and report.get("ok"):
+            gate = _run_live_release_gate(
+                repo_root=resolved_repo,
+                plugins_dir=resolved_plugins,
+                home_dir=resolved_home,
+                auto_recycle_stale_mcp=False,
+                evict_shadows=not dry_run,
+            )
+            report["live_release_gate"] = gate
+            if not gate.get("ok"):
+                report["ok"] = False
+                errs = list(report.get("errors") or [])
+                errs.append("live_release_gate_failed")
+                report["errors"] = errs
+
+        if getattr(args, "json", False):
+            print(json.dumps(report, indent=2))
+        else:
+            status = "OK" if report.get("ok") else "FAIL"
+            mode = "dry-run" if report.get("dry_run") else "apply"
+            print(f"[upgrade --heal] {status} ({mode})")
+            sp = report.get("split_brain") or {}
+            print(
+                f"  split_brain: conflicts={len(sp.get('conflicts') or [])} "
+                f"debris={len(sp.get('debris') or [])} removed={len(sp.get('removed') or [])}"
+            )
+            mcp = report.get("mcp_processes") or {}
+            print(
+                f"  mcp_pids   : candidates={len(mcp.get('candidate_pids') or [])} "
+                f"recycled={len(mcp.get('recycled_pids') or [])}"
+            )
+            lf = report.get("lockfile") or {}
+            print(
+                f"  lockfile   : drifted={bool(lf.get('drifted'))} "
+                f"updated={bool(lf.get('updated'))}"
+            )
+            hk = report.get("hooks") or {}
+            print(
+                f"  hooks      : needs_repair={bool(hk.get('needs_repair'))} "
+                f"repaired={bool(hk.get('repaired'))}"
+            )
+            sh = report.get("shadow_eviction") or {}
+            print(
+                f"  shadows    : planned={len(sh.get('planned') or [])} "
+                f"evicted={len(sh.get('evicted') or [])} "
+                f"skipped_missing={len(sh.get('skipped_missing') or [])} "
+                f"deferred={len(sh.get('deferred') or [])}"
+            )
+            doc = report.get("doctor")
+            if isinstance(doc, dict):
+                print(
+                    f"  doctor     : ok={bool(doc.get('ok'))} "
+                    f"status={doc.get('status') or ''}"
+                )
+            if "live_release_gate" in report:
+                print(_format_live_release_gate_line(report["live_release_gate"]))
+            for err in report.get("errors") or []:
+                print(f"  ! {err}", file=sys.stderr)
+        return 0 if report.get("ok") else 1
+
+    if getattr(args, "home_dir", None) and not getattr(args, "heal", False) and (
+        not getattr(args, "plugins_dir", None)
+        or getattr(args, "rebuild_native", False)
+    ):
+        msg = "--home-dir is only supported with --heal."
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": msg}, indent=2))
+        else:
+            print(f"[upgrade] ERROR: {msg}", file=sys.stderr)
+        return 2
+
     if getattr(args, "local_main", False):
         if getattr(args, "check", False):
             msg = "--local-main cannot be combined with --check."
@@ -868,10 +1011,16 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         resolved_repo = _resolve_repo_root(args)
         resolved_plugins = _resolve_plugins_dir(args)
         resolved_home = _resolve_home_dir(args)
+        local_args = argparse.Namespace(**vars(args))
+        local_args.plugins_dir = str(resolved_plugins)
+        if getattr(args, "home_dir", None) and not getattr(args, "rebuild_native", False):
+            # Prevent local_self_upgrade from auto-rebuilding native binaries into
+            # the real user's binary dir when --home-dir overrides the sandbox.
+            local_args.skip_native = True
         if getattr(args, "json", False):
             with contextlib.redirect_stdout(io.StringIO()):
                 result = _run_local_main_sync_upgrade(
-                    args,
+                    local_args,
                     upgrade_runner=upgrade_cell.cmd_upgrade,
                     repo_root=resolved_repo,
                     plugins_dir=resolved_plugins,
@@ -879,7 +1028,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 )
         else:
             result = _run_local_main_sync_upgrade(
-                args,
+                local_args,
                 upgrade_runner=upgrade_cell.cmd_upgrade,
                 repo_root=resolved_repo,
                 plugins_dir=resolved_plugins,
@@ -1137,6 +1286,10 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 for key, value in activation_info.items():
                     if key not in payload:
                         payload[key] = value
+                if activation_info.get("shadow_eviction_failed") or activation_info.get("ok") is False:
+                    payload["ok"] = False
+                    payload["shadow_eviction_failed"] = True
+                    rc = 1
         if should_awaken:
             payload["day0_awakening"] = _run_day0_awakening(args=effective_args, payload=payload)
         if should_verify_gate:
@@ -1184,6 +1337,8 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 )
                 if activation_info:
                     print(_format_activation_line(activation_info))
+                    if activation_info.get("shadow_eviction_failed") or activation_info.get("ok") is False:
+                        rc = 1
         if should_awaken:
             day0_info = _run_day0_awakening(args=effective_args, payload=None)
             print(_format_day0_line(day0_info))
@@ -1291,6 +1446,17 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
         "--verify-live-release",
         action="store_true",
         help="Run the fail-closed live release activation gate after upgrade.",
+    )
+    p_upgrade.add_argument(
+        "--heal",
+        action=_HealFlagAction,
+        default=False,
+        help="Self-heal dirty installs (split-brain site-packages, stale MCP PIDs, lockfile, hooks.json, shadow plugins).",
+    )
+    p_upgrade.add_argument(
+        "--home-dir",
+        default=None,
+        help="Home directory override for --heal (defaults to current user home).",
     )
     p_upgrade.add_argument("--json", action="store_true", help="Output JSON.")
     p_upgrade.set_defaults(func=cmd_upgrade)

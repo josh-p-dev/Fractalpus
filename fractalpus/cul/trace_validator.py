@@ -565,6 +565,316 @@ def validate_trace_v1(ndjson_text: str | bytes) -> dict[str, Any]:
     return result
 
 
+_VALID_CUL_TRAJ_SURFACES: frozenset[str] = frozenset({"browser", "desktop", "cli"})
+_TRAJ_SENSITIVE_FIELD_KEYS: frozenset[str] = frozenset(
+    {
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "access_token",
+        "refresh_token",
+        "auth_token",
+        "authorization",
+        "client_secret",
+        "private_key",
+        "bearer",
+        "cookie",
+        "set_cookie",
+        "session_token",
+        "cvv",
+        "cvc",
+        "card_number",
+        "pin",
+        "ssn",
+        "otp",
+        "totp",
+        "passcode",
+        "verification_code",
+    }
+)
+_TRAJ_SENSITIVE_URL_PARAM_KEYS: frozenset[str] = _TRAJ_SENSITIVE_FIELD_KEYS | frozenset(
+    {
+        "code",
+        "token",
+        "access_token",
+        "id_token",
+        "refresh_token",
+        "auth",
+        "key",
+        "api_key",
+        "apikey",
+        "secret",
+        "password",
+        "passwd",
+        "pwd",
+        "session",
+        "session_id",
+        "sid",
+        "sig",
+        "signature",
+        "credential",
+        "jwt",
+        "otp",
+        "totp",
+        "passcode",
+        "verification_code",
+    }
+)
+_TRAJ_URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+_REDACTED_SENTINELS: frozenset[str] = frozenset(
+    {
+        "<REDACTED>",
+        "%3CREDACTED%3E",
+        "<REDACTED_BYTES>",
+        "<REDACTED_IMAGE_DATA_URI>",
+        "<REDACTED_PRIVATE_CAPTURE>",
+    }
+)
+_TRAJ_PRIVACY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("unredacted_data_image_uri", re.compile(r"data\s*:\s*image/", re.IGNORECASE)),
+    ("unredacted_private_capture_path", re.compile(r"\.cul-capture\.", re.IGNORECASE)),
+    ("unredacted_sk_secret", re.compile(r"\bsk-[A-Za-z0-9_-]{6,}")),
+    ("unredacted_ghp_secret", re.compile(r"\bghp_[A-Za-z0-9]{6,}")),
+    ("unredacted_aiza_secret", re.compile(r"\bAIza[A-Za-z0-9_-]{6,}")),
+    ("unredacted_win_user_path", re.compile(r"[A-Za-z]:[/\\]{1,2}Users[/\\]{1,2}[^/\\\s'\"]+")),
+    ("unredacted_mac_user_path", re.compile(r"(?<![A-Za-z0-9_.-])/Users/[^/\s'\"]+")),
+    ("unredacted_linux_home_path", re.compile(r"(?<![A-Za-z0-9_.-])/home/[^/\s'\"]+")),
+)
+
+
+def _find_unredacted_sensitive_fields(
+    value: Any,
+    path: str = "$",
+    *,
+    in_sensitive_key: bool = False,
+) -> list[str]:
+    violations: list[str] = []
+    if isinstance(value, Mapping):
+        for raw_k, raw_v in value.items():
+            key = str(raw_k)
+            norm = key.strip().lower().replace("-", "_")
+            child_path = f"{path}.{key}"
+            child_sensitive = in_sensitive_key or (norm in _TRAJ_SENSITIVE_FIELD_KEYS)
+            violations.extend(
+                _find_unredacted_sensitive_fields(
+                    raw_v,
+                    child_path,
+                    in_sensitive_key=child_sensitive,
+                )
+            )
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            violations.extend(
+                _find_unredacted_sensitive_fields(
+                    item,
+                    f"{path}[{idx}]",
+                    in_sensitive_key=in_sensitive_key,
+                )
+            )
+    elif in_sensitive_key:
+        if value is None:
+            return violations
+        if isinstance(value, str):
+            if value and value not in _REDACTED_SENTINELS:
+                violations.append(path)
+        else:
+            violations.append(path)
+    return violations
+
+
+def _find_unredacted_sensitive_url_params(value: Any, path: str = "$") -> list[str]:
+    from urllib.parse import parse_qsl, urlsplit
+
+    violations: list[str] = []
+    if isinstance(value, Mapping):
+        for raw_k, raw_v in value.items():
+            violations.extend(_find_unredacted_sensitive_url_params(raw_v, f"{path}.{raw_k}"))
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            violations.extend(_find_unredacted_sensitive_url_params(item, f"{path}[{idx}]"))
+    elif isinstance(value, str) and ("?" in value or "#" in value) and "=" in value:
+        candidates: list[str] = []
+        if "://" in value:
+            candidates.extend(m.group(0) for m in _TRAJ_URL_RE.finditer(value))
+        elif value.startswith("/") or value.startswith("?") or value.startswith("#"):
+            candidates.append(value)
+        for url_str in candidates:
+            try:
+                parts = urlsplit(url_str)
+            except Exception:
+                continue
+            query_blocks: list[str] = []
+            if parts.query and "=" in parts.query:
+                query_blocks.append(parts.query)
+            if parts.fragment and "=" in parts.fragment:
+                if "?" in parts.fragment:
+                    query_blocks.append(parts.fragment.split("?", 1)[1])
+                else:
+                    query_blocks.append(parts.fragment)
+            for block in query_blocks:
+                for k, v in parse_qsl(block, keep_blank_values=True):
+                    norm_k = k.strip().lower().replace("-", "_")
+                    if norm_k in _TRAJ_SENSITIVE_URL_PARAM_KEYS and v and v not in _REDACTED_SENTINELS:
+                        violations.append(f"{path}:{k}")
+    return violations
+
+
+def validate_cul_trajectory_record(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate a ``cul_trajectory.v1`` record for schema and privacy compliance.
+
+    Pure Python standard library with zero external dependencies.
+    """
+    errors: list[str] = []
+    if not isinstance(record, Mapping):
+        return {
+            "valid": False,
+            "errors": ["record must be a mapping"],
+            "record_id": "",
+        }
+
+    raw_tid = record.get("trajectory_id")
+    raw_rid = record.get("record_id")
+    record_id = ""
+    if isinstance(raw_tid, str) and raw_tid.strip():
+        record_id = raw_tid.strip()
+    elif isinstance(raw_rid, str) and raw_rid.strip():
+        record_id = raw_rid.strip()
+    else:
+        errors.append("trajectory_id or record_id must be a non-empty string")
+
+    surface = record.get("surface")
+    if not isinstance(surface, str) or surface.strip().lower() not in _VALID_CUL_TRAJ_SURFACES:
+        errors.append(
+            f"surface must be one of {sorted(_VALID_CUL_TRAJ_SURFACES)}, got {surface!r}"
+        )
+
+    action_seq = record.get("action_sequence")
+    if not isinstance(action_seq, list) or not action_seq:
+        errors.append("action_sequence must be a non-empty list")
+    else:
+        for idx, step in enumerate(action_seq):
+            if not isinstance(step, Mapping):
+                errors.append(f"action_sequence[{idx}] must be a mapping")
+                continue
+            action = step.get("action")
+            if not isinstance(action, str) or not action.strip():
+                errors.append(f"action_sequence[{idx}].action must be a non-empty string")
+            if "succeeded" in step and type(step["succeeded"]) is not bool:
+                errors.append(f"action_sequence[{idx}].succeeded must be a bool")
+
+    anchors = record.get("dom_or_ax_anchors")
+    if not isinstance(anchors, (dict, list)):
+        errors.append("dom_or_ax_anchors must be a dict or list")
+
+    outcome_verified = record.get("outcome_verified")
+    if type(outcome_verified) is not bool:
+        errors.append("outcome_verified must be a bool")
+    if "verified" in record:
+        verified = record.get("verified")
+        if type(verified) is not bool:
+            errors.append("verified must be a bool when present")
+        elif type(outcome_verified) is bool and verified != outcome_verified:
+            errors.append(
+                f"contradictory verification flags: verified={verified!r}, "
+                f"outcome_verified={outcome_verified!r}"
+            )
+
+    claims_verified = (outcome_verified is True) or (record.get("verified") is True)
+    if claims_verified:
+        metadata = record.get("metadata")
+        rec_outputs = record.get("outputs")
+        is_dry_run = (
+            bool(record.get("dry_run"))
+            or (isinstance(metadata, Mapping) and bool(metadata.get("dry_run")))
+            or (isinstance(rec_outputs, Mapping) and bool(rec_outputs.get("dry_run")))
+            or str(record.get("provenance") or "").strip().lower() == "dry_run"
+        )
+        if is_dry_run:
+            errors.append(
+                "contradictory verification: dry-run record cannot be marked verified/outcome_verified"
+            )
+        if (
+            record.get("dispatched") is False
+            or record.get("executed") is False
+            or (isinstance(metadata, Mapping) and (metadata.get("dispatched") is False or metadata.get("executed") is False))
+            or (
+                isinstance(rec_outputs, Mapping)
+                and (
+                    rec_outputs.get("ok") is False
+                    or rec_outputs.get("succeeded") is False
+                    or rec_outputs.get("dispatched") is False
+                    or rec_outputs.get("executed") is False
+                )
+            )
+        ):
+            errors.append(
+                "contradictory verification: undispatched/failed record cannot be marked verified/outcome_verified"
+            )
+        if isinstance(action_seq, list):
+            for idx, step in enumerate(action_seq):
+                if not isinstance(step, Mapping):
+                    continue
+                outputs = step.get("outputs")
+                step_meta = step.get("metadata")
+                step_dry_run = (
+                    bool(step.get("dry_run"))
+                    or (isinstance(outputs, Mapping) and bool(outputs.get("dry_run")))
+                    or (isinstance(step_meta, Mapping) and bool(step_meta.get("dry_run")))
+                )
+                step_failed = (
+                    step.get("succeeded") is False
+                    or step_dry_run
+                    or (
+                        isinstance(outputs, Mapping)
+                        and (
+                            outputs.get("ok") is False
+                            or outputs.get("succeeded") is False
+                            or outputs.get("dispatched") is False
+                            or outputs.get("executed") is False
+                        )
+                    )
+                    or (
+                        isinstance(step_meta, Mapping)
+                        and (
+                            step_meta.get("dispatched") is False
+                            or step_meta.get("executed") is False
+                        )
+                    )
+                )
+                if step_failed:
+                    errors.append(
+                        f"contradictory verification: action_sequence[{idx}] failed or was dry-run/undispatched "
+                        "but record claims verified/outcome_verified"
+                    )
+
+    try:
+        serialized = json.dumps(record, default=str)
+    except Exception as exc:
+        errors.append(f"record is not JSON-serializable: {exc}")
+        serialized = ""
+
+    if serialized:
+        for label, pattern in _TRAJ_PRIVACY_PATTERNS:
+            if pattern.search(serialized):
+                errors.append(f"privacy violation: {label}")
+
+    for field_path in _find_unredacted_sensitive_fields(record):
+        errors.append(f"privacy violation: unredacted_sensitive_field:{field_path}")
+
+    for url_param_path in _find_unredacted_sensitive_url_params(record):
+        errors.append(f"privacy violation: unredacted_sensitive_url_param:{url_param_path}")
+
+    return {
+        "valid": len(errors) == 0,
+        "errors": errors,
+        "record_id": record_id,
+    }
+
+
 __all__ = [
     "SCHEMA_VERSION",
     "TRACE_KEYS",
@@ -578,4 +888,5 @@ __all__ = [
     "MAX_SAFE_UINT",
     "serialize_trace_v1",
     "validate_trace_v1",
+    "validate_cul_trajectory_record",
 ]

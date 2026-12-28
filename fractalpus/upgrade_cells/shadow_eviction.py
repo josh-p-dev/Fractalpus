@@ -23,6 +23,7 @@ from fractalpus.plugin_recovery import (
 SHADOW_RETRY_FILENAME: str = "shadow_eviction_retry.json"
 _RETRY_QUEUE_SCHEMA_VERSION: str = "1.0"
 _TRANSIENT_WINERRORS: frozenset[int] = frozenset({5, 32, 33})
+_MISSING_PATH_WINERRORS: frozenset[int] = frozenset({2, 3})
 _TRANSIENT_ERRNOS: frozenset[int] = frozenset(
     {
         errno.EACCES,
@@ -35,6 +36,18 @@ _TRANSIENT_ERRNOS: frozenset[int] = frozenset(
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def is_missing_path_error(exc: BaseException) -> bool:
+    """Return True for FileNotFoundError or OSError with WinError 2/3 or ENOENT."""
+    if isinstance(exc, FileNotFoundError):
+        return True
+    if isinstance(exc, OSError):
+        if getattr(exc, "winerror", None) in _MISSING_PATH_WINERRORS:
+            return True
+        if getattr(exc, "errno", None) == errno.ENOENT:
+            return True
+    return False
 
 
 def is_transient_lock_error(exc: BaseException) -> bool:
@@ -82,9 +95,16 @@ def _unique_quarantine_dest(quarantine_dir: Path, entry_name: str) -> Path:
     return candidate
 
 
-def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+def _write_json_atomic(
+    path: Path,
+    payload: dict[str, Any],
+    *,
+    max_attempts: int = 3,
+    retry_delay_s: float = 0.05,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
+    attempts = max(1, int(max_attempts))
     try:
         with tempfile.NamedTemporaryFile(
             mode="w",
@@ -99,7 +119,20 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
+        last_exc: BaseException | None = None
+        for attempt in range(1, attempts + 1):
+            try:
+                os.replace(tmp_path, path)
+                tmp_path = None
+                return
+            except OSError as exc:
+                if not is_transient_lock_error(exc) or attempt >= attempts:
+                    raise
+                last_exc = exc
+                if retry_delay_s > 0:
+                    time.sleep(retry_delay_s)
+        if last_exc is not None:
+            raise last_exc
     except BaseException:
         if tmp_path is not None:
             try:
@@ -112,6 +145,7 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
 def evict_shadow_plugin_dirs_resilient(
     plugins_dir: Path,
     *,
+    dry_run: bool = False,
     max_attempts: int = 3,
     retry_delay_s: float = 0.05,
     retry_queue_path: Path | None = None,
@@ -123,6 +157,14 @@ def evict_shadow_plugin_dirs_resilient(
     unrelated plugins untouched. Migrates a legacy ``.fractalpus.prev_known_good``
     directory into ``backup_path(live)`` when no canonical backup exists yet;
     otherwise moves entries into ``plugin_state_dir(plugins_dir) / 'quarantine'``.
+
+    When ``dry_run=True``, inspects shadow plugin directories and reports them
+    in ``planned`` without mutating disk, creating directories, or writing the
+    retry queue.
+
+    Missing-path errors (``FileNotFoundError``, ``WinError 3`` / ``ENOENT``)
+    during eviction are treated as clean no-ops and recorded in
+    ``skipped_missing``.
 
     Transient lock errors (such as Windows ``PermissionError`` ``[WinError 32]``)
     are retried up to ``max_attempts`` times and, if still locked, recorded in a
@@ -136,13 +178,18 @@ def evict_shadow_plugin_dirs_resilient(
         else (plugin_state_dir(plugins_path) / SHADOW_RETRY_FILENAME)
     )
     evicted: list[dict[str, str]] = []
+    planned: list[dict[str, str]] = []
+    skipped_missing: list[dict[str, Any]] = []
     deferred: list[dict[str, Any]] = []
 
     if not plugins_path.is_dir():
         return {
             "ok": True,
             "degraded": False,
+            "dry_run": bool(dry_run),
             "evicted": evicted,
+            "planned": planned,
+            "skipped_missing": skipped_missing,
             "deferred": deferred,
             "retry_queue_path": str(queue_path),
         }
@@ -177,7 +224,10 @@ def evict_shadow_plugin_dirs_resilient(
         return {
             "ok": False,
             "degraded": True,
+            "dry_run": bool(dry_run),
             "evicted": evicted,
+            "planned": planned,
+            "skipped_missing": skipped_missing,
             "deferred": deferred,
             "error": err_msg,
             "retry_queue_path": str(queue_path),
@@ -203,31 +253,64 @@ def evict_shadow_plugin_dirs_resilient(
         ):
             canon_backup = backup_path(live)
             if not canon_backup.exists() and not is_link(canon_backup):
-                canon_backup.parent.mkdir(parents=True, exist_ok=True)
+                if not dry_run:
+                    canon_backup.parent.mkdir(parents=True, exist_ok=True)
                 dest = canon_backup
                 effective_reason = "migrated legacy prev_known_good out of plugins_dir"
             else:
-                quarantine_dir.mkdir(parents=True, exist_ok=True)
+                if not dry_run:
+                    quarantine_dir.mkdir(parents=True, exist_ok=True)
                 dest = _unique_quarantine_dest(quarantine_dir, entry.name)
         else:
-            quarantine_dir.mkdir(parents=True, exist_ok=True)
+            if not dry_run:
+                quarantine_dir.mkdir(parents=True, exist_ok=True)
             dest = _unique_quarantine_dest(quarantine_dir, entry.name)
+
+        if dry_run:
+            planned.append(
+                {
+                    "name": entry.name,
+                    "source": str(entry),
+                    "destination": str(dest),
+                    "reason": effective_reason,
+                }
+            )
+            continue
 
         last_exc: BaseException | None = None
         moved = False
+        already_missing = False
+        source_still_exists = False
         for attempt in range(1, attempts + 1):
             try:
                 mover(entry, dest)
                 moved = True
                 break
             except Exception as exc:
+                if is_missing_path_error(exc):
+                    if not entry.exists() and not is_link(entry):
+                        already_missing = True
+                        break
+                    last_exc = exc
+                    source_still_exists = True
+                    break
                 if not is_transient_lock_error(exc):
                     raise
                 last_exc = exc
                 if attempt < attempts and retry_delay_s > 0:
                     time.sleep(retry_delay_s)
 
-        if moved:
+        if already_missing:
+            skipped_missing.append(
+                {
+                    "name": entry.name,
+                    "source": str(entry),
+                    "destination": str(dest),
+                    "reason": effective_reason,
+                    "already_missing": True,
+                }
+            )
+        elif moved:
             evicted.append(
                 {
                     "name": entry.name,
@@ -238,32 +321,51 @@ def evict_shadow_plugin_dirs_resilient(
             )
         else:
             assert last_exc is not None
-            deferred.append(
-                {
-                    "name": entry.name,
-                    "source": str(entry),
-                    "destination": str(dest),
-                    "reason": effective_reason,
-                    "error": str(last_exc) or type(last_exc).__name__,
-                    "winerror": getattr(last_exc, "winerror", None),
-                    "attempts": attempts,
-                    "queued_utc": _utc_now_iso(),
-                }
-            )
+            entry_deferred: dict[str, Any] = {
+                "name": entry.name,
+                "source": str(entry),
+                "destination": str(dest),
+                "reason": effective_reason,
+                "error": str(last_exc) or type(last_exc).__name__,
+                "winerror": getattr(last_exc, "winerror", None),
+                "attempts": attempts,
+                "queued_utc": _utc_now_iso(),
+            }
+            if source_still_exists:
+                entry_deferred["source_still_exists"] = True
+            deferred.append(entry_deferred)
 
-    if deferred or queue_path.exists():
+    if not dry_run and (deferred or queue_path.exists()):
         payload: dict[str, Any] = {
             "schema_version": _RETRY_QUEUE_SCHEMA_VERSION,
             "plugins_dir": str(plugins_path),
             "updated_utc": _utc_now_iso(),
             "deferred": deferred,
         }
-        _write_json_atomic(queue_path, payload)
+        try:
+            _write_json_atomic(queue_path, payload, max_attempts=attempts, retry_delay_s=retry_delay_s)
+        except OSError as exc:
+            err_msg = str(exc) or type(exc).__name__
+            return {
+                "ok": False,
+                "degraded": True,
+                "dry_run": bool(dry_run),
+                "evicted": evicted,
+                "planned": planned,
+                "skipped_missing": skipped_missing,
+                "deferred": deferred,
+                "error": err_msg,
+                "retry_queue_path": str(queue_path),
+            }
 
+    has_source_still_exists = any(item.get("source_still_exists") for item in deferred)
     return {
-        "ok": True,
+        "ok": not has_source_still_exists,
         "degraded": bool(deferred),
+        "dry_run": bool(dry_run),
         "evicted": evicted,
+        "planned": planned,
+        "skipped_missing": skipped_missing,
         "deferred": deferred,
         "retry_queue_path": str(queue_path),
     }
@@ -289,6 +391,8 @@ def resilient_shadow_eviction_context(
         state["calls"].append(res)
         if res.get("deferred"):
             state["deferred"].extend(res["deferred"])
+        if not res.get("ok", True):
+            raise RuntimeError(str(res.get("error") or "shadow_eviction_failed"))
         return list(res.get("evicted") or [])
 
     _pr.evict_shadow_plugin_dirs = _resilient_evict

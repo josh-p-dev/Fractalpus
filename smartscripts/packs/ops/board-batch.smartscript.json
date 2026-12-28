@@ -1,0 +1,14 @@
+{
+  "id": "board-batch",
+  "description": "Batch-mint, label, and link N GitHub sub-issues via aliased GraphQL (<500ms) with S0 airlock protection and HMAC-signed receipts.",
+  "mutates_when_apply": true,
+  "uses_jev": false,
+  "default_dry_run": true,
+  "schema_version": "smartscript.v2.1",
+  "uri": "depot://org/board-batch",
+  "nozzle_module": "fractalpus.smartscripts.nozzles.board_batch",
+  "maturity": {
+    "stage": 1,
+    "provenance": "s0_deterministic"
+  }
+}

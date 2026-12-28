@@ -602,3 +602,155 @@ def test_cd_into_repo_with_require_create_receipt_false(tmp_path: Path) -> None:
         cwd=str(other),
     )
     assert res["decision"] == "allow", res
+
+
+def _setup_moving_main_repo(tmp_path: Path, *, main_file: str) -> tuple[Path, str, str, str]:
+    """Create a repo with origin/main advancing after feature branched off.
+
+    Returns (repo, merge_base_sha, new_origin_main_sha, feature_head_sha).
+    """
+    repo = tmp_path / "repo"
+    merge_base_sha = _init_repo(repo)
+    _git(repo, "branch", "main", merge_base_sha)
+    _git(repo, "update-ref", "refs/remotes/origin/main", merge_base_sha)
+    _write_ops_config(
+        repo,
+        {
+            "pr_verify_gate": {"require_create_receipt": False},
+            "pre_pr": {
+                "require_shift_left_astra": True,
+                "require_shift_left_astra_strict": True,
+            },
+        },
+    )
+
+    # Feature branch modifies feature.py (>30 LOC to trigger Shift-Left Astra gate).
+    feature_file = repo / "feature.py"
+    feature_file.write_text("x = 1\n" * 40, encoding="utf-8")
+    _git(repo, "add", "--", "feature.py")
+    feature_sha = _git(repo, "commit-tree", _git(repo, "write-tree"), "-p", merge_base_sha, "-m", "feat")
+    _git(repo, "update-ref", "HEAD", feature_sha)
+
+    # Advance origin/main with a separate commit touching `main_file`.
+    _git(repo, "read-tree", merge_base_sha)
+    main_target = repo / main_file
+    main_target.write_text("y = 2\n" * 5, encoding="utf-8")
+    _git(repo, "add", "--", main_file)
+    new_main_sha = _git(repo, "commit-tree", _git(repo, "write-tree"), "-p", merge_base_sha, "-m", "main advance")
+    _git(repo, "update-ref", "refs/remotes/origin/main", new_main_sha)
+    # Restore working tree/index to feature HEAD.
+    _git(repo, "checkout", "-f", "HEAD")
+    return repo, merge_base_sha, new_main_sha, feature_sha
+
+
+def _write_astra_receipt(
+    repo: Path,
+    *,
+    head_sha: str,
+    base_sha: str,
+    merge_base_sha: str,
+    base_ref: str = "origin/main",
+) -> None:
+    receipts_dir = repo / ".ops" / "pre_pr_receipts"
+    receipts_dir.mkdir(parents=True, exist_ok=True)
+    (receipts_dir / f"{head_sha}.astra.json").write_text(
+        json.dumps(
+            {
+                "head_sha": head_sha,
+                "base_sha": base_sha,
+                "merge_base_sha": merge_base_sha,
+                "base_ref": base_ref,
+                "verdict": "PASS",
+                "p0_count": 0,
+                "p1_count": 0,
+                "timestamp_utc": "2026-12-28T09:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_explicit_base_main_allows_disjoint_moving_origin_main(tmp_path: Path) -> None:
+    repo, merge_base_sha, _new_main_sha, feature_sha = _setup_moving_main_repo(
+        tmp_path, main_file="unrelated.py"
+    )
+    # Receipt was cut against merge_base_sha before origin/main advanced on unrelated.py.
+    _write_astra_receipt(
+        repo, head_sha=feature_sha, base_sha=merge_base_sha, merge_base_sha=merge_base_sha
+    )
+
+    res = guard_universal_safety.evaluate_command(
+        'gh pr create --base main --title "disjoint moving main"', cwd=str(repo)
+    )
+    assert res["decision"] == "allow", res
+
+
+def test_explicit_base_main_denies_overlapping_moving_origin_main(tmp_path: Path) -> None:
+    repo, merge_base_sha, _new_main_sha, feature_sha = _setup_moving_main_repo(
+        tmp_path, main_file="feature.py"
+    )
+    # origin/main modified feature.py, which overlaps the PR diff -> must DENY.
+    _write_astra_receipt(
+        repo, head_sha=feature_sha, base_sha=merge_base_sha, merge_base_sha=merge_base_sha
+    )
+
+    res = guard_universal_safety.evaluate_command(
+        'gh pr create --base main --title "overlapping moving main"', cwd=str(repo)
+    )
+    assert res["decision"] == "deny", res
+    assert "mismatched base_sha" in res["reason"]
+
+
+def test_explicit_base_main_denies_mismatched_merge_base_sha(tmp_path: Path) -> None:
+    repo, merge_base_sha, new_main_sha, feature_sha = _setup_moving_main_repo(
+        tmp_path, main_file="unrelated.py"
+    )
+    wrong_mb = "0" * 40 if merge_base_sha != "0" * 40 else "1" * 40
+    _write_astra_receipt(
+        repo, head_sha=feature_sha, base_sha=new_main_sha, merge_base_sha=wrong_mb
+    )
+
+    res = guard_universal_safety.evaluate_command(
+        'gh pr create --base main --title "wrong merge base"', cwd=str(repo)
+    )
+    assert res["decision"] == "deny", res
+    assert "mismatched merge_base_sha" in res["reason"]
+
+
+def test_explicit_base_main_fails_closed_when_git_diff_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, merge_base_sha, _new_main_sha, feature_sha = _setup_moving_main_repo(
+        tmp_path, main_file="unrelated.py"
+    )
+    _write_astra_receipt(
+        repo, head_sha=feature_sha, base_sha=merge_base_sha, merge_base_sha=merge_base_sha
+    )
+    real_run = guard_universal_safety.subprocess.run
+
+    def _fail_base_diff(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and "diff" in cmd and "--name-only" in cmd:
+            raise OSError("simulated git failure")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(guard_universal_safety.subprocess, "run", _fail_base_diff)
+    res = guard_universal_safety.evaluate_command(
+        'gh pr create --base main --title "diff failure"', cwd=str(repo)
+    )
+    assert res["decision"] == "deny", res
+    assert "mismatched base_sha" in res["reason"]
+
+
+def test_astra_dispatcher_audit_refs_returns_origin_main_head_not_merge_base(
+    tmp_path: Path,
+) -> None:
+    from fractalpus.astra_pool.dispatcher import _audit_refs
+
+    repo, merge_base_sha, new_main_sha, feature_sha = _setup_moving_main_repo(
+        tmp_path, main_file="unrelated.py"
+    )
+    assert new_main_sha != merge_base_sha
+    head, base_sha = _audit_refs(repo, "origin/main")
+    assert head == feature_sha
+    assert base_sha == new_main_sha
+    assert base_sha != merge_base_sha

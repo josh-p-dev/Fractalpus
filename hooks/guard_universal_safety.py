@@ -153,7 +153,10 @@ _ENV_FILE_REF_RE = re.compile(
 _FALLBACK_FORBIDDEN_PATTERNS: list[re.Pattern[str]] = [
     _ENV_FILE_REF_RE,
     re.compile(r"(?:^|[\\/\s'\"=])(?:id_rsa|id_ed25519|id_ecdsa|id_dsa)(?=$|[\s'\";|&(){}])", re.IGNORECASE),
-    re.compile(r"(?:^|[\\/\s'\"=])[^\\/\s'\"=]+\.(?:pem|key|p12|pfx)(?=$|[\s'\";|&(){}])", re.IGNORECASE),
+    re.compile(
+        r"(?:^|[\\/\s'\"=])(?!\$[A-Za-z_][A-Za-z0-9_]*\.(?:pem|key|p12|pfx)(?=$|[\s'\";|&(){}]))[^\\/\s'\"=]+\.(?:pem|key|p12|pfx)(?=$|[\s'\";|&(){}])",
+        re.IGNORECASE,
+    ),
     re.compile(r"(?:^|[\\/\s'\"=])\.aws[\\/]credentials(?=$|[\s'\";|&(){}])", re.IGNORECASE),
     re.compile(r"(?:^|[\\/\s'\"=])(?:application_default_credentials|credentials)\.json(?=$|[\s'\";|&(){}])", re.IGNORECASE),
 ]
@@ -202,6 +205,14 @@ _SAFE_CMD_BASENAMES = frozenset({
     "write-output",
 })
 _READONLY_GIT_SUBCOMMANDS = frozenset({"diff", "grep", "log", "show", "status", "ls-files", "rev-parse"})
+_READONLY_SEARCH_CMDS = frozenset({"rg", "grep", "select-string", "findstr"})
+_GREP_RG_VALUE_FLAGS = frozenset({
+    "-A", "-B", "-C", "-m", "-t", "-T", "-g", "-j", "-O",
+    "--glob", "--type", "--type-not", "--max-count", "--color", "--encoding", "--threads",
+})
+_SELECT_STRING_VALUE_FLAGS = frozenset({
+    "-path", "-literalpath", "-context", "-include", "-exclude", "-encoding",
+})
 _FILE_TOOL_NAMES = frozenset({
     "read_file",
     "view_file",
@@ -274,6 +285,11 @@ def _log_degraded(context: str, exc: BaseException) -> None:
         pass
 
 
+_LEGACY_KEY_EXT_PATTERN = (
+    r'''(?:^|[\\/\s'"=])[^\\/\s'"=]+\.(?:pem|key|p12|pfx)(?=$|[\s'";|&(){}])'''
+)
+
+
 def _load_project_forbidden_patterns(cwd: str | None) -> list[re.Pattern[str]]:
     merged: list[re.Pattern[str]] = []
     seen: set[tuple[str, int]] = set()
@@ -288,6 +304,8 @@ def _load_project_forbidden_patterns(cwd: str | None) -> list[re.Pattern[str]]:
         _add(pat)
     try:
         for pat in config_loader.resolve_forbidden_patterns(cwd):
+            if pat.pattern == _LEGACY_KEY_EXT_PATTERN:
+                continue
             _add(pat)
     except Exception as exc:
         _log_degraded("forbidden_patterns", exc)
@@ -1209,6 +1227,37 @@ def _astra_execution_error(data: dict[str, Any]) -> str | None:
     return None
 
 
+def _base_advance_is_disjoint(
+    resolved_cwd: str,
+    base: _PrBase,
+    pr_files: list[str] | tuple[str, ...] | None,
+) -> bool:
+    """Return True iff base.merge_sha..base.sha modifies no files in pr_files (fail-closed)."""
+    if not resolved_cwd or not base.merge_sha or not base.sha or pr_files is None:
+        return False
+    if base.merge_sha == base.sha:
+        return True
+    try:
+        proc = subprocess.run(
+            ["git", "-C", resolved_cwd, "diff", "--name-only", "-z", f"{base.merge_sha}..{base.sha}"],
+            capture_output=True,
+            timeout=15,
+            check=False,
+            creationflags=_WIN32_NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if proc.returncode != 0:
+        return False
+    base_files = {
+        p.replace("\\", "/")
+        for p in proc.stdout.decode("utf-8", "surrogateescape").split("\0")
+        if p
+    }
+    pr_set = {p.replace("\\", "/") for p in pr_files if p}
+    return base_files.isdisjoint(pr_set)
+
+
 def _has_valid_shift_left_astra_receipt(
     paths: list[Path],
     head_sha: str,
@@ -1217,6 +1266,8 @@ def _has_valid_shift_left_astra_receipt(
     explicit: bool,
     allow_p1: bool = False,
     allow_p0: bool = False,
+    resolved_cwd: str = "",
+    pr_files: list[str] | tuple[str, ...] | None = None,
 ) -> tuple[bool, str]:
     detail = "missing"
     for path in paths:
@@ -1251,12 +1302,16 @@ def _has_valid_shift_left_astra_receipt(
                 if data.get("base_ref") != base.ref:
                     detail = "mismatched base_ref"
                     continue
-                if rec_base != base.sha:
-                    detail = "mismatched base_sha"
-                    continue
                 if rec_merge_base != base.merge_sha:
                     detail = "mismatched merge_base_sha"
                     continue
+                if rec_base != base.sha:
+                    if not (
+                        base.merge_sha
+                        and _base_advance_is_disjoint(resolved_cwd, base, pr_files)
+                    ):
+                        detail = "mismatched base_sha"
+                        continue
             if not rec_merge_base and not rec_base:
                 detail = "missing base_sha"
                 continue
@@ -1448,6 +1503,7 @@ def _has_rev60_one_pass_astra_receipt(
     base: _PrBase | None,
     *,
     explicit: bool,
+    pr_files: list[str] | tuple[str, ...] | None = None,
 ) -> tuple[bool, str]:
     """Rev 60 Law 1: 1-pass-per-PR Shift-Left Astra gate with fail-closed P0 safety."""
     head_paths = [d / f"{head_sha}.astra.json" for d in receipt_dirs]
@@ -1455,7 +1511,13 @@ def _has_rev60_one_pass_astra_receipt(
     if head_p0:
         return False, head_p0
     valid, detail = _has_valid_shift_left_astra_receipt(
-        head_paths, head_sha, base, explicit=explicit, allow_p1=False,
+        head_paths,
+        head_sha,
+        base,
+        explicit=explicit,
+        allow_p1=False,
+        resolved_cwd=resolved_cwd,
+        pr_files=pr_files,
     )
     if valid:
         return True, ""
@@ -1464,7 +1526,13 @@ def _has_rev60_one_pass_astra_receipt(
     # allow ONLY if a prior ancestor commit on the feature's first-parent lineage already
     # had a valid Astra receipt (>= 2 passes ran with 0 P0s — never trap on Pass 2+ P1s).
     head_p0_clean, head_p0_detail = _has_valid_shift_left_astra_receipt(
-        head_paths, head_sha, base, explicit=explicit, allow_p1=True,
+        head_paths,
+        head_sha,
+        base,
+        explicit=explicit,
+        allow_p1=True,
+        resolved_cwd=resolved_cwd,
+        pr_files=pr_files,
     )
     if head_p0_clean:
         fp_ancestors, fp_ok = _list_branch_ancestor_shas(
@@ -1475,7 +1543,14 @@ def _has_rev60_one_pass_astra_receipt(
         for anc_sha in fp_ancestors:
             anc_paths = [d / f"{anc_sha}.astra.json" for d in receipt_dirs]
             anc_valid, _ = _has_valid_shift_left_astra_receipt(
-                anc_paths, anc_sha, base, explicit=explicit, allow_p1=True, allow_p0=True,
+                anc_paths,
+                anc_sha,
+                base,
+                explicit=explicit,
+                allow_p1=True,
+                allow_p0=True,
+                resolved_cwd=resolved_cwd,
+                pr_files=pr_files,
             )
             if anc_valid:
                 return True, ""
@@ -1514,7 +1589,13 @@ def _has_rev60_one_pass_astra_receipt(
             # A second file for this SHA cannot confirm its own P0.
             continue
         anc_valid, _ = _has_valid_shift_left_astra_receipt(
-            anc_paths, anc_sha, base, explicit=explicit, allow_p1=True,
+            anc_paths,
+            anc_sha,
+            base,
+            explicit=explicit,
+            allow_p1=True,
+            resolved_cwd=resolved_cwd,
+            pr_files=pr_files,
         )
         if anc_valid:
             clean_all_shas.append(anc_sha)
@@ -1931,7 +2012,12 @@ def _check_pre_pr_receipt_guard(
                 or _has_recorded_head_astra_p0(receipt_dirs, head_sha)
             ):
                 valid, detail = _has_rev60_one_pass_astra_receipt(
-                    resolved_cwd, receipt_dirs, head_sha, base, explicit=target is not None,
+                    resolved_cwd,
+                    receipt_dirs,
+                    head_sha,
+                    base,
+                    explicit=target is not None,
+                    pr_files=changed_files,
                 )
                 if not valid:
                     return (
@@ -1982,6 +2068,153 @@ def _has_destructive_or_wrapper_hint(seg: str, tokens: list[str]) -> bool:
     return False
 
 
+def _strip_readonly_search_pattern_args(text: str) -> str:
+    """Strip only the search pattern arg token(s) from read-only search commands.
+
+    File paths and malformed/unrecognized segments are kept untouched (fail-closed).
+    """
+    segments = _shell_split.split_shell_segments(text)
+    if not segments:
+        return text
+    rebuilt: list[str] = []
+    for seg in segments:
+        tokens, ok = _shell_split.tokenize_shell_segment(seg)
+        if not ok or not tokens:
+            rebuilt.append(seg)
+            continue
+        rem = _skip_leading_env_assignments(tokens)
+        if not rem:
+            rebuilt.append(seg)
+            continue
+        cmd_idx = len(tokens) - len(rem)
+        head = _cmd_basename(tokens[cmd_idx])
+        is_git_grep = False
+        arg_start = cmd_idx + 1
+
+        if head == "git":
+            i = cmd_idx + 1
+            n = len(tokens)
+            while i < n:
+                tok_clean = _strip_outer_quotes(tokens[i])
+                if tok_clean in ("-C", "-c", "--git-dir", "--work-tree") and i + 1 < n:
+                    i += 2
+                    continue
+                if tok_clean.startswith("-"):
+                    i += 1
+                    continue
+                if tok_clean.lower() == "grep":
+                    is_git_grep = True
+                    arg_start = i + 1
+                break
+            if not is_git_grep:
+                rebuilt.append(seg)
+                continue
+        elif head not in _READONLY_SEARCH_CMDS:
+            rebuilt.append(seg)
+            continue
+
+        out = list(tokens)
+        n = len(out)
+        has_explicit_pattern = False
+        stripped_positional = False
+        i = arg_start
+
+        if is_git_grep or head in ("rg", "grep"):
+            after_double_dash = False
+            while i < n:
+                tok_clean = _strip_outer_quotes(out[i])
+                if after_double_dash:
+                    if not has_explicit_pattern and not stripped_positional:
+                        out[i] = ""
+                        stripped_positional = True
+                    break
+                if tok_clean == "--":
+                    after_double_dash = True
+                    i += 1
+                    continue
+                if tok_clean in ("-e", "--regexp"):
+                    has_explicit_pattern = True
+                    if i + 1 < n:
+                        out[i + 1] = ""
+                        i += 2
+                    else:
+                        i += 1
+                    continue
+                if tok_clean.startswith("--regexp="):
+                    has_explicit_pattern = True
+                    out[i] = ""
+                    i += 1
+                    continue
+                if tok_clean in ("-f", "--file"):
+                    has_explicit_pattern = True
+                    i += 2
+                    continue
+                if tok_clean.startswith("--file="):
+                    has_explicit_pattern = True
+                    i += 1
+                    continue
+                if tok_clean in _GREP_RG_VALUE_FLAGS:
+                    i += 2
+                    continue
+                if tok_clean.startswith("-"):
+                    i += 1
+                    continue
+                if not has_explicit_pattern and not stripped_positional:
+                    out[i] = ""
+                    stripped_positional = True
+                i += 1
+        elif head == "select-string":
+            while i < n:
+                tok_clean = _strip_outer_quotes(out[i])
+                tok_lower = tok_clean.lower()
+                if tok_lower == "-pattern":
+                    has_explicit_pattern = True
+                    if i + 1 < n:
+                        out[i + 1] = ""
+                        i += 2
+                    else:
+                        i += 1
+                    continue
+                if tok_lower.startswith("-pattern:"):
+                    has_explicit_pattern = True
+                    out[i] = ""
+                    i += 1
+                    continue
+                if tok_lower in _SELECT_STRING_VALUE_FLAGS:
+                    i += 2
+                    continue
+                if tok_clean.startswith("-"):
+                    i += 1
+                    continue
+                if not has_explicit_pattern and not stripped_positional:
+                    out[i] = ""
+                    stripped_positional = True
+                i += 1
+        elif head == "findstr":
+            while i < n:
+                tok_clean = _strip_outer_quotes(out[i])
+                tok_lower = tok_clean.lower()
+                if tok_lower.startswith("/c:"):
+                    has_explicit_pattern = True
+                    out[i] = ""
+                    i += 1
+                    continue
+                if tok_lower.startswith("/g:"):
+                    has_explicit_pattern = True
+                    i += 1
+                    continue
+                if tok_clean.startswith("/"):
+                    i += 1
+                    continue
+                if not has_explicit_pattern and not stripped_positional:
+                    out[i] = ""
+                    stripped_positional = True
+                i += 1
+
+        rebuilt.append(" ".join(t for t in out if t))
+    return "; ".join(rebuilt)
+
+
 def _evaluate_single_command(
     text: str,
     cwd: str | None,
@@ -1989,8 +2222,9 @@ def _evaluate_single_command(
     rails: dict[str, Any],
     forbidden_patterns: list[re.Pattern[str]],
 ) -> dict[str, str] | None:
+    pattern_text = _strip_readonly_search_pattern_args(text)
     for pat in forbidden_patterns:
-        if pat.search(text):
+        if pat.search(pattern_text):
             return {
                 "decision": "deny",
                 "reason": f"Blocked by Fractalpus safety hook: command matches project forbidden_path_pattern `{pat.pattern}`.",
@@ -2097,9 +2331,10 @@ def evaluate_command(cmd: str, cwd: str | None = None) -> dict[str, str]:
     rails = sr if isinstance(sr, dict) else {}
     forbidden_patterns = _load_project_forbidden_patterns(cwd)
 
-    # Check raw text against forbidden path patterns before normalization.
+    # Check pattern-stripped text against forbidden path patterns before normalization.
+    pattern_text = _strip_readonly_search_pattern_args(raw_text)
     for pat in forbidden_patterns:
-        if pat.search(raw_text):
+        if pat.search(pattern_text):
             return {
                 "decision": "deny",
                 "reason": f"Blocked by Fractalpus safety hook: command matches project forbidden_path_pattern `{pat.pattern}`.",

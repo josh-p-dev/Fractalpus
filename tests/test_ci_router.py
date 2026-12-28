@@ -705,5 +705,87 @@ def test_pr_markdown_governance_docs_do_not_trigger_security_rails_fast(monkeypa
     assert res["full_matrix_required"] is False
 
 
+def test_direct_pr_docs_only_includes_github_md_non_workflow(tmp_path: Path) -> None:
+    res = ci_router.select_direct_pr_targets(
+        tmp_path,
+        ["README.md", "docs/guide.md", ".github/PULL_REQUEST_TEMPLATE.md"],
+    )
+    assert res["ci_path"] == "docs_only"
+    assert res["pytest_targets"] == []
+    assert res["selected_test_count"] == 0
+    assert res["shard_count"] == 1
+    assert res["shard_matrix"] == "[1]"
+    assert res["full_matrix_required"] is False
+    assert res["native_interop_required"] is False
+    assert res["packaging_changed"] is False
+    assert res["smoke_imports"] == []
+
+
+def test_direct_pr_selects_only_direct_matches_and_changed_tests(tmp_path: Path) -> None:
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "tests" / "fixtures").mkdir(parents=True)
+    (tmp_path / "pkg" / "widget.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_widget.py").write_text("def test_w(): pass\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_other.py").write_text("def test_o(): pass\n", encoding="utf-8")
+    (tmp_path / "tests" / "fixtures" / "fake.py").write_text("X = 1\n", encoding="utf-8")
+
+    res = ci_router.select_direct_pr_targets(
+        tmp_path,
+        ["pkg/widget.py", "tests/test_other.py", "tests/fixtures/fake.py"],
+    )
+    assert res["ci_path"] == "direct_pr"
+    assert res["pytest_targets"] == ["tests/test_other.py", "tests/test_widget.py"]
+    assert res["selected_test_count"] == 2
+    assert res["shard_count"] == 1
+    assert res["shard_matrix"] == "[1]"
+    assert res["full_matrix_required"] is False
+    assert res["smoke_imports"] == []
+
+
+def test_direct_pr_without_matching_test_populates_smoke_imports(tmp_path: Path) -> None:
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "pkg" / "orphan.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+    res = ci_router.select_direct_pr_targets(tmp_path, ["pkg/orphan.py"])
+    assert res["ci_path"] == "direct_pr"
+    assert res["pytest_targets"] == []
+    assert res["selected_test_count"] == 0
+    assert res["smoke_imports"] == ["pkg/orphan.py"]
+
+
+def test_direct_pr_cli_github_output_emits_expected_keys(tmp_path: Path) -> None:
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "pkg" / "alpha.py").write_text("A = 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_alpha.py").write_text("def test_a(): pass\n", encoding="utf-8")
+
+    gh_out = tmp_path / "github_output.txt"
+    rc = ci_router.main(
+        [
+            "--select-tests",
+            "--direct-pr",
+            "--repo-root",
+            str(tmp_path),
+            "--changed-files",
+            "pkg/alpha.py",
+            "--github-output",
+            str(gh_out),
+        ]
+    )
+    assert rc == 0
+    kv = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines() if "=" in line)
+    assert kv["ci_path"] == "direct_pr"
+    assert kv["full_matrix_required"] == "false"
+    assert kv["native_interop_required"] == "false"
+    assert kv["packaging_changed"] == "false"
+    assert kv["pytest_targets"] == "tests/test_alpha.py"
+    assert kv["shard_count"] == "1"
+    assert kv["shard_matrix"] == "[1]"
+    assert kv["selected_test_count"] == "1"
+    assert kv["smoke_imports"] == ""
+
+
+
 
 

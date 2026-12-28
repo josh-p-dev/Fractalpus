@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shlex
 import sys
 import threading
@@ -45,6 +46,16 @@ _PUSH_CLOSEOUT_MARKER = "## Closeout Protocol (PUSH — NEVER POLL)"
 _READ_ONLY_SCOUT_ROLES = frozenset(
     {"researcher", "verifier", "skeptic", "taste_critic"}
 )
+_COORDINATOR_LEVELS = frozenset({"l0", "l1"})
+_COORDINATOR_ROLES = frozenset({"coordinator", "chief_of_staff", "cos", "l0", "l1"})
+
+
+def _is_coordinator_lane(level: str, role: str) -> bool:
+    """Return True when the lane is an L0/L1 coordinator rather than an L2/L3 coder."""
+    return (
+        str(level or "").strip().lower() in _COORDINATOR_LEVELS
+        or str(role or "").strip().lower() in _COORDINATOR_ROLES
+    )
 
 
 def _discover_dynamic_roles(repo_root: pathlib.Path | None = None) -> frozenset[str]:
@@ -80,14 +91,20 @@ def _enforce_plan_contract_gate(
     read_only: bool | None = None,
     red_handoff: bool = False,
     touches_architecture: bool = False,
+    caller_level: str = "",
+    target_level: str = "",
+    epic_issue: str = "",
+    ticket_issue: str = "",
 ) -> dict[str, Any]:
-    """Mandatory pre-RPC PlanContractV1 gate (outside enrichment, before budget reserve).
+    """Pre-RPC PlanContractV1 gate (outside enrichment, before budget reserve).
 
-    Blocks multi-lane (>1) or new-organ/architectural launches without a valid
-    sealed PlanContractV1 unless strictly:
-      - read-only scout,
-      - single-lane coherent fix, or
-      - RED shift handoff.
+    Non-blocking / advisory for:
+      - L1 -> L2 Feature Lead dispatches,
+      - dispatches with a `plan.md` present in repo_root or ops_dir, or
+      - dispatches bound to a GitHub Epic issue.
+    Blocks arbitrary un-planned multi-lane (>1) or new-organ/architectural launches
+    without a valid sealed PlanContractV1 unless strictly read-only scout, single-lane
+    coherent fix, or RED shift handoff.
     Never blocks purely on integer file count (Programs vs Intelligence).
     """
     from fractalpus.planner_council.contract import (
@@ -99,6 +116,8 @@ def _enforce_plan_contract_gate(
 
     norm_paths = sorted({normalize_repo_path(p) for p in (*target_paths, *planned_globs) if str(p).strip()})
     norm_role = str(role or "").strip().lower()
+    norm_caller_lvl = str(caller_level or "").strip().lower()
+    norm_target_lvl = str(target_level or "").strip().lower()
     explicit_not_read_only = read_only is False
     is_single_lane_scout = (
         (not explicit_not_read_only)
@@ -113,6 +132,30 @@ def _enforce_plan_contract_gate(
         return {"ok": True, "skipped": True, "reason": "read_only_scout"}
     if is_red_handoff:
         return {"ok": True, "skipped": True, "reason": "red_shift_handoff"}
+    if norm_target_lvl == "l2" or (norm_caller_lvl == "l1" and norm_target_lvl in ("", "l2")):
+        return {
+            "ok": True,
+            "skipped": True,
+            "advisory": True,
+            "reason": "l1_to_l2_advisory",
+        }
+    has_plan_md = (repo_root / "plan.md").is_file() or (
+        ops_dir is not None and (pathlib.Path(ops_dir) / "plan.md").is_file()
+    )
+    if has_plan_md:
+        return {
+            "ok": True,
+            "skipped": True,
+            "advisory": True,
+            "reason": "plan_md_present",
+        }
+    if str(epic_issue or "").strip():
+        return {
+            "ok": True,
+            "skipped": True,
+            "advisory": True,
+            "reason": "github_epic_bound",
+        }
 
     is_multi_lane = int(lane_count) > 1
     has_repo_tree = (repo_root / "fractalpus").is_dir() or (repo_root / ".git").exists()
@@ -417,7 +460,83 @@ def _resolve_lane_worktree_pool(
     return None
 
 
-def _dispatch_lane(ob, plan: dict[str, Any] | None, **kwargs):
+def _write_cold_start_shift_card(
+    ob: Any,
+    *,
+    conversation_id: str,
+    level: str,
+    role: str,
+    slot: str = "",
+    title: str = "",
+    parent_conversation_id: str = "",
+    workspace_root: pathlib.Path | str | None = None,
+    shifts_dir: str = "",
+    no_central_index: bool = False,
+) -> list[pathlib.Path]:
+    """Write a minimal shift card to `.ops/shifts/<cid>.json` immediately after CreateConversation.
+
+    Ensures Turn 0 hooks (`resolve_caller_level`) read the accurate level/role even
+    before full PCP card minting, hash rendering, and routing receipts complete.
+    Fail-open so a card write warning never aborts an already-created conversation.
+    """
+    cid = str(conversation_id or "").strip()
+    if not cid:
+        return []
+    targets: list[pathlib.Path] = []
+    if shifts_dir:
+        targets.append(pathlib.Path(shifts_dir))
+    if not no_central_index:
+        ws = pathlib.Path(workspace_root) if workspace_root else pathlib.Path.cwd()
+        targets.append(ws / ".ops" / "shifts")
+        try:
+            resolve_sd = getattr(getattr(ob, "pcp_engine", None), "resolve_shifts_dir", None)
+            if callable(resolve_sd):
+                resolved = resolve_sd(ws_root=ws, explicit_shifts_dir=shifts_dir or None)
+                if resolved is not None:
+                    targets.append(pathlib.Path(resolved))
+        except Exception:
+            pass
+    card: dict[str, Any] = {
+        "schema_version": "1.0",
+        "conversation_id": cid,
+        "level": str(level or "").strip().upper(),
+        "role": str(role or "").strip().lower(),
+        "slot": str(slot or "").strip(),
+        "title": str(title or "").strip(),
+        "parent_conversation_id": str(parent_conversation_id or "").strip(),
+        "status": "active",
+        "cold_start": True,
+        "launch_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    if workspace_root:
+        card["workspace_root"] = str(workspace_root)
+    written: list[pathlib.Path] = []
+    seen: set[str] = set()
+    atomic_write = getattr(ob, "_atomic_write_json", None)
+    for sd in targets:
+        try:
+            key = os.path.normcase(os.path.abspath(str(sd)))
+        except OSError:
+            key = str(sd)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            sd.mkdir(parents=True, exist_ok=True)
+            out_path = sd / f"{cid}.json"
+            if callable(atomic_write):
+                atomic_write(out_path, card)
+            else:
+                tmp = out_path.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(card, indent=2) + "\n", encoding="utf-8")
+                tmp.replace(out_path)
+            written.append(out_path)
+        except Exception:
+            pass
+    return written
+
+
+def _dispatch_lane(ob, plan: dict[str, Any] | None, *, cold_start_card: dict[str, Any] | None = None, **kwargs):
     """Provision immediately before RPC and transfer the lease to the returned CID."""
     if isinstance(plan, dict) and plan.get("repo_root"):
         eff_ops_dir: pathlib.Path | None = pathlib.Path(plan["repo_root"]) / ".ops"
@@ -442,6 +561,8 @@ def _dispatch_lane(ob, plan: dict[str, Any] | None, **kwargs):
             )
             raise
         cid = str(conv.get("id") or "").strip() if isinstance(conv, dict) else ""
+        if cid and isinstance(cold_start_card, dict):
+            _write_cold_start_shift_card(ob, conversation_id=cid, **cold_start_card)
         _emit_bus_decision_effect(
             action="dispatch_lane",
             consumer_id="org_bus.lane_dispatch_consumer",
@@ -487,6 +608,8 @@ def _dispatch_lane(ob, plan: dict[str, Any] | None, **kwargs):
             detail={"pooled": True, "error": str(exc)},
         )
         raise
+    if cid and isinstance(cold_start_card, dict):
+        _write_cold_start_shift_card(ob, conversation_id=cid, **cold_start_card)
     try:
         bind_pool_conversation(root, lease, cid)
     except Exception as exc:
@@ -638,13 +761,14 @@ def _bind_pre_dispatch_context(
     meta: dict[str, Any] = {}
     effective_overlay: Any = None
     auto_overlay_id = ""
+    _is_coord = _is_coordinator_lane(norm_bus_lvl, role)
 
     # 1, 3, 4: Run independent pre-dispatch read stages concurrently with fail-open timeout
     resolve_ov = getattr(ob, "_resolve_auto_specialist_overlay", None)
     load_cap = getattr(ob, "_load_verified_capsule_injection", None)
     parallel_stages: dict[str, Callable[[], Any]] = {}
 
-    if callable(resolve_ov):
+    if callable(resolve_ov) and (not _is_coord or explicit_overlay is not None):
         def _stage_overlay() -> tuple[Any, str]:
             return resolve_ov(
                 ops_dir=ops_dir,
@@ -658,6 +782,15 @@ def _bind_pre_dispatch_context(
                 owned_globs=owned_globs,
             )
         parallel_stages["overlay"] = _stage_overlay
+    elif _is_coord and explicit_overlay is None:
+        meta["overlay_suppressed_for_coordinator"] = True
+        sections.append(
+            "### Coordinator CLI Instinct Card\n"
+            "- Launch L1/sniper: `fractalpus bus launch-one --level L1 --role <role> --slot <s> --title \"<t>\" --epic <E> --issue <I> --brief-file <f>` | `fractalpus bus launch-sniper --slot <s> --title \"<t>\" --issue <I> --sniper-file <p> --brief-file <f>`\n"
+            "- Retire/tidy/rebind: `fractalpus bus retire --conversation-id <cid> --archive --no-recursive --no-reap-orphans --no-worktree-cleanup` | `fractalpus bus tidy` | `fractalpus bus rebind` | `fractalpus bus directory rebind`\n"
+            "- Board verbs: `fractalpus board create|link|transition|close|audit` (e.g. `board transition --issue <I> --status in-review --comment \"PR #<N> (<sha>)\"`)\n"
+            "- Daemon ops: `fractalpus autopilot status|start|stop`"
+        )
 
     if callable(load_cap) and ops_dir is not None:
         def _stage_capsule() -> str:
@@ -768,12 +901,22 @@ def _bind_pre_dispatch_context(
         if cap_inj not in prompt_text:
             sections.append(cap_inj)
 
-    # 4. Memory cone digest (<10ms fail-open)
+    # 4. Memory cone digest (<10ms fail-open) — deduplicate scars already present in prompt_text
     cone_block = str(stage_results.get("memory_cone") or "").strip()
     if cone_block:
-        digest = hashlib.sha256(cone_block.encode("utf-8")).hexdigest()[:16]
-        sections.append(f"{cone_block}\n(memory_cone_digest={digest})")
-        meta["memory_cone_digest"] = digest
+        existing_scars = set(re.findall(r"\bscar-[a-z0-9_.-]+", prompt_text, re.IGNORECASE))
+        if existing_scars:
+            deduped_lines: list[str] = []
+            for _line in cone_block.splitlines():
+                _line_scars = set(re.findall(r"\bscar-[a-z0-9_.-]+", _line, re.IGNORECASE))
+                if _line_scars and _line_scars.issubset(existing_scars):
+                    continue
+                deduped_lines.append(_line)
+            cone_block = "\n".join(deduped_lines).strip()
+        if cone_block:
+            digest = hashlib.sha256(cone_block.encode("utf-8")).hexdigest()[:16]
+            sections.append(f"{cone_block}\n(memory_cone_digest={digest})")
+            meta["memory_cone_digest"] = digest
 
     # 5. Stigmergic bus bridge pre-launch route & claim return value
     bridge_summary = _extract_bridge_route_summary(bridge_result)
@@ -792,7 +935,7 @@ def _bind_pre_dispatch_context(
     if selected_overlay_ids:
         meta["selected_overlay_ids"] = [str(x) for x in selected_overlay_ids if str(x).strip()]
     mem_proj = str(specialist_memory_projection or "").strip()
-    if mem_proj:
+    if mem_proj and (not _is_coord or explicit_overlay is not None):
         sections.append(f"### Specialist Memory (WHY/HOW)\n{mem_proj}")
         meta["specialist_memory_injected"] = True
 
@@ -809,8 +952,10 @@ def _bind_pre_dispatch_context(
     eff_squad_id = explicit_squad_id or ("" if auto_overlay_disabled else accepted_squad_id)
     if eff_squad_id:
         meta["squad_id"] = eff_squad_id
-    should_resolve_chemistry = bool(eff_squad_id) or (
-        not auto_overlay_disabled and bool(selected_overlay_ids)
+    should_resolve_chemistry = (
+        bool(explicit_squad_id)
+        if _is_coord
+        else (bool(eff_squad_id) or (not auto_overlay_disabled and bool(selected_overlay_ids)))
     )
     if should_resolve_chemistry:
         try:
@@ -879,27 +1024,34 @@ def _bind_pre_dispatch_context(
                 membrane_input = cm_proj.projected_text
         except Exception as cm_exc:
             meta["membrane_error"] = f"{type(cm_exc).__name__}: {cm_exc}"
-        try:
-            from fractalpus.intel.hook_accelerators import synthesize_lane_briefing
-
-            _synth_budget = min(3.5, _get_pre_dispatch_timeout_s())
+        if (
+            not _is_coord
+            and len(membrane_input) > 1600
+            and os.environ.get("FRACTALPUS_SKIP_S2_BRIEFING", "").strip() != "1"
+        ):
             try:
-                synth = synthesize_lane_briefing(
-                    membrane_input, ops_dir=ops_dir, timeout_seconds=_synth_budget
-                )
-            except TypeError:
-                synth = synthesize_lane_briefing(membrane_input, ops_dir=ops_dir)
-            meta["triad_briefing_engine"] = str(synth.get("engine") or "s0_compact")
-            if (
-                synth.get("compressed")
-                and synth.get("engine") == "embedded_s2_deepseek_v4_1_1214"
-                and isinstance(synth.get("briefing"), str)
-                and synth["briefing"].strip()
-            ):
-                meta["triad_briefing_words"] = int(synth.get("word_count") or 0)
-                sections.insert(0, f"### Synthesized Lane Briefing\n{synth['briefing'].strip()}")
-        except Exception:
-            meta.setdefault("triad_briefing_engine", "s0_compact")
+                from fractalpus.intel.hook_accelerators import synthesize_lane_briefing
+
+                _synth_budget = min(2.0, _get_pre_dispatch_timeout_s())
+                try:
+                    synth = synthesize_lane_briefing(
+                        membrane_input, ops_dir=ops_dir, timeout_seconds=_synth_budget
+                    )
+                except TypeError:
+                    synth = synthesize_lane_briefing(membrane_input, ops_dir=ops_dir)
+                meta["triad_briefing_engine"] = str(synth.get("engine") or "s0_compact")
+                if (
+                    synth.get("compressed")
+                    and synth.get("engine") == "embedded_s2_deepseek_v4_1_1214"
+                    and isinstance(synth.get("briefing"), str)
+                    and synth["briefing"].strip()
+                ):
+                    meta["triad_briefing_words"] = int(synth.get("word_count") or 0)
+                    sections.insert(0, f"### Synthesized Lane Briefing\n{synth['briefing'].strip()}")
+            except Exception:
+                meta.setdefault("triad_briefing_engine", "s0_compact")
+        else:
+            meta["triad_briefing_engine"] = "s0_compact"
         block = "## Pre-Dispatch Binding\n\n" + "\n\n".join(sections)
         bound_prompt = prepend_preserving_leading_slash_command(block, bound_prompt)
         bound_prompt = preserve_leading_slash_command_across(prompt_text, bound_prompt)
@@ -1947,6 +2099,12 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 read_only=effective_read_only,
                 red_handoff=_manifest_red_handoff,
                 touches_architecture=_manifest_touches_arch,
+                target_level=str(prepared_lanes[0].get("pcp_level", "")) if prepared_lanes and all(
+                    str(ln.get("pcp_level", "")).strip().lower() == str(prepared_lanes[0].get("pcp_level", "")).strip().lower()
+                    for ln in prepared_lanes
+                ) else "",
+                epic_issue=str(manifest.get("epic_issue") or (prepared_lanes[0].get("epic_val", "") if prepared_lanes else "")),
+                ticket_issue=str(prepared_lanes[0].get("ticket_val", "")) if len(prepared_lanes) == 1 else "",
             )
 
             # Persist pending reservations atomically in original manifest order before releasing lock.
@@ -2083,11 +2241,12 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     def _run_lane_rpc(lane: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None, str, BaseException | None]:
         entry = lane["entry"]
         try:
+            lane_is_coord = _is_coordinator_lane(lane["norm_bus_lvl"], lane.get("pcp_role", ""))
             bridge_result: Any = None
             bridge = ob._make_stigmergic_bridge(
                 budget_ops_dir,
                 repo_id=proj_id or "fractalpus",
-                use_jev=not bool(getattr(args, "no_jev", False)),
+                use_jev=(not lane_is_coord) and (not bool(getattr(args, "no_jev", False))),
             )
             if bridge is not None:
                 try:
@@ -2113,7 +2272,8 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
             task_family_pre = ob.normalize_task_family(entry.get("task_family") or lane["epic_val"])
             pre_spec_info: dict[str, Any] = {}
             spec_fn = getattr(ob, "_record_launch_specialization", None)
-            if callable(spec_fn):
+            _skip_auto_spec = lane_is_coord and not entry.get("squad_id") and not entry.get("overlay")
+            if callable(spec_fn) and not _skip_auto_spec:
                 try:
                     pre_spec_info = spec_fn(
                         ops_dir=budget_ops_dir,
@@ -2187,6 +2347,22 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
             lane["budget_handle"] = b_handle
             conv, used_model = _dispatch_lane(
                 ob, lane["pool_plan"],
+                cold_start_card={
+                    "level": lane["pcp_level"],
+                    "role": lane["pcp_role"],
+                    "slot": str(entry["slot"]),
+                    "title": str(entry["title"]),
+                    "parent_conversation_id": str(
+                        entry.get("parent_conversation_id")
+                        or entry.get("parent_cid")
+                        or cli_parent_cid
+                        or lane["manifest_parent_cid"]
+                        or ""
+                    ),
+                    "workspace_root": resolved_cwd,
+                    "shifts_dir": str(getattr(args, "shifts_dir", "") or ""),
+                    "no_central_index": bool(getattr(args, "no_central_index", False)),
+                },
                 project_id=proj_id,
                 title=entry["title"],
                 model=lane["resolved_model"],
@@ -2751,13 +2927,15 @@ def _cmd_launch_one_impl(args: argparse.Namespace, *, ob: Any) -> int:
     cap_header = ob._format_capability_hints_header(resolved_cwd, task_context=brief_text[:500])
     if cap_header:
         brief_text = prepend_preserving_leading_slash_command(cap_header, brief_text)
-    scar_block = ob.format_scars_for_launch(
-        resolved_cwd or pathlib.Path.cwd(),
-        owned_globs=owned_globs,
-        tags=tags,
-    )
-    if scar_block:
-        brief_text = f"{brief_text}\n\n{scar_block}\n"
+    _is_coord_one = _is_coordinator_lane(norm_bus_lvl, pcp_role)
+    if not _is_coord_one:
+        scar_block = ob.format_scars_for_launch(
+            resolved_cwd or pathlib.Path.cwd(),
+            owned_globs=owned_globs,
+            tags=tags,
+        )
+        if scar_block:
+            brief_text = f"{brief_text}\n\n{scar_block}\n"
     if is_sniper:
         brief_text = (
             f"{brief_text}\n\n"
@@ -2948,6 +3126,9 @@ def _cmd_launch_one_impl(args: argparse.Namespace, *, ob: Any) -> int:
         read_only=raw_ro if isinstance(raw_ro := getattr(args, "read_only", None), bool) else None,
         red_handoff=getattr(args, "red_handoff", False) is True,
         touches_architecture=getattr(args, "touches_architecture", False) is True,
+        target_level=pcp_level,
+        epic_issue=epic_val,
+        ticket_issue=raw_issue,
     )
     budget_ledger = ob.get_budget_ledger(budget_ops_dir)
     budget_handle: Any | None = None
@@ -2966,7 +3147,7 @@ def _cmd_launch_one_impl(args: argparse.Namespace, *, ob: Any) -> int:
                 bridge = ob._make_stigmergic_bridge(
                     budget_ops_dir,
                     repo_id=proj_id or "fractalpus",
-                    use_jev=not bool(getattr(args, "no_jev", False)),
+                    use_jev=(not _is_coord_one) and (not bool(getattr(args, "no_jev", False))),
                 )
                 if bridge is None:
                     return None
@@ -2994,7 +3175,12 @@ def _cmd_launch_one_impl(args: argparse.Namespace, *, ob: Any) -> int:
 
             _pre_stages_one["bridge"] = _stage_bridge
 
-            if callable(spec_fn_one):
+            _skip_auto_spec_one = (
+                _is_coord_one
+                and not getattr(args, "squad_id", "")
+                and not getattr(args, "overlay", None)
+            )
+            if callable(spec_fn_one) and not _skip_auto_spec_one:
                 def _stage_spec() -> dict[str, Any]:
                     try:
                         return (
@@ -3070,6 +3256,16 @@ def _cmd_launch_one_impl(args: argparse.Namespace, *, ob: Any) -> int:
                 budget_ledger = active_ledger
             conv, used_model = _dispatch_lane(
                 ob, lane_pool_plan,
+                cold_start_card={
+                    "level": pcp_level,
+                    "role": pcp_role,
+                    "slot": str(args.slot),
+                    "title": str(args.title),
+                    "parent_conversation_id": str(pcp_parent),
+                    "workspace_root": resolved_cwd,
+                    "shifts_dir": str(getattr(args, "shifts_dir", "") or ""),
+                    "no_central_index": bool(getattr(args, "no_central_index", False)),
+                },
                 project_id=proj_id,
                 title=args.title,
                 model=resolved_model,

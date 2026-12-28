@@ -1,0 +1,52 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "mixin-doctrine-grounded",
+  "name": "mixin-doctrine-grounded",
+  "version": "1.0.0",
+  "description": "Mixin injecting project doctrine loading (generator_reasoning, known_flattening_modes) and a 3-outcome Jev S1 anti-flattening alignment gate.",
+  "params": {
+    "generator_reasoning": true,
+    "known_flattening_modes": true,
+    "anti_flattening_outcomes": [
+      "ALIGNED",
+      "VIOLATION",
+      "ESCALATE_TO_CURIOUS_S2"
+    ]
+  },
+  "env": {},
+  "hooks": {
+    "before_run": ["mixin:DoctrineGroundedMixin.before_run"],
+    "after_run": []
+  },
+  "metadata": {
+    "doctrine_grounded": true,
+    "caller_independent": true,
+    "anti_flattening_gate": true
+  },
+  "nodes": [
+    {
+      "id": "doctrine_load",
+      "kind": "det",
+      "description": "Load project doctrine, generator_reasoning, and known_flattening_modes from docs/DOCTRINE.json.",
+      "depends_on": [],
+      "params": {
+        "path": "docs/DOCTRINE.json",
+        "extract": ["generator_reasoning", "known_flattening_modes"]
+      }
+    },
+    {
+      "id": "doctrine_anti_flattening_gate",
+      "kind": "jev_s1",
+      "description": "Fast System-1 constituent alignment and anti-flattening gate.",
+      "depends_on": ["doctrine_load"],
+      "gate": {
+        "type": "choice",
+        "outcomes": [
+          "ALIGNED",
+          "VIOLATION",
+          "ESCALATE_TO_CURIOUS_S2"
+        ]
+      }
+    }
+  ]
+}

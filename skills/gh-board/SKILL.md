@@ -5,7 +5,7 @@ description: GitHub Epics, native Sub-Issues, labels (level:L0..L3), and ticket 
 
 # `/gh-board` — Epics, Sub-Issues & Portfolio Tracking
 
-Single source of truth across `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Workers & Subagents` (plus 1-hop `fractalpus bus launch-sniper` for isolated single-subsystem `<= 20`-file fixes). Shared rules: `pcp/base.md`, `rules/AGENTS.md`.
+Single source of truth across `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Workers & Subagents` (plus 1-hop `fractalpus bus launch-sniper` for isolated single-subsystem or safe disjoint fixes). Shared rules: `pcp/base.md`, `rules/AGENTS.md`.
 - **L0:** Milestones, decision gates (`type:decision`, `status:blocked-decision`), and portfolio Mega-Epics (`type:mega-epic`).
 - **L1:** Epics (`type:epic`, `level:L1`) + native Sub-Issues (`addSubIssue`).
 - **L2:** Tickets (`level:L2`, `priority:P0..P2`, `status:ready->in-progress->in-review`).

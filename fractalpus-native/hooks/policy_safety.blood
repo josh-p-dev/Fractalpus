@@ -833,15 +833,32 @@ priv fn ps_normalize_path_text(raw: str, is_file_path: bool) -> str {
     out.to_str() ?? raw.clone()
 }
 
+priv fn ps_is_shell_var_stem_before(text: str, dot_idx: u64) -> bool {
+    let j = dot_idx
+    while j > 0 && is_word_byte(text.byte(j - 1)) {
+        j -= 1
+    }
+    if j == dot_idx || j == 0 {
+        return false
+    }
+    let first = text.byte(j)
+    if !is_ascii_alpha(first) && first != 95 {
+        return false
+    }
+    text.byte(j - 1) == 36
+}
+
 priv fn ps_contains_key_file_ref(text: str) -> bool {
     // A suffix needs a filename stem or an explicit path separator. A bare
-    // field selector such as jq '.key' has neither.
+    // field selector such as jq '.key' has neither, and a shell/PowerShell
+    // variable property such as $s.key or $obj.pem is a property access.
     loop (i: u64 = 1) {
         if i + 4 > text.len() { return false }
         if text.byte(i) == 46 && (i + 4 == text.len() || ps_is_path_right_boundary(text.byte(i + 4)))
             && (!ps_is_path_left_boundary(text.byte(i - 1)) || text.byte(i - 1) == 47 || text.byte(i - 1) == 92)
             && (ps_starts_with_at_ci(text, i, ".pem") || ps_starts_with_at_ci(text, i, ".key")
                 || ps_starts_with_at_ci(text, i, ".p12") || ps_starts_with_at_ci(text, i, ".pfx"))
+            && !ps_is_shell_var_stem_before(text, i)
         {
             return true
         }
@@ -1779,11 +1796,276 @@ priv fn ps_has_destructive_or_wrapper_hint(seg: str, tokens: Vec<str>) -> bool {
     false
 }
 
+priv fn ps_is_readonly_search_cmd(head: str) -> bool {
+    head == "rg" || head == "grep" || head == "select-string" || head == "findstr"
+}
+
+priv fn ps_is_grep_rg_value_flag(tok: str) -> bool {
+    tok == "-A"
+        || tok == "-B"
+        || tok == "-C"
+        || tok == "-m"
+        || tok == "-t"
+        || tok == "-T"
+        || tok == "-g"
+        || tok == "-j"
+        || tok == "-O"
+        || tok == "--glob"
+        || tok == "--type"
+        || tok == "--type-not"
+        || tok == "--max-count"
+        || tok == "--color"
+        || tok == "--encoding"
+        || tok == "--threads"
+}
+
+priv fn ps_is_select_string_value_flag(tok_low: str) -> bool {
+    tok_low == "-path"
+        || tok_low == "-literalpath"
+        || tok_low == "-context"
+        || tok_low == "-include"
+        || tok_low == "-exclude"
+        || tok_low == "-encoding"
+}
+
+priv fn ps_append_tok_spaced(mut out: std.bytes.Bytes, has_any: bool, tok: str) -> bool {
+    if tok.is_empty() {
+        return has_any
+    }
+    if has_any {
+        out.push_byte(32)
+    }
+    out.push_str(tok)
+    true
+}
+
+priv fn ps_strip_readonly_search_pattern_args(text: str) -> str {
+    let segments = split_shell_segments(text)
+    if segments.is_empty() {
+        return text.clone()
+    }
+    let rebuilt = std.bytes.Bytes.with_capacity(text.len())
+    let first_seg = true
+    for seg in segments {
+        if !first_seg {
+            rebuilt.push_byte(59)
+            rebuilt.push_byte(32)
+        }
+        first_seg = false
+
+        let tok_res = tokenize_shell_segment(seg)
+        let tokens = tok_res.tokens
+        if !tok_res.ok || tokens.is_empty() {
+            rebuilt.push_str(seg)
+            continue
+        }
+        let cmd_idx = ps_skip_env_assignments_idx(tokens)
+        let n = tokens.len()
+        if cmd_idx >= n {
+            rebuilt.push_str(seg)
+            continue
+        }
+        let head = cmd_basename(tokens[cmd_idx])
+        let is_git_grep = false
+        let arg_start = cmd_idx + 1
+
+        if head == "git" {
+            let gi = cmd_idx + 1
+            while gi < n {
+                let tok_clean = strip_shell_quotes(tokens[gi])
+                if (tok_clean == "-C" || tok_clean == "-c" || tok_clean == "--git-dir" || tok_clean == "--work-tree") && gi + 1 < n {
+                    gi += 2
+                    continue
+                }
+                if tok_clean.starts_with("-") {
+                    gi += 1
+                    continue
+                }
+                if ascii_lower(tok_clean) == "grep" {
+                    is_git_grep = true
+                    arg_start = gi + 1
+                }
+                break
+            }
+            if !is_git_grep {
+                rebuilt.push_str(seg)
+                continue
+            }
+        } else if !ps_is_readonly_search_cmd(head) {
+            rebuilt.push_str(seg)
+            continue
+        }
+
+        let seg_out = std.bytes.Bytes.with_capacity(seg.len())
+        let has_any = false
+        let k: u64 = 0
+        while k < arg_start && k < n {
+            has_any = ps_append_tok_spaced(mut seg_out, has_any, tokens[k])
+            k += 1
+        }
+
+        let has_explicit_pattern = false
+        let stripped_positional = false
+        let i = arg_start
+
+        if is_git_grep || head == "rg" || head == "grep" {
+            let after_double_dash = false
+            while i < n {
+                let tok = tokens[i]
+                let tok_clean = strip_shell_quotes(tok)
+                if after_double_dash {
+                    if !has_explicit_pattern && !stripped_positional {
+                        stripped_positional = true
+                        i += 1
+                    }
+                    while i < n {
+                        has_any = ps_append_tok_spaced(mut seg_out, has_any, tokens[i])
+                        i += 1
+                    }
+                    break
+                }
+                if tok_clean == "--" {
+                    has_any = ps_append_tok_spaced(mut seg_out, has_any, tok)
+                    after_double_dash = true
+                    i += 1
+                    continue
+                }
+                if tok_clean == "-e" || tok_clean == "--regexp" {
+                    has_any = ps_append_tok_spaced(mut seg_out, has_any, tok)
+                    has_explicit_pattern = true
+                    if i + 1 < n {
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                    continue
+                }
+                if tok_clean.starts_with("--regexp=") {
+                    has_explicit_pattern = true
+                    i += 1
+                    continue
+                }
+                if tok_clean == "-f" || tok_clean == "--file" {
+                    has_any = ps_append_tok_spaced(mut seg_out, has_any, tok)
+                    has_explicit_pattern = true
+                    if i + 1 < n {
+                        has_any = ps_append_tok_spaced(mut seg_out, has_any, tokens[i + 1])
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                    continue
+                }
+                if tok_clean.starts_with("--file=") {
+                    has_any = ps_append_tok_spaced(mut seg_out, has_any, tok)
+                    has_explicit_pattern = true
+                    i += 1
+                    continue
+                }
+                if ps_is_grep_rg_value_flag(tok_clean) {
+                    has_any = ps_append_tok_spaced(mut seg_out, has_any, tok)
+                    if i + 1 < n {
+                        has_any = ps_append_tok_spaced(mut seg_out, has_any, tokens[i + 1])
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                    continue
+                }
+                if tok_clean.starts_with("-") {
+                    has_any = ps_append_tok_spaced(mut seg_out, has_any, tok)
+                    i += 1
+                    continue
+                }
+                if !has_explicit_pattern && !stripped_positional {
+                    stripped_positional = true
+                } else {
+                    has_any = ps_append_tok_spaced(mut seg_out, has_any, tok)
+                }
+                i += 1
+            }
+        } else if head == "select-string" {
+            while i < n {
+                let tok = tokens[i]
+                let tok_clean = strip_shell_quotes(tok)
+                let tok_low = ascii_lower(tok_clean)
+                if tok_low == "-pattern" {
+                    has_any = ps_append_tok_spaced(mut seg_out, has_any, tok)
+                    has_explicit_pattern = true
+                    if i + 1 < n {
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                    continue
+                }
+                if tok_low.starts_with("-pattern:") {
+                    has_explicit_pattern = true
+                    i += 1
+                    continue
+                }
+                if ps_is_select_string_value_flag(tok_low) {
+                    has_any = ps_append_tok_spaced(mut seg_out, has_any, tok)
+                    if i + 1 < n {
+                        has_any = ps_append_tok_spaced(mut seg_out, has_any, tokens[i + 1])
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                    continue
+                }
+                if tok_clean.starts_with("-") {
+                    has_any = ps_append_tok_spaced(mut seg_out, has_any, tok)
+                    i += 1
+                    continue
+                }
+                if !has_explicit_pattern && !stripped_positional {
+                    stripped_positional = true
+                } else {
+                    has_any = ps_append_tok_spaced(mut seg_out, has_any, tok)
+                }
+                i += 1
+            }
+        } else if head == "findstr" {
+            while i < n {
+                let tok = tokens[i]
+                let tok_clean = strip_shell_quotes(tok)
+                let tok_low = ascii_lower(tok_clean)
+                if tok_low.starts_with("/c:") {
+                    has_explicit_pattern = true
+                    i += 1
+                    continue
+                }
+                if tok_low.starts_with("/g:") {
+                    has_any = ps_append_tok_spaced(mut seg_out, has_any, tok)
+                    has_explicit_pattern = true
+                    i += 1
+                    continue
+                }
+                if tok_clean.starts_with("/") {
+                    has_any = ps_append_tok_spaced(mut seg_out, has_any, tok)
+                    i += 1
+                    continue
+                }
+                if !has_explicit_pattern && !stripped_positional {
+                    stripped_positional = true
+                } else {
+                    has_any = ps_append_tok_spaced(mut seg_out, has_any, tok)
+                }
+                i += 1
+            }
+        }
+
+        rebuilt.push_str(seg_out.to_str() ?? seg)
+    }
+    rebuilt.to_str() ?? text.clone()
+}
+
 priv fn ps_evaluate_single_command(text: str, cfg: SafetyConfig) -> Option<PolicyDecision> {
     if cfg.block_inline_secrets && ps_contains_inline_secret(text) {
         return .Some(deny_decision("secret_token", "Blocked: secret or private key pattern detected in command."))
     }
-    if ps_check_builtin_forbidden_path(text, false) is .Some(reason) {
+    if ps_check_builtin_forbidden_path(ps_strip_readonly_search_pattern_args(text), false) is .Some(reason) {
         return .Some(deny_decision("forbidden_path", reason))
     }
     if ps_check_dynamic_forbidden_patterns(text, cfg.forbidden_path_patterns, false) is .Some(reason) {
@@ -1837,7 +2119,7 @@ priv fn evaluate_command_pure(cmd: str, cfg: SafetyConfig) -> PolicyDecision {
     if cfg.block_inline_secrets && ps_contains_inline_secret(raw) {
         return deny_decision("secret_token", "Blocked: secret or private key pattern detected in command.")
     }
-    if ps_check_builtin_forbidden_path(raw, false) is .Some(reason) {
+    if ps_check_builtin_forbidden_path(ps_strip_readonly_search_pattern_args(raw), false) is .Some(reason) {
         return deny_decision("forbidden_path", reason)
     }
     if ps_check_dynamic_forbidden_patterns(raw, cfg.forbidden_path_patterns, false) is .Some(reason) {

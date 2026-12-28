@@ -652,8 +652,9 @@ def _run_one(
             effort = portable.DEFAULT_EFFORT
         else:
             files, diff = portable._collect_git_diff(m.cwd)
+            resolved_live_jev = "auto" if live_jev is None else live_jev
             effort = portable.jev_gates.resolve_proportional_sniper_effort(
-                files=files, diff_text=diff, cwd=m.cwd, live=live_jev,
+                files=files, diff_text=diff, cwd=m.cwd, live=resolved_live_jev,
             )["effort"]
 
     output = Path(m.output_path)
@@ -830,7 +831,7 @@ def run_astra_pool(
 def audit_pr_worktree(
     cwd: str | Path, *, base: str = "origin/main", effort: str = "high",
     model: str | None = None, timeout_s: int = 480, source_pr: str = "#0",
-    wave_id: str = "", compile_scars: bool = True,
+    wave_id: str = "", compile_scars: bool = True, live_jev: bool | str = "auto",
 ) -> dict[str, Any]:
     """Run the read-only PR gate. Only a successful PASS can clear it."""
     root = Path(cwd).resolve()
@@ -852,7 +853,10 @@ def audit_pr_worktree(
             "On the next line write diff_verified: true only if the diff succeeded, else diff_verified: false."
         ),
     )
-    pool = run_astra_pool([mission], repo_root=root, wave_id=wave_id, _issue_pr_receipt=True)
+    pool = run_astra_pool(
+        [mission], repo_root=root, wave_id=wave_id,
+        _issue_pr_receipt=True, live_jev="auto" if live_jev is None else live_jev,
+    )
     result = pool["missions"][0]
     verdict = result.get("verdict", "UNKNOWN")
     receipt = result.get("astra_receipt", {})
@@ -873,3 +877,40 @@ def audit_pr_worktree(
         compiled_tablet_ids=result.get("compiled_tablet_ids", []),
         wave_id=wave_id, missions=pool["missions"],
     )
+
+
+def audit_wave_plan_framing(
+    *,
+    repo_root: str | Path,
+    plan_text: str,
+    wave_id: str = "",
+    files: Sequence[str] = (),
+    live_jev: bool | str = "auto",
+    receipt_path: str | Path | None = None,
+    codex_runner: Any = None,
+    jev_gates_module: Any = None,
+    portable_module: Any = None,
+) -> dict[str, Any]:
+    """Dispatch a bounded 1-pass cross-family framing-challenge audit for a wave plan."""
+    from fractalpus.quality.astra_framing_auditor import (
+        DEFAULT_LIVE_JEV_MODE,
+        MAX_FRAMING_AUDIT_PASSES,
+        audit_wave_plan,
+    )
+
+    root = Path(repo_root).resolve()
+    resolved_wave_id = resolve_active_wave_id(root, wave_id)
+    resolved_live = DEFAULT_LIVE_JEV_MODE if live_jev is None else live_jev
+    result = audit_wave_plan(
+        wave_id=resolved_wave_id,
+        plan_text=plan_text,
+        repo_root=root,
+        files=files,
+        live_jev=resolved_live,
+        max_passes=MAX_FRAMING_AUDIT_PASSES,
+        receipt_path=receipt_path,
+        codex_runner=codex_runner,
+        jev_gates_module=jev_gates_module,
+        portable_module=portable_module,
+    )
+    return result.to_dict()

@@ -22,6 +22,7 @@ import time
 from typing import Any, Callable
 
 STATE_FILENAME = "auto_upgrade_state.json"
+ACK_FILENAME = "auto_upgrade_ack.json"
 LOCK_FILENAME = "auto_upgrade.lock"
 _WIN32_CREATE_NO_WINDOW = 0x08000000
 _WIN32_DETACHED_PROCESS = 0x00000008
@@ -69,6 +70,20 @@ def _parse_utc(raw: Any) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+def _apply_cfg_overlay(cfg: dict[str, Any], raw: dict[str, Any]) -> None:
+    if "enabled" in raw:
+        cfg["enabled"] = raw["enabled"] if isinstance(raw["enabled"], bool) else False
+    if "allow_major" in raw:
+        cfg["allow_major"] = raw["allow_major"] if isinstance(raw["allow_major"], bool) else False
+    if "notify_on_upgrade" in raw and isinstance(raw["notify_on_upgrade"], bool):
+        cfg["notify_on_upgrade"] = raw["notify_on_upgrade"]
+    if "check_interval_minutes" in raw and not isinstance(raw["check_interval_minutes"], bool):
+        try:
+            cfg["check_interval_minutes"] = max(1, int(raw["check_interval_minutes"]))
+        except (TypeError, ValueError):
+            pass
+
+
 def _load_auto_upgrade_cfg(
     repo_root: Path | None,
     *,
@@ -83,11 +98,11 @@ def _load_auto_upgrade_cfg(
     u_path = user_config_path or (Path.home() / ".fractalpus" / "config.json")
     u_data = _read_json_dict(u_path)
     if isinstance(u_data.get("auto_upgrade"), dict):
-        cfg.update(u_data["auto_upgrade"])
+        _apply_cfg_overlay(cfg, u_data["auto_upgrade"])
     if repo_root is not None:
         r_data = _read_json_dict(repo_root / ".ops" / "fractalpus.json")
         if isinstance(r_data.get("auto_upgrade"), dict):
-            cfg.update(r_data["auto_upgrade"])
+            _apply_cfg_overlay(cfg, r_data["auto_upgrade"])
     return cfg
 
 
@@ -162,10 +177,16 @@ def format_upgrade_notice(state: dict[str, Any]) -> str:
     up_to = str(state.get("upgraded_to") or "").strip().lstrip("vV")
     if not up_from or not up_to:
         return ""
-    if state.get("rolled_back"):
+    if state.get("rolled_back") is True:
         return f"[AUTO-UPGRADE ROLLED BACK] Fractalpus v{up_from} -> v{up_to} (canary FAIL)"
     if state.get("status") == "upgraded":
-        canary = "canary 5/5 PASS" if state.get("canary_ok", True) else "canary WARN"
+        raw_canary = state.get("canary_ok")
+        if raw_canary is True:
+            canary = "canary 5/5 PASS"
+        elif raw_canary is False:
+            canary = "canary FAIL"
+        else:
+            canary = "canary unverified"
         return f"[AUTO-UPGRADED] Fractalpus v{up_from} -> v{up_to} ({canary})"
     return ""
 
@@ -190,24 +211,32 @@ def run_session_start_auto_upgrade(
         base_dir = Path.home() / ".fractalpus"
 
     state_path = base_dir / STATE_FILENAME
+    ack_path = base_dir / ACK_FILENAME
     lock_path = base_dir / LOCK_FILENAME
     state = _read_json_dict(state_path)
+    ack = _read_json_dict(ack_path)
 
     notice = ""
-    if cfg.get("notify_on_upgrade", True) and state:
+    if cfg.get("notify_on_upgrade") is True and state:
         up_to = str(state.get("upgraded_to") or "").strip()
-        last_notified = str(state.get("last_notified_version") or "").strip()
+        last_notified = str(
+            ack.get("last_notified_version") or state.get("last_notified_version") or ""
+        ).strip()
         if up_to and up_to != last_notified:
             notice = format_upgrade_notice(state)
             if notice:
-                updated = dict(state)
-                updated["last_notified_version"] = up_to
                 try:
-                    _atomic_write_json(state_path, updated)
+                    _atomic_write_json(
+                        ack_path,
+                        {
+                            "last_notified_version": up_to,
+                            "acked_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        },
+                    )
                 except OSError:
                     pass
 
-    if not cfg.get("enabled", False):
+    if cfg.get("enabled") is not True:
         return notice
     if _is_self_repo_fast(root):
         return notice
@@ -217,7 +246,7 @@ def run_session_start_auto_upgrade(
     cur_now = now or datetime.now(timezone.utc)
     next_check = _parse_utc(state.get("next_check_utc"))
     is_stale = next_check is None or cur_now >= next_check
-    has_pending = _has_cached_eligible_upgrade(state, allow_major=bool(cfg.get("allow_major", False)))
+    has_pending = _has_cached_eligible_upgrade(state, allow_major=(cfg.get("allow_major") is True))
     if is_stale or has_pending:
         spawner = spawn_fn or _spawn_background_upgrade
         spawner(root)

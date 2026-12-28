@@ -32,6 +32,7 @@ from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 DEFAULT_GITHUB_REPO = "josh-p-dev/Fractalpus"
 STATE_FILENAME = "auto_upgrade_state.json"
+ACK_FILENAME = "auto_upgrade_ack.json"
 LOCK_FILENAME = "auto_upgrade.lock"
 
 DEFAULT_AUTO_UPGRADE_CONFIG: dict[str, Any] = {
@@ -93,6 +94,25 @@ def _read_json_dict(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _read_json_dict_strict(path: Path) -> dict[str, Any]:
+    """Read JSON object strictly: absent file -> ``{}``, malformed/non-object -> raise ``ValueError``."""
+    if not path.exists():
+        return {}
+    if not path.is_file():
+        raise ValueError(f"Config path is not a regular file: {path}")
+    try:
+        raw = path.read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        raise ValueError(f"Unable to read config file {path}: {exc}") from exc
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError(f"Malformed JSON in config file {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Config file must contain a JSON object: {path}")
+    return data
+
+
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
@@ -122,20 +142,24 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
 def _normalize_config(raw: dict[str, Any]) -> dict[str, Any]:
     cfg = dict(DEFAULT_AUTO_UPGRADE_CONFIG)
     if "enabled" in raw:
-        cfg["enabled"] = bool(raw["enabled"])
+        # Strict JSON boolean only: "false", 1, etc. fail closed to False.
+        cfg["enabled"] = raw["enabled"] if isinstance(raw["enabled"], bool) else False
     if isinstance(raw.get("channel"), str) and raw["channel"].strip():
         ch = raw["channel"].strip().lower()
         if ch in ("latest", "main"):
             cfg["channel"] = ch
     if "check_interval_minutes" in raw:
         try:
-            interval = int(raw["check_interval_minutes"])
-            cfg["check_interval_minutes"] = max(1, interval)
+            if not isinstance(raw["check_interval_minutes"], bool):
+                interval = int(raw["check_interval_minutes"])
+                cfg["check_interval_minutes"] = max(1, interval)
         except (TypeError, ValueError):
             pass
-    for key in ("allow_major", "verify_canary", "rollback_on_failure", "notify_on_upgrade"):
-        if key in raw:
-            cfg[key] = bool(raw[key])
+    if "allow_major" in raw:
+        cfg["allow_major"] = raw["allow_major"] if isinstance(raw["allow_major"], bool) else False
+    for key in ("verify_canary", "rollback_on_failure", "notify_on_upgrade"):
+        if key in raw and isinstance(raw[key], bool):
+            cfg[key] = raw[key]
     return cfg
 
 
@@ -188,15 +212,15 @@ def save_auto_upgrade_config(
         root = Path(repo_root).expanduser().resolve() if repo_root is not None else Path.cwd().resolve()
         target = root / ".ops" / "fractalpus.json"
 
-    data = _read_json_dict(target)
+    data = _read_json_dict_strict(target)
     section = dict(DEFAULT_AUTO_UPGRADE_CONFIG)
     if isinstance(data.get("auto_upgrade"), dict):
         section.update(data["auto_upgrade"])
-    section["enabled"] = bool(enabled)
+    section["enabled"] = bool(enabled) if isinstance(enabled, bool) else False
     if interval_minutes is not None:
         section["check_interval_minutes"] = max(1, int(interval_minutes))
     if allow_major is not None:
-        section["allow_major"] = bool(allow_major)
+        section["allow_major"] = bool(allow_major) if isinstance(allow_major, bool) else False
     if channel is not None and channel.strip().lower() in ("latest", "main"):
         section["channel"] = channel.strip().lower()
     data["auto_upgrade"] = _normalize_config(section)
@@ -470,6 +494,27 @@ def acquire_lock(lock_path: Path, *, stale_after_sec: float = 600.0) -> Iterator
                 pass
 
 
+def _release_has_sha256_asset(body: dict[str, Any]) -> bool:
+    """Return True iff release JSON advertises a wheel with a SHA-256 digest or checksum manifest."""
+    assets = body.get("assets")
+    if not isinstance(assets, list):
+        return False
+    has_wheel = False
+    has_sums = False
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name") or "").strip().lower()
+        digest = str(asset.get("digest") or "").strip().lower()
+        if name.endswith(".whl"):
+            has_wheel = True
+            if digest.startswith("sha256:") and len(digest) >= 71:
+                return True
+        if name in ("sha256sums.txt", "checksums.txt") or name.endswith("-sha256sums.txt"):
+            has_sums = True
+    return has_wheel and has_sums
+
+
 def fetch_latest_github_release(
     *,
     github_repo: str = DEFAULT_GITHUB_REPO,
@@ -492,6 +537,7 @@ def fetch_latest_github_release(
             body = json.loads(resp.read().decode("utf-8", errors="replace"))
             tag = str(body.get("tag_name") or "").strip() if isinstance(body, dict) else ""
             version = tag.lstrip("vV") if tag else ""
+            wheel_sha256_verified = _release_has_sha256_asset(body) if isinstance(body, dict) else False
             return {
                 "ok": bool(tag),
                 "status": status,
@@ -499,6 +545,7 @@ def fetch_latest_github_release(
                 "tag": tag,
                 "version": version,
                 "etag": new_etag,
+                "wheel_sha256_verified": wheel_sha256_verified,
                 "error": "" if tag else "missing_tag_name",
             }
     except urllib.error.HTTPError as exc:
@@ -510,6 +557,7 @@ def fetch_latest_github_release(
                 "tag": "",
                 "version": "",
                 "etag": etag,
+                "wheel_sha256_verified": False,
                 "error": "",
             }
         return {
@@ -519,6 +567,7 @@ def fetch_latest_github_release(
             "tag": "",
             "version": "",
             "etag": etag,
+            "wheel_sha256_verified": False,
             "error": f"http_{exc.code}",
         }
     except Exception as exc:  # noqa: BLE001
@@ -529,11 +578,17 @@ def fetch_latest_github_release(
             "tag": "",
             "version": "",
             "etag": etag,
+            "wheel_sha256_verified": False,
             "error": f"{type(exc).__name__}: {exc}",
         }
 
 
-def _default_upgrade_runner(target_ref: str, *, timeout: float = 150.0) -> dict[str, Any]:
+def _default_upgrade_runner(
+    target_ref: str,
+    *,
+    repo_root: Path | None = None,
+    timeout: float = 150.0,
+) -> dict[str, Any]:
     cmd = [
         sys.executable,
         "-m",
@@ -544,10 +599,13 @@ def _default_upgrade_runner(target_ref: str, *, timeout: float = 150.0) -> dict[
         target_ref,
         "--json",
     ]
+    if repo_root is not None:
+        cmd.extend(["--repo", str(repo_root)])
     kwargs = windows_silent_subprocess_kwargs()
     try:
         proc = subprocess.run(
             cmd,
+            cwd=str(repo_root) if repo_root is not None else None,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -559,8 +617,11 @@ def _default_upgrade_runner(target_ref: str, *, timeout: float = 150.0) -> dict[
         return {
             "ok": False,
             "returncode": -1,
-            "canary_ok": False,
+            "changed": False,
+            "installed_version": "",
+            "canary_ok": None,
             "rolled_back": False,
+            "wheel_sha256_verified": False,
             "error": f"{type(exc).__name__}: {exc}",
         }
     parsed: dict[str, Any] = {}
@@ -572,17 +633,40 @@ def _default_upgrade_runner(target_ref: str, *, timeout: float = 150.0) -> dict[
                 parsed = obj
         except ValueError:
             pass
-    ok = proc.returncode == 0 and bool(parsed.get("ok", True))
-    canary_ok = bool(parsed.get("canary_ok", ok))
-    rolled_back = bool(parsed.get("rolled_back", False))
+    if not parsed:
+        return {
+            "ok": False,
+            "returncode": int(proc.returncode),
+            "changed": False,
+            "installed_version": "",
+            "canary_ok": None,
+            "rolled_back": False,
+            "wheel_sha256_verified": False,
+            "error": (proc.stderr or "missing_upgrade_receipt").strip()[:500],
+        }
+    ok = proc.returncode == 0 and parsed.get("ok") is True
+    changed = parsed.get("changed") is True
+    raw_canary = parsed.get("canary_ok")
+    canary_ok: bool | None = raw_canary if isinstance(raw_canary, bool) else None
+    rolled_back = parsed.get("rolled_back") is True
+    wheel_verified = parsed.get("wheel_sha256_verified") is True
+    actual_ver = str(
+        parsed.get("installed_version")
+        or parsed.get("to_version")
+        or parsed.get("new_version")
+        or ""
+    ).strip().lstrip("vV")
     err = str(parsed.get("error") or "") if not ok else ""
     if not ok and not err:
         err = (proc.stderr or f"exit_{proc.returncode}").strip()[:500]
     return {
         "ok": ok,
         "returncode": int(proc.returncode),
+        "changed": changed,
+        "installed_version": actual_ver,
         "canary_ok": canary_ok,
         "rolled_back": rolled_back,
+        "wheel_sha256_verified": wheel_verified,
         "error": err,
         "raw": parsed,
     }
@@ -686,12 +770,15 @@ def run_downstream_auto_upgrade(
         if fetch_res.get("not_modified"):
             latest_ver = str(prev_state.get("latest_version") or inst_ver).lstrip("vV")
             latest_tag = str(prev_state.get("latest_tag") or f"v{latest_ver}")
+            wheel_verified = prev_state.get("wheel_sha256_verified") is True
         else:
             latest_tag = str(fetch_res.get("tag") or "").strip()
             latest_ver = str(fetch_res.get("version") or latest_tag).strip().lstrip("vV")
+            wheel_verified = fetch_res.get("wheel_sha256_verified") is True
 
         receipt["latest_version"] = latest_ver
         receipt["latest_tag"] = latest_tag
+        receipt["wheel_sha256_verified"] = wheel_verified
 
         eligible, reason = is_eligible_upgrade(
             inst_ver,
@@ -705,6 +792,14 @@ def run_downstream_auto_upgrade(
                 write_state(state_path, receipt)
             return receipt
 
+        if not wheel_verified:
+            receipt["status"] = "blocked"
+            receipt["skipped_reason"] = "wheel_sha256_unverified"
+            receipt["error"] = "Unattended auto-upgrade requires SHA-256 verified wheel receipt"
+            if not dry_run:
+                write_state(state_path, receipt)
+            return receipt
+
         target_ref = latest_tag or f"v{latest_ver}"
         if dry_run:
             receipt["status"] = "dry_run_upgrade_available"
@@ -713,19 +808,38 @@ def run_downstream_auto_upgrade(
             return receipt
 
         runner = upgrade_runner or _default_upgrade_runner
-        up_res = runner(target_ref)
-        receipt["canary_ok"] = bool(up_res.get("canary_ok", False))
-        receipt["rolled_back"] = bool(up_res.get("rolled_back", False))
-        if up_res.get("ok"):
-            receipt["status"] = "upgraded"
-            receipt["upgraded_from"] = inst_ver
-            receipt["upgraded_to"] = latest_ver
-            receipt["installed_version"] = latest_ver
-            receipt["error"] = ""
+        try:
+            up_res = runner(target_ref, repo_root=root)
+        except TypeError:
+            up_res = runner(target_ref)
+        raw_canary = up_res.get("canary_ok")
+        receipt["canary_ok"] = raw_canary if isinstance(raw_canary, bool) else None
+        receipt["rolled_back"] = up_res.get("rolled_back") is True
+        actual_installed = str(up_res.get("installed_version") or "").strip().lstrip("vV")
+        installer_wheel_ok = up_res.get("wheel_sha256_verified") is True
+        installer_changed = up_res.get("changed") is True
+        if up_res.get("ok") is True:
+            if not installer_wheel_ok:
+                receipt["status"] = "failed"
+                receipt["error"] = "wheel_sha256_unverified"
+            elif not installer_changed:
+                receipt["status"] = "metadata_sync_only"
+                receipt["skipped_reason"] = "no_op_installer_unchanged"
+                receipt["error"] = ""
+            elif cfg.get("verify_canary", True) and receipt["canary_ok"] is not True:
+                receipt["status"] = "failed"
+                receipt["error"] = "canary_not_verified"
+            elif not actual_installed:
+                receipt["status"] = "failed"
+                receipt["error"] = "missing_installed_version_receipt"
+            else:
+                receipt["status"] = "upgraded"
+                receipt["upgraded_from"] = inst_ver
+                receipt["upgraded_to"] = actual_installed
+                receipt["installed_version"] = actual_installed
+                receipt["error"] = ""
         else:
             receipt["status"] = "failed"
-            receipt["upgraded_from"] = inst_ver
-            receipt["upgraded_to"] = latest_ver
             receipt["error"] = str(up_res.get("error") or "upgrade_failed")
 
         write_state(state_path, receipt)
@@ -745,6 +859,7 @@ def format_status_line(state: dict[str, Any], cfg: dict[str, Any]) -> str:
 
 
 __all__ = [
+    "ACK_FILENAME",
     "DEFAULT_AUTO_UPGRADE_CONFIG",
     "DEFAULT_GITHUB_REPO",
     "LOCK_FILENAME",

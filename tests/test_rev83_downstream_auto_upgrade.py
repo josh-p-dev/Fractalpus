@@ -117,12 +117,22 @@ def test_upgrade_execution_etag_304_and_rollback_receipt(tmp_path: Path) -> None
             "tag": "v5.3.2",
             "version": "5.3.2",
             "etag": '"etag-532"',
+            "wheel_sha256_verified": True,
             "error": "",
         }
 
-    def run_ok(target_ref: str) -> dict[str, object]:
+    def run_ok(target_ref: str, *, repo_root: Path | None = None) -> dict[str, object]:
+        assert repo_root == repo.resolve()
         delegated_refs.append(target_ref)
-        return {"ok": True, "canary_ok": True, "rolled_back": False, "error": ""}
+        return {
+            "ok": True,
+            "changed": True,
+            "installed_version": "5.3.2",
+            "wheel_sha256_verified": True,
+            "canary_ok": True,
+            "rolled_back": False,
+            "error": "",
+        }
 
     res1 = dau.run_downstream_auto_upgrade(
         repo,
@@ -277,3 +287,188 @@ def test_cli_auto_upgrade_enable_status_disable(tmp_path: Path, capsys) -> None:
     dis_out = json.loads(capsys.readouterr().out)
     assert dis_out["auto_upgrade"]["enabled"] is False
     assert os.path.exists(dis_out["path"])
+
+
+def test_p0_blocks_unverified_wheel_and_no_false_success(tmp_path: Path) -> None:
+    repo = tmp_path / "downstream"
+    ops = repo / ".ops"
+    ops.mkdir(parents=True)
+    user_cfg = tmp_path / "u.json"
+    dau.save_auto_upgrade_config(enabled=True, repo_root=repo, user_config_path=user_cfg)
+
+    called: list[str] = []
+
+    def fetch_unverified(*, github_repo: str, etag: str = "") -> dict[str, object]:
+        del github_repo, etag
+        return {
+            "ok": True,
+            "status": 200,
+            "not_modified": False,
+            "tag": "v5.3.9",
+            "version": "5.3.9",
+            "etag": '"e"',
+            "wheel_sha256_verified": False,
+            "error": "",
+        }
+
+    res_blocked = dau.run_downstream_auto_upgrade(
+        repo,
+        force=True,
+        user_config_path=user_cfg,
+        state_dir=ops,
+        installed_version="5.3.0",
+        fetch_fn=fetch_unverified,
+        upgrade_runner=lambda ref, **_kw: called.append(ref) or {"ok": True},
+    )
+    assert res_blocked["status"] == "blocked"
+    assert res_blocked["skipped_reason"] == "wheel_sha256_unverified"
+    assert called == []
+
+    def fetch_verified(*, github_repo: str, etag: str = "") -> dict[str, object]:
+        del github_repo, etag
+        return {
+            "ok": True,
+            "status": 200,
+            "not_modified": False,
+            "tag": "v5.3.9",
+            "version": "5.3.9",
+            "etag": '"e2"',
+            "wheel_sha256_verified": True,
+            "error": "",
+        }
+
+    # No-op installer (changed=False) must record metadata_sync_only, never upgraded
+    res_noop = dau.run_downstream_auto_upgrade(
+        repo,
+        force=True,
+        user_config_path=user_cfg,
+        state_dir=ops,
+        installed_version="5.3.0",
+        fetch_fn=fetch_verified,
+        upgrade_runner=lambda ref, **_kw: {
+            "ok": True,
+            "changed": False,
+            "installed_version": "5.3.0",
+            "wheel_sha256_verified": True,
+            "canary_ok": True,
+            "rolled_back": False,
+        },
+    )
+    assert res_noop["status"] == "metadata_sync_only"
+    assert res_noop["upgraded_to"] == ""
+
+    # Missing canary receipt must fail closed when verify_canary=True
+    res_no_canary = dau.run_downstream_auto_upgrade(
+        repo,
+        force=True,
+        user_config_path=user_cfg,
+        state_dir=ops,
+        installed_version="5.3.0",
+        fetch_fn=fetch_verified,
+        upgrade_runner=lambda ref, **_kw: {
+            "ok": True,
+            "changed": True,
+            "installed_version": "5.3.9",
+            "wheel_sha256_verified": True,
+            "canary_ok": None,
+            "rolled_back": False,
+        },
+    )
+    assert res_no_canary["status"] == "failed"
+    assert res_no_canary["error"] == "canary_not_verified"
+
+
+def test_p1_strict_bool_and_fail_closed_config_save(tmp_path: Path) -> None:
+    repo = tmp_path / "downstream"
+    ops = repo / ".ops"
+    ops.mkdir(parents=True)
+    user_cfg = tmp_path / "u.json"
+    cfg_path = ops / "fractalpus.json"
+    cfg_path.write_text(
+        json.dumps({"auto_upgrade": {"enabled": "false", "allow_major": "false"}}),
+        encoding="utf-8",
+    )
+    cfg = dau.resolve_auto_upgrade_config(repo, user_config_path=user_cfg)
+    assert cfg["enabled"] is False
+    assert cfg["allow_major"] is False
+
+    # Existing malformed JSON must raise ValueError instead of being overwritten
+    cfg_path.write_text("{bad json", encoding="utf-8")
+    try:
+        dau.save_auto_upgrade_config(enabled=True, repo_root=repo, user_config_path=user_cfg)
+        raise AssertionError("Expected ValueError for malformed config JSON")
+    except ValueError:
+        pass
+    assert cfg_path.read_text(encoding="utf-8") == "{bad json"
+
+
+def test_p1_downstream_monotonic_guard_without_git_tags(tmp_path: Path, monkeypatch) -> None:
+    repo = tmp_path / "consumer"
+    (repo / ".git").mkdir(parents=True)
+    plugins_dir = tmp_path / "plugins"
+    plugins_dir.mkdir(parents=True)
+    monkeypatch.setattr(dau, "get_installed_version", lambda: "5.3.0")
+
+    up = upgrade_cmd._run_monotonic_guard(
+        repo_root=repo,
+        plugins_dir=plugins_dir,
+        target_ref="v5.3.2",
+        exact_tag=False,
+    )
+    assert up["allow_github_overwrite"] is True
+    assert up["recommended_action"] == "proceed_github"
+
+    eq = upgrade_cmd._run_monotonic_guard(
+        repo_root=repo,
+        plugins_dir=plugins_dir,
+        target_ref="v5.3.0",
+        exact_tag=False,
+    )
+    assert eq["allow_github_overwrite"] is False
+    assert eq["recommended_action"] == "metadata_sync_only"
+
+    down = upgrade_cmd._run_monotonic_guard(
+        repo_root=repo,
+        plugins_dir=plugins_dir,
+        target_ref="v5.2.0",
+        exact_tag=False,
+    )
+    assert down["allow_github_overwrite"] is False
+    assert down["recommended_action"] == "block_downgrade"
+
+
+def test_p2_hook_ack_uses_separate_file(tmp_path: Path) -> None:
+    import importlib.util
+
+    hook_path = REPO_ROOT / "hooks" / "guards" / "session_auto_upgrade.py"
+    spec = importlib.util.spec_from_file_location("session_auto_upgrade_test", str(hook_path))
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    repo = tmp_path / "consumer"
+    ops = repo / ".ops"
+    ops.mkdir(parents=True)
+    state_payload = {
+        "status": "upgraded",
+        "upgraded_from": "5.3.0",
+        "upgraded_to": "5.3.1",
+        "canary_ok": None,
+        "rolled_back": False,
+        "next_check_utc": "2099-01-01T00:00:00Z",
+    }
+    state_path = ops / dau.STATE_FILENAME
+    state_path.write_text(json.dumps(state_payload), encoding="utf-8")
+
+    notice = mod.run_session_start_auto_upgrade(
+        repo,
+        user_config_path=tmp_path / "no_user.json",
+        state_dir=ops,
+        spawn_fn=lambda _r: None,
+    )
+    assert "canary unverified" in notice
+    assert "5/5 PASS" not in notice
+    # State file must remain untouched by ack write
+    assert json.loads(state_path.read_text(encoding="utf-8")) == state_payload
+    ack_data = json.loads((ops / dau.ACK_FILENAME).read_text(encoding="utf-8"))
+    assert ack_data["last_notified_version"] == "5.3.1"

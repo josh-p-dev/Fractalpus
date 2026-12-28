@@ -593,6 +593,49 @@ def _run_monotonic_guard(
     target_sha: str | None = None,
 ) -> dict[str, Any]:
     from fractalpus.upgrade_cells import evaluate_monotonic_guard
+    from fractalpus.upgrade_cells.downstream_auto_upgrade import (
+        compare_semver,
+        get_installed_version,
+        is_self_repo,
+        parse_semver,
+    )
+
+    if not is_self_repo(repo_root):
+        cand = parse_semver(target_ref)
+        inst = parse_semver(get_installed_version())
+        if cand is not None and inst is not None:
+            cmp = compare_semver(cand, inst)
+            if cmp > 0:
+                return {
+                    "allow_github_overwrite": True,
+                    "is_strict_ancestor_downgrade": False,
+                    "exact_tag": bool(exact_tag),
+                    "recommended_action": "proceed_github",
+                    "reason": f"Downstream semver upgrade allowed: {get_installed_version()} -> {target_ref}.",
+                }
+            if cmp == 0:
+                return {
+                    "allow_github_overwrite": False,
+                    "is_strict_ancestor_downgrade": False,
+                    "exact_tag": bool(exact_tag),
+                    "recommended_action": "metadata_sync_only",
+                    "reason": f"Downstream semver already at target {target_ref}.",
+                }
+            if exact_tag:
+                return {
+                    "allow_github_overwrite": True,
+                    "is_strict_ancestor_downgrade": True,
+                    "exact_tag": True,
+                    "recommended_action": "exact_tag_override",
+                    "reason": f"Downstream semver downgrade {get_installed_version()} -> {target_ref} allowed via --exact-tag.",
+                }
+            return {
+                "allow_github_overwrite": False,
+                "is_strict_ancestor_downgrade": True,
+                "exact_tag": False,
+                "recommended_action": "block_downgrade",
+                "reason": f"Blocked downstream semver downgrade: {get_installed_version()} -> {target_ref}.",
+            }
 
     resolved_sha = (
         str(target_sha).strip()

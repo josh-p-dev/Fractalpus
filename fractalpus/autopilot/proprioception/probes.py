@@ -24,6 +24,7 @@ from .models import (
     ProbeSignal,
     ProprioceptionSnapshot,
 )
+from .release_stall_probe import probe_main_ci_red_release_stall
 
 # Bounded read limits to keep total snapshot collection <50ms.
 _MAX_TAIL_BYTES = 131_072  # 128 KiB per JSONL file
@@ -1032,6 +1033,7 @@ def collect_proprioception_snapshot(
         ops_dir, shifts
     )
     sig_ci_latency = _probe_ci_latency_gate(root, ops_dir)
+    sig_release_stall = probe_main_ci_red_release_stall(ops_dir)
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return ProprioceptionSnapshot(
@@ -1046,6 +1048,7 @@ def collect_proprioception_snapshot(
             sig_latency,
             sig_human,
             sig_ci_latency,
+            sig_release_stall,
         ],
         latencies=latencies,
         human_correction_candidates=human_candidates,

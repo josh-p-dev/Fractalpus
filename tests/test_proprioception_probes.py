@@ -224,7 +224,7 @@ def test_empty_repo_resilience(tmp_path: Path) -> None:
     assert isinstance(snap, ProprioceptionSnapshot)
     assert snap.repo_root == str(tmp_path)
     assert snap.timestamp_utc == "2026-12-28T19:00:00Z"
-    assert len(snap.signals) == 7
+    assert len(snap.signals) == 8
     assert snap.latencies == []
     assert snap.human_correction_candidates == []
     assert snap.founder_interventions_per_shift == 0
@@ -245,6 +245,7 @@ def test_all_six_probes_with_realistic_ops(tmp_path: Path) -> None:
         "continuous_latency_telemetry",
         "human_correction_escaped_detection",
         "proprioception_ci_latency_gate",
+        "main_ci_red_release_stall",
     }
     assert set(smap.keys()) == expected_probes
 

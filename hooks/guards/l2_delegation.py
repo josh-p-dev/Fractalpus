@@ -18,7 +18,9 @@ from ._context import (
 from ._paths import (
     _candidate_paths,
     _classify_concern_bucket,
+    _is_allowed_l0_plan_artifact,
     _is_critical_governance_path,
+    _is_l0_restricted_plan_non_md,
     _matches_any_glob,
     _norm_path_key,
     _path_is_within,
@@ -465,6 +467,12 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                 msg, harness, ws_root=ws_root, payload=payload,
                 level=level, active_leases=ctx.active_leases, lease_error=ctx.lease_error,
             )
+        if level == "L0":
+            for target in extracted_targets:
+                if _is_l0_restricted_plan_non_md(target, ws_root):
+                    return _deny_response(
+                        build_guard_message(level, "direct_edit", target, topo), harness
+                    )
         if level == "L1":
             l1_is_sniper, l1_sniper_files = _resolve_sniper_context(payload, ws_root)
             if l1_is_sniper:
@@ -550,6 +558,8 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                 return _allow_response(harness)
 
         for target in extracted_targets:
+            if _is_allowed_l0_plan_artifact(target, ws_root, level=level):
+                continue
             if is_allowed_coordinator_path(target, allowed_globs, ws_root):
                 continue
             if _is_allowed_coordinator_runtime_artifact(

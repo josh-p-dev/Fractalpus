@@ -2344,3 +2344,21 @@ test "p1_shiftleft_dispatcher_regressions" {
         assert bb1_parse_bool_field(bb1_last_nonempty_line(out_can), "ok") is .Some(false)
     }
 }
+
+test "p0_3668: unconfigured downstream repo allows gh pr create while explicit opt-in enforces receipt" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/downstream_clean/.git")?
+        std.sys.write_text("/downstream_clean/.git/HEAD", "0123456789abcdef0123456789abcdef01234567\n")?
+
+        let out_allow = evaluate_pre_tool_payload("{\"cwd\":\"/downstream_clean\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"gh pr create --title test\"}}")
+        assert bb1_parse_decision(out_allow) is .Some("allow")
+
+        std.sys.Fs.make_dir_all("/downstream_optin/.git")?
+        std.sys.write_text("/downstream_optin/.git/HEAD", "0123456789abcdef0123456789abcdef01234567\n")?
+        std.sys.Fs.make_dir_all("/downstream_optin/.ops")?
+        std.sys.write_text("/downstream_optin/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"enabled\":true,\"require_create_receipt\":true}}")?
+
+        let out_deny = evaluate_pre_tool_payload("{\"cwd\":\"/downstream_optin\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"gh pr create --title test\"}}")
+        assert bb1_parse_decision(out_deny) is .Some("deny")
+    }
+}

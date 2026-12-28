@@ -361,7 +361,7 @@ priv struct GePrGatePolicy {
 
 priv fn ge_eval_pr_gate_policy_cfg(cfg: GeConfig) -> GePrGatePolicy {
     let enabled = true
-    let require_create_receipt = true
+    let require_create_receipt = false
     let require_merge_receipt = false
     let configured_repo = ge_normalize_gh_repo(ge_cfg_str(cfg, "github", "repo"))
     let sections = ["pr_verify_gate", "bon_mav"]

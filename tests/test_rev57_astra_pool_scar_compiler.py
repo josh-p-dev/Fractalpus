@@ -648,6 +648,12 @@ def test_shift_left_astra_gate_decisions_and_config_override(
     repo = tmp_path / "repo"
     repo.mkdir()
     base_sha = _init_git_repo_with_origin_main(repo)
+    _write_json(repo / ".ops" / "fractalpus.json", {"pre_pr": {"require_shift_left_astra": True}})
+    monkeypatch.setattr(
+        guard_universal_safety.shutil,
+        "which",
+        lambda name: "/usr/bin/codex" if "codex" in name.lower() else None,
+    )
 
     # Doc-only PR (>30 .md LOC) without .astra.json -> allow
     _commit_and_write_ci_receipt(repo, {"docs/guide.md": "documentation line\n" * 40}, "docs: add guide")
@@ -734,6 +740,12 @@ def test_pr_gate_binds_diff_and_receipt_to_explicit_base(
     monkeypatch.delenv("FRACTALPUS_SKIP_PRE_PR_GATE", raising=False)
     monkeypatch.setenv("FRACTALPUS_USER_CONFIG", str(tmp_path / "no-user-config.json"))
     release = _init_git_repo_with_origin_main(tmp_path)
+    _write_json(tmp_path / ".ops" / "fractalpus.json", {"pre_pr": {"require_shift_left_astra": True}})
+    monkeypatch.setattr(
+        guard_universal_safety.shutil,
+        "which",
+        lambda name: "/usr/bin/codex" if "codex" in name.lower() else None,
+    )
     _git(tmp_path, "update-ref", "refs/remotes/origin/release", release)
     head = _commit_and_write_ci_receipt(tmp_path, {"feature.py": "VALUE = 1\n" * 100}, "feature")
     _git(tmp_path, "update-ref", "refs/remotes/origin/main", head)
@@ -769,6 +781,12 @@ def test_compiled_scar_rules_block_ast_and_generic_regex_with_passing_receipts(
     repo = tmp_path / "repo"
     repo.mkdir()
     base_sha = _init_git_repo_with_origin_main(repo)
+    _write_json(repo / ".ops" / "fractalpus.json", {"pre_pr": {"require_shift_left_astra": True}})
+    monkeypatch.setattr(
+        guard_universal_safety.shutil,
+        "which",
+        lambda name: "/usr/bin/codex" if "codex" in name.lower() else None,
+    )
 
     code_sha = _commit_and_write_ci_receipt(
         repo,
@@ -880,6 +898,12 @@ def test_compiled_scar_hook_reads_committed_head_blobs_not_working_tree(
     repo = tmp_path / "repo"
     repo.mkdir()
     base_sha = _init_git_repo_with_origin_main(repo)
+    _write_json(repo / ".ops" / "fractalpus.json", {"pre_pr": {"require_shift_left_astra": True}})
+    monkeypatch.setattr(
+        guard_universal_safety.shutil,
+        "which",
+        lambda name: "/usr/bin/codex" if "codex" in name.lower() else None,
+    )
 
     bad_sha = _commit_and_write_ci_receipt(
         repo,
@@ -962,6 +986,12 @@ def test_compiled_scar_hook_enforces_wave_expiry(
     repo = tmp_path / "repo"
     repo.mkdir()
     base_sha = _init_git_repo_with_origin_main(repo)
+    _write_json(repo / ".ops" / "fractalpus.json", {"pre_pr": {"require_shift_left_astra": True}})
+    monkeypatch.setattr(
+        guard_universal_safety.shutil,
+        "which",
+        lambda name: "/usr/bin/codex" if "codex" in name.lower() else None,
+    )
 
     code_sha = _commit_and_write_ci_receipt(
         repo,
@@ -1031,6 +1061,12 @@ def test_compiled_scar_extension_parity_across_compiler_and_hook(
     repo = tmp_path / "repo"
     repo.mkdir()
     base_sha = _init_git_repo_with_origin_main(repo)
+    _write_json(repo / ".ops" / "fractalpus.json", {"pre_pr": {"require_shift_left_astra": True}})
+    monkeypatch.setattr(
+        guard_universal_safety.shutil,
+        "which",
+        lambda name: "/usr/bin/codex" if "codex" in name.lower() else None,
+    )
 
     mts_sha = _commit_and_write_ci_receipt(
         repo,

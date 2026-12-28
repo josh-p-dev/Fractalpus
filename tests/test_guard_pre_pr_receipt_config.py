@@ -62,9 +62,7 @@ def test_pr_verify_gate_false_allows_without_receipt(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "config_payload",
     [
-        None,
         {"pr_verify_gate": {"require_create_receipt": True}},
-        {"pr_verify_gate": {"require_create_receipt": "false"}},
         {"pr_verify_gate": {"require_receipt": True}},
         {
             "pr_verify_gate": {
@@ -80,18 +78,155 @@ def test_pr_verify_gate_false_allows_without_receipt(tmp_path: Path) -> None:
         },
     ],
 )
-def test_require_create_receipt_true_unset_or_nonbool_blocks_without_receipt(
-    tmp_path: Path, config_payload: dict | None
+def test_require_create_receipt_explicit_true_blocks_without_receipt(
+    tmp_path: Path, config_payload: dict
 ) -> None:
     repo = tmp_path / "repo"
     head_sha = _init_repo(repo)
-    if config_payload is not None:
-        _write_ops_config(repo, config_payload)
+    _write_ops_config(repo, config_payload)
 
     res = guard_universal_safety.evaluate_command('gh pr create --title "test"', cwd=str(repo))
     assert res["decision"] == "deny", res
     assert head_sha[:8] in res["reason"]
     assert "pre-pr-verify" in res["reason"]
+
+    # Valid receipt allows creation when explicitly required.
+    receipts_dir = repo / ".ops" / "pre_pr_receipts"
+    receipts_dir.mkdir(parents=True, exist_ok=True)
+    (receipts_dir / f"{head_sha}.json").write_text(
+        json.dumps(
+            {
+                "head_sha": head_sha,
+                "timestamp_utc": "2026-12-28T09:00:00Z",
+                "all_passed": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_ok = guard_universal_safety.evaluate_command('gh pr create --title "test"', cwd=str(repo))
+    assert res_ok["decision"] == "allow", res_ok
+
+
+def test_unconfigured_downstream_repo_with_large_diff_allows_without_receipts(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    base_sha = _init_repo(repo)
+    _git(repo, "branch", "main", base_sha)
+
+    feature_file = repo / "feature.py"
+    feature_file.write_text("x = 1\n" * 40, encoding="utf-8")
+    _git(repo, "add", "--", "feature.py")
+    code_sha = _git(repo, "commit-tree", _git(repo, "write-tree"), "-p", "HEAD", "-m", "feat")
+    _git(repo, "update-ref", "HEAD", code_sha)
+
+    res = guard_universal_safety.evaluate_command('gh pr create --title "test"', cwd=str(repo))
+    assert res["decision"] == "allow", res
+
+
+def test_explicit_astra_skips_gracefully_when_codex_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    base_sha = _init_repo(repo)
+    _git(repo, "branch", "main", base_sha)
+    _write_ops_config(repo, {"pre_pr": {"require_shift_left_astra": True}})
+
+    feature_file = repo / "feature.py"
+    feature_file.write_text("x = 1\n" * 40, encoding="utf-8")
+    _git(repo, "add", "--", "feature.py")
+    code_sha = _git(repo, "commit-tree", _git(repo, "write-tree"), "-p", "HEAD", "-m", "feat")
+    _git(repo, "update-ref", "HEAD", code_sha)
+
+    monkeypatch.setattr(guard_universal_safety.shutil, "which", lambda _name: None)
+    res = guard_universal_safety.evaluate_command('gh pr create --title "test"', cwd=str(repo))
+    assert res["decision"] == "allow", res
+
+
+def test_explicit_astra_strict_denies_when_codex_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    base_sha = _init_repo(repo)
+    _git(repo, "branch", "main", base_sha)
+    _write_ops_config(
+        repo,
+        {
+            "pre_pr": {
+                "require_shift_left_astra": True,
+                "require_shift_left_astra_strict": True,
+            }
+        },
+    )
+
+    feature_file = repo / "feature.py"
+    feature_file.write_text("x = 1\n" * 40, encoding="utf-8")
+    _git(repo, "add", "--", "feature.py")
+    code_sha = _git(repo, "commit-tree", _git(repo, "write-tree"), "-p", "HEAD", "-m", "feat")
+    _git(repo, "update-ref", "HEAD", code_sha)
+
+    monkeypatch.setattr(guard_universal_safety.shutil, "which", lambda _name: None)
+    res = guard_universal_safety.evaluate_command('gh pr create --title "test"', cwd=str(repo))
+    assert res["decision"] == "deny", res
+    assert f"{code_sha}.astra.json" in res["reason"]
+
+
+def test_explicit_astra_enforced_when_codex_installed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    base_sha = _init_repo(repo)
+    _git(repo, "branch", "main", base_sha)
+    _write_ops_config(repo, {"pre_pr": {"require_shift_left_astra": True}})
+
+    feature_file = repo / "feature.py"
+    feature_file.write_text("x = 1\n" * 40, encoding="utf-8")
+    _git(repo, "add", "--", "feature.py")
+    code_sha = _git(repo, "commit-tree", _git(repo, "write-tree"), "-p", "HEAD", "-m", "feat")
+    _git(repo, "update-ref", "HEAD", code_sha)
+
+    monkeypatch.setattr(
+        guard_universal_safety.shutil,
+        "which",
+        lambda name: "/usr/bin/codex" if "codex" in name.lower() else None,
+    )
+    res_deny = guard_universal_safety.evaluate_command('gh pr create --title "test"', cwd=str(repo))
+    assert res_deny["decision"] == "deny", res_deny
+    assert f"{code_sha}.astra.json" in res_deny["reason"]
+
+    receipts_dir = repo / ".ops" / "pre_pr_receipts"
+    receipts_dir.mkdir(parents=True, exist_ok=True)
+    (receipts_dir / f"{code_sha}.astra.json").write_text(
+        json.dumps(
+            {
+                "head_sha": code_sha,
+                "base_sha": base_sha,
+                "merge_base_sha": base_sha,
+                "verdict": "PASS",
+                "p0_count": 0,
+                "p1_count": 0,
+                "timestamp_utc": "2026-12-28T09:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_allow = guard_universal_safety.evaluate_command('gh pr create --title "test"', cwd=str(repo))
+    assert res_allow["decision"] == "allow", res_allow
+
+
+def test_push_location_resolves_worktree_for_pr_create(tmp_path: Path) -> None:
+    other = tmp_path / "other"
+    other.mkdir()
+    repo = tmp_path / "repo"
+    head_sha = _init_repo(repo)
+    _write_ops_config(repo, {"pr_verify_gate": {"require_create_receipt": True}})
+
+    res = guard_universal_safety.evaluate_command(
+        f'Push-Location "{repo}"; gh pr create --title "test"',
+        cwd=str(other),
+    )
+    assert res["decision"] == "deny", res
+    assert head_sha[:8] in res["reason"]
 
 
 def test_bon_mav_false_allows_without_receipt(tmp_path: Path) -> None:
@@ -170,7 +305,16 @@ def test_require_create_receipt_false_keeps_astra_and_scar_checks(tmp_path: Path
     repo = tmp_path / "repo"
     base_sha = _init_repo(repo)
     _git(repo, "branch", "main", base_sha)
-    _write_ops_config(repo, {"pr_verify_gate": {"require_create_receipt": False}})
+    _write_ops_config(
+        repo,
+        {
+            "pr_verify_gate": {"require_create_receipt": False},
+            "pre_pr": {
+                "require_shift_left_astra": True,
+                "require_shift_left_astra_strict": True,
+            },
+        },
+    )
 
     feature_file = repo / "feature.py"
     feature_file.write_text("x = 1\n" * 30 + "subprocess.run(cmd)\n", encoding="utf-8")
@@ -272,7 +416,7 @@ def test_linked_worktree_cannot_weaken_primary_require_create_receipt_true(tmp_p
     assert res["decision"] == "deny", res
 
 
-def test_linked_worktree_cannot_weaken_unconfigured_primary_default(tmp_path: Path) -> None:
+def test_linked_worktree_allows_when_primary_is_unconfigured(tmp_path: Path) -> None:
     primary = tmp_path / "primary"
     _init_repo(primary)
     worktree = tmp_path / "linked-wt"
@@ -280,7 +424,7 @@ def test_linked_worktree_cannot_weaken_unconfigured_primary_default(tmp_path: Pa
     _write_ops_config(worktree, {"pr_verify_gate": {"require_create_receipt": False}})
 
     res = guard_universal_safety.evaluate_command('gh pr create --title "test"', cwd=str(worktree))
-    assert res["decision"] == "deny", res
+    assert res["decision"] == "allow", res
 
 
 def test_primary_opt_out_cannot_weaken_strict_linked_worktree(tmp_path: Path) -> None:

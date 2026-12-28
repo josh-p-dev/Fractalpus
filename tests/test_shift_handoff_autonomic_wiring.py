@@ -278,6 +278,69 @@ def test_synthesize_handoff_import_error_fallback_to_compressor(
     assert d_end in saved_md
 
 
+def test_synthesize_handoff_real_full_session_organ_end_to_end(tmp_path: Path) -> None:
+    """Real integration seam: launch.py calls the real full_session_handoff_organ cleanly."""
+    cid = "cid-real-organ-seam-004"
+    tr_dir = tmp_path / "transcript_logs"
+    tr_dir.mkdir(parents=True, exist_ok=True)
+    d1 = "REAL_ORGAN_FOUNDER_DIRECTIVE_ONE"
+    d2 = "REAL_ORGAN_FOUNDER_DIRECTIVE_TWO"
+    records = [
+        json.dumps(
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-28T12:00:00Z",
+                "content": f"<USER_REQUEST>{d1}</USER_REQUEST>",
+            }
+        ),
+        json.dumps(
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-28T12:01:00Z",
+                "content": "Verified integration seam.",
+            }
+        ),
+        json.dumps(
+            {
+                "step_index": 2,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-28T12:02:00Z",
+                "content": f"<USER_REQUEST>{d2}</USER_REQUEST>",
+            }
+        ),
+    ]
+    (tr_dir / "transcript.jsonl").write_text("\n".join(records) + "\n", encoding="utf-8")
+
+    out_dir = tmp_path / "real_organ_out"
+    res = bus_launch.synthesize_and_attach_handoff_from_cid(
+        cid,
+        out_dir=out_dir,
+        repo_root=tmp_path,
+        transcript_dir=tr_dir,
+        live_s2=False,
+        live_s1=False,
+    )
+
+    assert res["ok"] is True
+    assert res["source"] == "full_session_handoff_organ"
+    assert Path(res["handoff_md_path"]).parent == out_dir
+    assert Path(res["handoff_json_path"]).parent == out_dir
+    assert d1 in res["markdown"]
+    assert d2 in res["markdown"]
+    saved_md = (out_dir / "SHIFT_HANDOFF.md").read_text(encoding="utf-8")
+    assert d1 in saved_md
+    assert d2 in saved_md
+    saved_payload = json.loads((out_dir / "SHIFT_HANDOFF.json").read_text(encoding="utf-8"))
+    assert saved_payload["outgoing_cid"] == cid
+    assert saved_payload["receipt"]["verbatim_user_turns_total"] == 2
+    assert saved_payload["receipt"]["verbatim_user_turns_preserved"] == 2
+
+
 # ---------------------------------------------------------------------------
 # 3. CLI parsing & _cmd_launch_one_impl handoff ingestion
 # ---------------------------------------------------------------------------

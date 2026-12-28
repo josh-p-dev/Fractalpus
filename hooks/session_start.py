@@ -572,7 +572,7 @@ def _build_session_injection_with_pending(
     if hipporag_hint:
         header_bits.append(hipporag_hint)
 
-    if not body and not (ws_root / ".ops" / "bus_inbox").is_dir() and not (ws_root / ".ops" / "bus_watches.json").is_file():
+    if not body and not (ws_root / ".ops" / "bus_inbox").is_dir() and not (ws_root / ".ops" / "bus_watches.json").is_file() and not (ws_root / ".ops" / "skills_mesh_index.json").is_file():
         return {}, pending_inbox_writes
 
     # F-1 / F-9: Durable bus inbox consumption (§4 complete lifecycle, lock-protected, safe_cid, deferred writes)
@@ -791,6 +791,20 @@ def _build_session_injection_with_pending(
     except Exception as exc:  # noqa: BLE001
         _record_degraded_organ("capability_discovery", exc, context="session_start", ops_dir=ops_dir)
 
+    # Skills Reflex Mesh autonomic dispatch (fail-open, <5ms fast-path skip when unindexed)
+    try:
+        _sm_ctx = _dispatch_skills_mesh_session_start(
+            ws_root,
+            cid=cid,
+            harness=harness,
+            event_type=event_type,
+            body=body,
+        )
+        if _sm_ctx:
+            header_bits.append(_sm_ctx)
+    except Exception as exc:  # noqa: BLE001
+        _record_degraded_organ("skills_mesh_dispatcher", exc, context="session_start", ops_dir=ops_dir)
+
     # Codex registers hooks/session_start_consent_and_memory.py directly in .codex/hooks.json;
     # avoid double-dispatching recall, context, and ledger receipts on Codex.
     if harness != "codex":
@@ -874,6 +888,66 @@ def _run_self_test() -> int:
         return 1
     print("PASS: SessionStart envelope")
     return 0
+
+
+def _format_skills_mesh_receipt(boundary: str, receipt: Any) -> str:
+    """Format a concise advisory line from a ``DispatchReceipt`` with matched rules."""
+    if receipt is None:
+        return ""
+    matched = tuple(getattr(receipt, "matched_skills", ()) or ())
+    if not matched:
+        return ""
+    status = str(getattr(receipt, "status", "") or "ok").strip()
+    jev_verdict = getattr(receipt, "jev_verdict", None)
+    outcome = str(getattr(jev_verdict, "outcome", "") or "").strip() if jev_verdict is not None else ""
+    parts = [f"[SKILLS-MESH:{boundary}] matched={','.join(str(s) for s in matched)}"]
+    if status:
+        parts.append(f"status={status}")
+    if outcome:
+        parts.append(f"jev={outcome}")
+    advisory = " | ".join(parts)
+    if len(advisory) > 1000:
+        advisory = advisory[:997] + "..."
+    return advisory
+
+
+def _dispatch_skills_mesh_session_start(
+    ws_root: Path,
+    *,
+    cid: str = "",
+    harness: str = "antigravity",
+    event_type: str = "SessionStart",
+    body: str = "",
+) -> str:
+    """Fail-open fast-path SessionStart dispatch into ``fractalpus.skills_mesh.autonomic_dispatcher``."""
+    index_path = ws_root / ".ops" / "skills_mesh_index.json"
+    try:
+        if not index_path.is_file():
+            return ""
+        raw_index = index_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+    if "sessionstart" not in raw_index.casefold():
+        return ""
+    try:
+        from fractalpus.skills_mesh import autonomic_dispatcher  # noqa: PLC0415
+
+        receipt = autonomic_dispatcher.dispatch_event(
+            "SessionStart",
+            {
+                "event_type": event_type,
+                "harness": harness,
+                "conversation_id": cid,
+                "workspace_root": str(ws_root),
+                "text": body[:1500] if body else "",
+            },
+            repo_root=ws_root,
+            index_path=index_path,
+            enable_jev=False,
+        )
+    except Exception:  # noqa: BLE001
+        return ""
+    return _format_skills_mesh_receipt("SessionStart", receipt)
 
 
 def _lazy_optional_organ_refs() -> tuple[Any, Any]:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import http.server
+import importlib
 import json
 import threading
 import urllib.request
@@ -728,8 +729,23 @@ def test_p1_08_preparation_only_backends_not_verified(
         GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
         policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
     )
-    # Force preparation-only local_dispatch paths by disabling dynamic live-backend loading.
-    monkeypatch.setattr("fractalpus.cul.ghost_hands._load_sibling_module", lambda _name: None)
+    # Simulate optional live CUL backend modules being unavailable at the import boundary.
+    real_import_module = importlib.import_module
+    unavailable_backends = frozenset(
+        {
+            "fractalpus.cul.browser_farm_v2",
+            "fractalpus.cul.web_swarm",
+            "fractalpus.cul.real_browser_bridge",
+            "fractalpus.cul.desktop_matrix",
+        }
+    )
+
+    def _import_without_live_backends(name: str, package: str | None = None) -> Any:
+        if name in unavailable_backends:
+            raise ImportError(f"backend unavailable in test: {name}")
+        return real_import_module(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", _import_without_live_backends)
     gh.hybrid_dispatcher = None
     gh.cdp_manager = None
     gh.desktop_matrix = None

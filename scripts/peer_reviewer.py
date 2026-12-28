@@ -98,12 +98,6 @@ def classify_diff_blast_radius(files: Sequence[str]) -> dict[str, Any]:
             "matched_reasons": [],
         }
 
-    is_doc_only = all(
-        Path(p).suffix in _DOC_ONLY_SUFFIXES
-        or (p.startswith("docs/") and Path(p).suffix in _DOCS_DIR_SUFFIXES)
-        for p in normalized
-    )
-
     matched_reasons: list[str] = []
     seen_reasons: set[str] = set()
 
@@ -123,9 +117,16 @@ def classify_diff_blast_radius(files: Sequence[str]) -> dict[str, Any]:
             if kw in p:
                 _add_reason(f"keyword:{kw}")
 
+    is_high_blast_radius = bool(matched_reasons)
+    is_doc_only = False if is_high_blast_radius else all(
+        Path(p).suffix in _DOC_ONLY_SUFFIXES
+        or (p.startswith("docs/") and Path(p).suffix in _DOCS_DIR_SUFFIXES)
+        for p in normalized
+    )
+
     return {
         "is_doc_only": is_doc_only,
-        "is_high_blast_radius": bool(matched_reasons),
+        "is_high_blast_radius": is_high_blast_radius,
         "matched_reasons": matched_reasons,
     }
 
@@ -762,7 +763,9 @@ def run_peer_review(
     is_high_blast_radius = blast_radius["is_high_blast_radius"]
 
     if not force:
-        if is_doc_only:
+        if is_high_blast_radius:
+            pass
+        elif is_doc_only:
             return {
                 "ok": True,
                 "status": "skipped_trivial_diff",
@@ -775,8 +778,6 @@ def run_peer_review(
                 "provider": chosen_provider,
                 "dry_run": dry_run,
             }
-        elif is_high_blast_radius:
-            pass
         elif len(files) < skip_trivial_threshold:
             return {
                 "ok": True,
@@ -848,6 +849,9 @@ def run_peer_review(
     output_text: str | None = None
     summary_text: str | None = None
     error_msg: str | None = None
+    dispatcher_skipped = False
+    dispatcher_status: str | None = None
+    dispatcher_reason: str | None = None
 
     if chosen_provider == "claude-code":
         claude_mod = _get_claude_portable()
@@ -875,6 +879,10 @@ def run_peer_review(
             output_text = receipt.result_text
             summary_text = receipt.result_text
             error_msg = receipt.error
+            if bool(getattr(receipt, "skipped", False)):
+                dispatcher_skipped = True
+                dispatcher_status = str(getattr(receipt, "status", None) or "skipped")
+                dispatcher_reason = getattr(receipt, "reason", None)
         except Exception as exc:
             exit_code = 1
             error_msg = f"Failed to dispatch Claude review: {exc}"
@@ -915,8 +923,13 @@ def run_peer_review(
                 if meta_file.is_file():
                     try:
                         meta = json.loads(meta_file.read_text(encoding="utf-8"))
-                        if isinstance(meta, dict) and meta.get("error"):
-                            error_msg = str(meta["error"])
+                        if isinstance(meta, dict):
+                            if meta.get("error"):
+                                error_msg = str(meta["error"])
+                            if bool(meta.get("skipped")):
+                                dispatcher_skipped = True
+                                dispatcher_status = str(meta.get("status") or "skipped")
+                                dispatcher_reason = meta.get("reason")
                     except Exception:
                         pass
             except Exception as exc:
@@ -934,7 +947,29 @@ def run_peer_review(
 
     elapsed_s = round(time.monotonic() - t0, 3)
 
-    # 8. Record completed pass in ledger on success
+    # 8. Record completed pass in ledger on success (never for skipped dispatches)
+    if exit_code == 0 and dispatcher_skipped:
+        skipped_result: dict[str, Any] = {
+            "ok": True,
+            "status": dispatcher_status or "skipped",
+            "exit_code": 0,
+            "skipped": True,
+            "provider": chosen_provider,
+            "model": eff_model,
+            "effort": eff_effort,
+            "elapsed_s": elapsed_s,
+            "summary": summary_text,
+            "output": output_text,
+            "error": error_msg,
+            "pr": pr,
+            "diff_hash": eff_diff_hash,
+            "files": files,
+            "dry_run": False,
+        }
+        if dispatcher_reason is not None:
+            skipped_result["reason"] = dispatcher_reason
+        return skipped_result
+
     if exit_code == 0:
         ledger_record = {
             "timestamp": datetime.now(timezone.utc).isoformat(),

@@ -114,6 +114,28 @@ def test_requires_plan_contract_forces_contract_on_new_organ(tmp_path: Path) -> 
     assert contract.requires_plan_contract(["fractalpus/new_organ/__init__.py"], repo_root=tmp_path) is True
 
 
+def test_requires_plan_contract_covers_all_github_workflows() -> None:
+    """All CI workflows under .github/workflows/ (not just ci.yml) require a PlanContractV1."""
+    assert contract.requires_plan_contract([".github/workflows/blood-ci.yml"], repo_root=REPO_ROOT) is True
+
+
+def test_resolve_fast_path_max_files_reads_utf8_bom_configs(tmp_path: Path) -> None:
+    """resolve_fast_path_max_files reads UTF-8 BOM fractalpus.config.json and .ops/fractalpus.json overlay."""
+    (tmp_path / "fractalpus.config.json").write_text(
+        json.dumps({"topology": {"sniper_max_files": 4}}),
+        encoding="utf-8-sig",
+    )
+    assert contract.resolve_fast_path_max_files(tmp_path) == 4
+
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+    (ops_dir / "fractalpus.json").write_text(
+        json.dumps({"topology": {"sniper_max_files": 7}}),
+        encoding="utf-8-sig",
+    )
+    assert contract.resolve_fast_path_max_files(tmp_path) == 7
+
+
 # ---------------------------------------------------------------------------
 # 2. scripts/peer_reviewer.py
 # ---------------------------------------------------------------------------
@@ -197,6 +219,60 @@ def test_peer_reviewer_has_no_duplicate_raw_model_slug_literals() -> None:
     assert "'claude-opus-4-6'" not in src
     assert '"gpt-5.3-codex"' not in src
     assert "'gpt-5.3-codex'" not in src
+
+
+def test_classify_diff_blast_radius_and_run_peer_review_for_toolchain_sha256sums(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SHA256SUMS.txt under fractalpus-native/toolchain/ is high blast radius, not doc-only, and never skipped."""
+    target = "fractalpus-native/toolchain/SHA256SUMS.txt"
+    blast = peer_reviewer.classify_diff_blast_radius([target])
+    assert blast["is_high_blast_radius"] is True
+    assert blast["is_doc_only"] is False
+
+    monkeypatch.setattr(peer_reviewer, "detect_peer_reviewers", lambda cwd=None: _fake_enabled_detection())
+    res = peer_reviewer.run_peer_review(
+        tmp_path,
+        diff_files=[target],
+        force=False,
+        dry_run=True,
+    )
+    assert res["status"] == "dry_run"
+    assert res["skipped"] is False
+
+
+def test_run_peer_review_propagates_astra_skip_meta_and_skips_ledger(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When invoke_astra_portable writes skipped meta_json and returns 0, run_peer_review propagates skip and writes no ledger entry."""
+
+    class _FakeAstraMod:
+        @staticmethod
+        def main(argv: list[str]) -> int:
+            meta_idx = argv.index("--meta-json")
+            meta_path = Path(argv[meta_idx + 1])
+            meta_path.write_text(
+                json.dumps({"skipped": True, "status": "skipped", "reason": "effort_router_skip"}),
+                encoding="utf-8",
+            )
+            return 0
+
+    monkeypatch.setattr(peer_reviewer, "detect_peer_reviewers", lambda cwd=None: _fake_enabled_detection())
+    monkeypatch.setattr(peer_reviewer, "_get_astra_portable", lambda: _FakeAstraMod())
+
+    res = peer_reviewer.run_peer_review(
+        tmp_path,
+        provider="codex",
+        diff_files=["hooks/guard_universal_safety.py"],
+        force=False,
+        dry_run=False,
+    )
+    assert res["skipped"] is True
+    assert res["status"] == "skipped"
+    ledger_path = tmp_path / ".ops" / "peer_review_ledger.jsonl"
+    assert not ledger_path.exists()
 
 
 # ---------------------------------------------------------------------------

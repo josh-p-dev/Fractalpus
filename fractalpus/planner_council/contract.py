@@ -23,6 +23,7 @@ DEFAULT_CONTRACTS_REL_DIR = ".ops/plan_contracts"
 FAST_PATH_MAX_CUMULATIVE_FILES = 20
 
 ARCHITECTURAL_PREFIXES: tuple[str, ...] = (
+    ".github/workflows/",
     "hooks/",
     "bus/",
     "autopilot/",
@@ -348,7 +349,7 @@ def resolve_fast_path_max_files(
         if not cfg_path.is_file():
             continue
         try:
-            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError):
             continue
         if not isinstance(data, Mapping):

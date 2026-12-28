@@ -188,7 +188,7 @@ def test_cumulative_scope_laundering_detection(tmp_path: Path) -> None:
         work_id=work_id,
         owned_globs=["scripts/helper_*.py"],
     )
-    contract_path = tmp_path / ".ops" / "plan_contracts" / f"{work_id}.json"
+    contract_path = tmp_path / ".ops" / "plan_contracts" / f"contract_{work_id}.json"
     sealed.save_atomic(contract_path)
 
     res_ok = record_and_check_scope_touch(
@@ -202,6 +202,102 @@ def test_cumulative_scope_laundering_detection(tmp_path: Path) -> None:
     assert res_ok.requires_contract is True
     assert res_ok.ok is True
     assert res_ok.reason == "ok"
+
+
+def test_astra_findings_regressions(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from fractalpus.planner_council.contract import (
+        default_contract_path,
+        default_scope_state_path,
+    )
+
+    # P1: Wildcard umbrella globs conservatively require cross-family red-team.
+    assert requires_cross_family_redteam(["fractalpus/**"]) is True
+    assert requires_cross_family_redteam(["**"]) is True
+    assert requires_cross_family_redteam(["*/bus/**"]) is True
+    assert requires_cross_family_redteam(["fractalpus/planner_council/*.py"]) is False
+
+    # P2: Fast path restricted to single existing module.
+    assert requires_plan_contract(
+        ["fractalpus/intel/a.py", "fractalpus/commands/b.py"],
+        repo_root=REPO_ROOT,
+    ) is True
+
+    # P2: New package declared through planned wildcard glob is detected.
+    assert requires_plan_contract(
+        [],
+        ["fractalpus/new_organ/**"],
+        repo_root=tmp_path,
+    ) is True
+
+    # P2: Contract and scope-ledger filenames live in disjoint namespaces.
+    assert default_contract_path(tmp_path, "scope_alpha") != default_scope_state_path(tmp_path, "alpha")
+
+    # P1: work_id mismatch rejected even with valid contract covering overlapping paths.
+    other_contract = _make_valid_contract(
+        work_id="other-work",
+        owned_globs=["scripts/*.py"],
+    )
+    other_path = default_contract_path(tmp_path, "other-work")
+    other_contract.save_atomic(other_path)
+    mismatch_res = record_and_check_scope_touch(
+        tmp_path,
+        "this-work",
+        ["scripts/a.py", "scripts/b.py", "scripts/c.py", "scripts/d.py", "scripts/e.py", "scripts/f.py"],
+        contract_path=other_path,
+        repo="josh-p-dev/Fractalpus",
+        current_base_sha=BASE_SHA,
+    )
+    assert mismatch_res.ok is False
+    assert mismatch_res.reason == "work_id_mismatch"
+
+    # P1: Planned scope must be covered by contract owned_globs.
+    docs_contract = _make_valid_contract(
+        work_id="plan-cov",
+        owned_globs=["docs/**"],
+    )
+    docs_path = default_contract_path(tmp_path, "plan-cov")
+    docs_contract.save_atomic(docs_path)
+    plan_res = record_and_check_scope_touch(
+        tmp_path,
+        "plan-cov",
+        [],
+        planned_globs=["hooks/**"],
+        contract_path=docs_path,
+        repo="josh-p-dev/Fractalpus",
+        current_base_sha=BASE_SHA,
+    )
+    assert plan_res.requires_contract is True
+    assert plan_res.ok is False
+    assert plan_res.reason == "scope_violation"
+
+    # P1: Concurrent scope updates preserve all 6 distinct files under interprocess lock.
+    conc_work = "concurrent-lock"
+
+    def _touch(idx: int) -> None:
+        record_and_check_scope_touch(
+            tmp_path,
+            conc_work,
+            [f"scripts/conc_{idx}.py"],
+            repo="josh-p-dev/Fractalpus",
+            current_base_sha=BASE_SHA,
+        )
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(_touch, range(6)))
+    state_file = default_scope_state_path(tmp_path, conc_work)
+    state_data = json.loads(state_file.read_text(encoding="utf-8"))
+    assert state_data["cumulative_count"] == 6
+
+    # P1: Verify council.py invokes a valid mode accepted by invoke_astra_portable.py.
+    from scripts import invoke_astra_portable
+
+    council_src = (REPO_ROOT / "fractalpus" / "planner_council" / "council.py").read_text(
+        encoding="utf-8"
+    )
+    assert '"--mode",\n                    "audit",' in council_src
+    assert "audit" in invoke_astra_portable.VALID_MODES
 
 
 def test_architectural_and_new_package_triggers(tmp_path: Path) -> None:

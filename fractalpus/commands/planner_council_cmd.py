@@ -60,7 +60,7 @@ def cmd_plan_council(args: argparse.Namespace) -> int:
                             "updated_utc": data.get("updated_utc"),
                         }
                     )
-                else:
+                elif entry.name.startswith("contract_") or entry.suffix == ".json":
                     ver = verify_plan_contract(entry)
                     contracts.append({"path": str(entry), **ver.to_dict()})
         _print_json(

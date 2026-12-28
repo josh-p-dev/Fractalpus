@@ -208,7 +208,7 @@ class PlannerCouncilEngine:
                     "-B",
                     str(script_path),
                     "--mode",
-                    "exec",
+                    "audit",
                     "--prompt",
                     prompt,
                     "--output",

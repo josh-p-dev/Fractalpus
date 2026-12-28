@@ -5,7 +5,8 @@ Designed to be loaded directly under ``python -I -S -B`` by hooks and bus gates
 for deterministic fail-closed verification in <5ms with zero live LLM calls.
 """
 
-from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -225,20 +226,88 @@ def _is_architectural_path(norm_path: str) -> bool:
     return any(low.startswith(prefix) for prefix in ARCHITECTURAL_PREFIXES)
 
 
+def _literal_prefix(norm_glob: str) -> str:
+    """Return the normalized substring before the first wildcard character."""
+    out: list[str] = []
+    for ch in norm_glob:
+        if ch in "*?[":
+            break
+        out.append(ch)
+    return "".join(out)
+
+
+def _glob_can_overlap_prefix(norm_glob: str, protected_prefix: str) -> bool:
+    """Conservative overlap check between a glob pattern and a protected directory prefix."""
+    low = norm_glob.lower()
+    pref = protected_prefix.lower()
+    if low.startswith(pref):
+        return True
+    lit = _literal_prefix(low)
+    if not lit:
+        # Leading wildcard (e.g. '**' or '*/bus/**') can match protected prefixes.
+        return True
+    if pref.startswith(lit):
+        # Umbrella glob like 'fractalpus/**' whose literal prefix covers 'fractalpus/bus/'.
+        return True
+    return False
+
+
+def _glob_covered_by(planned_glob: str, owned_globs: Sequence[str]) -> bool:
+    """Conservative check that a planned glob is subsumed by at least one owned glob."""
+    try:
+        plan_norm = normalize_repo_path(planned_glob)
+    except ValueError:
+        return False
+    has_wildcard = any(ch in plan_norm for ch in "*?[")
+    if not has_wildcard:
+        return matches_any_glob(plan_norm, owned_globs)
+    plan_lit = _literal_prefix(plan_norm)
+    for raw_owned in owned_globs:
+        try:
+            owned_norm = normalize_repo_path(raw_owned)
+        except ValueError:
+            continue
+        if plan_norm == owned_norm:
+            return True
+        if owned_norm == "**" or (
+            owned_norm.endswith("/**") and plan_norm.startswith(owned_norm[:-2])
+        ):
+            return True
+        if owned_norm.endswith("/*") and "/" not in plan_norm[len(owned_norm) - 1 :] and (
+            plan_lit.startswith(owned_norm[:-1]) and "**" not in plan_norm
+        ):
+            return True
+    return False
+
+
+def _module_key(norm_path: str) -> str:
+    """Return canonical module identity for single-module fast-path enforcement."""
+    parts = norm_path.split("/")
+    if len(parts) >= 3 and parts[0] in {"fractalpus", "fractalpus-native"}:
+        return f"{parts[0]}/{parts[1]}"
+    if len(parts) >= 2:
+        return parts[0]
+    return "<root>"
+
+
 def _is_security_rail_path(norm_path: str) -> bool:
     low = norm_path.lower()
     return any(keyword in low for keyword in SECURITY_KEYWORDS)
 
 
 def requires_cross_family_redteam(owned_globs: Sequence[str]) -> bool:
-    """Return True when hooks/, bus/, fractalpus-native/, or security rails are in scope."""
+    """Return True when hooks/, bus/, fractalpus-native/, or security rails are in scope.
+
+    Conservatively returns True for umbrella/wildcard globs (e.g. ``fractalpus/**``)
+    whose overlap with protected scopes cannot be excluded.
+    """
     for raw in owned_globs:
         try:
             norm = normalize_repo_path(raw)
         except ValueError:
             return True
         low = norm.lower()
-        if any(low.startswith(prefix) for prefix in CORE_REDTEAM_PREFIXES):
+        if any(_glob_can_overlap_prefix(low, prefix) for prefix in CORE_REDTEAM_PREFIXES):
             return True
         if _is_security_rail_path(low):
             return True
@@ -282,12 +351,14 @@ def requires_plan_contract(
         return True
 
     unique_paths: set[str] = set()
+    modules: set[str] = set()
     for raw in touched_paths:
         try:
             norm = normalize_repo_path(raw)
         except ValueError:
             return True
         unique_paths.add(norm)
+        modules.add(_module_key(norm))
         if _is_architectural_path(norm) or is_new_package_or_organ(norm, repo_root=repo_root):
             return True
 
@@ -296,13 +367,14 @@ def requires_plan_contract(
             norm = normalize_repo_path(raw)
         except ValueError:
             return True
-        if _is_architectural_path(norm):
+        if _is_architectural_path(norm) or is_new_package_or_organ(norm, repo_root=repo_root):
             return True
+        modules.add(_module_key(norm))
         if not any(ch in norm for ch in "*?"):
             unique_paths.add(norm)
-            if is_new_package_or_organ(norm, repo_root=repo_root):
-                return True
 
+    if len(modules) > 1:
+        return True
     return len(unique_paths) > FAST_PATH_MAX_CUMULATIVE_FILES
 
 
@@ -625,6 +697,9 @@ def verify_plan_contract(
     current_base_sha: str | None = None,
     target_paths: Sequence[str] = (),
     now_utc: datetime | str | None = None,
+    *,
+    expected_work_id: str | None = None,
+    planned_globs: Sequence[str] = (),
 ) -> ContractVerificationResult:
     """Fail-closed pure-stdlib PlanContractV1 verifier (<5ms target, zero LLM calls)."""
     t0 = time.perf_counter()
@@ -671,6 +746,14 @@ def verify_plan_contract(
     if now_dt >= expiry_dt:
         return _done(False, "contract_expired", ("expiry_elapsed",), sha=sha)
 
+    if expected_work_id is not None and str(raw["work_id"]).strip() != str(expected_work_id).strip():
+        return _done(
+            False,
+            "work_id_mismatch",
+            (f"expected_work_id:{expected_work_id}",),
+            sha=sha,
+        )
+
     if repo is not None and _normalize_repo_id(repo) != _normalize_repo_id(str(raw["repo"])):
         return _done(False, "repo_mismatch", (f"expected_repo:{raw['repo']}",), sha=sha)
 
@@ -682,6 +765,9 @@ def verify_plan_contract(
     for target in target_paths:
         if not matches_any_glob(target, owned_globs):
             out_of_scope.append(f"out_of_scope:{target}")
+    for pglob in planned_globs:
+        if not _glob_covered_by(pglob, owned_globs):
+            out_of_scope.append(f"planned_out_of_scope:{pglob}")
     if out_of_scope:
         return _done(False, "scope_violation", out_of_scope, sha=sha)
 
@@ -716,12 +802,51 @@ class ScopeTouchResult:
 
 def default_contract_path(repo_root: str | Path, work_id: str) -> Path:
     safe_id = _sanitize_work_id(work_id)
-    return Path(repo_root) / DEFAULT_CONTRACTS_REL_DIR / f"{safe_id}.json"
+    return Path(repo_root) / DEFAULT_CONTRACTS_REL_DIR / f"contract_{safe_id}.json"
 
 
 def default_scope_state_path(repo_root: str | Path, work_id: str) -> Path:
     safe_id = _sanitize_work_id(work_id)
     return Path(repo_root) / DEFAULT_CONTRACTS_REL_DIR / f"scope_{safe_id}.json"
+
+
+@contextmanager
+def _interprocess_file_lock(lock_path: Path) -> Iterator[None]:
+    """Cross-platform pure-stdlib exclusive file lock (msvcrt on Windows, fcntl on POSIX)."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            while True:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.01)
+            try:
+                yield
+            finally:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+    finally:
+        os.close(fd)
 
 
 def record_and_check_scope_touch(
@@ -737,92 +862,96 @@ def record_and_check_scope_touch(
     current_base_sha: str | None = None,
     now_utc: datetime | str | None = None,
 ) -> ScopeTouchResult:
-    """Atomically record cumulative touched paths and enforce PlanContractV1 when required."""
+    """Atomically record cumulative touched paths under lock and enforce PlanContractV1."""
     root = Path(repo_root)
     safe_id = _sanitize_work_id(work_id)
     state_path = default_scope_state_path(root, safe_id)
+    lock_path = state_path.with_suffix(".lock")
 
-    existing_paths: set[str] = set()
-    if state_path.is_file():
-        try:
-            loaded = json.loads(state_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+    with _interprocess_file_lock(lock_path):
+        existing_paths: set[str] = set()
+        if state_path.is_file():
+            try:
+                loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                return ScopeTouchResult(
+                    ok=False,
+                    work_id=work_id,
+                    cumulative_paths=(),
+                    cumulative_count=0,
+                    requires_contract=True,
+                    reason="scope_state_corrupt",
+                    state_path=str(state_path),
+                    missing_requirements=(f"corrupt_scope_state:{exc}",),
+                )
+            if not isinstance(loaded, Mapping) or not isinstance(loaded.get("touched_paths"), list):
+                return ScopeTouchResult(
+                    ok=False,
+                    work_id=work_id,
+                    cumulative_paths=(),
+                    cumulative_count=0,
+                    requires_contract=True,
+                    reason="scope_state_invalid",
+                    state_path=str(state_path),
+                    missing_requirements=("invalid_scope_state_schema",),
+                )
+            for item in loaded["touched_paths"]:
+                if isinstance(item, str) and item.strip():
+                    existing_paths.add(normalize_repo_path(item))
+
+        for raw in touched_paths:
+            existing_paths.add(normalize_repo_path(raw))
+
+        cumulative = tuple(sorted(existing_paths))
+        _atomic_write_json(
+            state_path,
+            {
+                "schema_version": "PlanScopeStateV1",
+                "work_id": work_id,
+                "touched_paths": list(cumulative),
+                "cumulative_count": len(cumulative),
+                "updated_utc": _normalize_now_utc(now_utc).isoformat().replace("+00:00", "Z"),
+            },
+        )
+
+        needs_contract = requires_plan_contract(
+            cumulative,
+            planned_globs,
+            is_multi_lane=is_multi_lane,
+            touches_architecture=touches_architecture,
+            repo_root=root,
+        )
+        if not needs_contract:
             return ScopeTouchResult(
-                ok=False,
+                ok=True,
                 work_id=work_id,
-                cumulative_paths=(),
-                cumulative_count=0,
-                requires_contract=True,
-                reason="scope_state_corrupt",
+                cumulative_paths=cumulative,
+                cumulative_count=len(cumulative),
+                requires_contract=False,
+                reason="fast_path_within_threshold",
                 state_path=str(state_path),
-                missing_requirements=(f"corrupt_scope_state:{exc}",),
             )
-        if not isinstance(loaded, Mapping) or not isinstance(loaded.get("touched_paths"), list):
-            return ScopeTouchResult(
-                ok=False,
-                work_id=work_id,
-                cumulative_paths=(),
-                cumulative_count=0,
-                requires_contract=True,
-                reason="scope_state_invalid",
-                state_path=str(state_path),
-                missing_requirements=("invalid_scope_state_schema",),
-            )
-        for item in loaded["touched_paths"]:
-            if isinstance(item, str) and item.strip():
-                existing_paths.add(normalize_repo_path(item))
 
-    for raw in touched_paths:
-        existing_paths.add(normalize_repo_path(raw))
-
-    cumulative = tuple(sorted(existing_paths))
-    _atomic_write_json(
-        state_path,
-        {
-            "schema_version": "PlanScopeStateV1",
-            "work_id": work_id,
-            "touched_paths": list(cumulative),
-            "cumulative_count": len(cumulative),
-            "updated_utc": _normalize_now_utc(now_utc).isoformat().replace("+00:00", "Z"),
-        },
-    )
-
-    needs_contract = requires_plan_contract(
-        cumulative,
-        planned_globs,
-        is_multi_lane=is_multi_lane,
-        touches_architecture=touches_architecture,
-        repo_root=root,
-    )
-    if not needs_contract:
+        target_contract = Path(contract_path) if contract_path is not None else default_contract_path(root, safe_id)
+        verification = verify_plan_contract(
+            target_contract,
+            repo=repo,
+            current_base_sha=current_base_sha,
+            target_paths=cumulative,
+            now_utc=now_utc,
+            expected_work_id=work_id,
+            planned_globs=planned_globs,
+        )
         return ScopeTouchResult(
-            ok=True,
+            ok=verification.ok,
             work_id=work_id,
             cumulative_paths=cumulative,
             cumulative_count=len(cumulative),
-            requires_contract=False,
-            reason="fast_path_within_threshold",
+            requires_contract=True,
+            reason=verification.reason,
             state_path=str(state_path),
+            missing_requirements=verification.missing_requirements,
         )
-
-    target_contract = Path(contract_path) if contract_path is not None else default_contract_path(root, safe_id)
-    verification = verify_plan_contract(
-        target_contract,
-        repo=repo,
-        current_base_sha=current_base_sha,
-        target_paths=cumulative,
-        now_utc=now_utc,
-    )
-    return ScopeTouchResult(
-        ok=verification.ok,
-        work_id=work_id,
-        cumulative_paths=cumulative,
-        cumulative_count=len(cumulative),
-        requires_contract=True,
-        reason=verification.reason,
-        state_path=str(state_path),
-        missing_requirements=verification.missing_requirements,
-    )
 
 
 __all__ = [

@@ -1104,17 +1104,27 @@ class SpeciationEngine:
             )
         ]
 
+        banned_lower = tuple(
+            str(b).strip().lower() for b in banned_substrings if str(b).strip()
+        )
+
+        def _describe_glob_for_prompt(glob_pat: str) -> str:
+            if "*" not in glob_pat.replace("/**", "") and "?" not in glob_pat:
+                desc = glob_pat.replace("/**", " directory")
+            elif "/" in glob_pat and Path(glob_pat.rstrip("/")).parent.as_posix() != ".":
+                desc = f"{Path(glob_pat.rstrip('/')).parent.as_posix()} files"
+            else:
+                desc = "assigned files"
+            desc_lower = desc.lower()
+            if any(b in desc_lower for b in banned_lower):
+                parent = Path(glob_pat.rstrip("/")).parent.as_posix()
+                if parent and parent != "." and not any(b in parent.lower() for b in banned_lower):
+                    return f"{parent} directory"
+                return "assigned files"
+            return desc
+
         for suffix, globs in builder_slices:
-            globs_desc = ", ".join(
-                g.replace("/**", " directory")
-                if ("*" not in g.replace("/**", "") and "?" not in g)
-                else (
-                    f"{Path(g.rstrip('/')).parent.as_posix()} files"
-                    if "/" in g and Path(g.rstrip("/")).parent.as_posix() != "."
-                    else "assigned files"
-                )
-                for g in globs
-            )
+            globs_desc = ", ".join(dict.fromkeys(_describe_glob_for_prompt(g) for g in globs))
             members_list.append(
                 SquadMemberV1(
                     slot_suffix=suffix,
@@ -1574,7 +1584,7 @@ class SpeciationEngine:
             )
             fitness_by_id[sid] = fit
             if squad.state != "RETIRED" and fit.promote_eligible:
-                if squad.state != "ACTIVE":
+                if squad.state != "ACTIVE" or squad.evidence_count < min_evidence:
                     promoted_ids.append(sid)
                     actions.append(
                         SpeciationAction(

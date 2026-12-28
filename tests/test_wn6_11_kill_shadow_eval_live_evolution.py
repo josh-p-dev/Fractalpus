@@ -323,13 +323,14 @@ def test_promote_shadow_records_to_active_migrates_blocks_dedupes_and_is_idempot
     assert squads_after["squad_copy_paste"].state == "ACTIVE"
     assert squads_after["squad_firewall_bad"].state == "RETIRED"
 
-    # Verify all 5 roles now have distinct instructions_delta and instructions_sha256
+    # Verify all seeded roles now have distinct instructions_delta and instructions_sha256
+    expected_member_count = len(copy_paste_squad.members)
     deduped_members = squads_after["squad_copy_paste"].members
-    assert len(deduped_members) == 5
+    assert len(deduped_members) == expected_member_count
     member_shas = [m.instructions_sha256 for m in deduped_members]
     member_deltas = [m.instructions_delta for m in deduped_members]
-    assert len(set(member_shas)) == 5
-    assert len(set(member_deltas)) == 5
+    assert len(set(member_shas)) == len(deduped_members)
+    assert len(set(member_deltas)) == len(deduped_members)
     assert all(not m.overlay_id.startswith("ov_general_") for m in deduped_members)
 
     # Second migration pass MUST be 100% idempotent (0 mutations)

@@ -2803,7 +2803,7 @@ def _cmd_launch_one_impl(args: argparse.Namespace, *, ob: Any) -> int:
 
     _explicit_one_model = str(args.model or "").strip()
     _route_exec = concurrent.futures.ThreadPoolExecutor(
-        max_workers=1, thread_name_prefix="bus-route-model"
+        thread_name_prefix="bus-route-model"
     )
     _route_future = _route_exec.submit(
         _route_launch_model,

@@ -927,10 +927,65 @@ def _dispatch_skills_mesh_session_start(
         raw_index = index_path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return ""
-    if "sessionstart" not in raw_index.casefold():
+    raw_folded = raw_index.casefold()
+    if not any(
+        tok in raw_folded
+        for tok in (
+            "sessionstart",
+            "session_start",
+            "session-start",
+            "brownfield_detect",
+            "brownfield-detect",
+        )
+    ):
         return ""
     try:
         from fractalpus.skills_mesh import autonomic_dispatcher  # noqa: PLC0415
+
+        def _telemetry_sink(receipt_obj: Any) -> None:
+            if not getattr(receipt_obj, "matched_skills", ()):
+                return
+            from fractalpus.skills_mesh.mesh_telemetry import (  # noqa: PLC0415
+                SkillsMeshTelemetryLedger,
+            )
+
+            ledger = SkillsMeshTelemetryLedger(repo_root=ws_root)
+            verdict = getattr(receipt_obj, "jev_verdict", None)
+            verdict_status = getattr(verdict, "status", "")
+            is_live_jev = verdict_status in {"ok", "live", "evaluated", "jev_evaluated"}
+            jev_outcome = getattr(verdict, "outcome", None) if is_live_jev else None
+            jev_model = getattr(verdict, "model", None) if is_live_jev else None
+            gate_meta = {
+                "gate_status": verdict_status,
+                "gate_outcome": getattr(verdict, "outcome", None),
+                "gate_live_jev": is_live_jev,
+            }
+            outcome_map = {
+                getattr(item, "skill_name", ""): getattr(item, "status", "")
+                for item in getattr(receipt_obj, "handler_outcomes", ())
+            }
+            boundary = getattr(receipt_obj, "boundary", "SessionStart")
+            reason = getattr(receipt_obj, "status", None)
+            for skill_name in receipt_obj.matched_skills:
+                ledger.record_dispatch(
+                    skill_name,
+                    stage="attempted",
+                    trigger_mode="autonomic",
+                    jev_outcome=jev_outcome,
+                    jev_model=jev_model,
+                    boundary=boundary,
+                    reason=reason,
+                    metadata=gate_meta,
+                )
+                if outcome_map.get(skill_name) == "executed":
+                    ledger.record_stage_transition(
+                        skill_name,
+                        "executed",
+                        trigger_mode="autonomic",
+                        boundary=boundary,
+                        reason=reason,
+                        metadata=gate_meta,
+                    )
 
         receipt = autonomic_dispatcher.dispatch_event(
             "SessionStart",
@@ -944,6 +999,7 @@ def _dispatch_skills_mesh_session_start(
             repo_root=ws_root,
             index_path=index_path,
             enable_jev=False,
+            receipt_sink=_telemetry_sink,
         )
     except Exception:  # noqa: BLE001
         return ""

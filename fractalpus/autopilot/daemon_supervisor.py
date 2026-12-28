@@ -7,6 +7,7 @@ atomic heartbeat status file (``.ops/autopilot_daemon.json``).
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import dataclasses
 from dataclasses import dataclass, field
@@ -77,6 +78,54 @@ DEFAULT_SUBSYSTEM_TIMEOUTS: dict[str, float] = {
 }
 DEFAULT_SUBSYSTEM_LEASE_MULTIPLIER: float = 2.0
 DEFAULT_LOCAL_UPGRADE_DEBOUNCE_SECONDS: float = 90.0
+
+SUBPROCESS_ISOLATED_SUBSYSTEMS: frozenset[str] = frozenset(
+    {"local_self_upgrade", "release_train"}
+)
+_CURRENT_IN_FLIGHT_STATE = threading.local()
+
+
+def _terminate_process_tree(proc: Any) -> bool:
+    """Force-terminate a child subprocess (and its process tree on Windows) and reap it."""
+    if proc is None:
+        return False
+    poll_fn = getattr(proc, "poll", None)
+    if callable(poll_fn) and poll_fn() is not None:
+        return False
+    pid = getattr(proc, "pid", None)
+    try:
+        if os.name == "nt" and isinstance(pid, int) and pid > 0:
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5.0,
+                    check=False,
+                    **windows_silent_subprocess_kwargs(),
+                )
+            except Exception:
+                pass
+        elif os.name != "nt" and isinstance(pid, int) and pid > 0:
+            try:
+                pgid = os.getpgid(pid)
+                if pgid != os.getpgrp():
+                    os.killpg(pgid, signal.SIGTERM)
+                    time.sleep(0.1)
+                    if callable(poll_fn) and poll_fn() is None:
+                        os.killpg(pgid, signal.SIGKILL)
+            except Exception:
+                pass
+        if callable(poll_fn) and poll_fn() is None:
+            kill_fn = getattr(proc, "kill", None)
+            if callable(kill_fn):
+                kill_fn()
+        wait_fn = getattr(proc, "wait", None)
+        if callable(wait_fn):
+            wait_fn(timeout=3.0)
+        return True
+    except Exception:
+        return False
 
 WIN32_CREATE_BREAKAWAY_FROM_JOB: int = int(getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000))
 WIN32_CREATE_NEW_PROCESS_GROUP: int = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
@@ -458,6 +507,7 @@ class AutopilotDaemonSupervisor:
         self._stop_requested: bool = False
         self._hook_watchdog: threading.Thread | None = None
         self._next_hook_check = 0.0
+        atexit.register(self._terminate_all_in_flight_processes)
 
     def check_and_heal_plugin_hooks(
         self, installed_plugin_dir: Path | str | None = None
@@ -474,7 +524,7 @@ class AutopilotDaemonSupervisor:
                 return {"status": "skipped"}
             event["plugin"] = str(live)
             # Hold the same lock as upgrade from diagnosis through promotion.
-            with plugin_lock(live):
+            with plugin_lock(live, holder_caller="daemon_supervisor:check_and_heal_plugin_hooks"):
                 if not live.is_dir() or is_link(live):
                     return {"status": "skipped"}
                 result = run_hook_isolation_canary(live, isolated=True)
@@ -751,6 +801,72 @@ class AutopilotDaemonSupervisor:
                 pass
         return latest
 
+    def _run_killable_subprocess(
+        self,
+        cmd: Sequence[str],
+        *,
+        cwd: Path | None = None,
+    ) -> dict[str, Any]:
+        """Run a lock-acquiring subsystem command in a killable child subprocess."""
+        extra_kwargs: dict[str, Any] = dict(windows_silent_subprocess_kwargs())
+        if os.name != "nt":
+            extra_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(
+            list(cmd),
+            cwd=str(cwd or self.repo_dir),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **extra_kwargs,
+        )
+        state = getattr(_CURRENT_IN_FLIGHT_STATE, "state", None)
+        if isinstance(state, dict):
+            with self._in_flight_lock:
+                state["process"] = proc
+                already_evicted = bool(state.get("evicted"))
+            if already_evicted:
+                _terminate_process_tree(proc)
+                return {
+                    "ok": False,
+                    "status": "evicted",
+                    "error": "lease_evicted_before_subprocess_wait",
+                    "pid": proc.pid,
+                }
+        try:
+            stdout, stderr = proc.communicate()
+        finally:
+            if proc.poll() is None:
+                _terminate_process_tree(proc)
+        if isinstance(state, dict) and state.get("evicted"):
+            return {
+                "ok": False,
+                "status": "evicted",
+                "error": "lease_evicted_subprocess_terminated",
+                "pid": proc.pid,
+                "returncode": proc.returncode,
+            }
+        raw = (stdout or "").strip()
+        if raw:
+            for line in reversed(raw.splitlines()):
+                line_s = line.strip()
+                if line_s.startswith("{") and line_s.endswith("}"):
+                    try:
+                        parsed = json.loads(line_s)
+                        if isinstance(parsed, dict):
+                            return parsed
+                    except json.JSONDecodeError:
+                        pass
+        if proc.returncode != 0:
+            return {
+                "ok": False,
+                "status": "error",
+                "returncode": proc.returncode,
+                "error": (stderr or raw or f"subprocess_exit_{proc.returncode}")[:500],
+            }
+        return {"status": "ok", "returncode": 0}
+
     def _run_local_self_upgrade(self, *, dry_run: bool) -> dict[str, Any]:
         if dry_run:
             return {"dry_run": True, "status": "dry_run_fast_path"}
@@ -772,6 +888,20 @@ class AutopilotDaemonSupervisor:
                 "status": "skipped",
                 "reason": "not_a_git_repository",
             }
+        state = getattr(_CURRENT_IN_FLIGHT_STATE, "state", None)
+        if isinstance(state, dict):
+            code = (
+                "import importlib, json, sys; from pathlib import Path; "
+                "mod = importlib.import_module('fractalpus.local_self_upgrade'); "
+                "fn = getattr(mod, 'run_local_self_upgrade', None) or getattr(mod, 'upgrade_local_main', None) or getattr(mod, 'run_upgrade', None); "
+                "repo = Path(sys.argv[1]); "
+                "res = fn(repo_root=repo, dry_run=False) if callable(fn) else {'status': 'unavailable', 'reason': 'local_self_upgrade_entrypoint_missing'}; "
+                "print(json.dumps(res if isinstance(res, dict) else {'status': 'ok', 'result': res}))"
+            )
+            return self._run_killable_subprocess(
+                [sys.executable, "-c", code, str(self.repo_dir)],
+                cwd=self.repo_dir,
+            )
         try:
             import importlib
 
@@ -1096,6 +1226,31 @@ class AutopilotDaemonSupervisor:
                 "shifts_dir": str(self.shifts_dir),
                 "subsystem": name,
             }
+            state = getattr(_CURRENT_IN_FLIGHT_STATE, "state", None)
+            if (
+                name in SUBPROCESS_ISOLATED_SUBSYSTEMS
+                and not dry_run
+                and isinstance(state, dict)
+            ):
+                code = (
+                    "import importlib, json, sys; from pathlib import Path; "
+                    "mod = importlib.import_module(sys.argv[1]); "
+                    "fn = getattr(mod, sys.argv[2]); "
+                    "res = fn(Path(sys.argv[3]), json.loads(sys.argv[4])); "
+                    "print(json.dumps(res if isinstance(res, dict) else {'status': 'ok', 'result': res}))"
+                )
+                return self._run_killable_subprocess(
+                    [
+                        sys.executable,
+                        "-c",
+                        code,
+                        run_fn.__module__,
+                        run_fn.__name__,
+                        str(self.repo_dir),
+                        json.dumps(context),
+                    ],
+                    cwd=self.repo_dir,
+                )
             res = run_fn(self.repo_dir, context)
             return res if isinstance(res, dict) else {"status": "ok", "result": res}
 
@@ -1150,6 +1305,17 @@ class AutopilotDaemonSupervisor:
         t0_mono = float(existing.get("t0_mono", now_mono))
         elapsed_s = round(max(0.0, now_mono - t0_mono), 3)
         lease_ttl_s = round(float(existing.get("lease_ttl_s", 0.0)), 3)
+        proc = existing.get("process")
+        terminated_pid: int | None = None
+        if proc is not None:
+            _terminate_process_tree(proc)
+            poll_fn = getattr(proc, "poll", None)
+            if callable(poll_fn) and poll_fn() is None:
+                # Retain lease ownership until child death is confirmed.
+                return False
+            pid_val = getattr(proc, "pid", None)
+            if isinstance(pid_val, int):
+                terminated_pid = pid_val
         existing["evicted"] = True
         cancel_evt = existing.get("cancel_event")
         if isinstance(cancel_evt, threading.Event):
@@ -1158,12 +1324,15 @@ class AutopilotDaemonSupervisor:
             self._in_flight.pop(name, None)
         evict_count = self._evicted_lease_count.get(name, 0) + 1
         self._evicted_lease_count[name] = evict_count
-        self._last_eviction[name] = {
+        eviction_rec: dict[str, Any] = {
             "evicted_utc": _utc_iso(now_ts),
             "lease_ttl_s": lease_ttl_s,
             "elapsed_s": elapsed_s,
             "evicted_count": evict_count,
         }
+        if terminated_pid is not None:
+            eviction_rec["terminated_pid"] = terminated_pid
+        self._last_eviction[name] = eviction_rec
         logging.getLogger(__name__).warning(
             "Evicted expired in-flight lease for subsystem=%s elapsed=%.3fs ttl=%.3fs count=%d",
             name,
@@ -1172,6 +1341,20 @@ class AutopilotDaemonSupervisor:
             evict_count,
         )
         return True
+
+    def _terminate_all_in_flight_processes(self) -> None:
+        """Mark all in-flight leases evicted and terminate any live child subprocesses on shutdown."""
+        with self._in_flight_lock:
+            items = list(self._in_flight.values())
+            for existing in items:
+                existing["evicted"] = True
+                cancel_evt = existing.get("cancel_event")
+                if isinstance(cancel_evt, threading.Event):
+                    cancel_evt.set()
+        for existing in items:
+            proc = existing.get("process")
+            if proc is not None:
+                _terminate_process_tree(proc)
 
     def evict_expired_in_flight(self, name: str | None = None) -> list[str]:
         """Evict expired monotonic in-flight leases and return evicted subsystem names."""
@@ -1186,8 +1369,11 @@ class AutopilotDaemonSupervisor:
                 existing = self._in_flight.get(key)
                 if existing is None:
                     continue
-                thread: threading.Thread = existing["thread"]
-                if not thread.is_alive():
+                thread = existing.get("thread")
+                proc = existing.get("process")
+                thread_alive = isinstance(thread, threading.Thread) and thread.is_alive()
+                proc_alive = proc is not None and callable(getattr(proc, "poll", None)) and proc.poll() is None
+                if not thread_alive and not proc_alive:
                     self._in_flight.pop(key, None)
                     continue
                 if self._evict_if_expired_locked(key, existing, now_mono=now_mono, now_ts=now_ts):
@@ -1289,11 +1475,13 @@ class AutopilotDaemonSupervisor:
             }
 
             def _worker() -> None:
+                _CURRENT_IN_FLIGHT_STATE.state = state
                 try:
                     state["summary"] = handler(dry_run=dry_run)
                 except Exception as exc:
                     state["error"] = f"{type(exc).__name__}: {exc}"
                 finally:
+                    _CURRENT_IN_FLIGHT_STATE.state = None
                     finished_at = time.perf_counter()
                     state["finished_at"] = finished_at
                     state["elapsed_ms"] = round((finished_at - state["t0"]) * 1000.0, 2)
@@ -1604,6 +1792,7 @@ class AutopilotDaemonSupervisor:
                     self.stop_path.unlink(missing_ok=True)
                 except OSError:
                     pass
+            self._terminate_all_in_flight_processes()
             self.release_pid_lock()
         return ticks
 

@@ -91,7 +91,13 @@ def _write_astra_receipt(
 
 def _check_pr_create(guard, repo: Path, *, base: str | None = None) -> str | None:
     rails = {"block_unverified_pr_create": True, "require_shift_left_astra": True}
-    cfg = {"pre_pr": {"require_shift_left_astra": True, "shift_left_astra_min_code_loc": 30}}
+    cfg = {
+        "pre_pr": {
+            "require_shift_left_astra": True,
+            "require_shift_left_astra_strict": True,
+            "shift_left_astra_min_code_loc": 30,
+        }
+    }
     cmd = (
         f"gh pr create --base {base} --title 'Test PR' --body 'Test body'"
         if base is not None
@@ -507,6 +513,20 @@ def test_exit_zero_incomplete_review_cannot_confirm(tmp_path: Path, report: str)
 def test_conflicting_paths_cannot_self_confirm(tmp_path: Path, root_p0: bool) -> None:
     guard = _load_guard()
     repo, base, head = _init_repo_with_feature_commit(tmp_path)
+    cfg_path = repo / ".ops" / "fractalpus.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "pre_pr": {
+                    "require_shift_left_astra": True,
+                    "require_shift_left_astra_strict": True,
+                }
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     sub = repo / "sub"
     bad, good = (repo, sub) if root_p0 else (sub, repo)
     _write_astra_receipt(bad, head, base, verdict="FAIL", p0_count=1, p1_count=0)

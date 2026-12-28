@@ -391,6 +391,8 @@ def resilient_shadow_eviction_context(
         state["calls"].append(res)
         if res.get("deferred"):
             state["deferred"].extend(res["deferred"])
+        if not res.get("ok", True):
+            raise RuntimeError(str(res.get("error") or "shadow_eviction_failed"))
         return list(res.get("evicted") or [])
 
     _pr.evict_shadow_plugin_dirs = _resilient_evict

@@ -46,12 +46,12 @@ def _emit_organ_decision_effect(
     crashed: bool = False,
     ops_dir: Path | str | None = None,
     detail: dict[str, Any] | None = None,
+    organ_id: str = "fractalpus.cul.defect_emitter",
 ) -> dict[str, Any] | None:
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
     except Exception:
         return None
-    organ_id = "fractalpus.cul.defect_emitter"
     eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
     contract = {
         "schema_version": "DecisionContractV1",

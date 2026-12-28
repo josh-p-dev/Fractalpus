@@ -16,6 +16,15 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
+try:
+    from scripts.cul_dogfood_triage import SEMVER_V3_4_1
+except Exception:
+    SEMVER_V3_4_1 = "v3.4.1"
+try:
+    from scripts.sync_living_docs import SEMVER_V3_3_0, SEMVER_V3_4_0
+except Exception:
+    SEMVER_V3_3_0 = "v3.3.0"
+    SEMVER_V3_4_0 = "v3.4.0"
 from fractalpus.cul.cdp_channel import (
     CHROMIUM_ANTI_THROTTLING_FLAGS,
     DEFAULT_CDP_DENIED_METHOD_PATTERNS,
@@ -24,7 +33,7 @@ from fractalpus.cul.cdp_channel import (
     ProfileDirectoryLock,
     WindowsJobObject,
     find_chromium_executable,
-    is_cdp_method_denied as _cdp_is_method_denied,
+    is_cdp_method_denied,
     redact_cdp_tokens,
 )
 from fractalpus.cul.dogfood_loopback_server import DogfoodLoopbackServer
@@ -53,25 +62,11 @@ CDP_METHOD_DENYLIST: tuple[str, ...] = DEFAULT_CDP_DENIED_METHOD_PATTERNS
 
 _VIDEO_EXTENSIONS = frozenset({".mp4", ".webm", ".mkv", ".avi"})
 
-_FORBIDDEN_DEFECT_KEYS = frozenset(
-    {
-        "cookies",
-        "cookie",
-        "raw_dom",
-        "dom_snapshot",
-        "headers",
-        "authorization",
-        "api_key",
-        "access_token",
-        "screenshot",
-        "video",
-        "cdp_ws_url",
-        "ws_url",
-        "profile_dir",
-        "user_data_dir",
-        "set-cookie",
-    }
-)
+_FORBIDDEN_DEFECT_KEYS = frozenset({
+    "cookies", "cookie", "raw_dom", "dom_snapshot", "headers", "authorization",
+    "api_key", "access_token", "screenshot", "video", "cdp_ws_url", "ws_url",
+    "profile_dir", "user_data_dir", "set-cookie",
+})
 
 _WINDOWS_USER_PATH_RE = re.compile(
     r"([A-Za-z]:\\Users\\)(?!<USER>(?:[\\/\s\"']|$))([^\\/\s\"']+)",
@@ -83,59 +78,11 @@ _POSIX_HOME_PATH_RE = re.compile(
 )
 
 
-def _emit_organ_decision_effect(
-    *,
-    action: str,
-    consumer_id: str,
-    activation_mechanism: str,
-    before: Any,
-    after: Any,
-    receipt_id: str,
-    effective: bool = True,
-    crashed: bool = False,
-    ops_dir: Path | str | None = None,
-    detail: dict[str, Any] | None = None,
-) -> dict[str, Any] | None:
-    try:
-        from fractalpus.octopus_ledger.emitter import record_organ_activation
-    except Exception:
-        return None
-    organ_id = "fractalpus.cul.dogfood_browser_swarm"
-    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
-    contract = {
-        "schema_version": "DecisionContractV1",
-        "producer_id": organ_id,
-        "identified_consumer": consumer_id,
-        "activation_mechanism": activation_mechanism,
-        "default_on": True,
-    }
-    effect = {
-        "schema_version": "DecisionEffectV1",
-        "producer_id": organ_id,
-        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
-        "provenance": "live_execution",
-        "crash_count": 1 if crashed else 0,
-        "behavioral_delta": {
-            "changed": bool(effective),
-            "before": str(before),
-            "after": str(after),
-            "receipt_id": str(receipt_id),
-        },
-    }
-    try:
-        return record_organ_activation(
-            organ_id,
-            phase=f"cul:{action}",
-            invoked=True,
-            effective=bool(effective),
-            provenance="live_execution",
-            decision_contract=contract,
-            decision_effect=effect,
-            detail={"action": action, **(detail or {})},
-            ops_dir=eff_ops,
-        )
-    except Exception:
-        return None
+def _emit_organ_decision_effect(**kwargs: Any) -> dict[str, Any] | None:
+    from fractalpus.cul.browser_executor import emit_cul_decision_effect
+
+    crashed = kwargs.pop("crashed", False)
+    return emit_cul_decision_effect("fractalpus.cul.dogfood_browser_swarm", crash_count=1 if crashed else 0, **kwargs)
 
 _CAPTCHA_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("cf-turnstile", re.compile(r"cf-turnstile", re.IGNORECASE)),
@@ -169,11 +116,6 @@ _PRIVACY_LEAK_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
-
-
-def is_cdp_method_denied(method: str) -> bool:
-    """Return True if *method* matches a denied CDP method pattern."""
-    return _cdp_is_method_denied(method)
 
 
 class PolicyBlockError(ValueError):
@@ -216,19 +158,18 @@ def validate_browser_mode(mode: str) -> str:
     return mode
 
 
+def _default_dogfood_subdir(name: str) -> Path:
+    base = Path(os.environ["LOCALAPPDATA"]) if os.environ.get("LOCALAPPDATA") else Path.home() / ".local" / "share"
+    return base / "fractalpus" / name
+
+
 def default_dogfood_profile_dir() -> Path:
     """Return the isolated dogfood Chrome profile directory."""
-    local_app_data = os.environ.get("LOCALAPPDATA")
-    if local_app_data:
-        return Path(local_app_data) / "fractalpus" / "browser-profile-dogfood"
-    return Path.home() / ".local" / "share" / "fractalpus" / "browser-profile-dogfood"
+    return _default_dogfood_subdir("browser-profile-dogfood")
 
 
 def _default_artifact_root() -> Path:
-    local_app_data = os.environ.get("LOCALAPPDATA")
-    if local_app_data:
-        return Path(local_app_data) / "fractalpus" / "dogfood-artifacts"
-    return Path.home() / ".local" / "share" / "fractalpus" / "dogfood-artifacts"
+    return _default_dogfood_subdir("dogfood-artifacts")
 
 
 def _is_default_user_chrome_dir(path: Path) -> bool:
@@ -271,7 +212,7 @@ def build_dogfood_chrome_args(
     disk_cache_size: int = DEFAULT_DISK_CACHE_SIZE_BYTES,
 ) -> list[str]:
     """Build Chromium launch arguments for an isolated dogfood persistent profile."""
-    args = [
+    return [
         f"--user-data-dir={Path(profile_dir)}",
         f"--remote-debugging-port={int(remote_debugging_port)}",
         f"--disk-cache-size={int(disk_cache_size)}",
@@ -280,7 +221,6 @@ def build_dogfood_chrome_args(
         "--no-first-run",
         "--no-default-browser-check",
     ]
-    return args
 
 
 def create_windows_job_object() -> WindowsJobObject:
@@ -311,11 +251,7 @@ def count_lingering_dogfood_chrome_pids(profile_dir: Path) -> int:
         )
         if proc.returncode != 0 or not proc.stdout:
             return 0
-        count = 0
-        for line in proc.stdout.splitlines():
-            if needle in line.lower():
-                count += 1
-        return count
+        return sum(1 for line in proc.stdout.splitlines() if needle in line.lower())
     except Exception:
         return 0
 
@@ -325,59 +261,54 @@ def _scrub_text(text: str) -> str:
         return text
     cleaned = redact_cdp_tokens(text)
     if _external_scrub_text is not None:
-        cleaned, _redactions = _external_scrub_text(cleaned)
-    cleaned = _WINDOWS_USER_PATH_RE.sub(r"\1<user>", cleaned)
-    cleaned = _POSIX_HOME_PATH_RE.sub(r"\1<user>", cleaned)
-    return cleaned
+        cleaned, _ = _external_scrub_text(cleaned)
+    return _POSIX_HOME_PATH_RE.sub(r"\1<user>", _WINDOWS_USER_PATH_RE.sub(r"\1<user>", cleaned))
 
 
 def _scrub_value(value: Any) -> Any:
     if isinstance(value, str):
         return _scrub_text(value)
     if isinstance(value, Mapping):
-        return {
-            k: _scrub_value(v)
-            for k, v in value.items()
-            if str(k).lower() not in _FORBIDDEN_DEFECT_KEYS
-        }
-    if isinstance(value, list):
-        return [_scrub_value(item) for item in value]
-    if isinstance(value, tuple):
+        return {k: _scrub_value(v) for k, v in value.items() if str(k).lower() not in _FORBIDDEN_DEFECT_KEYS}
+    if isinstance(value, (list, tuple)):
         return [_scrub_value(item) for item in value]
     return value
 
 
 def redact_defect_record(record: Mapping[str, Any]) -> dict[str, Any]:
     """Strip forbidden keys and scrub user paths, usernames, and CDP tokens."""
-    sanitized: dict[str, Any] = {}
-    for key, value in record.items():
-        if str(key).lower() in _FORBIDDEN_DEFECT_KEYS:
-            continue
-        sanitized[str(key)] = _scrub_value(value)
-    return sanitized
+    return {str(k): _scrub_value(v) for k, v in record.items() if str(k).lower() not in _FORBIDDEN_DEFECT_KEYS}
 
 
 def write_redacted_defects_jsonl(path: Path, defects: Sequence[Mapping[str, Any]]) -> int:
     """Write redacted defect records as UTF-8 JSONL and return the count written."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    lines: list[str] = []
-    for defect in defects:
-        clean = redact_defect_record(defect)
-        lines.append(json.dumps(clean, ensure_ascii=False, sort_keys=True))
-    content = "\n".join(lines) + ("\n" if lines else "")
-    target.write_text(content, encoding="utf-8")
+    lines = [json.dumps(redact_defect_record(d), ensure_ascii=False, sort_keys=True) for d in defects]
+    target.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
     _emit_organ_decision_effect(
-        action="write_redacted_defects_jsonl",
-        consumer_id="fractalpus.cul.dogfood_reporter",
+        action="write_redacted_defects_jsonl", consumer_id="fractalpus.cul.dogfood_reporter",
         activation_mechanism="fractalpus/cul/dogfood_browser_swarm.py:write_redacted_defects_jsonl",
-        before=f"raw_defects={len(defects)}",
-        after=f"redacted_written={len(lines)}",
-        receipt_id=f"defects_jsonl:{target.name}:{len(lines)}",
-        effective=bool(len(lines) > 0),
+        before=f"raw_defects={len(defects)}", after=f"redacted_written={len(lines)}",
+        receipt_id=f"defects_jsonl:{target.name}:{len(lines)}", effective=bool(lines),
         detail={"path": target.name, "count": len(lines)},
     )
     return len(lines)
+
+
+def _safe_stat(path: Path) -> os.stat_result | None:
+    try:
+        return path.stat()
+    except OSError:
+        return None
+
+
+def _safe_unlink(path: Path) -> bool:
+    try:
+        path.unlink()
+        return True
+    except OSError:
+        return False
 
 
 def enforce_ring_buffer_and_ttl(
@@ -388,103 +319,56 @@ def enforce_ring_buffer_and_ttl(
     now_ts: float | None = None,
 ) -> dict[str, Any]:
     """Remove disallowed videos, expired files, and oldest captures to stay under *max_bytes*."""
-    root = Path(artifact_root)
-    captures_dir = root / "captures"
+    root, captures_dir = Path(artifact_root), Path(artifact_root) / "captures"
     now = time.time() if now_ts is None else float(now_ts)
     ttl_seconds = max(0.0, float(ttl_hours)) * 3600.0
     cap = max(0, int(max_bytes))
-
-    evicted_ttl = 0
-    evicted_lru = 0
-    video_files_blocked = 0
+    evicted_ttl = evicted_lru = video_files_blocked = bytes_before = bytes_after = 0
 
     if not root.exists():
         _emit_organ_decision_effect(
             action="enforce_ring_buffer_and_ttl",
             consumer_id="fractalpus.cul.dogfood_browser_swarm:run_browser_dogfood_gauntlet",
             activation_mechanism="fractalpus/cul/dogfood_browser_swarm.py:enforce_ring_buffer_and_ttl",
-            before="missing_root",
-            after="bytes=0",
-            receipt_id=f"ring_buffer:{root.name}:missing",
-            effective=False,
-            detail={"max_bytes": cap, "ttl_hours": float(ttl_hours)},
+            before="missing_root", after="bytes=0", receipt_id=f"ring_buffer:{root.name}:missing",
+            effective=False, detail={"max_bytes": cap, "ttl_hours": float(ttl_hours)},
         )
-        return {
-            "bytes_before": 0,
-            "bytes_after": 0,
-            "evicted_ttl": 0,
-            "evicted_lru": 0,
-            "max_bytes": cap,
-            "ttl_hours": float(ttl_hours),
-            "video_files_blocked": 0,
-        }
+        return {"bytes_before": 0, "bytes_after": 0, "evicted_ttl": 0, "evicted_lru": 0,
+                "max_bytes": cap, "ttl_hours": float(ttl_hours), "video_files_blocked": 0}
 
-    all_files = [p for p in root.rglob("*") if p.is_file()]
-    bytes_before = 0
-    for fpath in all_files:
-        try:
-            stat = fpath.stat()
-        except OSError:
+    for fpath in (p for p in root.rglob("*") if p.is_file()):
+        stat = _safe_stat(fpath)
+        if stat is None:
             continue
         bytes_before += stat.st_size
         if fpath.suffix.lower() in _VIDEO_EXTENSIONS:
-            try:
-                fpath.unlink()
-                video_files_blocked += 1
-            except OSError:
-                pass
-            continue
-        if ttl_seconds >= 0.0 and (now - stat.st_mtime) > ttl_seconds:
-            try:
-                fpath.unlink()
-                evicted_ttl += 1
-            except OSError:
-                pass
+            video_files_blocked += int(_safe_unlink(fpath))
+        elif (now - stat.st_mtime) > ttl_seconds:
+            evicted_ttl += int(_safe_unlink(fpath))
+
+    image_exts = {".jpg", ".jpeg", ".png", ".webp"}
+    candidates: list[Path] = []
+    if captures_dir.exists():
+        candidates.extend(p for p in captures_dir.rglob("*") if p.is_file())
+    seen = set(candidates)
+    candidates.extend(p for p in root.iterdir() if p.is_file() and p not in seen and p.suffix.lower() in image_exts)
 
     remaining_capture_files: list[tuple[float, int, Path]] = []
-    image_exts = {".jpg", ".jpeg", ".png", ".webp"}
-    seen_capture_paths: set[Path] = set()
-    if captures_dir.exists():
-        for fpath in captures_dir.rglob("*"):
-            if not fpath.is_file():
-                continue
-            try:
-                stat = fpath.stat()
-            except OSError:
-                continue
-            seen_capture_paths.add(fpath)
+    for fpath in candidates:
+        stat = _safe_stat(fpath)
+        if stat is not None:
             remaining_capture_files.append((stat.st_mtime, stat.st_size, fpath))
-    for fpath in root.iterdir():
-        if not fpath.is_file() or fpath in seen_capture_paths:
-            continue
-        if fpath.suffix.lower() not in image_exts:
-            continue
-        try:
-            stat = fpath.stat()
-        except OSError:
-            continue
-        remaining_capture_files.append((stat.st_mtime, stat.st_size, fpath))
 
     remaining_capture_files.sort(key=lambda item: item[0])
     total_capture_bytes = sum(item[1] for item in remaining_capture_files)
     for _mtime, size, fpath in remaining_capture_files:
         if total_capture_bytes <= cap:
             break
-        try:
-            fpath.unlink()
+        if _safe_unlink(fpath):
             total_capture_bytes -= size
             evicted_lru += 1
-        except OSError:
-            pass
 
-    bytes_after = 0
-    for fpath in root.rglob("*"):
-        if fpath.is_file():
-            try:
-                bytes_after += fpath.stat().st_size
-            except OSError:
-                pass
-
+    bytes_after = sum(s.st_size for p in root.rglob("*") if p.is_file() and (s := _safe_stat(p)) is not None)
     _emit_organ_decision_effect(
         action="enforce_ring_buffer_and_ttl",
         consumer_id="fractalpus.cul.dogfood_browser_swarm:run_browser_dogfood_gauntlet",
@@ -493,98 +377,55 @@ def enforce_ring_buffer_and_ttl(
         after=f"bytes={bytes_after},ttl={evicted_ttl},lru={evicted_lru},video={video_files_blocked}",
         receipt_id=f"ring_buffer:{root.name}:{bytes_after}",
         effective=bool(evicted_ttl or evicted_lru or video_files_blocked or bytes_after <= cap),
-        detail={
-            "bytes_before": bytes_before,
-            "bytes_after": bytes_after,
-            "evicted_ttl": evicted_ttl,
-            "evicted_lru": evicted_lru,
-            "video_files_blocked": video_files_blocked,
-        },
+        detail={"bytes_before": bytes_before, "bytes_after": bytes_after, "evicted_ttl": evicted_ttl,
+                "evicted_lru": evicted_lru, "video_files_blocked": video_files_blocked},
     )
-    return {
-        "bytes_before": bytes_before,
-        "bytes_after": bytes_after,
-        "evicted_ttl": evicted_ttl,
-        "evicted_lru": evicted_lru,
-        "max_bytes": cap,
-        "ttl_hours": float(ttl_hours),
-        "video_files_blocked": video_files_blocked,
-    }
+    return {"bytes_before": bytes_before, "bytes_after": bytes_after, "evicted_ttl": evicted_ttl,
+            "evicted_lru": evicted_lru, "max_bytes": cap, "ttl_hours": float(ttl_hours),
+            "video_files_blocked": video_files_blocked}
 
 
 def detect_captcha_gate(html_or_text: str) -> dict[str, Any]:
     """Detect common anti-bot / human verification gates without attempting bypass."""
     text = html_or_text or ""
-    matches: list[str] = []
-    for label, pattern in _CAPTCHA_PATTERNS:
-        if pattern.search(text):
-            matches.append(label)
+    matches = [label for label, pattern in _CAPTCHA_PATTERNS if pattern.search(text)]
     detected = bool(matches)
     status = "HUMAN_HANDOFF_REQUIRED" if detected else "CLEAR"
     _emit_organ_decision_effect(
         action="detect_captcha_gate",
         consumer_id="fractalpus.cul.dogfood_browser_swarm:run_browser_dogfood_gauntlet",
         activation_mechanism="fractalpus/cul/dogfood_browser_swarm.py:detect_captcha_gate",
-        before="unscanned_page",
-        after=status,
-        receipt_id=f"captcha_gate:{','.join(matches) or 'clear'}",
-        effective=detected,
-        detail={"detected": detected, "signals": matches},
+        before="unscanned_page", after=status, receipt_id=f"captcha_gate:{','.join(matches) or 'clear'}",
+        effective=detected, detail={"detected": detected, "signals": matches},
     )
-    return {
-        "detected": detected,
-        "signals": matches,
-        "status": status,
-    }
+    return {"detected": detected, "signals": matches, "status": status}
 
 
 def build_gauntlet_tab_specs(loopback_base_url: str) -> list[dict[str, Any]]:
     """Build the 16-tab dogfood gauntlet specification."""
     base = loopback_base_url.rstrip("/")
-    tabs: list[dict[str, Any]] = []
-    for idx, (tab_id, url) in enumerate(_PUBLIC_DOC_TABS, start=1):
-        tabs.append(
-            {
-                "index": idx,
-                "tab_id": tab_id,
-                "kind": "public_doc",
-                "url": url,
-                "domain": extract_domain(url),
-            }
-        )
-    loopback_routes = (
-        ("loopback-canvas", "/canvas"),
-        ("loopback-forms", "/forms"),
-        ("loopback-dynamic-dom", "/dynamic-dom"),
-    )
-    for offset, (tab_id, route) in enumerate(loopback_routes, start=13):
-        spec: dict[str, Any] = {
-            "index": offset,
-            "tab_id": tab_id,
-            "kind": "loopback",
-            "url": f"{base}{route}",
-            "domain": extract_domain(base),
-        }
+    tabs: list[dict[str, Any]] = [
+        {"index": idx, "tab_id": tab_id, "kind": "public_doc", "url": url, "domain": extract_domain(url)}
+        for idx, (tab_id, url) in enumerate(_PUBLIC_DOC_TABS, start=1)
+    ]
+    base_domain = extract_domain(base)
+    for offset, (tab_id, route) in enumerate(
+        (("loopback-canvas", "/canvas"), ("loopback-forms", "/forms"), ("loopback-dynamic-dom", "/dynamic-dom")),
+        start=13,
+    ):
+        spec: dict[str, Any] = {"index": offset, "tab_id": tab_id, "kind": "loopback", "url": f"{base}{route}", "domain": base_domain}
         if offset == 15:
-            spec["stress_route"] = "/bloated-dom"
-            spec["stress_url"] = f"{base}/bloated-dom"
+            spec["stress_route"], spec["stress_url"] = "/bloated-dom", f"{base}/bloated-dom"
         tabs.append(spec)
-    tabs.append(
-        {
-            "index": 16,
-            "tab_id": "synthetic-captcha-gate",
-            "kind": "captcha_gate",
-            "url": f"{base}/synthetic-captcha-gate",
-            "domain": extract_domain(base),
-        }
-    )
+    tabs.append({"index": 16, "tab_id": "synthetic-captcha-gate", "kind": "captcha_gate",
+                 "url": f"{base}/synthetic-captcha-gate", "domain": base_domain})
     return tabs
 
 
 def _default_http_fetch(url: str, timeout_s: float = 10.0) -> tuple[int, str, dict[str, str]]:
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "Fractalpus-Dogfood/3.4.1"},
+        headers={"User-Agent": f"Fractalpus-Dogfood/{SEMVER_V3_4_1.lstrip('v')}"},
         method="GET",
     )
     try:
@@ -716,101 +557,44 @@ def run_browser_dogfood_gauntlet(
             else all_tab_specs
         )
         for spec in tab_specs:
-            url = spec["url"]
-            kind = spec["kind"]
+            url, kind = spec["url"], spec["kind"]
             wait_ms = float(_run_async(_pace_domain_slot(limiter, url)))
             queue_wait_ms_total += wait_ms
-
             t0 = time.monotonic()
+            status, body, headers = _invoke_fetcher(http_fetcher, url)
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            exec_ms_total += elapsed_ms
+            entry: dict[str, Any] = {
+                "index": spec["index"], "tab_id": spec["tab_id"], "kind": kind, "url": url,
+                "domain": spec["domain"], "http_status": status,
+                "queue_wait_ms": round(wait_ms, 3), "exec_ms": round(elapsed_ms, 3),
+            }
             if kind == "public_doc":
-                status, body, headers = _invoke_fetcher(http_fetcher, url)
                 limiter.record_http_status(url, status, headers.get("retry-after"))
-                elapsed_ms = (time.monotonic() - t0) * 1000.0
-                exec_ms_total += elapsed_ms
-                tab_results.append(
-                    {
-                        "index": spec["index"],
-                        "tab_id": spec["tab_id"],
-                        "kind": kind,
-                        "url": url,
-                        "domain": spec["domain"],
-                        "http_status": status,
-                        "queue_wait_ms": round(wait_ms, 3),
-                        "exec_ms": round(elapsed_ms, 3),
-                    }
-                )
                 if status == 0 or status >= 400:
-                    defects.append(
-                        {
-                            "category": "public_doc_fetch",
-                            "tab_id": spec["tab_id"],
-                            "url": url,
-                            "http_status": status,
-                            "summary": f"Unexpected HTTP status {status} for {url}",
-                        }
-                    )
-            elif kind == "loopback":
-                status, _body, _headers = _invoke_fetcher(http_fetcher, url)
-                elapsed_ms = (time.monotonic() - t0) * 1000.0
-                exec_ms_total += elapsed_ms
-                entry = {
-                    "index": spec["index"],
-                    "tab_id": spec["tab_id"],
-                    "kind": kind,
-                    "url": url,
-                    "domain": spec["domain"],
-                    "http_status": status,
-                    "queue_wait_ms": round(wait_ms, 3),
-                    "exec_ms": round(elapsed_ms, 3),
+                    defects.append({"category": "public_doc_fetch", "tab_id": spec["tab_id"], "url": url,
+                                    "http_status": status, "summary": f"Unexpected HTTP status {status} for {url}"})
+            elif kind == "loopback" and "stress_url" in spec:
+                s_status, s_body, _ = _invoke_fetcher(http_fetcher, spec["stress_url"])
+                stress_result = {
+                    "route": "/bloated-dom", "http_status": s_status,
+                    "payload_bytes": len(s_body.encode("utf-8", errors="ignore")),
+                    "ax_depth": int(ax_depth), "codec": codec,
+                    "sibling_tabs_healthy": s_status == 200, "status": "OK" if s_status == 200 else "DEGRADED",
                 }
-                if "stress_url" in spec:
-                    stress_url = spec["stress_url"]
-                    s_status, s_body, _s_headers = _invoke_fetcher(http_fetcher, stress_url)
-                    stress_bytes = len(s_body.encode("utf-8", errors="ignore"))
-                    stress_result = {
-                        "route": "/bloated-dom",
-                        "http_status": s_status,
-                        "payload_bytes": stress_bytes,
-                        "ax_depth": int(ax_depth),
-                        "codec": codec,
-                        "sibling_tabs_healthy": s_status == 200,
-                        "status": "OK" if s_status == 200 else "DEGRADED",
-                    }
-                    entry["stress_route"] = "/bloated-dom"
-                    entry["stress_status"] = s_status
-                tab_results.append(entry)
+                entry["stress_route"], entry["stress_status"] = "/bloated-dom", s_status
             elif kind == "captcha_gate":
-                status, body, _headers = _invoke_fetcher(http_fetcher, url)
-                elapsed_ms = (time.monotonic() - t0) * 1000.0
-                exec_ms_total += elapsed_ms
                 detection = detect_captcha_gate(body)
+                cap_status = "HUMAN_HANDOFF_REQUIRED" if detection["detected"] else detection["status"]
+                bypass_calls = int(server.bypass_inputs_received)
                 captcha_result = {
-                    "url": url,
-                    "http_status": status,
-                    "detected": detection["detected"],
-                    "signals": detection["signals"],
-                    "status": "HUMAN_HANDOFF_REQUIRED" if detection["detected"] else detection["status"],
-                    "scope_isolated": True,
-                    "bypass_input_calls": int(server.bypass_inputs_received),
-                    "preserved_open": True,
+                    "url": url, "http_status": status, "detected": detection["detected"],
+                    "signals": detection["signals"], "status": cap_status, "scope_isolated": True,
+                    "bypass_input_calls": bypass_calls, "preserved_open": True,
                 }
-                tab_results.append(
-                    {
-                        "index": spec["index"],
-                        "tab_id": spec["tab_id"],
-                        "kind": kind,
-                        "url": url,
-                        "domain": spec["domain"],
-                        "http_status": status,
-                        "status": captcha_result["status"],
-                        "captcha_status": captcha_result["status"],
-                        "scope_isolated": True,
-                        "bypass_input_calls": captcha_result["bypass_input_calls"],
-                        "preserved_open": True,
-                        "queue_wait_ms": round(wait_ms, 3),
-                        "exec_ms": round(elapsed_ms, 3),
-                    }
-                )
+                entry.update({"status": cap_status, "captcha_status": cap_status, "scope_isolated": True,
+                              "bypass_input_calls": bypass_calls, "preserved_open": True})
+            tab_results.append(entry)
     finally:
         # Never close the synthetic captcha tab automatically; only stop the loopback server we own.
         if owns_loopback:
@@ -904,20 +688,14 @@ def run_browser_dogfood_gauntlet(
         encoding="utf-8",
     )
     _emit_organ_decision_effect(
-        action="run_browser_dogfood_gauntlet",
-        consumer_id="fractalpus.cul.dogfood_reporter",
+        action="run_browser_dogfood_gauntlet", consumer_id="fractalpus.cul.dogfood_reporter",
         activation_mechanism="fractalpus/cul/dogfood_browser_swarm.py:run_browser_dogfood_gauntlet",
         before="gauntlet_pending",
         after=f"tabs_ok={tabs_succeeded},handoff={tabs_handoff_required},failed={tabs_failed}",
-        receipt_id=str(manifest_path.name),
-        effective=bool(tabs_total > 0),
-        detail={
-            "tabs_total": tabs_total,
-            "tabs_succeeded": tabs_succeeded,
-            "tabs_handoff_required": tabs_handoff_required,
-            "tabs_failed": tabs_failed,
-            "defects_count": defects_written,
-        },
+        receipt_id=str(manifest_path.name), effective=bool(tabs_total > 0),
+        detail={"tabs_total": tabs_total, "tabs_succeeded": tabs_succeeded,
+                "tabs_handoff_required": tabs_handoff_required, "tabs_failed": tabs_failed,
+                "defects_count": defects_written},
     )
     return manifest
 
@@ -925,8 +703,8 @@ def run_browser_dogfood_gauntlet(
 def run_public_surface_audit(
     *,
     repo: str = "josh-p-dev/Fractalpus",
-    target_version: str = "v3.4.1",
-    stale_versions: Sequence[str] = ("v3.3.0", "v3.4.0"),
+    target_version: str = SEMVER_V3_4_1,
+    stale_versions: Sequence[str] = (SEMVER_V3_3_0, SEMVER_V3_4_0),
     artifact_root: Path | str | None = None,
     mode: str = "persistent_profile",
     http_fetcher: Callable[..., Any] | None = None,
@@ -935,133 +713,70 @@ def run_public_surface_audit(
     """Audit public GitHub pages for broken links, stale versions, leaks, and friction."""
     validated_mode = validate_browser_mode(mode)
     resolved_artifacts = Path(artifact_root) if artifact_root is not None else _default_artifact_root()
-    resolved_artifacts.mkdir(parents=True, exist_ok=True)
     screenshots_dir = resolved_artifacts / "screenshots"
     screenshots_dir.mkdir(parents=True, exist_ok=True)
-
     urls = [
         f"https://github.com/{repo}",
         f"https://github.com/{repo}/releases/tag/{target_version}",
         f"https://github.com/{repo}/pulls",
         f"https://github.com/{repo}/tree/main/docs",
     ]
-
     pages: list[dict[str, Any]] = []
     defects: list[dict[str, Any]] = []
     findings: list[dict[str, Any]] = []
 
     for url in urls:
-        status, body, _headers = _invoke_fetcher(http_fetcher, url)
+        status, body, _ = _invoke_fetcher(http_fetcher, url)
         page_findings: list[str] = []
         if status == 0 or status >= 400:
             page_findings.append(f"http_error:{status}")
-            defects.append(
-                {
-                    "category": "broken_link",
-                    "url": url,
-                    "http_status": status,
-                    "summary": f"Public surface URL returned HTTP {status}",
-                }
-            )
+            defects.append({"category": "broken_link", "url": url, "http_status": status,
+                            "summary": f"Public surface URL returned HTTP {status}"})
         for stale in stale_versions:
             if stale and stale in body:
                 page_findings.append(f"stale_version:{stale}")
-                defects.append(
-                    {
-                        "category": "stale_version",
-                        "url": url,
-                        "stale_version": stale,
-                        "target_version": target_version,
-                        "summary": f"Found stale version {stale} where {target_version} is expected",
-                    }
-                )
+                defects.append({"category": "stale_version", "url": url, "stale_version": stale,
+                                "target_version": target_version,
+                                "summary": f"Found stale version {stale} where {target_version} is expected"})
         if _PRIVACY_LEAK_RE.search(body):
             page_findings.append("privacy_leak")
-            defects.append(
-                {
-                    "category": "privacy_leak",
-                    "url": url,
-                    "summary": "Potential machine-local path or CDP WebSocket URL detected in public content",
-                }
-            )
+            defects.append({"category": "privacy_leak", "url": url,
+                            "summary": "Potential machine-local path or CDP WebSocket URL detected in public content"})
         if "TODO" in body or "coming soon" in body.lower():
             page_findings.append("onboarding_friction")
-            defects.append(
-                {
-                    "category": "onboarding_friction",
-                    "url": url,
-                    "summary": "Incomplete placeholder text found on public surface",
-                }
-            )
+            defects.append({"category": "onboarding_friction", "url": url,
+                            "summary": "Incomplete placeholder text found on public surface"})
         if page_findings:
             findings.append({"url": url, "issues": page_findings})
-        pages.append(
-            {
-                "url": url,
-                "http_status": status,
-                "link_count": len(_BROKEN_LINK_RE.findall(body)),
-                "issues": page_findings,
-            }
-        )
+        pages.append({"url": url, "http_status": status, "link_count": len(_BROKEN_LINK_RE.findall(body)),
+                      "issues": page_findings})
 
-    defects_path = resolved_artifacts / "defects.jsonl"
-    defects_written = write_redacted_defects_jsonl(defects_path, defects)
-
+    defects_written = write_redacted_defects_jsonl(resolved_artifacts / "defects.jsonl", defects)
     report: dict[str, Any] = {
-        "schema_version": "1.0",
-        "exit_code": EXIT_OK,
-        "mode": validated_mode,
-        "transport": "http_public_read",
-        "repo": repo,
-        "target_version": target_version,
-        "stale_versions": list(stale_versions),
-        "max_cost_usd": float(max_cost_usd),
-        "pages": pages,
-        "findings": findings,
-        "defects_count": defects_written,
+        "schema_version": "1.0", "exit_code": EXIT_OK, "mode": validated_mode,
+        "transport": "http_public_read", "repo": repo, "target_version": target_version,
+        "stale_versions": list(stale_versions), "max_cost_usd": float(max_cost_usd),
+        "pages": pages, "findings": findings, "defects_count": defects_written,
         "screenshots_dir": str(screenshots_dir),
     }
-
     (resolved_artifacts / "public_surface_audit.json").write_text(
-        json.dumps(report, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
+        json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8",
     )
-
     md_lines = [
-        f"# Public Surface Audit: {repo} ({target_version})",
-        "",
-        "- Transport: `http_public_read`",
-        f"- Mode: `{validated_mode}`",
-        f"- Pages checked: {len(pages)}",
-        f"- Findings: {len(findings)}",
-        f"- Redacted defects written: {defects_written}",
-        "",
-        "## Pages",
-        "",
+        f"# Public Surface Audit: {repo} ({target_version})", "",
+        "- Transport: `http_public_read`", f"- Mode: `{validated_mode}`",
+        f"- Pages checked: {len(pages)}", f"- Findings: {len(findings)}",
+        f"- Redacted defects written: {defects_written}", "", "## Pages", "",
+        *[f"- `{p['url']}` (HTTP {p['http_status']}) — issues: {', '.join(p['issues']) if p['issues'] else 'none'}" for p in pages],
     ]
-    for page in pages:
-        issues_str = ", ".join(page["issues"]) if page["issues"] else "none"
-        md_lines.append(f"- `{page['url']}` (HTTP {page['http_status']}) — issues: {issues_str}")
-
-    (resolved_artifacts / "public_surface_audit.md").write_text(
-        "\n".join(md_lines) + "\n",
-        encoding="utf-8",
-    )
+    (resolved_artifacts / "public_surface_audit.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
     _emit_organ_decision_effect(
-        action="run_public_surface_audit",
-        consumer_id="fractalpus.cul.dogfood_reporter",
+        action="run_public_surface_audit", consumer_id="fractalpus.cul.dogfood_reporter",
         activation_mechanism="fractalpus/cul/dogfood_browser_swarm.py:run_public_surface_audit",
-        before="audit_pending",
-        after=f"pages={len(pages)},findings={len(findings)},defects={defects_written}",
-        receipt_id=f"public_surface:{repo}:{target_version}",
-        effective=bool(len(pages) > 0),
-        detail={
-            "repo": repo,
-            "target_version": target_version,
-            "pages": len(pages),
-            "findings": len(findings),
-            "defects_count": defects_written,
-        },
+        before="audit_pending", after=f"pages={len(pages)},findings={len(findings)},defects={defects_written}",
+        receipt_id=f"public_surface:{repo}:{target_version}", effective=bool(pages),
+        detail={"repo": repo, "target_version": target_version, "pages": len(pages),
+                "findings": len(findings), "defects_count": defects_written},
     )
     return report
 

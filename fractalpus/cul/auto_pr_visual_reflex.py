@@ -32,11 +32,15 @@ if os.name == "nt":
 else:
     import fcntl
 
+from fractalpus.cul.defect_emitter import (
+    _emit_organ_decision_effect as _emit_shared_organ_decision_effect,
+)
 from fractalpus.cul.jev_vision_pyramid import (
     encode_png_rgb,
     load_png_rgb,
     pad_png_min_size,
 )
+from fractalpus.cul.visual_engine import _assert_kill_switch_clear
 from fractalpus.cul.visual_pr_gate import (
     VisualPrGate,
     check_svg_structural_invariants,
@@ -44,6 +48,11 @@ from fractalpus.cul.visual_pr_gate import (
     rasterize_svg_to_rgb,
 )
 from fractalpus.jev_receipts import redact_error_summary, verify_receipt_chain
+
+try:
+    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+except Exception:
+    MODEL_SLUG_JEV_1_16_0 = "jev-1.16.0"
 
 __all__ = [
     "UI_VISUAL_EXTENSIONS",
@@ -61,7 +70,7 @@ UI_VISUAL_EXTENSIONS: frozenset[str] = frozenset(
     {".svg", ".html", ".htm", ".css", ".tsx", ".jsx", ".vue", ".svelte"}
 )
 UI_VISUAL_BASENAMES: frozenset[str] = frozenset({"README.md"})
-DEFAULT_JEV_MODEL: str = "jev-1.16.0"
+DEFAULT_JEV_MODEL: str = MODEL_SLUG_JEV_1_16_0
 
 _BLOCKING_SVG_EXACT: frozenset[str] = frozenset(
     {
@@ -105,59 +114,34 @@ _MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 _HEX_COLOR_RE = re.compile(r"#[0-9a-fA-F]{3,8}\b")
 
 _DOM_INSPECT_JS = r"""(isSvg) => {
-  const docEl = document.documentElement;
-  const bodyEl = document.body;
+  const docEl = document.documentElement, bodyEl = document.body;
   const clientW = docEl ? docEl.clientWidth : window.innerWidth;
   const scrollW = Math.max(docEl ? docEl.scrollWidth : 0, bodyEl ? bodyEl.scrollWidth : 0);
-  const horizontalOverflowPx = Math.max(0, scrollW - clientW);
   const result = {
-    clientWidth: clientW,
-    scrollWidth: scrollW,
-    horizontalOverflowPx: horizontalOverflowPx,
-    rootWidth: 0,
-    rootHeight: 0,
-    svgBbox: null,
-    clippedTexts: [],
-    hasRenderableContent: false,
+    clientWidth: clientW, scrollWidth: scrollW, horizontalOverflowPx: Math.max(0, scrollW - clientW),
+    rootWidth: 0, rootHeight: 0, svgBbox: null, clippedTexts: [], hasRenderableContent: false,
   };
   if (isSvg) {
     const svg = document.querySelector("svg");
     if (svg) {
       const r = svg.getBoundingClientRect();
-      result.rootWidth = r.width;
-      result.rootHeight = r.height;
-      result.svgBbox = { x: r.x, y: r.y, width: r.width, height: r.height };
-      result.hasRenderableContent = r.width > 0 && r.height > 0;
-      const texts = Array.from(svg.querySelectorAll("text"));
-      for (const t of texts) {
+      Object.assign(result, { rootWidth: r.width, rootHeight: r.height, svgBbox: { x: r.x, y: r.y, width: r.width, height: r.height }, hasRenderableContent: r.width > 0 && r.height > 0 });
+      for (const t of svg.querySelectorAll("text")) {
         const rawText = (t.textContent || "").trim();
         if (!rawText) continue;
         const cs = window.getComputedStyle(t);
-        if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity || "1") <= 0.01) {
-          continue;
-        }
+        if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity || "1") <= 0.01) continue;
         const tr = t.getBoundingClientRect();
         if (tr.width <= 0 && tr.height <= 0) continue;
-        const overflowLeft = r.left - tr.left;
-        const overflowRight = tr.right - r.right;
-        const overflowTop = r.top - tr.top;
-        const overflowBottom = tr.bottom - r.bottom;
-        const maxOv = Math.max(overflowLeft, overflowRight, overflowTop, overflowBottom);
-        if (maxOv > 2.0) {
-          result.clippedTexts.push({
-            text: rawText.slice(0, 64),
-            overflowPx: Math.round(maxOv * 100) / 100,
-          });
-        }
+        const maxOv = Math.max(r.left - tr.left, tr.right - r.right, r.top - tr.top, tr.bottom - r.bottom);
+        if (maxOv > 2.0) result.clippedTexts.push({ text: rawText.slice(0, 64), overflowPx: Math.round(maxOv * 100) / 100 });
       }
     }
   } else {
     const main = document.querySelector("#fp-preview-root") || document.body;
     if (main) {
       const r = main.getBoundingClientRect();
-      result.rootWidth = r.width;
-      result.rootHeight = r.height;
-      result.hasRenderableContent = r.width > 0 && r.height > 0;
+      Object.assign(result, { rootWidth: r.width, rootHeight: r.height, hasRenderableContent: r.width > 0 && r.height > 0 });
     }
   }
   return result;
@@ -175,57 +159,41 @@ def is_visual_file(path: str | Path) -> bool:
 def _unquote_git_path(raw: str) -> str:
     """Decode git C-quoted path strings cleanly."""
     s = raw.strip()
-    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
-        inner = s[1:-1]
-        out = bytearray()
-        i = 0
-        n = len(inner)
-        while i < n:
-            ch = inner[i]
-            if ch == "\\" and i + 1 < n:
-                nxt = inner[i + 1]
-                if nxt in "01234567" and i + 3 < n and all(c in "01234567" for c in inner[i + 1 : i + 4]):
-                    out.append(int(inner[i + 1 : i + 4], 8))
-                    i += 4
-                    continue
-                esc_map = {
-                    "n": ord("\n"),
-                    "t": ord("\t"),
-                    "r": ord("\r"),
-                    "b": ord("\b"),
-                    "f": ord("\f"),
-                    "\\": ord("\\"),
-                    '"': ord('"'),
-                }
-                if nxt in esc_map:
-                    out.append(esc_map[nxt])
-                    i += 2
-                    continue
-            out.extend(ch.encode("utf-8"))
-            i += 1
-        return out.decode("utf-8", errors="replace")
-    return s
+    if len(s) < 2 or s[0] != '"' or s[-1] != '"':
+        return s
+    esc_map = {"n": 10, "t": 9, "r": 13, "b": 8, "f": 12, "\\": 92, '"': 34}
+    inner, out, i, n = s[1:-1], bytearray(), 0, len(s) - 2
+    while i < n:
+        ch = inner[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = inner[i + 1]
+            if i + 3 < n and all(c in "01234567" for c in inner[i + 1 : i + 4]):
+                out.append(int(inner[i + 1 : i + 4], 8))
+                i += 4
+                continue
+            if nxt in esc_map:
+                out.append(esc_map[nxt])
+                i += 2
+                continue
+        out.extend(ch.encode("utf-8"))
+        i += 1
+    return out.decode("utf-8", errors="replace")
 
 
 def _split_porcelain_rename(path_field: str) -> str:
     """Extract the destination path from a porcelain rename/copy field."""
     if " -> " not in path_field:
         return _unquote_git_path(path_field)
-    in_quotes = False
-    escaped = False
-    n = len(path_field)
-    for i in range(n - 3):
+    in_quotes = escaped = False
+    for i in range(len(path_field) - 3):
         ch = path_field[i]
         if escaped:
             escaped = False
-            continue
-        if ch == "\\" and in_quotes:
+        elif ch == "\\" and in_quotes:
             escaped = True
-            continue
-        if ch == '"':
+        elif ch == '"':
             in_quotes = not in_quotes
-            continue
-        if not in_quotes and path_field[i : i + 4] == " -> ":
+        elif not in_quotes and path_field[i : i + 4] == " -> ":
             return _unquote_git_path(path_field[i + 4 :])
     return _unquote_git_path(path_field.split(" -> ")[-1])
 
@@ -339,59 +307,9 @@ def detect_changed_visual_files(
     return visual_existing
 
 
-def _emit_organ_decision_effect(
-    *,
-    action: str,
-    consumer_id: str,
-    activation_mechanism: str,
-    before: Any,
-    after: Any,
-    receipt_id: str,
-    effective: bool = True,
-    crashed: bool = False,
-    ops_dir: Path | str | None = None,
-    detail: dict[str, Any] | None = None,
-) -> dict[str, Any] | None:
-    try:
-        from fractalpus.octopus_ledger.emitter import record_organ_activation
-    except Exception:
-        return None
-    organ_id = "fractalpus.cul.auto_pr_visual_reflex"
-    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
-    contract = {
-        "schema_version": "DecisionContractV1",
-        "producer_id": organ_id,
-        "identified_consumer": consumer_id,
-        "activation_mechanism": activation_mechanism,
-        "default_on": True,
-    }
-    effect = {
-        "schema_version": "DecisionEffectV1",
-        "producer_id": organ_id,
-        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
-        "provenance": "live_execution",
-        "crash_count": 1 if crashed else 0,
-        "behavioral_delta": {
-            "changed": bool(effective),
-            "before": str(before),
-            "after": str(after),
-            "receipt_id": str(receipt_id),
-        },
-    }
-    try:
-        return record_organ_activation(
-            organ_id,
-            phase=f"cul:{action}",
-            invoked=True,
-            effective=bool(effective),
-            provenance="live_execution",
-            decision_contract=contract,
-            decision_effect=effect,
-            detail={"action": action, **(detail or {})},
-            ops_dir=eff_ops,
-        )
-    except Exception:
-        return None
+def _emit_organ_decision_effect(**kwargs: Any) -> dict[str, Any] | None:
+    kwargs.setdefault("organ_id", "fractalpus.cul.auto_pr_visual_reflex")
+    return _emit_shared_organ_decision_effect(**kwargs)
 
 
 def append_cul_outcome(
@@ -414,22 +332,18 @@ def append_cul_outcome(
                 lock_file.flush()
             lock_file.seek(0)
             msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
-            try:
-                with open(target, "ab") as out_file:
-                    out_file.write(payload)
-                    out_file.flush()
-                    os.fsync(out_file.fileno())
-            finally:
-                lock_file.seek(0)
-                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
         else:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-            try:
-                with open(target, "ab") as out_file:
-                    out_file.write(payload)
-                    out_file.flush()
-                    os.fsync(out_file.fileno())
-            finally:
+        try:
+            with open(target, "ab") as out_file:
+                out_file.write(payload)
+                out_file.flush()
+                os.fsync(out_file.fileno())
+        finally:
+            if os.name == "nt":
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     _emit_organ_decision_effect(
@@ -485,20 +399,28 @@ def _extract_svg_viewport(svg_text: str) -> tuple[int, int]:
     return vw, vh
 
 
-def _build_svg_preview_html(svg_text: str, *, theme: str) -> str:
-    bg = _DARK_BG_HEX if theme == "dark" else _LIGHT_BG_HEX
-    fg = "#e6edf3" if theme == "dark" else "#1f2328"
+def _theme_palette(theme: str) -> tuple[str, str, str, str]:
+    if theme == "dark":
+        return _DARK_BG_HEX, "#e6edf3", "#161b22", "#30363d"
+    return _LIGHT_BG_HEX, "#1f2328", "#f6f8fa", "#d0d7de"
+
+
+def _wrap_html_doc(theme: str, css: str, body: str) -> str:
     return (
-        "<!doctype html>\n"
-        f'<html lang="en" style="color-scheme:{theme};">\n'
-        "<head><meta charset=\"utf-8\">"
-        "<style>"
+        f'<!doctype html>\n<html lang="en" style="color-scheme:{theme};">\n'
+        f'<head><meta charset="utf-8"><style>{css}</style></head>\n'
+        f"<body>\n{body}\n</body></html>"
+    )
+
+
+def _build_svg_preview_html(svg_text: str, *, theme: str) -> str:
+    bg, fg, _, _ = _theme_palette(theme)
+    css = (
         f"html,body{{margin:0;padding:16px;background:{bg};color:{fg};box-sizing:border-box;"
         "display:flex;justify-content:center;align-items:flex-start;min-height:100vh;}}"
         "svg{display:block;max-width:100%;height:auto;}"
-        "</style></head>\n"
-        f"<body>\n{svg_text}\n</body></html>"
     )
+    return _wrap_html_doc(theme, css, svg_text)
 
 
 def _build_readme_preview_html(
@@ -508,20 +430,15 @@ def _build_readme_preview_html(
     repo_root: Path,
     theme: str,
 ) -> str:
-    bg = _DARK_BG_HEX if theme == "dark" else _LIGHT_BG_HEX
-    fg = "#e6edf3" if theme == "dark" else "#1f2328"
-    card_bg = "#161b22" if theme == "dark" else "#f6f8fa"
-    border = "#30363d" if theme == "dark" else "#d0d7de"
+    bg, fg, card_bg, border = _theme_palette(theme)
 
     def _replace_img(match: re.Match[str]) -> str:
-        # match.group(1) and match.group(2) are already HTML-escaped by the caller.
         alt = match.group(1)
         parts = html_lib.unescape(match.group(2)).strip().split()
         if not parts:
             return f'<span class="missing-img">[missing image: {alt}]</span>'
         raw_src = parts[0]
-        lower_src = raw_src.lower()
-        if lower_src.startswith(("http://", "https://", "javascript:", "data:")):
+        if raw_src.lower().startswith(("http://", "https://", "javascript:", "data:")):
             return f'<span class="ext-img">[image: {alt}]</span>'
         try:
             resolved = (file_dir / raw_src).resolve()
@@ -537,12 +454,8 @@ def _build_readme_preview_html(
     in_code = False
     for raw_line in md_text.splitlines():
         if raw_line.strip().startswith("```"):
-            if in_code:
-                lines_out.append("</code></pre>")
-                in_code = False
-            else:
-                lines_out.append("<pre><code>")
-                in_code = True
+            lines_out.append("</code></pre>" if in_code else "<pre><code>")
+            in_code = not in_code
             continue
         if in_code:
             lines_out.append(html_lib.escape(raw_line))
@@ -550,42 +463,28 @@ def _build_readme_preview_html(
         hm = _MD_HEADING_RE.match(raw_line)
         if hm:
             lvl = min(6, len(hm.group(1)))
-            txt = html_lib.escape(hm.group(2))
-            lines_out.append(f"<h{lvl}>{txt}</h{lvl}>")
+            lines_out.append(f"<h{lvl}>{html_lib.escape(hm.group(2))}</h{lvl}>")
             continue
-        stripped = raw_line.strip()
-        if not stripped:
+        if not raw_line.strip():
             continue
-        # Escape raw HTML first, then convert safe markdown image syntax
-        escaped = html_lib.escape(raw_line)
-        escaped = _MD_IMAGE_RE.sub(_replace_img, escaped)
+        escaped = _MD_IMAGE_RE.sub(_replace_img, html_lib.escape(raw_line))
         lines_out.append(f"<p>{escaped}</p>")
     if in_code:
         lines_out.append("</code></pre>")
 
-    body = "\n".join(lines_out)
-    return (
-        "<!doctype html>\n"
-        f'<html lang="en" style="color-scheme:{theme};">\n'
-        "<head><meta charset=\"utf-8\">"
-        "<style>"
+    css = (
         f"body{{margin:0;padding:24px;background:{bg};color:{fg};font-family:system-ui,sans-serif;line-height:1.5;}}"
         f"#fp-preview-root{{max-width:980px;margin:0 auto;padding:24px;background:{card_bg};border:1px solid {border};border-radius:8px;overflow-wrap:anywhere;}}"
         "pre{overflow-x:auto;padding:12px;border-radius:6px;background:rgba(127,127,127,0.12);}"
-        "</style></head>\n"
-        f'<body><main id="fp-preview-root">{body}</main></body></html>'
     )
+    body = "\n".join(lines_out)
+    return _wrap_html_doc(theme, css, f'<main id="fp-preview-root">{body}</main>')
 
 
 def _build_source_preview_html(rel_posix: str, source_text: str, *, theme: str) -> str:
-    bg = _DARK_BG_HEX if theme == "dark" else _LIGHT_BG_HEX
-    fg = "#e6edf3" if theme == "dark" else "#1f2328"
-    card_bg = "#161b22" if theme == "dark" else "#f6f8fa"
-    border = "#30363d" if theme == "dark" else "#d0d7de"
-    ext = Path(rel_posix).suffix.lower()
-
+    bg, fg, card_bg, border = _theme_palette(theme)
     swatches_html = ""
-    if ext == ".css":
+    if Path(rel_posix).suffix.lower() == ".css":
         seen: list[str] = []
         for match in _HEX_COLOR_RE.findall(source_text):
             low = match.lower()
@@ -606,18 +505,13 @@ def _build_source_preview_html(rel_posix: str, source_text: str, *, theme: str) 
 
     snippet = html_lib.escape("\n".join(source_text.splitlines()[:200]))
     title = html_lib.escape(rel_posix)
-    return (
-        "<!doctype html>\n"
-        f'<html lang="en" style="color-scheme:{theme};">\n'
-        "<head><meta charset=\"utf-8\">"
-        "<style>"
+    css = (
         f"body{{margin:0;padding:24px;background:{bg};color:{fg};font-family:ui-monospace,SFMono-Regular,Menlo,monospace;}}"
         f"#fp-preview-root{{max-width:1100px;margin:0 auto;padding:20px;background:{card_bg};border:1px solid {border};border-radius:8px;}}"
         "pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;line-height:1.45;}"
-        "</style></head>\n"
-        f'<body><div id="fp-preview-root"><h2 style="margin:0 0 12px 0;font-size:16px;">{title}</h2>'
-        f"{swatches_html}<pre><code>{snippet}</code></pre></div></body></html>"
     )
+    body = f'<div id="fp-preview-root"><h2 style="margin:0 0 12px 0;font-size:16px;">{title}</h2>{swatches_html}<pre><code>{snippet}</code></pre></div>'
+    return _wrap_html_doc(theme, css, body)
 
 
 def _build_html_preview(html_text: str, *, theme: str) -> str:
@@ -625,13 +519,11 @@ def _build_html_preview(html_text: str, *, theme: str) -> str:
     sanitized = _SCRIPT_TAG_RE.sub("", html_text)
     if "<html" in sanitized.lower():
         return sanitized
-    bg = _DARK_BG_HEX if theme == "dark" else _LIGHT_BG_HEX
-    fg = "#e6edf3" if theme == "dark" else "#1f2328"
-    return (
-        "<!doctype html>\n"
-        f'<html lang="en" style="color-scheme:{theme};">\n'
-        f'<head><meta charset="utf-8"><style>body{{margin:0;padding:16px;background:{bg};color:{fg};}}</style></head>\n'
-        f'<body><div id="fp-preview-root">{sanitized}</div></body></html>'
+    bg, fg, _, _ = _theme_palette(theme)
+    return _wrap_html_doc(
+        theme,
+        f"body{{margin:0;padding:16px;background:{bg};color:{fg};}}",
+        f'<div id="fp-preview-root">{sanitized}</div>',
     )
 
 
@@ -653,17 +545,11 @@ def _render_deterministic_fallback_png(
     if ext == ".svg":
         sw, sh, srgb = rasterize_svg_to_rgb(text, default_width=width, default_height=height)
         png_bytes = encode_png_rgb(sw, sh, srgb)
-        dom_info = {
-            "clientWidth": sw,
-            "scrollWidth": sw,
-            "horizontalOverflowPx": 0,
-            "rootWidth": sw,
-            "rootHeight": sh,
-            "svgBbox": {"x": 0, "y": 0, "width": sw, "height": sh},
-            "clippedTexts": [],
-            "hasRenderableContent": sw > 0 and sh > 0,
+        return png_bytes, {
+            "clientWidth": sw, "scrollWidth": sw, "horizontalOverflowPx": 0,
+            "rootWidth": sw, "rootHeight": sh, "svgBbox": {"x": 0, "y": 0, "width": sw, "height": sh},
+            "clippedTexts": [], "hasRenderableContent": sw > 0 and sh > 0,
         }
-        return png_bytes, dom_info
 
     raise RuntimeError(f"non_svg_render_unavailable:{ext or 'unknown'}")
 
@@ -714,14 +600,8 @@ def _measure_border_luminance(
     my = (ty + by) // 2
 
     sample_points = [
-        (lx, ty),
-        (rx, ty),
-        (lx, by),
-        (rx, by),
-        (mx, ty),
-        (mx, by),
-        (lx, my),
-        (rx, my),
+        (lx, ty), (rx, ty), (lx, by), (rx, by),
+        (mx, ty), (mx, by), (lx, my), (rx, my),
     ]
     lumas: list[float] = []
     for px, py in sample_points:
@@ -749,13 +629,11 @@ class _DualThemeRenderer:
             return None
         try:
             from playwright.sync_api import sync_playwright
-
             self._pw = sync_playwright().start()
             self._browser = self._pw.chromium.launch(headless=True)
             return self._browser
         except Exception as exc:
-            self._failed = True
-            self.backend = "raster_fallback"
+            self._failed, self.backend = True, "raster_fallback"
             self.fallback_reason = redact_error_summary(f"{type(exc).__name__}: {exc}")
             self.close()
             return None
@@ -763,68 +641,37 @@ class _DualThemeRenderer:
     @staticmethod
     def _failed_render_dom(reason: str) -> dict[str, Any]:
         return {
-            "clientWidth": 0,
-            "scrollWidth": 0,
-            "horizontalOverflowPx": 0,
-            "rootWidth": 0,
-            "rootHeight": 0,
-            "svgBbox": None,
-            "clippedTexts": [],
-            "hasRenderableContent": False,
-            "renderFailed": True,
-            "renderError": reason,
+            "clientWidth": 0, "scrollWidth": 0, "horizontalOverflowPx": 0,
+            "rootWidth": 0, "rootHeight": 0, "svgBbox": None, "clippedTexts": [],
+            "hasRenderableContent": False, "renderFailed": True, "renderError": reason,
         }
 
-    def render(
-        self,
-        *,
-        rel_posix: str,
-        file_text: str,
-        html: str,
-        theme: str,
-        viewport_w: int,
-        viewport_h: int,
-        is_svg: bool,
+    def _fallback_render(
+        self, rel_posix: str, file_text: str, theme: str
     ) -> tuple[bytes, dict[str, Any], str]:
+        try:
+            png_bytes, dom_info = _render_deterministic_fallback_png(rel_posix, file_text, theme=theme)
+            return png_bytes, dom_info, "raster_fallback"
+        except Exception as fb_exc:
+            reason = redact_error_summary(f"{type(fb_exc).__name__}: {fb_exc}")
+            return b"", self._failed_render_dom(reason), "render_failed"
+
+    def render(self, *, rel_posix: str, file_text: str, html: str, theme: str, viewport_w: int, viewport_h: int, is_svg: bool) -> tuple[bytes, dict[str, Any], str]:
         browser = self._ensure_browser()
         if browser is None:
-            try:
-                png_bytes, dom_info = _render_deterministic_fallback_png(
-                    rel_posix, file_text, theme=theme
-                )
-                return png_bytes, dom_info, "raster_fallback"
-            except Exception as fb_exc:
-                reason = redact_error_summary(f"{type(fb_exc).__name__}: {fb_exc}")
-                return b"", self._failed_render_dom(reason), "render_failed"
-
+            return self._fallback_render(rel_posix, file_text, theme)
         context = None
         try:
-            context = browser.new_context(
-                viewport={"width": viewport_w, "height": viewport_h},
-                color_scheme=theme,
-                device_scale_factor=1,
-            )
+            context = browser.new_context(viewport={"width": viewport_w, "height": viewport_h}, color_scheme=theme, device_scale_factor=1)
             page = context.new_page()
             # Block external network fetches so renders remain fast and offline-safe
-            page.route(
-                re.compile(r"^https?://", re.IGNORECASE),
-                lambda route: route.abort(),
-            )
+            page.route(re.compile(r"^https?://", re.IGNORECASE), lambda route: route.abort())
             page.set_content(html, wait_until="load", timeout=15000)
             page.wait_for_timeout(80)
-            dom_info = page.evaluate(_DOM_INSPECT_JS, is_svg)
-            png_bytes = page.screenshot(full_page=False)
-            return bytes(png_bytes), dict(dom_info), "playwright_chromium"
+            return bytes(page.screenshot(full_page=False)), dict(page.evaluate(_DOM_INSPECT_JS, is_svg)), "playwright_chromium"
         except Exception as exc:
             self.fallback_reason = redact_error_summary(f"{type(exc).__name__}: {exc}")
-            try:
-                png_bytes, dom_info = _render_deterministic_fallback_png(
-                    rel_posix, file_text, theme=theme
-                )
-                return png_bytes, dom_info, "raster_fallback"
-            except Exception as fb_exc:
-                reason = redact_error_summary(f"{type(fb_exc).__name__}: {fb_exc}")
-                return b"", self._failed_render_dom(reason), "render_failed"
+            return self._fallback_render(rel_posix, file_text, theme)
         finally:
             if context is not None:
                 try:
@@ -891,6 +738,41 @@ def _extract_choice_value(raw: Any) -> str | None:
     return None
 
 
+def _decision_field(decision: Any, key: str) -> Any:
+    if isinstance(decision, Mapping):
+        return decision.get(key)
+    return getattr(decision, key, None)
+
+
+def _make_jev_result(
+    *,
+    jev_vision_live: bool = False,
+    live_verified: bool = False,
+    evidence_class: str = "local_deterministic",
+    status: str = "local_only",
+    call_id: Any = None,
+    answered_model: Any = None,
+    latency_ms: int = 0,
+    image_digests: Sequence[Any] = (),
+    receipt_verified: bool = False,
+    cost_usd_est: float = 0.0,
+    fallback_reason: str | None = None,
+    answers: dict[str, Any] | None = None,
+    blocking_findings: list[str] | None = None,
+    warnings: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "jev_vision_live": jev_vision_live, "live_verified": live_verified,
+        "evidence_class": evidence_class, "status": status, "call_id": call_id,
+        "answered_model": answered_model, "latency_ms": latency_ms,
+        "image_digests": [dict(d) for d in image_digests], "receipt_verified": receipt_verified,
+        "cost_usd_est": cost_usd_est, "fallback_reason": fallback_reason,
+        "answers": answers if answers is not None else {},
+        "blocking_findings": blocking_findings if blocking_findings is not None else [],
+        "warnings": warnings if warnings is not None else [],
+    }
+
+
 def _run_jev_vision_for_file(
     *,
     rel_posix: str,
@@ -904,51 +786,21 @@ def _run_jev_vision_for_file(
     light_padded, light_w, light_h = pad_png_min_size(light_png, min_side=_JEV_MIN_SIDE_PX)
 
     assets = {
-        "dark_png": {
-            "type": "image",
-            "format": "png",
-            "data_base64": base64.b64encode(dark_padded).decode("ascii"),
-        },
-        "light_png": {
-            "type": "image",
-            "format": "png",
-            "data_base64": base64.b64encode(light_padded).decode("ascii"),
-        },
+        "dark_png": {"type": "image", "format": "png", "data_base64": base64.b64encode(dark_padded).decode("ascii")},
+        "light_png": {"type": "image", "format": "png", "data_base64": base64.b64encode(light_padded).decode("ascii")},
     }
     state = {
-        "task": "auto_pr_visual_reflex",
-        "file": rel_posix,
-        "themes": ["dark", "light"],
-        "dark_padded_dimensions": [dark_w, dark_h],
-        "light_padded_dimensions": [light_w, light_h],
+        "task": "auto_pr_visual_reflex", "file": rel_posix, "themes": ["dark", "light"],
+        "dark_padded_dimensions": [dark_w, dark_h], "light_padded_dimensions": [light_w, light_h],
     }
     questions = [
-        {
-            "id": "text_legible",
-            "type": "noul",
-            "instructions": (
-                f"Are text labels and visual elements legible in both dark_png and light_png renders of {rel_posix}?"
-            ),
-        },
-        {
-            "id": "clipping_or_overlap_defect",
-            "type": "noul",
-            "instructions": (
-                f"Is there a severe clipping, text overflow, blank frame, or element overlap defect in dark_png or light_png of {rel_posix}?"
-            ),
-        },
-        {
-            "id": "theme_contrast_harmony",
-            "type": "choice",
-            "instructions": (
-                f"Assess Dark/Light theme contrast harmony between dark_png and light_png for {rel_posix}."
-            ),
-            "criteria": {
-                "good": "Both themes adapt cleanly with readable contrast and harmonious surfaces.",
-                "acceptable": "Readable in both themes with minor contrast or border mismatch.",
-                "poor": "Poor contrast, unreadable text, or jarring dark slab on white light-mode canvas.",
-            },
-        },
+        {"id": "text_legible", "type": "noul", "instructions": f"Are text labels and visual elements legible in both dark_png and light_png renders of {rel_posix}?"},
+        {"id": "clipping_or_overlap_defect", "type": "noul", "instructions": f"Is there a severe clipping, text overflow, blank frame, or element overlap defect in dark_png or light_png of {rel_posix}?"},
+        {"id": "theme_contrast_harmony", "type": "choice", "instructions": f"Assess Dark/Light theme contrast harmony between dark_png and light_png for {rel_posix}.", "criteria": {
+            "good": "Both themes adapt cleanly with readable contrast and harmonious surfaces.",
+            "acceptable": "Readable in both themes with minor contrast or border mismatch.",
+            "poor": "Poor contrast, unreadable text, or jarring dark slab on white light-mode canvas.",
+        }},
     ]
 
     caller = ask_pack_fn
@@ -973,29 +825,14 @@ def _run_jev_vision_for_file(
         )
     except Exception as exc:
         elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
-        return {
-            "jev_vision_live": False,
-            "live_verified": False,
-            "evidence_class": "local_deterministic",
-            "status": "unavailable",
-            "call_id": None,
-            "answered_model": None,
-            "latency_ms": elapsed_ms,
-            "image_digests": [],
-            "receipt_verified": False,
-            "cost_usd_est": 0.0,
-            "fallback_reason": redact_error_summary(f"{type(exc).__name__}: {exc}"),
-            "answers": {},
-            "blocking_findings": [],
-            "warnings": [],
-        }
+        return _make_jev_result(
+            status="unavailable",
+            latency_ms=elapsed_ms,
+            fallback_reason=redact_error_summary(f"{type(exc).__name__}: {exc}"),
+        )
 
     elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
-    status = getattr(decision, "status", None)
-    if status is None and isinstance(decision, Mapping):
-        status = decision.get("status")
-    status_str = str(status or "unavailable")
-
+    status_str = str(_decision_field(decision, "status") or "unavailable")
     receipt_verified = False
     if receipts_path is not None and receipts_path.is_file():
         try:
@@ -1003,43 +840,27 @@ def _run_jev_vision_for_file(
         except Exception:
             receipt_verified = False
 
+    latency_ms = int(_decision_field(decision, "latency_ms") or elapsed_ms)
+    digests = _decision_field(decision, "image_digests") or ()
+    call_id = _decision_field(decision, "call_id")
+    answered_model = _decision_field(decision, "answered_model")
+
     if status_str != "ok":
         raw_err = (
-            getattr(decision, "http_error_summary", None)
-            or getattr(decision, "fallback_reason", None)
-            or getattr(decision, "error_code", None)
-            or (decision.get("fallback_reason") if isinstance(decision, Mapping) else None)
+            _decision_field(decision, "http_error_summary")
+            or _decision_field(decision, "fallback_reason")
+            or _decision_field(decision, "error_code")
             or f"jev_status_{status_str}"
         )
-        return {
-            "jev_vision_live": False,
-            "live_verified": False,
-            "evidence_class": "local_deterministic",
-            "status": status_str,
-            "call_id": getattr(decision, "call_id", None)
-            if not isinstance(decision, Mapping)
-            else decision.get("call_id"),
-            "answered_model": getattr(decision, "answered_model", None)
-            if not isinstance(decision, Mapping)
-            else decision.get("answered_model"),
-            "latency_ms": int(
-                (getattr(decision, "latency_ms", None) if not isinstance(decision, Mapping) else decision.get("latency_ms"))
-                or elapsed_ms
-            ),
-            "image_digests": [
-                dict(d)
-                for d in (
-                    (getattr(decision, "image_digests", None) if not isinstance(decision, Mapping) else decision.get("image_digests"))
-                    or ()
-                )
-            ],
-            "receipt_verified": receipt_verified,
-            "cost_usd_est": 0.0,
-            "fallback_reason": redact_error_summary(str(raw_err)),
-            "answers": {},
-            "blocking_findings": [],
-            "warnings": [],
-        }
+        return _make_jev_result(
+            status=status_str,
+            call_id=call_id,
+            answered_model=answered_model,
+            latency_ms=latency_ms,
+            image_digests=digests,
+            receipt_verified=receipt_verified,
+            fallback_reason=redact_error_summary(str(raw_err)),
+        )
 
     answer_map = _extract_answer_map(decision)
     clipping_prob = _extract_noul_value(answer_map.get("clipping_or_overlap_defect"))
@@ -1053,49 +874,28 @@ def _run_jev_vision_for_file(
     if contrast_choice == "poor":
         warnings.append("jev_poor_theme_contrast_harmony")
 
-    raw_cost = (
-        getattr(decision, "cost_usd_est", None)
-        if not isinstance(decision, Mapping)
-        else decision.get("cost_usd_est")
-    )
+    raw_cost = _decision_field(decision, "cost_usd_est")
     cost_est = float(raw_cost) if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) else 0.0
 
-    return {
-        "jev_vision_live": True,
-        "live_verified": bool(receipts_path is None or receipt_verified),
-        "evidence_class": "jev_vision_live",
-        "status": "ok",
-        "call_id": getattr(decision, "call_id", None)
-        if not isinstance(decision, Mapping)
-        else decision.get("call_id"),
-        "answered_model": (
-            getattr(decision, "answered_model", None)
-            if not isinstance(decision, Mapping)
-            else decision.get("answered_model")
-        )
-        or model,
-        "latency_ms": int(
-            (getattr(decision, "latency_ms", None) if not isinstance(decision, Mapping) else decision.get("latency_ms"))
-            or elapsed_ms
-        ),
-        "image_digests": [
-            dict(d)
-            for d in (
-                (getattr(decision, "image_digests", None) if not isinstance(decision, Mapping) else decision.get("image_digests"))
-                or ()
-            )
-        ],
-        "receipt_verified": receipt_verified,
-        "cost_usd_est": round(cost_est, 8),
-        "fallback_reason": None,
-        "answers": {
+    return _make_jev_result(
+        jev_vision_live=True,
+        live_verified=bool(receipts_path is None or receipt_verified),
+        evidence_class="jev_vision_live",
+        status="ok",
+        call_id=call_id,
+        answered_model=answered_model or model,
+        latency_ms=latency_ms,
+        image_digests=digests,
+        receipt_verified=receipt_verified,
+        cost_usd_est=round(cost_est, 8),
+        answers={
             "text_legible": legible_prob,
             "clipping_or_overlap_defect": clipping_prob,
             "theme_contrast_harmony": contrast_choice,
         },
-        "blocking_findings": blocking,
-        "warnings": warnings,
-    }
+        blocking_findings=blocking,
+        warnings=warnings,
+    )
 
 
 def _safe_file_stem(rel_posix: str) -> str:
@@ -1128,13 +928,11 @@ def format_pr_comment_markdown(report: dict[str, Any]) -> str:
         lines.extend(["", "_No visual/UI files changed — fast-path PASS._"])
         return "\n".join(lines) + "\n"
 
-    lines.extend(
-        [
-            "",
-            "| File | Verdict | Tier-0 | Light Luma | Dark Slab | Jev | Notes |",
-            "| --- | --- | --- | --- | --- | --- | --- |",
-        ]
-    )
+    lines.extend([
+        "",
+        "| File | Verdict | Tier-0 | Light Luma | Dark Slab | Jev | Notes |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ])
     for entry in files:
         fpath = entry.get("file", "?")
         fverdict = entry.get("verdict", "PASS")
@@ -1167,6 +965,46 @@ def _has_jev_credentials() -> bool:
     )
 
 
+def _build_report(
+    *,
+    activated: bool,
+    verdict: str,
+    reason: str,
+    base_ref: str,
+    head_ref: str,
+    files: list[dict[str, Any]],
+    blocking_findings: list[str],
+    warnings: list[str],
+    cost_usd: float,
+    live_verified: bool,
+    jev_vision_live: bool,
+    evidence_class: str,
+    renderer: str,
+    strict: bool,
+    elapsed_ms: int,
+    outcomes_path: str | Path | None,
+    receipts_path: str | Path | None,
+    timestamp_utc: str,
+    render_failed: bool | None = None,
+    renderer_fallback_reason: str | None = None,
+) -> dict[str, Any]:
+    report: dict[str, Any] = {
+        "schema_version": "1.0", "activated": activated, "verdict": verdict, "reason": reason,
+        "base_ref": base_ref, "head_ref": head_ref, "files": files,
+        "blocking_findings": blocking_findings, "warnings": warnings, "cost_usd": cost_usd,
+        "live_verified": live_verified, "jev_vision_live": jev_vision_live,
+        "evidence_class": evidence_class, "renderer": renderer, "strict": bool(strict),
+        "elapsed_ms": elapsed_ms, "timestamp_utc": timestamp_utc,
+        "outcomes_path": str(outcomes_path) if outcomes_path is not None else None,
+        "receipts_path": str(receipts_path) if receipts_path is not None else None,
+    }
+    if render_failed is not None:
+        report["render_failed"] = render_failed
+        report["renderer_fallback_reason"] = renderer_fallback_reason
+    report["markdown_comment"] = format_pr_comment_markdown(report)
+    return report
+
+
 def run_auto_pr_visual_reflex(
     *,
     repo_root: str | Path = ".",
@@ -1183,49 +1021,40 @@ def run_auto_pr_visual_reflex(
     ask_pack_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Run the Auto-CUL Visual PR Gate and optional Jev-1.16.0 vision reflex."""
+    _assert_kill_switch_clear(ops_dir=None)
     t_start = time.perf_counter()
     root = Path(repo_root).resolve()
     ts_utc = datetime.now(timezone.utc).isoformat()
     effective_live = (
         False
         if offline
-        else (
-            bool(live)
-            if live is not None
-            else (_has_jev_credentials() or ask_pack_fn is not None)
-        )
+        else (bool(live) if live is not None else (_has_jev_credentials() or ask_pack_fn is not None))
     )
     changed_files = detect_changed_visual_files(
-        root,
-        base_ref=base_ref,
-        head_ref=head_ref,
-        explicit_files=explicit_files,
+        root, base_ref=base_ref, head_ref=head_ref, explicit_files=explicit_files
     )
 
     if not changed_files:
-        elapsed_ms = int(round((time.perf_counter() - t_start) * 1000))
-        report: dict[str, Any] = {
-            "schema_version": "1.0",
-            "activated": False,
-            "verdict": "PASS",
-            "reason": "no_visual_files_changed",
-            "base_ref": base_ref,
-            "head_ref": head_ref,
-            "files": [],
-            "blocking_findings": [],
-            "warnings": [],
-            "cost_usd": 0.0,
-            "live_verified": False,
-            "jev_vision_live": False,
-            "evidence_class": "not_activated",
-            "renderer": "none",
-            "strict": bool(strict),
-            "elapsed_ms": elapsed_ms,
-            "outcomes_path": str(outcomes_path) if outcomes_path is not None else None,
-            "receipts_path": str(receipts_path) if receipts_path is not None else None,
-            "timestamp_utc": ts_utc,
-        }
-        report["markdown_comment"] = format_pr_comment_markdown(report)
+        report = _build_report(
+            activated=False,
+            verdict="PASS",
+            reason="no_visual_files_changed",
+            base_ref=base_ref,
+            head_ref=head_ref,
+            files=[],
+            blocking_findings=[],
+            warnings=[],
+            cost_usd=0.0,
+            live_verified=False,
+            jev_vision_live=False,
+            evidence_class="not_activated",
+            renderer="none",
+            strict=strict,
+            elapsed_ms=int(round((time.perf_counter() - t_start) * 1000)),
+            outcomes_path=outcomes_path,
+            receipts_path=receipts_path,
+            timestamp_utc=ts_utc,
+        )
         _emit_organ_decision_effect(
             action="run_auto_pr_visual_reflex",
             consumer_id="fractalpus.cul.auto_pr_visual_reflex.pr_comment",
@@ -1271,27 +1100,14 @@ def run_auto_pr_visual_reflex(
 
             if not file_path.is_file():
                 file_blocking.append(f"missing_file:{rel_posix}")
-                file_entry: dict[str, Any] = {
-                    "file": rel_posix,
-                    "verdict": "BLOCK",
-                    "blocking_findings": file_blocking,
-                    "warnings": file_warnings,
-                    "tier0_findings": file_blocking,
-                    "renderer": "none",
-                    "screenshots": {},
-                    "dom": {},
-                    "light_canvas_luminance": None,
-                    "light_mode_dark_slab_detected": False,
-                    "has_prefers_color_scheme_light": False,
+                file_reports.append({
+                    "file": rel_posix, "verdict": "BLOCK", "blocking_findings": file_blocking,
+                    "warnings": file_warnings, "tier0_findings": file_blocking, "renderer": "none",
+                    "screenshots": {}, "dom": {}, "light_canvas_luminance": None,
+                    "light_mode_dark_slab_detected": False, "has_prefers_color_scheme_light": False,
                     "visual_pr_gate": None,
-                    "jev": {
-                        "jev_vision_live": False,
-                        "live_verified": False,
-                        "evidence_class": "local_deterministic",
-                        "fallback_reason": "missing_file",
-                    },
-                }
-                file_reports.append(file_entry)
+                    "jev": {"jev_vision_live": False, "live_verified": False, "evidence_class": "local_deterministic", "fallback_reason": "missing_file"},
+                })
                 all_blocking.extend(f"{rel_posix}:{b}" for b in file_blocking)
                 all_live_verified = False
                 continue
@@ -1447,22 +1263,11 @@ def run_auto_pr_visual_reflex(
             # Optional live Jev-1.16.0 vision QA
             if file_render_failed:
                 all_live_verified = False
-                jev_result = {
-                    "jev_vision_live": False,
-                    "live_verified": False,
-                    "evidence_class": "render_failed",
-                    "status": "render_failed",
-                    "call_id": None,
-                    "answered_model": None,
-                    "latency_ms": 0,
-                    "image_digests": [],
-                    "receipt_verified": False,
-                    "cost_usd_est": 0.0,
-                    "fallback_reason": "render_failed",
-                    "answers": {},
-                    "blocking_findings": [],
-                    "warnings": [],
-                }
+                jev_result = _make_jev_result(
+                    evidence_class="render_failed",
+                    status="render_failed",
+                    fallback_reason="render_failed",
+                )
             elif effective_live and not offline:
                 jev_result = _run_jev_vision_for_file(
                     rel_posix=rel_posix,
@@ -1481,45 +1286,17 @@ def run_auto_pr_visual_reflex(
                         all_live_verified = False
                 else:
                     all_live_verified = False
-                    fb = jev_result.get("fallback_reason") or "unavailable"
-                    file_warnings.append(f"jev_live_fallback:{fb}")
+                    file_warnings.append(f"jev_live_fallback:{jev_result.get('fallback_reason') or 'unavailable'}")
             elif live is True and offline:
                 all_live_verified = False
                 file_warnings.append("jev_live_skipped_offline")
-                jev_result = {
-                    "jev_vision_live": False,
-                    "live_verified": False,
-                    "evidence_class": "local_deterministic",
-                    "status": "offline",
-                    "call_id": None,
-                    "answered_model": None,
-                    "latency_ms": 0,
-                    "image_digests": [],
-                    "receipt_verified": False,
-                    "cost_usd_est": 0.0,
-                    "fallback_reason": "offline_flag_enabled",
-                    "answers": {},
-                    "blocking_findings": [],
-                    "warnings": [],
-                }
+                jev_result = _make_jev_result(
+                    status="offline",
+                    fallback_reason="offline_flag_enabled",
+                )
             else:
                 all_live_verified = False
-                jev_result = {
-                    "jev_vision_live": False,
-                    "live_verified": False,
-                    "evidence_class": "local_deterministic",
-                    "status": "local_only",
-                    "call_id": None,
-                    "answered_model": None,
-                    "latency_ms": 0,
-                    "image_digests": [],
-                    "receipt_verified": False,
-                    "cost_usd_est": 0.0,
-                    "fallback_reason": None,
-                    "answers": {},
-                    "blocking_findings": [],
-                    "warnings": [],
-                }
+                jev_result = _make_jev_result()
 
             file_verdict = (
                 "BLOCK"
@@ -1529,47 +1306,28 @@ def run_auto_pr_visual_reflex(
             file_elapsed_ms = int(round((time.perf_counter() - f_start) * 1000))
 
             if eff_outcomes_path is not None:
+                jev_live_flag = bool(jev_result.get("jev_vision_live"))
                 for theme_name in ("dark", "light"):
-                    outcome_row = {
+                    append_cul_outcome({
                         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-                        "command": "auto_pr_visual_reflex",
-                        "backend": file_renderer,
-                        "task_success": file_verdict != "BLOCK",
-                        "action_latency_ms": file_elapsed_ms,
-                        "dirty_rect_hit": False,
-                        "preempted": False,
-                        "abstained": False,
-                        "budget_exhausted": False,
-                        "tier": 3 if jev_result.get("jev_vision_live") else 0,
-                        "assertion_id": f"auto_pr_visual_reflex:{theme_name}",
-                        "target": rel_posix,
-                        "zero_dollar_local": not bool(jev_result.get("jev_vision_live")),
-                        "verdict": file_verdict,
-                        "theme": theme_name,
-                        "file": rel_posix,
-                        "jev_call_id": jev_result.get("call_id"),
-                    }
-                    append_cul_outcome(outcome_row, outcomes_path=eff_outcomes_path)
+                        "command": "auto_pr_visual_reflex", "backend": file_renderer,
+                        "task_success": file_verdict != "BLOCK", "action_latency_ms": file_elapsed_ms,
+                        "dirty_rect_hit": False, "preempted": False, "abstained": False,
+                        "budget_exhausted": False, "tier": 3 if jev_live_flag else 0,
+                        "assertion_id": f"auto_pr_visual_reflex:{theme_name}", "target": rel_posix,
+                        "zero_dollar_local": not jev_live_flag, "verdict": file_verdict,
+                        "theme": theme_name, "file": rel_posix, "jev_call_id": jev_result.get("call_id"),
+                    }, outcomes_path=eff_outcomes_path)
 
-            file_reports.append(
-                {
-                    "file": rel_posix,
-                    "verdict": file_verdict,
-                    "blocking_findings": file_blocking,
-                    "warnings": file_warnings,
-                    "tier0_findings": tier0_findings,
-                    "renderer": file_renderer,
-                    "render_failed": file_render_failed,
-                    "screenshots": shot_paths,
-                    "dom": {"dark": dark_dom, "light": light_dom},
-                    "light_canvas_luminance": light_luma,
-                    "light_mode_dark_slab_detected": dark_slab_detected,
-                    "has_prefers_color_scheme_light": has_prefers_light,
-                    "visual_pr_gate": vpg_summary,
-                    "jev": jev_result,
-                    "elapsed_ms": file_elapsed_ms,
-                }
-            )
+            file_reports.append({
+                "file": rel_posix, "verdict": file_verdict, "blocking_findings": file_blocking,
+                "warnings": file_warnings, "tier0_findings": tier0_findings, "renderer": file_renderer,
+                "render_failed": file_render_failed, "screenshots": shot_paths,
+                "dom": {"dark": dark_dom, "light": light_dom}, "light_canvas_luminance": light_luma,
+                "light_mode_dark_slab_detected": dark_slab_detected,
+                "has_prefers_color_scheme_light": has_prefers_light, "visual_pr_gate": vpg_summary,
+                "jev": jev_result, "elapsed_ms": file_elapsed_ms,
+            })
             all_blocking.extend(f"{rel_posix}:{b}" for b in file_blocking)
             all_warnings.extend(f"{rel_posix}:{w}" for w in file_warnings)
     finally:
@@ -1593,30 +1351,18 @@ def run_auto_pr_visual_reflex(
         evidence_class = "local_deterministic"
     elapsed_ms = int(round((time.perf_counter() - t_start) * 1000))
 
-    report = {
-        "schema_version": "1.0",
-        "activated": True,
-        "verdict": overall_verdict,
-        "reason": "visual_files_checked",
-        "base_ref": base_ref,
-        "head_ref": head_ref,
-        "files": file_reports,
-        "blocking_findings": all_blocking,
-        "warnings": all_warnings,
-        "cost_usd": round(total_cost_usd, 8),
-        "live_verified": bool(any_jev_live and all_live_verified and not any_render_failed),
-        "jev_vision_live": any_jev_live,
-        "evidence_class": evidence_class,
-        "renderer": overall_renderer,
-        "render_failed": any_render_failed,
-        "renderer_fallback_reason": renderer.fallback_reason,
-        "strict": bool(strict),
-        "elapsed_ms": elapsed_ms,
-        "outcomes_path": str(eff_outcomes_path) if eff_outcomes_path is not None else None,
-        "receipts_path": str(eff_receipts_path) if eff_receipts_path is not None else None,
-        "timestamp_utc": ts_utc,
-    }
-    report["markdown_comment"] = format_pr_comment_markdown(report)
+    report = _build_report(
+        activated=True, verdict=overall_verdict, reason="visual_files_checked",
+        base_ref=base_ref, head_ref=head_ref, files=file_reports,
+        blocking_findings=all_blocking, warnings=all_warnings,
+        cost_usd=round(total_cost_usd, 8),
+        live_verified=bool(any_jev_live and all_live_verified and not any_render_failed),
+        jev_vision_live=any_jev_live, evidence_class=evidence_class,
+        renderer=overall_renderer, strict=strict, elapsed_ms=elapsed_ms,
+        outcomes_path=eff_outcomes_path, receipts_path=eff_receipts_path,
+        timestamp_utc=ts_utc, render_failed=any_render_failed,
+        renderer_fallback_reason=renderer.fallback_reason,
+    )
     _emit_organ_decision_effect(
         action="run_auto_pr_visual_reflex",
         consumer_id="fractalpus.cul.auto_pr_visual_reflex.pr_comment",

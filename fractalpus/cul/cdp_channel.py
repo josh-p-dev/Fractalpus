@@ -46,60 +46,12 @@ from fractalpus.cul.errors import (
 logger = logging.getLogger(__name__)
 
 
-def _emit_cul_decision_effect(
-    *,
-    action: str,
-    consumer_id: str,
-    activation_mechanism: str,
-    before: Any,
-    after: Any,
-    receipt_id: str,
-    effective: bool = True,
-    crashed: bool = False,
-    provenance: str = "live_execution",
-    ops_dir: Path | str | None = None,
-    detail: dict[str, Any] | None = None,
-) -> dict[str, Any] | None:
-    try:
-        from fractalpus.octopus_ledger.emitter import record_organ_activation
-    except Exception:
-        return None
-    organ_id = "fractalpus.cul.cdp_channel"
-    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
-    contract = {
-        "schema_version": "DecisionContractV1",
-        "producer_id": organ_id,
-        "identified_consumer": consumer_id,
-        "activation_mechanism": activation_mechanism,
-        "default_on": True,
-    }
-    effect = {
-        "schema_version": "DecisionEffectV1",
-        "producer_id": organ_id,
-        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
-        "provenance": provenance,
-        "crash_count": 1 if crashed else 0,
-        "behavioral_delta": {
-            "changed": bool(effective),
-            "before": str(before),
-            "after": str(after),
-            "receipt_id": str(receipt_id),
-        },
-    }
-    try:
-        return record_organ_activation(
-            organ_id,
-            phase=f"cul:{action}",
-            invoked=True,
-            effective=bool(effective),
-            provenance=provenance,
-            decision_contract=contract,
-            decision_effect=effect,
-            detail={"action": action, **(detail or {})},
-            ops_dir=eff_ops,
-        )
-    except Exception:
-        return None
+def _emit_cul_decision_effect(**kwargs: Any) -> dict[str, Any] | None:
+    from fractalpus.cul.browser_executor import emit_cul_decision_effect
+
+    crashed = kwargs.pop("crashed", False)
+    kwargs.pop("provenance", None)
+    return emit_cul_decision_effect("fractalpus.cul.cdp_channel", crash_count=1 if crashed else 0, **kwargs)
 
 
 MAX_WS_FRAME_BYTES: int = 16 * 1024 * 1024  # 16 MiB
@@ -171,39 +123,38 @@ _PROCESS_SET_QUOTA_AND_TERMINATE = 0x0300
 
 
 class _IO_COUNTERS(ctypes.Structure):
-    _fields_ = [
-        ("ReadOperationCount", ctypes.c_uint64),
-        ("WriteOperationCount", ctypes.c_uint64),
-        ("OtherOperationCount", ctypes.c_uint64),
-        ("ReadTransferCount", ctypes.c_uint64),
-        ("WriteTransferCount", ctypes.c_uint64),
-        ("OtherTransferCount", ctypes.c_uint64),
-    ]
+    _fields_ = [(n, ctypes.c_uint64) for n in (
+        "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+        "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+    )]
 
 
 class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
     _fields_ = [
-        ("PerProcessUserTimeLimit", ctypes.c_int64),
-        ("PerJobUserTimeLimit", ctypes.c_int64),
-        ("LimitFlags", ctypes.c_uint32),
-        ("MinimumWorkingSetSize", ctypes.c_size_t),
-        ("MaximumWorkingSetSize", ctypes.c_size_t),
-        ("ActiveProcessLimit", ctypes.c_uint32),
-        ("Affinity", ctypes.c_size_t),
-        ("PriorityClass", ctypes.c_uint32),
+        ("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", ctypes.c_uint32), ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", ctypes.c_uint32),
+        ("Affinity", ctypes.c_size_t), ("PriorityClass", ctypes.c_uint32),
         ("SchedulingClass", ctypes.c_uint32),
     ]
 
 
 class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
     _fields_ = [
-        ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
-        ("IoInfo", _IO_COUNTERS),
-        ("ProcessMemoryLimit", ctypes.c_size_t),
-        ("JobMemoryLimit", ctypes.c_size_t),
-        ("PeakProcessMemoryUsed", ctypes.c_size_t),
-        ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION), ("IoInfo", _IO_COUNTERS),
+        ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t),
     ]
+
+
+_KERNEL32_SIGS: tuple[tuple[str, list[Any], Any], ...] = (
+    ("CreateJobObjectW", [ctypes.c_void_p, ctypes.c_wchar_p], ctypes.c_void_p),
+    ("SetInformationJobObject", [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32], ctypes.c_int),
+    ("AssignProcessToJobObject", [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_int),
+    ("TerminateJobObject", [ctypes.c_void_p, ctypes.c_uint32], ctypes.c_int),
+    ("OpenProcess", [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32], ctypes.c_void_p),
+    ("CloseHandle", [ctypes.c_void_p], ctypes.c_int),
+)
 
 
 class WindowsJobObject:
@@ -221,78 +172,44 @@ class WindowsJobObject:
             return
         try:
             k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
-            k32.CreateJobObjectW.restype = ctypes.c_void_p
-            k32.SetInformationJobObject.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_int,
-                ctypes.c_void_p,
-                ctypes.c_uint32,
-            ]
-            k32.SetInformationJobObject.restype = ctypes.c_int
-            k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-            k32.AssignProcessToJobObject.restype = ctypes.c_int
-            k32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-            k32.TerminateJobObject.restype = ctypes.c_int
-            k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
-            k32.OpenProcess.restype = ctypes.c_void_p
-            k32.CloseHandle.argtypes = [ctypes.c_void_p]
-            k32.CloseHandle.restype = ctypes.c_int
-
+            for name, argtypes, restype in _KERNEL32_SIGS:
+                fn = getattr(k32, name)
+                fn.argtypes, fn.restype = argtypes, restype
             handle = k32.CreateJobObjectW(None, None)
             if not handle:
                 return
             info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
             info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             ok = k32.SetInformationJobObject(
-                ctypes.c_void_p(handle),
-                _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-                ctypes.byref(info),
-                ctypes.sizeof(info),
+                ctypes.c_void_p(handle), _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                ctypes.byref(info), ctypes.sizeof(info),
             )
             if not ok:
                 k32.CloseHandle(ctypes.c_void_p(handle))
                 return
-            self._kernel32 = k32
-            self._handle = int(handle)
-            self.active = True
+            self._kernel32, self._handle, self.active = k32, int(handle), True
         except Exception as exc:
             logger.debug("WindowsJobObject initialization failed safely: %s", redact_cdp_tokens(str(exc)))
-            self._handle = None
-            self.active = False
+            self._handle, self.active = None, False
 
     def assign_process(self, proc_or_pid: subprocess.Popen[Any] | int) -> bool:
         """Assign a ``Popen`` process or integer PID to this job object."""
         if not self.active or self._handle is None or self._kernel32 is None:
             return False
-        k32 = self._kernel32
-        owned_handle: int | None = None
-        proc_handle: int | None = None
+        k32, owned_handle = self._kernel32, None
         try:
-            if isinstance(proc_or_pid, int):
-                raw_h = k32.OpenProcess(_PROCESS_SET_QUOTA_AND_TERMINATE, 0, proc_or_pid)
-                if not raw_h:
-                    return False
-                owned_handle = int(raw_h)
-                proc_handle = owned_handle
+            raw_h = None if isinstance(proc_or_pid, int) else getattr(proc_or_pid, "_handle", None)
+            if raw_h is not None:
+                proc_handle = int(raw_h)
             else:
-                raw_h = getattr(proc_or_pid, "_handle", None)
-                if raw_h is not None:
-                    proc_handle = int(raw_h)
-                else:
-                    pid = getattr(proc_or_pid, "pid", None)
-                    if not isinstance(pid, int):
-                        return False
-                    opened = k32.OpenProcess(_PROCESS_SET_QUOTA_AND_TERMINATE, 0, pid)
-                    if not opened:
-                        return False
-                    owned_handle = int(opened)
-                    proc_handle = owned_handle
-            ok = k32.AssignProcessToJobObject(
-                ctypes.c_void_p(self._handle),
-                ctypes.c_void_p(proc_handle),
-            )
-            return bool(ok)
+                pid = proc_or_pid if isinstance(proc_or_pid, int) else getattr(proc_or_pid, "pid", None)
+                if not isinstance(pid, int):
+                    return False
+                opened = k32.OpenProcess(_PROCESS_SET_QUOTA_AND_TERMINATE, 0, pid)
+                if not opened:
+                    return False
+                owned_handle = proc_handle = int(opened)
+            return bool(k32.AssignProcessToJobObject(ctypes.c_void_p(self._handle), ctypes.c_void_p(proc_handle)))
         except Exception as exc:
             logger.debug("WindowsJobObject.assign_process failed safely: %s", redact_cdp_tokens(str(exc)))
             return False
@@ -308,19 +225,15 @@ class WindowsJobObject:
         if not self.active or self._handle is None or self._kernel32 is None:
             return False
         try:
-            return bool(
-                self._kernel32.TerminateJobObject(ctypes.c_void_p(self._handle), int(exit_code))
-            )
+            return bool(self._kernel32.TerminateJobObject(ctypes.c_void_p(self._handle), int(exit_code)))
         except Exception as exc:
             logger.debug("WindowsJobObject.terminate failed safely: %s", redact_cdp_tokens(str(exc)))
             return False
 
     def close(self) -> None:
         """Close the job object handle."""
-        handle = self._handle
-        k32 = self._kernel32
-        self._handle = None
-        self.active = False
+        handle, k32 = self._handle, self._kernel32
+        self._handle, self.active = None, False
         if handle is not None and k32 is not None:
             try:
                 k32.CloseHandle(ctypes.c_void_p(handle))
@@ -340,6 +253,9 @@ class ProfileDirectoryLock:
     @property
     def is_locked(self) -> bool:
         return self._locked
+
+    def _lock_details(self, code: str) -> dict[str, str]:
+        return {"code": code, "profile_dir": str(self.profile_dir), "lock_path": str(self.lock_path)}
 
     def acquire(self) -> None:
         """Acquire an exclusive non-blocking lock on ``.fractalpus_profile.lock``."""
@@ -365,14 +281,9 @@ class ProfileDirectoryLock:
             raise BridgeError(
                 redact_cdp_tokens(f"Profile directory is already locked: {self.profile_dir}"),
                 code="PROFILE_LOCKED",
-                details={
-                    "code": "PROFILE_LOCKED",
-                    "profile_dir": str(self.profile_dir),
-                    "lock_path": str(self.lock_path),
-                },
+                details=self._lock_details("PROFILE_LOCKED"),
             ) from exc
-        self._fd = fd
-        self._locked = True
+        self._fd, self._locked = fd, True
 
     def unlink_stale_devtools_active_port(self) -> bool:
         """Unlink ``<profile_dir>/DevToolsActivePort`` if holding the profile lock."""
@@ -380,11 +291,7 @@ class ProfileDirectoryLock:
             raise BridgeError(
                 "Cannot unlink DevToolsActivePort without holding the profile lock",
                 code="PROFILE_LOCK_NOT_HELD",
-                details={
-                    "code": "PROFILE_LOCK_NOT_HELD",
-                    "profile_dir": str(self.profile_dir),
-                    "lock_path": str(self.lock_path),
-                },
+                details=self._lock_details("PROFILE_LOCK_NOT_HELD"),
             )
         active_port = self.profile_dir / "DevToolsActivePort"
         if active_port.is_file():
@@ -392,19 +299,13 @@ class ProfileDirectoryLock:
                 active_port.unlink()
                 return True
             except OSError as exc:
-                logger.debug(
-                    "Failed to unlink stale DevToolsActivePort %s: %s",
-                    active_port,
-                    redact_cdp_tokens(str(exc)),
-                )
+                logger.debug("Failed to unlink stale DevToolsActivePort %s: %s", active_port, redact_cdp_tokens(str(exc)))
         return False
 
     def release(self) -> None:
         """Release the exclusive lock and close the underlying file descriptor."""
-        fd = self._fd
-        was_locked = self._locked
-        self._fd = None
-        self._locked = False
+        fd, was_locked = self._fd, self._locked
+        self._fd, self._locked = None, False
         if fd is None:
             return
         try:
@@ -659,95 +560,40 @@ def _ip_in_networks(
 
 
 def _assert_ip_allowed(
-    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
-    *,
-    allow_loopback: bool,
-    url: str,
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_loopback: bool, url: str
 ) -> None:
     if isinstance(ip, ipaddress.IPv6Address):
         if ip.ipv4_mapped is not None:
-            _assert_ip_allowed(ip.ipv4_mapped, allow_loopback=allow_loopback, url=url)
-            return
+            return _assert_ip_allowed(ip.ipv4_mapped, allow_loopback=allow_loopback, url=url)
         if ip.sixtofour is not None:
             _assert_ip_allowed(ip.sixtofour, allow_loopback=allow_loopback, url=url)
-            raise BlockedOriginError(
-                f"6to4 IPv6 address blocked: {ip}",
-                details={"url": url, "ip": str(ip)},
-            )
+            raise BlockedOriginError(f"6to4 IPv6 address blocked: {ip}", details={"url": url, "ip": str(ip)})
         if ip.teredo is not None:
-            server_ip, client_ip = ip.teredo
-            _assert_ip_allowed(server_ip, allow_loopback=allow_loopback, url=url)
-            _assert_ip_allowed(client_ip, allow_loopback=allow_loopback, url=url)
-            raise BlockedOriginError(
-                f"Teredo IPv6 address blocked: {ip}",
-                details={"url": url, "ip": str(ip)},
-            )
-
+            for part in ip.teredo:
+                _assert_ip_allowed(part, allow_loopback=allow_loopback, url=url)
+            raise BlockedOriginError(f"Teredo IPv6 address blocked: {ip}", details={"url": url, "ip": str(ip)})
     if _ip_in_networks(ip, _METADATA_NETWORKS):
-        raise BlockedOriginError(
-            f"Cloud metadata IP address blocked: {ip}",
-            details={"url": url, "ip": str(ip)},
-        )
-
-    is_loopback = ip.is_loopback or _ip_in_networks(ip, _LOOPBACK_NETWORKS)
-    if is_loopback:
+        raise BlockedOriginError(f"Cloud metadata IP address blocked: {ip}", details={"url": url, "ip": str(ip)})
+    if ip.is_loopback or _ip_in_networks(ip, _LOOPBACK_NETWORKS):
         if allow_loopback:
             return
-        raise BlockedOriginError(
-            f"Loopback IP address blocked: {ip}",
-            details={"url": url, "ip": str(ip)},
-        )
-
+        raise BlockedOriginError(f"Loopback IP address blocked: {ip}", details={"url": url, "ip": str(ip)})
     if _ip_in_networks(ip, _NON_PUBLIC_NETWORKS):
-        raise BlockedOriginError(
-            f"Non-public IP address blocked: {ip}",
-            details={"url": url, "ip": str(ip)},
-        )
-
-    if (
-        ip.is_private
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_unspecified
-        or ip.is_reserved
-        or not ip.is_global
-    ):
-        raise BlockedOriginError(
-            f"Non-global IP address blocked: {ip}",
-            details={"url": url, "ip": str(ip)},
-        )
+        raise BlockedOriginError(f"Non-public IP address blocked: {ip}", details={"url": url, "ip": str(ip)})
+    if ip.is_private or ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved or not ip.is_global:
+        raise BlockedOriginError(f"Non-global IP address blocked: {ip}", details={"url": url, "ip": str(ip)})
 
 
 def _format_validated_origin(scheme: str, netloc: str, host: str, port: int | None) -> str:
     if "@" in netloc:
         host_part = f"[{host}]" if ":" in host else host
-        clean_netloc = f"{host_part}:{port}" if port is not None else host_part
-        return f"{scheme}://{clean_netloc}"
+        return f"{scheme}://{host_part}:{port}" if port is not None else f"{scheme}://{host_part}"
     return f"{scheme}://{netloc.lower()}"
 
 
-def _validate_resolved_ips(
-    host: str,
-    dns_resolver: Callable[[str], Sequence[str]],
-    *,
-    allow_loopback: bool,
-    url: str,
+def _validate_ip_list(
+    host: str, ip_list: Sequence[Any], *, allow_loopback: bool, url: str
 ) -> None:
-    try:
-        resolved = dns_resolver(host)
-    except BlockedOriginError:
-        raise
-    except Exception as exc:
-        raise BlockedOriginError(
-            f"DNS resolution failed for {host!r}: {exc}",
-            details={"url": url, "host": host},
-        ) from exc
-    ip_list = list(resolved) if resolved is not None else []
-    if not ip_list:
-        raise BlockedOriginError(
-            f"DNS resolution returned no addresses for {host!r}",
-            details={"url": url, "host": host},
-        )
     for ip_str in ip_list:
         ip_obj = _try_parse_ip(str(ip_str))
         if ip_obj is None:
@@ -756,6 +602,21 @@ def _validate_resolved_ips(
                 details={"url": url, "host": host, "resolved_ip": ip_str},
             )
         _assert_ip_allowed(ip_obj, allow_loopback=allow_loopback, url=url)
+
+
+def _validate_resolved_ips(
+    host: str, dns_resolver: Callable[[str], Sequence[str]], *, allow_loopback: bool, url: str
+) -> None:
+    try:
+        resolved = dns_resolver(host)
+    except BlockedOriginError:
+        raise
+    except Exception as exc:
+        raise BlockedOriginError(f"DNS resolution failed for {host!r}: {exc}", details={"url": url, "host": host}) from exc
+    ip_list = list(resolved) if resolved is not None else []
+    if not ip_list:
+        raise BlockedOriginError(f"DNS resolution returned no addresses for {host!r}", details={"url": url, "host": host})
+    _validate_ip_list(host, ip_list, allow_loopback=allow_loopback, url=url)
 
 
 def validate_public_web_origin(
@@ -777,113 +638,54 @@ def validate_public_web_origin(
     raw = (url or "").strip()
     if not raw:
         raise BlockedOriginError("Empty URL or origin is not allowed")
-
     parsed = urlparse(raw)
     scheme = (parsed.scheme or "").lower()
-    allowed_schemes = ("https", "http") if allow_http else ("https",)
-    if scheme not in allowed_schemes:
-        raise BlockedOriginError(
-            f"Unsupported or disallowed URL scheme: {scheme!r}",
-            details={"url": raw, "scheme": scheme},
-        )
-
+    if scheme not in (("https", "http") if allow_http else ("https",)):
+        raise BlockedOriginError(f"Unsupported or disallowed URL scheme: {scheme!r}", details={"url": raw, "scheme": scheme})
     if not parsed.netloc:
-        raise BlockedOriginError(
-            f"URL missing host/netloc: {raw!r}",
-            details={"url": raw},
-        )
-
+        raise BlockedOriginError(f"URL missing host/netloc: {raw!r}", details={"url": raw})
     try:
         port = parsed.port
     except ValueError as exc:
-        raise BlockedOriginError(
-            f"URL has invalid port: {raw!r}",
-            details={"url": raw},
-        ) from exc
-
+        raise BlockedOriginError(f"URL has invalid port: {raw!r}", details={"url": raw}) from exc
     raw_host = (parsed.hostname or "").strip().lower()
     if not raw_host:
-        raise BlockedOriginError(
-            f"URL missing hostname: {raw!r}",
-            details={"url": raw},
-        )
-
+        raise BlockedOriginError(f"URL missing hostname: {raw!r}", details={"url": raw})
     host_no_zone = raw_host.split("%", 1)[0]
     host_check = host_no_zone.rstrip(".")
     if not host_check:
-        raise BlockedOriginError(
-            f"URL has invalid empty hostname: {raw!r}",
-            details={"url": raw},
-        )
-
+        raise BlockedOriginError(f"URL has invalid empty hostname: {raw!r}", details={"url": raw})
     if host_check in _BLOCKED_METADATA_HOSTS:
-        raise BlockedOriginError(
-            f"Cloud metadata hostname blocked: {host_check!r}",
-            details={"url": raw, "host": host_check},
-        )
-
+        raise BlockedOriginError(f"Cloud metadata hostname blocked: {host_check!r}", details={"url": raw, "host": host_check})
     if _is_loopback_hostname(host_check):
         if not allow_loopback:
-            raise BlockedOriginError(
-                f"Loopback hostname blocked: {host_check!r}",
-                details={"url": raw, "host": host_check},
-            )
+            raise BlockedOriginError(f"Loopback hostname blocked: {host_check!r}", details={"url": raw, "host": host_check})
         if dns_resolver is not None:
             _validate_resolved_ips(host_check, dns_resolver, allow_loopback=allow_loopback, url=raw)
         return _format_validated_origin(scheme, parsed.netloc, host_check, port)
-
     literal_ip = _try_parse_ip(host_no_zone)
     if literal_ip is not None:
         _assert_ip_allowed(literal_ip, allow_loopback=allow_loopback, url=raw)
         return _format_validated_origin(scheme, parsed.netloc, host_check, port)
-
     if "%" in raw_host or ":" in host_no_zone:
-        raise BlockedOriginError(
-            f"Invalid IP or hostname format: {raw_host!r}",
-            details={"url": raw, "host": raw_host},
-        )
-
+        raise BlockedOriginError(f"Invalid IP or hostname format: {raw_host!r}", details={"url": raw, "host": raw_host})
     if not _is_valid_public_fqdn(host_check):
-        raise BlockedOriginError(
-            f"Invalid or non-public hostname: {host_check!r}",
-            details={"url": raw, "host": host_check},
-        )
-
+        raise BlockedOriginError(f"Invalid or non-public hostname: {host_check!r}", details={"url": raw, "host": host_check})
     if dns_resolver is not None:
         _validate_resolved_ips(host_check, dns_resolver, allow_loopback=allow_loopback, url=raw)
         return _format_validated_origin(scheme, parsed.netloc, host_check, port)
-
     try:
         addr_infos = socket.getaddrinfo(host_check, None)
     except (socket.gaierror, OSError) as exc:
         if strict_dns:
-            raise BlockedOriginError(
-                f"DNS resolution failed in strict mode for {host_check!r}: {exc}",
-                details={"url": raw, "host": host_check},
-            ) from exc
+            raise BlockedOriginError(f"DNS resolution failed in strict mode for {host_check!r}: {exc}", details={"url": raw, "host": host_check}) from exc
         return _format_validated_origin(scheme, parsed.netloc, host_check, port)
-
-    resolved_ips: list[str] = []
-    for info in addr_infos:
-        sockaddr = info[4]
-        if sockaddr and isinstance(sockaddr[0], str):
-            resolved_ips.append(sockaddr[0])
+    resolved_ips = [info[4][0] for info in addr_infos if info[4] and isinstance(info[4][0], str)]
     if not resolved_ips:
         if strict_dns:
-            raise BlockedOriginError(
-                f"DNS resolution returned no addresses for {host_check!r}",
-                details={"url": raw, "host": host_check},
-            )
+            raise BlockedOriginError(f"DNS resolution returned no addresses for {host_check!r}", details={"url": raw, "host": host_check})
         return _format_validated_origin(scheme, parsed.netloc, host_check, port)
-    for ip_str in resolved_ips:
-        ip_obj = _try_parse_ip(ip_str)
-        if ip_obj is None:
-            raise BlockedOriginError(
-                f"DNS returned unparseable address {ip_str!r} for {host_check!r}",
-                details={"url": raw, "host": host_check, "resolved_ip": ip_str},
-            )
-        _assert_ip_allowed(ip_obj, allow_loopback=allow_loopback, url=raw)
-
+    _validate_ip_list(host_check, resolved_ips, allow_loopback=allow_loopback, url=raw)
     return _format_validated_origin(scheme, parsed.netloc, host_check, port)
 
 
@@ -1211,13 +1013,46 @@ class CDPChannelManager:
             )
         return sid
 
-    async def send_command(
+    @staticmethod
+    def _extract_result_field(
+        resp: Any, key: str, err_msg: str, details: dict[str, Any] | None = None
+    ) -> str:
+        result = resp.get("result") if isinstance(resp, dict) else None
+        val = str(result.get(key) or "").strip() if isinstance(result, dict) else ""
+        if not val:
+            raise BridgeError(err_msg, details=details)
+        return val
+
+    async def _send_payload(
         self,
-        session_id: str,
-        method: str,
-        params: dict[str, Any] | None = None,
+        payload: dict[str, Any],
         *,
-        timeout: float | None = None,
+        method: str,
+        timeout: float | None,
+        extra_details: dict[str, Any] | None = None,
+        err_prefix: str = "CDP transport failure",
+    ) -> dict[str, Any]:
+        base_details: dict[str, Any] = {**(extra_details or {}), "method": method}
+        try:
+            coro = self._transport.send(payload)
+            response = await asyncio.wait_for(coro, timeout=timeout) if timeout is not None else await coro
+        except (KillSwitchError, BlockedOriginError, PermissionDeniedError, BridgeError):
+            raise
+        except Exception as exc:
+            raise BridgeError(
+                redact_cdp_tokens(f"{err_prefix}: {exc}"),
+                details=redact_cdp_value(base_details),
+            ) from exc
+        if isinstance(response, dict) and "error" in response:
+            err = response["error"]
+            raise BridgeError(
+                redact_cdp_tokens(f"CDP command {method!r} returned error: {err}"),
+                details=redact_cdp_value({**base_details, "cdp_error": err}),
+            )
+        return response
+
+    async def send_command(
+        self, session_id: str, method: str, params: dict[str, Any] | None = None, *, timeout: float | None = None
     ) -> dict[str, Any]:
         """Send a single CDP command scoped strictly to *session_id*."""
         self._assert_not_killed()
@@ -1227,61 +1062,23 @@ class CDPChannelManager:
         if session.session_id in self._inert_blank_sessions:
             self._allowlist._check_target_id(session.target_id)
             if method == "Page.navigate":
-                target_url = str((params or {}).get("url") or "")
-                self._allowlist.check_target(session.target_id, target_url)
+                self._allowlist.check_target(session.target_id, str((params or {}).get("url") or ""))
         else:
             self._allowlist.check_target(session.target_id, session.origin)
-
-        cmd_id = next(self._id_counter)
         payload: dict[str, Any] = {
-            "id": cmd_id,
+            "id": next(self._id_counter),
             "sessionId": session.session_id,
             "method": method,
             "params": dict(params) if params is not None else {},
         }
-        try:
-            coro = self._transport.send(payload)
-            if timeout is not None:
-                response = await asyncio.wait_for(coro, timeout=timeout)
-            else:
-                response = await coro
-        except (KillSwitchError, BlockedOriginError, PermissionDeniedError, BridgeError):
-            raise
-        except Exception as exc:
-            raise BridgeError(
-                redact_cdp_tokens(
-                    f"CDP transport failure for session {session.session_id}: {exc}"
-                ),
-                details=redact_cdp_value(
-                    {
-                        "session_id": session.session_id,
-                        "target_id": session.target_id,
-                        "method": method,
-                    }
-                ),
-            ) from exc
-
-        if isinstance(response, dict) and "error" in response:
-            err = response["error"]
-            raise BridgeError(
-                redact_cdp_tokens(f"CDP command {method!r} returned error: {err}"),
-                details=redact_cdp_value(
-                    {
-                        "session_id": session.session_id,
-                        "target_id": session.target_id,
-                        "method": method,
-                        "cdp_error": err,
-                    }
-                ),
-            )
-        return response
+        return await self._send_payload(
+            payload, method=method, timeout=timeout,
+            extra_details={"session_id": session.session_id, "target_id": session.target_id},
+            err_prefix=f"CDP transport failure for session {session.session_id}",
+        )
 
     async def _send_browser_command(
-        self,
-        method: str,
-        params: dict[str, Any] | None = None,
-        *,
-        timeout: float = 10.0,
+        self, method: str, params: dict[str, Any] | None = None, *, timeout: float = 10.0
     ) -> dict[str, Any]:
         """Send a browser-level CDP command (without ``sessionId``)."""
         self._assert_not_killed()
@@ -1290,38 +1087,24 @@ class CDPChannelManager:
             tid = params.get("targetId")
             if isinstance(tid, str) and tid.strip():
                 self._assert_target_not_protected(tid)
-        cmd_id = next(self._id_counter)
         payload: dict[str, Any] = {
-            "id": cmd_id,
+            "id": next(self._id_counter),
             "method": method,
             "params": dict(params) if params is not None else {},
         }
-        try:
-            response = await asyncio.wait_for(self._transport.send(payload), timeout=timeout)
-        except (KillSwitchError, BlockedOriginError, PermissionDeniedError, BridgeError):
-            raise
-        except Exception as exc:
-            raise BridgeError(
-                redact_cdp_tokens(f"CDP browser transport failure for {method!r}: {exc}"),
-                details={"method": method},
-            ) from exc
+        return await self._send_payload(
+            payload, method=method, timeout=timeout,
+            err_prefix=f"CDP browser transport failure for {method!r}",
+        )
 
-        if isinstance(response, dict) and "error" in response:
-            err = response["error"]
-            raise BridgeError(
-                redact_cdp_tokens(f"CDP command {method!r} returned error: {err}"),
-                details=redact_cdp_value({"method": method, "cdp_error": err}),
-            )
-        return response
+    async def _close_unregistered_target(self, target_id: str, origin: str, url: str, timeout: float) -> None:
+        await self._close_target_best_effort(
+            CDPTabSession(target_id=target_id, session_id="", origin=origin, url=url),
+            timeout=min(timeout, 5.0),
+        )
 
     async def attach_target(
-        self,
-        target_id: str,
-        origin: str,
-        *,
-        title: str = "",
-        url: str = "",
-        timeout: float = 10.0,
+        self, target_id: str, origin: str, *, title: str = "", url: str = "", timeout: float = 10.0
     ) -> CDPTabSession:
         """Attach a flattened CDP session to an existing allowlisted *target_id*."""
         self._assert_not_killed()
@@ -1329,17 +1112,13 @@ class CDPChannelManager:
         self._allowlist.check_target(target_id, origin)
         clean_tid = target_id.strip()
         resp = await self._send_browser_command(
-            "Target.attachToTarget",
-            {"targetId": clean_tid, "flatten": True},
-            timeout=timeout,
+            "Target.attachToTarget", {"targetId": clean_tid, "flatten": True}, timeout=timeout
         )
-        result = resp.get("result") if isinstance(resp, dict) else None
-        session_id = str(result.get("sessionId") or "").strip() if isinstance(result, dict) else ""
-        if not session_id:
-            raise BridgeError(
-                f"Target.attachToTarget did not return sessionId for target {clean_tid!r}",
-                details={"target_id": clean_tid},
-            )
+        session_id = self._extract_result_field(
+            resp, "sessionId",
+            f"Target.attachToTarget did not return sessionId for target {clean_tid!r}",
+            details={"target_id": clean_tid},
+        )
         return self.register_tab(clean_tid, session_id, origin, title=title, url=url or origin)
 
     async def create_tab(
@@ -1358,75 +1137,30 @@ class CDPChannelManager:
         check_origin = origin if origin is not None else url
         if not is_inert_blank:
             self._allowlist._check_origin(check_origin)
-
-        create_params: dict[str, Any] = {
-            "url": url,
-            "background": background,
-            "newWindow": new_window,
-        }
+        create_params: dict[str, Any] = {"url": url, "background": background, "newWindow": new_window}
         if browser_context_id is not None:
             create_params["browserContextId"] = browser_context_id
-
-        create_resp = await self._send_browser_command(
-            "Target.createTarget",
-            create_params,
-            timeout=timeout,
-        )
-        create_result = create_resp.get("result") if isinstance(create_resp, dict) else None
-        target_id = (
-            str(create_result.get("targetId") or "").strip()
-            if isinstance(create_result, dict)
-            else ""
-        )
-        if not target_id:
-            raise BridgeError("Target.createTarget did not return targetId")
-
+        create_resp = await self._send_browser_command("Target.createTarget", create_params, timeout=timeout)
+        target_id = self._extract_result_field(create_resp, "targetId", "Target.createTarget did not return targetId")
         if is_inert_blank:
             try:
                 self._allowlist._check_target_id(target_id)
             except Exception:
-                await self._close_target_best_effort(
-                    CDPTabSession(
-                        target_id=target_id,
-                        session_id="",
-                        origin="about:blank",
-                        url="about:blank",
-                    ),
-                    timeout=min(timeout, 5.0),
-                )
+                await self._close_unregistered_target(target_id, "about:blank", "about:blank", timeout)
                 raise
             attach_resp = await self._send_browser_command(
-                "Target.attachToTarget",
-                {"targetId": target_id, "flatten": True},
-                timeout=timeout,
+                "Target.attachToTarget", {"targetId": target_id, "flatten": True}, timeout=timeout
             )
-            attach_result = attach_resp.get("result") if isinstance(attach_resp, dict) else None
-            session_id = (
-                str(attach_result.get("sessionId") or "").strip()
-                if isinstance(attach_result, dict)
-                else ""
-            )
-            if not session_id:
-                await self._close_target_best_effort(
-                    CDPTabSession(
-                        target_id=target_id,
-                        session_id="",
-                        origin="about:blank",
-                        url="about:blank",
-                    ),
-                    timeout=min(timeout, 5.0),
-                )
-                raise BridgeError(
+            try:
+                session_id = self._extract_result_field(
+                    attach_resp, "sessionId",
                     f"Target.attachToTarget did not return sessionId for target {target_id!r}",
                     details={"target_id": target_id},
                 )
-            session = CDPTabSession(
-                target_id=target_id,
-                session_id=session_id,
-                origin="about:blank",
-                title="",
-                url="about:blank",
-            )
+            except BridgeError:
+                await self._close_unregistered_target(target_id, "about:blank", "about:blank", timeout)
+                raise
+            session = CDPTabSession(target_id=target_id, session_id=session_id, origin="about:blank", title="", url="about:blank")
             old_sid = self._target_to_session.get(target_id)
             if old_sid and old_sid != session_id:
                 self._sessions.pop(old_sid, None)
@@ -1435,19 +1169,10 @@ class CDPChannelManager:
             self._target_to_session[target_id] = session_id
             self._inert_blank_sessions.add(session_id)
             return session
-
         try:
             self._allowlist.check_target(target_id, check_origin)
         except Exception:
-            await self._close_target_best_effort(
-                CDPTabSession(
-                    target_id=target_id,
-                    session_id="",
-                    origin=_normalize_origin(check_origin),
-                    url=url,
-                ),
-                timeout=min(timeout, 5.0),
-            )
+            await self._close_unregistered_target(target_id, _normalize_origin(check_origin), url, timeout)
             raise
         return await self.attach_target(target_id, check_origin, url=url, timeout=timeout)
 
@@ -1588,110 +1313,36 @@ class CDPChannelManager:
         return base64.b64decode(data_b64)
 
     async def click_point(
-        self,
-        session_id: str,
-        x: float,
-        y: float,
-        *,
-        button: str = "left",
-        click_count: int = 1,
-        timeout: float = 5.0,
+        self, session_id: str, x: float, y: float, *, button: str = "left", click_count: int = 1, timeout: float = 5.0
     ) -> None:
         """Dispatch cursor-free CDP mouse press and release events at ``(x, y)``."""
-        await self.send_command(
-            session_id,
-            "Input.dispatchMouseEvent",
-            {
-                "type": "mousePressed",
-                "x": x,
-                "y": y,
-                "button": button,
-                "clickCount": click_count,
-            },
-            timeout=timeout,
-        )
-        await self.send_command(
-            session_id,
-            "Input.dispatchMouseEvent",
-            {
-                "type": "mouseReleased",
-                "x": x,
-                "y": y,
-                "button": button,
-                "clickCount": click_count,
-            },
-            timeout=timeout,
-        )
+        base = {"x": x, "y": y, "button": button, "clickCount": click_count}
+        for event_type in ("mousePressed", "mouseReleased"):
+            await self.send_command(session_id, "Input.dispatchMouseEvent", {"type": event_type, **base}, timeout=timeout)
 
-    async def insert_text(
-        self,
-        session_id: str,
-        text: str,
-        *,
-        timeout: float = 5.0,
-    ) -> None:
+    async def insert_text(self, session_id: str, text: str, *, timeout: float = 5.0) -> None:
         """Insert *text* into the focused element of *session_id* via CDP."""
-        await self.send_command(
-            session_id,
-            "Input.insertText",
-            {"text": text},
-            timeout=timeout,
-        )
+        await self.send_command(session_id, "Input.insertText", {"text": text}, timeout=timeout)
 
     async def press_key(
-        self,
-        session_id: str,
-        key: str,
-        *,
-        code: str = "",
-        key_code: int = 0,
-        modifiers: int = 0,
-        timeout: float = 5.0,
+        self, session_id: str, key: str, *, code: str = "", key_code: int = 0, modifiers: int = 0, timeout: float = 5.0
     ) -> None:
         """Dispatch CDP ``keyDown`` and ``keyUp`` events to *session_id*."""
-        base_params: dict[str, Any] = {
-            "key": key,
-            "modifiers": modifiers,
-        }
+        base: dict[str, Any] = {"key": key, "modifiers": modifiers}
         if code:
-            base_params["code"] = code
+            base["code"] = code
         if key_code:
-            base_params["windowsVirtualKeyCode"] = key_code
-            base_params["nativeVirtualKeyCode"] = key_code
-        await self.send_command(
-            session_id,
-            "Input.dispatchKeyEvent",
-            {"type": "keyDown", **base_params},
-            timeout=timeout,
-        )
-        await self.send_command(
-            session_id,
-            "Input.dispatchKeyEvent",
-            {"type": "keyUp", **base_params},
-            timeout=timeout,
-        )
+            base["windowsVirtualKeyCode"] = base["nativeVirtualKeyCode"] = key_code
+        for event_type in ("keyDown", "keyUp"):
+            await self.send_command(session_id, "Input.dispatchKeyEvent", {"type": event_type, **base}, timeout=timeout)
 
     async def scroll(
-        self,
-        session_id: str,
-        x: float,
-        y: float,
-        *,
-        delta_x: float = 0.0,
-        delta_y: float = 300.0,
-        timeout: float = 5.0,
+        self, session_id: str, x: float, y: float, *, delta_x: float = 0.0, delta_y: float = 300.0, timeout: float = 5.0
     ) -> None:
         """Dispatch a cursor-free CDP ``mouseWheel`` event at ``(x, y)``."""
         await self.send_command(
-            session_id,
-            "Input.dispatchMouseEvent",
-            {
-                "type": "mouseWheel",
-                "x": x,
-                "y": y,
-                "deltaX": delta_x,
-                "deltaY": delta_y,
-            },
+            session_id, "Input.dispatchMouseEvent",
+            {"type": "mouseWheel", "x": x, "y": y, "deltaX": delta_x, "deltaY": delta_y},
             timeout=timeout,
         )
 
@@ -2193,138 +1844,46 @@ def probe_rendered_browser() -> tuple[bool, str]:
 
 
 async def _capture_rendered_page_cdp_async(
-    target_url: str,
-    *,
-    selector: str | None = None,
-    width: int = 1280,
-    height: int = 720,
-    timeout: float = 15.0,
+    target_url: str, *, selector: str | None = None, width: int = 1280, height: int = 720, timeout: float = 15.0
 ) -> dict[str, Any]:
     with OwnedBrowser(headless=True, startup_timeout=timeout) as browser:
-        target = browser.new_target("about:blank")
-        target_id = str(target["id"])
+        target_id = str(browser.new_target("about:blank")["id"])
         async with WebSocketCDPTransport(browser.browser_ws_url, connect_timeout=timeout) as transport:
-            allowlist = TargetAllowlist(allow_all_origins=True)
-            manager = CDPChannelManager(transport, allowlist=allowlist)
-
-            attach_resp = await asyncio.wait_for(
-                transport.send(
-                    {
-                        "id": 900001,
-                        "method": "Target.attachToTarget",
-                        "params": {"targetId": target_id, "flatten": True},
-                    }
-                ),
-                timeout=timeout,
-            )
-            if "error" in attach_resp:
-                raise RuntimeError(f"Target.attachToTarget failed: {attach_resp['error']}")
-            session_id = str(attach_resp["result"]["sessionId"])
-            manager.register_tab(target_id, session_id, target_url, url=target_url)
-
-            await manager.send_command(session_id, "Page.enable", timeout=timeout)
+            manager = CDPChannelManager(transport, allowlist=TargetAllowlist(allow_all_origins=True))
+            session = await manager.attach_target(target_id, target_url, url=target_url, timeout=timeout)
+            sid = session.session_id
+            await manager.send_command(sid, "Page.enable", timeout=timeout)
             await manager.send_command(
-                session_id,
-                "Emulation.setDeviceMetricsOverride",
-                {
-                    "width": width,
-                    "height": height,
-                    "deviceScaleFactor": 1,
-                    "mobile": False,
-                },
+                sid, "Emulation.setDeviceMetricsOverride",
+                {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False},
                 timeout=timeout,
             )
-            await manager.send_command(
-                session_id,
-                "Page.navigate",
-                {"url": target_url},
-                timeout=timeout,
-            )
-
+            await manager.send_command(sid, "Page.navigate", {"url": target_url}, timeout=timeout)
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
-                state_resp = await manager.send_command(
-                    session_id,
-                    "Runtime.evaluate",
-                    {"expression": "document.readyState", "returnByValue": True},
-                    timeout=timeout,
-                )
-                ready = state_resp.get("result", {}).get("result", {}).get("value")
-                if ready == "complete":
+                if await manager.evaluate(sid, "document.readyState", return_by_value=True, timeout=timeout) == "complete":
                     break
                 await asyncio.sleep(0.05)
-
-            shot_resp = await manager.send_command(
-                session_id,
-                "Page.captureScreenshot",
-                {"format": "png"},
-                timeout=timeout,
-            )
-            png_b64 = shot_resp.get("result", {}).get("data", "")
-            png_bytes = base64.b64decode(png_b64)
-
+            png_bytes = await manager.capture_screenshot(sid, fmt="png", timeout=timeout)
             sel_json = json.dumps(selector)
-            js_expr = f"""(() => {{
-  const sel = {sel_json};
-  const els = sel
-    ? Array.from(document.querySelectorAll(sel))
-    : Array.from(document.querySelectorAll('button, input, select, textarea, a'));
-  return els.map((el) => {{
-    let visible = true;
-    const reasons = [];
-    let node = el;
-    while (node && node.nodeType === 1) {{
-      const cs = window.getComputedStyle(node);
-      if (cs.display === 'none') {{
-        visible = false;
-        reasons.push(node.tagName.toLowerCase() + ':display:none');
-      }}
-      if (cs.visibility === 'hidden' || cs.visibility === 'collapse') {{
-        visible = false;
-        reasons.push(node.tagName.toLowerCase() + ':visibility:' + cs.visibility);
-      }}
-      if (parseFloat(cs.opacity) === 0) {{
-        visible = false;
-        reasons.push(node.tagName.toLowerCase() + ':opacity:0');
-      }}
-      if (node === document.documentElement) break;
-      node = node.parentElement;
-    }}
-    const rect = el.getBoundingClientRect();
-    if (!(rect.width > 0 && rect.height > 0)) {{
-      visible = false;
-      reasons.push('zero_rect');
-    }}
-    const tag = el.tagName.toLowerCase();
-    const id = (el.id || '').trim();
-    const cls = (typeof el.className === 'string' ? el.className.trim().split(/\\s+/)[0] : '') || '';
-    const selectorStr = id ? ('#' + id) : (cls ? (tag + '.' + cls) : tag);
-    return {{
-      selector: selectorStr,
-      tag,
-      id,
-      visible,
-      reasons,
-      rect: {{ x: rect.x, y: rect.y, width: rect.width, height: rect.height }},
-    }};
-  }});
-}})()"""
-            eval_resp = await manager.send_command(
-                session_id,
-                "Runtime.evaluate",
-                {"expression": js_expr, "returnByValue": True},
-                timeout=timeout,
+            js_expr = (
+                f"(()=>{{const s={sel_json},els=Array.from(document.querySelectorAll("
+                "s||'button,input,select,textarea,a'));return els.map(el=>{"
+                "let v=true,r=[],n=el;while(n&&n.nodeType===1){const c=getComputedStyle(n),t=n.tagName.toLowerCase();"
+                "if(c.display==='none'){v=false;r.push(t+':display:none');}"
+                "if(c.visibility==='hidden'||c.visibility==='collapse'){v=false;r.push(t+':visibility:'+c.visibility);}"
+                "if(parseFloat(c.opacity)===0){v=false;r.push(t+':opacity:0');}"
+                "if(n===document.documentElement)break;n=n.parentElement;}"
+                "const b=el.getBoundingClientRect();if(!(b.width>0&&b.height>0)){v=false;r.push('zero_rect');}"
+                "const tag=el.tagName.toLowerCase(),id=(el.id||'').trim(),"
+                "cls=(typeof el.className==='string'?el.className.trim().split(/\\s+/)[0]:'')||'';"
+                "return{selector:id?('#'+id):(cls?(tag+'.'+cls):tag),tag,id,visible:v,reasons:r,"
+                "rect:{x:b.x,y:b.y,width:b.width,height:b.height}};});})()"
             )
-            visibility = eval_resp.get("result", {}).get("result", {}).get("value")
+            visibility = await manager.evaluate(sid, js_expr, return_by_value=True, timeout=timeout)
             if not isinstance(visibility, list):
                 visibility = []
-
-    return {
-        "png_bytes": png_bytes,
-        "visibility": visibility,
-        "backend": "cdp_chromium",
-        "url": target_url,
-    }
+    return {"png_bytes": png_bytes, "visibility": visibility, "backend": "cdp_chromium", "url": target_url}
 
 
 def capture_rendered_page_cdp(

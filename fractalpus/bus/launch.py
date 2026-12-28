@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import copy
 from datetime import datetime, timezone
 import hashlib
@@ -12,8 +13,9 @@ import pathlib
 import shlex
 import sys
 import threading
+import time
 import uuid
-from typing import Any
+from typing import Any, Callable
 
 from fractalpus.bus import register_bus_command, resolve_org_bus
 from fractalpus.bus_cells.conversation_create_cell import (
@@ -28,9 +30,11 @@ __all__ = [
     "_extract_worktree_pool_metadata",
     "_format_lane_pool_brief_section",
     "_is_worktree_pool_disabled",
+    "_launch_io_memo_scope",
     "_record_launch_capability_events",
     "_register_launch_card_hint",
     "_resolve_lane_worktree_pool",
+    "_run_pre_dispatch_stages_parallel",
     "_run_preflight_architect_cones",
     "cmd_launch",
     "cmd_launch_one",
@@ -150,6 +154,141 @@ _WORKTREE_POOL_META_KEYS = (
     "saved_ms",
 )
 _ROUTE_LOCK = threading.Lock()
+_DEFAULT_PRE_DISPATCH_TIMEOUT_S = 4.0
+
+
+def _get_pre_dispatch_timeout_s(override: float | None = None) -> float:
+    """Resolve the fail-open wall-clock timeout budget for parallel pre-dispatch stages."""
+    if override is not None:
+        return max(0.05, float(override))
+    raw = str(os.environ.get("FRACTALPUS_PRE_DISPATCH_TIMEOUT_S", "") or "").strip()
+    if raw:
+        try:
+            return max(0.05, float(raw))
+        except ValueError:
+            pass
+    return _DEFAULT_PRE_DISPATCH_TIMEOUT_S
+
+
+def _run_pre_dispatch_stages_parallel(
+    stages: dict[str, Callable[[], Any]],
+    *,
+    timeout_s: float | None = None,
+    fatal_predicate: Callable[[BaseException], bool] | None = None,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Execute independent pre-dispatch stages concurrently with a fail-open timeout budget.
+
+    Uses ``executor.shutdown(wait=False, cancel_futures=True)`` so a slow optional
+    network stage that exceeds ``timeout_s`` never blocks launch closeout.
+    If any stage raises an exception matching ``fatal_predicate``, that exception
+    is re-raised fail-closed.
+    """
+    if not stages:
+        return {}, {}
+    eff_timeout = _get_pre_dispatch_timeout_s(timeout_s)
+    results: dict[str, Any] = {}
+    telemetry: dict[str, dict[str, Any]] = {}
+    start_t = time.monotonic()
+
+    executor = concurrent.futures.ThreadPoolExecutor(
+        max_workers=max(1, len(stages)),
+        thread_name_prefix="bus-predispatch",
+    )
+    fut_to_name: dict[concurrent.futures.Future[Any], str] = {}
+    fut_start: dict[str, float] = {}
+    try:
+        for name, fn in stages.items():
+            fut_start[name] = time.monotonic()
+            fut_to_name[executor.submit(fn)] = name
+        done, not_done = concurrent.futures.wait(
+            fut_to_name.keys(),
+            timeout=eff_timeout,
+        )
+        fatal_exc: BaseException | None = None
+        for fut in done:
+            name = fut_to_name[fut]
+            elapsed_ms = round((time.monotonic() - fut_start[name]) * 1000.0, 2)
+            try:
+                results[name] = fut.result()
+                telemetry[name] = {"status": "ok", "elapsed_ms": elapsed_ms}
+            except BaseException as exc:
+                if fatal_predicate is not None and fatal_predicate(exc):
+                    if fatal_exc is None:
+                        fatal_exc = exc
+                else:
+                    results[name] = None
+                    telemetry[name] = {
+                        "status": "error",
+                        "elapsed_ms": elapsed_ms,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+        for fut in not_done:
+            name = fut_to_name[fut]
+            elapsed_ms = round((time.monotonic() - fut_start[name]) * 1000.0, 2)
+            fut.cancel()
+            results[name] = None
+            telemetry[name] = {"status": "timeout", "elapsed_ms": elapsed_ms}
+        if fatal_exc is not None:
+            raise fatal_exc
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+    telemetry["_wall_ms"] = {"elapsed_ms": round((time.monotonic() - start_t) * 1000.0, 2)}
+    return results, telemetry
+
+
+@contextlib.contextmanager
+def _launch_io_memo_scope(ob: Any):
+    """Per-launch thread-safe memoization for repeated config_loader.load_config reads.
+
+    Returns deep copies so callers can safely mutate their config dict without
+    corrupting the per-launch cache, and restores the original loader on exit.
+    """
+    cfg_mod = getattr(ob, "config_loader", None)
+    orig_load = getattr(cfg_mod, "load_config", None) if cfg_mod is not None else None
+    if not callable(orig_load):
+        yield
+        return
+
+    cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+    lock = threading.Lock()
+
+    def _memo_load_config(
+        cwd: Any = None,
+        *,
+        plugin_root: Any = None,
+        user_config_path: Any = None,
+        explicit_config_path: Any = None,
+        inherit_worktree_config: bool = True,
+    ) -> dict[str, Any]:
+        key = (
+            os.path.normcase(os.path.abspath(str(cwd))) if cwd is not None else None,
+            os.path.normcase(os.path.abspath(str(plugin_root))) if plugin_root is not None else None,
+            os.path.normcase(os.path.abspath(str(user_config_path))) if user_config_path is not None else None,
+            os.path.normcase(os.path.abspath(str(explicit_config_path))) if explicit_config_path is not None else None,
+            bool(inherit_worktree_config),
+        )
+        with lock:
+            hit = cache.get(key)
+        if hit is not None:
+            return copy.deepcopy(hit)
+        loaded = orig_load(
+            cwd,
+            plugin_root=plugin_root,
+            user_config_path=user_config_path,
+            explicit_config_path=explicit_config_path,
+            inherit_worktree_config=inherit_worktree_config,
+        )
+        if isinstance(loaded, dict):
+            with lock:
+                cache[key] = copy.deepcopy(loaded)
+        return loaded
+
+    setattr(cfg_mod, "load_config", _memo_load_config)
+    try:
+        yield
+    finally:
+        setattr(cfg_mod, "load_config", orig_load)
 
 
 def _emit_bus_decision_effect(
@@ -500,11 +639,14 @@ def _bind_pre_dispatch_context(
     effective_overlay: Any = None
     auto_overlay_id = ""
 
-    # 1. Resolved specialization overlay (fail-closed RoleBoundaryFirewall validation)
+    # 1, 3, 4: Run independent pre-dispatch read stages concurrently with fail-open timeout
     resolve_ov = getattr(ob, "_resolve_auto_specialist_overlay", None)
+    load_cap = getattr(ob, "_load_verified_capsule_injection", None)
+    parallel_stages: dict[str, Callable[[], Any]] = {}
+
     if callable(resolve_ov):
-        try:
-            effective_overlay, auto_overlay_id = resolve_ov(
+        def _stage_overlay() -> tuple[Any, str]:
+            return resolve_ov(
                 ops_dir=ops_dir,
                 role=role,
                 task_family=task_family,
@@ -515,8 +657,42 @@ def _bind_pre_dispatch_context(
                 task_title=title,
                 owned_globs=owned_globs,
             )
-        except Exception:
-            effective_overlay, auto_overlay_id = None, ""
+        parallel_stages["overlay"] = _stage_overlay
+
+    if callable(load_cap) and ops_dir is not None:
+        def _stage_capsule() -> str:
+            return str(
+                load_cap(
+                    ops_dir=ops_dir,
+                    repo_root=resolved_cwd or pathlib.Path.cwd(),
+                    scope_id=slot,
+                )
+                or ""
+            ).strip()
+        parallel_stages["capsule"] = _stage_capsule
+
+    if resolved_cwd is not None and resolved_cwd.exists() and (owned_globs or prompt_text.strip()):
+        def _stage_memory_cone() -> str:
+            from fractalpus.memory_cone_injector import inject_cone_memory
+
+            cone_res = inject_cone_memory(
+                resolved_cwd,
+                owned_globs=owned_globs,
+                task_context=prompt_text[:500],
+                ops_dir=ops_dir,
+                record_ledger=False,
+            )
+            return str(getattr(cone_res, "block", "") or "").strip()
+        parallel_stages["memory_cone"] = _stage_memory_cone
+
+    stage_results, _stage_tel = _run_pre_dispatch_stages_parallel(parallel_stages)
+
+    # 1. Resolved specialization overlay (fail-closed RoleBoundaryFirewall validation)
+    ov_res = stage_results.get("overlay")
+    if isinstance(ov_res, tuple) and len(ov_res) == 2:
+        effective_overlay, auto_overlay_id = ov_res
+    else:
+        effective_overlay, auto_overlay_id = None, ""
     if effective_overlay is not None:
         try:
             pcp_mod = getattr(ob, "pcp_engine", None)
@@ -585,44 +761,19 @@ def _bind_pre_dispatch_context(
         meta["cones_edge_count"] = edge_cnt
 
     # 3. Verified ShiftCapsuleV1 (deduplicated if already injected in cmd_launch_one)
-    load_cap = getattr(ob, "_load_verified_capsule_injection", None)
-    if callable(load_cap) and ops_dir is not None:
-        try:
-            cap_inj = str(
-                load_cap(
-                    ops_dir=ops_dir,
-                    repo_root=resolved_cwd or pathlib.Path.cwd(),
-                    scope_id=slot,
-                )
-                or ""
-            ).strip()
-        except Exception:
-            cap_inj = ""
-        if cap_inj:
-            meta["capsule_injected"] = True
-            meta["capsule_sha256"] = hashlib.sha256(cap_inj.encode("utf-8")).hexdigest()[:16]
-            if cap_inj not in prompt_text:
-                sections.append(cap_inj)
+    cap_inj = str(stage_results.get("capsule") or "").strip()
+    if cap_inj:
+        meta["capsule_injected"] = True
+        meta["capsule_sha256"] = hashlib.sha256(cap_inj.encode("utf-8")).hexdigest()[:16]
+        if cap_inj not in prompt_text:
+            sections.append(cap_inj)
 
     # 4. Memory cone digest (<10ms fail-open)
-    if resolved_cwd is not None and resolved_cwd.exists() and (owned_globs or prompt_text.strip()):
-        try:
-            from fractalpus.memory_cone_injector import inject_cone_memory
-
-            cone_res = inject_cone_memory(
-                resolved_cwd,
-                owned_globs=owned_globs,
-                task_context=prompt_text[:500],
-                ops_dir=ops_dir,
-                record_ledger=False,
-            )
-            cone_block = str(getattr(cone_res, "block", "") or "").strip()
-            if cone_block:
-                digest = hashlib.sha256(cone_block.encode("utf-8")).hexdigest()[:16]
-                sections.append(f"{cone_block}\n(memory_cone_digest={digest})")
-                meta["memory_cone_digest"] = digest
-        except Exception:
-            pass
+    cone_block = str(stage_results.get("memory_cone") or "").strip()
+    if cone_block:
+        digest = hashlib.sha256(cone_block.encode("utf-8")).hexdigest()[:16]
+        sections.append(f"{cone_block}\n(memory_cone_digest={digest})")
+        meta["memory_cone_digest"] = digest
 
     # 5. Stigmergic bus bridge pre-launch route & claim return value
     bridge_summary = _extract_bridge_route_summary(bridge_result)
@@ -731,7 +882,13 @@ def _bind_pre_dispatch_context(
         try:
             from fractalpus.intel.hook_accelerators import synthesize_lane_briefing
 
-            synth = synthesize_lane_briefing(membrane_input, ops_dir=ops_dir)
+            _synth_budget = min(3.5, _get_pre_dispatch_timeout_s())
+            try:
+                synth = synthesize_lane_briefing(
+                    membrane_input, ops_dir=ops_dir, timeout_seconds=_synth_budget
+                )
+            except TypeError:
+                synth = synthesize_lane_briefing(membrane_input, ops_dir=ops_dir)
             meta["triad_briefing_engine"] = str(synth.get("engine") or "s0_compact")
             if (
                 synth.get("compressed")
@@ -2477,6 +2634,11 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
 
 def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     ob = resolve_org_bus(org_bus_mod)
+    with _launch_io_memo_scope(ob):
+        return _cmd_launch_one_impl(args, ob=ob)
+
+
+def _cmd_launch_one_impl(args: argparse.Namespace, *, ob: Any) -> int:
     resolved_cwd = pathlib.Path(args.repo_root) if args.repo_root else None
     pool_disabled = _is_worktree_pool_disabled(args)
     lane_pool_plan = _resolve_lane_worktree_pool(
@@ -2640,7 +2802,11 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     is_no_gh = bool(args.no_gh_issue or ((not is_l3) and parent_issue_val and not raw_issue))
 
     _explicit_one_model = str(args.model or "").strip()
-    resolved_model, launch_dispatch_policy = _route_launch_model(
+    _route_exec = concurrent.futures.ThreadPoolExecutor(
+        thread_name_prefix="bus-route-model"
+    )
+    _route_future = _route_exec.submit(
+        _route_launch_model,
         ob,
         pcp_level,
         pcp_role,
@@ -2653,6 +2819,34 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         slot=args.slot,
         epic=epic_val,
     )
+    try:
+        ob._enforce_gh_issue_binding(
+            slot=args.slot,
+            level=pcp_level,
+            epic_issue=epic_val,
+            ticket_issue=raw_issue,
+            parent_issue=parent_issue_val,
+            no_gh_issue=is_no_gh,
+            cwd=resolved_cwd,
+        )
+        ob._enforce_peer_swarm_fairness(
+            slot=args.slot,
+            level=pcp_level,
+            ticket_issue=raw_issue,
+            no_gh_issue=is_no_gh,
+            allow_peer_takeover=bool(args.allow_peer_takeover),
+            cwd=resolved_cwd,
+        )
+    except BaseException:
+        _route_future.cancel()
+        _route_exec.shutdown(wait=False, cancel_futures=True)
+        raise
+
+    try:
+        resolved_model, launch_dispatch_policy = _route_future.result()
+    finally:
+        _route_exec.shutdown(wait=False, cancel_futures=True)
+
     l0_goal_meta: dict[str, Any] | None = None
     if norm_bus_lvl == "l0":
         brief_text, l0_goal_meta = apply_l0_goal_prompt(
@@ -2670,23 +2864,6 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
             f"[auto-transmission] gear={at_info.get('gear')} model={at_info.get('selected_model')} via {at_info.get('source')}",
             file=sys.stderr,
         )
-    ob._enforce_gh_issue_binding(
-        slot=args.slot,
-        level=pcp_level,
-        epic_issue=epic_val,
-        ticket_issue=raw_issue,
-        parent_issue=parent_issue_val,
-        no_gh_issue=is_no_gh,
-        cwd=resolved_cwd,
-    )
-    ob._enforce_peer_swarm_fairness(
-        slot=args.slot,
-        level=pcp_level,
-        ticket_issue=raw_issue,
-        no_gh_issue=is_no_gh,
-        allow_peer_takeover=bool(args.allow_peer_takeover),
-        cwd=resolved_cwd,
-    )
 
     pcp_parent = str(args.parent_cid or ob._resolve_env_parent_cid()).strip()
     reg_path: pathlib.Path | None = pathlib.Path(args.registry_json).resolve() if args.registry_json else None
@@ -2781,15 +2958,20 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     dispatched_prompt = brief_text
     try:
         try:
-            bridge_result: Any = None
-            bridge = ob._make_stigmergic_bridge(
-                budget_ops_dir,
-                repo_id=proj_id or "fractalpus",
-                use_jev=not bool(getattr(args, "no_jev", False)),
-            )
-            if bridge is not None:
+            task_family_pre = ob.normalize_task_family(epic_val)
+            spec_fn_one = getattr(ob, "_record_launch_specialization", None)
+            _pre_stages_one: dict[str, Callable[[], Any]] = {}
+
+            def _stage_bridge() -> Any:
+                bridge = ob._make_stigmergic_bridge(
+                    budget_ops_dir,
+                    repo_id=proj_id or "fractalpus",
+                    use_jev=not bool(getattr(args, "no_jev", False)),
+                )
+                if bridge is None:
+                    return None
                 try:
-                    bridge_result = bridge.pre_launch_route_and_claim(
+                    return bridge.pre_launch_route_and_claim(
                         {
                             "slot": args.slot,
                             "level": pcp_level,
@@ -2808,26 +2990,41 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                         file=sys.stderr,
                         flush=True,
                     )
-            task_family_pre = ob.normalize_task_family(epic_val)
-            pre_spec_one: dict[str, Any] = {}
-            spec_fn_one = getattr(ob, "_record_launch_specialization", None)
+                    return None
+
+            _pre_stages_one["bridge"] = _stage_bridge
+
             if callable(spec_fn_one):
-                try:
-                    pre_spec_one = spec_fn_one(
-                        ops_dir=budget_ops_dir,
-                        conversation_id=str(args.slot),
-                        task_text=brief_text,
-                        task_family=task_family_pre,
-                        level=pcp_level,
-                        role=pcp_role,
-                        tags=tags,
-                        delivered_prompt_sha256="",
-                        use_jev="auto" if not bool(getattr(args, "no_jev", False)) else False,
-                        owned_globs=owned_globs,
-                        repo_root=effective_repo_root_one,
-                    ) or {}
-                except TypeError:
-                    pre_spec_one = {}
+                def _stage_spec() -> dict[str, Any]:
+                    try:
+                        return (
+                            spec_fn_one(
+                                ops_dir=budget_ops_dir,
+                                conversation_id=str(args.slot),
+                                task_text=brief_text,
+                                task_family=task_family_pre,
+                                level=pcp_level,
+                                role=pcp_role,
+                                tags=tags,
+                                delivered_prompt_sha256="",
+                                use_jev="auto" if not bool(getattr(args, "no_jev", False)) else False,
+                                owned_globs=owned_globs,
+                                repo_root=effective_repo_root_one,
+                            )
+                            or {}
+                        )
+                    except TypeError:
+                        return {}
+
+                _pre_stages_one["specialization"] = _stage_spec
+
+            _pre_res_one, _pre_tel_one = _run_pre_dispatch_stages_parallel(
+                _pre_stages_one,
+                fatal_predicate=ob._is_budget_or_leakage_error,
+            )
+            bridge_result = _pre_res_one.get("bridge")
+            raw_spec_one = _pre_res_one.get("specialization")
+            pre_spec_one: dict[str, Any] = raw_spec_one if isinstance(raw_spec_one, dict) else {}
             dispatched_prompt, pre_dispatch_binding, pre_effective_overlay, pre_auto_overlay_id = (
                 _bind_pre_dispatch_context(
                     ob,

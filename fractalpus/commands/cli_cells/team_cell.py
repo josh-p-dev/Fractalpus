@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from fractalpus._paths import load_plugin_script
 from fractalpus.commands.cli_cells._shared import _cli_attr, _import_fractalpus_module
 
 
@@ -18,10 +19,7 @@ def _team_resolve_handle(args: argparse.Namespace, repo_root: Path, error_cls: t
     explicit = getattr(args, "handle", None)
     if explicit and str(explicit).strip():
         return str(explicit).strip()
-    try:
-        import config_loader  # type: ignore[import-not-found]
-    except ImportError:
-        from scripts import config_loader  # type: ignore[no-redef]
+    config_loader = load_plugin_script("config_loader")
     cfg = config_loader.load_local_team_config(repo_root)
     handle = str(cfg.get("handle") or "").strip() if isinstance(cfg, dict) else ""
     if not handle:
@@ -33,16 +31,10 @@ def _team_resolve_github_repo(args: argparse.Namespace, repo_root: Path, error_c
     explicit = getattr(args, "github_repo", None)
     if explicit and str(explicit).strip():
         return str(explicit).strip()
-    try:
-        import config_loader  # type: ignore[import-not-found]
-    except ImportError:
-        from scripts import config_loader  # type: ignore[no-redef]
+    config_loader = load_plugin_script("config_loader")
     repo = config_loader.resolve_github_repo(repo_root) if hasattr(config_loader, "resolve_github_repo") else ""
     if not repo:
-        try:
-            import gh_board  # type: ignore[import-not-found]
-        except ImportError:
-            from scripts import gh_board  # type: ignore[no-redef]
+        gh_board = load_plugin_script("gh_board")
         if hasattr(gh_board, "resolve_repo"):
             try:
                 repo = str(gh_board.resolve_repo(cwd=repo_root) or "").strip()

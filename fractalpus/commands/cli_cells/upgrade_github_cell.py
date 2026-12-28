@@ -320,10 +320,12 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
             print(f"  {MIGRATION_NOTE_V1_2}")
         return 0
 
-    try:
-        from upgrade_lock import UpgradeLockError, acquire_upgrade_lock, cleanup_pip_debris
-    except ImportError:
-        from scripts.upgrade_lock import UpgradeLockError, acquire_upgrade_lock, cleanup_pip_debris
+    from fractalpus._paths import load_plugin_script
+
+    _upgrade_lock = load_plugin_script("upgrade_lock")
+    UpgradeLockError = _upgrade_lock.UpgradeLockError
+    acquire_upgrade_lock = _upgrade_lock.acquire_upgrade_lock
+    cleanup_pip_debris = _upgrade_lock.cleanup_pip_debris
 
     try:
         with acquire_upgrade_lock():

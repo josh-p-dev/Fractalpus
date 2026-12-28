@@ -23,6 +23,13 @@ from ._common import (
 _PYPROJECT_VER_RE = re.compile(r'(?m)^\s*version\s*=\s*["\']([^"\']+)["\']')
 _PYPROJECT_NAME_RE = re.compile(r'(?m)^\s*name\s*=\s*["\']([^"\']+)["\']')
 
+LOCKFILE_VERSION_KEYS: tuple[str, ...] = (
+    "installed_version",
+    "version",
+    "fractalpus_version",
+    "plugin_version",
+)
+
 
 def _check_parity_release_semver(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
     cid = "parity.release_semver"
@@ -204,7 +211,7 @@ def _check_parity_ops_lock_json(repo_root: Path, ctx: dict[str, Any]) -> dict[st
 
     detect_repo_version = _resolve_attr("_detect_repo_version", _detect_repo_version)
     expected_version, version_source = detect_repo_version(repo_root)
-    version_keys = ("installed_version", "version", "fractalpus_version", "plugin_version")
+    version_keys = LOCKFILE_VERSION_KEYS
     issue: str | None = None
     data: Any = None
     err: str | None = None
@@ -229,7 +236,9 @@ def _check_parity_ops_lock_json(repo_root: Path, ctx: dict[str, Any]) -> dict[st
             else:
                 raise
         else:
-            if err or not isinstance(data, dict):
+            if err == "missing":
+                issue = "missing"
+            elif err or not isinstance(data, dict):
                 issue = "malformed"
             elif expected_version is not None:
                 present_versions = {

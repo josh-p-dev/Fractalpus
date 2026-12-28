@@ -367,6 +367,7 @@ def _should_run_day0_awakening(args: argparse.Namespace) -> bool:
     """Return True when ``args`` should run idempotent Day-0 awakening."""
     return not (
         _DEFER_DAY0_AWAKENING.get()
+        or getattr(args, "heal", False)
         or getattr(args, "dry_run", False)
         or getattr(args, "check", False)
         or getattr(args, "no_smartscripts", False)

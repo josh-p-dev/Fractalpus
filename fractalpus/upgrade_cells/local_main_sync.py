@@ -434,7 +434,8 @@ def run_local_main_with_full_sync(
     else:
         native_sha = ""
 
-    overall_ok = (rc == 0) and upgrade_ok and wheel_ok and native_ok
+    shadow_ok = bool(shadow_eviction.get("ok", True))
+    overall_ok = (rc == 0) and upgrade_ok and wheel_ok and native_ok and shadow_ok
 
     plugin_json_version = read_plugin_json_version(p_dir / "fractalpus")
     recycled_mcp_pids = _read_latest_recycled_mcp_pids(root)

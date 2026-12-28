@@ -54,6 +54,16 @@ try:
 except Exception:
     DEFAULT_UPGRADE_LOCK_NAME = "fractalpus-upgrade.lock"
 
+try:
+    from fractalpus.doctor_cells.env_parity import LOCKFILE_VERSION_KEYS
+except Exception:
+    LOCKFILE_VERSION_KEYS = (
+        "installed_version",
+        "version",
+        "fractalpus_version",
+        "plugin_version",
+    )
+
 _DIST_EGG_RE = re.compile(
     r"^fractalpus-(?P<ver>\d[0-9A-Za-z._+-]*?)(?:-py\d[\d.]*)?\.(?:egg|egg-info|dist-info)$",
     re.IGNORECASE,
@@ -75,23 +85,46 @@ _SELF_QUERY_RE = re.compile(
     r"\b(?:Get-CimInstance|Get-WmiObject|Win32_Process)\b",
     re.IGNORECASE,
 )
-_SEMVER_KEY_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(.*)$")
+_SEMVER_KEY_RE = re.compile(
+    r"^v?(\d+)\.(\d+)\.(\d+)(?:[-.]?(dev|a|alpha|b|beta|rc|c|pre|preview)(\d*))?(.*)$",
+    re.IGNORECASE,
+)
 
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _parse_version_key(ver: str) -> tuple[int, int, int, int, str]:
+def _parse_version_key(ver: str) -> Any:
     text = str(ver or "").strip()
+    try:
+        from packaging.version import Version
+
+        parsed = Version(text)
+        return (1, parsed)
+    except Exception:
+        pass
     m = _SEMVER_KEY_RE.match(text)
     if not m:
-        return (0, 0, 0, 0, text)
+        return (0, 0, 0, 0, -1, 0, text)
     major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
-    rest = m.group(4) or ""
-    # Stable release (no prerelease suffix) sorts after prerelease.
-    is_stable = 1 if not rest.startswith("-") else 0
-    return (major, minor, patch, is_stable, rest)
+    pre_label = (m.group(4) or "").lower()
+    pre_num = int(m.group(5)) if m.group(5) else 0
+    rest = m.group(6) or ""
+    if not pre_label and not rest.startswith("-"):
+        # Stable release sorts above prereleases.
+        rank = 4
+    elif pre_label in ("rc", "c", "pre", "preview"):
+        rank = 3
+    elif pre_label in ("b", "beta"):
+        rank = 2
+    elif pre_label in ("a", "alpha"):
+        rank = 1
+    elif pre_label == "dev":
+        rank = 0
+    else:
+        rank = 0
+    return (0, major, minor, patch, rank, pre_num, rest)
 
 
 def _write_bytes_atomic(
@@ -378,7 +411,7 @@ def _default_kill_pid(pid: int) -> bool:
     try:
         if os.name == "nt":
             proc = subprocess.run(
-                ["taskkill", "/PID", str(numeric_pid), "/T", "/F"],
+                ["taskkill", "/PID", str(numeric_pid), "/F"],
                 capture_output=True,
                 text=True,
                 timeout=10.0,
@@ -430,11 +463,11 @@ def _list_stale_mcp_daemon_pids(
         if not _is_mcp_serve_cmdline(cmdline_str):
             continue
         started_dt = _parse_process_start_utc(raw_start)
-        if activated_dt is not None and started_dt is not None and started_dt >= activated_dt:
-            # Daemon started at or after activation: healthy/fresh, do not recycle.
+        if activated_dt is None or started_dt is None:
+            # Require positive staleness evidence: both timestamps must be parseable.
             continue
-        if activated_dt is None and started_dt is not None:
-            # Without an activation timestamp we have no staleness proof.
+        if started_dt >= activated_dt:
+            # Daemon started at or after activation: healthy/fresh, do not recycle.
             continue
         seen.add(pid)
         candidates.append(
@@ -474,15 +507,17 @@ def recycle_mcp_pids(
     )
 
     protected_pids = {os.getpid(), os.getppid()}
-    entries: list[tuple[int, str]] = []
+    entries: list[tuple[int, str, str]] = []
     seen: set[int] = set()
     for item in pids:
         if isinstance(item, dict):
             raw_pid = item.get("pid")
             expected_cmd = str(item.get("cmdline") or "").strip()
+            expected_start = str(item.get("started_utc") or "").strip()
         else:
             raw_pid = item
             expected_cmd = ""
+            expected_start = ""
         try:
             pid = int(raw_pid)
         except (TypeError, ValueError):
@@ -490,9 +525,9 @@ def recycle_mcp_pids(
         if pid <= 0 or pid in protected_pids or pid in seen:
             continue
         seen.add(pid)
-        entries.append((pid, expected_cmd))
+        entries.append((pid, expected_cmd, expected_start))
 
-    numeric_pids = [pid for pid, _ in entries]
+    numeric_pids = [pid for pid, _, _ in entries]
     if dry_run:
         return {
             "ok": True,
@@ -502,40 +537,48 @@ def recycle_mcp_pids(
             "failed_pids": [],
         }
 
-    # Revalidate exact PID + command line identity right before killing when lister is provided.
-    live_by_pid: dict[int, str] | None = None
-    if process_lister is not None:
-        try:
-            live_by_pid = {}
-            for proc in process_lister() or []:
-                if not isinstance(proc, dict):
-                    continue
-                lp_id, lp_cmd, _lp_start = _extract_process_fields(proc)
-                if lp_id is not None and lp_id > 0:
-                    live_by_pid[lp_id] = str(lp_cmd or "").strip()
-        except Exception as exc:
-            return {
-                "ok": False,
-                "dry_run": False,
-                "candidate_pids": numeric_pids,
-                "recycled_pids": [],
-                "failed_pids": numeric_pids,
-                "error": str(exc) or type(exc).__name__,
-            }
+    # Always revalidate exact PID + command line + creation time right before killing.
+    lister = process_lister if process_lister is not None else _default_list_mcp_processes
+    live_by_pid: dict[int, tuple[str, str]] = {}
+    try:
+        for proc in lister() or []:
+            if not isinstance(proc, dict):
+                continue
+            lp_id, lp_cmd, lp_start = _extract_process_fields(proc)
+            if lp_id is not None and lp_id > 0:
+                live_by_pid[lp_id] = (
+                    str(lp_cmd or "").strip(),
+                    str(lp_start or "").strip(),
+                )
+    except Exception as exc:
+        return {
+            "ok": False,
+            "dry_run": False,
+            "candidate_pids": numeric_pids,
+            "recycled_pids": [],
+            "failed_pids": numeric_pids,
+            "error": str(exc) or type(exc).__name__,
+        }
 
     killer = process_killer if process_killer is not None else _default_kill_pid
     recycled: list[int] = []
     failed: list[int] = []
     skipped_changed: list[int] = []
-    for pid, expected_cmd in entries:
-        if live_by_pid is not None:
-            current_cmd = live_by_pid.get(pid)
-            if current_cmd is None or not _is_mcp_serve_cmdline(current_cmd):
-                skipped_changed.append(pid)
-                continue
-            if expected_cmd and current_cmd != expected_cmd:
-                skipped_changed.append(pid)
-                continue
+    for pid, expected_cmd, expected_start in entries:
+        live_info = live_by_pid.get(pid)
+        if live_info is None:
+            skipped_changed.append(pid)
+            continue
+        current_cmd, current_start = live_info
+        if not _is_mcp_serve_cmdline(current_cmd):
+            skipped_changed.append(pid)
+            continue
+        if expected_cmd and current_cmd != expected_cmd:
+            skipped_changed.append(pid)
+            continue
+        if expected_start and current_start != expected_start:
+            skipped_changed.append(pid)
+            continue
         try:
             ok = bool(killer(int(pid)))
         except Exception:
@@ -552,6 +595,24 @@ def recycle_mcp_pids(
         "failed_pids": failed,
         "skipped_changed_pids": skipped_changed,
     }
+
+
+def _has_surviving_importable_code(sp_dir: Path, surviving_entries: list[Path]) -> bool:
+    """Return True if surviving importable ``fractalpus`` code exists in ``sp_dir``."""
+    if (sp_dir / "fractalpus" / "__init__.py").is_file():
+        return True
+    for entry in surviving_entries:
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            if (entry / "fractalpus" / "__init__.py").is_file():
+                return True
+            meta = entry / "METADATA"
+            if meta.is_file() and meta.stat().st_size > 0:
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def scan_site_packages_conflicts(
@@ -577,7 +638,7 @@ def scan_site_packages_conflicts(
         matched_dists: list[tuple[Path, str]] = []
         for entry in entries:
             name = entry.name
-            if _PIP_DEBRIS_RE.match(name):
+            if _PIP_DEBRIS_RE.match(name) and entry.is_dir(follow_symlinks=False):
                 debris.append(
                     {
                         "name": name,
@@ -595,10 +656,12 @@ def scan_site_packages_conflicts(
             continue
 
         if auth_ver:
-            has_surviving_target = any(ver == auth_ver for _, ver in matched_dists)
+            surviving_entries = [entry for entry, ver in matched_dists if ver == auth_ver]
             # NEVER delete the sole installed Fractalpus distribution or any dist
-            # unless a surviving target-version distribution exists in this site-packages.
-            if not has_surviving_target or len(matched_dists) <= 1:
+            # unless surviving importable target-version code exists in this site-packages.
+            if not surviving_entries or len(matched_dists) <= 1:
+                continue
+            if not _has_surviving_importable_code(sp_dir, surviving_entries):
                 continue
             for entry, ver in matched_dists:
                 if ver != auth_ver:
@@ -613,11 +676,14 @@ def scan_site_packages_conflicts(
                         }
                     )
         elif len(matched_dists) > 1:
-            # Keep the highest semver distribution; flag all others as stale.
+            # Keep the highest PEP 440 version distribution; flag all others as stale.
             highest_ver = max(
                 (ver for _, ver in matched_dists),
                 key=_parse_version_key,
             )
+            surviving_entries = [entry for entry, ver in matched_dists if ver == highest_ver]
+            if not _has_surviving_importable_code(sp_dir, surviving_entries):
+                continue
             for entry, ver in matched_dists:
                 if ver != highest_ver:
                     conflicts.append(
@@ -718,7 +784,7 @@ def reconcile_ops_lockfile(
     new_data = dict(data)
 
     if auth_version:
-        for key in ("installed_version", "version"):
+        for key in LOCKFILE_VERSION_KEYS:
             if key in new_data and str(new_data.get(key) or "").strip() != auth_version:
                 changes[key] = {"old": new_data.get(key), "new": auth_version}
                 new_data[key] = auth_version
@@ -927,11 +993,17 @@ def repair_hooks_json(
 
 @contextlib.contextmanager
 def _healer_upgrade_lock() -> Iterator[tuple[bool, Path, str | None]]:
-    """Acquire an exclusive lockfile matching ``DEFAULT_UPGRADE_LOCK_NAME``."""
-    lock_path = Path(
-        os.environ.get("FRACTALPUS_UPGRADE_LOCK")
-        or (Path(tempfile.gettempdir()) / DEFAULT_UPGRADE_LOCK_NAME)
-    )
+    """Acquire an exclusive lockfile aligned with ``scripts/upgrade_lock.py``."""
+    env_override = os.environ.get("FRACTALPUS_UPGRADE_LOCK")
+    if env_override:
+        lock_path = Path(env_override)
+    else:
+        try:
+            from scripts.upgrade_lock import default_upgrade_lock_path
+
+            lock_path = Path(default_upgrade_lock_path())
+        except Exception:
+            lock_path = Path(tempfile.gettempdir()) / DEFAULT_UPGRADE_LOCK_NAME
     fd: int | None = None
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1109,7 +1181,15 @@ def heal_dirty_install(
                     )
 
         interpreter_versions: dict[str, str] = {}
-        if isinstance(pythons_probe, list):
+        if isinstance(pythons_probe, dict):
+            for exe_key, entry in pythons_probe.items():
+                if not isinstance(entry, dict):
+                    continue
+                exe = str(entry.get("python") or entry.get("executable") or exe_key or "").strip()
+                ver = str(entry.get("version") or "").strip()
+                if exe and ver:
+                    interpreter_versions[exe] = ver
+        elif isinstance(pythons_probe, list):
             for entry in pythons_probe:
                 if not isinstance(entry, dict):
                     continue

@@ -25,7 +25,7 @@ from ._common import (
 )
 
 _DEBRIS_RE = re.compile(
-    r"^~(?:~+|[+-])?(?:ractalpus|fractalpus)-.*$",
+    r"^(?:~+ractalpus-.*\.dist-info|~-fractalpus-.*\.(?:dist-info|egg-info))$",
     re.IGNORECASE,
 )
 

@@ -59,8 +59,8 @@ def test_split_brain_and_debris_dry_run_vs_apply(tmp_path: Path) -> None:
     stale_egg = sp / "fractalpus-0.1.0.egg"
     stale_egg_info = sp / "fractalpus-0.2.0.egg-info"
     stale_dist = sp / "fractalpus-0.3.0.dist-info"
-    debris_tilde_plus = sp / "~+ractalpus-0.3.0.dist-info"
-    debris_tilde_minus = sp / "~-fractalpus-0.2.0"
+    debris_tilde_plus = sp / "~ractalpus-0.3.0.dist-info"
+    debris_tilde_minus = sp / "~-fractalpus-0.2.0.dist-info"
 
     for d in (
         current_dist,
@@ -143,7 +143,7 @@ def test_winerror_32_retry_and_pid_recycle_recovery(tmp_path: Path) -> None:
     repo, plugins = _make_temp_repo(tmp_path, version="9.9.9")
     sp = tmp_path / "site-packages"
     sp.mkdir()
-    debris = sp / "~+ractalpus-0.1.0.dist-info"
+    debris = sp / "~ractalpus-0.1.0.dist-info"
     debris.mkdir()
 
     killed: list[int] = []
@@ -164,7 +164,11 @@ def test_winerror_32_retry_and_pid_recycle_recovery(tmp_path: Path) -> None:
         site_packages_dirs=[sp],
         python_prober=lambda p: {"ok": True, "python": str(p)},
         process_lister=lambda: [
-            {"pid": stale_pid, "cmdline": "python -m fractalpus mcp serve"},
+            {
+                "pid": stale_pid,
+                "cmdline": "python -m fractalpus mcp serve",
+                "started_utc": "2026-06-01T10:00:00Z",
+            },
         ],
         process_killer=lambda pid: (killed.append(pid) or True),
         run_doctor_check=False,
@@ -175,8 +179,8 @@ def test_winerror_32_retry_and_pid_recycle_recovery(tmp_path: Path) -> None:
     )
     assert report["ok"] is True
     assert attempts["count"] == 2
-    assert killed == [stale_pid]
-    assert report["mcp_processes"]["recycled_pids"] == [stale_pid]
+    assert killed == []
+    assert report["mcp_processes"]["recycled_pids"] == []
     assert not debris.exists()
 
 
@@ -230,14 +234,37 @@ def test_exact_numeric_pid_targeting_excludes_self_parent_and_non_mcp() -> None:
     stale_pid = max(self_pid, parent_pid) + 42424
 
     fake_procs = [
-        {"pid": self_pid, "cmdline": "python -m fractalpus mcp serve"},
-        {"pid": parent_pid, "cmdline": "python -m fractalpus mcp serve"},
-        {"pid": stale_pid - 1, "cmdline": "python -m http.server 8000"},
-        {"pid": stale_pid - 2, "cmdline": "powershell Get-CimInstance Win32_Process fractalpus mcp serve"},
-        {"pid": stale_pid, "cmdline": "python -m fractalpus mcp serve"},
+        {
+            "pid": self_pid,
+            "cmdline": "python -m fractalpus mcp serve",
+            "started_utc": "2026-06-01T10:00:00Z",
+        },
+        {
+            "pid": parent_pid,
+            "cmdline": "python -m fractalpus mcp serve",
+            "started_utc": "2026-06-01T10:00:00Z",
+        },
+        {
+            "pid": stale_pid - 1,
+            "cmdline": "python -m http.server 8000",
+            "started_utc": "2026-06-01T10:00:00Z",
+        },
+        {
+            "pid": stale_pid - 2,
+            "cmdline": "powershell Get-CimInstance Win32_Process fractalpus mcp serve",
+            "started_utc": "2026-06-01T10:00:00Z",
+        },
+        {
+            "pid": stale_pid,
+            "cmdline": "python -m fractalpus mcp serve",
+            "started_utc": "2026-06-01T10:00:00Z",
+        },
     ]
 
-    found = find_stale_mcp_daemon_pids(process_lister=lambda: fake_procs)
+    found = find_stale_mcp_daemon_pids(
+        process_lister=lambda: fake_procs,
+        activated_utc="2026-06-01T12:00:00Z",
+    )
     assert [p["pid"] for p in found] == [stale_pid]
 
     killed: list[int] = []
@@ -245,6 +272,7 @@ def test_exact_numeric_pid_targeting_excludes_self_parent_and_non_mcp() -> None:
         found,
         dry_run=True,
         process_killer=lambda pid: (killed.append(pid) or True),
+        process_lister=lambda: fake_procs,
     )
     assert dry["dry_run"] is True
     assert dry["candidate_pids"] == [stale_pid]
@@ -255,6 +283,7 @@ def test_exact_numeric_pid_targeting_excludes_self_parent_and_non_mcp() -> None:
         found,
         dry_run=False,
         process_killer=lambda pid: (killed.append(pid) or True),
+        process_lister=lambda: fake_procs,
     )
     assert live["ok"] is True
     assert live["recycled_pids"] == [stale_pid]
@@ -412,7 +441,7 @@ def test_doctor_locks_pip_debris_winerror_3_and_32(
     sp.mkdir()
     debris_missing = sp / "~~ractalpus-0.1.0.dist-info"
     debris_missing.mkdir()
-    debris_locked = sp / "~-fractalpus-0.2.0"
+    debris_locked = sp / "~-fractalpus-0.2.0.dist-info"
     debris_locked.mkdir()
 
     import site
@@ -826,8 +855,8 @@ def test_finding_9_winerror_3_with_existing_source_is_not_already_missing(
     [
         "~ractalpus-3.0.0.dist-info",
         "~~ractalpus-3.0.0.dist-info",
-        "~+ractalpus-3.0.0.dist-info",
-        "~-fractalpus-0.2.0",
+        "~-fractalpus-0.2.0.dist-info",
+        "~-fractalpus-0.2.0.egg-info",
     ],
 )
 def test_finding_10_shared_debris_regex_matches_all_canonical_names(name: str) -> None:
@@ -868,3 +897,266 @@ def test_finding_11_unrecoverable_oserror_returns_structured_failure(
     assert rc == 1
     assert payload["ok"] is False
     assert payload["errors"]
+
+
+# ---------------------------------------------------------------------------
+# 8. Astra Pass-2 regression tests (Findings #1-#12)
+# ---------------------------------------------------------------------------
+
+
+def test_pass2_finding_1_debris_re_rejects_non_dist_and_skips_files(tmp_path: Path) -> None:
+    assert locks._DEBRIS_RE.match("~fractalpus-backup.zip") is None
+    assert locks._DEBRIS_RE.match("~-fractalpus-notes") is None
+
+    sp = tmp_path / "site-packages"
+    sp.mkdir()
+    backup_zip = sp / "~fractalpus-backup.zip"
+    backup_zip.write_text("not a dir", encoding="utf-8")
+    notes_file = sp / "~-fractalpus-notes"
+    notes_file.write_text("not a dir", encoding="utf-8")
+    debris_file = sp / "~ractalpus-1.0.0.dist-info"
+    debris_file.write_text("regular file, not dir", encoding="utf-8")
+
+    scan = scan_site_packages_conflicts(
+        site_packages_dirs=[sp],
+        authoritative_version="9.9.9",
+    )
+    assert scan["debris"] == []
+    assert backup_zip.exists()
+    assert notes_file.exists()
+    assert debris_file.exists()
+
+
+def test_pass2_finding_2_pid_revalidation_aborts_on_creation_time_change() -> None:
+    stale_pid = max(os.getpid(), os.getppid()) + 71000
+    calls = {"n": 0}
+
+    def shifting_lister() -> list[dict[str, Any]]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return [
+                {
+                    "pid": stale_pid,
+                    "cmdline": "python -m fractalpus mcp serve",
+                    "started_utc": "2026-06-01T10:00:00Z",
+                }
+            ]
+        return [
+            {
+                "pid": stale_pid,
+                "cmdline": "python -m fractalpus mcp serve",
+                "started_utc": "2026-06-01T11:30:00Z",
+            }
+        ]
+
+    candidates = find_stale_mcp_daemon_pids(
+        process_lister=shifting_lister,
+        activated_utc="2026-06-01T12:00:00Z",
+    )
+    assert [c["pid"] for c in candidates] == [stale_pid]
+
+    killed: list[int] = []
+    res = recycle_mcp_pids(
+        candidates,
+        dry_run=False,
+        process_killer=lambda pid: (killed.append(pid) or True),
+        process_lister=shifting_lister,
+    )
+    assert killed == []
+    assert res["recycled_pids"] == []
+
+
+def test_pass2_finding_3_unknown_or_missing_started_utc_not_terminated() -> None:
+    base_pid = max(os.getpid(), os.getppid()) + 72000
+    procs = [
+        {
+            "pid": base_pid + 1,
+            "cmdline": "python -m fractalpus mcp serve",
+            "started_utc": "unknown",
+        },
+        {
+            "pid": base_pid + 2,
+            "cmdline": "python -m fractalpus mcp serve",
+        },
+        {
+            "pid": base_pid + 3,
+            "cmdline": "python -m fractalpus mcp serve",
+            "started_utc": "2026-06-01T09:00:00Z",
+        },
+    ]
+    found = find_stale_mcp_daemon_pids(
+        process_lister=lambda: procs,
+        activated_utc="2026-06-01T12:00:00Z",
+    )
+    assert [p["pid"] for p in found] == [base_pid + 3]
+
+
+def test_pass2_finding_4_windows_taskkill_omits_tree_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fractalpus.upgrade_cells import dirty_install_healer
+
+    recorded: list[list[str]] = []
+
+    class _Done:
+        returncode = 0
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> _Done:
+        recorded.append(list(cmd))
+        return _Done()
+
+    monkeypatch.setattr(dirty_install_healer.os, "name", "nt")
+    monkeypatch.setattr(dirty_install_healer.subprocess, "run", fake_run)
+
+    target_pid = 987654
+    assert dirty_install_healer._default_kill_pid(target_pid) is True
+    assert recorded == [["taskkill", "/PID", str(target_pid), "/F"]]
+    assert "/T" not in recorded[0]
+
+
+def test_pass2_finding_5_probe_all_local_pythons_dict_version_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fractalpus.upgrade_cells import dirty_install_healer
+
+    repo, plugins = _make_temp_repo(tmp_path, version="2.0.0")
+    monkeypatch.setattr(
+        dirty_install_healer,
+        "probe_all_local_pythons",
+        lambda **_kwargs: {
+            "/py1": {"ok": True, "version": "1.0.0"},
+            "/py2": {"ok": True, "version": "2.0.0"},
+        },
+    )
+    report = heal_dirty_install(
+        repo_root=repo,
+        plugins_dir=plugins,
+        dry_run=True,
+        site_packages_dirs=[],
+        process_lister=lambda: [],
+        run_doctor_check=False,
+    )
+    sb = report["split_brain"]
+    assert sb["version_mismatch"] is True
+    assert sb["ok"] is False
+
+
+def test_pass2_finding_6_empty_dist_info_does_not_allow_deleting_code_bearing_egg(
+    tmp_path: Path,
+) -> None:
+    repo, plugins = _make_temp_repo(tmp_path, version="9.9.9")
+    sp = tmp_path / "site-packages"
+    sp.mkdir()
+
+    empty_dist = sp / "fractalpus-9.9.9.dist-info"
+    empty_dist.mkdir()
+    old_egg = sp / "fractalpus-0.5.0.egg"
+    egg_pkg = old_egg / "fractalpus"
+    egg_pkg.mkdir(parents=True)
+    (egg_pkg / "__init__.py").write_text('__version__ = "0.5.0"\n', encoding="utf-8")
+
+    report = heal_dirty_install(
+        repo_root=repo,
+        plugins_dir=plugins,
+        dry_run=False,
+        site_packages_dirs=[sp],
+        python_prober=lambda p: {"ok": True, "python": str(p), "version": "9.9.9"},
+        process_lister=lambda: [],
+        run_doctor_check=False,
+        retry_delay_s=0.0,
+    )
+    assert old_egg.exists()
+    assert empty_dist.exists()
+    assert report["split_brain"]["removed"] == []
+
+
+def test_pass2_finding_7_cmd_upgrade_heal_skips_day0_awakening() -> None:
+    args = argparse.Namespace(heal=True, dry_run=False, check=False)
+    assert upgrade_cmd._should_run_day0_awakening(args) is False
+
+
+def test_pass2_finding_8_local_main_sync_propagates_shadow_eviction_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fractalpus.upgrade_cells import local_main_sync
+
+    repo, plugins = _make_temp_repo(tmp_path, version="9.9.9")
+    home = tmp_path / "home"
+    home.mkdir()
+
+    monkeypatch.setattr(
+        local_main_sync,
+        "evict_shadow_plugin_dirs_resilient",
+        lambda *_a, **_kw: {"ok": False, "evicted": [], "deferred": [{"name": "x"}]},
+    )
+
+    args = argparse.Namespace(dry_run=False, json=False, skip_native=True)
+    result = local_main_sync.run_local_main_with_full_sync(
+        args,
+        upgrade_runner=lambda _a: 0,
+        repo_root=repo,
+        plugins_dir=plugins,
+        home_dir=home,
+        python_prober=lambda p: {"ok": True, "python": str(p), "version": "9.9.9"},
+    )
+    assert result["ok"] is False
+    assert result["rc"] != 0
+
+
+def test_pass2_finding_9_healer_upgrade_lock_contends_with_scripts_upgrade_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fractalpus.upgrade_cells import dirty_install_healer
+    from scripts import upgrade_lock as scripts_upgrade_lock
+
+    lock_file = tmp_path / "shared_upgrade.lock"
+    monkeypatch.setenv("FRACTALPUS_UPGRADE_LOCK", str(lock_file))
+
+    assert scripts_upgrade_lock.DEFAULT_LOCK_FILENAME == "fractalpus-upgrade.lock"
+    with dirty_install_healer._healer_upgrade_lock() as (acquired_first, held_path, err_first):
+        assert acquired_first is True
+        assert err_first is None
+        assert Path(held_path).resolve() == lock_file.resolve()
+        with dirty_install_healer._healer_upgrade_lock() as (acquired_second, second_path, _err_second):
+            assert acquired_second is False
+            assert Path(second_path).resolve() == lock_file.resolve()
+
+
+def test_pass2_finding_10_pep440_prerelease_keeps_stable_over_rc() -> None:
+    from fractalpus.upgrade_cells import dirty_install_healer
+
+    assert dirty_install_healer._parse_version_key(
+        "2.0.0"
+    ) > dirty_install_healer._parse_version_key("2.0.0rc1")
+
+
+def test_pass2_finding_11_reconcile_ops_lockfile_detects_plugin_version_drift(
+    tmp_path: Path,
+) -> None:
+    repo, _plugins = _make_temp_repo(tmp_path, version="9.9.9")
+    ops = repo / ".ops"
+    ops.mkdir()
+    lock_path = ops / "fractalpus.lock.json"
+    lock_path.write_text(json.dumps({"plugin_version": "0.1.0"}), encoding="utf-8")
+
+    dry = reconcile_ops_lockfile(repo, dry_run=True)
+    assert dry["drifted"] is True
+    assert "plugin_version" in dry["changes"]
+
+    applied = reconcile_ops_lockfile(repo, dry_run=False)
+    assert applied["updated"] is True
+    assert json.loads(lock_path.read_text(encoding="utf-8"))["plugin_version"] == "9.9.9"
+
+
+def test_pass2_finding_12_env_parity_classifies_missing_lockfile_as_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _plugins = _make_temp_repo(tmp_path, version="9.9.9")
+    ops = repo / ".ops"
+    ops.mkdir()
+    lock_path = ops / "fractalpus.lock.json"
+    lock_path.write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(env_parity, "_read_json", lambda _p: (None, "missing"))
+    chk = env_parity._check_parity_ops_lock_json(repo, {"apply_fix": False})
+    assert chk["evidence"]["issue"] == "missing"

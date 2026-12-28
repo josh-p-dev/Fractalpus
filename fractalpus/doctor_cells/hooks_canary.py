@@ -183,12 +183,31 @@ def _check_hooks_stripped_path_canary(repo_root: Path, ctx: dict[str, Any]) -> d
         )
     installed_plugin = Path(plugins_dir) / "fractalpus"
     hooks_file = installed_plugin / "hooks.json"
-    if not hooks_file.is_file():
+    if not installed_plugin.is_dir():
         return _make_check(
             cid,
             severity="ERROR",
             status="ok",
-            symptom="No installed plugin hooks.json present; skipped stripped-PATH canary.",
+            symptom="No installed plugin directory present; skipped stripped-PATH canary.",
+        )
+    if not hooks_file.is_file():
+        return _make_check(
+            cid,
+            severity="ERROR",
+            status="error",
+            symptom=(
+                f"Installed plugin at {installed_plugin} is missing hooks.json; "
+                "cannot verify hook commands under stripped OS/GUI PATH."
+            ),
+            root_cause="Installed plugin manifest hooks.json is missing or was not copied during install/upgrade.",
+            evidence={
+                "installed_plugin": str(installed_plugin),
+                "hooks_json": str(hooks_file),
+            },
+            remediation=(
+                "Re-run fractalpus upgrade --local-main so hooks.json is installed and stamped "
+                "with the quoted absolute sys.executable path."
+            ),
         )
     from fractalpus.hook_isolation_canary import run_stripped_path_hook_canary
 

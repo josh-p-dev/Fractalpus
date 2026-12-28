@@ -239,3 +239,162 @@ def test_doctor_stripped_path_canary_check(tmp_path: Path) -> None:
     )
     failed = check_fn(tmp_path, {"plugins_dir": plugins_dir})
     assert failed["status"] == "error"
+
+
+def test_real_copy_install_path_stamps_staged_hooks_json(tmp_path: Path) -> None:
+    from fractalpus.commands.cli_cells._install_helpers import _install_plugin_target
+
+    src = tmp_path / "src_plugin"
+    dst = tmp_path / "plugins" / "fractalpus"
+    src_hooks = _make_minimal_plugin(src, "python ./hooks/noop_hook.py")
+    (src / "plugin.json").write_text(
+        json.dumps({"name": "fractalpus", "version": "1.0.0"}), encoding="utf-8"
+    )
+    original_src_bytes = src_hooks.read_bytes()
+
+    ok, mode, msg = _install_plugin_target(src, dst, "copy", force=True)
+    assert ok is True, msg
+    assert mode == "copy"
+
+    # Installed hooks.json must be stamped with quoted absolute sys.executable.
+    installed_cmds = _iter_hook_commands(json.loads((dst / "hooks.json").read_text(encoding="utf-8")))
+    assert installed_cmds == [f'"{sys.executable}" ./hooks/noop_hook.py']
+    # Source repo hooks.json must remain untouched.
+    assert src_hooks.read_bytes() == original_src_bytes
+
+
+def test_doctor_registry_and_facade_include_stripped_path_canary() -> None:
+    from fractalpus import doctor
+
+    assert "hooks.stripped_path_canary" in doctor.CHECK_IDS
+    assert "hooks.stripped_path_canary" in doctor._CHECK_REGISTRY
+    assert callable(doctor._check_hooks_stripped_path_canary)
+
+
+def test_stripped_path_canary_rejects_zero_exit_deny_and_invalid_json(tmp_path: Path) -> None:
+    for label, script_body, expected_err in (
+        (
+            "deny",
+            "import json, sys\n_ = sys.stdin.read()\nprint(json.dumps({'decision': 'deny'}))\n",
+            "pre_tool_use_returned_deny",
+        ),
+        (
+            "nested_block",
+            (
+                "import json, sys\n_ = sys.stdin.read()\n"
+                "print(json.dumps({'hookSpecificOutput': {'permissionDecision': 'block'}}))\n"
+            ),
+            "pre_tool_use_returned_deny",
+        ),
+        (
+            "empty_stdout",
+            "import sys\n_ = sys.stdin.read()\n",
+            "pre_tool_use_empty_stdout",
+        ),
+        (
+            "invalid_json",
+            "import sys\n_ = sys.stdin.read()\nprint('not-json')\n",
+            "pre_tool_use_invalid_json",
+        ),
+    ):
+        plugin_dir = tmp_path / f"plugin_{label}"
+        hooks_json = _make_minimal_plugin(plugin_dir, "python ./hooks/noop_hook.py")
+        (plugin_dir / "hooks" / "noop_hook.py").write_text(script_body, encoding="utf-8")
+        stamp_installed_hooks_json_python(hooks_json, python_exe=sys.executable)
+
+        res = run_stripped_path_hook_canary(plugin_dir)
+        assert res["ok"] is False, (label, res)
+        assert res["results"][0]["exit_code"] == 0
+        assert res["results"][0]["error"] == expected_err
+
+    # Empty valid dict {} passes as non-deny.
+    allow_dir = tmp_path / "plugin_empty_dict"
+    hooks_json = _make_minimal_plugin(allow_dir, "python ./hooks/noop_hook.py")
+    (allow_dir / "hooks" / "noop_hook.py").write_text(
+        "import sys\n_ = sys.stdin.read()\nprint('{}')\n", encoding="utf-8"
+    )
+    stamp_installed_hooks_json_python(hooks_json, python_exe=sys.executable)
+    assert run_stripped_path_hook_canary(allow_dir)["ok"] is True
+
+
+def test_stripped_path_canary_honors_configured_hook_timeout(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+    from fractalpus import hook_isolation_canary as hic
+
+    plugin_dir = tmp_path / "timeout_plugin"
+    hooks_json = plugin_dir / "hooks.json"
+    hooks_json.parent.mkdir(parents=True)
+    hooks_json.write_text(
+        json.dumps(
+            {
+                "timed-hook": {
+                    "enabled": True,
+                    "SessionStart": [
+                        {
+                            "type": "command",
+                            "command": f'"{sys.executable}" ./hooks/session_start.py',
+                            "timeout": 4.5,
+                        }
+                    ],
+                    "PreToolUse": [
+                        {
+                            "matcher": "run_command",
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": f'"{sys.executable}" ./hooks/pre_tool.py',
+                                    "timeout": 7,
+                                }
+                            ],
+                        }
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    seen_timeouts: list[float] = []
+
+    def _fake_run(command, plugin_root, env, payload, *, timeout=15.0):
+        seen_timeouts.append(timeout)
+        return subprocess.CompletedProcess(args=[command], returncode=0, stdout=b"{}", stderr=b"")
+
+    monkeypatch.setattr(hic, "_run_shell_command_under_stripped_path", _fake_run)
+    res = run_stripped_path_hook_canary(plugin_dir, timeout=15.0)
+    assert res["ok"] is True, res
+    assert seen_timeouts == [4.5, 7.0]
+    assert [r["timeout"] for r in res["results"]] == [4.5, 7.0]
+
+
+def test_missing_or_empty_hooks_json_fails_closed(tmp_path: Path) -> None:
+    import pytest
+    from fractalpus.local_self_upgrade import _copy_plugin_tree
+
+    # Empty hooks.json fails closed in stamp_installed_hooks_json_python.
+    empty_manifest = tmp_path / "empty_hooks.json"
+    empty_manifest.write_text("{}\n", encoding="utf-8")
+    res = stamp_installed_hooks_json_python(empty_manifest, python_exe=sys.executable)
+    assert res["ok"] is False
+    assert res["error"] == "hooks_json_empty_or_no_commands"
+
+    # Missing hooks.json fails closed in _copy_plugin_tree.
+    src_no_hooks = tmp_path / "src_no_hooks"
+    src_no_hooks.mkdir()
+    (src_no_hooks / "plugin.json").write_text(
+        json.dumps({"name": "fractalpus", "version": "1.0.0"}), encoding="utf-8"
+    )
+    with pytest.raises(RuntimeError, match="missing required hooks.json"):
+        _copy_plugin_tree(
+            src_no_hooks,
+            tmp_path / "staged_no_hooks",
+            commit_sha="0" * 40,
+            version="1.0.0",
+            python_exe=sys.executable,
+        )
+
+    # Installed plugin directory missing hooks.json is reported unhealthy by doctor.
+    plugins_dir = tmp_path / "plugins"
+    (plugins_dir / "fractalpus").mkdir(parents=True)
+    check_res = CELL_CHECKS["hooks.stripped_path_canary"](tmp_path, {"plugins_dir": plugins_dir})
+    assert check_res["status"] == "error"

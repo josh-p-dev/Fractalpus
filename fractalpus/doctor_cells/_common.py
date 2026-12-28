@@ -78,6 +78,7 @@ CHECK_IDS: tuple[str, ...] = (
     "plugin.legacy_conflicts",
     "hooks.registration",
     "hooks.hash_runtime",
+    "hooks.stripped_path_canary",
     "shifts.orphaned_cards",
     "worktree.stale_merged",
     "train.hygiene",

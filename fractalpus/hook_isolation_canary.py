@@ -407,9 +407,26 @@ def stripped_path_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
-def _collect_hooks_json_commands(hooks_json: dict[str, Any]) -> list[tuple[str, str, str]]:
-    """Collect ``(entry_name, event_name, command)`` tuples for enabled hooks in ``hooks.json``."""
-    out: list[tuple[str, str, str]] = []
+def _parse_hook_timeout(raw_timeout: Any, fallback: float) -> float:
+    """Return a positive finite timeout in seconds, falling back when omitted/invalid."""
+    if (
+        isinstance(raw_timeout, (int, float))
+        and not isinstance(raw_timeout, bool)
+        and raw_timeout > 0
+        and raw_timeout != float("inf")
+        and raw_timeout == raw_timeout
+    ):
+        return float(raw_timeout)
+    return float(fallback)
+
+
+def _collect_hooks_json_command_specs(
+    hooks_json: dict[str, Any],
+    *,
+    default_timeout: float = 15.0,
+) -> list[dict[str, Any]]:
+    """Collect enabled hook command specs including configured ``timeout`` budgets."""
+    out: list[dict[str, Any]] = []
     for entry_name, entry in hooks_json.items():
         if not isinstance(entry, dict) or not bool(entry.get("enabled", True)):
             continue
@@ -419,14 +436,63 @@ def _collect_hooks_json_commands(hooks_json: dict[str, Any]) -> list[tuple[str, 
             for item in items:
                 if not isinstance(item, dict):
                     continue
+                item_timeout = _parse_hook_timeout(item.get("timeout"), default_timeout)
                 if isinstance(item.get("command"), str):
-                    out.append((str(entry_name), str(event_name), item["command"]))
+                    out.append(
+                        {
+                            "entry": str(entry_name),
+                            "event": str(event_name),
+                            "command": item["command"],
+                            "timeout": item_timeout,
+                        }
+                    )
                 nested = item.get("hooks")
                 if isinstance(nested, list):
                     for sub in nested:
                         if isinstance(sub, dict) and isinstance(sub.get("command"), str):
-                            out.append((str(entry_name), str(event_name), sub["command"]))
+                            sub_timeout = _parse_hook_timeout(sub.get("timeout"), item_timeout)
+                            out.append(
+                                {
+                                    "entry": str(entry_name),
+                                    "event": str(event_name),
+                                    "command": sub["command"],
+                                    "timeout": sub_timeout,
+                                }
+                            )
     return out
+
+
+def _collect_hooks_json_commands(hooks_json: dict[str, Any]) -> list[tuple[str, str, str]]:
+    """Collect ``(entry_name, event_name, command)`` tuples for enabled hooks in ``hooks.json``."""
+    return [
+        (str(spec["entry"]), str(spec["event"]), str(spec["command"]))
+        for spec in _collect_hooks_json_command_specs(hooks_json)
+    ]
+
+
+def _validate_pre_tool_use_stdout(stdout_bytes: bytes) -> tuple[bool, str | None]:
+    """Fail closed unless a benign PreToolUse hook returns a valid non-deny JSON object."""
+    text = (stdout_bytes or b"").decode("utf-8", errors="replace").strip()
+    if not text:
+        return False, "pre_tool_use_empty_stdout"
+    try:
+        response = json.loads(text)
+    except ValueError:
+        return False, "pre_tool_use_invalid_json"
+    if not isinstance(response, dict):
+        return False, "pre_tool_use_stdout_not_object"
+    nested = response.get("hookSpecificOutput") or {}
+    if not isinstance(nested, dict):
+        return False, "pre_tool_use_invalid_hook_specific_output"
+    decisions = {
+        str(obj.get(key, "")).strip().lower()
+        for obj in (response, nested)
+        for key in ("decision", "permissionDecision")
+        if key in obj and obj.get(key) is not None
+    }
+    if decisions & {"deny", "block"}:
+        return False, "pre_tool_use_returned_deny"
+    return True, None
 
 
 def _benign_payload_for_event(event_name: str, workspace: Path) -> dict[str, Any]:
@@ -530,7 +596,7 @@ def run_stripped_path_hook_canary(
             "results": [],
         }
 
-    entries = _collect_hooks_json_commands(data)
+    entries = _collect_hooks_json_command_specs(data, default_timeout=timeout)
     if not entries:
         return {
             "ok": False,
@@ -542,13 +608,13 @@ def run_stripped_path_hook_canary(
             "results": [],
         }
 
-    unique_cmds: list[tuple[str, str, str]] = []
+    unique_cmds: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
-    for entry_name, event_name, cmd in entries:
-        key = (event_name, cmd)
+    for spec in entries:
+        key = (str(spec["event"]), str(spec["command"]))
         if key not in seen:
             seen.add(key)
-            unique_cmds.append((entry_name, event_name, cmd))
+            unique_cmds.append(spec)
 
     results: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(
@@ -569,11 +635,16 @@ def run_stripped_path_hook_canary(
             FRACTALPUS_OPS_DIR=str(ws / ".ops"),
             FRACTALPUS_USER_CONFIG=str(ws / "config.json"),
         )
-        for entry_name, event_name, cmd in unique_cmds:
+        for spec in unique_cmds:
+            entry_name = str(spec["entry"])
+            event_name = str(spec["event"])
+            cmd = str(spec["command"])
+            cmd_timeout = float(spec["timeout"])
             row: dict[str, Any] = {
                 "entry": entry_name,
                 "event": event_name,
                 "command": cmd,
+                "timeout": cmd_timeout,
                 "ok": False,
                 "exit_code": None,
                 "error": None,
@@ -584,11 +655,18 @@ def run_stripped_path_hook_canary(
                     root,
                     run_env,
                     _benign_payload_for_event(event_name, ws),
-                    timeout=timeout,
+                    timeout=cmd_timeout,
                 )
                 row["exit_code"] = proc.returncode
                 if proc.returncode == 0:
-                    row["ok"] = True
+                    if event_name == "PreToolUse":
+                        ok_json, err_code = _validate_pre_tool_use_stdout(proc.stdout)
+                        if ok_json:
+                            row["ok"] = True
+                        else:
+                            row["error"] = err_code
+                    else:
+                        row["ok"] = True
                 else:
                     stderr_text = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
                     row["error"] = stderr_text[:240] or f"exit_status_{proc.returncode}"

@@ -94,6 +94,7 @@ from fractalpus.doctor_cells.hooks_canary import (
     _HOOK_SCRIPT_RE,
     _check_hooks_hash_runtime,
     _check_hooks_registration,
+    _check_hooks_stripped_path_canary,
     _collect_hook_commands,
     _resolve_hook_canary_path,
 )

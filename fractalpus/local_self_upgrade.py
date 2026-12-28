@@ -1376,13 +1376,16 @@ def stamp_installed_hooks_json_python(
 
     quoted_exe = _quote_hook_python_exe(raw_exe)
     stamped_count = 0
+    command_count = 0
 
     def _stamp_hook_item(item: Any) -> None:
-        nonlocal stamped_count
+        nonlocal stamped_count, command_count
         if not isinstance(item, dict):
             return
         cmd = item.get("command")
         if isinstance(cmd, str):
+            if cmd.strip():
+                command_count += 1
             new_cmd, changed = _rewrite_hook_command_python(cmd, quoted_exe)
             if changed:
                 item["command"] = new_cmd
@@ -1401,6 +1404,16 @@ def stamp_installed_hooks_json_python(
             for item in value:
                 _stamp_hook_item(item)
 
+    if command_count == 0:
+        return {
+            "ok": False,
+            "path": str(path),
+            "python_exe": raw_exe,
+            "changed": False,
+            "stamped_count": 0,
+            "error": "hooks_json_empty_or_no_commands",
+        }
+
     if stamped_count > 0:
         encoded = (json.dumps(data, indent=2) + "\n").encode("utf-8")
         _atomic_write_bytes(path, encoded)
@@ -1412,6 +1425,7 @@ def stamp_installed_hooks_json_python(
         "quoted_python_exe": quoted_exe,
         "changed": stamped_count > 0,
         "stamped_count": stamped_count,
+        "command_count": command_count,
     }
 
 
@@ -1464,15 +1478,18 @@ def _copy_plugin_tree(
         shutil.copy2(entry, dest_doc)
 
     staged_hooks_json = staged_dir / "hooks.json"
-    if staged_hooks_json.is_file():
-        stamp_res = stamp_installed_hooks_json_python(
-            staged_hooks_json,
-            python_exe=python_exe or sys.executable,
+    if not staged_hooks_json.is_file():
+        raise RuntimeError(
+            f"Staged plugin is missing required hooks.json: {staged_hooks_json}"
         )
-        if not stamp_res.get("ok"):
-            raise RuntimeError(
-                f"Failed to stamp absolute Python in staged hooks.json: {stamp_res.get('error')}"
-            )
+    stamp_res = stamp_installed_hooks_json_python(
+        staged_hooks_json,
+        python_exe=python_exe or sys.executable,
+    )
+    if not stamp_res.get("ok"):
+        raise RuntimeError(
+            f"Failed to stamp absolute Python in staged hooks.json: {stamp_res.get('error')}"
+        )
 
     marker_payload = {
         "managed": True,
@@ -1517,13 +1534,20 @@ def _verify_plugin_slot(
         native_sha256=native_sha256,
     )
     native_ok = native_res.get("ok") is True
+
+    from fractalpus.hook_isolation_canary import run_stripped_path_hook_canary
+
+    stripped_res = run_stripped_path_hook_canary(plugin_root)
+    stripped_ok = stripped_res.get("ok") is True
     return {
-        "ok": canary_5of5_ok and native_ok,
+        "ok": canary_5of5_ok and native_ok and stripped_ok,
         "violations": violations,
         "canary_5of5_ok": canary_5of5_ok,
         "isolation_results": iso_results,
         "native_deny_parity_ok": native_ok,
         "native_canary": native_res,
+        "stripped_path_canary_ok": stripped_ok,
+        "stripped_path_canary": stripped_res,
     }
 
 

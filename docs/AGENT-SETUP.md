@@ -151,7 +151,7 @@ Fractalpus `v5.2.0` exposes **130 top-level `fractalpus` commands**. Always invo
 
 ### Unified Living CLI — 15 Domain Verbs (`fractalpus --help`)
 
-`fractalpus --help` organizes the everyday surface into **15 domain verbs** across three groups. Run `fractalpus --help --all` to list all 125 top-level and backward-compatible legacy commands documented in the complete table below.
+`fractalpus --help` organizes the everyday surface into **15 domain verbs** across three groups. Run `fractalpus --help --all` to list all 130 top-level and backward-compatible legacy commands documented in the complete table below.
 
 | Group | Domain Verb | Purpose |
 | :--- | :--- | :--- |
@@ -304,6 +304,11 @@ Key nested v3 surfaces:
 | `fractalpus hardware-probe` | `[--json] [--device-preference <dev>] [--fast]` | Probe cross-OS hardware and multi-Python GPU/accelerator capabilities |
 | `fractalpus lifecycle-audit` | `scan\|cli-only\|run-post-wave` | Audit organ lifecycle consumption and run post-wave consolidation autowiring |
 | `fractalpus podcast-bench` | `[--probe-only] [--precision <mode>] [--json]` | Probe RTX/CUDA capabilities and run live Baseline vs CUDA Turbo TTS benchmarks |
+| `fractalpus deliverable-qa` | `verify\|verify-receipt` | Fail-closed `DeliverableQAGate` verification and canonical SHA-256 receipt signing |
+| `fractalpus gravity-well` | `scan\|intervene\|status` | Forced metacognition gravity-well impulse sensor and intervention bridge |
+| `fractalpus recover-intent` | `detect\|harvest\|audit\|plan\|run` | Brownfield prompt archaeology, Bucket-A airgap, `a_1 -> a_2` (`E+ A- C+ N- O+`) truth audit & AST-disjoint wave compiler |
+| `fractalpus reopen-radar` | `scan\|register\|status` | Decision reopen-trigger radar and telemetry registry |
+| `fractalpus witness-audit` | `grade\|quarantine\|status` | Blind witness grader and grader quarantine audit CLI |
 
 > **Merge-train crosscheck:** `fractalpus train run --branches feature-a feature-b --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` runs the 4-variant behavioral crosscheck during train execution (`--branches` is required; defaults to enabled with `gate_p0` for 2+ branches, `advisory` otherwise) and attaches `crosscheck_result` to the receipt (see [`docs/wave11_cli.md`](archive/research/wave11_cli.md)).
 
@@ -411,7 +416,7 @@ L0 (org_bus:L1) -> L1 (org_bus:L2) -> L2 (org_bus:L3) -> Top-Level Mode A L3 -> 
 
 - **Core Orchestration & Tiers:** `init-org`, `setup-keys`, `upgrade`, `l0`, `l1`, `l2`, `l3`, `chief-of-staff`, `ops-delegate`
 - **Planning, Board & Recovery:** `research-plan`, `gh-board`, `gh-portal`, `jev`, `pcp`, `shift-handoff`, `rsi-loop`
-- **Computer Use, Native & Adversarial QA:** `cul`, `blood`, `astra-sniper`, `borax-party`, `exorcise`, `peer-reviewer`
+- **Computer Use, Native & Adversarial QA:** `cul`, `blood`, `astra-sniper`, `borax-party`, `exorcise`, `peer-reviewer`, `recover-intent`
 - **Composable Media & Humanization:** `auto-composer`, `humanizer`, `podcast`
 
 ### RSI Ethos

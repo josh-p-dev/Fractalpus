@@ -34,7 +34,7 @@ fractalpus upgrade --all-repos
 - **Dual-Mode Native Blood Core & 3-Layer Anti-Brick Shield:** `fractalpus-native/` (Blood `v0.0.23` crates with typed `needs`/`fails` effects; live crate count synced below) separates runtime SHA-256 binary dispatch (`scripts/dual_mode_dispatch.py` with fail-closed Python fallback) from cutover Pareto verdict gating (`fractalpus/native_cutover/dispatcher.py` + `oracle_gate.py` `NativeParetoOracle`), advancing from `v4.0.0` "FOOM" toward `v5.0.0` "Pure Blood" single static binary. Hooks are protected by pure-stdlib Bucket-A rules, `python -I -S -B` isolation canaries (`fractalpus/hook_isolation_canary.py`), and atomic A/B rollback + watchdog (`fractalpus/autopilot/daemon_supervisor.py`).
 - **Rev-32 Shift Budgets & `gear_state`:** Shift limits are `50/60` L0, `15/20` L1–L3, `75/100` steps, `0.25/0.40` context, `pcp_rotation_compactions: 1`. `gear_state` defaults to `auto_transmission: true`, `default: "cruise"`, `min_gear: "eco"`, `max_gear: "overdrive"`, `fanout_cap: null` across all 4 gears.
 
-## 125 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
+## 130 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
 
 Unified Living CLI: `fractalpus --help` groups commands into 15 domain verbs (pass `--all` for legacy top-level command compatibility). Aliases: `fractalpus init-org` -> `fractalpus init`, `fractalpus worktrees` -> `fractalpus worktree`, `fractalpus stack-profile` -> `fractalpus init stack-profile`. `fractalpus/cli.py` also exposes `evolve` and `elegance`.
 
@@ -124,10 +124,15 @@ Unified Living CLI: `fractalpus --help` groups commands into 15 domain verbs (pa
 - `fractalpus hardware-probe` (`--json|--device-preference|--prefer-gpu|--fast`) — probe cross-OS hardware and multi-Python GPU/accelerator capabilities.
 - `fractalpus lifecycle-audit` (`scan|cli-only|run-post-wave`) — audit organ lifecycle consumption and run post-wave consolidation autowiring.
 - `fractalpus podcast-bench` (`--probe-only|--precision|--length-sort|--json`) — probe RTX/CUDA capabilities and run live Baseline vs CUDA Turbo TTS benchmarks.
+- `fractalpus deliverable-qa` (`verify|verify-receipt`) — fail-closed `DeliverableQAGate` verification and canonical SHA-256 receipt signing.
+- `fractalpus gravity-well` (`scan|intervene|status`) — forced metacognition gravity-well impulse sensor and intervention bridge.
+- `fractalpus recover-intent` (`detect|harvest|audit|plan|run`) — brownfield prompt archaeology, Bucket-A airgap, `a_1 -> a_2` (`E+ A- C+ N- O+`) truth audit & AST-disjoint wave compiler.
+- `fractalpus reopen-radar` (`scan|register|status`) — decision reopen-trigger radar and telemetry registry.
+- `fractalpus witness-audit` (`grade|quarantine|status`) — blind witness grader and grader quarantine audit CLI.
 
 ## 26 Bundled Skills (`skills/*/SKILL.md`)
 
-`astra-sniper`, `auto-composer`, `blood`, `borax-party`, `chief-of-staff`, `cul`, `exorcise`, `gh-board`, `gh-portal`, `humanizer`, `init-org`, `jev`, `l0`, `l1`, `l2`, `l3`, `ops-delegate` (`/ops-delegate`), `pcp`, `peer-reviewer`, `podcast`, `research-plan`, `rsi-loop`, `setup-keys`, `shift-handoff`, `upgrade`.
+`astra-sniper`, `auto-composer`, `blood`, `borax-party`, `chief-of-staff`, `cul`, `exorcise`, `gh-board`, `gh-portal`, `humanizer`, `init-org`, `jev`, `l0`, `l1`, `l2`, `l3`, `ops-delegate` (`/ops-delegate`), `pcp`, `peer-reviewer`, `podcast`, `recover-intent`, `research-plan`, `rsi-loop`, `setup-keys`, `shift-handoff`, `upgrade`.
 
 ## 5x16 DRY PCP Matrix (`scripts/pcp_engine.py`)
 

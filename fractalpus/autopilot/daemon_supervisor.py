@@ -1376,6 +1376,25 @@ class AutopilotDaemonSupervisor:
         evicted_count = self._evicted_lease_count.get(name, 0)
         if evicted_count > 0:
             summary_dict.setdefault("recovered_after_lease_evictions", evicted_count)
+        if summary_dict.get("ok") is False:
+            err_msg = str(
+                summary_dict.get("error")
+                or summary_dict.get("skip_reason")
+                or "subsystem_reported_failure"
+            )
+            receipt = SubsystemReceipt(
+                name=name,
+                ok=False,
+                status=str(summary_dict.get("status") or "error"),
+                ran_utc=_utc_iso(now_ts),
+                duration_ms=elapsed_ms,
+                cadence_sec=cadence,
+                summary=summary_dict,
+                error=err_msg,
+            )
+            if not state.get("evicted"):
+                self._last_receipts[name] = receipt.to_dict()
+            return receipt
         if name == "merge_train" and summary_dict.get("merged_prs"):
             self._last_merge_seen_ts = now_ts
         receipt = SubsystemReceipt(

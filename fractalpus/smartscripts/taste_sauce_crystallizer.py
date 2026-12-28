@@ -257,6 +257,7 @@ class MotifCluster:
     trajectory_ids: tuple[str, ...]
     mean_cost_score: float
     all_io_vectors: tuple[dict[str, Any], ...]
+    trajectories: tuple[MinedTrajectory, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -325,6 +326,9 @@ def _extract_io_vectors(row: Mapping[str, Any], steps: Sequence[Mapping[str, Any
                 }
                 if "candidate_output" in item:
                     entry["candidate_output"] = redact_payload(item["candidate_output"])
+                step_idx_val = item.get("step_index")
+                if isinstance(step_idx_val, int) and not isinstance(step_idx_val, bool) and step_idx_val >= 0:
+                    entry["step_index"] = step_idx_val
                 vectors.append(entry)
     if "input" in row and "output" in row:
         row_entry: dict[str, Any] = {
@@ -333,12 +337,16 @@ def _extract_io_vectors(row: Mapping[str, Any], steps: Sequence[Mapping[str, Any
         }
         if "candidate_output" in row:
             row_entry["candidate_output"] = redact_payload(row["candidate_output"])
+        row_step_idx = row.get("step_index")
+        if isinstance(row_step_idx, int) and not isinstance(row_step_idx, bool) and row_step_idx >= 0:
+            row_entry["step_index"] = row_step_idx
         vectors.append(row_entry)
-    for step in steps:
+    for step_idx, step in enumerate(steps):
         if "input" in step and "output" in step:
             step_entry: dict[str, Any] = {
                 "input": redact_payload(step["input"]),
                 "output": redact_payload(step["output"]),
+                "step_index": step_idx,
             }
             if "candidate_output" in step:
                 step_entry["candidate_output"] = redact_payload(step["candidate_output"])
@@ -660,6 +668,7 @@ def mine_expensive_success_trajectories(
                 trajectory_ids=tuple(item.trajectory_id for item in items),
                 mean_cost_score=mean_cost,
                 all_io_vectors=tuple(all_vecs),
+                trajectories=tuple(items),
             )
         )
 
@@ -1731,30 +1740,34 @@ def crystallize_traces(
             act_threshold=gate.act_threshold,
             hold_threshold=gate.hold_threshold,
         )
-        def _step_ok(step: Mapping[str, Any]) -> bool:
-            has_step_status = any(
-                k in step and step[k] is not None
-                for k in ("succeeded", "exit_code", "status", "outcome")
-            )
-            if has_step_status:
-                return _is_row_succeeded(step)
-            return bool(cluster.representative.succeeded)
+        def _trajectory_step_chain_complete(traj: MinedTrajectory) -> bool:
+            traj_steps = traj.steps
+            if not traj_steps:
+                return False
+            for step in traj_steps:
+                has_step_status = any(
+                    k in step and step[k] is not None
+                    for k in ("succeeded", "exit_code", "status", "outcome")
+                )
+                step_ok = _is_row_succeeded(step) if has_step_status else bool(traj.succeeded)
+                if not step_ok:
+                    return False
+            if len(traj_steps) > 1:
+                covered = {
+                    vec["step_index"]
+                    for vec in traj.io_vectors
+                    if isinstance(vec, Mapping)
+                    and isinstance(vec.get("step_index"), int)
+                    and not isinstance(vec.get("step_index"), bool)
+                    and 0 <= vec["step_index"] < len(traj_steps)
+                }
+                if len(covered) < len(traj_steps):
+                    return False
+            return True
 
-        rep_steps = cluster.representative.steps
-        all_steps_succeeded = all(_step_ok(step) for step in rep_steps) if rep_steps else False
-        expected_steps = len(rep_steps) if len(rep_steps) > 1 else None
-        incomplete_chain = not all_steps_succeeded
-        if expected_steps is not None and not incomplete_chain:
-            step_indices_covered = {
-                vec["step_index"]
-                for vec in cluster.all_io_vectors
-                if isinstance(vec, Mapping)
-                and isinstance(vec.get("step_index"), int)
-                and not isinstance(vec.get("step_index"), bool)
-                and 0 <= vec["step_index"] < expected_steps
-            }
-            if len(step_indices_covered) < expected_steps:
-                incomplete_chain = True
+        cluster_trajs = cluster.trajectories if cluster.trajectories else (cluster.representative,)
+        expected_steps = len(cluster.representative.steps) if len(cluster.representative.steps) > 1 else None
+        incomplete_chain = not all(_trajectory_step_chain_complete(t) for t in cluster_trajs)
         verification = verify_portal_equivalence(
             recorded_io_vectors=cluster.all_io_vectors,
             legacy_fn=legacy_fn,

@@ -2282,6 +2282,26 @@ def test_r5_p1_7_antibody_compiler_requires_receipt_verified_for_v2_scars(
             "reason": "Avoid import shelve",
             "created_at": "2026-05-01T00:00:00Z",
         },
+        # Missing/blank trust_tier alongside receipt_verified=True on v2 scar -> rejected (matches scar_store.py)
+        {
+            "scar_id": "scar-v2-missing-tier",
+            "schema_version": "2.0",
+            "antibody_state": "active",
+            "receipt_verified": True,
+            "falsifying_receipt_sha256": "5" * 64,
+            "reason": "Avoid import ftplib",
+            "created_at": "2026-05-01T00:00:00Z",
+        },
+        {
+            "scar_id": "scar-v2-blank-tier",
+            "schema_version": "2.0",
+            "antibody_state": "active",
+            "trust_tier": "   ",
+            "receipt_verified": True,
+            "falsifying_receipt_sha256": "6" * 64,
+            "reason": "Avoid import smtplib",
+            "created_at": "2026-05-01T00:00:00Z",
+        },
         # Properly receipt_verified=True v2 scar -> promoted
         {
             "scar_id": "scar-v2-verified",
@@ -2300,6 +2320,244 @@ def test_r5_p1_7_antibody_compiler_requires_receipt_verified_for_v2_scars(
     active_ids = {r.rule_id for r in compiled.active_rules}
     assert active_ids == {"scar-v2-verified"}
 
+
+# ---------------------------------------------------------------------------
+# Astra PR-Audit Cure Regressions (#3639): Findings #1-#5
+# ---------------------------------------------------------------------------
+
+
+def test_r5_astra_1_complementary_incomplete_trajectories_cannot_auto_promote() -> None:
+    from fractalpus.smartscripts.taste_sauce_crystallizer import crystallize_traces
+
+    records = []
+    for i in range(30):
+        # Alternating omissions: even runs omit step 1 output, odd runs omit step 0 output.
+        if i % 2 == 0:
+            s0 = {"tool_name": "run_command", "command_skeleton": "echo s0", "status": "ok", "exit_code": 0, "stdout_sha256": "s0sha"}
+            s1 = {"tool_name": "run_command", "command_skeleton": "echo s1", "status": "ok", "exit_code": 0}
+        else:
+            s0 = {"tool_name": "run_command", "command_skeleton": "echo s0", "status": "ok", "exit_code": 0}
+            s1 = {"tool_name": "run_command", "command_skeleton": "echo s1", "status": "ok", "exit_code": 0, "stdout_sha256": "s1sha"}
+        records.append({
+            "trajectory_id": f"comp-{i}",
+            "succeeded": True,
+            "expensive": True,
+            "steps": [s0, s1],
+        })
+
+    report = crystallize_traces(
+        traces_path=None,
+        records=records,
+        min_occurrences=2,
+        offline=True,
+        promote=True,
+        e_value_threshold=20.0,
+        candidate_fn=lambda inp: {
+            "status": "ok",
+            "exit_code": 0,
+            "stdout_sha256": "s0sha" if inp.get("command_skeleton") == "echo s0" else "s1sha",
+        },
+    )
+    assert report.auto_promoted_count == 0
+    assert report.portals
+    assert report.portals[0]["verification"]["auto_promoted"] is False
+    assert report.portals[0]["verification"]["reason"] == "incomplete_multi_step_evidence"
+
+
+def test_r5_astra_2_complete_explicit_step_io_vectors_preserve_indices_and_promote() -> None:
+    from fractalpus.smartscripts.taste_sauce_crystallizer import crystallize_traces
+
+    records = [
+        {
+            "trajectory_id": f"full-{i}",
+            "succeeded": True,
+            "expensive": True,
+            "steps": [
+                {
+                    "tool_name": "run_command",
+                    "command_skeleton": "echo s0",
+                    "input": {"step": 0, "i": i},
+                    "output": {"ok": 0, "i": i},
+                    "candidate_output": {"ok": 0, "i": i},
+                },
+                {
+                    "tool_name": "run_command",
+                    "command_skeleton": "echo s1",
+                    "input": {"step": 1, "i": i},
+                    "output": {"ok": 1, "i": i},
+                    "candidate_output": {"ok": 1, "i": i},
+                },
+            ],
+        }
+        for i in range(25)
+    ]
+    report = crystallize_traces(
+        traces_path=None,
+        records=records,
+        min_occurrences=2,
+        offline=True,
+        promote=True,
+        e_value_threshold=20.0,
+    )
+    assert report.auto_promoted_count == 1
+    assert report.portals[0]["verification"]["auto_promoted"] is True
+    assert report.portals[0]["verification"]["total_vectors"] == 50
+
+
+def test_r5_astra_3_dry_run_reject_does_not_blacklist_subsequent_live_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fractalpus.evolution.gepa_dgm_daemon import EvolutionDaemonConfig, run_evolution_daemon
+
+    ops_dir = tmp_path / ".ops"
+    state_dir = ops_dir / "evolution_daemon"
+    ledger_path = ops_dir / "evolution_daemon_ledger.jsonl"
+    after_text = "guidance: dry reject must never blacklist live pass\n"
+    prop = _make_stub_proposal(proposal_id="prop-dry-rej-live-pass", after_text=after_text)
+    monkeypatch.setattr(gepa_evolve_loop, "propose_reflective_mutation", lambda *a, **kw: prop)
+
+    base_receipt = _make_frontier_receipt(0.60, latency=100.0, cost=0.05)
+    fav_receipt = _make_frontier_receipt(0.95, latency=50.0, cost=0.01)
+
+    common_kwargs: dict[str, Any] = {
+        "repo_root": tmp_path,
+        "ops_dir": ops_dir,
+        "state_dir": state_dir,
+        "ledger_path": ledger_path,
+        "generations": 1,
+        "e_value_threshold": 1.0,
+        "no_jev": True,
+        "evaluator": lambda *a, **kw: fav_receipt,
+        "baseline_receipt": base_receipt,
+        "rails_checker": lambda: {"ok": True, "passed": 5, "total": 5, "details": {}},
+        "target_path": "pcp/roles/builder.md",
+        "candidate_after_texts": (after_text,),
+        "candidate_paired_samples": (
+            tuple({"baseline_score": 0.6, "candidate_score": 0.95} for _ in range(12)),
+        ),
+    }
+
+    dry_rep = run_evolution_daemon(
+        EvolutionDaemonConfig(dry_run=True, jev_judge=lambda s: {"verdict": "FAIL"}, **common_kwargs)
+    )
+    assert dry_rep.rejected_count == 1
+    assert dry_rep.promoted_count == 0
+
+    live_rep = run_evolution_daemon(
+        EvolutionDaemonConfig(dry_run=False, jev_judge=lambda s: {"verdict": "PASS"}, **common_kwargs)
+    )
+    assert live_rep.promoted_count == 1
+    assert live_rep.rejected_count == 0
+    assert live_rep.receipts[0].verdict == "PROMOTE"
+
+
+def test_r5_astra_4_crash_recovery_restarts_and_judges_only_unfinished_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fractalpus.evolution.gepa_dgm_daemon import EvolutionDaemonConfig, run_evolution_daemon
+
+    ops_dir = tmp_path / ".ops"
+    state_dir = ops_dir / "evolution_daemon"
+    ledger_path = ops_dir / "evolution_daemon_ledger.jsonl"
+
+    c1_text = "guidance: restart cand 1\n"
+    c2_text = "guidance: restart cand 2\n"
+    props = [
+        _make_stub_proposal(proposal_id="prop-restart-1", after_text=c1_text),
+        _make_stub_proposal(proposal_id="prop-restart-2", after_text=c2_text),
+    ]
+    idx = {"i": 0}
+
+    def _next_prop(*args: Any, **kwargs: Any) -> MutationProposalRecord:
+        p = props[idx["i"] % len(props)]
+        idx["i"] += 1
+        return p
+
+    monkeypatch.setattr(gepa_evolve_loop, "propose_reflective_mutation", _next_prop)
+    base_receipt = _make_frontier_receipt(0.60, latency=100.0, cost=0.05)
+    fav_receipt = _make_frontier_receipt(0.95, latency=50.0, cost=0.01)
+
+    judged_run1: list[str] = []
+
+    def _crash_on_second(state: Any) -> dict[str, Any]:
+        cid = str(state.get("candidate_id"))
+        judged_run1.append(cid)
+        if len(judged_run1) == 2:
+            raise KeyboardInterrupt("boom mid-cycle")
+        return {"verdict": "PASS"}
+
+    with pytest.raises(KeyboardInterrupt, match="boom mid-cycle"):
+        run_evolution_daemon(
+            EvolutionDaemonConfig(
+                repo_root=tmp_path,
+                ops_dir=ops_dir,
+                state_dir=state_dir,
+                ledger_path=ledger_path,
+                generations=2,
+                e_value_threshold=1.0,
+                dry_run=True,
+                no_jev=True,
+                jev_judge=_crash_on_second,
+                evaluator=lambda *a, **kw: fav_receipt,
+                baseline_receipt=base_receipt,
+                rails_checker=lambda: {"ok": True, "passed": 5, "total": 5, "details": {}},
+                target_path="pcp/roles/builder.md",
+                candidate_after_texts=(c1_text, c2_text),
+            )
+        )
+
+    assert judged_run1 == ["prop-restart-1", "prop-restart-2"]
+
+    idx["i"] = 0
+    judged_run2: list[str] = []
+
+    def _pass_judge(state: Any) -> dict[str, Any]:
+        judged_run2.append(str(state.get("candidate_id")))
+        return {"verdict": "PASS"}
+
+    resumed = run_evolution_daemon(
+        EvolutionDaemonConfig(
+            repo_root=tmp_path,
+            ops_dir=ops_dir,
+            state_dir=state_dir,
+            ledger_path=ledger_path,
+            generations=2,
+            e_value_threshold=1.0,
+            dry_run=True,
+            no_jev=True,
+            jev_judge=_pass_judge,
+            evaluator=lambda *a, **kw: fav_receipt,
+            baseline_receipt=base_receipt,
+            rails_checker=lambda: {"ok": True, "passed": 5, "total": 5, "details": {}},
+            target_path="pcp/roles/builder.md",
+            candidate_after_texts=(c1_text, c2_text),
+        )
+    )
+    assert resumed.recovered_cycle is not None
+    assert judged_run2 == ["prop-restart-2"]
+
+
+def test_r5_astra_5_concurrent_daemon_cycles_rejected_by_exclusive_lock(
+    tmp_path: Path,
+) -> None:
+    from fractalpus.evolution.gepa_dgm_daemon import EvolutionDaemonConfig, _acquire_cycle_lock, run_evolution_daemon
+
+    ops_dir = tmp_path / ".ops"
+    state_dir = ops_dir / "evolution_daemon"
+    lock_path = state_dir / "cycle_state.lock"
+
+    with _acquire_cycle_lock(lock_path):
+        with pytest.raises(RuntimeError, match="already active"):
+            run_evolution_daemon(
+                EvolutionDaemonConfig(
+                    repo_root=tmp_path,
+                    ops_dir=ops_dir,
+                    state_dir=state_dir,
+                    generations=0,
+                    dry_run=True,
+                    no_jev=True,
+                )
+            )
 
 
 

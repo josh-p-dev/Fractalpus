@@ -20,7 +20,8 @@ Fail-closed by design:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import json
 import math
@@ -1124,6 +1125,54 @@ def _load_dry_run_only_content_keys(ledger_path: Path) -> frozenset[tuple[str, s
     return frozenset(seen_dry - seen_live)
 
 
+@contextmanager
+def _acquire_cycle_lock(lock_path: Path) -> Iterator[None]:
+    """Acquire an exclusive non-blocking OS file lock for daemon cycle ownership."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = lock_path.open("a+b")
+    try:
+        fh.seek(0, os.SEEK_END)
+        if fh.tell() == 0:
+            fh.write(b"\0")
+            fh.flush()
+        fh.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            try:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"Evolution daemon cycle already active (lock held: {lock_path})"
+                ) from exc
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"Evolution daemon cycle already active (lock held: {lock_path})"
+                ) from exc
+        try:
+            yield
+        finally:
+            try:
+                fh.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        fh.close()
+
+
 def _recover_interrupted_cycle(
     cycle_state_path: Path,
     recovery_log_path: Path,
@@ -1150,6 +1199,7 @@ def _recover_interrupted_cycle(
             "previous_cycle_id": None,
             "previous_status": "corrupt",
             "completed_receipt_ids": [],
+            "pending_content_keys": [],
             "promoted_count": 0,
             "rejected_count": 0,
             "deferred_count": 0,
@@ -1178,6 +1228,7 @@ def _recover_interrupted_cycle(
         "previous_started_utc": raw_state.get("started_utc"),
         "last_candidate_id": raw_state.get("last_candidate_id"),
         "completed_receipt_ids": list(raw_state.get("completed_receipt_ids") or []),
+        "pending_content_keys": list(raw_state.get("pending_content_keys") or []),
         "promoted_count": int(raw_state.get("promoted_count") or 0),
         "rejected_count": int(raw_state.get("rejected_count") or 0),
         "deferred_count": int(raw_state.get("deferred_count") or 0),
@@ -1230,11 +1281,47 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
         execution_id=config.execution_id, emit_ledger=config.emit_ledger, dry_run=config.dry_run,
     )
     state_dir.mkdir(parents=True, exist_ok=True)
+    # Isolate live GEPA archive & negative ledger from dry-run writes so dry-run
+    # rejections/auto-reverts can never blacklist or suppress subsequent live runs.
+    gepa_work_dir = state_dir if config.dry_run else (state_dir / "live")
+    gepa_work_dir.mkdir(parents=True, exist_ok=True)
     jev_receipts_path = state_dir / "jev_receipts.jsonl"
-    negative_ledger_path = state_dir / "negative_ledger.jsonl"
+    negative_ledger_path = gepa_work_dir / "negative_ledger.jsonl"
     cycle_state_path = state_dir / "cycle_state.json"
+    cycle_lock_path = state_dir / "cycle_state.lock"
     recovery_log_path = state_dir / "cycle_recovery_log.jsonl"
 
+    with _acquire_cycle_lock(cycle_lock_path):
+        return _run_evolution_daemon_locked(
+            config=config,
+            repo_root=repo_root,
+            ops_dir=ops_dir,
+            state_dir=state_dir,
+            gepa_work_dir=gepa_work_dir,
+            ledger_path=ledger_path,
+            jev_receipts_path=jev_receipts_path,
+            negative_ledger_path=negative_ledger_path,
+            cycle_state_path=cycle_state_path,
+            recovery_log_path=recovery_log_path,
+            decision=decision,
+        )
+
+
+def _run_evolution_daemon_locked(
+    *,
+    config: EvolutionDaemonConfig,
+    repo_root: Path,
+    ops_dir: Path,
+    state_dir: Path,
+    gepa_work_dir: Path,
+    ledger_path: Path,
+    jev_receipts_path: Path,
+    negative_ledger_path: Path,
+    cycle_state_path: Path,
+    recovery_log_path: Path,
+    decision: DecisionReceipt,
+) -> EvolutionDaemonReport:
+    """Internal locked body of ``run_evolution_daemon``."""
     recovered_cycle = _recover_interrupted_cycle(cycle_state_path, recovery_log_path)
     cycle_id = f"cycle-{uuid.uuid4().hex[:12]}"
     cycle_started_utc = utc_now_iso()
@@ -1247,6 +1334,7 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
         "started_utc": cycle_started_utc,
         "last_candidate_id": None,
         "completed_receipt_ids": [],
+        "pending_content_keys": [],
         "promoted_count": 0,
         "rejected_count": 0,
         "deferred_count": 0,
@@ -1307,9 +1395,15 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
     if not config.dry_run:
         # Dry-run records must never suppress a subsequent live run.
         retry_keys.update(_load_dry_run_only_content_keys(ledger_path))
+    if recovered_cycle is not None:
+        for pair in recovered_cycle.get("pending_content_keys") or []:
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                tp, psha = str(pair[0]).strip(), str(pair[1]).strip()
+                if tp and psha:
+                    retry_keys.add((tp, psha))
 
     evolve_cfg = GepaEvolveConfig(
-        work_dir=state_dir,
+        work_dir=gepa_work_dir,
         repo_root=repo_root,
         ops_dir=ops_dir,
         generations=config.generations,
@@ -1373,9 +1467,25 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
     auto_reverted_count = 0
     total_cost_usd = float(loop_report.total_est_cost_usd)
 
-    def _checkpoint_cycle_state(last_candidate_id: str | None = None) -> None:
+    pending_content_keys: list[list[str]] = [
+        [o.target_path, o.patch_sha256]
+        for o in loop_report.outcomes
+        if o.evaluated and o.target_path and o.patch_sha256
+    ]
+    cycle_state["pending_content_keys"] = list(pending_content_keys)
+    atomic_write_json(cycle_state_path, cycle_state)
+
+    def _checkpoint_cycle_state(
+        last_candidate_id: str | None = None,
+        completed_key: tuple[str, str] | None = None,
+    ) -> None:
+        if completed_key is not None:
+            pair = [completed_key[0], completed_key[1]]
+            if pair in pending_content_keys:
+                pending_content_keys.remove(pair)
         cycle_state["last_candidate_id"] = last_candidate_id
         cycle_state["completed_receipt_ids"] = [r.receipt_id for r in receipts]
+        cycle_state["pending_content_keys"] = list(pending_content_keys)
         cycle_state["promoted_count"] = promoted_count
         cycle_state["rejected_count"] = rejected_count
         cycle_state["deferred_count"] = deferred_count
@@ -1488,7 +1598,12 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
                         dry_run=bool(config.dry_run),
                     )
                 receipts.append(receipt)
-                _checkpoint_cycle_state(outcome.candidate_id)
+                _checkpoint_cycle_state(
+                    outcome.candidate_id,
+                    completed_key=(outcome.target_path, outcome.patch_sha256)
+                    if outcome.target_path and outcome.patch_sha256
+                    else None,
+                )
                 continue
 
             jev_score = score_candidate_with_jev(
@@ -1960,7 +2075,12 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
                 if verdict == "AUTO_REVERT" and config.auto_revert_hook is not None:
                     config.auto_revert_hook(receipt)
             receipts.append(receipt)
-            _checkpoint_cycle_state(outcome.candidate_id)
+            _checkpoint_cycle_state(
+                outcome.candidate_id,
+                completed_key=(outcome.target_path, outcome.patch_sha256)
+                if outcome.target_path and outcome.patch_sha256
+                else None,
+            )
     except BaseException as exc:
         try:
             archive.save(archive_path)
@@ -1971,6 +2091,7 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
         cycle_state["error_type"] = type(exc).__name__
         cycle_state["error"] = str(exc)
         cycle_state["completed_receipt_ids"] = [r.receipt_id for r in receipts]
+        cycle_state["pending_content_keys"] = list(pending_content_keys)
         cycle_state["promoted_count"] = promoted_count
         cycle_state["rejected_count"] = rejected_count
         cycle_state["deferred_count"] = deferred_count
@@ -1989,6 +2110,7 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
     cycle_state["status"] = "completed"
     cycle_state["completed_utc"] = utc_now_iso()
     cycle_state["completed_receipt_ids"] = [r.receipt_id for r in receipts]
+    cycle_state["pending_content_keys"] = []
     cycle_state["promoted_count"] = promoted_count
     cycle_state["rejected_count"] = rejected_count
     cycle_state["deferred_count"] = deferred_count

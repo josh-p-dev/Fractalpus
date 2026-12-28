@@ -118,7 +118,14 @@ def test_split_brain_and_debris_dry_run_vs_apply(tmp_path: Path) -> None:
         retry_delay_s=0.0,
     )
     assert apply_report["ok"] is True
-    assert len(apply_report["split_brain"]["removed"]) == 5
+    removed_names = {Path(item["path"]).name for item in apply_report["split_brain"]["removed"]}
+    assert removed_names == {
+        stale_egg.name,
+        stale_egg_info.name,
+        stale_dist.name,
+        debris_tilde_plus.name,
+        debris_tilde_minus.name,
+    }
     assert current_dist.exists()
     assert not stale_egg.exists()
     assert not stale_egg_info.exists()
@@ -406,10 +413,10 @@ def test_doctor_locks_pip_debris_winerror_3_and_32(
     debris_locked = sp / "~-fractalpus-0.2.0"
     debris_locked.mkdir()
 
-    import fractalpus.doctor as doctor_mod
+    import site
 
-    monkeypatch.setattr(doctor_mod, "_site_packages_dirs", lambda _p=None: [sp])
-    monkeypatch.setattr(locks, "_site_packages_dirs", lambda _p=None: [sp])
+    monkeypatch.setattr(site, "getsitepackages", lambda: [str(sp)])
+    monkeypatch.setattr(site, "getusersitepackages", lambda: "")
     calls: dict[str, int] = {}
 
     def fake_rmtree(path: Path) -> None:

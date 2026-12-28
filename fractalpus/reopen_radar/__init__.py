@@ -24,6 +24,14 @@ from fractalpus.reopen_radar.models import (
 )
 from fractalpus.reopen_radar.registry import ReopenRadarRegistry
 from fractalpus.reopen_radar.telemetry import collect_telemetry_snapshot
+from fractalpus.reopen_radar.trigger_evaluator import (
+    ReopenUnlockReceipt,
+    TriggerEvaluator,
+    WaveTelemetryEvaluation,
+    collect_wave_telemetry,
+    evaluate_wave_telemetry,
+    normalize_wave_telemetry,
+)
 
 try:
     from fractalpus.epistemic.reopen_triggers import ReopenTriggerRegistry
@@ -110,19 +118,29 @@ def evaluate(
     *,
     store_path: str | Path | None = None,
     metrics: dict[str, Any] | None = None,
+    wave_telemetry: dict[str, Any] | None = None,
+    telemetry_path: str | Path | None = None,
+    wave_id: str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Autonomously evaluate dormant hypotheses against live repo telemetry."""
-    reg = _registry(repo_root, store_path=store_path)
-    report = reg.evaluate(metrics=metrics, repo_root=repo_root, dry_run=dry_run)
-    out = report.to_dict()
+    """Autonomously evaluate dormant hypotheses against live repo & wave telemetry."""
+    result = evaluate_wave_telemetry(
+        repo_root,
+        store_path=store_path,
+        wave_telemetry=wave_telemetry,
+        telemetry_path=telemetry_path,
+        overrides=metrics,
+        wave_id=wave_id,
+        dry_run=dry_run,
+    )
+    out = result.to_dict()
     out.update(
         {
             "ok": True,
             "available": True,
             "organ": "reopen_radar",
             "action": "evaluate",
-            "effective": 1 if (report.reopened_count > 0 and not dry_run) else 0,
+            "effective": 1 if (result.reopened_count > 0 and not dry_run) else 0,
             "repo_root": str(Path(repo_root).resolve()),
         }
     )
@@ -282,14 +300,20 @@ __all__ = [
     "RadarHypothesis",
     "ReopenRadarRegistry",
     "ReopenTriggerRegistry",
+    "ReopenUnlockReceipt",
     "TriggerCondition",
+    "TriggerEvaluator",
     "TriggerReceipt",
     "WavePlanningAlert",
+    "WaveTelemetryEvaluation",
     "analyze",
     "challenges",
     "collect_telemetry_snapshot",
+    "collect_wave_telemetry",
     "evaluate",
+    "evaluate_wave_telemetry",
     "list_hypotheses",
+    "normalize_wave_telemetry",
     "register",
     "reopen",
     "run_mcp_action",

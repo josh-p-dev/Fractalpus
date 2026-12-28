@@ -34,6 +34,12 @@
       "kind": "synthetic_artwork",
       "approved_by": "Fractalpus maintainers (Stage 4 S4-1 PR #2720)",
       "reason": "Earned Founder-approved Joe Bartolozzi reaction GIF for Unified Sleep Brain E5/E6 receipt (public non-capture media)."
+    },
+    {
+      "path": "docs/assets/inline6_to_v16_meme.jpg",
+      "kind": "synthetic_artwork",
+      "approved_by": "Founder @joshpdev (V16-4 PR #3723, Issue #3717)",
+      "reason": "Founder-approved Inline-6 to V16 meme artwork for V16-4 release and PR receipt (public non-capture media)."
     }
   ]
 }

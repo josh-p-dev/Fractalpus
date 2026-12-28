@@ -65,7 +65,7 @@ fractalpus capabilities --verify-live
 
 | Pillar | Verified Runtime Capability |
 | :--- | :--- |
-| **Unified `19`-Crate Native Blood Core (`fractalpus-native/`)** | Dual-mode native Blood (`v0.0.23`, typed `needs`/`fails` effects) across hooks, bus/comms, SmartScripts JIT, architect AST scanner, bi-temporal memory, quality gates, wire mesh, board/leases, oracle RSI, octopus brain, and MCP — SHA-256 3-OS release binaries with `-NativeOnly` installers, `<5ms` native hooks, Sovereign Yin-Yang C-ABI/JSON Portal, and fail-closed Python fallback (`v5.0.0` Sovereign Yin-Yang Native-First). |
+| **Unified `18`-Crate Native Blood Core (`fractalpus-native/`)** | Pragmatic 3-Substrate architecture: Python orchestrator + dual-mode native Blood (`v0.0.23`, typed `needs`/`fails` effects, fail-closed Python fallback) + Rust `crates/fractalpus-cul/` for Win32/DXGI (experimental Mojo archived at tag `archive/experimental-mojo`). Honesty Ladder (`docs/FOOM_RECEIPT.md`): `<5ms` native hook latency **PENDING / NOT YET MEASURED**; 24-cluster `#368` holdout **PENDING / NOT YET MEASURED** (12-cluster live holdout **FALSIFIED**, `e < 20`). |
 | **3-Layer Anti-Brick Shield (`v3.9.5+`)** | Pure-stdlib Bucket-A hook law, `python -I -S -B` hook isolation canary (`fractalpus/hook_isolation_canary.py`), atomic A/B plugin staging with auto-rollback, and out-of-band watchdog (`fractalpus/autopilot/daemon_supervisor.py`). |
 | **Living MCP Server & Day-0 Awakening (`v3.9.3–v3.9.8`)** | Zero-dep local MCP (`roots/list` workspace auto-resolution, unified Octopus tool surface), `<3s` `init --auto` stack profiling, C5 Arrival Tablets, and universal `.ops/capability_ledger.jsonl` telemetry. |
 | **Dual-Engine Cross-Harness Verification & Compounding RSI** | Opt-in cross-harness peer review (`codex` / `gpt-6.3-astra`), Rev-43 Push-First Comms v2 (`@role`/`#topic`, zero `bus watch` polling), Sharded Multi-LLM CoS Pool (`fractalpus ship-sharded`), and Honesty-Ladder receipts (including our Blind 3-Mind Self-Audit & active Rev-57/58 Real-RSI evaluator cure). |
@@ -107,18 +107,20 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
 | **PCP Matrix** | `5 × 16` (`5` levels × `16` core roles) | `pcp/levels/` × `pcp/roles/` |
 | **Live Scripts** | `78` | `scripts/*.py` |
 | **Core Python Modules** | `1009` | `fractalpus/**/*.py` |
-| **Native Blood Crates** | `19` | `fractalpus-native/*/package.blood` |
+| **Native Blood Crates** | `18` | `fractalpus-native/*/package.blood` |
 | **Registered Organ Probes** | `10` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
-| **Model Defaults (Rev 40)** | L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` | `fractalpus.config.json` (`models`) |
+| **Model Defaults (`fractalpus.config.json`)** | L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` | `fractalpus.config.json` (`models`) |
 | **Shift Budgets (Turns)** | L0 `38/50` · L1–L3 `36/48` | `fractalpus.config.json` (`shift_budgets`) |
 | **Gear & Auto-Transmission** | `cruise` (`auto_transmission: true`) | `fractalpus.config.json` (`gear_state`) |
 | **Topology & Sniper Fast Path** | `#unlimited` (`null` caps) · `sniper_max_files: 20` | `fractalpus.config.json` (`topology`) |
+| **Native Hook Latency (`<5ms` target)** | `PENDING / NOT YET MEASURED` | `docs/FOOM_RECEIPT.md` |
+| **`#368` Holdout Status** | 24-cluster: `PENDING / NOT YET MEASURED` · 12-cluster live: `FALSIFIED` (`e < 20`) | `docs/FOOM_RECEIPT.md` |
 
 <details>
-<summary>Live Inventory (147 CLI commands · 16 PCP roles · 29 skills · 19 Blood crates)</summary>
+<summary>Live Inventory (147 CLI commands · 16 PCP roles · 29 skills · 18 Blood crates)</summary>
 
-- **Native Blood Crates (19):** `architect` · `autopilot` · `board_ship` · `bus_comms` · `cli` · `hooks` · `humanizer` · `intel` · `kernel` · `lifecycle` · `mcp` · `memory` · `octopus_brain` · `oracle_rsi` · `podcast`
-  `quality_gates` · `smartscripts` · `sys_ffi` · `wire_mesh`
+- **Native Blood Crates (18):** `architect` · `autopilot` · `bus_comms` · `cli` · `hooks` · `humanizer` · `intel` · `kernel` · `lifecycle` · `mcp` · `memory` · `octopus_brain` · `oracle_rsi` · `podcast` · `quality_gates`
+  `smartscripts` · `sys_ffi` · `wire_mesh`
 - **PCP Roles (16):** `architect` · `blood_worker` · `bounty_hunter` · `builder` · `chief_of_staff` · `coordinator` · `formal_prover` · `ghost_hands_operator` · `integrator` · `mutation_verifier` · `oss_diplomat`
   `researcher` · `showrunner` · `skeptic` · `taste_critic` · `verifier`
 - **Skills (29):** `/astra-sniper` · `/auto-composer` · `/blood` · `/borax-party` · `/chief-of-staff` · `/compose-now` · `/cul` · `/exorcise` · `/gh-board` · `/gh-portal` · `/humanizer` · `/hunt-smartscripts`

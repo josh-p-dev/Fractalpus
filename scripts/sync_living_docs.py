@@ -76,7 +76,22 @@ _DEFAULT_TRUTH_FORBIDDEN_RE_SPECS: tuple[tuple[str, str, str], ...] = (
         r"(?i)\bjev\b[^\n]{0,40}\bin-process\b",
         "jev-1.16.0 runs over hosted HTTPS API, not in-process.",
     ),
+    (
+        "no_zero_rust",
+        r"(?i)\bzero[- ]rust\b",
+        "Fractalpus uses a Pragmatic 3-Substrate architecture (Python orchestrator + native Blood hooks/kernel + Rust crates/fractalpus-cul/ for Win32/DXGI; experimental Mojo archived at tag archive/experimental-mojo).",
+    ),
 )
+_SCOPED_TRUTH_FORBIDDEN_DOCS: dict[str, frozenset[str]] = {
+    "no_zero_rust": frozenset(
+        {
+            "README.md",
+            "docs/ROADMAP.md",
+            "docs/CAPABILITIES-AND-ROADMAP.md",
+            "docs/ARCHITECTURE.md",
+        }
+    ),
+}
 _CANONICAL_MARKER_RE = re.compile(r"^<!--\s*FRACTALPUS:AUTOGEN:(START|END)\s*-->$")
 _NEGATIVE_BLOOD_FIXTURE_DIRS: frozenset[str] = frozenset(
     {"neg_compile_test", "negative_compile"}
@@ -677,12 +692,12 @@ def _collect_fractalpus_py_modules_count(repo_root: Path) -> int:
 
 
 def discover_blood_crates(repo_root: Path) -> list[str]:
-    """Discover sorted native Blood crate names from ``fractalpus-native/*/package.blood``.
+    """Discover sorted top-level native Blood crate names from ``fractalpus-native/*/package.blood``.
 
-    Counts direct crates with ``package.blood`` as well as container crates
-    (such as ``board_ship/{browser_mcp,disjoint,lease}``) whose direct
-    non-fixture child directories contain ``package.blood``, while excluding
-    ``toolchain/`` and negative-compile fixture directories.
+    Counts strictly direct top-level directories containing ``package.blood``,
+    excluding ``toolchain/``, dotfiles, and negative-compile fixture directories.
+    Nested subcrate containers (e.g. ``board_ship/{browser_mcp,disjoint,lease}``)
+    are excluded so all living docs agree on the single top-level crate count.
     """
     native_dir = Path(repo_root).resolve() / "fractalpus-native"
     if not native_dir.is_dir():
@@ -700,16 +715,6 @@ def discover_blood_crates(repo_root: Path) -> list[str]:
             continue
         if (entry / "package.blood").is_file():
             crates.append(name)
-            continue
-        has_child_pkg = any(
-            child.is_dir()
-            and not child.name.startswith(".")
-            and child.name not in _NEGATIVE_BLOOD_FIXTURE_DIRS
-            and (child / "package.blood").is_file()
-            for child in entry.iterdir()
-        )
-        if has_child_pkg:
-            crates.append(name)
     return crates
 
 
@@ -724,20 +729,20 @@ def _read_config_defaults(repo_root: Path) -> dict[str, Any]:
         "gear_default": "cruise",
         "gear_auto_transmission": True,
         "pcp_rotation_compactions": 1,
-        "shift_l0_yellow_turns": 50,
-        "shift_l0_red_turns": 60,
-        "shift_sub_l0_yellow_turns": 15,
-        "shift_sub_l0_red_turns": 20,
+        "shift_l0_yellow_turns": 38,
+        "shift_l0_red_turns": 50,
+        "shift_sub_l0_yellow_turns": 36,
+        "shift_sub_l0_red_turns": 48,
         "sniper_max_files": 20,
         "models": {
             "l0": "gemini-4-neon-xhigh",
-            "l1": "gemini-4-neon-high",
-            "l2": "gemini-4-neon-medium",
-            "l3": "gemini-helium-high",
-            "l3_subagent": "gemini-helium-medium",
-            "worker": "gemini-helium-medium",
-            "subagent": "gemini-helium-medium",
-            "peer_sniper": "gemini-4-neon-medium",
+            "l1": "gemini-helium-high",
+            "l2": "gemini-helium-medium",
+            "l3": "gemini-helium-medium",
+            "l3_subagent": "gemini-helium-low",
+            "worker": "gemini-helium-low",
+            "subagent": "gemini-helium-low",
+            "peer_sniper": "gpt-6.3-astra",
             "peer_sniper_enabled": False,
             "role_overrides": {},
         },
@@ -763,18 +768,18 @@ def _read_config_defaults(repo_root: Path) -> dict[str, Any]:
             "sniper_max_files": 20,
         },
         "shift_budgets": {
-            "yellow_steps": 75,
-            "red_steps": 100,
-            "yellow_turns": 15,
-            "red_turns": 20,
-            "yellow_transcript_mb": 1.0,
+            "yellow_steps": 180,
+            "red_steps": 250,
+            "yellow_turns": 36,
+            "red_turns": 48,
+            "yellow_transcript_mb": 1.5,
             "red_transcript_mb": 2.5,
             "pcp_rotation_compactions": 1,
             "by_level": {
-                "L0": {"yellow_turns": 50, "red_turns": 60},
-                "L1": {"yellow_turns": 15, "red_turns": 20},
-                "L2": {"yellow_turns": 15, "red_turns": 20},
-                "L3": {"yellow_turns": 15, "red_turns": 20},
+                "L0": {"yellow_turns": 38, "red_turns": 50, "yellow_steps": 200, "red_steps": 270},
+                "L1": {"yellow_turns": 36, "red_turns": 48, "yellow_steps": 180, "red_steps": 250},
+                "L2": {"yellow_turns": 36, "red_turns": 48, "yellow_steps": 180, "red_steps": 250},
+                "L3": {"yellow_turns": 36, "red_turns": 48, "yellow_steps": 180, "red_steps": 250},
             },
         },
     }
@@ -1184,6 +1189,13 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
             return "In Flight"
         return "Planned"
 
+    models = facts.get("models") or {}
+    m_l0 = models.get("l0", "gemini-4-neon-xhigh")
+    m_l1 = models.get("l1", "gemini-helium-high")
+    m_l2 = models.get("l2", "gemini-helium-medium")
+    m_l3 = models.get("l3", "gemini-helium-medium")
+    m_worker = models.get("worker", "gemini-helium-low")
+
     rows = [
         (
             "**`v3.4.0`**",
@@ -1211,9 +1223,9 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
         ),
         (
             "**`v3.8.2`**",
-            "Rev 40 QualityMaxx & Adaptive Sniper Baseline",
+            "Config-Driven Model Routing & Adaptive Sniper Baseline",
             _state_for((3, 8, 2)),
-            f"Rev 40 QualityMaxx model defaults (`gemini-4-neon-xhigh`/`high`/`medium`, `gemini-helium-high`/`medium`), `#unlimited` parallelism with `sniper_max_files: {sniper_max_files}`, and strict L0–L2 research-subagent topology enforcement.",
+            f"Config-driven model defaults (`l0`: `{m_l0}`, `l1`: `{m_l1}`, `l2`: `{m_l2}`, `l3`: `{m_l3}`, `worker`: `{m_worker}`), `#unlimited` parallelism with `sniper_max_files: {sniper_max_files}`, and strict L0–L2 research-subagent topology enforcement.",
         ),
         (
             "**`v3.9.0`**",
@@ -1257,7 +1269,7 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
             "**`v5.0.0`**",
             '"Sovereign Yin-Yang Native-First"',
             _v500_state(),
-            "Direct `<5ms` native Blood hooks & zero-import CLI hot-path, `20/20` 3-OS static `fractalpus-native` + `-NativeOnly` installers, Sovereign Yin-Yang C-ABI/JSON Portal, plus 24-cluster `#368` Live-LLM FOOM Crucible `docs/FOOM_RECEIPT.md` & Stage 5 Blind Transfer.",
+            "Pragmatic 3-Substrate architecture (Python orchestrator + native Blood hooks/kernel + Rust `crates/fractalpus-cul/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`). Per `docs/FOOM_RECEIPT.md`: `<5ms` native hook latency **PENDING / NOT YET MEASURED**; 24-cluster `#368` holdout **PENDING / NOT YET MEASURED** (12-cluster live holdout **FALSIFIED**, `e < 20`).",
         )
     )
     if needs_current_row and ver_tuple > (5, 0, 0):
@@ -1311,7 +1323,7 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
         "## Active Strategic Epics & Offline Provenance",
         "",
         f"- **`v4.0.0` — \"FOOM\" ({_v400_state().replace('**', '')}):** Unified `{blood_crate_count}`-crate 3-OS `fractalpus-native` static binary (`v0.0.23`, SHA-256 verified via `scripts/dual_mode_dispatch.py`, Pareto verdict gating via `fractalpus/native_cutover/dispatcher.py` + `oracle_gate.py`, fail-closed Python fallback), Living MCP Server (`roots/list`), Axis-C Clean Consumer Crucible, silent `CREATE_NO_WINDOW` Windows subprocesses, 3-Layer Anti-Brick Shield, Sharded CoS Pool, and Real-RSI evaluator cure.",
-        f"- **`v5.0.0` — \"Sovereign Yin-Yang Native-First\" ({_v500_state().replace('**', '')}):** Direct `<5ms` native Blood hooks & zero-import CLI hot-path, `20/20` 3-OS static `fractalpus-native` + `-NativeOnly` installers, Sovereign Yin-Yang C-ABI/JSON Portal, plus 24-cluster `#368` Live-LLM FOOM Crucible `docs/FOOM_RECEIPT.md` & Stage 5 Blind Transfer.",
+        f"- **`v5.0.0` — \"Sovereign Yin-Yang Native-First\" ({_v500_state().replace('**', '')}):** Pragmatic 3-Substrate architecture (Python orchestrator + native Blood hooks/kernel with subtractive parity cutover + Rust `crates/fractalpus-cul/` for Win32/DXGI; experimental Mojo losslessly archived at git tag `archive/experimental-mojo`). Honesty Ladder (`docs/FOOM_RECEIPT.md`): `<5ms` native hook latency **PENDING / NOT YET MEASURED**; 24-cluster `#368` holdout **PENDING / NOT YET MEASURED** (12-cluster live holdout **FALSIFIED**, `e < 20`).",
         f"- **Unlimited Parallelism (`#unlimited` / `null` default):** Zero arbitrary slot caps across all orchestration tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`); bounded only by disjoint ownership and host resources, plus `topology.sniper_max_files: {sniper_max_files}`.",
         "- **Hosted `jev-1.16.0` API vs `$0` Local Deterministic Tiers:** `jev-1.16.0` runs via the hosted HTTPS API (`https://api.typesafe.ai`, auto-transmission default-ON with deterministic offline parity). Only local deterministic tiers (UIA, DXGI, DOM, SmartScripts) execute at `$0` local.",
         "- **Hard Privacy Rail (Project Ghost Hands / `v3.4.0+`):** Real desktop and browser captures stay strictly local and private; the public repository contains approved synthetic artwork and sanitized SVGs only.",
@@ -1467,7 +1479,7 @@ def _render_capabilities_and_roadmap(facts: dict[str, Any]) -> str:
         )
     if ver_tuple >= (3, 4, 0):
         lines.append(
-            "| **Project Ghost Hands (MAX CUL v4, `v3.4.0+`)** | 3-tier Windows HDESK + Watchable Virtual Desktops + Dual-Mode Real Chrome/Edge Swarm Bridge + zero-Rust Windows binaries + Autonomic Tier A/B policy + **Hard Privacy Rail** (private local captures only; public repo contains approved synthetic artwork/SVGs only). | *\"Drive desktop apps or parallel browsers with Ghost Hands under Tier A/B safety rails.\"* | `fractalpus hands status` / `fractalpus cul status` |"
+            "| **Project Ghost Hands (MAX CUL v4, `v3.4.0+`)** | 3-tier Windows HDESK + Watchable Virtual Desktops + Dual-Mode Real Chrome/Edge Swarm Bridge + Pragmatic 3-Substrate stack (Python orchestrator + native Blood hooks/kernel + Rust `crates/fractalpus-cul/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`) + Autonomic Tier A/B policy + **Hard Privacy Rail** (private local captures only; public repo contains approved synthetic artwork/SVGs only). | *\"Drive desktop apps or parallel browsers with Ghost Hands under Tier A/B safety rails.\"* | `fractalpus hands status` / `fractalpus cul status` |"
         )
     root_path = Path(facts["repo_root"]) if facts.get("repo_root") else None
     jev_setup_link = (
@@ -1481,10 +1493,10 @@ def _render_capabilities_and_roadmap(facts: dict[str, Any]) -> str:
         else "./PEER-REVIEWERS.md"
     )
     lines.extend([
-        f"| **Rev 40 QualityMaxx Model Routing (`fractalpus.config.json`)** | Config-driven default tiers: L0 `{m_l0}`, L1 `{m_l1}`, L2 `{m_l2}`, L3 `{m_l3}`, Worker `{m_worker}` with auto-transmission gears (`eco` / `cruise` / `high` / `overdrive`). | *\"Inspect active model tiers and auto-transmission gear routing.\"* | `fractalpus models show` / `fractalpus gear show` |",
+        f"| **Config-Driven Model Routing (`fractalpus.config.json`)** | Live default tiers: L0 `{m_l0}`, L1 `{m_l1}`, L2 `{m_l2}`, L3 `{m_l3}`, Worker `{m_worker}` (`shift_budgets`: L0 `{l0_y}/{l0_r}`, L1–L3 `{sub_y}/{sub_r}` turns) with auto-transmission gears (`eco` / `cruise` / `high` / `overdrive`). | *\"Inspect active model tiers and auto-transmission gear routing.\"* | `fractalpus models show` / `fractalpus gear show` |",
         "| **Sleep Consolidation & Living Brain Engine (`v3.0–v3.3`)** | Auto-graveyard antibody injection, cognitive-trace to `$0` local SmartScript mining, GEPA evolving specialization overlays, watch/shift compaction, and post-release sleep consolidation. | *\"Run sleep consolidation and inspect recent graveyard antibodies.\"* | `fractalpus rsi cycle` / `fractalpus script list` |",
         "| **RepoGraph Co-Change Disjoint Wave Planner & Box-A/Box-Z Tournament** | Incremental AST + co-change wave planner (`0` file overlaps) paired with Box-A/Box-Z speculative patch tournaments for safe parallel execution. | *\"Plan disjoint parallel waves from the RepoGraph co-change index.\"* | `fractalpus status` / `fractalpus capabilities --json` |",
-        "| **Auto-CUL Visual PR Gate & MAX CUL v4 Offline Replay Lab** | Deterministic-first UI automation (`fractalpus/cul/`), zero-Rust Windows binaries, Playwright visual QA, and offline static `docs/cul/Fractalpus-CUL-Lab.html`. | *\"Run the CUL visual QA gate or offline replay validator.\"* | `fractalpus cul visual-qa` / `node docs/cul/check.mjs --self-test` |",
+        "| **Auto-CUL Visual PR Gate & MAX CUL v4 Offline Replay Lab** | Deterministic-first UI automation (`fractalpus/cul/`), Rust `crates/fractalpus-cul/` Win32/DXGI binaries, Playwright visual QA, and offline static `docs/cul/Fractalpus-CUL-Lab.html`. | *\"Run the CUL visual QA gate or offline replay validator.\"* | `fractalpus cul visual-qa` / `node docs/cul/check.mjs --self-test` |",
         f"| **Hosted `jev-1.16.0` Auto-Transmission ({auto_tx}) + `$0` Local Deterministic Tiers** | Hosted HTTPS API (`https://api.typesafe.ai`, model `jev-1.16.0`, `gear_state.auto_transmission` {auto_tx}, with deterministic offline parity) for sub-200ms triage and vision; only local deterministic tiers (UIA/DXGI/DOM/SmartScripts) run at `$0` local. See [JEV-SETUP.md]({jev_setup_link}). | *\"Check hosted Jev API configuration or run deterministic offline parity.\"* | `fractalpus jev calibrate` / `fractalpus doctor --json` |",
         "| **Unlimited Parallelism (`#unlimited` / `null` Default)** | Zero arbitrary slot caps across all orchestration tiers (`max_parallel_l1: null`, `max_parallel_l2_per_l1: null`, `max_workers_per_l2: null`, `max_parallel_l3_per_l2: null`, `max_subagents_per_l3: null`). Bounded only by disjoint file ownership and host resources. | *\"Fan out all disjoint specialist slices without artificial slot caps.\"* | `fractalpus capabilities --json` |",
         f"| **Strict 4-Tier Parallel Specialists & `<={sniper_max_files}`-File Sniper Fast Path** | Hierarchical **L0 -> L1 -> L2 -> Mode A L3 -> Native `/swarm`** orchestration with strictly disjoint file ownership and isolated git worktrees, plus a 1-hop sniper fast path for focused fixes (`topology.sniper_max_files: {sniper_max_files}`). | *\"Spin up specialist workers on disjoint files, or use a 1-hop sniper for `<={sniper_max_files}` files.\"* | `fractalpus dispatch --help` / `fractalpus bus launch-sniper` |",
@@ -1532,7 +1544,7 @@ def _render_capabilities_and_roadmap(facts: dict[str, Any]) -> str:
         ),
         (
             (5, 0, 0),
-            '- **`v5.0.0` — "Sovereign Yin-Yang Native-First"**: Direct `<5ms` native Blood hooks & zero-import CLI hot-path, `20/20` 3-OS static `fractalpus-native` + `-NativeOnly` installers, Sovereign Yin-Yang C-ABI/JSON Portal, plus 24-cluster `#368` Live-LLM FOOM Crucible `docs/FOOM_RECEIPT.md` & Stage 5 Blind Transfer.',
+            '- **`v5.0.0` — "Sovereign Yin-Yang Native-First"**: Pragmatic 3-Substrate architecture (Python orchestrator + native Blood hooks/kernel + Rust `crates/fractalpus-cul/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`). Per `docs/FOOM_RECEIPT.md`: `<5ms` native hook latency **PENDING / NOT YET MEASURED**; 24-cluster `#368` holdout **PENDING / NOT YET MEASURED** (12-cluster live holdout **FALSIFIED**, `e < 20`).',
         ),
     ]
     emitted_planned = [bullet for target_ver, bullet in planned_milestones if target_ver > ver_tuple]
@@ -1571,9 +1583,9 @@ def _render_architecture_runtime_snapshot(facts: dict[str, Any]) -> str:
     return (
         f"> **Synced Snapshot (`v{ver}`):** Self-registering Cellular Kernel (`{organs_count}` registered organ probes, Honesty Ladder `LIVE_VERIFIED` receipts via `fractalpus capabilities --verify-live`), "
         f"Dual-Mode Native Blood Core (`{blood_crate_count}` crates in `fractalpus-native/`, pinned Blood `v0.0.23`, fail-closed Python fallback) + **3-Layer Anti-Brick Shield** (`python -I -S -B` hook isolation canary, atomic A/B rollback, watchdog), "
-        f"Procedural Cerebellum Auto-Compiler, `fractalpus architect` Amdahl Scan, `fractalpus exorcise`, and Rev 40 QualityMaxx model routing "
+        f"Procedural Cerebellum Auto-Compiler, `fractalpus architect` Amdahl Scan, `fractalpus exorcise`, and config-driven model routing "
         f"(L0 `{m_l0}`, L1 `{m_l1}`, L2 `{m_l2}`, L3 `{m_l3}`, Worker `{m_worker}`) + **Project Ghost Hands (`MAX CUL v4`)** "
-        f"(zero-Rust Windows binaries, Auto-CUL Visual PR Gate, Playwright Visual QA, offline replay lab) + **Hosted `jev-1.16.0` Auto-Transmission** "
+        f"(Pragmatic 3-Substrate: Python orchestrator + native Blood hooks/kernel + Rust `crates/fractalpus-cul/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`; Auto-CUL Visual PR Gate, Playwright Visual QA, offline replay lab) + **Hosted `jev-1.16.0` Auto-Transmission** "
         f"(`https://api.typesafe.ai`, {auto_tx}, deterministic offline parity) vs **`$0` local deterministic tiers** (UIA/DXGI/DOM/SmartScripts) + "
         f"**Shift Budgets** (`{sub_y}/{sub_r}` turns sub-L0, `{l0_y}/{l0_r}` turns L0) + **Unlimited Fractal Topology** (`#unlimited` / `null` default caps across all tiers, "
         f"`sniper_max_files: {sniper_max_files}`, `{cli_count}` top-level CLI commands, `{role_count}` core PCP roles, `{skill_count}` bundled skills, "
@@ -1613,7 +1625,7 @@ def _render_readme_highlights(facts: dict[str, Any]) -> str:
         "",
         "| Pillar | Verified Runtime Capability |",
         "| :--- | :--- |",
-        f"| **Unified `{blood_crate_count}`-Crate Native Blood Core (`fractalpus-native/`)** | Dual-mode native Blood (`v0.0.23`, typed `needs`/`fails` effects) across hooks, bus/comms, SmartScripts JIT, architect AST scanner, bi-temporal memory, quality gates, wire mesh, board/leases, oracle RSI, octopus brain, and MCP — SHA-256 3-OS release binaries with `-NativeOnly` installers, `<5ms` native hooks, Sovereign Yin-Yang C-ABI/JSON Portal, and fail-closed Python fallback (`v5.0.0` Sovereign Yin-Yang Native-First). |",
+        f"| **Unified `{blood_crate_count}`-Crate Native Blood Core (`fractalpus-native/`)** | Pragmatic 3-Substrate architecture: Python orchestrator + dual-mode native Blood (`v0.0.23`, typed `needs`/`fails` effects, fail-closed Python fallback) + Rust `crates/fractalpus-cul/` for Win32/DXGI (experimental Mojo archived at tag `archive/experimental-mojo`). Honesty Ladder (`docs/FOOM_RECEIPT.md`): `<5ms` native hook latency **PENDING / NOT YET MEASURED**; 24-cluster `#368` holdout **PENDING / NOT YET MEASURED** (12-cluster live holdout **FALSIFIED**, `e < 20`). |",
         "| **3-Layer Anti-Brick Shield (`v3.9.5+`)** | Pure-stdlib Bucket-A hook law, `python -I -S -B` hook isolation canary (`fractalpus/hook_isolation_canary.py`), atomic A/B plugin staging with auto-rollback, and out-of-band watchdog (`fractalpus/autopilot/daemon_supervisor.py`). |",
         "| **Living MCP Server & Day-0 Awakening (`v3.9.3–v3.9.8`)** | Zero-dep local MCP (`roots/list` workspace auto-resolution, unified Octopus tool surface), `<3s` `init --auto` stack profiling, C5 Arrival Tablets, and universal `.ops/capability_ledger.jsonl` telemetry. |",
         "| **Dual-Engine Cross-Harness Verification & Compounding RSI** | Opt-in cross-harness peer review (`codex` / `gpt-6.3-astra`), Rev-43 Push-First Comms v2 (`@role`/`#topic`, zero `bus watch` polling), Sharded Multi-LLM CoS Pool (`fractalpus ship-sharded`), and Honesty-Ladder receipts (including our Blind 3-Mind Self-Audit & active Rev-57/58 Real-RSI evaluator cure). |",
@@ -1655,10 +1667,12 @@ def _render_readme_live_metrics(facts: dict[str, Any]) -> str:
         f"| **Core Python Modules** | `{py_mods}` | `fractalpus/**/*.py` |",
         f"| **Native Blood Crates** | `{blood_crate_count}` | `fractalpus-native/*/package.blood` |",
         f"| **Registered Organ Probes** | `{organs_count}` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |",
-        f"| **Model Defaults (Rev 40)** | L0 `{m_l0}` · L1 `{m_l1}` · L2 `{m_l2}` · L3 `{m_l3}` · Worker `{m_worker}` | `fractalpus.config.json` (`models`) |",
+        f"| **Model Defaults (`fractalpus.config.json`)** | L0 `{m_l0}` · L1 `{m_l1}` · L2 `{m_l2}` · L3 `{m_l3}` · Worker `{m_worker}` | `fractalpus.config.json` (`models`) |",
         f"| **Shift Budgets (Turns)** | L0 `{l0_y}/{l0_r}` · L1–L3 `{sub_y}/{sub_r}` | `fractalpus.config.json` (`shift_budgets`) |",
         f"| **Gear & Auto-Transmission** | `{gear_default}` (`auto_transmission: {auto_tx}`) | `fractalpus.config.json` (`gear_state`) |",
         f"| **Topology & Sniper Fast Path** | `#unlimited` (`null` caps) · `sniper_max_files: {sniper_max_files}` | `fractalpus.config.json` (`topology`) |",
+        "| **Native Hook Latency (`<5ms` target)** | `PENDING / NOT YET MEASURED` | `docs/FOOM_RECEIPT.md` |",
+        "| **`#368` Holdout Status** | 24-cluster: `PENDING / NOT YET MEASURED` · 12-cluster live: `FALSIFIED` (`e < 20`) | `docs/FOOM_RECEIPT.md` |",
     ]
     core_roles = sorted(
         {str(r).strip() for r in (facts.get("core_roles") or []) if isinstance(r, str) and r.strip()}
@@ -1935,7 +1949,11 @@ def _make_mismatch(
     }
 
 
-def _load_truth_patterns(manifest: dict[str, Any]) -> list[tuple[str, re.Pattern[str], str]]:
+def _load_truth_patterns(
+    manifest: dict[str, Any],
+    *,
+    include_scoped: bool = True,
+) -> list[tuple[str, re.Pattern[str], str]]:
     specs: list[tuple[str, re.Pattern[str], str]] = []
     truth = manifest.get("truth_invariants")
     raw_phrases = truth.get("forbidden_phrases") if isinstance(truth, dict) else None
@@ -1950,20 +1968,32 @@ def _load_truth_patterns(manifest: dict[str, Any]) -> list[tuple[str, re.Pattern
                 specs.append((rule_id, re.compile(pattern), reason))
     if not specs:
         for rule_id, pat_str, reason in _DEFAULT_TRUTH_FORBIDDEN_RE_SPECS:
+            if not include_scoped and rule_id in _SCOPED_TRUTH_FORBIDDEN_DOCS:
+                continue
             specs.append((rule_id, re.compile(pat_str), reason))
+    elif include_scoped:
+        existing_ids = {rid for rid, _p, _r in specs}
+        for rule_id, pat_str, reason in _DEFAULT_TRUTH_FORBIDDEN_RE_SPECS:
+            if rule_id in _SCOPED_TRUTH_FORBIDDEN_DOCS and rule_id not in existing_ids:
+                specs.append((rule_id, re.compile(pat_str), reason))
     return specs
 
 
 def load_truth_invariant_patterns(
     repo_root: Path | None = None,
 ) -> list[tuple[str, re.Pattern[str], str]]:
-    """Load compiled truth-invariant forbidden-phrase patterns from the manifest SSOT."""
+    """Load compiled global truth-invariant forbidden-phrase patterns from the manifest SSOT.
+
+    Doc-scoped rules (such as ``no_zero_rust``) are omitted here so callers
+    that lack per-file scoping metadata (e.g. ``check_release_parity``) do not
+    apply them globally outside their declared target docs.
+    """
     root = Path(repo_root).resolve() if repo_root is not None else _default_repo_root()
     try:
         manifest = load_manifest(root)
     except Exception:
         manifest = {}
-    return _load_truth_patterns(manifest)
+    return _load_truth_patterns(manifest, include_scoped=False)
 
 
 _LLMS_DYNAMIC_SYNC_SPECS: tuple[tuple[str, re.Pattern[str], str], ...] = (
@@ -2513,6 +2543,9 @@ def _check_doc_content(
 
     # 5. truth_invariants.forbidden_phrases
     for rule_id, pat, reason in truth_patterns:
+        scoped_docs = _SCOPED_TRUTH_FORBIDDEN_DOCS.get(rule_id)
+        if scoped_docs is not None and rel_path not in scoped_docs:
+            continue
         for m in pat.finditer(norm):
             line = _line_number_at(norm, m.start())
             mismatches.append(

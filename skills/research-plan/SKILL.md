@@ -40,7 +40,7 @@ Preflight via Living CLI: `fractalpus status`, `fractalpus doctor --fix`, `fract
 | Role | Artifact | Output |
 | :--- | :--- | :--- |
 | `@researcher` | `research.md` | Full-text primary-source findings, Prior-Art Pyramid, `file:line`, bi-temporal graveyard/scar recall (`valid_from`, `invalid_at`, `superseded_by`), tests, and live Ghost Hands Web RAG capsules. |
-| `@architect` | `plan.md` | `architect cones`-verified disjoint ownership matrix, frozen schemas/CLI/hooks, stigmergic speculation (`k <= 3`), executable live oracles, rollback plan. |
+| `@architect` | `plan.md` | `architect cones`-verified disjoint ownership matrix, frozen schemas/CLI/hooks, stigmergic speculation (`planning.speculative_fork_k`; `null` = unbounded / backpressure-governed), executable live oracles, rollback plan. |
 | `@skeptic` | `skeptic.md` | `E+ A- C+ N- O+` ColMAD dual-check red-team (anti-sycophancy): premise breaks, sandbag/proxy traps, P0/P1 vs P2/P3. |
 | `@chief-of-staff` | `issues_spec.md` | `gh issue view`, `fractalpus board board`, worktree/ops-dir layout, Epic/Sub-Issue graph. |
 
@@ -59,8 +59,8 @@ Always use isolated `persistent_profile` / isolated desktops (never attach to th
 
 ### Founder Branch 2 Threshold (`fractalpus/planner_council/contract.py`)
 `requires_plan_contract(touched_paths, planned_globs, is_multi_lane, touches_architecture)` enforces a deterministic 2-tier boundary:
-- **Fast-Path (No Contract Required):** `<= 5` cumulative files inside an existing single module (no new package/organ, not multi-lane, not architectural).
-- **Contract-Gated (Sealed `PlanContractV1` Mandatory):** `> 5` cumulative files across parallel children (tracked atomically in `.ops/plan_contracts/scope_<work_id>.json` to prevent scope-laundering), **OR** any new package/organ under `fractalpus/` or `fractalpus-native/`, **OR** any multi-lane wave, **OR** any edit touching `hooks/`, `bus/`, `autopilot/`, or `ci.yml`.
+- **Fast-Path (No Contract Required):** `<= topology.sniper_max_files` (`20`, from `fractalpus.config.json`) cumulative files inside an existing single module (no new package/organ, not multi-lane, not architectural).
+- **Contract-Gated (Sealed `PlanContractV1` Mandatory):** `> topology.sniper_max_files` (`20`, from `fractalpus.config.json`) cumulative files across parallel children (tracked atomically in `.ops/plan_contracts/scope_<work_id>.json` to prevent scope-laundering), **OR** any new package/organ under `fractalpus/` or `fractalpus-native/`, **OR** any multi-lane wave, **OR** any edit touching control-plane/architectural paths (`hooks/`, `bus/`, `autopilot/`, `fractalpus-native/hooks/`, or CI workflows).
 
 ### AmbitionMaxxing Planner Council (`fractalpus/planner_council/council.py`)
 Before sealing a contract for gated work, run the multi-mind council (`fractalpus plan-council seal`):
@@ -90,6 +90,6 @@ fractalpus plan-council status
 
 ## 4. Phase 2 — Disjoint Build, Dual-Engine & Adversarial Verify
 1. Launch L2 -> Mode A L3 against frozen `plan.md`; optionally pair isolated disjoint worktrees via `fractalpus astra-pool run --manifest <astra_manifest.json>` (1-pass-per-PR cap for cross-family audits; see `/peer-reviewer` and `/astra-sniper`). Rotate shifts via `fractalpus bus rebind --manifest <m> --parent-cid <cid>`.
-2. Speculate `k <= 3` only with executable live oracle tests; prune losing forks and run `fractalpus bus retire --conversation-id <cid> --archive`.
+2. Speculate (`planning.speculative_fork_k`; `null` = unbounded / backpressure-governed) only with executable live oracle tests; prune losing forks and run `fractalpus bus retire --conversation-id <cid> --archive`.
 3. `@integrator` merges disjoint branches once (`git diff --name-only`).
 4. `@verifier` + `@skeptic` flip verdicts only on real exit codes, repros, `file:line`, `fractalpus deliverable-qa verify`, `fractalpus perturbation audit`, `python -B -m fractalpus.anti_sandbag_auditor --repo . --strict`, or live `fractalpus hands` E2E receipts (never bypassing Tier-B gates or `.ops/cul_kill_switch`); tag `MAST-SPEC`/`MAST-ALIGN`/`MAST-VERIFY` for `/rsi-loop`.

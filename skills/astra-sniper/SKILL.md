@@ -42,7 +42,7 @@ Auto-discovers `codex` on `PATH`/standard dirs, preserves rollout persistence, a
 ```bash
 python -X utf8 "<PLUGIN_ROOT>/scripts/invoke_astra_portable.py" \
   --mode audit --effort auto --pass-index 1 --cwd "<repo_root>" \
-  --prompt "Apply an E+ A- C+ N- O+ functional review to git diff main...HEAD: verify correctness, concurrency/state transitions, Bucket-A safety rails, SS-09..SS-11 3-outcome perturbation compliance, anti-sandbagging (flag shadow defaults, invented caps, proxy substitution), and real E2E behavioral verification (flag TDD_THEATER, mock-tautologies, and cement tests). Report PASS/FAIL, exact file:line, and smallest fix (<= 60 lines)." \
+  --prompt "Apply an E+ A- C+ N- O+ functional review to git diff main...HEAD: verify correctness, concurrency/state transitions, Bucket-A safety rails, SS-09..SS-11 3-outcome perturbation compliance, anti-sandbagging (flag shadow defaults, invented caps, proxy substitution), and real E2E behavioral verification (flag TDD_THEATER, mock-tautologies, and cement tests). Report PASS/FAIL, exact file:line, and smallest fix." \
   --output "<ops_runtime_dir>/sniper_audit.md" \
   --meta-json "<ops_runtime_dir>/sniper_audit.meta.json"
 ```

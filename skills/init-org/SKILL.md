@@ -8,9 +8,9 @@ description: >-
 
 # `/init-org` — Zero-Touch Day-0 Awakening & Layer-2 Cartridge Bootstrap
 
-Awaken any writable repository in `<3s` with spotless `git status`, full 4-System Yin-Yang cross-wiring, Rev-80 Helium-First Lean Gearing, and default-ON Ghost Hands privacy rails — without duplicating plugin prose (`pcp/base.md`, `rules/AGENTS.md` stay canonical).
+Awaken any writable repository in `<3s` with spotless `git status`, full 4-System Yin-Yang cross-wiring, lean `models.*` / `gears.*` routing, and default-ON Ghost Hands privacy rails — without duplicating plugin prose (`pcp/base.md`, `rules/AGENTS.md` stay canonical).
 
-## Zero-Touch Day-0 Awakening (`<3s`, Spotless `git status` — Rev 82 Autonomic Brain, Zero Babysitting)
+## Zero-Touch Day-0 Awakening (`<3s`, Spotless `git status` — Autonomic Brain)
 Day-0 Awakening wires Fractalpus's **Autonomic Brain** defaults (`adaptive_routing.mode: "active"`, `gear_state.auto_transmission: true`, `autopilot.enabled: true`, Push-First Comms v2, self-triggering `$0` SmartScripts, and proactive brownfield detection) so the user never has to babysit or manually pilot Fractalpus:
 ```bash
 fractalpus init --auto                                    # <3s stack-aware bootstrap via `fractalpus stack-profile`
@@ -18,9 +18,9 @@ python -B -m fractalpus.octopus_bootstrap.day0 --repo . --json
 fractalpus playbook sync --json                           # generates/syncs `.ops/CAPABILITY_PLAYBOOK.md`
 fractalpus config                                         # inspect/update unified config
 fractalpus preset balanced
-fractalpus models set --l0 gemini-4-neon-xhigh --l1 gemini-helium-high --l2 gemini-helium-medium --l3 gemini-helium-medium --l3-subagent gemini-helium-low --worker gemini-helium-low
+fractalpus models set --l0 <model> --l1 <model> --l2 <model> --l3 <model> --l3-subagent <model> --worker <model>
 ```
-**Flagship Defaults (`fractalpus.config.json`, Rev 80 Helium-First Lean `cruise`):** `L0=gemini-4-neon-xhigh` (`Gemini Neon (XHigh)` / `Orchestrator (Neon)`), `L1=gemini-helium-high`, `L2=gemini-helium-medium`, `L3=gemini-helium-medium`, `l3_subagent/worker/subagent=gemini-helium-low`, `#unlimited` parallelism (`null` across all tiers). **Banned:** `flash_lite, flash-lite, claude, anthropic, opus, sonnet, haiku, hydrogen`. `peer_sniper_enabled: false` (strictly opt-in with 1-pass cap).
+**Flagship Defaults (`fractalpus.config.json` SSOT):** Resolve active tiers from `models.*`, `gears.*`, `topology.*` (`#unlimited` `null` default across all tiers), and `banned_models`. `peer_sniper_enabled: false` (strictly opt-in with 1-pass cap).
 
 What Day-0 Awakening (`awaken_repo_day0`) automatically executes in `<3s`:
 1. **Clean `git status` BEFORE writing anything:** Calls `ensure_ops_git_excluded()` to append `.ops/` and capture patterns to `.git/info/exclude` so working trees stay 100% clean even in downstream repos where `.gitignore` is untouched.
@@ -33,19 +33,9 @@ Whenever dropped into a **brownfield repo** (existing code, git history, or prio
 1. **Surface `/recover-intent`:** Recover the human's original intent via brownfield prompt archaeology, generate a **public/private-airlocked sanitized blueprint** (zero raw personal prompts or secrets), verify gaps against live code, and pipe approved work into `fractalpus gh-portal plan`.
 2. **Surface `/exorcise` (`fractalpus exorcise`):** Separate real engineering invariants from AI-invented dogma, laundered hedges, or shrunk scope, compost cruft losslessly, and launch strictly disjoint rescue lanes (`fractalpus architect cones`).
 
-## Rev-80 Helium-First Lean Gearing & Zero-Carbon Shipped Defaults
-Model tiers are configured in one place (`.ops/fractalpus.json` overriding `fractalpus.config.json`). **Zero Carbon models** are shipped or recommended anywhere in default routing (`cruise` default):
-
-| Tier | Default Model (`cruise`) | Dynamic Gear Range (`eco`..`overdrive`) | Role |
-| :--- | :--- | :--- | :--- |
-| **L0** | **`gemini-4-neon-xhigh`** | `gemini-4-neon-xhigh` (**0 Carbon**) | Executive strategy, ground truth, cross-shift coordination |
-| **L1** | **`gemini-helium-high`** | `gemini-helium-medium`..`gemini-4-neon-high` | Domain coordinator (`chief_of_staff` ops + L2 dispatch) |
-| **L2** | **`gemini-helium-medium`** | `gemini-helium-low`..`gemini-4-neon-low` (ceiling `gemini-4-neon-medium`) | Scoped feature coordinator (Mode A L3 dispatch) |
-| **L3** | **`gemini-helium-medium`** | `gemini-helium-low`..`gemini-helium-medium` (ceiling `gemini-4-neon-low`) | Deepest coordinator spawning native `/swarm` workers |
-| **L4 / Workers / Subagents** | **`gemini-helium-low`** | `gemini-helium-low`..`gemini-helium-medium` | Disjoint leaf authors, investigators, verifiers |
-
-- **Banned Models (Universal):** `flash_lite, flash-lite, claude, anthropic, opus, sonnet, haiku, hydrogen`. `peer_sniper_enabled: false` (strictly opt-in with 1-pass cap).
-- **`<400K` 4-Tier Shift Rotation:** `shift_budgets` triggers lossless rotation well below context degradation (`red_context_pct: 0.36` of `1.0M` = `360K < 400K`, `pcp_rotation_compactions: 1`) across `L0 -> L1 -> L2 -> Mode A L3 -> Native /swarm` (`fractalpus bus launch-one` + `retire --archive`).
+## Model Tiering, Gearing & Shift Rotation (`fractalpus.config.json` SSOT)
+Model tiers, gear ranges, and banned models are configured in one place (`.ops/fractalpus.json` overriding `fractalpus.config.json` under `models.*`, `gears.*`, `topology.*`, `shift_budgets.*`, and `banned_models`):
+- **Shift Rotation:** `shift_budgets.*` triggers lossless rotation across `L0 -> L1 -> L2 -> Mode A L3 -> Native /swarm` (`fractalpus bus launch-one` + `retire --archive`).
 - **Uncapped Embedded S2 & Active S1:** OpenRouter `deepseek/deepseek-v4.1-flash-1214:floor` (`provider.sort="price"`, **ZERO `max_tokens`**, **ZERO `effort="none"`**, **ZERO `$1`/`$25` USD caps**) + hosted `jev-1.16.0` (`https://api.typesafe.ai`, `adaptive_routing.mode: "active"`, `gear_state.auto_transmission: true`, never `shadow_mode=True`).
 
 ## Polyglot & Interactive `#unlimited` Parallelism Onboarding
@@ -131,8 +121,8 @@ fractalpus keys status   # boolean/source check only; never prints key bytes
 
 ## Manual Cartridge Checklist & Live Verification
 Never silently delete existing `AGENTS.md` safety rules; migrate and verify coverage first.
-1. **`<repo>/AGENTS.md` (`<= 4.5 KB`):** Cross-harness kernel pointing to `pcp/base.md`, `rules/AGENTS.md`, and `.ops/fractalpus.json`.
+1. **`<repo>/AGENTS.md`:** Cross-harness kernel pointing to `pcp/base.md`, `rules/AGENTS.md`, and `.ops/fractalpus.json`.
 2. **`<repo>/.ops/fractalpus.json`:** Minimal overlay (`models`, `banned_models`, `topology` with `sniper_max_files: 20`, `l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`, `ghost_hands`, `shift_budgets`, `safety_rails`). Push-First Comms v2 (`send_message` / `fractalpus bus send`, zero polling loops, singleton `fractalpus autopilot`).
-3. **`.ops/MISSION.json`, `.ops/CURRENT.md` (`<= 80` lines), `.ops/pcp/project.md` (`<= 1.5 KB`), `.ops/CAPABILITY_PLAYBOOK.md`, `.gitignore`, `.ops/.gitignore`.**
+3. **`.ops/MISSION.json`, `.ops/CURRENT.md`, `.ops/pcp/project.md`, `.ops/CAPABILITY_PLAYBOOK.md`, `.gitignore`, `.ops/.gitignore`.**
 4. **`.codex/` bridge:** Copy `templates/codex_run_hook.py` -> `.codex/run_hook.py` and `templates/codex_hooks.json` -> `.codex/hooks.json` (UTF-8 no BOM; zero hardcoded usernames).
 5. **Verify Live:** Run `fractalpus status`, `fractalpus doctor --fix`, `fractalpus capabilities --verify-live`, and `fractalpus playbook status --json`. Confirm zero leaked secrets/local paths, clean `git status`, `.gitignore`/`.git/info/exclude` capture protection, and open a feature-branch PR.

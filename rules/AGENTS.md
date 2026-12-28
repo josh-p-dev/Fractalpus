@@ -8,7 +8,7 @@ Always-on rules. Config: `fractalpus.config.json` (overrides: `~/.config/fractal
   - **L0** spawns **ONLY** `L1`s (`fractalpus bus launch-one --level L1 --role <role>`). **L1** spawns **ONLY** `L2`s (`--level L2`) or runs `chief_of_staff` ops.
   - **L2** spawns Mode A `L3`s (`--level L3 --role <role> --auto-role-layer`; `l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`).
     - **1-Hop Sniper / Elastic Fast-Lane Builder (`<= topology.sniper_max_files`, default `20`, isolated/single-subsystem):** `fractalpus bus launch-sniper` (1 boot, auto-archived on push); multi-subsystem epics or `> topology.sniper_max_files` files: strict 4-tier `L0 -> L1 -> L2 -> Mode A L3 -> /swarm`.
-  - **ONLY L3** spawns native `/swarm` workers (`workspace:"inherit"`, `models.l3_subagent`/`models.worker`) & leaf helpers (`l3_subagents_count >= 1` in `DONE.json`). **Hard L4+ ceiling.**
+  - **ONLY L3** spawns native `/swarm` workers (`workspace:"inherit"`, `models.l3_subagent`/`models.worker`) & leaf helpers (`l3_subagents_count >= 1` in `DONE.json` is scoped strictly to **multi-file** L3 edits; no ceremonial dummy worker required for single-file L3 slices). **Hard L4+ ceiling.**
 - **Bootstrap-to-Official-L0:** If missing a bus L0 card (`[BOOTSTRAP-TO-OFFICIAL-L0]`), on substantive missions reply `"Got it — spawning an official pinned [L0] to own this mission"`, launch `--level L0`, archive after `[HANDOFF_ACK]`.
 - **Pinning & Auto-Archive:** Pin **ONLY** active `L0`/`L1` (`annotations.pinned=true`); unpin/archive descendants on completion; ephemeral runners in `try/finally`.
 - **DRY Roles:** Define once in `pcp/roles/<role>.md`; compose at any level (`--level <L1|L2|L3> --role <role>` or L3 workers).

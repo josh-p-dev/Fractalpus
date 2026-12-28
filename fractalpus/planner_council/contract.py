@@ -20,7 +20,7 @@ from typing import Any
 
 SCHEMA_VERSION = "PlanContractV1"
 DEFAULT_CONTRACTS_REL_DIR = ".ops/plan_contracts"
-FAST_PATH_MAX_CUMULATIVE_FILES = 5
+FAST_PATH_MAX_CUMULATIVE_FILES = 20
 
 ARCHITECTURAL_PREFIXES: tuple[str, ...] = (
     "hooks/",
@@ -29,6 +29,7 @@ ARCHITECTURAL_PREFIXES: tuple[str, ...] = (
     "fractalpus/bus/",
     "fractalpus/autopilot/",
     "fractalpus/hooks/",
+    "fractalpus-native/hooks/",
 )
 ARCHITECTURAL_PATHS: frozenset[str] = frozenset(
     {
@@ -334,6 +335,33 @@ def is_new_package_or_organ(rel_path: str, repo_root: str | Path | None = None) 
     return False
 
 
+def resolve_fast_path_max_files(
+    repo_root: str | Path | None = None,
+    *,
+    default: int = FAST_PATH_MAX_CUMULATIVE_FILES,
+) -> int:
+    """Resolve ``topology.sniper_max_files`` from config + ``.ops`` overlay (pure stdlib)."""
+    root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[2]
+    resolved = default
+    for rel in ("fractalpus.config.json", ".ops/fractalpus.json"):
+        cfg_path = root / rel
+        if not cfg_path.is_file():
+            continue
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, Mapping):
+            continue
+        topology = data.get("topology")
+        if not isinstance(topology, Mapping):
+            continue
+        val = topology.get("sniper_max_files")
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            resolved = val
+    return resolved
+
+
 def requires_plan_contract(
     touched_paths: Sequence[str],
     planned_globs: Sequence[str] = (),
@@ -341,14 +369,23 @@ def requires_plan_contract(
     is_multi_lane: bool = False,
     touches_architecture: bool = False,
     repo_root: str | Path | None = None,
+    max_fast_path_files: int | None = None,
 ) -> bool:
     """Founder Branch 2 threshold determining whether a sealed PlanContractV1 is mandatory.
 
-    Returns False (fast-path) only when <=5 cumulative files inside existing single
-    module with no new package/organ, not multi-lane, and not architectural.
+    Returns False (fast-path) only when cumulative files stay within the resolved
+    ``topology.sniper_max_files`` threshold (via ``resolve_fast_path_max_files``)
+    inside an existing single module with no new package/organ, not multi-lane,
+    and not architectural.
     """
     if is_multi_lane or touches_architecture:
         return True
+
+    threshold = (
+        max_fast_path_files
+        if max_fast_path_files is not None
+        else resolve_fast_path_max_files(repo_root)
+    )
 
     unique_paths: set[str] = set()
     modules: set[str] = set()
@@ -375,7 +412,7 @@ def requires_plan_contract(
 
     if len(modules) > 1:
         return True
-    return len(unique_paths) > FAST_PATH_MAX_CUMULATIVE_FILES
+    return len(unique_paths) > threshold
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -861,6 +898,7 @@ def record_and_check_scope_touch(
     repo: str | None = None,
     current_base_sha: str | None = None,
     now_utc: datetime | str | None = None,
+    max_fast_path_files: int | None = None,
 ) -> ScopeTouchResult:
     """Atomically record cumulative touched paths under lock and enforce PlanContractV1."""
     root = Path(repo_root)
@@ -920,6 +958,7 @@ def record_and_check_scope_touch(
             is_multi_lane=is_multi_lane,
             touches_architecture=touches_architecture,
             repo_root=root,
+            max_fast_path_files=max_fast_path_files,
         )
         if not needs_contract:
             return ScopeTouchResult(
@@ -976,6 +1015,7 @@ __all__ = [
     "record_and_check_scope_touch",
     "requires_cross_family_redteam",
     "requires_plan_contract",
+    "resolve_fast_path_max_files",
     "seal_plan_contract",
     "validate_plan_contract_dict",
     "verify_plan_contract",

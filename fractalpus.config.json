@@ -174,7 +174,8 @@
     "enabled": true,
     "auto_research_before_plan": true,
     "require_issue_plan": false,
-    "default_max_l2_per_l1": null
+    "default_max_l2_per_l1": null,
+    "speculative_fork_k": null
   },
   "routing": {
     "mode": "balanced",

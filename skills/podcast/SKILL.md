@@ -28,7 +28,7 @@ Compose Fractalpus's handwritten specialist roles before writing a single word o
 - **Overrides:** Honors `FRACTALPUS_KOKORO_PYTHON`, active virtualenvs, Conda/Miniforge/Mamba envs, `uv`/`pipx` tools, and `pyenv`. Govern `--workers` by real VRAM/RAM headroom, never arbitrary caps.
 
 ## End-to-End Autonomic Workflow (`fractalpus podcast` + `deliverable-qa` — Rev 82 Zero Babysitting)
-`fractalpus podcast produce` wires the full autonomic showrunner loop — auto-discovering the strongest CUDA/Apple Silicon Kokoro runtime, auto-chunking cues & checkpoint-resuming chapters, auto-running `ProseSlopAuditor` targeted repair + full-episode chunked hosted `jev-1.16.0` grounding + EBU R128 mastering + fail-closed verification — so only verified, Founder-ready episodes surface for L0 personal readback:
+`fractalpus podcast produce` wires the full autonomic showrunner loop — auto-discovering the strongest CUDA/Apple Silicon Kokoro runtime, auto-chunking cues & checkpoint-resuming chapters, auto-running `ProseSlopAuditor` targeted repair + full-episode chunked hosted `jev-1.16.0` grounding + EBU R128 mastering + fail-closed verification — so only verified, Founder-ready episodes surface with a signed `DeliverableQAReceiptV1`:
 
 ```bash
 # 1. Deep-probe GPU / Apple Silicon Kokoro runtime + ffmpeg/ffprobe
@@ -61,9 +61,9 @@ fractalpus deliverable-qa verify \
 fractalpus deliverable-qa verify-receipt --receipt out/ep01/deliverable_qa_receipt.json --json
 ```
 
-## Mandatory Pre-Delivery Gate: `DeliverableQAReceiptV1` + L0 Personal Readback
+## Mandatory Pre-Delivery Gate: `DeliverableQAReceiptV1` + Independent `taste_critic` Readback
 An episode is **NOT ready for human delivery** until ALL FOUR gates pass:
 1. **`podcast verify` PASS:** `actual_duration_seconds >= min_minutes * 60.0`, `missing_segments == 0`, `silent_chapters == 0`, `leaked_speaker_prefixes == 0`, both distinct voices verified, non-empty mastered `podcast.mp3`/`podcast.wav`.
 2. **`audit-slop --strict-zero` PASS:** Zero sycophancy, zero contrast crutches, zero leaked paths/secrets/PR-minutiae.
 3. **`DeliverableQAGate` PASS:** Signed `DeliverableQAReceiptV1` verified via `deliverable-qa verify-receipt` (full-episode chunked hosted `jev-1.16.0` grounding + zero canned blueprints + valid SHA-256 readback attestation).
-4. **L0 / `taste_critic` Personal Readback:** Before presenting to the Founder, L0 (or independent `taste_critic`) personally reads the full `script.md`, verifies its SHA-256 matches `content_sha256`, confirms zero fabricated timelines/stats, and spot-checks the mastered audio.
+4. **Independent `taste_critic` Readback:** Before presenting to the Founder, independent `taste_critic` reads the full `script.md`, verifies its SHA-256 matches `content_sha256`, confirms zero fabricated timelines/stats, and spot-checks the mastered audio. L0 checks only the signed `DeliverableQAReceiptV1`.

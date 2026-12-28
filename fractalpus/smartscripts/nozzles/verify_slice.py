@@ -1,7 +1,8 @@
 """Gen-3 cellular nozzle: ``depot://verify/slice``.
 
-Runs diff-scoped ``pytest``, ``ruff``, and ``anti_theater_guard`` in parallel
-and emits an HMAC-SHA256 signed ``do.receipt.v1`` receipt.
+Runs diff-scoped ``pytest``, ``ruff``, ``anti_theater_guard``, and
+``public_hygiene`` in parallel and emits an HMAC-SHA256 signed
+``do.receipt.v1`` receipt.
 """
 
 from __future__ import annotations
@@ -24,8 +25,8 @@ from typing import Any
 NOZZLE_ID = "depot://verify/slice"
 NOZZLE_CLI_NAME = "verify-slice"
 NOZZLE_SUMMARY = (
-    "Run diff-scoped pytest, ruff, and anti_theater_guard in parallel "
-    "with HMAC-signed do.receipt.v1 output."
+    "Run diff-scoped pytest, ruff, anti_theater_guard, and public_hygiene "
+    "in parallel with HMAC-signed do.receipt.v1 output."
 )
 
 _FALLBACK_HMAC_KEY = "fractalpus-constitution-local-hmac-key"
@@ -348,18 +349,24 @@ def _run_anti_theater_gate(
 ) -> dict[str, Any]:
     if skip:
         return {"exit_code": 0, "elapsed_ms": 0.0, "status": "skipped", "failing_lines": []}
+    changed_py = [f for f in changed_files if f.endswith(".py")]
+    if not changed_py:
+        return {"exit_code": 0, "elapsed_ms": 0.0, "status": "skipped_no_py", "failing_lines": []}
     guard_script = _locate_guard_script(root)
     if guard_script is None:
         return {"exit_code": 0, "elapsed_ms": 0.0, "status": "skipped_no_guard", "failing_lines": []}
 
     cmd = [
         sys.executable,
+        "-B",
         str(guard_script),
         "--repo-root",
         str(root),
         "--format",
         "json",
         "--skip-organ-wiring",
+        "--files",
+        *changed_py,
     ]
     if base_ref:
         cmd.extend(["--diff-base", base_ref])
@@ -428,6 +435,100 @@ def _run_anti_theater_gate(
     return {"exit_code": 0, "elapsed_ms": elapsed_ms, "status": "ok", "failing_lines": []}
 
 
+def _locate_hygiene_script(root: Path) -> Path | None:
+    candidate = root / "scripts" / "check_public_hygiene.py"
+    if candidate.is_file():
+        return candidate
+    fallback = Path(__file__).resolve().parents[3] / "scripts" / "check_public_hygiene.py"
+    if fallback.is_file():
+        return fallback
+    return None
+
+
+def _run_public_hygiene_gate(
+    root: Path,
+    changed_files: Sequence[str],
+    *,
+    skip: bool,
+) -> dict[str, Any]:
+    if skip:
+        return {"exit_code": 0, "elapsed_ms": 0.0, "status": "skipped", "failing_lines": []}
+    if not changed_files:
+        return {"exit_code": 0, "elapsed_ms": 0.0, "status": "skipped_no_files", "failing_lines": []}
+    hygiene_script = _locate_hygiene_script(root)
+    if hygiene_script is None:
+        return {"exit_code": 0, "elapsed_ms": 0.0, "status": "skipped_no_script", "failing_lines": []}
+
+    cmd = [
+        sys.executable,
+        "-B",
+        str(hygiene_script),
+        "--repo",
+        str(root),
+        "--json",
+        "--files",
+        *changed_files,
+    ]
+    rc, stdout, stderr, elapsed_ms = _run_cmd(cmd, cwd=root)
+
+    try:
+        report = json.loads(stdout) if stdout.strip() else {}
+    except json.JSONDecodeError:
+        if rc != 0:
+            return {
+                "exit_code": rc,
+                "elapsed_ms": elapsed_ms,
+                "status": "error",
+                "failing_lines": _distill_generic_lines(stdout, stderr),
+            }
+        return {
+            "exit_code": 2,
+            "elapsed_ms": elapsed_ms,
+            "status": "error",
+            "failing_lines": ["check_public_hygiene returned invalid JSON"],
+        }
+
+    if not isinstance(report, Mapping):
+        return {
+            "exit_code": 2,
+            "elapsed_ms": elapsed_ms,
+            "status": "error",
+            "failing_lines": ["check_public_hygiene JSON root was not an object"],
+        }
+
+    failing_lines: list[str] = []
+    for finding in report.get("findings") or []:
+        if not isinstance(finding, Mapping):
+            continue
+        if finding.get("severity") == "warning":
+            continue
+        raw_path = str(finding.get("path", "")).strip()
+        path = _normalize_rel_path(raw_path, root) or raw_path
+        line_no = finding.get("line") if finding.get("line") is not None else 0
+        kind = finding.get("kind", "hygiene")
+        rule = finding.get("rule", "finding")
+        msg = str(finding.get("message", "")).strip()
+        failing_lines.append(f"{path}:{line_no}: [{kind}:{rule}] {msg}"[:240])
+        if len(failing_lines) >= _FAIL_LINE_LIMIT:
+            break
+
+    if failing_lines:
+        return {
+            "exit_code": 1,
+            "elapsed_ms": elapsed_ms,
+            "status": "failed",
+            "failing_lines": failing_lines,
+        }
+    if rc != 0:
+        return {
+            "exit_code": rc,
+            "elapsed_ms": elapsed_ms,
+            "status": "error",
+            "failing_lines": _distill_generic_lines("", stderr) or [f"check_public_hygiene exited {rc}"],
+        }
+    return {"exit_code": 0, "elapsed_ms": elapsed_ms, "status": "ok", "failing_lines": []}
+
+
 def run_verify_slice(
     repo_root: Path | str = ".",
     *,
@@ -436,9 +537,10 @@ def run_verify_slice(
     skip_pytest: bool = False,
     skip_ruff: bool = False,
     skip_anti_theater: bool = False,
+    skip_public_hygiene: bool = False,
     secret_key: str | None = None,
 ) -> dict[str, Any]:
-    """Run diff-scoped pytest, ruff, and anti_theater_guard in parallel."""
+    """Run diff-scoped pytest, ruff, anti_theater_guard, and public_hygiene in parallel."""
     t0 = time.perf_counter()
     root = Path(repo_root).resolve()
     changed_files = discover_changed_files(root, files=files, base_ref=base_ref)
@@ -454,10 +556,17 @@ def run_verify_slice(
             base_ref=base_ref,
             skip=skip_anti_theater,
         )
+        fut_hygiene = executor.submit(
+            _run_public_hygiene_gate,
+            root,
+            changed_files,
+            skip=skip_public_hygiene,
+        )
         checks = {
             "pytest": fut_pytest.result(),
             "ruff": fut_ruff.result(),
             "anti_theater": fut_guard.result(),
+            "public_hygiene": fut_hygiene.result(),
         }
 
     statuses = {check["status"] for check in checks.values()}
@@ -490,7 +599,7 @@ def _format_human_summary(receipt: Mapping[str, Any]) -> str:
         f"elapsed_ms={receipt['elapsed_ms']}"
     ]
     checks = receipt.get("checks") or {}
-    for name in ("pytest", "ruff", "anti_theater"):
+    for name in ("pytest", "ruff", "anti_theater", "public_hygiene"):
         check = checks.get(name) or {}
         lines.append(
             f"  - {name}: status={check.get('status')} "
@@ -511,6 +620,7 @@ def handle_cli(args: argparse.Namespace) -> int:
         skip_pytest=bool(args.skip_pytest),
         skip_ruff=bool(args.skip_ruff),
         skip_anti_theater=bool(args.skip_anti_theater),
+        skip_public_hygiene=bool(args.skip_public_hygiene),
     )
     if args.json:
         print(json.dumps(receipt, indent=2))
@@ -534,6 +644,7 @@ def register_subparser(subparsers: argparse._SubParsersAction[argparse.ArgumentP
     parser.add_argument("--skip-pytest", action="store_true", help="Skip the pytest gate.")
     parser.add_argument("--skip-ruff", action="store_true", help="Skip the ruff gate.")
     parser.add_argument("--skip-anti-theater", action="store_true", help="Skip the anti_theater_guard gate.")
+    parser.add_argument("--skip-public-hygiene", action="store_true", help="Skip the public_hygiene gate.")
     parser.add_argument("--json", action="store_true", help="Print the signed do.receipt.v1 JSON receipt.")
     parser.set_defaults(nozzle_handler=handle_cli)
     return parser

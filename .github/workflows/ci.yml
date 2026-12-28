@@ -81,6 +81,21 @@ jobs:
           else
             echo "changed_py=false" >> "$GITHUB_OUTPUT"
           fi
+          if [ -n "$(git diff --name-only "origin/${BASE_REF}...HEAD" -- 'fractalpus/commands/' 'scripts/' 'skills/' || true)" ]; then
+            echo "doc_sync_needed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "doc_sync_needed=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -n "$(git diff --name-only --diff-filter=ACMR "origin/${BASE_REF}...HEAD" -- 'fractalpus/commands/*.py' 'fractalpus/commands/**/*.py' || true)" ]; then
+            echo "commands_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "commands_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -n "$(git diff --name-only --diff-filter=ACMR "origin/${BASE_REF}...HEAD" -- 'tests/*.py' 'tests/**/*.py' || true)" ]; then
+            echo "changed_tests=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed_tests=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Run docs-only fast check (skip pip install & pytest)
         if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path == 'docs_only'
@@ -123,6 +138,65 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY" || true
           fi
           exit "$EXIT_CODE"
+
+      - name: Diff-scoped Public Hygiene Check
+        if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: python -B scripts/check_public_hygiene.py --git-diff "origin/${BASE_REF}...HEAD" --only-violations
+
+      - name: Diff-scoped Anti-Theater Guard on Changed Tests/Py
+        if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only' && (steps.scope.outputs.changed_py == 'true' || steps.scope.outputs.changed_tests == 'true')
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          CHANGED_PY="$(git diff --name-only --diff-filter=ACMR "origin/${BASE_REF}...HEAD" -- '*.py' || true)"
+          if [ -z "$CHANGED_PY" ]; then
+            echo "No changed .py files; skipping anti-theater guard."
+            exit 0
+          fi
+          # shellcheck disable=SC2086
+          PYTHONPATH="" python -B scripts/anti_theater_guard.py --files $CHANGED_PY --strict --skip-organ-wiring --format text
+
+      - name: Sterile fractalpus/commands/* Import Check
+        if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only' && steps.scope.outputs.commands_changed == 'true'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          CHANGED_CMDS="$(git diff --name-only --diff-filter=ACMR "origin/${BASE_REF}...HEAD" -- 'fractalpus/commands/' || true)"
+          if [ -z "$CHANGED_CMDS" ]; then
+            echo "No changed fractalpus/commands/*.py files; skipping sterile import check."
+            exit 0
+          fi
+          printf '%s\n' "$CHANGED_CMDS" | python -B -c '
+          import importlib, sys, warnings
+
+          class _BlockDepot:
+              def find_spec(self, fullname, path, target=None):
+                  if fullname == "smartscript_depot" or fullname.startswith("smartscript_depot."):
+                      raise ModuleNotFoundError(f"Blocked forbidden import: {fullname}", name=fullname)
+                  return None
+
+          sys.meta_path.insert(0, _BlockDepot())
+          warnings.simplefilter("error", RuntimeWarning)
+
+          files = [line.strip() for line in sys.stdin if line.strip().endswith(".py")]
+          for rel in files:
+              norm = rel.replace("\\", "/")
+              if not norm.startswith("fractalpus/commands/"):
+                  continue
+              mod = norm[:-3].replace("/", ".")
+              if mod.endswith(".__init__"):
+                  mod = mod[: -len(".__init__")]
+              importlib.import_module(mod)
+              print(f"OK: {mod}")
+          '
+
+      - name: Diff-scoped Living Docs Sync Check
+        if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only' && steps.scope.outputs.doc_sync_needed == 'true'
+        run: python -B scripts/sync_living_docs.py --check
 
       - name: Verify isolated hook decisions and imports (hooks/ changed)
         if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only' && steps.scope.outputs.hooks_changed == 'true'

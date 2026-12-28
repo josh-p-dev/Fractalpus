@@ -683,24 +683,64 @@ def scan_source(source: str, rel_path: str = "<memory>") -> list[dict[str, Any]]
     return findings
 
 
-def scan_repo(repo_root: Path) -> dict[str, Any]:
-    """Scan production dirs and ``tests/`` (cement-test rules) under ``repo_root``."""
+def _normalize_scoped_files(
+    repo_root: Path,
+    files: Sequence[str],
+) -> tuple[list[tuple[str, Path]], list[tuple[str, Path]]]:
+    """Normalize explicit file paths under ``repo_root`` and partition into (prod, test)."""
+    unique: dict[str, Path] = {}
+    for raw in files:
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            candidate = repo_root / candidate
+        try:
+            resolved = candidate.resolve()
+            rel = resolved.relative_to(repo_root)
+        except (OSError, ValueError):
+            continue
+        if not resolved.is_file() or resolved.suffix.lower() != ".py":
+            continue
+        rel_path = rel.as_posix()
+        unique[rel_path] = resolved
+
+    prod_entries: list[tuple[str, Path]] = []
+    test_entries: list[tuple[str, Path]] = []
+    for rel_path in sorted(unique):
+        resolved = unique[rel_path]
+        if _is_test_path(Path(rel_path)):
+            test_entries.append((rel_path, resolved))
+        else:
+            prod_entries.append((rel_path, resolved))
+    return prod_entries, test_entries
+
+
+def scan_repo(repo_root: Path, files: Sequence[str] | None = None) -> dict[str, Any]:
+    """Scan production dirs and ``tests/`` (cement-test rules) under ``repo_root``.
+
+    When ``files`` is provided (not ``None``), only those explicit ``.py`` paths
+    under ``repo_root`` are scanned without walking the repository.
+    """
     repo_root = repo_root.resolve()
-    files = _iter_target_files(repo_root)
-    test_files = _iter_test_files(repo_root)
+    scoped = files is not None
+    if scoped:
+        prod_entries, test_entries = _normalize_scoped_files(repo_root, files)
+    else:
+        target_files = _iter_target_files(repo_root)
+        test_files = _iter_test_files(repo_root)
+        prod_entries = [(path.relative_to(repo_root).as_posix(), path) for path in target_files]
+        test_entries = [(path.relative_to(repo_root).as_posix(), path) for path in test_files]
+
     findings: list[dict[str, Any]] = []
     parse_errors: list[dict[str, Any]] = []
 
-    for path in files:
-        rel_path = path.relative_to(repo_root).as_posix()
+    for rel_path, path in prod_entries:
         try:
             source = path.read_text(encoding="utf-8")
             findings.extend(scan_source(source, rel_path=rel_path))
         except (OSError, SyntaxError, UnicodeDecodeError) as exc:
             parse_errors.append({"file": rel_path, "error": str(exc)})
 
-    for path in test_files:
-        rel_path = path.relative_to(repo_root).as_posix()
+    for rel_path, path in test_entries:
         try:
             source = path.read_text(encoding="utf-8")
             findings.extend(scan_test_source(source, rel_path=rel_path))
@@ -709,8 +749,9 @@ def scan_repo(repo_root: Path) -> dict[str, Any]:
 
     return {
         "repo_root": str(repo_root),
-        "scanned_files": len(files),
-        "scanned_test_files": len(test_files),
+        "scoped": scoped,
+        "scanned_files": len(prod_entries),
+        "scanned_test_files": len(test_entries),
         "findings": findings,
         "finding_count": len(findings),
         "parse_errors": parse_errors,
@@ -874,6 +915,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Skip embedded Must-Be-Wired gate (used when caller runs check_organ_wiring.py directly).",
     )
+    parser.add_argument(
+        "--files",
+        nargs="*",
+        default=None,
+        help="Explicit list of file paths to AST-scan instead of walking the repository.",
+    )
     args = parser.parse_args(argv)
 
     tdd_report: dict[str, Any] | None = None
@@ -889,7 +936,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         tdd_report = scan_tdd_slop_guard(Path(args.repo_root), strict=args.strict)
 
-    report = scan_repo(Path(args.repo_root))
+    report = scan_repo(Path(args.repo_root), files=args.files)
     if args.diff_base:
         diff_report = scan_diff(Path(args.repo_root), args.diff_base)
         report["diff_base"] = args.diff_base

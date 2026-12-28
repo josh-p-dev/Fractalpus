@@ -19,6 +19,7 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -1879,22 +1880,96 @@ def scan_jev_honesty_text(rel_path: str, text: str) -> list[dict[str, Any]]:
     return findings
 
 
+def _normalize_scoped_path(root: Path, raw_path: str) -> str | None:
+    """Normalize a scoped path to a repo-relative POSIX string, or None if invalid/outside/missing."""
+    if not raw_path or not raw_path.strip():
+        return None
+    candidate = Path(raw_path)
+    try:
+        resolved = candidate.resolve() if candidate.is_absolute() else (root / raw_path).resolve()
+        rel = resolved.relative_to(root).as_posix()
+    except (OSError, ValueError):
+        return None
+    if rel == "." or not resolved.is_file():
+        return None
+    return rel
+
+
+def _resolve_git_diff_files(root: Path, git_diff: str) -> tuple[list[str], dict[str, Any] | None]:
+    """Run `git diff --name-only --diff-filter=ACMR <spec>` inside root; return (files, error_finding)."""
+    try:
+        proc = subprocess.run(
+            ["git", "diff", "--name-only", "--diff-filter=ACMR", git_diff],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [], {
+            "kind": "hygiene",
+            "rule": "git_diff_error",
+            "path": "<git-diff>",
+            "line": None,
+            "column": None,
+            "match": git_diff,
+            "message": f"git diff failed for {git_diff!r}: {exc}",
+        }
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip() or f"exit code {proc.returncode}"
+        return [], {
+            "kind": "hygiene",
+            "rule": "git_diff_error",
+            "path": "<git-diff>",
+            "line": None,
+            "column": None,
+            "match": git_diff,
+            "message": f"git diff failed for {git_diff!r} (exit {proc.returncode}): {detail}",
+        }
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()], None
+
+
 def scan_repo(
     repo_root: Path,
     *,
     strict: bool = False,
     downstream: bool | None = None,
+    files: Sequence[str] | None = None,
+    git_diff: str | None = None,
 ) -> dict[str, Any]:
     """Run tracked-file hygiene scanning, plus Fractalpus-self parity & doc-sync checks when applicable."""
     root = Path(repo_root).resolve()
     is_downstream = bool(downstream) if downstream is not None else (not _is_fractalpus_self_repo(root))
+    is_scoped = files is not None or git_diff is not None
     strict_doc_parity = _is_strict_doc_parity(strict)
     findings: list[dict[str, Any]] = []
     files_scanned = 0
     denylist_patterns = _load_private_denylist()
-    discovered_files = _discover_repo_files(root)
 
-    findings.extend(check_media_privacy_gate(root, discovered_files, downstream=is_downstream))
+    if is_scoped:
+        raw_scoped: list[str] = []
+        if files is not None:
+            raw_scoped.extend(files)
+        if git_diff is not None:
+            diff_files, diff_err = _resolve_git_diff_files(root, git_diff)
+            if diff_err is not None:
+                findings.append(diff_err)
+            else:
+                raw_scoped.extend(diff_files)
+        scoped_set: set[str] = set()
+        for raw_p in raw_scoped:
+            norm_p = _normalize_scoped_path(root, raw_p)
+            if norm_p is not None:
+                scoped_set.add(norm_p)
+        discovered_files = sorted(scoped_set)
+    else:
+        discovered_files = _discover_repo_files(root)
+
+    if discovered_files or not is_scoped:
+        findings.extend(check_media_privacy_gate(root, discovered_files, downstream=is_downstream))
 
     for rel_path in discovered_files:
         if not is_downstream:
@@ -1913,9 +1988,10 @@ def scan_repo(
         findings.extend(scan_jev_honesty_text(rel_path, text))
         findings.extend(_scan_text_for_denylist(rel_path, text, denylist_patterns))
 
-    findings.extend(_scan_staged_diff_for_denylist(root, denylist_patterns))
+    if not is_scoped:
+        findings.extend(_scan_staged_diff_for_denylist(root, denylist_patterns))
 
-    if is_downstream:
+    if is_downstream or is_scoped:
         parity_summary = {
             "checked": False,
             "plugin_version": None,
@@ -1968,6 +2044,7 @@ def scan_repo(
         "ok": len(blocking_findings) == 0,
         "repo": str(root),
         "downstream": is_downstream,
+        "scoped": is_scoped,
         "files_scanned": files_scanned,
         "findings": findings,
         "parity": parity_summary,
@@ -2096,6 +2173,17 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run downstream-repo mode: enforce fail-closed secret/PII/privacy checks while skipping Fractalpus-self parity, doc-sync, cockpit UI, and media allowlist checks.",
     )
+    parser.add_argument(
+        "--files",
+        nargs="*",
+        default=None,
+        help="Scan only the specified repo-relative (or absolute inside repo) file paths (skips full-repo discovery, parity, and doc-sync).",
+    )
+    parser.add_argument(
+        "--git-diff",
+        default=None,
+        help="Git diff spec (e.g. origin/main...HEAD); scans only files reported by `git diff --name-only --diff-filter=ACMR <spec>`.",
+    )
     return parser
 
 
@@ -2116,6 +2204,8 @@ def main(argv: list[str] | None = None) -> int:
         repo_root,
         strict=args.strict,
         downstream=True if args.downstream else None,
+        files=args.files,
+        git_diff=args.git_diff,
     )
     if args.json:
         if args.summary:

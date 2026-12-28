@@ -266,7 +266,9 @@ def _resolve_state_dir(state_dir: Path | str | None, repo_root: Path | str | Non
 
 
 _VALID_CUL_SURFACES: frozenset[str] = frozenset({"browser", "desktop", "cli"})
-_TIER_B_QUARANTINE_VALUES: frozenset[str] = frozenset({"TIER_B_HUMAN_CONFIRM", "TIER_B", "BLOCKED"})
+_TIER_B_QUARANTINE_VALUES: frozenset[str] = frozenset(
+    {"TIER_B_HUMAN_CONFIRM", "TIER_B", "TIER_B_QUARANTINED", "BLOCKED"}
+)
 
 
 def _has_quarantine_marker(value: Any) -> bool:
@@ -490,20 +492,32 @@ def build_cul_trajectory_record(
             any_step_quarantined = True
             step_meta["tier_b_quarantined"] = True
             step_meta.setdefault("tier_b_reason", "tier_b_or_bucket_a_excluded")
+        step_sensitive = (
+            orig_step.get("sensitive_redacted") is True
+            or raw_step.get("sensitive_redacted") is True
+            or step_meta.get("sensitive_redacted") is True
+        )
+        if step_sensitive:
+            step_meta["sensitive_redacted"] = True
+        step_params: dict[str, Any] = {}
+        if not step_sensitive and isinstance(raw_step.get("params"), Mapping):
+            step_params = redact_sensitive_payload(dict(raw_step.get("params") or {}))
         step_dict: dict[str, Any] = {
             "step_index": int(raw_step.get("step_index", idx)),
             "modality": step_modality,
             "action": str(raw_step.get("action") or "").strip(),
-            "params": redact_sensitive_payload(dict(raw_step.get("params") or {}))
-            if isinstance(raw_step.get("params"), Mapping)
-            else {},
+            "params": step_params,
             "outputs": redact_sensitive_payload(dict(raw_step.get("outputs") or {}))
-            if isinstance(raw_step.get("outputs"), Mapping)
+            if (not step_sensitive and isinstance(raw_step.get("outputs"), Mapping))
             else {},
             "succeeded": orig_step["succeeded"] if "succeeded" in orig_step else (raw_step["succeeded"] if "succeeded" in raw_step else True),
             "tier": step_tier_val,
+            "sensitive_redacted": step_sensitive,
             "metadata": step_meta,
         }
+        raw_step_anchor = orig_step.get("anchor") if isinstance(orig_step.get("anchor"), Mapping) else raw_step.get("anchor")
+        if not step_sensitive and isinstance(raw_step_anchor, Mapping):
+            step_dict["anchor"] = redact_sensitive_payload(dict(raw_step_anchor))
         norm_steps.append(step_dict)
 
     safe_anchors = redact_sensitive_payload(dom_or_ax_anchors if dom_or_ax_anchors is not None else {})
@@ -628,9 +642,28 @@ def _build_anchor_for_step(
         win_title = str(anchor_data.get("window_title_pattern") or anchor_data.get("window_title") or params.get("window") or "")
         proc_name = str(anchor_data.get("process_name") or "")
         app_id = str(anchor_data.get("app_id") or "")
-        uia_auto_id = str(anchor_data.get("uia_automation_id") or anchor_data.get("automation_id") or "")
-        uia_name = str(anchor_data.get("uia_name") or anchor_data.get("name") or "")
-        uia_ctype = str(anchor_data.get("uia_control_type") or anchor_data.get("control_type") or "")
+        uia_auto_id = str(
+            anchor_data.get("uia_automation_id")
+            or anchor_data.get("automation_id")
+            or params.get("uia_automation_id")
+            or params.get("automation_id")
+            or ""
+        )
+        uia_name = str(
+            anchor_data.get("uia_name")
+            or anchor_data.get("name")
+            or params.get("uia_name")
+            or params.get("name")
+            or params.get("target")
+            or ""
+        )
+        uia_ctype = str(
+            anchor_data.get("uia_control_type")
+            or anchor_data.get("control_type")
+            or params.get("uia_control_type")
+            or params.get("control_type")
+            or ""
+        )
         raw_path = anchor_data.get("uia_path")
         uia_path = [str(p) for p in raw_path] if isinstance(raw_path, list) else []
         pixel_hash = str(anchor_data.get("pixel_hash_anchor") or anchor_data.get("pixel_hash") or "")
@@ -722,6 +755,11 @@ def outcome_record_to_trajectory(record: Mapping[str, Any]) -> ActionTrajectory 
     raw_outcome_verified = record.get("outcome_verified")
     if type(raw_outcome_verified) is not bool:
         return None
+    if "verified" in record:
+        if type(record.get("verified")) is not bool:
+            return None
+        if record["verified"] is not raw_outcome_verified:
+            return None
 
     from fractalpus.cul.trace_validator import validate_cul_trajectory_record
 
@@ -771,9 +809,18 @@ def outcome_record_to_trajectory(record: Mapping[str, Any]) -> ActionTrajectory 
             action = _normalize_step_action(modality, raw_action)
         except ValueError:
             return None
-        params = redact_sensitive_payload(dict(raw_step.get("params") or {})) if isinstance(raw_step.get("params"), Mapping) else {}
-        outputs = redact_sensitive_payload(dict(raw_step.get("outputs") or {})) if isinstance(raw_step.get("outputs"), Mapping) else {}
         step_meta = redact_sensitive_payload(dict(raw_step.get("metadata") or {})) if isinstance(raw_step.get("metadata"), Mapping) else {}
+        step_sensitive = (
+            raw_step.get("sensitive_redacted") is True
+            or step_meta.get("sensitive_redacted") is True
+        )
+        if step_sensitive:
+            step_meta["sensitive_redacted"] = True
+            params: dict[str, Any] = {}
+            outputs: dict[str, Any] = {}
+        else:
+            params = redact_sensitive_payload(dict(raw_step.get("params") or {})) if isinstance(raw_step.get("params"), Mapping) else {}
+            outputs = redact_sensitive_payload(dict(raw_step.get("outputs") or {})) if isinstance(raw_step.get("outputs"), Mapping) else {}
         if raw_action and raw_action.lower() != action:
             step_meta["raw_action"] = raw_action
         step_tier = str(raw_step.get("tier") or tier_str).strip().upper()
@@ -786,7 +833,9 @@ def outcome_record_to_trajectory(record: Mapping[str, Any]) -> ActionTrajectory 
             step_meta.setdefault("is_local_or_staging", True)
 
         anchor_data: Mapping[str, Any] = {}
-        if isinstance(safe_anchors, list):
+        if isinstance(raw_step.get("anchor"), Mapping):
+            anchor_data = redact_sensitive_payload(dict(raw_step["anchor"]))
+        elif isinstance(safe_anchors, list):
             if idx < len(safe_anchors) and isinstance(safe_anchors[idx], Mapping):
                 anchor_data = safe_anchors[idx]
         elif isinstance(safe_anchors, Mapping):
@@ -804,6 +853,7 @@ def outcome_record_to_trajectory(record: Mapping[str, Any]) -> ActionTrajectory 
                 cli_anchor=cli_anchor,
                 outputs=outputs,
                 succeeded=step_succeeded,
+                sensitive_redacted=bool(step_sensitive),
                 metadata=step_meta,
             )
             steps.append(step)
@@ -2038,11 +2088,22 @@ class CerebellumDistillerDaemon:
 
                 updated_total = total_ingested + new_ingested
                 with self._lock:
-                    self._state["outcomes_cursor_offset"] = committed_offset
+                    if self.state_path.is_file():
+                        disk_state = self._load_state()
+                        if isinstance(disk_state, dict):
+                            self._state = disk_state
+                    disk_offset = int(self._state.get("outcomes_cursor_offset", 0) or 0)
+                    disk_inode = int(self._state.get("outcomes_file_inode", 0) or 0)
+                    disk_total = int(self._state.get("ingested_trajectories", 0) or 0)
+                    disk_seen: set[str] = set(self._state.get("seen_outcome_record_ids") or [])
+                    if disk_inode == cur_inode or not disk_inode:
+                        self._state["outcomes_cursor_offset"] = max(disk_offset, committed_offset)
+                    else:
+                        self._state["outcomes_cursor_offset"] = committed_offset
                     self._state["outcomes_file_inode"] = cur_inode
                     self._state["outcomes_file_first_line_sha256"] = cur_first_line_sha256
-                    self._state["seen_outcome_record_ids"] = sorted(seen_ids)
-                    self._state["ingested_trajectories"] = updated_total
+                    self._state["seen_outcome_record_ids"] = sorted(disk_seen | seen_ids)
+                    self._state["ingested_trajectories"] = max(disk_total, updated_total)
                     prev_malformed = int(self._state.get("outcomes_malformed_count", 0) or 0)
                     self._state["outcomes_malformed_count"] = prev_malformed + malformed_skipped
                     self._persist_state()
@@ -2199,11 +2260,20 @@ class CerebellumDistillerDaemon:
                 new_outcomes_ingested=new_outcomes_ingested,
                 outcomes_duplicates_skipped=outcomes_duplicates_skipped,
             )
-            self._state["cycle_count"] = cycle_index
-            self._state["compiled_fingerprints"] = compiled_fps
-            self._state["quarantined_trajectory_ids"] = sorted(set(quarantined_ids))
-            self._state["last_cycle"] = report.to_dict()
-            self._persist_state()
+            with _file_lock(self.state_dir / ".ingest.lock"):
+                if self.state_path.is_file():
+                    disk_state = self._load_state()
+                    if isinstance(disk_state, dict):
+                        self._state = disk_state
+                self._state["cycle_count"] = max(int(self._state.get("cycle_count", 0) or 0) + 1, cycle_index)
+                merged_fps = dict(self._state.get("compiled_fingerprints") or {})
+                merged_fps.update(compiled_fps)
+                self._state["compiled_fingerprints"] = merged_fps
+                self._state["quarantined_trajectory_ids"] = sorted(
+                    set(self._state.get("quarantined_trajectory_ids") or []) | set(quarantined_ids)
+                )
+                self._state["last_cycle"] = report.to_dict()
+                self._persist_state()
         _emit_cerebellum_decision_effect(
             action="run_distillation_cycle",
             consumer_id="cul.cerebellum.distiller_consumer",

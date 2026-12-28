@@ -702,6 +702,15 @@ def validate_cul_trajectory_record(record: Mapping[str, Any]) -> dict[str, Any]:
     outcome_verified = record.get("outcome_verified")
     if type(outcome_verified) is not bool:
         errors.append("outcome_verified must be a bool")
+    if "verified" in record:
+        verified = record.get("verified")
+        if type(verified) is not bool:
+            errors.append("verified must be a bool when present")
+        elif type(outcome_verified) is bool and verified != outcome_verified:
+            errors.append(
+                f"contradictory verification flags: verified={verified!r}, "
+                f"outcome_verified={outcome_verified!r}"
+            )
 
     try:
         serialized = json.dumps(record, default=str)

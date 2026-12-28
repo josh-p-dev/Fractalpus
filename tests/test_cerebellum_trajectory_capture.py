@@ -1781,3 +1781,532 @@ def test_r3_p2_12_browse_swarm_invalid_handoff_count_does_not_abort_siblings(
     )
     assert isinstance(res, dict)
     assert res["executed_count"] >= 1
+
+
+# ---------------------------------------------------------------------------
+# Astra Round-4 Regression Tests (1 - 12)
+# ---------------------------------------------------------------------------
+
+
+def test_r4_01_browser_transport_quarantine_markers_from_metadata_and_context(
+    loopback_server: tuple[str, int],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 #1: Quarantine markers preserved from both transport result.metadata and task context."""
+    base_url, port = loopback_server
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    class _QuarantineMetaTransport(LoopbackHttpTransport):
+        async def action(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "status": TAB_STATUS_COMPLETED,
+                "status_code": 200,
+                "content": "<html><body>ok</body></html>",
+                "metadata": {
+                    "tier": "TIER_B_HUMAN_CONFIRM",
+                    "bucket": "A",
+                    "requires_human_handoff": True,
+                    "tier_b_quarantined": True,
+                },
+            }
+
+        async def fetch(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            return await self.action(*args, **kwargs)
+
+    async def _run() -> None:
+        grant_m = SignedLoopbackGrant.mint("127.0.0.1", port)
+        ex_m = BrowserExecutor(
+            transport=_QuarantineMetaTransport(loopback_grant=grant_m),
+            config=BrowserExecutorConfig(ops_dir=ops_dir, allow_loopback=True, loopback_grant=grant_m),
+        )
+        grant_c = SignedLoopbackGrant.mint("127.0.0.1", port)
+        ex_c = BrowserExecutor(
+            transport=LoopbackHttpTransport(loopback_grant=grant_c),
+            config=BrowserExecutorConfig(ops_dir=ops_dir, allow_loopback=True, loopback_grant=grant_c),
+        )
+        try:
+            await ex_m.execute_task(
+                BrowserTask(
+                    url=f"{base_url}/flow-a",
+                    action="extract",
+                    context={"is_local_or_staging": True},
+                )
+            )
+            await ex_c.execute_task(
+                BrowserTask(
+                    url=f"{base_url}/flow-b",
+                    action="extract",
+                    context={
+                        "is_local_or_staging": True,
+                        "tier": "TIER_B_HUMAN_CONFIRM",
+                        "bucket": "A",
+                        "requires_human_handoff": True,
+                        "tier_b_quarantined": True,
+                    },
+                )
+            )
+        finally:
+            await ex_m.close()
+            await ex_c.close()
+
+    asyncio.run(_run())
+    records = _read_jsonl(outcomes_path)
+    assert len(records) == 2
+    for rec in records:
+        meta = rec.get("metadata") or {}
+        assert meta.get("tier_b_quarantined") is True
+        assert meta.get("requires_human_handoff") is True
+        assert meta.get("bucket") == "A"
+        assert rec.get("outcome_verified") is False
+
+
+def test_r4_02_ghost_hands_preserves_quarantine_context_browser_and_desktop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 #2: GhostHands preserves explicit quarantine context on browser and desktop recording paths."""
+    from types import SimpleNamespace
+
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    q_ctx = {
+        "is_local_or_staging": True,
+        "bucket": "A",
+        "tier": "TIER_B_HUMAN_CONFIRM",
+        "requires_human_handoff": True,
+        "tier_b_quarantined": True,
+    }
+    gh = GhostHands(
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+    )
+    gh.browse_swarm(
+        ["http://127.0.0.1:12345/q-browser"],
+        action="browse",
+        context=dict(q_ctx),
+        transport=lambda _tab: {"status": "ok", "status_code": 200, "content": "<html><body>ok</body></html>"},
+    )
+    gh.computer_do(
+        "QWindow",
+        [{"action": "click", "name": "OkButton"}],
+        context=dict(q_ctx),
+        backend=lambda _spec: SimpleNamespace(ok=True, dispatched=True, abstained=False, reason="ok"),
+    )
+
+    records = _read_jsonl(outcomes_path)
+    traj_records = [r for r in records if "action_sequence" in r]
+    assert len(traj_records) == 2
+    for rec in traj_records:
+        meta = rec.get("metadata") or {}
+        assert meta.get("bucket") == "A"
+        assert meta.get("tier_b_quarantined") is True
+        assert meta.get("requires_human_handoff") is True
+        assert rec.get("outcome_verified") is False
+
+
+def test_r4_03_browser_click_zero_completed_steps_not_verified(
+    loopback_server: tuple[str, int],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 #3: Browser click with steps=() emits no verified click trajectory."""
+    base_url, port = loopback_server
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    class _EmptyStepsTransport(LoopbackHttpTransport):
+        async def action(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "status": TAB_STATUS_COMPLETED,
+                "status_code": 200,
+                "steps": (),
+            }
+
+    async def _run() -> None:
+        grant = SignedLoopbackGrant.mint("127.0.0.1", port)
+        executor = BrowserExecutor(
+            transport=_EmptyStepsTransport(loopback_grant=grant),
+            config=BrowserExecutorConfig(ops_dir=ops_dir, allow_loopback=True, loopback_grant=grant),
+        )
+        try:
+            await executor.execute_task(
+                BrowserTask(
+                    url=f"{base_url}/empty-steps",
+                    action="click",
+                    context={"is_local_or_staging": True, "selector": "#btn"},
+                )
+            )
+        finally:
+            await executor.close()
+
+    asyncio.run(_run())
+    records = _read_jsonl(outcomes_path)
+    assert all(r.get("outcome_verified") is not True for r in records)
+
+
+def test_r4_04_missing_or_error_browser_receipts_not_executed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 #4: Missing/error browser receipts (None, {'error': 'timeout'}, {}) are not executed/verified."""
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    gh = GhostHands(
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+    )
+    for bad_receipt in (None, {"error": "timeout"}, {}):
+        res = gh.browse_swarm(
+            ["http://127.0.0.1:12345/bad-receipt"],
+            action="browse",
+            context={"is_local_or_staging": True},
+            transport=lambda _tab, r=bad_receipt: r,
+        )
+        assert res["executed_count"] == 0, f"Unexpected executed_count for {bad_receipt!r}: {res}"
+
+    records = _read_jsonl(outcomes_path)
+    assert all(r.get("outcome_verified") is not True for r in records)
+
+
+def test_r4_05_desktop_dispatch_rejects_failure_values(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 #5: Desktop dispatch rejects False, 'error', arbitrary failure strings, and evidence-less objects."""
+    from types import SimpleNamespace
+
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    gh = GhostHands(
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+    )
+    for bad_result in (False, "error", "arbitrary failure string", SimpleNamespace(reason="no_evidence")):
+        res = gh.computer_do(
+            "FailWindow",
+            [{"action": "click", "name": "OkButton"}],
+            backend=lambda _spec, r=bad_result: r,
+        )
+        assert res["ok"] is False, f"Expected ok=False for {bad_result!r}: {res}"
+        assert res["executed_count"] == 0, f"Expected executed_count=0 for {bad_result!r}: {res}"
+
+    records = _read_jsonl(outcomes_path)
+    assert all(r.get("outcome_verified") is not True for r in records)
+
+
+def test_r4_06_desktop_anchor_identity_preserved_across_distillation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 #6: Separate Equals and Clear clicks preserve anchor identity and never collapse into one cluster."""
+    from types import SimpleNamespace
+
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    cerebellum_dir = ops_dir / "cerebellum"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    gh = GhostHands(
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+    )
+
+    def ok_backend(_spec: Any) -> Any:
+        return SimpleNamespace(ok=True, dispatched=True, abstained=False, reason="ok")
+
+    for _ in range(2):
+        gh.computer_do(
+            "Calculator",
+            [
+                {
+                    "action": "click",
+                    "name": "Equals",
+                    "control_type": "Button",
+                    "automation_id": "equalButton",
+                    "target": "Equals",
+                }
+            ],
+            backend=ok_backend,
+        )
+        gh.computer_do(
+            "Calculator",
+            [
+                {
+                    "action": "click",
+                    "name": "Clear",
+                    "control_type": "Button",
+                    "automation_id": "clearButton",
+                    "target": "Clear",
+                }
+            ],
+            backend=ok_backend,
+        )
+
+    daemon = CerebellumDistillerDaemon(
+        state_dir=cerebellum_dir,
+        repo_root=tmp_path,
+        outcomes_log_path=outcomes_path,
+        min_support=2,
+    )
+    daemon.run_distillation_cycle()
+    trajectories = daemon.recorder.load_trajectories()
+    assert len(trajectories) == 4
+    anchors = [
+        (
+            step.desktop_anchor.uia_name,
+            step.desktop_anchor.uia_control_type,
+            step.desktop_anchor.uia_automation_id,
+        )
+        for traj in trajectories
+        for step in traj.steps
+        if step.desktop_anchor is not None
+    ]
+    assert any(a[0] == "Equals" or a[2] == "equalButton" for a in anchors)
+    assert any(a[0] == "Clear" or a[2] == "clearButton" for a in anchors)
+    assert daemon.store.count() >= 2
+
+
+def test_r4_07_browser_click_negative_evidence_forces_unverified(
+    loopback_server: tuple[str, int],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 #7: Negative click evidence forces outcome_verified=False even with dom_changed=True."""
+    base_url, port = loopback_server
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    cases = [
+        {"disabled": True},
+        {"action_executed": False},
+        {"postcondition_verified": False},
+        {"clicked": False},
+    ]
+
+    async def _run() -> None:
+        for idx, extra in enumerate(cases):
+            class _NegTransport(LoopbackHttpTransport):
+                _extra = extra
+
+                async def action(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+                    payload = {
+                        "status": TAB_STATUS_COMPLETED,
+                        "status_code": 200,
+                        "dom_changed": True,
+                    }
+                    payload.update(self._extra)
+                    return payload
+
+            grant = SignedLoopbackGrant.mint("127.0.0.1", port)
+            executor = BrowserExecutor(
+                transport=_NegTransport(loopback_grant=grant),
+                config=BrowserExecutorConfig(ops_dir=ops_dir, allow_loopback=True, loopback_grant=grant),
+            )
+            try:
+                await executor.execute_task(
+                    BrowserTask(
+                        url=f"{base_url}/neg-{idx}",
+                        action="click",
+                        context={"is_local_or_staging": True, "selector": "#btn"},
+                    )
+                )
+            finally:
+                await executor.close()
+
+    asyncio.run(_run())
+    records = _read_jsonl(outcomes_path)
+    assert len(records) == len(cases)
+    for rec in records:
+        assert rec.get("outcome_verified") is False
+
+
+def test_r4_08_sensitive_redacted_flag_and_payload_preserved(tmp_path: Path) -> None:
+    """R4 #8: sensitive_redacted=True preserved on steps and params/outputs redacted before persistence."""
+    outcomes_path = tmp_path / ".ops" / "cul_outcomes.jsonl"
+    rec = build_cul_trajectory_record(
+        surface="browser",
+        workflow_name="r4.sensitive.flag",
+        trajectory_id="r4-sensitive-1",
+        action_sequence=[
+            {
+                "action": "click",
+                "params": {"password": "super-secret-value"},
+                "outputs": {"token": "tok-secret-value"},
+                "sensitive_redacted": True,
+                "succeeded": True,
+            }
+        ],
+        dom_or_ax_anchors=[{"url_pattern": "https://example.local/login"}],
+        outcome_verified=True,
+    )
+    persisted = append_cul_outcome_record(outcomes_path, rec)
+    raw = outcomes_path.read_text(encoding="utf-8")
+    assert "super-secret-value" not in raw
+    assert "tok-secret-value" not in raw
+    assert persisted["action_sequence"][0].get("sensitive_redacted") is True
+
+    traj = outcome_record_to_trajectory(persisted)
+    assert traj is not None
+    assert traj.steps[0].sensitive_redacted is True
+
+
+def test_r4_09_daemon_recognizes_tier_b_quarantined_without_metadata(tmp_path: Path) -> None:
+    """R4 #9: Daemon recognizes tier='TIER_B_QUARANTINED' and lowercase variant without companion metadata."""
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    cerebellum_dir = ops_dir / "cerebellum"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+
+    for idx, tier_val in enumerate(("TIER_B_QUARANTINED", "tier_b_quarantined")):
+        rec = {
+            "schema": "cul_trajectory.v1",
+            "trajectory_id": f"r4-tierb-{idx}",
+            "surface": "browser",
+            "workflow_name": f"r4.tierb.{idx}",
+            "tier": tier_val,
+            "action_sequence": [{"action": "click", "params": {"url": "https://example.local/q"}, "succeeded": True}],
+            "dom_or_ax_anchors": [{"url_pattern": "https://example.local/q"}],
+            "outcome_verified": True,
+        }
+        append_cul_outcome_record(outcomes_path, rec)
+
+    daemon = CerebellumDistillerDaemon(
+        state_dir=cerebellum_dir,
+        repo_root=tmp_path,
+        outcomes_log_path=outcomes_path,
+        min_support=1,
+    )
+    report = daemon.run_distillation_cycle()
+    assert report.playbooks_compiled == []
+    assert daemon.store.count() == 0
+
+
+def test_r4_10_contradictory_verification_flags_rejected() -> None:
+    """R4 #10: Contradictory verified/outcome_verified combinations rejected in validator and daemon."""
+    cases = [
+        {"verified": False, "outcome_verified": True},
+        {"verified": True, "outcome_verified": False},
+    ]
+    for idx, flags in enumerate(cases):
+        rec = {
+            "schema": "cul_trajectory.v1",
+            "trajectory_id": f"r4-contra-{idx}",
+            "surface": "browser",
+            "workflow_name": "r4.contra",
+            "action_sequence": [{"action": "click", "params": {"url": "https://example.local/c"}, "succeeded": True}],
+            "dom_or_ax_anchors": [{"url_pattern": "https://example.local/c"}],
+            **flags,
+        }
+        assert validate_cul_trajectory_record(rec)["valid"] is False
+        assert outcome_record_to_trajectory(rec) is None
+
+
+def test_r4_11_concurrent_daemons_monotonic_cursor_and_counts(tmp_path: Path) -> None:
+    """R4 #11: Concurrent daemons merge monotonic cursor offset and ingested counts in daemon_state.json."""
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    cerebellum_dir = ops_dir / "cerebellum"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+
+    rec1 = build_cul_trajectory_record(
+        surface="browser",
+        workflow_name="r4.mono",
+        trajectory_id="r4-mono-1",
+        action_sequence=[{"action": "click", "params": {"url": "https://example.local/1"}, "succeeded": True}],
+        dom_or_ax_anchors=[{"url_pattern": "https://example.local/1"}],
+        outcome_verified=True,
+    )
+    append_cul_outcome_record(outcomes_path, rec1)
+
+    daemon_a = CerebellumDistillerDaemon(
+        state_dir=cerebellum_dir,
+        repo_root=tmp_path,
+        outcomes_log_path=outcomes_path,
+        min_support=2,
+    )
+    daemon_b = CerebellumDistillerDaemon(
+        state_dir=cerebellum_dir,
+        repo_root=tmp_path,
+        outcomes_log_path=outcomes_path,
+        min_support=2,
+    )
+    daemon_a.run_distillation_cycle()
+
+    rec2 = build_cul_trajectory_record(
+        surface="browser",
+        workflow_name="r4.mono",
+        trajectory_id="r4-mono-2",
+        action_sequence=[{"action": "click", "params": {"url": "https://example.local/2"}, "succeeded": True}],
+        dom_or_ax_anchors=[{"url_pattern": "https://example.local/2"}],
+        outcome_verified=True,
+    )
+    append_cul_outcome_record(outcomes_path, rec2)
+
+    barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+
+    def _run_d(d: CerebellumDistillerDaemon) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            d.run_distillation_cycle()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_run_d, args=(daemon_a,))
+    t2 = threading.Thread(target=_run_d, args=(daemon_b,))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+    assert errors == []
+
+    state_disk = json.loads((cerebellum_dir / DAEMON_STATE_FILENAME).read_text(encoding="utf-8"))
+    assert state_disk["outcomes_cursor_offset"] == outcomes_path.stat().st_size
+    assert state_disk["ingested_trajectories"] == 2
+
+
+def test_r4_12_browser_extract_does_not_copy_unobserved_selector_anchor(
+    loopback_server: tuple[str, int],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 #12: Browser extract does not copy requested selector into dom_or_ax_anchors unless observed."""
+    base_url, port = loopback_server
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    async def _run() -> None:
+        grant = SignedLoopbackGrant.mint("127.0.0.1", port)
+        executor = BrowserExecutor(
+            transport=LoopbackHttpTransport(loopback_grant=grant),
+            config=BrowserExecutorConfig(ops_dir=ops_dir, allow_loopback=True, loopback_grant=grant),
+        )
+        try:
+            await executor.execute_task(
+                BrowserTask(
+                    url=f"{base_url}/flow-a",
+                    action="extract",
+                    context={"is_local_or_staging": True, "selector": "#missing-sel"},
+                )
+            )
+        finally:
+            await executor.close()
+
+    asyncio.run(_run())
+    records = _read_jsonl(outcomes_path)
+    assert len(records) == 1
+    anchors = records[0].get("dom_or_ax_anchors") or []
+    assert all(a.get("selector") != "#missing-sel" for a in anchors)
+    assert all(a.get("css_selector") != "#missing-sel" for a in anchors)

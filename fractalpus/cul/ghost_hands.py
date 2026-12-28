@@ -195,6 +195,91 @@ def _safe_int_count(value: Any) -> int:
 
 
 _FAILED_STATUS_VALUES = frozenset({"failed", "error", "blocked", "blocked_ssrf"})
+def _resolve_quarantine_meta(
+    base_context: Mapping[str, Any],
+    *,
+    paused_tier_b_count: int,
+) -> tuple[str, dict[str, Any]]:
+    """Propagate explicit quarantine markers from context into trajectory metadata."""
+    meta: dict[str, Any] = {}
+    bucket = base_context.get("bucket")
+    if bucket is not None and str(bucket).strip():
+        meta["bucket"] = str(bucket).strip()
+    requires_handoff = base_context.get("requires_human_handoff") is True
+    if requires_handoff:
+        meta["requires_human_handoff"] = True
+    tier_b_quarantined = base_context.get("tier_b_quarantined") is True
+    if tier_b_quarantined:
+        meta["tier_b_quarantined"] = True
+    explicit_tier = base_context.get("tier")
+    if explicit_tier is not None and str(explicit_tier).strip():
+        tier = str(explicit_tier).strip()
+        meta["tier"] = tier
+    elif paused_tier_b_count > 0 or tier_b_quarantined or requires_handoff:
+        tier = "TIER_B_HUMAN_CONFIRM"
+    else:
+        tier = "TIER_A_AUTONOMOUS"
+    return tier, meta
+
+
+def _payload_has_affirmative_browser_success(
+    raw_payload: Any,
+    *,
+    action: str = "",
+) -> tuple[bool, str | None]:
+    """Require affirmative execution evidence for browser receipts."""
+    if raw_payload is None:
+        return False, "missing browser receipt"
+    failed, fail_err = _payload_indicates_failure(raw_payload)
+    if failed:
+        return False, fail_err
+    if isinstance(raw_payload, Mapping):
+        status = str(raw_payload.get("status", "") or "").strip().lower()
+        has_positive = (
+            raw_payload.get("ok") is True
+            or status in _POSITIVE_DESKTOP_STATUS_VALUES
+            or _safe_int_count(raw_payload.get("executed_count")) > 0
+            or _safe_int_count(raw_payload.get("succeeded")) > 0
+            or _safe_int_count(raw_payload.get("tabs_succeeded")) > 0
+        )
+        if not has_positive:
+            return False, "missing affirmative browser receipt"
+        if action.strip().lower() == "click":
+            if "steps" in raw_payload and not raw_payload.get("steps"):
+                return False, "click action had no executed steps"
+            for step_key in (
+                "completed_steps",
+                "executed_steps",
+                "steps_executed",
+                "steps_completed",
+            ):
+                if step_key in raw_payload and _safe_int_count(raw_payload.get(step_key)) <= 0:
+                    return False, f"click action reported {step_key}=0"
+        return True, None
+    if isinstance(raw_payload, (str, bytes, bytearray)):
+        return False, "missing affirmative browser receipt"
+    status = str(getattr(raw_payload, "status", "") or "").strip().lower()
+    has_positive = (
+        getattr(raw_payload, "ok", None) is True
+        or status in _POSITIVE_DESKTOP_STATUS_VALUES
+        or _safe_int_count(getattr(raw_payload, "executed_count", 0)) > 0
+        or _safe_int_count(getattr(raw_payload, "succeeded", 0)) > 0
+        or _safe_int_count(getattr(raw_payload, "tabs_succeeded", 0)) > 0
+    )
+    if not has_positive:
+        return False, "missing affirmative browser receipt"
+    if action.strip().lower() == "click":
+        for step_attr in (
+            "completed_steps",
+            "executed_steps",
+            "steps_executed",
+            "steps_completed",
+        ):
+            if hasattr(raw_payload, step_attr) and _safe_int_count(getattr(raw_payload, step_attr)) <= 0:
+                return False, f"click action reported {step_attr}=0"
+    return True, None
+
+
 _POSITIVE_DESKTOP_STATUS_VALUES = frozenset({"ok", "completed", "success", "succeeded"})
 
 
@@ -207,6 +292,8 @@ def _payload_indicates_failure(raw_payload: Any) -> tuple[bool, str | None]:
         if raw_payload.get("ok") is False:
             err = raw_payload.get("error") or raw_payload.get("reason")
             return True, str(err) if err is not None else "ok=False"
+        if raw_payload.get("error") and raw_payload.get("ok") is not True:
+            return True, str(raw_payload.get("error"))
         if raw_payload.get("abstained") is True:
             err = raw_payload.get("error") or raw_payload.get("reason")
             return True, str(err) if err is not None else "abstained=True"
@@ -396,8 +483,18 @@ def _desktop_output_verifies_dispatch(output: Any) -> tuple[bool, str | None]:
             return False, "missing positive dispatch evidence"
         return True, None
 
+    if isinstance(output, bool):
+        return (True, None) if output else (False, "dispatch returned False")
+
     if isinstance(output, (str, bytes, bytearray)):
-        return True, None
+        text = (
+            output.decode("utf-8", errors="ignore")
+            if isinstance(output, (bytes, bytearray))
+            else output
+        ).strip().lower()
+        if text in _POSITIVE_DESKTOP_STATUS_VALUES:
+            return True, None
+        return False, f"non-positive dispatch result: {text!r}"
 
     if getattr(output, "ok", None) is False:
         err = getattr(output, "error", None) or getattr(output, "reason", None)
@@ -417,13 +514,13 @@ def _desktop_output_verifies_dispatch(output: Any) -> tuple[bool, str | None]:
     failed, fail_err = _payload_indicates_failure(output)
     if failed:
         return False, fail_err
-    has_dispatched = hasattr(output, "dispatched")
-    has_ok = hasattr(output, "ok")
-    if has_dispatched or has_ok:
-        dispatched_val = getattr(output, "dispatched", None) if has_dispatched else None
-        ok_val = getattr(output, "ok", None) if has_ok else None
-        if dispatched_val is not True and ok_val is not True:
-            return False, "missing positive dispatch evidence"
+    has_positive = (
+        getattr(output, "dispatched", None) is True
+        or getattr(output, "ok", None) is True
+        or status in _POSITIVE_DESKTOP_STATUS_VALUES
+    )
+    if not has_positive:
+        return False, "missing positive dispatch evidence"
     return True, None
 
 
@@ -868,6 +965,22 @@ class GhostHands:
                     ),
                     process_name=str(desktop_anchor.get("process_name") or ""),
                     app_id=str(desktop_anchor.get("app_id") or ""),
+                    uia_automation_id=str(
+                        desktop_anchor.get("uia_automation_id")
+                        or desktop_anchor.get("automation_id")
+                        or ""
+                    ),
+                    uia_name=str(
+                        desktop_anchor.get("uia_name")
+                        or desktop_anchor.get("name")
+                        or desktop_anchor.get("target")
+                        or ""
+                    ),
+                    uia_control_type=str(
+                        desktop_anchor.get("uia_control_type")
+                        or desktop_anchor.get("control_type")
+                        or ""
+                    ),
                 )
             tid = self.trajectory_recorder.start_trajectory(
                 workflow_name,
@@ -878,12 +991,53 @@ class GhostHands:
             for step in steps:
                 raw_act = str(step.get("action") or "invoke")
                 norm_act = _normalize_trajectory_action(modality, raw_act)
+                step_params = dict(step.get("params") or {})
+                step_anchor_src = step.get("anchor")
+                step_desktop_anchor = built_desktop_anchor
+                if isinstance(step_anchor_src, Mapping) and modality == "desktop":
+                    from fractalpus.smartscripts.trajectory_cerebellum import DesktopAnchor
+
+                    step_desktop_anchor = DesktopAnchor(
+                        window_title_pattern=str(
+                            step_anchor_src.get("window_title_pattern") or ""
+                        ),
+                        process_name=str(step_anchor_src.get("process_name") or ""),
+                        app_id=str(step_anchor_src.get("app_id") or ""),
+                        uia_automation_id=str(
+                            step_anchor_src.get("uia_automation_id")
+                            or step_anchor_src.get("automation_id")
+                            or ""
+                        ),
+                        uia_name=str(
+                            step_anchor_src.get("uia_name")
+                            or step_anchor_src.get("name")
+                            or step_anchor_src.get("target")
+                            or ""
+                        ),
+                        uia_control_type=str(
+                            step_anchor_src.get("uia_control_type")
+                            or step_anchor_src.get("control_type")
+                            or ""
+                        ),
+                    )
+                    for id_key in (
+                        "uia_name",
+                        "name",
+                        "uia_control_type",
+                        "control_type",
+                        "uia_automation_id",
+                        "automation_id",
+                        "target",
+                    ):
+                        val = step_anchor_src.get(id_key)
+                        if val is not None and str(val).strip() and id_key not in step_params:
+                            step_params[id_key] = str(val).strip()
                 self.trajectory_recorder.record_step(
                     tid,
                     modality=modality,
                     action=norm_act,
-                    params=redact_sensitive_payload(dict(step.get("params") or {})),
-                    desktop_anchor=built_desktop_anchor,
+                    params=redact_sensitive_payload(step_params),
+                    desktop_anchor=step_desktop_anchor,
                     outputs=redact_sensitive_payload(dict(step.get("outputs") or {})),
                     succeeded=bool(step.get("succeeded", True)),
                 )
@@ -1421,8 +1575,9 @@ class GhostHands:
                 )
 
             fenced = _ensure_fenced_content(raw_payload, source_url=target)
-            tab_failed, tab_error = _payload_indicates_failure(raw_payload)
-            tab_ok = not tab_failed
+            tab_ok, tab_error = _payload_has_affirmative_browser_success(
+                raw_payload, action=str(tab.get("action") or "")
+            )
             entry: dict[str, Any] = {
                 "index": idx,
                 "target": target,
@@ -1521,10 +1676,19 @@ class GhostHands:
             "policy_paused",
             "kill_switch",
         }
+        traj_tier, traj_meta = _resolve_quarantine_meta(
+            base_context, paused_tier_b_count=paused_tier_b_count
+        )
+        is_quarantined = bool(
+            traj_meta.get("tier_b_quarantined")
+            or traj_meta.get("requires_human_handoff")
+            or traj_tier.upper() in {"TIER_B_HUMAN_CONFIRM", "TIER_B_QUARANTINED"}
+        )
         outcome_verified = bool(
             ok
             and executed_count > 0
             and paused_tier_b_count == 0
+            and not is_quarantined
             and bool(backends_seen)
             and all(b not in _prep_only_browser_backends for b in backends_seen)
         )
@@ -1572,8 +1736,15 @@ class GhostHands:
                     for t in final_tabs
                     if t.get("status") == "ok"
                 ]
-                traj_meta: dict[str, Any] = {}
-                if base_context.get("is_local_or_staging") and paused_tier_b_count == 0:
+                traj_tier, traj_meta = _resolve_quarantine_meta(
+                    base_context, paused_tier_b_count=paused_tier_b_count
+                )
+                if (
+                    base_context.get("is_local_or_staging")
+                    and paused_tier_b_count == 0
+                    and not traj_meta.get("tier_b_quarantined")
+                    and not traj_meta.get("requires_human_handoff")
+                ):
                     traj_meta["is_local_or_staging"] = True
                 traj_record = build_cul_trajectory_record(
                     surface="browser",
@@ -1582,11 +1753,7 @@ class GhostHands:
                     outcome_verified=outcome_verified,
                     trajectory_id=trajectory_id,
                     workflow_name="ghost_hands.browse_swarm",
-                    tier=(
-                        "TIER_B_HUMAN_CONFIRM"
-                        if paused_tier_b_count > 0
-                        else "TIER_A_AUTONOMOUS"
-                    ),
+                    tier=traj_tier,
                     provenance="live_execution",
                     source_tier="ghost_hands_facade",
                     inputs={"mode": effective_mode, "tab_count": len(final_tabs)},
@@ -2596,6 +2763,7 @@ class GhostHands:
                     {
                         "action": str(r.get("action") or "invoke"),
                         "params": step_params,
+                        "anchor": step_anchor,
                         "outputs": {"status": r.get("status")},
                         "succeeded": True,
                     }
@@ -2608,10 +2776,20 @@ class GhostHands:
                 "kill_switch",
                 "jev_vision_pyramid",
             }
+            desktop_traj_tier, desktop_traj_meta = _resolve_quarantine_meta(
+                base_context, paused_tier_b_count=paused_tier_b_count
+            )
+            desktop_is_quarantined = bool(
+                desktop_traj_meta.get("tier_b_quarantined")
+                or desktop_traj_meta.get("requires_human_handoff")
+                or desktop_traj_tier.upper()
+                in {"TIER_B_HUMAN_CONFIRM", "TIER_B_QUARANTINED"}
+            )
             outcome_verified = bool(
                 ok
                 and executed_count > 0
                 and paused_tier_b_count == 0
+                and not desktop_is_quarantined
                 and bool(backends_seen)
                 and all(b not in _prep_only_desktop_backends for b in backends_seen)
             )
@@ -2655,8 +2833,12 @@ class GhostHands:
                     ok
                     and executed_count > 0
                     and paused_tier_b_count == 0
+                    and not desktop_is_quarantined
                     and bool(backends_seen)
                     and all(b not in _prep_only_desktop_backends for b in backends_seen)
+                )
+                desktop_traj_tier, desktop_traj_meta = _resolve_quarantine_meta(
+                    base_context, paused_tier_b_count=paused_tier_b_count
                 )
                 traj_record = build_cul_trajectory_record(
                     surface="desktop",
@@ -2671,15 +2853,12 @@ class GhostHands:
                     outcome_verified=desktop_outcome_verified,
                     trajectory_id=trajectory_id,
                     workflow_name=f"ghost_hands.{_method_name}",
-                    tier=(
-                        "TIER_B_HUMAN_CONFIRM"
-                        if paused_tier_b_count > 0
-                        else "TIER_A_AUTONOMOUS"
-                    ),
+                    tier=desktop_traj_tier,
                     provenance="live_execution",
                     source_tier="ghost_hands_facade",
                     inputs={"app_or_hwnd": str(app_or_hwnd), "desktop_tier": effective_tier},
                     outputs={"executed_count": executed_count},
+                    metadata=desktop_traj_meta,
                     latency_ms=latency_ms,
                 )
                 trajectory_id = str(traj_record["trajectory_id"])

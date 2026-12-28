@@ -873,17 +873,47 @@ class BrowserExecutor:
             ctx = task.context if isinstance(task.context, Mapping) else {}
             if ctx.get("is_local_or_staging"):
                 meta["is_local_or_staging"] = True
-            bucket_val = ctx.get("bucket") if "bucket" in ctx else result.metadata.get("bucket")
-            tier_val = ctx.get("tier") if "tier" in ctx else result.metadata.get("tier")
+            ctx_bucket = ctx.get("bucket")
+            res_bucket = result.metadata.get("bucket")
+            ctx_tier = ctx.get("tier")
+            res_tier = result.metadata.get("tier")
+            ctx_tb = ctx.get("tier_b_quarantined")
+            res_tb = result.metadata.get("tier_b_quarantined")
+            ctx_handoff = ctx.get("requires_human_handoff")
+            res_handoff = result.metadata.get("requires_human_handoff")
+
+            def _is_quarantine_bucket(val: Any) -> bool:
+                s = str(val or "").strip().upper()
+                return s in {"A", "BUCKET_A", "QUARANTINE", "QUARANTINED"} or "QUARANTIN" in s
+
+            def _is_restrictive_tier(val: Any) -> bool:
+                s = str(val or "").strip().upper()
+                return (
+                    "TIER_B" in s
+                    or "BUCKET_A" in s
+                    or "QUARANTIN" in s
+                    or s == "B"
+                )
+
+            bucket_val = (
+                res_bucket
+                if _is_quarantine_bucket(res_bucket)
+                else (ctx_bucket if ctx_bucket is not None else res_bucket)
+            )
+            tier_val = (
+                res_tier
+                if _is_restrictive_tier(res_tier)
+                else (ctx_tier if ctx_tier is not None else res_tier)
+            )
             tb_quarantined = (
-                ctx.get("tier_b_quarantined")
-                if "tier_b_quarantined" in ctx
-                else result.metadata.get("tier_b_quarantined")
+                True
+                if (bool(ctx_tb) or bool(res_tb))
+                else (ctx_tb if ctx_tb is not None else res_tb)
             )
             req_handoff = (
-                ctx.get("requires_human_handoff")
-                if "requires_human_handoff" in ctx
-                else result.metadata.get("requires_human_handoff")
+                True
+                if (bool(ctx_handoff) or bool(res_handoff))
+                else (ctx_handoff if ctx_handoff is not None else res_handoff)
             )
             if bucket_val is not None:
                 meta["bucket"] = bucket_val
@@ -896,12 +926,10 @@ class BrowserExecutor:
 
             tier_str = str(tier_val or "").strip().upper()
             is_tier_b = (
-                str(bucket_val or "").strip().upper() == "A"
+                _is_quarantine_bucket(bucket_val)
                 or bool(tb_quarantined)
                 or bool(req_handoff)
-                or "TIER_B" in tier_str
-                or "BUCKET_A" in tier_str
-                or tier_str == "B"
+                or _is_restrictive_tier(tier_val)
             )
             if is_tier_b:
                 meta["tier_b_quarantined"] = True
@@ -911,13 +939,40 @@ class BrowserExecutor:
 
             click_verified = True
             if action_name == "click":
-                click_verified = any(
+                explicit_failure = (
+                    result.metadata.get("disabled") is True
+                    or result.metadata.get("action_executed") is False
+                    or result.metadata.get("postcondition_verified") is False
+                    or result.metadata.get("clicked") is False
+                )
+                click_verified = (not explicit_failure) and any(
                     result.metadata.get(k) is True
                     for k in ("postcondition_verified", "url_changed", "dom_changed", "state_changed")
                 )
-                for k in ("postcondition_verified", "url_changed", "dom_changed", "state_changed", "disabled"):
+                for k in (
+                    "action_executed",
+                    "postcondition_verified",
+                    "url_changed",
+                    "dom_changed",
+                    "state_changed",
+                    "disabled",
+                    "clicked",
+                ):
                     if k in result.metadata:
                         meta[k] = result.metadata[k]
+
+            selector_observed = any(
+                result.metadata.get(k) is True
+                for k in ("selector_matched", "selector_found", "anchor_observed")
+            )
+            dom_or_ax_anchors: list[dict[str, str]] = []
+            if task.selector and selector_observed:
+                dom_or_ax_anchors.append(
+                    {
+                        "url_pattern": result.url,
+                        "css_selector": task.selector,
+                    }
+                )
 
             outcome_verified = (not is_tier_b) and click_verified
             record = build_cul_trajectory_record(
@@ -939,12 +994,7 @@ class BrowserExecutor:
                         "metadata": dict(meta),
                     }
                 ],
-                dom_or_ax_anchors=[
-                    {
-                        "url_pattern": result.url,
-                        "css_selector": task.selector or "",
-                    }
-                ],
+                dom_or_ax_anchors=dom_or_ax_anchors,
                 outcome_verified=outcome_verified,
                 tier=record_tier,
                 source_tier=result.transport_name or "browser_executor",
@@ -1104,12 +1154,20 @@ class BrowserExecutor:
         if esc_reason is not None:
             result.metadata["escalation_reason"] = str(esc_reason)
         for key in (
+            "tier",
+            "bucket",
+            "requires_human_handoff",
+            "tier_b_quarantined",
             "action_executed",
             "postcondition_verified",
             "state_changed",
             "url_changed",
             "dom_changed",
             "disabled",
+            "clicked",
+            "selector_matched",
+            "selector_found",
+            "anchor_observed",
             "pre_url",
             "post_url",
             "pre_dom_hash",

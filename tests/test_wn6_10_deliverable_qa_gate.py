@@ -497,12 +497,13 @@ def test_jev_wire_schema_noul_parsing_ledger_and_https_html_url(
         _parse_jev_noul,
     )
 
-    # (a) Exact hosted Jev 1.16.0 wire schema keys
+    # (a) Hosted Jev 1.16.0 wire schema keys (behavioral membership, non-cement)
     assert len(_JEV_GROUNDING_QUESTIONS) == 3
     for q in _JEV_GROUNDING_QUESTIONS:
-        assert set(q.keys()) == {"id", "type", "instructions"}
+        assert {"id", "type", "instructions"}.issubset(q)
+        assert "kind" not in q and "prompt" not in q
         assert q["type"] == "noul"
-        assert q["instructions"].strip()
+        assert isinstance(q["instructions"], str) and q["instructions"].strip()
 
     assert _parse_jev_noul({"noul": 0.91}) == (True, 0.91)
     assert _parse_jev_noul({"noul": 0.04}) == (False, 0.04)

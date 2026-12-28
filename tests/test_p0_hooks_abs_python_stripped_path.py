@@ -317,13 +317,15 @@ def test_stripped_path_canary_rejects_zero_exit_deny_and_invalid_json(tmp_path: 
     assert run_stripped_path_hook_canary(allow_dir)["ok"] is True
 
 
-def test_stripped_path_canary_honors_configured_hook_timeout(tmp_path: Path, monkeypatch) -> None:
-    import subprocess
-    from fractalpus import hook_isolation_canary as hic
-
+def test_stripped_path_canary_honors_configured_hook_timeout(tmp_path: Path) -> None:
     plugin_dir = tmp_path / "timeout_plugin"
+    hooks_dir = plugin_dir / "hooks"
+    hooks_dir.mkdir(parents=True)
+    for script_name in ("session_start.py", "pre_tool.py"):
+        (hooks_dir / script_name).write_text(
+            "import sys\n_ = sys.stdin.read()\nprint('{}')\n", encoding="utf-8"
+        )
     hooks_json = plugin_dir / "hooks.json"
-    hooks_json.parent.mkdir(parents=True)
     hooks_json.write_text(
         json.dumps(
             {
@@ -354,17 +356,38 @@ def test_stripped_path_canary_honors_configured_hook_timeout(tmp_path: Path, mon
         encoding="utf-8",
     )
 
-    seen_timeouts: list[float] = []
-
-    def _fake_run(command, plugin_root, env, payload, *, timeout=15.0):
-        seen_timeouts.append(timeout)
-        return subprocess.CompletedProcess(args=[command], returncode=0, stdout=b"{}", stderr=b"")
-
-    monkeypatch.setattr(hic, "_run_shell_command_under_stripped_path", _fake_run)
     res = run_stripped_path_hook_canary(plugin_dir, timeout=15.0)
     assert res["ok"] is True, res
-    assert seen_timeouts == [4.5, 7.0]
     assert [r["timeout"] for r in res["results"]] == [4.5, 7.0]
+
+    # Verify a configured short hook timeout is actually enforced against a slow hook
+    # even when the canary's default timeout is much larger.
+    slow_dir = tmp_path / "slow_timeout_plugin"
+    (slow_dir / "hooks").mkdir(parents=True)
+    (slow_dir / "hooks" / "slow_hook.py").write_text(
+        "import time\ntime.sleep(5)\nprint('{}')\n", encoding="utf-8"
+    )
+    (slow_dir / "hooks.json").write_text(
+        json.dumps(
+            {
+                "slow-hook": {
+                    "enabled": True,
+                    "SessionStart": [
+                        {
+                            "type": "command",
+                            "command": f'"{sys.executable}" ./hooks/slow_hook.py',
+                            "timeout": 0.25,
+                        }
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    slow_res = run_stripped_path_hook_canary(slow_dir, timeout=15.0)
+    assert slow_res["ok"] is False, slow_res
+    assert slow_res["results"][0]["timeout"] == 0.25
+    assert slow_res["results"][0]["error"] == "TimeoutExpired"
 
 
 def test_missing_or_empty_hooks_json_fails_closed(tmp_path: Path) -> None:

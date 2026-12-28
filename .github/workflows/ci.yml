@@ -208,7 +208,7 @@ jobs:
 
       - name: Install Fractalpus
         if: needs.classify-risk.outputs.ci_path != 'docs_only'
-        run: PIP_DISABLE_PIP_VERSION_CHECK=1 python -m pip install -e ".[dev]" "setuptools>=77.0.3" wheel build
+        run: PIP_DISABLE_PIP_VERSION_CHECK=1 python -m pip install -e ".[dev]" "setuptools>=77.0.3" wheel build ruff
 
       - name: Run fast PR ruff lint on changed Python files
         if: github.event_name == 'pull_request' && needs.classify-risk.outputs.ci_path != 'docs_only'
@@ -222,6 +222,9 @@ jobs:
           fi
           echo "Running ruff check on changed .py files:"
           echo "$CHANGED_PY"
+          if ! python -B -m ruff --version >/dev/null 2>&1; then
+            PIP_DISABLE_PIP_VERSION_CHECK=1 python -m pip install -q ruff
+          fi
           # shellcheck disable=SC2086
           python -B -m ruff check $CHANGED_PY
 

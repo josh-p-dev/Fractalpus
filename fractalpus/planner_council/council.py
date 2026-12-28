@@ -20,6 +20,7 @@ import sys
 import tempfile
 from typing import Any
 
+from fractalpus._paths import get_scripts_dir
 from fractalpus.intel.openrouter_client import OpenRouterClient, openrouter_pricing_info
 from fractalpus.planner_council.contract import (
     PlanContractV1,
@@ -73,6 +74,20 @@ AstraRunner = Callable[[dict[str, Any]], Mapping[str, Any]]
 def _resolve_default_model() -> str:
     """Resolve OpenRouter default model from SSOT pricing/config metadata (no hardcoded slugs)."""
     return str(openrouter_pricing_info()["default_model"])
+
+
+def _resolve_invoke_astra_script(repo_root: Path) -> Path | None:
+    """Resolve invoke_astra_portable.py from installed plugin/package root first, then repo fallback."""
+    candidates: list[Path] = []
+    try:
+        candidates.append(get_scripts_dir() / "invoke_astra_portable.py")
+    except Exception:
+        pass
+    candidates.append(repo_root / "scripts" / "invoke_astra_portable.py")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def _resolve_peer_sniper_label(repo_root: Path) -> str:
@@ -191,9 +206,15 @@ class PlannerCouncilEngine:
     def _default_astra_runner(self, context: dict[str, Any]) -> dict[str, Any]:
         if self.allow_live_clients is False:
             raise RuntimeError("live_astra_disabled")
-        script_path = self.repo_root / "scripts" / "invoke_astra_portable.py"
-        if not script_path.is_file():
-            raise FileNotFoundError(f"invoke_astra_portable.py not found at {script_path}")
+        script_path = _resolve_invoke_astra_script(self.repo_root)
+        if script_path is None:
+            return {
+                "verdict": "UNAVAILABLE",
+                "status": "UNAVAILABLE",
+                "findings": [
+                    f"invoke_astra_portable.py not found in package root or {self.repo_root / 'scripts'}"
+                ],
+            }
         prompt = (
             "Red-team this proposed PlanContractV1 covering core/hooks/bus/security rails. "
             "Identify P0 flaws, scope-laundering vectors, or bypass paths. "
@@ -209,6 +230,8 @@ class PlannerCouncilEngine:
                     str(script_path),
                     "--mode",
                     "audit",
+                    "--cwd",
+                    str(self.repo_root),
                     "--prompt",
                     prompt,
                     "--output",
@@ -221,8 +244,16 @@ class PlannerCouncilEngine:
                 timeout=300,
             )
             if proc.returncode != 0 or not out_path.is_file():
+                err_detail = proc.stderr.strip()[:240]
+                if not err_detail and proc.stdout.strip():
+                    try:
+                        stdout_obj = json.loads(proc.stdout.strip().splitlines()[-1])
+                        if isinstance(stdout_obj, dict) and stdout_obj.get("error"):
+                            err_detail = str(stdout_obj["error"])[:240]
+                    except (json.JSONDecodeError, ValueError, TypeError):
+                        err_detail = proc.stdout.strip()[:240]
                 raise RuntimeError(
-                    f"astra_redteam_failed:rc={proc.returncode}:{proc.stderr.strip()[:240]}"
+                    f"astra_redteam_failed:rc={proc.returncode}:{err_detail}"
                 )
             text = out_path.read_text(encoding="utf-8").strip()
             try:

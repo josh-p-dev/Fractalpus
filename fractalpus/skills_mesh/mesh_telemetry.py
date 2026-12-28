@@ -524,13 +524,16 @@ class SkillsMeshTelemetryLedger:
             trace_id: str | None,
             only_edge: str | None,
         ) -> bool:
-            if stage not in ("consumed", "outcome_improved"):
+            if stage == "delivered":
+                eligible_states: tuple[str, ...] = ("attempted",)
+            elif stage == "consumed":
+                eligible_states = ("delivered",)
+            elif stage == "outcome_improved":
+                # Prefer advancing an already-consumed record for outcome_improved
+                # so outcome credit stays correlated with the consumed source edge.
+                eligible_states = ("consumed", "delivered")
+            else:
                 return False
-            # Prefer advancing an already-consumed record for outcome_improved
-            # so outcome credit stays correlated with the consumed source edge.
-            eligible_states = (
-                ("consumed", "delivered") if stage == "outcome_improved" else ("delivered",)
-            )
             for want_state in eligible_states:
                 for rec in handoff_records:
                     if rec["state"] != want_state:
@@ -542,7 +545,8 @@ class SkillsMeshTelemetryLedger:
                     if only_edge is not None and rec["edge"] != only_edge:
                         continue
                     rec["state"] = stage
-                    handoff_edges[rec["edge"]][stage] += 1
+                    if stage in ("consumed", "outcome_improved"):
+                        handoff_edges[rec["edge"]][stage] += 1
                     return True
             return False
 
@@ -582,13 +586,14 @@ class SkillsMeshTelemetryLedger:
             ):
                 edge_key = _ensure_edge(event.source_capability, event.target_capability)
                 handoff_edges[edge_key]["handed_off"] += 1
-                if event.stage in ("delivered", "consumed", "outcome_improved"):
+                if event.stage in ("attempted", "delivered", "consumed", "outcome_improved"):
+                    initial_state = "attempted" if event.stage == "attempted" else "delivered"
                     handoff_records.append(
                         {
                             "edge": edge_key,
                             "target": event.target_capability,
                             "trace_id": event.trace_id,
-                            "state": "delivered",
+                            "state": initial_state,
                         }
                     )
                     if event.stage in ("consumed", "outcome_improved"):
@@ -600,7 +605,7 @@ class SkillsMeshTelemetryLedger:
                         )
             elif (
                 event.event_kind in ("stage_transition", "dispatch")
-                and event.stage in ("consumed", "outcome_improved")
+                and event.stage in ("delivered", "consumed", "outcome_improved")
             ):
                 target_cap = (
                     event.target_capability or event.capability

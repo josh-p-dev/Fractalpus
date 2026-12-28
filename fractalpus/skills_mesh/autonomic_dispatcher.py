@@ -58,6 +58,13 @@ _BOUNDARY_ALIAS_MAP: dict[str, str] = {
     "shift_rotation": "PreInvocation",
     "compaction_recovery": "PreInvocation",
 }
+_PHASE_BOUNDARY_MAP: dict[str, tuple[str, str]] = {
+    "wave_plan": ("wave", "wave_plan"),
+    "post_wave": ("wave", "post_wave"),
+    "pre_pr": ("Stop", "pre_pr"),
+    "on_retire": ("Stop", "on_retire"),
+}
+_LIVE_JEV_STATUSES: frozenset[str] = frozenset({"ok", "live", "evaluated", "jev_evaluated"})
 
 JEV_OUTCOMES: tuple[JevOutcome, ...] = ("act", "escalate", "hold")
 
@@ -426,24 +433,84 @@ def _parse_single_rule_mapping(
                 )
         return rules, errors
 
-    boundaries = _normalize_boundaries(
+    raw_hooks = (
         autonomic_hooks
         or entry.get("boundaries")
         or entry.get("boundary")
         or entry.get("hooks")
         or entry.get("triggers")
     )
+    boundaries = _normalize_boundaries(raw_hooks)
     if not boundaries:
         return rules, errors
 
+    explicit_event_types = _as_str_tuple(entry.get("event_types") or entry.get("event_type"))
+    explicit_patterns = _as_str_tuple(entry.get("patterns") or entry.get("pattern"))
     conditions_raw = entry.get("conditions")
+    conditions_dict = dict(conditions_raw) if isinstance(conditions_raw, Mapping) else {}
+
+    # Preserve phase separation when hooks declare phase-scoped aliases (e.g.
+    # wave_plan vs post_wave) and no explicit event_types override was provided.
+    raw_hook_tokens = _as_str_tuple(raw_hooks)
+    phase_by_boundary: dict[str, list[str]] = {}
+    unphased_boundaries: list[str] = []
+    for raw_tok in raw_hook_tokens:
+        norm_tok = raw_tok.strip().casefold().replace("-", "_")
+        phase_info = _PHASE_BOUNDARY_MAP.get(norm_tok)
+        if phase_info is not None:
+            canon_b, phase_name = phase_info
+            plist = phase_by_boundary.setdefault(canon_b, [])
+            if phase_name not in plist:
+                plist.append(phase_name)
+        else:
+            canon_b = normalize_boundary(raw_tok)
+            if canon_b is not None and canon_b not in unphased_boundaries:
+                unphased_boundaries.append(canon_b)
+
+    if not explicit_event_types and phase_by_boundary:
+        if unphased_boundaries:
+            rules.append(
+                ReflexRule(
+                    skill_name=skill_name,
+                    boundaries=tuple(unphased_boundaries),
+                    patterns=explicit_patterns,
+                    event_types=(),
+                    conditions=conditions_dict,
+                    priority=priority_int,
+                    requires_jev=base_requires_jev,
+                    jev_instructions=base_jev_instructions,
+                    offline_fallback=base_fallback,
+                    description=description,
+                    metadata=metadata,
+                )
+            )
+        for canon_b, phase_names in phase_by_boundary.items():
+            if canon_b in unphased_boundaries:
+                continue
+            rules.append(
+                ReflexRule(
+                    skill_name=skill_name,
+                    boundaries=(canon_b,),
+                    patterns=explicit_patterns,
+                    event_types=tuple(phase_names),
+                    conditions=conditions_dict,
+                    priority=priority_int,
+                    requires_jev=base_requires_jev,
+                    jev_instructions=base_jev_instructions,
+                    offline_fallback=base_fallback,
+                    description=description,
+                    metadata=metadata,
+                )
+            )
+        return rules, errors
+
     rules.append(
         ReflexRule(
             skill_name=skill_name,
             boundaries=boundaries,
-            patterns=_as_str_tuple(entry.get("patterns") or entry.get("pattern")),
-            event_types=_as_str_tuple(entry.get("event_types") or entry.get("event_type")),
-            conditions=dict(conditions_raw) if isinstance(conditions_raw, Mapping) else {},
+            patterns=explicit_patterns,
+            event_types=explicit_event_types,
+            conditions=conditions_dict,
             priority=priority_int,
             requires_jev=base_requires_jev,
             jev_instructions=base_jev_instructions,
@@ -1118,19 +1185,39 @@ class AutonomicDispatcher:
             )
 
             ledger = SkillsMeshTelemetryLedger(repo_root=self._repo_root)
+            verdict = receipt.jev_verdict
+            is_live_jev = verdict.status in _LIVE_JEV_STATUSES
+            jev_outcome = verdict.outcome if is_live_jev else None
+            jev_model = verdict.model if is_live_jev else None
+            gate_meta = {
+                "gate_status": verdict.status,
+                "gate_outcome": verdict.outcome,
+                "gate_live_jev": is_live_jev,
+            }
             outcome_map = {item.skill_name: item.status for item in receipt.handler_outcomes}
             for skill_name in receipt.matched_skills:
                 outcome_status = outcome_map.get(skill_name, "")
-                stage = "executed" if outcome_status == "executed" else "attempted"
+                # Record attempted dispatch (counts trigger once) so executed
+                # skills with no outcome_improved remain visible to stuck detection.
                 ledger.record_dispatch(
                     skill_name,
-                    stage=stage,
+                    stage="attempted",
                     trigger_mode="autonomic",
-                    jev_outcome=receipt.jev_verdict.outcome,
-                    jev_model=receipt.jev_verdict.model,
+                    jev_outcome=jev_outcome,
+                    jev_model=jev_model,
                     boundary=receipt.boundary,
                     reason=receipt.status,
+                    metadata=gate_meta,
                 )
+                if outcome_status == "executed":
+                    ledger.record_stage_transition(
+                        skill_name,
+                        "executed",
+                        trigger_mode="autonomic",
+                        boundary=receipt.boundary,
+                        reason=receipt.status,
+                        metadata=gate_meta,
+                    )
         except Exception:  # noqa: BLE001
             # Fail-open: telemetry ledger writes must never break lifecycle hooks.
             return

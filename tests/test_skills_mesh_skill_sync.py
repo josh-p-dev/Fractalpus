@@ -430,6 +430,34 @@ def test_bundled_command_identity_independent_of_include_local_ops(
     assert with_local == ["/alpha"]
 
 
+def test_rollback_restores_agents_when_plugin_replace_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import os
+
+    repo = _make_synthetic_repo(tmp_path, skills=("alpha", "beta"))
+    agents_path = repo / "rules" / "AGENTS.md"
+    plugin_path = repo / "plugin.json"
+    agents_before = agents_path.read_bytes()
+    plugin_data = _sample_plugin_payload()
+    plugin_data["skills"] = ["stale"]
+    plugin_path.write_text(json.dumps(plugin_data, indent=2) + "\n", encoding="utf-8")
+    plugin_before = plugin_path.read_bytes()
+
+    real_replace = os.replace
+
+    def _fail_on_plugin(src: str, dst: str) -> None:
+        if Path(dst).resolve() == plugin_path.resolve():
+            raise PermissionError("simulated plugin lock")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _fail_on_plugin)
+    report = sync_skills_surface(repo)
+    assert report.ok is False
+    assert agents_path.read_bytes() == agents_before
+    assert plugin_path.read_bytes() == plugin_before
+
+
 def test_check_mode_and_default_apply_agree_and_missing_repo_fails(
     tmp_path: Path,
 ) -> None:

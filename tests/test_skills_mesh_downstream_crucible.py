@@ -1088,3 +1088,38 @@ class TestShippedManifestCompatibility:
         summary = ledger.summarize()
         assert summary.total_events >= 1
         assert session_skill in summary.by_capability
+        # Phase separation: wave_plan must NOT run post_wave-only skills and vice versa.
+        wave_plan_skills = {
+            r.skill_name
+            for r in rules
+            if "wave" in r.boundaries and (not r.event_types or "wave_plan" in r.event_types)
+        }
+        post_wave_skills = {
+            r.skill_name
+            for r in rules
+            if "wave" in r.boundaries and (not r.event_types or "post_wave" in r.event_types)
+        }
+        assert "shatter" in wave_plan_skills
+        assert "hunt-smartscripts" not in wave_plan_skills
+        assert "hunt-smartscripts" in post_wave_skills
+        assert "shatter" not in post_wave_skills
+        # Verify synthetic (non-live) Jev verdicts are excluded from calibration
+        # while executed-without-improvement skills stay visible as stuck.
+        import shutil
+
+        iso_disabled = tmp_path / "iso_disabled"
+        shutil.copytree(isolated / "skills", iso_disabled / "skills")
+        disp_off = autonomic_dispatcher.AutonomicDispatcher(
+            repo_root=iso_disabled,
+            rules=rules,
+            handlers={session_skill: lambda b, e, r: "ran"},
+            enable_jev=False,
+        )
+        r_off = disp_off.dispatch(
+            "SessionStart", {"event_type": "session_start", "text": "brownfield check"}
+        )
+        assert r_off.status == "ok"
+        summary_off = SkillsMeshTelemetryLedger(repo_root=iso_disabled).summarize()
+        assert summary_off.jev_distribution["total"] == 0
+        stuck_names = {entry["capability"] for entry in summary_off.stuck_capabilities}
+        assert session_skill in stuck_names

@@ -13,6 +13,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -118,10 +119,43 @@ def _lock_for_path(path: Path) -> threading.RLock:
 
 @contextmanager
 def _target_write_lock(path: Path) -> Iterator[None]:
-    """Serialize cooperating in-process writers for ``path``."""
+    """Serialize cooperating in-process and interprocess writers for ``path``."""
     lock = _lock_for_path(path)
     with lock:
-        yield
+        lock_file = (
+            path / ".skills_mesh_sync.lock"
+            if path.is_dir()
+            else path.parent / f".{path.name}.skills_mesh.lock"
+        )
+        fd: int | None = None
+        if lock_file.parent.is_dir():
+            deadline = time.monotonic() + 10.0
+            while True:
+                try:
+                    fd = os.open(
+                        str(lock_file),
+                        os.O_CREAT | os.O_EXCL | os.O_RDWR,
+                    )
+                    os.write(fd, str(os.getpid()).encode("ascii"))
+                    break
+                except FileExistsError:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(
+                            f"timed out acquiring sync lock: {lock_file}"
+                        )
+                    time.sleep(0.02)
+        try:
+            yield
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                try:
+                    os.unlink(lock_file)
+                except OSError:
+                    pass
 
 
 def _validate_command_names(names: Sequence[str]) -> str | None:
@@ -828,6 +862,18 @@ def sync_skills_surface(
 
         results: list[SkillSyncResult] = []
         errors: list[str] = []
+        written_backups: list[tuple[Path, bytes]] = []
+        write_failed = False
+
+        # Capture original bytes for rollback if a later target write fails.
+        originals: dict[Path, bytes] = {}
+        if not check_only:
+            for t in (*resolved_agents, *([resolved_plugin] if resolved_plugin is not None else [])):
+                if t.is_file():
+                    try:
+                        originals[t] = t.read_bytes()
+                    except OSError:
+                        pass
 
         for agent_target in resolved_agents:
             res = sync_agents_slash_commands(
@@ -838,8 +884,11 @@ def sync_skills_surface(
             results.append(res)
             if not res.ok and res.error:
                 errors.append(f"{res.target_path}: {res.error}")
+                write_failed = True
+            elif not check_only and res.changed and agent_target in originals:
+                written_backups.append((agent_target, originals[agent_target]))
 
-        if resolved_plugin is not None:
+        if resolved_plugin is not None and not (write_failed and not check_only):
             res = sync_plugin_manifest(
                 resolved_plugin,
                 bare_skills,
@@ -849,6 +898,17 @@ def sync_skills_surface(
             results.append(res)
             if not res.ok and res.error:
                 errors.append(f"{res.target_path}: {res.error}")
+                write_failed = True
+            elif not check_only and res.changed and resolved_plugin in originals:
+                written_backups.append((resolved_plugin, originals[resolved_plugin]))
+
+        # Roll back previously updated files if a subsequent target failed to write.
+        if not check_only and write_failed and written_backups:
+            for backup_path, backup_bytes in reversed(written_backups):
+                try:
+                    _atomic_write_text(backup_path, backup_bytes.decode("utf-8"))
+                except (OSError, UnicodeDecodeError, RuntimeError):
+                    pass
 
         drifted = any(item.changed for item in results)
         ok = not errors and all(item.ok for item in results)

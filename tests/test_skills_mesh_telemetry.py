@@ -563,3 +563,19 @@ def test_outcome_improved_correlates_with_consumed_source_and_ignores_attempted(
     assert summary.handoff_conversions["B->T"]["consumed"] == 1
     assert summary.handoff_conversions["B->T"]["outcome_improved"] == 1
     assert summary.handoff_conversions["U->V"]["consumed"] == 0
+
+
+def test_handoff_attempted_then_delivered_then_consumed_credits_conversion(
+    tmp_path: Path,
+) -> None:
+    path = _ledger_path(tmp_path)
+    ledger = SkillsMeshTelemetryLedger(path=path)
+
+    ledger.record_handoff("P", "Q", stage="attempted", trace_id="t-prog")
+    ledger.record_stage_transition("Q", "delivered", source_capability="P", trace_id="t-prog")
+    ledger.record_stage_transition("Q", "consumed", source_capability="P", trace_id="t-prog")
+
+    summary = ledger.summarize()
+    assert summary.handoff_conversions["P->Q"]["handed_off"] == 1
+    assert summary.handoff_conversions["P->Q"]["consumed"] == 1
+    assert summary.handoff_conversions["P->Q"]["consume_rate"] == 1.0

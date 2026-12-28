@@ -68,10 +68,10 @@
     ]
   },
   "shift_budgets": {
-    "yellow_steps": 180,
-    "red_steps": 250,
-    "yellow_turns": 36,
-    "red_turns": 48,
+    "yellow_steps": 900,
+    "red_steps": 1050,
+    "yellow_turns": 150,
+    "red_turns": 175,
     "yellow_context_pct": 0.32,
     "red_context_pct": 0.40,
     "context_window_tokens": 1000000,
@@ -85,28 +85,28 @@
     "max_current_chars": 8192,
     "by_level": {
       "L0": {
-        "yellow_turns": 38,
-        "red_turns": 50,
-        "yellow_steps": 200,
-        "red_steps": 270
+        "yellow_turns": 150,
+        "red_turns": 175,
+        "yellow_steps": 900,
+        "red_steps": 1050
       },
       "L1": {
-        "yellow_turns": 36,
-        "red_turns": 48,
-        "yellow_steps": 180,
-        "red_steps": 250
+        "yellow_turns": 150,
+        "red_turns": 175,
+        "yellow_steps": 900,
+        "red_steps": 1050
       },
       "L2": {
-        "yellow_turns": 36,
-        "red_turns": 48,
-        "yellow_steps": 180,
-        "red_steps": 250
+        "yellow_turns": 150,
+        "red_turns": 175,
+        "yellow_steps": 900,
+        "red_steps": 1050
       },
       "L3": {
-        "yellow_turns": 36,
-        "red_turns": 48,
-        "yellow_steps": 180,
-        "red_steps": 250
+        "yellow_turns": 150,
+        "red_turns": 175,
+        "yellow_steps": 900,
+        "red_steps": 1050
       }
     }
   },

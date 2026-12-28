@@ -14,24 +14,18 @@ def test_config_shift_budgets_calibrated_below_compaction_ceiling() -> None:
     sb = cfg["shift_budgets"]
     assert sb["yellow_context_pct"] == 0.32
     assert sb["red_context_pct"] == 0.40
-    assert sb["yellow_transcript_mb"] == 4.0
-    assert sb["red_transcript_mb"] == 8.0
+    assert sb["yellow_transcript_mb"] == 1.5
+    assert sb["red_transcript_mb"] == 2.5
     assert sb["red_compactions"] == 1
     assert sb["pcp_rotation_compactions"] == 1
 
     by_level = sb["by_level"]
-    assert by_level["L0"] == {
-        "yellow_turns": 38,
-        "red_turns": 50,
-        "yellow_steps": 200,
-        "red_steps": 270,
-    }
-    for tier in ("L1", "L2", "L3"):
+    for tier in ("L0", "L1", "L2", "L3"):
         assert by_level[tier] == {
-            "yellow_turns": 36,
-            "red_turns": 48,
-            "yellow_steps": 180,
-            "red_steps": 250,
+            "yellow_turns": 150,
+            "red_turns": 175,
+            "yellow_steps": 900,
+            "red_steps": 1050,
         }
 
 

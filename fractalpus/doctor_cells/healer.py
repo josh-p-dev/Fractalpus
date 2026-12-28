@@ -127,8 +127,9 @@ def run_doctor(
 
     try:
         if not apply_fix and len(selected_ids) > 1:
+            max_workers = max(1, min(len(selected_ids), max(1, (os.cpu_count() or 4) * 2)))
             executor_cls = _resolve_attr("ThreadPoolExecutor", ThreadPoolExecutor)
-            pool = executor_cls(max_workers=None)
+            pool = executor_cls(max_workers=max_workers)
             timed_out_any = False
             try:
                 futs = [(cid, pool.submit(_run_one, cid)) for cid in selected_ids]

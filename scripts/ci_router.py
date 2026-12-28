@@ -1351,6 +1351,78 @@ def _is_pure_docs_only_path(posix_path: str) -> bool:
     return True
 
 
+def _is_direct_pr_docs_only_path(posix_path: str) -> bool:
+    """Return True iff path is passive docs for direct-PR fast path."""
+    norm = _normalize_repo_path(posix_path)
+    if not norm:
+        return False
+    if _is_pure_docs_only_path(norm):
+        return True
+    lower = norm.lower()
+    return lower.startswith(".github/") and not lower.startswith(".github/workflows/") and lower.endswith(".md")
+
+
+def select_direct_pr_targets(repo_root: Path, changed_files: list[str] | tuple[str, ...]) -> dict[str, Any]:
+    """Select only direct pytest targets for a PR with zero transitive AST fan-out.
+
+    Returns a single-shard routing dict:
+    - If ``changed_files`` is non-empty and every normalized path is passive docs,
+      returns ``ci_path="docs_only"`` and empty ``pytest_targets`` / ``smoke_imports``.
+    - Otherwise collects only directly changed ``tests/*.py`` files (excluding
+      ``tests/fixtures/``) and direct stem-matched ``tests/test_<stem>.py`` files
+      for changed non-test ``.py`` files that exist on disk. If no direct tests
+      match, populates ``smoke_imports`` with the changed non-test ``.py`` files
+      that exist on disk.
+    """
+    norm_files = sorted({p for raw in changed_files if (p := _normalize_repo_path(raw))})
+    if norm_files and all(_is_direct_pr_docs_only_path(p) for p in norm_files):
+        return {
+            "ci_path": "docs_only",
+            "full_matrix_required": False,
+            "native_interop_required": False,
+            "packaging_changed": False,
+            "pytest_targets": [],
+            "selected_tests": [],
+            "selected_test_count": 0,
+            "shard_count": 1,
+            "shard_matrix": "[1]",
+            "smoke_imports": [],
+        }
+
+    targets: set[str] = set()
+    non_test_py: set[str] = set()
+    for p in norm_files:
+        if not p.endswith(".py"):
+            continue
+        full_path = repo_root / p
+        if p.startswith("tests/"):
+            if not p.startswith("tests/fixtures/") and full_path.is_file():
+                targets.add(p)
+        else:
+            if full_path.is_file():
+                non_test_py.add(p)
+            stem = Path(p).stem
+            if stem and not stem.startswith("__"):
+                candidate = f"tests/test_{stem}.py"
+                if (repo_root / candidate).is_file():
+                    targets.add(candidate)
+
+    sorted_targets = sorted(targets)
+    smoke_imports = sorted(non_test_py) if not sorted_targets else []
+    return {
+        "ci_path": "direct_pr",
+        "full_matrix_required": False,
+        "native_interop_required": False,
+        "packaging_changed": False,
+        "pytest_targets": sorted_targets,
+        "selected_tests": sorted_targets,
+        "selected_test_count": len(sorted_targets),
+        "shard_count": 1,
+        "shard_matrix": "[1]",
+        "smoke_imports": smoke_imports,
+    }
+
+
 def _is_packaging_path(posix_path: str) -> bool:
     """Return True if path affects wheel/package build, install, or release workflows."""
     norm = _normalize_repo_path(posix_path)
@@ -3143,6 +3215,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--notify-cmd", help="Optional command to invoke with JSON payload on stdin.")
     parser.add_argument("--select-tests", action="store_true", help="Run diff-impact test selector and exit.")
+    parser.add_argument(
+        "--direct-pr",
+        action="store_true",
+        help="With --select-tests, select only direct PR test matches with zero transitive AST fan-out and shard_count=1.",
+    )
     parser.add_argument("--base", help="Base git ref for --select-tests.")
     parser.add_argument("--head", default="HEAD", help="Head git ref for --select-tests (default: HEAD).")
     parser.add_argument(
@@ -3244,12 +3321,15 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error("--select-tests requires --base <ref> when --changed-files is not provided.")
             changed = _git_changed_files(args.repo_root, args.base, args.head, timeout=args.timeout)
 
-        result = select_impacted_tests(
-            args.repo_root,
-            changed,
-            base_ref=args.base,
-            head_ref=args.head,
-        )
+        if args.direct_pr:
+            result = select_direct_pr_targets(args.repo_root, changed)
+        else:
+            result = select_impacted_tests(
+                args.repo_root,
+                changed,
+                base_ref=args.base,
+                head_ref=args.head,
+            )
         if args.summary:
             print(format_select_tests_summary(result))
         else:
@@ -3269,6 +3349,8 @@ def main(argv: list[str] | None = None) -> int:
                 fh.write(f"shard_count={result['shard_count']}\n")
                 fh.write(f"shard_matrix={result['shard_matrix']}\n")
                 fh.write(f"selected_test_count={result['selected_test_count']}\n")
+                if args.direct_pr:
+                    fh.write(f"smoke_imports={' '.join(result.get('smoke_imports') or [])}\n")
 
         if args.github_summary:
             summary_path_raw = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()

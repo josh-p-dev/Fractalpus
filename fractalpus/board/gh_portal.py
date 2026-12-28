@@ -16,13 +16,9 @@ Gear 2A (OpenRouter DeepSeek V4.1-1214 S2, fail-open):
 
 from __future__ import annotations
 
-import importlib
 import json
-import os
 import re
 import subprocess
-import urllib.error
-import urllib.request
 from dataclasses import asdict, dataclass
 from typing import Any, Callable, Mapping, Sequence
 
@@ -31,8 +27,16 @@ try:
 except Exception:  # pragma: no cover - fallback when run outside repo root
     MODEL_SLUG_JEV_1_16_0 = "jev-1.16.0"
 
-DEEPSEEK_OPENROUTER_MODEL: str = "deepseek/deepseek-v4.1-flash-1214"
-OPENROUTER_API_URL: str = "https://openrouter.ai/api/v1/chat/completions"
+try:
+    from fractalpus.budget.ledger import (
+        OPENROUTER_DEEPSEEK_V41_1214_MODEL as DEEPSEEK_OPENROUTER_MODEL,
+        OPENROUTER_ENDPOINT as OPENROUTER_API_URL,
+    )
+except Exception:  # pragma: no cover - fallback when run outside repo root
+    DEEPSEEK_OPENROUTER_MODEL = "deepseek/deepseek-v4.1-flash-1214"
+    OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
+
+from fractalpus.intel.openrouter_client import OpenRouterClient
 
 SAFE_LABEL_ALLOWLIST: frozenset[str] = frozenset(
     {
@@ -791,54 +795,32 @@ def score_atomicity_and_priority_jev(
 # ---------------------------------------------------------------------------
 
 
-def _call_openrouter_deepseek(system_prompt: str, user_prompt: str) -> str:
-    """Delegate dynamically to ``fractalpus.intel.openrouter_client`` or stdlib fallback."""
-    try:
-        client_mod = importlib.import_module("fractalpus.intel.openrouter_client")
-        for fn_name in ("chat_completion", "complete", "call_openrouter"):
-            fn = getattr(client_mod, fn_name, None)
-            if callable(fn):
-                return str(
-                    fn(
-                        model=DEEPSEEK_OPENROUTER_MODEL,
-                        system_prompt=system_prompt,
-                        user_prompt=user_prompt,
-                    )
-                )
-    except Exception:
-        pass
-
-    api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("OPENROUTER_API_KEY not configured")
-
-    payload = json.dumps(
-        {
-            "model": DEEPSEEK_OPENROUTER_MODEL,
-            "temperature": 0.1,
-            "response_format": {"type": "json_object"},
-            "provider": {"sort": "price", "allow_fallbacks": True, "require_parameters": True},
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-        }
-    ).encode("utf-8")
-
-    req = urllib.request.Request(
-        OPENROUTER_API_URL,
-        data=payload,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "https://github.com/josh-p-dev/Fractalpus",
-            "X-Title": "Fractalpus gh-portal",
-        },
-        method="POST",
+def _call_openrouter_deepseek(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    client: OpenRouterClient | None = None,
+) -> str:
+    """Route all gh-portal S2 calls through unified ``OpenRouterClient``."""
+    active_client = client or OpenRouterClient(
+        default_model=DEEPSEEK_OPENROUTER_MODEL,
+        cache_enabled=True,
+        daily_budget_usd=None,
+        auto_provider_routing=True,
+        fail_open=False,
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    return str(data["choices"][0]["message"]["content"])
+    result = active_client.ask_json(
+        user_prompt,
+        system=system_prompt,
+        model=DEEPSEEK_OPENROUTER_MODEL,
+        temperature=0.1,
+        use_cache=True,
+    )
+    if not result.ok:
+        raise RuntimeError(result.error or "openrouter_call_failed")
+    if result.text:
+        return result.text
+    return json.dumps(result.parsed_json, ensure_ascii=False)
 
 
 def _deterministic_fallback_plan(clean_intent: str) -> MegaEpicPlanV1:

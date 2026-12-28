@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
+import json
 import math
 import os
 from pathlib import Path
@@ -58,6 +59,71 @@ DEFAULT_EMBEDDED_LLM_SCOPE_CAPS: dict[str, tuple[float, float | None]] = {
         DEFAULT_DAILY_EMBEDDED_LLM_WINDOW_SECONDS,
     ),
 }
+LEGACY_DEFAULT_SCOPE_CAPS: dict[str, tuple[float, float | None]] = {
+    **DEFAULT_JEV_SCOPE_CAPS,
+    **DEFAULT_EMBEDDED_LLM_SCOPE_CAPS,
+}
+UNCAPPED_HIGH_WATERMARK_USD: float = 100000.0
+_UNCAPPED_BUDGET_TOKENS = frozenset({
+    "",
+    "unlimited",
+    "none",
+    "null",
+    "uncapped",
+    "inf",
+    "infinity",
+})
+
+
+def _is_uncapped_budget_value(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in _UNCAPPED_BUDGET_TOKENS:
+            return True
+        try:
+            num = float(cleaned)
+        except ValueError:
+            return False
+        return math.isfinite(num) and num >= UNCAPPED_HIGH_WATERMARK_USD
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return math.isfinite(num) and num >= UNCAPPED_HIGH_WATERMARK_USD
+    return False
+
+
+def _config_requests_uncapped_budget(db_path: Path) -> bool:
+    """Return True unless repo config explicitly sets a low numeric daily_budget_usd cap."""
+    try:
+        resolved_db = db_path.expanduser().resolve()
+    except OSError:
+        resolved_db = db_path
+    if resolved_db.parent.name != ".ops":
+        return True
+    repo_root = resolved_db.parent.parent
+    cfg_paths = (
+        repo_root / ".ops" / "fractalpus.json",
+        repo_root / "fractalpus.config.json",
+    )
+    for cfg_path in cfg_paths:
+        if not cfg_path.is_file():
+            continue
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, Mapping):
+            continue
+        embedded = data.get("embedded_llm")
+        if isinstance(embedded, Mapping) and "daily_budget_usd" in embedded:
+            return _is_uncapped_budget_value(embedded.get("daily_budget_usd"))
+        jev_cfg = data.get("jev")
+        if isinstance(jev_cfg, Mapping) and "daily_budget_usd" in jev_cfg:
+            return _is_uncapped_budget_value(jev_cfg.get("daily_budget_usd"))
+    return True
 
 
 def estimate_openrouter_cost_usd(
@@ -474,7 +540,8 @@ class BudgetLedger:
         window_seconds: float | None = None,
         busy_timeout_ms: int = 30000,
         max_busy_retries: int = 120,
-        seed_default_caps: bool = True,
+        seed_default_caps: bool = False,
+        reconcile_legacy_caps: bool | None = None,
         peer_db_paths: Sequence[Path | str] | None = None,
         reconcile_missing_scope: str | None = None,
         _is_peer_proxy: bool = False,
@@ -504,6 +571,7 @@ class BudgetLedger:
         self._busy_timeout_ms = _validate_int_non_negative("busy_timeout_ms", busy_timeout_ms)
         self._max_busy_retries = _validate_int_non_negative("max_busy_retries", max_busy_retries)
         self._seed_default_caps = bool(seed_default_caps)
+        self._reconcile_legacy_caps = reconcile_legacy_caps
 
         self._local = threading.local()
         self._conns_lock = threading.Lock()
@@ -551,6 +619,8 @@ class BudgetLedger:
                 if self._seed_default_caps:
                     self._seed_default_scope_caps_in_conn(conn, DEFAULT_JEV_SCOPE_CAPS)
                     self._seed_default_scope_caps_in_conn(conn, DEFAULT_EMBEDDED_LLM_SCOPE_CAPS)
+                elif self._should_reconcile_legacy_caps():
+                    self._reconcile_legacy_default_caps_in_conn(conn)
                 if self._is_peer_proxy:
                     meta_rows = conn.execute(
                         "SELECT key, value FROM ledger_meta WHERE key IN ('default_cap_usd', 'window_seconds')"
@@ -727,6 +797,55 @@ class BudgetLedger:
             if cur.rowcount > 0:
                 inserted += cur.rowcount
         return inserted
+
+    def _should_reconcile_legacy_caps(self) -> bool:
+        if self._is_peer_proxy or self._seed_default_caps:
+            return False
+        if self._reconcile_legacy_caps is not None:
+            return bool(self._reconcile_legacy_caps)
+        return self._default_cap_usd is None and _config_requests_uncapped_budget(self._db_path)
+
+    def _reconcile_legacy_default_caps_in_conn(self, conn: sqlite3.Connection) -> int:
+        """Delete stale legacy $1/$2/$0.5 default scope_caps rows without touching explicit caps."""
+        rows = conn.execute(
+            "SELECT scope_key, cap_usd, window_seconds FROM scope_caps"
+        ).fetchall()
+        deleted = 0
+        for row in rows:
+            scope_key = str(row["scope_key"])
+            legacy = LEGACY_DEFAULT_SCOPE_CAPS.get(scope_key)
+            if legacy is None:
+                continue
+            legacy_cap, legacy_win = legacy
+            try:
+                persisted_cap = Decimal(str(row["cap_usd"]))
+            except Exception:
+                continue
+            if persisted_cap != Decimal(str(legacy_cap)):
+                continue
+            raw_win = row["window_seconds"]
+            if legacy_win is None:
+                win_matches = raw_win is None or str(raw_win) == "global"
+            else:
+                try:
+                    win_matches = (
+                        raw_win is not None
+                        and str(raw_win) != "global"
+                        and Decimal(str(raw_win)) == Decimal(str(legacy_win))
+                    )
+                except Exception:
+                    win_matches = False
+            if win_matches:
+                cur = conn.execute(
+                    "DELETE FROM scope_caps WHERE scope_key = ?",
+                    (scope_key,),
+                )
+                deleted += cur.rowcount
+        return deleted
+
+    def reconcile_legacy_default_caps(self) -> int:
+        """Clear exact stale legacy $1/$2/$0.5 scope_caps rows from this ledger DB."""
+        return self._run_write_txn(self._reconcile_legacy_default_caps_in_conn)
 
     def seed_default_scope_caps(
         self,

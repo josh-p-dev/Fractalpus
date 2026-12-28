@@ -1480,6 +1480,11 @@ def _check_changed_paths_hygiene(
             hits = scan_denylist(norm, text, denylist_patterns)
             if isinstance(hits, list):
                 findings.extend(hits)
+    staged_denylist = getattr(mod, "_scan_staged_diff_for_denylist", None)
+    if callable(staged_denylist):
+        hits = staged_denylist(repo_root, denylist_patterns)
+        if isinstance(hits, list):
+            findings.extend(hits)
     return findings
 
 

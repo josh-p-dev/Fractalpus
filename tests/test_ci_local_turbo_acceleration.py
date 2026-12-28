@@ -585,6 +585,55 @@ def test_changed_text_privacy_and_protected_ops_capture_fail_closed(
     assert not (tmp_path / ".ops" / "pre_pr_receipts" / f"{'f' * 40}.json").exists()
 
 
+def test_unicode_filename_discovery_and_staged_denylist_enforcement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    (tmp_path / "scripts").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "scripts" / "check_public_hygiene.py").write_text(
+        (repo_root / "scripts" / "check_public_hygiene.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    allowlist = tmp_path / "assets" / "approved_media_allowlist.json"
+    allowlist.parent.mkdir(parents=True, exist_ok=True)
+    allowlist.write_text(
+        (repo_root / "assets" / "approved_media_allowlist.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(tmp_path), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.name", "Test"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.email", "t@example.invalid"], check=True, capture_output=True)
+    (tmp_path / "README.md").write_text("ok\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "README.md"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "-m", "init"], check=True, capture_output=True)
+
+    # 1. Non-ASCII filename (café.png) must be decoded via -z and caught by media privacy gate.
+    unicode_img = tmp_path / "fractalpus" / "caf\u00e9.png"
+    unicode_img.parent.mkdir(parents=True, exist_ok=True)
+    unicode_img.write_bytes(b"\x89PNG\r\n\x1a\n")
+    discovered = incremental_ci.discover_changed_files(tmp_path, base_ref="HEAD")
+    assert "fractalpus/caf\u00e9.png" in discovered
+    hits = ci_local._check_changed_paths_hygiene(tmp_path, discovered)
+    assert any(
+        f.get("rule") == "unallowlisted_media_asset" and f.get("path") == "fractalpus/caf\u00e9.png"
+        for f in hits
+    ), hits
+    unicode_img.unlink()
+
+    # 2. Staged denylisted string removed from working tree must still be caught.
+    denylist_token = "SECRET_SYNTH_" + "DENY_9911"
+    denylist_file = tmp_path / "private_denylist.txt"
+    denylist_file.write_text(f"{denylist_token}\n", encoding="utf-8")
+    monkeypatch.setenv("FRACTALPUS_PRIVATE_DENYLIST", str(denylist_file))
+    mod_file = tmp_path / "fractalpus" / "widget.py"
+    mod_file.write_text(f"X = '{denylist_token}'\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "fractalpus/widget.py"], check=True, capture_output=True)
+    mod_file.write_text("X = 'clean'\n", encoding="utf-8")
+    staged_hits = ci_local._check_changed_paths_hygiene(tmp_path, ["fractalpus/widget.py"])
+    assert any("denylist" in str(f.get("kind", "")).lower() or "denylist" in str(f.get("rule", "")).lower() for f in staged_hits), staged_hits
+
+
 def test_dependency_selected_packaging_test_is_preserved_and_receipt_matches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

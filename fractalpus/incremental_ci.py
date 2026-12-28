@@ -198,10 +198,10 @@ def discover_changed_files_checked(
 ) -> tuple[list[str], str | None]:
     """Return ``(sorted_changed_files, error_reason_or_none)`` from git diff/status."""
     commands = [
-        ["git", "diff", "--name-only", f"{base_ref}...HEAD"],
-        ["git", "diff", "--cached", "--name-only"],
-        ["git", "diff", "--name-only"],
-        ["git", "ls-files", "--others", "--exclude-standard"],
+        ["git", "diff", "-z", "--name-only", f"{base_ref}...HEAD"],
+        ["git", "diff", "-z", "--cached", "--name-only"],
+        ["git", "diff", "-z", "--name-only"],
+        ["git", "ls-files", "-z", "--others", "--exclude-standard"],
     ]
     changed: set[str] = set()
     for cmd in commands:
@@ -211,6 +211,8 @@ def discover_changed_files_checked(
                 cwd=str(repo_root),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
         except OSError as exc:
@@ -219,7 +221,9 @@ def discover_changed_files_checked(
             stderr = (proc.stderr or "").strip()
             detail = stderr.splitlines()[0] if stderr else f"exit={proc.returncode}"
             return sorted(changed), f"git_diff_error:{' '.join(cmd)}:{detail}"
-        for raw_line in (proc.stdout or "").splitlines():
+        stdout = proc.stdout or ""
+        raw_items = stdout.split("\0") if "\0" in stdout else stdout.splitlines()
+        for raw_line in raw_items:
             norm = normalize_repo_path(raw_line)
             if norm:
                 changed.add(norm)

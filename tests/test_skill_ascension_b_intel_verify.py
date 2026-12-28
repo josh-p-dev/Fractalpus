@@ -29,7 +29,6 @@ from fractalpus.routing_economy import JEV_HOSTED_MODEL_ID
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILLS_DIR = REPO_ROOT / "skills"
 HYGIENE_PATH = REPO_ROOT / "scripts" / "check_public_hygiene.py"
-CONFIG_LOADER_PATH = REPO_ROOT / "scripts" / "config_loader.py"
 
 OWNED_SKILLS: tuple[str, ...] = (
     "research-plan",
@@ -238,13 +237,8 @@ def test_auto_composer_holistic_contracts() -> None:
 
 
 def test_jev_holistic_contracts() -> None:
-    config_loader = _load_script_module("config_loader", CONFIG_LOADER_PATH)
-    jev_model = str(
-        (config_loader.load_config(REPO_ROOT).get("jev") or {}).get("model")
-        or JEV_HOSTED_MODEL_ID
-    )
     text = _read_skill("jev")
-    assert jev_model in text
+    assert JEV_HOSTED_MODEL_ID in text
     for prim in ("noul", "choice", "score", "box"):
         assert f"`{prim}`" in text
     assert "criteria" in text
@@ -258,11 +252,14 @@ def test_jev_holistic_contracts() -> None:
 
 
 def test_peer_reviewer_and_astra_sniper_holistic_contracts() -> None:
-    config_loader = _load_script_module("config_loader", CONFIG_LOADER_PATH)
-    sniper_model = str(config_loader.resolve_model("peer_sniper", cwd=REPO_ROOT))
-    for skill_name in ("peer-reviewer", "astra-sniper"):
-        text = _read_skill(skill_name)
-        assert sniper_model in text
+    peer_text = _read_skill("peer-reviewer")
+    assert "scripts/config_loader.py" in peer_text
+    assert "peer_reviewers" in peer_text
+
+    astra_text = _read_skill("astra-sniper")
+    assert "models.peer_sniper" in astra_text
+
+    for text in (peer_text, astra_text):
         assert "Rev-60" in text
         assert "E+ A- C+ N- O+" in text
         assert "SS-09..SS-11" in text

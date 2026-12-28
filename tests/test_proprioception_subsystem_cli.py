@@ -369,3 +369,50 @@ def test_cli_subprocess_smoke(tmp_path: Path) -> None:
     assert payload["status"] in {"ok", "waiting_for_dependencies"}
     assert "classification" in payload
     assert "latencies" in payload
+
+
+def test_run_proprioception_real_pipeline_end_to_end(tmp_path: Path) -> None:
+    """Exercise the real probes + critic + reflexes modules together without mocking entrypoints."""
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    telemetry_path = ops_dir / "bus_telemetry.jsonl"
+    telemetry_path.write_text(
+        json.dumps(
+            {
+                "operation": "bus launch",
+                "duration_ms": 142.5,
+                "timestamp_utc": "2026-12-28T12:00:00Z",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    receipt = run_proprioception(tmp_path, dry_run=True)
+
+    assert receipt["status"] == "ok"
+    assert "missing_dependencies" not in receipt
+    assert receipt["classification"] in {"healthy", "drift_warning", "critical_org_failure"}
+    assert receipt["health_state"] == receipt["classification"]
+    assert isinstance(receipt["probe_elapsed_ms"], float)
+    assert receipt["probe_elapsed_ms"] > 0.0
+    assert isinstance(receipt["founder_interventions_per_shift"], int)
+    assert receipt["signals_count"] >= 1
+    assert isinstance(receipt["actions_taken"], list)
+    assert isinstance(receipt["latencies"], dict)
+    assert "bus launch" in receipt["latencies"]
+    assert receipt["latencies"]["bus launch"]["p50_ms"] == 142.5
+    assert isinstance(receipt["model_receipts"], list)
+    assert "degraded_reason" in receipt
+    assert isinstance(receipt["snapshot"], dict)
+    assert isinstance(receipt["verdict"], dict)
+    assert isinstance(receipt["reflexes"], dict)
+
+    # Receipt must be strictly JSON-serializable for CLI --json output.
+    encoded = json.dumps(receipt, indent=2)
+    assert json.loads(encoded)["status"] == "ok"
+
+    persisted = load_latest_proprioception(tmp_path)
+    assert persisted is not None
+    assert persisted["status"] == "ok"
+    assert persisted["latencies"]["bus launch"]["p50_ms"] == 142.5

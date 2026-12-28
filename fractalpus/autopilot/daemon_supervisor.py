@@ -82,7 +82,9 @@ DEFAULT_LOCAL_UPGRADE_DEBOUNCE_SECONDS: float = 90.0
 SUBPROCESS_ISOLATED_SUBSYSTEMS: frozenset[str] = frozenset(
     {"local_self_upgrade", "release_train"}
 )
-ASYNC_BACKGROUND_SUBSYSTEMS: frozenset[str] = frozenset({"local_self_upgrade"})
+ASYNC_BACKGROUND_SUBSYSTEMS: frozenset[str] = frozenset(
+    {"local_self_upgrade", "orphan_reaper"}
+)
 DEFAULT_ASYNC_GRACE_SECONDS: float = 0.05
 _CURRENT_IN_FLIGHT_STATE = threading.local()
 
@@ -707,15 +709,25 @@ class AutopilotDaemonSupervisor:
         return cycle.to_dict()
 
     def _run_heartbeat(self, *, dry_run: bool) -> dict[str, Any]:
-        daemon = HeartbeatSupervisorDaemon(
-            repo_root=self.repo_dir,
-            shifts_dir=self.shifts_dir,
-            dry_run=dry_run,
-            use_jev=not dry_run,
-            governor=self.governor,
-            clock=self._clock,
-        )
-        return daemon.run_once()
+        cached = getattr(self, "_heartbeat_daemon", None)
+        if cached is None or type(cached) is not HeartbeatSupervisorDaemon:
+            cached = HeartbeatSupervisorDaemon(
+                repo_root=self.repo_dir,
+                shifts_dir=self.shifts_dir,
+                dry_run=dry_run,
+                use_jev=not dry_run,
+                governor=self.governor,
+                clock=self._clock,
+            )
+            self._heartbeat_daemon = cached
+        else:
+            cached.repo_root = self.repo_dir
+            cached.shifts_dir = self.shifts_dir
+            cached.dry_run = dry_run
+            cached.use_jev = not dry_run
+            cached.governor = self.governor
+            cached.clock = self._clock
+        return cached.run_once()
 
     def _run_ci_triage(self, *, dry_run: bool) -> dict[str, Any]:
         if dry_run:
@@ -1321,6 +1333,15 @@ class AutopilotDaemonSupervisor:
             pid_val = getattr(proc, "pid", None)
             if isinstance(pid_val, int):
                 terminated_pid = pid_val
+        else:
+            thread = existing.get("thread")
+            if isinstance(thread, threading.Thread) and thread.is_alive():
+                # Signal cooperative cancellation, but never spawn duplicate overlapping
+                # threads while an unkillable in-process worker is still executing.
+                cancel_evt = existing.get("cancel_event")
+                if isinstance(cancel_evt, threading.Event):
+                    cancel_evt.set()
+                return False
         existing["evicted"] = True
         cancel_evt = existing.get("cancel_event")
         if isinstance(cancel_evt, threading.Event):

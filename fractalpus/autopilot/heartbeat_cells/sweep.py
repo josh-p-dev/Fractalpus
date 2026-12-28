@@ -267,8 +267,7 @@ class _SweepMixin:
         state: dict[str, Any] = read_json(self.state_path, {"lanes": {}})
         lanes: dict[str, Any] = state.setdefault("lanes", {})
         gov = self.governor.evaluate()
-        all_cards_by_cid = self._load_all_shift_cards_by_cid()
-        cards = self._iter_active_shift_cards()
+        all_cards_by_cid, cards = self._load_cards_snapshot()
         actions: list[dict[str, Any]] = []
         skipped_stale_history = 0
         waiting_parents_protected = 0

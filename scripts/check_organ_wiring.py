@@ -22,12 +22,16 @@ from __future__ import annotations
 
 import argparse
 import ast
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
+from concurrent.futures import ProcessPoolExecutor
 from datetime import date, datetime, timezone
 import json
+import os
 from pathlib import Path
+import pickle
 import re
 import subprocess
+import sys
 import time
 from typing import Any, Iterable, Sequence
 import uuid
@@ -40,6 +44,139 @@ EXEMPT_BASENAMES = frozenset(
 _EXCLUDED_BLOOD_DIRS = frozenset(
     {"neg_compile_test", "negative_compile", "target", ".blood-cache"}
 )
+_EXCLUDED_PYTHON_DIRS = frozenset({"__pycache__", ".git"})
+_EXCLUDED_SCAN_DIRS = frozenset(
+    {
+        ".git",
+        ".ops",
+        ".worktrees",
+        "target",
+        "dist",
+        "build",
+        "__pycache__",
+        "node_modules",
+        ".blood-cache",
+        "neg_compile_test",
+        "negative_compile",
+    }
+)
+_IMPORT_STMT_RE = re.compile(
+    r"(?m)(?:^|[;:])[ \t]*(?:from[ \t]+([A-Za-z0-9_.]+)[ \t]+import[ \t]*(\([^)]*\)|[^\n#\\;]*(?:\\\r?\n[^\n#\\;]*)*)"
+    r"|import[ \t]+([^\n#\\;]*(?:\\\r?\n[^\n#\\;]*)*))"
+)
+_IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
+_DYN_IMPORT_LIT_RE = re.compile(
+    r"""(?:import_module|__import__|_load_sibling_module|_load_guard_cell)\s*\(\s*['"]([^'"]+)['"]"""
+)
+_DYN_IMPORT_KIND_RE = re.compile(
+    r"""(import_module|__import__|_load_sibling_module|_load_guard_cell)\s*\(\s*['"]([^'"]+)['"]\s*[,)]"""
+)
+
+
+def _strip_inline_py_comment(text: str) -> str:
+    if "#" not in text:
+        return text
+    return "\n".join(line.split("#", 1)[0] for line in text.splitlines())
+
+
+def _add_exact_module(by_target: dict[str, set[str]], target: str, mod_id: str) -> None:
+    if target:
+        by_target[target].add(mod_id)
+
+
+_AMBIGUOUS_IMPORT_RE = re.compile(
+    r"(?m)(?:\\\r?\n[ \t]*import\b|\bfrom[ \t]*\\\r?\n|\bimport\b[^\n]*\([^)]*#[^\n]*\)|\b(?:from|import)\b[^\n#]*(?:[ \t]\.|\.[ \t]))"
+)
+_ANY_DYN_LOADER_RE = re.compile(
+    r"\b(?:import_module|__import__|_load_sibling_module|_load_guard_cell)\s*\("
+)
+
+
+def _build_import_mention_index(
+    sources: dict[str, str],
+    rel_paths: dict[str, str],
+    all_nodes: set[str],
+) -> tuple[dict[str, set[str]], set[str]]:
+    """Build a sound regex reverse-index mapping exact target module IDs -> candidate importers.
+
+    Also returns ``ambiguous_importers`` containing files whose import syntax uses
+    backslash continuations before ``import``, ``)`` inside comments within parenthesized
+    imports, whitespace around dotted module components, or dynamic loader calls not
+    matched as simple single-line literals — those are AST-verified as a sound fallback
+    whenever the fast index does not already prove reachability.
+    """
+    by_target: dict[str, set[str]] = defaultdict(set)
+    ambiguous_importers: set[str] = set()
+    for mod_id, src in sources.items():
+        if "import" in src and _AMBIGUOUS_IMPORT_RE.search(src):
+            ambiguous_importers.add(mod_id)
+        if any(
+            k in src
+            for k in ("import_module", "__import__", "_load_sibling_module", "_load_guard_cell")
+        ):
+            total_calls = len(_ANY_DYN_LOADER_RE.findall(src))
+            matched_calls = len(_DYN_IMPORT_KIND_RE.findall(src))
+            if total_calls > matched_calls:
+                ambiguous_importers.add(mod_id)
+        rel = rel_paths.get(mod_id, "")
+        cand_pkg = _module_package(rel, mod_id)
+        for m in _IMPORT_STMT_RE.finditer(src):
+            from_mod, from_names, imp_list = m.group(1), m.group(2), m.group(3)
+            if from_mod:
+                stripped = from_mod.lstrip(".")
+                level = len(from_mod) - len(stripped)
+                base = (
+                    _resolve_relative_import(cand_pkg, level, stripped or None)
+                    if level > 0
+                    else from_mod
+                )
+                if not base:
+                    continue
+                resolved_base = _resolve_target_module(base, all_nodes)
+                if resolved_base:
+                    _add_exact_module(by_target, resolved_base, mod_id)
+                if from_names:
+                    cleaned = _strip_inline_py_comment(from_names.strip("()")).replace("\\", " ")
+                    for item in cleaned.split(","):
+                        tok = item.strip()
+                        if not tok or tok == "*":
+                            continue
+                        name = tok.split()[0].strip()
+                        sub = f"{base}.{name}"
+                        if sub in all_nodes:
+                            by_target[sub].add(mod_id)
+            elif imp_list:
+                cleaned = _strip_inline_py_comment(imp_list).replace("\\", " ")
+                for item in cleaned.split(","):
+                    tok = item.strip()
+                    if not tok:
+                        continue
+                    name = tok.split()[0].strip()
+                    if name.startswith(("fractalpus", "hooks", "scripts")):
+                        resolved = _resolve_target_module(name, all_nodes)
+                        if resolved:
+                            _add_exact_module(by_target, resolved, mod_id)
+        if (
+            "import_module" in src
+            or "__import__" in src
+            or "_load_sibling_module" in src
+            or "_load_guard_cell" in src
+        ):
+            for dm in _DYN_IMPORT_KIND_RE.finditer(src):
+                kind, lit = dm.group(1), dm.group(2).strip()
+                if kind == "_load_sibling_module":
+                    cand = f"{cand_pkg}.{lit}" if cand_pkg else lit
+                    if cand in all_nodes:
+                        by_target[cand].add(mod_id)
+                elif kind == "_load_guard_cell":
+                    cand = f"hooks.guards.{lit}"
+                    if cand in all_nodes:
+                        by_target[cand].add(mod_id)
+                elif lit.startswith(("fractalpus", "hooks", "scripts")):
+                    resolved = _resolve_target_module(lit, all_nodes)
+                    if resolved:
+                        _add_exact_module(by_target, resolved, mod_id)
+    return by_target, ambiguous_importers
 _EXEMPT_TAG_RE = re.compile(r"#\s*wiring-exempt\s*:(.*)$", re.IGNORECASE)
 _EXEMPT_FIELDS_RE = re.compile(
     r"reason\s*=\s*(?P<reason>.+?)\s+expiry\s*=\s*(?P<expiry>\d{4}-\d{2}-\d{2})\b"
@@ -147,6 +284,28 @@ def _is_runtime_autonomic_entrypoint(
         or rel in _RUNTIME_AUTONOMIC_ENTRYPOINTS
         or rel.startswith("fractalpus/autopilot/")
     )
+
+
+def _iter_files_pruned(
+    base: Path,
+    *,
+    suffix: str,
+    excluded_dirs: frozenset[str] = _EXCLUDED_SCAN_DIRS,
+) -> list[Path]:
+    """Walk ``base`` via ``os.walk`` pruning ignored directories in-place."""
+    if not base.is_dir():
+        return []
+    found: list[Path] = []
+    case_insensitive = sys.platform == "win32"
+    suffix_check = suffix.lower() if case_insensitive else suffix
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = sorted(d for d in dirnames if d not in excluded_dirs)
+        for fn in filenames:
+            fn_check = fn.lower() if case_insensitive else fn
+            if fn_check.endswith(suffix_check):
+                found.append(Path(dirpath) / fn)
+    found.sort()
+    return found
 
 
 def _norm_path(raw: str) -> str:
@@ -542,26 +701,60 @@ def _is_silent_except_handler(handler: ast.ExceptHandler) -> bool:
     return False
 
 
+def _collect_binding_refs(node: ast.AST) -> tuple[set[str], set[str]]:
+    """Single-pass iterative collection of loaded variable names and dotted attr prefixes."""
+    loaded_names: set[str] = set()
+    attr_chains: set[str] = set()
+    stack: list[ast.AST] = [node]
+    while stack:
+        sub = stack.pop()
+        sub_type = type(sub)
+        if sub_type is ast.Name:
+            if isinstance(sub.ctx, ast.Load):
+                loaded_names.add(sub.id)
+            continue
+        if sub_type is ast.Attribute:
+            chain: list[str] = [sub.attr]
+            cur: ast.AST = sub.value
+            while type(cur) is ast.Attribute:
+                chain.append(cur.attr)
+                cur = cur.value
+            if type(cur) is ast.Name:
+                chain.reverse()
+                acc = cur.id
+                for part in chain:
+                    acc = f"{acc}.{part}"
+                    attr_chains.add(acc)
+            # Still push inner expressions (e.g., call args inside `foo(bar).baz`)
+            stack.append(cur)
+            continue
+        stack.extend(ast.iter_child_nodes(sub))
+    return loaded_names, attr_chains
+
+
+def _refs_match_binding(
+    loaded_names: set[str],
+    attr_chains: set[str],
+    binding_list: list[tuple[str, str | None]],
+) -> bool:
+    for local_name, attr_tail in binding_list:
+        if local_name in {"*", "__dynamic__"}:
+            return True
+        if not attr_tail:
+            if local_name in loaded_names:
+                return True
+        elif f"{local_name}.{attr_tail}" in attr_chains:
+            return True
+    return False
+
+
 def _node_references_binding(node: ast.AST, local_name: str, attr_tail: str | None) -> bool:
     if local_name in {"*", "__dynamic__"}:
         return True
-    for sub in ast.walk(node):
-        if isinstance(sub, ast.Name) and sub.id == local_name and isinstance(sub.ctx, ast.Load):
-            if not attr_tail:
-                return True
-        if attr_tail and isinstance(sub, ast.Attribute):
-            # Reconstruct dotted attribute chain a.b.c
-            chain: list[str] = []
-            cur: ast.AST = sub
-            while isinstance(cur, ast.Attribute):
-                chain.append(cur.attr)
-                cur = cur.value
-            if isinstance(cur, ast.Name) and cur.id == local_name:
-                chain.reverse()
-                full_tail = ".".join(chain)
-                if full_tail == attr_tail or full_tail.startswith(attr_tail + "."):
-                    return True
-    return False
+    loaded_names, attr_chains = _collect_binding_refs(node)
+    if not attr_tail:
+        return local_name in loaded_names
+    return f"{local_name}.{attr_tail}" in attr_chains
 
 
 def _is_all_assignment(stmt: ast.stmt) -> bool:
@@ -570,14 +763,20 @@ def _is_all_assignment(stmt: ast.stmt) -> bool:
     )
 
 
+def _collect_loaded_names_single(stmt: ast.stmt) -> set[str]:
+    names: set[str] = set()
+    for sub in _iter_runtime_nodes(stmt):
+        if type(sub) is ast.Name and isinstance(sub.ctx, ast.Load):
+            names.add(sub.id)
+    return names
+
+
 def _collect_loaded_names(stmts: list[ast.stmt], skip_node: ast.AST) -> set[str]:
     names: set[str] = set()
     for stmt in stmts:
         if stmt is skip_node:
             continue
-        for sub in _iter_runtime_nodes(stmt):
-            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
-                names.add(sub.id)
+        names.update(_collect_loaded_names_single(stmt))
     return names
 
 
@@ -588,7 +787,26 @@ def _scope_has_real_consumption(
     in_silent_try: bool = False,
 ) -> bool:
     """Return True if any statement in ``stmts`` genuinely consumes an imported binding."""
-    for stmt in stmts:
+    # Lazy scope-level loaded-name occurrence counter (O(N) instead of O(N^2) per Assign).
+    name_stmt_count: Counter[str] | None = None
+    stmt_loaded_cache: dict[int, set[str]] | None = None
+
+    def _loaded_elsewhere_intersects(assigned_names: set[str], skip_idx: int) -> bool:
+        nonlocal name_stmt_count, stmt_loaded_cache
+        if name_stmt_count is None or stmt_loaded_cache is None:
+            name_stmt_count = Counter()
+            stmt_loaded_cache = {}
+            for i, s in enumerate(stmts):
+                loaded = _collect_loaded_names_single(s)
+                stmt_loaded_cache[i] = loaded
+                name_stmt_count.update(loaded)
+        skip_loaded = stmt_loaded_cache.get(skip_idx, set())
+        return any(
+            name_stmt_count[n] > (1 if n in skip_loaded else 0)
+            for n in assigned_names
+        )
+
+    for idx, stmt in enumerate(stmts):
         if isinstance(stmt, (ast.Import, ast.ImportFrom)) or _is_all_assignment(stmt):
             continue
         if isinstance(stmt, ast.If) and _is_type_checking_if(stmt):
@@ -608,22 +826,19 @@ def _scope_has_real_consumption(
                     return True
             continue
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if any(
-                _node_references_binding(d, name, tail)
-                for d in stmt.decorator_list
-                for name, tail in binding_list
-            ):
-                return True
+            if stmt.decorator_list:
+                for d in stmt.decorator_list:
+                    ln, ac = _collect_binding_refs(d)
+                    if _refs_match_binding(ln, ac, binding_list):
+                        return True
             if _scope_has_real_consumption(stmt.body, binding_list, in_silent_try=False):
                 return True
             continue
         if isinstance(stmt, ast.ClassDef):
-            if any(
-                _node_references_binding(b, name, tail)
-                for b in (*stmt.bases, *stmt.decorator_list)
-                for name, tail in binding_list
-            ):
-                return True
+            for b in (*stmt.bases, *stmt.decorator_list):
+                ln, ac = _collect_binding_refs(b)
+                if _refs_match_binding(ln, ac, binding_list):
+                    return True
             if _scope_has_real_consumption(stmt.body, binding_list, in_silent_try=False):
                 return True
             continue
@@ -635,12 +850,10 @@ def _scope_has_real_consumption(
                 header_nodes.append(stmt.iter)
             elif isinstance(stmt, (ast.With, ast.AsyncWith)):
                 header_nodes.extend(item.context_expr for item in stmt.items)
-            if any(
-                _node_references_binding(h, name, tail)
-                for h in header_nodes
-                for name, tail in binding_list
-            ):
-                return True
+            for h in header_nodes:
+                ln, ac = _collect_binding_refs(h)
+                if _refs_match_binding(ln, ac, binding_list):
+                    return True
             if _scope_has_real_consumption(stmt.body, binding_list, in_silent_try=in_silent_try):
                 return True
             orelse = getattr(stmt, "orelse", [])
@@ -650,14 +863,16 @@ def _scope_has_real_consumption(
 
         # Leaf statements: Assign, AnnAssign, AugAssign, Return, Yield, Assert, Raise, Expr
         if isinstance(stmt, (ast.Return, ast.Assert, ast.Raise)):
-            if any(_node_references_binding(stmt, name, tail) for name, tail in binding_list):
+            ln, ac = _collect_binding_refs(stmt)
+            if _refs_match_binding(ln, ac, binding_list):
                 return True
             continue
         if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
             value = stmt.value
             if value is None:
                 continue
-            if not any(_node_references_binding(value, name, tail) for name, tail in binding_list):
+            ln, ac = _collect_binding_refs(value)
+            if not _refs_match_binding(ln, ac, binding_list):
                 continue
             targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
             # Assigning into an attribute/subscript mutates downstream state directly.
@@ -671,8 +886,7 @@ def _scope_has_real_consumption(
             }
             if not assigned_names:
                 continue
-            loaded_elsewhere = _collect_loaded_names(stmts, skip_node=stmt)
-            if assigned_names & loaded_elsewhere:
+            if _loaded_elsewhere_intersects(assigned_names, idx):
                 return True
             # Module-level constant/spec exports used by callers (e.g. COMMAND_SPEC = ...)
             if any(n.isupper() for n in assigned_names):
@@ -683,16 +897,19 @@ def _scope_has_real_consumption(
             if isinstance(val, ast.Call):
                 # Passing the imported symbol/result as an argument to another call consumes it.
                 arg_nodes = [*val.args, *(kw.value for kw in val.keywords)]
-                if any(
-                    _node_references_binding(arg, name, tail)
-                    for arg in arg_nodes
-                    for name, tail in binding_list
-                ):
+                matched_arg = False
+                for arg in arg_nodes:
+                    ln, ac = _collect_binding_refs(arg)
+                    if _refs_match_binding(ln, ac, binding_list):
+                        matched_arg = True
+                        break
+                if matched_arg:
                     return True
                 # Direct call `mod.fn(...)` as bare Expr: reject if swallowed in silent try
                 # OR zero-arg discarded ping; allow state-mutating calls with non-literal state args
                 # outside silent try.
-                if any(_node_references_binding(val.func, name, tail) for name, tail in binding_list):
+                fn_ln, fn_ac = _collect_binding_refs(val.func)
+                if _refs_match_binding(fn_ln, fn_ac, binding_list):
                     if in_silent_try:
                         continue
                     has_state_arg = any(
@@ -700,9 +917,11 @@ def _scope_has_real_consumption(
                     )
                     if has_state_arg:
                         return True
-            elif any(_node_references_binding(val, name, tail) for name, tail in binding_list):
-                # Bare attribute/name expression does not consume anything.
-                continue
+            else:
+                ln, ac = _collect_binding_refs(val)
+                if _refs_match_binding(ln, ac, binding_list):
+                    # Bare attribute/name expression does not consume anything.
+                    continue
 
     return False
 
@@ -807,14 +1026,21 @@ def _is_sys_modules_attr(node: ast.AST) -> bool:
     )
 
 
-def scan_sys_modules_dead_wiring(source: str, rel_path: str) -> list[dict[str, Any]]:
+def scan_sys_modules_dead_wiring(
+    source: str,
+    rel_path: str,
+    *,
+    tree: ast.Module | None = None,
+) -> list[dict[str, Any]]:
     """RULE 2: Reject ``sys.modules.get('fractalpus.*')`` without a real import fallback."""
-    tree = ast.parse(source, filename=rel_path)
+    if source.isascii() and ("sys" not in source or "modules" not in source):
+        return []
+    parsed_tree = tree if tree is not None else ast.parse(source, filename=rel_path)
     findings: list[dict[str, Any]] = []
 
     # Collect module-level real imports as valid fallbacks too.
     module_imports: set[str] = set()
-    for stmt in tree.body:
+    for stmt in parsed_tree.body:
         if isinstance(stmt, ast.Import):
             for a in stmt.names:
                 module_imports.add(a.name)
@@ -823,8 +1049,8 @@ def scan_sys_modules_dead_wiring(source: str, rel_path: str) -> list[dict[str, A
             for a in stmt.names:
                 module_imports.add(f"{stmt.module}.{a.name}")
 
-    scopes: list[ast.AST] = [tree]
-    for node in ast.walk(tree):
+    scopes: list[ast.AST] = [parsed_tree]
+    for node in ast.walk(parsed_tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             scopes.append(node)
 
@@ -906,15 +1132,20 @@ def _is_bad_provenance_expr(node: ast.AST) -> str | None:
     return None
 
 
-def scan_ledger_provenance(source: str, rel_path: str) -> list[dict[str, Any]]:
+def scan_ledger_provenance(
+    source: str,
+    rel_path: str,
+    *,
+    tree: ast.Module | None = None,
+) -> list[dict[str, Any]]:
     """RULE 4: Enforce canonical string provenance on all capability_ledger.jsonl writes."""
     if not any(marker in source for marker in _LEDGER_WRITER_MARKERS):
         return []
-    tree = ast.parse(source, filename=rel_path)
+    parsed_tree = tree if tree is not None else ast.parse(source, filename=rel_path)
     findings: list[dict[str, Any]] = []
     seen: set[int] = set()
 
-    for node in ast.walk(tree):
+    for node in ast.walk(parsed_tree):
         if isinstance(node, ast.Dict):
             for key, val in zip(node.keys, node.values):
                 if isinstance(key, ast.Constant) and key.value == "provenance" and val is not None:
@@ -981,9 +1212,12 @@ def discover_blood_workspace(repo_root: Path) -> dict[str, Any]:
                 members.add("." if norm in {"", "."} else norm)
 
     path_to_crate_dir: dict[Path, str] = {}
-    for pkg_file in sorted(native_root.rglob("package.blood")):
-        rel_parts = pkg_file.relative_to(native_root).parts
-        if any(p in _EXCLUDED_BLOOD_DIRS for p in rel_parts):
+    for pkg_file in _iter_files_pruned(
+        native_root,
+        suffix="package.blood",
+        excluded_dirs=_EXCLUDED_BLOOD_DIRS,
+    ):
+        if pkg_file.name != "package.blood":
             continue
         raw = _strip_blood_comments(pkg_file.read_text(encoding="utf-8", errors="ignore"))
         name_m = _BLOOD_PKG_NAME_RE.search(raw)
@@ -1083,10 +1317,110 @@ def discover_blood_workspace(repo_root: Path) -> dict[str, Any]:
     }
 
 
+# Module-level worker state for ProcessPoolExecutor (read-only per worker).
+_WORKER_ALL_NODES: set[str] = set()
+_WORKER_REL_PATHS: dict[str, str] = {}
+
+
+def _init_worker_state(all_nodes: set[str], rel_paths: dict[str, str]) -> None:
+    global _WORKER_ALL_NODES, _WORKER_REL_PATHS
+    _WORKER_ALL_NODES = all_nodes
+    _WORKER_REL_PATHS = rel_paths
+
+
+def _analyze_python_module_summary(
+    mod_id: str,
+    rel: str,
+    src: str,
+    *,
+    all_nodes: set[str],
+    rel_paths: dict[str, str],
+    compute_rule24: bool,
+) -> tuple[
+    str,
+    str | None,
+    bool,
+    set[str],
+    set[str],
+    list[dict[str, Any]],
+    dict[str, str] | None,
+]:
+    """Single-pass AST parse + edge/consumption/rule2+4 summary (pickle-safe, no AST returned)."""
+    try:
+        tree = ast.parse(src, filename=rel)
+    except SyntaxError as exc:
+        return mod_id, None, False, set(), set(), [], {"file": rel, "error": str(exc)}
+
+    pkg = _module_package(rel, mod_id)
+    reg_parent: str | None = None
+    if not Path(rel).name.startswith("_"):
+        reg_parent = _declares_cell_registration(tree, pkg)
+    has_discover_cells = (
+        rel.endswith("/__init__.py")
+        and "discover_cell_names" in src
+        and '.glob("*.py")' in src
+    )
+    edges, bindings = _extract_runtime_import_bindings(
+        tree, package=pkg, known_modules=all_nodes
+    )
+    edges.update(
+        _extract_dynamic_hook_edges(
+            tree,
+            rel_path=rel,
+            package=pkg,
+            known_modules=all_nodes,
+            rel_paths=rel_paths,
+        )
+    )
+    edges.discard(mod_id)
+
+    consumed_targets: set[str] = set()
+    for tgt in bindings:
+        if tgt != mod_id and _consumer_uses_target(tree, tgt, bindings):
+            consumed_targets.add(tgt)
+
+    rule24_findings: list[dict[str, Any]] = []
+    if compute_rule24:
+        rule24_findings.extend(scan_sys_modules_dead_wiring(src, rel, tree=tree))
+        rule24_findings.extend(scan_ledger_provenance(src, rel, tree=tree))
+
+    return mod_id, reg_parent, has_discover_cells, edges, consumed_targets, rule24_findings, None
+
+
+def _analyze_chunk_worker(
+    chunk: list[tuple[str, str, str]],
+) -> list[
+    tuple[
+        str,
+        str | None,
+        bool,
+        set[str],
+        set[str],
+        list[dict[str, Any]],
+        dict[str, str] | None,
+    ]
+]:
+    out = []
+    for mod_id, rel, src in chunk:
+        out.append(
+            _analyze_python_module_summary(
+                mod_id,
+                rel,
+                src,
+                all_nodes=_WORKER_ALL_NODES,
+                rel_paths=_WORKER_REL_PATHS,
+                compute_rule24=True,
+            )
+        )
+    return out
+
+
 def _build_python_graph(
     repo_root: Path,
     *,
     target_organs_hint: set[str] | None = None,
+    compute_rule24: bool = False,
+    full_entrypoints_for: set[str] | None = None,
 ) -> dict[str, Any]:
     active_hooks = parse_active_hooks_from_json(repo_root)
     py_organs: dict[str, str] = {}  # module_id -> rel_path
@@ -1099,9 +1433,7 @@ def _build_python_graph(
         base = repo_root / sub
         if not base.is_dir():
             continue
-        for py_file in sorted(base.rglob("*.py")):
-            if "__pycache__" in py_file.parts:
-                continue
+        for py_file in _iter_files_pruned(base, suffix=".py", excluded_dirs=_EXCLUDED_PYTHON_DIRS):
             rel = py_file.relative_to(repo_root).as_posix()
             if _is_test_rel_path(rel):
                 continue
@@ -1128,7 +1460,18 @@ def _build_python_graph(
     graph: dict[str, set[str]] = defaultdict(set)
     reverse_consumers: dict[str, set[str]] = defaultdict(set)
     bindings_by_consumer: dict[str, dict[str, list[tuple[str, str | None]]]] = {}
+    consumed_by_consumer: dict[str, set[str]] = {}
     registered_cells: set[str] = set()
+    rule24_findings: list[dict[str, Any]] = []
+
+    def _apply_discover_cells(mod_id: str) -> None:
+        prefix = mod_id + "."
+        for sib_id, sib_rel in py_organs.items():
+            if sib_id.startswith(prefix) and "." not in sib_id[len(prefix) :]:
+                if not Path(sib_rel).name.startswith("_"):
+                    graph[mod_id].add(sib_id)
+                    reverse_consumers[sib_id].add(mod_id)
+                    registered_cells.add(sib_id)
 
     def _parse_and_link(mod_id: str) -> None:
         if mod_id in trees:
@@ -1151,13 +1494,7 @@ def _build_python_graph(
                 reverse_consumers[mod_id].add(reg_parent)
                 registered_cells.add(mod_id)
         if rel.endswith("/__init__.py") and "discover_cell_names" in src and '.glob("*.py")' in src:
-            prefix = mod_id + "."
-            for sib_id, sib_rel in py_organs.items():
-                if sib_id.startswith(prefix) and "." not in sib_id[len(prefix) :]:
-                    if not Path(sib_rel).name.startswith("_"):
-                        graph[mod_id].add(sib_id)
-                        reverse_consumers[sib_id].add(mod_id)
-                        registered_cells.add(sib_id)
+            _apply_discover_cells(mod_id)
         edges, bindings = _extract_runtime_import_bindings(
             tree, package=pkg, known_modules=all_nodes
         )
@@ -1178,56 +1515,239 @@ def _build_python_graph(
         bindings_by_consumer[mod_id] = bindings
 
     if target_organs_hint is not None:
-        # Backward sound-superset expansion from target organs to live entrypoints.
-        expanded: set[str] = set()
-        frontier: deque[str] = deque(sorted(target_organs_hint & all_nodes))
-        for m in list(frontier):
-            _parse_and_link(m)
-            for parent_reg in reverse_consumers.get(m, ()):
+        # Build sound regex reverse-import index in one pass (~0.5s), then run
+        # shortest-path BFS outward from each target organ, AST-parsing ONLY
+        # candidates on candidate paths until a real consumed live entrypoint
+        # (and runtime autonomic entrypoint if applicable) is verified.
+        import_index, ambiguous_importers = _build_import_mention_index(
+            sources, rel_paths, all_nodes
+        )
+        need_full_eps = full_entrypoints_for or set()
+
+        def _has_verified_consumed_root(org_id: str) -> bool:
+            # 1) Backward BFS over already-parsed runtime edges to find live entrypoint roots.
+            need_runtime = _is_autonomic_organ_path(rel_paths.get(org_id, ""))
+            back_q: deque[str] = deque([org_id])
+            back_seen: set[str] = {org_id}
+            found_roots: set[str] = set()
+            while back_q:
+                cur_n = back_q.popleft()
+                if cur_n in entrypoint_roots:
+                    found_roots.add(cur_n)
+                for cons in reverse_consumers.get(cur_n, ()):
+                    if cons not in back_seen:
+                        back_seen.add(cons)
+                        back_q.append(cons)
+            if not found_roots:
+                return False
+            if need_runtime and not any(
+                _is_runtime_autonomic_entrypoint(r, rel_paths, active_hooks) for r in found_roots
+            ):
+                return False
+            # Registered cells and entrypoints themselves do not need a separate consumer statement.
+            if org_id in registered_cells or org_id in entrypoint_roots:
+                return True
+            # 2) Compute the exact forward-reachable consumer set from found_roots so
+            # an unreachable consumer can NEVER falsely satisfy consumption.
+            reachable_from_roots: set[str] = set()
+            fwd_q: deque[str] = deque(found_roots)
+            reachable_from_roots.update(found_roots)
+            while fwd_q:
+                cur_f = fwd_q.popleft()
+                for nxt in graph.get(cur_f, ()):
+                    if nxt in back_seen and nxt not in reachable_from_roots:
+                        reachable_from_roots.add(nxt)
+                        fwd_q.append(nxt)
+            # 3) Verify real downstream consumption along reachable consumers only.
+            cq: deque[str] = deque([org_id])
+            cseen: set[str] = {org_id}
+            while cq:
+                t_n = cq.popleft()
+                for cons in reverse_consumers.get(t_n, ()):
+                    if cons not in reachable_from_roots:
+                        continue
+                    ct = trees.get(cons)
+                    if ct is not None and _consumer_uses_target(ct, t_n, bindings_by_consumer.get(cons, {})):
+                        return True
+                    if rel_paths.get(cons, "").endswith("/__init__.py") and cons not in cseen:
+                        cseen.add(cons)
+                        cq.append(cons)
+            return False
+
+        for org_id in sorted(target_organs_hint & all_nodes):
+            _parse_and_link(org_id)
+            allow_early_exit = org_id not in need_full_eps
+            if allow_early_exit and _has_verified_consumed_root(org_id):
+                continue
+
+            # Shortest-path BFS over regex reverse-import index with lazy AST verification.
+            need_runtime = _is_autonomic_organ_path(rel_paths.get(org_id, ""))
+            expanded: set[str] = set()
+            frontier: deque[str] = deque([org_id])
+            for parent_reg in reverse_consumers.get(org_id, ()):
                 if parent_reg not in expanded:
-                    frontier.append(parent_reg)
-        while frontier:
-            tgt = frontier.popleft()
-            if tgt in expanded:
-                continue
-            expanded.add(tgt)
-            if tgt in entrypoint_roots:
-                continue
-            tgt_parts = tgt.split(".")
-            stem = tgt_parts[-1]
-            parent_pkg = ".".join(tgt_parts[:-1]) if len(tgt_parts) > 1 else ""
-            parent_leaf = tgt_parts[-2] if len(tgt_parts) > 1 else ""
-            rel_scope_prefix = ".".join(tgt_parts[:2]) if len(tgt_parts) >= 3 else parent_pkg
-            if parent_pkg in all_nodes and parent_pkg not in trees:
-                _parse_and_link(parent_pkg)
-                if tgt in graph.get(parent_pkg, ()) and parent_pkg not in expanded:
-                    frontier.append(parent_pkg)
-            for cand_id, cand_src in sources.items():
-                if cand_id == tgt or cand_id in trees:
+                    frontier.appendleft(parent_reg)
+
+            while frontier:
+                tgt = frontier.popleft()
+                if tgt in expanded:
                     continue
-                if stem not in cand_src:
+                expanded.add(tgt)
+                if tgt in entrypoint_roots:
+                    if allow_early_exit and _has_verified_consumed_root(org_id):
+                        break
                     continue
-                is_abs_cand = (not parent_leaf) or (parent_leaf in cand_src)
-                is_rel_cand = (
-                    bool(rel_scope_prefix)
-                    and (cand_id == rel_scope_prefix or cand_id.startswith(rel_scope_prefix + "."))
-                    and "from ." in cand_src
-                )
-                is_hook_dyn_cand = cand_id.startswith("hooks.") and (
-                    (parent_pkg == "hooks" and "_load_sibling_module" in cand_src)
-                    or (parent_pkg == "hooks.guards" and "_load_guard_cell" in cand_src)
-                )
-                if not (is_abs_cand or is_rel_cand or is_hook_dyn_cand):
-                    continue
-                _parse_and_link(cand_id)
-                if tgt in graph.get(cand_id, ()) and cand_id not in expanded:
-                    frontier.append(cand_id)
-            for consumer in list(reverse_consumers.get(tgt, ())):
-                if consumer not in expanded:
-                    frontier.append(consumer)
+
+                # Check parent package (__init__.py) auto-discovery / re-export first.
+                parent_pkg = tgt.rsplit(".", 1)[0] if "." in tgt else ""
+                if parent_pkg in all_nodes:
+                    _parse_and_link(parent_pkg)
+                    if tgt in graph.get(parent_pkg, ()) and parent_pkg not in expanded:
+                        if parent_pkg in entrypoint_roots:
+                            frontier.appendleft(parent_pkg)
+                        else:
+                            frontier.append(parent_pkg)
+
+                # Restore reverse-consumer expansion at every BFS hop (e.g. registered cells).
+                for consumer in list(reverse_consumers.get(tgt, ())):
+                    if consumer not in expanded:
+                        if consumer in entrypoint_roots:
+                            frontier.appendleft(consumer)
+                        else:
+                            frontier.append(consumer)
+
+                # Prioritize direct live entrypoint candidates before deeper hops.
+                cands = set(import_index.get(tgt, ()))
+                # Sound fallback: include any ambiguous-syntax importer that mentions tgt's leaf name.
+                tgt_leaf = tgt.rsplit(".", 1)[-1]
+                for amb_id in ambiguous_importers:
+                    if amb_id != tgt and amb_id not in cands and tgt_leaf in sources.get(amb_id, ""):
+                        cands.add(amb_id)
+                ep_cands = [c for c in cands if c in entrypoint_roots]
+                other_cands = [c for c in cands if c not in entrypoint_roots]
+                if need_runtime:
+                    ep_cands.sort(
+                        key=lambda c: (
+                            0 if _is_runtime_autonomic_entrypoint(c, rel_paths, active_hooks) else 1,
+                            c,
+                        )
+                    )
+                else:
+                    ep_cands.sort()
+
+                verified_hit = False
+                for cand_id in ep_cands:
+                    if cand_id == tgt:
+                        continue
+                    _parse_and_link(cand_id)
+                    if allow_early_exit and tgt in graph.get(cand_id, ()) and _has_verified_consumed_root(org_id):
+                        verified_hit = True
+                        break
+                if verified_hit:
+                    break
+
+                for cand_id in sorted(other_cands):
+                    if cand_id == tgt:
+                        continue
+                    _parse_and_link(cand_id)
+                    if tgt in graph.get(cand_id, ()):
+                        if allow_early_exit and _has_verified_consumed_root(org_id):
+                            verified_hit = True
+                            break
+                        if cand_id not in expanded:
+                            frontier.append(cand_id)
+                if verified_hit:
+                    break
     else:
-        for mod_id in sorted(sources):
-            _parse_and_link(mod_id)
+        items = [(mod_id, rel_paths[mod_id], sources[mod_id]) for mod_id in sorted(sources)]
+        results = None
+        if compute_rule24 and len(items) >= 64:
+            workers = max(1, os.cpu_count() or 1)
+            if sys.platform == "win32":
+                # Windows WaitForMultipleObjects OS limit (_MAX_WINDOWS_WORKERS = 61 in CPython).
+                workers = min(workers, 61)  # anti-spoon-exempt: Windows WaitForMultipleObjects OS limit (_MAX_WINDOWS_WORKERS=61)
+            # Send the exact parent-captured source snapshot so workers and parent never
+            # evaluate mismatched file versions if a file changes mid-audit.
+            items_by_size = sorted(items, key=lambda x: len(x[2]), reverse=True)
+            chunks: list[list[tuple[str, str, str]]] = [
+                [] for _ in range(min(workers, len(items_by_size)))
+            ]
+            for idx, item in enumerate(items_by_size):
+                chunks[idx % len(chunks)].append(item)
+            try:
+                with ProcessPoolExecutor(
+                    max_workers=len(chunks),
+                    initializer=_init_worker_state,
+                    initargs=(all_nodes, rel_paths),
+                ) as pool:
+                    results = [
+                        row
+                        for chunk_res in pool.map(_analyze_chunk_worker, chunks)
+                        for row in chunk_res
+                    ]
+            except (OSError, PermissionError, RuntimeError, ValueError, pickle.PicklingError):
+                results = None
+
+        if results is not None:
+            for (
+                mod_id,
+                reg_parent,
+                has_discover_cells,
+                edges,
+                consumed_targets,
+                r24,
+                perr,
+            ) in results:
+                if perr is not None:
+                    parse_errors.append(perr)
+                    continue
+                if reg_parent:
+                    graph[reg_parent].add(mod_id)
+                    reverse_consumers[mod_id].add(reg_parent)
+                    registered_cells.add(mod_id)
+                if has_discover_cells:
+                    _apply_discover_cells(mod_id)
+                if edges:
+                    graph[mod_id].update(edges)
+                    for tgt in edges:
+                        reverse_consumers[tgt].add(mod_id)
+                consumed_by_consumer[mod_id] = consumed_targets
+                if r24:
+                    rule24_findings.extend(r24)
+        else:
+            for mod_id, rel, src in items:
+                (
+                    _mid,
+                    reg_parent,
+                    has_discover_cells,
+                    edges,
+                    consumed_targets,
+                    r24,
+                    perr,
+                ) = _analyze_python_module_summary(
+                    mod_id,
+                    rel,
+                    src,
+                    all_nodes=all_nodes,
+                    rel_paths=rel_paths,
+                    compute_rule24=compute_rule24,
+                )
+                if perr is not None:
+                    parse_errors.append(perr)
+                    continue
+                if reg_parent:
+                    graph[reg_parent].add(mod_id)
+                    reverse_consumers[mod_id].add(reg_parent)
+                    registered_cells.add(mod_id)
+                if has_discover_cells:
+                    _apply_discover_cells(mod_id)
+                if edges:
+                    graph[mod_id].update(edges)
+                    for tgt in edges:
+                        reverse_consumers[tgt].add(mod_id)
+                consumed_by_consumer[mod_id] = consumed_targets
+                if r24:
+                    rule24_findings.extend(r24)
 
     # BFS reachability from live entrypoint roots
     reachable_from: dict[str, set[str]] = defaultdict(set)
@@ -1251,11 +1771,14 @@ def _build_python_graph(
         "reachable_from": {k: sorted(v) for k, v in reachable_from.items()},
         "reverse_consumers": reverse_consumers,
         "bindings_by_consumer": bindings_by_consumer,
+        "consumed_by_consumer": consumed_by_consumer,
         "registered_cells": registered_cells,
         "trees": trees,
         "rel_paths": rel_paths,
         "sources": sources,
         "parse_errors": parse_errors,
+        "rule24_findings": rule24_findings,
+        "rule24_computed": compute_rule24,
     }
 
 
@@ -1265,6 +1788,7 @@ def _has_real_downstream_consumption(mod_id: str, py_graph: dict[str, Any]) -> b
     reachable = py_graph["reachable_from"]
     reverse_consumers = py_graph["reverse_consumers"]
     bindings_by_consumer = py_graph["bindings_by_consumer"]
+    consumed_by_consumer = py_graph.get("consumed_by_consumer", {})
     trees = py_graph["trees"]
     rel_paths = py_graph["rel_paths"]
 
@@ -1276,11 +1800,16 @@ def _has_real_downstream_consumption(mod_id: str, py_graph: dict[str, Any]) -> b
         for consumer in reverse_consumers.get(target, ()):
             if consumer not in reachable:
                 continue
-            tree = trees.get(consumer)
-            if tree is None:
-                continue
-            if _consumer_uses_target(tree, target, bindings_by_consumer.get(consumer, {})):
-                return True
+            precomputed = consumed_by_consumer.get(consumer)
+            if precomputed is not None:
+                if target in precomputed:
+                    return True
+            else:
+                tree = trees.get(consumer)
+                if tree is None:
+                    continue
+                if _consumer_uses_target(tree, target, bindings_by_consumer.get(consumer, {})):
+                    return True
             # Package __init__.py re-export bridge
             if rel_paths.get(consumer, "").endswith("/__init__.py") and consumer not in seen:
                 seen.add(consumer)
@@ -1692,6 +2221,7 @@ def audit_organ_wiring(
         changed_status, diff_error = _git_changed_files(root, diff_base)
 
     target_hint: set[str] | None = None
+    full_ep_targets: set[str] = set()
     recheck_py_organs: set[str] = set()
     recheck_blood_dirs: set[str] = set()
     has_blood_changes = True
@@ -1709,6 +2239,17 @@ def audit_organ_wiring(
             and _is_static_exempt_python(rel) is None
         }
         changed_py_organs.discard("")
+        # Newly added organs ("A") run Rule 3 against all live entrypoints invoking them.
+        full_ep_targets = {
+            _path_to_module_id(rel)
+            for rel, st in changed_status.items()
+            if st == "A"
+            and rel.startswith("fractalpus/")
+            and rel.endswith(".py")
+            and not _is_test_rel_path(rel)
+            and _is_static_exempt_python(rel) is None
+        }
+        full_ep_targets.discard("")
         target_hint = changed_py_organs | recheck_py_organs
         has_blood_changes = bool(recheck_blood_dirs) or any(
             rel.startswith("fractalpus-native/") and not _is_test_rel_path(rel)
@@ -1716,7 +2257,12 @@ def audit_organ_wiring(
         )
 
     py_graph = (
-        _build_python_graph(root, target_organs_hint=target_hint)
+        _build_python_graph(
+            root,
+            target_organs_hint=target_hint,
+            compute_rule24=(mode == "full_audit"),
+            full_entrypoints_for=full_ep_targets if mode == "diff_gate" else None,
+        )
         if (target_hint is None or target_hint)
         else {
             "py_organs": {},
@@ -1725,11 +2271,14 @@ def audit_organ_wiring(
             "reachable_from": {},
             "reverse_consumers": defaultdict(set),
             "bindings_by_consumer": {},
+            "consumed_by_consumer": {},
             "registered_cells": set(),
             "trees": {},
             "rel_paths": {},
             "sources": {},
             "parse_errors": [],
+            "rule24_findings": [],
+            "rule24_computed": False,
         }
     )
     blood = (
@@ -1781,21 +2330,19 @@ def audit_organ_wiring(
         target_py_organs = dict(py_organs)
         rule24_files = sorted(py_graph["rel_paths"].values())
         tests_dir = root / "tests"
-        candidate_py_tests = (
-            [p.relative_to(root).as_posix() for p in sorted(tests_dir.rglob("*.py")) if "__pycache__" not in p.parts]
-            if tests_dir.is_dir()
-            else []
-        )
+        candidate_py_tests = [
+            p.relative_to(root).as_posix()
+            for p in _iter_files_pruned(tests_dir, suffix=".py")
+        ]
         native_dir = root / "fractalpus-native"
-        candidate_blood_tests = (
-            [
-                p.relative_to(root).as_posix()
-                for p in sorted(native_dir.rglob("*_tests.blood"))
-                if not any(part in _EXCLUDED_BLOOD_DIRS for part in p.parts)
-            ]
-            if native_dir.is_dir()
-            else []
-        )
+        candidate_blood_tests = [
+            p.relative_to(root).as_posix()
+            for p in _iter_files_pruned(
+                native_dir,
+                suffix="_tests.blood",
+                excluded_dirs=_EXCLUDED_BLOOD_DIRS,
+            )
+        ]
 
     # Evaluate Python organs (RULE 1 + Pillar 6 + RULE 3)
     for mod_id, rel in sorted(target_py_organs.items()):
@@ -2024,16 +2571,33 @@ def audit_organ_wiring(
 
     # RULE 2 + RULE 4 across in-scope Python files
     extra_parse_errors: list[dict[str, str]] = []
-    for rel in rule24_files:
-        full = root / rel
-        if not full.is_file():
-            continue
-        try:
-            src = full.read_text(encoding="utf-8")
-            findings.extend(scan_sys_modules_dead_wiring(src, rel))
-            findings.extend(scan_ledger_provenance(src, rel))
-        except (OSError, SyntaxError, UnicodeDecodeError) as exc:
-            extra_parse_errors.append({"file": rel, "error": str(exc)})
+    if py_graph.get("rule24_computed"):
+        findings.extend(py_graph.get("rule24_findings", ()))
+    else:
+        sources_map = py_graph.get("sources", {})
+        trees_map = py_graph.get("trees", {})
+        rel_paths_map = py_graph.get("rel_paths", {})
+        for rel in rule24_files:
+            mod_id = _path_to_module_id(rel)
+            cache_matches = rel_paths_map.get(mod_id) == rel
+            src = sources_map.get(mod_id) if cache_matches else None
+            cached_tree = trees_map.get(mod_id) if cache_matches else None
+            if src is None:
+                full = root / rel
+                if not full.is_file():
+                    continue
+                try:
+                    src = full.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError) as exc:
+                    extra_parse_errors.append({"file": rel, "error": str(exc)})
+                    continue
+            try:
+                if cached_tree is None:
+                    cached_tree = ast.parse(src, filename=rel)
+                findings.extend(scan_sys_modules_dead_wiring(src, rel, tree=cached_tree))
+                findings.extend(scan_ledger_provenance(src, rel, tree=cached_tree))
+            except (OSError, SyntaxError, UnicodeDecodeError) as exc:
+                extra_parse_errors.append({"file": rel, "error": str(exc)})
 
     findings.sort(key=lambda item: (item["file"], item["line"], item["rule"]))
     parse_errors = (

@@ -1,0 +1,47 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "base-3gear-core",
+  "name": "base-3gear-core",
+  "version": "1.0.0",
+  "description": "Base 3-gear SmartScript DAG: deterministic fact collection, Jev S1 calibrated gate, and curious embedded S2 reasoning.",
+  "params": {
+    "fail_closed": true
+  },
+  "env": {},
+  "hooks": {
+    "before_run": [],
+    "after_run": []
+  },
+  "metadata": {
+    "template_kind": "base",
+    "gear_count": 3
+  },
+  "nodes": [
+    {
+      "id": "s0_collect_facts",
+      "kind": "det",
+      "description": "Collect deterministic runtime facts and inputs.",
+      "depends_on": []
+    },
+    {
+      "id": "s1_gate",
+      "kind": "jev_s1",
+      "description": "Calibrated 3-outcome System-1 gate.",
+      "depends_on": ["s0_collect_facts"],
+      "gate": {
+        "type": "choice",
+        "outcomes": ["act", "escalate", "hold"]
+      }
+    },
+    {
+      "id": "s2_curious_reason",
+      "kind": "embedded_s2",
+      "description": "Curious System-2 reasoning over collected facts and S1 gate verdict.",
+      "depends_on": ["s1_gate"],
+      "metadata": {
+        "curiosity_enabled": true,
+        "allow_repo_exploration": true
+      }
+    }
+  ]
+}

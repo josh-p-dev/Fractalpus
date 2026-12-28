@@ -1,0 +1,27 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "mixin-doctrine-grounded",
+  "name": "mixin-doctrine-grounded",
+  "version": "1.0.0",
+  "description": "Mixin injecting deterministic project doctrine loading from docs/DOCTRINE.json.",
+  "params": {},
+  "env": {},
+  "hooks": {
+    "before_run": ["mixin:DoctrineGroundedMixin.before_run"],
+    "after_run": []
+  },
+  "metadata": {
+    "doctrine_grounded": true
+  },
+  "nodes": [
+    {
+      "id": "doctrine_load",
+      "kind": "det",
+      "description": "Load project doctrine from docs/DOCTRINE.json.",
+      "depends_on": [],
+      "params": {
+        "path": "docs/DOCTRINE.json"
+      }
+    }
+  ]
+}

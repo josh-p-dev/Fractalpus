@@ -550,7 +550,7 @@ def _fleet_merge_squash_and_pull(
     planned = [
         f"gh pr merge {pr_number} --squash",
         f"git checkout {base_branch}",
-        "git pull --ff-only",
+        f"git pull --ff-only origin {base_branch}",
     ]
     if dry_run:
         return {
@@ -561,8 +561,11 @@ def _fleet_merge_squash_and_pull(
             "planned_actions": planned,
         }
 
+    # For real PR merges (pr_number > 0), expected_head_sha is the PR's headRefOid
+    # (verified strictly by _inspect_pr_ci_and_head below and on linked worktrees),
+    # not the local repo_root checkout HEAD (typically `main`).
     expected = expected_head_sha.strip()
-    if expected:
+    if expected and pr_number <= 0:
         rc_local, out_local, err_local = _run_cmd(["git", "rev-parse", "HEAD"], cwd=root)
         if rc_local != 0 or not out_local.strip():
             return {
@@ -684,7 +687,9 @@ def _fleet_merge_squash_and_pull(
     if rc_co != 0:
         return {"exit_code": rc_co, "error": err_co or out_co, "dry_run": False}
 
-    rc_pull, out_pull, err_pull = _run_cmd(["git", "pull", "--ff-only"], cwd=root)
+    rc_pull, out_pull, err_pull = _run_cmd(
+        ["git", "pull", "--ff-only", "origin", base_branch], cwd=root
+    )
     if rc_pull != 0:
         return {"exit_code": rc_pull, "error": err_pull or out_pull, "dry_run": False}
 

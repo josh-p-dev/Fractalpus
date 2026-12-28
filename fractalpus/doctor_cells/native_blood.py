@@ -96,6 +96,9 @@ def _lookup_native_sums_entry(binary_path: Path) -> tuple[str | None, str | None
 
 def _probe_python_fractalpus_versions() -> list[dict[str, Any]]:
     """Discover local Python interpreters on PATH (deduplicated, no WindowsApps stubs) and read fractalpus version."""
+    import threading
+    import time
+
     candidates: list[str] = [sys.executable]
     cmd = ["where.exe", "python"] if os.name == "nt" else ["which", "-a", "python3", "python"]
     try:
@@ -103,7 +106,7 @@ def _probe_python_fractalpus_versions() -> list[dict[str, Any]]:
             cmd,
             capture_output=True,
             text=True,
-            timeout=5.0,
+            timeout=2.0,
             shell=False,
             check=False,
             **windows_silent_subprocess_kwargs(),
@@ -112,10 +115,14 @@ def _probe_python_fractalpus_versions() -> list[dict[str, Any]]:
             candidates.extend(line.strip() for line in proc.stdout.splitlines() if line.strip())
     except (OSError, subprocess.TimeoutExpired):
         pass
-    results: list[dict[str, Any]] = []
+
+    try:
+        self_canon = os.path.normcase(os.path.abspath(sys.executable))
+    except OSError:
+        self_canon = ""
+
+    deduped: list[tuple[str, str]] = []
     seen: set[str] = set()
-    clean_env = dict(os.environ)
-    clean_env["PYTHONPATH"] = ""
     for cand in candidates:
         if "windowsapps" in [p.lower() for p in Path(cand).parts]:
             continue
@@ -126,28 +133,70 @@ def _probe_python_fractalpus_versions() -> list[dict[str, Any]]:
         if canon in seen or not Path(cand).is_file():
             continue
         seen.add(canon)
-        entry: dict[str, Any] = {"interpreter": os.path.abspath(cand), "version": None, "ok": False}
+        deduped.append((canon, os.path.abspath(cand)))
+
+    entries: list[dict[str, Any]] = []
+    secondary_threads: list[tuple[int, threading.Thread]] = []
+    secondary_results: dict[int, dict[str, Any]] = {}
+    clean_env = dict(os.environ)
+    clean_env["PYTHONPATH"] = ""
+
+    def _probe_secondary(idx: int, interp_path: str) -> None:
+        outcome: dict[str, Any] = {}
         try:
             probe = subprocess.run(
-                [cand, "-B", "-c", "import fractalpus; print(getattr(fractalpus, '__version__', ''))"],
+                [interp_path, "-B", "-c", "import fractalpus; print(getattr(fractalpus, '__version__', ''))"],
                 cwd=tempfile.gettempdir(),
                 env=clean_env,
                 capture_output=True,
                 text=True,
-                timeout=8.0,
+                timeout=1.5,
                 shell=False,
                 check=False,
                 **windows_silent_subprocess_kwargs(),
             )
             if probe.returncode == 0 and probe.stdout.strip():
-                entry["version"] = probe.stdout.strip()
-                entry["ok"] = True
+                outcome["version"] = probe.stdout.strip()
+                outcome["ok"] = True
             else:
-                entry["error"] = (probe.stderr or probe.stdout or "import_failed").strip()[:160]
+                outcome["error"] = (probe.stderr or probe.stdout or "import_failed").strip()[:160]
         except (OSError, subprocess.TimeoutExpired) as exc:
-            entry["error"] = f"{type(exc).__name__}"
-        results.append(entry)
-    return results
+            outcome["error"] = f"{type(exc).__name__}"
+        secondary_results[idx] = outcome
+
+    for canon, abs_path in deduped:
+        entry: dict[str, Any] = {"interpreter": abs_path, "version": None, "ok": False}
+        idx = len(entries)
+        entries.append(entry)
+        if canon == self_canon:
+            try:
+                import fractalpus as _fp
+
+                ver = str(getattr(_fp, "__version__", "") or "").strip()
+                if ver:
+                    entry["version"] = ver
+                    entry["ok"] = True
+                else:
+                    entry["error"] = "import_failed"
+            except Exception as exc:  # noqa: BLE001
+                entry["error"] = f"{type(exc).__name__}"
+        else:
+            t = threading.Thread(target=_probe_secondary, args=(idx, abs_path), daemon=True)
+            t.start()
+            secondary_threads.append((idx, t))
+
+    if secondary_threads:
+        deadline = time.monotonic() + 1.8
+        for idx, t in secondary_threads:
+            rem = max(0.0, deadline - time.monotonic())
+            t.join(timeout=rem)
+            outcome = secondary_results.get(idx)
+            if outcome is not None:
+                entries[idx].update(outcome)
+            else:
+                entries[idx]["error"] = "TimeoutExpired"
+
+    return entries
 
 
 def _find_native_binary(repo_root: Path) -> Path | None:

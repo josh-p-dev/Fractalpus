@@ -108,6 +108,9 @@ def run_doctor(
         "verbose": bool(verbose),
         "native_bin": native_bin,
         "mcp_status": mcp_status,
+        "single_check": check is not None,
+        "verify_live": bool(verify_live),
+        "fast_default_run": (check is None and not verify_live),
     }
 
     run_cache: dict[str, Any] = {}
@@ -123,22 +126,66 @@ def run_doctor(
         result["duration_ms"] = round((time.perf_counter() - ct0) * 1000.0, 3)
         return result
 
-    per_check_timeout_s = float(os.environ.get("FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S", "15.0"))
+    per_check_timeout_s = float(os.environ.get("FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S", "2.0"))
 
     try:
         if not apply_fix and len(selected_ids) > 1:
-            max_workers = max(1, min(len(selected_ids), max(1, (os.cpu_count() or 4) * 2)))
             executor_cls = _resolve_attr("ThreadPoolExecutor", ThreadPoolExecutor)
-            pool = executor_cls(max_workers=max_workers)
-            timed_out_any = False
-            try:
-                futs = [(cid, pool.submit(_run_one, cid)) for cid in selected_ids]
-                checks = []
-                for cid, fut in futs:
+            if executor_cls is not ThreadPoolExecutor:
+                max_workers = max(1, min(len(selected_ids), max(1, (os.cpu_count() or 4) * 2)))
+                pool = executor_cls(max_workers=max_workers)
+                timed_out_any = False
+                try:
+                    futs = [(cid, pool.submit(_run_one, cid)) for cid in selected_ids]
+                    checks = []
+                    for cid, fut in futs:
+                        try:
+                            checks.append(fut.result(timeout=per_check_timeout_s))
+                        except TimeoutError:
+                            timed_out_any = True
+                            checks.append(
+                                _make_check(
+                                    cid,
+                                    severity="WARN",
+                                    status="warn",
+                                    symptom=f"Check {cid} timed out after {per_check_timeout_s:.1f}s.",
+                                    root_cause="Diagnostic check exceeded per-check wall-clock timeout.",
+                                    evidence={"timeout_s": per_check_timeout_s, "timed_out": True},
+                                    remediation=f"Run `fractalpus doctor --check {cid}` to inspect.",
+                                )
+                            )
+                finally:
+                    pool.shutdown(wait=not timed_out_any, cancel_futures=timed_out_any)
+            else:
+                import threading
+
+                results_by_id: dict[str, dict[str, Any]] = {}
+                errors_by_id: dict[str, BaseException] = {}
+                threads: list[tuple[str, threading.Thread]] = []
+
+                def _thread_target(cid: str) -> None:
                     try:
-                        checks.append(fut.result(timeout=per_check_timeout_s))
-                    except TimeoutError:
-                        timed_out_any = True
+                        results_by_id[cid] = _run_one(cid)
+                    except BaseException as exc:  # noqa: BLE001
+                        errors_by_id[cid] = exc
+
+                for cid in selected_ids:
+                    t = threading.Thread(target=_thread_target, args=(cid,), daemon=True)
+                    t.start()
+                    threads.append((cid, t))
+
+                deadline = time.monotonic() + per_check_timeout_s
+                for cid, t in threads:
+                    rem = max(0.0, deadline - time.monotonic())
+                    t.join(timeout=rem)
+
+                checks = []
+                for cid, _t in threads:
+                    if cid in results_by_id:
+                        checks.append(results_by_id[cid])
+                    elif cid in errors_by_id:
+                        raise errors_by_id[cid]
+                    else:
                         checks.append(
                             _make_check(
                                 cid,
@@ -150,8 +197,6 @@ def run_doctor(
                                 remediation=f"Run `fractalpus doctor --check {cid}` to inspect.",
                             )
                         )
-            finally:
-                pool.shutdown(wait=not timed_out_any, cancel_futures=timed_out_any)
         else:
             checks = [_run_one(cid) for cid in selected_ids]
     finally:

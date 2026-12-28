@@ -180,6 +180,30 @@ def _load_cursor(cursor_path: Path) -> tuple[set[str], set[str]]:
     return seen_ids, seen_hashes
 
 
+def _load_cursor_mtime(cursor_path: Path) -> float | None:
+    """Parse ``updated_utc`` from ``cursor_path`` into a UTC epoch float."""
+    if not cursor_path.is_file():
+        return None
+    try:
+        data = json.loads(cursor_path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, Mapping):
+        return None
+    raw_ts = data.get("updated_utc")
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return None
+    cleaned = raw_ts.strip()
+    try:
+        iso = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
 def _save_cursor(
     cursor_path: Path,
     *,
@@ -726,11 +750,20 @@ def run_doctrine_capture(
             scrub=True,
         )
     else:
-        raw_harvest = harvest_repo_prompts(
+        cursor_mtime = _load_cursor_mtime(cursor_path)
+        harvest_kwargs: dict[str, Any] = {}
+        if cursor_mtime is not None:
+            harvest_kwargs["since_mtime"] = cursor_mtime
+        if dry_run:
+            harvest_kwargs["max_scan_seconds"] = 2.5
+            harvest_kwargs["newest_first"] = True
+        raw_harvest = _call_injected_callable(
+            harvest_repo_prompts,
             root,
             sources=sources,
             extra_roots=extra_roots,
             scrub=True,
+            **harvest_kwargs,
         )
 
     all_prompts, source_names = _normalize_harvested_prompts(raw_harvest)
@@ -779,6 +812,19 @@ def run_doctrine_capture(
             candidates=(),
             reason="; ".join(missing_intel),
             dry_run=dry_run,
+        )
+        return _persist_receipt(root, res, dry_run=dry_run).to_dict()
+
+    if dry_run and s1_client is None and s2_client is None:
+        res = DoctrineCaptureResult(
+            status="dry_run_preview",
+            ok=True,
+            timestamp_utc=now_utc,
+            coverage_receipt=coverage_receipt,
+            new_prompts_count=len(new_prompts),
+            candidates=(),
+            reason="Dry-run preview complete; skipped remote S1/S2 synthesis.",
+            dry_run=True,
         )
         return _persist_receipt(root, res, dry_run=dry_run).to_dict()
 

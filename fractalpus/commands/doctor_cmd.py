@@ -6,7 +6,7 @@ import argparse
 from typing import Any
 
 from fractalpus.commands import CommandSpec
-from fractalpus.commands._shared import get_cli_module
+from fractalpus.commands.cli_cells._shared import get_cli_module as _get_loaded_cli_module
 from fractalpus.commands.cli_cells.doctor_checks_cell import (
     _run_doctor_checks as _cell_run_doctor_checks,
     _run_tool_version as _cell_run_tool_version,
@@ -14,15 +14,24 @@ from fractalpus.commands.cli_cells.doctor_checks_cell import (
 
 
 def _run_tool_version(*args: Any, **kwargs: Any) -> Any:
-    cli = get_cli_module()
-    fn = getattr(cli, "_run_tool_version", _cell_run_tool_version)
+    cli = _get_loaded_cli_module()
+    fn = getattr(cli, "_run_tool_version", _cell_run_tool_version) if cli is not None else _cell_run_tool_version
     return fn(*args, **kwargs)
 
 
 def _run_doctor_checks(*args: Any, **kwargs: Any) -> Any:
-    cli = get_cli_module()
-    fn = getattr(cli, "_run_doctor_checks", _cell_run_doctor_checks)
+    cli = _get_loaded_cli_module()
+    fn = getattr(cli, "_run_doctor_checks", _cell_run_doctor_checks) if cli is not None else _cell_run_doctor_checks
     return fn(*args, **kwargs)
+
+
+def _default_plugins_dir() -> Any:
+    cli = _get_loaded_cli_module()
+    if cli is not None and callable(getattr(cli, "_default_plugins_parent_dir", None)):
+        return cli._default_plugins_parent_dir()
+    from fractalpus.commands.cli_cells._install_helpers import _default_plugins_parent_dir
+
+    return _default_plugins_parent_dir()
 
 
 _LEGACY_TO_V2_OVERLAP: dict[str, tuple[str, ...]] = {
@@ -60,28 +69,75 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             print(text)
         return int(report.get("exit_code", 0))
 
-    cli = get_cli_module()
-    resolved_plugins_dir = plugins_dir if plugins_dir is not None else cli._default_plugins_parent_dir()
+    cli = _get_loaded_cli_module()
+    resolved_plugins_dir = plugins_dir if plugins_dir is not None else _default_plugins_dir()
+    run_legacy_checks = (
+        cli._run_doctor_checks
+        if (cli is not None and callable(getattr(cli, "_run_doctor_checks", None)))
+        else _cell_run_doctor_checks
+    )
     fix_mode = bool(getattr(args, "fix", False))
     if not fix_mode:
-        from concurrent.futures import ThreadPoolExecutor
+        import os
+        import threading
+        import time
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f_v3 = pool.submit(
-                doctor_mod.run_doctor,
-                repo_dir,
-                fix=False,
-                dry_run=False,
-                strict=strict_mode,
-                plugins_dir=resolved_plugins_dir,
-            )
-            f_leg = pool.submit(
-                cli._run_doctor_checks,
-                repo_dir=repo_dir,
-                plugins_dir=resolved_plugins_dir,
-            )
-            v3_report = f_v3.result()
-            result = f_leg.result()
+        total_timeout_s = float(os.environ.get("FRACTALPUS_DOCTOR_TOTAL_TIMEOUT_S", "5.0"))
+        box: dict[str, Any] = {}
+        errs: dict[str, BaseException] = {}
+
+        def _run_v3() -> None:
+            try:
+                box["v3"] = doctor_mod.run_doctor(
+                    repo_dir,
+                    fix=False,
+                    dry_run=False,
+                    strict=strict_mode,
+                    plugins_dir=resolved_plugins_dir,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                errs["v3"] = exc
+
+        def _run_leg() -> None:
+            try:
+                box["leg"] = run_legacy_checks(
+                    repo_dir=repo_dir,
+                    plugins_dir=resolved_plugins_dir,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                errs["leg"] = exc
+
+        t_v3 = threading.Thread(target=_run_v3, daemon=True)
+        t_leg = threading.Thread(target=_run_leg, daemon=True)
+        t_v3.start()
+        t_leg.start()
+        deadline = time.monotonic() + total_timeout_s
+        t_v3.join(timeout=max(0.0, deadline - time.monotonic()))
+        t_leg.join(timeout=max(0.0, deadline - time.monotonic()))
+
+        if "v3" in errs:
+            raise errs["v3"]
+        if "leg" in errs:
+            raise errs["leg"]
+        v3_report = box.get("v3") or {
+            "checks": [
+                {
+                    "id": "doctor.v3_timeout",
+                    "status": "warn",
+                    "symptom": f"v3 doctor timed out after {total_timeout_s:.1f}s",
+                }
+            ]
+        }
+        result = box.get("leg") or {
+            "ok": True,
+            "checks": [
+                {
+                    "name": "doctor.legacy_timeout",
+                    "status": "WARN",
+                    "detail": f"legacy doctor checks timed out after {total_timeout_s:.1f}s",
+                }
+            ],
+        }
     else:
         if resolved_plugins_dir.is_dir():
             from fractalpus.plugin_recovery import evict_shadow_plugin_dirs
@@ -94,7 +150,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             strict=strict_mode,
             plugins_dir=resolved_plugins_dir,
         )
-        result = cli._run_doctor_checks(repo_dir=repo_dir, plugins_dir=resolved_plugins_dir)
+        result = run_legacy_checks(repo_dir=repo_dir, plugins_dir=resolved_plugins_dir)
     checks = list(result.get("checks") or [])
     existing_names = {c.get("name") for c in checks if isinstance(c, dict)}
     suppressed_v2: set[str] = set()

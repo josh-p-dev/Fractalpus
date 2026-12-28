@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -137,6 +138,9 @@ def _resolve_adapter_helper(name: str) -> Callable[..., Any] | None:
     return fn if callable(fn) else None
 
 
+_INSTRUCTION_ALIAS_KEYS: tuple[str, ...] = ("question", "prompt", "instruction", "query")
+
+
 def validate_wire_questions(questions: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Validate and copy wire questions, failing closed on banned/unknown types."""
     if not isinstance(questions, Sequence) or isinstance(questions, (str, bytes)):
@@ -156,6 +160,22 @@ def validate_wire_questions(questions: Sequence[Mapping[str, Any]]) -> list[dict
                 f"allowed={sorted(ALLOWED_WIRE_TYPES)}"
             )
         q["type"] = q_type
+        if not isinstance(q.get("instructions"), str) or not q["instructions"].strip():
+            for alias_key in _INSTRUCTION_ALIAS_KEYS:
+                alias_val = q.get(alias_key)
+                if isinstance(alias_val, str) and alias_val.strip():
+                    q["instructions"] = alias_val
+                    break
+        for alias_key in _INSTRUCTION_ALIAS_KEYS:
+            q.pop(alias_key, None)
+        if q_type == "choice":
+            if not q.get("criteria") and "options" in q:
+                options = q.get("options")
+                if isinstance(options, Mapping):
+                    q["criteria"] = {str(k): str(v) for k, v in options.items()}
+                elif isinstance(options, Sequence) and not isinstance(options, (str, bytes)):
+                    q["criteria"] = {str(opt): str(opt) for opt in options}
+            q.pop("options", None)
         validated.append(q)
     return validated
 
@@ -197,30 +217,97 @@ class ConformalGate:
         return "escalate"
 
 
+def _finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
+
+
+def _extract_confidence_from_entry(entry: Any) -> float | None:
+    if not isinstance(entry, Mapping):
+        return None
+    entry_type = str(entry.get("type", "")).strip().lower()
+    if entry_type == "noul" or (not entry_type and "noul" in entry):
+        for key in ("noul", "probability", "confidence", "p"):
+            val = _finite_float(entry.get(key))
+            if val is not None:
+                return val
+        return None
+    if entry_type == "choice":
+        probs = entry.get("probabilities")
+        if isinstance(probs, Mapping) and probs:
+            vals = [v for v in (_finite_float(x) for x in probs.values()) if v is not None]
+            if vals:
+                return max(vals)
+        elif isinstance(probs, Sequence) and not isinstance(probs, (str, bytes)) and probs:
+            vals = [v for v in (_finite_float(x) for x in probs) if v is not None]
+            if vals:
+                return max(vals)
+        for key in ("confidence", "probability"):
+            val = _finite_float(entry.get(key))
+            if val is not None:
+                return val
+        return None
+    if entry_type == "score":
+        for key in ("confidence", "probability", "score"):
+            val = _finite_float(entry.get(key))
+            if val is not None:
+                return val
+        return None
+    if entry_type == "box":
+        val = _finite_float(entry.get("confidence"))
+        if val is not None:
+            return val
+        box = entry.get("box")
+        if isinstance(box, Mapping):
+            return _finite_float(box.get("confidence"))
+        return None
+    for key in ("confidence", "score", "probability", "p", "noul"):
+        val = _finite_float(entry.get(key))
+        if val is not None:
+            return val
+    return None
+
+
+def _extract_confidence_from_mapping(mapping: Mapping[str, Any]) -> float | None:
+    for key in ("confidence", "score", "probability", "p", "noul"):
+        val = _finite_float(mapping.get(key))
+        if val is not None:
+            return val
+    answers = mapping.get("answers")
+    if isinstance(answers, Mapping):
+        for entry in answers.values():
+            val = _extract_confidence_from_entry(entry)
+            if val is not None:
+                return val
+    for entry in mapping.values():
+        if isinstance(entry, Mapping):
+            val = _extract_confidence_from_entry(entry)
+            if val is not None:
+                return val
+    return None
+
+
 def _extract_confidence(decision: Any) -> float | None:
     if isinstance(decision, JevS1Decision):
+        direct = _finite_float(decision.confidence)
+        if direct is not None:
+            return direct
         ans = decision.answer
         if isinstance(ans, Mapping):
-            for key in ("confidence", "score", "probability", "p"):
-                v = ans.get(key)
-                if isinstance(v, (int, float)) and not isinstance(v, bool):
-                    return float(v)
+            val = _extract_confidence_from_mapping(ans)
+            if val is not None:
+                return val
         raw = decision.raw_decision
         if isinstance(raw, Mapping):
-            for key in ("confidence", "score", "probability", "p"):
-                v = raw.get(key)
-                if isinstance(v, (int, float)) and not isinstance(v, bool):
-                    return float(v)
+            val = _extract_confidence_from_mapping(raw)
+            if val is not None:
+                return val
         return None
     if isinstance(decision, Mapping):
-        for key in ("confidence", "score", "probability", "p"):
-            v = decision.get(key)
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
-                return float(v)
-        return None
-    if isinstance(decision, (int, float)) and not isinstance(decision, bool):
-        return float(decision)
-    return None
+        return _extract_confidence_from_mapping(decision)
+    return _finite_float(decision)
 
 
 def decide_tri_state(
@@ -255,6 +342,16 @@ class JevS1Decision:
     observer_errors: list[str] = field(default_factory=list)
     provider_404_ids: list[str] = field(default_factory=list)
     raw_decision: Any = None
+    confidence: float | None = None
+    error: str | None = None
+
+    @property
+    def cost_usd(self) -> float | None:
+        return self.estimated_cost_usd
+
+    @property
+    def probability(self) -> float | None:
+        return self.confidence
 
 
 def mask_black_rects(
@@ -358,6 +455,31 @@ def _notify_observers(
             decision.observer_errors.append(f"{type(exc).__name__}: {exc}")
 
 
+def _extract_error_text(raw_decision: Any) -> str | None:
+    if isinstance(raw_decision, Mapping):
+        for key in (
+            "error",
+            "http_error_summary",
+            "fallback_reason",
+            "error_code",
+            "detail",
+            "message",
+        ):
+            val = raw_decision.get(key)
+            if val is not None and not isinstance(val, bool):
+                text = str(val).strip()
+                if text:
+                    return text
+        return None
+    for attr in ("http_error_summary", "fallback_reason", "error_code", "error"):
+        val = getattr(raw_decision, attr, None)
+        if val is not None and not isinstance(val, bool):
+            text = str(val).strip()
+            if text:
+                return text
+    return None
+
+
 def _scrub_if_available(
     payload: Any,
     *,
@@ -454,12 +576,14 @@ def ask_s1_pack(
     if fn is None:
         resolved, err = _resolve_jev_ask_pack()
         if resolved is None:
+            unavailable_msg = err or "jev_adapter.ask_pack unavailable"
             decision = JevS1Decision(
                 status="error",
                 answer=None,
                 answered_model=None,
                 tri_state="escalate",
-                skipped_reason=err or "jev_adapter.ask_pack unavailable",
+                skipped_reason=unavailable_msg,
+                error=unavailable_msg,
             )
             _notify_observers(observers, decision)
             return decision
@@ -512,6 +636,7 @@ def ask_s1_pack(
                 model=model,
                 inflight_log_path=inflight_log_path,
             )
+        err_msg = f"{type(exc).__name__}: {exc}"
         decision = JevS1Decision(
             status="error",
             answer=None,
@@ -519,9 +644,10 @@ def ask_s1_pack(
             latency_ms=latency_ms,
             call_id=call_id,
             tri_state="escalate",
-            skipped_reason=f"{type(exc).__name__}: {exc}",
+            skipped_reason=err_msg,
             provider_404_ids=provider_404_ids,
             raw_decision=None,
+            error=err_msg,
         )
         _notify_observers(observers, decision)
         return decision
@@ -607,6 +733,7 @@ def ask_s1_pack(
         except Exception:
             pass
 
+    error_text = None if status in ("ok", "skipped") else (_extract_error_text(raw_decision) or f"status={status}")
     decision = JevS1Decision(
         status=status,
         answer=answer,
@@ -619,7 +746,9 @@ def ask_s1_pack(
         skipped_reason=None,
         provider_404_ids=provider_404_ids,
         raw_decision=raw_decision,
+        error=error_text,
     )
+    decision.confidence = _extract_confidence(decision)
     decision.tri_state = decide_tri_state(
         decision,
         conformal_gate=conformal_gate,

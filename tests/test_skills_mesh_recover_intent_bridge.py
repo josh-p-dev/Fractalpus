@@ -245,3 +245,31 @@ def test_session_start_bridge_end_to_end_brownfield_and_greenfield(
     assert green_receipt.gate.outcome == "hold"
     assert green_receipt.should_trigger is False
     assert not green_receipt.handoffs
+
+
+def test_realized_live_excluded_and_handoff_to_envelope_validates(tmp_path: Path) -> None:
+    """REALIZED_LIVE entries are never reopened; DownstreamHandoffV1.to_envelope() passes validator."""
+    from fractalpus.skills_mesh.artifact_handoff import assert_valid_envelope
+
+    repo = _make_brownfield_repo(tmp_path)
+    audit_path = repo / ".ops" / "intent_archaeology" / "audit_report.json"
+    audit_path.write_text(
+        json.dumps({"requirements": [{"gap_id": "done-1", "verdict": "REALIZED_LIVE", "title": "Already shipped"}]}),
+        encoding="utf-8",
+    )
+    receipt = bridge.run_session_start_recover_intent_bridge(
+        repo,
+        probe_git=False,
+        live_jev=False,
+    )
+    assert receipt.handoffs == ()
+
+    handoffs, errors = bridge.route_gaps_to_downstream(
+        repo,
+        [{"gap_id": "g-open", "verdict": "HOLLOWED_OUT", "title": "Real stub"}],
+        gate_outcome="act",
+    )
+    assert not errors
+    assert handoffs
+    env = handoffs[0].to_envelope()
+    assert assert_valid_envelope(env, expected_type="IntentGapBundleV1").ok is True

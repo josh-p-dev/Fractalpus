@@ -14,6 +14,7 @@ an implicit namespace package (without ``fractalpus/skills_mesh/__init__.py``).
 
 from __future__ import annotations
 
+import contextvars
 import importlib
 import json
 import os
@@ -69,6 +70,40 @@ _DEFAULT_SEARCH_TEXT_KEYS: tuple[str, ...] = (
     "action",
     "target",
 )
+
+_ACTIVE_VISITED_CHAIN: contextvars.ContextVar[tuple[tuple[str, str, str], ...]] = (
+    contextvars.ContextVar("skills_mesh_active_visited_chain", default=())
+)
+_OUTCOME_SEVERITY: dict[JevOutcome, int] = {"act": 0, "escalate": 1, "hold": 2}
+
+
+def _strictest_outcome(
+    outcomes: Sequence[JevOutcome],
+    *,
+    default: JevOutcome = "escalate",
+) -> JevOutcome:
+    if not outcomes:
+        return default
+    return max(outcomes, key=lambda item: _OUTCOME_SEVERITY.get(item, 1))
+
+
+def _extract_decision_answers(decision: Any) -> dict[str, Any]:
+    """Read answers from either ``decision.answers`` or production ``decision.answer['answers']``."""
+    raw = getattr(decision, "answers", None)
+    if raw is None:
+        answer_obj = getattr(decision, "answer", None)
+        if isinstance(answer_obj, Mapping):
+            raw = answer_obj.get("answers", answer_obj)
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    if isinstance(raw, list):
+        mapped: dict[str, Any] = {}
+        for item in raw:
+            if isinstance(item, Mapping) and item.get("id"):
+                mapped[str(item["id"])] = item
+        return mapped
+    return {}
+
 
 HandlerFn = Callable[[str, Mapping[str, Any], "ReflexRule"], Any]
 JevEvaluatorFn = Callable[[str, Mapping[str, Any], Sequence["ReflexRule"]], Any]
@@ -257,11 +292,17 @@ def _parse_single_rule_mapping(
     except (TypeError, ValueError):
         priority_int = 100
 
-    base_requires_jev = bool(entry.get("requires_jev", False))
+    jev_gate_pack = str(entry.get("jev_gate_pack") or "").strip()
+    if "requires_jev" in entry:
+        base_requires_jev = bool(entry.get("requires_jev"))
+    else:
+        base_requires_jev = bool(jev_gate_pack)
     base_jev_instructions = str(entry.get("jev_instructions") or "").strip()
     base_fallback = _normalize_outcome_token(entry.get("offline_fallback"))
     metadata_raw = entry.get("metadata")
     metadata = dict(metadata_raw) if isinstance(metadata_raw, Mapping) else {}
+    if jev_gate_pack:
+        metadata.setdefault("jev_gate_pack", jev_gate_pack)
 
     autonomic_hooks = entry.get("autonomic_hooks")
     if isinstance(autonomic_hooks, list) and autonomic_hooks:
@@ -719,7 +760,7 @@ def _call_hosted_jev_adapter(
         model=HOSTED_JEV_MODEL_ID,
         caller_scope="fractalpus.skills_mesh.autonomic_dispatcher",
     )
-    answers = getattr(decision, "answers", {}) or {}
+    answers = _extract_decision_answers(decision)
     answered_model = (
         getattr(decision, "answered_model", None)
         or getattr(decision, "requested_model", None)
@@ -732,7 +773,7 @@ def _call_hosted_jev_adapter(
             model=answered_model,
             status=f"offline_fallback:{status}",
             reason="hosted_jev_unavailable",
-            raw_answers=dict(answers) if isinstance(answers, Mapping) else {},
+            raw_answers=answers,
         )
     return classify_jev_outcome(
         {"model": answered_model, "status": status, "answers": answers},
@@ -799,10 +840,8 @@ def evaluate_jev_gate(
             errors,
         )
 
-    fallback_override = next(
-        (r.offline_fallback for r in matched_rules if r.offline_fallback is not None),
-        offline_fallback_outcome,
-    )
+    rule_fallbacks = [r.offline_fallback for r in matched_rules if r.offline_fallback is not None]
+    fallback_override = _strictest_outcome(rule_fallbacks, default=offline_fallback_outcome)
     api_key = (
         os.environ.get("TYPESAFE_API_KEY") or os.environ.get("JEV_API_KEY") or ""
     ).strip()
@@ -866,7 +905,7 @@ class AutonomicDispatcher:
     def _validate_event_envelope(
         self, payload: Mapping[str, Any]
     ) -> tuple[bool, list[str]]:
-        """Validate optional ``payload['envelope']`` via ``artifact_handoff``."""
+        """Validate optional ``payload['envelope']`` via ``artifact_handoff`` (fail-closed)."""
         envelope = payload.get("envelope")
         if envelope is None:
             return True, []
@@ -880,56 +919,71 @@ class AutonomicDispatcher:
                 ]
             return True, []
         except Exception as exc:  # noqa: BLE001
-            return True, [f"artifact_handoff_error:{type(exc).__name__}:{exc}"]
+            return False, [f"artifact_handoff_error:{type(exc).__name__}:{exc}"]
 
     def _arbitrate_matched_rules(
         self,
         boundary: str,
         payload: Mapping[str, Any],
         matched_rules: Sequence[ReflexRule],
-    ) -> tuple[list[ReflexRule], list[HandlerOutcome], list[str]]:
+    ) -> tuple[list[ReflexRule], list[HandlerOutcome], list[str], tuple[tuple[str, str, str], ...]]:
         """Arbitrate matched rules via ``reflex_arbitrator`` (cycles, depth, dedup)."""
         if not matched_rules:
-            return [], [], []
+            return [], [], [], ()
         try:
             from fractalpus.skills_mesh.reflex_arbitrator import (
                 ReflexArbitrator,
                 ReflexCandidate,
             )
 
-            arbitrator = self._arbitrator if self._arbitrator is not None else ReflexArbitrator()
+            if self._arbitrator is None:
+                self._arbitrator = ReflexArbitrator()
+            arbitrator = self._arbitrator
             root = str(payload.get("root") or payload.get("root_id") or (self._repo_root or "default"))
             envelope_id = str(payload.get("envelope_id") or "")
             raw_chain = payload.get("visited_chain")
-            visited_chain: tuple[tuple[str, str, str], ...] = ()
+            visited_chain: list[tuple[str, str, str]] = list(_ACTIVE_VISITED_CHAIN.get())
             if isinstance(raw_chain, Sequence) and not isinstance(raw_chain, (str, bytes)):
-                parsed_chain: list[tuple[str, str, str]] = []
                 for item in raw_chain:
                     if isinstance(item, Sequence) and not isinstance(item, (str, bytes)) and len(item) == 3:
-                        parsed_chain.append((str(item[0]), str(item[1]), str(item[2])))
-                visited_chain = tuple(parsed_chain)
+                        node = (str(item[0]), str(item[1]), str(item[2]))
+                        if node not in visited_chain:
+                            visited_chain.append(node)
+            chain_tuple = tuple(visited_chain)
 
-            candidates = [
-                ReflexCandidate(
-                    root=root,
-                    capability_name=rule.skill_name,
-                    envelope_id=envelope_id or f"{boundary}:{rule.skill_name}",
-                    event_surface=boundary,
-                    payload=payload,
-                    # ReflexArbitrator orders higher numeric priority first; ReflexRule uses lower first.
-                    priority=-rule.priority,
-                    visited_chain=visited_chain,
+            # Use unique envelope_id per rule index so multiple rules sharing skill_name never overwrite.
+            rule_by_env_id: dict[str, ReflexRule] = {}
+            candidates: list[ReflexCandidate] = []
+            for idx, rule in enumerate(matched_rules):
+                unique_env_id = (
+                    f"{envelope_id}#{idx}"
+                    if envelope_id and sum(1 for r in matched_rules if r.skill_name == rule.skill_name) > 1
+                    else (envelope_id or f"{boundary}:{rule.skill_name}:{idx}")
                 )
-                for rule in matched_rules
-            ]
+                rule_by_env_id[unique_env_id] = rule
+                candidates.append(
+                    ReflexCandidate(
+                        root=root,
+                        capability_name=rule.skill_name,
+                        envelope_id=unique_env_id,
+                        event_surface=boundary,
+                        payload=payload,
+                        # ReflexArbitrator orders higher numeric priority first; ReflexRule uses lower first.
+                        priority=-rule.priority,
+                        visited_chain=chain_tuple,
+                    )
+                )
+
             batch = arbitrator.arbitrate(candidates)
-            by_name = {rule.skill_name: rule for rule in matched_rules}
             accepted_rules: list[ReflexRule] = []
             suppressed_outcomes: list[HandlerOutcome] = []
             arb_errors: list[str] = []
+            extended_chain = list(chain_tuple)
             for receipt in batch.receipts:
                 if receipt.accepted:
-                    accepted_rules.append(by_name[receipt.capability_name])
+                    accepted_rules.append(rule_by_env_id[receipt.envelope_id])
+                    if receipt.identity not in extended_chain:
+                        extended_chain.append(receipt.identity)
                 else:
                     suppressed_outcomes.append(
                         HandlerOutcome(
@@ -939,9 +993,9 @@ class AutonomicDispatcher:
                         )
                     )
                     arb_errors.append(f"arbitration_{receipt.status}:{receipt.capability_name}:{receipt.reason}")
-            return accepted_rules, suppressed_outcomes, arb_errors
+            return accepted_rules, suppressed_outcomes, arb_errors, tuple(extended_chain)
         except Exception as exc:  # noqa: BLE001
-            return list(matched_rules), [], [f"reflex_arbitrator_error:{type(exc).__name__}:{exc}"]
+            return list(matched_rules), [], [f"reflex_arbitrator_error:{type(exc).__name__}:{exc}"], ()
 
     def route_followup(
         self,
@@ -952,10 +1006,29 @@ class AutonomicDispatcher:
         visited_skills: Sequence[str] = (),
         emit_receipt: bool = False,
     ) -> Any:
-        """Route follow-up capabilities dynamically via ``skill_router``."""
+        """Route follow-up capabilities dynamically via ``skill_router`` only for executed work."""
         from fractalpus.skills_mesh import skill_router
 
-        completed = receipt.matched_skills[-1] if receipt.matched_skills else None
+        executed_skills = [
+            item.skill_name
+            for item in receipt.handler_outcomes
+            if item.status == "executed"
+        ]
+        if receipt.status not in {"ok", "partial_error"} or not executed_skills:
+            return skill_router.RoutingReceipt(
+                selected_skill=None,
+                candidates=[],
+                s0_matches=[],
+                tie_breaker_source="skipped_not_executed",
+                confidence=0.0,
+                reason=f"Skipped follow-up routing because dispatch status={receipt.status!r} had no executed handlers.",
+                followup_chain=[],
+                completed_skill=None,
+                emitted_artifacts=list(emitted_artifacts),
+                hook_event=receipt.boundary,
+            )
+
+        completed = executed_skills[-1]
         return skill_router.route_next_skill(
             repo_root=self._repo_root,
             index_path=self._index_path,
@@ -1123,7 +1196,7 @@ class AutonomicDispatcher:
             self._emit_receipt(receipt)
             return receipt
 
-        arbitrated_rules, suppressed_outcomes, arb_errors = self._arbitrate_matched_rules(
+        arbitrated_rules, suppressed_outcomes, arb_errors, extended_chain = self._arbitrate_matched_rules(
             canonical_boundary, payload, matched_rules
         )
         errors.extend(arb_errors)
@@ -1150,6 +1223,7 @@ class AutonomicDispatcher:
         matched_rules = arbitrated_rules
         matched_skills = tuple(rule.skill_name for rule in matched_rules)
 
+        # Evaluate Jev gate with strictest-wins per-rule offline fallback across matched rules.
         jev_verdict, jev_errors = evaluate_jev_gate(
             canonical_boundary,
             payload,
@@ -1182,39 +1256,43 @@ class AutonomicDispatcher:
             status = "escalated"
         else:
             had_handler_error = False
-            for rule in matched_rules:
-                handler = self._handlers.get(rule.skill_name)
-                if handler is None:
-                    handler_outcomes.append(
-                        HandlerOutcome(
-                            skill_name=rule.skill_name,
-                            status="no_handler",
+            chain_token = _ACTIVE_VISITED_CHAIN.set(extended_chain)
+            try:
+                for rule in matched_rules:
+                    handler = self._handlers.get(rule.skill_name)
+                    if handler is None:
+                        handler_outcomes.append(
+                            HandlerOutcome(
+                                skill_name=rule.skill_name,
+                                status="no_handler",
+                            )
                         )
-                    )
-                    continue
-                h_start = time.perf_counter()
-                try:
-                    result = handler(canonical_boundary, payload, rule)
-                    handler_outcomes.append(
-                        HandlerOutcome(
-                            skill_name=rule.skill_name,
-                            status="executed",
-                            result=result,
-                            latency_ms=(time.perf_counter() - h_start) * 1000.0,
+                        continue
+                    h_start = time.perf_counter()
+                    try:
+                        result = handler(canonical_boundary, payload, rule)
+                        handler_outcomes.append(
+                            HandlerOutcome(
+                                skill_name=rule.skill_name,
+                                status="executed",
+                                result=result,
+                                latency_ms=(time.perf_counter() - h_start) * 1000.0,
+                            )
                         )
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    had_handler_error = True
-                    err_msg = f"handler_error:{rule.skill_name}:{type(exc).__name__}:{exc}"
-                    errors.append(err_msg)
-                    handler_outcomes.append(
-                        HandlerOutcome(
-                            skill_name=rule.skill_name,
-                            status="error",
-                            error=err_msg,
-                            latency_ms=(time.perf_counter() - h_start) * 1000.0,
+                    except Exception as exc:  # noqa: BLE001
+                        had_handler_error = True
+                        err_msg = f"handler_error:{rule.skill_name}:{type(exc).__name__}:{exc}"
+                        errors.append(err_msg)
+                        handler_outcomes.append(
+                            HandlerOutcome(
+                                skill_name=rule.skill_name,
+                                status="error",
+                                error=err_msg,
+                                latency_ms=(time.perf_counter() - h_start) * 1000.0,
+                            )
                         )
-                    )
+            finally:
+                _ACTIVE_VISITED_CHAIN.reset(chain_token)
             status = "partial_error" if had_handler_error else "ok"
 
         receipt = DispatchReceipt(

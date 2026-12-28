@@ -233,6 +233,7 @@ def test_mcp_tool_lifecycle_and_validation(tmp_path: Path) -> None:
     assert get_skills_mesh_tool("skills_mesh") is not None
     assert set(SKILLS_MESH_ACTIONS) == {"list", "route", "graph", "verify", "doctor"}
 
+    was_registered = "skills_mesh" in _TOOL_REGISTRY
     registered = register_skills_mesh_tools()
     try:
         assert "skills_mesh" in registered
@@ -265,8 +266,11 @@ def test_mcp_tool_lifecycle_and_validation(tmp_path: Path) -> None:
         )
         assert res_doctor["schema_version"] == "SkillsMeshDoctorV1"
     finally:
-        removed = unregister_skills_mesh_tools()
-        assert "skills_mesh" in removed
+        if was_registered:
+            register_skills_mesh_tools()
+        else:
+            removed = unregister_skills_mesh_tools()
+            assert "skills_mesh" in removed
 
     with pytest.raises(MCPToolError):
         call_skills_mesh_tool("skills_mesh", {"action": "bogus"}, repo_root=tmp_path)
@@ -375,3 +379,34 @@ def test_mcp_tool_auto_registered_via_live_tools_entrypoint(tmp_path: Path) -> N
     assert doctor["schema_version"] == "SkillsMeshDoctorV1"
     assert all(doctor["sibling_modules"].values())
     assert doctor["portal_count"] >= 3
+
+
+def test_verify_strict_rejects_missing_backends_and_malformed_manifest(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify --strict fails on unknown hooks, missing CLI/MCP backends, and invalid YAML."""
+    _write_skill(
+        tmp_path,
+        "broken-backends",
+        """
+name: broken-backends
+description: Declares nonexistent hook, CLI verb, and MCP tool.
+autonomic_hooks: [NonExistentBoundary]
+cli_verb: fractalpus does-not-exist-cmd
+mcp_tool: nonexistent_mcp_tool_xyz
+""",
+    )
+    bad_dir = tmp_path / "skills" / "malformed-skill"
+    bad_dir.mkdir(parents=True, exist_ok=True)
+    (bad_dir / "SKILL.md").write_text("---\nname: [unclosed\n---\n# bad\n", encoding="utf-8")
+
+    rc, verified = _run_cli_json(
+        ["skills-mesh", "verify", "--repo-root", str(tmp_path), "--strict", "--json"], capsys
+    )
+    assert rc == 2
+    assert verified["ok"] is False
+    joined = "\n".join(verified["errors"])
+    assert "NonExistentBoundary" in joined
+    assert "does-not-exist-cmd" in joined
+    assert "nonexistent_mcp_tool_xyz" in joined
+    assert "malformed-skill" in joined

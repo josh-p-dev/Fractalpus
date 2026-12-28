@@ -709,8 +709,18 @@ def _extract_jev_choice(
 ) -> tuple[str | None, dict[str, float]]:
     """Extract selected choice and normalized probabilities from a Jev decision."""
     answers = getattr(decision, "answers", None)
+    if answers is None:
+        answer_obj = getattr(decision, "answer", None)
+        if isinstance(answer_obj, Mapping):
+            answers = answer_obj.get("answers", answer_obj)
     if answers is None and isinstance(decision, Mapping):
-        answers = decision.get("answers", decision)
+        raw_answers = decision.get("answers")
+        if raw_answers is not None:
+            answers = raw_answers
+        elif isinstance(decision.get("answer"), Mapping):
+            answers = decision["answer"].get("answers", decision["answer"])
+        else:
+            answers = decision
 
     entry: Any = None
     if isinstance(answers, Mapping):

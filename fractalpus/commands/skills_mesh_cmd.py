@@ -206,6 +206,9 @@ def _normalize_skill_entry(raw: dict[str, Any], *, fallback_name: str = "") -> d
         "consumes": _coerce_str_list(raw.get("consumes")),
         "triggers": _coerce_str_list(raw.get("triggers")),
         "depends_on": _coerce_str_list(raw.get("depends_on")),
+        "cli_verb": str(raw.get("cli_verb") or "").strip() or None,
+        "mcp_tool": str(raw.get("mcp_tool") or "").strip() or None,
+        "jev_gate_pack": str(raw.get("jev_gate_pack") or "").strip() or None,
     }
 
 
@@ -788,6 +791,45 @@ def run_verify(
     seen_names: dict[str, int] = {}
     all_produced: set[str] = set()
     all_consumed: set[str] = set()
+
+    # Check declared lifecycle hooks, CLI verbs, MCP tools, and indexer diagnostics.
+    known_boundaries: set[str] = set()
+    disp_mod = _try_import_sibling("autonomic_dispatcher")
+    if disp_mod is not None:
+        raw_boundaries = getattr(disp_mod, "LIFECYCLE_BOUNDARIES", None)
+        if raw_boundaries is not None:
+            known_boundaries = {str(b).casefold() for b in raw_boundaries}
+
+    idx_mod = _try_import_sibling("manifest_indexer")
+    if idx_mod is not None and callable(getattr(idx_mod, "build_skills_mesh_index", None)):
+        try:
+            idx_payload = idx_mod.build_skills_mesh_index(root)
+            for diag in (idx_payload.get("diagnostics") or []) if isinstance(idx_payload, dict) else []:
+                if isinstance(diag, dict) and diag.get("error"):
+                    msg = f"Manifest diagnostic ({diag.get('source_path') or '<unknown>'}): {diag['error']}"
+                    if strict:
+                        errors.append(msg)
+                    else:
+                        warnings.append(msg)
+        except Exception as exc:
+            warnings.append(f"Failed to inspect manifest diagnostics: {exc}")
+
+    known_mcp_tools: set[str] | None = None
+    try:
+        from fractalpus.mcp_server.tools import list_tools as _list_mcp_tools
+
+        known_mcp_tools = {str(t.get("name") or "") for t in _list_mcp_tools()}
+    except Exception:
+        known_mcp_tools = None
+
+    get_cmd_spec: Any | None = None
+    try:
+        from fractalpus.commands import get_command_spec as _get_cmd_spec
+
+        get_cmd_spec = _get_cmd_spec
+    except Exception:
+        get_cmd_spec = None
+
     for skill in skills:
         name = skill.get("name", "").strip()
         if not name:
@@ -796,6 +838,31 @@ def run_verify(
         seen_names[name] = seen_names.get(name, 0) + 1
         if not skill.get("description"):
             warnings.append(f"Skill '{name}' has empty description.")
+        if known_boundaries:
+            for hook in skill.get("autonomic_hooks", []):
+                if str(hook).casefold() not in known_boundaries:
+                    msg = f"Skill '{name}' declares unknown autonomic_hook '{hook}'."
+                    if strict:
+                        errors.append(msg)
+                    else:
+                        warnings.append(msg)
+        cli_verb = skill.get("cli_verb")
+        if cli_verb and callable(get_cmd_spec):
+            parts = str(cli_verb).strip().split()
+            cmd_name = parts[1] if len(parts) >= 2 and parts[0] == "fractalpus" else parts[0]
+            if get_cmd_spec(cmd_name) is None:
+                msg = f"Skill '{name}' declares missing cli_verb command '{cmd_name}'."
+                if strict:
+                    errors.append(msg)
+                else:
+                    warnings.append(msg)
+        mcp_tool = skill.get("mcp_tool")
+        if mcp_tool and known_mcp_tools is not None and mcp_tool not in known_mcp_tools:
+            msg = f"Skill '{name}' declares unregistered mcp_tool '{mcp_tool}'."
+            if strict:
+                errors.append(msg)
+            else:
+                warnings.append(msg)
         all_produced.update(skill.get("produces", []))
         all_consumed.update(skill.get("consumes", []))
 

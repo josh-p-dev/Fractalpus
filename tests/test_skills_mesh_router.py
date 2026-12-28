@@ -534,3 +534,23 @@ def test_offline_env_without_api_key_falls_back_cleanly(
     assert receipt.tie_breaker_source == "deterministic_fallback"
     assert receipt.jev_receipt is not None
     assert receipt.jev_receipt["status"] == "skipped_no_api_key"
+
+
+def test_extract_jev_choice_supports_production_answer_dict() -> None:
+    """Production JevDecision stores nested answers under ``decision.answer['answers']``."""
+    from fractalpus.skills_mesh.skill_router import _extract_jev_choice
+
+    prod_decision = SimpleNamespace(
+        status="ok",
+        answer={
+            "answers": {
+                "next_capability": {
+                    "choice": "cand-two",
+                    "probabilities": {"cand-one": 0.01, "cand-two": 0.99},
+                }
+            }
+        },
+    )
+    picked, probs = _extract_jev_choice(prod_decision, "next_capability", ["cand-one", "cand-two"])
+    assert picked == "cand-two"
+    assert probs["cand-two"] == pytest.approx(0.99)

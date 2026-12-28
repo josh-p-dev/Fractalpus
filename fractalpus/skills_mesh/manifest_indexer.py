@@ -345,6 +345,17 @@ def build_skills_mesh_index(repo_root: Path) -> dict[str, Any]:
             "scope": scope,
             "content_sha256": hashlib.sha256(raw_bytes).hexdigest(),
         }
+        for opt_key in (
+            "requires_jev",
+            "offline_fallback",
+            "jev_instructions",
+            "priority",
+            "event_types",
+            "patterns",
+            "conditions",
+        ):
+            if opt_key in frontmatter and frontmatter[opt_key] is not None:
+                node[opt_key] = frontmatter[opt_key]
         nodes.append(node)
 
     nodes.sort(key=lambda item: (item["name"], item["scope"], item["source_path"]))

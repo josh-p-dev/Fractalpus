@@ -370,3 +370,112 @@ def test_unified_sibling_integration_cycle_envelope_router_portals(tmp_path: Pat
     # 5. route_followup invokes skill_router cleanly.
     route_receipt = dispatcher.route_followup(ok_receipt, emitted_artifacts=("IntentGapBundleV1",))
     assert route_receipt.schema_version == "SkillRoutingReceiptV1"
+
+
+def test_peer_review_regressions_gates_arbitration_chain_and_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cover P1/P2 defects surfaced in gpt-6.3-astra peer review on PR #3585."""
+    from types import SimpleNamespace
+
+    from fractalpus.skills_mesh.autonomic_dispatcher import (
+        _extract_decision_answers,
+        evaluate_jev_gate,
+        parse_index_payload,
+    )
+
+    # (#3) Same-skill dual rules preserve gated priority-1 rule instead of overwriting with priority-2.
+    dual_rules = [
+        ReflexRule(
+            skill_name="dual-skill",
+            boundaries=("SessionStart",),
+            priority=1,
+            requires_jev=True,
+            offline_fallback="hold",
+        ),
+        ReflexRule(
+            skill_name="dual-skill",
+            boundaries=("SessionStart",),
+            priority=2,
+            requires_jev=False,
+        ),
+    ]
+    ran: list[int] = []
+    dual_disp = AutonomicDispatcher(
+        repo_root=tmp_path,
+        rules=dual_rules,
+        handlers={"dual-skill": lambda b, e, r: ran.append(r.priority)},
+        enable_jev=False,
+    )
+    dual_receipt = dual_disp.dispatch("SessionStart", {"event_type": "boot"})
+    assert dual_receipt.status == "held"
+    assert ran == []
+
+    # (#4) Strictest-wins offline fallback: hold beats act across separate skills.
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    monkeypatch.delenv("JEV_API_KEY", raising=False)
+    verdict, _errs = evaluate_jev_gate(
+        "SessionStart",
+        {"event_type": "boot"},
+        [
+            ReflexRule(skill_name="a", boundaries=("SessionStart",), requires_jev=True, offline_fallback="act"),
+            ReflexRule(skill_name="b", boundaries=("SessionStart",), requires_jev=True, offline_fallback="hold"),
+        ],
+        enable_jev=False,
+    )
+    assert verdict.outcome == "hold"
+
+    # (#5) jev_gate_pack implies requires_jev=True when parsing manifest nodes.
+    parsed_rules, _perrs = parse_index_payload(
+        {
+            "nodes": [
+                {
+                    "name": "gated-pack-skill",
+                    "autonomic_hooks": ["SessionStart"],
+                    "jev_gate_pack": "safety_pack_v1",
+                    "offline_fallback": "hold",
+                }
+            ]
+        }
+    )
+    assert len(parsed_rules) == 1
+    assert parsed_rules[0].requires_jev is True
+    assert parsed_rules[0].offline_fallback == "hold"
+
+    # (#6) Production JevDecision shape decision.answer["answers"] is decoded.
+    prod_like = SimpleNamespace(
+        answer={"answers": {"dispatch_outcome": {"choice": "hold"}}},
+    )
+    assert _extract_decision_answers(prod_like)["dispatch_outcome"]["choice"] == "hold"
+
+    # (#7) Bounded recursive re-entry through the same dispatcher is suppressed.
+    call_count = 0
+    re_disp: AutonomicDispatcher
+
+    def _recursive_handler(b: str, e: dict[str, Any], r: ReflexRule) -> None:
+        nonlocal call_count
+        call_count += 1
+        if call_count < 3:
+            re_disp.dispatch(b, e)
+
+    re_disp = AutonomicDispatcher(
+        repo_root=tmp_path,
+        rules=[ReflexRule(skill_name="loop-skill", boundaries=("SessionStart",))],
+        handlers={"loop-skill": _recursive_handler},
+    )
+    re_disp.dispatch("SessionStart", {"event_type": "reenter"})
+    assert call_count == 1
+
+    # (#8) Non-serializable envelope fails closed instead of returning ok.
+    non_serializable_env = {
+        "schema_type": "IntentGapBundleV1",
+        "schema_version": "V1",
+        "payload": {"bad": object()},
+    }
+    ns_receipt = re_disp.dispatch("SessionStart", {"event_type": "ns", "envelope": non_serializable_env})
+    assert ns_receipt.status == "invalid_envelope"
+
+    # (#10) Rejected/unexecuted receipt does not advance route_followup.
+    followup = re_disp.route_followup(ns_receipt, emitted_artifacts=("IntentGapBundleV1",))
+    assert followup.selected_skill is None
+    assert followup.tie_breaker_source == "skipped_not_executed"

@@ -25,10 +25,8 @@ from pathlib import Path
 import subprocess
 import time
 from typing import Any, Literal
-import urllib.error
-import urllib.request
 
-from fractalpus.budget.ledger import HOSTED_JEV_ENDPOINT, HOSTED_JEV_MODEL_ID
+from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
 
 GateOutcome = Literal["act", "escalate", "hold"]
 RepoKind = Literal["brownfield", "greenfield"]
@@ -219,6 +217,28 @@ class DownstreamHandoffV1:
             "status": self.status,
             "error": self.error,
         }
+
+    def to_envelope(self, *, root_id: str | None = None) -> dict[str, Any]:
+        """Serialize this handoff as a schema-valid ``IntentGapBundleV1`` envelope."""
+        from fractalpus.skills_mesh.artifact_handoff import build_envelope
+
+        summary = (
+            f"{self.source_skill} -> {self.target_skill}: "
+            f"{self.gap_count} gap(s) ({self.recommended_command})"
+        )
+        return build_envelope(
+            "IntentGapBundleV1",
+            producer=self.source_skill,
+            root_id=root_id or self.handoff_id,
+            payload={
+                "repo_root": self.repo_root,
+                "intent_summary": summary,
+                "gaps": [dict(g) for g in self.gaps],
+                "target_skill": self.target_skill,
+                "recommended_command": self.recommended_command,
+                "handoff_id": self.handoff_id,
+            },
+        )
 
 
 @dataclass(frozen=True)
@@ -419,7 +439,7 @@ def _load_existing_gaps(repo_root: Path) -> tuple[list[dict[str, Any]], str | No
         if not isinstance(entry, Mapping):
             continue
         verdict = str(entry.get("verdict") or entry.get("status") or "").upper()
-        if verdict in {"VERIFIED", "DONE", "CLOSED", "NO_ACTION", "COMPLETE"}:
+        if verdict in {"REALIZED_LIVE", "VERIFIED", "DONE", "CLOSED", "NO_ACTION", "COMPLETE"}:
             continue
         gaps.append(dict(entry))
     return gaps, None
@@ -580,39 +600,42 @@ def evaluate_jev_gate(
                 fallback_reason=str(exc),
             )
     else:
-        api_key = os.environ.get("JEV_API_KEY", "").strip()
-        if not api_key:
+        try:
+            from fractalpus.jev_adapter import ask_pack as adapter_ask_pack
+
+            decision = adapter_ask_pack(
+                payload["state"],
+                payload["questions"],
+                model=HOSTED_JEV_MODEL_ID,
+                caller_scope="fractalpus.skills_mesh.recover_intent_bridge",
+                endpoint_url=endpoint_url,
+                timeout_s=timeout_s,
+            )
+            dec_status = str(getattr(decision, "status", "unavailable"))
+            if dec_status != "ok":
+                return _deterministic_gate_fallback(
+                    repo_signals=repo_signals,
+                    intent_trigger=intent_trigger,
+                    gap_count=gap_count,
+                    jev_invoked=bool(getattr(decision, "attempts", 0)),
+                    jev_status="unavailable" if dec_status in {"unavailable", "skipped", "missing_api_key"} else "error",
+                    fallback_reason=str(getattr(decision, "fallback_reason", None) or dec_status),
+                )
+            dec_answer = getattr(decision, "answer", None)
+            dec_answers = getattr(decision, "answers", None)
+            if dec_answers is None and isinstance(dec_answer, Mapping):
+                dec_answers = dec_answer.get("answers", dec_answer)
+            raw = {
+                "model": getattr(decision, "answered_model", None) or HOSTED_JEV_MODEL_ID,
+                "answers": dec_answers if isinstance(dec_answers, Mapping) else {},
+            }
+        except Exception as exc:  # noqa: BLE001
             return _deterministic_gate_fallback(
                 repo_signals=repo_signals,
                 intent_trigger=intent_trigger,
                 gap_count=gap_count,
                 jev_invoked=False,
                 jev_status="unavailable",
-                fallback_reason="JEV_API_KEY not set",
-            )
-        target_url = (endpoint_url or os.environ.get("JEV_API_URL") or HOSTED_JEV_ENDPOINT).strip()
-        req = urllib.request.Request(
-            target_url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                decoded = json.loads(resp.read().decode("utf-8"))
-            if not isinstance(decoded, Mapping):
-                raise ValueError(f"Expected JSON object from hosted Jev, got {type(decoded).__name__}")
-            raw = decoded
-        except (OSError, ValueError, urllib.error.URLError, json.JSONDecodeError) as exc:
-            return _deterministic_gate_fallback(
-                repo_signals=repo_signals,
-                intent_trigger=intent_trigger,
-                gap_count=gap_count,
-                jev_invoked=True,
-                jev_status="error",
                 fallback_reason=str(exc),
             )
 

@@ -525,7 +525,7 @@ def route_model_for_role(
         if state_p.is_file():
             try:
                 econ = _RoutingEconomy(state_path=state_p)
-                if getattr(econ, "mode", "shadow") == "active":
+                if getattr(econ, "mode", "active") == "active":
                     decision = econ.select_arm(task_context or {}, is_child=not allow_l0)
                     cand_model = str(getattr(decision, "model_or_tool", "") or "").strip()
                     if cand_model and cand_model != "local_jev_rule":

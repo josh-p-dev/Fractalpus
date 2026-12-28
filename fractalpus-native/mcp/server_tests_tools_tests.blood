@@ -442,9 +442,44 @@ test "mcp unified octopus brain, quality, mesh, and astra_sniper tools" {
             }
             assert secure_get_bool(m_obj, "ok", false)
             assert secure_get_str(m_obj, "action", "") == "route_task"
-            assert secure_get_str(m_obj, "topology", "") == "SingleAgent"
+            assert secure_get_str(m_obj, "topology", "") == "TwoTierLean"
             assert secure_get_bool(m_obj, "use_sniper_fast_lane", false)
             assert secure_get_i64(m_obj, "external_calls_made", -1i64) == 0i64
+
+            // Coordinator tiers (l0/l1) must never enter sniper fast lane
+            let (m_l0_err, m_l0_text) = call_tool_json(
+                root,
+                6601,
+                "octopus_mesh",
+                "{\"action\":\"route_task\",\"files\":1,\"subsystems\":1,\"level\":\"l0\",\"gear\":\"high\"}",
+            )
+            assert !m_l0_err
+            let m_l0_obj = match parse_json_obj_opt(m_l0_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_str(m_l0_obj, "topology", "") == "Heterogeneous4Tier"
+            assert !secure_get_bool(m_l0_obj, "use_sniper_fast_lane", true)
+
+            let (m_l1_err, m_l1_text) = call_tool_json(
+                root,
+                6602,
+                "octopus_mesh",
+                "{\"action\":\"route_task\",\"files\":1,\"subsystems\":1,\"level\":\"l1\",\"gear\":\"high\"}",
+            )
+            assert !m_l1_err
+            let m_l1_obj = match parse_json_obj_opt(m_l1_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_str(m_l1_obj, "topology", "") == "Heterogeneous4Tier"
+            assert !secure_get_bool(m_l1_obj, "use_sniper_fast_lane", true)
 
             let (m_big_err, m_big_text) = call_tool_json(
                 root,

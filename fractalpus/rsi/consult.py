@@ -91,6 +91,61 @@ PRIOR_ART_CHAR_BUDGET = 600
 _COORDINATOR_LEVELS = frozenset({"l0", "l1"})
 _COORDINATOR_ROLES = frozenset({"coordinator", "chief_of_staff", "cos", "l0", "l1"})
 _SCAR_ID_RE = re.compile(r"\bscar-[a-z0-9_.-]+", re.IGNORECASE)
+_COORDINATOR_SKIP_SMARTSCRIPT_EXACT = frozenset(
+    {
+        "rust-check",
+        "ts-test",
+        "stack-rust-cargo-verify",
+        "stack-node-ts-verify",
+        "stack-python-pytest-verify",
+        "stack-go-test-verify",
+        "stack-blood-verify",
+        "blood-check",
+        "blood-build",
+        "blood-test",
+    }
+)
+_COORDINATOR_SKIP_SMARTSCRIPT_PREFIXES = (
+    "rust-",
+    "cargo-",
+    "rustc-",
+    "ts-",
+    "tsc-",
+    "node-",
+    "npm-",
+    "pnpm-",
+    "yarn-",
+    "eslint-",
+    "vitest-",
+    "jest-",
+    "go-test",
+    "pytest-",
+    "ruff-",
+    "blood-check",
+    "blood-build",
+    "blood-test",
+    "stack-rust-",
+    "stack-node-",
+    "stack-python-",
+    "stack-go-",
+    "stack-blood-",
+)
+
+
+def _is_language_smartscript(sid: str, entry: dict[str, Any] | None = None) -> bool:
+    """Return True for language/compiler/test SmartScripts irrelevant to L0/L1 coordinators."""
+    sid_low = str(sid or "").strip().lower()
+    if sid_low in _COORDINATOR_SKIP_SMARTSCRIPT_EXACT:
+        return True
+    if sid_low.startswith(_COORDINATOR_SKIP_SMARTSCRIPT_PREFIXES):
+        return True
+    if isinstance(entry, dict):
+        name_low = str(entry.get("name") or entry.get("skill_id") or "").strip().lower()
+        if name_low in _COORDINATOR_SKIP_SMARTSCRIPT_EXACT or name_low.startswith(
+            _COORDINATOR_SKIP_SMARTSCRIPT_PREFIXES
+        ):
+            return True
+    return False
 
 
 def _is_coordinator_lane(level: str, role: str) -> bool:
@@ -953,6 +1008,7 @@ def _collect_smartscripts(
     tags: list[str],
     budget: int,
     *,
+    is_coordinator: bool = False,
     max_items: int = 4,
 ) -> str:
     if budget <= 0:
@@ -1019,6 +1075,8 @@ def _collect_smartscripts(
             entry.get("skill_id") or entry.get("id") or entry.get("name") or key
         ).strip()
         if _is_ephemeral_jit_smartscript(sid, entry):
+            continue
+        if is_coordinator and _is_language_smartscript(sid, entry):
             continue
 
         name = str(
@@ -1324,6 +1382,7 @@ def consult_context(
             role,
             tags_list,
             SMARTSCRIPTS_CHAR_BUDGET,
+            is_coordinator=is_coord,
             max_items=3 if is_coord else 4,
         )
         prior_art = _collect_prior_art(

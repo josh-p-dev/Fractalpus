@@ -467,6 +467,13 @@ def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
                 default=False,
                 help="Alias for --force to bypass duplicate-issue block",
             )
+        if "--json" not in existing_opts:
+            p_create.add_argument(
+                "--json",
+                action="store_true",
+                default=False,
+                help="Emit machine-readable JSON output",
+            )
         if "plan-epic" not in sub_action.choices:
             p_pe = sub_action.add_parser(
                 "plan-epic",

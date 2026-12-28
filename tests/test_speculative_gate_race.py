@@ -183,7 +183,7 @@ def test_real_git_worktree_race_and_winner_apply(tmp_path: Path, k: int) -> None
         patch_file = tmp_path / f"winner_k{k}.patch"
         exported = race.export_winner_patch("arm-gemini", output_path=patch_file)
         assert patch_file.is_file()
-        assert patch_file.read_text(encoding="utf-8", newline="") == exported
+        assert patch_file.read_bytes().decode("utf-8") == exported
         assert "helper.py" in exported
 
         applied = race.apply_winner_patch("arm-gemini")

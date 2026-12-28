@@ -72,6 +72,7 @@ def _run_cli(
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = str(REPO_ROOT) if not existing_pp else f"{REPO_ROOT}{os.pathsep}{existing_pp}"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["FRACTALPUS_3GEAR_OFFLINE"] = "1"
     if ops_dir is not None:
         env["FRACTALPUS_OPS_DIR"] = str(ops_dir)
     return subprocess.run(

@@ -8,6 +8,41 @@
 - **Generated:** `2026-12-28T19:40:00Z`
 - **Coverage:** `5/5` records (`truncated_bytes=0`, `airgap_ok=True`)
 - **Models:** S1 `jev-1.16.0` | S2 `deepseek/deepseek-v4.1-flash-1214:floor`
+- **Temporal Constitution:** `TemporalConstitutionV2` (Layer 1: 16 timeless axioms | Layer 2: 4 replaceable substrate bindings)
+
+## Layer 1 — Timeless Axioms (`TemporalConstitutionV2`)
+
+Layer 1 captures founder-anchored `end_ux_invariant` goals free of hardcoded model slugs, latency numbers, context-window sizes, or tool/engine names.
+
+| Axiom | Slug | Title | Authority | Status |
+| --- | --- | --- | --- | --- |
+| `AX-001` | `curious-full-context-systemic-audit` | Embrace Curiosity & Full-Context Systemic Reasoning | `founder_anchored` | `active` |
+| `AX-002` | `dry-composable-orchestration-inheritance` | DRY Composable Orchestration & Single Shared Runtime | `founder_anchored` | `active` |
+| `AX-003` | `programs-sequence-intelligence-decides` | Programs Sequence, Intelligence Decides | `founder_anchored` | `active` |
+| `AX-004` | `channel-water-not-wall-it` | Channel the Water, Do Not Wall It Off | `founder_anchored` | `active` |
+| `AX-005` | `fractal-delegation-and-signal-to-noise` | Fractal Delegation & Signal-to-Noise Maximization | `founder_anchored` | `active` |
+| `AX-006` | `aggressive-kaizen-friction-is-build-order` | Aggressive Kaizen: Friction Is a Build Order | `founder_anchored` | `active` |
+| `AX-007` | `zero-invented-caps-resource-governance` | Zero Invented Caps & Resource-Driven Governance | `founder_anchored` | `active` |
+| `AX-008` | `graduated-enforcement-with-care` | Graduated Enforcement With Care | `founder_anchored` | `active` |
+| `AX-009` | `honesty-ladder-receipts-not-stories` | Honesty Ladder: Receipts, Not Stories | `founder_anchored` | `active` |
+| `AX-010` | `taste-driven-behavioral-tests` | Taste-Driven Behavioral Tests & Zero Theater | `founder_anchored` | `active` |
+| `AX-011` | `cellular-drop-ins-over-monoliths` | Cellular Drop-Ins Over Monoliths & Central Registries | `founder_anchored` | `active` |
+| `AX-012` | `derive-first-before-escalating` | Derive First Before Escalating | `founder_anchored` | `active` |
+| `AX-013` | `many-minds-wholesome-rigor` | Many Minds & Wholesome Rigor | `founder_anchored` | `active` |
+| `AX-014` | `fail-closed-public-private-airgap` | Fail-Closed Public/Private Airgap | `founder_anchored` | `active` |
+| `AX-015` | `live-board-truth-and-bounded-self-ops` | Live Board Truth & Bounded Self-Ops Authority | `founder_anchored` | `active` |
+| `AX-016` | `org-proprioception-zero-babysitting` | Org Proprioception & Zero Babysitting | `founder_anchored` | `active` |
+
+## Layer 2 — Mechanism Bindings (Replaceable Substrate Bindings)
+
+Layer 2 binds timeless axioms to today's verified substrate with explicit constraints, supersession triggers, and a bounded 90-day hard expiry.
+
+| Binding | Implements Axioms | Target Organs | Risk Tier | Auto-Apply | Hard Expiry (UTC) |
+| --- | --- | --- | --- | --- | --- |
+| `BIND-001` | `AX-001`, `AX-003` | `fractalpus/doctrine/`, `hooks/pre_tool_use`, `SmartScriptAgenticEngine` | `medium` | `false` | `2027-03-28T19:40:00Z` |
+| `BIND-002` | `AX-002` | `SmartScriptAgenticEngine`, `smartscripts/base-3gear-core`, `fractalpus/cli` | `medium` | `false` | `2027-03-28T19:40:00Z` |
+| `BIND-003` | `AX-005`, `AX-016` | `topology/4-tier-org`, `autonomic/hooks`, `bus/push-receipts` | `low` | `true` | `2027-03-28T19:40:00Z` |
+| `BIND-004` | `AX-009`, `AX-010`, `AX-014` | `tests/`, `ci/cloud-workflows`, `airgap/verify_public_plan_airgap` | `high` | `false` | `2027-03-28T19:40:00Z` |
 
 ## Principles
 

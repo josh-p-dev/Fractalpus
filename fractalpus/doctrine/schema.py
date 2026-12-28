@@ -325,6 +325,9 @@ class DoctrineRegistryV1:
     repo: str
     coverage_receipt: CoverageReceiptV1
     principles: list[DoctrinePrincipleV1]
+    temporal_constitution_version: str = ""
+    axioms: list[dict[str, Any]] = field(default_factory=list)
+    mechanism_bindings: list[dict[str, Any]] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DoctrineRegistryV1:
@@ -368,6 +371,23 @@ class DoctrineRegistryV1:
             seen_slugs.add(principle.slug)
             principles.append(principle)
 
+        temporal_version = _require_optional_str(
+            mapping.get("temporal_constitution_version"),
+            "registry.temporal_constitution_version",
+        )
+        raw_axioms = mapping.get("axioms")
+        axioms: list[dict[str, Any]] = (
+            [dict(a) for a in raw_axioms if isinstance(a, Mapping)]
+            if isinstance(raw_axioms, list)
+            else []
+        )
+        raw_bindings = mapping.get("mechanism_bindings")
+        mechanism_bindings: list[dict[str, Any]] = (
+            [dict(b) for b in raw_bindings if isinstance(b, Mapping)]
+            if isinstance(raw_bindings, list)
+            else []
+        )
+
         return cls(
             schema_version=schema_version,
             generated_utc=_require_non_empty_str(
@@ -378,16 +398,26 @@ class DoctrineRegistryV1:
                 mapping.get("coverage_receipt")
             ),
             principles=principles,
+            temporal_constitution_version=temporal_version,
+            axioms=axioms,
+            mechanism_bindings=mechanism_bindings,
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "generated_utc": self.generated_utc,
             "repo": self.repo,
             "coverage_receipt": self.coverage_receipt.to_dict(),
             "principles": [principle.to_dict() for principle in self.principles],
         }
+        if self.temporal_constitution_version:
+            payload["temporal_constitution_version"] = self.temporal_constitution_version
+        if self.axioms:
+            payload["axioms"] = [dict(a) for a in self.axioms]
+        if self.mechanism_bindings:
+            payload["mechanism_bindings"] = [dict(b) for b in self.mechanism_bindings]
+        return payload
 
 
 def validate_doctrine_principle(data: Mapping[str, Any]) -> DoctrinePrincipleV1:

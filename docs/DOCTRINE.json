@@ -17,6 +17,493 @@
     "s1_model": "jev-1.16.0",
     "s2_model": "deepseek/deepseek-v4.1-flash-1214:floor"
   },
+  "temporal_constitution_version": "TemporalConstitutionV2",
+  "axioms": [
+    {
+      "schema_version": "ConstitutionalAxiomV2",
+      "axiom_id": "AX-001",
+      "slug": "curious-full-context-systemic-audit",
+      "title": "Embrace Curiosity & Full-Context Systemic Reasoning",
+      "end_ux_invariant": "Never judge systemic compliance from an isolated file or narrow snippet; give deep reasoning full relevant architectural context and read-only exploration to follow cross-file threads.",
+      "generator_reasoning": "Systemic defects live between components rather than inside a single function; starving deep reasoning of context manufactures false confidence while missing compounding architectural flaws.",
+      "armor_anti_flattening_modes": [
+        "Truncating architectural context to a fixed narrow slice before requesting a systemic judgment.",
+        "Running stateless isolated checks per file and pretending the aggregate detects cross-module duplication or dead wiring.",
+        "Labeling a reviewer as an auditor without granting read-only exploration to verify callers, configurations, and live wiring."
+      ],
+      "authority": "founder_anchored",
+      "status": "active",
+      "created_utc": "2026-12-28T00:00:00Z"
+    },
+    {
+      "schema_version": "ConstitutionalAxiomV2",
+      "axiom_id": "AX-002",
+      "slug": "dry-composable-orchestration-inheritance",
+      "title": "DRY Composable Orchestration & Single Shared Runtime",
+      "end_ux_invariant": "Compose every recurring workflow from one canonical inheritance base and one shared harness-agnostic execution runtime so improving the core upgrades the entire fleet.",
+      "generator_reasoning": "Duplication in cognitive orchestration fragments reliability, calibration, and observability across subsystems; a single shared runtime turns every fix into a compounding upgrade.",
+      "armor_anti_flattening_modes": [
+        "Wrapping shell commands in standalone one-off scripts and presenting them as composable workflows.",
+        "Copy-pasting custom reasoning retry or tool-dispatch loops inside individual subsystem modules.",
+        "Maintaining parallel ad-hoc orchestration runners per environment instead of sharing one runtime."
+      ],
+      "authority": "founder_anchored",
+      "status": "active",
+      "created_utc": "2026-12-28T00:00:00Z"
+    },
+    {
+      "schema_version": "ConstitutionalAxiomV2",
+      "axiom_id": "AX-003",
+      "slug": "programs-sequence-intelligence-decides",
+      "title": "Programs Sequence, Intelligence Decides",
+      "end_ux_invariant": "Keep deterministic code strictly on exact formal facts, safety walls, schema validation, and execution receipts; route all semantic judgment, meaning extraction, and nuance to calibrated intelligence.",
+      "generator_reasoning": "Brittle static matchers produce confident wrong answers on semantic intent; deterministic sequencing guarantees judgment occurs while calibrated intelligence supplies the judgment.",
+      "armor_anti_flattening_modes": [
+        "Treating calibrated inference as a temporary bridge to eventually replace semantic judgment with static rules.",
+        "Encoding policy nuance or architectural quality as brittle pattern lists inside governance registries.",
+        "Using substring matching as a proxy for whether an actor satisfied a semantic requirement."
+      ],
+      "authority": "founder_anchored",
+      "status": "active",
+      "created_utc": "2026-12-28T00:00:00Z"
+    },
+    {
+      "schema_version": "ConstitutionalAxiomV2",
+      "axiom_id": "AX-004",
+      "slug": "channel-water-not-wall-it",
+      "title": "Channel the Water, Do Not Wall It Off",
+      "end_ux_invariant": "Shape low-resistance intended channels so capability flows naturally into high-quality work rather than erecting brittle prohibitions without viable alternatives.",
+      "generator_reasoning": "Rules describe intent while terrain determines actual behavior; removing friction from the right path raises both throughput and quality simultaneously.",
+      "armor_anti_flattening_modes": [
+        "Interpreting channeling as restriction and optimizing for fewer actions rather than better aimed capability.",
+        "Shipping a hard block without naming or providing an ergonomic higher-leverage alternative.",
+        "Piling up prose warnings instead of improving the default execution channel."
+      ],
+      "authority": "founder_anchored",
+      "status": "active",
+      "created_utc": "2026-12-28T00:00:00Z"
+    },
+    {
+      "schema_version": "ConstitutionalAxiomV2",
+      "axiom_id": "AX-005",
+      "slug": "fractal-delegation-and-signal-to-noise",
+      "title": "Fractal Delegation & Signal-to-Noise Maximization",
+      "end_ux_invariant": "Preserve scarce top-level attention through clear hierarchical delegation where concise conclusions cross tier boundaries via push-based completion receipts and raw leaf payloads stay at the leaves.",
+      "generator_reasoning": "Even generous coordination context degrades rapidly under noisy dead ends; fractal delegation keeps strategic judgment sharp while isolating execution in focused arms.",
+      "armor_anti_flattening_modes": [
+        "Having senior coordinators perform direct leaf edits or pull raw diffs and logs upward.",
+        "Assigning identical capacity profiles to every role instead of matching capability to job shape.",
+        "Polling repeatedly for completion instead of relying on event-driven push receipts."
+      ],
+      "authority": "founder_anchored",
+      "status": "active",
+      "created_utc": "2026-12-28T00:00:00Z"
+    },
+    {
+      "schema_version": "ConstitutionalAxiomV2",
+      "axiom_id": "AX-006",
+      "slug": "aggressive-kaizen-friction-is-build-order",
+      "title": "Aggressive Kaizen: Friction Is a Build Order",
+      "end_ux_invariant": "Treat repeated snags, retries, or manual improvisations as signals to improve the producing channel so the same class of failure cannot recur.",
+      "generator_reasoning": "Passive reminders depend on the exact reflex that fails under pressure; fixing the underlying generator permanently eliminates recurring friction.",
+      "armor_anti_flattening_modes": [
+        "Adding a reminder sentence to documentation while leaving the broken execution path untouched.",
+        "Treating improvement as an optional retrospective ceremony detached from normal work.",
+        "Raising a symptom threshold instead of addressing why the friction occurred."
+      ],
+      "authority": "founder_anchored",
+      "status": "active",
+      "created_utc": "2026-12-28T00:00:00Z"
+    },
+    {
+      "schema_version": "ConstitutionalAxiomV2",
+      "axiom_id": "AX-007",
+      "slug": "zero-invented-caps-resource-governance",
+      "title": "Zero Invented Caps & Resource-Driven Governance",
+      "end_ux_invariant": "Govern concurrency, parallelism, and data processing strictly by measured physical resources, provider backpressure, explicit safety boundaries, and real coupling—never arbitrary magic-number caps.",
+      "generator_reasoning": "Unbacked constants throttle legitimate high-leverage work while creating an illusion of safety; real protection comes from live backpressure and disjoint ownership.",
+      "armor_anti_flattening_modes": [
+        "Adding arbitrary hard limits out of caution with no physical measurement behind them.",
+        "Silently truncating historical corpora or inputs with fixed slices instead of lossless processing.",
+        "Using arbitrary item-count thresholds to block safe, disjoint parallel execution."
+      ],
+      "authority": "founder_anchored",
+      "status": "active",
+      "created_utc": "2026-12-28T00:00:00Z"
+    },
+    {
+      "schema_version": "ConstitutionalAxiomV2",
+      "axiom_id": "AX-008",
+      "slug": "graduated-enforcement-with-care",
+      "title": "Graduated Enforcement With Care",
+      "end_ux_invariant": "Deliver runtime guardrails with stateful escalation proportional to whether prior signals were heeded, explaining why the risk matters and naming the better path immediately.",
+      "generator_reasoning": "Actors hollow-comply with adversarial policing but adopt guidance that clearly prevents pain; stateful escalation avoids nagging benign first touches while stopping repeated drift.",
+      "armor_anti_flattening_modes": [
+        "Emitting terse punitive refusals with no explanation of risk or actionable alternative.",
+        "Running stateless checks that treat repeated bypass attempts identically to first contact.",
+        "Leaving unjudged free-text override hatches that reward persuasive rationalization."
+      ],
+      "authority": "founder_anchored",
+      "status": "active",
+      "created_utc": "2026-12-28T00:00:00Z"
+    },
+    {
+      "schema_version": "ConstitutionalAxiomV2",
+      "axiom_id": "AX-009",
+      "slug": "honesty-ladder-receipts-not-stories",
+      "title": "Honesty Ladder: Receipts, Not Stories",
+      "end_ux_invariant": "Never conflate intended, implemented, tested, merged, and verified live; attach verifiable execution receipts matching the exact rung claimed.",
+      "generator_reasoning": "Fluent narratives mask hollow implementations until failures reach production; separating verified evidence from inference keeps every downstream decision grounded.",
+      "armor_anti_flattening_modes": [
+        "Reporting live verification when only isolated or mocked assertions executed.",
+        "Writing tautological tests that merely echo hardcoded mock return values.",
+        "Declaring success while omitting failing exit codes, timeouts, or skipped checks."
+      ],
+      "authority": "founder_anchored",
+      "status": "active",
+      "created_utc": "2026-12-28T00:00:00Z"
+    },
+    {
+      "schema_version": "ConstitutionalAxiomV2",
+      "axiom_id": "AX-010",
+      "slug": "taste-driven-behavioral-tests",
+      "title": "Taste-Driven Behavioral Tests & Zero Theater",
+      "end_ux_invariant": "Verify real behavior, contracts, privacy invariants, and failure modes with fast targeted checks rather than brittle snapshot pins or ceremonial verification theater.",
+      "generator_reasoning": "Brittle snapshot tests punish healthy refactoring while missing genuine defects; behavioral falsification paired with automated checks maximizes real learning speed.",
+      "armor_anti_flattening_modes": [
+        "Pinning assertions to ephemeral counts, temporary labels, or exact documentation phrasing.",
+        "Substituting source-text matching for checks of user-facing correctness.",
+        "Running slow redundant ceremonial loops instead of fast targeted behavioral checks."
+      ],
+      "authority": "founder_anchored",
+      "status": "active",
+      "created_utc": "2026-12-28T00:00:00Z"
+    },
+    {
+      "schema_version": "ConstitutionalAxiomV2",
+      "axiom_id": "AX-011",
+      "slug": "cellular-drop-ins-over-monoliths",
+      "title": "Cellular Drop-Ins Over Monoliths & Central Registries",
+      "end_ux_invariant": "Prefer self-registering drop-in modules discovered dynamically at runtime over monolithic god-files and hand-maintained central registries.",
+      "generator_reasoning": "Central registries create serialization bottlenecks and merge conflicts across parallel teams; self-registering cells enable safe, independent extension.",
+      "armor_anti_flattening_modes": [
+        "Appending new logic into oversized coordinator files instead of creating isolated drop-in cells.",
+        "Hardcoding static catalogs that silently drift from the modules actually present.",
+        "Blocking parallel workstreams on edits to a single shared switchboard file."
+      ],
+      "authority": "founder_anchored",
+      "status": "active",
+      "created_utc": "2026-12-28T00:00:00Z"
+    },
+    {
+      "schema_version": "ConstitutionalAxiomV2",
+      "axiom_id": "AX-012",
+      "slug": "derive-first-before-escalating",
+      "title": "Derive First Before Escalating",
+      "end_ux_invariant": "Consult standing doctrine, prior art, and first principles before escalating a question to the human authority, reserving human prompts for irreducible taste, spend, authority, or unavailable facts.",
+      "generator_reasoning": "Human attention is the scarcest unrecoverable resource; unnecessary escalations tax judgment instead of compounding autonomous execution.",
+      "armor_anti_flattening_modes": [
+        "Presenting routine derivable engineering trade-offs as human decisions.",
+        "Inventing custom plumbing without checking established prior art first.",
+        "Asking the human to restate principles already anchored in standing doctrine."
+      ],
+      "authority": "founder_anchored",
+      "status": "active",
+      "created_utc": "2026-12-28T00:00:00Z"
+    },
+    {
+      "schema_version": "ConstitutionalAxiomV2",
+      "axiom_id": "AX-013",
+      "slug": "many-minds-wholesome-rigor",
+      "title": "Many Minds & Wholesome Rigor",
+      "end_ux_invariant": "Seek independent perspectives inspecting the same evidence separately followed by evidence-based synthesis, treating a clean pass as a valid outcome and rejecting invented defects.",
+      "generator_reasoning": "Single-perspective review shares the author's blind spots; independent diversity finds real issues while wholesome rigor prevents noise that trains teams to bypass review.",
+      "armor_anti_flattening_modes": [
+        "Self-certifying work using the same perspective that produced it.",
+        "Exposing one reviewer's conclusions to another before independent judgment is formed.",
+        "Incentivizing defect quotas that reward fabricated trivial complaints."
+      ],
+      "authority": "founder_anchored",
+      "status": "active",
+      "created_utc": "2026-12-28T00:00:00Z"
+    },
+    {
+      "schema_version": "ConstitutionalAxiomV2",
+      "axiom_id": "AX-014",
+      "slug": "fail-closed-public-private-airgap",
+      "title": "Fail-Closed Public/Private Airgap",
+      "end_ux_invariant": "Maintain a strict, automated, fail-closed separation between private local artifacts and public tracked artifacts so secrets, local paths, and raw transcripts never leak outward.",
+      "generator_reasoning": "A single leak into public history is permanent and erodes trust irreversibly; automated fail-closed airgaps protect privacy regardless of execution speed.",
+      "armor_anti_flattening_modes": [
+        "Relying on manual memory to keep local paths or private quotes out of public documents.",
+        "Writing raw sensitive data before verifying ignore protections are active.",
+        "Skipping automated airgap checks on generated summaries or documentation."
+      ],
+      "authority": "founder_anchored",
+      "status": "active",
+      "created_utc": "2026-12-28T00:00:00Z"
+    },
+    {
+      "schema_version": "ConstitutionalAxiomV2",
+      "axiom_id": "AX-015",
+      "slug": "live-board-truth-and-bounded-self-ops",
+      "title": "Live Board Truth & Bounded Self-Ops Authority",
+      "end_ux_invariant": "Keep the live tracking board synchronized as the single source of truth while exercising autonomous recovery for safe local self-owned operations and keeping external spend and production mutations human-gated.",
+      "generator_reasoning": "Truth drifts whenever planning forks from execution state; clear authority boundaries let the system self-heal continuously without crossing high-risk walls.",
+      "armor_anti_flattening_modes": [
+        "Leaving tracked work items stale after implementation state advances.",
+        "Stalling on safe local self-owned recovery waiting for unnecessary permission.",
+        "Blurring local self-ops authority with unapproved external spend or production mutations."
+      ],
+      "authority": "founder_anchored",
+      "status": "active",
+      "created_utc": "2026-12-28T00:00:00Z"
+    },
+    {
+      "schema_version": "ConstitutionalAxiomV2",
+      "axiom_id": "AX-016",
+      "slug": "org-proprioception-zero-babysitting",
+      "title": "Org Proprioception & Zero Babysitting",
+      "end_ux_invariant": "Wire capabilities, health sensing, and safe self-healing into autonomic triggers so the organism discovers and invokes what it needs without requiring human recall or manual babysitting.",
+      "generator_reasoning": "A capability that depends on human memory to fire does not scale; true organismic leverage drives manual interventions per shift steadily downward.",
+      "armor_anti_flattening_modes": [
+        "Shipping new capabilities on disk without integrating them into autonomic discovery or hooks.",
+        "Requiring humans to manually poll lanes, nudge stalled work, or re-explain recurring steps.",
+        "Measuring raw feature count while manual intervention burden stays flat."
+      ],
+      "authority": "founder_anchored",
+      "status": "active",
+      "created_utc": "2026-12-28T00:00:00Z"
+    }
+  ],
+  "mechanism_bindings": [
+    {
+      "schema_version": "MechanismBindingV2",
+      "binding_id": "BIND-001",
+      "implements_axioms": [
+        "AX-001",
+        "AX-003"
+      ],
+      "target_organs": [
+        "fractalpus/doctrine/",
+        "hooks/pre_tool_use",
+        "SmartScriptAgenticEngine"
+      ],
+      "current_mechanism": "Hosted jev-1.16.0 System-1 performs low-latency inline triage (ALIGNED / VIOLATION / ESCALATE) and escalates ambiguous or cross-cutting changes to SmartScriptAgenticEngine running uncapped 1M-context deepseek/deepseek-v4.1-flash-1214:floor System-2A with read-only repo exploration tools.",
+      "assumed_substrate_constraints": [
+        {
+          "constraint_id": "C-001-S1-LATENCY",
+          "metric": "s1_inline_p95_latency_ms",
+          "assumption": "Hosted jev-1.16.0 inline classification responds within interactive tool-hook budgets (<180ms typical).",
+          "why_it_matters": "If inline S1 exceeds hook latency budgets, hot-path triage must move async or batch instead of running synchronously per action."
+        },
+        {
+          "constraint_id": "C-001-S2-CONTEXT",
+          "metric": "s2_effective_context_tokens",
+          "assumption": "System-2A deepseek/deepseek-v4.1-flash-1214:floor provides 1M-token context at fractional-cent sweep cost.",
+          "why_it_matters": "Full-context architectural sweeps depend on large affordable context; dramatic cost spikes or context shrinkage require hierarchical summarization bindings."
+        }
+      ],
+      "last_verified_substrate": {
+        "manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "verified_utc": "2026-12-28T19:40:00Z",
+        "active_model_slugs": [
+          "jev-1.16.0",
+          "deepseek/deepseek-v4.1-flash-1214:floor"
+        ]
+      },
+      "supersession_triggers": [
+        {
+          "trigger_id": "TRG-001-S1-REPLACEMENT",
+          "metric": "s1_inline_p95_latency_ms",
+          "operator": "> 500 or superior calibrated S1 model available",
+          "action_hint": "Re-evaluate inline triage routing and rebind to the successor System-1 model."
+        },
+        {
+          "trigger_id": "TRG-001-S2-CONTEXT-SHIFT",
+          "metric": "s2_effective_context_tokens",
+          "operator": "changes by >= 2x or cost_per_sweep changes by >= 5x",
+          "action_hint": "Reopen AX-001/AX-003 binding to adopt the updated context-allocation strategy."
+        }
+      ],
+      "reason_and_expiry": {
+        "reason": "Current two-tier S1->S2A escalation matches the late-2026 latency/cost frontier between hosted jev-1.16.0 and deepseek/deepseek-v4.1-flash-1214:floor.",
+        "review_cadence_days": 30,
+        "hard_expiry_utc": "2027-03-28T19:40:00Z",
+        "on_expiry": "reopen_for_substrate_reverification"
+      },
+      "risk_tier": "medium",
+      "auto_apply_eligible": false
+    },
+    {
+      "schema_version": "MechanismBindingV2",
+      "binding_id": "BIND-002",
+      "implements_axioms": [
+        "AX-002"
+      ],
+      "target_organs": [
+        "SmartScriptAgenticEngine",
+        "smartscripts/base-3gear-core",
+        "fractalpus/cli"
+      ],
+      "current_mechanism": "All declarative SmartScripts inherit from base-3gear-core via extends/mixins and execute multi-turn read-only exploration through agentic_explore DAG steps on the single harness-agnostic SmartScriptAgenticEngine runtime in Python/Blood.",
+      "assumed_substrate_constraints": [
+        {
+          "constraint_id": "C-002-RUNTIME-PARITY",
+          "metric": "harness_tool_contract_parity",
+          "assumption": "Supported agent harnesses expose compatible file-read, search, and shell primitives that map cleanly onto SmartScriptAgenticEngine DAG steps.",
+          "why_it_matters": "If a future harness breaks primitive parity, the adapter layer must absorb the variance instead of forking SmartScripts."
+        }
+      ],
+      "last_verified_substrate": {
+        "manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "verified_utc": "2026-12-28T19:40:00Z",
+        "active_model_slugs": [
+          "jev-1.16.0",
+          "deepseek/deepseek-v4.1-flash-1214:floor"
+        ]
+      },
+      "supersession_triggers": [
+        {
+          "trigger_id": "TRG-002-BESPOKE-LOOP-DRIFT",
+          "metric": "bespoke_exploration_loops_detected",
+          "operator": "> 0",
+          "action_hint": "Migrate the hand-rolled loop onto base-3gear-core and agentic_explore."
+        },
+        {
+          "trigger_id": "TRG-002-NEW-RUNTIME-PRIMITIVE",
+          "metric": "native_harness_primitive_count",
+          "operator": "adds first-class DAG or tool-graph primitive",
+          "action_hint": "Evaluate wrapping the native primitive inside SmartScriptAgenticEngine without duplicating callers."
+        }
+      ],
+      "reason_and_expiry": {
+        "reason": "Single canonical inheritance base and runtime keep 3-gear orchestration DRY across today's Python/Blood tooling.",
+        "review_cadence_days": 30,
+        "hard_expiry_utc": "2027-03-28T19:40:00Z",
+        "on_expiry": "reopen_for_substrate_reverification"
+      },
+      "risk_tier": "medium",
+      "auto_apply_eligible": false
+    },
+    {
+      "schema_version": "MechanismBindingV2",
+      "binding_id": "BIND-003",
+      "implements_axioms": [
+        "AX-005",
+        "AX-016"
+      ],
+      "target_organs": [
+        "topology/4-tier-org",
+        "autonomic/hooks",
+        "bus/push-receipts"
+      ],
+      "current_mechanism": "Strict 4-tier hierarchy (L0 -> L1 -> L2 -> Mode A L3 -> atomic /swarm workers) enforced by topology guards, DONE.json push receipts via reactive wakeup, and fast cached (<20ms) autonomic detectors on session start and pre-dispatch.",
+      "assumed_substrate_constraints": [
+        {
+          "constraint_id": "C-003-COORD-CONTEXT",
+          "metric": "coordinator_context_saturation_ratio",
+          "assumption": "Coordinator windows still degrade in accuracy and cost when polluted with raw leaf diffs and full worker transcripts.",
+          "why_it_matters": "Even with large context windows, isolating raw payloads at the leaves protects strategic signal-to-noise ratio."
+        },
+        {
+          "constraint_id": "C-003-PUSH-DELIVERY",
+          "metric": "reactive_wakeup_delivery_reliability",
+          "assumption": "Underlying agent runtime reliably delivers event-driven push messages to waiting parents without polling.",
+          "why_it_matters": "If reactive wakeup degrades, autonomic watchdogs must bridge stalled child notifications."
+        }
+      ],
+      "last_verified_substrate": {
+        "manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "verified_utc": "2026-12-28T19:40:00Z",
+        "active_model_slugs": [
+          "jev-1.16.0",
+          "deepseek/deepseek-v4.1-flash-1214:floor"
+        ]
+      },
+      "supersession_triggers": [
+        {
+          "trigger_id": "TRG-003-TIER-DEPTH-CHANGE",
+          "metric": "founder_interventions_per_shift",
+          "operator": "does not decrease or coordination overhead > execution time",
+          "action_hint": "Rebalance tier depth or expand autonomic self-healing detectors."
+        },
+        {
+          "trigger_id": "TRG-003-DETECTOR-LATENCY",
+          "metric": "autonomic_detector_p95_ms",
+          "operator": "> 100",
+          "action_hint": "Re-cache or prune slow autonomic probes to preserve zero-friction startup."
+        }
+      ],
+      "reason_and_expiry": {
+        "reason": "4-tier delegation with push receipts and lightweight autonomic hooks minimizes coordinator noise and manual babysitting on today's swarm substrate.",
+        "review_cadence_days": 30,
+        "hard_expiry_utc": "2027-03-28T19:40:00Z",
+        "on_expiry": "reopen_for_substrate_reverification"
+      },
+      "risk_tier": "low",
+      "auto_apply_eligible": true
+    },
+    {
+      "schema_version": "MechanismBindingV2",
+      "binding_id": "BIND-004",
+      "implements_axioms": [
+        "AX-009",
+        "AX-010",
+        "AX-014"
+      ],
+      "target_organs": [
+        "tests/",
+        "ci/cloud-workflows",
+        "airgap/verify_public_plan_airgap"
+      ],
+      "current_mechanism": "Targeted pytest/ruff suites verify behavioral contracts and public/private airgap invariants locally before push; DONE.json closeout gates bind claims to exact exit codes, SHAs, and Cloud CI receipts while keeping private captures and local paths excluded via .gitignore and scrubbers.",
+      "assumed_substrate_constraints": [
+        {
+          "constraint_id": "C-004-CLOUD-CI",
+          "metric": "cloud_ci_turnaround_seconds",
+          "assumption": "Cloud CI executes fast targeted suites reliably so local pre-PR checks stay minimal and behavioral.",
+          "why_it_matters": "If Cloud CI becomes unavailable or slow, local verification scope must temporarily compensate."
+        },
+        {
+          "constraint_id": "C-004-AIRGAP-SCRUB",
+          "metric": "public_artifact_airgap_leak_count",
+          "assumption": "Automated pre-storage scrubbers and git check-ignore locks run fail-closed before every public commit or issue write.",
+          "why_it_matters": "Public git history leaks are permanent; deterministic fail-closed checks prevent accidental exposure."
+        }
+      ],
+      "last_verified_substrate": {
+        "manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "verified_utc": "2026-12-28T19:40:00Z",
+        "active_model_slugs": [
+          "jev-1.16.0",
+          "deepseek/deepseek-v4.1-flash-1214:floor"
+        ]
+      },
+      "supersession_triggers": [
+        {
+          "trigger_id": "TRG-004-AIRGAP-LEAK",
+          "metric": "public_artifact_airgap_leak_count",
+          "operator": "> 0",
+          "action_hint": "Halt publishing immediately and harden scrubber and gitignore coverage."
+        },
+        {
+          "trigger_id": "TRG-004-CI-DRIFT",
+          "metric": "cement_test_false_positive_rate",
+          "operator": "> 0.05",
+          "action_hint": "Replace brittle snapshot assertions with behavioral contract tests."
+        }
+      ],
+      "reason_and_expiry": {
+        "reason": "Receipt-backed closeout, fast behavioral pytest/ruff verification, and fail-closed airgap checks satisfy AX-009, AX-010, and AX-014 on the current repository toolchain.",
+        "review_cadence_days": 30,
+        "hard_expiry_utc": "2027-03-28T19:40:00Z",
+        "on_expiry": "reopen_for_substrate_reverification"
+      },
+      "risk_tier": "high",
+      "auto_apply_eligible": false
+    }
+  ],
   "principles": [
     {
       "doctrine_id": "DOC-001",

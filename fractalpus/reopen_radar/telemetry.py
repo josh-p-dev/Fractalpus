@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 _SCALAR_TYPES = (int, float, bool, str)
+_TAIL_BYTES = 262_144
 
 
 def _is_scalar(value: Any) -> bool:
@@ -51,6 +52,41 @@ def _read_jsonl_records(path: Path) -> list[dict[str, Any]]:
     return records
 
 
+def _read_jsonl_tail_records(path: Path, max_bytes: int = _TAIL_BYTES) -> list[dict[str, Any]]:
+    """Read JSONL dict records from the last ``max_bytes`` of ``path``."""
+    records: list[dict[str, Any]] = []
+    try:
+        file_size = path.stat().st_size
+        if file_size <= 0:
+            return records
+        offset = max(0, file_size - max_bytes)
+        with path.open("rb") as fh:
+            if offset > 0:
+                fh.seek(offset)
+            chunk = fh.read()
+    except OSError:
+        return records
+    if offset > 0:
+        newline_idx = chunk.find(b"\n")
+        if newline_idx == -1:
+            return records
+        chunk = chunk[newline_idx + 1 :]
+    text = chunk.decode("utf-8", errors="replace")
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+            if isinstance(obj, dict):
+                records.append(obj)
+        except json.JSONDecodeError:
+            continue
+    return records
+
+
 def _collect_rsi_telemetry(repo_root: Path, metrics: dict[str, Any], sources: list[str]) -> None:
     rsi_dir = repo_root / ".ops" / "rsi"
     if not rsi_dir.is_dir():
@@ -77,7 +113,7 @@ def _collect_capability_ledger(
     ledger_path = repo_root / ".ops" / "capability_ledger.jsonl"
     if not ledger_path.is_file():
         return
-    records = _read_jsonl_records(ledger_path)
+    records = _read_jsonl_tail_records(ledger_path)
     if not records:
         return
     sources.append(".ops/capability_ledger.jsonl")
@@ -119,7 +155,7 @@ def _collect_jev_receipts(
     jev_path = repo_root / ".ops" / "jev_receipts.jsonl"
     if not jev_path.is_file():
         return
-    records = _read_jsonl_records(jev_path)
+    records = _read_jsonl_tail_records(jev_path)
     if not records:
         return
     sources.append(".ops/jev_receipts.jsonl")
@@ -190,6 +226,22 @@ def collect_telemetry_snapshot(
     _collect_rsi_telemetry(root, metrics, sources)
     _collect_capability_ledger(root, metrics, sources)
     _collect_jev_receipts(root, metrics, sources)
+
+    try:
+        from fractalpus.smartscripts.substrate_manifest import (
+            build_substrate_manifest,
+            extract_flat_metrics,
+        )
+
+        manifest = build_substrate_manifest(root)
+        flat = extract_flat_metrics(manifest)
+        if isinstance(flat, dict):
+            for key, value in flat.items():
+                if value is not None and _is_scalar(value):
+                    metrics.setdefault(str(key), value)
+            sources.append("substrate_manifest_v1")
+    except ImportError:
+        pass
 
     if overrides:
         for key, value in overrides.items():

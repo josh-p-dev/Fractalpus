@@ -307,7 +307,7 @@ def extract_predicates_s0(
     for match in _NUMERIC_PREDICATE_RE.finditer(combined):
         raw_key, op, raw_num, raw_unit = match.groups()
         key = _normalize_metric_key(raw_key)
-        if key in {"http", "https", "adr", "todo", "rfc", "issue", "pr", "v"}:
+        if key in {"http", "https", "adr", "todo", "rfc", "issue", "pr", "v", "metric"}:
             continue
         if op not in VALID_OPERATORS:
             continue
@@ -655,8 +655,14 @@ def _extract_python_comment_lines(text: str) -> list[tuple[int, str]]:
 def _iter_repo_files(repo_root: Path) -> Iterable[Path]:
     root = Path(repo_root).resolve()
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_DIRS)
         base = Path(dirpath)
+        rel_dir = _rel_posix(base, root).lower()
+        if rel_dir == "fractalpus/pilots/reopen_ideas" or rel_dir.startswith(
+            "fractalpus/pilots/reopen_ideas/"
+        ):
+            dirnames[:] = []
+            continue
+        dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_DIRS)
         for fname in sorted(filenames):
             if _TEST_FILE_RE.search(fname):
                 continue

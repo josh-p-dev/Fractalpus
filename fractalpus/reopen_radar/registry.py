@@ -6,6 +6,7 @@ from collections.abc import Sequence
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 from typing import Any
 
@@ -63,6 +64,43 @@ def _atomic_write_jsonl(path: Path, rows: Sequence[dict[str, Any]]) -> None:
         raise
 
 
+_PLACEHOLDER_BLOCKERS: frozenset[str] = frozenset(
+    {"...", "..", ".", "todo", "tbd", "placeholder", "<blocker>"}
+)
+_DOCSTRING_TODO_RE = re.compile(
+    r'"""[^"]*TODO\(\s*blocked[-_\s]?by\s*:',
+    re.IGNORECASE,
+)
+
+
+def _is_garbage_hypothesis(hyp: RadarHypothesis) -> bool:
+    """Return True if a hypothesis is a self-scraped or placeholder garbage record."""
+    meta = hyp.metadata if isinstance(hyp.metadata, dict) else {}
+    src_path = str(meta.get("source_path") or "").replace("\\", "/").strip().lower()
+    if src_path.startswith("tests/") or src_path.startswith("fractalpus/pilots/reopen_ideas/"):
+        return True
+
+    source_kind = str(meta.get("source_kind") or "").strip().lower()
+    if "blocker" in meta and isinstance(meta["blocker"], str):
+        stripped = meta["blocker"].strip()
+        if stripped:
+            if (
+                stripped.lower() in _PLACEHOLDER_BLOCKERS
+                or not any(ch.isalnum() for ch in stripped)
+            ):
+                return True
+        elif source_kind == "todo_blocked":
+            return True
+
+    if hyp.conditions and all(c.metric_key == "metric" for c in hyp.conditions):
+        return True
+
+    if source_kind == "todo_blocked" and _DOCSTRING_TODO_RE.search(hyp.description or ""):
+        return True
+
+    return False
+
+
 def _shared_families_if_available(tags: Sequence[str]) -> list[str]:
     """Optionally enrich tags using epistemic reopen_triggers families."""
     try:
@@ -88,6 +126,7 @@ class ReopenRadarRegistry:
         self._receipts: list[TriggerReceipt] = []
         self._alerts: list[WavePlanningAlert] = []
         self.quarantined_lines: int = 0
+        self.sanitized_count: int = 0
         self._load()
 
     def _load(self) -> None:
@@ -95,6 +134,7 @@ class ReopenRadarRegistry:
         self._receipts.clear()
         self._alerts.clear()
         self.quarantined_lines = 0
+        self.sanitized_count = 0
         if not self.store_path.is_file():
             return
         try:
@@ -132,6 +172,25 @@ class ReopenRadarRegistry:
                     self.quarantined_lines += 1
             except (KeyError, TypeError, ValueError):
                 self.quarantined_lines += 1
+
+        self.sanitized_count = self.sanitize_garbage_records()
+
+    def sanitize_garbage_records(self) -> int:
+        """Drop self-scraped or placeholder garbage hypotheses in-memory (idempotent)."""
+        garbage_ids = [
+            hid for hid, hyp in self._hypotheses.items() if _is_garbage_hypothesis(hyp)
+        ]
+        for hid in garbage_ids:
+            del self._hypotheses[hid]
+        return len(garbage_ids)
+
+    def sanitize(self) -> int:
+        """Sanitize garbage records and persist to disk if any were removed."""
+        dropped = self.sanitize_garbage_records()
+        self.sanitized_count += dropped
+        if dropped > 0:
+            self._save()
+        return dropped
 
     def _save(self) -> None:
         rows: list[dict[str, Any]] = []
@@ -462,6 +521,7 @@ class ReopenRadarRegistry:
             "evaluation_count": len(self._receipts),
             "alert_count": len(self._alerts),
             "quarantined_lines": self.quarantined_lines,
+            "sanitized_count": self.sanitized_count,
             "open_decision_ids": [h.hypothesis_id for h in dormant[:20]],
             "reopened_ids": [h.hypothesis_id for h in reopened[:20]],
         }

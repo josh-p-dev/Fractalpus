@@ -25,9 +25,61 @@ def render_doctrine_markdown(registry: DoctrineRegistryV1) -> str:
             f"(`truncated_bytes={cov.truncated_bytes}`, `airgap_ok={cov.airgap_ok}`)"
         ),
         f"- **Models:** S1 `{cov.s1_model}` | S2 `{cov.s2_model}`",
-        "",
-        "## Principles",
     ]
+
+    if registry.temporal_constitution_version or registry.axioms or registry.mechanism_bindings:
+        tc_ver = registry.temporal_constitution_version or "TemporalConstitutionV2"
+        lines.append(
+            f"- **Temporal Constitution:** `{tc_ver}` "
+            f"(Layer 1: {len(registry.axioms)} timeless axioms | "
+            f"Layer 2: {len(registry.mechanism_bindings)} replaceable substrate bindings)"
+        )
+        if registry.axioms:
+            lines.extend(
+                [
+                    "",
+                    f"## Layer 1 — Timeless Axioms (`{tc_ver}`)",
+                    "",
+                    "Layer 1 captures founder-anchored `end_ux_invariant` goals free of hardcoded model slugs, latency numbers, context-window sizes, or tool/engine names.",
+                    "",
+                    "| Axiom | Slug | Title | Authority | Status |",
+                    "| --- | --- | --- | --- | --- |",
+                ]
+            )
+            for ax in registry.axioms:
+                lines.append(
+                    f"| `{ax.get('axiom_id', '')}` | `{ax.get('slug', '')}` | "
+                    f"{ax.get('title', '')} | `{ax.get('authority', '')}` | "
+                    f"`{ax.get('status', '')}` |"
+                )
+        if registry.mechanism_bindings:
+            lines.extend(
+                [
+                    "",
+                    "## Layer 2 — Mechanism Bindings (Replaceable Substrate Bindings)",
+                    "",
+                    "Layer 2 binds timeless axioms to today's verified substrate with explicit constraints, supersession triggers, and a bounded 90-day hard expiry.",
+                    "",
+                    "| Binding | Implements Axioms | Target Organs | Risk Tier | Auto-Apply | Hard Expiry (UTC) |",
+                    "| --- | --- | --- | --- | --- | --- |",
+                ]
+            )
+            for binding in registry.mechanism_bindings:
+                axioms_str = ", ".join(f"`{a}`" for a in (binding.get("implements_axioms") or ()))
+                organs_str = ", ".join(f"`{o}`" for o in (binding.get("target_organs") or ()))
+                auto_str = "true" if binding.get("auto_apply_eligible") else "false"
+                expiry = (binding.get("reason_and_expiry") or {}).get("hard_expiry_utc", "")
+                lines.append(
+                    f"| `{binding.get('binding_id', '')}` | {axioms_str} | {organs_str} | "
+                    f"`{binding.get('risk_tier', '')}` | `{auto_str}` | `{expiry}` |"
+                )
+
+    lines.extend(
+        [
+            "",
+            "## Principles",
+        ]
+    )
 
     for principle in registry.principles:
         lines.extend(

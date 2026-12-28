@@ -988,7 +988,8 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         return 0 if report.get("ok") else 1
 
     if getattr(args, "home_dir", None) and not getattr(args, "heal", False) and (
-        not getattr(args, "plugins_dir", None) or getattr(args, "rebuild_native", False)
+        not getattr(args, "plugins_dir", None)
+        or getattr(args, "rebuild_native", False)
     ):
         msg = "--home-dir is only supported with --heal."
         if getattr(args, "json", False):
@@ -1012,6 +1013,10 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         resolved_home = _resolve_home_dir(args)
         local_args = argparse.Namespace(**vars(args))
         local_args.plugins_dir = str(resolved_plugins)
+        if getattr(args, "home_dir", None) and not getattr(args, "rebuild_native", False):
+            # Prevent local_self_upgrade from auto-rebuilding native binaries into
+            # the real user's binary dir when --home-dir overrides the sandbox.
+            local_args.skip_native = True
         if getattr(args, "json", False):
             with contextlib.redirect_stdout(io.StringIO()):
                 result = _run_local_main_sync_upgrade(

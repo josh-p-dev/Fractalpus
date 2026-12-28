@@ -496,9 +496,15 @@ def _cmdline_matches_ownership(
             after_ok = end == len(norm_cmd) or norm_cmd[end] in ('/', ' ', '\t', '"', "'", ',', ';')
             if before_ok and after_ok:
                 rest = norm_cmd[end:]
-                # Never match a nested Conda/venv environment (e.g. miniconda3/envs/OTHER/...)
-                # via its parent base interpreter prefix.
-                if rest.startswith("/envs/"):
+                # Never match a nested Conda/venv environment (e.g. miniconda3/envs/OTHER/...
+                # or C:/dev/other/.venv/Scripts/python.exe) via a parent directory prefix.
+                rest_l = rest.lower() if os.name != "nt" else rest
+                if (
+                    rest_l.startswith("/envs/")
+                    or "/.venv/" in rest_l
+                    or "/venv/" in rest_l
+                    or "/envs/" in rest_l
+                ):
                     idx = norm_cmd.find(prefix, idx + 1)
                     continue
                 return True
@@ -823,13 +829,32 @@ def _has_surviving_importable_code(
 def _surviving_code_targets(sp_dir: Path) -> list[Path]:
     """Return resolved paths of surviving importable ``fractalpus`` code in ``sp_dir``."""
     targets: list[Path] = []
+    seen: set[Path] = set()
     pkg_dir = sp_dir / "fractalpus"
-    for cand in (pkg_dir / "__init__.py", pkg_dir):
+
+    def _add(cand: Path) -> None:
         try:
             if cand.exists():
-                targets.append(cand.resolve())
+                resolved = cand.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    targets.append(resolved)
         except OSError:
-            continue
+            pass
+
+    _add(pkg_dir / "__init__.py")
+    _add(pkg_dir / "cli.py")
+    _add(pkg_dir)
+    if pkg_dir.is_dir():
+        try:
+            for root_dir, _dirnames, filenames in os.walk(pkg_dir, followlinks=False):
+                root_path = Path(root_dir)
+                for fname in filenames:
+                    fpath = root_path / fname
+                    if fpath.is_symlink():
+                        _add(fpath)
+        except OSError:
+            pass
     return targets
 
 
@@ -956,6 +981,61 @@ def reconcile_ops_lockfile(
     """Compare and reconcile ``.ops/fractalpus.lock.json`` against verified Fractalpus provenance."""
     root = Path(repo_root)
     lock_path = root / ".ops" / "fractalpus.lock.json"
+    @contextlib.contextmanager
+    def _sibling_lock(path: Path) -> Iterator[None]:
+        if dry_run:
+            yield
+            return
+        sibling = path.with_name(path.name + ".lock")
+        sibling.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(sibling, "a+b")
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if os.name == "nt":
+                    import msvcrt
+
+                    try:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+                else:
+                    import fcntl
+
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+        finally:
+            fh.close()
+
+    with _sibling_lock(lock_path):
+        return _reconcile_ops_lockfile_unlocked(
+            root=root,
+            lock_path=lock_path,
+            dry_run=dry_run,
+            plugins_dir=plugins_dir,
+        )
+
+
+def _reconcile_ops_lockfile_unlocked(
+    *,
+    root: Path,
+    lock_path: Path,
+    dry_run: bool,
+    plugins_dir: Path | str | None,
+) -> dict[str, Any]:
     if not lock_path.is_file():
         return {
             "ok": True,
@@ -1033,13 +1113,23 @@ def reconcile_ops_lockfile(
         except Exception:
             receipt = None
 
+    receipt_version_mismatch = False
     if is_self_repo:
         auth_version = _read_authoritative_version(root)
-        head_sha = (
-            str(receipt.get("activated_commit_sha") or "").strip()
+        receipt_ver = (
+            str(receipt.get("activated_version") or "").strip()
             if isinstance(receipt, dict)
             else ""
         )
+        if isinstance(receipt, dict) and receipt_ver and auth_version and receipt_ver != auth_version:
+            head_sha = ""
+            receipt_version_mismatch = True
+        else:
+            head_sha = (
+                str(receipt.get("activated_commit_sha") or "").strip()
+                if isinstance(receipt, dict)
+                else ""
+            )
     elif repo_scoped_receipt and isinstance(receipt, dict) and receipt.get("activated_version"):
         auth_version = str(receipt.get("activated_version") or "").strip()
         head_sha = str(receipt.get("activated_commit_sha") or "").strip()
@@ -1096,6 +1186,8 @@ def reconcile_ops_lockfile(
         }
         if issue:
             res["issue"] = issue
+        if receipt_version_mismatch:
+            res["receipt_version_mismatch"] = True
         return res
 
     stamp = _utc_now_iso()

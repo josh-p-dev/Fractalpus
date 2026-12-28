@@ -291,24 +291,44 @@ def run_local_main_with_full_sync(
     upgrade_output: str | None = None
     upgrade_ok = True
     with resilient_shadow_eviction_context(p_dir) as evict_ctx:
-        if capture_json:
-            stdout_buf = io.StringIO()
-            with contextlib.redirect_stdout(stdout_buf):
-                rc = int(runner(runner_args))
-            captured = stdout_buf.getvalue().strip()
-            if captured:
-                try:
-                    parsed = json.loads(captured)
-                except (json.JSONDecodeError, ValueError):
-                    upgrade_output = captured
-                else:
-                    if isinstance(parsed, dict):
-                        upgrade_result = parsed
-                        upgrade_ok = bool(parsed.get("ok", True))
-                    else:
+        try:
+            if capture_json:
+                stdout_buf = io.StringIO()
+                with contextlib.redirect_stdout(stdout_buf):
+                    rc = int(runner(runner_args))
+                captured = stdout_buf.getvalue().strip()
+                if captured:
+                    try:
+                        parsed = json.loads(captured)
+                    except (json.JSONDecodeError, ValueError):
                         upgrade_output = captured
-        else:
-            rc = int(runner(runner_args))
+                    else:
+                        if isinstance(parsed, dict):
+                            upgrade_result = parsed
+                            upgrade_ok = bool(parsed.get("ok", True))
+                        else:
+                            upgrade_output = captured
+            else:
+                rc = int(runner(runner_args))
+        except RuntimeError as exc:
+            failed_call = next(
+                (
+                    c
+                    for c in (evict_ctx.get("calls") or [])
+                    if isinstance(c, dict) and not c.get("ok", True)
+                ),
+                None,
+            )
+            if failed_call is not None:
+                return {
+                    "ok": False,
+                    "rc": 1,
+                    "exit_code": 1,
+                    "shadow_eviction": failed_call,
+                    "error": str(exc) or "shadow_eviction_failed",
+                    "receipt_paths": {},
+                }
+            raise
 
     if rc != 0:
         upgrade_ok = False

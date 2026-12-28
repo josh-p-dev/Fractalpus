@@ -2055,3 +2055,168 @@ def test_pass7_p2_heal_all_repos_rejected_exit_2(
     assert rc == 2
     assert payload["ok"] is False
     assert "--all-repos" in payload["error"]
+
+
+def test_pass8_p1_1_nested_project_venv_not_matched_by_parent_repo_root(
+    tmp_path: Path,
+) -> None:
+    dev_root = tmp_path / "dev"
+    other_venv_py = dev_root / "other" / ".venv" / "Scripts" / "python.exe"
+    procs = [
+        {
+            "pid": 9401,
+            "command_line": f"{other_venv_py} -m fractalpus mcp serve",
+            "started_utc": "2026-06-01T11:00:00Z",
+        },
+        {
+            "pid": 9402,
+            "command_line": f"python -m fractalpus mcp serve --repo {dev_root}",
+            "started_utc": "2026-06-01T11:00:00Z",
+        },
+    ]
+    stale = find_stale_mcp_daemon_pids(
+        process_lister=lambda: procs,
+        activated_utc="2026-06-01T12:00:00Z",
+        repo_root=dev_root,
+    )
+    assert [p["pid"] for p in stale] == [9402]
+
+
+def test_pass8_p1_2_file_symlink_cli_py_into_egg_protects_egg(tmp_path: Path) -> None:
+    sp = tmp_path / "site-packages"
+    sp.mkdir()
+    old_egg = sp / "fractalpus-1.0.0.egg"
+    egg_pkg = old_egg / "fractalpus"
+    egg_pkg.mkdir(parents=True)
+    egg_cli = egg_pkg / "cli.py"
+    egg_cli.write_text("# cli\n", encoding="utf-8")
+
+    pkg = sp / "fractalpus"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text('__version__ = "2.0.0"\n', encoding="utf-8")
+    try:
+        (pkg / "cli.py").symlink_to(egg_cli)
+    except OSError:
+        pytest.skip("symlinks not permitted in this environment")
+
+    target_dist = sp / "fractalpus-2.0.0.dist-info"
+    target_dist.mkdir()
+    (target_dist / "METADATA").write_text(
+        "Name: fractalpus\nVersion: 2.0.0\n", encoding="utf-8"
+    )
+    scan = scan_site_packages_conflicts(
+        site_packages_dirs=[sp],
+        authoritative_version="2.0.0",
+    )
+    conflict_names = {Path(c["path"]).name for c in scan["conflicts"]}
+    assert old_egg.name not in conflict_names
+    assert old_egg.exists()
+
+
+def test_pass8_p1_3_mismatched_receipt_version_skips_sha_overwrite(
+    tmp_path: Path,
+) -> None:
+    repo, plugins = _make_temp_repo(tmp_path, version="5.3.2")
+    ops = repo / ".ops"
+    ops.mkdir()
+    lock_path = ops / "fractalpus.lock.json"
+    original = {"installed_version": "5.3.2", "commit_sha": "aaa111"}
+    lock_path.write_text(json.dumps(original), encoding="utf-8")
+
+    plug = plugins / "fractalpus"
+    plug.mkdir(parents=True, exist_ok=True)
+    from fractalpus.upgrade_cells.activation_receipt import PLUGIN_RECEIPT_NAME
+
+    (plug / PLUGIN_RECEIPT_NAME).write_text(
+        json.dumps({"activated_version": "5.2.0", "activated_commit_sha": "bbb222"}),
+        encoding="utf-8",
+    )
+    res = reconcile_ops_lockfile(repo, dry_run=True, plugins_dir=plugins)
+    assert res["drifted"] is False
+    assert res.get("receipt_version_mismatch") is True
+    assert json.loads(lock_path.read_text(encoding="utf-8")) == original
+
+
+def test_pass8_p1_5_local_main_home_dir_forces_skip_native(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import fractalpus.upgrade_cells as upgrade_cells_pkg
+
+    seen_skip_native: list[bool] = []
+
+    def fake_sync(ns: argparse.Namespace, **_kwargs: Any) -> dict[str, Any]:
+        seen_skip_native.append(bool(getattr(ns, "skip_native", False)))
+        return {"ok": True, "rc": 0}
+
+    monkeypatch.setattr(upgrade_cells_pkg, "run_local_main_with_full_sync", fake_sync)
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command")
+    upgrade_cmd.register_parser(sub)
+    home = tmp_path / "sandbox-home"
+    home.mkdir()
+    plugins = tmp_path / "sandbox-plugins"
+    plugins.mkdir()
+    args = parser.parse_args(
+        [
+            "upgrade",
+            "--local-main",
+            "--home-dir",
+            str(home),
+            "--plugins-dir",
+            str(plugins),
+            "--json",
+        ]
+    )
+    rc = upgrade_cmd.cmd_upgrade(args)
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert payload["ok"] is True
+    assert seen_skip_native == [True]
+
+
+def test_pass8_p1_6_local_main_sync_nested_eviction_failure_blocks_receipts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fractalpus.upgrade_cells import local_main_sync
+
+    repo, plugins = _make_temp_repo(tmp_path, version="9.9.9")
+    home = tmp_path / "home"
+    home.mkdir()
+    receipt_calls: list[str] = []
+
+    monkeypatch.setattr(
+        local_main_sync,
+        "evict_shadow_plugin_dirs_resilient",
+        lambda *_a, **_kw: {"ok": True, "evicted": [], "deferred": []},
+    )
+    monkeypatch.setattr(
+        local_main_sync,
+        "write_activation_receipts",
+        lambda *_a, **_kw: receipt_calls.append("written") or {},
+    )
+
+    import contextlib
+
+    @contextlib.contextmanager
+    def failing_nested_ctx(_p_dir: Path | None = None):
+        state = {"calls": [{"ok": False, "error": "retry_queue_unwritable"}], "deferred": []}
+        yield state
+
+    monkeypatch.setattr(local_main_sync, "resilient_shadow_eviction_context", failing_nested_ctx)
+
+    def runner_that_fails_on_nested(_args: argparse.Namespace) -> int:
+        raise RuntimeError("retry_queue_unwritable")
+
+    args = argparse.Namespace(dry_run=False, json=False, skip_native=True)
+    res = local_main_sync.run_local_main_with_full_sync(
+        args,
+        upgrade_runner=runner_that_fails_on_nested,
+        repo_root=repo,
+        plugins_dir=plugins,
+        home_dir=home,
+        python_prober=lambda p: {"ok": True, "python": str(p), "version": "9.9.9"},
+    )
+    assert res["ok"] is False
+    assert res["rc"] != 0
+    assert receipt_calls == []

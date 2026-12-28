@@ -389,7 +389,7 @@ def test_3389_cyclic_permutation_eliminates_positional_bias() -> None:
         answers: dict[str, Any] = {}
         for q in questions:
             if q["type"] == "choice":
-                opts = tuple(q["options"])
+                opts = tuple(q["criteria"])
                 seen_perms.append(opts)
                 # Pure positional bias: index 0 gets 0.70, index 1 gets 0.20, index 2 gets 0.10.
                 answers[q["id"]] = {

@@ -224,7 +224,7 @@ def test_score_atomicity_and_priority_jev_cyclic_choice_and_fail_open() -> None:
     choice_qs = [q for q in seen_questions if q["type"] == "choice"]
     noul_qs = [q for q in seen_questions if q["type"] == "noul"]
     assert len(choice_qs) == 3
-    assert [q["options"] for q in choice_qs] == [
+    assert [list(q["criteria"]) for q in choice_qs] == [
         ["p0", "p1", "p2"],
         ["p1", "p2", "p0"],
         ["p2", "p0", "p1"],
@@ -292,9 +292,14 @@ def test_cli_gh_portal_dry_run_pipe_end_to_end() -> None:
             "gh-portal",
             "file-issue",
             "--title",
-            f"Scrub {tok_sk}",
+            f"Fix secret redaction in scrubber for token {tok_sk}",
             "--body",
-            f"Path {win_home}\\code",
+            (
+                f"Scoped single-file fix in fractalpus/gh_portal.py for path {win_home}\\code.\n"
+                "Acceptance criteria:\n"
+                "- [ ] Redact API keys and local Windows home paths\n"
+                "- [ ] Unit tests pass"
+            ),
             "--label",
             "type:bug",
             "--epic",

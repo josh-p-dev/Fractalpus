@@ -65,7 +65,8 @@ def test_isolation_envelope_strips_builder_prose_and_candidate_diffs() -> None:
     envelope = build_isolated_witness_envelope(spec, evidence, strict_reject=False)
 
     witness_view = envelope.to_witness_payload()
-    assert set(witness_view.keys()) == {"original_spec", "raw_observed_evidence"}
+    assert {"original_spec", "raw_observed_evidence"} <= set(witness_view)
+    assert not (set(witness_view) - {"original_spec", "raw_observed_evidence"})
 
     serialized = json.dumps(witness_view)
     assert "candidate_diff" not in serialized

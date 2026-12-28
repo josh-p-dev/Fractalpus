@@ -239,6 +239,8 @@ _ALLOWED_EVOLUTION_OVERRIDES: frozenset[str] = frozenset(
         "rails_checker",
         "auto_revert_hook",
         "contamination_threshold",
+        "live_jev",
+        "no_jev",
     }
 )
 
@@ -426,10 +428,14 @@ def _run_evolution_step(
     shadow_active: bool,
     generations: int,
     overrides: Mapping[str, Any] | None = None,
+    live_jev: bool = False,
+    no_jev: bool | None = None,
 ) -> dict[str, Any]:
     """Run bounded GEPA+DGM evolution with optional shadow-worktree isolation."""
     bounded_generations = max(0, int(generations))
     use_shadow_wt = bool(shadow_active and not dry_run)
+    effective_live_jev = bool(live_jev and not dry_run)
+    effective_no_jev = bool((not live_jev) if no_jev is None else no_jev)
     try:
         if dry_run:
             with tempfile.TemporaryDirectory(prefix="fp_evo_") as tmp_dir:
@@ -443,7 +449,8 @@ def _run_evolution_step(
                         "generations": bounded_generations,
                         "dry_run": True,
                         "open_pr": False,
-                        "no_jev": True,
+                        "live_jev": effective_live_jev,
+                        "no_jev": effective_no_jev,
                         "shadow_mode": shadow_active,
                         "use_shadow_worktree": False,
                     },
@@ -459,7 +466,8 @@ def _run_evolution_step(
                 "generations": bounded_generations,
                 "dry_run": False,
                 "open_pr": False,
-                "no_jev": True,
+                "live_jev": effective_live_jev,
+                "no_jev": effective_no_jev,
                 "shadow_mode": shadow_active,
                 "use_shadow_worktree": use_shadow_wt,
             },

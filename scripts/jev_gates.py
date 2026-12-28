@@ -190,6 +190,108 @@ def _extract_valid_number(
     return fval if math.isfinite(fval) else None
 
 
+_LIVE_TRUE_VALUES: frozenset[str] = frozenset({"true", "1", "yes", "on", "live"})
+_LIVE_FALSE_VALUES: frozenset[str] = frozenset({"false", "0", "no", "off", "dry_run", "dry-run", ""})
+_PR_VERDICT_HOLD_TOKENS: frozenset[str] = frozenset({"fail", "reject", "hold"})
+_PR_VERDICT_ESCALATE_TOKENS: frozenset[str] = frozenset(
+    {"cannot_tell", "cannot-tell", "uncertain", "escalate", "abstain"}
+)
+_PR_VERDICT_ACT_TOKENS: frozenset[str] = frozenset({"pass", "affirm", "act", "proceed"})
+
+
+def _resolve_live_mode(live: bool | str) -> bool:
+    """Resolve ``live`` flag (``bool`` or string including ``"auto"``) to a concrete boolean."""
+    if isinstance(live, bool):
+        return live
+    if isinstance(live, str):
+        norm = live.strip().lower()
+        if norm in _LIVE_TRUE_VALUES:
+            return True
+        if norm in _LIVE_FALSE_VALUES:
+            return False
+        if norm == "auto":
+            return bool(jev_adapter.is_configured())
+    raise ValueError(
+        f"Invalid live mode {live!r}; expected bool, 'auto', 'live'/'true', or 'dry_run'/'false'."
+    )
+
+
+def _extract_verdict_token(answers: Mapping[str, Any] | None) -> str | None:
+    """Extract a normalized explicit verdict string from an answer mapping if present."""
+    if not isinstance(answers, Mapping):
+        return None
+    raw = answers.get("verdict")
+    if isinstance(raw, Mapping):
+        for field in ("verdict", "value", "choice", "label"):
+            candidate = raw.get(field)
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip().lower()
+    elif isinstance(raw, str) and raw.strip():
+        return raw.strip().lower()
+    return None
+
+
+def _verdict_token_defaults(token: str | None) -> dict[str, float] | None:
+    """Map an explicit verdict token to fallback numeric PR-gate signals."""
+    if token in _PR_VERDICT_HOLD_TOKENS:
+        return {
+            "has_secret_or_leak": 0.95,
+            "matches_issue_contract": 0.10,
+            "slop_or_bloat_score": 4.0,
+            "needs_astra_sniper": 0.95,
+        }
+    if token in _PR_VERDICT_ESCALATE_TOKENS:
+        return {
+            "has_secret_or_leak": 0.50,
+            "matches_issue_contract": 0.50,
+            "slop_or_bloat_score": 2.0,
+            "needs_astra_sniper": 0.50,
+        }
+    if token in _PR_VERDICT_ACT_TOKENS:
+        return {
+            "has_secret_or_leak": 0.05,
+            "matches_issue_contract": 0.95,
+            "slop_or_bloat_score": 0.0,
+            "needs_astra_sniper": 0.10,
+        }
+    return None
+
+
+def _classify_pr_gate_outcome(
+    verdicts: Mapping[str, Any],
+    *,
+    jev_status: str,
+    missing_keys: Sequence[str],
+    answers: Mapping[str, Any] | None = None,
+) -> str:
+    """Map PR gate signals strictly to ``"act"``, ``"escalate"``, or ``"hold"``."""
+    has_secret = float(verdicts.get("has_secret_or_leak", 0.0))
+    matches_contract = float(verdicts.get("matches_issue_contract", 1.0))
+    needs_astra = float(verdicts.get("needs_astra_sniper", 0.0))
+
+    # Hard fail-closed guards always override any explicit or implicit pass.
+    if has_secret >= 0.70 or matches_contract <= 0.28:
+        return "hold"
+
+    token = _extract_verdict_token(answers)
+    if token in _PR_VERDICT_HOLD_TOKENS:
+        return "hold"
+    if token in _PR_VERDICT_ESCALATE_TOKENS:
+        return "escalate"
+    if token in _PR_VERDICT_ACT_TOKENS:
+        return "act"
+
+    if (
+        jev_status in {"partial", "unavailable", "invalid", "stale"}
+        or bool(missing_keys)
+        or (0.35 <= needs_astra <= 0.65)
+        or (0.28 < matches_contract < 0.72)
+        or (0.28 < has_secret < 0.70)
+    ):
+        return "escalate"
+    return "act"
+
+
 def _call_ask_pack(
     state: Mapping[str, Any],
     questions: Sequence[Mapping[str, Any]],
@@ -199,8 +301,9 @@ def _call_ask_pack(
     opener: Callable[..., Any] | None,
     caller_scope: str,
     parent_event_id: str | None = None,
+    receipt_path: str | Path | None = None,
 ) -> Any:
-    """Invoke ``jev_adapter.ask_pack``, forwarding scope/parent kwargs if accepted."""
+    """Invoke ``jev_adapter.ask_pack``, forwarding scope/parent/receipt kwargs if accepted."""
     kwargs: dict[str, Any] = {
         "model": model,
         "base_url": base_url,
@@ -213,6 +316,8 @@ def _call_ask_pack(
             kwargs["caller_scope"] = caller_scope
         if parent_event_id is not None and (accepts_var_kw or "parent_event_id" in params):
             kwargs["parent_event_id"] = parent_event_id
+        if receipt_path is not None and (accepts_var_kw or "receipt_ledger_path" in params):
+            kwargs["receipt_ledger_path"] = receipt_path
     except (TypeError, ValueError):
         pass
     return jev_adapter.ask_pack(state, questions, **kwargs)
@@ -437,11 +542,12 @@ def evaluate_pr_gate(
     files: Sequence[str],
     diff_text: str = "",
     issue_contract: str = "",
-    live: bool = False,
+    live: bool | str = False,
     transport: Callable[..., Any] | None = None,
     model: str = jev_adapter.DEFAULT_MODEL,
     base_url: str = jev_adapter.DEFAULT_BASE_URL,
     ledger_path: str | Path | None = DEFAULT_LEDGER_PATH,
+    receipt_path: str | Path | None = None,
     shadow: bool = False,
     decision_changed: bool = False,
     caught_defect: bool = False,
@@ -449,6 +555,8 @@ def evaluate_pr_gate(
     parent_event_id: str | None = None,
 ) -> dict[str, Any]:
     """Run the Pre-CI / Pre-Astra PR Gate (dry-run by default)."""
+    effective_live = _resolve_live_mode(live)
+    receipt_path_str = str(receipt_path) if receipt_path is not None else None
     state = build_evidence_slice(
         task="pre_ci_pr_gate",
         files=files,
@@ -458,7 +566,7 @@ def evaluate_pr_gate(
     questions = build_pr_gate_questions()
     heuristic = _local_pr_gate_heuristic(files, diff_text)
 
-    if not live and transport is None:
+    if not effective_live and transport is None:
         result = {
             "gate": "pr_gate",
             "mode": "dry_run",
@@ -475,6 +583,12 @@ def evaluate_pr_gate(
             "verdicts": heuristic,
             "needs_astra_sniper": heuristic["needs_astra_sniper"] >= 0.70,
             "has_secret_or_leak": heuristic["has_secret_or_leak"] >= 0.70,
+            "decision": _classify_pr_gate_outcome(
+                heuristic,
+                jev_status="unavailable",
+                missing_keys=[],
+            ),
+            "receipt_path": receipt_path_str,
         }
         ledger_written = _append_routing_ledger_record(ledger_path, {
             "record_type": "jev_gate_call",
@@ -504,6 +618,7 @@ def evaluate_pr_gate(
         opener=transport,
         caller_scope="jev_gates.pr_gate",
         parent_event_id=parent_event_id,
+        receipt_path=receipt_path,
     )
     invoked = decision.attempts > 0
     usd_cost = estimate_usd_cost(decision.input_tokens)
@@ -511,7 +626,7 @@ def evaluate_pr_gate(
     if decision.status != "ok" or decision.answer is None:
         result = {
             "gate": "pr_gate",
-            "mode": "live" if live else "transport",
+            "mode": "live" if effective_live else "transport",
             "jev_invoked": invoked,
             "jev_status": decision.status,
             "fallback_reason": decision.fallback_reason,
@@ -525,6 +640,12 @@ def evaluate_pr_gate(
             "verdicts": heuristic,
             "needs_astra_sniper": heuristic["needs_astra_sniper"] >= 0.70,
             "has_secret_or_leak": heuristic["has_secret_or_leak"] >= 0.70,
+            "decision": _classify_pr_gate_outcome(
+                heuristic,
+                jev_status=str(decision.status),
+                missing_keys=[],
+            ),
+            "receipt_path": receipt_path_str,
         }
         if call_id is not None:
             result["call_id"] = call_id
@@ -549,6 +670,13 @@ def evaluate_pr_gate(
         return result
 
     answers = _extract_answer_map(decision.answer)
+    if (
+        isinstance(decision.answer, Mapping)
+        and "verdict" not in answers
+        and "verdict" in decision.answer
+    ):
+        answers["verdict"] = decision.answer["verdict"]
+    token_defaults = _verdict_token_defaults(_extract_verdict_token(answers))
     expected_pr_fields: tuple[tuple[str, str], ...] = (
         ("has_secret_or_leak", "noul"),
         ("matches_issue_contract", "noul"),
@@ -561,7 +689,10 @@ def evaluate_pr_gate(
         parsed_val = _extract_valid_number(answers, key, field)
         if parsed_val is None:
             missing_keys.append(key)
-            verdicts[key] = heuristic[key]
+            if token_defaults is not None and key in token_defaults:
+                verdicts[key] = token_defaults[key]
+            else:
+                verdicts[key] = heuristic[key]
         else:
             verdicts[key] = parsed_val
     missing_keys.sort()
@@ -569,7 +700,7 @@ def evaluate_pr_gate(
     fallback_reason = "partial_answers" if missing_keys else decision.fallback_reason
     result = {
         "gate": "pr_gate",
-        "mode": "live" if live else "transport",
+        "mode": "live" if effective_live else "transport",
         "jev_invoked": invoked,
         "jev_status": jev_status,
         "fallback_reason": fallback_reason,
@@ -583,6 +714,13 @@ def evaluate_pr_gate(
         "verdicts": verdicts,
         "needs_astra_sniper": verdicts["needs_astra_sniper"] >= 0.70,
         "has_secret_or_leak": verdicts["has_secret_or_leak"] >= 0.70,
+        "decision": _classify_pr_gate_outcome(
+            verdicts,
+            jev_status=str(jev_status),
+            missing_keys=missing_keys,
+            answers=answers,
+        ),
+        "receipt_path": receipt_path_str,
     }
     if call_id is not None:
         result["call_id"] = call_id
@@ -813,11 +951,12 @@ def resolve_proportional_effort(
     active_gear: str | None = None,
     cfg: Mapping[str, Any] | None = None,
     cwd: str | Path | None = None,
-    live: bool = False,
+    live: bool | str = False,
     transport: Callable[..., Any] | None = None,
     model: str = jev_adapter.DEFAULT_MODEL,
     base_url: str = jev_adapter.DEFAULT_BASE_URL,
     ledger_path: str | Path | None = DEFAULT_LEDGER_PATH,
+    receipt_path: str | Path | None = None,
     force_effort: str | None = None,
     parent_event_id: str | None = None,
 ) -> dict[str, Any]:
@@ -855,6 +994,7 @@ def resolve_proportional_effort(
         model=model,
         base_url=base_url,
         ledger_path=None,
+        receipt_path=receipt_path,
         parent_event_id=parent_event_id,
     )
     verdicts = dict(pr_result.get("verdicts") or {})
@@ -968,6 +1108,8 @@ def resolve_proportional_effort(
         "file_count": file_count,
         "jev_status": pr_result.get("jev_status", "unavailable"),
         "jev_invoked": bool(pr_result.get("jev_invoked", False)),
+        "decision": pr_result.get("decision", "escalate"),
+        "receipt_path": str(receipt_path) if receipt_path is not None else None,
         "state_digest": pr_result.get("state_digest", ""),
         "verdicts": verdicts,
         "ledger_written": ledger_written,
@@ -985,16 +1127,19 @@ def resolve_proportional_sniper_effort(
     active_gear: str | None = None,
     cfg: Mapping[str, Any] | None = None,
     cwd: str | Path | None = None,
-    live: bool = False,
+    live: bool | str = False,
     transport: Callable[..., Any] | None = None,
     model: str = jev_adapter.DEFAULT_MODEL,
     base_url: str = jev_adapter.DEFAULT_BASE_URL,
     ledger_path: str | Path | None = None,
+    receipt_path: str | Path | None = None,
     force_effort: str | None = None,
 ) -> dict[str, Any]:
-    """Offline-only compatibility wrapper delegating to ``resolve_proportional_effort``.
+    """Compatibility wrapper delegating to ``resolve_proportional_effort``.
 
-    Never invokes external Codex/Astra binaries or emits ``astra_effort_route`` records.
+    Forwards ``live``, ``transport``, ``ledger_path``, and ``receipt_path`` cleanly
+    (defaulting ``live=False`` and ``ledger_path=None``). Never invokes external
+    Codex/Astra binaries or emits ``astra_effort_route`` records.
     """
     return resolve_proportional_effort(
         files=files,
@@ -1006,11 +1151,12 @@ def resolve_proportional_sniper_effort(
         active_gear=active_gear,
         cfg=cfg,
         cwd=cwd,
-        live=False,
-        transport=None,
+        live=live,
+        transport=transport,
         model=model,
         base_url=base_url,
-        ledger_path=None,
+        ledger_path=ledger_path,
+        receipt_path=receipt_path,
         force_effort=force_effort,
     )
 

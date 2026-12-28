@@ -644,7 +644,7 @@ def _record_audit(
 
 def _run_one(
     m: AstraMissionSpec, portable: ModuleType, exe: Path, ledger: Path, wave_id: str,
-    *, issue_pr_receipt: bool = False,
+    *, issue_pr_receipt: bool = False, live_jev: bool | str = "auto",
 ) -> dict[str, Any]:
     effort = m.effort
     if effort == "auto":
@@ -653,7 +653,7 @@ def _run_one(
         else:
             files, diff = portable._collect_git_diff(m.cwd)
             effort = portable.jev_gates.resolve_proportional_sniper_effort(
-                files=files, diff_text=diff, cwd=m.cwd, live=False,
+                files=files, diff_text=diff, cwd=m.cwd, live=live_jev,
             )["effort"]
 
     output = Path(m.output_path)
@@ -742,7 +742,7 @@ def _is_dependency_satisfied(dep_result: Mapping[str, Any]) -> bool:
 def run_astra_pool(
     missions: Sequence[AstraMissionSpec], *, repo_root: str | Path,
     dry_run: bool = False, max_concurrency: int | None = None, wave_id: str = "",
-    _issue_pr_receipt: bool = False,
+    _issue_pr_receipt: bool = False, live_jev: bool | str = "auto",
 ) -> dict[str, Any]:
     """Validate the whole batch, then run DAG waves and return results in manifest order."""
     if not missions:
@@ -807,7 +807,7 @@ def run_astra_pool(
                     remaining.pop(job.slot)
                     future = pool.submit(
                         _run_one, job, portable, exe, ledger, wave_id,
-                        issue_pr_receipt=_issue_pr_receipt,
+                        issue_pr_receipt=_issue_pr_receipt, live_jev=live_jev,
                     )
                     active[future] = job.slot
             if not active:

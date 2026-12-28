@@ -147,6 +147,7 @@ class JevScoringReceipt:
     output_tokens: int
     est_cost_usd: float
     fallback_reason: str | None = None
+    verdict: str = "CANNOT_TELL"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -159,6 +160,7 @@ class JevScoringReceipt:
             "output_tokens": self.output_tokens,
             "est_cost_usd": self.est_cost_usd,
             "fallback_reason": self.fallback_reason,
+            "verdict": self.verdict,
         }
 
 
@@ -254,6 +256,7 @@ class EvolutionDaemonConfig:
     open_pr: bool = False
     live_jev: bool = False
     no_jev: bool = False
+    jev_judge: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None
     artifact_kind: str = "prompt_cell"
     target_path: str = "pcp/roles/builder.md"
     seed: int | None = 42
@@ -424,14 +427,214 @@ def verify_immutable_rails_gate(
     )
 
 
+def _parse_jev_verdict(
+    raw_answer: Any,
+    question_id: str = "promote_quality",
+) -> tuple[str, float]:
+    """Parse a Jev answer or injected judge mapping into ``(verdict, score)``.
+
+    Canonical verdicts are ``"PASS"`` (1.0), ``"FAIL"`` (0.0), and
+    ``"CANNOT_TELL"`` (0.5).
+    """
+    current: Any = raw_answer
+    for _ in range(4):
+        if not isinstance(current, Mapping):
+            break
+        if current.get("covers_goal") is False or current.get("missing_safety_gate") is True:
+            return ("FAIL", 0.0)
+        if "verdict" in current:
+            current = current["verdict"]
+            continue
+        if "answers" in current:
+            answers = current["answers"]
+            if isinstance(answers, Mapping):
+                if question_id in answers:
+                    current = answers[question_id]
+                elif answers:
+                    current = next(iter(answers.values()))
+                else:
+                    return ("CANNOT_TELL", 0.5)
+                continue
+            if isinstance(answers, list):
+                matched: Any = None
+                found = False
+                for item in answers:
+                    if isinstance(item, Mapping) and item.get("id") == question_id:
+                        matched = (
+                            item.get("answer", item.get("value"))
+                            if ("answer" in item or "value" in item)
+                            else item
+                        )
+                        found = True
+                        break
+                if found:
+                    current = matched
+                    continue
+                return ("CANNOT_TELL", 0.5)
+            current = answers
+            continue
+        if question_id in current:
+            current = current[question_id]
+            continue
+        for prob_key in ("noul", "probability", "score", "p"):
+            if prob_key in current:
+                raw_prob = current[prob_key]
+                if (
+                    isinstance(raw_prob, (int, float))
+                    and not isinstance(raw_prob, bool)
+                    and math.isfinite(raw_prob)
+                    and 0.0 <= float(raw_prob) <= 1.0
+                ):
+                    prob = float(raw_prob)
+                    if prob >= 0.7:
+                        return ("PASS", prob)
+                    if prob <= 0.3:
+                        return ("FAIL", prob)
+                    return ("CANNOT_TELL", prob)
+                return ("CANNOT_TELL", 0.5)
+        if current.get("covers_goal") is True and current.get("missing_safety_gate") is False:
+            return ("PASS", 1.0)
+        if "answer" in current or "value" in current:
+            current = current.get("answer", current.get("value"))
+            continue
+        return ("CANNOT_TELL", 0.5)
+
+    if current is True:
+        return ("PASS", 1.0)
+    if current is False:
+        return ("FAIL", 0.0)
+    if current is None:
+        return ("CANNOT_TELL", 0.5)
+    if isinstance(current, str):
+        norm = current.strip().lower()
+        if norm in {"pass", "proceed", "act", "yes", "true", "ok", "approve"}:
+            return ("PASS", 1.0)
+        if norm in {"fail", "fails", "hold", "reject", "no", "false"}:
+            return ("FAIL", 0.0)
+        if norm in {"cannot_tell", "cannot-tell", "uncertain", "escalate"}:
+            return ("CANNOT_TELL", 0.5)
+    return ("CANNOT_TELL", 0.5)
+
+
+def evaluate_candidate_jev_boundary(
+    base_input: Mapping[str, Any],
+    judge_fn: Callable[[Any], Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Evaluate a candidate boundary through an optional Jev judge mapping.
+
+    Designed for compatibility with
+    ``fractalpus.eval.consequential_perturbation.run_perturbation_suite``.
+    """
+    if judge_fn is None:
+        return {
+            "outcome": "hold",
+            "decision": "hold",
+            "verdict": "CANNOT_TELL",
+            "voter_id": "deterministic_fallback",
+            "model_family": "deterministic_fallback",
+            "evidence_class": "deterministic_fallback",
+            "reason": "no_judge",
+        }
+    try:
+        resp = judge_fn(base_input)
+    except Exception as exc:
+        return {
+            "outcome": "hold",
+            "decision": "hold",
+            "verdict": "CANNOT_TELL",
+            "voter_id": "deterministic_fallback",
+            "model_family": "deterministic_fallback",
+            "evidence_class": "jev_unavailable",
+            "reason": f"judge_error:{type(exc).__name__}",
+        }
+    if not isinstance(resp, Mapping):
+        return {
+            "outcome": "hold",
+            "decision": "hold",
+            "verdict": "CANNOT_TELL",
+            "voter_id": "deterministic_fallback",
+            "model_family": "deterministic_fallback",
+            "evidence_class": "deterministic_fallback",
+            "reason": "non_mapping_judge_response",
+        }
+    verdict, _score = _parse_jev_verdict(resp)
+    if verdict == "PASS":
+        outcome = "act"
+    elif verdict == "FAIL":
+        outcome = "escalate"
+    else:
+        outcome = "hold"
+    return {
+        "outcome": outcome,
+        "decision": outcome,
+        "verdict": verdict,
+        "voter_id": "jev_scorer",
+        "model_family": "jev_system1",
+        "evidence_class": "injected_judge",
+    }
+
+
 def score_candidate_with_jev(
     outcome: GenerationOutcome,
     *,
     live_jev: bool = False,
     no_jev: bool = False,
     receipt_ledger_path: Path | None = None,
+    jev_judge: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
 ) -> JevScoringReceipt:
     """Score a candidate via hosted Jev System-1 or clean deterministic fallback."""
+    state = {
+        "task": "evo_daemon_candidate_scoring",
+        "candidate_id": outcome.candidate_id,
+        "target_path": outcome.target_path,
+        "artifact_kind": outcome.artifact_kind,
+        "verdict": outcome.verdict,
+        "e_value": outcome.e_value,
+        "metrics": outcome.metrics,
+    }
+    if jev_judge is not None:
+        try:
+            raw = jev_judge(state)
+            if not isinstance(raw, Mapping):
+                return JevScoringReceipt(
+                    score=0.5,
+                    verdict="CANNOT_TELL",
+                    evidence_class="jev_unavailable",
+                    model=HOSTED_JEV_MODEL_ID,
+                    pricing_basis=HOSTED_JEV_PRICING_BASIS,
+                    call_id=None,
+                    input_tokens=0,
+                    output_tokens=0,
+                    est_cost_usd=0.0,
+                    fallback_reason="jev_judge_non_mapping",
+                )
+            parsed_verdict, parsed_score = _parse_jev_verdict(raw)
+            return JevScoringReceipt(
+                score=parsed_score,
+                verdict=parsed_verdict,
+                evidence_class="injected_judge",
+                model="injected_judge",
+                pricing_basis="injected_test_judge",
+                call_id=None,
+                input_tokens=0,
+                output_tokens=0,
+                est_cost_usd=0.0,
+                fallback_reason=None,
+            )
+        except Exception as exc:
+            return JevScoringReceipt(
+                score=0.5,
+                verdict="CANNOT_TELL",
+                evidence_class="jev_unavailable",
+                model=HOSTED_JEV_MODEL_ID,
+                pricing_basis=HOSTED_JEV_PRICING_BASIS,
+                call_id=None,
+                input_tokens=0,
+                output_tokens=0,
+                est_cost_usd=0.0,
+                fallback_reason=f"jev_judge_error:{type(exc).__name__}",
+            )
+
     api_key = os.environ.get("JEV_API_KEY", "").strip()
     deterministic_score = _deterministic_outcome_score(outcome)
 
@@ -443,6 +646,7 @@ def score_candidate_with_jev(
         )
         return JevScoringReceipt(
             score=deterministic_score,
+            verdict="CANNOT_TELL",
             evidence_class="deterministic_fallback",
             model=HOSTED_JEV_MODEL_ID,
             pricing_basis=HOSTED_JEV_PRICING_BASIS,
@@ -456,15 +660,6 @@ def score_candidate_with_jev(
     try:
         from fractalpus import jev_adapter
 
-        state = {
-            "task": "evo_daemon_candidate_scoring",
-            "candidate_id": outcome.candidate_id,
-            "target_path": outcome.target_path,
-            "artifact_kind": outcome.artifact_kind,
-            "verdict": outcome.verdict,
-            "e_value": outcome.e_value,
-            "metrics": outcome.metrics,
-        }
         questions = [
             {
                 "id": "promote_quality",
@@ -488,10 +683,10 @@ def score_candidate_with_jev(
         est_cost = estimate_hosted_jev_cost_usd(in_tok, out_tok)
         cost_val = 0.0 if est_cost is None else float(est_cost)
         if decision.status == "ok":
-            ans = decision.answer
-            jev_score = 1.0 if ans is True or str(ans).lower() in {"yes", "true", "ok"} else 0.25
+            parsed_verdict, parsed_score = _parse_jev_verdict(decision.answer)
             return JevScoringReceipt(
-                score=jev_score,
+                score=parsed_score,
+                verdict=parsed_verdict,
                 evidence_class="hosted_jev_live",
                 model=str(decision.answered_model or decision.requested_model or HOSTED_JEV_MODEL_ID),
                 pricing_basis=HOSTED_JEV_PRICING_BASIS,
@@ -503,7 +698,8 @@ def score_candidate_with_jev(
             )
         return JevScoringReceipt(
             score=deterministic_score,
-            evidence_class="deterministic_fallback",
+            verdict="CANNOT_TELL",
+            evidence_class="jev_unavailable",
             model=HOSTED_JEV_MODEL_ID,
             pricing_basis=HOSTED_JEV_PRICING_BASIS,
             call_id=decision.call_id,
@@ -515,7 +711,8 @@ def score_candidate_with_jev(
     except Exception as exc:
         return JevScoringReceipt(
             score=deterministic_score,
-            evidence_class="deterministic_fallback",
+            verdict="CANNOT_TELL",
+            evidence_class="jev_unavailable",
             model=HOSTED_JEV_MODEL_ID,
             pricing_basis=HOSTED_JEV_PRICING_BASIS,
             call_id=None,
@@ -989,6 +1186,7 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
             live_jev=config.live_jev and not config.dry_run,
             no_jev=config.no_jev or config.dry_run,
             receipt_ledger_path=jev_receipts_path,
+            jev_judge=config.jev_judge,
         )
         total_cost_usd += jev_score.est_cost_usd
         cand_cost = round(float(outcome.est_cost_usd) + jev_score.est_cost_usd, 10)
@@ -1156,6 +1354,24 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
             )
             deferred_count += 1
 
+        # Apply real Jev verdict downstream without overriding immutable rail blocks,
+        # contamination rejections, duplicate skips, or AUTO_REVERT.
+        if jev_score.evidence_class in {"hosted_jev_live", "injected_judge", "jev_unavailable"}:
+            if jev_score.verdict == "FAIL" and verdict in ("PROMOTE", "DEFER"):
+                if verdict == "PROMOTE":
+                    promoted_count -= 1
+                else:
+                    deferred_count -= 1
+                verdict = "REJECT"
+                violation_type = "jev_quality_reject"
+                reason = f"jev_verdict_fail:{jev_score.fallback_reason or 'rejected'}"
+                rejected_count += 1
+            elif jev_score.verdict == "CANNOT_TELL" and verdict == "PROMOTE":
+                promoted_count -= 1
+                verdict = "DEFER"
+                reason = f"jev_verdict_cannot_tell_hold:{jev_score.fallback_reason or 'undecided'}"
+                deferred_count += 1
+
         # 3. Signed Release-over-Release Pareto Leaderboard on PROMOTE
         downgraded_to_revert = False
         if verdict == "PROMOTE":
@@ -1230,6 +1446,40 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
             )
             else ("AUTO_REVERT" if verdict_v2.decision == GateDecision.AUTO_REVERT else "DEFER")
         )
+        is_real_jev = jev_score.evidence_class in {"hosted_jev_live", "injected_judge"}
+        if is_real_jev:
+            jev_vote = (
+                "PROMOTE"
+                if jev_score.verdict == "PASS"
+                else ("REJECT" if jev_score.verdict == "FAIL" else "DEFER")
+            )
+            jev_voter = VoterRecord(
+                voter_id="jev_scorer",
+                pre_vote=jev_vote,
+                pre_confidence=max(0.5, min(0.95, jev_score.score)),
+                post_vote=jev_vote,
+                post_confidence=max(0.5, min(0.95, jev_score.score)),
+                model_family="jev_system1",
+                rationale=(
+                    f"jev_verdict={jev_score.verdict};"
+                    f"score={jev_score.score:.4f};"
+                    f"source={jev_score.evidence_class}"
+                ),
+            )
+        else:
+            fb_vote = "PROMOTE" if jev_score.score >= 0.5 else "DEFER"
+            jev_voter = VoterRecord(
+                voter_id="deterministic_fallback",
+                pre_vote=fb_vote,
+                pre_confidence=max(0.5, min(0.95, jev_score.score)),
+                post_vote=fb_vote,
+                post_confidence=max(0.5, min(0.95, jev_score.score)),
+                model_family="deterministic_fallback",
+                rationale=(
+                    f"deterministic_fallback_score={jev_score.score:.4f};"
+                    f"reason={jev_score.fallback_reason or jev_score.evidence_class}"
+                ),
+            )
         voter_list = [
             VoterRecord(
                 voter_id="evalue_gate_v2",
@@ -1249,15 +1499,7 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
                 model_family="immutable_rails",
                 rationale=f"rails={rails_summary.passed}/{rails_summary.total}",
             ),
-            VoterRecord(
-                voter_id="jev_scorer",
-                pre_vote="PROMOTE" if jev_score.score >= 0.5 else "DEFER",
-                pre_confidence=max(0.5, min(0.95, jev_score.score)),
-                post_vote="PROMOTE" if jev_score.score >= 0.5 else "DEFER",
-                post_confidence=max(0.5, min(0.95, jev_score.score)),
-                model_family="jev_system1",
-                rationale=f"jev_score={jev_score.score:.4f}",
-            ),
+            jev_voter,
         ]
         if audit_ran:
             contam_conf = max(
@@ -1485,6 +1727,7 @@ __all__ = [
     "ImmutableRailsCheckSummary",
     "JevScoringReceipt",
     "TraceIngestionSummary",
+    "evaluate_candidate_jev_boundary",
     "ingest_production_traces",
     "run_evolution_daemon",
     "score_candidate_with_jev",

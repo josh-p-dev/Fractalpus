@@ -474,16 +474,28 @@ def _load_raw_jev_overlay(
 
 
 def _coerce_positive_int(raw: Any, default: int, ceiling: int) -> int:
-    if isinstance(raw, bool):
+    import math as _math
+
+    if isinstance(raw, bool) or raw is None:
         return default
     if isinstance(raw, int):
         val = raw
-    elif isinstance(raw, str) and raw.strip().isdigit():
-        val = int(raw.strip())
+    elif isinstance(raw, float):
+        if not _math.isfinite(raw):
+            return default
+        val = int(raw)
+    elif isinstance(raw, str):
+        try:
+            fval = float(raw.strip())
+            if not _math.isfinite(fval):
+                return default
+            val = int(fval)
+        except ValueError:
+            return default
     else:
         return default
     if val < 1:
-        return 1
+        return default
     return min(ceiling, val)
 
 
@@ -818,10 +830,15 @@ def classify_keep_filter(
     has_binding = bool(receipts.get("shas") or receipts.get("pr_urls"))
     has_secret = bool(receipts.get("has_secret_risk"))
 
+    input_truncated_by_budget = False
+
     def _offline_fallback(fallback_reason: str, failure_reasons: list[str] | None = None) -> dict[str, Any]:
+        eff_reasons = list(failure_reasons or ())
+        if input_truncated_by_budget and "input_truncated_to_max_input_bytes" not in eff_reasons:
+            eff_reasons.append("input_truncated_to_max_input_bytes")
         if has_secret:
             fb_action = "keep_verbatim"
-        elif has_failure or has_binding or bool(failure_reasons):
+        elif has_failure or has_binding or bool(eff_reasons):
             fb_action = "compress_to_receipt"
         else:
             fb_action = "evict_to_graveyard"
@@ -835,9 +852,9 @@ def classify_keep_filter(
                 "tiles_total": None,
                 "tiles_succeeded": 0,
                 "tiles_failed": None,
-                "partial_coverage": False,
+                "partial_coverage": bool(input_truncated_by_budget),
             },
-            "failure_reasons": list(failure_reasons or ()),
+            "failure_reasons": eff_reasons,
         }
 
     search_fn = getattr(jev_tile_search, "search_haystack", None) if jev_tile_search is not None else None

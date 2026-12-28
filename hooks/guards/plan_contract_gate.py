@@ -953,18 +953,23 @@ def _resolve_wave_key(payload: Mapping[str, Any], ws_root: Path | None) -> str:
             try:
                 card = json.loads(shift_path.read_text(encoding="utf-8-sig"))
                 if isinstance(card, Mapping):
-                    # Prefer lane-specific identifiers (wave_key, work_id, slot, or sniper cid)
-                    # before parent_cid so sibling lanes under one L0 never collide in one ledger.
-                    for k in ("wave_key", "work_id", "slot"):
+                    # Prefer lane-specific identifiers (wave_key, work_id, sniper CID, or
+                    # parent-namespaced slot) before bare parent_cid so sibling lanes and
+                    # sequential reused-slot snipers never collide in one ledger.
+                    for k in ("wave_key", "work_id"):
                         v = card.get(k)
                         if isinstance(v, str) and v.strip():
                             return _safe_key(v)
                     if card.get("sniper") is True or str(card.get("role") or "").strip().lower() == "sniper":
                         return safe
-                    for k in ("parent_cid", "parent_conversation_id"):
-                        v = card.get(k)
-                        if isinstance(v, str) and v.strip():
-                            return _safe_key(v)
+                    parent_raw = card.get("parent_cid") or card.get("parent_conversation_id")
+                    parent_key = _safe_key(parent_raw) if isinstance(parent_raw, str) and parent_raw.strip() else ""
+                    slot_raw = card.get("slot")
+                    if isinstance(slot_raw, str) and slot_raw.strip():
+                        slot_key = _safe_key(slot_raw)
+                        return f"{parent_key}__{slot_key}" if parent_key else f"{safe}__{slot_key}"
+                    if parent_key:
+                        return parent_key
             except (OSError, json.JSONDecodeError, ValueError):
                 pass
 

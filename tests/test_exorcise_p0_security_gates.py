@@ -522,4 +522,58 @@ def test_plan_contract_gate_sibling_lanes_do_not_collide_under_parent_cid(
     assert plan_contract_gate._resolve_expected_work_id({"cwd": str(ws), "conversationId": cid_a}, ws) == "lane-a"
     assert plan_contract_gate._resolve_wave_kind({"cwd": str(ws), "conversationId": cid_a}, ws) == "single_lane"
 
+    # Sequential snipers reusing the same bare slot ("lane_1") must NOT collide
+    cid_s1 = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+    cid_s2 = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+    (ext_shifts / f"{cid_s1}.json").write_text(
+        json.dumps({"parent_cid": parent_cid, "slot": "lane_1", "sniper": True}),
+        encoding="utf-8",
+    )
+    (ext_shifts / f"{cid_s2}.json").write_text(
+        json.dumps({"parent_cid": "99999999-9999-9999-9999-999999999999", "slot": "lane_1", "sniper": True}),
+        encoding="utf-8",
+    )
+    k_s1 = plan_contract_gate._resolve_wave_key({"cwd": str(ws), "conversationId": cid_s1}, ws)
+    k_s2 = plan_contract_gate._resolve_wave_key({"cwd": str(ws), "conversationId": cid_s2}, ws)
+    assert k_s1 == cid_s1
+    assert k_s2 == cid_s2
+    assert k_s1 != k_s2
+
+
+def test_spooled_filter_float_zero_budget_and_timeout_truncation_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("FRACTALPUS_CONFIG", raising=False)
+    monkeypatch.delenv("FRACTALPUS_USER_CONFIG", raising=False)
+
+    # Float 4096.0 honors 4096; zero falls back to default 131072
+    cfg_path = tmp_path / "float_budget.json"
+    cfg_path.write_text(json.dumps({"jev": {"budget": {"max_input_bytes": 4096.0}}}), encoding="utf-8")
+    assert spooled_filter._resolve_live_filter_settings(repo_root=tmp_path, config_path=cfg_path)["max_input_bytes"] == 4096
+
+    cfg_path.write_text(json.dumps({"jev": {"budget": {"max_input_bytes": 0}}}), encoding="utf-8")
+    assert spooled_filter._resolve_live_filter_settings(repo_root=tmp_path, config_path=cfg_path)["max_input_bytes"] == 131072
+
+    # TimeoutError after byte truncation must preserve partial_coverage=True and truncation reason
+    def _timeout_search(text: str, query: str, **kwargs: Any) -> Any:
+        raise TimeoutError("search timed out")
+
+    monkeypatch.setattr(spooled_filter.jev_tile_search, "search_haystack", _timeout_search)
+    spool_path = tmp_path / "timeout_spool.txt"
+    raw_text = "x" * 65536
+    spool_path.write_text(raw_text, encoding="utf-8")
+    b_4k = type("B", (), {"max_input_bytes": 4096, "max_tiles_per_call": 16, "timeout_s": 1.0})()
+    res = spooled_filter.classify_keep_filter(
+        raw_text,
+        spool_path=str(spool_path),
+        receipts={},
+        budget=b_4k,
+        live=True,
+    )
+    assert res["coverage"]["partial_coverage"] is True
+    assert "input_truncated_to_max_input_bytes" in res["failure_reasons"]
+    assert "TimeoutError" in res["failure_reasons"]
+
+
 

@@ -1135,3 +1135,190 @@ def test_file_issue_epic_link_failure_returns_nonzero(
     assert rc == 1
     out = json.loads(capsys.readouterr().out)
     assert out["ok"] is False
+
+
+def test_gh_link_sub_issue_cross_repo_parent_node_id_collision_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Same parent issue number in a different repo (different node ID) must fail closed."""
+    import json
+    from fractalpus.board.gh_portal import gh_link_sub_issue
+    from fractalpus.board_cells import subissues
+
+    def make_conflict_gql(actual_parent_id: str) -> Any:
+        def fake_gql(query: str, _variables: dict[str, Any]) -> dict[str, Any]:
+            if "addSubIssue" in query:
+                raise RuntimeError("Issue already has a parent")
+            return {
+                "data": {
+                    "parentNode": {"id": "I_target_10", "number": 10},
+                    "childNode": {"parent": {"id": actual_parent_id, "number": 10}},
+                }
+            }
+
+        return fake_gql
+
+    # Direct subissues.link_subissue: mismatched parent node ID with same number #10 must raise RuntimeError
+    with pytest.raises(RuntimeError, match="I_other_10"):
+        subissues.link_subissue(
+            "I_target_10",
+            "I_target_25",
+            epic_number=10,
+            child_number=25,
+            gql=make_conflict_gql("I_other_10"),
+        )
+
+    # Direct subissues.link_subissue: matching parent node ID succeeds with already_linked=True
+    ok_direct = subissues.link_subissue(
+        "I_target_10",
+        "I_target_25",
+        epic_number=10,
+        child_number=25,
+        gql=make_conflict_gql("I_target_10"),
+    )
+    assert ok_direct == {"linked": True, "already_linked": True}
+
+    # End-to-end gh_link_sub_issue with cross-repo node ID collision
+    gh_board = __import__("scripts.gh_board", fromlist=["gh_board"])
+    monkeypatch.setattr(subissues, "resolve_repo", lambda r: r or "target/repo")
+
+    def fake_run_gh(args: list[str], **_kw: Any) -> str:
+        num = int(args[2])
+        return json.dumps({"id": f"I_target_{num}", "number": num})
+
+    monkeypatch.setattr(subissues, "run_gh", fake_run_gh)
+    monkeypatch.setattr(gh_board, "run_gh", fake_run_gh)
+    conflict_gql = make_conflict_gql("I_other_10")
+    monkeypatch.setattr(subissues, "graphql", conflict_gql)
+    monkeypatch.setattr(gh_board, "graphql", conflict_gql)
+    res_cross_repo = gh_link_sub_issue(10, 25, repo="target/repo", dry_run=False)
+    assert res_cross_repo["ok"] is False
+
+    # Also verify gh_link_sub_issue rejects already_linked payload with mismatched parent_id
+    monkeypatch.setattr(
+        subissues,
+        "link_subissue",
+        lambda *_a, **_kw: {
+            "linked": True,
+            "already_linked": True,
+            "parent_number": 10,
+            "parent_id": "I_other_10",
+        },
+    )
+    res_mismatched_id = gh_link_sub_issue(10, 25, repo="target/repo", dry_run=False)
+    assert res_mismatched_id["ok"] is False
+
+    # Matching parent_id + parent_number succeeds with already_linked=True
+    monkeypatch.setattr(
+        subissues,
+        "link_subissue",
+        lambda *_a, **_kw: {
+            "linked": True,
+            "already_linked": True,
+            "parent_number": 10,
+            "parent_id": "I_target_10",
+        },
+    )
+    res_matching = gh_link_sub_issue(10, 25, repo="target/repo", dry_run=False)
+    assert res_matching["ok"] is True
+    assert res_matching["result"]["already_linked"] is True
+
+
+def test_board_cells_cli_plan_epic_import_order_independent() -> None:
+    """python -m fractalpus.board_cells plan-epic --help must work without importing scripts.gh_board first."""
+    import subprocess
+    import sys
+    from fractalpus.board_cells import cli as board_cli
+
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "fractalpus.board_cells", "plan-epic", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "--dry-run" in proc.stdout
+    assert "--mint" in proc.stdout
+
+    parser = board_cli._build_parser()
+    parsed_plan = parser.parse_args(["plan-epic", "--dry-run", "--json"])
+    assert parsed_plan.dry_run is True
+    assert parsed_plan.json is True
+
+    parsed_create = parser.parse_args(
+        ["create", "--title", "Sample", "--no-dedup", "--force", "--allow-duplicate"]
+    )
+    assert parsed_create.no_dedup is True
+    assert parsed_create.force is True
+    assert parsed_create.allow_duplicate is True
+
+
+def test_duplicate_rejection_redacts_secrets_in_best_match_title(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Duplicate rejection under S0_fallback must redact secrets in best_match.title."""
+    import argparse
+    import json
+    from fractalpus.board import gh_portal
+    from fractalpus.commands import gh_portal_cmd
+
+    synthetic_token = "ghp_" + "A" * 36
+    leaky_title = f"Webhook auth failure {synthetic_token} on retry"
+
+    def jev_unavailable(*_a: Any, **_kw: Any) -> Any:
+        raise RuntimeError("jev unavailable")
+
+    cand = gh_portal.DedupCandidate(
+        number=77,
+        title=leaky_title,
+        url="https://github.com/o/r/issues/77",
+        score=0.98,
+        exact_title_match=True,
+    )
+    dedup = gh_portal.screen_duplicates_jev(
+        leaky_title,
+        "Same webhook retry failure",
+        [cand],
+        jev_fn=jev_unavailable,
+    )
+    assert dedup.gear_used == "S0_fallback"
+    assert dedup.is_duplicate is True
+    dedup_dict = dedup.to_dict()
+    assert synthetic_token not in json.dumps(dedup_dict)
+    assert "[REDACTED_SECRET]" in dedup_dict["best_match"]["title"]
+
+    monkeypatch.setattr(
+        gh_portal_cmd,
+        "gh_list_open_issues",
+        lambda *_a, **_kw: [
+            {
+                "number": 77,
+                "title": leaky_title,
+                "body": "Same webhook retry failure",
+                "url": "https://github.com/o/r/issues/77",
+            }
+        ],
+    )
+    monkeypatch.setattr(gh_portal, "_default_jev_ask_pack", jev_unavailable)
+    args = argparse.Namespace(
+        title=leaky_title,
+        body="Acceptance criteria: retry succeeds",
+        input=None,
+        label=[],
+        repo="o/r",
+        epic=None,
+        dry_run=False,
+        json=True,
+        force=False,
+        allow_non_atomic=True,
+        no_dedup=False,
+        allow_duplicate=False,
+    )
+    rc = gh_portal_cmd._cmd_file_issue(args)
+    assert rc == 2
+    raw_out = capsys.readouterr().out
+    assert synthetic_token not in raw_out
+    out = json.loads(raw_out)
+    assert out["blocked_by"] == "dedup_gate"
+    assert "[REDACTED_SECRET]" in out["dedup"]["best_match"]["title"]
+

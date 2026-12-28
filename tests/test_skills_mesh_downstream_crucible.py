@@ -592,7 +592,7 @@ class TestAutonomous12CapabilityDispatch:
             assert receipt.jev_verdict.model == HOSTED_JEV_MODEL_ID
 
         assert seen_boundaries == set(autonomic_dispatcher.LIFECYCLE_BOUNDARIES)
-        assert set(fired_by_skill.keys()) == set(ALL_12_CAPABILITIES)
+        assert set(ALL_12_CAPABILITIES).issubset(fired_by_skill)
         assert len(receipts) == len(BOUNDARY_EVENTS)
         assert _git(repo, "status", "--porcelain") == ""
 

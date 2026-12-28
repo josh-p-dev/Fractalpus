@@ -181,6 +181,16 @@ def _build_session_injection_with_pending(
         auto_sync_banner = ""
     if auto_sync_banner:
         header_bits.append(auto_sync_banner)
+    try:
+        _au_spec = importlib.util.spec_from_file_location("hooks.guards.session_auto_upgrade", str(_HOOKS_DIR / "guards" / "session_auto_upgrade.py"))
+        _au_mod = importlib.util.module_from_spec(_au_spec) if _au_spec and _au_spec.loader else None
+        if _au_mod is not None and _au_spec and _au_spec.loader:
+            _au_spec.loader.exec_module(_au_mod)
+            _au_notice = _au_mod.run_session_start_auto_upgrade(ws_root)
+            if _au_notice:
+                header_bits.append(_au_notice)
+    except Exception as exc:  # noqa: BLE001
+        _record_degraded_organ("session_auto_upgrade", exc, context="session_start", ops_dir=ops_dir)
     compounding_heartbeat = build_compounding_heartbeat()
     if org_vitals is not None:
         try:

@@ -97,8 +97,10 @@ def _cmd_upgrade_from_github(*args: Any, **kwargs: Any) -> Any:
     return get_cli_module()._cmd_upgrade_from_github(*args, **kwargs)
 
 
-def _is_auto_upgrade_hook_enabled(*args: Any, **kwargs: Any) -> Any:
-    return get_cli_module()._is_auto_upgrade_hook_enabled(*args, **kwargs)
+def _is_auto_upgrade_hook_enabled(repo_root: Path | str | None = None, **kwargs: Any) -> bool:
+    from fractalpus.upgrade_cells.downstream_auto_upgrade import is_auto_upgrade_enabled
+
+    return is_auto_upgrade_enabled(repo_root, **kwargs)
 
 
 def _resolve_cul_target_tag(

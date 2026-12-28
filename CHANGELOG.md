@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.4.0] - 2026-12-28
+
+Headline SemVer minor release **Fractalpus v5.4.0 — "Inline-6 -> V16: Getting the Sand Out"** (59 commits since `v5.3.7`).
+
+![Inline-6 to V16](docs/assets/inline6_to_v16_meme.jpg)
+![Now it's time to rebuild](docs/assets/now_its_time_to_rebuild_meme.jpg)
+
+### Added, Changed & Fixed (Since v5.3.7)
+- **Track 0 Wheel-Smoke & Packaging Cure (`#3836`):** Bundled `smartscripts/packs` inside the wheel, made catalog loading lazy, and added `docs/assets/now_its_time_to_rebuild_meme.jpg`.
+- **Autopilot Thread-Pileup & Shift-Card Cache Cure (`#3821`, `#3837`):** Stopped thread-pileup evictions and cached shift-card scans so `autopilot` stays responsive under load.
+- **Core SmartScripts Mantra & Executor Consolidation (`#3805`, `#3807`, `#3808`, `#3823`, `#3828`):** Enshrined the canonical 12-line Core SmartScripts Mantra verbatim, unified legacy executors into `dag_executor`, and collapsed duplicate `jev_gates` boilerplate (gate/ledger/cost/rubric).
+- **V16 Engine Overhaul & Living Docs Sync:** Regenerated all living docs via `sync_living_docs.py --write` to include newly added CLI commands and the `bloodshot` skill (`doc_sync` parity cured).
+- **Version SSOT:** Bumped `plugin.json` and `pyproject.toml` from `5.3.7` -> `5.4.0`.
+
 ## [5.3.7] - 2026-12-28
 
 Immutable append-only SemVer patch release **Fractalpus v5.3.7 — "Downstream Unblock, Gen-2 Living Docs & Autonomic Release Parity"**.

@@ -534,3 +534,91 @@ def test_release_train_canary_env_isolates_host_python_and_preserves_tools(
     assert str(os_dir) in parts
 
 
+def test_release_train_sync_versions_runs_living_docs_and_strict_hygiene_before_commit(
+    tmp_path: Path,
+) -> None:
+    """VERSION_BUMP must run sync_living_docs.py --write and check_public_hygiene.py --strict, staging updated docs and failing closed on error."""
+    now = int(time.time()) - 3600
+    repo = _init_repo(tmp_path, tag="v5.3.3", version="5.3.3", tag_epoch=now)
+    (repo / "plugin.json").write_text(json.dumps({"name": "demo", "version": "5.3.3"}) + "\n", encoding="utf-8")
+    (repo / "CHANGELOG.md").write_text(
+        "# Changelog\n\n## [Unreleased]\n\n## [5.3.4] - 2026-12-27\n\n### Changed\n- fix\n",
+        encoding="utf-8",
+    )
+    (repo / "llms.txt").write_text("# Demo (`5.3.3`)\n", encoding="utf-8")
+    (repo / "docs").mkdir()
+    (repo / "docs" / "AGENT-SETUP.md").write_text("# Setup (`v5.3.3`)\n", encoding="utf-8")
+    scripts_dir = repo / "scripts"
+    scripts_dir.mkdir()
+    (scripts_dir / "sync_living_docs.py").write_text("# sentinel\n", encoding="utf-8")
+    (scripts_dir / "check_public_hygiene.py").write_text("# sentinel\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "chore: seed living docs and scripts")
+
+    calls: list[list[str]] = []
+
+    def _ok_runner(cmd: list[str], cwd: str | None = None) -> release_train.CommandResult:
+        calls.append(list(cmd))
+        return release_train.CommandResult(returncode=0, stdout="", stderr="")
+
+    ctrl = release_train.ReleaseTrainController(
+        release_train.ReleaseTrainConfig(
+            version="5.3.4",
+            repo_root=repo,
+            dry_run=False,
+        ),
+        runner=_ok_runner,
+    )
+    res = ctrl.sync_versions()
+    assert res["living_docs_synced"] is True
+    assert res["hygiene_checked"] is True
+    assert ctrl.state == release_train.ReleaseState.VERSION_BUMP
+
+    sync_idx = next(i for i, c in enumerate(calls) if any("sync_living_docs.py" in p for p in c))
+    hygiene_idx = next(i for i, c in enumerate(calls) if any("check_public_hygiene.py" in p for p in c))
+    stage_idx = next(i for i, c in enumerate(calls) if c[:2] == ["git", "add"])
+    assert "--write" in calls[sync_idx]
+    assert "--expected-version" in calls[sync_idx]
+    assert "5.3.4" in calls[sync_idx]
+    assert "--strict" in calls[hygiene_idx]
+    assert sync_idx < hygiene_idx < stage_idx
+    assert calls[stage_idx] == ["git", "add", "-u"]
+
+    # Fail closed if sync_living_docs.py exits non-zero (must never stage/commit).
+    fail_sync_calls: list[list[str]] = []
+
+    def _fail_sync_runner(cmd: list[str], cwd: str | None = None) -> release_train.CommandResult:
+        fail_sync_calls.append(list(cmd))
+        if any("sync_living_docs.py" in p for p in cmd):
+            return release_train.CommandResult(returncode=1, stdout="", stderr="doc drift")
+        return release_train.CommandResult(returncode=0, stdout="", stderr="")
+
+    ctrl_fail_sync = release_train.ReleaseTrainController(
+        release_train.ReleaseTrainConfig(version="5.3.4", repo_root=repo, dry_run=False),
+        runner=_fail_sync_runner,
+    )
+    with pytest.raises(RuntimeError, match="sync_living_docs.py --write failed"):
+        ctrl_fail_sync.sync_versions()
+    assert not any(c[:2] == ["git", "add"] for c in fail_sync_calls)
+    assert not any(c[:2] == ["git", "commit"] for c in fail_sync_calls)
+
+    # Fail closed if check_public_hygiene.py --strict exits non-zero (must never stage/commit).
+    fail_hyg_calls: list[list[str]] = []
+
+    def _fail_hyg_runner(cmd: list[str], cwd: str | None = None) -> release_train.CommandResult:
+        fail_hyg_calls.append(list(cmd))
+        if any("check_public_hygiene.py" in p for p in cmd):
+            return release_train.CommandResult(returncode=1, stdout="doc_missing_version", stderr="")
+        return release_train.CommandResult(returncode=0, stdout="", stderr="")
+
+    ctrl_fail_hyg = release_train.ReleaseTrainController(
+        release_train.ReleaseTrainConfig(version="5.3.4", repo_root=repo, dry_run=False),
+        runner=_fail_hyg_runner,
+    )
+    with pytest.raises(RuntimeError, match="check_public_hygiene.py --strict failed"):
+        ctrl_fail_hyg.sync_versions()
+    assert not any(c[:2] == ["git", "add"] for c in fail_hyg_calls)
+    assert not any(c[:2] == ["git", "commit"] for c in fail_hyg_calls)
+
+
+

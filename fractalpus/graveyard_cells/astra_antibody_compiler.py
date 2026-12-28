@@ -72,7 +72,7 @@ _POSITIVE_RECOMMENDATION_CUE_RE = re.compile(
     r"^\s*(?:use|prefer|replace\s+with|switch\s+to|migrate\s+to)\b",
     re.IGNORECASE,
 )
-_CLAUSE_SPLIT_RE = re.compile(r"[.!?;:\n]+")
+_CLAUSE_SPLIT_RE = re.compile(r"(?:\.(?:\s+|$)|[!?;:\n]+)")
 _SHA256_HEX_RE = re.compile(r"^(?:sha256:)?[0-9a-fA-F]{64}$")
 _RECEIPT_EXIT_RE = re.compile(r"\b(?:exit|rc|returncode)\s*[:=]?\s*[1-9]\d*\b", re.IGNORECASE)
 _RECEIPT_CMD_FAIL_RE = re.compile(
@@ -1126,6 +1126,7 @@ def compile_graveyard_scars(
                     tm_text,
                     merged.get("title") or "",
                     merged.get("reason") or "",
+                    merged.get("symptom_pattern") or "",
                     merged.get("symptom") or "",
                 )
                 if part and str(part).strip()

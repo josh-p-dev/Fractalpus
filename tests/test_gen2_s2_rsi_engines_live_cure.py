@@ -1323,3 +1323,390 @@ def test_p2_10_filename_tuple_drift_ast_matching(tmp_path: Path) -> None:
     hit_lines = sorted(f["line_number"] for f in res["findings"])
     assert hit_lines == [1, 2, 3]
 
+
+# ---------------------------------------------------------------------------
+# Astra Pass-3 Final 8 P1 Regressions (#3607)
+# ---------------------------------------------------------------------------
+
+
+def test_r3_p1_1_failed_execution_cannot_establish_equivalence() -> None:
+    from fractalpus.smartscripts.taste_sauce_crystallizer import crystallize_traces
+
+    failed_step = {
+        "trace_id": "t-retry-1",
+        "tool_name": "run_command",
+        "command_skeleton": "python -m tool deploy",
+        "status": "error",
+        "exit_code": 1,
+    }
+    retry_step_no_digest = {
+        "trace_id": "t-retry-1",
+        "tool_name": "run_command",
+        "command_skeleton": "python -m tool deploy",
+        "status": "ok",
+        "exit_code": 0,
+    }
+    assert _extract_io_vectors(failed_step, [failed_step, retry_step_no_digest]) == []
+    assert _extract_io_vectors(retry_step_no_digest, [failed_step, retry_step_no_digest]) == []
+
+    report = crystallize_traces(
+        traces_path=None,
+        records=[failed_step, retry_step_no_digest],
+        min_occurrences=1,
+        offline=True,
+        promote=True,
+        candidate_fn=lambda inp: {"status": "ok", "exit_code": 0},
+    )
+    assert report.auto_promoted_count == 0
+    for portal in report.portals:
+        assert portal["verification"]["auto_promoted"] is False
+        assert portal["verification"]["total_vectors"] == 0
+
+
+def test_r3_p1_2_transient_judge_timeout_allows_retry_and_skips_after_promote(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fractalpus.evolution.gepa_dgm_daemon import EvolutionDaemonConfig, run_evolution_daemon
+
+    ops_dir = tmp_path / ".ops"
+    state_dir = ops_dir / "evolution_daemon"
+    ledger_path = ops_dir / "evolution_daemon_ledger.jsonl"
+    after_text = "guidance: defer on judge timeout then retry and promote\n"
+    prop = _make_stub_proposal(proposal_id="prop-judge-retry", after_text=after_text)
+
+    monkeypatch.setattr(gepa_evolve_loop, "propose_reflective_mutation", lambda *a, **kw: prop)
+
+    base_receipt = _make_frontier_receipt(0.60, latency=100.0, cost=0.05)
+    fav_receipt = _make_frontier_receipt(0.95, latency=50.0, cost=0.01)
+
+    judge_calls = {"count": 0}
+
+    def _flaky_judge(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        judge_calls["count"] += 1
+        if judge_calls["count"] == 1:
+            return {"verdict": "CANNOT_TELL", "reason": "timeout"}
+        return {"verdict": "PASS"}
+
+    cfg = EvolutionDaemonConfig(
+        repo_root=tmp_path,
+        ops_dir=ops_dir,
+        state_dir=state_dir,
+        ledger_path=ledger_path,
+        generations=1,
+        e_value_threshold=1.0,
+        dry_run=True,
+        no_jev=True,
+        evaluator=lambda *a, **kw: fav_receipt,
+        baseline_receipt=base_receipt,
+        rails_checker=lambda: {"ok": True, "passed": 5, "total": 5, "details": {}},
+        jev_judge=_flaky_judge,
+        target_path="pcp/roles/builder.md",
+        candidate_after_texts=(after_text,),
+        candidate_paired_samples=(
+            tuple({"baseline_score": 0.6, "candidate_score": 0.95} for _ in range(12)),
+        ),
+    )
+
+    run1 = run_evolution_daemon(cfg)
+    assert run1.deferred_count == 1
+    assert run1.promoted_count == 0
+    assert run1.receipts[0].verdict == "DEFER"
+    assert judge_calls["count"] == 1
+
+    run2 = run_evolution_daemon(cfg)
+    assert run2.promoted_count == 1
+    assert run2.deferred_count == 0
+    assert run2.receipts[0].verdict == "PROMOTE"
+    assert judge_calls["count"] == 2
+
+    run3 = run_evolution_daemon(cfg)
+    assert run3.promoted_count == 0
+    assert run3.deferred_count == 1
+    assert run3.receipts[0].verdict == "DEFER"
+    assert run3.receipts[0].reason == "archive_duplicate_skip"
+    assert judge_calls["count"] == 2
+
+
+def test_r3_p1_3_concurrent_insertion_preserves_auto_revert_critical_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fractalpus.rsi._io import read_jsonl_safe
+
+    work_dir = tmp_path / "gepa_race_auto_revert"
+    after_text = "guidance: regressive patch racing with concurrent insert\n"
+    prop = _make_stub_proposal(proposal_id="prop-revert-race", after_text=after_text)
+    monkeypatch.setattr(gepa_evolve_loop, "propose_reflective_mutation", lambda *a, **kw: prop)
+
+    base_receipt = _make_frontier_receipt(0.90, latency=60.0, cost=0.01)
+    bad_receipt = _make_frontier_receipt(0.10, latency=200.0, cost=0.20)
+
+    real_eval = gepa_evolve_loop.evaluate_candidate_on_holdout
+
+    def _eval_with_race(*args: Any, **kwargs: Any) -> Any:
+        receipt = real_eval(*args, **kwargs)
+        archive = ParetoArchive(work_dir)
+        metrics = gepa_evolve_loop.receipt_to_pareto_metrics(receipt, char_budget_delta=len(after_text))
+        archive.add_node(
+            candidate_id="prop-rival-insert",
+            parent_id=None,
+            artifact_kind=prop.artifact_kind,
+            target_path=prop.target_path,
+            patch_sha256=prop.patch_sha256,
+            metrics=metrics,
+            status="archived_frontier",
+            jev_call_id=None,
+            rationale="concurrent rival inserted before auto_revert",
+            generation=0,
+            metadata={"eval_provenance": "real"},
+        )
+        return receipt
+
+    monkeypatch.setattr(gepa_evolve_loop, "evaluate_candidate_on_holdout", _eval_with_race)
+
+    report = run_gepa_evolve_loop(
+        GepaEvolveConfig(
+            work_dir=work_dir,
+            repo_root=tmp_path,
+            generations=1,
+            no_jev=True,
+            dry_run=True,
+            evaluator=lambda *a, **kw: bad_receipt,
+            baseline_receipt=base_receipt,
+            target_path="pcp/roles/builder.md",
+            candidate_after_texts=(after_text,),
+        )
+    )
+    assert report.auto_reverted_count == 1
+    assert report.outcomes[0].verdict == "AUTO_REVERT"
+    assert report.outcomes[0].evaluated is True
+
+    neg_entries = read_jsonl_safe(work_dir / "negative_ledger.jsonl")
+    assert any(
+        e.get("patch_sha256") == prop.patch_sha256 and e.get("verdict") == "AUTO_REVERT"
+        for e in neg_entries
+    )
+
+
+def test_r3_p1_4_immutable_rail_block_persists_to_negative_ledger_not_archive_dup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fractalpus.evolution.gepa_dgm_daemon import EvolutionDaemonConfig, run_evolution_daemon
+    from fractalpus.rsi._io import read_jsonl_safe
+
+    ops_dir = tmp_path / ".ops"
+    state_dir = ops_dir / "evolution_daemon"
+    ledger_path = ops_dir / "evolution_daemon_ledger.jsonl"
+    blocked_text = "guidance: forbidden rail mutation\n"
+    blocked_sha = sha256_bytes(blocked_text.encode("utf-8"))
+    blocked_prop = MutationProposalRecord(
+        proposal_id="prop-rail-block",
+        artifact_kind="prompt_cell",
+        target_path="pcp/roles/builder.md",
+        parent_id=None,
+        before_text="",
+        after_text=blocked_text,
+        patch_sha256=blocked_sha,
+        char_budget_delta=len(blocked_text),
+        rationale="blocked by immutable rail",
+        reflection=JevReflectionResult(
+            evidence_class="offline_dry_run",
+            call_id=None,
+            model=None,
+            status="skipped",
+            input_tokens=0,
+            output_tokens=0,
+            est_cost_usd=0.0,
+            latency_ms=0.0,
+            rationale="offline",
+            recommended_axis="holdout_pass_rate",
+            recommended_action="keep",
+            fallback_reason="no_jev",
+        ),
+        firewall=FirewallCheckResult(
+            allowed=False,
+            target_path="pcp/roles/builder.md",
+            patch_sha256=blocked_sha,
+            rail_blocked=True,
+            privacy_blocked=False,
+            eval_harness_blocked=False,
+            anti_theater_blocked=False,
+            char_budget_exceeded=False,
+            duplicate_rejected=False,
+            violations=("immutable_rail:safety_core",),
+        ),
+        created_utc="2026-06-01T12:00:00Z",
+    )
+
+    monkeypatch.setattr(gepa_evolve_loop, "propose_reflective_mutation", lambda *a, **kw: blocked_prop)
+
+    cfg = EvolutionDaemonConfig(
+        repo_root=tmp_path,
+        ops_dir=ops_dir,
+        state_dir=state_dir,
+        ledger_path=ledger_path,
+        generations=1,
+        e_value_threshold=1.0,
+        dry_run=True,
+        no_jev=True,
+        rails_checker=lambda: {"ok": True, "passed": 5, "total": 5, "details": {}},
+        target_path="pcp/roles/builder.md",
+        candidate_after_texts=(blocked_text,),
+    )
+    report = run_evolution_daemon(cfg)
+    assert report.rejected_count == 1
+    assert report.receipts[0].verdict == "REJECT"
+
+    neg_entries = read_jsonl_safe(state_dir / "negative_ledger.jsonl")
+    assert any(
+        e.get("patch_sha256") == blocked_sha
+        and e.get("violation_type") == "immutable_rail_violation"
+        for e in neg_entries
+    )
+
+    # Confirm ARCHIVE_DUPLICATE_SKIP remains absent from negative ledger.
+    dup_text = "guidance: allowed archive dup check\n"
+    dup_prop = _make_stub_proposal(proposal_id="prop-dup-neutral", after_text=dup_text)
+    monkeypatch.setattr(gepa_evolve_loop, "propose_reflective_mutation", lambda *a, **kw: dup_prop)
+    dup_cfg = EvolutionDaemonConfig(
+        repo_root=tmp_path,
+        ops_dir=ops_dir,
+        state_dir=state_dir,
+        ledger_path=ledger_path,
+        generations=1,
+        e_value_threshold=1.0,
+        dry_run=True,
+        no_jev=True,
+        evaluator=lambda *a, **kw: _make_frontier_receipt(0.95, latency=50.0, cost=0.01),
+        baseline_receipt=_make_frontier_receipt(0.60, latency=100.0, cost=0.05),
+        rails_checker=lambda: {"ok": True, "passed": 5, "total": 5, "details": {}},
+        target_path="pcp/roles/builder.md",
+        candidate_after_texts=(dup_text,),
+        candidate_paired_samples=(
+            tuple({"baseline_score": 0.6, "candidate_score": 0.95} for _ in range(12)),
+        ),
+    )
+    run_evolution_daemon(dup_cfg)
+    dup_run2 = run_evolution_daemon(dup_cfg)
+    assert dup_run2.receipts[0].reason == "archive_duplicate_skip"
+
+    neg_after = read_jsonl_safe(state_dir / "negative_ledger.jsonl")
+    assert all(e.get("patch_sha256") != dup_prop.patch_sha256 for e in neg_after)
+
+
+def test_r3_p1_5_unwrapped_hosted_answers_normalizes_ordinal_score() -> None:
+    from fractalpus.smartscripts.taste_sauce_crystallizer import partition_step_to_rung
+
+    unwrapped_hosted = {
+        "answers": {
+            "rung_choice": RUNG_0_BLOOD_DETERMINISTIC,
+            "determinism_score": 1,
+            "safety_veto": {"noul": 0.05},
+        }
+    }
+    assignment = partition_step_to_rung(
+        {"tool_name": "run_command", "command_skeleton": "echo unwrapped"},
+        ask_pack_fn=lambda *a, **kw: unwrapped_hosted,
+    )
+    assert assignment.confidence == pytest.approx(0.25)
+    assert assignment.gate_decision == "hold"
+    assert assignment.gate_decision != "act"
+
+
+@pytest.mark.parametrize(
+    "bad_veto",
+    [
+        -1,
+        {"value": -1},
+        float("nan"),
+    ],
+)
+def test_r3_p1_6_invalid_safety_veto_fails_closed_to_escalate(bad_veto: Any) -> None:
+    from fractalpus.smartscripts.taste_sauce_crystallizer import partition_step_to_rung
+
+    payload = {
+        "answers": {
+            "rung_choice": {"choice": RUNG_0_BLOOD_DETERMINISTIC},
+            "determinism_score": {"score": 4},
+            "safety_veto": bad_veto,
+        }
+    }
+    assignment = partition_step_to_rung(
+        {"tool_name": "run_command", "command_skeleton": "echo veto"},
+        ask_pack_fn=lambda *a, **kw: {"answer": payload},
+    )
+    assert assignment.gate_decision == "escalate"
+    assert assignment.gate_decision != "act"
+
+
+def test_r3_p1_7_canonical_symptom_pattern_compiles_to_ast_rule(tmp_path: Path) -> None:
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    graveyard = tmp_path / ".ops" / "graveyard.jsonl"
+    graveyard.parent.mkdir(parents=True, exist_ok=True)
+    graveyard.write_text(
+        json.dumps(
+            {
+                "scar_id": "scar-symptom-pattern-bare-except",
+                "antibody_state": "active",
+                "trust_tier": "receipt_verified",
+                "receipt_verified": True,
+                "falsifying_receipt_sha256": "e" * 64,
+                "symptom_pattern": "Avoid bare except:",
+                "created_at": "2026-05-01T00:00:00Z",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    compiled = compile_graveyard_scars(graveyard, now=now)
+    by_id = {r.rule_id: r for r in compiled.active_rules}
+    assert "scar-symptom-pattern-bare-except" in by_id
+    rule = by_id["scar-symptom-pattern-bare-except"]
+    assert rule.kind == "ast"
+    assert rule.ast_predicate == "bare_except"
+
+
+@pytest.mark.parametrize(
+    "prohibition",
+    [
+        "Avoid from xml.dom.minidom import parse",
+        "Avoid import xml.dom.minidom",
+    ],
+)
+def test_r3_p1_8_qualified_dotted_import_prohibition_preserved(
+    tmp_path: Path, prohibition: str
+) -> None:
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    graveyard = tmp_path / ".ops" / "graveyard.jsonl"
+    graveyard.parent.mkdir(parents=True, exist_ok=True)
+    graveyard.write_text(
+        json.dumps(
+            {
+                "scar_id": "scar-dotted-import",
+                "antibody_state": "active",
+                "trust_tier": "receipt_verified",
+                "receipt_verified": True,
+                "falsifying_receipt_sha256": "f" * 64,
+                "reason": prohibition,
+                "created_at": "2026-05-01T00:00:00Z",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    compiled = compile_graveyard_scars(graveyard, now=now)
+    by_id = {r.rule_id: r for r in compiled.active_rules}
+    assert "scar-dotted-import" in by_id
+    assert by_id["scar-dotted-import"].ast_predicate == "import:xml.dom.minidom"
+
+    bad_py = tmp_path / "uses_minidom.py"
+    bad_py.write_text("from xml.dom.minidom import parse\n", encoding="utf-8")
+    good_py = tmp_path / "uses_etree.py"
+    good_py.write_text("import xml.etree.ElementTree as ET\n", encoding="utf-8")
+
+    eval_res = evaluate_antibodies(
+        [bad_py, good_py], compiled.active_rules, repo_root=tmp_path, now=now
+    )
+    hit_files = [f["file_path"] for f in eval_res["findings"]]
+    assert hit_files == ["uses_minidom.py"]
+
+

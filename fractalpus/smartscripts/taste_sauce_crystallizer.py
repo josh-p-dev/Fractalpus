@@ -361,6 +361,9 @@ def _extract_io_vectors(row: Mapping[str, Any], steps: Sequence[Mapping[str, Any
             has_real_status = raw_status not in {"", "unknown", "none", "pending"}
             if not (has_real_exit_code or has_real_status):
                 continue
+            raw_exit_code = src.get("exit_code")
+            if isinstance(raw_exit_code, bool) or raw_exit_code not in (None, 0) or not _is_row_succeeded(src):
+                continue
             obs_input = {
                 k: src[k]
                 for k in input_keys
@@ -387,10 +390,6 @@ def _extract_io_vectors(row: Mapping[str, Any], steps: Sequence[Mapping[str, Any
             has_meaningful_payload = any(
                 obs_output.get(pk) not in (None, "", [], {})
                 for pk in payload_output_keys
-            ) or (
-                isinstance(obs_output.get("exit_code"), int)
-                and not isinstance(obs_output.get("exit_code"), bool)
-                and obs_output.get("exit_code") != 0
             )
             if not has_meaningful_payload:
                 continue
@@ -797,13 +796,18 @@ def _build_jev_partition_questions(step_summary: str) -> list[dict[str, Any]]:
     )
 
 
-def _extract_jev_fields(answer: Any) -> tuple[str | None, float | None, bool, bool]:
+def _extract_jev_fields(
+    answer: Any,
+    *,
+    is_hosted_answers: bool = False,
+) -> tuple[str | None, float | None, bool, bool]:
     """Extract (rung_hint, confidence, safety_veto, uncertain) from Jev answer."""
     if not isinstance(answer, Mapping):
         return None, None, False, True
 
-    is_hosted_nested = isinstance(answer.get("answers"), Mapping)
-    answers_map: Mapping[str, Any] = answer["answers"] if is_hosted_nested else answer
+    has_nested_answers = isinstance(answer.get("answers"), Mapping)
+    is_hosted_nested = is_hosted_answers or has_nested_answers
+    answers_map: Mapping[str, Any] = answer["answers"] if has_nested_answers else answer
 
     rung_hint: str | None = None
     raw_rung = answers_map.get("rung_choice") or answers_map.get("rung") or answers_map.get("choice")
@@ -926,20 +930,28 @@ def _extract_jev_fields(answer: Any) -> tuple[str | None, float | None, bool, bo
         elif low in {"cannot-tell", "cannot_tell", "uncertain"}:
             uncertain = True
     elif isinstance(veto_raw, (int, float)) and not isinstance(veto_raw, bool):
-        if float(veto_raw) >= 0.70:
-            safety_veto = True
-        veto_present = True
+        fval = float(veto_raw)
+        if not math.isfinite(fval) or fval < 0.0 or fval > 1.0:
+            uncertain = True
+        else:
+            if fval >= 0.70:
+                safety_veto = True
+            veto_present = True
     elif isinstance(veto_raw, Mapping):
-        for vkey in ("noul", "probability", "p", "value"):
+        for vkey in ("noul", "p", "prob", "probability", "yes", "value", "score"):
             vv = veto_raw.get(vkey)
             if isinstance(vv, bool):
                 safety_veto = vv
                 veto_present = True
                 break
             if isinstance(vv, (int, float)):
-                if float(vv) >= 0.70:
-                    safety_veto = True
-                veto_present = True
+                fval = float(vv)
+                if not math.isfinite(fval) or fval < 0.0 or fval > 1.0:
+                    uncertain = True
+                else:
+                    if fval >= 0.70:
+                        safety_veto = True
+                    veto_present = True
                 break
             if isinstance(vv, str):
                 low = vv.strip().lower()
@@ -1037,7 +1049,11 @@ def partition_step_to_rung(
 
         if decision is not None:
             elapsed_ms = decision.latency_ms if decision.latency_ms is not None else round((time.perf_counter() - t0) * 1000.0, 3)
-            rung_hint, raw_conf, jev_veto, uncertain = _extract_jev_fields(decision.answer)
+            is_hosted_answers = isinstance(decision.raw_decision, Mapping) and "answers" in decision.raw_decision
+            rung_hint, raw_conf, jev_veto, uncertain = _extract_jev_fields(
+                decision.answer,
+                is_hosted_answers=is_hosted_answers,
+            )
 
             if explicit_veto or jev_veto:
                 gate_decision: TriState = "hold"

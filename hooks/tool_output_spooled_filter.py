@@ -462,7 +462,7 @@ def _load_raw_jev_overlay(
         raw_budget = jev_raw.get("budget")
         if isinstance(raw_budget, Mapping):
             for bk, bv in raw_budget.items():
-                if isinstance(bk, str) and bk.strip():
+                if isinstance(bk, str) and bk.strip() and bv is not None:
                     merged_budget[bk.strip()] = bv
     if merged_hooks:
         merged["live_hooks"] = merged_hooks
@@ -485,6 +485,34 @@ def _coerce_positive_int(raw: Any, default: int, ceiling: int) -> int:
     if val < 1:
         return 1
     return min(ceiling, val)
+
+
+def _coerce_nonneg_int(raw: Any, default: int, ceiling: int) -> int:
+    if isinstance(raw, bool):
+        return default
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str) and raw.strip().isdigit():
+        val = int(raw.strip())
+    else:
+        return default
+    if val < 0:
+        return 0
+    return min(ceiling, val)
+
+
+def _coerce_float_range(raw: Any, default: float, lo: float, hi: float) -> float:
+    import math as _math
+
+    if isinstance(raw, bool) or raw is None:
+        return min(hi, max(lo, default))
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return min(hi, max(lo, default))
+    if not _math.isfinite(val):
+        return min(hi, max(lo, default))
+    return min(hi, max(lo, val))
 
 
 def _default_jev_model_slug() -> str:
@@ -640,9 +668,11 @@ def _resolve_live_filter_settings(
         DEFAULT_JEV_BUDGET_INPUT_BYTES,
         MAX_JEV_BUDGET_INPUT_BYTES,
     )
-    timeout_s = min(
+    timeout_s = _coerce_float_range(
+        budget_cfg.get("timeout_s"),
         MAX_JEV_BUDGET_TIMEOUT_S,
-        max(0.1, float(budget_cfg.get("timeout_s", MAX_JEV_BUDGET_TIMEOUT_S))),
+        0.1,
+        MAX_JEV_BUDGET_TIMEOUT_S,
     )
     model = str(jev_cfg.get("model") or budget_cfg.get("model") or _default_jev_model_slug())
 
@@ -660,13 +690,13 @@ def _resolve_live_filter_settings(
             if "max_input_bytes" in params:
                 kwargs["max_input_bytes"] = max_input_bytes
             elif "max_tokens" in params:
-                kwargs["max_tokens"] = min(64000, max_input_bytes)
+                kwargs["max_tokens"] = max(1, (max_input_bytes + 3) // 4)
             if "timeout_s" in params:
                 kwargs["timeout_s"] = timeout_s
             elif "max_seconds" in params:
                 kwargs["max_seconds"] = timeout_s
             if "max_retries" in params and "max_retries" in budget_cfg:
-                kwargs["max_retries"] = int(budget_cfg["max_retries"])
+                kwargs["max_retries"] = _coerce_nonneg_int(budget_cfg["max_retries"], 1, 10)
             if "verify_order" in params and "verify_order" in budget_cfg:
                 kwargs["verify_order"] = bool(budget_cfg["verify_order"])
             budget = budget_cls(**kwargs)
@@ -837,11 +867,20 @@ def classify_keep_filter(
     if caller_scope is not None and "caller_scope" in search_params:
         search_kwargs["caller_scope"] = caller_scope
 
+    search_text = raw_text
+    input_truncated_by_budget = False
+    raw_max_bytes = getattr(budget, "max_input_bytes", None) if budget is not None else None
+    if isinstance(raw_max_bytes, int) and not isinstance(raw_max_bytes, bool) and raw_max_bytes > 0:
+        encoded_raw = raw_text.encode("utf-8", errors="replace")
+        if len(encoded_raw) > raw_max_bytes:
+            search_text = encoded_raw[:raw_max_bytes].decode("utf-8", errors="ignore")
+            input_truncated_by_budget = True
+
     box: dict[str, Any] = {}
 
     def _run_search() -> None:
         try:
-            box["result"] = search_fn(raw_text, query, **search_kwargs)
+            box["result"] = search_fn(search_text, query, **search_kwargs)
         except Exception as exc:
             box["exc"] = exc
 
@@ -863,6 +902,10 @@ def classify_keep_filter(
     fallback_reason = getattr(search_res, "fallback_reason", None)
     status = getattr(search_res, "status", None)
     coverage, failure_reasons = _extract_search_coverage(search_res)
+    if input_truncated_by_budget:
+        coverage["partial_coverage"] = True
+        if "input_truncated_to_max_input_bytes" not in failure_reasons:
+            failure_reasons.append("input_truncated_to_max_input_bytes")
     tiles_succeeded = coverage["tiles_succeeded"]
     tiles_failed = coverage["tiles_failed"]
     partial_coverage = coverage["partial_coverage"]

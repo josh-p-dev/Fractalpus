@@ -297,7 +297,7 @@ def _read_grounding_bytes(repo_root: Path, rel_posix: str, resolved: Path, base_
     if base_sha:
         try:
             proc = subprocess.run(
-                ["git", "-C", str(repo_root), "show", f"{base_sha}:{rel_posix}"],
+                ["git", "-C", str(repo_root), "show", f"{base_sha}:./{rel_posix}"],
                 capture_output=True,
                 check=False,
                 timeout=10,
@@ -334,8 +334,8 @@ def _collect_owned_glob_grounding(
         return []
 
     pinned_sha: str | None = None
-    if base_sha and base_sha.strip():
-        if not _has_git_commit(root, base_sha):
+    if base_sha is not None:
+        if not base_sha.strip() or not _has_git_commit(root, base_sha):
             return []
         pinned_sha = base_sha.strip()
 

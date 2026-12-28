@@ -306,7 +306,7 @@ class _FingerprintIndex:
         for fp in fingerprints:
             if fp.task_id:
                 pattern = re.compile(
-                    rf"(?<![A-Za-z0-9]){re.escape(fp.task_id)}(?![A-Za-z0-9])",
+                    rf"(?<![A-Za-z0-9_-]){re.escape(fp.task_id)}(?![A-Za-z0-9_-])",
                     re.IGNORECASE,
                 )
                 self.task_id_patterns.append((pattern, fp))
@@ -695,10 +695,20 @@ def discover_rsi_artifact_paths(
         if causal_memory.is_file():
             candidates.append((causal_memory, "causal_memory"))
 
+        causal_graveyard = ops_dir / "causal_graveyard.json"
+        if causal_graveyard.is_file():
+            candidates.append((causal_graveyard, "graveyard"))
+
         for pattern in ("scars*.json*", "causal_scars*.json*"):
             for path in sorted(ops_dir.glob(pattern)):
                 if path.is_file():
                     candidates.append((path, "scars"))
+
+        smartscripts_dir = ops_dir / "smartscripts"
+        if smartscripts_dir.is_dir():
+            for path in sorted(smartscripts_dir.glob("*.json")):
+                if path.is_file():
+                    candidates.append((path, "smartscript"))
 
         # Only recurse into subdirectories for the local .ops dir; inherited
         # worktree .ops dirs only share top-level graveyard/scar/causal stores.

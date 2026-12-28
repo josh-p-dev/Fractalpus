@@ -133,6 +133,18 @@ _ALLOWED_STDLIB_IMPORTS: frozenset[str] = frozenset(
 
 
 @dataclass(frozen=True)
+class PublicClusterView:
+    """Sanitized public task view passed to live executors (no answer key or oracle cases)."""
+
+    cluster_id: str
+    pillar: str
+    entry_point: str
+    task_prompt: str
+    raw_tablet: str = ""
+    causal_scars: tuple[Any, ...] = ()
+
+
+@dataclass(frozen=True)
 class MatchedBudgetSpec:
     """Matched compute/model budget applied uniformly across all five arms."""
 
@@ -468,6 +480,7 @@ _SAFE_BUILTINS = {
     "KeyError": KeyError,
     "IndexError": IndexError,
     "ZeroDivisionError": ZeroDivisionError,
+    "UnicodeDecodeError": UnicodeDecodeError,
 }
 
 def _decode(value):
@@ -511,7 +524,13 @@ def _main():
                 list(a) if isinstance(a, list) else (dict(a) if isinstance(a, dict) else (set(a) if isinstance(a, set) else a))
                 for a in args
             ]
+            orig_args = [
+                list(a) if isinstance(a, list) else (dict(a) if isinstance(a, dict) else (set(a) if isinstance(a, set) else a))
+                for a in args
+            ]
             actual = fn(*safe_args)
+            if safe_args != orig_args:
+                continue
             if actual == expected and type(actual) is type(expected):
                 passed_cases += 1
             elif actual == expected and not isinstance(actual, bool) and not isinstance(expected, bool):
@@ -946,14 +965,14 @@ def run_24cluster_5arm_crucible(
         "receipt_sha256": preflight_report.receipt_sha256,
     }
 
-    # Single-use holdout_v2 atomic burn lock in live mode.
+    # Single-use holdout_v2 atomic burn lock in live mode (shared filename with live_llm_368_v2_runner).
     if mode == "live":
         eff_burn_dir = (
             Path(burn_dir)
             if burn_dir is not None
             else (eff_repo_root / ".ops" / "crucible_gen4")
         )
-        burn_lock_path = eff_burn_dir / f"holdout_24cluster_{verified_seal[:16]}.burn.lock"
+        burn_lock_path = eff_burn_dir / f".holdout_v2_burned.{verified_seal[:16]}.lock"
         _acquire_24cluster_burn_lock(burn_lock_path, holdout_seal=verified_seal)
 
     outcomes_by_cluster: list[dict[str, ArmRunOutcome]] = []
@@ -969,8 +988,21 @@ def run_24cluster_5arm_crucible(
         witness_to_arm: dict[str, str] = {}
         submissions: list[BlindWitnessSubmission] = []
 
+        executor_cluster: Any = (
+            PublicClusterView(
+                cluster_id=cluster.cluster_id,
+                pillar=cluster.pillar,
+                entry_point=cluster.entry_point,
+                task_prompt=cluster.task_prompt,
+                raw_tablet=getattr(cluster, "raw_tablet", ""),
+                causal_scars=tuple(getattr(cluster, "causal_scars", ()) or ()),
+            )
+            if mode == "live"
+            else cluster
+        )
+
         for arm_name in CANONICAL_FIVE_ARMS:
-            raw_res = eff_executor(cluster, arm_name, eff_budget)
+            raw_res = eff_executor(executor_cluster, arm_name, eff_budget)
             if isinstance(raw_res, Mapping):
                 arm_prov = raw_res.get("provenance")
                 if arm_prov != PROVENANCE_LIVE:

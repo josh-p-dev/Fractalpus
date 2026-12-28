@@ -572,9 +572,11 @@ def test_live_mode_rejects_offline_executor_and_replay_burn_lock(tmp_path: Path)
         )
 
     def _live_exec(cluster, arm_name, spec):
+        assert not hasattr(cluster, "canonical_solution")
+        assert not hasattr(cluster, "oracle_cases")
         return {
             "model_id": spec.model_id,
-            "output_text": cluster.naive_solution,
+            "output_text": f"def {cluster.entry_point}(*args):\n    return None\n",
             "tokens_used": 10,
             "wall_clock_s": 0.01,
             "provenance": PROVENANCE_LIVE,

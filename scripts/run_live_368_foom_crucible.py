@@ -1434,17 +1434,18 @@ def _make_gen4_live_arm_executor(
 
             best_ok, best_rank, feedback = _verify_candidate(output_text)
             remaining_tokens = int(budget_spec.token_budget_per_cluster) - total_tokens
-            if not best_ok and remaining_tokens > 0:
-                repair_prompt = (
-                    f"{prompt}\n\n"
-                    f"Previous candidate failed verification ({feedback}).\n"
-                    f"Previous code:\n```python\n{output_text}\n```\n"
-                    f"Fix all issues and return a complete, working `{entry_point}` implementation."
-                )
+            repair_prompt = (
+                f"{prompt}\n\n"
+                f"Previous candidate failed verification ({feedback}).\n"
+                f"Previous code:\n```python\n{output_text}\n```\n"
+                f"Fix all issues and return a complete, working `{entry_point}` implementation."
+            )
+            est_repair_prompt_tokens = max(64, len(repair_prompt) // 4)
+            if not best_ok and remaining_tokens > est_repair_prompt_tokens + 16:
                 resp_fix = call_llm(
                     repair_prompt,
                     model=budget_spec.model_id,
-                    max_tokens=min(2048, remaining_tokens),
+                    max_tokens=min(2048, remaining_tokens - est_repair_prompt_tokens),
                 )
                 total_tokens += int(getattr(resp_fix, "total_tokens", 0) or 0)
                 observed_models.append(str(getattr(resp_fix, "model", "") or "").strip())
@@ -1457,14 +1458,15 @@ def _make_gen4_live_arm_executor(
                     output_text = cand_fix
         elif arm_name == "arm_e_matched_best_of_n":
             best_ok, best_rank = _score_candidate_ast(output_text, entry_point)
+            est_prompt_tokens = max(64, len(prompt) // 4)
             for _attempt in range(1, eff_best_of_n):
                 remaining_tokens = int(budget_spec.token_budget_per_cluster) - total_tokens
-                if remaining_tokens <= 0:
+                if remaining_tokens <= est_prompt_tokens + 16:
                     break
                 resp_n = call_llm(
                     prompt,
                     model=budget_spec.model_id,
-                    max_tokens=min(2048, remaining_tokens),
+                    max_tokens=min(2048, remaining_tokens - est_prompt_tokens),
                 )
                 total_tokens += int(getattr(resp_n, "total_tokens", 0) or 0)
                 observed_models.append(str(getattr(resp_n, "model", "") or "").strip())

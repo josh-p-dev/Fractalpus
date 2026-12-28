@@ -853,6 +853,8 @@ def rebind_logical_role(
     new_cid: str,
     *,
     old_cid: str | None = None,
+    slot: str | None = None,
+    parent_cid: str | None = None,
     ops_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Atomically rebind `role_key` to `new_cid`, migrating undrained envelopes and logging rotation."""
@@ -862,6 +864,17 @@ def rebind_logical_role(
         raise ValueError("role_key must be non-empty")
     if not clean_new_cid:
         raise ValueError("new_cid must be non-empty")
+
+    clean_slot = (
+        redact_secret_text(str(slot).strip(), max_len=240)
+        if slot is not None and str(slot).strip()
+        else None
+    )
+    clean_parent_cid = (
+        redact_secret_text(str(parent_cid).strip(), max_len=240)
+        if parent_cid is not None and str(parent_cid).strip()
+        else None
+    )
 
     dir_path = _directory_path(ops_dir)
     prior_cid = ""
@@ -881,6 +894,10 @@ def rebind_logical_role(
                     previous_cids.append(c)
             entry["role_key"] = clean_key
             entry["conversation_id"] = clean_new_cid
+            if clean_slot is not None:
+                entry["slot"] = clean_slot
+            if clean_parent_cid is not None:
+                entry["parent_cid"] = clean_parent_cid
             entry["previous_cids"] = previous_cids
             entry["rebound_at_utc"] = now
             entry["updated_at_utc"] = now
@@ -894,10 +911,10 @@ def rebind_logical_role(
             entry = {
                 "role_key": clean_key,
                 "conversation_id": clean_new_cid,
-                "slot": "",
+                "slot": clean_slot or "",
                 "role": "",
                 "level": "",
-                "parent_cid": "",
+                "parent_cid": clean_parent_cid or "",
                 "owned_globs": [],
                 "topics": [],
                 "previous_cids": previous_cids,
@@ -1026,6 +1043,8 @@ def rebind_logical_role(
             "role_key": clean_key,
             "old_cid": prior_cid,
             "new_cid": clean_new_cid,
+            "slot": str(entry.get("slot") or ""),
+            "parent_cid": str(entry.get("parent_cid") or ""),
             "previous_cids": list(previous_cids),
             "rebound_at_utc": now,
             "migrated_count": migrated_count,

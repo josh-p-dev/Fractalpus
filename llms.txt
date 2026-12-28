@@ -141,6 +141,10 @@ Unified Living CLI: `fractalpus --help` groups commands into 15 domain verbs (pa
 - `fractalpus release-train` (`plan|run|status`) — autonomous release-train orchestration and parity verification.
 - `fractalpus reopen-ideas` (`scan|list|reopen`) — scan and reopen deferred ideas when preconditions become satisfied.
 - `fractalpus truth-check` (`run|verify`) — fail-closed repository truth-check and claim receipt verifier.
+- `fractalpus belief-dag` (`supersede|resolve|lineage|status`) — append-only Reason+Expiry belief supersession DAG & lineage store.
+- `fractalpus contradiction-scan` (`run|status`) — detect semantic contradictions between candidate invariants and active beliefs/policies.
+- `fractalpus fault-taxonomy` (`classify|verify-receipt|taxonomy`) — 4-way contested-failure fault taxonomy classifier with blind-witness isolation.
+- `fractalpus shatter` (`partition|dispatch|status|handoff|mcp`) — optional override CLI for AST-disjoint wave shattering.
 
 ## 29 Bundled Skills (`skills/*/SKILL.md`)
 

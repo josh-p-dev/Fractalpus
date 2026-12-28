@@ -492,6 +492,9 @@ def gh_list_open_issues(
     runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch open issues via ``gh issue list`` (argv list, zero shell=True)."""
+    clean_repo = repo.strip() if isinstance(repo, str) else ""
+    if not clean_repo:
+        return []
     argv = [
         "gh",
         "issue",
@@ -502,9 +505,9 @@ def gh_list_open_issues(
         str(max(1, int(limit))),
         "--json",
         "number,title,body,url,labels",
+        "--repo",
+        clean_repo,
     ]
-    if repo:
-        argv.extend(["--repo", repo])
     exec_fn = runner or _default_subprocess_runner
     proc = exec_fn(argv)
     if proc.returncode != 0:
@@ -545,8 +548,9 @@ def gh_create_issue(
         "--body",
         scrubbed.body,
     ]
-    if repo:
-        argv.extend(["--repo", repo])
+    clean_repo = repo.strip() if isinstance(repo, str) else ""
+    if clean_repo:
+        argv.extend(["--repo", clean_repo])
     for lbl in clean_labels:
         argv.extend(["--label", lbl])
 
@@ -558,6 +562,18 @@ def gh_create_issue(
             "title": scrubbed.title,
             "body": scrubbed.body,
             "labels": clean_labels,
+            "redactions": list(scrubbed.redactions),
+        }
+
+    if not clean_repo:
+        return {
+            "ok": False,
+            "dry_run": False,
+            "returncode": 2,
+            "url": "",
+            "number": None,
+            "stderr": "target GitHub repository is required for non-dry-run issue creation (pass repo='owner/name')",
+            "error": "repo_resolution_failed",
             "redactions": list(scrubbed.redactions),
         }
 
@@ -615,12 +631,22 @@ def gh_link_sub_issue(
         }
 
     if runner is not None:
+        clean_repo = repo.strip() if isinstance(repo, str) else ""
+        if not clean_repo:
+            return {
+                "ok": False,
+                "dry_run": False,
+                "method": "native_addSubIssue",
+                "epic_number": epic_number,
+                "child_number": child_number,
+                "returncode": 2,
+                "stdout": "",
+                "stderr": "target GitHub repository is required for non-dry-run sub-issue link (pass repo='owner/name')",
+                "error": "repo_resolution_failed",
+            }
         # Resolve parent & child GraphQL node IDs and invoke addSubIssue through runner.
-        view_parent = ["gh", "issue", "view", str(epic_number), "--json", "id"]
-        view_child = ["gh", "issue", "view", str(child_number), "--json", "id"]
-        if repo:
-            view_parent.extend(["--repo", repo])
-            view_child.extend(["--repo", repo])
+        view_parent = ["gh", "issue", "view", str(epic_number), "--json", "id", "--repo", clean_repo]
+        view_child = ["gh", "issue", "view", str(child_number), "--json", "id", "--repo", clean_repo]
         p_parent = runner(view_parent)
         if p_parent.returncode != 0:
             return {
@@ -1151,7 +1177,7 @@ def _deterministic_fallback_plan(clean_intent: str) -> MegaEpicPlanV1:
             "- [ ] Implementation matches specification with deterministic tests.\n"
             "- [ ] Lint and hygiene checks pass.\n"
         ),
-        labels=("type:feature", "priority:P1", "level:L2", "status:ready", "gear:S0"),
+        labels=("type:feature", "priority:P1", "level:L2", "status:ready"),
         priority="p1",
         disjoint_files=(),
         gear_tag="S0",
@@ -1217,7 +1243,7 @@ def plan_mega_epic(
         f"Allowed labels ONLY: {sorted(SAFE_LABEL_ALLOWLIST)}."
     )
     existing_summary = [
-        {"number": i.get("number"), "title": i.get("title")}
+        {"number": i.get("number"), "title": _scrub_text(str(i.get("title") or ""))[0]}
         for i in list(existing_issues)[:15]
     ]
     user_prompt = json.dumps(

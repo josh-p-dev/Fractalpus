@@ -199,6 +199,24 @@ _SUCCESS_STATUSES: frozenset[str] = frozenset(
 _FAILURE_STATUSES: frozenset[str] = frozenset(
     {"fail", "failed", "error", "errored", "aborted", "cancelled", "timeout", "crash"}
 )
+_NON_SUCCESS_STATUSES: frozenset[str] = frozenset(
+    {
+        "running",
+        "in_progress",
+        "pending",
+        "queued",
+        "waiting",
+        "skipped",
+        "skip",
+        "unknown",
+        "none",
+        "partial",
+        "incomplete",
+    }
+)
+_UNCERTAIN_STATUSES: frozenset[str] = frozenset(
+    {"cannot-tell", "cannot_tell", "uncertain"}
+)
 
 
 @dataclass(frozen=True)
@@ -239,6 +257,7 @@ class MotifCluster:
     trajectory_ids: tuple[str, ...]
     mean_cost_score: float
     all_io_vectors: tuple[dict[str, Any], ...]
+    trajectories: tuple[MinedTrajectory, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -255,19 +274,21 @@ def _is_row_succeeded(row: Mapping[str, Any]) -> bool:
     if "succeeded" in row and isinstance(row["succeeded"], bool):
         return row["succeeded"]
     if "exit_code" in row and row["exit_code"] is not None:
+        if isinstance(row["exit_code"], bool):
+            return False
         try:
             if int(row["exit_code"]) != 0:
                 return False
         except (TypeError, ValueError):
-            pass
+            return False
     status = str(row.get("status") or row.get("outcome") or "").strip().lower()
-    if status in _FAILURE_STATUSES:
+    if status in _FAILURE_STATUSES or status in _NON_SUCCESS_STATUSES:
         return False
     if status in _SUCCESS_STATUSES:
         return True
     if "exit_code" in row and row["exit_code"] == 0:
         return True
-    return True
+    return False
 
 
 def _step_signature(step: Mapping[str, Any]) -> str:
@@ -305,6 +326,9 @@ def _extract_io_vectors(row: Mapping[str, Any], steps: Sequence[Mapping[str, Any
                 }
                 if "candidate_output" in item:
                     entry["candidate_output"] = redact_payload(item["candidate_output"])
+                step_idx_val = item.get("step_index")
+                if isinstance(step_idx_val, int) and not isinstance(step_idx_val, bool) and step_idx_val >= 0:
+                    entry["step_index"] = step_idx_val
                 vectors.append(entry)
     if "input" in row and "output" in row:
         row_entry: dict[str, Any] = {
@@ -313,12 +337,16 @@ def _extract_io_vectors(row: Mapping[str, Any], steps: Sequence[Mapping[str, Any
         }
         if "candidate_output" in row:
             row_entry["candidate_output"] = redact_payload(row["candidate_output"])
+        row_step_idx = row.get("step_index")
+        if isinstance(row_step_idx, int) and not isinstance(row_step_idx, bool) and row_step_idx >= 0:
+            row_entry["step_index"] = row_step_idx
         vectors.append(row_entry)
-    for step in steps:
+    for step_idx, step in enumerate(steps):
         if "input" in step and "output" in step:
             step_entry: dict[str, Any] = {
                 "input": redact_payload(step["input"]),
                 "output": redact_payload(step["output"]),
+                "step_index": step_idx,
             }
             if "candidate_output" in step:
                 step_entry["candidate_output"] = redact_payload(step["candidate_output"])
@@ -352,13 +380,15 @@ def _extract_io_vectors(row: Mapping[str, Any], steps: Sequence[Mapping[str, Any
         )
         input_keys = ("tool_name", "signature", "command_skeleton", "argv_template", "cwd_rel", "metadata")
         output_keys = ("status", "exit_code", "duration_ms", "stdout_sha256", "stderr_sha256", "output_sha256", "digest", "result", "stdout", "stderr", "output")
-        for src in sources:
+        for step_idx, src in enumerate(sources):
             event_type = str(src.get("event_type") or "").strip().lower()
             if event_type.startswith("pre"):
                 continue
-            raw_status = str(src.get("status") or "").strip().lower()
+            raw_status = str(src.get("status") or src.get("outcome") or "").strip().lower()
+            if raw_status in _NON_SUCCESS_STATUSES or raw_status in _FAILURE_STATUSES:
+                continue
             has_real_exit_code = src.get("exit_code") is not None
-            has_real_status = raw_status not in {"", "unknown", "none", "pending"}
+            has_real_status = raw_status not in {""}
             if not (has_real_exit_code or has_real_status):
                 continue
             raw_exit_code = src.get("exit_code")
@@ -399,6 +429,7 @@ def _extract_io_vectors(row: Mapping[str, Any], steps: Sequence[Mapping[str, Any
                         "input": redact_payload(obs_input),
                         "output": redact_payload(obs_output),
                         "source": "observed_trace_v2",
+                        "step_index": step_idx,
                     }
                 )
     return vectors
@@ -637,6 +668,7 @@ def mine_expensive_success_trajectories(
                 trajectory_ids=tuple(item.trajectory_id for item in items),
                 mean_cost_score=mean_cost,
                 all_io_vectors=tuple(all_vecs),
+                trajectories=tuple(items),
             )
         )
 
@@ -825,12 +857,21 @@ def _extract_jev_fields(
             probs_map = raw_rung["probabilities"]
             best_k: str | None = None
             best_v: float = -1.0
+            total_rung_p = 0.0
             for pk, pv in probs_map.items():
-                if pk in ALL_RUNGS and isinstance(pv, (int, float)) and not isinstance(pv, bool):
-                    if float(pv) > best_v:
-                        best_v = float(pv)
+                if (
+                    pk in ALL_RUNGS
+                    and isinstance(pv, (int, float))
+                    and not isinstance(pv, bool)
+                    and math.isfinite(float(pv))
+                    and 0.0 <= float(pv) <= 1.0
+                ):
+                    fv = float(pv)
+                    total_rung_p += fv
+                    if fv > best_v:
+                        best_v = fv
                         best_k = pk
-            if best_k is not None:
+            if best_k is not None and total_rung_p > 0.0:
                 rung_hint = best_k
 
     confidence: float | None = None
@@ -838,7 +879,9 @@ def _extract_jev_fields(
     det_entry = answers_map.get("determinism_score")
     if isinstance(det_entry, (int, float)) and not isinstance(det_entry, bool):
         val = float(det_entry)
-        if is_hosted_nested:
+        if not math.isfinite(val):
+            invalid_score = True
+        elif is_hosted_nested:
             if val < 0.0 or val > _DETERMINISM_SCORE_MAX:
                 invalid_score = True
             else:
@@ -851,11 +894,43 @@ def _extract_jev_fields(
     elif isinstance(det_entry, Mapping):
         raw_val: float | None = None
         probs = det_entry.get("probabilities")
+        if isinstance(probs, Mapping) and probs:
+            total_p = 0.0
+            expected = 0.0
+            probs_valid = True
+            for pk, pv in probs.items():
+                if (
+                    isinstance(pv, bool)
+                    or not isinstance(pv, (int, float))
+                    or not math.isfinite(float(pv))
+                    or float(pv) < 0.0
+                    or float(pv) > 1.0
+                ):
+                    probs_valid = False
+                    break
+                try:
+                    k_num = float(pk)
+                except (TypeError, ValueError):
+                    probs_valid = False
+                    break
+                if not math.isfinite(k_num) or k_num < 0.0 or k_num > _DETERMINISM_SCORE_MAX:
+                    probs_valid = False
+                    break
+                fpv = float(pv)
+                expected += k_num * fpv
+                total_p += fpv
+            if not probs_valid or not math.isfinite(total_p) or total_p <= 0.0:
+                invalid_score = True
         for key in ("score", "probability", "p", "value", "noul"):
+            if invalid_score:
+                break
             v = det_entry.get(key)
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 raw_val = float(v)
-                if key == "score":
+                if not math.isfinite(raw_val):
+                    invalid_score = True
+                    raw_val = None
+                elif key == "score":
                     # Structured ordinal score responses follow the 0..(N-1) rubric
                     # regardless of whether a probabilities map is present.
                     if raw_val < 0.0 or raw_val > _DETERMINISM_SCORE_MAX:
@@ -872,22 +947,21 @@ def _extract_jev_fields(
             total_p = 0.0
             expected = 0.0
             for pk, pv in probs.items():
-                if isinstance(pv, (int, float)) and not isinstance(pv, bool):
-                    try:
-                        k_num = float(pk)
-                    except (TypeError, ValueError):
-                        continue
-                    expected += k_num * float(pv)
-                    total_p += float(pv)
-            if total_p > 0.0:
+                k_num = float(pk)
+                fpv = float(pv)
+                expected += k_num * fpv
+                total_p += fpv
+            if total_p <= 0.0 or not math.isfinite(total_p):
+                invalid_score = True
+            else:
                 # Always normalize ordinal probability expectations against the
                 # rubric maximum (len(rubric) - 1), regardless of sparsity.
                 cand_val = (expected / total_p) / _DETERMINISM_SCORE_MAX
-                if cand_val < 0.0 or cand_val > 1.0:
+                if not math.isfinite(cand_val) or cand_val < 0.0 or cand_val > 1.0:
                     invalid_score = True
                 else:
                     raw_val = cand_val
-        if raw_val is not None:
+        if raw_val is not None and not invalid_score:
             confidence = raw_val
 
     if confidence is None and not invalid_score:
@@ -968,14 +1042,14 @@ def _extract_jev_fields(
                     break
 
     for src_map in (answers_map, answer):
-        for key in ("verdict", "status", "rung_choice"):
+        for key in ("verdict", "status", "rung_choice", "determinism_score", "safety_veto"):
             v = src_map.get(key)
-            if isinstance(v, str) and v.strip().lower() in {"cannot-tell", "cannot_tell", "uncertain"}:
+            if isinstance(v, str) and v.strip().lower() in _UNCERTAIN_STATUSES:
                 uncertain = True
             elif isinstance(v, Mapping):
-                for nk in ("choice", "answer", "pick", "verdict", "status"):
+                for nk in ("choice", "answer", "pick", "verdict", "status", "noul", "score"):
                     nv = v.get(nk)
-                    if isinstance(nv, str) and nv.strip().lower() in {"cannot-tell", "cannot_tell", "uncertain"}:
+                    if isinstance(nv, str) and nv.strip().lower() in _UNCERTAIN_STATUSES:
                         uncertain = True
 
     if rung_hint is None or confidence is None or not veto_present:
@@ -1049,11 +1123,23 @@ def partition_step_to_rung(
 
         if decision is not None:
             elapsed_ms = decision.latency_ms if decision.latency_ms is not None else round((time.perf_counter() - t0) * 1000.0, 3)
+            decision_status_norm = str(decision.status or "").strip().lower()
+            raw_decision_status = (
+                str(decision.raw_decision.get("status") or decision.raw_decision.get("verdict") or "").strip().lower()
+                if isinstance(decision.raw_decision, Mapping)
+                else ""
+            )
             is_hosted_answers = isinstance(decision.raw_decision, Mapping) and "answers" in decision.raw_decision
             rung_hint, raw_conf, jev_veto, uncertain = _extract_jev_fields(
                 decision.answer,
                 is_hosted_answers=is_hosted_answers,
             )
+            if (
+                decision_status_norm in _UNCERTAIN_STATUSES
+                or raw_decision_status in _UNCERTAIN_STATUSES
+                or (decision_status_norm and decision_status_norm != "ok")
+            ):
+                uncertain = True
 
             if explicit_veto or jev_veto:
                 gate_decision: TriState = "hold"
@@ -1416,6 +1502,8 @@ def verify_portal_equivalence(
     e_value_threshold: float = DEFAULT_E_VALUE_THRESHOLD,
     has_blocking_hold: bool = False,
     min_vectors: int = 200,
+    expected_step_count: int | None = None,
+    has_incomplete_step_chain: bool = False,
 ) -> EquivalenceVerification:
     """Verify 100% canonical I/O equivalence and sequential ``e_value >= 20.0``."""
     threshold = _validate_e_value_threshold(e_value_threshold)
@@ -1433,6 +1521,41 @@ def verify_portal_equivalence(
             promotion_status="held",
             reason="blocking_hold_veto_present",
         )
+
+    if has_incomplete_step_chain:
+        return EquivalenceVerification(
+            total_vectors=len(recorded_io_vectors),
+            exact_matches=0,
+            mismatch_count=0,
+            canonical_equivalence=False,
+            e_value=1.0,
+            e_value_threshold=threshold,
+            e_value_passed=False,
+            auto_promoted=False,
+            promotion_status="candidate_unverified",
+            reason="incomplete_multi_step_evidence",
+        )
+
+    if expected_step_count is not None and expected_step_count > 1:
+        verified_step_indices: set[int] = set()
+        for vec in recorded_io_vectors:
+            if isinstance(vec, Mapping) and "step_index" in vec:
+                idx = vec.get("step_index")
+                if isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < expected_step_count:
+                    verified_step_indices.add(idx)
+        if len(verified_step_indices) < expected_step_count:
+            return EquivalenceVerification(
+                total_vectors=len(recorded_io_vectors),
+                exact_matches=0,
+                mismatch_count=0,
+                canonical_equivalence=False,
+                e_value=1.0,
+                e_value_threshold=threshold,
+                e_value_passed=False,
+                auto_promoted=False,
+                promotion_status="candidate_unverified",
+                reason="incomplete_multi_step_evidence",
+            )
 
     if legacy_fn is not None and candidate_fn is not None:
         inputs = [v["input"] for v in recorded_io_vectors if isinstance(v, Mapping) and "input" in v]
@@ -1617,12 +1740,42 @@ def crystallize_traces(
             act_threshold=gate.act_threshold,
             hold_threshold=gate.hold_threshold,
         )
+        def _trajectory_step_chain_complete(traj: MinedTrajectory) -> bool:
+            traj_steps = traj.steps
+            if not traj_steps:
+                return False
+            for step in traj_steps:
+                has_step_status = any(
+                    k in step and step[k] is not None
+                    for k in ("succeeded", "exit_code", "status", "outcome")
+                )
+                step_ok = _is_row_succeeded(step) if has_step_status else bool(traj.succeeded)
+                if not step_ok:
+                    return False
+            if len(traj_steps) > 1:
+                covered = {
+                    vec["step_index"]
+                    for vec in traj.io_vectors
+                    if isinstance(vec, Mapping)
+                    and isinstance(vec.get("step_index"), int)
+                    and not isinstance(vec.get("step_index"), bool)
+                    and 0 <= vec["step_index"] < len(traj_steps)
+                }
+                if len(covered) < len(traj_steps):
+                    return False
+            return True
+
+        cluster_trajs = cluster.trajectories if cluster.trajectories else (cluster.representative,)
+        expected_steps = len(cluster.representative.steps) if len(cluster.representative.steps) > 1 else None
+        incomplete_chain = not all(_trajectory_step_chain_complete(t) for t in cluster_trajs)
         verification = verify_portal_equivalence(
             recorded_io_vectors=cluster.all_io_vectors,
             legacy_fn=legacy_fn,
             candidate_fn=candidate_fn,
             e_value_threshold=threshold,
             has_blocking_hold=manifest.has_blocking_hold,
+            expected_step_count=expected_steps,
+            has_incomplete_step_chain=incomplete_chain,
         )
         if verification.auto_promoted:
             auto_promoted_count += 1

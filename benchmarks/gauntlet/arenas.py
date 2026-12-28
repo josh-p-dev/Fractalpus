@@ -7,10 +7,12 @@ truth, and grades every artifact with real deterministic verification.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
 import random
+import re
 import subprocess
 import tempfile
 import time
@@ -47,44 +49,128 @@ from .contracts import (
     ARENA_VISUAL_ACTUATION,
     COHORT_BASELINE,
     COHORT_TREATMENT,
-    PROVENANCE_LIVE_CUL,
-    PROVENANCE_LIVE_LLM,
+    PROVENANCE_LIVE_EXECUTION,
     PROVENANCE_LOCAL_FIXTURE,
     ArenaTaskResult,
     CohortMetrics,
-    resolve_live_model,
+    resolve_openrouter_s2_model,
+)
+from .live_transport import _call_jev_live, _call_openrouter_live
+
+
+_SANDBOX_ENV_ALLOWLIST: tuple[str, ...] = (
+    "PATH",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "HOME",
+    "USERPROFILE",
+    "LANG",
+    "LC_ALL",
 )
 
 
 def _scrubbed_env() -> dict[str, str]:
-    """Return process environment with ``PYTHONPATH`` cleared for isolated checks."""
-    env = dict(os.environ)
+    """Return a minimal allowlisted process environment for isolated sandbox checks."""
+    env = {k: os.environ[k] for k in _SANDBOX_ENV_ALLOWLIST if k in os.environ}
     env["PYTHONPATH"] = ""
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
 
-def _run_sandbox_command(cwd: Path, command: tuple[str, ...]) -> tuple[int, str, str, float]:
-    """Execute a sandbox verification command and measure real wall time."""
+def _is_protected_grader_path(rel_path: str) -> bool:
+    """Return True if rel_path targets a test/grader file that model edits must not modify."""
+    norm = rel_path.replace("\\", "/").lstrip("./").lower()
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return True
+    if any(p in {"tests", "test", "__tests__"} for p in parts[:-1]):
+        return True
+    name = parts[-1]
+    if name.startswith("test_") or name.endswith(("_test.py", "_test.js", "_test.ts", "_test.rs", ".test.js", ".test.ts")):
+        return True
+    return False
+
+
+def _run_sandbox_command(
+    cwd: Path,
+    command: tuple[str, ...],
+    *,
+    timeout_s: float = 30.0,
+) -> tuple[int, str, str, float]:
+    """Execute a sandbox verification command with an explicit deadline and measure real wall time."""
     t0 = time.perf_counter()
-    proc = subprocess.run(
-        list(command),
-        cwd=str(cwd),
-        env=_scrubbed_env(),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    elapsed_s = time.perf_counter() - t0
-    return proc.returncode, proc.stdout, proc.stderr, elapsed_s
+    try:
+        proc = subprocess.run(
+            list(command),
+            cwd=str(cwd),
+            env=_scrubbed_env(),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        elapsed_s = time.perf_counter() - t0
+        return proc.returncode, proc.stdout, proc.stderr, elapsed_s
+    except subprocess.TimeoutExpired:
+        elapsed_s = time.perf_counter() - t0
+        return 124, "", f"sandbox command timed out after {timeout_s}s", elapsed_s
+
+
+def _extract_json_object(text: str) -> dict[str, Any]:
+    """Parse a JSON object from raw text or a markdown code fence."""
+    stripped = text.strip()
+    try:
+        parsed = json.loads(stripped)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", stripped, flags=re.DOTALL)
+    if fence_match:
+        parsed = json.loads(fence_match.group(1))
+        if isinstance(parsed, dict):
+            return parsed
+
+    start = stripped.find("{")
+    end = stripped.rfind("}")
+    if start != -1 and end > start:
+        parsed = json.loads(stripped[start : end + 1])
+        if isinstance(parsed, dict):
+            return parsed
+    raise ValueError("No valid JSON object found in model response")
+
+
+def _collect_sandbox_files(root_dir: Path) -> dict[str, str]:
+    """Read text files in a sandbox while skipping VCS/cache directories."""
+    excluded_dirs = {".git", "__pycache__", ".pytest_cache", ".mypy_cache"}
+    files: dict[str, str] = {}
+    for path in sorted(root_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        if any(part in excluded_dirs for part in path.relative_to(root_dir).parts):
+            continue
+        rel = path.relative_to(root_dir).as_posix()
+        try:
+            files[rel] = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+    return files
+
+
+def _normalize_mode(mode: str) -> str:
+    if mode not in {"local", "offline", "live"}:
+        raise ValueError(f"Unsupported mode {mode!r}; expected 'local', 'offline', or 'live'")
+    return "local" if mode == "offline" else mode
 
 
 def _attempt_live_llm_status() -> tuple[bool, str | None, str | None]:
-    """Check whether live LLM execution is configured using config_loader slugs."""
-    try:
-        model_slug = resolve_live_model("l2")
-    except Exception as exc:
-        return False, None, f"config_loader.resolve_model failed: {exc}"
+    """Check whether live OpenRouter LLM execution is configured."""
+    model_slug = resolve_openrouter_s2_model()
     api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
     if not api_key:
         return False, model_slug, "OPENROUTER_API_KEY unset; refusing to fake live LLM pass"
@@ -106,13 +192,11 @@ def run_polyglot_arena(
     workspace_root: Path | None = None,
 ) -> list[ArenaTaskResult]:
     """Arena 1: Execute real multi-file polyglot coding bugfix checks in temp sandboxes."""
-    if mode not in {"local", "live"}:
-        raise ValueError(f"Unsupported mode {mode!r}; expected 'local' or 'live'")
-
+    mode = _normalize_mode(mode)
     live_ready, live_model, live_reason = (
         _attempt_live_llm_status() if mode == "live" else (False, None, None)
     )
-    provenance = PROVENANCE_LIVE_LLM if (mode == "live" and live_ready) else PROVENANCE_LOCAL_FIXTURE
+    provenance = PROVENANCE_LIVE_EXECUTION if mode == "live" else PROVENANCE_LOCAL_FIXTURE
 
     vault = BlindTokenVault(seed=seed + 101)
     submissions: list[BlindSubmission] = []
@@ -131,15 +215,75 @@ def run_polyglot_arena(
             commands_by_task[task_id] = sb.test_command
 
             t0 = time.perf_counter()
-            pre_rc, _, _, _ = _run_sandbox_command(sb.root_dir, sb.test_command)
+            pre_rc, pre_stdout, pre_stderr, _ = _run_sandbox_command(sb.root_dir, sb.test_command)
             failure_note: str | None = None
             patched_files: list[str] = []
             intervention_credit = 0.0
             cost_usd = 0.0
+            cohort_live_verified = False
+            live_request_id: str | None = None
+            live_response_sha256: str | None = None
 
             if apply_fix:
-                if mode == "live" and not live_ready:
-                    failure_note = live_reason
+                if mode == "live":
+                    if not live_ready:
+                        failure_note = live_reason
+                    else:
+                        try:
+                            files = _collect_sandbox_files(sb.root_dir)
+                            messages = [
+                                {
+                                    "role": "system",
+                                    "content": (
+                                        "You are fixing a Python repository so its tests pass. "
+                                        'Respond with a JSON object: {"files": {"rel/path.py": "new content"}}.'
+                                    ),
+                                },
+                                {
+                                    "role": "user",
+                                    "content": json.dumps(
+                                        {
+                                            "files": files,
+                                            "preflight_exit_code": pre_rc,
+                                            "preflight_stdout": pre_stdout,
+                                            "preflight_stderr": pre_stderr,
+                                        }
+                                    ),
+                                },
+                            ]
+                            live_resp = _call_openrouter_live(
+                                messages,
+                                api_key=os.environ.get("OPENROUTER_API_KEY", ""),
+                                model=live_model,
+                            )
+                            live_request_id = live_resp["request_id"]
+                            live_response_sha256 = live_resp["response_sha256"]
+                            cost_usd = float(live_resp["cost_usd"])
+                            cohort_live_verified = True
+
+                            parsed = _extract_json_object(str(live_resp["content"]))
+                            file_edits = parsed.get("files")
+                            if not isinstance(file_edits, dict):
+                                raise ValueError("Live response JSON missing 'files' object")
+                            sb_resolved = sb.root_dir.resolve()
+                            validated_edits: list[tuple[str, Path, str]] = []
+                            for rel_path, new_content in file_edits.items():
+                                if _is_protected_grader_path(str(rel_path)):
+                                    raise ValueError(f"Modification of grader/test file rejected: {rel_path!r}")
+                                target_path = (sb_resolved / str(rel_path)).resolve()
+                                try:
+                                    target_path.relative_to(sb_resolved)
+                                except ValueError as exc:
+                                    raise ValueError(f"Path traversal rejected: {rel_path!r}") from exc
+                                validated_edits.append((str(rel_path), target_path, str(new_content)))
+                            for rel_str, target_path, content_str in validated_edits:
+                                target_path.parent.mkdir(parents=True, exist_ok=True)
+                                target_path.write_text(content_str, encoding="utf-8")
+                                patched_files.append(rel_str)
+                            intervention_credit = 1.0 if (pre_rc != 0 and patched_files) else 0.0
+                        except Exception as exc:
+                            cohort_live_verified = False
+                            failure_note = f"live openrouter error: {exc}"
                 else:
                     patched_files = sb.reference_patch(sb.root_dir)
                     intervention_credit = 1.0 if pre_rc != 0 else 0.0
@@ -153,6 +297,9 @@ def run_polyglot_arena(
                 "patched_files": patched_files,
                 "live_note": failure_note,
                 "live_model": live_model,
+                "live_verified": cohort_live_verified,
+                "request_id": live_request_id,
+                "response_sha256": live_response_sha256,
             }
             submissions.append(
                 vault.issue(
@@ -192,7 +339,18 @@ def run_polyglot_arena(
         for cohort, _ in cohort_specs:
             grade = unblinded[(ARENA_POLYGLOT_CODING, task_id, cohort)]
             info = timings[(task_id, cohort)]
-            trace = grade.failure_trace or info["live_note"]
+            trace = info["live_note"] or grade.failure_trace
+            meta: dict[str, Any] = {
+                "ecosystem": "python",
+                "preflight_exit_code": info["preflight_exit_code"],
+                "postflight_exit_code": (grade.details or {}).get("exit_code"),
+                "patched_file_count": len(info["patched_files"]),
+                "live_model": info["live_model"],
+            }
+            if info["request_id"]:
+                meta["request_id"] = info["request_id"]
+            if info["response_sha256"]:
+                meta["response_sha256"] = info["response_sha256"]
             results.append(
                 ArenaTaskResult(
                     arena_id=ARENA_POLYGLOT_CODING,
@@ -209,15 +367,9 @@ def run_polyglot_arena(
                     ),
                     passed=grade.passed,
                     provenance=provenance,
-                    live_verified=bool(mode == "live" and live_ready),
+                    live_verified=bool(info["live_verified"]),
                     failure_trace=trace,
-                    metadata={
-                        "ecosystem": "python",
-                        "preflight_exit_code": info["preflight_exit_code"],
-                        "postflight_exit_code": (grade.details or {}).get("exit_code"),
-                        "patched_file_count": len(info["patched_files"]),
-                        "live_model": info["live_model"],
-                    },
+                    metadata=meta,
                 )
             )
         return results
@@ -241,11 +393,9 @@ def run_visual_actuation_arena(
     max_tasks: int | None = None,
 ) -> list[ArenaTaskResult]:
     """Arena 2: Execute visual grounding/actuation tasks with strict blind bbox grading."""
-    if mode not in {"local", "live"}:
-        raise ValueError(f"Unsupported mode {mode!r}; expected 'local' or 'live'")
-
+    mode = _normalize_mode(mode)
     live_ready, live_reason = _attempt_live_cul_status() if mode == "live" else (False, None)
-    provenance = PROVENANCE_LIVE_CUL if (mode == "live" and live_ready) else PROVENANCE_LOCAL_FIXTURE
+    provenance = PROVENANCE_LIVE_EXECUTION if mode == "live" else PROVENANCE_LOCAL_FIXTURE
 
     suite = build_screenspot_suite(
         resolution_profile="compact",
@@ -278,6 +428,10 @@ def run_visual_actuation_arena(
             tier_used = "naive_origin"
             failure_note: str | None = None
             intervention_credit = 0.0
+            cost_usd = 0.0
+            cohort_live_verified = False
+            live_call_id: str | None = None
+            live_response_sha256: str | None = None
 
             if cohort == COHORT_BASELINE:
                 # Baseline guesses ungrounded screen corner/center ignoring AXTree & visuals.
@@ -285,9 +439,80 @@ def run_visual_actuation_arena(
                 pred_bbox = _bbox_from_point(pred_point, size=task.widget_logical_size)
                 tier_used = "naive_center_guess"
             else:
-                if mode == "live" and not live_ready:
-                    failure_note = live_reason
-                    tier_used = "live_cul_unconfigured"
+                if mode == "live":
+                    if not live_ready:
+                        failure_note = live_reason
+                        tier_used = "live_cul_unconfigured"
+                    else:
+                        try:
+                            regions = (
+                                parse_dense_ui_regions(task.image_png)[:32]
+                                if task.image_png
+                                else []
+                            )
+                            target_info = {
+                                "target_id": getattr(task.target, "target_id", ""),
+                                "role": getattr(task.target, "role", ""),
+                                "name": getattr(task.target, "name", ""),
+                                "structural_path": getattr(task.target, "structural_path", ""),
+                                "visual_hint": getattr(task.target, "visual_hint", ""),
+                            }
+                            jev_payload = {
+                                "state": {
+                                    "target": target_info,
+                                    "image_sha256": task.image_sha256,
+                                    "physical_size": list(task.physical_size),
+                                    "regions": [
+                                        {"index": i, "bbox": list(getattr(r, "bbox", ()))}
+                                        for i, r in enumerate(regions)
+                                    ],
+                                    "ax_nodes": [
+                                        {"name": getattr(n, "name", ""), "bbox": list(getattr(n, "bbox", ()))}
+                                        for n in (task.ax_nodes or ())
+                                    ],
+                                },
+                                "questions": {
+                                    "locate": {
+                                        "type": "box",
+                                        "question": f"Locate UI target {target_info['name'] or target_info['target_id']} ({target_info['role']}).",
+                                    }
+                                },
+                            }
+                            jev_resp = _call_jev_live(
+                                jev_payload,
+                                api_key=os.environ.get("JEV_API_KEY", ""),
+                                physical_size=task.physical_size,
+                            )
+                            raw_pt = jev_resp.get("pred_point")
+                            raw_bb = jev_resp.get("pred_bbox")
+                            reg_idx = jev_resp.get("region_index")
+                            if isinstance(raw_pt, (list, tuple)) and len(raw_pt) == 2:
+                                pred_point = (int(raw_pt[0]), int(raw_pt[1]))
+                                if isinstance(raw_bb, (list, tuple)) and len(raw_bb) == 4:
+                                    pred_bbox = (int(raw_bb[0]), int(raw_bb[1]), int(raw_bb[2]), int(raw_bb[3]))
+                                else:
+                                    pred_bbox = _bbox_from_point(pred_point, size=task.widget_logical_size)
+                                tier_used = "live_jev_point"
+                                intervention_credit = 1.0
+                            elif isinstance(reg_idx, int) and 0 <= reg_idx < len(regions):
+                                region = regions[reg_idx]
+                                pred_bbox = tuple(int(v) for v in region.bbox)  # type: ignore[assignment]
+                                pred_point = (
+                                    pred_bbox[0] + pred_bbox[2] // 2,
+                                    pred_bbox[1] + pred_bbox[3] // 2,
+                                )
+                                tier_used = "live_jev_region"
+                                intervention_credit = 1.0
+                            else:
+                                raise ValueError("Hosted Jev response contained no valid box, point, or region_index")
+                            live_call_id = jev_resp["call_id"]
+                            live_response_sha256 = jev_resp["response_sha256"]
+                            cost_usd = float(jev_resp["cost_usd"])
+                            cohort_live_verified = True
+                        except Exception as exc:
+                            cohort_live_verified = False
+                            failure_note = f"live jev error: {exc}"
+                            tier_used = "live_jev_error"
                 else:
                     receipt = resolve_tier0_axtree(task.target, task.ax_nodes)
                     if receipt is not None:
@@ -310,10 +535,13 @@ def run_visual_actuation_arena(
             latency_s = time.perf_counter() - t0
             timings[(task.task_id, cohort)] = {
                 "latency_s": latency_s,
-                "cost_usd": 0.0,
+                "cost_usd": cost_usd,
                 "tier_used": tier_used,
                 "intervention_credit": intervention_credit,
                 "live_note": failure_note,
+                "live_verified": cohort_live_verified,
+                "call_id": live_call_id,
+                "response_sha256": live_response_sha256,
             }
             submissions.append(
                 vault.issue(
@@ -366,6 +594,16 @@ def run_visual_actuation_arena(
         for cohort in (COHORT_BASELINE, COHORT_TREATMENT):
             grade = unblinded[(ARENA_VISUAL_ACTUATION, task.task_id, cohort)]
             info = timings[(task.task_id, cohort)]
+            meta: dict[str, Any] = {
+                "tier_used": info["tier_used"],
+                "action": task.action,
+                "dpi_scale": task.dpi_scale,
+                **(grade.details or {}),
+            }
+            if info["call_id"]:
+                meta["call_id"] = info["call_id"]
+            if info["response_sha256"]:
+                meta["response_sha256"] = info["response_sha256"]
             results.append(
                 ArenaTaskResult(
                     arena_id=ARENA_VISUAL_ACTUATION,
@@ -382,14 +620,9 @@ def run_visual_actuation_arena(
                     ),
                     passed=grade.passed,
                     provenance=provenance,
-                    live_verified=bool(mode == "live" and live_ready),
-                    failure_trace=grade.failure_trace or info["live_note"],
-                    metadata={
-                        "tier_used": info["tier_used"],
-                        "action": task.action,
-                        "dpi_scale": task.dpi_scale,
-                        **(grade.details or {}),
-                    },
+                    live_verified=bool(info["live_verified"]),
+                    failure_trace=info["live_note"] or grade.failure_trace,
+                    metadata=meta,
                 )
             )
     return results
@@ -403,15 +636,14 @@ def run_repo_transfer_arena(
     workspace_root: Path | None = None,
 ) -> list[ArenaTaskResult]:
     """Arena 3: Zero-prior-context unfamiliar Repo B transfer with SHA-256 tamper checks."""
-    if mode not in {"local", "live"}:
-        raise ValueError(f"Unsupported mode {mode!r}; expected 'local' or 'live'")
+    mode = _normalize_mode(mode)
     if num_tasks < 1:
         raise ValueError("num_tasks must be >= 1")
 
     live_ready, live_model, live_reason = (
         _attempt_live_llm_status() if mode == "live" else (False, None, None)
     )
-    provenance = PROVENANCE_LIVE_LLM if (mode == "live" and live_ready) else PROVENANCE_LOCAL_FIXTURE
+    provenance = PROVENANCE_LIVE_EXECUTION if mode == "live" else PROVENANCE_LOCAL_FIXTURE
 
     suite = build_default_task_suite(num_tasks=num_tasks, seed=seed)
     vault = BlindTokenVault(seed=seed + 303)
@@ -452,6 +684,10 @@ def run_repo_transfer_arena(
                 integrity_ok = False
                 failure_note: str | None = None
                 intervention_credit = 0.0
+                cost_usd: float | None = None
+                cohort_live_verified = False
+                live_request_id: str | None = None
+                live_response_sha256: str | None = None
 
                 if cohort == COHORT_BASELINE:
                     # Cold-start unfamiliar Repo B has zero imported cartridge.
@@ -459,10 +695,68 @@ def run_repo_transfer_arena(
                     out_tok = int(round((task.base_output_tokens + task.trap_penalty_output_tokens) * noise))
                     integrity_ok = True
                 else:
-                    if mode == "live" and not live_ready:
-                        failure_note = live_reason
-                        in_tok = int(round(task.base_input_tokens * noise))
-                        out_tok = int(round(task.base_output_tokens * noise))
+                    if mode == "live":
+                        if not live_ready:
+                            failure_note = live_reason
+                            in_tok = int(round(task.base_input_tokens * noise))
+                            out_tok = int(round(task.base_output_tokens * noise))
+                        else:
+                            try:
+                                integrity_ok = verify_cartridge_integrity(imported)
+                                verified_traps = [
+                                    ab.trap_signature
+                                    for ab in imported.scar_antibodies
+                                    if ab.verified
+                                ]
+                                shuffled_traps = list(verified_traps)
+                                random.Random(f"trap-shuffle:{seed}:{task.task_id}").shuffle(shuffled_traps)
+                                opaque_task_id = hashlib.sha256(
+                                    f"opaque:{seed}:{task.task_id}".encode("utf-8")
+                                ).hexdigest()[:12]
+                                repo_b_observation = {
+                                    "domain": getattr(task, "domain", ""),
+                                    "failure_mode": getattr(task, "failure_mode", ""),
+                                    "symptom": getattr(task, "symptom", getattr(task, "description", "")),
+                                }
+                                messages = [
+                                    {
+                                        "role": "system",
+                                        "content": (
+                                            "Diagnose the Repo B trap using the verified Repo A cartridge antibodies. "
+                                            'Respond with JSON: {"trap_signature": "..."}.'
+                                        ),
+                                    },
+                                    {
+                                        "role": "user",
+                                        "content": json.dumps(
+                                            {
+                                                "opaque_case_id": opaque_task_id,
+                                                "repo_b_observation": repo_b_observation,
+                                                "candidate_antibodies": shuffled_traps,
+                                            }
+                                        ),
+                                    },
+                                ]
+                                live_resp = _call_openrouter_live(
+                                messages,
+                                api_key=os.environ.get("OPENROUTER_API_KEY", ""),
+                                model=live_model,
+                            )
+                                live_request_id = live_resp["request_id"]
+                                live_response_sha256 = live_resp["response_sha256"]
+                                cost_usd = float(live_resp["cost_usd"])
+                                cohort_live_verified = True
+                                parsed = _extract_json_object(str(live_resp["content"]))
+                                predicted_trap = str(parsed.get("trap_signature") or "").strip()
+                                if integrity_ok and predicted_trap and predicted_trap in verified_traps:
+                                    matched_traps = [predicted_trap]
+                                    if predicted_trap == task.trap_signature:
+                                        intervention_credit = 1.0
+                            except Exception as exc:
+                                cohort_live_verified = False
+                                failure_note = f"live openrouter error: {exc}"
+                            in_tok = int(round(task.base_input_tokens * noise))
+                            out_tok = int(round(task.base_output_tokens * noise))
                     else:
                         integrity_ok = verify_cartridge_integrity(imported)
                         if integrity_ok:
@@ -477,7 +771,8 @@ def run_repo_transfer_arena(
                         out_tok = int(round(task.base_output_tokens * noise))
 
                 latency_s = time.perf_counter() - t0
-                cost_usd = compute_token_cost_usd(in_tok, out_tok)
+                if cost_usd is None:
+                    cost_usd = compute_token_cost_usd(in_tok, out_tok)
                 timings[(task.task_id, cohort)] = {
                     "latency_s": latency_s,
                     "cost_usd": cost_usd,
@@ -486,6 +781,9 @@ def run_repo_transfer_arena(
                     "cartridge_id": bundle.cartridge_id,
                     "live_note": failure_note,
                     "live_model": live_model,
+                    "live_verified": cohort_live_verified,
+                    "request_id": live_request_id,
+                    "response_sha256": live_response_sha256,
                 }
                 submissions.append(
                     vault.issue(
@@ -533,6 +831,16 @@ def run_repo_transfer_arena(
             for cohort in (COHORT_BASELINE, COHORT_TREATMENT):
                 grade = unblinded[(ARENA_REPO_TRANSFER, task.task_id, cohort)]
                 info = timings[(task.task_id, cohort)]
+                meta: dict[str, Any] = {
+                    "cartridge_id": info["cartridge_id"],
+                    "tamper_rejected": info["tamper_rejected"],
+                    "live_model": info["live_model"],
+                    **(grade.details or {}),
+                }
+                if info["request_id"]:
+                    meta["request_id"] = info["request_id"]
+                if info["response_sha256"]:
+                    meta["response_sha256"] = info["response_sha256"]
                 results.append(
                     ArenaTaskResult(
                         arena_id=ARENA_REPO_TRANSFER,
@@ -549,14 +857,9 @@ def run_repo_transfer_arena(
                         ),
                         passed=grade.passed,
                         provenance=provenance,
-                        live_verified=bool(mode == "live" and live_ready),
-                        failure_trace=grade.failure_trace or info["live_note"],
-                        metadata={
-                            "cartridge_id": info["cartridge_id"],
-                            "tamper_rejected": info["tamper_rejected"],
-                            "live_model": info["live_model"],
-                            **(grade.details or {}),
-                        },
+                        live_verified=bool(info["live_verified"]),
+                        failure_trace=info["live_note"] or grade.failure_trace,
+                        metadata=meta,
                     )
                 )
         return results

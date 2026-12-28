@@ -348,12 +348,16 @@ def _handle_directory(args: argparse.Namespace) -> int:
             role_key = str(getattr(args, "role_key", "") or "").strip()
             new_cid = str(getattr(args, "new_cid", "") or "").strip()
             old_cid = str(getattr(args, "old_cid", "") or "").strip()
+            slot = str(getattr(args, "slot", "") or "").strip()
+            parent_cid = str(getattr(args, "parent_cid", "") or "").strip()
             if not role_key or not new_cid:
                 raise ValueError("Specify both --role-key/--key and --new-cid for directory rebind")
             result = rebind_logical_role(
                 role_key=role_key,
                 new_cid=new_cid,
                 old_cid=(old_cid or None),
+                slot=(slot or None),
+                parent_cid=(parent_cid or None),
                 ops_dir=ops_dir,
             )
             _emit_bus_decision_effect(

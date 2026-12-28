@@ -659,3 +659,59 @@ def test_wrapped_prompt_in_memory_payloads_detected() -> None:
             f.match_type == expected_match and f.cluster_id == fp.cluster_id
             for f in report.findings
         )
+
+
+def test_canonical_uppercase_task_id_hash_is_detected() -> None:
+    import hashlib
+
+    fingerprints = build_holdout_fingerprints(holdout_seal=HOLDOUT_V2_SEAL_SHA256)
+    fp = fingerprints[0]
+    canonical_upper_hash = hashlib.sha256(fp.task_id.upper().encode("utf-8")).hexdigest()
+
+    report = scan_payload_for_contamination(
+        {"digest": canonical_upper_hash},
+        fingerprints,
+        store_kind="memory_write",
+        source_label="uppercase_hash",
+        holdout_seal_sha256=HOLDOUT_V2_SEAL_SHA256,
+        fail_closed=False,
+    )
+    assert report.status == STATUS_CONTAMINATED
+    assert any(
+        f.match_type == "task_id_hash" and f.cluster_id == fp.cluster_id
+        for f in report.findings
+    )
+
+
+def test_linked_worktree_detects_inherited_parent_ops_contamination(tmp_path: Path) -> None:
+    fingerprints = build_holdout_fingerprints(holdout_seal=HOLDOUT_V2_SEAL_SHA256)
+    fp = fingerprints[0]
+
+    main_repo = tmp_path / "main_repo"
+    common_git = main_repo / ".git"
+    wt_gitdir = common_git / "worktrees" / "wt1"
+    wt_gitdir.mkdir(parents=True, exist_ok=True)
+    (wt_gitdir / "commondir").write_text("../..\n", encoding="utf-8")
+
+    # Seed contaminated scar in parent/shared .ops/graveyard.jsonl.
+    parent_ops = main_repo / ".ops"
+    parent_ops.mkdir(parents=True, exist_ok=True)
+    (parent_ops / "graveyard.jsonl").write_text(
+        json.dumps({"scar_id": "scar-wt", "note": f"leaked {fp.task_id}"}) + "\n",
+        encoding="utf-8",
+    )
+
+    # Linked worktree has a clean local .ops but points .git -> wt_gitdir.
+    wt_dir = tmp_path / "linked_wt"
+    wt_dir.mkdir(parents=True, exist_ok=True)
+    (wt_dir / ".git").write_text(f"gitdir: {wt_gitdir}\n", encoding="utf-8")
+    _seed_clean_rsi_stores(wt_dir)
+
+    with pytest.raises(HoldoutContaminationError) as exc_info:
+        scan_for_holdout_contamination(
+            wt_dir,
+            holdout_seal=HOLDOUT_V2_SEAL_SHA256,
+            fail_closed=True,
+        )
+    assert exc_info.value.report.status == STATUS_CONTAMINATED
+    assert any(f.cluster_id == fp.cluster_id for f in exc_info.value.report.findings)

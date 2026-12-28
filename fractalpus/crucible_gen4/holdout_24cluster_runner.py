@@ -98,6 +98,35 @@ class MatchedBudgetViolationError(RuntimeError):
     """Raised when an arm exceeds or mismatches the frozen MatchedBudgetSpec."""
 
 
+class WitnessInfrastructureError(RuntimeError):
+    """Raised when the blind witness harness fails due to infrastructure/protocol errors."""
+
+
+class HoldoutBurnLockError(HoldoutV2SealError):
+    """Raised when a single-use live holdout_v2 evaluation is replayed after burn."""
+
+
+_ALLOWED_STDLIB_IMPORTS: frozenset[str] = frozenset(
+    {
+        "bisect",
+        "collections",
+        "dataclasses",
+        "decimal",
+        "enum",
+        "fractions",
+        "functools",
+        "heapq",
+        "itertools",
+        "math",
+        "operator",
+        "re",
+        "statistics",
+        "string",
+        "typing",
+    }
+)
+
+
 # ---------------------------------------------------------------------------
 # 2. Frozen Dataclasses
 # ---------------------------------------------------------------------------
@@ -354,21 +383,59 @@ def _encode_oracle_value(value: Any) -> Any:
     if isinstance(value, list):
         return [_encode_oracle_value(v) for v in value]
     if isinstance(value, dict):
+        if any(not isinstance(k, str) for k in value):
+            return {
+                "__dict__": [
+                    [_encode_oracle_value(k), _encode_oracle_value(v)]
+                    for k, v in value.items()
+                ]
+            }
         return {k: _encode_oracle_value(v) for k, v in value.items()}
     return value
 
 
 _SANDBOX_ORACLE_SCRIPT: str = r'''
+import builtins as _builtins
 import json
 import sys
 
+_ALLOWED_IMPORTS = frozenset({
+    "bisect",
+    "collections",
+    "dataclasses",
+    "decimal",
+    "enum",
+    "fractions",
+    "functools",
+    "heapq",
+    "itertools",
+    "math",
+    "operator",
+    "re",
+    "statistics",
+    "string",
+    "typing",
+})
+
+def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+    if level != 0:
+        raise ImportError("relative imports are not permitted")
+    root = name.split(".", 1)[0]
+    if root not in _ALLOWED_IMPORTS:
+        raise ImportError(f"module {name!r} is not permitted in witness sandbox")
+    return _builtins.__import__(name, globals, locals, fromlist, level)
+
 _SAFE_BUILTINS = {
+    "__import__": _safe_import,
+    "__build_class__": _builtins.__build_class__,
     "abs": abs,
     "all": all,
     "any": any,
     "bool": bool,
+    "classmethod": classmethod,
     "dict": dict,
     "enumerate": enumerate,
+    "Exception": Exception,
     "filter": filter,
     "float": float,
     "frozenset": frozenset,
@@ -379,16 +446,20 @@ _SAFE_BUILTINS = {
     "map": map,
     "max": max,
     "min": min,
+    "object": object,
     "ord": ord,
     "chr": chr,
     "pow": pow,
+    "property": property,
     "range": range,
     "reversed": reversed,
     "round": round,
     "set": set,
     "sorted": sorted,
+    "staticmethod": staticmethod,
     "str": str,
     "sum": sum,
+    "super": super,
     "tuple": tuple,
     "type": type,
     "zip": zip,
@@ -407,6 +478,8 @@ def _decode(value):
             return set(_decode(v) for v in value["__set__"])
         if len(value) == 1 and "__frozenset__" in value:
             return frozenset(_decode(v) for v in value["__frozenset__"])
+        if len(value) == 1 and "__dict__" in value:
+            return {_decode(k): _decode(v) for k, v in value["__dict__"]}
         return {k: _decode(v) for k, v in value.items()}
     if isinstance(value, list):
         return [_decode(v) for v in value]
@@ -465,11 +538,11 @@ def _is_safe_candidate_ast(source: str) -> bool:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 root = alias.name.split(".", 1)[0]
-                if root in _FORBIDDEN_CODE_MODULES:
+                if root in _FORBIDDEN_CODE_MODULES or root not in _ALLOWED_STDLIB_IMPORTS:
                     return False
         elif isinstance(node, ast.ImportFrom):
             mod = (node.module or "").split(".", 1)[0]
-            if mod in _FORBIDDEN_CODE_MODULES:
+            if not mod or mod in _FORBIDDEN_CODE_MODULES or mod not in _ALLOWED_STDLIB_IMPORTS:
                 return False
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_CODE_CALLS:
@@ -521,19 +594,30 @@ def _default_blind_witness_scorer(
             timeout=timeout_s,
             **popen_kwargs,
         )
-    except (subprocess.TimeoutExpired, OSError):
+    except subprocess.TimeoutExpired:
         return {"passed": False, "score": 0.0}
+    except OSError as exc:
+        raise WitnessInfrastructureError(
+            f"blind witness subprocess launch failed: {exc}"
+        ) from exc
 
     if proc.returncode != 0:
-        return {"passed": False, "score": 0.0}
+        raise WitnessInfrastructureError(
+            f"blind witness subprocess exited with code {proc.returncode}: "
+            f"{(proc.stderr or '').strip()[:200]}"
+        )
 
     try:
         data = json.loads(proc.stdout)
-    except (json.JSONDecodeError, TypeError, ValueError):
-        return {"passed": False, "score": 0.0}
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        raise WitnessInfrastructureError(
+            f"blind witness returned invalid JSON payload: {exc}"
+        ) from exc
 
     if not isinstance(data, Mapping):
-        return {"passed": False, "score": 0.0}
+        raise WitnessInfrastructureError(
+            "blind witness returned non-mapping JSON payload"
+        )
     passed, score = _normalize_witness_score(data)
     return {"passed": passed, "score": score}
 
@@ -722,6 +806,32 @@ def _compute_pairwise_e_values(
 # ---------------------------------------------------------------------------
 
 
+def _acquire_24cluster_burn_lock(lock_path: Path, *, holdout_seal: str) -> None:
+    """Atomically acquire the single-use holdout_v2 burn lock (O_CREAT | O_EXCL)."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(
+        {
+            "schema_version": HOLDOUT_24CLUSTER_SCHEMA_VERSION,
+            "holdout_seal_sha256": holdout_seal,
+        },
+        sort_keys=True,
+    )
+    try:
+        fd = os.open(
+            str(lock_path),
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+            0o600,
+        )
+    except FileExistsError as exc:
+        raise HoldoutBurnLockError(
+            f"Single-use holdout_v2 burn guard: holdout already consumed ({lock_path})"
+        ) from exc
+    try:
+        os.write(fd, payload.encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
 def run_24cluster_5arm_crucible(
     *,
     mode: str = "offline",
@@ -735,6 +845,7 @@ def run_24cluster_5arm_crucible(
     p1: float = _DEFAULT_P1,
     blind_seed: str | None = None,
     contamination_paths: Sequence[Path] | None = None,
+    burn_dir: Path | None = None,
 ) -> Holdout24ClusterReceipt:
     """Run the sealed 24-cluster 5-arm crucible with contamination pre-flight.
 
@@ -761,11 +872,17 @@ def run_24cluster_5arm_crucible(
         raise ValueError("blind_seed must be a non-empty string or None")
 
     eff_budget = budget_spec if budget_spec is not None else MatchedBudgetSpec()
+    if mode == "live" and (not isinstance(holdout_seal, str) or not holdout_seal.strip()):
+        raise HoldoutV2SealError(
+            "mode='live' requires an explicit non-empty holdout_seal matching HOLDOUT_V2_SEAL_SHA256"
+        )
     seal_info = verify_holdout_v2_seal(expected_seal=holdout_seal)
     verified_seal = str(seal_info["seal_sha256"])
 
-    # In live mode an explicit executor is mandatory; never fabricate live results.
-    if mode == "live" and arm_executor is None:
+    # In live mode an explicit live executor is mandatory; never fabricate live results.
+    if mode == "live" and (
+        arm_executor is None or arm_executor is _default_offline_arm_executor
+    ):
         raise RuntimeError(
             "mode='live' requires an explicit live arm_executor; "
             "offline fixture fallback is forbidden in live mode"
@@ -829,11 +946,22 @@ def run_24cluster_5arm_crucible(
         "receipt_sha256": preflight_report.receipt_sha256,
     }
 
+    # Single-use holdout_v2 atomic burn lock in live mode.
+    if mode == "live":
+        eff_burn_dir = (
+            Path(burn_dir)
+            if burn_dir is not None
+            else (eff_repo_root / ".ops" / "crucible_gen4")
+        )
+        burn_lock_path = eff_burn_dir / f"holdout_24cluster_{verified_seal[:16]}.burn.lock"
+        _acquire_24cluster_burn_lock(burn_lock_path, holdout_seal=verified_seal)
+
     outcomes_by_cluster: list[dict[str, ArmRunOutcome]] = []
     train_outcomes: list[dict[str, ArmRunOutcome]] = []
     holdout_outcomes: list[dict[str, ArmRunOutcome]] = []
     cluster_results: list[dict[str, Any]] = []
     total_submissions = 0
+    all_arms_live_provenance = mode == "live" and blind_witness_scorer is None
 
     for cluster in resolved_clusters:
         is_holdout = cluster.cluster_id in holdout_id_set
@@ -843,6 +971,12 @@ def run_24cluster_5arm_crucible(
 
         for arm_name in CANONICAL_FIVE_ARMS:
             raw_res = eff_executor(cluster, arm_name, eff_budget)
+            if isinstance(raw_res, Mapping):
+                arm_prov = raw_res.get("provenance")
+                if arm_prov != PROVENANCE_LIVE:
+                    all_arms_live_provenance = False
+            else:
+                all_arms_live_provenance = False
             model_id, output_text, tokens_used, wall_clock_s = _validate_arm_budget(
                 raw_res,
                 arm_name=arm_name,
@@ -956,9 +1090,14 @@ def run_24cluster_5arm_crucible(
         p1=p1,
     )
 
-    provenance = PROVENANCE_LIVE if mode == "live" else PROVENANCE_SYNTHETIC
+    provenance = (
+        PROVENANCE_LIVE
+        if (mode == "live" and all_arms_live_provenance)
+        else PROVENANCE_SYNTHETIC
+    )
     confirmatory_valid = (
         mode == "live"
+        and provenance == PROVENANCE_LIVE
         and is_canonical_corpus
         and len(holdout_outcomes) == len(holdout_ids)
         and preflight_report.status == "CLEAN"

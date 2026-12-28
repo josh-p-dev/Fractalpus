@@ -19,6 +19,7 @@ keys, local user home paths, holdout challenge text, or holdout oracle text.
 from __future__ import annotations
 
 import argparse
+import ast
 from collections.abc import Callable, Mapping, Sequence
 import importlib.machinery
 import importlib.util
@@ -1292,20 +1293,71 @@ def _rev56_view_to_fingerprint_clusters(view: Any) -> list[dict[str, str]]:
     return items
 
 
+def _score_candidate_ast(code: str, entry_point: str) -> tuple[bool, int]:
+    """Independent non-holdout AST check: valid syntax, defines entry_point, non-stub."""
+    if not isinstance(code, str) or not code.strip():
+        return False, 0
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return False, 0
+
+    fn_node: ast.FunctionDef | None = None
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == entry_point:
+            fn_node = node
+            break
+    if fn_node is None:
+        return False, 1
+
+    # Check whether the function body is a trivial stub (pass / ... / return None).
+    stmts = [
+        s
+        for s in fn_node.body
+        if not (
+            isinstance(s, ast.Expr)
+            and isinstance(s.value, ast.Constant)
+            and isinstance(s.value.value, str)
+        )
+    ]
+    is_stub = False
+    if not stmts:
+        is_stub = True
+    elif len(stmts) == 1:
+        only = stmts[0]
+        if isinstance(only, ast.Pass):
+            is_stub = True
+        elif isinstance(only, ast.Expr) and isinstance(only.value, ast.Constant) and only.value.value is Ellipsis:
+            is_stub = True
+        elif isinstance(only, ast.Return) and (
+            only.value is None
+            or (isinstance(only.value, ast.Constant) and only.value.value is None)
+        ):
+            is_stub = True
+
+    if is_stub:
+        return False, 2
+    return True, 3 + min(len(stmts), 10)
+
+
 def _make_gen4_live_arm_executor(
     *,
     call_llm: Callable[..., LLMResponse],
     call_jev: Callable[..., JevCheckResult],
     call_blood: Callable[..., BloodCheckResult],
+    best_of_n: int = DEFAULT_BEST_OF_N,
 ) -> Callable[[Any, str, Any], dict[str, Any]]:
     """Build a live Gen-4 5-arm executor backed by OpenRouter, Jev, and Blood."""
+    eff_best_of_n = max(1, int(best_of_n))
 
     def _executor(cluster: Any, arm_name: str, budget_spec: Any) -> dict[str, Any]:
         entry_point = str(getattr(cluster, "entry_point", "solve_cluster"))
         task_prompt = str(getattr(cluster, "task_prompt", ""))
         prompt_parts: list[str] = [
             f"Implement Python function `{entry_point}` for the task below. "
-            "Return only valid Python code.",
+            "Return only valid Python code using pure Python and standard-library "
+            "modules (typing, math, re, collections, itertools, functools, heapq, "
+            "bisect, string, operator, dataclasses, enum, fractions, decimal, statistics).",
             f"Task:\n{task_prompt}",
         ]
         if arm_name in ("arm_b_rsi_scars", "arm_c_slim_tablet", "arm_d_bon_mav_jev"):
@@ -1331,7 +1383,11 @@ def _make_gen4_live_arm_executor(
 
         resp = call_llm(prompt, model=budget_spec.model_id, max_tokens=max_out)
         total_tokens = int(getattr(resp, "total_tokens", 0) or 0)
+        returned_model = str(getattr(resp, "model", "") or "").strip()
+        returned_provider = str(getattr(resp, "provider", "") or "").strip().lower()
         output_text = _extract_python_code(str(getattr(resp, "text", "") or ""))
+        observed_models: list[str] = [returned_model]
+        observed_providers: list[str] = [returned_provider]
 
         if arm_name == "arm_d_bon_mav_jev":
             challenge: dict[str, Any] = {
@@ -1344,47 +1400,104 @@ def _make_gen4_live_arm_executor(
                 "cases": (),
             }
             pillar = str(getattr(cluster, "pillar", ""))
-            call_blood(
-                challenge,
-                (),
-                raw_text=output_text,
-                pillar=pillar,
-            )
-            jev_res = call_jev(
-                challenge,
-                (),
-                raw_text=output_text,
-                pillar=pillar,
-                tag=f"{getattr(cluster, 'cluster_id', '')}:{arm_name}",
-            )
-            jev_tokens = getattr(jev_res, "total_tokens", None)
-            if isinstance(jev_tokens, int) and not isinstance(jev_tokens, bool) and jev_tokens > 0:
-                total_tokens += jev_tokens
-        elif arm_name == "arm_e_matched_best_of_n":
+
+            def _verify_candidate(cand_code: str) -> tuple[bool, int, str]:
+                nonlocal total_tokens
+                ast_ok, ast_rank = _score_candidate_ast(cand_code, entry_point)
+                blood_res = call_blood(
+                    challenge,
+                    (),
+                    raw_text=cand_code,
+                    pillar=pillar,
+                )
+                jev_res = call_jev(
+                    challenge,
+                    (),
+                    raw_text=cand_code,
+                    pillar=pillar,
+                    tag=f"{getattr(cluster, 'cluster_id', '')}:{arm_name}",
+                )
+                jev_tokens = getattr(jev_res, "total_tokens", None)
+                if isinstance(jev_tokens, int) and not isinstance(jev_tokens, bool) and jev_tokens > 0:
+                    total_tokens += jev_tokens
+                blood_ok = bool(getattr(blood_res, "ok", False))
+                jev_ok = bool(getattr(jev_res, "ok", False)) and str(
+                    getattr(jev_res, "verdict", "accept")
+                ).lower() != "reject"
+                all_ok = ast_ok and blood_ok and jev_ok
+                rank = (100 if all_ok else 0) + (30 if blood_ok else 0) + (30 if jev_ok else 0) + ast_rank
+                feedback = (
+                    f"ast_ok={ast_ok}, blood_ok={blood_ok} ({getattr(blood_res, 'details', '')}), "
+                    f"jev_ok={jev_ok} (verdict={getattr(jev_res, 'verdict', '')})"
+                )
+                return all_ok, rank, feedback
+
+            best_ok, best_rank, feedback = _verify_candidate(output_text)
             remaining_tokens = int(budget_spec.token_budget_per_cluster) - total_tokens
-            if remaining_tokens > 0:
-                resp2 = call_llm(
+            if not best_ok and remaining_tokens > 0:
+                repair_prompt = (
+                    f"{prompt}\n\n"
+                    f"Previous candidate failed verification ({feedback}).\n"
+                    f"Previous code:\n```python\n{output_text}\n```\n"
+                    f"Fix all issues and return a complete, working `{entry_point}` implementation."
+                )
+                resp_fix = call_llm(
+                    repair_prompt,
+                    model=budget_spec.model_id,
+                    max_tokens=min(2048, remaining_tokens),
+                )
+                total_tokens += int(getattr(resp_fix, "total_tokens", 0) or 0)
+                observed_models.append(str(getattr(resp_fix, "model", "") or "").strip())
+                observed_providers.append(
+                    str(getattr(resp_fix, "provider", "") or "").strip().lower()
+                )
+                cand_fix = _extract_python_code(str(getattr(resp_fix, "text", "") or ""))
+                fix_ok, fix_rank, _ = _verify_candidate(cand_fix)
+                if fix_rank > best_rank or (fix_ok and not best_ok):
+                    output_text = cand_fix
+        elif arm_name == "arm_e_matched_best_of_n":
+            best_ok, best_rank = _score_candidate_ast(output_text, entry_point)
+            for _attempt in range(1, eff_best_of_n):
+                remaining_tokens = int(budget_spec.token_budget_per_cluster) - total_tokens
+                if remaining_tokens <= 0:
+                    break
+                resp_n = call_llm(
                     prompt,
                     model=budget_spec.model_id,
                     max_tokens=min(2048, remaining_tokens),
                 )
-                total_tokens += int(getattr(resp2, "total_tokens", 0) or 0)
-                code2 = _extract_python_code(str(getattr(resp2, "text", "") or ""))
-                if code2 and (
-                    not output_text
-                    or (
-                        f"def {entry_point}" in code2
-                        and f"def {entry_point}" not in output_text
-                    )
-                ):
-                    output_text = code2
+                total_tokens += int(getattr(resp_n, "total_tokens", 0) or 0)
+                observed_models.append(str(getattr(resp_n, "model", "") or "").strip())
+                observed_providers.append(
+                    str(getattr(resp_n, "provider", "") or "").strip().lower()
+                )
+                cand_n = _extract_python_code(str(getattr(resp_n, "text", "") or ""))
+                cand_ok, cand_rank = _score_candidate_ast(cand_n, entry_point)
+                if cand_rank > best_rank or (cand_ok and not best_ok):
+                    output_text = cand_n
+                    best_ok = cand_ok
+                    best_rank = cand_rank
+
+        # Validate every generation's actual returned model identity.
+        reported_model = observed_models[0]
+        for obs_m in observed_models:
+            if obs_m != budget_spec.model_id:
+                reported_model = obs_m
+                break
+
+        is_synthetic_provider = any(
+            (not p) or p in ("mock", "synthetic", "offline", "fixture", "stub")
+            for p in observed_providers
+        )
+        provenance = "synthetic" if is_synthetic_provider else "live_execution"
 
         elapsed = time.perf_counter() - t0
         return {
-            "model_id": budget_spec.model_id,
+            "model_id": reported_model,
             "output_text": output_text,
             "tokens_used": total_tokens,
             "wall_clock_s": round(elapsed, 6),
+            "provenance": provenance,
         }
 
     return _executor
@@ -1578,6 +1691,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.mode == "live":
+            if not args.live:
+                err = {
+                    "mode": "live",
+                    "live": False,
+                    "confirmatory_valid": False,
+                    "verdict": "INCONCLUSIVE",
+                    "error": "LiveOptInRequired",
+                    "message": "--mode live requires explicit --live opt-in (zero spend without --live)",
+                }
+                _emit_receipt(err, out=args.out, print_json=args.json)
+                return 2
             if run_24cluster_5arm_crucible is None:
                 err = {
                     "mode": "live",
@@ -1629,6 +1753,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 call_llm=call_llm,
                 call_jev=call_jev,
                 call_blood=call_blood,
+                best_of_n=args.best_of_n,
             )
             receipt_obj = run_24cluster_5arm_crucible(
                 mode="live",

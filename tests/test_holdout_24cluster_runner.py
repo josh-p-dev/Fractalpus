@@ -232,10 +232,18 @@ def test_contamination_preflight_blocks_before_any_scoring(tmp_path: Path) -> No
     assert scorer_calls == 0
 
 
-def test_cli_offline_mode_emits_clean_sealed_receipt() -> None:
+def test_cli_offline_mode_emits_clean_sealed_receipt(tmp_path: Path) -> None:
     script = _REPO_ROOT / "scripts" / "run_live_368_foom_crucible.py"
     proc = subprocess.run(
-        [sys.executable, str(script), "--mode", "offline", "--json"],
+        [
+            sys.executable,
+            str(script),
+            "--mode",
+            "offline",
+            "--repo-root",
+            str(tmp_path),
+            "--json",
+        ],
         cwd=str(_REPO_ROOT),
         capture_output=True,
         text=True,
@@ -305,13 +313,24 @@ def test_cli_live_mode_with_mocked_clients(
     monkeypatch.setattr(cli_mod, "make_jev_caller", lambda **_kw: _mock_jev)
     monkeypatch.setattr(cli_mod, "make_blood_caller", lambda **_kw: _mock_blood)
 
-    rc = cli_mod.main(["--mode", "live", "--live", "--repo-root", str(tmp_path), "--json"])
+    rc = cli_mod.main(
+        [
+            "--mode",
+            "live",
+            "--live",
+            "--holdout-seal",
+            HOLDOUT_V2_SEAL_SHA256,
+            "--repo-root",
+            str(tmp_path),
+            "--json",
+        ]
+    )
     assert rc == 0
     out = capsys.readouterr().out
     data = json.loads(out)
     assert data["mode"] == "live"
-    assert data["provenance"] == PROVENANCE_LIVE
-    assert data["confirmatory_valid"] is True
+    assert data["provenance"] == PROVENANCE_SYNTHETIC
+    assert data["confirmatory_valid"] is False
     assert data["cluster_count"] == 24
     assert verify_24cluster_receipt_seal(data) is True
     assert llm_calls >= 24 * 5
@@ -524,6 +543,215 @@ def test_witness_blinding_rejects_arm_id_and_rotates_pseudonyms(tmp_path: Path) 
             arm_executor=_leaking_executor,
         )
 
+
+def test_live_mode_rejects_offline_executor_and_replay_burn_lock(tmp_path: Path) -> None:
+    from fractalpus.crucible_gen4.holdout_24cluster_runner import (
+        HoldoutBurnLockError,
+        _default_offline_arm_executor,
+    )
+
+    with pytest.raises(RuntimeError, match="offline fixture fallback is forbidden"):
+        run_24cluster_5arm_crucible(
+            mode="live",
+            repo_root=tmp_path,
+            holdout_seal=HOLDOUT_V2_SEAL_SHA256,
+            arm_executor=_default_offline_arm_executor,
+        )
+
+    with pytest.raises(HoldoutV2SealError, match="explicit non-empty holdout_seal"):
+        run_24cluster_5arm_crucible(
+            mode="live",
+            repo_root=tmp_path,
+            arm_executor=lambda c, a, s: {
+                "model_id": s.model_id,
+                "output_text": c.naive_solution,
+                "tokens_used": 10,
+                "wall_clock_s": 0.01,
+                "provenance": PROVENANCE_LIVE,
+            },
+        )
+
+    def _live_exec(cluster, arm_name, spec):
+        return {
+            "model_id": spec.model_id,
+            "output_text": cluster.naive_solution,
+            "tokens_used": 10,
+            "wall_clock_s": 0.01,
+            "provenance": PROVENANCE_LIVE,
+        }
+
+    # Custom scorer in live mode must NOT earn confirmatory_valid=True.
+    receipt_custom = run_24cluster_5arm_crucible(
+        mode="live",
+        repo_root=tmp_path,
+        holdout_seal=HOLDOUT_V2_SEAL_SHA256,
+        arm_executor=_live_exec,
+        blind_witness_scorer=lambda sub, c: True,
+    )
+    assert receipt_custom.provenance == PROVENANCE_SYNTHETIC
+    assert receipt_custom.confirmatory_valid is False
+
+    # Second live run on the same repo_root/seal must be rejected by burn lock.
+    with pytest.raises(HoldoutBurnLockError):
+        run_24cluster_5arm_crucible(
+            mode="live",
+            repo_root=tmp_path,
+            holdout_seal=HOLDOUT_V2_SEAL_SHA256,
+            arm_executor=_live_exec,
+        )
+
+
+def test_witness_allows_stdlib_imports_and_all_24_canonical_solutions_pass() -> None:
+    corpus = build_crucible_v2_corpus()
+    assert len(corpus) == 24
+    for cluster in corpus:
+        code = "from typing import List, Dict, Any\n" + cluster.canonical_solution
+        sub = BlindWitnessSubmission(
+            witness_id=f"w_{cluster.cluster_id}",
+            cluster_id=cluster.cluster_id,
+            output_text=code,
+        )
+        res = _default_blind_witness_scorer(sub, cluster)
+        assert res["passed"] is True, f"{cluster.cluster_id} failed: {res}"
+        assert res["score"] == pytest.approx(1.0)
+
+
+def test_witness_infrastructure_failure_raises_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fractalpus.crucible_gen4.holdout_24cluster_runner import WitnessInfrastructureError
+
+    cluster = build_crucible_v2_corpus()[0]
+    sub = BlindWitnessSubmission(
+        witness_id="w_infra_fail",
+        cluster_id=cluster.cluster_id,
+        output_text=cluster.canonical_solution,
+    )
+
+    def _boom(*_args, **_kwargs):
+        raise OSError("spawn failed")
+
+    monkeypatch.setattr(subprocess, "run", _boom)
+    with pytest.raises(WitnessInfrastructureError):
+        _default_blind_witness_scorer(sub, cluster)
+
+
+def test_cli_live_mode_requires_explicit_live_flag(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    cli_mod = _load_crucible_cli_module()
+    rc = cli_mod.main(["--mode", "live", "--repo-root", str(tmp_path), "--json"])
+    assert rc == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"] == "LiveOptInRequired"
+    assert payload["live"] is False
+
+
+def test_arm_d_repairs_rejected_candidate_and_arm_e_ranks_valid_syntax() -> None:
+    from benchmarks.rev56_foom_crucible.live_arm_executor import (
+        BloodCheckResult,
+        JevCheckResult,
+        LLMResponse,
+    )
+
+    cli_mod = _load_crucible_cli_module()
+    cluster = build_crucible_v2_corpus()[0]
+    spec = MatchedBudgetSpec(model_id="expected/model")
+
+    # Arm D: first response is a stub rejected by Blood/Jev; repair returns canonical.
+    d_calls = 0
+
+    def _llm_d(prompt: str, *, model: str | None = None, max_tokens: int = 2048, **_kw):
+        nonlocal d_calls
+        d_calls += 1
+        if d_calls == 1:
+            txt = f"```python\ndef {cluster.entry_point}(*args):\n    return None\n```"
+        else:
+            txt = f"```python\n{cluster.canonical_solution}\n```"
+        return LLMResponse(
+            text=txt,
+            prompt_tokens=10,
+            completion_tokens=10,
+            total_tokens=20,
+            cost_usd=0.0,
+            latency_ms=1.0,
+            model=spec.model_id,
+            provider="openrouter",
+        )
+
+    exec_d = cli_mod._make_gen4_live_arm_executor(
+        call_llm=_llm_d,
+        call_jev=lambda _ch, _out, raw_text="", **_kw: JevCheckResult(
+            ok="return None" not in raw_text,
+            confidence=0.9,
+            verdict="accept" if "return None" not in raw_text else "reject",
+            latency_ms=1.0,
+            model="jev-1.16.0",
+        ),
+        call_blood=lambda _ch, _out, raw_text="", **_kw: BloodCheckResult(
+            ok="return None" not in raw_text,
+            checks_passed=1 if "return None" not in raw_text else 0,
+            latency_ms=1.0,
+            details="ok",
+        ),
+        best_of_n=3,
+    )
+    res_d = exec_d(cluster, "arm_d_bon_mav_jev", spec)
+    assert d_calls == 2
+    assert "return None" not in res_d["output_text"]
+    assert res_d["model_id"] == spec.model_id
+    assert res_d["provenance"] == PROVENANCE_LIVE
+
+    # Arm E: malformed syntax first, valid canonical second, honors best_of_n=3.
+    e_calls = 0
+
+    def _llm_e(prompt: str, *, model: str | None = None, max_tokens: int = 2048, **_kw):
+        nonlocal e_calls
+        e_calls += 1
+        if e_calls == 1:
+            txt = f"```python\ndef {cluster.entry_point}(:\n```"
+        else:
+            txt = f"```python\n{cluster.canonical_solution}\n```"
+        return LLMResponse(
+            text=txt,
+            prompt_tokens=10,
+            completion_tokens=10,
+            total_tokens=20,
+            cost_usd=0.0,
+            latency_ms=1.0,
+            model=spec.model_id,
+            provider="openrouter",
+        )
+
+    exec_e = cli_mod._make_gen4_live_arm_executor(
+        call_llm=_llm_e,
+        call_jev=lambda *_a, **_kw: JevCheckResult(ok=True, confidence=0.9, verdict="accept", latency_ms=1.0, model="jev-1.16.0"),
+        call_blood=lambda *_a, **_kw: BloodCheckResult(ok=True, checks_passed=1, latency_ms=1.0, details="ok"),
+        best_of_n=3,
+    )
+    res_e = exec_e(cluster, "arm_e_matched_best_of_n", spec)
+    assert e_calls == 3
+    assert f"def {cluster.entry_point}(:" not in res_e["output_text"]
+
+    # Returned model mismatch must be surfaced (not masked by spec.model_id).
+    exec_mismatch = cli_mod._make_gen4_live_arm_executor(
+        call_llm=lambda *_a, **_kw: LLMResponse(
+            text=f"```python\n{cluster.canonical_solution}\n```",
+            prompt_tokens=10,
+            completion_tokens=10,
+            total_tokens=20,
+            cost_usd=0.0,
+            latency_ms=1.0,
+            model="unrelated/model",
+            provider="openrouter",
+        ),
+        call_jev=lambda *_a, **_kw: JevCheckResult(ok=True, confidence=0.9, verdict="accept", latency_ms=1.0, model="jev-1.16.0"),
+        call_blood=lambda *_a, **_kw: BloodCheckResult(ok=True, checks_passed=1, latency_ms=1.0, details="ok"),
+    )
+    res_mm = exec_mismatch(cluster, "arm_a_frozen_baseline", spec)
+    assert res_mm["model_id"] == "unrelated/model"
+
+
+def test_witness_blinding_rotates_pseudonyms_across_runs(tmp_path: Path) -> None:
     def _clean_executor(cluster, arm_name, spec):
         return {
             "model_id": spec.model_id,
@@ -533,13 +761,13 @@ def test_witness_blinding_rejects_arm_id_and_rotates_pseudonyms(tmp_path: Path) 
         }
 
     r1 = run_24cluster_5arm_crucible(
-        mode="live",
+        mode="offline",
         repo_root=tmp_path,
         arm_executor=_clean_executor,
         blind_witness_scorer=lambda _sub, _c: False,
     )
     r2 = run_24cluster_5arm_crucible(
-        mode="live",
+        mode="offline",
         repo_root=tmp_path,
         arm_executor=_clean_executor,
         blind_witness_scorer=lambda _sub, _c: False,

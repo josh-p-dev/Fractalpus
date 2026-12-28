@@ -310,10 +310,22 @@ class _FingerprintIndex:
                     re.IGNORECASE,
                 )
                 self.task_id_patterns.append((pattern, fp))
+                for variant in {
+                    fp.task_id.strip(),
+                    fp.task_id.strip().lower(),
+                    fp.task_id.strip().upper(),
+                }:
+                    if variant:
+                        v_hash = _sha256_text(variant).lower()
+                        bucket = self.by_task_id_hash.setdefault(v_hash, [])
+                        if fp not in bucket:
+                            bucket.append(fp)
             if fp.task_id_sha256:
-                self.by_task_id_hash.setdefault(
+                bucket = self.by_task_id_hash.setdefault(
                     fp.task_id_sha256.lower(), []
-                ).append(fp)
+                )
+                if fp not in bucket:
+                    bucket.append(fp)
             if fp.prompt_sha256:
                 self.by_prompt_hash.setdefault(
                     fp.prompt_sha256.lower(), []
@@ -607,17 +619,70 @@ def build_holdout_fingerprints(
     return tuple(fingerprints)
 
 
+def _resolve_candidate_ops_dirs(root: Path) -> list[Path]:
+    """Return both local ``<root>/.ops`` and any shared/inherited worktree ``.ops``."""
+    ops_dirs: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(p: Path | None) -> None:
+        if p is None:
+            return
+        try:
+            resolved = p.resolve()
+        except OSError:
+            resolved = p
+        if resolved not in seen and resolved.is_dir():
+            seen.add(resolved)
+            ops_dirs.append(resolved)
+
+    _add(root / ".ops")
+
+    # Resolve shared/effective .ops for linked git worktrees (matches scar_store.py).
+    try:
+        from fractalpus.graveyard_cells.scar_store import resolve_graveyard_path
+
+        _add(resolve_graveyard_path(root).parent)
+    except Exception:
+        pass
+
+    # Pure-filesystem git worktree fallback (.git file -> gitdir -> commondir -> .ops).
+    dot_git = root / ".git"
+    if dot_git.is_file():
+        try:
+            first_line = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+            if first_line.lower().startswith("gitdir:"):
+                raw_gitdir = first_line.split(":", 1)[1].strip()
+                gitdir = Path(raw_gitdir)
+                if not gitdir.is_absolute():
+                    gitdir = (root / gitdir).resolve()
+                commondir_file = gitdir / "commondir"
+                if commondir_file.is_file():
+                    raw_common = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+                    common_git = Path(raw_common)
+                    if not common_git.is_absolute():
+                        common_git = (gitdir / common_git).resolve()
+                    _add(common_git.parent / ".ops")
+                elif gitdir.parent.name == "worktrees":
+                    _add(gitdir.parent.parent.parent / ".ops")
+        except Exception:
+            pass
+
+    return ops_dirs
+
+
 def discover_rsi_artifact_paths(
     repo_root: Path | str,
     extra_paths: Sequence[Path | str] | None = None,
 ) -> list[tuple[Path, str]]:
-    """Discover existing RSI artifact files under *repo_root* tagged by store kind."""
+    """Discover existing RSI artifact files under *repo_root* (local + shared worktree .ops)."""
     root = Path(repo_root)
-    ops_dir = root / ".ops"
-
+    try:
+        local_ops_resolved = (root / ".ops").resolve()
+    except OSError:
+        local_ops_resolved = root / ".ops"
     candidates: list[tuple[Path, str]] = []
 
-    if ops_dir.is_dir():
+    for ops_dir in _resolve_candidate_ops_dirs(root):
         graveyard = ops_dir / "graveyard.jsonl"
         if graveyard.is_file():
             candidates.append((graveyard, "graveyard"))
@@ -634,6 +699,11 @@ def discover_rsi_artifact_paths(
             for path in sorted(ops_dir.glob(pattern)):
                 if path.is_file():
                     candidates.append((path, "scars"))
+
+        # Only recurse into subdirectories for the local .ops dir; inherited
+        # worktree .ops dirs only share top-level graveyard/scar/causal stores.
+        if ops_dir != local_ops_resolved:
+            continue
 
         memory_cones_dir = ops_dir / "memory_cones"
         if memory_cones_dir.is_dir():

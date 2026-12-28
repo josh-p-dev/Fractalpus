@@ -496,3 +496,46 @@ def test_trigger_precision_counts_only_dispatches_and_preserves_jev_model(
     tune_export = ledger.export_tune_jev_feedback()
     assert tune_export["jev_model"] == "custom-eval-model-v1"
     assert tune_export["jev_models"] == {"custom-eval-model-v1": 1}
+
+
+def test_cross_trace_and_orphan_consumes_never_fabricate_conversions(
+    tmp_path: Path,
+) -> None:
+    path = _ledger_path(tmp_path)
+    ledger = SkillsMeshTelemetryLedger(path=path)
+
+    # Delivery in trace-1, consume in trace-2 must NOT credit trace-1.
+    ledger.record_handoff("A", "C", stage="delivered", trace_id="trace-1")
+    ledger.record_stage_transition("C", "consumed", source_capability="A", trace_id="trace-2")
+    # Two orphan consumes before a delivery must NOT produce 200%.
+    ledger.record_stage_transition("D", "consumed", source_capability="X")
+    ledger.record_stage_transition("D", "consumed", source_capability="X")
+    ledger.record_handoff("X", "D", stage="delivered")
+
+    # Ambiguous same-trace consume must credit at most one distinct source.
+    ledger.record_handoff("S1", "T", stage="delivered", trace_id="trace-amb")
+    ledger.record_handoff("S2", "T", stage="delivered", trace_id="trace-amb")
+    ledger.record_stage_transition("T", "consumed", trace_id="trace-amb")
+
+    summary = ledger.summarize()
+    assert summary.handoff_conversions["A->C"]["consumed"] == 0
+    assert summary.handoff_conversions["X->D"]["consumed"] == 0
+    assert summary.handoff_conversions["X->D"]["consume_rate"] == 0.0
+    total_amb = (
+        summary.handoff_conversions["S1->T"]["consumed"]
+        + summary.handoff_conversions["S2->T"]["consumed"]
+    )
+    assert total_amb == 1
+
+
+def test_oversized_json_integer_is_isolated_fail_open(tmp_path: Path) -> None:
+    path = _ledger_path(tmp_path)
+    ledger = SkillsMeshTelemetryLedger(path=path)
+    ledger.record_dispatch("alpha", stage="attempted", trace_id="t-ok")
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write('{"big": ' + ("9" * 5000) + "}\n")
+
+    summary = ledger.summarize()
+    assert summary.total_events == 1
+    assert summary.malformed_line_count == 1
+    assert set(summary.by_capability) == {"alpha"}

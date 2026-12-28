@@ -356,8 +356,9 @@ class SkillsMeshTelemetryLedger:
                     continue
                 try:
                     parsed = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    warnings.append(f"line {line_no}: malformed JSON ({exc.msg})")
+                except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+                    detail = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
+                    warnings.append(f"line {line_no}: malformed JSON ({detail})")
                     continue
                 if not isinstance(parsed, dict):
                     warnings.append(
@@ -495,9 +496,8 @@ class SkillsMeshTelemetryLedger:
 
         cap_accum: dict[str, dict[str, Any]] = {}
         handoff_edges: dict[str, dict[str, Any]] = {}
-        active_edges_by_trace: dict[tuple[str, str], list[str]] = {}
-        outstanding_no_trace: dict[tuple[str, str], deque[str]] = {}
-        credited_by_trace: set[tuple[str, str, str]] = set()
+        pending_by_trace: dict[tuple[str, str, str], deque[str]] = {}
+        pending_no_trace: dict[tuple[str, str], deque[str]] = {}
 
         def _resolve_model_label(model_counts: Mapping[str, int]) -> str:
             if not model_counts:
@@ -518,18 +518,23 @@ class SkillsMeshTelemetryLedger:
                 }
             return edge_key
 
-        def _credit_edge_stage(edge_key: str, stage: str, trace_id: str | None) -> bool:
-            if stage not in ("consumed", "outcome_improved"):
+        def _pop_and_credit(
+            q: deque[str] | None,
+            stage: str,
+            *,
+            only_edge: str | None = None,
+        ) -> bool:
+            if not q or stage not in ("consumed", "outcome_improved"):
                 return False
-            if trace_id is not None:
-                dedupe_key = (trace_id, edge_key, stage)
-                if dedupe_key in credited_by_trace:
-                    return False
-                credited_by_trace.add(dedupe_key)
-            edge = handoff_edges[edge_key]
-            if edge["handed_off"] > 0 and edge[stage] >= edge["handed_off"]:
+            if only_edge is None:
+                edge_key = q.popleft()
+                handoff_edges[edge_key][stage] += 1
+                return True
+            try:
+                q.remove(only_edge)
+            except ValueError:
                 return False
-            edge[stage] += 1
+            handoff_edges[only_edge][stage] += 1
             return True
 
         for event in events:
@@ -568,47 +573,46 @@ class SkillsMeshTelemetryLedger:
             ):
                 edge_key = _ensure_edge(event.source_capability, event.target_capability)
                 handoff_edges[edge_key]["handed_off"] += 1
-                if event.trace_id is not None:
-                    trace_key = (event.trace_id, event.target_capability)
-                    bucket = active_edges_by_trace.setdefault(trace_key, [])
-                    if edge_key not in bucket:
-                        bucket.append(edge_key)
-                else:
-                    for pending_stage in ("consumed", "outcome_improved"):
-                        outstanding_no_trace.setdefault(
-                            (event.target_capability, pending_stage), deque()
+                for pending_stage in ("consumed", "outcome_improved"):
+                    if event.trace_id is not None:
+                        pending_by_trace.setdefault(
+                            (event.trace_id, event.target_capability, pending_stage),
+                            deque(),
+                        ).append(edge_key)
+                    else:
+                        pending_no_trace.setdefault(
+                            (event.target_capability, pending_stage),
+                            deque(),
                         ).append(edge_key)
                 if event.stage in ("consumed", "outcome_improved"):
-                    if _credit_edge_stage(edge_key, event.stage, event.trace_id):
-                        if event.trace_id is None:
-                            q = outstanding_no_trace.get((event.target_capability, event.stage))
-                            if q:
-                                try:
-                                    q.remove(edge_key)
-                                except ValueError:
-                                    pass
-            elif event.event_kind in ("stage_transition", "dispatch"):
-                if event.source_capability is not None:
-                    target_cap = event.target_capability or event.capability
-                    edge_key = _ensure_edge(event.source_capability, target_cap)
-                    if _credit_edge_stage(edge_key, event.stage, event.trace_id):
-                        if event.trace_id is None and event.stage in ("consumed", "outcome_improved"):
-                            q = outstanding_no_trace.get((target_cap, event.stage))
-                            if q:
-                                try:
-                                    q.remove(edge_key)
-                                except ValueError:
-                                    pass
-                elif event.trace_id is not None:
-                    matched = active_edges_by_trace.get((event.trace_id, event.capability), [])
-                    for edge_key in matched:
-                        _credit_edge_stage(edge_key, event.stage, event.trace_id)
-                elif event.stage in ("consumed", "outcome_improved"):
-                    q = outstanding_no_trace.get((event.capability, event.stage))
-                    while q:
-                        edge_key = q.popleft()
-                        if _credit_edge_stage(edge_key, event.stage, None):
-                            break
+                    q = (
+                        pending_by_trace.get(
+                            (event.trace_id, event.target_capability, event.stage)
+                        )
+                        if event.trace_id is not None
+                        else pending_no_trace.get((event.target_capability, event.stage))
+                    )
+                    _pop_and_credit(q, event.stage, only_edge=edge_key)
+            elif (
+                event.event_kind in ("stage_transition", "dispatch")
+                and event.stage in ("consumed", "outcome_improved")
+            ):
+                target_cap = (
+                    event.target_capability or event.capability
+                    if event.source_capability is not None
+                    else event.capability
+                )
+                only_edge = (
+                    f"{event.source_capability}->{target_cap}"
+                    if event.source_capability is not None
+                    else None
+                )
+                q = (
+                    pending_by_trace.get((event.trace_id, target_cap, event.stage))
+                    if event.trace_id is not None
+                    else pending_no_trace.get((target_cap, event.stage))
+                )
+                _pop_and_credit(q, event.stage, only_edge=only_edge)
 
         by_capability: dict[str, dict[str, Any]] = {}
         for capability in sorted(cap_accum):

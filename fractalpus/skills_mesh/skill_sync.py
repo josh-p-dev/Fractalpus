@@ -220,22 +220,49 @@ def _discover_skills_with_diagnostics(
             continue
 
         raw_name = frontmatter.get("name")
-        if isinstance(raw_name, str) and raw_name.strip():
-            skill_name = raw_name.strip().lstrip("/").strip()
-        else:
-            skill_name = skill_path.parent.name.strip()
-
-        if skill_name:
-            if not _VALID_COMMAND_NAME_RE.fullmatch(skill_name):
+        if "name" in frontmatter and raw_name is not None:
+            if not isinstance(raw_name, str):
                 diagnostics.append(
                     {
                         "source_path": rel_path,
                         "scope": scope,
-                        "error": f"invalid skill name: {skill_name!r}",
+                        "error": f"invalid skill name: {raw_name!r}",
                     }
                 )
                 continue
-            names.add(skill_name)
+            cleaned_raw = raw_name.strip().lstrip("/").strip()
+            if not cleaned_raw or not _VALID_COMMAND_NAME_RE.fullmatch(cleaned_raw):
+                diagnostics.append(
+                    {
+                        "source_path": rel_path,
+                        "scope": scope,
+                        "error": f"invalid skill name: {raw_name!r}",
+                    }
+                )
+                continue
+            frontmatter_name = cleaned_raw
+        else:
+            frontmatter_name = None
+
+        # Match scripts/sync_living_docs.py for bundled skills by using the
+        # canonical skill directory name when include_local_ops is False.
+        if scope == "bundled" and not include_local_ops:
+            skill_name = skill_path.parent.name.strip()
+        elif frontmatter_name is not None:
+            skill_name = frontmatter_name
+        else:
+            skill_name = skill_path.parent.name.strip()
+
+        if not skill_name or not _VALID_COMMAND_NAME_RE.fullmatch(skill_name):
+            diagnostics.append(
+                {
+                    "source_path": rel_path,
+                    "scope": scope,
+                    "error": f"invalid skill name: {skill_name!r}",
+                }
+            )
+            continue
+        names.add(skill_name)
 
     bare_skills = sorted(names)
     slash_commands = [f"/{name}" for name in bare_skills]
@@ -504,12 +531,23 @@ def sync_plugin_manifest(
         has_commands = "commands" in loaded
 
         if not has_skills and not has_commands:
-            if check_only or not create_skills_key:
+            if not create_skills_key:
                 return SkillSyncResult(
                     target_path=target_str,
                     kind="plugin_manifest",
                     changed=False,
                     ok=True,
+                    entries_count=len(expected_bare),
+                    expected_entries=expected_bare,
+                    actual_entries=(),
+                )
+            if check_only:
+                return SkillSyncResult(
+                    target_path=target_str,
+                    kind="plugin_manifest",
+                    changed=True,
+                    ok=False,
+                    error="plugin manifest drift detected (missing 'skills' key)",
                     entries_count=len(expected_bare),
                     expected_entries=expected_bare,
                     actual_entries=(),
@@ -646,11 +684,14 @@ def sync_skills_surface(
     plugin_path: Path | str | None = None,
     include_local_ops: bool = False,
     create_skills_key: bool = False,
+    allow_empty: bool = False,
 ) -> SkillSyncDriftReport:
     """Sync or check all discovered skill surfaces for ``repo_root``.
 
-    Aborts publication without modifying targets if ``repo_root`` is missing
-    or if skill discovery reports any read, parse, or validation diagnostics.
+    Serializes discovery through multi-target publication under a repository
+    lock. Aborts without modifying targets if ``repo_root`` or required
+    discovery roots are missing, discovery reports any diagnostics, or zero
+    skills are discovered without ``allow_empty=True``.
     """
     root = Path(repo_root)
     if not root.is_dir():
@@ -663,81 +704,109 @@ def sync_skills_surface(
             errors=(f"repo_root not found or not a directory: {root}",),
         )
 
-    bare_skills, slash_commands, diagnostics = _discover_skills_with_diagnostics(
-        root,
-        include_local_ops=include_local_ops,
-    )
+    with _target_write_lock(root):
+        bundled_dir = root / "skills"
+        local_dir = root / ".ops" / "skills"
+        has_root = bundled_dir.is_dir() or (include_local_ops and local_dir.is_dir())
+        if not has_root:
+            return SkillSyncDriftReport(
+                schema_version=SCHEMA_VERSION,
+                repo_root=str(root),
+                ok=False,
+                drifted=False,
+                check_only=check_only,
+                errors=(f"required skills directory not found under: {root}",),
+            )
 
-    if diagnostics:
-        diag_errors = tuple(
-            f"{diag['source_path']}: {diag['error']}" for diag in diagnostics
+        bare_skills, slash_commands, diagnostics = _discover_skills_with_diagnostics(
+            root,
+            include_local_ops=include_local_ops,
         )
+
+        if diagnostics:
+            diag_errors = tuple(
+                f"{diag['source_path']}: {diag['error']}" for diag in diagnostics
+            )
+            return SkillSyncDriftReport(
+                schema_version=SCHEMA_VERSION,
+                repo_root=str(root),
+                ok=False,
+                drifted=False,
+                check_only=check_only,
+                discovered_skills=tuple(bare_skills),
+                discovered_commands=tuple(slash_commands),
+                results=(),
+                errors=diag_errors,
+                diagnostics=tuple(diagnostics),
+            )
+
+        if not bare_skills and not allow_empty:
+            return SkillSyncDriftReport(
+                schema_version=SCHEMA_VERSION,
+                repo_root=str(root),
+                ok=False,
+                drifted=False,
+                check_only=check_only,
+                discovered_skills=(),
+                discovered_commands=(),
+                results=(),
+                errors=("no skills discovered; pass allow_empty=True to publish empty list",),
+                diagnostics=(),
+            )
+
+        resolved_agents: list[Path]
+        if agents_paths is None:
+            default_agents = root / "rules" / "AGENTS.md"
+            resolved_agents = [default_agents] if default_agents.is_file() else []
+        else:
+            resolved_agents = [Path(p) for p in agents_paths]
+
+        resolved_plugin: Path | None
+        if plugin_path is None:
+            default_plugin = root / "plugin.json"
+            resolved_plugin = default_plugin if default_plugin.is_file() else None
+        else:
+            resolved_plugin = Path(plugin_path)
+
+        results: list[SkillSyncResult] = []
+        errors: list[str] = []
+
+        for agent_target in resolved_agents:
+            res = sync_agents_slash_commands(
+                agent_target,
+                slash_commands,
+                check_only=check_only,
+            )
+            results.append(res)
+            if not res.ok and res.error:
+                errors.append(f"{res.target_path}: {res.error}")
+
+        if resolved_plugin is not None:
+            res = sync_plugin_manifest(
+                resolved_plugin,
+                bare_skills,
+                check_only=check_only,
+                create_skills_key=create_skills_key,
+            )
+            results.append(res)
+            if not res.ok and res.error:
+                errors.append(f"{res.target_path}: {res.error}")
+
+        drifted = any(item.changed for item in results)
+        ok = not errors and all(item.ok for item in results)
+
         return SkillSyncDriftReport(
             schema_version=SCHEMA_VERSION,
             repo_root=str(root),
-            ok=False,
-            drifted=False,
+            ok=ok,
+            drifted=drifted,
             check_only=check_only,
             discovered_skills=tuple(bare_skills),
             discovered_commands=tuple(slash_commands),
-            results=(),
-            errors=diag_errors,
+            results=tuple(results),
+            errors=tuple(errors),
             diagnostics=tuple(diagnostics),
         )
-
-    resolved_agents: list[Path]
-    if agents_paths is None:
-        default_agents = root / "rules" / "AGENTS.md"
-        resolved_agents = [default_agents] if default_agents.is_file() else []
-    else:
-        resolved_agents = [Path(p) for p in agents_paths]
-
-    resolved_plugin: Path | None
-    if plugin_path is None:
-        default_plugin = root / "plugin.json"
-        resolved_plugin = default_plugin if default_plugin.is_file() else None
-    else:
-        resolved_plugin = Path(plugin_path)
-
-    results: list[SkillSyncResult] = []
-    errors: list[str] = []
-
-    for agent_target in resolved_agents:
-        res = sync_agents_slash_commands(
-            agent_target,
-            slash_commands,
-            check_only=check_only,
-        )
-        results.append(res)
-        if not res.ok and res.error:
-            errors.append(f"{res.target_path}: {res.error}")
-
-    if resolved_plugin is not None:
-        res = sync_plugin_manifest(
-            resolved_plugin,
-            bare_skills,
-            check_only=check_only,
-            create_skills_key=create_skills_key,
-        )
-        results.append(res)
-        if not res.ok and res.error:
-            errors.append(f"{res.target_path}: {res.error}")
-
-    drifted = any(item.changed for item in results)
-    ok = not errors and all(item.ok for item in results)
-
-    return SkillSyncDriftReport(
-        schema_version=SCHEMA_VERSION,
-        repo_root=str(root),
-        ok=ok,
-        drifted=drifted,
-        check_only=check_only,
-        discovered_skills=tuple(bare_skills),
-        discovered_commands=tuple(slash_commands),
-        results=tuple(results),
-        errors=tuple(errors),
-        diagnostics=tuple(diagnostics),
-    )
 
 
 def verify_skills_sync_drift(

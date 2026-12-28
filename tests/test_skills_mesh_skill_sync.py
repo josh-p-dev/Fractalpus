@@ -332,33 +332,68 @@ def test_invalid_skill_name_cannot_corrupt_agents_markers(tmp_path: Path) -> Non
     assert plugin_path.read_bytes() == plugin_before
 
 
-def test_concurrent_manifest_modification_is_rejected(
-    tmp_path: Path, monkeypatch
+def test_concurrent_syncs_serialize_cleanly_without_corrupt_state(
+    tmp_path: Path,
 ) -> None:
-    from fractalpus.skills_mesh import skill_sync as skill_sync_mod
+    import threading
 
+    repo = _make_synthetic_repo(tmp_path, skills=("alpha", "beta"))
+    errors: list[str] = []
+    barrier = threading.Barrier(4)
+
+    def _worker() -> None:
+        barrier.wait()
+        report = sync_skills_surface(repo, create_skills_key=True)
+        if not report.ok:
+            errors.extend(report.errors)
+
+    threads = [threading.Thread(target=_worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    final_check = verify_skills_sync_drift(repo)
+    assert final_check.ok is True
+    assert final_check.drifted is False
+    plugin_data = json.loads((repo / "plugin.json").read_text(encoding="utf-8"))
+    assert plugin_data["skills"] == ["alpha", "beta"]
+
+
+def test_missing_skills_dir_and_slash_name_fail_closed(tmp_path: Path) -> None:
+    empty_repo = tmp_path / "no-skills-dir"
+    rules_dir = empty_repo / "rules"
+    rules_dir.mkdir(parents=True)
+    agents = rules_dir / "AGENTS.md"
+    original = f"# Header\n{START_MARKER}\n`/keep`\n{END_MARKER}\n"
+    agents.write_text(original, encoding="utf-8")
+
+    missing_report = sync_skills_surface(empty_repo)
+    assert missing_report.ok is False
+    assert missing_report.errors
+    assert agents.read_text(encoding="utf-8") == original
+
+    bad_name_repo = _make_synthetic_repo(tmp_path / "bad-name", skills=("alpha",))
+    slash_skill = bad_name_repo / "skills" / "slash-only" / "SKILL.md"
+    slash_skill.parent.mkdir(parents=True, exist_ok=True)
+    slash_skill.write_text('---\nname: "/"\n---\n', encoding="utf-8")
+    bad_agents_before = (bad_name_repo / "rules" / "AGENTS.md").read_bytes()
+    bad_report = sync_skills_surface(bad_name_repo)
+    assert bad_report.ok is False
+    assert bad_report.diagnostics
+    assert (bad_name_repo / "rules" / "AGENTS.md").read_bytes() == bad_agents_before
+
+
+def test_plugin_check_only_honors_create_skills_key(tmp_path: Path) -> None:
     plugin_path = tmp_path / "plugin.json"
-    initial = _sample_plugin_payload()
-    initial["version"] = "1.0.0"
-    initial["skills"] = ["stale"]
-    plugin_path.write_text(json.dumps(initial, indent=2) + "\n", encoding="utf-8")
-
-    real_atomic = skill_sync_mod._atomic_write_text
-
-    def _racing_write(path: Path, content: str, *, expected_bytes: bytes | None = None) -> None:
-        # Simulate another writer bumping version 1.0.0 -> 2.0.0 mid-sync.
-        bumped = dict(initial)
-        bumped["version"] = "2.0.0"
-        path.write_text(json.dumps(bumped, indent=2) + "\n", encoding="utf-8")
-        real_atomic(path, content, expected_bytes=expected_bytes)
-
-    monkeypatch.setattr(skill_sync_mod, "_atomic_write_text", _racing_write)
-
-    res = sync_plugin_manifest(plugin_path, ["alpha", "beta"])
-    assert res.ok is False
-    assert "concurrent modification" in (res.error or "").lower()
-    persisted = json.loads(plugin_path.read_text(encoding="utf-8"))
-    assert persisted["version"] == "2.0.0"
+    plugin_path.write_text(json.dumps(_sample_plugin_payload(), indent=2), encoding="utf-8")
+    check_res = sync_plugin_manifest(
+        plugin_path, ["alpha"], check_only=True, create_skills_key=True
+    )
+    assert check_res.ok is False
+    assert check_res.changed is True
+    assert "skills" not in json.loads(plugin_path.read_text(encoding="utf-8"))
 
 
 def test_check_mode_and_default_apply_agree_and_missing_repo_fails(

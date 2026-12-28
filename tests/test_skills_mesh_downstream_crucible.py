@@ -1034,9 +1034,20 @@ class TestRouterPortalsAndRecoverIntentBridge:
 class TestShippedManifestCompatibility:
     """Integration regression against the real bundled repository skill manifests."""
 
-    def test_shipped_repo_manifests_index_cleanly_without_mutation(self) -> None:
+    @staticmethod
+    def _copy_bundled_skills(tmp_path: Path) -> Path:
+        import shutil
+
         repo_root = Path(__file__).resolve().parent.parent
-        index = manifest_indexer.build_skills_mesh_index(repo_root)
+        dst = tmp_path / "isolated_shipped"
+        shutil.copytree(repo_root / "skills", dst / "skills")
+        return dst
+
+    def test_shipped_repo_manifests_index_cleanly_without_mutation(
+        self, tmp_path: Path
+    ) -> None:
+        isolated = self._copy_bundled_skills(tmp_path)
+        index = manifest_indexer.build_skills_mesh_index(isolated)
         assert index["diagnostics"] == []
         assert index["node_count"] >= 1
         rules, errors = autonomic_dispatcher.parse_index_payload(index)
@@ -1051,8 +1062,10 @@ class TestShippedManifestCompatibility:
             "autonomic_dispatcher.normalize_boundary."
         ),
     )
-    def test_shipped_repo_manifests_yield_nonzero_dispatch_rules(self) -> None:
-        repo_root = Path(__file__).resolve().parent.parent
-        index = manifest_indexer.build_skills_mesh_index(repo_root)
+    def test_shipped_repo_manifests_yield_nonzero_dispatch_rules(
+        self, tmp_path: Path
+    ) -> None:
+        isolated = self._copy_bundled_skills(tmp_path)
+        index = manifest_indexer.build_skills_mesh_index(isolated)
         rules, _errors = autonomic_dispatcher.parse_index_payload(index)
         assert len(rules) > 0

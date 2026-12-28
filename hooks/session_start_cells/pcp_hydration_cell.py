@@ -359,9 +359,18 @@ def _load_autonomic_bootstrap() -> Any:
         return None
 
 
-def build_ghost_hands_readiness_hint(ws_root: Path | None) -> str:
+def build_ghost_hands_readiness_hint(ws_root: Path | None, *, cache_only: bool = False) -> str:
     """Return compact Ghost Hands readiness hint (<15ms, cached, no socket probe) or empty string."""
     if ws_root is None:
+        return ""
+    if cache_only and "fractalpus.cul.autonomic_bootstrap" not in sys.modules:
+        ops_dir = Path(ws_root) / ".ops"
+        for rel in ("ghost_hands_readiness.json", "cache/ghost_hands.json"):
+            data = _read_json_stdlib(ops_dir / rel)
+            if isinstance(data, dict):
+                hint = str(data.get("hint") or data.get("banner") or "").strip()
+                if hint:
+                    return hint[:220]
         return ""
     mod = _load_autonomic_bootstrap()
     if mod is None:
@@ -420,9 +429,21 @@ def _load_portal_composer() -> Any:
         return None
 
 
-def build_portal_skill_reflex_hint(ws_root: Path | None, task_context: str = "") -> str:
+def build_portal_skill_reflex_hint(
+    ws_root: Path | None,
+    task_context: str = "",
+    *,
+    cache_only: bool = False,
+) -> str:
     """Return a concise 1-line `[PORTAL-REFLEX]` hint (<15ms, zero network/subprocess) or `""`."""
     if ws_root is None:
+        return ""
+    if cache_only and "fractalpus.portal_composer" not in sys.modules:
+        data = _read_json_stdlib(Path(ws_root) / ".ops" / "portal_reflex_cache.json")
+        if isinstance(data, dict):
+            hint = str(data.get("hint") or data.get("banner") or "").strip()
+            if hint:
+                return hint[:220]
         return ""
     mod = _load_portal_composer()
     if mod is None:
@@ -479,6 +500,7 @@ def build_hipporag_preflight_hint(
     task_context: str = "",
     max_chars: int = 450,
     budget_ms: float = 150.0,
+    cache_only: bool = False,
 ) -> str:
     """Return compact bounded HippoRAG-2 PPR pre-flight scar/clue block (<200ms, zero subprocess)."""
     global _HIPPORAG_LAST_INVOKED
@@ -487,6 +509,13 @@ def build_hipporag_preflight_hint(
         return ""
     ops_dir = Path(ws_root) / ".ops"
     if not ops_dir.is_dir():
+        return ""
+    if cache_only and "fractalpus.rsi.consult" not in sys.modules:
+        data = _read_json_stdlib(ops_dir / "hipporag_scars_cache.json")
+        if isinstance(data, dict):
+            hint = str(data.get("hint") or data.get("banner") or "").strip()
+            if hint:
+                return hint[:max_chars]
         return ""
     has_any = any((ops_dir / name).is_file() for name in _HIPPORAG_SCAR_FILES) or (
         ops_dir / "research" / "prior_art_pyramid.jsonl"
@@ -527,7 +556,12 @@ def build_hipporag_preflight_hint(
     return block
 
 
-def build_pareto_radar_hint(ws_root: Path | None, *, budget_ms: float = 50.0) -> str:
+def build_pareto_radar_hint(
+    ws_root: Path | None,
+    *,
+    budget_ms: float = 50.0,
+    cache_only: bool = False,
+) -> str:
     """Return compact 1-line `[PARETO-RADAR]` summary when telemetry receipts exist (<50ms, zero subprocess)."""
     global _PARETO_LAST_INVOKED
     _PARETO_LAST_INVOKED = False
@@ -535,6 +569,13 @@ def build_pareto_radar_hint(ws_root: Path | None, *, budget_ms: float = 50.0) ->
         return ""
     ops_dir = Path(ws_root) / ".ops"
     if not ops_dir.is_dir():
+        return ""
+    if cache_only and "fractalpus.vitals.pareto_radar" not in sys.modules:
+        data = _read_json_stdlib(ops_dir / "pareto_radar_cache.json")
+        if isinstance(data, dict):
+            hint = str(data.get("hint") or data.get("banner") or "").strip()
+            if hint:
+                return hint[:220]
         return ""
     has_receipts = any((ops_dir / name).is_file() for name in _PARETO_RECEIPT_FILES) or (
         ops_dir / "specialization" / "role_outcomes.jsonl"
@@ -1647,6 +1688,7 @@ def build_strategic_portfolio_digest(
     cfg: dict[str, Any] | None = None,
     *,
     now_epoch: float | None = None,
+    allow_live_refresh: bool = True,
 ) -> str:
     """Load/refresh `.ops/mega_epics_cache.json` and return portfolio digest ('' on external repos)."""
     if cfg is None:
@@ -1665,7 +1707,9 @@ def build_strategic_portfolio_digest(
         if fetched_ts is not None:
             cache_age_sec = max(0.0, now_ts - fetched_ts)
 
-    if cache_data is None or cache_age_sec is None or cache_age_sec > PORTFOLIO_CACHE_REFRESH_SEC:
+    if allow_live_refresh and (
+        cache_data is None or cache_age_sec is None or cache_age_sec > PORTFOLIO_CACHE_REFRESH_SEC
+    ):
         refreshed = _refresh_mega_epics_from_gh(gh_repo)
         if refreshed is not None:
             try:

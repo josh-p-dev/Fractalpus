@@ -1,0 +1,20 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "mixin-airgap-safe",
+  "name": "mixin-airgap-safe",
+  "version": "1.0.0",
+  "description": "Mixin enforcing airgap secret and host user-path redaction on outputs and telemetry.",
+  "params": {
+    "redact_outputs": true,
+    "redact_telemetry": true
+  },
+  "env": {},
+  "hooks": {
+    "before_run": [],
+    "after_run": ["mixin:AirgapSafeMixin.after_run"]
+  },
+  "metadata": {
+    "airgap_safe": true
+  },
+  "nodes": []
+}

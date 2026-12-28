@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -232,9 +233,14 @@ def test_sync_living_docs_live_check_exits_zero(tmp_path: Path) -> None:
     runs at release time, while this test verifies the generator/checker contract cleanly.
     """
     iso = _copy_isolated_live_repo(tmp_path, "iso_roundtrip")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT) + (
+        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+    )
     write_proc = subprocess.run(
-        [sys.executable, "-B", "scripts/sync_living_docs.py", "--write"],
+        [sys.executable, "-B", "scripts/sync_living_docs.py", "--offline", "--write"],
         cwd=str(iso),
+        env=env,
         capture_output=True,
         text=True,
     )
@@ -243,8 +249,9 @@ def test_sync_living_docs_live_check_exits_zero(tmp_path: Path) -> None:
         f"STDOUT:\n{write_proc.stdout}\nSTDERR:\n{write_proc.stderr}"
     )
     check_proc = subprocess.run(
-        [sys.executable, "-B", "scripts/sync_living_docs.py", "--check"],
+        [sys.executable, "-B", "scripts/sync_living_docs.py", "--offline", "--check"],
         cwd=str(iso),
+        env=env,
         capture_output=True,
         text=True,
     )
@@ -314,6 +321,7 @@ def test_sync_living_docs_detects_simulated_drifted_model_tier_claim(
 def test_sync_living_docs_detects_injected_zero_rust_claim(
     tmp_path: Path, rel_doc: str
 ) -> None:
+    """Semantic zero-Rust claims are gated by S1 Jev (jev_s1.contradicts_3substrate_architecture)."""
     sync_mod = _load_script("sync_living_docs")
     iso = _copy_isolated_live_repo(tmp_path, f"iso_zero_rust_{rel_doc.replace('/', '_')}")
     doc_path = iso / rel_doc
@@ -322,7 +330,20 @@ def test_sync_living_docs_detects_injected_zero_rust_claim(
         original + "\nSimulated drift claim: zero-Rust architecture.\n",
         encoding="utf-8",
     )
-    res = sync_mod.check_living_docs(iso)
+
+    def _mock_jev_pack(state, questions, **_kwargs):
+        is_target = isinstance(state, dict) and state.get("doc_path") == rel_doc
+        return {
+            "call_id": "test-jev-zero-rust",
+            "answers": {
+                "contradicts_hosted_jev_truth": 0.02,
+                "contradicts_3substrate_architecture": 0.95 if is_target else 0.02,
+                "contradicts_version_or_roadmap_facts": 0.02,
+                "has_stale_or_fabricated_claims": 0.05,
+            },
+        }
+
+    res = sync_mod.sync_living_docs(iso, write=False, ask_pack_fn=_mock_jev_pack)
     assert res["exit_code"] != 0
     labels = {m["label"] for m in res["mismatches"]}
-    assert any("no_zero_rust" in label for label in labels), f"Unexpected labels: {labels}"
+    assert "jev_s1.contradicts_3substrate_architecture" in labels, f"Unexpected labels: {labels}"

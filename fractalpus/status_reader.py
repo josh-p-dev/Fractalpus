@@ -684,13 +684,23 @@ def read_status(
                 jsonl_futs = [pool.submit(_read_jsonl_tail, sp, cache=cache) for sp in stream_paths]
                 shift_reads = [f.result() for f in shift_futs]
                 jsonl_results = [f.result() for f in jsonl_futs]
-            # Retry any transient descriptor-exhaustion ("error") reads serially after pool drains.
+            # Retry only transient descriptor-exhaustion (EMFILE/ENFILE) reads serially after pool drains.
+            def _is_fd_exhaustion(detail: str | None) -> bool:
+                if not detail:
+                    return False
+                low = detail.lower()
+                return "too many open files" in low or "emfile" in low or "enfile" in low
+
             shift_reads = [
-                _read_json_file(shift_files[idx][1], cache=cache) if res[1] == "error" else res
+                _read_json_file(shift_files[idx][1], cache=cache)
+                if res[1] == "error" and _is_fd_exhaustion(res[2])
+                else res
                 for idx, res in enumerate(shift_reads)
             ]
             jsonl_results = [
-                _read_jsonl_tail(stream_paths[idx], cache=cache) if res[2] == "error" else res
+                _read_jsonl_tail(stream_paths[idx], cache=cache)
+                if res[2] == "error" and _is_fd_exhaustion(res[3])
+                else res
                 for idx, res in enumerate(jsonl_results)
             ]
         except RuntimeError:

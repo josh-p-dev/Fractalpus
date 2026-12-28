@@ -178,29 +178,50 @@ def _target_fingerprint(target: Path) -> tuple[int, int, int] | str | None:
 
 @contextmanager
 def _atomic_write_lock(target: Path) -> Iterator[None]:
-    """Serialize cooperating writers to ``target`` via an exclusive sidecar lockfile."""
+    """Serialize cooperating writers via an OS-managed file lock (auto-released on close/crash)."""
     lock_path = target.with_name(f".{target.name}.lock")
-    lock_fd: int | None = None
-    for attempt in range(_REPLACE_MAX_ATTEMPTS):
-        try:
-            lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            break
-        except FileExistsError:
-            if attempt + 1 >= _REPLACE_MAX_ATTEMPTS:
-                raise PermissionError(errno.EACCES, f"Concurrent write lock busy: {lock_path}")
-            time.sleep(_REPLACE_BASE_DELAY_SECONDS * (2**attempt))
+    lock_fh = open(lock_path, "a+b")
     try:
-        yield
+        if os.name == "nt":
+            import msvcrt
+
+            lock_fh.seek(0)
+            for attempt in range(_REPLACE_MAX_ATTEMPTS):
+                try:
+                    msvcrt.locking(lock_fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if attempt + 1 >= _REPLACE_MAX_ATTEMPTS:
+                        raise PermissionError(errno.EACCES, f"Concurrent write lock busy: {lock_path}")
+                    time.sleep(_REPLACE_BASE_DELAY_SECONDS * (2**attempt))
+            try:
+                yield
+            finally:
+                try:
+                    lock_fh.seek(0)
+                    msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        else:
+            import fcntl
+
+            for attempt in range(_REPLACE_MAX_ATTEMPTS):
+                try:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if attempt + 1 >= _REPLACE_MAX_ATTEMPTS:
+                        raise PermissionError(errno.EACCES, f"Concurrent write lock busy: {lock_path}")
+                    time.sleep(_REPLACE_BASE_DELAY_SECONDS * (2**attempt))
+            try:
+                yield
+            finally:
+                try:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
     finally:
-        if lock_fd is not None:
-            try:
-                os.close(lock_fd)
-            except OSError:
-                pass
-            try:
-                os.unlink(lock_path)
-            except OSError:
-                pass
+        lock_fh.close()
 
 
 def safe_write_json(
@@ -220,8 +241,15 @@ def safe_write_json(
         clean_payload, redacted_count = scrub_structure(payload)
     target.parent.mkdir(parents=True, exist_ok=True)
     serialized = json.dumps(clean_payload, indent=2, sort_keys=True) + "\n"
+    initial_fingerprint = _target_fingerprint(target)
     with _atomic_write_lock(target):
-        initial_fingerprint = _target_fingerprint(target)
+        current_fingerprint = _target_fingerprint(target)
+        if (
+            initial_fingerprint is None
+            or current_fingerprint is None
+            or current_fingerprint != initial_fingerprint
+        ):
+            raise PermissionError(errno.EACCES, f"Target modified concurrently before write: {target}")
         fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".tmp-", suffix=".json")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:

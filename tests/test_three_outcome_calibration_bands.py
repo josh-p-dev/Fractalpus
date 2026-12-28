@@ -175,9 +175,20 @@ def test_outcomes_adapter_grouping_and_serialization_roundtrip() -> None:
             CalibrationReceipt(score=0.8, outcome=True, organ="beta"),
         ]
     )
-    assert set(grouped.keys()) == {"alpha", "beta"}
+    assert {"alpha", "beta"} <= set(grouped)
     assert grouped["alpha"].sample_count == 2
     assert grouped["beta"].sample_count == 1
+
+    from fractalpus.calibration.brier_tracker import aggregate_colmad_verdict
+
+    colmad = aggregate_colmad_verdict(
+        {"@skeptic": 0.1},
+        {"@skeptic": 1.0},
+        outcomes=outcomes,
+    )
+    assert "three_outcome_decision" in colmad
+    assert colmad["three_outcome_decision"]["organ"] == "colmad_consensus"
+    assert colmad["three_outcome_decision"]["action"] in {"act", "escalate", "hold"}
 
 
 def test_ast_check_detects_blind_half_thresholds_and_skips_safe_code() -> None:

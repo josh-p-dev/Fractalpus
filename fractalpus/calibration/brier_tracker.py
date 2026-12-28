@@ -485,6 +485,7 @@ def aggregate_colmad_verdict(
     weights: Mapping[str, float],
     *,
     block_threshold: float = DEFAULT_THRESHOLD,
+    outcomes: Sequence[CalibrationOutcome] | None = None,
 ) -> dict[str, Any]:
     """Aggregate weighted defect-probability votes into a calibrated ColMAD verdict."""
     if not votes:
@@ -526,7 +527,7 @@ def aggregate_colmad_verdict(
         for k in sorted(validated_votes)
     ]
 
-    return {
+    result: dict[str, Any] = {
         "consensus_prob": round(consensus_prob, 6),
         "verdict": verdict,
         "block_threshold": thresh,
@@ -534,6 +535,16 @@ def aggregate_colmad_verdict(
         "votes": validated_votes,
         "breakdown": breakdown,
     }
+    if outcomes is not None:
+        # Lazy import to avoid circular dependency with three_outcome_bands.py
+        from fractalpus.calibration.three_outcome_bands import (
+            calibrate_band_from_outcomes,
+        )
+
+        band = calibrate_band_from_outcomes("colmad_consensus", outcomes)
+        decision = band.evaluate(1.0 - consensus_prob)
+        result["three_outcome_decision"] = decision.to_dict()
+    return result
 
 
 def _validate_finite_float(value: Any, *, field_name: str) -> float:

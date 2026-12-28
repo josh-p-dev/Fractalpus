@@ -15,9 +15,6 @@ from fractalpus.podcast.pipeline import (
     render_episode,
     verify_manifest,
 )
-from fractalpus.smartscripts.humanizer_portal_pack import (
-    run_podcast_longform_portal,
-)
 
 
 def _read_text(input_arg: str | None) -> str:
@@ -77,6 +74,10 @@ def cmd_podcast(args: argparse.Namespace) -> int:
         return 0 if receipt.get("ok") else 1
 
     if subcmd == "produce":
+        from fractalpus.smartscripts.humanizer_portal_pack import (
+            run_podcast_longform_portal,
+        )
+
         inline_text = getattr(args, "text", None)
         source_arg = getattr(args, "source", None)
         if inline_text is not None:

@@ -160,11 +160,6 @@ def link_subissue(
             f"Issue #{child_number} already belongs to parent #{existing_parent_number} "
             f"(requested #{epic_number}); pass --replace-parent to reparent."
         )
-    if existing_parent_id is None and existing_parent_number is None:
-        raise RuntimeError(
-            f"Issue #{child_number} reported a parent conflict for #{epic_number}, "
-            "but existing parent could not be verified; pass --replace-parent to reparent."
-        )
     return {"linked": True, "already_linked": True}
 
 

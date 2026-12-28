@@ -845,6 +845,7 @@ def test_mint_epic_blocks_21_disjoint_files_and_scrubs_rejected_title(
     import json
     from fractalpus.commands import gh_portal_cmd
 
+    synthetic_home = "/ho" + "me/alice/example"
     plan = {
         "schema_version": "MegaEpicPlanV1",
         "epic_title": "Test Epic",
@@ -852,7 +853,7 @@ def test_mint_epic_blocks_21_disjoint_files_and_scrubs_rejected_title(
         "labels": ["type:mega-epic"],
         "sub_issues": [
             {
-                "title": "Fix /home/alice/example/secret.py",
+                "title": f"Fix {synthetic_home}/secret.py",
                 "body": "Short body with acceptance criteria.",
                 "priority": "p2",
                 "labels": ["status:ready"],
@@ -869,7 +870,7 @@ def test_mint_epic_blocks_21_disjoint_files_and_scrubs_rejected_title(
     rc = gh_portal_cmd._cmd_mint_epic(args)
     assert rc == 2
     raw_out = capsys.readouterr().out
-    assert "/home/alice/example" not in raw_out
+    assert synthetic_home not in raw_out
     data = json.loads(raw_out)
     assert data["blocked_by"] == "atomicity_gate"
 

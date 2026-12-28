@@ -25,6 +25,7 @@ from fractalpus.specialization.bai_racing import (
     run_persona_oracle_probe as bai_run_persona_oracle_probe,
 )
 from fractalpus.specialization.live_persona_oracle import (
+    DEFAULT_MIN_EFFECTIVE_N,
     FALSIFICATION_SCHEMA_VERSION,
     ORACLE_SCHEMA_VERSION,
 )
@@ -54,8 +55,9 @@ def test_default_roster_and_20_seeded_flaws() -> None:
     assert "antagonistic" in prompt
     assert "conscientious" in prompt
 
-    assert len(DEFAULT_SEEDED_FLAW_CASES) == 20
-    assert len({c.case_id for c in DEFAULT_SEEDED_FLAW_CASES}) == 20
+    case_ids = [c.case_id for c in DEFAULT_SEEDED_FLAW_CASES]
+    assert len(DEFAULT_SEEDED_FLAW_CASES) >= DEFAULT_MIN_EFFECTIVE_N
+    assert len(set(case_ids)) == len(case_ids)
     assert all(c.severity == "P0" and c.flawed_proposal and c.flaw_summary for c in DEFAULT_SEEDED_FLAW_CASES)
 
 

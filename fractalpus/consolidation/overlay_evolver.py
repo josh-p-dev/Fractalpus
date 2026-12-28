@@ -1898,7 +1898,7 @@ def _evaluate_overlay_internal(
             overlay_id=proposal.overlay_id,
             approved=False,
             final_state="RETIRED",
-            state_transitions=["PROPOSED", "SHADOW_EVAL", "RETIRED"],
+            state_transitions=["PROPOSED", "ACTIVE", "RETIRED"],
             exit_code=EXIT_REGRESSION,
             rails_ok=True,
             char_budget_ok=True,

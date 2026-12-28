@@ -373,3 +373,174 @@ def test_main_summary_flag_vs_default_json(monkeypatch, capsys) -> None:
     out_default = capsys.readouterr().out.strip()
     parsed = json.loads(out_default)
     assert parsed == sample_report
+
+
+def test_pure_docs_pr_routes_to_docs_only_fast_path(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.delenv("FRACTALPUS_CI_FULL", raising=False)
+    monkeypatch.delenv("PR_TITLE", raising=False)
+    monkeypatch.delenv("PR_BODY", raising=False)
+    monkeypatch.delenv("PR_LABELS", raising=False)
+
+    doc_files = [
+        "README.md",
+        "CHANGELOG.md",
+        "CONTRIBUTING.md",
+        "SECURITY.md",
+        "CODE_OF_CONDUCT.md",
+        "llms.txt",
+        "LICENSE.txt",
+        "LICENSE-MIT.md",
+        "docs/ARCHITECTURE.md",
+        "docs/nested/guide.txt",
+    ]
+    res = ci_router.select_impacted_tests(ROOT, doc_files)
+
+    assert res["ci_path"] == "docs_only"
+    assert res["full_matrix_required"] is False
+    assert res["native_interop_required"] is False
+    assert res["packaging_changed"] is False
+    assert res["selected_test_count"] == 0
+    assert res["pytest_targets"] == []
+    assert res["shard_count"] == 1
+    assert res["shard_matrix"] == "[1]"
+
+    gh_out = tmp_path / "github_output.txt"
+    rc = ci_router.main(
+        [
+            "--select-tests",
+            "--repo-root",
+            str(ROOT),
+            "--changed-files",
+            *doc_files,
+            "--github-output",
+            str(gh_out),
+        ]
+    )
+    assert rc == 0
+    kv = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines() if "=" in line)
+    assert kv["ci_path"] == "docs_only"
+    assert kv["full_matrix_required"] == "false"
+    assert kv["native_interop_required"] == "false"
+    assert kv["packaging_changed"] == "false"
+    assert kv["pytest_targets"] == "docs_only"
+    assert kv["selected_test_count"] == "0"
+    assert kv["shard_count"] == "1"
+    assert kv["shard_matrix"] == "[1]"
+
+
+def test_operational_markdown_mixed_unset_and_non_pr_are_not_docs_only(monkeypatch) -> None:
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.delenv("FRACTALPUS_CI_FULL", raising=False)
+
+    for non_prose in (
+        "rules/AGENTS.md",
+        "pcp/levels/l0.md",
+        "pcp/roles/architect.md",
+        "skills/chief-of-staff/SKILL.md",
+        "AGENTS.md",
+        "notes.txt",
+    ):
+        res = ci_router.select_impacted_tests(ROOT, [non_prose])
+        assert res["ci_path"] != "docs_only", non_prose
+        assert res["selected_test_count"] > 0, non_prose
+
+    mixed_res = ci_router.select_impacted_tests(ROOT, ["README.md", "fractalpus/some_leaf.py"])
+    assert mixed_res["ci_path"] != "docs_only"
+    assert mixed_res["selected_test_count"] > 0
+
+    monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
+    unset_res = ci_router.select_impacted_tests(ROOT, ["README.md"])
+    assert unset_res["ci_path"] != "docs_only"
+    assert unset_res["selected_test_count"] > 0
+
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
+    push_res = ci_router.select_impacted_tests(ROOT, ["README.md"])
+    assert push_res["ci_path"] != "docs_only"
+    assert push_res["packaging_changed"] is True
+
+
+def test_git_rename_py_to_docs_md_is_not_docs_only(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.delenv("FRACTALPUS_CI_FULL", raising=False)
+    monkeypatch.delenv("GITHUB_REF", raising=False)
+
+    repo = tmp_path / "rename_repo"
+    (repo / "docs").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+    (repo / "tests" / "test_packaging_and_hygiene.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    (repo / "foo.py").write_text("def helper():\n    return 1\n", encoding="utf-8")
+
+    subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.invalid"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test User"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+    base_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    subprocess.run(["git", "-C", str(repo), "mv", "foo.py", "docs/foo.md"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "rename py to md"], check=True, capture_output=True)
+    head_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    changed = ci_router._git_changed_files(repo, base_sha, head_sha)
+    assert "foo.py" in changed
+    assert "docs/foo.md" in changed
+
+    res = ci_router.select_impacted_tests(repo, changed, base_ref=base_sha, head_ref=head_sha)
+    assert res["ci_path"] != "docs_only"
+
+
+def test_packaging_changed_flag_scopes_wheel_smoke(monkeypatch) -> None:
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.delenv("FRACTALPUS_CI_FULL", raising=False)
+    monkeypatch.delenv("GITHUB_REF", raising=False)
+
+    non_pkg = ci_router.select_impacted_tests(ROOT, ["fractalpus/some_leaf.py"])
+    assert non_pkg["packaging_changed"] is False
+
+    for pkg_path in (
+        "pyproject.toml",
+        ".github/workflows/ci.yml",
+        "fractalpus/_build_backend.py",
+        "fractalpus/release_train.py",
+        "hooks.json",
+        "MANIFEST.in",
+        "plugin.json",
+        "install.sh",
+        "scripts/wheel_smoke_gate.py",
+        "scripts/check_packaging_parity.py",
+        "fractalpus/local_self_upgrade.py",
+        "fractalpus/__init__.py",
+    ):
+        res = ci_router.select_impacted_tests(ROOT, [pkg_path])
+        assert res["packaging_changed"] is True, pkg_path
+
+
+def test_wheel_smoke_target_scoped_to_packaging_changes(monkeypatch) -> None:
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.delenv("FRACTALPUS_CI_FULL", raising=False)
+    monkeypatch.delenv("GITHUB_REF", raising=False)
+
+    wheel_test = ci_router._WHEEL_SMOKE_TEST_PATH
+    non_pkg = ci_router.select_impacted_tests(ROOT, ["fractalpus/some_leaf.py"])
+    assert non_pkg["packaging_changed"] is False
+    assert wheel_test not in non_pkg["pytest_targets"]
+
+    explicit_test = ci_router.select_impacted_tests(ROOT, [wheel_test])
+    assert wheel_test in explicit_test["pytest_targets"]
+
+    backend_res = ci_router.select_impacted_tests(ROOT, ["fractalpus/_build_backend.py"])
+    assert backend_res["packaging_changed"] is True
+    assert wheel_test in backend_res["pytest_targets"]
+

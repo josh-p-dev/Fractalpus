@@ -244,31 +244,38 @@ def _select_transcript_files(brain_root: Path) -> list[tuple[str, Path, Path]]:
     return [(sid, sdir, primary) for sid, sdir, primary, _full in _select_transcript_entries(brain_root)]
 
 
-def _hydrate_lines_from_full(full_path: Path, needed_indices: set[int]) -> dict[int, dict[str, Any]]:
-    """Stream ``full_path`` line-by-line and parse only the requested 0-based line indices."""
+def _hydrate_lines_from_full(
+    full_path: Path,
+    needed_indices: set[int],
+    resolved_root: Path,
+) -> tuple[dict[int, dict[str, Any]], bool]:
+    """Stream ``full_path`` line-by-line, hydrate requested indices, and check workspace ownership."""
     if not needed_indices:
-        return {}
-    max_idx = max(needed_indices)
+        return {}, False
     hydrated: dict[int, dict[str, Any]] = {}
     try:
         with full_path.open("r", encoding="utf-8-sig", errors="replace") as full_fh:
             for idx, line in enumerate(full_fh):
-                if idx > max_idx:
-                    break
-                if idx not in needed_indices:
-                    continue
                 stripped = line.strip()
                 if not stripped:
+                    continue
+                if idx not in needed_indices and not _should_parse_line(stripped):
                     continue
                 try:
                     obj = json.loads(stripped)
                 except ValueError:
                     continue
-                if isinstance(obj, dict):
+                if not isinstance(obj, dict):
+                    continue
+                if _is_authoritative_workspace_record(obj):
+                    new_paths = _extract_workspace_paths_from_record(obj, allow_text_scan=True)
+                    if new_paths and any(not path_belongs_to_repo(cand, resolved_root) for cand in new_paths):
+                        return {}, True
+                if idx in needed_indices:
                     hydrated[idx] = obj
     except OSError:
-        return hydrated
-    return hydrated
+        return hydrated, False
+    return hydrated, False
 
 
 _IDENTITY_FIELDS: tuple[str, ...] = (
@@ -291,6 +298,7 @@ def _can_hydrate_record(
     """Validate that a hydrated full record is safe to substitute for a compact record."""
     if not _is_direct_human_turn(full_rec):
         return False
+    matched_identity_count = 0
     for key in _IDENTITY_FIELDS:
         if key in compact_rec and key in full_rec:
             c_val = compact_rec[key]
@@ -301,9 +309,24 @@ def _can_hydrate_record(
                         return False
                 elif c_val != f_val:
                     return False
+                else:
+                    matched_identity_count += 1
     full_paths = _extract_workspace_paths_from_record(full_rec, allow_text_scan=False)
     if any(not path_belongs_to_repo(p, resolved_root) for p in full_paths):
         return False
+    full_clean = _clean_user_text(_extract_content_text(_extract_raw_payload(full_rec)))
+    if not full_clean:
+        return False
+    if matched_identity_count == 0:
+        compact_clean = _clean_user_text(_extract_content_text(_extract_raw_payload(compact_rec)))
+        if not compact_clean:
+            return False
+        if not (
+            full_clean.startswith(compact_clean)
+            or compact_clean in full_clean
+            or full_clean in compact_clean
+        ):
+            return False
     return True
 
 
@@ -427,12 +450,20 @@ def harvest_antigravity(
                 skipped_other_repo_sessions += 1
                 continue
 
-            matching_sessions += 1
             hydrated_by_idx: dict[int, dict[str, Any]] = {}
             if active_full_path is not None and active_full_path != active_transcript_path:
                 needed_indices = {idx for idx, _rec, needs in human_turn_entries if needs}
                 if needed_indices:
-                    hydrated_by_idx = _hydrate_lines_from_full(active_full_path, needed_indices)
+                    hydrated_by_idx, full_foreign_found = _hydrate_lines_from_full(
+                        active_full_path,
+                        needed_indices,
+                        resolved_root,
+                    )
+                    if full_foreign_found:
+                        skipped_other_repo_sessions += 1
+                        continue
+
+            matching_sessions += 1
 
             for line_idx, rec, _needs in human_turn_entries:
                 candidate_full = hydrated_by_idx.get(line_idx)

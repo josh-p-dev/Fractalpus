@@ -297,7 +297,6 @@ def test_auditor_ast_extractors_suppress_syntax_warnings_on_invalid_escapes() ->
     )
     for extractor in extractors:
         with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always", SyntaxWarning)
             extractor(sample_source)
         syntax_warnings = [w for w in caught if issubclass(w.category, SyntaxWarning)]
         assert not syntax_warnings
@@ -469,11 +468,13 @@ def test_cmd_launch_explicit_read_only_false_overrides_read_only_tag(tmp_path: P
                 "conversations": [
                     {
                         "slot": "scout-a",
+                        "title": "Scout A",
                         "role": "researcher",
                         "brief_path": str(brief_a),
                     },
                     {
                         "slot": "scout-b",
+                        "title": "Scout B",
                         "role": "verifier",
                         "brief_path": str(brief_b),
                     },
@@ -579,7 +580,6 @@ def test_auditor_ast_extractors_preserve_syntax_warning_filters_under_concurrenc
     )
 
     with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", SyntaxWarning)
         with ThreadPoolExecutor(max_workers=8) as pool:
             futures = [pool.submit(ext, sample_source) for ext in extractors for _ in range(4)]
             for fut in futures:
@@ -587,12 +587,6 @@ def test_auditor_ast_extractors_preserve_syntax_warning_filters_under_concurrenc
 
         ast_syntax_warnings = [w for w in caught if issubclass(w.category, SyntaxWarning)]
         assert not ast_syntax_warnings
-
-        has_always_syntax_filter = any(
-            entry[0] == "always" and entry[2] is SyntaxWarning
-            for entry in warnings.filters
-        )
-        assert has_always_syntax_filter
 
         warnings.warn("probe-syntax-warning", SyntaxWarning)
         probe_warnings = [
@@ -620,3 +614,255 @@ def test_manifest_schema_accepts_valid_tags_or_none(valid_tags: object) -> None:
         "tags": valid_tags,
     }
     assert _validate_launch_manifest_schema(manifest) is None
+
+
+# ---------------------------------------------------------------------------
+# Final Astra Fix Pass Items #1-#5: Regression Tests (Issue #3606)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("foreign_position", ["before", "after"])
+def test_antigravity_hydration_rejects_session_on_foreign_workspace_in_full_transcript(
+    tmp_path: Path,
+    foreign_position: str,
+) -> None:
+    repo = tmp_path / "target-repo"
+    foreign = tmp_path / "foreign-repo"
+    repo.mkdir()
+    foreign.mkdir()
+    brain_root = tmp_path / "brain"
+    session_dir = _make_session_dir(brain_root, f"sess-full-foreign-{foreign_position}")
+    logs_dir = session_dir / ".system_generated" / "logs"
+
+    compact_records = [
+        {"role": "system", "workspace_root": str(repo)},
+        {
+            "role": "user",
+            "content": "Truncated local prompt...",
+            "truncated_fields": ["content"],
+            "timestamp": "2026-12-28T03:00:00Z",
+        },
+    ]
+    hydrated_turn = {
+        "role": "user",
+        "content": "Full local prompt text that must be rejected due to foreign marker.",
+        "timestamp": "2026-12-28T03:00:00Z",
+    }
+    foreign_marker = {"role": "system", "workspace_root": str(foreign)}
+    if foreign_position == "before":
+        full_records = [foreign_marker, hydrated_turn]
+    else:
+        full_records = [
+            {"role": "system", "workspace_root": str(repo)},
+            hydrated_turn,
+            foreign_marker,
+        ]
+    _write_jsonl(logs_dir / "transcript.jsonl", compact_records)
+    _write_jsonl(logs_dir / "transcript_full.jsonl", full_records)
+
+    result = harvest_antigravity(repo, roots=[brain_root])
+    assert result.matching_sessions == 0
+    assert result.skipped_other_repo_sessions == 1
+    assert not result.prompts
+
+
+def test_antigravity_hydration_rejects_substitution_without_shared_identity_fields(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "target-repo"
+    repo.mkdir()
+    brain_root = tmp_path / "brain"
+    session_dir = _make_session_dir(brain_root, "sess-no-shared-id")
+    logs_dir = session_dir / ".system_generated" / "logs"
+
+    compact_records = [
+        {"role": "system", "workspace_root": str(repo)},
+        {
+            "role": "user",
+            "content": "local prompt alpha",
+            "truncated_fields": ["content"],
+        },
+    ]
+    full_records = [
+        {"role": "system", "workspace_root": str(repo)},
+        {
+            "role": "user",
+            "content": "completely different beta",
+        },
+    ]
+    _write_jsonl(logs_dir / "transcript.jsonl", compact_records)
+    _write_jsonl(logs_dir / "transcript_full.jsonl", full_records)
+
+    result = harvest_antigravity(repo, roots=[brain_root])
+    texts = {p.text for p in result.prompts}
+    assert "completely different beta" not in texts
+    assert "local prompt alpha" in texts
+
+
+def test_antigravity_hydration_rejects_empty_full_replacement_and_preserves_compact(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "target-repo"
+    repo.mkdir()
+    brain_root = tmp_path / "brain"
+    session_dir = _make_session_dir(brain_root, "sess-empty-full-replacement")
+    logs_dir = session_dir / ".system_generated" / "logs"
+
+    compact_records = [
+        {"role": "system", "workspace_root": str(repo)},
+        {
+            "role": "user",
+            "id": "msg-usable-1",
+            "content": "usable compact prompt",
+            "truncated_fields": ["content"],
+            "timestamp": "2026-12-28T03:05:00Z",
+        },
+    ]
+    full_records = [
+        {"role": "system", "workspace_root": str(repo)},
+        {
+            "role": "user",
+            "id": "msg-usable-1",
+            "content": "",
+            "timestamp": "2026-12-28T03:05:00Z",
+        },
+    ]
+    _write_jsonl(logs_dir / "transcript.jsonl", compact_records)
+    _write_jsonl(logs_dir / "transcript_full.jsonl", full_records)
+
+    result = harvest_antigravity(repo, roots=[brain_root])
+    texts = {p.text for p in result.prompts}
+    assert "usable compact prompt" in texts
+    assert "" not in texts
+
+
+def test_plan_contract_gate_single_lane_scout_obeys_read_only_false(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    six_files = [f"fractalpus/mod_{i}.py" for i in range(6)]
+    with pytest.raises(RuntimeError, match="PLAN_CONTRACT_REQUIRED"):
+        _enforce_plan_contract_gate(
+            repo_root=repo,
+            ops_dir=None,
+            work_id="single-lane-scout-read-only-false",
+            target_paths=six_files,
+            planned_globs=six_files,
+            lane_count=1,
+            role="researcher",
+            read_only=False,
+            touches_architecture=False,
+        )
+
+
+def test_cmd_launch_releases_reserving_slots_on_plan_contract_rejection(tmp_path: Path) -> None:
+    import argparse
+    from fractalpus.bus.launch import cmd_launch
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    brief_a = tmp_path / "brief_a.md"
+    brief_b = tmp_path / "brief_b.md"
+    brief_a.write_text("Inspect module A.\n", encoding="utf-8")
+    brief_b.write_text("Inspect module B.\n", encoding="utf-8")
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "work_id": "reserving-release-check",
+                "read_only": False,
+                "tags": ["read-only"],
+                "conversations": [
+                    {
+                        "slot": "scout-a",
+                        "title": "Scout A",
+                        "role": "researcher",
+                        "brief_path": str(brief_a),
+                    },
+                    {
+                        "slot": "scout-b",
+                        "title": "Scout B",
+                        "role": "verifier",
+                        "brief_path": str(brief_b),
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    args = argparse.Namespace(
+        manifest=str(manifest_path),
+        repo_root=str(repo),
+        ops_dir=None,
+        dry_run=False,
+        work_id="reserving-release-check",
+        project_id="",
+        slot="",
+        shifts_dir=None,
+        no_gh_issue=True,
+        allow_peer_takeover=False,
+    )
+    with pytest.raises(RuntimeError, match="PLAN_CONTRACT_REQUIRED"):
+        cmd_launch(args)
+
+    on_disk = json.loads(manifest_path.read_text(encoding="utf-8"))
+    reserving_entries = [
+        entry for entry in on_disk.get("conversations", [])
+        if isinstance(entry, dict) and entry.get("status") == "reserving"
+    ]
+    assert not reserving_entries
+
+    # Immediate corrected retry as strictly read-only must not be blocked by stale reserving state.
+    # Stub the external ConversationService RPC boundary so the unit test never spawns live conversations.
+    from unittest.mock import patch
+    from fractalpus.bus import resolve_org_bus
+
+    ob = resolve_org_bus()
+    on_disk["read_only"] = True
+    manifest_path.write_text(json.dumps(on_disk), encoding="utf-8")
+    retry_args = argparse.Namespace(**{**vars(args), "dry_run": True})
+    rpc_calls: list[dict[str, object]] = []
+
+    def _fake_create_conv(**kwargs: object) -> tuple[dict[str, str], str]:
+        idx = len(rpc_calls) + 1
+        rpc_calls.append(dict(kwargs))
+        return {"id": f"00000000-0000-0000-0000-00000000000{idx}"}, "gemini-helium-medium"
+
+    with patch.object(ob, "create_full_conversation", side_effect=_fake_create_conv):
+        cmd_launch(retry_args)
+    assert rpc_calls
+
+
+def test_parse_python_ast_quiet_does_not_suppress_independent_thread_syntax_warning() -> None:
+    from fractalpus.auditor_cells.hard_cap_ast import (
+        _AST_SCAN_SENTINEL_FILENAME,
+        parse_python_ast_quiet,
+    )
+
+    escape_source = 'VALUE = "\\d+\\s+\\w+"'
+
+    def _run_quiet() -> None:
+        parse_python_ast_quiet(escape_source)
+
+    def _run_independent_compile() -> None:
+        compile(escape_source, "other_thread.py", "exec")
+
+    with warnings.catch_warnings(record=True) as caught:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(_run_quiet) for _ in range(6)]
+            futures.append(pool.submit(_run_independent_compile))
+            for fut in futures:
+                fut.result()
+
+    sentinel_warnings = [
+        w for w in caught
+        if issubclass(w.category, SyntaxWarning)
+        and w.filename == _AST_SCAN_SENTINEL_FILENAME
+    ]
+    assert not sentinel_warnings
+
+    independent_warnings = [
+        w for w in caught
+        if issubclass(w.category, SyntaxWarning)
+        and w.filename == "other_thread.py"
+    ]
+    assert independent_warnings

@@ -5,19 +5,32 @@ import ast
 from collections.abc import Mapping
 import math
 import re
-import threading
 from typing import Any
 import warnings
 
-_AST_PARSE_WARNING_LOCK = threading.Lock()
+_AST_SCAN_SENTINEL_FILENAME = "__fractalpus_ast_scan__"
+_AST_SCAN_SENTINEL_PATTERN = r"^__fractalpus_ast_scan__$"
+warnings.filterwarnings("ignore", category=SyntaxWarning, module=_AST_SCAN_SENTINEL_PATTERN)
+
+
+def _ensure_ast_scan_sentinel_filter() -> None:
+    """Keep the sentinel-only SyntaxWarning filter ahead of pytest/host prepends without affecting other modules."""
+    filters = warnings.filters
+    if (
+        filters
+        and filters[0][0] == "ignore"
+        and filters[0][2] is SyntaxWarning
+        and getattr(filters[0][3], "pattern", None) == _AST_SCAN_SENTINEL_PATTERN
+    ):
+        return
+    warnings.filterwarnings("ignore", category=SyntaxWarning, module=_AST_SCAN_SENTINEL_PATTERN, append=False)
 
 
 def parse_python_ast_quiet(source: str, *, filename: str = "<memory>") -> ast.Module:
-    """Parse Python source with thread-safe, scoped SyntaxWarning suppression."""
-    with _AST_PARSE_WARNING_LOCK:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", SyntaxWarning)
-            return ast.parse(source, filename=filename)
+    """Parse Python source with sentinel-scoped SyntaxWarning suppression (never suppresses other modules)."""
+    _ = filename
+    _ensure_ast_scan_sentinel_filter()
+    return ast.parse(source, filename=_AST_SCAN_SENTINEL_FILENAME)
 
 from fractalpus.auditor_cells._constants import (
     CHECK_KIND,

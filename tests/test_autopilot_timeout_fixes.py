@@ -115,6 +115,7 @@ def test_heartbeat_skips_archive_and_caches_unchanged_shift_json(
 
 def test_orphan_reaper_is_async_background_subsystem() -> None:
     assert "orphan_reaper" in ASYNC_BACKGROUND_SUBSYSTEMS
+    assert "doctrine_capture" in ASYNC_BACKGROUND_SUBSYSTEMS
 
 
 def test_live_in_process_thread_not_evicted_into_duplicate_pileup(tmp_path: Path) -> None:

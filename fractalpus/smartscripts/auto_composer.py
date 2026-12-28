@@ -715,7 +715,7 @@ def _load_cli_cells() -> list[PortalNode]:
 
 
 def discover_portal_catalog(repo_root: str | Path | None = None) -> list[PortalNode]:
-    """Discover SmartScripts, graduated portals, CLI cells, Blood verbs, and cognitive portals."""
+    """Discover SmartScripts, graduated portals, CLI cells, Blood verbs, skills-mesh, and cognitive portals."""
     root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
 
     by_id: dict[str, PortalNode] = {}
@@ -739,6 +739,14 @@ def discover_portal_catalog(repo_root: str | Path | None = None) -> list[PortalN
     for raw in _BUILTIN_COGNITIVE_PORTALS:
         node = PortalNode.from_dict(raw)
         by_id.setdefault(node.id, node)
+
+    try:
+        from fractalpus.skills_mesh.skill_portals import project_capability_portals
+
+        for node in project_capability_portals(root):
+            by_id.setdefault(node.id, node)
+    except Exception:
+        pass
 
     return sorted(by_id.values(), key=lambda n: (n.kind, n.id))
 

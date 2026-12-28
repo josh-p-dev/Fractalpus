@@ -1,0 +1,7 @@
+{
+  "skill_id": "stack-node-ts-verify",
+  "stack": "typescript",
+  "workflow_name": "Stack Node/TypeScript Verify",
+  "description": "Validates package.json and tsconfig.json, detects package manager, and runs typecheck/test when node_modules and binary are present.",
+  "supports_prune": false
+}

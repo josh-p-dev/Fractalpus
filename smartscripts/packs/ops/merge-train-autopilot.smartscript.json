@@ -1,0 +1,7 @@
+{
+  "id": "merge-train-autopilot",
+  "description": "Squash-merge green, mergeable, non-overlapping, rail-clean PRs (never using --delete-branch), fast-forward pull base, and close linked issues.",
+  "mutates_when_apply": true,
+  "uses_jev": false,
+  "default_dry_run": true
+}

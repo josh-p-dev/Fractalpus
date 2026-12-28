@@ -1,0 +1,26 @@
+{
+  "id": "model-whitelist-autoroute",
+  "name": "Model Whitelist & OpenRouter Provider Auto-Route",
+  "version": "1.0.0",
+  "cost_tier": "$0-local",
+  "enabled": true,
+  "description": "Whitelist deepseek/deepseek-v4.1-flash-1214 (Recommended) in repo & global configs, preview task-aware OpenRouter 59-provider routing, and verify configured OpenRouter + Jev keys.",
+  "tags": ["onboarding", "keys", "openrouter", "jev", "routing", "whitelist"],
+  "steps": [
+    {
+      "id": "whitelist_recommended",
+      "title": "Whitelist recommended DeepSeek v4.1 Flash 1214 model family",
+      "command": ["fractalpus", "keys", "whitelist", "--recommended", "--json"]
+    },
+    {
+      "id": "preview_balanced_route",
+      "title": "Preview balanced OpenRouter provider auto-route",
+      "command": ["fractalpus", "keys", "route", "--task", "general", "--explain", "--json"]
+    },
+    {
+      "id": "verify_keys",
+      "title": "Verify OpenRouter and Jev API keys",
+      "command": ["fractalpus", "keys", "verify", "--provider", "all", "--json"]
+    }
+  ]
+}

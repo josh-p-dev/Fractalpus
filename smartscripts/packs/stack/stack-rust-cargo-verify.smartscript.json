@@ -1,0 +1,7 @@
+{
+  "skill_id": "stack-rust-cargo-verify",
+  "stack": "rust",
+  "workflow_name": "Stack Rust Cargo Verify",
+  "description": "Validates Cargo.toml and runs cargo check / cargo test when cargo is available on PATH.",
+  "supports_prune": false
+}

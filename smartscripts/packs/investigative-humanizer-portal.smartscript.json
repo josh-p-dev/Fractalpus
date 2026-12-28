@@ -1,0 +1,65 @@
+{
+  "schema": "smartscript.v2",
+  "id": "investigative-humanizer-portal",
+  "name": "Sovereign Investigative Humanizer Portal",
+  "standalone_outside_harness": true,
+  "runtime": {
+    "provider": "openrouter",
+    "model": "deepseek/deepseek-v4.1-flash-1214",
+    "parallel_tool_calls": true,
+    "offline_fallback": "blood_s0_deterministic"
+  },
+  "stages": [
+    {
+      "id": "s0_claim_anchor",
+      "tier": "S0",
+      "kind": "deterministic_blood",
+      "entrypoint": "fractalpus.humanizer.investigative_engine:anchor_factual_claims",
+      "depends_on": [],
+      "description": "Extract numerical metrics, PR/issue IDs, and Honesty Ladder states."
+    },
+    {
+      "id": "parallel_readonly_investigator",
+      "tier": "S2_embedded",
+      "kind": "openrouter_parallel_tools",
+      "entrypoint": "fractalpus.humanizer.investigative_engine:run_readonly_investigation",
+      "depends_on": ["s0_claim_anchor"],
+      "tools": [
+        "read_repo_excerpt",
+        "git_recent_commits",
+        "read_mission_state",
+        "search_repo_pattern"
+      ],
+      "sandbox": {
+        "read_only": true,
+        "block_path_traversal": true,
+        "block_secret_files": true,
+        "scrub_egress": true
+      }
+    },
+    {
+      "id": "s1_audience_triage",
+      "tier": "S1",
+      "kind": "jev_s1_with_s0_fallback",
+      "entrypoint": "fractalpus.humanizer.investigative_engine:triage_audience_and_metaphor",
+      "depends_on": ["parallel_readonly_investigator"],
+      "description": "Score jargon density, audience fatigue, and select active extensible metaphor."
+    },
+    {
+      "id": "storyteller_composer",
+      "tier": "S2_embedded",
+      "kind": "openrouter_storyteller",
+      "entrypoint": "fractalpus.humanizer.investigative_engine:compose_narrative_prose",
+      "depends_on": ["s0_claim_anchor", "parallel_readonly_investigator", "s1_audience_triage"],
+      "description": "Synthesize warm, metaphor-coherent prose preserving all anchored receipts."
+    },
+    {
+      "id": "s0_fidelity_gate",
+      "tier": "S0",
+      "kind": "deterministic_blood",
+      "entrypoint": "fractalpus.humanizer.investigative_engine:verify_claim_preservation",
+      "depends_on": ["s0_claim_anchor", "storyteller_composer"],
+      "description": "Verify zero secret/user-path leaks and compute claims_preserved_ratio."
+    }
+  ]
+}

@@ -1,0 +1,36 @@
+{
+  "skill_id": "pre-pr-verify",
+  "workflow_name": "Fleet Pre-PR Verify",
+  "description": "Run oss_shield_check, impacted pytest (including test_no_sys_path_mutations.py, test_no_bare_scripts_import.py, and test_packaging_and_hygiene.py), check_public_hygiene, borax_stub_audit --strict, anti_theater_guard --strict, immutable_rails --self-check, and git diff --stat in parallel at $0 tokens, emitting a SHA-bound receipt on pass.",
+  "category": "verification",
+  "mutating": false,
+  "input_schema": [
+    {"name": "repo_root", "param_type": "str", "required": true},
+    {"name": "skip_pytest", "param_type": "bool", "required": false, "default": false},
+    {"name": "pytest_targets", "param_type": "list", "required": false, "default": []},
+    {"name": "base_ref", "param_type": "str", "required": false, "default": "origin/main"},
+    {"name": "dry_run", "param_type": "bool", "required": false, "default": false}
+  ],
+  "preconditions": [
+    {"name": "repo_root_non_empty", "field_path": "inputs.repo_root", "operator": "non_empty"}
+  ],
+  "steps": [
+    {
+      "step_index": 0,
+      "step_kind": "python_callable",
+      "modality": "cli",
+      "action": "fleet.pre_pr.run_checks",
+      "params": {
+        "repo_root": "{{repo_root}}",
+        "skip_pytest": "{{skip_pytest}}",
+        "pytest_targets": "{{pytest_targets}}",
+        "base_ref": "{{base_ref}}",
+        "dry_run": "{{dry_run}}"
+      }
+    }
+  ],
+  "postconditions": [
+    {"name": "checks_passed", "field_path": "outputs.checks_passed", "operator": "equals", "expected": true}
+  ],
+  "default_flag_hints": {"--fail-p0": "--fail-on-p0", "--repo-dir": "--repo"}
+}

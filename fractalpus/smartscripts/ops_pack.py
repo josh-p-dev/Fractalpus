@@ -38,6 +38,7 @@ from fractalpus.smartscripts.jev_s1_adapter import (
     JevS1Decision,
     ask_s1_pack,
 )
+from fractalpus.smartscripts.pack_loader import load_declarative_packs_in_category
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
@@ -1363,56 +1364,13 @@ def run_ops_pack_skill(skill_id: str, **kwargs: Any) -> dict[str, Any]:
 
 
 def list_ops_pack_specs() -> list[dict[str, Any]]:
-    """Return metadata specifications for all ops SmartScripts."""
-    return [
-        {
-            "id": "merge-train-autopilot",
-            "description": (
-                "Squash-merge green, mergeable, non-overlapping, rail-clean PRs "
-                "(never using --delete-branch), fast-forward pull base, and close linked issues."
-            ),
-            "mutates_when_apply": True,
-            "uses_jev": False,
-            "default_dry_run": True,
-        },
-        {
-            "id": "ci-triage-sniper",
-            "description": (
-                "Extract failing PR CI log snippets, classify via hosted jev-1.16.0 "
-                "(with deterministic fallback), and emit launch-sniper payloads or owner alerts."
-            ),
-            "mutates_when_apply": False,
-            "uses_jev": True,
-            "default_dry_run": True,
-        },
-        {
-            "id": "shift-hygiene-reaper",
-            "description": (
-                "Remove clean merged non-primary git worktrees, archive completed shift cards "
-                "while protecting active L0/L1 and pinned cards, and flag stale issues."
-            ),
-            "mutates_when_apply": True,
-            "uses_jev": False,
-            "default_dry_run": True,
-        },
-        {
-            "id": "humanize-briefing",
-            "description": (
-                "Translate engineering jargon briefings into plain human language or "
-                "two-host dialogue using Blood-first humanizer (with stdlib fallback)."
-            ),
-            "mutates_when_apply": False,
-            "uses_jev": False,
-            "default_dry_run": True,
-        },
-        {
-            "id": "podcast-compile",
-            "description": (
-                "Compile a markdown podcast script into a CueSheetV1 JSON artifact "
-                "with Kokoro-safe sentence-boundary chunking (<=420 chars)."
-            ),
-            "mutates_when_apply": False,
-            "uses_jev": False,
-            "default_dry_run": True,
-        },
-    ]
+    """Return metadata specifications for all ops SmartScripts loaded from JSON."""
+    loaded = load_declarative_packs_in_category("ops")
+    specs: list[dict[str, Any]] = []
+    for sid in OPS_SMARTSCRIPT_IDS:
+        if sid in loaded:
+            specs.append(loaded[sid])
+    for sid, spec in loaded.items():
+        if sid not in OPS_SMARTSCRIPT_IDS:
+            specs.append(spec)
+    return specs

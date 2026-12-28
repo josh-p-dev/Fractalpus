@@ -50,6 +50,7 @@ from fractalpus.smartscripts.healer import (
     _read_state_file,
     propose_deterministic_repair,
 )
+from fractalpus.smartscripts.pack_loader import load_declarative_packs_in_category
 from fractalpus.smartscripts.runtime import (
     SmartScriptExecutionReceipt,
     SmartScriptRuntime,
@@ -2126,302 +2127,64 @@ def get_fleet_callable_registry() -> dict[str, Callable[..., Any]]:
 # ---------------------------------------------------------------------------
 
 
+def _spec_from_manifest(data: dict[str, Any]) -> FleetScriptSpec:
+    return FleetScriptSpec(
+        skill_id=str(data["skill_id"]),
+        workflow_name=str(data["workflow_name"]),
+        description=str(data["description"]),
+        category=str(data["category"]),
+        mutating=bool(data.get("mutating", False)),
+        input_schema=tuple(
+            InputParamSpec(
+                name=str(p["name"]),
+                param_type=str(p.get("param_type", "str")),
+                required=bool(p.get("required", False)),
+                default=p.get("default"),
+            )
+            for p in data.get("input_schema", ())
+        ),
+        preconditions=tuple(
+            SkillCondition(
+                name=str(c["name"]),
+                field_path=str(c["field_path"]),
+                operator=str(c["operator"]),
+                expected=c.get("expected"),
+            )
+            for c in data.get("preconditions", ())
+        ),
+        steps=tuple(
+            SmartScriptStep(
+                step_index=int(s["step_index"]),
+                step_kind=str(s["step_kind"]),
+                modality=str(s.get("modality", "cli")),
+                action=str(s["action"]),
+                params=dict(s.get("params") or {}),
+            )
+            for s in data.get("steps", ())
+        ),
+        postconditions=tuple(
+            SkillCondition(
+                name=str(c["name"]),
+                field_path=str(c["field_path"]),
+                operator=str(c["operator"]),
+                expected=c.get("expected"),
+            )
+            for c in data.get("postconditions", ())
+        ),
+        default_flag_hints=dict(data.get("default_flag_hints") or {}),
+    )
+
+
 def _build_catalog() -> dict[str, FleetScriptSpec]:
-    return {
-        "merge-closeout": FleetScriptSpec(
-            skill_id="merge-closeout",
-            workflow_name="Fleet Merge Closeout",
-            description="Validate CI green, squash-merge PR, ff-pull base, comment sub-issues, remove worktree, and retire bus lane.",
-            category="git_pr",
-            mutating=True,
-            input_schema=(
-                InputParamSpec(name="repo_root", param_type="str", required=True),
-                InputParamSpec(name="pr_number", param_type="int", required=False, default=0),
-                InputParamSpec(name="base_branch", param_type="str", required=False, default="main"),
-                InputParamSpec(name="worktree_path", param_type="str", required=False, default=""),
-                InputParamSpec(name="lane_id", param_type="str", required=False, default=""),
-                InputParamSpec(name="sub_issues", param_type="list", required=False, default=[]),
-                InputParamSpec(name="ci_status_file", param_type="str", required=False, default=""),
-                InputParamSpec(name="expected_ci_status_sha256", param_type="str", required=False, default=""),
-                InputParamSpec(name="expected_head_sha", param_type="str", required=False, default=""),
-                InputParamSpec(name="dry_run", param_type="bool", required=False, default=False),
-            ),
-            preconditions=(
-                SkillCondition(name="repo_root_non_empty", field_path="inputs.repo_root", operator="non_empty"),
-            ),
-            steps=(
-                SmartScriptStep(
-                    step_index=0,
-                    step_kind="python_callable",
-                    modality="cli",
-                    action="fleet.merge.validate_ci",
-                    params={
-                        "repo_root": "{{repo_root}}",
-                        "pr_number": "{{pr_number}}",
-                        "ci_status_file": "{{ci_status_file}}",
-                        "expected_ci_status_sha256": "{{expected_ci_status_sha256}}",
-                        "expected_head_sha": "{{expected_head_sha}}",
-                        "dry_run": "{{dry_run}}",
-                    },
-                ),
-                SmartScriptStep(
-                    step_index=1,
-                    step_kind="python_callable",
-                    modality="cli",
-                    action="fleet.merge.squash_and_pull",
-                    params={
-                        "repo_root": "{{repo_root}}",
-                        "pr_number": "{{pr_number}}",
-                        "base_branch": "{{base_branch}}",
-                        "expected_head_sha": "{{expected_head_sha}}",
-                        "dry_run": "{{dry_run}}",
-                    },
-                ),
-                SmartScriptStep(
-                    step_index=2,
-                    step_kind="python_callable",
-                    modality="cli",
-                    action="fleet.merge.cleanup_and_retire",
-                    params={
-                        "repo_root": "{{repo_root}}",
-                        "worktree_path": "{{worktree_path}}",
-                        "lane_id": "{{lane_id}}",
-                        "sub_issues": "{{sub_issues}}",
-                        "merged_sha": "{{steps.1.outputs.merged_sha}}",
-                        "dry_run": "{{dry_run}}",
-                    },
-                ),
-            ),
-            postconditions=(
-                SkillCondition(name="merge_exit_zero", field_path="outputs.exit_code", operator="equals", expected=0),
-            ),
-            default_flag_hints={"--squash-merge": "--squash", "--ff": "--ff-only"},
-        ),
-        "ci-unblock": FleetScriptSpec(
-            skill_id="ci-unblock",
-            workflow_name="Fleet CI Unblock",
-            description="Inspect failed GH Actions run/check, classify deterministic vs flaky failure, and emit unblock/rerun receipt.",
-            category="ci",
-            mutating=True,
-            input_schema=(
-                InputParamSpec(name="repo_root", param_type="str", required=True),
-                InputParamSpec(name="run_id", param_type="str", required=False, default=""),
-                InputParamSpec(name="log_path", param_type="str", required=False, default=""),
-                InputParamSpec(name="dry_run", param_type="bool", required=False, default=False),
-            ),
-            preconditions=(
-                SkillCondition(name="repo_root_non_empty", field_path="inputs.repo_root", operator="non_empty"),
-            ),
-            steps=(
-                SmartScriptStep(
-                    step_index=0,
-                    step_kind="python_callable",
-                    modality="cli",
-                    action="fleet.ci.inspect_and_classify",
-                    params={
-                        "repo_root": "{{repo_root}}",
-                        "run_id": "{{run_id}}",
-                        "log_path": "{{log_path}}",
-                        "dry_run": "{{dry_run}}",
-                    },
-                ),
-                SmartScriptStep(
-                    step_index=1,
-                    step_kind="python_callable",
-                    modality="cli",
-                    action="fleet.ci.unblock_action",
-                    params={
-                        "repo_root": "{{repo_root}}",
-                        "run_id": "{{run_id}}",
-                        "classification": "{{steps.0.outputs.classification}}",
-                        "dry_run": "{{dry_run}}",
-                    },
-                ),
-            ),
-            postconditions=(
-                SkillCondition(name="ci_unblock_exit_zero", field_path="outputs.exit_code", operator="equals", expected=0),
-            ),
-            default_flag_hints={"--logs-failed": "--log-failed"},
-        ),
-        "seed-epic-tree": FleetScriptSpec(
-            skill_id="seed-epic-tree",
-            workflow_name="Fleet Seed Epic Tree",
-            description="Create Epic + native Sub-Issues + labels and assert 0 P0 via fractalpus board audit --json.",
-            category="board",
-            mutating=True,
-            input_schema=(
-                InputParamSpec(name="repo_root", param_type="str", required=True),
-                InputParamSpec(name="epic_title", param_type="str", required=False, default=""),
-                InputParamSpec(name="sub_issue_titles", param_type="list", required=False, default=[]),
-                InputParamSpec(name="labels", param_type="list", required=False, default=[]),
-                InputParamSpec(name="audit_json_path", param_type="str", required=False, default=""),
-                InputParamSpec(name="dry_run", param_type="bool", required=False, default=False),
-            ),
-            preconditions=(
-                SkillCondition(name="repo_root_non_empty", field_path="inputs.repo_root", operator="non_empty"),
-            ),
-            steps=(
-                SmartScriptStep(
-                    step_index=0,
-                    step_kind="python_callable",
-                    modality="cli",
-                    action="fleet.seed.create_epic_tree",
-                    params={
-                        "repo_root": "{{repo_root}}",
-                        "epic_title": "{{epic_title}}",
-                        "sub_issue_titles": "{{sub_issue_titles}}",
-                        "labels": "{{labels}}",
-                        "dry_run": "{{dry_run}}",
-                    },
-                ),
-                SmartScriptStep(
-                    step_index=1,
-                    step_kind="python_callable",
-                    modality="cli",
-                    action="fleet.seed.audit_board",
-                    params={
-                        "repo_root": "{{repo_root}}",
-                        "audit_json_path": "{{audit_json_path}}",
-                        "dry_run": "{{dry_run}}",
-                    },
-                ),
-            ),
-            postconditions=(
-                SkillCondition(name="board_p0_zero", field_path="outputs.p0_count", operator="equals", expected=0),
-            ),
-            default_flag_hints={"--labels": "--label"},
-        ),
-        "retire-and-prune": FleetScriptSpec(
-            skill_id="retire-and-prune",
-            workflow_name="Fleet Retire and Prune",
-            description="Verify valid DONE.json, safely retire+archive bus lane without cascading (--no-recursive --no-reap-orphans), and confirm worktree cleanup.",
-            category="bus",
-            mutating=True,
-            input_schema=(
-                InputParamSpec(name="repo_root", param_type="str", required=True),
-                InputParamSpec(name="lane_id", param_type="str", required=False, default=""),
-                InputParamSpec(name="done_json_path", param_type="str", required=False, default=""),
-                InputParamSpec(name="worktree_path", param_type="str", required=False, default=""),
-                InputParamSpec(name="dry_run", param_type="bool", required=False, default=False),
-            ),
-            preconditions=(
-                SkillCondition(name="repo_root_non_empty", field_path="inputs.repo_root", operator="non_empty"),
-            ),
-            steps=(
-                SmartScriptStep(
-                    step_index=0,
-                    step_kind="python_callable",
-                    modality="cli",
-                    action="fleet.retire.verify_done",
-                    params={
-                        "repo_root": "{{repo_root}}",
-                        "done_json_path": "{{done_json_path}}",
-                        "dry_run": "{{dry_run}}",
-                    },
-                ),
-                SmartScriptStep(
-                    step_index=1,
-                    step_kind="python_callable",
-                    modality="cli",
-                    action="fleet.retire.lane_and_prune",
-                    params={
-                        "repo_root": "{{repo_root}}",
-                        "lane_id": "{{lane_id}}",
-                        "worktree_path": "{{worktree_path}}",
-                        "dry_run": "{{dry_run}}",
-                    },
-                ),
-            ),
-            postconditions=(
-                SkillCondition(name="retire_exit_zero", field_path="outputs.exit_code", operator="equals", expected=0),
-            ),
-            default_flag_hints={"--arch": "--archive", "--cid": "--conversation-id"},
-        ),
-        "pre-pr-verify": FleetScriptSpec(
-            skill_id="pre-pr-verify",
-            workflow_name="Fleet Pre-PR Verify",
-            description="Run oss_shield_check, impacted pytest (including test_no_sys_path_mutations.py, test_no_bare_scripts_import.py, and test_packaging_and_hygiene.py), check_public_hygiene, borax_stub_audit --strict, anti_theater_guard --strict, immutable_rails --self-check, and git diff --stat in parallel at $0 tokens, emitting a SHA-bound receipt on pass.",
-            category="verification",
-            mutating=False,
-            input_schema=(
-                InputParamSpec(name="repo_root", param_type="str", required=True),
-                InputParamSpec(name="skip_pytest", param_type="bool", required=False, default=False),
-                InputParamSpec(name="pytest_targets", param_type="list", required=False, default=[]),
-                InputParamSpec(name="base_ref", param_type="str", required=False, default="origin/main"),
-                InputParamSpec(name="dry_run", param_type="bool", required=False, default=False),
-            ),
-            preconditions=(
-                SkillCondition(name="repo_root_non_empty", field_path="inputs.repo_root", operator="non_empty"),
-            ),
-            steps=(
-                SmartScriptStep(
-                    step_index=0,
-                    step_kind="python_callable",
-                    modality="cli",
-                    action="fleet.pre_pr.run_checks",
-                    params={
-                        "repo_root": "{{repo_root}}",
-                        "skip_pytest": "{{skip_pytest}}",
-                        "pytest_targets": "{{pytest_targets}}",
-                        "base_ref": "{{base_ref}}",
-                        "dry_run": "{{dry_run}}",
-                    },
-                ),
-            ),
-            postconditions=(
-                SkillCondition(name="checks_passed", field_path="outputs.checks_passed", operator="equals", expected=True),
-            ),
-            default_flag_hints={"--fail-p0": "--fail-on-p0", "--repo-dir": "--repo"},
-        ),
-        "shift-rotate": FleetScriptSpec(
-            skill_id="shift-rotate",
-            workflow_name="Fleet Shift Rotate",
-            description="Validate SHIFT_HANDOFF.md & SHIFT_HANDOFF.json, rebind active children, confirm new shift card, and retire predecessor.",
-            category="shift",
-            mutating=True,
-            input_schema=(
-                InputParamSpec(name="repo_root", param_type="str", required=True),
-                InputParamSpec(name="old_shift_id", param_type="str", required=False, default=""),
-                InputParamSpec(name="new_shift_id", param_type="str", required=False, default=""),
-                InputParamSpec(name="handoff_md_path", param_type="str", required=False, default="SHIFT_HANDOFF.md"),
-                InputParamSpec(name="handoff_json_path", param_type="str", required=False, default="SHIFT_HANDOFF.json"),
-                InputParamSpec(name="dry_run", param_type="bool", required=False, default=False),
-            ),
-            preconditions=(
-                SkillCondition(name="repo_root_non_empty", field_path="inputs.repo_root", operator="non_empty"),
-            ),
-            steps=(
-                SmartScriptStep(
-                    step_index=0,
-                    step_kind="python_callable",
-                    modality="cli",
-                    action="fleet.shift.validate_handoff",
-                    params={
-                        "repo_root": "{{repo_root}}",
-                        "handoff_md_path": "{{handoff_md_path}}",
-                        "handoff_json_path": "{{handoff_json_path}}",
-                        "dry_run": "{{dry_run}}",
-                    },
-                ),
-                SmartScriptStep(
-                    step_index=1,
-                    step_kind="python_callable",
-                    modality="cli",
-                    action="fleet.shift.rebind_and_retire",
-                    params={
-                        "repo_root": "{{repo_root}}",
-                        "old_shift_id": "{{old_shift_id}}",
-                        "new_shift_id": "{{new_shift_id}}",
-                        "dry_run": "{{dry_run}}",
-                    },
-                ),
-            ),
-            postconditions=(
-                SkillCondition(name="shift_rotate_exit_zero", field_path="outputs.exit_code", operator="equals", expected=0),
-            ),
-            default_flag_hints={"--non-recursive": "--no-recursive"},
-        ),
-    }
+    raw_packs = load_declarative_packs_in_category("fleet")
+    catalog: dict[str, FleetScriptSpec] = {}
+    for skill_id in FLEET_SKILL_IDS:
+        if skill_id in raw_packs:
+            catalog[skill_id] = _spec_from_manifest(raw_packs[skill_id])
+    for skill_id, data in raw_packs.items():
+        if skill_id not in catalog:
+            catalog[skill_id] = _spec_from_manifest(data)
+    return catalog
 
 
 _CATALOG: dict[str, FleetScriptSpec] = _build_catalog()

@@ -1,0 +1,69 @@
+{
+  "skill_id": "merge-closeout",
+  "workflow_name": "Fleet Merge Closeout",
+  "description": "Validate CI green, squash-merge PR, ff-pull base, comment sub-issues, remove worktree, and retire bus lane.",
+  "category": "git_pr",
+  "mutating": true,
+  "input_schema": [
+    {"name": "repo_root", "param_type": "str", "required": true},
+    {"name": "pr_number", "param_type": "int", "required": false, "default": 0},
+    {"name": "base_branch", "param_type": "str", "required": false, "default": "main"},
+    {"name": "worktree_path", "param_type": "str", "required": false, "default": ""},
+    {"name": "lane_id", "param_type": "str", "required": false, "default": ""},
+    {"name": "sub_issues", "param_type": "list", "required": false, "default": []},
+    {"name": "ci_status_file", "param_type": "str", "required": false, "default": ""},
+    {"name": "expected_ci_status_sha256", "param_type": "str", "required": false, "default": ""},
+    {"name": "expected_head_sha", "param_type": "str", "required": false, "default": ""},
+    {"name": "dry_run", "param_type": "bool", "required": false, "default": false}
+  ],
+  "preconditions": [
+    {"name": "repo_root_non_empty", "field_path": "inputs.repo_root", "operator": "non_empty"}
+  ],
+  "steps": [
+    {
+      "step_index": 0,
+      "step_kind": "python_callable",
+      "modality": "cli",
+      "action": "fleet.merge.validate_ci",
+      "params": {
+        "repo_root": "{{repo_root}}",
+        "pr_number": "{{pr_number}}",
+        "ci_status_file": "{{ci_status_file}}",
+        "expected_ci_status_sha256": "{{expected_ci_status_sha256}}",
+        "expected_head_sha": "{{expected_head_sha}}",
+        "dry_run": "{{dry_run}}"
+      }
+    },
+    {
+      "step_index": 1,
+      "step_kind": "python_callable",
+      "modality": "cli",
+      "action": "fleet.merge.squash_and_pull",
+      "params": {
+        "repo_root": "{{repo_root}}",
+        "pr_number": "{{pr_number}}",
+        "base_branch": "{{base_branch}}",
+        "expected_head_sha": "{{expected_head_sha}}",
+        "dry_run": "{{dry_run}}"
+      }
+    },
+    {
+      "step_index": 2,
+      "step_kind": "python_callable",
+      "modality": "cli",
+      "action": "fleet.merge.cleanup_and_retire",
+      "params": {
+        "repo_root": "{{repo_root}}",
+        "worktree_path": "{{worktree_path}}",
+        "lane_id": "{{lane_id}}",
+        "sub_issues": "{{sub_issues}}",
+        "merged_sha": "{{steps.1.outputs.merged_sha}}",
+        "dry_run": "{{dry_run}}"
+      }
+    }
+  ],
+  "postconditions": [
+    {"name": "merge_exit_zero", "field_path": "outputs.exit_code", "operator": "equals", "expected": 0}
+  ],
+  "default_flag_hints": {"--squash-merge": "--squash", "--ff": "--ff-only"}
+}

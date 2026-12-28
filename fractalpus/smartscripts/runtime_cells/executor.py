@@ -238,6 +238,13 @@ def run_skill(
             ledger_path=target_ledger,
         )
 
+    # Honor schema-default dry_run=True when caller did not pass dry_run explicitly.
+    if not is_dry_run and not (isinstance(inputs, dict) and "dry_run" in inputs):
+        for spec in manifest.input_schema or ():
+            if getattr(spec, "name", None) == "dry_run" and getattr(spec, "default", None) is True:
+                is_dry_run = True
+                break
+
     # Ordinary skills count preflight attempts. JIT requires a live step.
     invoked_event_id = None if is_dry_run or is_jit else record_invocation()
 

@@ -766,6 +766,97 @@ class _RotationMixin:
                         return True
         return False
 
+    def _find_active_rotation_successor(
+        self,
+        cid: str,
+        card: dict[str, Any],
+        *,
+        lvl: str,
+        all_cards_by_cid: dict[str, dict[str, Any]] | None = None,
+    ) -> tuple[str, str] | None:
+        """Return ``(successor_cid, source)`` if an active successor already exists for ``cid``.
+
+        Prevents duplicate-L0 / duplicate-shift races when a manual or concurrent rotation
+        has already spawned a successor or rebound ``@l0`` in ``bus_directory.json``.
+        """
+        norm_cid = str(cid or "").strip().lower()
+        if not norm_cid:
+            return None
+        cards_map = (
+            all_cards_by_cid
+            if all_cards_by_cid is not None
+            else self._load_all_shift_cards_by_cid()
+        )
+        norm_lvl = str(lvl or "").strip().upper()
+        card_role = str(card.get("role") or card.get("pcp_role") or "").strip().lower()
+
+        for other_cid, other_card in cards_map.items():
+            if not other_cid or other_cid.strip().lower() == norm_cid:
+                continue
+            if self._is_entry_completed_or_inactive(other_card):
+                continue
+            other_lvl = str(other_card.get("level") or "").strip().upper()
+            if other_lvl != norm_lvl:
+                continue
+            other_role = str(
+                other_card.get("role") or other_card.get("pcp_role") or ""
+            ).strip().lower()
+            role_matches = (
+                norm_lvl == "L0"
+                or not card_role
+                or not other_role
+                or other_role == card_role
+            )
+            if not role_matches:
+                continue
+            linked_parents = (
+                other_card.get("parent_cid"),
+                other_card.get("parent_conversation_id"),
+                other_card.get("rotated_from"),
+                other_card.get("from_cid"),
+                other_card.get("predecessor_cid"),
+            )
+            if any(
+                isinstance(p, str) and p.strip().lower() == norm_cid
+                for p in linked_parents
+            ):
+                return other_cid, "active_successor_card"
+
+        if norm_lvl == "L0":
+            read_json = _f("_read_json", _read_json)
+            candidate_ops_dirs: list[Path] = []
+            configured_ops = getattr(self, "ops_dir", None)
+            if configured_ops:
+                candidate_ops_dirs.append(Path(configured_ops))
+            repo_ops = self.repo_root / ".ops"
+            if repo_ops not in candidate_ops_dirs:
+                candidate_ops_dirs.append(repo_ops)
+            for ops_dir in candidate_ops_dirs:
+                dir_path = ops_dir / "bus_directory.json"
+                if not dir_path.is_file():
+                    continue
+                try:
+                    data = read_json(dir_path, None)
+                except Exception:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                entries = data.get("entries")
+                if not isinstance(entries, dict):
+                    continue
+                l0_entry = entries.get("@l0")
+                if not isinstance(l0_entry, dict):
+                    continue
+                l0_cid = str(l0_entry.get("conversation_id") or "").strip()
+                if not l0_cid or l0_cid.lower() == norm_cid:
+                    continue
+                l0_card = cards_map.get(l0_cid)
+                if l0_card is not None and self._is_entry_completed_or_inactive(l0_card):
+                    continue
+                return l0_cid, "bus_directory_l0_rebound"
+
+        return None
+
     def _auto_execute_red_shift_rotation(
         self,
         cid: str,
@@ -777,6 +868,7 @@ class _RotationMixin:
         lane_state: dict[str, Any],
         state: dict[str, Any],
         now: float,
+        all_cards_by_cid: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         """Autonomically execute lossless RED shift rotation for any tier (L0..L3), idempotently."""
         write_atomic = _f("_write_json_atomic", _write_json_atomic)
@@ -792,6 +884,39 @@ class _RotationMixin:
             return None
         if self._is_cid_in_bus_directory_previous_cids(cid):
             return None
+
+        # Race guard: skip if an active successor card already exists or @l0 already points elsewhere.
+        existing_successor = self._find_active_rotation_successor(
+            cid,
+            card,
+            lvl=lvl,
+            all_cards_by_cid=all_cards_by_cid,
+        )
+        if existing_successor is not None:
+            existing_cid, match_source = existing_successor
+            role = str(
+                card.get("role") or card.get("pcp_role") or ("coordinator" if lvl == "L0" else "builder")
+            ).strip()
+            already_recorded = lane_state.get("rotation_already_in_progress_cid") == existing_cid
+            if not self.dry_run and not already_recorded:
+                lane_state["rotation_already_in_progress_cid"] = existing_cid
+                lane_state["rotation_already_in_progress_at"] = now
+                write_atomic(self.state_path, state)
+            if already_recorded and not self.dry_run:
+                return None
+            skip_event: dict[str, Any] = {
+                "action": "skip_autonomic_red_shift_rotation",
+                "reason": "rotation_already_in_progress",
+                "match_source": match_source,
+                "cid": cid,
+                "existing_successor_cid": existing_cid,
+                "level": lvl,
+                "role": role,
+                "dry_run": self.dry_run,
+            }
+            self._emit(skip_event)
+            return skip_event
+
         last_attempt = lane_state.get("last_auto_rotation_attempt_at")
         if isinstance(last_attempt, (int, float)) and (now - float(last_attempt)) < retry_cooldown:
             return None
@@ -913,6 +1038,55 @@ class _RotationMixin:
             launch_cmd.extend(["--owned-glob", g])
         if owned_globs:
             launch_cmd.append("--allow-glob-overlap")
+
+        # Non-blocking detached launch when using the real default runner so
+        # heartbeat ticks never block for 30s+ waiting on bus launch-one.
+        if is_default_runner:
+            import subprocess as _sub
+            from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
+            try:
+                proc = _sub.Popen(
+                    launch_cmd,
+                    cwd=str(self.repo_root),
+                    stdin=_sub.DEVNULL,
+                    stdout=_sub.DEVNULL,
+                    stderr=_sub.DEVNULL,
+                    **windows_silent_subprocess_kwargs(),
+                )
+                detached_event: dict[str, Any] = {
+                    "action": "autonomic_red_shift_rotation_dispatched",
+                    "cid": cid,
+                    "level": lvl,
+                    "role": role,
+                    "next_slot": next_slot,
+                    "reasons": list(reasons),
+                    "compactions": compactions,
+                    "handoff_md": str(handoff_md_path),
+                    "handoff_json": str(handoff_json_path),
+                    "detached": True,
+                    "pid": proc.pid,
+                    "dry_run": False,
+                }
+                self._emit(detached_event)
+                return detached_event
+            except Exception as exc:
+                lane_state["last_auto_rotation_error"] = f"{type(exc).__name__}: {exc}"
+                write_atomic(self.state_path, state)
+                fail_event: dict[str, Any] = {
+                    "action": "autonomic_red_shift_rotation_failed",
+                    "cid": cid,
+                    "level": lvl,
+                    "role": role,
+                    "reasons": list(reasons),
+                    "launch_rc": 1,
+                    "error": lane_state["last_auto_rotation_error"],
+                    "handoff_md": str(handoff_md_path),
+                    "handoff_json": str(handoff_json_path),
+                    "dry_run": False,
+                }
+                self._emit(fail_event)
+                return fail_event
 
         try:
             launch_proc = self.subprocess_runner(launch_cmd)
@@ -1209,6 +1383,7 @@ class _RotationMixin:
                     lane_state=lane_state,
                     state=state,
                     now=now,
+                    all_cards_by_cid=all_cards_by_cid,
                 )
                 if rot_event is not None:
                     emitted.append(rot_event)

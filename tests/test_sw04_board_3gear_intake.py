@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from fractalpus import board_cells
-from fractalpus.board_cells import _common, intake_guard, lifecycle
+from fractalpus.board_cells import _common, intake_guard, lifecycle, subissues
 from fractalpus.board_cells.intake_guard import (
     DuplicateIssueError,
     IntakeGuardError,
@@ -105,29 +105,22 @@ def _patch_lifecycle_gh(monkeypatch: pytest.MonkeyPatch, calls: list[list[str]],
             return "[]"
         if args[:2] == ["issue", "create"]:
             return "https://github.com/org/repo/issues/101"
+        if args[:2] == ["issue", "view"] and len(args) >= 3:
+            num = int(args[2])
+            return json.dumps({
+                "id": f"I_node_{num}",
+                "number": num,
+                "url": f"https://github.com/org/repo/issues/{num}",
+                "labels": [{"name": "status:ready"}],
+            })
         return ""
-
-    def _fake_node(repo: str, num: int) -> dict[str, Any]:
-        return {
-            "id": f"I_node_{num}",
-            "number": num,
-            "url": f"https://github.com/{repo}/issues/{num}",
-            "labels": [{"name": "status:ready"}],
-        }
 
     monkeypatch.setattr(_common, "run_gh", _fake_run_gh)
     monkeypatch.setattr(lifecycle, "run_gh", _fake_run_gh)
-    monkeypatch.setattr(lifecycle, "_get_issue_node", _fake_node)
-    monkeypatch.setattr(_common, "_load_org_config", lambda cwd=None: {})
-    monkeypatch.setattr(lifecycle, "_load_org_config", lambda cwd=None: {})
+    monkeypatch.setattr(subissues, "run_gh", _fake_run_gh)
     facade = board_cells.get_facade_module()
-    if facade is not None:
-        if hasattr(facade, "run_gh"):
-            monkeypatch.setattr(facade, "run_gh", _fake_run_gh)
-        if hasattr(facade, "_get_issue_node"):
-            monkeypatch.setattr(facade, "_get_issue_node", _fake_node)
-        if hasattr(facade, "_load_org_config"):
-            monkeypatch.setattr(facade, "_load_org_config", lambda cwd=None: {})
+    if facade is not None and hasattr(facade, "run_gh"):
+        monkeypatch.setattr(facade, "run_gh", _fake_run_gh)
 
 
 def test_intake_guard_cell_auto_discovered() -> None:
@@ -255,13 +248,21 @@ def test_cmd_create_dedup_exact_title_fallback_and_override(
             return json.dumps(existing)
         if args[:2] == ["issue", "create"]:
             return "https://github.com/org/repo/issues/102"
+        if args[:2] == ["issue", "view"] and len(args) >= 3:
+            num = int(args[2])
+            return json.dumps({
+                "id": f"I_node_{num}",
+                "number": num,
+                "url": f"https://github.com/org/repo/issues/{num}",
+                "labels": [{"name": "status:ready"}],
+            })
         return ""
 
     _patch_lifecycle_gh(monkeypatch, calls, handler=_handler)
-    # Force Jev unavailable so local S0 fallback is exercised deterministically.
+    # Force Jev unavailable at the public jev_adapter boundary so local S0 fallback is exercised.
     monkeypatch.setattr(
-        "fractalpus.board.gh_portal._default_jev_ask_pack",
-        lambda state, questions, caller_scope="": type("R", (), {"status": "fallback", "fallback_reason": "unkeyed"})(),
+        "fractalpus.jev_adapter.ask_pack",
+        lambda state, questions, **kwargs: type("R", (), {"status": "fallback", "fallback_reason": "unkeyed"})(),
     )
 
     with pytest.raises(DuplicateIssueError) as exc_info:

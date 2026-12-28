@@ -223,6 +223,119 @@ def _verify_wheel_zero_runtime_deps(wheel_path: Path) -> None:
         )
 
 
+_CANARY_STRIPPED_ENV_VARS: tuple[str, ...] = (
+    "CONDA_PREFIX",
+    "CONDA_DEFAULT_ENV",
+    "CONDA_PYTHON_EXE",
+    "CONDA_SHLVL",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONSTARTUP",
+    "PYTHONUSERBASE",
+    "PIP_REQUIRE_VIRTUALENV",
+    "__PYVENV_LAUNCHER__",
+)
+
+
+def _norm_dir_key(raw: str | os.PathLike[str]) -> str:
+    return os.path.normcase(os.path.abspath(str(raw))).rstrip("\\/")
+
+
+def _is_same_or_subpath(candidate: str, root: str) -> bool:
+    if not candidate or not root:
+        return False
+    return candidate == root or candidate.startswith(root + os.sep)
+
+
+def _build_canary_env(
+    venv_dir: Path,
+    bin_dir: Path,
+    canary_home: Path,
+    *,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Build an isolated env for cold-canary smoke checks.
+
+    Prevents host Python/conda installations on PATH or in environment variables
+    from triggering false ``python_version_split_brain`` failures in
+    ``fractalpus doctor`` while keeping OS/CLI tools such as ``git`` and ``gh``
+    resolvable.
+    """
+    canary_env = dict(os.environ if base_env is None else base_env)
+
+    # Capture host Python/conda roots before stripping env vars.
+    host_py_roots: set[str] = set()
+    for key in ("VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONHOME"):
+        val = canary_env.get(key, "").strip()
+        if val:
+            host_py_roots.add(_norm_dir_key(val))
+    for key, val in canary_env.items():
+        if key.upper().startswith("CONDA_PREFIX") and val.strip():
+            host_py_roots.add(_norm_dir_key(val.strip()))
+
+    host_exe_dir = Path(sys.executable).parent
+    if str(host_exe_dir):
+        host_py_roots.add(_norm_dir_key(host_exe_dir))
+    _posix_sys_prefixes = {"/", "/usr", "/usr/local", "/bin"}
+    for prefix in (sys.prefix, sys.base_prefix):
+        if not prefix:
+            continue
+        norm_prefix = _norm_dir_key(prefix)
+        if os.name != "nt" and norm_prefix in _posix_sys_prefixes:
+            continue
+        host_py_roots.add(norm_prefix)
+
+    # Strip host Python-activating env vars.
+    for key in _CANARY_STRIPPED_ENV_VARS:
+        canary_env.pop(key, None)
+    for key in [k for k in canary_env if k.upper().startswith("CONDA_PREFIX")]:
+        canary_env.pop(key, None)
+
+    canary_env["HOME"] = str(canary_home)
+    canary_env["USERPROFILE"] = str(canary_home)
+    canary_env["APPDATA"] = str(canary_home / "AppData" / "Roaming")
+    canary_env["LOCALAPPDATA"] = str(canary_home / "AppData" / "Local")
+    canary_env["FRACTALPUS_REGISTRY_PATH"] = str(canary_home / "registry.json")
+    canary_env["VIRTUAL_ENV"] = str(venv_dir)
+    canary_env["PYTHONNOUSERSITE"] = "1"
+
+    # Filter PATH: prepend canary bin_dir and drop host Python/conda dirs.
+    # Retain directories hosting git/gh when they are outside explicit host
+    # Python/conda roots (e.g. /usr/bin on POSIX or Program Files\Git\cmd on NT).
+    path_key = "PATH"
+    for k in canary_env:
+        if k.lower() == "path":
+            path_key = k
+            break
+    orig_path = canary_env.get(path_key, "")
+    py_names = ("python.exe", "python3.exe") if os.name == "nt" else ("python", "python3")
+    tool_names = ("git.exe", "gh.exe") if os.name == "nt" else ("git", "gh")
+
+    filtered_entries: list[str] = [str(bin_dir)]
+    seen_entries: set[str] = {_norm_dir_key(bin_dir)}
+    for raw_entry in orig_path.split(os.pathsep):
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        norm_entry = _norm_dir_key(entry)
+        if norm_entry in seen_entries:
+            continue
+        if any(_is_same_or_subpath(norm_entry, root) for root in host_py_roots):
+            continue
+        entry_path = Path(entry)
+        if entry_path.is_dir():
+            has_python = any((entry_path / name).is_file() for name in py_names)
+            if has_python:
+                has_tool = any((entry_path / name).is_file() for name in tool_names)
+                if not has_tool:
+                    continue
+        seen_entries.add(norm_entry)
+        filtered_entries.append(entry)
+
+    canary_env[path_key] = os.pathsep.join(filtered_entries)
+    return canary_env
+
+
 def _tail(text: str, max_lines: int = 12) -> str:
     lines = (text or "").splitlines()
     return "\n".join(lines[-max_lines:])
@@ -939,12 +1052,7 @@ class ReleaseTrainController:
 
             canary_home = empty_cwd / "canary_home"
             canary_home.mkdir(parents=True, exist_ok=True)
-            canary_env = os.environ.copy()
-            canary_env["HOME"] = str(canary_home)
-            canary_env["USERPROFILE"] = str(canary_home)
-            canary_env["APPDATA"] = str(canary_home / "AppData" / "Roaming")
-            canary_env["LOCALAPPDATA"] = str(canary_home / "AppData" / "Local")
-            canary_env["FRACTALPUS_REGISTRY_PATH"] = str(canary_home / "registry.json")
+            canary_env = _build_canary_env(venv_dir, bin_dir, canary_home)
 
             smoke_commands = [
                 [str(fp_bin), "--version"],

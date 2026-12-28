@@ -148,7 +148,9 @@ def _validate_and_normalize_token(root: Path, raw_token: str) -> str:
     if is_abs:
         if glob.has_magic(slash_norm):
             root_posix = root.as_posix().rstrip("/")
-            if slash_norm == root_posix or slash_norm.startswith(root_posix + "/"):
+            cmp_slash = slash_norm.lower() if os.name == "nt" else slash_norm
+            cmp_root = root_posix.lower() if os.name == "nt" else root_posix
+            if cmp_slash == cmp_root or cmp_slash.startswith(cmp_root + "/"):
                 rel = slash_norm[len(root_posix):].lstrip("/")
                 if not rel:
                     raise ValueError(f"Scope glob cannot target repository root directly: {raw_token!r}")
@@ -193,10 +195,25 @@ def expand_scope_globs(
         return []
 
     root = Path(repo_root).resolve()
+    from fractalpus.architect.contention_radar import SKIP_DIRS
+
     matched: set[str] = set()
+
+    def _is_skipped_rel(rel_posix: str) -> bool:
+        parts = rel_posix.split("/")[:-1]
+        return any(part in SKIP_DIRS for part in parts)
 
     for raw_token in raw_tokens:
         rel_pattern = _validate_and_normalize_token(root, raw_token)
+        # Python 3.12's Path.glob("dir/**") yields directories only, not nested files.
+        if rel_pattern.endswith("/**"):
+            base_pattern = rel_pattern[:-3]
+            if base_pattern and not glob.has_magic(base_pattern):
+                rel_pattern = base_pattern
+            else:
+                rel_pattern = f"{rel_pattern}/*"
+        elif rel_pattern == "**":
+            rel_pattern = "**/*"
         if glob.has_magic(rel_pattern):
             for candidate in root.glob(rel_pattern):
                 if not candidate.is_file():
@@ -206,7 +223,9 @@ def expand_scope_globs(
                     raise ValueError(
                         f"Scope glob matched file escaping repo_root ({root.as_posix()}): {candidate}"
                     )
-                matched.add(resolved.relative_to(root).as_posix())
+                rel_posix = resolved.relative_to(root).as_posix()
+                if not _is_skipped_rel(rel_posix):
+                    matched.add(rel_posix)
         else:
             candidate = root / rel_pattern
             if candidate.is_file():
@@ -216,6 +235,18 @@ def expand_scope_globs(
                         f"Scope path escapes repo_root ({root.as_posix()}): {raw_token!r}"
                     )
                 matched.add(resolved.relative_to(root).as_posix())
+            elif candidate.is_dir():
+                for child in candidate.rglob("*"):
+                    if not child.is_file():
+                        continue
+                    resolved = child.resolve()
+                    if not _is_within_root(root, resolved):
+                        raise ValueError(
+                            f"Scope directory matched file escaping repo_root ({root.as_posix()}): {child}"
+                        )
+                    rel_posix = resolved.relative_to(root).as_posix()
+                    if not _is_skipped_rel(rel_posix):
+                        matched.add(rel_posix)
 
     result = sorted(matched)
     if emit_ledger:

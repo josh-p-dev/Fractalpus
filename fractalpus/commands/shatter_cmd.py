@@ -121,8 +121,8 @@ def _extract_slices(report: Mapping[str, Any]) -> list[dict[str, Any]]:
     manifest_lanes = manifest.get("conversations") or manifest.get("missions") or []
 
     def _to_slice(raw: Mapping[str, Any], *, idx: int, is_stage0: bool) -> dict[str, Any]:
-        owned = [str(g) for g in (raw.get("owned_globs") or []) if str(g).strip()]
-        files = [str(f) for f in (raw.get("files") or []) if str(f).strip()]
+        owned = [str(g).replace("\\", "/") for g in (raw.get("owned_globs") or []) if str(g).strip()]
+        files = [str(f).replace("\\", "/") for f in (raw.get("files") or []) if str(f).strip()]
         deps = [str(d) for d in (raw.get("dependencies") or raw.get("depends_on") or []) if str(d).strip()]
         slice_id = str(raw.get("lane_id") or raw.get("id") or raw.get("slug") or f"slice-{idx:02d}")
         title = str(raw.get("title") or raw.get("label") or slice_id)
@@ -472,7 +472,12 @@ def _format_plan_summary(plan: Mapping[str, Any]) -> str:
 def _add_common_compile_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--goal", default="", help="Mission goal or epic description.")
     parser.add_argument("--repo-root", dest="repo_root", default=".", help="Repository root (default: .).")
-    parser.add_argument("--scope", action="append", default=[], help="Repo-relative path or glob filter.")
+    parser.add_argument(
+        "--scope",
+        action="append",
+        default=[],
+        help="Repeatable or comma-separated repo-relative path, directory, or glob filter.",
+    )
     parser.add_argument("--epic", "--epic-issue", dest="epic_issue", default=None, help="GitHub epic issue number.")
     parser.add_argument("--granularity", choices=("micro", "cluster"), default="micro")
     parser.add_argument("--parent-cid", dest="parent_cid", default="", help="Parent conversation ID.")

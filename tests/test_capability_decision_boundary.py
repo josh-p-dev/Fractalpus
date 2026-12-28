@@ -448,3 +448,37 @@ def test_capability_context_packet_budget_and_health_filtering(tmp_path: Path) -
     assert "bad-script" not in hint
     empty_hint = pcp_hook._build_and_record_capability_hints(repo, "conv-1", "cp-2", "pottery kiln schedule", state)
     assert empty_hint == ""
+
+
+def test_register_all_commands_does_not_mutate_reopen_radar_default_store(tmp_path: Path) -> None:
+    """Importing CLI commands must not eagerly load fractalpus.reopen_radar or shift MCP default store."""
+    import subprocess
+
+    repo = _make_repo(tmp_path, "no_import_side_effect")
+    script = (
+        "import argparse, json, sys\n"
+        "from pathlib import Path\n"
+        "from fractalpus.commands import register_all_commands\n"
+        "from fractalpus.mcp_server.tools import call_tool\n"
+        f"repo = Path({str(repo)!r})\n"
+        "before = call_tool('reopen_radar', {'action': 'status'}, repo_root=repo)\n"
+        "parser = argparse.ArgumentParser()\n"
+        "register_all_commands(parser.add_subparsers())\n"
+        "after = call_tool('reopen_radar', {'action': 'status'}, repo_root=repo)\n"
+        "print(json.dumps({\n"
+        "    'before_store': before.get('store_path'),\n"
+        "    'after_store': after.get('store_path'),\n"
+        "    'reopen_radar_loaded': 'fractalpus.reopen_radar' in sys.modules,\n"
+        "}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    data = json.loads(proc.stdout.strip())
+    assert data["reopen_radar_loaded"] is False
+    assert data["before_store"] == data["after_store"]
+    assert Path(data["after_store"]).name == "reopen_triggers.jsonl"
+

@@ -55,6 +55,7 @@ from .policy import is_model_or_tier_banned
 __all__ = [
     "_lookup_scorecard",
     "_resolve_jev_scorer",
+    "resolve_squad_chemistry_overlay",
     "select_specialist",
 ]
 
@@ -362,6 +363,81 @@ def _resolve_jev_scorer(
     return None, "local_fallback", "jev_disabled_offline_default"
 
 
+def resolve_squad_chemistry_overlay(
+    squad_id: str = "",
+    *,
+    overlay_ids: Sequence[str] = (),
+    role: str = "",
+    task_text: str = "",
+    hat_ids: Sequence[str] = (),
+    specialist_id: str = "",
+    owned_globs: Sequence[str] = (),
+    ops_dir: Path | str | None = None,
+    max_chars: int = 1600,
+    raise_on_error: bool = False,
+) -> dict[str, Any]:
+    """Resolve and render a firewall-validated squad chemistry overlay (fail-open by default).
+
+    Uses an explicit ``squad_id`` or matches a registered Founder squad from
+    ``overlay_ids``. Returns a dict with ``squad_id``, ``overlay_text``,
+    ``synthesizer_callsign``, and ``chemistry_dynamic``; returns ``{}`` when no
+    squad is provided/matched or on error when ``raise_on_error=False``.
+    """
+    try:
+        from fractalpus.squads.personality_chemistry import (
+            FOUNDER_SQUAD_CHEMISTRIES,
+            get_squad_chemistry,
+            render_chemistry_overlay,
+        )
+    except Exception:
+        if raise_on_error:
+            raise
+        return {}
+
+    eff_squad = str(squad_id or "").strip()
+    if not eff_squad and overlay_ids:
+        for ov_id in overlay_ids:
+            ov_norm = str(ov_id or "").strip()
+            if not ov_norm:
+                continue
+            if ov_norm in FOUNDER_SQUAD_CHEMISTRIES:
+                eff_squad = ov_norm
+                break
+            for known_id in FOUNDER_SQUAD_CHEMISTRIES:
+                if known_id in ov_norm:
+                    eff_squad = known_id
+                    break
+            if eff_squad:
+                break
+    if not eff_squad:
+        return {}
+
+    try:
+        chem = get_squad_chemistry(eff_squad)
+        overlay_text = render_chemistry_overlay(
+            eff_squad,
+            max_chars=max_chars,
+            hat_ids=hat_ids,
+            specialist_id=specialist_id,
+            base_role=role or "builder",
+            task_text=task_text,
+            owned_globs=owned_globs,
+            ops_dir=ops_dir,
+        )
+        if not overlay_text.strip():
+            return {}
+        return {
+            "squad_id": chem.squad_id,
+            "overlay_text": overlay_text.strip(),
+            "synthesizer_callsign": chem.synthesizer_callsign,
+            "chemistry_dynamic": chem.chemistry_dynamic,
+        }
+    except Exception:
+        if raise_on_error:
+            raise
+        return {}
+
+
 def select_specialist(
     task_text: str,
     task_family: str,
@@ -395,6 +471,7 @@ def select_specialist(
     overlays: Sequence[Mapping[str, Any]] | None = None,
     repo_root: Path | str | None = None,
     ops_dir: Path | str | None = None,
+    squad_id: str = "",
 ) -> SelectionReceiptV1:
     """Select a specialist role from candidates with zero-leakage and OOS abstention."""
     if task_features is not None:
@@ -798,6 +875,23 @@ def select_specialist(
                 f"Selected {top.role} (score={top.combined_score:.4f}, "
                 f"fit={top.fit_score:.3f}, prior={top.prior_outcome_score:.3f}, "
                 f"dylan={top.dylan_importance:.3f}, backend={scorer_backend})."
+            )
+
+    eff_squad_id = str(squad_id or "").strip()
+    if not eff_squad_id and isinstance(task_features, Mapping):
+        eff_squad_id = str(task_features.get("squad_id") or "").strip()
+    if eff_squad_id or chosen_overlay_ids:
+        chem_info = resolve_squad_chemistry_overlay(
+            eff_squad_id,
+            overlay_ids=chosen_overlay_ids,
+            role=chosen_role,
+            task_text=task_text,
+            ops_dir=ops_dir,
+        )
+        if chem_info.get("overlay_text"):
+            rationale = (
+                f"{rationale} "
+                f"[chemistry={chem_info['squad_id']}:{chem_info['synthesizer_callsign']}]"
             )
 
     final_prompt_sha = delivered_prompt_sha256 or (

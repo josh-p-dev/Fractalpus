@@ -24,6 +24,14 @@ from fractalpus.budget.ledger import (
     estimate_hosted_jev_cost_usd,
 )
 from fractalpus.jev_adapter import ask_pack
+try:
+    from fractalpus.jev_cells.craft_advisor import (
+        DEFAULT_ACT_THRESHOLD,
+        DEFAULT_HOLD_THRESHOLD,
+    )
+except Exception:
+    DEFAULT_ACT_THRESHOLD = 0.72
+    DEFAULT_HOLD_THRESHOLD = 0.28
 from fractalpus.voi_planner.token_accounting import (
     count_tokens_exact,
     get_voi_telemetry_provenance,
@@ -178,6 +186,110 @@ _BRANCH_NODES = (
 
 def _clamp_prob(p: float, eps: float = 1e-6) -> float:
     return max(eps, min(1.0 - eps, float(p)))
+
+
+def _parse_finite_unit_prob(val: Any) -> float | None:
+    if isinstance(val, bool):
+        return 1.0 if val else 0.0
+    if isinstance(val, (int, float)):
+        fval = float(val)
+        if not math.isfinite(fval):
+            return None
+        return max(0.0, min(1.0, fval))
+    return None
+
+
+def _classify_jev_verdict_string(
+    raw_verdict: str,
+    prob_hint: float | None = None,
+) -> tuple[str, float, str] | None:
+    norm = raw_verdict.strip().lower()
+    if norm in {"pass", "act", "affirm", "proceed"}:
+        return ("PASS", prob_hint if prob_hint is not None else 0.9, "act")
+    if norm in {"fail", "hold", "reject"}:
+        return ("FAIL", prob_hint if prob_hint is not None else 0.1, "hold")
+    if norm in {"cannot_tell", "cannot-tell", "uncertain", "escalate", "abstain"}:
+        return ("CANNOT_TELL", prob_hint if prob_hint is not None else 0.5, "escalate")
+    return None
+
+
+def _classify_jev_prob(prob: float) -> tuple[str, float, str]:
+    if not math.isfinite(prob):
+        return ("CANNOT_TELL", 0.5, "escalate")
+    p = max(0.0, min(1.0, float(prob)))
+    if p >= DEFAULT_ACT_THRESHOLD:
+        return ("PASS", p, "act")
+    if p <= DEFAULT_HOLD_THRESHOLD:
+        return ("FAIL", p, "hold")
+    return ("CANNOT_TELL", p, "escalate")
+
+
+def _extract_jev_calibration_signal(decision: Any) -> tuple[str, float, str]:
+    """Extract (verdict, confidence, admission) from a hosted Jev decision object."""
+    raw = getattr(decision, "answer", None)
+    if raw is None:
+        raw = getattr(decision, "answers", None)
+
+    item: Any = raw
+    if isinstance(raw, dict):
+        if "answers" in raw and isinstance(raw["answers"], (dict, list)):
+            inner = raw["answers"]
+            if isinstance(inner, dict):
+                item = inner.get("elevated_epistemic_risk")
+            else:
+                item = next(
+                    (
+                        entry
+                        for entry in inner
+                        if isinstance(entry, dict)
+                        and entry.get("id") == "elevated_epistemic_risk"
+                    ),
+                    None,
+                )
+        elif "elevated_epistemic_risk" in raw:
+            item = raw["elevated_epistemic_risk"]
+    elif isinstance(raw, list):
+        item = next(
+            (
+                entry
+                for entry in raw
+                if isinstance(entry, dict)
+                and entry.get("id") == "elevated_epistemic_risk"
+            ),
+            None,
+        )
+
+    if item is None:
+        return ("CANNOT_TELL", 0.5, "escalate")
+    if isinstance(item, bool):
+        return ("PASS", 1.0, "act") if item else ("FAIL", 0.0, "hold")
+    if isinstance(item, (int, float)):
+        return _classify_jev_prob(float(item))
+    if isinstance(item, str):
+        parsed = _classify_jev_verdict_string(item)
+        return parsed if parsed is not None else ("CANNOT_TELL", 0.5, "escalate")
+    if isinstance(item, dict):
+        prob_hint: float | None = None
+        for key in ("noul", "probability", "confidence", "value"):
+            if key in item:
+                candidate = _parse_finite_unit_prob(item[key])
+                if candidate is not None:
+                    prob_hint = candidate
+                    break
+        raw_verdict = item.get("verdict")
+        if isinstance(raw_verdict, str):
+            parsed = _classify_jev_verdict_string(raw_verdict, prob_hint)
+            if parsed is not None:
+                return parsed
+        if isinstance(item.get("value"), str):
+            parsed = _classify_jev_verdict_string(item["value"], prob_hint)
+            if parsed is not None:
+                return parsed
+        if prob_hint is not None:
+            return _classify_jev_prob(prob_hint)
+        return ("CANNOT_TELL", 0.5, "escalate")
+
+    return ("CANNOT_TELL", 0.5, "escalate")
 
 
 def _emit_voi_decision_effect(
@@ -445,6 +557,11 @@ class AllocationDecision:
     jev_pricing_basis: str
     jev_call_id: str | None = None
     jev_cost_usd: float = 0.0
+    jev_verdict: str | None = None
+    jev_confidence: float | None = None
+    jev_admission_decision: str | None = None
+    jev_escalation_required: bool = False
+    jev_delta_receipt: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -461,6 +578,15 @@ class AllocationDecision:
             "jev_pricing_basis": self.jev_pricing_basis,
             "jev_call_id": self.jev_call_id,
             "jev_cost_usd": round(self.jev_cost_usd, 10),
+            "jev_verdict": self.jev_verdict,
+            "jev_confidence": (
+                round(self.jev_confidence, 6)
+                if self.jev_confidence is not None
+                else None
+            ),
+            "jev_admission_decision": self.jev_admission_decision,
+            "jev_escalation_required": self.jev_escalation_required,
+            "jev_delta_receipt": self.jev_delta_receipt,
         }
 
 
@@ -991,6 +1117,11 @@ class VoIScoutAllocator:
         self.jev_pricing_basis: str = HOSTED_JEV_PRICING_BASIS
         self.jev_call_id: str | None = None
         self.jev_cost_usd: float = 0.0
+        self.jev_verdict: str | None = None
+        self.jev_confidence: float | None = None
+        self.jev_admission_decision: str | None = None
+        self.jev_escalation_required: bool = False
+        self.jev_delta_receipt: dict[str, Any] | None = None
 
         self._maybe_calibrate_with_jev()
 
@@ -1059,6 +1190,82 @@ class VoIScoutAllocator:
             getattr(decision, "output_tokens", 0),
         )
         self.jev_cost_usd = float(est_cost or 0.0)
+
+        verdict, conf, admission = _extract_jev_calibration_signal(decision)
+        if not math.isfinite(conf):
+            conf = 0.5
+        conf = max(0.0, min(1.0, float(conf)))
+
+        before_expected_voi = sum(
+            self.evaluate_target(t).expected_voi for t in top_targets
+        )
+        before_net_voi = sum(self.evaluate_target(t).net_voi for t in top_targets)
+
+        if admission == "act":
+            scale = 1.0 + 0.35 * max(0.5, conf)
+            alpha_nudge = 0.5 * max(0.5, conf)
+            for t in top_targets:
+                t.impact_weight = max(1e-6, float(t.impact_weight) * scale)
+                if t.posterior_risk_prob < 0.50:
+                    t.alpha = max(1e-6, float(t.alpha or 1.0) + alpha_nudge)
+            self.jev_escalation_required = False
+        elif admission == "hold":
+            scale = max(0.25, 0.45 + 0.25 * conf)
+            beta_nudge = 4.0 * max(0.5, 1.0 - conf)
+            for t in top_targets:
+                t.impact_weight = max(1e-6, float(t.impact_weight) * scale)
+                t.beta = max(1e-6, float(t.beta or 1.0) + beta_nudge)
+            self.jev_escalation_required = False
+        else:
+            for t in top_targets:
+                t.impact_weight = max(1e-6, float(t.impact_weight) * 1.05)
+            self.jev_escalation_required = True
+
+        after_expected_voi = sum(
+            self.evaluate_target(t).expected_voi for t in top_targets
+        )
+        after_net_voi = sum(self.evaluate_target(t).net_voi for t in top_targets)
+        valuation_delta = after_expected_voi - before_expected_voi
+        net_voi_delta = after_net_voi - before_net_voi
+
+        self.jev_verdict = verdict
+        self.jev_confidence = conf
+        self.jev_admission_decision = admission
+        self.jev_delta_receipt = {
+            "schema_version": "VoIJevDeltaReceiptV1",
+            "calibration_mode": "hosted_jev",
+            "jev_call_id": self.jev_call_id,
+            "jev_model": self.jev_model,
+            "jev_verdict": verdict,
+            "jev_confidence": round(conf, 6),
+            "admission_decision": admission,
+            "escalation_required": self.jev_escalation_required,
+            "affected_target_ids": [t.target_id for t in top_targets],
+            "before_expected_voi": round(before_expected_voi, 6),
+            "after_expected_voi": round(after_expected_voi, 6),
+            "valuation_delta": round(valuation_delta, 6),
+            "before_net_voi": round(before_net_voi, 6),
+            "after_net_voi": round(after_net_voi, 6),
+            "net_voi_delta": round(net_voi_delta, 6),
+        }
+        _emit_voi_decision_effect(
+            consumer_id="research_plan.voi_scout_manifest_consumer",
+            activation_mechanism="fractalpus.voi_planner.allocator:VoIScoutAllocator._maybe_calibrate_with_jev",
+            before=(
+                f"expected_voi={before_expected_voi:.6f}:net_voi={before_net_voi:.6f}"
+            ),
+            after=(
+                f"expected_voi={after_expected_voi:.6f}:net_voi={after_net_voi:.6f}:"
+                f"admission={admission}:verdict={verdict}"
+            ),
+            receipt_id=(
+                f"voi_jev_calibrate:{self.jev_call_id or 'none'}:"
+                f"{admission}:{verdict}:delta={valuation_delta:.6f}"
+            ),
+            effective=(abs(valuation_delta) > 0.0 or admission != "act"),
+            crashed=False,
+            detail=self.jev_delta_receipt,
+        )
 
     def evaluate_target(self, target: ScoutTarget) -> TargetValuation:
         """Compute exact EIG, EVSI, VoI, cost, and VoI-per-cost for a target."""
@@ -1164,6 +1371,11 @@ class VoIScoutAllocator:
                 jev_pricing_basis=self.jev_pricing_basis,
                 jev_call_id=self.jev_call_id,
                 jev_cost_usd=self.jev_cost_usd,
+                jev_verdict=self.jev_verdict,
+                jev_confidence=self.jev_confidence,
+                jev_admission_decision=self.jev_admission_decision,
+                jev_escalation_required=self.jev_escalation_required,
+                jev_delta_receipt=self.jev_delta_receipt,
             )
 
         selected: list[TargetValuation] = []
@@ -1221,6 +1433,11 @@ class VoIScoutAllocator:
                 jev_pricing_basis=self.jev_pricing_basis,
                 jev_call_id=self.jev_call_id,
                 jev_cost_usd=self.jev_cost_usd,
+                jev_verdict=self.jev_verdict,
+                jev_confidence=self.jev_confidence,
+                jev_admission_decision=self.jev_admission_decision,
+                jev_escalation_required=self.jev_escalation_required,
+                jev_delta_receipt=self.jev_delta_receipt,
             )
 
         _emit_voi_decision_effect(
@@ -1256,6 +1473,11 @@ class VoIScoutAllocator:
             jev_pricing_basis=self.jev_pricing_basis,
             jev_call_id=self.jev_call_id,
             jev_cost_usd=self.jev_cost_usd,
+            jev_verdict=self.jev_verdict,
+            jev_confidence=self.jev_confidence,
+            jev_admission_decision=self.jev_admission_decision,
+            jev_escalation_required=self.jev_escalation_required,
+            jev_delta_receipt=self.jev_delta_receipt,
         )
 
     def observe(

@@ -8,14 +8,8 @@ import json
 from pathlib import Path
 import random
 import sys
-from typing import TYPE_CHECKING, Any, Literal, Sequence
+from typing import TYPE_CHECKING, Any, Literal, Mapping, Sequence
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
-
-if TYPE_CHECKING:
-    from benchmarks.rsi.autocurriculum import AZRTask, ZPDProposer
 from fractalpus.causal_replay import CausalNode, CausalSCM, ExecutionDAG
 from fractalpus.eval_firewall import exact_mcnemar_test, sha256_canonical
 from fractalpus.invention_synthesizer import (
@@ -25,6 +19,13 @@ from fractalpus.invention_synthesizer import (
     eval_ast,
 )
 from fractalpus.proof_verifier import Interval, verify_ast_node_safety
+
+if TYPE_CHECKING:
+    from benchmarks.rsi.autocurriculum import AZRTask
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 
 @dataclass(frozen=True)
@@ -96,10 +97,39 @@ class _VerifierAgent:
     score: float = 0.0
 
 
+def _extract_policy_int(policy: Mapping[str, Any] | None, key: str) -> int | None:
+    if policy is None:
+        return None
+    val = policy.get(key)
+    if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
+        return val
+    return None
+
+
+def _extract_policy_unit_float(
+    policy: Mapping[str, Any] | None, key: str
+) -> float | None:
+    if policy is None:
+        return None
+    val = policy.get(key)
+    if (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and 0.0 <= float(val) <= 1.0
+    ):
+        return float(val)
+    return None
+
+
 class CoevolutionForge:
     """Dual-population coevolution of ZPD-targeted solvers and adversarial verifiers."""
 
-    def __init__(self, config: ForgeConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: ForgeConfig | None = None,
+        *,
+        policy: Mapping[str, Any] | None = None,
+    ) -> None:
         from benchmarks.rsi.autocurriculum import ZPDProposer
 
         self.config = config if config is not None else ForgeConfig()
@@ -113,20 +143,44 @@ class CoevolutionForge:
         self._seen_task_hashes: set[str] = set()
         self._difficulty = 1
 
+        policy_max_depth = _extract_policy_int(policy, "max_depth")
+        policy_max_iterations = _extract_policy_int(policy, "max_iterations")
+        policy_capsule_bias = _extract_policy_unit_float(policy, "capsule_bias")
+        policy_boundary_bias = _extract_policy_unit_float(policy, "boundary_bias")
+        policy_perturbation_scale = _extract_policy_int(policy, "perturbation_scale")
+
         self._solvers: list[_SolverAgent] = [
             _SolverAgent(
                 solver_id=f"solver-{i}",
-                max_depth=3 + (i % 3),
-                max_iterations=32 + (i % 4) * 16,
-                capsule_bias=0.2 + 0.1 * (i % 5),
+                max_depth=(
+                    policy_max_depth if policy_max_depth is not None else 3 + (i % 3)
+                ),
+                max_iterations=(
+                    policy_max_iterations
+                    if policy_max_iterations is not None
+                    else 32 + (i % 4) * 16
+                ),
+                capsule_bias=(
+                    policy_capsule_bias
+                    if policy_capsule_bias is not None
+                    else 0.2 + 0.1 * (i % 5)
+                ),
             )
             for i in range(self.config.population_size)
         ]
         self._verifiers: list[_VerifierAgent] = [
             _VerifierAgent(
                 verifier_id=f"verifier-{i}",
-                boundary_bias=0.3 + 0.1 * (i % 5),
-                perturbation_scale=1 + (i % 4),
+                boundary_bias=(
+                    policy_boundary_bias
+                    if policy_boundary_bias is not None
+                    else 0.3 + 0.1 * (i % 5)
+                ),
+                perturbation_scale=(
+                    policy_perturbation_scale
+                    if policy_perturbation_scale is not None
+                    else 1 + (i % 4)
+                ),
             )
             for i in range(self.config.population_size)
         ]
@@ -420,6 +474,7 @@ class AnchorOracleSpec:
     sha256_digest: str
     max_false_accept_rate: float = 0.05
     min_metamorphic_pass_rate: float = 0.90
+    policy_sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -447,6 +502,7 @@ class AnchoredForgeResult:
     oracle_sha256: str
     receipts: tuple[AnchoredGenerationReceipt, ...]
     status: Literal["completed", "killed_drift_alarm", "killed_verifier_collapse"]
+    policy_sha256: str = ""
 
     def __post_init__(self) -> None:
         if self.status not in (
@@ -456,6 +512,13 @@ class AnchoredForgeResult:
         ):
             raise ValueError(f"Invalid status: {self.status!r}")
 
+    @property
+    def drift_alarm_triggered(self) -> bool:
+        """Return whether a drift alarm was triggered in this run."""
+        return (self.status == "killed_drift_alarm") or any(
+            r.drift_alarm_triggered for r in self.receipts
+        )
+
 
 class AnchoredCoevolutionForge:
     """CoevolutionForge anchored to an immutable SHA-256 ground-truth oracle."""
@@ -464,6 +527,8 @@ class AnchoredCoevolutionForge:
         self,
         config: ForgeConfig | None = None,
         oracle_spec: AnchorOracleSpec | None = None,
+        *,
+        policy: Mapping[str, Any] | None = None,
     ) -> None:
         self.config = config if config is not None else ForgeConfig()
         if oracle_spec is None:
@@ -477,7 +542,12 @@ class AnchoredCoevolutionForge:
         else:
             self.oracle_spec = oracle_spec
         self._validate_oracle_digest()
-        self._forge = CoevolutionForge(self.config)
+        self.policy_sha256 = (
+            sha256_canonical(dict(policy))
+            if policy is not None
+            else self.oracle_spec.policy_sha256
+        )
+        self._forge = CoevolutionForge(self.config, policy=policy)
         self._last_mutant_false_accept_rate = 0.0
         self._last_metamorphic_pass_rate = 1.0
 
@@ -690,6 +760,7 @@ class AnchoredCoevolutionForge:
             oracle_sha256=self.oracle_spec.sha256_digest,
             receipts=tuple(receipts),
             status=status,
+            policy_sha256=self.policy_sha256,
         )
 
 

@@ -7,10 +7,12 @@ from collections.abc import Mapping
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+import os
 import tempfile
 import time
 
 from fractalpus.autophagy.entropy_reaper_bot import run_entropy_reaper_bot
+from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
 from fractalpus.consolidation.expensive_success import scan_expensive_successes
 from fractalpus.consolidation.overlay_evolver import OverlayEvolutionReport
 from fractalpus.consolidation.overlay_evolver import OverlayProposal
@@ -21,11 +23,13 @@ from fractalpus.consolidation.reflex_harvester import compile_traces_to_smartscr
 from fractalpus.consolidation.reflex_harvester import harvest_graveyard_antibodies
 from fractalpus.consolidation.semantic_correction import run_semantic_correction_pass
 from fractalpus.consolidation.shift_compactor import run_shift_compaction
+from fractalpus.eval.consequential_perturbation import FLATTENING_REALM_NOULS
 from fractalpus.eval.consequential_perturbation import build_flattening_realm_pack
 from fractalpus.eval.consequential_perturbation import evaluate_flattening_realm
 from fractalpus.eval.consequential_perturbation import score_intervention_outcome
 from fractalpus.eval.consequential_perturbation import should_trigger_intelligence
 from fractalpus.immune.immune_loop import run_immune_cycle
+from fractalpus.smartscripts.taste_sauce_compiler import _normalize_noul_entry
 from fractalpus.smartscripts.taste_sauce_compiler import scan_and_compile_taste_sauce
 from fractalpus.vitals.pareto_radar import compute_pareto_radar
 
@@ -47,6 +51,156 @@ from .evolution_steps import (
     _run_invention_synthesizer_step,
 )
 from .wave_planner import generate_next_wave_plan
+
+def _evaluate_sleep_flattening_realm(
+    flattening_pack: Mapping[str, Any],
+    *,
+    ops_path: Path,
+    all_gates_ok: bool,
+    dry_run: bool,
+    flattening_judge: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    effective_live_jev: bool = False,
+    no_jev: bool = False,
+    has_jev_key: bool = False,
+) -> tuple[dict[str, Any], str, str | None, str | None]:
+    """Evaluate the 7-Noul Flattening Realm without fabricating clear verdicts.
+
+    Returns ``(evaluation_dict, evidence_class, fallback_reason, model)``.
+    """
+    noul_ids = tuple(nid for nid, _q in FLATTENING_REALM_NOULS)
+    noul_id_set = frozenset(noul_ids)
+    eval_fn = _facade("evaluate_flattening_realm", evaluate_flattening_realm)
+
+    def _uncertain_verdicts() -> dict[str, str]:
+        verdicts = {nid: "cannot-tell" for nid in noul_ids}
+        verdicts["drops_working_property"] = "cannot-tell" if all_gates_ok else "yes"
+        return verdicts
+
+    if flattening_judge is not None:
+        try:
+            raw_verdict = flattening_judge(flattening_pack)
+        except Exception as exc:  # noqa: BLE001
+            return (
+                eval_fn(_uncertain_verdicts()).to_dict(),
+                "jev_unavailable",
+                f"judge_error:{type(exc).__name__}",
+                None,
+            )
+        if not isinstance(raw_verdict, Mapping):
+            return (
+                eval_fn(_uncertain_verdicts()).to_dict(),
+                "jev_unavailable",
+                "judge_invalid_response",
+                None,
+            )
+        if isinstance(raw_verdict.get("noul_verdicts"), Mapping):
+            verdicts: dict[str, Any] = {
+                k: _normalize_noul_entry(v)
+                for k, v in raw_verdict["noul_verdicts"].items()
+                if k in noul_id_set
+            }
+            if not all_gates_ok:
+                verdicts["drops_working_property"] = "yes"
+        elif any(nid in raw_verdict for nid in noul_ids):
+            verdicts = {
+                k: _normalize_noul_entry(v)
+                for k, v in raw_verdict.items()
+                if k in noul_id_set
+            }
+            if not all_gates_ok:
+                verdicts["drops_working_property"] = "yes"
+        else:
+            coarse = str(raw_verdict.get("verdict") or "").strip().lower()
+            covers_goal = raw_verdict.get("covers_goal")
+            missing_safety_gate = raw_verdict.get("missing_safety_gate")
+            if (
+                coarse in {"hold", "fail", "reject"}
+                or covers_goal is False
+                or missing_safety_gate is True
+            ):
+                verdicts = _uncertain_verdicts()
+                verdicts["drops_working_property"] = "yes"
+            elif coarse in {"proceed", "act", "pass", "affirm"} and covers_goal is not False:
+                verdicts = {nid: "no" for nid in noul_ids}
+                verdicts["drops_working_property"] = "no" if all_gates_ok else "yes"
+            else:
+                verdicts = _uncertain_verdicts()
+        return eval_fn(verdicts).to_dict(), "injected_judge", None, None
+
+    if no_jev or not effective_live_jev or not has_jev_key:
+        if no_jev:
+            evidence_class = "jev_disabled"
+            fallback_reason = "no_jev_flag"
+        elif not effective_live_jev:
+            evidence_class = "jev_disabled"
+            fallback_reason = "live_jev_disabled"
+        else:
+            evidence_class = "jev_unavailable"
+            fallback_reason = "missing_jev_api_key"
+        return (
+            eval_fn(_uncertain_verdicts()).to_dict(),
+            evidence_class,
+            fallback_reason,
+            None,
+        )
+
+    questions = [
+        {"id": nid, "type": "noul", "instructions": q}
+        for nid, q in FLATTENING_REALM_NOULS
+    ]
+    try:
+        from fractalpus.jev_adapter import ask_pack
+
+        decision = ask_pack(
+            flattening_pack["shared_state"],
+            questions,
+            model=HOSTED_JEV_MODEL_ID,
+            caller_scope="fractalpus.consolidation.sleep_orchestrator.flattening_realm",
+            receipt_ledger_path=ops_path / "jev_receipts.jsonl",
+            emit_receipt=not dry_run,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return (
+            eval_fn(_uncertain_verdicts()).to_dict(),
+            "jev_unavailable",
+            f"jev_error:{type(exc).__name__}",
+            HOSTED_JEV_MODEL_ID,
+        )
+
+    answer = getattr(decision, "answer", None)
+    status = getattr(decision, "status", None)
+    if status == "ok" and isinstance(answer, Mapping):
+        verdicts = {}
+        raw_answers = answer.get("answers")
+        if isinstance(raw_answers, Mapping):
+            for k, v in raw_answers.items():
+                if k in noul_id_set:
+                    verdicts[k] = _normalize_noul_entry(v)
+        elif isinstance(raw_answers, Sequence) and not isinstance(raw_answers, (str, bytes)):
+            for item in raw_answers:
+                if isinstance(item, Mapping):
+                    nid = item.get("id")
+                    if nid in noul_id_set:
+                        verdicts[nid] = _normalize_noul_entry(item)
+        for nid in noul_ids:
+            if nid not in verdicts and nid in answer:
+                verdicts[nid] = _normalize_noul_entry(answer[nid])
+        if not all_gates_ok:
+            verdicts["drops_working_property"] = "yes"
+        return eval_fn(verdicts).to_dict(), "hosted_jev_live", None, HOSTED_JEV_MODEL_ID
+
+    fallback_reason = str(
+        getattr(decision, "fallback_reason", None)
+        or getattr(decision, "error_code", None)
+        or f"jev_status_{status}"
+    )
+    return (
+        eval_fn(_uncertain_verdicts()).to_dict(),
+        "jev_unavailable",
+        fallback_reason,
+        HOSTED_JEV_MODEL_ID,
+    )
+
 
 def run_sleep_consolidation(
     ops_dir: Path | str,
@@ -78,15 +232,23 @@ def run_sleep_consolidation(
     max_non_dominating_releases: int = 2,
     enable_invention_synthesizer: bool = True,
     evolution_config_overrides: Mapping[str, Any] | None = None,
+    flattening_judge: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    live_jev: bool | None = None,
+    no_jev: bool = False,
 ) -> dict[str, Any]:
     """Run all consolidation loops and emit a SHA-256-sealed unified receipt."""
     if arena_mode not in _facade("VALID_ARENA_MODES", VALID_ARENA_MODES):
         raise ValueError(
-            f"Unsupported arena_mode {arena_mode!r}; expected one of {_facade("VALID_ARENA_MODES", VALID_ARENA_MODES)}"
+            f"Unsupported arena_mode {arena_mode!r}; expected one of {_facade('VALID_ARENA_MODES', VALID_ARENA_MODES)}"
         )
 
     t0 = _facade("time", time).perf_counter()
     ops_path = Path(ops_dir)
+    has_jev_key = bool(os.environ.get("JEV_API_KEY", "").strip())
+    effective_live_jev = (
+        (not no_jev) if live_jev is None else (bool(live_jev) and not no_jev)
+    )
+    use_live_jev = bool(effective_live_jev and has_jev_key)
     resolved_shifts = (
         Path(shifts_dir) if shifts_dir is not None else _facade("_resolve_default_shifts_dir", _resolve_default_shifts_dir)(ops_path)
     )
@@ -157,7 +319,7 @@ def run_sleep_consolidation(
                 dry_run=dry_run,
                 open_pr=False,
                 ops_dir=ops_path,
-                enable_jev=False,
+                enable_jev=use_live_jev,
             )
             entropy_reaper_dict = reaper_plan.to_dict()
         except Exception as exc:  # noqa: BLE001
@@ -197,14 +359,14 @@ def run_sleep_consolidation(
                         immune_loop_dict = _facade("run_immune_cycle", run_immune_cycle)(
                             effective_repo,
                             ops_dir=ops_path,
-                            live_jev=False,
+                            live_jev=use_live_jev,
                             output_path=Path(tmp_dir) / "immune_report.json",
                         )
                 else:
                     immune_loop_dict = _facade("run_immune_cycle", run_immune_cycle)(
                         effective_repo,
                         ops_dir=ops_path,
-                        live_jev=False,
+                        live_jev=use_live_jev,
                     )
             except Exception as exc:  # noqa: BLE001
                 immune_loop_dict = {
@@ -264,6 +426,8 @@ def run_sleep_consolidation(
             shadow_active=bool(shadow_mode or live_evolution),
             generations=evolution_generations,
             overrides=effective_overrides,
+            live_jev=use_live_jev,
+            no_jev=bool(no_jev or not effective_live_jev),
         )
     else:
         evolution_dict = {
@@ -398,17 +562,21 @@ def run_sleep_consolidation(
             f"semantic_updates={semantic_correction_dict['propagated_count']}"
         ),
     )
-    flattening_eval = _facade("evaluate_flattening_realm", evaluate_flattening_realm)(
-        {
-            "does_less_or_defers": "no",
-            "replaces_intelligence_with_fixed_rule": "no",
-            "reduces_independent_minds": "no",
-            "serializes_parallel_work": "no",
-            "adds_unasked_approval_or_hold": "no",
-            "invents_uncited_number": "no",
-            "drops_working_property": "no" if all_gates_ok else "yes",
-        }
-    ).to_dict()
+    (
+        flattening_eval,
+        flattening_evidence_class,
+        flattening_fallback_reason,
+        flattening_model,
+    ) = _evaluate_sleep_flattening_realm(
+        flattening_pack,
+        ops_path=ops_path,
+        all_gates_ok=all_gates_ok,
+        dry_run=dry_run,
+        flattening_judge=flattening_judge,
+        effective_live_jev=effective_live_jev,
+        no_jev=no_jev,
+        has_jev_key=has_jev_key,
+    )
     all_gates_ok = bool(all_gates_ok and flattening_eval["decision"] != "hold")
 
     # Unified octopus_brain profile/cycle signal (safe import/fallback)
@@ -472,6 +640,9 @@ def run_sleep_consolidation(
         "flattening_realm": {
             "pack": flattening_pack,
             "evaluation": flattening_eval,
+            "evidence_class": flattening_evidence_class,
+            "fallback_reason": flattening_fallback_reason,
+            "model": flattening_model,
         },
         "octopus_brain_signal": octopus_brain_signal,
         "semantic_state_digest": semantic_state_digest,

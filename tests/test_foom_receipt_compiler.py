@@ -166,3 +166,66 @@ def test_org_vitals_cli_compile_foom_receipt(tmp_path: Path) -> None:
     )
     assert bad_proc.returncode == 2
     assert "rejected" in bad_proc.stderr.lower()
+
+
+def test_honors_falsified_holdout_receipt_and_canonical_seal(tmp_path: Path) -> None:
+    ops = tmp_path / ".ops"
+    _seed_passing_ops(ops)
+    real_receipt = (
+        REPO_ROOT
+        / "benchmarks"
+        / "rev56_foom_crucible"
+        / "receipts"
+        / "v500_holdout_live_receipt.json"
+    )
+    if real_receipt.is_file():
+        res = compile_foom_receipt(ops, receipt_paths=[real_receipt])
+        assert res["verdict"] == "FALSIFIED"
+        assert res["payload"]["verified_receipt_count"] == 1
+        assert res["payload"]["rejected_receipt_count"] == 0
+    else:
+        synth = tmp_path / "holdout_falsified.json"
+        synth.write_text(
+            json.dumps(
+                {
+                    "holdout_seal_sha256": "a" * 64,
+                    "confirmatory_valid": True,
+                    "verdict": "FALSIFIED",
+                }
+            ),
+            encoding="utf-8",
+        )
+        res = compile_foom_receipt(ops, receipt_paths=[synth])
+        assert res["verdict"] == "FALSIFIED"
+        assert res["payload"]["verified_receipt_count"] == 1
+
+
+def test_rejects_mismatched_head_across_receipts_without_explicit_sha(tmp_path: Path) -> None:
+    ops = tmp_path / ".ops"
+    _seed_passing_ops(ops)
+    r1 = tmp_path / "r1.json"
+    r2 = tmp_path / "r2.json"
+    r1.write_text(json.dumps({"sealed": True, "head_sha": "aaa111"}), encoding="utf-8")
+    r2.write_text(json.dumps({"sealed": True, "head_sha": "bbb222"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="HEAD mismatch across supplied receipts"):
+        compile_foom_receipt(ops, receipt_paths=[r1, r2])
+
+
+def test_non_strict_counts_verified_vs_rejected_separately(tmp_path: Path) -> None:
+    ops = tmp_path / ".ops"
+    _seed_passing_ops(ops)
+    good = tmp_path / "good.json"
+    bad = tmp_path / "bad.json"
+    good.write_text(json.dumps({"sealed": True, "head_sha": "sha1"}), encoding="utf-8")
+    bad.write_text(json.dumps({"sealed": False, "head_sha": "sha1"}), encoding="utf-8")
+    res = compile_foom_receipt(
+        ops,
+        receipt_paths=[good, bad],
+        expected_head_sha="sha1",
+        strict_sealed=False,
+    )
+    assert res["verdict"] == "FALSIFIED"
+    assert res["payload"]["verified_receipt_count"] == 1
+    assert res["payload"]["rejected_receipt_count"] == 1
+    md = Path(res["out_md"]).read_text(encoding="utf-8")
+    assert "Receipts Rejected:** `1`" in md

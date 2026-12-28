@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import html
 import json
+import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -46,6 +47,17 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _is_receipt_sealed(data: Mapping[str, Any]) -> bool:
+    """Accept canonical ``holdout_seal_sha256`` (64-hex) or explicit ``sealed: true``."""
+    if data.get("sealed") is True:
+        return True
+    seal = data.get("holdout_seal_sha256")
+    return isinstance(seal, str) and bool(_SHA256_RE.match(seal.strip()))
+
+
 def _load_sealed_receipts(
     receipt_paths: Sequence[Path | str] | None,
     *,
@@ -61,6 +73,7 @@ def _load_sealed_receipts(
         if isinstance(expected_head_sha, str) and expected_head_sha.strip()
         else None
     )
+    observed_head_shas: set[str] = set()
     for raw_path in receipt_paths:
         p = Path(raw_path).expanduser()
         if not p.is_file():
@@ -72,8 +85,10 @@ def _load_sealed_receipts(
         if not isinstance(obj, Mapping):
             raise ValueError(f"receipt must be a JSON object: {p}")
         data = dict(obj)
-        sealed = data.get("sealed") is True
+        sealed = _is_receipt_sealed(data)
         rec_sha = str(data.get("head_sha") or "").strip() or None
+        if rec_sha:
+            observed_head_shas.add(rec_sha)
         if strict_sealed:
             if not sealed:
                 raise ValueError(f"unsealed receipt rejected fail-closed: {p}")
@@ -83,6 +98,10 @@ def _load_sealed_receipts(
                 )
         data["_source_path"] = str(p)
         loaded.append(data)
+    if strict_sealed and not exp_sha and len(observed_head_shas) > 1:
+        raise ValueError(
+            f"HEAD mismatch across supplied receipts: {sorted(observed_head_shas)}"
+        )
     return loaded
 
 
@@ -135,8 +154,16 @@ def evaluate_foom_thresholds(
     wav = metrics.get("wave_scorecard") if isinstance(metrics.get("wave_scorecard"), Mapping) else {}
     jev = metrics.get("jev_receipts") if isinstance(metrics.get("jev_receipts"), Mapping) else {}
 
-    cap_events = int(cap.get("total_events") or 0) if cap.get("status") == "MEASURED" else None
-    jev_calls = int(jev.get("total_calls") or 0) if jev.get("status") == "MEASURED" else None
+    cap_events = (
+        int(cap.get("eligible_live_events") or 0)
+        if cap.get("status") == "MEASURED"
+        else None
+    )
+    jev_calls = (
+        int(jev.get("eligible_call_count") or 0)
+        if jev.get("status") == "MEASURED"
+        else None
+    )
 
     checks = [
         _eval_threshold(
@@ -179,21 +206,42 @@ def evaluate_foom_thresholds(
     )
     receipt_integrity_ok = True
     integrity_errors: list[str] = []
+    verified_receipt_count = 0
+    rejected_receipt_count = 0
+    receipt_verdicts: list[str] = []
+    observed_head_shas: set[str] = set()
     for idx, rec in enumerate(receipts_list):
-        if rec.get("sealed") is not True:
-            receipt_integrity_ok = False
+        rec_ok = True
+        if not _is_receipt_sealed(rec):
+            rec_ok = False
             integrity_errors.append(f"receipt[{idx}] unsealed")
         rec_sha = str(rec.get("head_sha") or "").strip() or None
+        if rec_sha:
+            observed_head_shas.add(rec_sha)
         if exp_sha and rec_sha != exp_sha:
-            receipt_integrity_ok = False
+            rec_ok = False
             integrity_errors.append(
                 f"receipt[{idx}] head_sha mismatch ({rec_sha or 'MISSING'} != {exp_sha})"
             )
+        if rec_ok:
+            verified_receipt_count += 1
+        else:
+            rejected_receipt_count += 1
+            receipt_integrity_ok = False
+        rec_verdict = str(rec.get("verdict") or "").strip().upper()
+        if rec_verdict in {"FALSIFIED", "PENDING", "CONFIRMED"}:
+            receipt_verdicts.append(rec_verdict)
+
+    if not exp_sha and len(observed_head_shas) > 1:
+        receipt_integrity_ok = False
+        integrity_errors.append(
+            f"head_sha mismatch across receipts: {sorted(observed_head_shas)}"
+        )
 
     statuses = [c["status"] for c in checks]
-    if not receipt_integrity_ok or "FAIL" in statuses:
+    if not receipt_integrity_ok or "FAIL" in statuses or "FALSIFIED" in receipt_verdicts:
         verdict = "FALSIFIED"
-    elif UNMEASURED in statuses:
+    elif UNMEASURED in statuses or "PENDING" in receipt_verdicts:
         verdict = "PENDING"
     else:
         verdict = "CONFIRMED"
@@ -205,7 +253,9 @@ def evaluate_foom_thresholds(
         "verdict": verdict,
         "receipt_integrity_ok": receipt_integrity_ok,
         "integrity_errors": integrity_errors,
-        "sealed_receipt_count": len(receipts_list),
+        "sealed_receipt_count": verified_receipt_count,
+        "verified_receipt_count": verified_receipt_count,
+        "rejected_receipt_count": rejected_receipt_count,
         "checks": checks,
         "metrics": dict(metrics),
     }
@@ -228,7 +278,8 @@ def render_foom_receipt_markdown(payload: Mapping[str, Any]) -> str:
         f"- **Verdict:** **`{verdict}`**",
         f"- **Generated UTC:** `{payload.get('generated_at_utc') or UNMEASURED}`",
         f"- **Expected HEAD SHA:** `{payload.get('expected_head_sha') or UNMEASURED}`",
-        f"- **Sealed Receipts Verified:** `{payload.get('sealed_receipt_count', 0)}`",
+        f"- **Sealed Receipts Verified:** `{payload.get('verified_receipt_count', payload.get('sealed_receipt_count', 0))}`",
+        f"- **Receipts Rejected:** `{payload.get('rejected_receipt_count', 0)}`",
         f"- **Measured Dimensions:** `{metrics.get('measured_dimensions_count', 0)}/{metrics.get('total_dimensions_count', 5)}`",
         "",
         "> Strictly derived from measured `.ops/` ledgers and verified sealed receipts. Zero fake baselines or savings multipliers.",

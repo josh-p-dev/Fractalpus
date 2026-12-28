@@ -226,3 +226,93 @@ def test_org_vitals_cli_publish_scoreboard(tmp_path: Path) -> None:
     payload = json.loads(proc.stdout)
     assert payload["scoreboard"]["status"] == "ok"
     assert (ops / "SCOREBOARD.md").is_file()
+
+
+def test_canonical_producers_and_domain_guards(tmp_path: Path) -> None:
+    ops = tmp_path / ".ops"
+    (ops / "rsi").mkdir(parents=True)
+    (ops / "eval").mkdir(parents=True)
+
+    # Synthetic/empty capability events excluded from eligible_live_events
+    (ops / "capability_ledger.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"capability_id": "fake", "state": "invoked", "provenance": "synthetic_test"}),
+                json.dumps({}),
+                json.dumps({"capability_id": "real_cap", "state": "effective", "provenance": "live_execution"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Older passing wave appended AFTER newer failing wave -> newer failing wave MUST win
+    (ops / "rsi" / "wave_scorecard.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "wave_id": "w-new",
+                        "computed_utc": "2026-12-27T05:00:00Z",
+                        "merged_pr_count": 2,
+                        "perturbation_pass_rate": "Infinity",
+                        "hook_latency_ms_p50": -1.0,
+                        "generational_e_value": 10.0,
+                    }
+                ),
+                json.dumps(
+                    {
+                        "wave_id": "w-old",
+                        "computed_utc": "2026-12-27T01:00:00Z",
+                        "merged_pr_count": 1,
+                        "perturbation_pass_rate": 0.99,
+                        "hook_latency_ms_p50": 2.0,
+                        "generational_e_value": 99.0,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Jev rotation_anchor and {} excluded; ts_utc recognized
+    (ops / "jev_receipts.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"record_type": "rotation_anchor", "ts_utc": "2026-12-27T01:00:00Z"}),
+                json.dumps({}),
+                json.dumps({"call_id": "c1", "answered_model": "model-x", "ts_utc": "2026-12-27T06:00:00Z"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # InterventionBridge contract: 2 rows sharing 1 warning_id = 1 credit
+    (ops / "eval" / "gravity_well_interventions.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"warning_id": "w1", "outcome": "pivoted", "plan_delta_detected": True}),
+                json.dumps({"warning_id": "w1", "outcome": "pivoted", "plan_delta_detected": True}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    metrics = collect_scoreboard_metrics(ops)
+    assert metrics["capability_ledger"]["eligible_live_events"] == 1
+    assert metrics["capability_ledger"]["excluded_non_live_events"] == 2
+    assert metrics["wave_scorecard"]["latest_wave_id"] == "w-new"
+    assert metrics["wave_scorecard"]["verified_pr_merges"] == 3
+    assert metrics["wave_scorecard"]["perturbation_pass_rate"] is None
+    assert metrics["wave_scorecard"]["hook_latency_ms_p50"] is None
+    assert set(metrics["wave_scorecard"]["invalid_fields"]) == {
+        "perturbation_pass_rate",
+        "hook_latency_ms_p50",
+    }
+    assert metrics["jev_receipts"]["eligible_call_count"] == 1
+    assert metrics["jev_receipts"]["skipped_anchor_rows"] == 1
+    assert metrics["jev_receipts"]["latest_timestamp_utc"] == "2026-12-27T06:00:00Z"
+    assert metrics["gravity_well_interventions"]["prevented_count"] == 1

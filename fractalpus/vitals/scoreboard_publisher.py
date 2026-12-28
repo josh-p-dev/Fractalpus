@@ -14,6 +14,7 @@ Never fabricates baselines, savings multipliers, or green values.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 import tempfile
@@ -70,11 +71,58 @@ def _first_existing(ops_dir: Path, candidates: tuple[str, ...]) -> Path | None:
 
 
 def _pick_ts(row: Mapping[str, Any]) -> str | None:
-    for key in ("timestamp_utc", "recorded_at", "timestamp", "created_at", "ts"):
+    for key in (
+        "timestamp_utc",
+        "computed_utc",
+        "ts_utc",
+        "recorded_at",
+        "timestamp",
+        "created_at",
+        "ts",
+    ):
         raw = row.get(key)
         if isinstance(raw, str) and raw.strip():
             return raw.strip()
     return None
+
+
+def _is_live_capability_event(row: Mapping[str, Any]) -> bool:
+    """Mirror canonical live-event eligibility (excludes synthetic/dry_run/{})."""
+    cap_id = str(row.get("capability_id") or row.get("organ") or "").strip()
+    state = str(row.get("state") or "").strip()
+    if not cap_id or not state:
+        return False
+    provenance = row.get("provenance")
+    source = provenance.get("source") if isinstance(provenance, Mapping) else provenance
+    if source != "live_execution":
+        return False
+    return not any(
+        data.get(flag)
+        for data in (row, provenance, row.get("detail"))
+        if isinstance(data, Mapping)
+        for flag in ("dry_run", "fixture", "synthetic_test")
+    )
+
+
+def _finite_float(
+    value: Any,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (ValueError, TypeError):
+        return None
+    if not math.isfinite(num):
+        return None
+    if min_value is not None and num < min_value:
+        return None
+    if max_value is not None and num > max_value:
+        return None
+    return num
 
 
 def _update_latest_ts(current: str | None, candidate: str | None) -> str | None:
@@ -113,6 +161,8 @@ def _scan_capability_ledger(ops_dir: Path) -> dict[str, Any]:
             "status": UNMEASURED,
             "source_path": None,
             "total_events": 0,
+            "eligible_live_events": 0,
+            "excluded_non_live_events": 0,
             "parse_errors": 0,
             "state_counts": {},
             "provenance_counts": {},
@@ -127,6 +177,7 @@ def _scan_capability_ledger(ops_dir: Path) -> dict[str, Any]:
         }
 
     total_events = 0
+    eligible_live_events = 0
     parse_errors = 0
     state_counts: Counter[str] = Counter()
     provenance_counts: Counter[str] = Counter()
@@ -149,16 +200,24 @@ def _scan_capability_ledger(ops_dir: Path) -> dict[str, Any]:
                 parse_errors += 1
                 continue
             total_events += 1
+            if not _is_live_capability_event(obj):
+                prov = obj.get("provenance")
+                prov_str = (
+                    str(prov.get("source") if isinstance(prov, Mapping) else prov or "unknown")
+                    .strip()
+                    .lower()
+                )
+                provenance_counts[prov_str] += 1
+                continue
+            eligible_live_events += 1
             cap_id = str(obj.get("capability_id") or obj.get("organ") or "").strip()
-            if cap_id:
-                distinct_caps.add(cap_id)
+            distinct_caps.add(cap_id)
             state = str(obj.get("state") or "unknown").strip().lower()
             state_counts[state] += 1
-            prov = str(obj.get("provenance") or "unknown").strip().lower()
-            provenance_counts[prov] += 1
-            if state == "invoked" and cap_id:
+            provenance_counts["live_execution"] += 1
+            if state == "invoked":
                 distinct_invoked.add(cap_id)
-            elif state == "effective" and cap_id:
+            elif state == "effective":
                 distinct_effective.add(cap_id)
             latest_ts = _update_latest_ts(latest_ts, _pick_ts(obj))
 
@@ -172,9 +231,11 @@ def _scan_capability_ledger(ops_dir: Path) -> dict[str, Any]:
         effective_ratio = round(effective_count / invoked_count, 4)
 
     return {
-        "status": "MEASURED" if total_events > 0 else UNMEASURED,
+        "status": "MEASURED" if eligible_live_events > 0 else UNMEASURED,
         "source_path": str(path),
         "total_events": total_events,
+        "eligible_live_events": eligible_live_events,
+        "excluded_non_live_events": total_events - eligible_live_events,
         "parse_errors": parse_errors,
         "state_counts": dict(sorted(state_counts.items())),
         "provenance_counts": dict(sorted(provenance_counts.items())),
@@ -209,7 +270,8 @@ def _scan_budget_ledger(ops_dir: Path) -> dict[str, Any]:
     uri = f"{path.resolve().as_uri()}?mode=ro"
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None)
+        conn.execute("BEGIN")
         tables = {
             row[0]
             for row in conn.execute(
@@ -301,6 +363,10 @@ def _scan_budget_ledger(ops_dir: Path) -> dict[str, Any]:
         }
     finally:
         if conn is not None:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
             conn.close()
 
 
@@ -319,6 +385,7 @@ def _scan_wave_scorecards(ops_dir: Path) -> dict[str, Any]:
             "prevented_disaster_credits": None,
             "generational_e_value": None,
             "verified_pr_merges": None,
+            "invalid_fields": [],
         }
 
     wave_count = 0
@@ -344,17 +411,27 @@ def _scan_wave_scorecards(ops_dir: Path) -> dict[str, Any]:
                 parse_errors += 1
                 continue
             wave_count += 1
-            latest_row = obj
-            latest_ts = _update_latest_ts(latest_ts, _pick_ts(obj))
+            row_ts = _pick_ts(obj)
+            # Select row and timestamp from the SAME chronologically latest record.
+            if latest_row is None:
+                latest_row = obj
+                latest_ts = row_ts
+            elif row_ts is not None and (latest_ts is None or row_ts >= latest_ts):
+                latest_row = obj
+                latest_ts = row_ts
+            elif row_ts is None and latest_ts is None:
+                latest_row = obj
+
             if isinstance(obj.get("prevented_disaster_credits"), (int, float)) and not isinstance(
                 obj.get("prevented_disaster_credits"), bool
             ):
                 total_prevented += int(obj["prevented_disaster_credits"])
                 has_prevented = True
-            if isinstance(obj.get("verified_pr_merges"), (int, float)) and not isinstance(
-                obj.get("verified_pr_merges"), bool
-            ):
-                total_merges += int(obj["verified_pr_merges"])
+            merge_val = obj.get("merged_pr_count")
+            if merge_val is None:
+                merge_val = obj.get("verified_pr_merges")
+            if isinstance(merge_val, (int, float)) and not isinstance(merge_val, bool):
+                total_merges += int(merge_val)
                 has_merges = True
 
     if latest_row is None:
@@ -370,18 +447,34 @@ def _scan_wave_scorecards(ops_dir: Path) -> dict[str, Any]:
             "prevented_disaster_credits": None,
             "generational_e_value": None,
             "verified_pr_merges": None,
+            "invalid_fields": [],
         }
 
     kpis = latest_row.get("kpis") if isinstance(latest_row.get("kpis"), Mapping) else {}
+    invalid_fields: list[str] = []
 
-    def _num(key: str) -> float | None:
-        raw = latest_row.get(key) if key in latest_row else kpis.get(key)
-        if raw is None or isinstance(raw, bool):
+    def _raw_field(key: str) -> Any:
+        return latest_row.get(key) if key in latest_row else kpis.get(key)
+
+    def _domain_num(
+        key: str,
+        *,
+        min_value: float | None = None,
+        max_value: float | None = None,
+    ) -> float | None:
+        raw = _raw_field(key)
+        if raw is None:
             return None
-        try:
-            return float(raw)
-        except (ValueError, TypeError):
-            return None
+        val = _finite_float(raw, min_value=min_value, max_value=max_value)
+        if val is None:
+            invalid_fields.append(key)
+        return val
+
+    pass_rate = _domain_num("perturbation_pass_rate", min_value=0.0, max_value=1.0)
+    latency_ms = _domain_num("hook_latency_ms_p50", min_value=0.0)
+    e_val = _domain_num("generational_e_value", min_value=0.0)
+    if e_val is None and _raw_field("generational_e_value") is None:
+        e_val = _domain_num("e_value", min_value=0.0)
 
     return {
         "status": "MEASURED",
@@ -390,13 +483,12 @@ def _scan_wave_scorecards(ops_dir: Path) -> dict[str, Any]:
         "parse_errors": parse_errors,
         "latest_wave_id": str(latest_row.get("wave_id") or "") or None,
         "latest_timestamp_utc": latest_ts,
-        "perturbation_pass_rate": _num("perturbation_pass_rate"),
-        "hook_latency_ms_p50": _num("hook_latency_ms_p50"),
+        "perturbation_pass_rate": pass_rate,
+        "hook_latency_ms_p50": latency_ms,
         "prevented_disaster_credits": total_prevented if has_prevented else None,
-        "generational_e_value": _num("generational_e_value")
-        if _num("generational_e_value") is not None
-        else _num("e_value"),
+        "generational_e_value": e_val,
         "verified_pr_merges": total_merges if has_merges else None,
+        "invalid_fields": invalid_fields,
     }
 
 
@@ -407,6 +499,8 @@ def _scan_jev_receipts(ops_dir: Path) -> dict[str, Any]:
             "status": UNMEASURED,
             "source_path": None,
             "total_calls": 0,
+            "eligible_call_count": 0,
+            "skipped_anchor_rows": 0,
             "parse_errors": 0,
             "error_calls": 0,
             "cache_hits": 0,
@@ -417,6 +511,8 @@ def _scan_jev_receipts(ops_dir: Path) -> dict[str, Any]:
         }
 
     total_calls = 0
+    eligible_calls = 0
+    skipped_anchors = 0
     parse_errors = 0
     error_calls = 0
     cache_hits = 0
@@ -439,15 +535,24 @@ def _scan_jev_receipts(ops_dir: Path) -> dict[str, Any]:
             if not isinstance(obj, Mapping):
                 parse_errors += 1
                 continue
+            if str(obj.get("record_type") or "").strip().lower() == "rotation_anchor":
+                skipped_anchors += 1
+                continue
+            model = str(obj.get("answered_model") or "").strip()
+            scope = str(obj.get("caller_scope") or "").strip()
+            call_id = str(obj.get("call_id") or "").strip()
+            # Reject empty/unidentified metadata rows (e.g. {}).
+            if not (model or scope or call_id):
+                parse_errors += 1
+                continue
             total_calls += 1
+            eligible_calls += 1
             if obj.get("error_code") is not None or obj.get("http_error_summary"):
                 error_calls += 1
             if obj.get("cache_hit") is True:
                 cache_hits += 1
-            model = str(obj.get("answered_model") or "").strip()
             if model:
                 models.add(model)
-            scope = str(obj.get("caller_scope") or "").strip()
             if scope:
                 scopes[scope] += 1
             cost_dec = _safe_decimal(obj.get("cost_usd_est"))
@@ -457,9 +562,11 @@ def _scan_jev_receipts(ops_dir: Path) -> dict[str, Any]:
             latest_ts = _update_latest_ts(latest_ts, _pick_ts(obj))
 
     return {
-        "status": "MEASURED" if total_calls > 0 else UNMEASURED,
+        "status": "MEASURED" if eligible_calls > 0 else UNMEASURED,
         "source_path": str(path),
         "total_calls": total_calls,
+        "eligible_call_count": eligible_calls,
+        "skipped_anchor_rows": skipped_anchors,
         "parse_errors": parse_errors,
         "error_calls": error_calls,
         "cache_hits": cache_hits,
@@ -485,12 +592,12 @@ def _scan_gravity_well_interventions(ops_dir: Path) -> dict[str, Any]:
 
     total = 0
     parse_errors = 0
-    prevented = 0
+    prevented_ids: set[str] = set()
     triggers: Counter[str] = Counter()
     latest_ts: str | None = None
 
     with path.open("r", encoding="utf-8", errors="replace") as handle:
-        for raw_line in handle:
+        for line_idx, raw_line in enumerate(handle):
             line = raw_line.strip()
             if not line:
                 continue
@@ -503,12 +610,16 @@ def _scan_gravity_well_interventions(ops_dir: Path) -> dict[str, Any]:
                 parse_errors += 1
                 continue
             total += 1
-            if obj.get("prevented") is True or str(obj.get("outcome") or "").lower() in {
-                "prevented",
-                "aborted",
-                "rerouted",
-            }:
-                prevented += 1
+            outcome = str(obj.get("outcome") or "").strip().lower()
+            is_prevented = (
+                obj.get("prevented") is True
+                or obj.get("plan_delta_detected") is True
+                or outcome in {"prevented", "aborted", "rerouted", "pivoted"}
+            )
+            if is_prevented:
+                # One SS-31 credit per unique warning_id challenge (bridge contract).
+                wid = str(obj.get("warning_id") or "").strip() or f"__row_{line_idx}"
+                prevented_ids.add(wid)
             trig = str(obj.get("trigger") or obj.get("reason") or "").strip()
             if trig:
                 triggers[trig] += 1
@@ -519,7 +630,7 @@ def _scan_gravity_well_interventions(ops_dir: Path) -> dict[str, Any]:
         "source_path": str(path),
         "total_interventions": total,
         "parse_errors": parse_errors,
-        "prevented_count": prevented,
+        "prevented_count": len(prevented_ids),
         "trigger_counts": dict(sorted(triggers.items())),
         "latest_timestamp_utc": latest_ts,
     }

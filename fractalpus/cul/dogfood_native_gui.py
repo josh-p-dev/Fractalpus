@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,14 +28,21 @@ EXIT_DISK_GUARD_FAIL_CLOSED = 4
 EXIT_MISSING_BINARY_OR_PREREQ = 5
 EXIT_JEV_COST_CAP_EXCEEDED = 6
 
-DEFAULT_ARTIFACT_ROOT = Path(r"C:\Fractalpus-worktrees\dogfood\v341\native_gui")
+def _default_artifact_root() -> Path:
+    override = os.environ.get("FRACTALPUS_DOGFOOD_ARTIFACT_ROOT", "").strip()
+    if override:
+        return Path(override)
+    return Path(tempfile.gettempdir()) / "fractalpus_dogfood" / "native_gui"
+
+
+DEFAULT_ARTIFACT_ROOT: Path = _default_artifact_root()
 DEFAULT_CODEC = "jpeg:80"
 DEFAULT_MAX_BUNDLE_MB = 500
 DEFAULT_NATIVE_SHARE_MB = 250
 DEFAULT_TTL_HOURS = 24
 DEFAULT_MIN_FREE_GB = 15.0
-DEFAULT_JEV_MAX_COST_USD = 0.50
-DEFAULT_JEV_DAILY_CAP_USD = 2.00
+DEFAULT_JEV_MAX_COST_USD: float | None = None
+DEFAULT_JEV_DAILY_CAP_USD: float | None = None
 DEFAULT_FIXTURES = (
     "charmap",
     "tk_form_grid",
@@ -207,26 +215,27 @@ class JevCostCapError(RuntimeError):
 
 @dataclass
 class BudgetLedger:
-    """Local ledger enforcing hosted ``jev-1.16.0`` cost caps.
+    """Local ledger tracking hosted ``jev-1.16.0`` cost and optional caps.
 
     All Jev calls are hosted API requests; this ledger never treats Jev as
-    local-only or zero-cost.
+    local-only or zero-cost. Run and daily caps default to ``None`` (uncapped)
+    and are enforced only when explicitly configured.
     """
 
-    max_cost_per_run_usd: float = DEFAULT_JEV_MAX_COST_USD
-    max_cost_per_day_usd: float = DEFAULT_JEV_DAILY_CAP_USD
+    max_cost_per_run_usd: float | None = DEFAULT_JEV_MAX_COST_USD
+    max_cost_per_day_usd: float | None = DEFAULT_JEV_DAILY_CAP_USD
     daily_spend_usd: float = 0.0
     model: str = JEV_MODEL_NAME
     total_cost_usd: float = 0.0
     entries: list[dict[str, Any]] = field(default_factory=list)
 
     def record(self, cost_usd: float, reason: str = "") -> dict[str, Any]:
-        """Record a hosted Jev API cost entry and enforce run/daily caps."""
+        """Record a hosted Jev API cost entry and enforce explicit run/daily caps."""
         if cost_usd < 0:
             raise ValueError("cost_usd must be non-negative")
         next_run = self.total_cost_usd + cost_usd
         next_daily = self.daily_spend_usd + next_run
-        if next_run > self.max_cost_per_run_usd:
+        if self.max_cost_per_run_usd is not None and next_run > self.max_cost_per_run_usd:
             _emit_organ_decision_effect(
                 action="budget_ledger_record",
                 consumer_id=_DEFAULT_CONSUMER_ID,
@@ -242,7 +251,7 @@ class BudgetLedger:
                 f"Hosted {self.model} run cost {next_run:.4f} USD exceeds "
                 f"cap {self.max_cost_per_run_usd:.4f} USD"
             )
-        if next_daily > self.max_cost_per_day_usd:
+        if self.max_cost_per_day_usd is not None and next_daily > self.max_cost_per_day_usd:
             _emit_organ_decision_effect(
                 action="budget_ledger_record",
                 consumer_id=_DEFAULT_CONSUMER_ID,
@@ -291,7 +300,7 @@ class PrivateArtifactRingBuffer:
 
     def __init__(
         self,
-        artifact_root: Path | str = DEFAULT_ARTIFACT_ROOT,
+        artifact_root: Path | str | None = None,
         codec: str = DEFAULT_CODEC,
         max_bundle_mb: int = DEFAULT_MAX_BUNDLE_MB,
         native_share_mb: int = DEFAULT_NATIVE_SHARE_MB,
@@ -305,7 +314,7 @@ class PrivateArtifactRingBuffer:
             raise ValueError(f"max_bundle_mb must be > 0, got {max_bundle_mb}")
         if native_share_mb <= 0:
             raise ValueError(f"native_share_mb must be > 0, got {native_share_mb}")
-        self.artifact_root = Path(artifact_root)
+        self.artifact_root = Path(artifact_root) if artifact_root is not None else _default_artifact_root()
         self.codec = codec
         self.max_bundle_mb = int(max_bundle_mb)
         self.native_share_mb = int(native_share_mb)
@@ -478,9 +487,9 @@ def run_native_gui_gauntlet(
     ttl_hours: int = DEFAULT_TTL_HOURS,
     crash_probe: bool = False,
     copilot_stress: bool = False,
-    jev_max_cost_usd: float = DEFAULT_JEV_MAX_COST_USD,
-    jev_daily_cap_usd: float = DEFAULT_JEV_DAILY_CAP_USD,
-    artifact_root: Path | str = DEFAULT_ARTIFACT_ROOT,
+    jev_max_cost_usd: float | None = DEFAULT_JEV_MAX_COST_USD,
+    jev_daily_cap_usd: float | None = DEFAULT_JEV_DAILY_CAP_USD,
+    artifact_root: Path | str | None = None,
     kill_switch_path: Path | str | None = None,
     cul_cli_exe: Path | str | None = None,
     culd_exe: Path | str | None = None,
@@ -494,7 +503,7 @@ def run_native_gui_gauntlet(
 ) -> dict[str, Any]:
     """Execute the native GUI dogfood gauntlet and return a structured summary."""
     ks_path = Path(kill_switch_path) if kill_switch_path is not None else Path(".ops/cul_kill_switch")
-    root_path = Path(artifact_root)
+    root_path = Path(artifact_root) if artifact_root is not None else _default_artifact_root()
     fixtures_report: list[dict[str, Any]] = []
     probes_report: dict[str, Any] = {}
     defects: list[dict[str, Any]] = []

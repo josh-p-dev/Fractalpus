@@ -125,6 +125,10 @@ _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _SEMVER_PARSE_RE = re.compile(
     r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
 )
+_BARE_LEADING_PYTHON_RE = re.compile(
+    r"^(\s*)(?:python(?:\d+(?:\.\d+)*)?)(?:\.exe)?(?=\s+|$)",
+    re.IGNORECASE,
+)
 _PYTHON_EXE_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|py)(?:\.exe)?$", re.IGNORECASE)
 _FRACTALPUS_EXE_RE = re.compile(r"^fractalpus(?:\.(?:exe|cmd|bat))?$", re.IGNORECASE)
 _PYTHON_VALUE_FLAGS: frozenset[str] = frozenset({"-X", "-W", "-Q"})
@@ -1283,12 +1287,155 @@ def run_native_deny_parity_canary(
     }
 
 
+def _quote_hook_python_exe(python_exe: str) -> str:
+    """Return a shell-safe quoted absolute Python executable path for hooks.json."""
+    exe = str(python_exe or "").strip()
+    if len(exe) >= 2 and exe[0] == exe[-1] and exe[0] in ('"', "'"):
+        exe = exe[1:-1].strip()
+    if not exe:
+        raise ValueError("python_exe must be non-empty")
+    is_win_path = (
+        os.name == "nt"
+        or bool(re.match(r"^[A-Za-z]:[\\/]", exe))
+        or ("\\" in exe and not exe.startswith("/"))
+    )
+    if is_win_path:
+        return f'"{exe}"'
+    if any(ch in exe for ch in ('"', "$", "`", "\\")):
+        return shlex.quote(exe)
+    return f'"{exe}"'
+
+
+def _rewrite_hook_command_python(command: str, quoted_exe: str) -> tuple[str, bool]:
+    """Rewrite a bare leading ``python`` / ``python3`` token to ``quoted_exe``."""
+    match = _BARE_LEADING_PYTHON_RE.match(command)
+    if not match:
+        return command, False
+    prefix = match.group(1)
+    rest = command[match.end():]
+    return f"{prefix}{quoted_exe}{rest}", True
+
+
+def stamp_installed_hooks_json_python(
+    hooks_json_path: Path | str,
+    python_exe: str | None = None,
+) -> dict[str, Any]:
+    """Stamp bare leading ``python`` / ``python3`` tokens in an **installed** ``hooks.json``.
+
+    Idempotent: already-stamped quoted or absolute paths are left untouched so
+    re-running never double-quotes or corrupts paths containing spaces.
+    """
+    path = Path(hooks_json_path)
+    raw_exe = str(python_exe if python_exe is not None else sys.executable).strip()
+    if len(raw_exe) >= 2 and raw_exe[0] == raw_exe[-1] and raw_exe[0] in ('"', "'"):
+        raw_exe = raw_exe[1:-1].strip()
+    if not raw_exe:
+        return {
+            "ok": False,
+            "path": str(path),
+            "python_exe": "",
+            "changed": False,
+            "stamped_count": 0,
+            "error": "python_exe_empty",
+        }
+    if (
+        not os.path.isabs(raw_exe)
+        and not raw_exe.startswith("/")
+        and not re.match(r"^[A-Za-z]:[\\/]", raw_exe)
+    ):
+        raw_exe = os.path.abspath(raw_exe)
+    if not path.is_file():
+        return {
+            "ok": False,
+            "path": str(path),
+            "python_exe": raw_exe,
+            "changed": False,
+            "stamped_count": 0,
+            "error": "hooks_json_missing",
+        }
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError, ValueError, UnicodeDecodeError) as exc:
+        return {
+            "ok": False,
+            "path": str(path),
+            "python_exe": raw_exe,
+            "changed": False,
+            "stamped_count": 0,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    if not isinstance(data, dict):
+        return {
+            "ok": False,
+            "path": str(path),
+            "python_exe": raw_exe,
+            "changed": False,
+            "stamped_count": 0,
+            "error": "hooks_json_not_object",
+        }
+
+    quoted_exe = _quote_hook_python_exe(raw_exe)
+    stamped_count = 0
+    command_count = 0
+
+    def _stamp_hook_item(item: Any) -> None:
+        nonlocal stamped_count, command_count
+        if not isinstance(item, dict):
+            return
+        cmd = item.get("command")
+        if isinstance(cmd, str):
+            if cmd.strip():
+                command_count += 1
+            new_cmd, changed = _rewrite_hook_command_python(cmd, quoted_exe)
+            if changed:
+                item["command"] = new_cmd
+                stamped_count += 1
+        nested = item.get("hooks")
+        if isinstance(nested, list):
+            for sub in nested:
+                _stamp_hook_item(sub)
+
+    for entry in data.values():
+        if not isinstance(entry, dict):
+            continue
+        for value in entry.values():
+            if not isinstance(value, list):
+                continue
+            for item in value:
+                _stamp_hook_item(item)
+
+    if command_count == 0:
+        return {
+            "ok": False,
+            "path": str(path),
+            "python_exe": raw_exe,
+            "changed": False,
+            "stamped_count": 0,
+            "error": "hooks_json_empty_or_no_commands",
+        }
+
+    if stamped_count > 0:
+        encoded = (json.dumps(data, indent=2) + "\n").encode("utf-8")
+        _atomic_write_bytes(path, encoded)
+
+    return {
+        "ok": True,
+        "path": str(path),
+        "python_exe": raw_exe,
+        "quoted_python_exe": quoted_exe,
+        "changed": stamped_count > 0,
+        "stamped_count": stamped_count,
+        "command_count": command_count,
+    }
+
+
 def _copy_plugin_tree(
     source_root: Path,
     staged_dir: Path,
     *,
     commit_sha: str,
     version: str,
+    python_exe: str | None = None,
     create_dir: bool = True,
 ) -> None:
     """Copy ONLY canonical plugin whitelist entries into ``staged_dir``.
@@ -1329,6 +1476,20 @@ def _copy_plugin_tree(
         dest_doc = staged_dir / rel_doc
         dest_doc.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(entry, dest_doc)
+
+    staged_hooks_json = staged_dir / "hooks.json"
+    if not staged_hooks_json.is_file():
+        raise RuntimeError(
+            f"Staged plugin is missing required hooks.json: {staged_hooks_json}"
+        )
+    stamp_res = stamp_installed_hooks_json_python(
+        staged_hooks_json,
+        python_exe=python_exe or sys.executable,
+    )
+    if not stamp_res.get("ok"):
+        raise RuntimeError(
+            f"Failed to stamp absolute Python in staged hooks.json: {stamp_res.get('error')}"
+        )
 
     marker_payload = {
         "managed": True,
@@ -1373,13 +1534,20 @@ def _verify_plugin_slot(
         native_sha256=native_sha256,
     )
     native_ok = native_res.get("ok") is True
+
+    from fractalpus.hook_isolation_canary import run_stripped_path_hook_canary
+
+    stripped_res = run_stripped_path_hook_canary(plugin_root)
+    stripped_ok = stripped_res.get("ok") is True
     return {
-        "ok": canary_5of5_ok and native_ok,
+        "ok": canary_5of5_ok and native_ok and stripped_ok,
         "violations": violations,
         "canary_5of5_ok": canary_5of5_ok,
         "isolation_results": iso_results,
         "native_deny_parity_ok": native_ok,
         "native_canary": native_res,
+        "stripped_path_canary_ok": stripped_ok,
+        "stripped_path_canary": stripped_res,
     }
 
 
@@ -1836,7 +2004,14 @@ def run_local_self_upgrade(
                 had_live_before = live_plugin.exists()
                 staged.mkdir(parents=True, exist_ok=False)
                 staged_created = True
-                _copy_plugin_tree(root, staged, commit_sha=merge_sha, version=version, create_dir=False)
+                _copy_plugin_tree(
+                    root,
+                    staged,
+                    commit_sha=merge_sha,
+                    version=version,
+                    python_exe=interpreters[0],
+                    create_dir=False,
+                )
                 if stage_mutator is not None:
                     stage_mutator(staged)
 

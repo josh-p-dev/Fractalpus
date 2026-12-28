@@ -78,6 +78,7 @@ CHECK_IDS: tuple[str, ...] = (
     "plugin.legacy_conflicts",
     "hooks.registration",
     "hooks.hash_runtime",
+    "hooks.stripped_path_canary",
     "shifts.orphaned_cards",
     "worktree.stale_merged",
     "train.hygiene",
@@ -182,10 +183,12 @@ def _resolve_ops_dir(repo_root: Path, *, filename: str | None = None) -> Path:
     if cache is not None and key in cache:
         return cache[key]
     result = repo_root / ".ops"
-    for mod_name in ("fractalpus.config_loader", "scripts.config_loader"):
+    for loader in ("fractalpus", "scripts"):
         try:
-            mod = __import__(mod_name, fromlist=["resolve_ops_root"])
-            resolver = getattr(mod, "resolve_ops_root", None)
+            if loader == "fractalpus":
+                from fractalpus.config_loader import resolve_ops_root as resolver
+            else:
+                from scripts.config_loader import resolve_ops_root as resolver
             if callable(resolver):
                 resolved = resolver(repo_root, filename=filename)
                 if resolved is not None:
@@ -205,10 +208,12 @@ def _resolve_primary_repo_root(repo_root: Path) -> Path | None:
     if cache is not None and key in cache:
         return cache[key]
     result: Path | None = None
-    for mod_name in ("fractalpus.config_loader", "scripts.config_loader"):
+    for loader in ("fractalpus", "scripts"):
         try:
-            mod = __import__(mod_name, fromlist=["resolve_primary_repo_root"])
-            resolver = getattr(mod, "resolve_primary_repo_root", None)
+            if loader == "fractalpus":
+                from fractalpus.config_loader import resolve_primary_repo_root as resolver
+            else:
+                from scripts.config_loader import resolve_primary_repo_root as resolver
             if callable(resolver):
                 primary = resolver(repo_root)
                 result = Path(primary) if primary is not None else None

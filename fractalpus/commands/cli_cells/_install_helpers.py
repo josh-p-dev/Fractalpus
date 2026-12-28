@@ -462,6 +462,26 @@ def _install_plugin_target(
         manifest_ok, manifest_err = _validate_staged_plugin_manifest(staged_dir, src_resolved)
         if not manifest_ok:
             return False, "error", manifest_err
+        staged_hooks_json = staged_dir / "hooks.json"
+        if (src_resolved / "hooks.json").is_file() or staged_hooks_json.is_file():
+            if not staged_hooks_json.is_file():
+                return (
+                    False,
+                    "error",
+                    f"staged plugin missing required hooks.json: {staged_hooks_json}",
+                )
+            from fractalpus.local_self_upgrade import stamp_installed_hooks_json_python
+
+            stamp_res = stamp_installed_hooks_json_python(
+                staged_hooks_json,
+                python_exe=sys.executable,
+            )
+            if not stamp_res.get("ok"):
+                return (
+                    False,
+                    "error",
+                    f"failed to stamp absolute Python in staged hooks.json: {stamp_res.get('error')}",
+                )
         _fsync_dir_best_effort(staged_dir)
 
         if not dst_exists:

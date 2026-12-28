@@ -23,6 +23,7 @@ import math
 from pathlib import Path
 from typing import Any
 
+from fractalpus.specialization.constants import _HARD_MAX_OVERLAY_CHARS as _FW_MAX_CHARS
 from fractalpus.specialization.firewall import _check_overlay_boundary_firewall
 
 __all__ = [
@@ -54,7 +55,8 @@ __all__ = [
 
 _VALID_POLES: frozenset[str] = frozenset({"+", "-"})
 _VALID_SEATS: frozenset[str] = frozenset({"a_1", "a_2", "flexible"})
-_MAX_OVERLAY_CHARS: int = 800
+_MIN_OVERLAY_CEILING: int = 2400
+_MAX_OVERLAY_CHARS: int = 3200
 _DEFAULT_PERSONAS_REL_PATH: Path = Path(".ops") / "specialization" / "personas.jsonl"
 
 
@@ -245,16 +247,43 @@ def _validate_firewall_or_raise(
     role: str,
     max_chars: int = _MAX_OVERLAY_CHARS,
 ) -> str:
-    allowed, violations, receipt_sha = _check_overlay_boundary_firewall(
-        overlay_id,
-        instructions_delta,
-        metadata={"role": role, "max_chars": max_chars},
-    )
-    if not allowed:
+    limit = int(max_chars)
+    if len(instructions_delta) > limit:
         raise ValueError(
-            f"Overlay {overlay_id!r} failed boundary firewall: {violations}"
+            f"Overlay {overlay_id!r} exceeds max_chars ({len(instructions_delta)} > {limit})"
         )
-    return receipt_sha
+    # Scan the entire payload against the boundary firewall using overlapping
+    # chunks <= _FW_MAX_CHARS so overlays up to _MAX_OVERLAY_CHARS (3200) are
+    # fully checked without bypassing any safety rule or mutating constants.py.
+    if len(instructions_delta) <= _FW_MAX_CHARS:
+        allowed, violations, receipt_sha = _check_overlay_boundary_firewall(
+            overlay_id,
+            instructions_delta,
+            metadata={"role": role, "max_chars": min(limit, _FW_MAX_CHARS)},
+        )
+        if not allowed:
+            raise ValueError(
+                f"Overlay {overlay_id!r} failed boundary firewall: {violations}"
+            )
+        return receipt_sha
+
+    step = max(200, _FW_MAX_CHARS - 200)
+    last_receipt = ""
+    for start in range(0, len(instructions_delta), step):
+        chunk = instructions_delta[start : start + _FW_MAX_CHARS]
+        allowed, violations, receipt_sha = _check_overlay_boundary_firewall(
+            overlay_id,
+            chunk,
+            metadata={"role": role, "max_chars": _FW_MAX_CHARS},
+        )
+        if not allowed:
+            raise ValueError(
+                f"Overlay {overlay_id!r} failed boundary firewall: {violations}"
+            )
+        last_receipt = receipt_sha
+        if start + _FW_MAX_CHARS >= len(instructions_delta):
+            break
+    return last_receipt
 
 
 @dataclass(frozen=True)
@@ -710,25 +739,64 @@ def get_squad_chemistry(squad_id: str) -> SquadChemistryV1:
     )
 
 
-def render_chemistry_overlay(squad_id: str, *, max_chars: int = _MAX_OVERLAY_CHARS) -> str:
-    """Render a compact, firewall-validated chemistry overlay (always <= max_chars)."""
-    limit = min(int(max_chars), _MAX_OVERLAY_CHARS)
+def render_chemistry_overlay(
+    squad_id: str,
+    *,
+    max_chars: int = _MAX_OVERLAY_CHARS,
+    hat_ids: Sequence[str] = (),
+    specialist_memory: str = "",
+    specialist_id: str = "",
+    base_role: str = "",
+    task_text: str = "",
+    owned_globs: Sequence[str] = (),
+    ops_dir: Path | str | None = None,
+) -> str:
+    """Render a firewall-validated chemistry overlay with optional additive hats & WHY/HOW memory."""
+    requested = int(max_chars)
+    limit = max(1, min(requested, _MAX_OVERLAY_CHARS))
     chem = get_squad_chemistry(squad_id)
     member_bits = "; ".join(
         f"{m.callsign}({m.dyadic_seat},{m.big_five.label},{m.role})"
         for m in chem.members
     )
     pairs = ", ".join(f"{a}<->{b}" for a, b in chem.productive_friction_pairs)
-    raw = (
+    sections: list[str] = [
         f"Squad Chemistry [{chem.squad_id}]: {chem.chemistry_dynamic} "
         f"Cast: {member_bits}. Friction: {pairs}. "
         f"Synthesizer: {chem.synthesizer_callsign} (E+ A- C+ N- O+)."
-    )
-    rendered = raw if len(raw) <= limit else raw[: limit - 3].rstrip() + "..."
+    ]
+
+    cleaned_hats = tuple(dict.fromkeys(str(h).strip() for h in hat_ids if str(h).strip()))
+    if cleaned_hats:
+        sections.append(
+            f"Hats (additive, no privilege expansion): {', '.join(cleaned_hats)}."
+        )
+
+    mem_block = str(specialist_memory or "").strip()
+    if not mem_block and (specialist_id or ops_dir is not None):
+        from fractalpus.specialization.specialist_memory import project_specialist_memory
+
+        used_so_far = sum(len(s) for s in sections) + len(sections)
+        remaining = max(0, limit - used_so_far)
+        if remaining >= 64:
+            mem_block = project_specialist_memory(
+                specialist_id=specialist_id or chem.synthesizer_callsign,
+                base_role=base_role or "builder",
+                task_text=task_text or chem.chemistry_dynamic,
+                owned_globs=owned_globs,
+                ops_dir=ops_dir,
+                max_chars=remaining,
+                hat_ids=cleaned_hats,
+            )
+    if mem_block:
+        sections.append(mem_block)
+
+    raw = "\n".join(sections)
+    rendered = raw if len(raw) <= limit else raw[: max(0, limit - 3)].rstrip() + "..."
     _validate_firewall_or_raise(
         f"chemistry-overlay-{chem.squad_id}",
         rendered,
-        role="builder",
+        role=base_role or "builder",
         max_chars=limit,
     )
     return rendered

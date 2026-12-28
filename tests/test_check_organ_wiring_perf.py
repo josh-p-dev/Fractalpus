@@ -431,3 +431,53 @@ def test_dynamic_loader_full_audit_falls_back_on_pickling_error(tmp_path: Path) 
     _init_synthetic_repo(repo, noise_modules=70)
     report = dyn_mod.audit_organ_wiring(repo, full_audit=True, emit_ledger=False)
     assert report["counts"]["organs_checked"] >= 70
+
+
+def test_multiline_commented_dynamic_import_is_indexed(tmp_path: Path) -> None:
+    cow = _load_gate_module()
+    repo = tmp_path / "repo"
+    _write(repo / "fractalpus" / "__init__.py", "")
+    _write(repo / "fractalpus" / "target.py", "def go() -> int:\n    return 9\n")
+    _write(
+        repo / "scripts" / "init_org.py",
+        "import importlib\n"
+        "def run() -> int:\n"
+        "    return importlib.import_module(\n"
+        "        # lazy load\n"
+        '        "fractalpus.target"\n'
+        "    ).go()\n",
+    )
+    g = cow._build_python_graph(repo, target_organs_hint={"fractalpus.target"}, compute_rule24=False)
+    assert g["reachable_from"].get("fractalpus.target") == ["scripts.init_org"]
+    assert cow._has_real_downstream_consumption("fractalpus.target", g) is True
+
+
+def test_module_package_id_collision_does_not_bypass_rule2(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_synthetic_repo(repo)
+    _write(repo / "scripts" / "foo.py", "VALUE = 1\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add scripts/foo.py")
+
+    # scripts/foo/__init__.py collides on module_id "scripts.foo".
+    _write(
+        repo / "scripts" / "foo" / "__init__.py",
+        "import sys\n"
+        "def bad():\n"
+        "    return sys.modules.get('fractalpus.dead')\n",
+    )
+    rc, rep = _run_gate(repo, "--diff-base", "main", "--strict")
+    assert rc == 1
+    assert any(
+        f["rule"] == "sys_modules_dead_wiring" and f["file"] == "scripts/foo/__init__.py"
+        for f in rep["findings"]
+    )
+
+
+def test_non_ascii_identifier_normalization_not_bypassed_by_prefilter() -> None:
+    cow = _load_gate_module()
+    # U+017F (LATIN SMALL LETTER LONG S) normalizes to 's' in Python AST/identifiers.
+    src = "import sys\ndef bad():\n    return sys.module\u017f.get('fractalpus.target')\n"
+    findings = cow.scan_sys_modules_dead_wiring(src, "hooks/unicode_test.py")
+    assert len(findings) == 1
+    assert findings[0]["rule"] == "sys_modules_dead_wiring"

@@ -87,6 +87,9 @@ def _add_exact_module(by_target: dict[str, set[str]], target: str, mod_id: str) 
 _AMBIGUOUS_IMPORT_RE = re.compile(
     r"(?m)(?:\\\r?\n[ \t]*import\b|\bimport\b[^\n]*\([^)]*#[^\n]*\)|\b(?:from|import)\b[^\n#]*(?:[ \t]\.|\.[ \t]))"
 )
+_ANY_DYN_LOADER_RE = re.compile(
+    r"\b(?:import_module|__import__|_load_sibling_module|_load_guard_cell)\s*\("
+)
 
 
 def _build_import_mention_index(
@@ -98,14 +101,23 @@ def _build_import_mention_index(
 
     Also returns ``ambiguous_importers`` containing files whose import syntax uses
     backslash continuations before ``import``, ``)`` inside comments within parenthesized
-    imports, or whitespace around dotted module components — those are AST-verified as a
-    sound fallback whenever the fast index does not already prove reachability.
+    imports, whitespace around dotted module components, or dynamic loader calls not
+    matched as simple single-line literals — those are AST-verified as a sound fallback
+    whenever the fast index does not already prove reachability.
     """
     by_target: dict[str, set[str]] = defaultdict(set)
     ambiguous_importers: set[str] = set()
     for mod_id, src in sources.items():
         if "import" in src and _AMBIGUOUS_IMPORT_RE.search(src):
             ambiguous_importers.add(mod_id)
+        if any(
+            k in src
+            for k in ("import_module", "__import__", "_load_sibling_module", "_load_guard_cell")
+        ):
+            total_calls = len(_ANY_DYN_LOADER_RE.findall(src))
+            matched_calls = len(_DYN_IMPORT_KIND_RE.findall(src))
+            if total_calls > matched_calls:
+                ambiguous_importers.add(mod_id)
         rel = rel_paths.get(mod_id, "")
         cand_pkg = _module_package(rel, mod_id)
         for m in _IMPORT_STMT_RE.finditer(src):
@@ -1018,7 +1030,7 @@ def scan_sys_modules_dead_wiring(
     tree: ast.Module | None = None,
 ) -> list[dict[str, Any]]:
     """RULE 2: Reject ``sys.modules.get('fractalpus.*')`` without a real import fallback."""
-    if "sys" not in source or "modules" not in source:
+    if source.isascii() and ("sys" not in source or "modules" not in source):
         return []
     parsed_tree = tree if tree is not None else ast.parse(source, filename=rel_path)
     findings: list[dict[str, Any]] = []
@@ -1386,12 +1398,7 @@ def _analyze_chunk_worker(
     ]
 ]:
     out = []
-    for mod_id, rel, abs_path in chunk:
-        try:
-            src = Path(abs_path).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            out.append((mod_id, None, False, set(), set(), [], {"file": rel, "error": str(exc)}))
-            continue
+    for mod_id, rel, src in chunk:
         out.append(
             _analyze_python_module_summary(
                 mod_id,
@@ -1648,15 +1655,14 @@ def _build_python_graph(
             if sys.platform == "win32":
                 # Windows WaitForMultipleObjects OS limit (_MAX_WINDOWS_WORKERS = 61 in CPython).
                 workers = min(workers, 61)
-            # Pass file paths (not raw 30MB+ source text) across IPC; balance chunks by size.
-            path_items_sized = sorted(
-                ((mid, rel, str(repo_root / rel), len(src)) for mid, rel, src in items),
-                key=lambda x: x[3],
-                reverse=True,
-            )
-            chunks: list[list[tuple[str, str, str]]] = [[] for _ in range(min(workers, len(path_items_sized)))]
-            for idx, (mid, rel, abs_path, _sz) in enumerate(path_items_sized):
-                chunks[idx % len(chunks)].append((mid, rel, abs_path))
+            # Send the exact parent-captured source snapshot so workers and parent never
+            # evaluate mismatched file versions if a file changes mid-audit.
+            items_by_size = sorted(items, key=lambda x: len(x[2]), reverse=True)
+            chunks: list[list[tuple[str, str, str]]] = [
+                [] for _ in range(min(workers, len(items_by_size)))
+            ]
+            for idx, item in enumerate(items_by_size):
+                chunks[idx % len(chunks)].append(item)
             try:
                 with ProcessPoolExecutor(
                     max_workers=len(chunks),
@@ -2559,10 +2565,12 @@ def audit_organ_wiring(
     else:
         sources_map = py_graph.get("sources", {})
         trees_map = py_graph.get("trees", {})
+        rel_paths_map = py_graph.get("rel_paths", {})
         for rel in rule24_files:
             mod_id = _path_to_module_id(rel)
-            src = sources_map.get(mod_id)
-            cached_tree = trees_map.get(mod_id)
+            cache_matches = rel_paths_map.get(mod_id) == rel
+            src = sources_map.get(mod_id) if cache_matches else None
+            cached_tree = trees_map.get(mod_id) if cache_matches else None
             if src is None:
                 full = root / rel
                 if not full.is_file():

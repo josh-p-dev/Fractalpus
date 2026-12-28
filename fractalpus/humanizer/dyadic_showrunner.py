@@ -141,6 +141,7 @@ def _local_compile_persona_prompt(
     seat: str = "a_2",
     regime: str = "divergent",
     craft_lens: str = "",
+    role: str = "",
 ) -> str:
     code = coerce_pole_code(pole_code)
     adjs = [PERSONALLM_ADJECTIVES[(ax, sign)] for ax, sign in zip(_AXES, code)]
@@ -152,7 +153,7 @@ def _local_compile_persona_prompt(
             "if a real P0 contract flaw exists, emit a structured CONTRACT_CHALLENGE to a_2/L2 rather than "
             "mutating signatures unilaterally."
         )
-    elif regime == "oss_diplomat":
+    elif role == "oss_diplomat" or regime == "oss_diplomat":
         line2 = (
             "Internal QA uses E+ A- C+ N- O+ self-critique before gh pr create; "
             "external maintainer comments use crisp, humble, receipt-backed C+ N- prose."
@@ -181,16 +182,24 @@ def compile_persona_prompt(
     seat: str = "a_2",
     regime: str = "divergent",
     craft_lens: str = "",
+    role: str = "",
 ) -> str:
     """Compile exact PersonaLLM prompt via P2-A adapter or local contract fallback.
 
     Preserves zero 400-char truncation guillotine.
     """
     code = coerce_pole_code(pole_code)
+    effective_role = role or ("oss_diplomat" if regime == "oss_diplomat" else "")
     ext_fn = _load_external_personas_compiler()
     if callable(ext_fn):
         try:
-            rendered = ext_fn(code, seat=seat, regime=regime, craft_lens=craft_lens)
+            rendered = ext_fn(
+                code,
+                seat=seat,
+                regime=regime,
+                craft_lens=craft_lens,
+                role=effective_role,
+            )
             if isinstance(rendered, str) and rendered.strip():
                 return rendered
         except Exception:
@@ -200,6 +209,7 @@ def compile_persona_prompt(
         seat=seat,
         regime=regime,
         craft_lens=craft_lens,
+        role=effective_role,
     )
 
 
@@ -351,6 +361,7 @@ class _LocalNormalMixtureBAIRacer:
         return {
             "arm_id": arm_id,
             "score": val,
+            "n": self._counts[arm_id],
             "n_observations": self._counts[arm_id],
             "mean": self._mean(arm_id),
             "confidence_radius": self._confidence_radius(self._counts[arm_id]),

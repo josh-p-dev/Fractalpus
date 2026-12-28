@@ -902,8 +902,6 @@ def test_rev79_chunked_grounding_deliverable_qa_prerender_and_multivoice_receipt
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from fractalpus.humanizer import longform_podcast_portal as portal
-
     # 1. Chunked full-episode S1 Jev grounding sees chunks beyond 3500 chars.
     seen_chunks: list[int] = []
     long_source = "## Architecture\n\n" + ("Throughput held at 1200 req/s with 12ms latency. " * 140)
@@ -919,7 +917,6 @@ def test_rev79_chunked_grounding_deliverable_qa_prerender_and_multivoice_receipt
         render_called["count"] += 1
         return {"ok": True, "voice_counts": {"af_heart": 10, "am_michael": 10}}
 
-    monkeypatch.setattr(portal, "_invoke_render_episode", _spy_render)
     failed = produce_longform_podcast(
         topic="chunked grounding test",
         out_dir=tmp_path / "chunk_fail",
@@ -931,6 +928,7 @@ def test_rev79_chunked_grounding_deliverable_qa_prerender_and_multivoice_receipt
         render=True,
         deterministic=False,
         jev_fn=_chunk_jev,
+        render_fn=_spy_render,
     )
     assert len(seen_chunks) >= 2
     assert failed["ok"] is False
@@ -943,7 +941,6 @@ def test_rev79_chunked_grounding_deliverable_qa_prerender_and_multivoice_receipt
     def _single_voice_render(*_args: object, **_kwargs: object) -> dict[str, object]:
         return {"ok": True, "voice_counts": {"af_heart": 42}}
 
-    monkeypatch.setattr(portal, "_invoke_render_episode", _single_voice_render)
     collapsed = produce_longform_podcast(
         topic="single voice collapse test",
         out_dir=tmp_path / "voice_collapse",
@@ -954,6 +951,7 @@ def test_rev79_chunked_grounding_deliverable_qa_prerender_and_multivoice_receipt
         wpm=120,
         render=True,
         deterministic=True,
+        render_fn=_single_voice_render,
     )
     assert collapsed["ok"] is False
     assert "multivoice_collapse_detected" in str(collapsed.get("error", ""))
@@ -963,7 +961,6 @@ def test_rev79_chunked_grounding_deliverable_qa_prerender_and_multivoice_receipt
     assert pr["distinct_active_voices"] == 1
 
     # 3. Single configured voice list fails pre-render without invoking render_episode.
-    monkeypatch.setattr(portal, "_invoke_render_episode", _spy_render)
     render_called["count"] = 0
     single_cfg = produce_longform_podcast(
         topic="single configured voice",
@@ -976,6 +973,7 @@ def test_rev79_chunked_grounding_deliverable_qa_prerender_and_multivoice_receipt
         voices=("af_heart",),
         render=True,
         deterministic=True,
+        render_fn=_spy_render,
     )
     assert single_cfg["ok"] is False
     assert "multivoice_host_separation_failed_closed" in str(single_cfg.get("error", ""))

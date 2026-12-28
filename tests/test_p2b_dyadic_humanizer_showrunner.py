@@ -54,6 +54,8 @@ def test_personallm_prompt_exact_line1_regimes_and_no_400_char_truncation() -> N
 
     oss = compile_persona_prompt("+-+-+", seat="a_2", regime="oss_diplomat")
     assert "gh pr create" in oss
+    oss_role = compile_persona_prompt("+-+-+", seat="a_2", role="oss_diplomat")
+    assert "gh pr create" in oss_role
 
     # ZERO 400-char truncation guillotine on craft_lens
     long_lens = "Craft Directive: " + ("verify real receipts end to end without shortcuts. " * 18)
@@ -114,8 +116,8 @@ def test_enforce_dyadic_act_closure_and_receipt_schema() -> None:
     assert closed[-1]["speaker"] == "Leo"
     assert closed[-1]["seat"] == "a_2"
     assert d["claim_lock_receipts"][0]["preserved"] is True
-    assert d["bai_reward_result"]["n_observations"] == 1
-    assert d["bai_reward_result"]["mode"] == "ACTIVE"
+    assert (d["bai_reward_result"].get("n") or d["bai_reward_result"].get("n_observations")) == 1
+    assert (d["bai_reward_result"].get("status") or d["bai_reward_result"].get("mode")) == "ACTIVE"
 
 
 def test_normal_mixture_bai_racer_elimination_save_load_and_sigma_calibration(

@@ -1227,6 +1227,7 @@ def produce_longform_podcast(
     allow_template_fallback: bool | None = None,
     client_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     jev_fn: Callable[..., Any] | None = None,
+    render_fn: Callable[..., Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Produce a long-form two-host technical podcast with zero-slop verification."""
     out = Path(out_dir)
@@ -1550,14 +1551,17 @@ def produce_longform_podcast(
         )
     elif render:
         try:
-            render_receipt = _invoke_render_episode(
-                script_path,
-                out,
-                min_minutes=min_minutes,
-                voices=voice_list,
-                wpm=wpm,
-                speed=speed,
-                workers=workers,
+            _renderer = render_fn if render_fn is not None else _invoke_render_episode
+            render_receipt = dict(
+                _renderer(
+                    script_path,
+                    out,
+                    min_minutes=min_minutes,
+                    voices=voice_list,
+                    wpm=wpm,
+                    speed=speed,
+                    workers=workers,
+                )
             )
             # Verify multi-voice separation in emitted render_receipt
             raw_vc = (

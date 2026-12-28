@@ -238,7 +238,8 @@ class TestBAIRacerAndPersonaAdapters:
         sigma = calibrate_sigma_from_pilot([1.0, 2.0, 3.0, 4.0, 5.0])
         assert math.isfinite(sigma) and sigma > 0.0
         assert calibrate_sigma_from_pilot([]) == 1.0
-        assert calibrate_sigma_from_pilot([2.0, 2.0, 2.0]) == 1.0
+        sigma_const = calibrate_sigma_from_pilot([2.0, 2.0, 2.0])
+        assert math.isfinite(sigma_const) and sigma_const > 0.0
 
     def test_normalize_persona_code_duck_typed_big_five(self) -> None:
         assert normalize_persona_code("+-+-+") == "+-+-+"

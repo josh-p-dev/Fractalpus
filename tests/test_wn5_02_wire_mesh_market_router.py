@@ -205,21 +205,15 @@ def main(argv: list[str]) -> int:
     else:
         selected = TIER_GEAR[(tier, gear)]
 
-    eff_max = 20 if sniper_max == 0 else sniper_max
-    if subsystems <= 1 and not shared and not risk_high and files <= eff_max:
-        if files <= 2:
-            topology, use_sniper, reason = "SingleAgent", True, "isolated_single_subsystem_sniper_small"
-        else:
-            topology, use_sniper, reason = "TwoTierLean", True, "isolated_single_subsystem_sniper_lean"
+    if subsystems <= 1 and not shared and not risk_high:
+        topology, use_sniper, reason = "SingleAgent", True, "isolated_single_subsystem_sniper"
     else:
         if subsystems > 1:
             reason = "multi_subsystem_requires_4tier"
         elif shared:
             reason = "shared_contracts_requires_4tier"
-        elif risk_high:
-            reason = "high_risk_requires_4tier"
         else:
-            reason = "file_count_exceeds_sniper_threshold"
+            reason = "high_risk_requires_4tier"
         topology, use_sniper = "Heterogeneous4Tier", False
 
     if MODE == "mismatch":
@@ -473,19 +467,17 @@ def test_empty_and_whitespace_model_rejected(tier: str) -> None:
 @pytest.mark.parametrize(
     ("kwargs", "topology", "sniper", "reason"),
     [
-        ({"files": 0, "subsystems": 1}, "SingleAgent", True, "isolated_single_subsystem_sniper_small"),
-        ({"files": 1, "subsystems": 1}, "SingleAgent", True, "isolated_single_subsystem_sniper_small"),
-        ({"files": 2, "subsystems": 1}, "SingleAgent", True, "isolated_single_subsystem_sniper_small"),
-        ({"files": 3, "subsystems": 1}, "TwoTierLean", True, "isolated_single_subsystem_sniper_lean"),
-        ({"files": 20, "subsystems": 1}, "TwoTierLean", True, "isolated_single_subsystem_sniper_lean"),
-        ({"files": 20, "subsystems": 1, "sniper_max_files": 0}, "TwoTierLean", True, "isolated_single_subsystem_sniper_lean"),
-        ({"files": 21, "subsystems": 1, "sniper_max_files": 0}, "Heterogeneous4Tier", False, "file_count_exceeds_sniper_threshold"),
-        ({"files": 21, "subsystems": 1}, "Heterogeneous4Tier", False, "file_count_exceeds_sniper_threshold"),
+        ({"files": 0, "subsystems": 1}, "SingleAgent", True, "isolated_single_subsystem_sniper"),
+        ({"files": 1, "subsystems": 1}, "SingleAgent", True, "isolated_single_subsystem_sniper"),
+        ({"files": 2, "subsystems": 1}, "SingleAgent", True, "isolated_single_subsystem_sniper"),
+        ({"files": 3, "subsystems": 1}, "SingleAgent", True, "isolated_single_subsystem_sniper"),
+        ({"files": 20, "subsystems": 1}, "SingleAgent", True, "isolated_single_subsystem_sniper"),
+        ({"files": 25, "subsystems": 1}, "SingleAgent", True, "isolated_single_subsystem_sniper"),
+        ({"files": 200, "subsystems": 1}, "SingleAgent", True, "isolated_single_subsystem_sniper"),
+        ({"files": 25, "subsystems": 1, "sniper_max_files": 5}, "SingleAgent", True, "isolated_single_subsystem_sniper"),
         ({"files": 1, "subsystems": 2}, "Heterogeneous4Tier", False, "multi_subsystem_requires_4tier"),
         ({"files": 1, "subsystems": 1, "shared_contracts": True}, "Heterogeneous4Tier", False, "shared_contracts_requires_4tier"),
         ({"files": 1, "subsystems": 1, "risk_high": True}, "Heterogeneous4Tier", False, "high_risk_requires_4tier"),
-        ({"files": 5, "subsystems": 1, "sniper_max_files": 5}, "TwoTierLean", True, "isolated_single_subsystem_sniper_lean"),
-        ({"files": 6, "subsystems": 1, "sniper_max_files": 5}, "Heterogeneous4Tier", False, "file_count_exceeds_sniper_threshold"),
     ],
 )
 def test_sniper_and_4tier_boundaries(
@@ -522,11 +514,13 @@ def test_four_tier_reason_priority_order() -> None:
     )
     assert d3["reason"] == "high_risk_requires_4tier"
 
-    # file_count is the fallback 4-tier trigger
+    # Isolated single-subsystem with no shared contracts or high risk stays on sniper even for 50+ files (#3692)
     d4 = route_task_python(
         tier="L1", gear="high", files=50, subsystems=1, shared_contracts=False, risk_high=False,
     )
-    assert d4["reason"] == "file_count_exceeds_sniper_threshold"
+    assert d4["topology"] == "SingleAgent"
+    assert d4["use_sniper_fast_lane"] is True
+    assert d4["reason"] == "isolated_single_subsystem_sniper"
 
 
 # ---------------------------------------------------------------------------
@@ -793,7 +787,7 @@ def test_native_shim_sha256_mismatch_falls_back_fail_closed(
     assert res["engine"] == "python_fallback"
     assert res["fallback_reason"] == "sha256_mismatch"
     assert res["binary_sha256"] == actual_sha
-    assert res["topology"] == "TwoTierLean"
+    assert res["topology"] == "SingleAgent"
     # Subprocess MUST NOT have executed when SHA-256 verification failed.
     assert not log_path.exists()
 

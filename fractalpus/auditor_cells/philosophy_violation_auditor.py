@@ -360,6 +360,16 @@ def _compare_uses_org_cutoff(comp: ast.Compare) -> tuple[bool, str]:
     if _is_bounds_check(comp):
         return False, ""
 
+    # Exclude lower-bound sanity guards against MIN_* constants (e.g. ``int(max_tabs) < MIN_SWARM_TABS``).
+    if len(comp.ops) == 1 and len(comp.comparators) == 1:
+        op = comp.ops[0]
+        left_names = _expr_names(comp.left)
+        right_names = _expr_names(comp.comparators[0])
+        if isinstance(op, (ast.Lt, ast.LtE)) and any(n.startswith("min_") for n in right_names):
+            return False, ""
+        if isinstance(op, (ast.Gt, ast.GtE)) and any(n.startswith("min_") for n in left_names):
+            return False, ""
+
     all_nodes = [comp.left, *comp.comparators]
 
     # Exclude set subset/superset comparisons (e.g. ``set(a) <= set(b)``).
@@ -588,19 +598,35 @@ def _extract_constitution_clauses(repo_root: Path) -> tuple[list[dict[str, Any]]
 
 
 def _has_jev_key() -> bool:
+    try:
+        from fractalpus import jev_adapter as _ja
+
+        if callable(getattr(_ja, "is_configured", None)) and _ja.is_configured():
+            return True
+    except Exception:
+        pass
     return bool(
         os.environ.get("JEV_API_KEY", "").strip()
         or os.environ.get("TYPESAFE_API_KEY", "").strip()
+        or os.environ.get("SYSTEMONE_API_KEY", "").strip()
         or os.environ.get("FRACTALPUS_JEV_API_KEY", "").strip()
     )
 
 
-def _default_s1_jev_client(candidate: Mapping[str, Any]) -> Mapping[str, Any]:
-    """Live hosted ``jev-1.16.0`` S1 gate via ``fractalpus.intel.jev_adapter.ask_pack``."""
+def _has_openrouter_key() -> bool:
     try:
-        from fractalpus.intel import jev_adapter as _ja
-    except ImportError:
-        from fractalpus import jev_adapter as _ja
+        from fractalpus.intel.openrouter_client import resolve_openrouter_key
+
+        if resolve_openrouter_key() is not None:
+            return True
+    except Exception:
+        pass
+    return bool(os.environ.get("OPENROUTER_API_KEY", "").strip())
+
+
+def _default_s1_jev_client(candidate: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Live hosted ``jev-1.16.0`` S1 gate via ``fractalpus.jev_adapter.ask_pack``."""
+    from fractalpus import jev_adapter as _ja
 
     model_slug = (
         os.environ.get("FRACTALPUS_PHILOSOPHY_JEV_MODEL", "").strip()
@@ -619,8 +645,13 @@ def _default_s1_jev_client(candidate: Mapping[str, Any]) -> Mapping[str, Any]:
         {
             "id": "kind",
             "type": "choice",
-            "options": [*VIOLATION_KINDS, "LEGITIMATE_SAFETY_RAIL"],
             "instructions": "Classify the candidate strictly into one of the four options.",
+            "criteria": {
+                "HEURISTIC_ORG_DECIDER": "Deterministic numeric cutoff deciding org topology, planning depth, or strategy.",
+                "CONSTITUTION_CONTRADICTION": "Directive contradicting Fractalpus's anti-cap / Programs-vs-Intelligence constitution.",
+                "DISCOVERY_SPACE_AMPUTATOR": "Hard gate blocking a safe, disjoint strategy before Intelligence + Experience can test it.",
+                "LEGITIMATE_SAFETY_RAIL": "Legitimate hard safety, privacy, secret, or disjoint file-lock rail.",
+            },
         },
     ]
     decision = _ja.ask_pack(
@@ -631,11 +662,17 @@ def _default_s1_jev_client(candidate: Mapping[str, Any]) -> Mapping[str, Any]:
         emit_receipt=True,
     )
     if getattr(decision, "status", None) != "ok":
-        raise RuntimeError(f"jev_s1_unavailable:{getattr(decision, 'status', 'unknown')}")
+        detail = getattr(decision, "fallback_reason", None) or getattr(decision, "error_code", None)
+        suffix = f":{detail}" if detail else ""
+        raise RuntimeError(f"jev_s1_unavailable:{getattr(decision, 'status', 'unknown')}{suffix}")
     answers = getattr(decision, "answer", None)
     if not isinstance(answers, Mapping):
         raise RuntimeError("jev_s1_unstructured_answer")
-    is_violation = str(answers.get("is_philosophy_violation") or "").strip().lower() in {"yes", "true"}
+    raw_flag = answers.get("is_philosophy_violation")
+    if isinstance(raw_flag, bool):
+        is_violation = raw_flag
+    else:
+        is_violation = str(raw_flag or "").strip().lower() in {"yes", "true", "1"}
     kind = str(answers.get("kind") or candidate.get("kind") or "").strip()
     return {
         "is_violation": is_violation and kind != "LEGITIMATE_SAFETY_RAIL",
@@ -667,17 +704,16 @@ def _default_s2_openrouter_client(candidate: Mapping[str, Any]) -> Mapping[str, 
         "is_violation (bool), kind (string), severity (critical|high|medium|low), "
         "explanation (string), suggested_root_collapse (string), confidence (0..1)."
     )
-    resp = client.chat_json(
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": json.dumps(dict(candidate), ensure_ascii=False)},
-        ],
+    resp = client.ask_json(
+        json.dumps(dict(candidate), ensure_ascii=False),
+        system=system_prompt,
         model=OPENROUTER_FLOOR_MODEL,
-        extra_body={"provider": {"sort": "price"}},
     )
-    if not isinstance(resp, Mapping):
+    if not getattr(resp, "ok", False):
+        raise RuntimeError(f"openrouter_s2_failed:{getattr(resp, 'error', 'unknown')}")
+    parsed = getattr(resp, "parsed_json", None)
+    if not isinstance(parsed, Mapping):
         raise RuntimeError("openrouter_s2_invalid_response")
-    parsed = resp.get("parsed") if isinstance(resp.get("parsed"), Mapping) else resp
     return {
         "is_violation": bool(parsed.get("is_violation", True)),
         "kind": str(parsed.get("kind") or candidate.get("kind") or "HEURISTIC_ORG_DECIDER"),
@@ -687,7 +723,7 @@ def _default_s2_openrouter_client(candidate: Mapping[str, Any]) -> Mapping[str, 
             parsed.get("suggested_root_collapse") or candidate.get("suggested_root_collapse") or ""
         ),
         "confidence": float(parsed.get("confidence", 0.85) or 0.85),
-        "model": OPENROUTER_FLOOR_MODEL,
+        "model": getattr(resp, "model", OPENROUTER_FLOOR_MODEL) or OPENROUTER_FLOOR_MODEL,
     }
 
 
@@ -817,7 +853,7 @@ def audit_philosophy_violations(
         or (
             norm_mode == "auto"
             and auto_live_allowed
-            and bool(os.environ.get("OPENROUTER_API_KEY", "").strip())
+            and _has_openrouter_key()
         )
     )
     active_s1 = s1_client if s1_client is not None else (_default_s1_jev_client if use_s1 else None)

@@ -478,32 +478,25 @@ def route_task_python(
     """Deterministic Python parity implementation of Blood ``wire_mesh.route_task``."""
     norm_tier = normalize_tier(tier)
     norm_gear = normalize_gear(gear)
-    file_count = _require_non_neg_int(files, "files")
+    _require_non_neg_int(files, "files")
     subsystem_count = _require_non_neg_int(subsystems, "subsystems")
-    sniper_cap = _require_non_neg_int(sniper_max_files, "sniper_max_files")
+    _require_non_neg_int(sniper_max_files, "sniper_max_files")
 
     if model is not None:
         selected_model = _validate_requested_model(model, norm_tier)
     else:
         selected_model = select_model_for_tier(norm_tier, norm_gear)
 
-    effective_sniper_max = DEFAULT_SNIPER_MAX_FILES if sniper_cap == 0 else sniper_cap
     is_isolated_single = (
         subsystem_count <= 1
         and not shared_contracts
         and not risk_high
-        and file_count <= effective_sniper_max
     )
 
     if is_isolated_single:
-        if file_count <= 2:
-            topology = "SingleAgent"
-            use_sniper_fast_lane = True
-            reason = "isolated_single_subsystem_sniper_small"
-        else:
-            topology = "TwoTierLean"
-            use_sniper_fast_lane = True
-            reason = "isolated_single_subsystem_sniper_lean"
+        topology = "SingleAgent"
+        use_sniper_fast_lane = True
+        reason = "isolated_single_subsystem_sniper"
     else:
         topology = "Heterogeneous4Tier"
         use_sniper_fast_lane = False
@@ -511,10 +504,8 @@ def route_task_python(
             reason = "multi_subsystem_requires_4tier"
         elif shared_contracts:
             reason = "shared_contracts_requires_4tier"
-        elif risk_high:
-            reason = "high_risk_requires_4tier"
         else:
-            reason = "file_count_exceeds_sniper_threshold"
+            reason = "high_risk_requires_4tier"
 
     modality = "CliApi"
     return {

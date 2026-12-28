@@ -165,11 +165,11 @@ def _is_retryable_replace_error(exc: OSError) -> bool:
     return exc.errno == errno.EACCES
 
 
-def _target_fingerprint(target: Path) -> tuple[int, int, int] | None:
+def _target_fingerprint(target: Path) -> tuple[int, int, int] | str | None:
     try:
         st = target.stat()
     except FileNotFoundError:
-        return None
+        return "missing"
     except OSError:
         return None
     return (st.st_mtime_ns, st.st_size, st.st_ino)
@@ -205,7 +205,8 @@ def safe_write_json(
                 if not _is_retryable_replace_error(exc) or attempt + 1 >= _REPLACE_MAX_ATTEMPTS:
                     raise
                 time.sleep(_REPLACE_BASE_DELAY_SECONDS * (2**attempt))
-                if _target_fingerprint(target) != initial_fingerprint:
+                current_fingerprint = _target_fingerprint(target)
+                if initial_fingerprint is None or current_fingerprint is None or current_fingerprint != initial_fingerprint:
                     raise
     except Exception:
         try:

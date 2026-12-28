@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -565,7 +566,20 @@ def test_scenario6_legitimate_tracked_edits_and_harmless_python_c_allowed(
     payload: dict[str, Any],
 ) -> None:
     _stage_certified_s0_allow(tmp_path, monkeypatch)
-    full_payload = {"cwd": str(REPO_ROOT), **payload}
+    # Isolate autonomic_organ_bypass_guard checks from the host repo's mutable
+    # .ops/scope_ledgers/ and shallow CI clones (fetch-depth: 1) where
+    # git merge-base origin/main HEAD is unavailable for Tier-2 PlanContractV1.
+    full_payload = {
+        "cwd": str(REPO_ROOT),
+        "plan_contract_override": {
+            "reason": (
+                "test_scenario6 isolates autonomic_organ_bypass_guard "
+                "from repo scope ledger and shallow git merge-base"
+            ),
+            "expiry": (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        },
+        **payload,
+    }
     resp = pre_tool_use_dispatcher.dispatch_pre_tool_use(full_payload)
     assert not _is_deny(resp), f"Legitimate call was denied: {resp}"
     assert resp.get("decision") == "allow"

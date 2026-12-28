@@ -755,6 +755,78 @@ def _module_key(norm_rel_path: str) -> str:
     return "<root>"
 
 
+def _is_test_path(norm_rel_path: str) -> bool:
+    """Return True if *norm_rel_path* is a test file or under a test directory."""
+    mod = _module_key(norm_rel_path)
+    if mod == "tests" or mod.startswith("test"):
+        return True
+    parts = [pt.lower() for pt in norm_rel_path.split("/") if pt]
+    if not parts:
+        return False
+    basename = parts[-1]
+    if basename == "conftest.py":
+        return True
+    if basename.endswith(".py") and (basename.startswith("test_") or basename.endswith("_test.py")):
+        return True
+    return False
+
+
+def _is_plan_contract_gate_enforced(payload: Mapping[str, Any], ws_root: Path | None) -> bool:
+    """Return True only when ``planning.enforce_plan_contract_gate`` is explicitly opted in.
+
+    Downstream repos default to ``False`` so ``fractalpus init-org`` users are never
+    hard-blocked on code edits by a missing Tier-2 ``PlanContractV1``.
+    Protected trust-boundary writes are enforced unconditionally before this check.
+    """
+    explicit = payload.get("enforce_plan_contract_gate")
+    if isinstance(explicit, bool):
+        return explicit
+    if ws_root is None:
+        return False
+
+    roots: list[Path] = [ws_root]
+    dot_git = ws_root / ".git"
+    if dot_git.is_file():
+        try:
+            proc = subprocess.run(
+                ["git", "rev-parse", "--git-common-dir"],
+                cwd=str(ws_root),
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+                creationflags=_WIN32_NO_WINDOW,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                common_raw = Path(proc.stdout.strip())
+                common_dir = common_raw if common_raw.is_absolute() else (ws_root / common_raw).resolve()
+                primary_root = common_dir.parent
+                if primary_root != ws_root:
+                    roots.append(primary_root)
+        except Exception:
+            pass
+
+    for root in roots:
+        for cfg_path in (
+            root / ".ops" / "fractalpus.local.json",
+            root / ".ops" / "fractalpus.json",
+            root / "fractalpus.config.json",
+        ):
+            if not cfg_path.is_file():
+                continue
+            try:
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+                if isinstance(cfg, Mapping):
+                    planning = cfg.get("planning")
+                    if isinstance(planning, Mapping):
+                        flag = planning.get("enforce_plan_contract_gate")
+                        if isinstance(flag, bool):
+                            return flag
+            except (OSError, json.JSONDecodeError, ValueError):
+                continue
+    return False
+
+
 def _extract_command_text(tool_input: Mapping[str, Any], payload: Mapping[str, Any]) -> str:
     for container in (tool_input, payload):
         if not isinstance(container, Mapping):
@@ -1381,6 +1453,10 @@ def evaluate_pre_tool_use(
     if ws_root is None or not (ws_root / ".ops").is_dir():
         return None
 
+    # 2b. Opt-in gate check for downstream repos (protected trust boundaries above stay ALWAYS denied).
+    if not _is_plan_contract_gate_enforced(payload, ws_root):
+        return None
+
     # 3. RED shift rotation / explicit expiring override exemption.
     if payload.get("shift_rotation") is True or os.environ.get("FRACTALPUS_SHIFT_ROTATION") == "1":
         return None
@@ -1428,7 +1504,7 @@ def evaluate_pre_tool_use(
             wave_kind = _resolve_wave_kind(payload, ws_root)
             has_new_pkg = any(_is_new_package_path(t, ws_root) for t in non_exempt)
             has_arch = any(_is_architectural_path(t) for t in cumulative_files)
-            modules = {_module_key(t) for t in cumulative_files}
+            non_test_modules = {_module_key(t) for t in cumulative_files if not _is_test_path(t)}
 
             # Monotonic latch: once a wave triggers Tier 2 (e.g. creating a new package),
             # subsequent edits after the directory exists NEVER revert to Tier 1.
@@ -1444,7 +1520,7 @@ def evaluate_pre_tool_use(
                 tier2_reasons.append("architectural_path")
             if wave_kind != "single_lane" and "wave_kind_multi_lane" not in tier2_reasons:
                 tier2_reasons.append("wave_kind_multi_lane")
-            if len(modules) > 1 and "multi_module" not in tier2_reasons:
+            if len(non_test_modules) > 1 and "multi_module" not in tier2_reasons:
                 tier2_reasons.append("multi_module")
 
             requires_tier2 = prev_tier2 or bool(tier2_reasons)

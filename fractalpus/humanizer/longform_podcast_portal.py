@@ -43,6 +43,7 @@ from fractalpus.humanizer.investigative_engine import (
 )
 from fractalpus.podcast.pipeline import plan_episode, render_episode
 from fractalpus.quality.deliverable_qa_gate import (
+    validate_deliverable_qa_receipt,
     verify_deliverable_qa,
     write_deliverable_qa_receipt,
 )
@@ -1196,6 +1197,8 @@ def _invoke_render_episode(
     wpm: int,
     speed: float,
     workers: int,
+    qa_receipt: Any = None,
+    source_text: str | None = None,
 ) -> dict[str, Any]:
     kwargs: dict[str, Any] = {
         "min_minutes": min_minutes,
@@ -1206,6 +1209,10 @@ def _invoke_render_episode(
     params = inspect.signature(render_episode).parameters
     if "workers" in params:
         kwargs["workers"] = workers
+    if "qa_receipt" in params and qa_receipt is not None:
+        kwargs["qa_receipt"] = qa_receipt
+    if "source_text" in params and source_text is not None:
+        kwargs["source_text"] = source_text
     return render_episode(script_path, out_dir, **kwargs)
 
 
@@ -1449,7 +1456,10 @@ def produce_longform_podcast(
     slop_audit_receipt_path = out / "slop_audit_receipt.json"
     production_receipt_path = out / "production_receipt.json"
     podcast_receipt_path = out / "podcast_receipt.json"
+    deliverable_qa_pre_render_receipt_path = out / "deliverable_qa_pre_render_receipt.json"
     deliverable_qa_receipt_path = out / "deliverable_qa_receipt.json"
+    # Invalidate any stale final approval from a previous run in a reused out_dir
+    deliverable_qa_receipt_path.unlink(missing_ok=True)
 
     script_path.write_text(script, encoding="utf-8")
     if source_text.strip():
@@ -1499,13 +1509,16 @@ def produce_longform_podcast(
         reviewer="deliverable_qa_pre_render",
         author="longform_podcast_portal",
         deterministic_only=bool(deterministic or jev_fn is None),
+        pre_render=True,
     )
-    write_deliverable_qa_receipt(pre_render_qa_receipt, deliverable_qa_receipt_path)
-    _pre_render_ignorable = {"MISSING_PODCAST_AUDIO_ARTIFACT", "MISSING_SYNTH_MANIFEST"}
-    pre_render_qa_errors = [
-        err for err in pre_render_qa_receipt.errors if err not in _pre_render_ignorable
-    ]
-    pre_render_qa_failed = len(pre_render_qa_errors) > 0
+    write_deliverable_qa_receipt(pre_render_qa_receipt, deliverable_qa_pre_render_receipt_path)
+    pre_render_qa_ok, pre_render_qa_errors = validate_deliverable_qa_receipt(
+        pre_render_qa_receipt,
+        expected_content_sha256=script_sha256,
+        expected_kind="podcast_episode",
+        expected_phase="pre_render",
+    )
+    pre_render_qa_failed = not pre_render_qa_ok
 
     # REV-79 #2: Multi-voice host separation pre-render check (prevents single-voice 'af_heart' leak)
     distinct_configured_voices = list(dict.fromkeys(voice_list))
@@ -1551,18 +1564,31 @@ def produce_longform_podcast(
         )
     elif render:
         try:
-            _renderer = render_fn if render_fn is not None else _invoke_render_episode
-            render_receipt = dict(
-                _renderer(
-                    script_path,
-                    out,
-                    min_minutes=min_minutes,
-                    voices=voice_list,
-                    wpm=wpm,
-                    speed=speed,
-                    workers=workers,
+            render_kwargs: dict[str, Any] = {
+                "min_minutes": min_minutes,
+                "voices": voice_list,
+                "wpm": wpm,
+                "speed": speed,
+                "workers": workers,
+            }
+            if render_fn is None:
+                render_receipt = dict(
+                    _invoke_render_episode(
+                        script_path,
+                        out,
+                        **render_kwargs,
+                        qa_receipt=pre_render_qa_receipt,
+                        source_text=source_text if source_text.strip() else None,
+                    )
                 )
-            )
+            else:
+                fn_params = inspect.signature(render_fn).parameters
+                accepts_qa_receipt = "qa_receipt" in fn_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in fn_params.values()
+                )
+                if accepts_qa_receipt:
+                    render_kwargs["qa_receipt"] = pre_render_qa_receipt
+                render_receipt = dict(render_fn(script_path, out, **render_kwargs))
             # Verify multi-voice separation in emitted render_receipt
             raw_vc = (
                 render_receipt.get("voice_counts")
@@ -1604,6 +1630,34 @@ def produce_longform_podcast(
             and not pre_render_qa_failed
         )
 
+    final_qa_receipt_path_str = (
+        str(deliverable_qa_receipt_path)
+        if (render and ok and deliverable_qa_receipt_path.is_file())
+        else None
+    )
+    final_qa_receipt_dict = (
+        render_receipt.get("deliverable_qa_receipt")
+        if (
+            render
+            and ok
+            and isinstance(render_receipt, Mapping)
+            and isinstance(render_receipt.get("deliverable_qa_receipt"), Mapping)
+        )
+        else None
+    )
+    if render and ok:
+        final_ok, final_errs = validate_deliverable_qa_receipt(
+            final_qa_receipt_dict,
+            expected_content_sha256=script_sha256,
+            expected_kind="podcast_episode",
+            expected_phase="final",
+        )
+        if not final_qa_receipt_path_str or not final_ok:
+            ok = False
+            deliverable_qa_receipt_path.unlink(missing_ok=True)
+            final_qa_receipt_path_str = None
+            error = f"deliverable_qa_final_failed_closed: {', '.join(final_errs or ['MISSING_FINAL_QA_RECEIPT'])}"
+
     podcast_receipt_payload: dict[str, Any] = {
         "schema_version": "PodcastReceiptV1",
         "ok": ok,
@@ -1623,7 +1677,8 @@ def produce_longform_podcast(
             "final_responder": dyadic_turn_sequence[-1] if dyadic_turn_sequence else "a_2",
             "turn_count": len(dyadic_turn_sequence),
         },
-        "deliverable_qa_receipt_path": str(deliverable_qa_receipt_path),
+        "deliverable_qa_pre_render_receipt_path": str(deliverable_qa_pre_render_receipt_path),
+        "deliverable_qa_receipt_path": final_qa_receipt_path_str,
         "deliverable_qa_pre_render_ok": not pre_render_qa_failed,
         "deliverable_qa_pre_render_errors": pre_render_qa_errors,
         "rendered": render_receipt is not None,
@@ -1644,8 +1699,11 @@ def produce_longform_podcast(
         "slop_audit_receipt_path": str(slop_audit_receipt_path),
         "production_receipt_path": str(production_receipt_path),
         "podcast_receipt_path": str(podcast_receipt_path),
-        "deliverable_qa_receipt_path": str(deliverable_qa_receipt_path),
-        "deliverable_qa_receipt": pre_render_qa_receipt.to_dict(),
+        "deliverable_qa_pre_render_receipt_path": str(deliverable_qa_pre_render_receipt_path),
+        "deliverable_qa_pre_render_receipt": pre_render_qa_receipt.to_dict(),
+        "deliverable_qa_receipt_path": final_qa_receipt_path_str,
+        "deliverable_qa_receipt": final_qa_receipt_dict or pre_render_qa_receipt.to_dict(),
+        "deliverable_qa_pre_render_ok": pre_render_qa_ok,
         "deliverable_qa_pre_render_errors": pre_render_qa_errors,
         "chapters": len(outline),
         "word_count": _count_words(script),

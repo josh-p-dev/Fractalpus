@@ -5,6 +5,7 @@ Pure Python 3.10+ stdlib only (``python -I`` safe, zero external dependencies).
 
 from __future__ import annotations
 
+import errno
 import os
 from pathlib import Path
 import re
@@ -23,7 +24,49 @@ from ._common import (
     _site_packages_dirs,
 )
 
-_DEBRIS_RE = re.compile(r"^(?:~+ractalpus-.*\.dist-info|~-fractalpus-.*)$", re.IGNORECASE)
+_DEBRIS_RE = re.compile(
+    r"^(?:~+ractalpus-.*\.dist-info|~-fractalpus-.*\.(?:dist-info|egg-info))$",
+    re.IGNORECASE,
+)
+
+
+def _is_missing_path_error(exc: OSError) -> bool:
+    return (
+        isinstance(exc, FileNotFoundError)
+        or getattr(exc, "winerror", None) == 3
+        or exc.errno == errno.ENOENT
+    )
+
+
+def _is_transient_lock_error(exc: OSError) -> bool:
+    return (
+        isinstance(exc, PermissionError)
+        or getattr(exc, "winerror", None) in (5, 32, 33)
+        or exc.errno in (errno.EACCES, errno.EPERM, errno.EBUSY)
+    )
+
+
+def _rmtree_resilient(
+    path: Path,
+    max_attempts: int = 3,
+    retry_delay_s: float = 0.05,
+) -> str:
+    """Remove a directory tree with bounded retry on transient locks."""
+    attempts = max(1, max_attempts)
+    for attempt in range(attempts):
+        try:
+            shutil.rmtree(path)
+            return "removed"
+        except OSError as exc:
+            if _is_missing_path_error(exc):
+                if not path.exists() and not path.is_symlink():
+                    return "already_missing"
+                return f"error: {exc}"
+            if _is_transient_lock_error(exc) and attempt + 1 < attempts:
+                time.sleep(retry_delay_s)
+                continue
+            raise
+    return "removed"
 
 
 def _check_lock_upgrade_stale(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
@@ -124,13 +167,19 @@ def _check_lock_pip_debris(repo_root: Path, ctx: dict[str, Any]) -> dict[str, An
 
     removed: list[str] = []
     remaining: list[str] = []
+    errors: dict[str, str] = {}
     if ctx["apply_fix"]:
         for entry in debris:
             try:
-                shutil.rmtree(entry)
-                removed.append(str(entry))
-            except OSError:
+                result = _rmtree_resilient(entry)
+                if result.startswith("error:"):
+                    remaining.append(str(entry))
+                    errors[str(entry)] = result
+                else:
+                    removed.append(str(entry))
+            except OSError as exc:
                 remaining.append(str(entry))
+                errors[str(entry)] = str(exc)
         if not remaining:
             return _make_check(
                 cid,
@@ -145,6 +194,9 @@ def _check_lock_pip_debris(repo_root: Path, ctx: dict[str, Any]) -> dict[str, An
     else:
         remaining = [str(p) for p in debris]
 
+    ev: dict[str, Any] = {"debris": remaining, "removed": removed}
+    if errors:
+        ev["errors"] = errors
     return _make_check(
         cid,
         severity="WARN",
@@ -152,7 +204,7 @@ def _check_lock_pip_debris(repo_root: Path, ctx: dict[str, Any]) -> dict[str, An
         fixable=True,
         symptom=f"Found {len(remaining)} pip debris directorie(s).",
         root_cause="Interrupted pip install/upgrade left temp dist-info directories.",
-        evidence={"debris": remaining, "removed": removed},
+        evidence=ev,
         remediation="fractalpus doctor --fix --check lock.pip_debris",
     )
 

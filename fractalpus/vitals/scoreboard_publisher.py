@@ -13,6 +13,7 @@ Never fabricates baselines, savings multipliers, or green values.
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import os
@@ -425,7 +426,9 @@ def _scan_wave_scorecards(ops_dir: Path) -> dict[str, Any]:
             if isinstance(obj.get("prevented_disaster_credits"), (int, float)) and not isinstance(
                 obj.get("prevented_disaster_credits"), bool
             ):
-                total_prevented += int(obj["prevented_disaster_credits"])
+                # wave_scorecard.jsonl stores cumulative InterventionBridge snapshots;
+                # consume the latest snapshot rather than summing repeated snapshots.
+                total_prevented = int(obj["prevented_disaster_credits"])
                 has_prevented = True
             merge_val = obj.get("merged_pr_count")
             if merge_val is None:
@@ -782,3 +785,388 @@ def publish_scoreboard(
         "metrics": metrics,
         "bytes_written": len(markdown.encode("utf-8")),
     }
+
+
+_OUTCOME_ACT_ALIASES = frozenset({"act", "acted", "auto_act", "allow", "executed", "prevented", "pivoted", "rerouted", "aborted"})
+_OUTCOME_ESCALATE_ALIASES = frozenset({"escalate", "escalated", "pause", "review", "human_review"})
+_OUTCOME_HOLD_ALIASES = frozenset({"hold", "held", "block", "blocked", "defer", "deferred", "noop", "suppressed"})
+
+
+def _classify_three_outcome(row: Mapping[str, Any]) -> str | None:
+    for key in ("decision", "outcome", "action", "three_outcome"):
+        raw = str(row.get(key) or "").strip().lower()
+        if not raw:
+            continue
+        if raw in _OUTCOME_ACT_ALIASES:
+            return "act"
+        if raw in _OUTCOME_ESCALATE_ALIASES:
+            return "escalate"
+        if raw in _OUTCOME_HOLD_ALIASES:
+            return "hold"
+    return None
+
+
+def _scan_per_organ_effectiveness(ops_dir: Path) -> dict[str, Any]:
+    path = ops_dir / "capability_ledger.jsonl"
+    if not path.is_file():
+        return {
+            "status": UNMEASURED,
+            "source_path": None,
+            "organ_count": 0,
+            "organs": {},
+            "cosmetic_organs": [],
+            "parse_errors": 0,
+        }
+
+    organs: dict[str, dict[str, int]] = {}
+    parse_errors = 0
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        for raw_line in handle:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                parse_errors += 1
+                continue
+            if not isinstance(obj, Mapping):
+                parse_errors += 1
+                continue
+            if not _is_live_capability_event(obj):
+                continue
+            organ_id = str(obj.get("organ_id") or obj.get("capability_id") or obj.get("organ") or "").strip()
+            if not organ_id:
+                continue
+            bucket = organs.setdefault(organ_id, {"invoked": 0, "effective": 0, "failed": 0})
+            state = str(obj.get("state") or obj.get("event_type") or "").strip().lower()
+            detail = obj.get("detail") if isinstance(obj.get("detail"), Mapping) else {}
+            de_state = str(
+                detail.get("decision_effect_state") or obj.get("decision_effect_state") or ""
+            ).strip().upper()
+            explicitly_unverified = (
+                obj.get("unverified_effective") is True
+                or detail.get("unverified_effective") is True
+                or obj.get("effective") is False
+                or detail.get("effective") is False
+                or de_state in {"INVOKED", "UNVERIFIED", "REJECTED", "FAILED", "DOWNGRADED"}
+            )
+            if state == "invoked":
+                bucket["invoked"] += 1
+            elif state == "effective":
+                if not explicitly_unverified:
+                    bucket["effective"] += 1
+            elif state in {"failed", "error"}:
+                bucket["failed"] += 1
+
+    summarized: dict[str, dict[str, Any]] = {}
+    cosmetic: list[str] = []
+    for organ_id in sorted(organs):
+        counts = organs[organ_id]
+        invoked = counts["invoked"]
+        effective = counts["effective"]
+        failed = counts["failed"]
+        ratio = round(effective / invoked, 4) if invoked > 0 else None
+        is_cosmetic = invoked > 0 and effective == 0
+        if is_cosmetic:
+            cosmetic.append(organ_id)
+        summarized[organ_id] = {
+            "invoked": invoked,
+            "effective": effective,
+            "failed": failed,
+            "effective_ratio": ratio,
+            "cosmetic": is_cosmetic,
+        }
+
+    return {
+        "status": "MEASURED" if summarized else UNMEASURED,
+        "source_path": str(path),
+        "organ_count": len(summarized),
+        "organs": summarized,
+        "cosmetic_organs": cosmetic,
+        "parse_errors": parse_errors,
+    }
+
+
+def _scan_three_outcomes(ops_dir: Path) -> dict[str, Any]:
+    path = _first_existing(ops_dir, _GRAVITY_WELL_CANDIDATES)
+    if path is None:
+        return {
+            "status": UNMEASURED,
+            "source_path": None,
+            "counts": {"act": 0, "escalate": 0, "hold": 0},
+            "unclassified_count": 0,
+            "total_rows": 0,
+            "parse_errors": 0,
+        }
+
+    counts: Counter[str] = Counter()
+    unclassified = 0
+    total = 0
+    parse_errors = 0
+    latest_by_warning_id: dict[str, Mapping[str, Any]] = {}
+    anonymous_rows: list[Mapping[str, Any]] = []
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        for raw_line in handle:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                parse_errors += 1
+                continue
+            if not isinstance(obj, Mapping):
+                parse_errors += 1
+                continue
+            wid = str(obj.get("warning_id") or "").strip()
+            if wid:
+                latest_by_warning_id[wid] = obj
+            else:
+                anonymous_rows.append(obj)
+
+    for obj in [*latest_by_warning_id.values(), *anonymous_rows]:
+        total += 1
+        bucket = _classify_three_outcome(obj)
+        if bucket is None:
+            unclassified += 1
+        else:
+            counts[bucket] += 1
+
+    return {
+        "status": "MEASURED" if total > 0 else UNMEASURED,
+        "source_path": str(path),
+        "counts": {
+            "act": counts.get("act", 0),
+            "escalate": counts.get("escalate", 0),
+            "hold": counts.get("hold", 0),
+        },
+        "unclassified_count": unclassified,
+        "total_rows": total,
+        "parse_errors": parse_errors,
+    }
+
+
+def compile_legible_net_scoreboard(
+    ops_dir: Path | str,
+    *,
+    head_sha: str | None = None,
+) -> dict[str, Any]:
+    """Compile the legible net run scoreboard payload strictly from real ``.ops/`` ledgers."""
+    resolved_ops = Path(ops_dir).expanduser()
+    base = collect_scoreboard_metrics(resolved_ops, head_sha=head_sha)
+    per_organ = _scan_per_organ_effectiveness(resolved_ops)
+    three_outcomes = _scan_three_outcomes(resolved_ops)
+
+    jev = base["jev_receipts"]
+    bud = base["budget_ledger"]
+    wav = base["wave_scorecard"]
+    grv = base["gravity_well_interventions"]
+    cap = base["capability_ledger"]
+
+    anomalies: list[dict[str, Any]] = []
+    if per_organ["cosmetic_organs"]:
+        anomalies.append(
+            {
+                "kind": "cosmetic_intelligence",
+                "severity": "warn",
+                "message": (
+                    f"{len(per_organ['cosmetic_organs'])} organ(s) invoked > 0 with 0 effective: "
+                    f"{', '.join(per_organ['cosmetic_organs'][:10])}"
+                ),
+                "organs": per_organ["cosmetic_organs"],
+            }
+        )
+    if wav.get("invalid_fields"):
+        anomalies.append(
+            {
+                "kind": "uncalibrated_or_invalid_band",
+                "severity": "warn",
+                "message": f"Invalid wave_scorecard fields: {', '.join(wav['invalid_fields'])}",
+                "fields": list(wav["invalid_fields"]),
+            }
+        )
+    for label, section in (
+        ("capability_ledger", cap),
+        ("wave_scorecard", wav),
+        ("jev_receipts", jev),
+        ("gravity_well_interventions", grv),
+    ):
+        err_cnt = int(section.get("parse_errors") or 0)
+        if err_cnt > 0:
+            anomalies.append(
+                {
+                    "kind": "parse_error",
+                    "severity": "warn",
+                    "message": f"{label} had {err_cnt} parse error(s).",
+                    "source": label,
+                    "count": err_cnt,
+                }
+            )
+    if bud.get("error"):
+        anomalies.append(
+            {
+                "kind": "budget_ledger_error",
+                "severity": "error",
+                "message": f"budget_ledger.db read error: {bud['error']}",
+            }
+        )
+
+    return {
+        "schema_version": "1.1-legible",
+        "generated_at_utc": base["generated_at_utc"],
+        "head_sha": base["head_sha"],
+        "ops_dir": base["ops_dir"],
+        "anomalies": anomalies,
+        "measured_dimensions_count": base["measured_dimensions_count"],
+        "total_dimensions_count": base["total_dimensions_count"],
+        "unmeasured_dimensions": base["unmeasured_dimensions"],
+        "per_organ": per_organ,
+        "perturbation": {
+            "status": "MEASURED" if wav.get("perturbation_pass_rate") is not None else UNMEASURED,
+            "pass_rate": wav.get("perturbation_pass_rate"),
+            "source_path": wav.get("source_path"),
+        },
+        "three_outcomes": three_outcomes,
+        "cost": {
+            "s1_jev": {
+                "status": jev["status"],
+                "total_calls": jev["total_calls"],
+                "error_calls": jev["error_calls"],
+                "cache_hits": jev["cache_hits"],
+                "cost_usd_est_total": jev["cost_usd_est_total"],
+                "answered_models": jev["answered_models"],
+            },
+            "s2_budget": {
+                "status": bud["status"],
+                "reservation_count": bud["reservation_count"],
+                "state_counts": bud["state_counts"],
+                "estimated_usd_total": bud["estimated_usd_total"],
+                "actual_usd_total": bud["actual_usd_total"],
+                "refund_usd_total": bud["refund_usd_total"],
+                "window_spend_rows": bud["window_spend_rows"],
+                "window_spend_usd_total": bud["window_spend_usd_total"],
+            },
+        },
+        "ss31_prevented_disaster_credit": {
+            "gravity_well_prevented_count": grv["prevented_count"],
+            "gravity_well_status": grv["status"],
+            "wave_scorecard_credits": wav.get("prevented_disaster_credits"),
+        },
+        "base_metrics": base,
+    }
+
+
+def render_legible_net_scoreboard_markdown(payload: Mapping[str, Any]) -> str:
+    """Render the legible net run scoreboard payload as Markdown."""
+    anomalies = payload.get("anomalies") or []
+    per_organ = payload.get("per_organ") if isinstance(payload.get("per_organ"), Mapping) else {}
+    pert = payload.get("perturbation") if isinstance(payload.get("perturbation"), Mapping) else {}
+    three = payload.get("three_outcomes") if isinstance(payload.get("three_outcomes"), Mapping) else {}
+    cost = payload.get("cost") if isinstance(payload.get("cost"), Mapping) else {}
+    s1 = cost.get("s1_jev") if isinstance(cost.get("s1_jev"), Mapping) else {}
+    s2 = cost.get("s2_budget") if isinstance(cost.get("s2_budget"), Mapping) else {}
+    ss31 = payload.get("ss31_prevented_disaster_credit") if isinstance(payload.get("ss31_prevented_disaster_credit"), Mapping) else {}
+    counts = three.get("counts") if isinstance(three.get("counts"), Mapping) else {}
+
+    lines = [
+        "# Fractalpus Legible Net Run Scoreboard",
+        "",
+        f"- **Generated UTC:** `{_fmt(payload.get('generated_at_utc'))}`",
+        f"- **HEAD SHA:** `{_fmt(payload.get('head_sha'))}`",
+        f"- **Measured Dimensions:** `{payload.get('measured_dimensions_count', 0)}/{payload.get('total_dimensions_count', 5)}`",
+        f"- **Perturbation Pass Rate:** `{_fmt(pert.get('pass_rate'))}` (`{_fmt(pert.get('status'))}`)",
+        "",
+        "## Anomalies & Cosmetic-Intelligence Alerts",
+        "",
+    ]
+    if anomalies:
+        for item in anomalies:
+            lines.append(f"- **[{item.get('severity', 'warn').upper()}] `{item.get('kind', 'anomaly')}`:** {item.get('message', '')}")
+    else:
+        lines.append("- None detected.")
+
+    lines.extend(
+        [
+            "",
+            "## S1 / S2 Cost Summary",
+            "",
+            "| Tier | Status | Key Values |",
+            "| :--- | :---: | :--- |",
+            (
+                f"| S1 (`jev_receipts.jsonl`) | `{_fmt(s1.get('status'))}` | "
+                f"calls={s1.get('total_calls', 0)}, errors={s1.get('error_calls', 0)}, "
+                f"cache_hits={s1.get('cache_hits', 0)}, cost_usd_est={_fmt(s1.get('cost_usd_est_total'))} |"
+            ),
+            (
+                f"| S2 (`budget_ledger.db`) | `{_fmt(s2.get('status'))}` | "
+                f"reservations={s2.get('reservation_count', 0)}, "
+                f"estimated_usd={_fmt(s2.get('estimated_usd_total'))}, "
+                f"actual_usd={_fmt(s2.get('actual_usd_total'))}, "
+                f"window_spend_usd={_fmt(s2.get('window_spend_usd_total'))} |"
+            ),
+            "",
+            "## 3-Outcome Summary & SS-31 Prevented-Disaster Credit",
+            "",
+            (
+                f"- **3-Outcome Status:** `{_fmt(three.get('status'))}` — "
+                f"`act={counts.get('act', 0)}`, `escalate={counts.get('escalate', 0)}`, "
+                f"`hold={counts.get('hold', 0)}`, `unclassified={three.get('unclassified_count', 0)}`"
+            ),
+            (
+                f"- **SS-31 Gravity-Well Prevented:** `{ss31.get('gravity_well_prevented_count', 0)}` "
+                f"(`{_fmt(ss31.get('gravity_well_status'))}`)"
+            ),
+            f"- **SS-31 Wave Scorecard Credits:** `{_fmt(ss31.get('wave_scorecard_credits'))}`",
+            "",
+            "## Per-Organ Effectiveness",
+            "",
+            f"- **Status:** `{_fmt(per_organ.get('status'))}` ({per_organ.get('organ_count', 0)} organ(s))",
+            "",
+        ]
+    )
+    organs = per_organ.get("organs") if isinstance(per_organ.get("organs"), Mapping) else {}
+    if organs:
+        lines.extend(
+            [
+                "| Organ | Invoked | Effective | Failed | Ratio | Cosmetic |",
+                "| :--- | :---: | :---: | :---: | :---: | :---: |",
+            ]
+        )
+        for organ_id, stats in sorted(organs.items()):
+            lines.append(
+                f"| `{organ_id}` | {stats.get('invoked', 0)} | {stats.get('effective', 0)} | "
+                f"{stats.get('failed', 0)} | {_fmt(stats.get('effective_ratio'))} | "
+                f"{'YES' if stats.get('cosmetic') else 'no'} |"
+            )
+    else:
+        lines.append(f"- {UNMEASURED}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Fractalpus Scoreboard Publisher")
+    parser.add_argument("--ops-dir", default=".ops", help="Path to .ops directory")
+    parser.add_argument("--head-sha", default=None, help="Optional HEAD commit SHA")
+    parser.add_argument("--legible", action="store_true", help="Emit legible net run scoreboard")
+    parser.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output")
+    args = parser.parse_args(argv)
+
+    if args.legible:
+        payload = compile_legible_net_scoreboard(args.ops_dir, head_sha=args.head_sha)
+        if args.as_json:
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        else:
+            print(render_legible_net_scoreboard_markdown(payload))
+    else:
+        metrics = collect_scoreboard_metrics(args.ops_dir, head_sha=args.head_sha)
+        if args.as_json:
+            print(json.dumps(metrics, indent=2, sort_keys=True))
+        else:
+            print(render_scoreboard_markdown(metrics))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

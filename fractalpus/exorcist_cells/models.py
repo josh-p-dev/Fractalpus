@@ -41,6 +41,7 @@ _SKIP_DIR_NAMES: frozenset[str] = frozenset(
     {
         ".git",
         ".ops",
+        ".worktrees",
         "node_modules",
         ".venv",
         "venv",
@@ -163,6 +164,12 @@ _TOML_KV_NUM_RE = re.compile(
     r"""^\s*(["']?)([A-Za-z0-9_.-]+)\1\s*=\s*(-?\d+(?:_\d+)*(?:\.\d+(?:_\d+)*)?)\s*(?:#(.*))?$"""
 )
 
+# NOTE: pytest's bare `monkeypatch` identifier is excluded so environment
+# isolation (`monkeypatch.setenv`/`delenv`/`chdir`) does not inflate mock ratios.
+# Dependency-replacement attributes (`monkeypatch.setattr`/`setitem`) are tracked
+# separately via `_MONKEYPATCH_MOCK_ATTRS` in `harvester_config._is_mock_reference_node`.
+_MONKEYPATCH_MOCK_ATTRS: frozenset[str] = frozenset({"setattr", "setitem"})
+
 _MOCK_IDENTIFIERS: frozenset[str] = frozenset(
     {
         "mock",
@@ -171,7 +178,6 @@ _MOCK_IDENTIFIERS: frozenset[str] = frozenset(
         "AsyncMock",
         "NonCallableMock",
         "patch",
-        "monkeypatch",
         "mocker",
         "create_autospec",
     }

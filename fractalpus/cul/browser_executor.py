@@ -658,13 +658,13 @@ class CDPLiveTransport:
             nav_resp = await channel.navigate(tab.session_id, url, timeout=timeout_seconds)
             sel_json = json.dumps(selector)
             if act == "click":
-                clicked = await channel.evaluate(
+                click_res = await channel.evaluate(
                     tab.session_id,
-                    f"(function(){{var el=document.querySelector({sel_json});if(!el)return false;el.scrollIntoView({{block:'center'}});el.click();return true;}})()",
+                    f"(function(){{var el=document.querySelector({sel_json});if(!el)return {{found:false,clicked:false}};var d=Boolean(el.disabled)||el.getAttribute('aria-disabled')==='true';if(d)return {{found:true,disabled:true,clicked:false}};var bt0=(document.body&&document.body.innerText)?document.body.innerText:'';var pre_url=String(location.href||'');var pre_snap=String(bt0.length)+':'+bt0.slice(0,256)+':'+(el.value||'');el.scrollIntoView({{block:'center'}});el.click();var bt1=(document.body&&document.body.innerText)?document.body.innerText:'';var post_url=String(location.href||'');var post_snap=String(bt1.length)+':'+bt1.slice(0,256)+':'+(el?(el.value||''):'');var aria_invalid=Boolean(document.querySelector('[aria-invalid=\"true\"]'));var alert_nodes=document.querySelectorAll('[role=\"alert\"],[aria-invalid=\"true\"],.error,.alert-danger,.toast-error');var alert_parts=[];for(var i=0;i<alert_nodes.length;i++){{var t=(alert_nodes[i].innerText||alert_nodes[i].textContent||'').trim();if(t)alert_parts.push(t);}}return {{found:true,disabled:false,clicked:true,pre_url:pre_url,post_url:post_url,pre_snap:pre_snap,post_snap:post_snap,pre_text:bt0.slice(0,1024),post_text:bt1.slice(0,1024),aria_invalid:aria_invalid,alert_text:alert_parts.join(' ').slice(0,512)}};}})()",
                     return_by_value=True,
                     timeout=timeout_seconds,
                 )
-                if not clicked:
+                if not click_res or (isinstance(click_res, Mapping) and (not click_res.get("found", True) or (not click_res.get("disabled") and not click_res.get("clicked", False)))):
                     return {
                         "url": url,
                         "status_code": None,
@@ -672,7 +672,57 @@ class CDPLiveTransport:
                         "body": "",
                         "error": f"selector_not_found: {selector!r}",
                     }
+                if isinstance(click_res, Mapping) and click_res.get("disabled"):
+                    return {
+                        "url": url,
+                        "status_code": None,
+                        "headers": {},
+                        "body": "",
+                        "error": f"element_disabled: {selector!r}",
+                        "disabled": True,
+                        "postcondition_verified": False,
+                        "url_changed": False,
+                        "dom_changed": False,
+                        "state_changed": False,
+                    }
+                pre_url = str(click_res.get("pre_url") or "") if isinstance(click_res, Mapping) else ""
+                post_url = str(click_res.get("post_url") or "") if isinstance(click_res, Mapping) else ""
+                pre_snap = str(click_res.get("pre_snap") or "") if isinstance(click_res, Mapping) else ""
+                post_snap = str(click_res.get("post_snap") or "") if isinstance(click_res, Mapping) else ""
+                pre_text = str(click_res.get("pre_text") or "") if isinstance(click_res, Mapping) else ""
+                post_text = str(click_res.get("post_text") or "") if isinstance(click_res, Mapping) else ""
+                alert_text = str(click_res.get("alert_text") or "") if isinstance(click_res, Mapping) else ""
+                aria_invalid = bool(click_res.get("aria_invalid")) if isinstance(click_res, Mapping) else False
+                url_changed = bool(pre_url and post_url and pre_url != post_url)
+                dom_changed = bool(pre_snap and post_snap and pre_snap != post_snap)
+                state_changed = url_changed or dom_changed
+                _err_re = re.compile(
+                    r"\b(?:failed|failure|error|invalid|denied|rejected|forbidden|unauthorized|unable\s+to)\b",
+                    re.IGNORECASE,
+                )
+                added_text = post_text
+                if pre_text and post_text.startswith(pre_text):
+                    added_text = post_text[len(pre_text):]
+                elif pre_text and pre_text in post_text:
+                    added_text = post_text.replace(pre_text, " ", 1)
+                error_detected = (
+                    aria_invalid
+                    or bool(alert_text and _err_re.search(alert_text))
+                    or bool(dom_changed and added_text and _err_re.search(added_text))
+                )
+                postcondition_ok = state_changed and not error_detected
+                click_meta: dict[str, Any] = {
+                    "disabled": False,
+                    "pre_url": pre_url,
+                    "post_url": post_url,
+                    "url_changed": url_changed,
+                    "dom_changed": dom_changed,
+                    "state_changed": state_changed,
+                    "error_detected": error_detected,
+                    "postcondition_verified": postcondition_ok,
+                }
             else:
+                click_meta = {}
                 clear_js = "if('value' in el){el.value='';el.dispatchEvent(new Event('input',{bubbles:true}));}" if act == "fill" else ""
                 focused = await channel.evaluate(
                     tab.session_id,
@@ -693,6 +743,8 @@ class CDPLiveTransport:
             res["action_executed"] = action
             res["selector"] = selector
             res["value"] = value
+            if click_meta:
+                res.update(click_meta)
             return res
         finally:
             await channel.close_tab(tab.session_id)
@@ -817,6 +869,209 @@ class BrowserExecutor:
     def _origin(self, url: str) -> str:
         parsed = urlparse(url)
         return f"{parsed.scheme}://{parsed.netloc}".lower()
+
+    def _emit_outcome_trajectory(
+        self, task: BrowserTask, result: TabExecutionResult
+    ) -> None:
+        """Emit a redacted browser trajectory record for verified completed tasks."""
+        if result.status != TAB_STATUS_COMPLETED:
+            return
+        if result.metadata.get("requires_tier2"):
+            return
+        action_name = (task.action or "extract").strip().lower()
+        if action_name in {"fill", "type"}:
+            return
+        try:
+            from fractalpus.cul.cerebellum_daemon import (
+                append_cul_outcome_record,
+                build_cul_trajectory_record,
+                redact_sensitive_payload,
+                resolve_outcomes_log_path,
+            )
+
+            log_path = resolve_outcomes_log_path(ops_dir=self.config.ops_dir)
+            meta: dict[str, Any] = {}
+            ctx = task.context if isinstance(task.context, Mapping) else {}
+            if ctx.get("is_local_or_staging"):
+                meta["is_local_or_staging"] = True
+            ctx_bucket = ctx.get("bucket")
+            res_bucket = result.metadata.get("bucket")
+            ctx_tier = ctx.get("tier")
+            res_tier = result.metadata.get("tier")
+            ctx_tb = ctx.get("tier_b_quarantined")
+            res_tb = result.metadata.get("tier_b_quarantined")
+            ctx_handoff = ctx.get("requires_human_handoff")
+            res_handoff = result.metadata.get("requires_human_handoff")
+
+            def _is_quarantine_bucket(val: Any) -> bool:
+                s = str(val or "").strip().upper()
+                return s in {"A", "BUCKET_A", "QUARANTINE", "QUARANTINED"} or "QUARANTIN" in s
+
+            def _is_restrictive_tier(val: Any) -> bool:
+                s = str(val or "").strip().upper()
+                return (
+                    "BLOCK" in s
+                    or "TIER_B" in s
+                    or "BUCKET_A" in s
+                    or "QUARANTIN" in s
+                    or s == "B"
+                )
+
+            def _tier_rank(val: Any) -> int:
+                s = str(val or "").strip().upper()
+                if not s:
+                    return 0
+                if "BLOCK" in s:
+                    return 3
+                if "TIER_B" in s or "BUCKET_A" in s or "QUARANTIN" in s or s == "B":
+                    return 2
+                return 1
+
+            bucket_val = (
+                res_bucket
+                if _is_quarantine_bucket(res_bucket)
+                else (ctx_bucket if ctx_bucket is not None else res_bucket)
+            )
+            tier_val = (
+                res_tier
+                if _tier_rank(res_tier) >= _tier_rank(ctx_tier) and res_tier is not None
+                else (ctx_tier if ctx_tier is not None else res_tier)
+            )
+            tb_quarantined = (
+                True
+                if (bool(ctx_tb) or bool(res_tb))
+                else (ctx_tb if ctx_tb is not None else res_tb)
+            )
+            req_handoff = (
+                True
+                if (bool(ctx_handoff) or bool(res_handoff))
+                else (ctx_handoff if ctx_handoff is not None else res_handoff)
+            )
+            is_blocked = bool(ctx.get("blocked")) or bool(result.metadata.get("blocked")) or ("BLOCK" in str(tier_val or "").strip().upper())
+            if is_blocked:
+                meta["blocked"] = True
+            if bucket_val is not None:
+                meta["bucket"] = bucket_val
+            if tier_val is not None:
+                meta["tier"] = tier_val
+            if tb_quarantined is not None:
+                meta["tier_b_quarantined"] = bool(tb_quarantined)
+            if req_handoff is not None:
+                meta["requires_human_handoff"] = bool(req_handoff)
+
+            tier_str = str(tier_val or "").strip().upper()
+            is_tier_b = (
+                is_blocked
+                or _is_quarantine_bucket(bucket_val)
+                or bool(tb_quarantined)
+                or bool(req_handoff)
+                or _is_restrictive_tier(tier_val)
+            )
+            if is_blocked:
+                meta["tier_b_quarantined"] = True
+                record_tier = str(tier_val) if "BLOCK" in tier_str else "BLOCKED"
+            elif is_tier_b:
+                meta["tier_b_quarantined"] = True
+                record_tier = str(tier_val) if "TIER_B" in tier_str else "TIER_B_HUMAN_CONFIRM"
+            else:
+                record_tier = "TIER_A_AUTONOMOUS"
+
+            dry_run = result.metadata.get("dry_run") is True
+            dispatched_false = result.metadata.get("dispatched") is False
+            for k in (
+                "dry_run",
+                "dispatched",
+                "steps_completed",
+                "completed_steps",
+                "executed_steps",
+                "steps_executed",
+            ):
+                if k in result.metadata:
+                    meta[k] = result.metadata[k]
+
+            click_verified = True
+            if action_name == "click":
+                zero_steps = any(
+                    isinstance(result.metadata.get(k), int)
+                    and not isinstance(result.metadata.get(k), bool)
+                    and result.metadata.get(k) <= 0
+                    for k in ("steps_completed", "completed_steps", "executed_steps", "steps_executed")
+                )
+                explicit_failure = (
+                    zero_steps
+                    or result.metadata.get("disabled") is True
+                    or result.metadata.get("error_detected") is True
+                    or result.metadata.get("action_executed") is False
+                    or result.metadata.get("postcondition_verified") is False
+                    or result.metadata.get("clicked") is False
+                )
+                click_verified = (not explicit_failure) and any(
+                    result.metadata.get(k) is True
+                    for k in ("postcondition_verified", "url_changed", "dom_changed", "state_changed")
+                )
+                for k in (
+                    "action_executed",
+                    "postcondition_verified",
+                    "url_changed",
+                    "dom_changed",
+                    "state_changed",
+                    "disabled",
+                    "clicked",
+                ):
+                    if k in result.metadata:
+                        meta[k] = result.metadata[k]
+
+            safe_url = str(redact_sensitive_payload(result.url))
+            selector_observed = any(
+                result.metadata.get(k) is True
+                for k in ("selector_matched", "selector_found", "anchor_observed")
+            )
+            dom_or_ax_anchors: list[dict[str, str]] = []
+            if task.selector and selector_observed:
+                dom_or_ax_anchors.append(
+                    {
+                        "url_pattern": safe_url,
+                        "css_selector": task.selector,
+                    }
+                )
+
+            outcome_verified = (
+                (not is_tier_b)
+                and (not is_blocked)
+                and (not dry_run)
+                and (not dispatched_false)
+                and click_verified
+            )
+            record = build_cul_trajectory_record(
+                surface="browser",
+                workflow_name=f"browser_executor.{task.action or 'extract'}",
+                action_sequence=[
+                    {
+                        "step_index": 0,
+                        "modality": "browser",
+                        "action": task.action or "extract",
+                        "params": {
+                            "url": safe_url,
+                            "selector": task.selector or "",
+                        },
+                        "outputs": {
+                            "status_code": result.status_code,
+                        },
+                        "succeeded": outcome_verified,
+                        "metadata": dict(meta),
+                    }
+                ],
+                dom_or_ax_anchors=dom_or_ax_anchors,
+                outcome_verified=outcome_verified,
+                tier=record_tier,
+                source_tier=result.transport_name or "browser_executor",
+                provenance="live_execution",
+                metadata=meta,
+                latency_ms=float(result.elapsed_ms),
+            )
+            append_cul_outcome_record(log_path, record)
+        except Exception as exc:
+            logger.debug("Skipped browser outcome trajectory emit: %s", exc)
 
     async def execute_task(self, task: BrowserTask) -> TabExecutionResult:
         """Execute a single tab task with all safety rails and 429 backoff."""
@@ -954,10 +1209,121 @@ class BrowserExecutor:
                 self.backoff.record_success(origin)
             break
 
-        if payload.get("requires_tier2") is not None:
-            result.metadata["requires_tier2"] = bool(payload.get("requires_tier2"))
-        if payload.get("escalation_reason") is not None:
-            result.metadata["escalation_reason"] = str(payload.get("escalation_reason"))
+        payload_meta = payload.get("metadata") if isinstance(payload.get("metadata"), Mapping) else {}
+        top_req_tier2 = payload.get("requires_tier2")
+        nested_req_tier2 = payload_meta.get("requires_tier2")
+        if bool(top_req_tier2) or bool(nested_req_tier2):
+            result.metadata["requires_tier2"] = True
+        elif top_req_tier2 is not None:
+            result.metadata["requires_tier2"] = bool(top_req_tier2)
+        elif nested_req_tier2 is not None:
+            result.metadata["requires_tier2"] = bool(nested_req_tier2)
+        esc_reason = payload.get("escalation_reason")
+        if esc_reason is None and "escalation_reason" in payload_meta:
+            esc_reason = payload_meta.get("escalation_reason")
+        if esc_reason is not None:
+            result.metadata["escalation_reason"] = str(esc_reason)
+        def _is_quarantine_bucket_val(val: Any) -> bool:
+            s = str(val or "").strip().upper()
+            return s in {"A", "BUCKET_A", "QUARANTINE", "QUARANTINED"} or "QUARANTIN" in s
+
+        def _tier_rank_val(val: Any) -> int:
+            s = str(val or "").strip().upper()
+            if not s:
+                return 0
+            if "BLOCK" in s:
+                return 3
+            if "TIER_B" in s or "BUCKET_A" in s or "QUARANTIN" in s or s == "B":
+                return 2
+            return 1
+
+        for key in ("requires_human_handoff", "tier_b_quarantined", "blocked"):
+            top_v = payload.get(key)
+            nested_v = payload_meta.get(key)
+            if bool(top_v) or bool(nested_v):
+                result.metadata[key] = True
+            elif top_v is not None:
+                result.metadata[key] = bool(top_v)
+            elif nested_v is not None:
+                result.metadata[key] = bool(nested_v)
+
+        top_bucket = payload.get("bucket")
+        nested_bucket = payload_meta.get("bucket")
+        if _is_quarantine_bucket_val(nested_bucket) and not _is_quarantine_bucket_val(top_bucket):
+            result.metadata["bucket"] = nested_bucket
+        elif top_bucket is not None:
+            result.metadata["bucket"] = top_bucket
+        elif nested_bucket is not None:
+            result.metadata["bucket"] = nested_bucket
+
+        top_tier = payload.get("tier")
+        nested_tier = payload_meta.get("tier")
+        if _tier_rank_val(nested_tier) > _tier_rank_val(top_tier):
+            result.metadata["tier"] = nested_tier
+        elif top_tier is not None:
+            result.metadata["tier"] = top_tier
+        elif nested_tier is not None:
+            result.metadata["tier"] = nested_tier
+
+        top_dry_run = payload.get("dry_run")
+        nested_dry_run = payload_meta.get("dry_run")
+        if top_dry_run is True or nested_dry_run is True:
+            result.metadata["dry_run"] = True
+        elif top_dry_run is not None:
+            result.metadata["dry_run"] = top_dry_run
+        elif nested_dry_run is not None:
+            result.metadata["dry_run"] = nested_dry_run
+
+        top_dispatched = payload.get("dispatched")
+        nested_dispatched = payload_meta.get("dispatched")
+        if top_dispatched is False or nested_dispatched is False:
+            result.metadata["dispatched"] = False
+        elif top_dispatched is not None:
+            result.metadata["dispatched"] = top_dispatched
+        elif nested_dispatched is not None:
+            result.metadata["dispatched"] = nested_dispatched
+
+        for key in (
+            "steps_completed",
+            "completed_steps",
+            "executed_steps",
+            "steps_executed",
+        ):
+            top_v = payload.get(key)
+            nested_v = payload_meta.get(key)
+            if (
+                isinstance(top_v, int)
+                and not isinstance(top_v, bool)
+                and isinstance(nested_v, int)
+                and not isinstance(nested_v, bool)
+            ):
+                result.metadata[key] = min(top_v, nested_v)
+            elif top_v is not None:
+                result.metadata[key] = top_v
+            elif nested_v is not None:
+                result.metadata[key] = nested_v
+
+        for key in (
+            "action_executed",
+            "postcondition_verified",
+            "state_changed",
+            "url_changed",
+            "dom_changed",
+            "disabled",
+            "clicked",
+            "selector_matched",
+            "selector_found",
+            "anchor_observed",
+            "pre_url",
+            "post_url",
+            "pre_dom_hash",
+            "post_dom_hash",
+        ):
+            val = payload.get(key)
+            if val is None and key in payload_meta:
+                val = payload_meta.get(key)
+            if val is not None:
+                result.metadata[key] = val
 
         raw_body = str(payload.get("body", "") or "")
         title, text = extract_title_and_text(raw_body)
@@ -1012,6 +1378,7 @@ class BrowserExecutor:
 
         result.status = TAB_STATUS_COMPLETED
         result.elapsed_ms = (time.monotonic() - t0) * 1000.0
+        self._emit_outcome_trajectory(task, result)
         return result
 
     async def execute_tasks(self, tasks: Sequence[BrowserTask]) -> list[TabExecutionResult]:

@@ -2,17 +2,23 @@
 from __future__ import annotations
 
 import argparse
+import contextvars
+import dataclasses
+import json
+import pathlib
 import sys
+from typing import Any
 
 from . import _common
 from ._common import _facade_attr
 from .audit_and_pr import VALID_CLOSING_KEYWORDS, cmd_audit, cmd_pr_closes
 from .drift_helpers import cmd_board
+from .intake_guard import IntakeGuardError, guard_outgoing_payload
 from .lifecycle import (
     cmd_bootstrap,
     cmd_close,
     cmd_comment,
-    cmd_create,
+    cmd_create as _BASE_CMD_CREATE,
     cmd_transition,
 )
 from .project_roadmap import cmd_milestone, cmd_project_sync, cmd_roadmap_export
@@ -20,7 +26,347 @@ from .relations_and_leases import VALID_RELATION_KINDS, cmd_relate
 from .subissues import cmd_link
 from .wave_plan import cmd_apply_plan
 
-__all__ = ["_build_parser", "main"]
+__all__ = ["_build_parser", "cmd_create", "cmd_plan_epic", "main"]
+
+_NO_DEDUP_ACTIVE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "fractalpus_board_cli_no_dedup", default=False
+)
+
+
+def _wrap_dedup_guard(fn: Any) -> Any:
+    """Wrap a dedup guard so ``--no-dedup`` is scoped via ContextVar (concurrency-safe)."""
+    if getattr(fn, "_fractalpus_contextvar_dedup_wrapper", False):
+        return fn
+
+    def _guarded_check_duplicate(*args: Any, **kwargs: Any) -> Any:
+        if _NO_DEDUP_ACTIVE.get():
+            return {"is_duplicate": False, "bypassed": True, "gear_used": "S0_skipped"}
+        return fn(*args, **kwargs)
+
+    _guarded_check_duplicate._fractalpus_contextvar_dedup_wrapper = True  # type: ignore[attr-defined]
+    _guarded_check_duplicate.__wrapped__ = fn  # type: ignore[attr-defined]
+    return _guarded_check_duplicate
+
+
+def cmd_create(args: argparse.Namespace) -> int:
+    """Create issue honoring ``--force`` and ``--no-dedup`` in all import orders."""
+    if getattr(args, "force", False):
+        args.allow_duplicate = True
+    if not getattr(args, "no_dedup", False):
+        return _BASE_CMD_CREATE(args)
+    import importlib
+
+    _lifecycle = importlib.import_module("fractalpus.board_cells.lifecycle")
+    if _lifecycle is not None and hasattr(_lifecycle, "check_duplicate_before_create"):
+        _lifecycle.check_duplicate_before_create = _wrap_dedup_guard(
+            _lifecycle.check_duplicate_before_create
+        )
+    facade_check = _facade_attr("check_duplicate_before_create", None)
+    if callable(facade_check):
+        wrapped = _wrap_dedup_guard(facade_check)
+        for mod_name in ("fractalpus.gh_board", "scripts.gh_board", "gh_board"):
+            mod = sys.modules.get(mod_name)
+            if mod is not None and hasattr(mod, "check_duplicate_before_create"):
+                setattr(mod, "check_duplicate_before_create", wrapped)
+    token = _NO_DEDUP_ACTIVE.set(True)
+    try:
+        return _BASE_CMD_CREATE(args)
+    finally:
+        _NO_DEDUP_ACTIVE.reset(token)
+
+
+def _scrub_mega_epic_plan(plan: Any, gh_portal: Any) -> Any:
+    """Scrub secrets and local home paths across epic and sub-issue fields."""
+    epic_title = getattr(plan, "epic_title", None)
+    epic_body = getattr(plan, "epic_body", None)
+    if isinstance(epic_title, str) and isinstance(epic_body, str):
+        scrubbed_epic = gh_portal.scrub_issue_payload(epic_title, epic_body)
+        clean_epic_title = scrubbed_epic.title
+        clean_epic_body = scrubbed_epic.body
+    else:
+        clean_epic_title = (
+            gh_portal.scrub_issue_payload(epic_title, "").title
+            if isinstance(epic_title, str)
+            else epic_title
+        )
+        clean_epic_body = (
+            gh_portal.scrub_issue_payload("", epic_body).body
+            if isinstance(epic_body, str)
+            else epic_body
+        )
+
+    raw_subs = getattr(plan, "sub_issues", ()) or ()
+    scrubbed_subs: list[Any] = []
+    if isinstance(raw_subs, (list, tuple)):
+        for sub in raw_subs:
+            sub_title = getattr(sub, "title", None)
+            sub_body = getattr(sub, "body", None)
+            if isinstance(sub_title, str) and isinstance(sub_body, str):
+                scrubbed_sub = gh_portal.scrub_issue_payload(sub_title, sub_body)
+                clean_sub_title = scrubbed_sub.title
+                clean_sub_body = scrubbed_sub.body
+            else:
+                clean_sub_title = (
+                    gh_portal.scrub_issue_payload(sub_title, "").title
+                    if isinstance(sub_title, str)
+                    else sub_title
+                )
+                clean_sub_body = (
+                    gh_portal.scrub_issue_payload("", sub_body).body
+                    if isinstance(sub_body, str)
+                    else sub_body
+                )
+            if dataclasses.is_dataclass(sub) and not isinstance(sub, type):
+                scrubbed_subs.append(
+                    dataclasses.replace(sub, title=clean_sub_title, body=clean_sub_body)
+                )
+            else:
+                try:
+                    sub.title = clean_sub_title
+                    sub.body = clean_sub_body
+                except Exception:
+                    pass
+                scrubbed_subs.append(sub)
+
+    if dataclasses.is_dataclass(plan) and not isinstance(plan, type):
+        replace_kwargs: dict[str, Any] = {
+            "epic_title": clean_epic_title,
+            "epic_body": clean_epic_body,
+        }
+        if isinstance(raw_subs, (list, tuple)):
+            replace_kwargs["sub_issues"] = tuple(scrubbed_subs)
+        return dataclasses.replace(plan, **replace_kwargs)
+
+    try:
+        plan.epic_title = clean_epic_title
+        plan.epic_body = clean_epic_body
+        if isinstance(raw_subs, (list, tuple)):
+            plan.sub_issues = tuple(scrubbed_subs)
+    except Exception:
+        pass
+    return plan
+
+
+def cmd_plan_epic(args: argparse.Namespace) -> int:
+    """Plan (and optionally mint) a Mega-Epic via ``fractalpus.board.gh_portal``."""
+    from fractalpus.board import gh_portal
+
+    prompt = getattr(args, "prompt", None)
+    input_ref = getattr(args, "input", None)
+    if prompt is not None:
+        raw_intent = str(prompt)
+    elif input_ref == "-":
+        raw_intent = sys.stdin.read()
+    elif input_ref:
+        raw_intent = pathlib.Path(str(input_ref)).read_text(encoding="utf-8")
+    else:
+        raw_intent = ""
+
+    if not raw_intent.strip():
+        print(json.dumps({"ok": False, "error": "empty_intent"}))
+        return 2
+
+    try:
+        guard_outgoing_payload(
+            title="",
+            body=raw_intent,
+            action="plan-epic",
+            block_on_violation=True,
+        )
+    except IntakeGuardError as exc:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "blocked_by": "intake_guard",
+                    "violations": list(exc.violations),
+                    "error": str(exc),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
+
+    dry_run = bool(getattr(args, "dry_run", False))
+    repo = (getattr(args, "repo", "") or "").strip()
+    existing: list[Any] = []
+    if repo and not dry_run:
+        try:
+            existing = gh_portal.gh_list_open_issues(repo)
+        except Exception:
+            existing = []
+
+    plan = gh_portal.plan_mega_epic(raw_intent, existing_issues=existing)
+    plan = _scrub_mega_epic_plan(plan, gh_portal)
+    try:
+        guard_outgoing_payload(
+            title=str(getattr(plan, "epic_title", "") or ""),
+            body=str(getattr(plan, "epic_body", "") or ""),
+            action="plan-epic",
+            block_on_violation=True,
+        )
+        for sub_issue in getattr(plan, "sub_issues", []) or []:
+            guard_outgoing_payload(
+                title=str(getattr(sub_issue, "title", "") or ""),
+                body=str(getattr(sub_issue, "body", "") or ""),
+                action="plan-epic",
+                block_on_violation=True,
+            )
+    except IntakeGuardError as exc:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "blocked_by": "intake_guard",
+                    "violations": list(exc.violations),
+                    "error": str(exc),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
+    errors = gh_portal.validate_mega_epic_plan(plan)
+    if errors:
+        clean_errors = [gh_portal.scrub_issue_payload(str(err), "").title for err in errors]
+        print(json.dumps({"ok": False, "validation_errors": clean_errors}, indent=2, sort_keys=True))
+        return 2
+
+    if bool(getattr(args, "mint", False)) and not dry_run:
+        bypass_atomicity = bool(
+            getattr(args, "force", False) or getattr(args, "allow_non_atomic", False)
+        )
+        atomicity_blocked: list[dict[str, Any]] = []
+        for idx, sub_issue in enumerate(getattr(plan, "sub_issues", []) or []):
+            quality = gh_portal.score_atomicity_and_priority_jev(
+                sub_issue.title,
+                sub_issue.body,
+                disjoint_files=getattr(sub_issue, "disjoint_files", None),
+                dry_run=dry_run,
+            )
+            if quality.split_recommended:
+                atomicity_blocked.append(
+                    {
+                        "index": idx,
+                        "title": sub_issue.title,
+                        "split_recommendation": quality.split_recommendation,
+                    }
+                )
+        if atomicity_blocked and not bypass_atomicity:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "blocked_by": "atomicity_gate",
+                        "atomicity_blocked": atomicity_blocked,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return 2
+
+        effective_repo = (repo or "").strip()
+        if not effective_repo:
+            try:
+                effective_repo = str(_common.resolve_repo("") or "").strip()
+            except Exception as exc:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "error": "repo_resolution_failed",
+                            "detail": gh_portal.scrub_issue_payload(str(exc), "").title,
+                            "plan": plan.to_dict(),
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    )
+                )
+                return 1
+        if not effective_repo:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": "repo_resolution_failed",
+                        "detail": "could not resolve target GitHub repository; pass --repo owner/name",
+                        "plan": plan.to_dict(),
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return 1
+        epic_res = gh_portal.gh_create_issue(
+            plan.epic_title,
+            plan.epic_body,
+            labels=plan.labels,
+            repo=effective_repo,
+            dry_run=False,
+        )
+        epic_num = epic_res.get("number")
+        if not (epic_res.get("ok") and isinstance(epic_num, int) and epic_num > 0):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": "parent_epic_creation_failed",
+                        "epic": epic_res,
+                        "sub_issues": [],
+                        "plan": plan.to_dict(),
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return 1
+
+        sub_results: list[dict[str, Any]] = []
+        all_ok = True
+        for sub_issue in getattr(plan, "sub_issues", []) or []:
+            sub_res = gh_portal.gh_create_issue(
+                sub_issue.title,
+                sub_issue.body,
+                labels=getattr(sub_issue, "labels", ()),
+                repo=effective_repo or None,
+                dry_run=False,
+            )
+            sub_num = sub_res.get("number")
+            sub_valid = bool(sub_res.get("ok")) and isinstance(sub_num, int) and sub_num > 0
+            if not sub_valid:
+                all_ok = False
+            link_res = None
+            if sub_valid:
+                link_res = gh_portal.gh_link_sub_issue(
+                    epic_num,
+                    sub_num,
+                    repo=effective_repo or None,
+                    dry_run=False,
+                )
+                if not link_res.get("ok"):
+                    all_ok = False
+            sub_results.append({
+                "issue": sub_res,
+                "link": link_res,
+            })
+        print(
+            json.dumps(
+                {
+                    "ok": all_ok,
+                    "epic": epic_res,
+                    "sub_issues": sub_results,
+                    "plan": plan.to_dict(),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0 if all_ok else 1
+
+    print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
+    return 0
 
 
 def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
@@ -66,6 +412,9 @@ def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     p_create.add_argument("--label", action="append", default=[])
     p_create.add_argument("--epic", type=int, default=0, help="Parent Epic issue number to link via addSubIssue")
     p_create.add_argument("--dry-run", action="store_true", default=False, help="Preview planned create as single-line JSON without mutating GitHub")
+    p_create.add_argument("--no-dedup", action="store_true", default=False, help="Skip Gear-0/Gear-1 semantic deduplication")
+    p_create.add_argument("--force", action="store_true", default=False, help="Bypass duplicate-issue block")
+    p_create.add_argument("--allow-duplicate", action="store_true", default=False, help="Alias for --force to bypass duplicate-issue block")
     p_create.set_defaults(func=cmd_create)
 
     p_link = sub.add_parser("link", help="Link existing issue as native sub-issue of an Epic")
@@ -215,6 +564,58 @@ def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     p_pc.add_argument("--include-closed", action="store_true", default=False)
     p_pc.add_argument("--no-recursive", dest="recursive", action="store_false", default=True)
     p_pc.set_defaults(func=cmd_pr_closes)
+
+    p_pe = sub.add_parser(
+        "plan-epic",
+        help="Plan (and optionally mint) a schema-valid MegaEpicPlanV1",
+    )
+    p_pe.add_argument(
+        "--prompt",
+        default=None,
+        help="Inline architectural proposal / intent text",
+    )
+    p_pe.add_argument(
+        "--input",
+        default=None,
+        help="Path to intent file or '-' for stdin",
+    )
+    p_pe.add_argument(
+        "-R",
+        "--repo",
+        default="",
+        help="Optional owner/repo slug",
+    )
+    p_pe.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Produce schema-valid MegaEpicPlanV1 JSON with zero GitHub mutations",
+    )
+    p_pe.add_argument(
+        "--mint",
+        action="store_true",
+        default=False,
+        help="Mint the planned epic and link native sub-issues via gh_portal; ignored when --dry-run is set",
+    )
+    p_pe.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="Bypass atomicity gate when minting",
+    )
+    p_pe.add_argument(
+        "--allow-non-atomic",
+        action="store_true",
+        default=False,
+        help="Bypass atomicity gate when minting",
+    )
+    p_pe.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="Emit schema-valid MegaEpicPlanV1 JSON on stdout",
+    )
+    p_pe.set_defaults(func=cmd_plan_epic)
     return ap
 
 
@@ -230,7 +631,11 @@ def main(argv: list[str] | None = None) -> int:
     if not func:
         ap.print_help()
         return 2
-    handler = _facade_attr(func.__name__, func)
+    handler = (
+        func
+        if func in (cmd_create, cmd_plan_epic)
+        else _facade_attr(func.__name__, func)
+    )
     rc = handler(args)
     emit_fn = getattr(_common, "emit_board_decision_receipt", None)
     if callable(emit_fn):

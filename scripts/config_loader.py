@@ -86,6 +86,17 @@ MODEL_SLUG_ORCHESTRATOR_NEON: str = "Orchestrator (Neon)"
 MODEL_SLUG_GEMINI_4_CARBON_HIGH: str = "gemini-4-carbon-high"
 MODEL_SLUG_GEMINI_4_NEON_XHIGH: str = "gemini-4-neon-xhigh"
 
+CANONICAL_UNIVERSAL_BANNED_SUBSTRINGS: tuple[str, ...] = (
+    "flash_lite",
+    "flash-lite",
+    "claude",
+    "anthropic",
+    "opus",
+    "sonnet",
+    "haiku",
+    "hydrogen",
+)
+
 # Empirically verified against ConversationService/CreateConversation:
 # Antigravity selector display names ("Orchestrator (Carbon)", "Orchestrator (Neon)")
 # and CLI aliases resolve to the exact wire slugs accepted by CreateConversation.
@@ -1088,6 +1099,35 @@ def _apply_env_overrides(cfg: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _enforce_overlay_invariants(
+    base: dict[str, Any],
+    merged: dict[str, Any],
+    *,
+    is_preset_or_explicit: bool,
+) -> dict[str, Any]:
+    """Protect canonical dict sections and universal bans on preset/explicit overlays."""
+    if not is_preset_or_explicit:
+        return merged
+    out = copy.deepcopy(merged)
+    for k, v in base.items():
+        if isinstance(v, dict) and (k not in out or not isinstance(out.get(k), dict)):
+            out[k] = copy.deepcopy(v)
+    base_bm = _normalize_banned_models(base.get("banned_models"))
+    merged_bm = _normalize_banned_models(out.get("banned_models"))
+    floor_univ = _union_str_list(
+        CANONICAL_UNIVERSAL_BANNED_SUBSTRINGS,
+        base_bm.get("universal_substrings"),
+        "banned_models.universal_substrings",
+    )
+    merged_bm["universal_substrings"] = _union_str_list(
+        floor_univ,
+        merged_bm.get("universal_substrings"),
+        "banned_models.universal_substrings",
+    )
+    out["banned_models"] = merged_bm
+    return out
+
+
 def load_config(
     cwd: str | Path | None = None,
     *,
@@ -1133,7 +1173,14 @@ def load_config(
                     rcfg_norm.pop("model_lock", None)
                     if model_lock_active:
                         rcfg_norm = _strip_locked_model_overrides(rcfg_norm)
-                    cfg = _deep_merge(cfg, rcfg_norm)
+                    base_cfg = cfg
+                    cfg = _deep_merge(base_cfg, rcfg_norm)
+                    if "preset_name" in rcfg_norm:
+                        cfg = _enforce_overlay_invariants(
+                            base_cfg,
+                            cfg,
+                            is_preset_or_explicit=True,
+                        )
 
     # 5. Explicit override JSON ($FRACTALPUS_CONFIG or arg)
     exp = Path(explicit_config_path) if explicit_config_path else (
@@ -1142,10 +1189,33 @@ def load_config(
     if exp is not None:
         ecfg = _read_json_dict(exp)
         if ecfg:
-            cfg = _deep_merge(cfg, _normalize_legacy_keys(ecfg))
+            base_cfg = cfg
+            cfg = _deep_merge(base_cfg, _normalize_legacy_keys(ecfg))
+            cfg = _enforce_overlay_invariants(
+                base_cfg,
+                cfg,
+                is_preset_or_explicit=True,
+            )
 
     # 6. Env var overrides
     return _apply_env_overrides(cfg)
+
+
+def load_preset(
+    preset_path: str | Path,
+    *,
+    cwd: str | Path | None = None,
+    plugin_root: Path | None = None,
+) -> dict[str, Any]:
+    """Load and merge a preset overlay JSON file onto the effective config."""
+    p = Path(preset_path)
+    if not p.is_file():
+        raise ConfigError(f"Preset file not found: '{p}'")
+    return load_config(
+        cwd=cwd,
+        plugin_root=plugin_root,
+        explicit_config_path=p,
+    )
 
 
 def resolve_model_alias(model: str, cfg: dict[str, Any]) -> str:

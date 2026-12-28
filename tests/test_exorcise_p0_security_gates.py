@@ -232,6 +232,7 @@ def test_plan_contract_gate_corrupt_shift_card_fails_closed_to_multi_lane(
     payload = {
         "cwd": str(ws),
         "conversationId": cid,
+        "enforce_plan_contract_gate": True,
         "toolName": "edit_file",
         "toolInput": {"Path": str(ws / "src" / "only_one.py")},
     }
@@ -463,6 +464,7 @@ def test_plan_contract_gate_linked_worktree_normalizes_and_external_fails_closed
         {
             "cwd": str(ws_root),
             "conversationId": "55555555-5555-5555-5555-555555555555",
+            "enforce_plan_contract_gate": True,
             "wave_kind": "multi_lane",
             "work_id": "w1e-linked-wt",
             "repo": "josh-p-dev/Fractalpus",
@@ -477,6 +479,7 @@ def test_plan_contract_gate_linked_worktree_normalizes_and_external_fails_closed
         {
             "cwd": str(ws_root),
             "conversationId": "66666666-6666-6666-6666-666666666666",
+            "enforce_plan_contract_gate": True,
             "wave_kind": "multi_lane",
             "work_id": "w1e-linked-wt",
             "repo": "josh-p-dev/Fractalpus",

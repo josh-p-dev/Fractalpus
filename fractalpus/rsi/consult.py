@@ -885,6 +885,34 @@ def _collect_scars(
     return "\n".join(lines) if len(lines) > 1 else ""
 
 
+def _is_ephemeral_jit_smartscript(sid: str, entry: dict[str, Any] | None = None) -> bool:
+    """Return True for unpromoted auto-compiled JIT SmartScripts."""
+    if isinstance(entry, dict):
+        if entry.get("promoted") is True:
+            return False
+        tier = str(entry.get("tier") or "").strip().lower()
+        if tier in {"graduated", "promoted", "curated", "canonical"}:
+            return False
+        status = str(entry.get("status") or "").strip().lower()
+        if status in {"promoted", "graduated"}:
+            return False
+
+    sid_lower = sid.strip().lower()
+    if sid_lower.startswith("jit-") or "-jit-" in sid_lower:
+        return True
+
+    if isinstance(entry, dict):
+        for field in ("origin", "source", "kind", "provenance"):
+            val = str(entry.get(field) or "").strip().lower()
+            if val and ("autonomic_jit" in val or "jit_distill" in val or val in {"jit", "autonomic-jit"}):
+                return True
+        workflow_name = str(entry.get("workflow_name") or "").strip().lower()
+        if workflow_name.startswith("autonomic jit "):
+            return True
+
+    return False
+
+
 def _collect_smartscripts(
     ops_dir: Path,
     query_tokens: set[str],
@@ -951,6 +979,12 @@ def _collect_smartscripts(
     scored: list[tuple[int, str]] = []
     for key, entry in raw_items:
         if _is_unhealthy_script(entry):
+            continue
+
+        sid = str(
+            entry.get("skill_id") or entry.get("id") or entry.get("name") or key
+        ).strip()
+        if _is_ephemeral_jit_smartscript(sid, entry):
             continue
 
         name = str(

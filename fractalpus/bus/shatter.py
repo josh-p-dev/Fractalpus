@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack
-import fnmatch
 import glob
 from graphlib import CycleError, TopologicalSorter
 import json
@@ -20,6 +19,7 @@ from typing import Any, Mapping, Sequence
 import uuid
 
 from fractalpus.bus import BusCommandSpec
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
@@ -790,6 +790,7 @@ def _list_registered_worktrees(repo_root: Path) -> set[str]:
             capture_output=True,
             text=True,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except OSError:
         return set()
@@ -811,6 +812,7 @@ def _local_branch_exists(repo_root: Path, branch: str) -> bool:
             capture_output=True,
             text=True,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except OSError:
         return False

@@ -11,12 +11,14 @@ Composes:
 
 from __future__ import annotations
 
+import ast
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
+import os
 import re
 import subprocess
 import sys
@@ -24,9 +26,15 @@ import tempfile
 from typing import Any
 
 from fractalpus._paths import get_scripts_dir
-from fractalpus.intel.openrouter_client import OpenRouterClient, openrouter_pricing_info
+from fractalpus.comms.envelope import redact_secret_text
+from fractalpus.intel.openrouter_client import (
+    OpenRouterClient,
+    openrouter_pricing_info,
+    redact_egress_text,
+)
 from fractalpus.planner_council.contract import (
     PlanContractV1,
+    matches_any_glob,
     normalize_repo_path,
     requires_cross_family_redteam,
     seal_plan_contract,
@@ -52,6 +60,8 @@ _A1_CRAFT_LENS = (
     "non-empty runtime_callers list of caller paths, and concrete autonomic_trigger string). "
     "NEVER output placeholder values such as literal ellipsis, angle-bracket stubs, TBD, TODO, "
     "or empty strings; every field must contain real, concrete, repo-grounded details. "
+    "When owned_file_grounding is present, cite real symbols and line numbers from it rather than "
+    "inventing non-existent functions or paths. "
     "When a2_feedback is present, reconcile every objection from a_2 into a complete revised proposal. "
     "Refuse toy proxies and shelfware."
 )
@@ -73,7 +83,9 @@ _A2_CRAFT_LENS = (
     "verification (non-empty list of runnable verification command strings), "
     "consumer_wiring_proof (object with producer_paths list, runtime_callers list, and autonomic_trigger string). "
     "NEVER output placeholder values such as literal ellipsis, angle-bracket stubs, TBD, TODO, "
-    "or empty strings. Emit 'CONTESTED' if any P0 flaw remains unresolved."
+    "or empty strings. When owned_file_grounding is present, verify claims against its real symbols "
+    "and line numbers rather than inventing non-existent functions or paths. "
+    "Emit 'CONTESTED' if any P0 flaw remains unresolved."
 )
 
 _PLACEHOLDER_EXACT_TOKENS: frozenset[str] = frozenset(
@@ -94,8 +106,330 @@ _ELLIPSIS_ONLY_RE = re.compile(r"^(?:\.{2,}|…+)$")
 _ANGLE_PLACEHOLDER_RE = re.compile(r"^<[^<>]+>$")
 _EMBEDDED_ANGLE_PLACEHOLDER_RE = re.compile(r"<(?:[A-Za-z_][A-Za-z0-9_.\-/]*|\.{2,}|…)>")
 
+_BUILTIN_FORBIDDEN_SEGMENTS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".ops",
+        "founder_horcrux",
+        "__pycache__",
+        "node_modules",
+    }
+)
+_BUILTIN_FORBIDDEN_PATH_RE = re.compile(
+    r"(?:^|/)\.env(?:\.|$)|"
+    r"(?:keystore|credentials|secret|token|founder_horcrux|id_rsa|id_ed25519|id_ecdsa)|"
+    r"\.(?:pem|key|p12|pfx|jks|kdbx)$",
+    re.IGNORECASE,
+)
+_GLOB_MAGIC_CHARS = frozenset("*?[")
+
 LLMRunner = Callable[[str, str, str], Mapping[str, Any]]
 AstraRunner = Callable[[dict[str, Any]], Mapping[str, Any]]
+
+
+_CREDENTIAL_KEY_RE = re.compile(
+    r"(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|credential)",
+    re.IGNORECASE,
+)
+_STRUCTURED_SECRET_RE = re.compile(
+    r"""(?P<prefix>["'][A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|credential)[A-Za-z0-9_.-]*["']\s*[:=]\s*(?:\(\s*)?(?P<vq>\"\"\"|\'\'\'|"|'))(?:\\.|(?!(?P=vq)).)*(?P=vq)""",
+    re.IGNORECASE | re.DOTALL,
+)
+_PYTHON_CRED_ASSIGN_RE = re.compile(
+    r"""(?P<prefix>\b[A-Za-z0-9_]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|credential)[A-Za-z0-9_]*(?:\s*:\s*[^=\n]+?)?\s*=\s*(?:\(\s*)?(?P<vq>\"\"\"|\'\'\'|"|'))(?:\\.|(?!(?P=vq)).)*(?P=vq)""",
+    re.IGNORECASE | re.DOTALL,
+)
+_PYTHON_CRED_RHS_START_RE = re.compile(
+    r"""\b[A-Za-z0-9_]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|credential)[A-Za-z0-9_]*(?:\s*:\s*[^=\n]+?)?\s*=\s*""",
+    re.IGNORECASE,
+)
+_QUOTED_LITERAL_RE = re.compile(
+    r"""(?P<bp>[bBrRuUfF]{0,2})(?P<vq>\"\"\"|\'\'\'|"|')(?:\\.|(?!(?P=vq)).)*(?P=vq)""",
+    re.DOTALL,
+)
+
+
+def _redact_credential_rhs_expressions(text: str) -> str:
+    """Redact string/bytes literals inside RHS expressions of credential assignments/defaults."""
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    for m in _PYTHON_CRED_RHS_START_RE.finditer(text):
+        if m.start() < pos:
+            continue
+        out.append(text[pos : m.end()])
+        idx = m.end()
+        depth = 0
+        while idx < n:
+            ch = text[idx]
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif ch in ",;\n" and depth == 0:
+                break
+            elif ch in ("'", '"'):
+                q_match = _QUOTED_LITERAL_RE.match(text, idx)
+                if q_match:
+                    idx = q_match.end()
+                    continue
+            idx += 1
+        rhs = text[m.end() : idx]
+        redacted_rhs = _QUOTED_LITERAL_RE.sub(r"\g<bp>\g<vq><REDACTED>\g<vq>", rhs)
+        out.append(redacted_rhs)
+        pos = idx
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _redact_grounding_text(text: str) -> str:
+    """Apply multiline/structured, nested-RHS, egress, and envelope secret redactors."""
+    if not text:
+        return text
+    cleaned = _STRUCTURED_SECRET_RE.sub(r"\g<prefix><REDACTED>\g<vq>", text)
+    cleaned = _PYTHON_CRED_ASSIGN_RE.sub(r"\g<prefix><REDACTED>\g<vq>", cleaned)
+    cleaned = _redact_credential_rhs_expressions(cleaned)
+    cleaned = redact_egress_text(cleaned)
+    return redact_secret_text(cleaned, max_len=max(len(cleaned) + 64, 240))
+
+
+def _has_symlink_in_hierarchy(candidate: Path, root: Path) -> bool:
+    """Return True if candidate or any parent strictly below root is a symlink."""
+    cur = candidate
+    while True:
+        if cur.is_symlink():
+            return True
+        if cur == root:
+            return False
+        parent = cur.parent
+        if parent == cur:
+            return True
+        cur = parent
+
+
+def _load_forbidden_path_regexes(repo_root: Path) -> list[re.Pattern[str]] | None:
+    """Load configured safety_rails.forbidden_path_patterns; return None on error (fail-closed)."""
+    try:
+        from fractalpus import config_loader
+
+        patterns = config_loader.resolve_forbidden_patterns(cwd=repo_root)
+        if isinstance(patterns, list):
+            return patterns
+    except Exception:
+        return None
+    return None
+
+
+def _is_forbidden_grounding_path(
+    rel_posix: str,
+    extra_patterns: Sequence[re.Pattern[str]],
+) -> bool:
+    parts = [p.lower() for p in rel_posix.split("/") if p]
+    if any(part in _BUILTIN_FORBIDDEN_SEGMENTS for part in parts):
+        return True
+    if _BUILTIN_FORBIDDEN_PATH_RE.search(rel_posix):
+        return True
+    return any(pat.search(rel_posix) for pat in extra_patterns)
+
+
+def _format_func_signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+    try:
+        args_str = ast.unparse(node.args)
+    except Exception:
+        args_str = ", ".join(arg.arg for arg in node.args.args)
+    return f"{prefix} {node.name}({args_str}) (L{node.lineno})"
+
+
+def _extract_python_symbols(source: str) -> list[str]:
+    """Extract top-level classes, functions, and class methods with line numbers."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, RecursionError, ValueError, MemoryError):
+        return []
+    symbols: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            symbols.append(_redact_grounding_text(f"class {node.name} (L{node.lineno})"))
+            for child in node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    symbols.append(_redact_grounding_text(f"  {_format_func_signature(child)}"))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            symbols.append(_redact_grounding_text(_format_func_signature(node)))
+    return symbols
+
+
+def _is_git_repo(repo_root: Path) -> bool:
+    """Return True if repo_root is inside a git worktree."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--is-inside-work-tree"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
+    except OSError:
+        return False
+
+
+def _has_git_commit(repo_root: Path, base_sha: str | None) -> bool:
+    """Return True if base_sha resolves to a real commit object in repo_root."""
+    if not base_sha or not re.fullmatch(r"[0-9a-fA-F]{7,64}", base_sha.strip()):
+        return False
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "cat-file", "-e", f"{base_sha.strip()}^{{commit}}"],
+            capture_output=True,
+            check=False,
+            timeout=5,
+        )
+        return proc.returncode == 0
+    except OSError:
+        return False
+
+
+def _read_grounding_bytes(repo_root: Path, rel_posix: str, resolved: Path, base_sha: str | None) -> bytes | None:
+    """Read file bytes at base_sha when available in git, falling back to working tree."""
+    if base_sha:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo_root), "show", f"{base_sha}:./{rel_posix}"],
+                capture_output=True,
+                check=False,
+                timeout=10,
+            )
+            if proc.returncode == 0:
+                return proc.stdout
+            return None
+        except OSError:
+            return None
+    try:
+        return resolved.read_bytes()
+    except OSError:
+        return None
+
+
+def _collect_owned_glob_grounding(
+    repo_root: Path,
+    owned_globs: Sequence[str],
+    *,
+    base_sha: str | None = None,
+    total_char_budget: int = 24000,
+    per_file_char_budget: int = 4000,
+) -> list[dict[str, Any]]:
+    """Collect fail-closed, secret-redacted source excerpts and AST symbols for owned_globs."""
+    if total_char_budget <= 0 or per_file_char_budget <= 0 or not owned_globs:
+        return []
+
+    root = Path(repo_root).resolve()
+    if not root.is_dir():
+        return []
+
+    extra_forbidden = _load_forbidden_path_regexes(root)
+    if extra_forbidden is None:
+        return []
+
+    pinned_sha: str | None = None
+    if base_sha is not None:
+        if not base_sha.strip() or not _has_git_commit(root, base_sha):
+            return []
+        pinned_sha = base_sha.strip()
+
+    matched_by_rel: dict[str, Path] = {}
+
+    for raw_glob in owned_globs:
+        pattern = str(raw_glob or "").strip().replace("\\", "/")
+        if not pattern:
+            continue
+        pat_path = Path(pattern)
+        if pat_path.is_absolute() or ".." in pat_path.parts:
+            continue
+
+        candidates: list[Path]
+        if "**" in pattern:
+            candidates = []
+            for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+                dirnames[:] = [d for d in dirnames if d.lower() not in _BUILTIN_FORBIDDEN_SEGMENTS]
+                dp = Path(dirpath)
+                for fname in filenames:
+                    candidates.append(dp / fname)
+        elif any(ch in _GLOB_MAGIC_CHARS for ch in pattern):
+            try:
+                candidates = list(root.glob(pattern))
+            except (OSError, ValueError):
+                continue
+        else:
+            candidates = [root / pattern]
+
+        for cand in candidates:
+            try:
+                cand.relative_to(root)
+            except ValueError:
+                continue
+            if _has_symlink_in_hierarchy(cand, root):
+                continue
+            try:
+                resolved = cand.resolve()
+                rel_posix = resolved.relative_to(root).as_posix()
+            except (OSError, ValueError):
+                continue
+            if not resolved.is_file():
+                continue
+            if not matches_any_glob(rel_posix, owned_globs):
+                continue
+            if _is_forbidden_grounding_path(rel_posix, extra_forbidden):
+                continue
+            matched_by_rel.setdefault(rel_posix, resolved)
+
+    entries: list[dict[str, Any]] = []
+    chars_used = 0
+
+    for rel_posix in sorted(matched_by_rel):
+        remaining_budget = min(per_file_char_budget, total_char_budget - chars_used)
+        if remaining_budget <= 0:
+            break
+        resolved = matched_by_rel[rel_posix]
+        raw_bytes = _read_grounding_bytes(root, rel_posix, resolved, pinned_sha)
+        if raw_bytes is None:
+            continue
+        if b"\x00" in raw_bytes[:8192]:
+            continue
+
+        decoded = raw_bytes.decode("utf-8", errors="replace")
+        raw_symbols = _extract_python_symbols(decoded) if resolved.suffix.lower() == ".py" else []
+
+        symbols: list[str] = []
+        symbols_chars = 0
+        symbols_truncated = False
+        for sym in raw_symbols:
+            if symbols_chars + len(sym) > remaining_budget:
+                symbols_truncated = True
+                break
+            symbols.append(sym)
+            symbols_chars += len(sym)
+
+        excerpt_budget = max(0, remaining_budget - symbols_chars)
+        redacted = _redact_grounding_text(decoded)
+        numbered_lines = [f"L{idx}: {line}" for idx, line in enumerate(redacted.splitlines(), start=1)]
+        full_numbered = "\n".join(numbered_lines)
+        excerpt_truncated = len(full_numbered) > excerpt_budget
+        excerpt = full_numbered[:excerpt_budget] if excerpt_truncated else full_numbered
+
+        entry: dict[str, Any] = {
+            "path": rel_posix,
+            "excerpt": excerpt,
+            "truncated": symbols_truncated or excerpt_truncated,
+        }
+        if symbols:
+            entry["symbols"] = symbols
+        entries.append(entry)
+        chars_used += symbols_chars + len(excerpt)
+
+    return entries
 
 
 def _resolve_default_model() -> str:
@@ -458,6 +792,7 @@ class PlannerCouncilEngine:
         a2_out: dict[str, Any] = {}
         a2_verdict = "CONTESTED"
         rounds_completed = 0
+        grounding = _collect_owned_glob_grounding(self.repo_root, norm_globs, base_sha=base_sha)
 
         for round_idx in range(1, max_rounds + 1):
             rounds_completed = round_idx
@@ -470,6 +805,8 @@ class PlannerCouncilEngine:
                 "context_summary": context_summary,
                 "round": round_idx,
             }
+            if grounding:
+                a1_payload["owned_file_grounding"] = grounding
             if round_idx > 1:
                 a1_payload["reconciled_proposal"] = True
                 a1_payload["previous_a1_proposal"] = a1_out
@@ -521,6 +858,8 @@ class PlannerCouncilEngine:
                 "round": round_idx,
                 "a1_proposal": a1_out,
             }
+            if grounding:
+                a2_payload["owned_file_grounding"] = grounding
             if round_idx > 1:
                 a2_payload["previous_a2_critique"] = a2_out
 

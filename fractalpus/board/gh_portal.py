@@ -714,7 +714,16 @@ def gh_link_sub_issue(
         )
         linked = bool(res.get("linked", False) or res.get("ok", False) or res.get("status") in {"linked", "already_linked"})
         if res.get("already_linked") or res.get("status") == "already_linked":
-            if res.get("parent_number") != epic_number:
+            parent_num = res.get("parent_number")
+            if parent_num is None and hasattr(_subissues, "_fetch_child_parent_number"):
+                try:
+                    parent_num = _subissues._fetch_child_parent_number(
+                        str(parent_node["id"]),
+                        str(child_node["id"]),
+                    )
+                except Exception:
+                    parent_num = None
+            if parent_num != epic_number:
                 linked = False
         return {
             "ok": linked,

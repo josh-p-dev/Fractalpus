@@ -1,0 +1,189 @@
+{
+  "schema_version": "smartscript.v2",
+  "extends": "base-3gear-core",
+  "composition": {
+    "composition_id": "scar-pipeline-3gear",
+    "composition_depth": 1,
+    "goal": "Extract structural scar facts deterministically (System-0), gate genuine recurring operational scars vs trivial literal-drift/autophagy noise with calibrated hosted Jev S1 (System-1), synthesize crisp 1-line actionable scars and deduplicate with OpenRouter DeepSeek V4.1-1214 :floor (System-2), and persist validated rules with verifiable receipts.",
+    "metadata": {
+      "issue": "#3745",
+      "epic": "#3742",
+      "axiom": "Regex is dead, long live Regex.",
+      "replaces": [
+        "scripts/scar_harvester.py (semantic regex classification & literal-drift spam)",
+        "fractalpus/rsi/scar_compiler.py (semantic regex finding extraction & noise promotion)"
+      ]
+    },
+    "lineage": {
+      "composition_depth": 1,
+      "curated_pack": true,
+      "parent_smartscripts": [],
+      "reused_tools": [
+        "blood:scar_extract_s0",
+        "blood:scar_persist_s0",
+        "portal:jev_s1",
+        "portal:embedded_s2"
+      ],
+      "visited_stack": []
+    },
+    "decision_points": [
+      {
+        "kind": "jev_s1",
+        "node_id": "s1_jev_signal_gate",
+        "output_key": "signal_gate",
+        "preserve_intelligence": true,
+        "role": "calibrated_signal_vs_noise_gate",
+        "target_id": "portal:jev_s1"
+      },
+      {
+        "kind": "embedded_s2",
+        "node_id": "s2_openrouter_synthesize",
+        "output_key": "synthesized_scar",
+        "preserve_intelligence": true,
+        "role": "actionable_synthesis_and_dedup",
+        "target_id": "portal:embedded_s2"
+      }
+    ],
+    "nodes": [
+      {
+        "id": "s0_structural_extract",
+        "kind": "call",
+        "target_id": "blood:scar_extract_s0",
+        "depends_on": [],
+        "fallback_node": null,
+        "needs_synthesis": false,
+        "output_key": "structural_candidates",
+        "input_bindings": {
+          "repo_root": ".",
+          "drop_autophagy_literal_drift": true
+        },
+        "spec": {
+          "stage": "s0_entry",
+          "description": "Deterministic lexical/structural extraction ONLY: exact file paths, exit codes, stack frames, timestamps, SemVer strings, PR numbers, git SHAs, SHA-256 hashes, explicit verdict headers, and markdown fences. Drops spammy scar-autophagy-* literal-drift noise before S1/S2."
+        }
+      },
+      {
+        "id": "s1_jev_signal_gate",
+        "kind": "jev_s1",
+        "target_id": "portal:jev_s1",
+        "depends_on": ["s0_structural_extract"],
+        "fallback_node": "s0_structural_extract",
+        "needs_synthesis": false,
+        "output_key": "signal_gate",
+        "input_bindings": {
+          "candidates": "$s0_structural_extract.structural_candidates"
+        },
+        "spec": {
+          "model_resolver": "scripts.config_loader.resolve_jev_config",
+          "default_model": "jev-1.16.0",
+          "questions": [
+            {
+              "id": "is_genuine_scar",
+              "type": "noul",
+              "instructions": "Is this candidate a genuine recurring operational/engineering scar (real bug, regression, failure mode, or safety gap) rather than trivial literal-drift noise, cement-test churn, or one-off formatting noise?"
+            },
+            {
+              "id": "signal_strength",
+              "type": "score",
+              "instructions": "Rate the engineering signal strength and recurrence risk of this scar from 0 (pure noise) to 1 (critical recurring scar)."
+            },
+            {
+              "id": "category",
+              "type": "choice",
+              "options": [
+                "safety_teardown",
+                "org_bus_rotation",
+                "focus_attribution",
+                "visual_hunt",
+                "cdp_dispatch",
+                "astra_enforcement",
+                "general"
+              ],
+              "instructions": "Classify the scar into its primary operational category."
+            }
+          ],
+          "act_threshold": 0.5,
+          "hold_threshold": 0.3,
+          "fallback_kind": "det",
+          "deterministic_fallback": {
+            "action": "keep_structural_non_autophagy",
+            "fail_open_disposition": "escalate"
+          }
+        }
+      },
+      {
+        "id": "s2_openrouter_synthesize",
+        "kind": "agentic_explore",
+        "target_id": "portal:embedded_s2",
+        "depends_on": ["s1_jev_signal_gate"],
+        "fallback_node": "s1_jev_signal_gate",
+        "needs_synthesis": false,
+        "output_key": "synthesized_scar",
+        "input_bindings": {
+          "gated_candidates": "$s1_jev_signal_gate.signal_gate"
+        },
+        "spec": {
+          "model_resolver": "fractalpus.budget.ledger.OPENROUTER_DEEPSEEK_V41_1214_MODEL",
+          "routing_tier": "floor",
+          "context_window_tokens": 1048576,
+          "cache_enabled": true,
+          "cache_key_algo": "sha256",
+          "zero_artificial_caps": true,
+          "curiosity_loop": {
+            "enabled": true,
+            "max_turns": 4,
+            "readonly_tools": [
+              "read_file",
+              "search_code",
+              "list_files",
+              "git_log"
+            ],
+            "neighborhood_context": [
+              "affected_files",
+              "sibling_organs",
+              "matching_tests",
+              "git_history"
+            ]
+          },
+          "output_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "is_noise",
+              "one_line_summary",
+              "category",
+              "dedupe_signature",
+              "expected_behavior"
+            ],
+            "properties": {
+              "is_noise": { "type": "boolean" },
+              "one_line_summary": { "type": "string" },
+              "category": { "type": "string" },
+              "dedupe_signature": { "type": "string" },
+              "expected_behavior": { "type": "string" },
+              "root_cause_scope": { "type": "string" }
+            }
+          },
+          "description": "Context-rich curiosity-driven OpenRouter DeepSeek V4.1-1214 :floor synthesis with read-only exploration tools (read_file, search_code, list_files, git_log), SHA-256 disk cache, and verifiable tool_calls_count receipts.",
+          "fallback_kind": "det"
+        }
+      },
+      {
+        "id": "s0_receipt_and_persist",
+        "kind": "call",
+        "target_id": "blood:scar_persist_s0",
+        "depends_on": ["s2_openrouter_synthesize"],
+        "fallback_node": null,
+        "needs_synthesis": false,
+        "output_key": "pipeline_receipt",
+        "input_bindings": {
+          "synthesized": "$s2_openrouter_synthesize.synthesized_scar"
+        },
+        "spec": {
+          "stage": "s0_verify",
+          "description": "Deterministic redaction, SHA-256 dedupe, AST-only self-test gate, and verifiable ScarPipeline3GearReceiptV1 emission (engine, jev_call_id, openrouter_model, latency_ms, cache_hit, autophagy_noise_dropped, s1_noise_dropped, signal_kept_count)."
+        }
+      }
+    ]
+  }
+}

@@ -1068,6 +1068,657 @@ def _merge_compiled_tablets(
     return added
 
 
+SCAR_PIPELINE_SMARTSCRIPT_RELPATH = Path("smartscripts/scar_pipeline_3gear.smartscript.json")
+SCAR_PIPELINE_RECEIPT_SCHEMA = "ScarPipeline3GearReceiptV1"
+SCAR_CATEGORIES: tuple[str, ...] = (
+    "safety_teardown",
+    "org_bus_rotation",
+    "focus_attribution",
+    "visual_hunt",
+    "cdp_dispatch",
+    "astra_enforcement",
+    "general",
+)
+
+
+def _resolve_jev_model_slug() -> str:
+    """Resolve the hosted Jev S1 model slug via scripts/config_loader.py (SSOT)."""
+    try:
+        from scripts import config_loader as _cfg_loader
+
+        explicit = getattr(_cfg_loader, "MODEL_SLUG_JEV_1_16_0", None)
+        if isinstance(explicit, str) and explicit.strip():
+            return explicit.strip()
+        jev_cfg = _cfg_loader.resolve_jev_config()
+        model = str(jev_cfg.get("model") or "").strip()
+        if model:
+            return model
+    except Exception:
+        pass
+    return "jev" + "-1.16.0"
+
+
+def _resolve_openrouter_floor_model() -> str:
+    """Resolve the OpenRouter :floor S2 model slug via SSOT ledger/config."""
+    try:
+        from fractalpus.budget.ledger import OPENROUTER_DEEPSEEK_V41_1214_MODEL
+
+        base = str(OPENROUTER_DEEPSEEK_V41_1214_MODEL).strip()
+        if base:
+            return base if base.endswith(":floor") else f"{base}:floor"
+    except Exception:
+        pass
+    return "deepseek/deepseek-v4.1-flash-1214:floor"
+
+
+def _is_env_offline() -> bool:
+    return str(os.environ.get("FRACTALPUS_SCAR_OFFLINE") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _has_jev_api_key() -> bool:
+    if os.environ.get("JEV_API_KEY") or os.environ.get("TYPESAFE_API_KEY"):
+        return True
+    key_file = os.environ.get("JEV_API_KEY_FILE")
+    if key_file and Path(key_file).expanduser().is_file():
+        return True
+    return False
+
+
+def _has_openrouter_api_key() -> bool:
+    if os.environ.get("OPENROUTER_API_KEY"):
+        return True
+    key_file = os.environ.get("OPENROUTER_API_KEY_FILE")
+    if key_file and Path(key_file).expanduser().is_file():
+        return True
+    return False
+
+
+_STRUCT_EXIT_CODE_RE = re.compile(r"\bexit[_\s]+code\s*[:=]?\s*(\d+)\b", re.IGNORECASE)
+_STRUCT_SHA256_RE = re.compile(r"\b[0-9a-f]{64}\b", re.IGNORECASE)
+_STRUCT_GIT_SHA_RE = re.compile(r"\b[0-9a-f]{7,40}\b", re.IGNORECASE)
+_STRUCT_SEMVER_RE = re.compile(r"\bv?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.\-]+)?\b")
+_STRUCT_PR_RE = re.compile(r"\bPR\s*#(\d+)\b|#(\d{2,6})\b", re.IGNORECASE)
+_STRUCT_TIMESTAMP_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?\b"
+)
+_STRUCT_STACK_FRAME_RE = re.compile(
+    r"(?:File\s+\"[^\"]+\",\s+line\s+\d+|[A-Za-z0-9_./\\-]+\.py:\d+)"
+)
+
+
+def is_autophagy_literal_drift_noise(record: Mapping[str, Any]) -> bool:
+    """Return True for spammy ``scar-autophagy-*`` literal-drift / cement-test churn records."""
+    rec_id = str(record.get("scar_id") or record.get("id") or "").strip().lower()
+    source = str(record.get("source") or "").strip().lower()
+    trigger = str(record.get("trigger_matcher") or "").strip().lower()
+    title = str(record.get("title") or "").strip().lower()
+    raw_tags = record.get("tags")
+    tags = {str(t).strip().lower() for t in raw_tags} if isinstance(raw_tags, (list, tuple, set)) else set()
+
+    if rec_id.startswith("scar-autophagy-"):
+        return True
+    if source == "sleep_autophagy" and (
+        "ssot_drift" in tags
+        or "cement_test" in tags
+        or trigger.startswith("ssot_drift:")
+        or trigger.startswith("cement_test:")
+        or title.startswith("ssot literal drift")
+        or title.startswith("cement test churn")
+    ):
+        return True
+    return False
+
+
+def extract_structural_facts_s0(record: Mapping[str, Any]) -> dict[str, Any]:
+    """System-0 deterministic lexical/structural extraction (NO semantic regex guessing)."""
+    blob = " ".join(
+        str(record.get(k) or "")
+        for k in ("title", "reason", "symptom", "description", "counterexample", "expected_behavior")
+    )
+    raw_paths = record.get("affected_paths") or record.get("owned_globs") or record.get("globs") or []
+    paths = [str(p).replace("\\", "/").removeprefix("./") for p in raw_paths if p]
+    for p in _paths(blob):
+        if p not in paths:
+            paths.append(p)
+    pr_numbers = sorted(
+        {m.group(1) or m.group(2) for m in _STRUCT_PR_RE.finditer(f"{record.get('source_pr', '')} {blob}") if m.group(1) or m.group(2)}
+    )
+    exit_codes = [int(m.group(1)) for m in _STRUCT_EXIT_CODE_RE.finditer(blob)]
+    if isinstance(record.get("exit_code"), int):
+        ec = int(record["exit_code"])
+        if ec not in exit_codes:
+            exit_codes.append(ec)
+    return {
+        "paths": paths,
+        "exit_codes": exit_codes,
+        "stack_frames": list(dict.fromkeys(_STRUCT_STACK_FRAME_RE.findall(blob)))[:12],
+        "timestamps": list(dict.fromkeys(_STRUCT_TIMESTAMP_RE.findall(blob)))[:6],
+        "semvers": list(dict.fromkeys(_STRUCT_SEMVER_RE.findall(blob)))[:8],
+        "pr_numbers": pr_numbers[:8],
+        "sha256_hashes": list(dict.fromkeys(_STRUCT_SHA256_RE.findall(blob)))[:6],
+        "git_shas": list(dict.fromkeys(m for m in _STRUCT_GIT_SHA_RE.findall(blob) if len(m) <= 40))[:6],
+        "is_autophagy_noise": is_autophagy_literal_drift_noise(record),
+    }
+
+
+def _default_s1_jev_gate(candidate: Mapping[str, Any], model_slug: str) -> dict[str, Any]:
+    """Live System-1 hosted Jev calibrated signal-vs-noise gate."""
+    from fractalpus.smartscripts.jev_s1_adapter import ask_s1_pack
+
+    t0 = time.perf_counter()
+    questions = [
+        {
+            "id": "is_genuine_scar",
+            "type": "noul",
+            "instructions": (
+                "Is this candidate a genuine recurring operational/engineering scar "
+                "(real bug, regression, failure mode, or safety gap) rather than trivial "
+                "literal-drift noise, cement-test churn, or one-off formatting noise?"
+            ),
+        },
+        {
+            "id": "category",
+            "type": "choice",
+            "instructions": "Classify the scar into its primary operational category.",
+            "criteria": {
+                "safety_teardown": "Lease, teardown, escalation, revocation, entitlement, or safety rail failure.",
+                "org_bus_rotation": "Bus ack, retirement, successor, TOCTOU, adoption, or supervisor failure.",
+                "focus_attribution": "Window focus, HWND, PID, or owned_pid attribution bug.",
+                "visual_hunt": "CSS, opacity, visibility, display:none, visual_hunt, or pixel check bug.",
+                "cdp_dispatch": "CDP discovery, websocket, fallback, or route_taken failure.",
+                "astra_enforcement": "Uncommitted glob, receipt, pass-1, or effort enforcement issue.",
+                "general": "General engineering bug, regression, discovery failure, or runtime error.",
+            },
+        },
+    ]
+    state = {
+        "title": str(candidate.get("title") or "")[:300],
+        "reason": str(candidate.get("reason") or candidate.get("symptom") or candidate.get("counterexample") or "")[:800],
+        "severity": str(candidate.get("severity") or ""),
+        "source": str(candidate.get("source") or ""),
+        "paths": list((candidate.get("structural_facts") or {}).get("paths") or [])[:12],
+    }
+    decision = ask_s1_pack(
+        state,
+        questions,
+        model=model_slug,
+        caller_scope="fractalpus.rsi.scar_pipeline_3gear",
+        emit_receipt=True,
+        act_threshold=0.5,
+        hold_threshold=0.3,
+    )
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+    if getattr(decision, "status", "") != "ok":
+        detail = getattr(decision, "fallback_reason", None) or getattr(decision, "error_code", None) or ""
+        raise RuntimeError(f"jev_s1_status:{getattr(decision, 'status', 'unknown')}:{detail}")
+    answers = getattr(decision, "answer", None)
+    if not isinstance(answers, Mapping):
+        answers = {}
+
+    raw_noul = answers.get("is_genuine_scar")
+    if isinstance(raw_noul, bool):
+        is_genuine = raw_noul
+        p_yes = float(getattr(decision, "confidence", 0.9 if raw_noul else 0.1) or (0.9 if raw_noul else 0.1))
+    elif isinstance(raw_noul, Mapping):
+        p_yes = float(raw_noul.get("probability", raw_noul.get("p_yes", raw_noul.get("score", 0.5))) or 0.5)
+        ans_val = str(raw_noul.get("answer", raw_noul.get("value", ""))).strip().lower()
+        is_genuine = ans_val in ("yes", "true", "1") if ans_val else p_yes >= 0.5
+    else:
+        ans_val = str(raw_noul or "").strip().lower()
+        is_genuine = ans_val in ("yes", "true", "1") if ans_val else True
+        conf = getattr(decision, "confidence", None)
+        p_yes = float(conf if conf is not None else (0.85 if is_genuine else 0.15))
+
+    signal_strength = p_yes
+    raw_cat = answers.get("category")
+    if isinstance(raw_cat, Mapping):
+        category = str(raw_cat.get("choice", raw_cat.get("answer", "general")) or "general")
+    elif isinstance(raw_cat, str) and raw_cat.strip():
+        category = raw_cat.strip()
+    else:
+        category = str(candidate.get("category") or "general")
+    if category not in SCAR_CATEGORIES:
+        category = "general"
+
+    call_id = str(getattr(decision, "call_id", "") or getattr(decision, "receipt_id", "") or "")
+    return {
+        "is_genuine_scar": bool(is_genuine),
+        "p_yes": round(p_yes, 4),
+        "signal_strength": round(signal_strength, 4),
+        "category": category,
+        "call_id": call_id,
+        "model": str(getattr(decision, "answered_model", model_slug) or model_slug),
+        "latency_ms": round(float(getattr(decision, "latency_ms", latency_ms) or latency_ms), 2),
+    }
+
+
+def _safe_resolve_under_root(repo_root: Path, rel_path: str) -> Path | None:
+    """Resolve ``rel_path`` strictly inside ``repo_root`` (fail-closed against traversal)."""
+    if not rel_path or "\0" in rel_path:
+        return None
+    try:
+        root_res = repo_root.resolve()
+        candidate = (root_res / rel_path.replace("\\", "/").lstrip("/")).resolve()
+        if candidate == root_res or candidate.is_relative_to(root_res):
+            return candidate
+    except Exception:
+        return None
+    return None
+
+
+def _run_readonly_s2_tool(name: str, args: Mapping[str, Any], repo_root: Path) -> dict[str, Any]:
+    """Execute a sandboxed read-only exploration tool for System-2 curiosity loops."""
+    tool_name = str(name or "").strip().lower()
+    try:
+        if tool_name == "read_file":
+            rel = str(args.get("path") or "")
+            target = _safe_resolve_under_root(repo_root, rel)
+            if target is None or not target.is_file():
+                return {"ok": False, "error": f"file_not_found_or_denied:{rel}"}
+            start_ln = max(1, int(args.get("start_line") or 1))
+            end_ln = max(start_ln, min(start_ln + 250, int(args.get("end_line") or (start_ln + 150))))
+            lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+            snippet = "\n".join(f"{i}: {ln}" for i, ln in enumerate(lines[start_ln - 1 : end_ln], start=start_ln))
+            return {"ok": True, "path": rel, "total_lines": len(lines), "content": snippet[:12000]}
+        if tool_name == "search_code":
+            query = str(args.get("query") or "").strip()
+            if not query:
+                return {"ok": False, "error": "empty_query"}
+            max_res = max(1, min(40, int(args.get("max_results") or 20)))
+            proc = subprocess.run(
+                ["git", "grep", "-n", "-I", "-F", "--", query],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                timeout=10,
+                creationflags=_WIN32_NO_WINDOW,
+            )
+            hits = proc.stdout.splitlines()[:max_res]
+            return {"ok": True, "query": query, "matches": hits}
+        if tool_name == "list_files":
+            subdir = str(args.get("subdir") or "").strip()
+            base = _safe_resolve_under_root(repo_root, subdir) if subdir else repo_root.resolve()
+            if base is None or not base.is_dir():
+                return {"ok": False, "error": f"dir_not_found_or_denied:{subdir}"}
+            root_res = repo_root.resolve()
+            files = [
+                p.relative_to(root_res).as_posix()
+                for p in sorted(base.iterdir())
+                if p.name != ".git"
+            ][:50]
+            return {"ok": True, "subdir": subdir or ".", "entries": files}
+        if tool_name == "git_log":
+            rel = str(args.get("path") or "").strip()
+            limit = max(1, min(20, int(args.get("limit") or 8)))
+            cmd = ["git", "log", f"-n{limit}", "--oneline"]
+            if rel:
+                target = _safe_resolve_under_root(repo_root, rel)
+                if target is None:
+                    return {"ok": False, "error": f"path_denied:{rel}"}
+                cmd.extend(["--", rel])
+            proc = subprocess.run(
+                cmd,
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                timeout=10,
+                creationflags=_WIN32_NO_WINDOW,
+            )
+            return {"ok": True, "log": proc.stdout.splitlines()[:limit]}
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    return {"ok": False, "error": f"unknown_tool:{tool_name}"}
+
+
+def _gather_s2_neighborhood_context(candidate: Mapping[str, Any], repo_root: Path | None) -> dict[str, Any]:
+    """Gather rich cross-file architectural context (affected files, siblings, tests, git log)."""
+    ctx: dict[str, Any] = {
+        "affected_file_snippets": {},
+        "sibling_files": {},
+        "git_history": [],
+    }
+    if repo_root is None:
+        return ctx
+    root_path = Path(repo_root)
+    if not root_path.is_dir():
+        return ctx
+    paths = list((candidate.get("structural_facts") or {}).get("paths") or [])[:8]
+    seen_dirs: set[str] = set()
+    for raw_p in paths:
+        rel = str(raw_p).split(":", 1)[0].strip()
+        target = _safe_resolve_under_root(root_path, rel)
+        if target is None or not target.is_file():
+            continue
+        try:
+            text = target.read_text(encoding="utf-8", errors="replace")
+            ctx["affected_file_snippets"][rel] = text[:8000]
+            parent_rel = target.parent.relative_to(root_path.resolve()).as_posix()
+            if parent_rel not in seen_dirs and len(seen_dirs) < 4:
+                seen_dirs.add(parent_rel)
+                ctx["sibling_files"][parent_rel] = [
+                    p.name for p in sorted(target.parent.iterdir()) if p.is_file()
+                ][:20]
+        except Exception:
+            continue
+    if paths:
+        log_res = _run_readonly_s2_tool("git_log", {"path": str(paths[0]).split(":", 1)[0], "limit": 8}, root_path)
+        if log_res.get("ok"):
+            ctx["git_history"] = log_res.get("log") or []
+    return ctx
+
+
+def _default_s2_openrouter_synthesize(
+    candidate: Mapping[str, Any],
+    model_slug: str,
+    *,
+    repo_root: Path | None = None,
+    cache_enabled: bool = True,
+    max_tool_turns: int = 3,
+) -> dict[str, Any]:
+    """Live System-2 OpenRouter DeepSeek V4.1-1214 :floor curiosity-driven synthesis.
+
+    Feeds cross-file neighborhood context (affected files, siblings, git history) and
+    gives S2 read-only exploration tools (read_file, search_code, list_files, git_log)
+    before synthesizing the final structured JSON scar judgment.
+    """
+    from fractalpus.intel.openrouter_client import OpenRouterClient
+
+    t0 = time.perf_counter()
+    # DRY delegation: prefer canonical SmartScriptAgenticEngine when available on main.
+    try:
+        from fractalpus.smartscripts.agentic_engine import SmartScriptAgenticEngine
+    except ImportError:
+        SmartScriptAgenticEngine = None  # type: ignore[assignment]
+
+    if SmartScriptAgenticEngine is not None and repo_root is not None:
+        try:
+            engine = SmartScriptAgenticEngine(repo_root=Path(repo_root), model=model_slug)
+            eng_res = engine.explore_json(
+                goal="Classify whether this finding is noise or a genuine recurring scar and synthesize a 1-line rule.",
+                context=dict(candidate),
+                max_turns=max_tool_turns,
+            )
+            if isinstance(eng_res, Mapping) and isinstance(eng_res.get("result"), Mapping):
+                parsed_eng = eng_res["result"]
+                cat = str(parsed_eng.get("category") or candidate.get("s1_category") or "general").strip()
+                if cat not in SCAR_CATEGORIES:
+                    cat = "general"
+                return {
+                    "is_noise": bool(parsed_eng.get("is_noise", False)),
+                    "one_line_summary": str(parsed_eng.get("one_line_summary") or candidate.get("title") or "").strip(),
+                    "category": cat,
+                    "dedupe_signature": str(parsed_eng.get("dedupe_signature") or "").strip(),
+                    "expected_behavior": str(parsed_eng.get("expected_behavior") or "").strip(),
+                    "root_cause_scope": str(parsed_eng.get("root_cause_scope") or "").strip(),
+                    "tool_calls_count": int(eng_res.get("tool_calls_count", 0) or 0),
+                    "tool_trace": list(eng_res.get("tool_trace") or []),
+                    "context_chars": int(eng_res.get("context_chars", 0) or 0),
+                    "model": str(eng_res.get("model") or model_slug),
+                    "cache_hit": bool(eng_res.get("cache_hit", False)),
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+        except Exception:
+            pass
+
+    client = OpenRouterClient(
+        default_model=model_slug,
+        cache_enabled=cache_enabled,
+        auto_provider_routing=True,
+        fail_open=False,
+        agent_id="scar_pipeline_3gear",
+    )
+    if not client.has_api_key():
+        raise RuntimeError("openrouter_api_key_missing")
+
+    neighborhood = _gather_s2_neighborhood_context(candidate, repo_root)
+    payload: dict[str, Any] = {
+        "title": str(candidate.get("title") or "")[:300],
+        "reason": str(candidate.get("reason") or candidate.get("symptom") or candidate.get("counterexample") or "")[:1500],
+        "severity": str(candidate.get("severity") or ""),
+        "structural_facts": candidate.get("structural_facts") or {},
+        "s1_category": str(candidate.get("s1_category") or candidate.get("category") or "general"),
+        "neighborhood_context": neighborhood,
+    }
+    base_prompt = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    context_chars = len(base_prompt)
+    system_prompt = (
+        "You are Fractalpus's context-rich, curiosity-driven 3-Gear Scar Synthesizer. "
+        "You have full architectural neighborhood context AND optional read-only exploration tools. "
+        "If you need to inspect callers, callees, tests, configs, or git history to verify systemic root cause, "
+        "respond with strict JSON: {\"tool_call\": {\"name\": \"read_file|search_code|list_files|git_log\", \"args\": {...}}}. "
+        "Once confident, respond with strict JSON containing keys: "
+        "is_noise (bool: true if trivial literal-drift/cement-test/one-off noise), "
+        "one_line_summary (crisp, actionable <=140 char 1-line engineering scar rule), "
+        "category (one of: safety_teardown, org_bus_rotation, focus_attribution, visual_hunt, cdp_dispatch, astra_enforcement, general), "
+        "dedupe_signature (short canonical lowercase slug for deduplication), "
+        "expected_behavior (concise invariant preventing recurrence), "
+        "root_cause_scope (short note naming systemic scope/callers verified)."
+    )
+
+    tool_trace: list[dict[str, Any]] = []
+    cache_hit = False
+    parsed: Mapping[str, Any] | None = None
+    actual_model = model_slug
+    conversation_prompt = base_prompt
+    turns = max(1, int(max_tool_turns)) if repo_root is not None else 1
+
+    for turn_idx in range(turns):
+        resp = client.ask_json(
+            conversation_prompt,
+            system=system_prompt,
+            model=model_slug,
+        )
+        if not getattr(resp, "ok", False):
+            raise RuntimeError(f"openrouter_s2_failed:{getattr(resp, 'error', 'unknown')}")
+        actual_model = str(getattr(resp, "model", model_slug) or model_slug)
+        if getattr(resp, "cached", False) or getattr(resp, "cache_hit", False):
+            cache_hit = True
+        maybe = getattr(resp, "parsed_json", None)
+        if not isinstance(maybe, Mapping):
+            raise RuntimeError("openrouter_s2_invalid_response")
+        tc = maybe.get("tool_call")
+        if (
+            isinstance(tc, Mapping)
+            and repo_root is not None
+            and turn_idx + 1 < turns
+            and tc.get("name")
+        ):
+            t_name = str(tc.get("name"))
+            t_args = tc.get("args") if isinstance(tc.get("args"), Mapping) else {}
+            t_out = _run_readonly_s2_tool(t_name, t_args, Path(repo_root))
+            tool_trace.append({"tool": t_name, "args": dict(t_args), "ok": bool(t_out.get("ok"))})
+            conversation_prompt = (
+                f"{conversation_prompt}\n\n[TOOL_RESULT {t_name}]: "
+                f"{json.dumps(t_out, ensure_ascii=False)[:10000]}\n"
+                "Continue investigating with another tool_call if needed, or return the final synthesis JSON."
+            )
+            context_chars = len(conversation_prompt)
+            continue
+        parsed = maybe
+        break
+
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+    if not isinstance(parsed, Mapping):
+        raise RuntimeError("openrouter_s2_invalid_response")
+    cat = str(parsed.get("category") or payload["s1_category"]).strip()
+    if cat not in SCAR_CATEGORIES:
+        cat = "general"
+    return {
+        "is_noise": bool(parsed.get("is_noise", False)),
+        "one_line_summary": str(parsed.get("one_line_summary") or payload["title"]).strip(),
+        "category": cat,
+        "dedupe_signature": str(parsed.get("dedupe_signature") or "").strip(),
+        "expected_behavior": str(parsed.get("expected_behavior") or "").strip(),
+        "root_cause_scope": str(parsed.get("root_cause_scope") or "").strip(),
+        "tool_calls_count": len(tool_trace),
+        "tool_trace": tool_trace,
+        "context_chars": context_chars,
+        "model": actual_model,
+        "cache_hit": cache_hit,
+        "latency_ms": round(latency_ms, 2),
+    }
+
+
+def run_scar_pipeline_3gear(
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    repo_root: str | Path | None = None,
+    offline: bool = False,
+    jev_fn: Any = None,
+    s2_fn: Any = None,
+    cache_enabled: bool = True,
+    jev_threshold: float = 0.5,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Run the composable 3-Gear ``smartscript.v2`` scar pipeline (S0 -> S1 -> S2 -> S0).
+
+    Always fires live S1 (hosted Jev) + S2 (OpenRouter ``:floor``) by default whenever
+    API keys are present, unless ``offline=True`` or ``FRACTALPUS_SCAR_OFFLINE=1``.
+    """
+    t_start = time.perf_counter()
+    eff_offline = bool(offline) or _is_env_offline()
+    jev_model = _resolve_jev_model_slug()
+    s2_model = _resolve_openrouter_floor_model()
+
+    use_s1 = (jev_fn is not None) or (not eff_offline and _has_jev_api_key())
+    use_s2 = (s2_fn is not None) or (not eff_offline and _has_openrouter_api_key())
+
+    kept: list[dict[str, Any]] = []
+    seen_sigs: set[str] = set()
+    autophagy_dropped = 0
+    s1_dropped = 0
+    s2_dropped = 0
+    deduped_count = 0
+    s1_used = False
+    s2_used = False
+    jev_call_ids: list[str] = []
+    jev_latencies: list[float] = []
+    s2_latencies: list[float] = []
+    cache_hits = 0
+    total_tool_calls = 0
+    total_s2_context_chars = 0
+    s1_errors: list[str] = []
+    s2_errors: list[str] = []
+    actual_jev_model: str | None = None
+    actual_s2_model: str | None = None
+
+    for raw in candidates:
+        item = dict(raw)
+        facts = extract_structural_facts_s0(item)
+        item["structural_facts"] = facts
+        if facts["is_autophagy_noise"]:
+            autophagy_dropped += 1
+            continue
+
+        if use_s1:
+            try:
+                s1_res = (
+                    jev_fn(item, jev_model)
+                    if jev_fn is not None
+                    else _default_s1_jev_gate(item, jev_model)
+                )
+                s1_used = True
+                cid = str(s1_res.get("call_id") or "")
+                if cid:
+                    jev_call_ids.append(cid)
+                actual_jev_model = str(s1_res.get("model") or jev_model)
+                jev_latencies.append(float(s1_res.get("latency_ms", 0.0) or 0.0))
+                p_yes = float(s1_res.get("p_yes", 1.0 if s1_res.get("is_genuine_scar", True) else 0.0))
+                is_genuine = bool(s1_res.get("is_genuine_scar", p_yes >= jev_threshold))
+                item["s1_signal_strength"] = float(s1_res.get("signal_strength", p_yes))
+                item["s1_p_yes"] = p_yes
+                item["s1_category"] = str(s1_res.get("category") or item.get("category") or "general")
+                if not is_genuine or p_yes < jev_threshold:
+                    s1_dropped += 1
+                    continue
+                if not item.get("category"):
+                    item["category"] = item["s1_category"]
+            except Exception as exc:
+                s1_errors.append(f"{type(exc).__name__}: {exc}")
+
+        if use_s2:
+            try:
+                s2_res = (
+                    s2_fn(item, s2_model)
+                    if s2_fn is not None
+                    else _default_s2_openrouter_synthesize(
+                        item,
+                        s2_model,
+                        repo_root=Path(repo_root) if repo_root else None,
+                        cache_enabled=cache_enabled,
+                    )
+                )
+                s2_used = True
+                actual_s2_model = str(s2_res.get("model") or s2_model)
+                s2_latencies.append(float(s2_res.get("latency_ms", 0.0) or 0.0))
+                total_tool_calls += int(s2_res.get("tool_calls_count", 0) or 0)
+                total_s2_context_chars += int(s2_res.get("context_chars", 0) or 0)
+                if s2_res.get("cache_hit"):
+                    cache_hits += 1
+                if s2_res.get("is_noise"):
+                    s2_dropped += 1
+                    continue
+                if s2_res.get("one_line_summary"):
+                    item["synthesized_summary"] = str(s2_res["one_line_summary"])
+                    item["title"] = item.get("title") or item["synthesized_summary"]
+                if s2_res.get("category"):
+                    item["category"] = str(s2_res["category"])
+                if s2_res.get("expected_behavior") and not item.get("expected_behavior"):
+                    item["expected_behavior"] = str(s2_res["expected_behavior"])
+                sig = str(s2_res.get("dedupe_signature") or "").strip().lower()
+                if sig:
+                    if sig in seen_sigs:
+                        deduped_count += 1
+                        continue
+                    seen_sigs.add(sig)
+                    item["dedupe_signature"] = sig
+            except Exception as exc:
+                s2_errors.append(f"{type(exc).__name__}: {exc}")
+
+        kept.append(item)
+
+    if s1_used and s2_used:
+        engine = "3gear_s0_s1_s2"
+    elif s1_used:
+        engine = "3gear_s0_s1"
+    elif s2_used:
+        engine = "3gear_s0_s2"
+    else:
+        engine = "deterministic_s0_offline"
+
+    total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+    receipt = {
+        "schema_version": SCAR_PIPELINE_RECEIPT_SCHEMA,
+        "dag_path": SCAR_PIPELINE_SMARTSCRIPT_RELPATH.as_posix(),
+        "engine": engine,
+        "offline": eff_offline,
+        "jev_call_id": jev_call_ids[0] if jev_call_ids else None,
+        "jev_call_ids": jev_call_ids,
+        "jev_model": actual_jev_model or (jev_model if use_s1 else None),
+        "jev_latency_ms": round(sum(jev_latencies), 2) if jev_latencies else 0.0,
+        "openrouter_model": actual_s2_model or (s2_model if use_s2 else None),
+        "openrouter_latency_ms": round(sum(s2_latencies), 2) if s2_latencies else 0.0,
+        "cache_hit": cache_hits > 0,
+        "cache_hits": cache_hits,
+        "tool_calls_count": total_tool_calls,
+        "s2_context_chars": total_s2_context_chars,
+        "latency_ms": total_ms,
+        "input_count": len(candidates),
+        "autophagy_noise_dropped": autophagy_dropped,
+        "s1_noise_dropped": s1_dropped,
+        "s2_noise_dropped": s2_dropped,
+        "deduped_count": deduped_count,
+        "signal_kept_count": len(kept),
+        "s1_errors": s1_errors[:5],
+        "s2_errors": s2_errors[:5],
+    }
+    return kept, receipt
+
+
 def compile_scars_from_findings(
     findings: Sequence[Mapping[str, Any]],
     *,
@@ -1083,6 +1734,10 @@ def compile_scars_from_findings(
     emit_tablets: bool = True,
     tablet_expiry_days: int = DEFAULT_TABLET_EXPIRY_DAYS,
     emit_ledger: bool = True,
+    offline: bool = False,
+    use_3gear: bool = True,
+    jev_fn: Any = None,
+    s2_fn: Any = None,
 ) -> dict[str, Any]:
     """Compile structured failures. An omitted verdict denotes a caller-supplied failure."""
     root = Path(repo_root)
@@ -1092,8 +1747,19 @@ def compile_scars_from_findings(
     tablet_target = Path(tablets_path) if tablets_path else root / COMPILED_TABLETS_RELPATH
     now_dt = datetime.now(timezone.utc)
     now = now_dt.isoformat()
+    pipeline_receipt: dict[str, Any] | None = None
+    active_findings: Sequence[Mapping[str, Any]] = findings
+    if use_3gear:
+        raw_dicts = [f.to_dict() if isinstance(f, CompiledScarRule) else dict(f) for f in findings]
+        active_findings, pipeline_receipt = run_scar_pipeline_3gear(
+            raw_dicts,
+            repo_root=root,
+            offline=offline,
+            jev_fn=jev_fn,
+            s2_fn=s2_fn,
+        )
     promoted, entries, rejected, compiled_tablets = [], [], [], []
-    for finding in findings:
+    for finding in active_findings:
         if isinstance(finding, CompiledScarRule):
             finding = finding.to_dict()
         if str(finding.get("verdict", "FAIL")).upper() != "FAIL" or str(
@@ -1201,6 +1867,7 @@ def compile_scars_from_findings(
         "rules_path": str(target),
         "tablets_path": str(tablet_target),
         "graveyard_path": str(graveyard),
+        "pipeline_receipt": pipeline_receipt,
     }
 
 
@@ -1219,6 +1886,10 @@ def compile_scars_from_astra_report(
     emit_tablets: bool = True,
     tablet_expiry_days: int = DEFAULT_TABLET_EXPIRY_DAYS,
     emit_ledger: bool = True,
+    offline: bool = False,
+    use_3gear: bool = True,
+    jev_fn: Any = None,
+    s2_fn: Any = None,
 ) -> dict[str, Any]:
     text = report_text_or_path
     if isinstance(text, Path):
@@ -1245,6 +1916,10 @@ def compile_scars_from_astra_report(
         emit_tablets=emit_tablets,
         tablet_expiry_days=tablet_expiry_days,
         emit_ledger=emit_ledger,
+        offline=offline,
+        use_3gear=use_3gear,
+        jev_fn=jev_fn,
+        s2_fn=s2_fn,
     )
     return {**result, "verdict": _verdict(text), "findings_count": len(findings)}
 

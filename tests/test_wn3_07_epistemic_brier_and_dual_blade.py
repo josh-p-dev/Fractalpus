@@ -48,6 +48,7 @@ def _run_cli(*args: str, input_text: str | None = None) -> subprocess.CompletedP
     env = dict(os.environ)
     existing_py = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = str(REPO_ROOT) if not existing_py else f"{REPO_ROOT}{os.pathsep}{existing_py}"
+    env["FRACTALPUS_3GEAR_OFFLINE"] = "1"
     return subprocess.run(
         [sys.executable, "-B", "-m", "fractalpus", "epistemic-cal", *args],
         cwd=str(REPO_ROOT),

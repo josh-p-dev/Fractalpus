@@ -11,7 +11,8 @@ Pure Python 3.10+ stdlib module with zero external dependencies.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -22,8 +23,19 @@ from pathlib import Path
 import tempfile
 from typing import Any
 
-from ._storage import _get_path_lock
+from ._storage import _get_path_lock, _storage_file_lock
 from .negative_ledger import DEFAULT_NEGATIVE_LEDGER_REL, append_placebo_demotion
+
+
+@contextmanager
+def _cross_process_path_lock(path: Path) -> Iterator[None]:
+    """Acquire both in-process thread lock and cross-process advisory file lock."""
+    with _get_path_lock(path):
+        if _storage_file_lock is not None:
+            with _storage_file_lock(path):
+                yield
+        else:
+            yield
 
 DEFAULT_PLACEBO_ARM_ID: str = "+++++__+++++|a_2|placebo"
 DEFAULT_BAI_RHO: float = 30.0
@@ -426,7 +438,9 @@ class NormalMixtureBAIRacer:
         self.enforce_placebo: bool = bool(enforce_placebo)
         self.placebo_arm_id: str | None = resolved_placebo
         self.negative_ledger_path: Path | None = (
-            Path(negative_ledger_path) if negative_ledger_path is not None else None
+            Path(negative_ledger_path)
+            if negative_ledger_path is not None
+            else (Path(DEFAULT_NEGATIVE_LEDGER_REL) if self.enforce_placebo else None)
         )
         self._arm_order: list[str] = ordered
         self._arms: dict[str, _BAIArmStats] = {aid: _BAIArmStats(arm_id=aid) for aid in ordered}
@@ -527,6 +541,66 @@ class NormalMixtureBAIRacer:
         w_cand = self.width_for(candidate.n)
         return (leader.mean - w_lead) - (candidate.mean + w_cand) > 0.0
 
+    def _evaluate_eliminations(self) -> list[dict[str, Any]]:
+        """Evaluate anytime-valid eliminations across observed ACTIVE arms."""
+        newly_eliminated: list[dict[str, Any]] = []
+        observed_active = [
+            self._arms[aid]
+            for aid in self._arm_order
+            if self._arms[aid].status == "ACTIVE" and self._arms[aid].n >= 1
+        ]
+        if len(observed_active) < 2:
+            return newly_eliminated
+
+        leader = max(observed_active, key=lambda s: (s.mean, s.n, -self._arm_order.index(s.arm_id)))
+        placebo_stats = (
+            self._arms[self.placebo_arm_id]
+            if self.placebo_arm_id and self.placebo_arm_id in self._arms
+            else None
+        )
+        placebo_active = (
+            placebo_stats is not None
+            and placebo_stats.status == "ACTIVE"
+            and placebo_stats.n >= 1
+        )
+
+        for cand in list(observed_active):
+            if cand.status != "ACTIVE":
+                continue
+            beaten_by_leader = (
+                cand.arm_id != leader.arm_id and self._is_separated(leader, cand)
+            )
+            beaten_by_placebo = bool(
+                placebo_active
+                and placebo_stats is not None
+                and cand.arm_id != placebo_stats.arm_id
+                and self._is_separated(placebo_stats, cand)
+            )
+            if not (beaten_by_leader or beaten_by_placebo):
+                continue
+
+            cand.status = "ELIMINATED"
+            receipt_leader = leader if beaten_by_leader else placebo_stats
+            assert receipt_leader is not None
+            receipt = BAIEliminationReceiptV1.create(
+                arm_id=cand.arm_id,
+                leader_arm_id=receipt_leader.arm_id,
+                arm_mean=cand.mean,
+                arm_n=cand.n,
+                arm_width=self.width_for(cand.n),
+                leader_mean=receipt_leader.mean,
+                leader_n=receipt_leader.n,
+                leader_width=self.width_for(receipt_leader.n),
+                beaten_by_placebo=beaten_by_placebo,
+                placebo_arm_id=self.placebo_arm_id,
+            )
+            self._receipts.append(receipt)
+            newly_eliminated.append(receipt.to_dict())
+            if beaten_by_placebo and self.negative_ledger_path is not None:
+                _append_negative_ledger(self.negative_ledger_path, receipt)
+
+        return newly_eliminated
+
     def record(self, arm_id: str, score: float) -> dict[str, Any]:
         """Record one live observation for ``arm_id`` and run anytime-valid elimination."""
         if arm_id not in self._arms:
@@ -538,48 +612,7 @@ class NormalMixtureBAIRacer:
         arm = self._arms[arm_id]
         arm.update(val)
 
-        newly_eliminated: list[dict[str, Any]] = []
-        observed_active = [
-            self._arms[aid]
-            for aid in self._arm_order
-            if self._arms[aid].status == "ACTIVE" and self._arms[aid].n >= 1
-        ]
-
-        if len(observed_active) >= 2:
-            leader = max(observed_active, key=lambda s: (s.mean, s.n, -self._arm_order.index(s.arm_id)))
-            placebo_stats = (
-                self._arms[self.placebo_arm_id]
-                if self.placebo_arm_id and self.placebo_arm_id in self._arms
-                else None
-            )
-
-            for cand in list(observed_active):
-                if cand.arm_id == leader.arm_id or cand.status != "ACTIVE":
-                    continue
-                if self._is_separated(leader, cand):
-                    cand.status = "ELIMINATED"
-                    beaten_by_placebo = bool(
-                        placebo_stats is not None
-                        and placebo_stats.arm_id != cand.arm_id
-                        and placebo_stats.status == "ACTIVE"
-                        and self._is_separated(placebo_stats, cand)
-                    )
-                    receipt = BAIEliminationReceiptV1.create(
-                        arm_id=cand.arm_id,
-                        leader_arm_id=leader.arm_id,
-                        arm_mean=cand.mean,
-                        arm_n=cand.n,
-                        arm_width=self.width_for(cand.n),
-                        leader_mean=leader.mean,
-                        leader_n=leader.n,
-                        leader_width=self.width_for(leader.n),
-                        beaten_by_placebo=beaten_by_placebo,
-                        placebo_arm_id=self.placebo_arm_id,
-                    )
-                    self._receipts.append(receipt)
-                    newly_eliminated.append(receipt.to_dict())
-                    if beaten_by_placebo and self.negative_ledger_path is not None:
-                        _append_negative_ledger(self.negative_ledger_path, receipt)
+        newly_eliminated = self._evaluate_eliminations()
 
         remaining = self.active_arms
         if len(remaining) == 1:
@@ -660,8 +693,7 @@ class NormalMixtureBAIRacer:
         """Atomically persist racer state to JSON."""
         target = Path(path)
         payload = json.dumps(self.to_dict(), indent=2, sort_keys=True, ensure_ascii=True) + "\n"
-        lock = _get_path_lock(target)
-        with lock:
+        with _cross_process_path_lock(target):
             target.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp_name = tempfile.mkstemp(
                 dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp"
@@ -684,8 +716,7 @@ class NormalMixtureBAIRacer:
     def load(cls, path: str | Path) -> NormalMixtureBAIRacer:
         """Load persisted racer state from JSON."""
         target = Path(path)
-        lock = _get_path_lock(target)
-        with lock:
+        with _cross_process_path_lock(target):
             raw = json.loads(target.read_text(encoding="utf-8-sig"))
         if not isinstance(raw, Mapping):
             raise ValueError(f"Expected JSON object in {target}, got {type(raw).__name__}")

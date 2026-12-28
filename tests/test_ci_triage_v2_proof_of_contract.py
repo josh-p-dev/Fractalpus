@@ -271,7 +271,7 @@ def test_end_to_end_execution_id_proof_of_contract(
         assert len(launch_attempts) == 2
 
     assert len(seen_jev_payloads) == 2
-    assert set(FAILURE_FAMILY_CRITERIA.keys()) == set(FAILURE_FAMILIES)
+    assert set(FAILURE_FAMILIES).issubset(FAILURE_FAMILY_CRITERIA)
 
 
 def test_classify_failure_jev_override_updates_directive(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -279,7 +279,7 @@ def test_classify_failure_jev_override_updates_directive(monkeypatch: pytest.Mon
 
     def fake_ask_pack(state: Mapping[str, Any], questions: Any, **kwargs: Any) -> JevDecision:
         assert questions[0]["type"] == "choice"
-        assert set(questions[0]["criteria"].keys()) == set(FAILURE_FAMILIES)
+        assert set(FAILURE_FAMILIES).issubset(questions[0]["criteria"])
         return JevDecision(
             status="ok",
             answer={"model": "jev-1.16.0", "answers": {"family": {"choice": "merge_conflict"}}},

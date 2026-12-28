@@ -249,3 +249,136 @@ def test_detect_cli_split_budgets_and_no_cache_flag(
     assert custom_out["time_budget_ms"] == 123.0
     assert custom_out["cache_hit"] is False
     assert not (repo / AIRGAP_REL_DIR / DETECT_CACHE_FILENAME).exists()
+
+
+def test_detect_truncated_codex_rejects_foreign_cwd_mentioning_target_in_instructions(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "app"
+    foreign = tmp_path / "app-other"
+    repo.mkdir()
+    foreign.mkdir()
+    stores = _empty_stores(tmp_path)
+
+    # Foreign Codex session whose authoritative cwd is app-other, mentioning target app/README.md in instructions.
+    sess_file = stores["codex_cli"] / "sessions" / "2026" / "12" / "27" / "rollout-foreign.jsonl"
+    sess_file.parent.mkdir(parents=True, exist_ok=True)
+    escaped_foreign = str(foreign).replace("\\", "\\\\")
+    escaped_target = str(repo / "README.md").replace("\\", "\\\\")
+    padding = "z" * 18000
+    line = (
+        f'{{"type":"session_meta","payload":{{"id":"foreign-1","cwd":"{escaped_foreign}",'
+        f'"instructions":"Compare against {escaped_target} {padding}"}}}}'
+    )
+    sess_file.write_text(line + "\n", encoding="utf-8")
+
+    trigger = detect_unmined_repo_intent(
+        repo,
+        extra_roots=stores,
+        time_budget_ms=500.0,
+        use_cache=False,
+        write_cache=False,
+    )
+    assert trigger.should_trigger is False
+    assert trigger.harnesses_detected == ()
+
+
+def test_detect_never_caches_negatives_and_malformed_cache_degrades_to_miss(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "neg_cache_repo"
+    repo.mkdir()
+    stores = _empty_stores(tmp_path)
+
+    # Empty scan with write_cache=True must NOT persist a negative cache file.
+    empty = detect_unmined_repo_intent(
+        repo,
+        extra_roots=stores,
+        time_budget_ms=500.0,
+        write_cache=True,
+    )
+    assert empty.should_trigger is False
+    cache_path = repo / AIRGAP_REL_DIR / DETECT_CACHE_FILENAME
+    assert not cache_path.exists()
+
+    # Adding a new session immediately triggers on next call.
+    _make_truncated_antigravity_session(
+        stores["antigravity"],
+        "conv-after-empty",
+        str(repo),
+        "NEW_SESSION_SECRET",
+    )
+    pos = detect_unmined_repo_intent(
+        repo,
+        extra_roots=stores,
+        time_budget_ms=500.0,
+        write_cache=True,
+    )
+    assert pos.should_trigger is True
+    assert cache_path.is_file()
+
+    # Explicit bypass (use_cache=False, hook_mode=True) MUST ignore the populated cache!
+    bypassed = detect_unmined_repo_intent(
+        repo,
+        extra_roots=stores,
+        time_budget_ms=500.0,
+        hook_mode=True,
+        use_cache=False,
+    )
+    assert bypassed.cache_hit is False
+    assert bypassed.should_trigger is True
+
+    # Malformed cache payload must degrade cleanly to a cache miss instead of crashing.
+    bad_payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    bad_payload["unmined_sessions_detected"] = "not-an-int"
+    cache_path.write_text(json.dumps(bad_payload), encoding="utf-8")
+    recovered = detect_unmined_repo_intent(
+        repo,
+        extra_roots=stores,
+        time_budget_ms=500.0,
+        hook_mode=True,
+        use_cache=True,
+    )
+    assert recovered.cache_hit is False
+    assert recovered.should_trigger is True
+
+
+def test_detect_antigravity_prefers_full_transcript_matching_harvester(tmp_path: Path) -> None:
+    repo = tmp_path / "full_pref_repo"
+    repo.mkdir()
+    stores = _empty_stores(tmp_path)
+
+    corpus_file = repo / AIRGAP_REL_DIR / CORPUS_FILENAME
+    corpus_file.parent.mkdir(parents=True, exist_ok=True)
+    corpus_file.write_text("", encoding="utf-8")
+    base_t = time.time()
+    os.utime(corpus_file, (base_t, base_t))
+
+    # Stale compact transcript (older than mining marker) + fresh full transcript (newer).
+    compact = _make_truncated_antigravity_session(
+        stores["antigravity"],
+        "conv-full-pref",
+        str(repo),
+        "OLD_COMPACT",
+        filename="transcript.jsonl",
+    )
+    full = _make_truncated_antigravity_session(
+        stores["antigravity"],
+        "conv-full-pref",
+        str(repo),
+        "NEW_FULL",
+        filename="transcript_full.jsonl",
+    )
+    os.utime(compact, (base_t - 10.0, base_t - 10.0))
+    os.utime(full, (base_t + 10.0, base_t + 10.0))
+
+    trigger = detect_unmined_repo_intent(
+        repo,
+        extra_roots=stores,
+        time_budget_ms=500.0,
+        use_cache=False,
+        write_cache=False,
+    )
+    assert trigger.already_mined is True
+    assert trigger.should_trigger is True
+    assert trigger.harnesses_detected == ("antigravity",)

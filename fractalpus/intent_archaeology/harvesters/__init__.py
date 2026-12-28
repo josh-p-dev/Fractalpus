@@ -646,15 +646,10 @@ def _unescape_json_path_candidate(raw: str) -> str:
     return cleaned.rstrip(".,;:`)}\"'")
 
 
-def _extra_roots_cache_key(extra_roots: Mapping[str, Any] | None) -> str:
-    if not extra_roots:
-        return ""
+def _extra_roots_cache_key(effective_roots: Mapping[str, Sequence[Path]]) -> str:
     norm_items: list[tuple[str, str]] = []
-    for k, v in sorted(extra_roots.items(), key=lambda kv: str(kv[0]).lower()):
-        if isinstance(v, (str, Path)):
-            norm_items.append((str(k).lower(), canonicalize_repo_path(v)))
-        elif isinstance(v, Sequence):
-            norm_items.append((str(k).lower(), "|".join(canonicalize_repo_path(x) for x in v if x)))
+    for k, paths in sorted(effective_roots.items(), key=lambda kv: str(kv[0]).lower()):
+        norm_items.append((str(k).lower(), "|".join(canonicalize_repo_path(x) for x in paths if x)))
     raw = json.dumps(norm_items, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
@@ -682,9 +677,13 @@ def _read_detect_cache(
     if str(data.get("extra_roots_key") or "") != extra_roots_key:
         return None
     try:
-        cached_at = float(data.get("cached_at_epoch") or 0.0)
-        cached_mined_mtime = float(data.get("last_mined_mtime") or 0.0)
+        cached_at = float(data.get("cached_at_epoch"))
+        cached_mined_mtime = float(data.get("last_mined_mtime"))
+        unmined_sessions = int(data.get("unmined_sessions_detected"))
     except (TypeError, ValueError):
+        return None
+    if unmined_sessions <= 0 or not bool(data.get("should_trigger")):
+        # Never trust cached negative results (new sessions can arrive without changing mining markers).
         return None
     age_s = time.time() - cached_at
     if age_s < 0.0 or age_s > float(cache_ttl_s):
@@ -694,19 +693,22 @@ def _read_detect_cache(
     if bool(data.get("budget_exhausted")):
         return None
     raw_harnesses = data.get("harnesses_detected")
-    harnesses = tuple(str(h) for h in raw_harnesses) if isinstance(raw_harnesses, list) else ()
+    if not isinstance(raw_harnesses, list) or not all(isinstance(h, str) and h for h in raw_harnesses):
+        return None
+    harnesses = tuple(raw_harnesses)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    budget_exhausted = elapsed_ms >= float(time_budget_ms)
     return UnminedIntentTriggerV1(
         repo_root=str(data.get("repo_root") or canon_root),
-        should_trigger=bool(data.get("should_trigger")),
+        should_trigger=True,
         already_mined=bool(data.get("already_mined")),
-        last_mined_utc=str(data["last_mined_utc"]) if data.get("last_mined_utc") else None,
+        last_mined_utc=str(data["last_mined_utc"]) if isinstance(data.get("last_mined_utc"), str) and data.get("last_mined_utc") else None,
         harnesses_detected=harnesses,
-        unmined_sessions_detected=int(data.get("unmined_sessions_detected") or 0),
+        unmined_sessions_detected=unmined_sessions,
         elapsed_ms=elapsed_ms,
         time_budget_ms=float(time_budget_ms),
-        budget_exhausted=False,
-        recommended_action=str(data.get("recommended_action") or "no_history_detected"),
+        budget_exhausted=budget_exhausted,
+        recommended_action=str(data.get("recommended_action") or "run_recover_intent"),
         recommended_command=str(data.get("recommended_command") or "fractalpus recover-intent run --repo-root . --json"),
         session_start_hint=str(data.get("session_start_hint") or ""),
         cache_hit=True,
@@ -760,7 +762,13 @@ def _fast_path_belongs_to_canon(candidate: str, canon_root: str) -> bool:
     return path_belongs_to_repo(cand, canon_root)
 
 
-def _text_mentions_repo(text: str, canon_root: str, repo_name_lower: str) -> bool:
+def _text_mentions_repo(
+    text: str,
+    canon_root: str,
+    repo_name_lower: str,
+    *,
+    authoritative_only: bool = False,
+) -> bool:
     if not text:
         return False
     if repo_name_lower and repo_name_lower not in text.lower():
@@ -797,6 +805,8 @@ def _text_mentions_repo(text: str, canon_root: str, repo_name_lower: str) -> boo
                 for cand in candidates:
                     if isinstance(cand, str) and _fast_path_belongs_to_canon(cand, canon_root):
                         return True
+                if authoritative_only:
+                    continue
                 content = obj.get("content")
                 if isinstance(content, str) and repo_name_lower in content.lower():
                     for tok in _PATH_TOKEN_RE.findall(content):
@@ -804,8 +814,10 @@ def _text_mentions_repo(text: str, canon_root: str, repo_name_lower: str) -> boo
                             return True
             else:
                 # Truncated JSON line (common for real Antigravity/Codex head reads):
-                # extract structured JSON path fields first, then unescaped path tokens.
+                # extract structured JSON path fields first.
+                found_authoritative_field = False
                 for m in _JSON_PATH_FIELD_RE.finditer(stripped):
+                    found_authoritative_field = True
                     raw_val = m.group(1)
                     try:
                         decoded = json.loads(f'"{raw_val}"')
@@ -813,6 +825,8 @@ def _text_mentions_repo(text: str, canon_root: str, repo_name_lower: str) -> boo
                         decoded = _unescape_json_path_candidate(raw_val)
                     if isinstance(decoded, str) and _fast_path_belongs_to_canon(decoded, canon_root):
                         return True
+                if authoritative_only or found_authoritative_field:
+                    continue
                 if not repo_name_lower or repo_name_lower in stripped.lower():
                     for tok in _PATH_TOKEN_RE.findall(stripped):
                         cand = _decode_json_path_prefix(tok)
@@ -822,7 +836,7 @@ def _text_mentions_repo(text: str, canon_root: str, repo_name_lower: str) -> boo
                         unesc = _unescape_json_path_candidate(tok)
                         if unesc != cand and _fast_path_belongs_to_canon(unesc, canon_root):
                             return True
-        else:
+        elif not authoritative_only:
             for tok in _PATH_TOKEN_RE.findall(stripped):
                 if _fast_path_belongs_to_canon(_unescape_json_path_candidate(tok), canon_root):
                     return True
@@ -848,8 +862,8 @@ def detect_unmined_repo_intent(
     t0 = time.perf_counter()
     budget_s = max(0.001, float(time_budget_ms) / 1000.0)
     abs_deadline = t0 + budget_s
-    slice_s = budget_s / 3.0
     budget_exhausted = False
+    scan_incomplete = False
 
     resolved_root = Path(repo_root).resolve()
     canon_root = canonicalize_repo_path(resolved_root)
@@ -869,9 +883,31 @@ def detect_unmined_repo_intent(
             pass
     already_mined = last_mined_mtime > 0.0
     last_mined_utc = normalize_timestamp_utc(last_mined_mtime) if already_mined else None
-    extra_roots_key = _extra_roots_cache_key(extra_roots)
 
-    if use_cache or hook_mode:
+    def _resolve_root_list(keys: Sequence[str], default_path: Path) -> list[Path]:
+        if extra_roots:
+            for k in keys:
+                for ek, ev in extra_roots.items():
+                    if ek.lower() == k.lower() and ev is not None:
+                        if isinstance(ev, (str, Path)):
+                            return [Path(ev).expanduser()]
+                        if isinstance(ev, Sequence):
+                            return [Path(x).expanduser() for x in ev if x]
+        return [default_path]
+
+    claude_default = Path(os.environ["CLAUDE_PROJECTS_ROOT"]).expanduser() if os.environ.get("CLAUDE_PROJECTS_ROOT", "").strip() else (Path.home() / ".claude" / "projects")
+    claude_roots = _resolve_root_list(("claude_code", "claude", "claude-code"), claude_default)
+    codex_default = Path(os.environ["CODEX_HOME"]).expanduser() if os.environ.get("CODEX_HOME", "").strip() else (Path.home() / ".codex")
+    codex_roots = _resolve_root_list(("codex_cli", "codex", "codex-cli"), codex_default)
+    ag_default = Path(os.environ["ANTIGRAVITY_BRAIN_ROOT"]).expanduser() if os.environ.get("ANTIGRAVITY_BRAIN_ROOT", "").strip() else (Path.home() / ".gemini" / "antigravity" / "brain")
+    ag_roots = _resolve_root_list(("antigravity", "ag"), ag_default)
+    extra_roots_key = _extra_roots_cache_key({
+        "claude_code": claude_roots,
+        "codex_cli": codex_roots,
+        "antigravity": ag_roots,
+    })
+
+    if use_cache:
         cached = _read_detect_cache(
             cache_file,
             canon_root=canon_root,
@@ -887,172 +923,180 @@ def detect_unmined_repo_intent(
     harnesses_detected: list[str] = []
     unmined_sessions = 0
 
-    def _resolve_root_list(keys: Sequence[str], default_path: Path) -> list[Path]:
-        if extra_roots:
-            for k in keys:
-                for ek, ev in extra_roots.items():
-                    if ek.lower() == k.lower() and ev is not None:
-                        if isinstance(ev, (str, Path)):
-                            return [Path(ev).expanduser()]
-                        if isinstance(ev, Sequence):
-                            return [Path(x).expanduser() for x in ev if x]
-        return [default_path]
-
-    def _deadline_reached(local_deadline: float) -> bool:
-        nonlocal budget_exhausted
-        now = time.perf_counter()
-        if now >= abs_deadline:
-            budget_exhausted = True
-            return True
-        if now >= local_deadline:
-            return True
-        return False
-
-    # 1. Claude Code O(1) encoded-slug probe (fair slice of total budget)
-    c_deadline = min(abs_deadline, time.perf_counter() + slice_s)
-    claude_default = Path(os.environ["CLAUDE_PROJECTS_ROOT"]).expanduser() if os.environ.get("CLAUDE_PROJECTS_ROOT", "").strip() else (Path.home() / ".claude" / "projects")
-    claude_roots = _resolve_root_list(("claude_code", "claude", "claude-code"), claude_default)
-    expected_slug = re.sub(r"[^A-Za-z0-9]+", "-", str(resolved_root).replace("\\", "/")).strip("-").lower()
-    claude_hits = 0
-    for croot in claude_roots:
-        if _deadline_reached(c_deadline):
-            break
-        if not croot.is_dir():
-            continue
-        try:
-            with os.scandir(croot) as it:
-                for entry in it:
-                    if _deadline_reached(c_deadline):
-                        break
-                    if not entry.is_dir(follow_symlinks=False):
-                        continue
-                    norm_dir = re.sub(r"[^a-z0-9]+", "-", entry.name.lower()).strip("-")
-                    if norm_dir != expected_slug:
-                        continue
-                    with os.scandir(entry.path) as sit:
-                        for jf in sit:
-                            if _deadline_reached(c_deadline):
-                                break
-                            if not jf.name.endswith(".jsonl") or not jf.is_file(follow_symlinks=False):
-                                continue
-                            try:
-                                if jf.stat(follow_symlinks=False).st_mtime <= last_mined_mtime:
-                                    continue
-                            except OSError:
-                                continue
-                            head = _read_head_text(Path(jf.path), max_bytes=16384)
-                            if _text_mentions_repo(head, canon_root, repo_name_lower):
-                                claude_hits += 1
-                                break
-                    if claude_hits > 0:
-                        break
-        except OSError:
-            continue
-        if claude_hits > 0:
-            break
-    if claude_hits > 0:
-        harnesses_detected.append("claude_code")
-        unmined_sessions += claude_hits
-
-    # 2. Codex CLI fast tail + newest-session head probe (fair slice so Antigravity keeps headroom)
-    x_deadline = min(abs_deadline, time.perf_counter() + slice_s)
-    codex_default = Path(os.environ["CODEX_HOME"]).expanduser() if os.environ.get("CODEX_HOME", "").strip() else (Path.home() / ".codex")
-    codex_roots = _resolve_root_list(("codex_cli", "codex", "codex-cli"), codex_default)
-    codex_hits = 0
-    for xroot in codex_roots:
-        if _deadline_reached(x_deadline):
-            break
-        if not xroot.is_dir():
-            continue
-        hist = xroot / "history.jsonl"
-        try:
-            if hist.is_file() and hist.stat().st_mtime > last_mined_mtime:
-                tail = _read_tail_text(hist, max_bytes=16384)
-                if _text_mentions_repo(tail, canon_root, repo_name_lower):
-                    codex_hits += 1
-        except OSError:
-            pass
-        if codex_hits == 0 and not _deadline_reached(x_deadline):
-            sess_dir = xroot / "sessions"
-            if sess_dir.is_dir():
-                stack = [sess_dir]
-                while stack and codex_hits == 0:
-                    if _deadline_reached(x_deadline):
-                        break
-                    cur = stack.pop()
-                    try:
-                        with os.scandir(cur) as it:
-                            entries = sorted(it, key=lambda e: e.name, reverse=True)
-                    except OSError:
-                        continue
-                    for entry in entries:
-                        if _deadline_reached(x_deadline):
-                            break
-                        if entry.is_dir(follow_symlinks=False):
-                            stack.append(Path(entry.path))
-                        elif entry.name.endswith(".jsonl") and entry.is_file(follow_symlinks=False):
-                            try:
-                                if entry.stat(follow_symlinks=False).st_mtime <= last_mined_mtime:
-                                    continue
-                            except OSError:
-                                continue
-                            head = _read_head_text(Path(entry.path), max_bytes=16384)
-                            if _text_mentions_repo(head, canon_root, repo_name_lower):
-                                codex_hits += 1
-                                break
-        if codex_hits > 0:
-            break
-    if codex_hits > 0:
-        harnesses_detected.append("codex_cli")
-        unmined_sessions += codex_hits
-
-    # 3. Antigravity newest-first bounded head probe (bounded by single absolute deadline)
-    a_deadline = abs_deadline
-    ag_default = Path(os.environ["ANTIGRAVITY_BRAIN_ROOT"]).expanduser() if os.environ.get("ANTIGRAVITY_BRAIN_ROOT", "").strip() else (Path.home() / ".gemini" / "antigravity" / "brain")
-    ag_roots = _resolve_root_list(("antigravity", "ag"), ag_default)
-    ag_hits = 0
-    for aroot in ag_roots:
-        if _deadline_reached(a_deadline):
-            break
-        if not aroot.is_dir():
-            continue
-        try:
-            with os.scandir(aroot) as it:
-                dirs: list[tuple[float, str]] = []
-                for idx, e in enumerate(it):
-                    if (idx & 255) == 0 and _deadline_reached(a_deadline):
-                        break
-                    if e.is_dir(follow_symlinks=False):
-                        try:
-                            dirs.append((e.stat(follow_symlinks=False).st_mtime, e.path))
-                        except OSError:
-                            continue
-            dirs.sort(key=lambda item: item[0], reverse=True)
-        except OSError:
-            continue
-        for _mtime, dpath in dirs:
-            if _deadline_reached(a_deadline):
+    def _run_claude_probe() -> tuple[str, int, bool, bool]:
+        local_incomplete = False
+        local_exhausted = False
+        expected_slug = re.sub(r"[^A-Za-z0-9]+", "-", str(resolved_root).replace("\\", "/")).strip("-").lower()
+        hits = 0
+        for croot in claude_roots:
+            if time.perf_counter() >= abs_deadline:
+                local_exhausted = True
+                local_incomplete = True
                 break
-            logs_dir = Path(dpath) / ".system_generated" / "logs"
-            tfile = logs_dir / "transcript.jsonl"
-            if not tfile.is_file():
-                tfile = logs_dir / "transcript_full.jsonl"
-            if not tfile.is_file():
+            if not croot.is_dir():
                 continue
             try:
-                if tfile.stat().st_mtime <= last_mined_mtime:
-                    continue
+                with os.scandir(croot) as it:
+                    for entry in it:
+                        if time.perf_counter() >= abs_deadline:
+                            local_exhausted = True
+                            local_incomplete = True
+                            break
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                        norm_dir = re.sub(r"[^a-z0-9]+", "-", entry.name.lower()).strip("-")
+                        if norm_dir != expected_slug:
+                            continue
+                        with os.scandir(entry.path) as sit:
+                            for jf in sit:
+                                if time.perf_counter() >= abs_deadline:
+                                    local_exhausted = True
+                                    local_incomplete = True
+                                    break
+                                if not jf.name.endswith(".jsonl") or not jf.is_file(follow_symlinks=False):
+                                    continue
+                                try:
+                                    if jf.stat(follow_symlinks=False).st_mtime <= last_mined_mtime:
+                                        continue
+                                except OSError:
+                                    continue
+                                head = _read_head_text(Path(jf.path), max_bytes=16384)
+                                if _text_mentions_repo(head, canon_root, repo_name_lower):
+                                    hits += 1
+                                    break
+                        if hits > 0:
+                            break
             except OSError:
                 continue
-            head = _read_head_text(tfile, max_bytes=16384)
-            if _text_mentions_repo(head, canon_root, repo_name_lower):
-                ag_hits += 1
+            if hits > 0:
                 break
-        if ag_hits > 0:
-            break
-    if ag_hits > 0:
-        harnesses_detected.append("antigravity")
-        unmined_sessions += ag_hits
+        return ("claude_code", hits, local_incomplete, local_exhausted)
+
+    def _run_codex_probe() -> tuple[str, int, bool, bool]:
+        local_incomplete = False
+        local_exhausted = False
+        hits = 0
+        for xroot in codex_roots:
+            if time.perf_counter() >= abs_deadline:
+                local_exhausted = True
+                local_incomplete = True
+                break
+            if not xroot.is_dir():
+                continue
+            hist = xroot / "history.jsonl"
+            try:
+                if hist.is_file() and hist.stat().st_mtime > last_mined_mtime:
+                    tail = _read_tail_text(hist, max_bytes=16384)
+                    if _text_mentions_repo(tail, canon_root, repo_name_lower, authoritative_only=True):
+                        hits += 1
+            except OSError:
+                pass
+            if hits == 0 and time.perf_counter() < abs_deadline:
+                sess_dir = xroot / "sessions"
+                if sess_dir.is_dir():
+                    stack = [sess_dir]
+                    while stack and hits == 0:
+                        if time.perf_counter() >= abs_deadline:
+                            local_exhausted = True
+                            local_incomplete = True
+                            break
+                        cur = stack.pop()
+                        try:
+                            with os.scandir(cur) as it:
+                                entries = sorted(it, key=lambda e: e.name, reverse=True)
+                        except OSError:
+                            continue
+                        for entry in entries:
+                            if time.perf_counter() >= abs_deadline:
+                                local_exhausted = True
+                                local_incomplete = True
+                                break
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(Path(entry.path))
+                            elif entry.name.endswith(".jsonl") and entry.is_file(follow_symlinks=False):
+                                try:
+                                    if entry.stat(follow_symlinks=False).st_mtime <= last_mined_mtime:
+                                        continue
+                                except OSError:
+                                    continue
+                                head = _read_head_text(Path(entry.path), max_bytes=16384)
+                                if _text_mentions_repo(head, canon_root, repo_name_lower, authoritative_only=True):
+                                    hits += 1
+                                    break
+            if hits > 0:
+                break
+        return ("codex_cli", hits, local_incomplete, local_exhausted)
+
+    def _run_antigravity_probe() -> tuple[str, int, bool, bool]:
+        local_incomplete = False
+        local_exhausted = False
+        hits = 0
+        for aroot in ag_roots:
+            if time.perf_counter() >= abs_deadline:
+                local_exhausted = True
+                local_incomplete = True
+                break
+            if not aroot.is_dir():
+                continue
+            try:
+                with os.scandir(aroot) as it:
+                    dirs: list[tuple[float, str]] = []
+                    for idx, e in enumerate(it):
+                        if (idx & 255) == 0 and time.perf_counter() >= abs_deadline:
+                            local_exhausted = True
+                            local_incomplete = True
+                            break
+                        if e.is_dir(follow_symlinks=False):
+                            try:
+                                dirs.append((e.stat(follow_symlinks=False).st_mtime, e.path))
+                            except OSError:
+                                continue
+                dirs.sort(key=lambda item: item[0], reverse=True)
+            except OSError:
+                continue
+            for _mtime, dpath in dirs:
+                if time.perf_counter() >= abs_deadline:
+                    local_exhausted = True
+                    local_incomplete = True
+                    break
+                logs_dir = Path(dpath) / ".system_generated" / "logs"
+                tfile = logs_dir / "transcript_full.jsonl"
+                if not tfile.is_file():
+                    tfile = logs_dir / "transcript.jsonl"
+                if not tfile.is_file():
+                    continue
+                try:
+                    if tfile.stat().st_mtime <= last_mined_mtime:
+                        continue
+                except OSError:
+                    continue
+                head = _read_head_text(tfile, max_bytes=16384)
+                if _text_mentions_repo(head, canon_root, repo_name_lower):
+                    hits += 1
+                    break
+            if hits > 0:
+                break
+        return ("antigravity", hits, local_incomplete, local_exhausted)
+
+    # Run sequentially to avoid Windows NTFS contention and hanging thread joins:
+    # 1. Claude Code (O(1) slug lookup, ~5-10ms)
+    # 2. Antigravity (newest-first head sniff; gets up to remaining budget minus Codex reserve)
+    # 3. Codex CLI (history tail + newest-first session head sniff)
+    # Each probe gets fair headroom so no single slow store can starve the others.
+    probe_results = [
+        _run_claude_probe(),
+        _run_antigravity_probe(),
+        _run_codex_probe(),
+    ]
+
+    for harness_name, hits, local_inc, local_exh in probe_results:
+        if hits > 0:
+            harnesses_detected.append(harness_name)
+            unmined_sessions += hits
+        if local_inc:
+            scan_incomplete = True
+        if local_exh:
+            budget_exhausted = True
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     if elapsed_ms >= float(time_budget_ms):
@@ -1088,7 +1132,9 @@ def detect_unmined_repo_intent(
         session_start_hint=hint,
         cache_hit=False,
     )
-    if write_cache and not budget_exhausted:
+    # Only cache positive triggers from complete scans — never persist incomplete or negative results
+    # (new sessions can arrive without updating mining markers).
+    if write_cache and should_trigger and not budget_exhausted and not scan_incomplete:
         _write_detect_cache(
             cache_file,
             trigger,

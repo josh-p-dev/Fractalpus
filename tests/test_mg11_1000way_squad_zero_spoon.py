@@ -235,16 +235,16 @@ def test_budget_normalization_rejects_invalid_values(bad_value: Any) -> None:
 
 
 @pytest.mark.parametrize("task_kind", ["hyper_squad", "sovereign_sweep", "high_throughput"])
-def test_select_provider_route_hyper_squad_uncapped_nitro(task_kind: str) -> None:
+def test_select_provider_route_hyper_squad_uncapped_floor(task_kind: str) -> None:
     route = select_provider_route(
         task_kind=task_kind,
         daily_budget_usd="unlimited",
         auto_provider_routing=True,
     )
-    assert route["mode"] == "nitro"
-    assert route["provider"] == {"sort": "throughput", "allow_fallbacks": True}
+    assert route["mode"] == "floor"
+    assert route["provider"] == {"sort": "price", "allow_fallbacks": True}
     assert "max_price" not in route["provider"]
-    assert route["reasoning"] == {"effort": "none"}
+    assert route["reasoning"] is None
     assert route["daily_budget_usd"] is None
     assert route["uncapped"] is True
     assert route["budget_mode"] == "unlimited"
@@ -267,22 +267,26 @@ def test_select_provider_route_capped_and_routing_disabled() -> None:
 def test_select_provider_route_preserves_existing_modes() -> None:
     floor_route = select_provider_route(task_kind="bulk_logs")
     assert floor_route["mode"] == "floor"
-    assert "max_price" in floor_route["provider"]
+    assert floor_route["provider"] == {"sort": "price", "allow_fallbacks": True}
+    assert "max_price" not in floor_route["provider"]
     assert floor_route["uncapped"] is True
     assert floor_route["budget_mode"] == "unlimited"
 
     balanced_route = select_provider_route(task_kind="general")
     assert balanced_route["mode"] == "balanced"
-    assert "max_price" in balanced_route["provider"]
+    assert balanced_route["provider"] == {"sort": "price", "allow_fallbacks": True}
+    assert "max_price" not in balanced_route["provider"]
 
     deep_route = select_provider_route(task_kind="auto_composer")
     assert deep_route["mode"] == "deep_reasoning"
+    assert deep_route["provider"]["sort"] == "price"
     assert deep_route["reasoning"] == {"effort": "high"}
 
     eu_route = select_provider_route(privacy_mode="eu_in_region")
     assert eu_route["mode"] == "eu_in_region"
     assert eu_route["base_url"].startswith("https://eu.openrouter.ai/")
     assert eu_route["provider"]["data_collection"] == "deny"
+    assert eu_route["provider"]["sort"] == "price"
 
 
 @pytest.mark.parametrize("uncapped_arg", [None, "unlimited", "null"])
@@ -613,7 +617,7 @@ def test_hyper_squad_runner_125_concurrent_minds_redaction_and_accounting() -> N
         assert posix_path not in serialized
         assert "sample_user" not in serialized
         prov = payload.get("provider")
-        if not isinstance(prov, Mapping) or prov.get("sort") != "throughput":
+        if not isinstance(prov, Mapping) or prov.get("sort") != "price":
             saw_provider_nitro = False
         with lock:
             observed_payloads.append(payload)

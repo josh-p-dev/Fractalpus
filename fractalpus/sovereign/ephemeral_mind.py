@@ -555,16 +555,21 @@ def run_ephemeral_mind(
                 "model": resolved_model,
                 "messages": outbound_messages,
                 "temperature": spec.temperature,
-                "reasoning": {"effort": spec.cartridge.reasoning_effort},
             }
+            if spec.cartridge.reasoning_effort != "none":
+                payload["reasoning"] = {"effort": spec.cartridge.reasoning_effort}
             if spec.max_tokens is not None:
                 payload["max_tokens"] = int(spec.max_tokens)
-            if spec.cartridge.routing_mode == "fast":
-                payload["provider"] = {"sort": "throughput"}
+            provider_cfg: dict[str, Any] = {"sort": "price", "allow_fallbacks": True}
             if tool_schemas:
                 payload["tools"] = tool_schemas
+                provider_cfg["require_parameters"] = True
             if spec.output_schema is not None:
                 payload["response_format"] = {"type": "json_object"}
+                provider_cfg["require_parameters"] = True
+            if "reasoning" in payload:
+                provider_cfg["require_parameters"] = True
+            payload["provider"] = provider_cfg
 
             retry_counter = [0]
             try:

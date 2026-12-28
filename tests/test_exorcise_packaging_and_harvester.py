@@ -28,10 +28,12 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
     except ModuleNotFoundError:
         tomllib = None  # type: ignore[assignment]
 
+from fractalpus._paths import load_plugin_script
 from fractalpus.bus_cells import _shared as bus_shared
 from fractalpus.exorcist_cells import harvest_repo_evidence, models as exorcist_models
 from fractalpus.frontier import wave_planner
-from scripts import org_bus
+
+org_bus = load_plugin_script("org_bus")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 

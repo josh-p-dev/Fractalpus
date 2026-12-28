@@ -217,7 +217,10 @@ def resolve_blood_binary(repo_root: Path | str) -> Path | None:
         candidates.extend([directory / "blood", directory / "blood.exe"])
     candidates.extend([shutil.which("blood") if override else resolved, shutil.which("blood.exe")])
     if os.name == "nt":
-        # Same off-PATH installation used by the native integration suites.
+        # Check standard Blood installer location and off-PATH integration root.
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            candidates.append(Path(local_app) / "Programs/Blood/bin/blood.exe")
         ops = Path(os.environ.get("FRACTALPUS_OPS_ROOT", "D:/Fractalpus-ops"))
         candidates.append(ops / "research/blood/l2_b/bin/bin/blood.exe")
 

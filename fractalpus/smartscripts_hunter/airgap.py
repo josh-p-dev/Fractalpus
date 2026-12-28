@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
 import re
 import tempfile
+import time
 from collections.abc import Sequence
 from typing import Any
 
@@ -149,6 +151,20 @@ def ensure_git_info_exclude(
     return exclude_path
 
 
+_RETRYABLE_WINERRORS = frozenset({5, 32})
+_REPLACE_MAX_ATTEMPTS = 6
+_REPLACE_BASE_DELAY_SECONDS = 0.02
+
+
+def _is_retryable_replace_error(exc: OSError) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    winerror = getattr(exc, "winerror", None)
+    if winerror in _RETRYABLE_WINERRORS:
+        return True
+    return exc.errno == errno.EACCES
+
+
 def safe_write_json(
     path: Path,
     payload: Any,
@@ -170,7 +186,14 @@ def safe_write_json(
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(serialized)
-        os.replace(tmp_name, target)
+        for attempt in range(_REPLACE_MAX_ATTEMPTS):
+            try:
+                os.replace(tmp_name, target)
+                break
+            except OSError as exc:
+                if not _is_retryable_replace_error(exc) or attempt + 1 >= _REPLACE_MAX_ATTEMPTS:
+                    raise
+                time.sleep(_REPLACE_BASE_DELAY_SECONDS * (2**attempt))
     except Exception:
         try:
             os.unlink(tmp_name)

@@ -158,7 +158,7 @@ def test_full_4_system_inquisition_pipeline_with_redaction_and_1_pass_astra(
         model: str,
     ) -> dict[str, Any]:
         # Legible Net Law 2: single batched call asking all 7 Nouls at once
-        assert len(questions) == 7
+        assert len(questions) == len(fsi.SEVEN_NOUL_PACK)
         assert synthetic_key not in json.dumps(state)
         jev_calls.append(len(questions))
         return {

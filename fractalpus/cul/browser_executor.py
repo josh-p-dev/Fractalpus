@@ -658,13 +658,13 @@ class CDPLiveTransport:
             nav_resp = await channel.navigate(tab.session_id, url, timeout=timeout_seconds)
             sel_json = json.dumps(selector)
             if act == "click":
-                clicked = await channel.evaluate(
+                click_res = await channel.evaluate(
                     tab.session_id,
-                    f"(function(){{var el=document.querySelector({sel_json});if(!el)return false;el.scrollIntoView({{block:'center'}});el.click();return true;}})()",
+                    f"(function(){{var el=document.querySelector({sel_json});if(!el)return {{found:false,clicked:false}};var d=Boolean(el.disabled)||el.getAttribute('aria-disabled')==='true';if(d)return {{found:true,disabled:true,clicked:false}};var bt0=(document.body&&document.body.innerText)?document.body.innerText:'';var pre_url=String(location.href||'');var pre_snap=String(bt0.length)+':'+bt0.slice(0,256)+':'+(el.value||'');el.scrollIntoView({{block:'center'}});el.click();var bt1=(document.body&&document.body.innerText)?document.body.innerText:'';var post_url=String(location.href||'');var post_snap=String(bt1.length)+':'+bt1.slice(0,256)+':'+(el?(el.value||''):'');return {{found:true,disabled:false,clicked:true,pre_url:pre_url,post_url:post_url,pre_snap:pre_snap,post_snap:post_snap}};}})()",
                     return_by_value=True,
                     timeout=timeout_seconds,
                 )
-                if not clicked:
+                if not click_res or (isinstance(click_res, Mapping) and (not click_res.get("found", True) or (not click_res.get("disabled") and not click_res.get("clicked", False)))):
                     return {
                         "url": url,
                         "status_code": None,
@@ -672,7 +672,37 @@ class CDPLiveTransport:
                         "body": "",
                         "error": f"selector_not_found: {selector!r}",
                     }
+                if isinstance(click_res, Mapping) and click_res.get("disabled"):
+                    return {
+                        "url": url,
+                        "status_code": None,
+                        "headers": {},
+                        "body": "",
+                        "error": f"element_disabled: {selector!r}",
+                        "disabled": True,
+                        "postcondition_verified": False,
+                        "url_changed": False,
+                        "dom_changed": False,
+                        "state_changed": False,
+                    }
+                pre_url = str(click_res.get("pre_url") or "") if isinstance(click_res, Mapping) else ""
+                post_url = str(click_res.get("post_url") or "") if isinstance(click_res, Mapping) else ""
+                pre_snap = str(click_res.get("pre_snap") or "") if isinstance(click_res, Mapping) else ""
+                post_snap = str(click_res.get("post_snap") or "") if isinstance(click_res, Mapping) else ""
+                url_changed = bool(pre_url and post_url and pre_url != post_url)
+                dom_changed = bool(pre_snap and post_snap and pre_snap != post_snap)
+                state_changed = url_changed or dom_changed
+                click_meta: dict[str, Any] = {
+                    "disabled": False,
+                    "pre_url": pre_url,
+                    "post_url": post_url,
+                    "url_changed": url_changed,
+                    "dom_changed": dom_changed,
+                    "state_changed": state_changed,
+                    "postcondition_verified": state_changed,
+                }
             else:
+                click_meta = {}
                 clear_js = "if('value' in el){el.value='';el.dispatchEvent(new Event('input',{bubbles:true}));}" if act == "fill" else ""
                 focused = await channel.evaluate(
                     tab.session_id,
@@ -693,6 +723,8 @@ class CDPLiveTransport:
             res["action_executed"] = action
             res["selector"] = selector
             res["value"] = value
+            if click_meta:
+                res.update(click_meta)
             return res
         finally:
             await channel.close_tab(tab.session_id)
@@ -838,8 +870,56 @@ class BrowserExecutor:
 
             log_path = resolve_outcomes_log_path(ops_dir=self.config.ops_dir)
             meta: dict[str, Any] = {}
-            if isinstance(task.context, Mapping) and task.context.get("is_local_or_staging"):
+            ctx = task.context if isinstance(task.context, Mapping) else {}
+            if ctx.get("is_local_or_staging"):
                 meta["is_local_or_staging"] = True
+            bucket_val = ctx.get("bucket") if "bucket" in ctx else result.metadata.get("bucket")
+            tier_val = ctx.get("tier") if "tier" in ctx else result.metadata.get("tier")
+            tb_quarantined = (
+                ctx.get("tier_b_quarantined")
+                if "tier_b_quarantined" in ctx
+                else result.metadata.get("tier_b_quarantined")
+            )
+            req_handoff = (
+                ctx.get("requires_human_handoff")
+                if "requires_human_handoff" in ctx
+                else result.metadata.get("requires_human_handoff")
+            )
+            if bucket_val is not None:
+                meta["bucket"] = bucket_val
+            if tier_val is not None:
+                meta["tier"] = tier_val
+            if tb_quarantined is not None:
+                meta["tier_b_quarantined"] = bool(tb_quarantined)
+            if req_handoff is not None:
+                meta["requires_human_handoff"] = bool(req_handoff)
+
+            tier_str = str(tier_val or "").strip().upper()
+            is_tier_b = (
+                str(bucket_val or "").strip().upper() == "A"
+                or bool(tb_quarantined)
+                or bool(req_handoff)
+                or "TIER_B" in tier_str
+                or "BUCKET_A" in tier_str
+                or tier_str == "B"
+            )
+            if is_tier_b:
+                meta["tier_b_quarantined"] = True
+                record_tier = str(tier_val) if "TIER_B" in tier_str else "TIER_B_HUMAN_CONFIRM"
+            else:
+                record_tier = "TIER_A_AUTONOMOUS"
+
+            click_verified = True
+            if action_name == "click":
+                click_verified = any(
+                    result.metadata.get(k) is True
+                    for k in ("postcondition_verified", "url_changed", "dom_changed", "state_changed")
+                )
+                for k in ("postcondition_verified", "url_changed", "dom_changed", "state_changed", "disabled"):
+                    if k in result.metadata:
+                        meta[k] = result.metadata[k]
+
+            outcome_verified = (not is_tier_b) and click_verified
             record = build_cul_trajectory_record(
                 surface="browser",
                 workflow_name=f"browser_executor.{task.action or 'extract'}",
@@ -855,7 +935,7 @@ class BrowserExecutor:
                         "outputs": {
                             "status_code": result.status_code,
                         },
-                        "succeeded": True,
+                        "succeeded": outcome_verified,
                         "metadata": dict(meta),
                     }
                 ],
@@ -865,8 +945,8 @@ class BrowserExecutor:
                         "css_selector": task.selector or "",
                     }
                 ],
-                outcome_verified=True,
-                tier="TIER_A_AUTONOMOUS",
+                outcome_verified=outcome_verified,
+                tier=record_tier,
                 source_tier=result.transport_name or "browser_executor",
                 provenance="live_execution",
                 metadata=meta,
@@ -1023,6 +1103,23 @@ class BrowserExecutor:
             esc_reason = payload_meta.get("escalation_reason")
         if esc_reason is not None:
             result.metadata["escalation_reason"] = str(esc_reason)
+        for key in (
+            "action_executed",
+            "postcondition_verified",
+            "state_changed",
+            "url_changed",
+            "dom_changed",
+            "disabled",
+            "pre_url",
+            "post_url",
+            "pre_dom_hash",
+            "post_dom_hash",
+        ):
+            val = payload.get(key)
+            if val is None and key in payload_meta:
+                val = payload_meta.get(key)
+            if val is not None:
+                result.metadata[key] = val
 
         raw_body = str(payload.get("body", "") or "")
         title, text = extract_title_and_text(raw_body)

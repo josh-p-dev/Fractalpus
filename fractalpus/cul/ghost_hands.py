@@ -175,7 +175,27 @@ def to_gh2_browser_mode(mode: str | None) -> str:
     return "auto"
 
 
+def _safe_int_count(value: Any) -> int:
+    """Safely parse a numeric counter value; return 0 on None/bool/malformed strings."""
+    if value is None or isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else 0
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return 0
+        try:
+            return int(text)
+        except ValueError:
+            return 0
+    return 0
+
+
 _FAILED_STATUS_VALUES = frozenset({"failed", "error", "blocked", "blocked_ssrf"})
+_POSITIVE_DESKTOP_STATUS_VALUES = frozenset({"ok", "completed", "success", "succeeded"})
 
 
 def _payload_indicates_failure(raw_payload: Any) -> tuple[bool, str | None]:
@@ -190,10 +210,39 @@ def _payload_indicates_failure(raw_payload: Any) -> tuple[bool, str | None]:
         if raw_payload.get("abstained") is True:
             err = raw_payload.get("error") or raw_payload.get("reason")
             return True, str(err) if err is not None else "abstained=True"
+        if raw_payload.get("dry_run") is True:
+            return True, "dry_run=True"
+        if raw_payload.get("dispatched") is False:
+            err = raw_payload.get("error") or raw_payload.get("reason")
+            return True, str(err) if err is not None else "dispatched=False"
+        failed_count = _safe_int_count(raw_payload.get("failed_count"))
+        tabs_failed = _safe_int_count(raw_payload.get("tabs_failed"))
+        error_count = _safe_int_count(raw_payload.get("error_count"))
+        if failed_count > 0 or tabs_failed > 0 or error_count > 0:
+            err = raw_payload.get("error") or raw_payload.get("reason")
+            if err is not None:
+                return True, str(err)
+            for seq_key in ("results", "reports", "tabs"):
+                seq = raw_payload.get(seq_key)
+                if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes, bytearray)):
+                    for item in seq:
+                        item_failed, item_err = _payload_indicates_failure(item)
+                        if item_failed:
+                            return True, item_err
+            return True, (
+                f"failed_count={failed_count or tabs_failed}, error_count={error_count}"
+            )
         status = str(raw_payload.get("status", "") or "").strip().lower()
         if status in _FAILED_STATUS_VALUES:
             err = raw_payload.get("error") or raw_payload.get("reason")
             return True, str(err) if err is not None else f"status={status}"
+        for seq_key in ("results", "reports", "tabs"):
+            seq = raw_payload.get(seq_key)
+            if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes, bytearray)):
+                for item in seq:
+                    item_failed, item_err = _payload_indicates_failure(item)
+                    if item_failed:
+                        return True, item_err
         return False, None
 
     if isinstance(raw_payload, (str, bytes, bytearray)):
@@ -205,9 +254,9 @@ def _payload_indicates_failure(raw_payload: Any) -> tuple[bool, str | None]:
     if getattr(raw_payload, "abstained", None) is True:
         err = getattr(raw_payload, "error", None) or getattr(raw_payload, "reason", None)
         return True, str(err) if err is not None else "abstained=True"
-    failed_count = int(getattr(raw_payload, "failed_count", 0) or 0)
-    tabs_failed = int(getattr(raw_payload, "tabs_failed", 0) or 0)
-    error_count = int(getattr(raw_payload, "error_count", 0) or 0)
+    failed_count = _safe_int_count(getattr(raw_payload, "failed_count", 0))
+    tabs_failed = _safe_int_count(getattr(raw_payload, "tabs_failed", 0))
+    error_count = _safe_int_count(getattr(raw_payload, "error_count", 0))
     if failed_count > 0 or tabs_failed > 0 or error_count > 0:
         err = getattr(raw_payload, "error", None) or getattr(raw_payload, "reason", None)
         if err is not None:
@@ -261,7 +310,7 @@ def _payload_indicates_handoff(raw_payload: Any) -> tuple[bool, str | None]:
             reason = raw_payload.get("reason") or raw_payload.get("error")
             return True, str(reason) if reason is not None else "requires_human_handoff=True"
         for count_key in ("paused_handoff_count", "handoff_count", "paused_tier_b_count"):
-            if int(raw_payload.get(count_key) or 0) > 0:
+            if _safe_int_count(raw_payload.get(count_key)) > 0:
                 reason = raw_payload.get("reason") or raw_payload.get("error")
                 return True, str(reason) if reason is not None else f"{count_key}>0"
         handoffs = raw_payload.get("handoffs")
@@ -289,7 +338,7 @@ def _payload_indicates_handoff(raw_payload: Any) -> tuple[bool, str | None]:
         reason = getattr(raw_payload, "reason", None) or getattr(raw_payload, "error", None)
         return True, str(reason) if reason is not None else "requires_human_handoff=True"
     for count_attr in ("paused_handoff_count", "handoff_count", "paused_tier_b_count"):
-        if int(getattr(raw_payload, count_attr, 0) or 0) > 0:
+        if _safe_int_count(getattr(raw_payload, count_attr, 0)) > 0:
             reason = getattr(raw_payload, "reason", None) or getattr(raw_payload, "error", None)
             return True, str(reason) if reason is not None else f"{count_attr}>0"
     handoffs = getattr(raw_payload, "handoffs", None)
@@ -312,6 +361,13 @@ def _payload_indicates_handoff(raw_payload: Any) -> tuple[bool, str | None]:
 
 def _desktop_output_verifies_dispatch(output: Any) -> tuple[bool, str | None]:
     """Verify a desktop backend output represents a dispatched, non-failed step."""
+    if output is None:
+        return False, "missing_dispatch_output"
+
+    handoff, handoff_reason = _payload_indicates_handoff(output)
+    if handoff:
+        return False, handoff_reason or "human_handoff_required"
+
     if isinstance(output, Mapping):
         if output.get("ok") is False:
             err = output.get("error") or output.get("reason")
@@ -328,9 +384,19 @@ def _desktop_output_verifies_dispatch(output: Any) -> tuple[bool, str | None]:
         if status in _FAILED_STATUS_VALUES:
             err = output.get("error") or output.get("reason")
             return False, str(err) if err is not None else f"status={status}"
+        failed, fail_err = _payload_indicates_failure(output)
+        if failed:
+            return False, fail_err
+        has_positive = (
+            output.get("dispatched") is True
+            or output.get("ok") is True
+            or status in _POSITIVE_DESKTOP_STATUS_VALUES
+        )
+        if not has_positive:
+            return False, "missing positive dispatch evidence"
         return True, None
 
-    if output is None or isinstance(output, (str, bytes, bytearray)):
+    if isinstance(output, (str, bytes, bytearray)):
         return True, None
 
     if getattr(output, "ok", None) is False:
@@ -2157,7 +2223,10 @@ class GhostHands:
                 if backend is None and vision_grounding is not None:
                     backend_name = "jev_vision_pyramid"
                     output: Any = {
-                        "ok": not bool(vision_grounding.get("abstained", False)),
+                        "ok": False,
+                        "dispatched": False,
+                        "grounding_only": True,
+                        "vision_only": True,
                         "app_or_hwnd": app_or_hwnd,
                         "action": act_name,
                         "desktop_tier": effective_tier,
@@ -2355,6 +2424,39 @@ class GhostHands:
                 step_ok = False
                 step_status = "abstained"
             else:
+                output_handoff, output_handoff_reason = _payload_indicates_handoff(output)
+                if output_handoff:
+                    handoff_msg = output_handoff_reason or "Human handoff required"
+                    paused_tier_b_count += 1
+                    handoffs.append(
+                        {
+                            "rule_id": "HUMAN_HANDOFF_REQUIRED",
+                            "reason": handoff_msg,
+                            "requires_human_handoff": True,
+                            "scope_isolated": True,
+                            "action": act_name,
+                            "target": str(app_or_hwnd),
+                        }
+                    )
+                    handoff_step_entry: dict[str, Any] = {
+                        "index": idx,
+                        "action": act_name,
+                        "status": "paused_tier_b",
+                        "allowed": False,
+                        "requires_human_handoff": True,
+                        "scope_isolated": True,
+                        "tier": ActionTier.TIER_B_HUMAN_CONFIRM.value,
+                        "rule_id": "HUMAN_HANDOFF_REQUIRED",
+                        "reason": handoff_msg,
+                        "backend_used": backend_name,
+                        "modality_selected": step_modality,
+                        "output": output,
+                        "policy": decision.to_dict(),
+                    }
+                    if vision_grounding is not None:
+                        handoff_step_entry["vision_grounding"] = vision_grounding
+                    results.append(handoff_step_entry)
+                    break
                 step_ok, dispatch_err = _desktop_output_verifies_dispatch(output)
                 output_abstained = (
                     output.get("abstained") is True
@@ -2460,23 +2562,51 @@ class GhostHands:
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
         traj_steps: list[dict[str, Any]] = []
+        desktop_anchors: list[dict[str, Any]] = []
         trajectory_id: str | None = None
         if ok and executed_count > 0:
-            traj_steps = [
-                {
-                    "action": str(r.get("action") or "invoke"),
-                    "params": {"app_or_hwnd": str(app_or_hwnd), "desktop_tier": effective_tier},
-                    "outputs": {"status": r.get("status")},
-                    "succeeded": True,
+            for r in results:
+                if r.get("status") != "ok":
+                    continue
+                step_params: dict[str, Any] = {
+                    "app_or_hwnd": str(app_or_hwnd),
+                    "desktop_tier": effective_tier,
                 }
-                for r in results
-                if r.get("status") == "ok"
-            ]
+                step_anchor: dict[str, Any] = {
+                    "window_title_pattern": str(app_or_hwnd),
+                    "desktop_tier": effective_tier,
+                }
+                r_idx = r.get("index")
+                if isinstance(r_idx, int) and 0 <= r_idx < len(actions):
+                    orig_spec = actions[r_idx]
+                    if isinstance(orig_spec, Mapping):
+                        for src_keys, dst_key in (
+                            (("uia_name", "name"), "uia_name"),
+                            (("uia_control_type", "control_type"), "uia_control_type"),
+                            (("uia_automation_id", "automation_id"), "uia_automation_id"),
+                            (("target",), "target"),
+                        ):
+                            for src_key in src_keys:
+                                val = orig_spec.get(src_key)
+                                if val is not None and str(val).strip():
+                                    step_params[dst_key] = str(val).strip()
+                                    step_anchor[dst_key] = str(val).strip()
+                                    break
+                traj_steps.append(
+                    {
+                        "action": str(r.get("action") or "invoke"),
+                        "params": step_params,
+                        "outputs": {"status": r.get("status")},
+                        "succeeded": True,
+                    }
+                )
+                desktop_anchors.append(step_anchor)
             _prep_only_desktop_backends = {
                 "local_dispatch",
                 "none",
                 "policy_paused",
                 "kill_switch",
+                "jev_vision_pyramid",
             }
             outcome_verified = bool(
                 ok
@@ -2492,7 +2622,11 @@ class GhostHands:
                 inputs={"app_or_hwnd": str(app_or_hwnd), "desktop_tier": effective_tier},
                 outputs={"executed_count": executed_count},
                 verified=outcome_verified,
-                desktop_anchor={"window_title_pattern": str(app_or_hwnd)},
+                desktop_anchor=(
+                    desktop_anchors[0]
+                    if desktop_anchors
+                    else {"window_title_pattern": str(app_or_hwnd)}
+                ),
             )
 
         if not _skip_outcome_log:
@@ -2515,6 +2649,7 @@ class GhostHands:
                     "none",
                     "policy_paused",
                     "kill_switch",
+                    "jev_vision_pyramid",
                 }
                 desktop_outcome_verified = bool(
                     ok
@@ -2526,7 +2661,8 @@ class GhostHands:
                 traj_record = build_cul_trajectory_record(
                     surface="desktop",
                     action_sequence=traj_steps,
-                    dom_or_ax_anchors=[
+                    dom_or_ax_anchors=desktop_anchors
+                    or [
                         {
                             "window_title_pattern": str(app_or_hwnd),
                             "desktop_tier": effective_tier,

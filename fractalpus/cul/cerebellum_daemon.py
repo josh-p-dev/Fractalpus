@@ -27,9 +27,10 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from fractalpus.budget.ledger import (
     HOSTED_JEV_MODEL_ID,
@@ -373,6 +374,55 @@ def _derive_cul_record_id(payload: Mapping[str, Any]) -> str:
     return f"cul-{digest}"
 
 
+_INGEST_PATH_LOCKS_GUARD = threading.Lock()
+_INGEST_PATH_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _get_ingest_path_lock(path: Path) -> threading.RLock:
+    key = str(path.resolve())
+    with _INGEST_PATH_LOCKS_GUARD:
+        lock = _INGEST_PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _INGEST_PATH_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def _file_lock(lock_path: Path, timeout_sec: float = 30.0, stale_sec: float = 30.0) -> Iterator[None]:
+    """Cross-process exclusive file lock using atomic O_CREAT|O_EXCL with stale reclamation."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.1, float(timeout_sec))
+    fd: int | None = None
+    while fd is None:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            payload = f"{os.getpid()}:{time.time()}\n".encode("ascii", errors="ignore")
+            os.write(fd, payload)
+        except FileExistsError:
+            try:
+                age = time.time() - lock_path.stat().st_mtime
+                if age >= stale_sec:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                continue
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out acquiring file lock: {lock_path}")
+            time.sleep(0.01)
+    try:
+        yield
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def build_cul_trajectory_record(
     *,
     surface: str,
@@ -391,16 +441,55 @@ def build_cul_trajectory_record(
     timestamp_utc: str | None = None,
 ) -> dict[str, Any]:
     """Build a redacted ``cul_trajectory.v1`` record for ``cul_outcomes.jsonl``."""
+    if type(outcome_verified) is not bool:
+        raise ValueError(
+            f"outcome_verified must be a bool, got {outcome_verified!r} ({type(outcome_verified).__name__})"
+        )
+
     surface_norm = str(surface or "").strip().lower()
     ts = str(timestamp_utc or _utc_now_iso())
     wf_name = str(workflow_name or f"{source_tier}.{surface_norm}")
 
-    safe_raw_seq = redact_sensitive_payload(list(action_sequence or []))
+    raw_seq_list = list(action_sequence or [])
+    safe_raw_seq = redact_sensitive_payload(raw_seq_list)
     norm_steps: list[dict[str, Any]] = []
+    any_step_quarantined = False
     for idx, raw_step in enumerate(safe_raw_seq):
         if not isinstance(raw_step, Mapping):
             continue
+        orig_step = raw_seq_list[idx] if idx < len(raw_seq_list) and isinstance(raw_seq_list[idx], Mapping) else raw_step
+        if "succeeded" in orig_step and type(orig_step["succeeded"]) is not bool:
+            raise ValueError(
+                f"step[{idx}].succeeded must be a bool, got {orig_step['succeeded']!r} ({type(orig_step['succeeded']).__name__})"
+            )
+        if "succeeded" in raw_step and type(raw_step["succeeded"]) is not bool:
+            raise ValueError(
+                f"step[{idx}].succeeded must be a bool, got {raw_step['succeeded']!r} ({type(raw_step['succeeded']).__name__})"
+            )
         step_modality = str(raw_step.get("modality") or surface_norm).strip().lower()
+        step_meta: dict[str, Any] = (
+            redact_sensitive_payload(dict(raw_step.get("metadata") or {}))
+            if isinstance(raw_step.get("metadata"), Mapping)
+            else {}
+        )
+        for qkey in ("bucket", "tier_b_quarantined", "requires_human_handoff", "tier"):
+            if qkey in orig_step and qkey not in step_meta:
+                step_meta[qkey] = redact_sensitive_payload(orig_step[qkey])
+            elif qkey in raw_step and qkey not in step_meta:
+                step_meta[qkey] = redact_sensitive_payload(raw_step[qkey])
+        step_tier_val = str(raw_step.get("tier") or orig_step.get("tier") or tier).strip()
+        step_quarantined = (
+            step_tier_val.upper() in _TIER_B_QUARANTINE_VALUES
+            or str(step_meta.get("bucket") or "").strip().upper() == "A"
+            or step_meta.get("tier_b_quarantined") is True
+            or step_meta.get("requires_human_handoff") is True
+            or _has_quarantine_marker(orig_step)
+            or _has_quarantine_marker(raw_step)
+        )
+        if step_quarantined:
+            any_step_quarantined = True
+            step_meta["tier_b_quarantined"] = True
+            step_meta.setdefault("tier_b_reason", "tier_b_or_bucket_a_excluded")
         step_dict: dict[str, Any] = {
             "step_index": int(raw_step.get("step_index", idx)),
             "modality": step_modality,
@@ -411,11 +500,9 @@ def build_cul_trajectory_record(
             "outputs": redact_sensitive_payload(dict(raw_step.get("outputs") or {}))
             if isinstance(raw_step.get("outputs"), Mapping)
             else {},
-            "succeeded": raw_step["succeeded"] if "succeeded" in raw_step else True,
-            "tier": str(raw_step.get("tier") or tier),
-            "metadata": redact_sensitive_payload(dict(raw_step.get("metadata") or {}))
-            if isinstance(raw_step.get("metadata"), Mapping)
-            else {},
+            "succeeded": orig_step["succeeded"] if "succeeded" in orig_step else (raw_step["succeeded"] if "succeeded" in raw_step else True),
+            "tier": step_tier_val,
+            "metadata": step_meta,
         }
         norm_steps.append(step_dict)
 
@@ -423,6 +510,12 @@ def build_cul_trajectory_record(
     safe_inputs = redact_sensitive_payload(dict(inputs or {}))
     safe_outputs = redact_sensitive_payload(dict(outputs or {}))
     safe_meta = redact_sensitive_payload(dict(metadata or {}))
+    record_tier = str(tier)
+    if any_step_quarantined:
+        safe_meta["tier_b_quarantined"] = True
+        safe_meta.setdefault("tier_b_reason", "tier_b_or_bucket_a_excluded")
+        if record_tier.strip().upper() not in _TIER_B_QUARANTINE_VALUES:
+            record_tier = "TIER_B_QUARANTINED"
 
     supplied_id = str(trajectory_id or "").strip()
     if supplied_id:
@@ -438,8 +531,8 @@ def build_cul_trajectory_record(
         "workflow_name": wf_name,
         "action_sequence": norm_steps,
         "dom_or_ax_anchors": safe_anchors,
-        "outcome_verified": bool(outcome_verified),
-        "tier": str(tier),
+        "outcome_verified": outcome_verified,
+        "tier": record_tier,
         "provenance": str(provenance),
         "source_tier": str(source_tier),
         "inputs": safe_inputs,
@@ -500,11 +593,7 @@ def _normalize_step_action(modality: str, raw_action: str) -> str:
     aliased = _ACTION_ALIASES.get(modality, {}).get(verb)
     if aliased:
         return aliased
-    if modality == "browser":
-        return "click" if "click" in verb else ("type" if "type" in verb or "fill" in verb else "assert_dom")
-    if modality == "desktop":
-        return "click" if "click" in verb else ("type" if "type" in verb else "invoke")
-    return "exec"
+    raise ValueError(f"Unsupported {modality} action: {raw_action!r}")
 
 
 def _build_anchor_for_step(
@@ -593,8 +682,11 @@ def outcome_record_to_trajectory(record: Mapping[str, Any]) -> ActionTrajectory 
         raw_verified = record.get("verified", False)
         if type(raw_verified) is not bool:
             return None
-        if "outcome_verified" in record and type(record.get("outcome_verified")) is not bool:
-            return None
+        if "outcome_verified" in record:
+            if type(record.get("outcome_verified")) is not bool:
+                return None
+            if record["outcome_verified"] is not raw_verified:
+                return None
         for s in raw_steps:
             if isinstance(s, Mapping) and "succeeded" in s and type(s.get("succeeded")) is not bool:
                 return None
@@ -675,7 +767,10 @@ def outcome_record_to_trajectory(record: Mapping[str, Any]) -> ActionTrajectory 
         raw_mod = str(raw_step.get("modality") or surface).strip().lower()
         modality = raw_mod if raw_mod in _VALID_CUL_SURFACES else surface
         raw_action = str(raw_step.get("action") or "").strip()
-        action = _normalize_step_action(modality, raw_action)
+        try:
+            action = _normalize_step_action(modality, raw_action)
+        except ValueError:
+            return None
         params = redact_sensitive_payload(dict(raw_step.get("params") or {})) if isinstance(raw_step.get("params"), Mapping) else {}
         outputs = redact_sensitive_payload(dict(raw_step.get("outputs") or {})) if isinstance(raw_step.get("outputs"), Mapping) else {}
         step_meta = redact_sensitive_payload(dict(raw_step.get("metadata") or {})) if isinstance(raw_step.get("metadata"), Mapping) else {}
@@ -1796,7 +1891,7 @@ class CerebellumDistillerDaemon:
             enforce_tier_b_gate=True,
         )
         self._lock = threading.Lock()
-        self._ingest_lock = threading.RLock()
+        self._ingest_lock = _get_ingest_path_lock(self.state_dir / ".ingest.lock")
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._state: dict[str, Any] = self._load_state()
@@ -1841,111 +1936,117 @@ class CerebellumDistillerDaemon:
     def _ingest_outcomes_log(self) -> tuple[int, int, int]:
         """Incrementally ingest new trajectory records from ``self.outcomes_log_path``."""
         with self._ingest_lock:
-            with self._lock:
-                total_ingested = int(self._state.get("ingested_trajectories", 0) or 0)
-                offset = int(self._state.get("outcomes_cursor_offset", 0) or 0)
-                prev_inode = int(self._state.get("outcomes_file_inode", 0) or 0)
-                prev_first_line_sha256 = str(self._state.get("outcomes_file_first_line_sha256", "") or "")
-                seen_ids: set[str] = set(self._state.get("seen_outcome_record_ids") or [])
+            with _file_lock(self.state_dir / ".ingest.lock"):
+                with self._lock:
+                    if self.state_path.is_file():
+                        disk_state = self._load_state()
+                        if isinstance(disk_state, dict):
+                            self._state = disk_state
+                    total_ingested = int(self._state.get("ingested_trajectories", 0) or 0)
+                    offset = int(self._state.get("outcomes_cursor_offset", 0) or 0)
+                    prev_inode = int(self._state.get("outcomes_file_inode", 0) or 0)
+                    prev_first_line_sha256 = str(self._state.get("outcomes_file_first_line_sha256", "") or "")
+                    seen_ids: set[str] = set(self._state.get("seen_outcome_record_ids") or [])
 
-            if not self.outcomes_log_path.is_file():
-                return 0, 0, total_ingested
-
-            try:
-                stat_info = self.outcomes_log_path.stat()
-                file_size = stat_info.st_size
-                cur_inode = int(stat_info.st_ino)
-                cur_first_line_sha256 = _first_line_sha256(self.outcomes_log_path)
-                if (
-                    file_size < offset
-                    or (prev_inode and cur_inode and cur_inode != prev_inode)
-                    or (prev_first_line_sha256 and cur_first_line_sha256 and cur_first_line_sha256 != prev_first_line_sha256)
-                ):
-                    offset = 0
-                if file_size == offset:
+                if not self.outcomes_log_path.is_file():
                     return 0, 0, total_ingested
-                with open(self.outcomes_log_path, "rb") as handle:
-                    handle.seek(offset)
-                    chunk = handle.read()
-            except OSError:
-                return 0, 0, total_ingested
 
-            last_nl = chunk.rfind(b"\n")
-            if last_nl == -1:
-                return 0, 0, total_ingested
-            complete_chunk = chunk[: last_nl + 1]
-            existing_recorder_ids: set[str] = {
-                t.trajectory_id for t in self.recorder.load_trajectories()
-            }
+                try:
+                    stat_info = self.outcomes_log_path.stat()
+                    file_size = stat_info.st_size
+                    cur_inode = int(stat_info.st_ino)
+                    cur_first_line_sha256 = _first_line_sha256(self.outcomes_log_path)
+                    if (
+                        file_size < offset
+                        or (prev_inode and cur_inode and cur_inode != prev_inode)
+                        or (prev_first_line_sha256 and cur_first_line_sha256 and cur_first_line_sha256 != prev_first_line_sha256)
+                    ):
+                        offset = 0
+                    if file_size == offset:
+                        return 0, 0, total_ingested
+                    with open(self.outcomes_log_path, "rb") as handle:
+                        handle.seek(offset)
+                        chunk = handle.read()
+                except OSError:
+                    return 0, 0, total_ingested
 
-            new_ingested = 0
-            duplicates_skipped = 0
-            malformed_skipped = 0
-            committed_offset = offset
-            cursor = offset
-            for raw_line_bytes in complete_chunk.splitlines(keepends=True):
-                line_end = cursor + len(raw_line_bytes)
-                stripped = raw_line_bytes.decode("utf-8", errors="replace").strip()
-                if not stripped:
-                    committed_offset = line_end
-                    cursor = line_end
-                    continue
-                try:
-                    payload = json.loads(stripped)
-                except Exception:
-                    malformed_skipped += 1
-                    committed_offset = line_end
-                    cursor = line_end
-                    continue
-                if not isinstance(payload, Mapping):
-                    malformed_skipped += 1
-                    committed_offset = line_end
-                    cursor = line_end
-                    continue
-                try:
-                    traj = outcome_record_to_trajectory(payload)
-                except Exception:
-                    malformed_skipped += 1
-                    committed_offset = line_end
-                    cursor = line_end
-                    continue
-                if traj is None:
-                    malformed_skipped += 1
-                    committed_offset = line_end
-                    cursor = line_end
-                    continue
-                rec_id = str(payload.get("trajectory_id") or payload.get("record_id") or traj.trajectory_id).strip()
-                if rec_id in seen_ids and traj.trajectory_id in existing_recorder_ids:
-                    duplicates_skipped += 1
-                    committed_offset = line_end
-                    cursor = line_end
-                    continue
-                if traj.trajectory_id not in existing_recorder_ids:
+                last_nl = chunk.rfind(b"\n")
+                if last_nl == -1:
+                    return 0, 0, total_ingested
+                complete_chunk = chunk[: last_nl + 1]
+                existing_recorder_ids: set[str] = {
+                    t.trajectory_id for t in self.recorder.load_trajectories()
+                }
+
+                new_ingested = 0
+                duplicates_skipped = 0
+                malformed_skipped = 0
+                committed_offset = offset
+                cursor = offset
+                for raw_line_bytes in complete_chunk.splitlines(keepends=True):
+                    line_end = cursor + len(raw_line_bytes)
+                    stripped = raw_line_bytes.decode("utf-8", errors="replace").strip()
+                    if not stripped:
+                        committed_offset = line_end
+                        cursor = line_end
+                        continue
                     try:
-                        self.recorder.record_trajectory(traj)
-                        existing_recorder_ids.add(traj.trajectory_id)
-                    except OSError:
-                        break
-                    except (ValueError, TypeError, CerebellumError):
+                        payload = json.loads(stripped)
+                    except Exception:
                         malformed_skipped += 1
                         committed_offset = line_end
                         cursor = line_end
                         continue
-                seen_ids.add(rec_id)
-                new_ingested += 1
-                committed_offset = line_end
-                cursor = line_end
+                    if not isinstance(payload, Mapping):
+                        malformed_skipped += 1
+                        committed_offset = line_end
+                        cursor = line_end
+                        continue
+                    try:
+                        traj = outcome_record_to_trajectory(payload)
+                    except Exception:
+                        malformed_skipped += 1
+                        committed_offset = line_end
+                        cursor = line_end
+                        continue
+                    if traj is None:
+                        malformed_skipped += 1
+                        committed_offset = line_end
+                        cursor = line_end
+                        continue
+                    rec_id = str(payload.get("trajectory_id") or payload.get("record_id") or traj.trajectory_id).strip()
+                    if rec_id in seen_ids and traj.trajectory_id in existing_recorder_ids:
+                        duplicates_skipped += 1
+                        committed_offset = line_end
+                        cursor = line_end
+                        continue
+                    if traj.trajectory_id not in existing_recorder_ids:
+                        try:
+                            self.recorder.record_trajectory(traj)
+                            existing_recorder_ids.add(traj.trajectory_id)
+                        except OSError:
+                            break
+                        except (ValueError, TypeError, CerebellumError):
+                            malformed_skipped += 1
+                            committed_offset = line_end
+                            cursor = line_end
+                            continue
+                    seen_ids.add(rec_id)
+                    new_ingested += 1
+                    committed_offset = line_end
+                    cursor = line_end
 
-            updated_total = total_ingested + new_ingested
-            with self._lock:
-                self._state["outcomes_cursor_offset"] = committed_offset
-                self._state["outcomes_file_inode"] = cur_inode
-                self._state["outcomes_file_first_line_sha256"] = cur_first_line_sha256
-                self._state["seen_outcome_record_ids"] = sorted(seen_ids)
-                self._state["ingested_trajectories"] = updated_total
-                prev_malformed = int(self._state.get("outcomes_malformed_count", 0) or 0)
-                self._state["outcomes_malformed_count"] = prev_malformed + malformed_skipped
-            return new_ingested, duplicates_skipped, updated_total
+                updated_total = total_ingested + new_ingested
+                with self._lock:
+                    self._state["outcomes_cursor_offset"] = committed_offset
+                    self._state["outcomes_file_inode"] = cur_inode
+                    self._state["outcomes_file_first_line_sha256"] = cur_first_line_sha256
+                    self._state["seen_outcome_record_ids"] = sorted(seen_ids)
+                    self._state["ingested_trajectories"] = updated_total
+                    prev_malformed = int(self._state.get("outcomes_malformed_count", 0) or 0)
+                    self._state["outcomes_malformed_count"] = prev_malformed + malformed_skipped
+                    self._persist_state()
+                return new_ingested, duplicates_skipped, updated_total
 
     def run_distillation_cycle(self) -> DistillationCycleReport:
         """Execute one incremental clustering and SmartScript compilation pass."""

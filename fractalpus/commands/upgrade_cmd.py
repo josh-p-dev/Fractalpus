@@ -855,6 +855,58 @@ def _emit_local_main_result(
 
 
 def cmd_upgrade(args: argparse.Namespace) -> int:
+    if getattr(args, "heal", False):
+        from fractalpus.upgrade_cells.dirty_install_healer import heal_dirty_install
+
+        report = heal_dirty_install(
+            repo_root=_resolve_repo_root(args),
+            plugins_dir=_resolve_plugins_dir(args),
+            home_dir=_resolve_home_dir(args),
+            dry_run=bool(getattr(args, "dry_run", False)),
+        )
+        if getattr(args, "json", False):
+            print(json.dumps(report, indent=2))
+        else:
+            status = "OK" if report.get("ok") else "FAIL"
+            mode = "dry-run" if report.get("dry_run") else "apply"
+            print(f"[upgrade --heal] {status} ({mode})")
+            sp = report.get("split_brain") or {}
+            print(
+                f"  split_brain: conflicts={len(sp.get('conflicts') or [])} "
+                f"debris={len(sp.get('debris') or [])} removed={len(sp.get('removed') or [])}"
+            )
+            mcp = report.get("mcp_processes") or {}
+            print(
+                f"  mcp_pids   : candidates={len(mcp.get('candidate_pids') or [])} "
+                f"recycled={len(mcp.get('recycled_pids') or [])}"
+            )
+            lf = report.get("lockfile") or {}
+            print(
+                f"  lockfile   : drifted={bool(lf.get('drifted'))} "
+                f"updated={bool(lf.get('updated'))}"
+            )
+            hk = report.get("hooks") or {}
+            print(
+                f"  hooks      : needs_repair={bool(hk.get('needs_repair'))} "
+                f"repaired={bool(hk.get('repaired'))}"
+            )
+            sh = report.get("shadow_eviction") or {}
+            print(
+                f"  shadows    : planned={len(sh.get('planned') or [])} "
+                f"evicted={len(sh.get('evicted') or [])} "
+                f"skipped_missing={len(sh.get('skipped_missing') or [])} "
+                f"deferred={len(sh.get('deferred') or [])}"
+            )
+            doc = report.get("doctor")
+            if isinstance(doc, dict):
+                print(
+                    f"  doctor     : ok={bool(doc.get('ok'))} "
+                    f"status={doc.get('status') or ''}"
+                )
+            for err in report.get("errors") or []:
+                print(f"  ! {err}", file=sys.stderr)
+        return 0 if report.get("ok") else 1
+
     if getattr(args, "local_main", False):
         if getattr(args, "check", False):
             msg = "--local-main cannot be combined with --check."
@@ -1291,6 +1343,16 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
         "--verify-live-release",
         action="store_true",
         help="Run the fail-closed live release activation gate after upgrade.",
+    )
+    p_upgrade.add_argument(
+        "--heal",
+        action="store_true",
+        help="Self-heal dirty installs (split-brain site-packages, stale MCP PIDs, lockfile, hooks.json, shadow plugins).",
+    )
+    p_upgrade.add_argument(
+        "--home-dir",
+        default=None,
+        help="Home directory override for --heal (defaults to current user home).",
     )
     p_upgrade.add_argument("--json", action="store_true", help="Output JSON.")
     p_upgrade.set_defaults(func=cmd_upgrade)

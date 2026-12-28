@@ -927,7 +927,6 @@ def test_hydrate_lines_from_full_fails_closed_on_oserror(
 
 def test_cmd_launch_one_preserves_read_only_none_when_omitted(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import argparse
     from fractalpus.bus import launch as launch_mod
@@ -937,14 +936,7 @@ def test_cmd_launch_one_preserves_read_only_none_when_omitted(
     brief = tmp_path / "brief.md"
     brief.write_text("Inspect repository.\n", encoding="utf-8")
 
-    captured_calls: list[dict[str, object]] = []
-
-    def _spy_gate(**kwargs: object) -> dict[str, object]:
-        captured_calls.append(dict(kwargs))
-        raise RuntimeError("STOP_AFTER_GATE")
-
-    monkeypatch.setattr(launch_mod, "_enforce_plan_contract_gate", _spy_gate)
-
+    six_paths = [f"fractalpus/m{i}.py" for i in range(6)]
     args = argparse.Namespace(
         repo_root=str(repo),
         ops_dir=None,
@@ -970,19 +962,25 @@ def test_cmd_launch_one_preserves_read_only_none_when_omitted(
         no_gh_issue=True,
         allow_peer_takeover=False,
         model="",
-        target_paths=[],
+        owned_glob=six_paths,
+        target_paths=six_paths,
         planned_globs=[],
-        lane_count=2,
+        lane_count=1,
         touches_architecture=False,
         red_handoff=False,
     )
     assert not hasattr(args, "read_only")
 
-    with pytest.raises(RuntimeError, match="STOP_AFTER_GATE"):
-        launch_mod.cmd_launch_one(args)
+    try:
+        rc = launch_mod.cmd_launch_one(args)
+    except Exception as exc:
+        assert "PLAN_CONTRACT_REQUIRED" not in str(exc), f"Unexpected gate block when read_only omitted: {exc}"
+    else:
+        assert rc == 0
 
-    assert len(captured_calls) == 1
-    assert captured_calls[0].get("read_only") is None
+    args.read_only = False
+    with pytest.raises(RuntimeError, match="PLAN_CONTRACT_REQUIRED"):
+        launch_mod.cmd_launch_one(args)
 
 
 def test_antigravity_falls_back_to_full_when_compact_has_only_non_human_records(

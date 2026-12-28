@@ -10,8 +10,10 @@ transitively wired into the active runtime loop rather than stranded as
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import re
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -19,6 +21,71 @@ from typing import Any
 
 from . import register_organ_probe
 from ._common import OrganProbeContext, _l3_level_from_shared, _make_level
+
+_AST_IMPORT_MEM_CACHE: dict[tuple[str, int, int, str], frozenset[str]] = {}
+_AST_IMPORT_DISK_LOADED: set[str] = set()
+_AST_IMPORT_LOCK = threading.Lock()
+
+
+def _schema_fingerprint(
+    discovered_subpkgs: frozenset[str],
+    discovered_mods: frozenset[str],
+    discovered_scripts: frozenset[str],
+) -> str:
+    h = hashlib.sha256()
+    for part in (sorted(discovered_subpkgs), sorted(discovered_mods), sorted(discovered_scripts)):
+        h.update(("\0".join(part) + "\n").encode("utf-8", errors="replace"))
+    return h.hexdigest()[:16]
+
+
+def _load_disk_ast_cache(repo_root: Path, fp: str) -> None:
+    root_key = f"{repo_root.resolve()}::{fp}"
+    with _AST_IMPORT_LOCK:
+        if root_key in _AST_IMPORT_DISK_LOADED:
+            return
+        _AST_IMPORT_DISK_LOADED.add(root_key)
+    cache_path = repo_root / ".ops" / ".cache" / "subpackage_wiring_ast_cache.json"
+    if not cache_path.is_file():
+        return
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or raw.get("fingerprint") != fp:
+            return
+        entries = raw.get("entries")
+        if not isinstance(entries, dict):
+            return
+        with _AST_IMPORT_LOCK:
+            for fpath_str, rec in entries.items():
+                if isinstance(rec, list) and len(rec) == 3:
+                    mtime_ns, size, nodes = rec
+                    if isinstance(mtime_ns, int) and isinstance(size, int) and isinstance(nodes, list):
+                        _AST_IMPORT_MEM_CACHE[(fpath_str, mtime_ns, size, fp)] = frozenset(str(n) for n in nodes)
+    except Exception:
+        return
+
+
+def _save_disk_ast_cache(repo_root: Path, fp: str, root_str: str) -> None:
+    ops_dir = repo_root / ".ops"
+    if not ops_dir.is_dir():
+        return
+    cache_dir = ops_dir / ".cache"
+    cache_path = cache_dir / "subpackage_wiring_ast_cache.json"
+    try:
+        with _AST_IMPORT_LOCK:
+            entries = {
+                fpath_str: [mtime_ns, size, sorted(nodes)]
+                for (fpath_str, mtime_ns, size, entry_fp), nodes in _AST_IMPORT_MEM_CACHE.items()
+                if entry_fp == fp and fpath_str.startswith(root_str)
+            }
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = cache_path.with_suffix(".tmp")
+        tmp_path.write_text(
+            json.dumps({"fingerprint": fp, "entries": entries}, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        tmp_path.replace(cache_path)
+    except Exception:
+        return
 
 
 def _code_root() -> Path:
@@ -348,6 +415,18 @@ def _extract_imported_nodes(
     discovered_scripts: frozenset[str] = frozenset(),
 ) -> set[str]:
     """Parse ``py_file`` with ``ast`` and return referenced ``pkg:*`` / ``mod:*`` / ``script:*`` nodes."""
+    fp = _schema_fingerprint(discovered_subpkgs, discovered_mods, discovered_scripts)
+    cache_key: tuple[str, int, int, str] | None = None
+    try:
+        st = py_file.stat()
+        cache_key = (str(py_file), int(st.st_mtime_ns), int(st.st_size), fp)
+        with _AST_IMPORT_LOCK:
+            cached = _AST_IMPORT_MEM_CACHE.get(cache_key)
+        if cached is not None:
+            return set(cached)
+    except OSError:
+        return set()
+
     try:
         source = py_file.read_text(encoding="utf-8", errors="replace")
         tree = ast.parse(source, filename=str(py_file))
@@ -478,6 +557,9 @@ def _extract_imported_nodes(
                             if len(parts) >= 2 and parts[1] in discovered_scripts:
                                 refs.add(f"script:{parts[1]}")
 
+    if cache_key is not None:
+        with _AST_IMPORT_LOCK:
+            _AST_IMPORT_MEM_CACHE[cache_key] = frozenset(refs)
     return refs
 
 
@@ -549,6 +631,8 @@ def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
     discovered_mods = frozenset(discovered_mods_list)
     discovered_scripts_list = _discover_scripts(root)
     discovered_scripts = frozenset(discovered_scripts_list)
+    fp = _schema_fingerprint(discovered, discovered_mods, discovered_scripts)
+    _load_disk_ast_cache(root, fp)
 
     runtime_callers: dict[str, set[str]] = {s: set() for s in discovered_list}
     cli_callers: dict[str, set[str]] = {s: set() for s in discovered_list}
@@ -700,6 +784,7 @@ def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
         "total": len(discovered_list),
     }
 
+    _save_disk_ast_cache(root, fp, str(root))
     return {
         "repo_root": str(root),
         "subpackages": subpackages_report,

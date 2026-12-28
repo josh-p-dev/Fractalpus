@@ -365,22 +365,83 @@ def _collect_octopus_ledger_mcp_summary(repo_dir: Path) -> dict[str, Any]:
 
 
 def cmd_capabilities(args: argparse.Namespace) -> int:
+    import threading
+    import time
+
     _cd_mod = _import_fractalpus_module("capability_discovery")
     probe_environment = _cd_mod.probe_environment
 
     repo_dir = Path(args.repo).expanduser().resolve() if getattr(args, "repo", None) else Path.cwd().resolve()
     plugin_root = _cli_attr("find_plugin_root", find_plugin_root)()
-    payload = _cli_attr("_collect_capabilities", _collect_capabilities)(repo_dir, plugin_root)
-    payload["capability_discovery"] = probe_environment(repo_dir)
-    exit_code = 1 if payload.get("stale_checkout_detected") else 0
+    verify_live = bool(getattr(args, "verify_live", False))
+    probe_timeout_s = float(os.environ.get("FRACTALPUS_CAPABILITIES_PROBE_TIMEOUT_S", "4.5"))
 
-    lp_ok = True
-    if getattr(args, "verify_live", False):
+    results: dict[str, Any] = {}
+    errors: dict[str, Exception] = {}
+
+    def _run_daemon(key: str, fn: Any, *fn_args: Any, **fn_kwargs: Any) -> threading.Thread:
+        def _target() -> None:
+            try:
+                results[key] = fn(*fn_args, **fn_kwargs)
+            except Exception as exc:  # noqa: BLE001
+                errors[key] = exc
+
+        t = threading.Thread(target=_target, daemon=True)
+        t.start()
+        return t
+
+    threads: dict[str, threading.Thread] = {
+        "caps": _run_daemon("caps", _cli_attr("_collect_capabilities", _collect_capabilities), repo_dir, plugin_root),
+        "env": _run_daemon("env", probe_environment, repo_dir),
+    }
+    if verify_live:
         _lp_mod = _import_fractalpus_module("live_probes")
-        lp = _lp_mod.run_live_probes(
+        threads["lp"] = _run_daemon(
+            "lp",
+            _lp_mod.run_live_probes,
             repo_root=repo_dir,
             include_network=bool(getattr(args, "live_network", False)),
         )
+        threads["wiring"] = _run_daemon("wiring", _collect_wiring_backlog_summary, repo_dir)
+        threads["mcp"] = _run_daemon("mcp", _collect_octopus_ledger_mcp_summary, repo_dir)
+
+    deadline = time.monotonic() + probe_timeout_s
+    for key, t in threads.items():
+        rem = max(0.0, deadline - time.monotonic())
+        t.join(timeout=rem)
+
+    if "caps" in errors:
+        raise errors["caps"]
+    payload = results.get("caps") or _cli_attr("_collect_capabilities", _collect_capabilities)(repo_dir, plugin_root)
+    if "env" in results:
+        payload["capability_discovery"] = results["env"]
+    else:
+        payload["capability_discovery"] = {
+            "ok": False,
+            "status": "TIMED_OUT",
+            "error": f"probe_environment timed out after {probe_timeout_s:.1f}s",
+        }
+    exit_code = 1 if payload.get("stale_checkout_detected") else 0
+
+    lp_ok = True
+    if verify_live:
+        if "lp" in results:
+            lp = results["lp"]
+        elif "lp" in errors:
+            lp = {"ok": False, "status": "FAILED", "summary": {"FAILED": 1}, "probes": [{"id": "live_probes.global", "status": "FAILED", "error": str(errors["lp"])}]}
+        else:
+            lp = {
+                "ok": False,
+                "status": "TIMED_OUT",
+                "summary": {"TIMED_OUT": 1},
+                "probes": [
+                    {
+                        "id": "live_probes.global",
+                        "status": "TIMED_OUT",
+                        "error": f"run_live_probes timed out after {probe_timeout_s:.1f}s",
+                    }
+                ],
+            }
         payload["live_probes"] = lp
         summary = (lp.get("summary") if isinstance(lp, dict) else None) or {}
         probes = (lp.get("probes") if isinstance(lp, dict) else None) or []
@@ -392,8 +453,23 @@ def cmd_capabilities(args: argparse.Namespace) -> int:
         lp_ok = bool(lp.get("ok")) if isinstance(lp, dict) and "ok" in lp else (not has_probe_failure)
         if has_probe_failure:
             exit_code = 1
-        payload["wiring_coverage"] = _collect_wiring_backlog_summary(repo_dir)
-        payload["octopus_ledger_mcp"] = _collect_octopus_ledger_mcp_summary(repo_dir)
+
+        payload["wiring_coverage"] = results.get(
+            "wiring",
+            {
+                "ok": False,
+                "status": "TIMED_OUT",
+                "error": f"wiring_coverage timed out after {probe_timeout_s:.1f}s",
+            },
+        )
+        payload["octopus_ledger_mcp"] = results.get(
+            "mcp",
+            {
+                "ok": False,
+                "status": "TIMED_OUT",
+                "error": f"octopus_ledger_mcp timed out after {probe_timeout_s:.1f}s",
+            },
+        )
 
     out_path = getattr(args, "out", None)
     if getattr(args, "json", False):

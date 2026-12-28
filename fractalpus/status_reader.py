@@ -511,6 +511,17 @@ def _read_sqlite_budget(path: Path) -> tuple[dict[str, Any], str, str | None]:
     return {}, "locked", "permission denied"
 
 
+def _is_genuine_shift_card_filename(fname: str) -> bool:
+    """Return True only for genuine shift card ``.json`` filenames (excluding staleness/lock/tmp/hidden)."""
+    if not fname.endswith(".json") or fname.startswith("."):
+        return False
+    low = fname.lower()
+    for bad in (".staleness", ".lock", ".tmp", ".bak", ".backup", "~"):
+        if bad in low:
+            return False
+    return True
+
+
 def _discover_shift_files(shifts_dir: Path) -> list[tuple[str, Path]]:
     """Discover shift JSON files using ``os.walk(..., followlinks=False)``."""
     if not shifts_dir.exists() or not shifts_dir.is_dir():
@@ -532,6 +543,8 @@ def _discover_shift_files(shifts_dir: Path) -> list[tuple[str, Path]]:
                 continue
             fpath = dp / fname
             if depth == 0:
+                if not _is_genuine_shift_card_filename(fname):
+                    continue
                 discovered.append(("shift_card", fpath))
             elif (
                 fname == "pcp_card.json"
@@ -735,6 +748,13 @@ def read_status(
                 source_status.append(_source_entry(fpath.name, fpath, f_state, detail=f_detail))
             continue
 
+        # Verify genuine shift-card schema for top-level shift cards (skip non-card metadata JSON)
+        if kind == "shift_card" and not any(
+            k in obj
+            for k in ("conversation_id", "status", "state", "shift_id", "lane", "worker", "role", "level")
+        ):
+            continue
+
         # Schema drift checks
         if kind == "DONE.json" and obj.get("schema_version") == "1.0":
             schema_warnings.append(
@@ -753,7 +773,20 @@ def read_status(
             unmeasured_count += 1
 
         raw_status = str(obj.get("status") or obj.get("state") or ("done" if kind == "DONE.json" else "active")).lower()
-        if raw_status in ("done", "complete", "completed", "merged", "closed", "ok"):
+        is_retired_or_archived = bool(obj.get("retired_at") or obj.get("archived_at") or obj.get("archived") is True)
+        if is_retired_or_archived or raw_status in (
+            "done",
+            "complete",
+            "completed",
+            "merged",
+            "closed",
+            "ok",
+            "retired",
+            "archived",
+            "cancelled",
+            "canceled",
+            "superseded",
+        ):
             done_count += 1
             norm_state = "DONE"
         elif raw_status in ("stuck", "blocked", "failed", "error"):

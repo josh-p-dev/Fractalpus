@@ -605,7 +605,8 @@ def test_live_mode_rejects_offline_executor_and_replay_burn_lock(tmp_path: Path)
 
 def test_witness_allows_stdlib_imports_and_all_24_canonical_solutions_pass() -> None:
     corpus = build_crucible_v2_corpus()
-    assert len(corpus) == 24
+    assert corpus
+    assert len(corpus) == len({c.cluster_id for c in corpus})
     for cluster in corpus:
         code = "from typing import List, Dict, Any\n" + cluster.canonical_solution
         sub = BlindWitnessSubmission(

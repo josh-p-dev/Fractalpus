@@ -1815,3 +1815,107 @@ test "guards_extended: prop cos_ops random chained smuggling always denied" {
     }
     assert denied_count == 60
 }
+
+// =========================================================================
+// 9. guards_extended: WN6-01 Explicit-Head SHA, Positional Merge Branch & Repo Receipt Scars
+// =========================================================================
+
+test "guards_extended: wn6_01 optional-create explicit --head validates ref SHA and fork owner" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let main_sha = "1111111111111111111111111111111111111111"
+        let clean_sha = "2222222222222222222222222222222222222222"
+        let unv_sha = "3333333333333333333333333333333333333333"
+        let div_remote_sha = "4444444444444444444444444444444444444444"
+        std.sys.Fs.make_dir_all("/wn6_head/.git/refs/heads/feat")?
+        std.sys.Fs.make_dir_all("/wn6_head/.git/refs/remotes/origin/feat")?
+        std.sys.Fs.make_dir_all("/wn6_head/.ops/pre_pr_receipts")?
+        std.sys.write_text("/wn6_head/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/wn6_head/.git/refs/heads/main", "$main_sha\n")?
+        std.sys.write_text("/wn6_head/.git/refs/heads/feat/clean", "$clean_sha\n")?
+        std.sys.write_text("/wn6_head/.git/refs/remotes/origin/feat/clean", "$clean_sha\n")?
+        std.sys.write_text("/wn6_head/.git/refs/heads/feat/unverified", "$unv_sha\n")?
+        std.sys.write_text("/wn6_head/.git/refs/remotes/origin/feat/unverified", "$unv_sha\n")?
+        std.sys.write_text("/wn6_head/.git/refs/heads/feat/divergent", "$clean_sha\n")?
+        std.sys.write_text("/wn6_head/.git/refs/remotes/origin/feat/divergent", "$div_remote_sha\n")?
+        std.sys.write_text("/wn6_head/fractalpus.config.json", "{\"github\":{\"repo\":\"org/project\"},\"pr_verify_gate\":{\"require_create_receipt\":false}}")?
+
+        // Local HEAD (main_sha) and feat/clean have passing receipts; feat/unverified has failing receipt.
+        std.sys.write_text("/wn6_head/.ops/pre_pr_receipts/$main_sha.json", "{\"schema_version\":\"1.0\",\"head_sha\":\"$main_sha\",\"timestamp_utc\":\"2026-12-27T08:00:00Z\",\"all_passed\":true}")?
+        std.sys.write_text("/wn6_head/.ops/pre_pr_receipts/$clean_sha.json", "{\"schema_version\":\"1.0\",\"head_sha\":\"$clean_sha\",\"timestamp_utc\":\"2026-12-27T08:00:00Z\",\"all_passed\":true}")?
+        std.sys.write_text("/wn6_head/.ops/pre_pr_receipts/$unv_sha.json", "{\"schema_version\":\"1.0\",\"head_sha\":\"$unv_sha\",\"timestamp_utc\":\"2026-12-27T08:00:00Z\",\"all_passed\":false}")?
+
+        // Failing CI receipt on feat/unverified MUST be denied even though local HEAD has passing receipt.
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/wn6_head", "run_command", "gh pr create --head feat/unverified --fill"), "L3").rule == "pr_verify_gate_receipt"
+        // Matching fork owner + passing receipt on feat/clean MUST be allowed (even while local HEAD is main).
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/wn6_head", "run_command", "gh pr create --head org:feat/clean --fill"), "L3").allow
+        // Fork owner mismatch, unresolvable ref, and divergent local vs origin ref MUST fail closed with pr_verify_gate_head.
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/wn6_head", "run_command", "gh pr create --head evil:feat/clean --fill"), "L3").rule == "pr_verify_gate_head"
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/wn6_head", "run_command", "gh pr create --head feat/missing --fill"), "L3").rule == "pr_verify_gate_head"
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/wn6_head", "run_command", "gh pr create --head feat/divergent --fill"), "L3").rule == "pr_verify_gate_head"
+    }
+}
+
+test "guards_extended: wn6_01 gh pr merge positional branch validates branch SHA" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let head_sha = "1111111111111111111111111111111111111111"
+        let clean_sha = "2222222222222222222222222222222222222222"
+        let unv_sha = "3333333333333333333333333333333333333333"
+        std.sys.Fs.make_dir_all("/wn6_merge/.git/refs/heads/feat")?
+        std.sys.Fs.make_dir_all("/wn6_merge/.git/refs/remotes/origin/feat")?
+        std.sys.Fs.make_dir_all("/wn6_merge/.ops/pre_pr_receipts")?
+        std.sys.write_text("/wn6_merge/.git/HEAD", "$head_sha\n")?
+        std.sys.write_text("/wn6_merge/.git/refs/heads/feat/clean", "$clean_sha\n")?
+        std.sys.write_text("/wn6_merge/.git/refs/remotes/origin/feat/clean", "$clean_sha\n")?
+        std.sys.write_text("/wn6_merge/.git/refs/heads/feat/unverified", "$unv_sha\n")?
+        std.sys.write_text("/wn6_merge/.git/refs/remotes/origin/feat/unverified", "$unv_sha\n")?
+        std.sys.write_text("/wn6_merge/fractalpus.config.json", "{\"github\":{\"repo\":\"org/project\"},\"pr_verify_gate\":{\"require_merge_receipt\":true}}")?
+
+        std.sys.write_text("/wn6_merge/.ops/pre_pr_receipts/$head_sha.json", "{\"schema_version\":\"1.0\",\"head_sha\":\"$head_sha\",\"timestamp_utc\":\"2026-12-27T08:00:00Z\",\"all_passed\":true}")?
+        std.sys.write_text("/wn6_merge/.ops/pre_pr_receipts/$clean_sha.json", "{\"schema_version\":\"1.0\",\"head_sha\":\"$clean_sha\",\"timestamp_utc\":\"2026-12-27T08:00:00Z\",\"all_passed\":true}")?
+        std.sys.write_text("/wn6_merge/.ops/pre_pr_receipts/$unv_sha.json", "{\"schema_version\":\"1.0\",\"head_sha\":\"$unv_sha\",\"timestamp_utc\":\"2026-12-27T08:00:00Z\",\"all_passed\":false}")?
+
+        // Positional branch with failing receipt MUST be denied even while local HEAD has passing receipt.
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/wn6_merge", "run_command", "gh pr merge feat/unverified --match-head-commit $unv_sha --squash"), "L3").rule == "pr_verify_gate_receipt"
+        // Positional branch with passing receipt and matching --match-head-commit MUST be allowed.
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/wn6_merge", "run_command", "gh pr merge feat/clean --match-head-commit $clean_sha --squash"), "L3").allow
+        // Missing positional branch MUST fail closed with pr_verify_gate_head.
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/wn6_merge", "run_command", "gh pr merge feat/missing --squash"), "L3").rule == "pr_verify_gate_head"
+    }
+}
+
+test "guards_extended: wn6_01 CI and legacy receipts validate repo and non-github PR URL host" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let sha = "5555555555555555555555555555555555555555"
+        std.sys.Fs.make_dir_all("/wn6_repo/.git/refs/heads/feat")?
+        std.sys.Fs.make_dir_all("/wn6_repo/.ops/pre_pr_receipts")?
+        std.sys.write_text("/wn6_repo/.git/HEAD", "ref: refs/heads/feat/topic\n")?
+        std.sys.write_text("/wn6_repo/.git/refs/heads/feat/topic", "$sha\n")?
+        std.sys.write_text("/wn6_repo/fractalpus.config.json", "{\"github\":{\"repo\":\"org/project\"}}")?
+
+        // CI receipt carrying wrong repo / repository MUST be denied on create and merge (with and without -R).
+        std.sys.write_text("/wn6_repo/.ops/pre_pr_receipts/$sha.json", "{\"schema_version\":\"1.0\",\"head_sha\":\"$sha\",\"timestamp_utc\":\"2026-12-27T08:00:00Z\",\"all_passed\":true,\"repo\":\"org/evil\"}")?
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/wn6_repo", "run_command", "gh pr create --fill"), "L3").rule == "pr_verify_gate_receipt"
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/wn6_repo", "run_command", "gh pr create -R org/project --fill"), "L3").rule == "pr_verify_gate_receipt"
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/wn6_repo", "run_command", "gh pr merge 42 --squash"), "L3").rule == "pr_verify_gate_receipt"
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/wn6_repo", "run_command", "gh pr merge 42 -R org/project --squash"), "L3").rule == "pr_verify_gate_receipt"
+
+        std.sys.write_text("/wn6_repo/.ops/pre_pr_receipts/$sha.json", "{\"schema_version\":\"1.0\",\"head_sha\":\"$sha\",\"timestamp_utc\":\"2026-12-27T08:00:00Z\",\"all_passed\":true,\"repository\":\"github.com/org/evil\"}")?
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/wn6_repo", "run_command", "gh pr create --fill"), "L3").rule == "pr_verify_gate_receipt"
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/wn6_repo", "run_command", "gh pr merge 42 --squash"), "L3").rule == "pr_verify_gate_receipt"
+
+        // Clean CI receipt with normalized github.com/org/project is allowed.
+        std.sys.write_text("/wn6_repo/.ops/pre_pr_receipts/$sha.json", "{\"schema_version\":\"1.0\",\"head_sha\":\"$sha\",\"timestamp_utc\":\"2026-12-27T08:00:00Z\",\"all_passed\":true,\"repository\":\"github.com/org/project\"}")?
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/wn6_repo", "run_command", "gh pr create --fill"), "L3").allow
+
+        // Legacy merge receipt carrying org/evil MUST be denied on `gh pr merge 42` even without -R.
+        std.sys.write_text("/wn6_repo/.ops/pr_verify_receipt.json", "{\"passed\":true,\"verified\":true,\"head_sha\":\"$sha\",\"pr_number\":42,\"repo\":\"org/evil\"}")?
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/wn6_repo", "run_command", "gh pr merge 42 --squash"), "L3").rule == "pr_verify_gate_merge"
+
+        // Legacy merge receipt carrying github.com/org/project normalizes cleanly and is allowed.
+        std.sys.write_text("/wn6_repo/.ops/pr_verify_receipt.json", "{\"passed\":true,\"verified\":true,\"head_sha\":\"$sha\",\"pr_number\":42,\"repo\":\"github.com/org/project\"}")?
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/wn6_repo", "run_command", "gh pr merge 42 --squash"), "L3").allow
+
+        // Non-github.com PR URL host MUST fail closed with pr_verify_gate_receipt.
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/wn6_repo", "run_command", "gh pr merge https://ghe.evil.local/org/project/pull/42 --squash"), "L3").rule == "pr_verify_gate_receipt"
+    }
+}

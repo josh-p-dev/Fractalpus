@@ -1,0 +1,415 @@
+{
+  "composition_id": "shift-handoff-lossless-3gear",
+  "extends": "base-3gear-core",
+  "schema_version": "smartscript.v2",
+  "goal": "Run an autonomic 3-Gear (System-0 deterministic full-session harvester -> System-2 uncapped 1M-context OpenRouter :floor synthesis -> System-1 hosted Jev semantic fidelity gate -> conditional System-2 targeted repair pass) pipeline that produces a lossless SHIFT_HANDOFF.md and SHIFT_HANDOFF.json preserving 100% verbatim Founder directives, media attachments, behavioral post-mortem upgrades, rejected dead-ends, live state truth, and indexed transcript drill-down maps.",
+  "metadata": {
+    "composition_depth": 1,
+    "architecture": "3-gear-s0-s2-s1-repair",
+    "curated_pack": true,
+    "pack_id": "shift-handoff-lossless-3gear",
+    "synthesizer": "fractalpus_l3_3778_full_session_handoff",
+    "model_resolution_policy": "Runtime resolves config:jev.model and config:openrouter.recommended_model:floor dynamically via scripts/config_loader.py and existing budget/router SSOT constants. Zero hardcoded model-slug literals."
+  },
+  "lineage": {
+    "composition_depth": 1,
+    "curated_pack": true,
+    "parent_smartscripts": [
+      "handoff-and-scope-3gear"
+    ],
+    "reused_tools": [
+      "det:harvest_full_session",
+      "det:extract_anchors",
+      "portal:embedded_s2",
+      "portal:jev_s1"
+    ],
+    "visited_stack": []
+  },
+  "decision_points": [
+    {
+      "kind": "embedded_s2",
+      "node_id": "s2_synthesize_handoff_capsule",
+      "output_key": "handoff_capsule",
+      "preserve_intelligence": true,
+      "role": "structured_reasoning",
+      "target_id": "portal:embedded_s2"
+    },
+    {
+      "kind": "jev_s1",
+      "node_id": "s1_handoff_capsule_semantic_fidelity_gate",
+      "output_key": "fidelity_gate_verdict",
+      "preserve_intelligence": true,
+      "role": "calibrated_judgment",
+      "target_id": "portal:jev_s1"
+    },
+    {
+      "kind": "embedded_s2",
+      "node_id": "s2_repair_handoff_capsule",
+      "output_key": "repaired_handoff_capsule",
+      "preserve_intelligence": true,
+      "role": "targeted_repair",
+      "target_id": "portal:embedded_s2"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "s0_harvest_full_session",
+      "kind": "det",
+      "depends_on": [],
+      "fallback_node": null,
+      "needs_synthesis": false,
+      "output_key": "harvested_session",
+      "input_bindings": {
+        "outgoing_cid": "$input.outgoing_cid",
+        "transcript_dir": "$input.transcript_dir",
+        "extra_context": "$input.extra_context"
+      },
+      "spec": {
+        "stage": "s0_entry",
+        "description": "Deterministically discover transcript.jsonl and resolve all truncated_fields from transcript_full.jsonl with zero line or character caps. Extract 100% verbatim USER_INPUT turns, media attachments, tool errors, hook denials, HUMAN_INTERVENTION_ESCAPED_DETECTION events, chronological planner actions, active child CIDs, step index map, and irreducible anchors with SHA-256 digest (reusing lossless_handoff_compressor).",
+        "extractors": [
+          "discover_transcript_dir",
+          "load_full_session_records",
+          "resolve_truncated_fields_from_full_transcript",
+          "verbatim_user_input_turns",
+          "media_attachments",
+          "tool_errors",
+          "hook_denials",
+          "escaped_detections",
+          "planner_actions",
+          "active_child_cids",
+          "step_index_map",
+          "irreducible_anchors_and_sha256_digest"
+        ],
+        "truncation_policy": {
+          "max_lines": null,
+          "max_chars": null,
+          "verbatim_user_directives": true
+        },
+        "output_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "outgoing_cid",
+            "user_turns",
+            "tool_errors",
+            "hook_denials",
+            "escaped_detections",
+            "step_index_map",
+            "truncated_fields_resolved_count",
+            "anchors",
+            "anchor_digest",
+            "s0_ms"
+          ],
+          "properties": {
+            "outgoing_cid": { "type": "string" },
+            "user_turns": {
+              "type": "array",
+              "items": { "type": "object" }
+            },
+            "tool_errors": {
+              "type": "array",
+              "items": { "type": "object" }
+            },
+            "hook_denials": {
+              "type": "array",
+              "items": { "type": "object" }
+            },
+            "escaped_detections": {
+              "type": "array",
+              "items": { "type": "object" }
+            },
+            "step_index_map": {
+              "type": "array",
+              "items": { "type": "object" }
+            },
+            "truncated_fields_resolved_count": { "type": "integer", "minimum": 0 },
+            "anchors": { "type": "object" },
+            "anchor_digest": { "type": "string" },
+            "s0_ms": { "type": "number", "minimum": 0.0 }
+          }
+        },
+        "deterministic_fallback": {
+          "action": "emit_empty_harvest_manifest",
+          "fail_open_disposition": "escalate",
+          "summary": "If transcript logs are missing or unreadable, emit an empty harvested session manifest with diagnostic metadata and escalate."
+        }
+      },
+      "target_id": "det:harvest_full_session"
+    },
+    {
+      "id": "s2_synthesize_handoff_capsule",
+      "kind": "agentic_explore",
+      "depends_on": [
+        "s0_harvest_full_session"
+      ],
+      "fallback_node": "s0_harvest_full_session",
+      "needs_synthesis": false,
+      "output_key": "handoff_capsule",
+      "input_bindings": {
+        "harvested_session": "$s0_harvest_full_session.harvested_session",
+        "extra_context": "$input.extra_context"
+      },
+      "spec": {
+        "stage": "s2_reasoning",
+        "model_ref": "config:openrouter.recommended_model:floor",
+        "provider_sort": "price",
+        "context_policy": "full_session_lossless",
+        "context_window_tokens": 1048576,
+        "max_tokens": null,
+        "truncation_policy": {
+          "max_lines": null,
+          "max_chars": null,
+          "redact_egress": true
+        },
+        "structured_output": "json",
+        "temperature": 0.0,
+        "mandatory_sections": [
+          "1. Verbatim Founder Directives, Corrections & Media Ledger",
+          "2. Predecessor Full-Session Behavioral Self-Improvement Post-Mortem",
+          "3. Architectural Decisions, Nuance & Rejected Dead-Ends",
+          "4. Live Fleet / PR / GitHub Board / Daemon / Commit Truth & Exact Turn-1 Execution Checklist",
+          "5. Indexed Predecessor Transcript & Media Reference Map"
+        ],
+        "description": "Uncapped 1M-context OpenRouter :floor synthesis over the full redacted S0 harvest producing all 5 mandatory SHIFT_HANDOFF sections: Verbatim Founder Directives & Media Ledger, Predecessor Behavioral Self-Improvement Post-Mortem, Architectural Decisions & Rejected Dead-Ends, Live Fleet/PR/Board Truth & Turn-1 Checklist, and Indexed Predecessor Transcript & Media Reference Map. No max_tokens cap and no 60-line truncation.",
+        "prompt_template": "Synthesize a lossless shift handoff JSON (executive_summary, behavioral_post_mortem, architectural_decisions, rejected_dead_ends, live_state_and_checklist) from the complete redacted S0 session harvest ({harvested_session}) and live state context ({extra_context}). Never drop Founder directives, active blockers, hook denials, or escaped detections.",
+        "output_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "executive_summary",
+            "behavioral_post_mortem",
+            "architectural_decisions",
+            "rejected_dead_ends",
+            "live_state_and_checklist"
+          ],
+          "properties": {
+            "executive_summary": { "type": "string" },
+            "behavioral_post_mortem": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["failure_mode", "evidence", "turn_1_upgrade"],
+                "properties": {
+                  "failure_mode": { "type": "string" },
+                  "evidence": { "type": "string" },
+                  "turn_1_upgrade": { "type": "string" }
+                }
+              }
+            },
+            "architectural_decisions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["decision", "rationale"],
+                "properties": {
+                  "decision": { "type": "string" },
+                  "rationale": { "type": "string" }
+                }
+              }
+            },
+            "rejected_dead_ends": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["path", "why_rejected"],
+                "properties": {
+                  "path": { "type": "string" },
+                  "why_rejected": { "type": "string" }
+                }
+              }
+            },
+            "live_state_and_checklist": {
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          }
+        },
+        "deterministic_fallback": {
+          "action": "emit_lossless_s0_five_section_capsule",
+          "fail_open_disposition": "escalate",
+          "upstream_node": "s0_harvest_full_session",
+          "summary": "If live OpenRouter S2 is disabled, unkeyed, or unreachable, deterministically emit all 5 mandatory sections with 100% verbatim Founder turns and exact S0 diagnostics."
+        }
+      },
+      "target_id": "portal:embedded_s2"
+    },
+    {
+      "id": "s1_handoff_capsule_semantic_fidelity_gate",
+      "kind": "jev_s1",
+      "depends_on": [
+        "s0_harvest_full_session",
+        "s2_synthesize_handoff_capsule"
+      ],
+      "fallback_node": "s0_harvest_full_session",
+      "needs_synthesis": false,
+      "output_key": "fidelity_gate_verdict",
+      "input_bindings": {
+        "harvested_session": "$s0_harvest_full_session.harvested_session",
+        "handoff_capsule": "$s2_synthesize_handoff_capsule.handoff_capsule"
+      },
+      "spec": {
+        "stage": "s1_gate",
+        "model_ref": "config:jev.model",
+        "model_resolution_note": "Resolved at runtime via scripts/config_loader.py / HOSTED_JEV_MODEL_ID.",
+        "zero_output_tokens": true,
+        "description": "Hosted Jev S1 semantic fidelity gate checking preservation of verbatim Founder directives, active blockers, escaped detections, overall semantic fidelity score, and pass/repair routing verdict.",
+        "questions": [
+          {
+            "id": "founder_directives_preserved",
+            "wire_type": "noul",
+            "rubric": "Are all explicit Founder directives, corrections, and constraints from the S0 harvest preserved faithfully without omission or dilution?"
+          },
+          {
+            "id": "active_blockers_preserved",
+            "wire_type": "noul",
+            "rubric": "Are all active tool errors, hook denials, and unresolved blockers retained accurately in the handoff capsule?"
+          },
+          {
+            "id": "escaped_detections_addressed",
+            "wire_type": "noul",
+            "rubric": "Are any HUMAN_INTERVENTION_ESCAPED_DETECTION events explicitly surfaced and translated into concrete Turn-1 behavioral upgrades?"
+          },
+          {
+            "id": "semantic_fidelity_score",
+            "wire_type": "score",
+            "scale": [0.0, 1.0],
+            "rubric": "Score overall semantic fidelity and actionable completeness of the synthesized handoff capsule against the S0 harvest."
+          },
+          {
+            "id": "fidelity_verdict",
+            "wire_type": "choice",
+            "choices": [
+              "pass",
+              "repair"
+            ],
+            "rubric": "Choose 'pass' when Founder directives, active blockers, and escaped detections are faithfully preserved; choose 'repair' when any critical nuance or behavioral upgrade was dropped."
+          }
+        ],
+        "output_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "founder_directives_preserved",
+            "active_blockers_preserved",
+            "escaped_detections_addressed",
+            "semantic_fidelity_score",
+            "fidelity_verdict"
+          ],
+          "properties": {
+            "founder_directives_preserved": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+            "active_blockers_preserved": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+            "escaped_detections_addressed": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+            "semantic_fidelity_score": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+            "fidelity_verdict": { "type": "string", "enum": ["pass", "repair"] }
+          }
+        },
+        "deterministic_fallback": {
+          "action": "verify_verbatim_user_turn_presence",
+          "fail_open_disposition": "escalate",
+          "upstream_node": "s0_harvest_full_session",
+          "summary": "If hosted Jev S1 is disabled or unavailable, deterministically verify every verbatim Founder turn is present in the rendered markdown and record the skipped status honestly."
+        }
+      },
+      "target_id": "portal:jev_s1"
+    },
+    {
+      "id": "s2_repair_handoff_capsule",
+      "kind": "agentic_explore",
+      "depends_on": [
+        "s1_handoff_capsule_semantic_fidelity_gate"
+      ],
+      "fallback_node": "s2_synthesize_handoff_capsule",
+      "needs_synthesis": false,
+      "output_key": "repaired_handoff_capsule",
+      "condition": "fidelity_gate_verdict.fidelity_verdict == 'repair' or fidelity_gate_verdict.founder_directives_preserved < 0.70 or fidelity_gate_verdict.active_blockers_preserved < 0.70",
+      "input_bindings": {
+        "harvested_session": "$s0_harvest_full_session.harvested_session",
+        "prior_capsule": "$s2_synthesize_handoff_capsule.handoff_capsule",
+        "fidelity_gate": "$s1_handoff_capsule_semantic_fidelity_gate.fidelity_gate_verdict"
+      },
+      "spec": {
+        "stage": "s2_repair",
+        "model_ref": "config:openrouter.recommended_model:floor",
+        "provider_sort": "price",
+        "context_policy": "full_session_lossless",
+        "context_window_tokens": 1048576,
+        "max_tokens": null,
+        "truncation_policy": {
+          "max_lines": null,
+          "max_chars": null,
+          "redact_egress": true
+        },
+        "structured_output": "json",
+        "temperature": 0.0,
+        "description": "Targeted System-2 repair pass invoked when the hosted Jev S1 semantic fidelity gate returns 'repair' (or low preservation probability). Restores any dropped Founder directives, active blockers, escaped detections, and Turn-1 behavioral upgrades before re-running the S1 gate.",
+        "prompt_template": "Repair the prior handoff capsule ({prior_capsule}) to fix every failing axis identified by the S1 fidelity gate ({fidelity_gate}) against the full redacted S0 harvest ({harvested_session}). Return the complete corrected JSON capsule.",
+        "output_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "executive_summary",
+            "behavioral_post_mortem",
+            "architectural_decisions",
+            "rejected_dead_ends",
+            "live_state_and_checklist"
+          ],
+          "properties": {
+            "executive_summary": { "type": "string" },
+            "behavioral_post_mortem": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["failure_mode", "evidence", "turn_1_upgrade"],
+                "properties": {
+                  "failure_mode": { "type": "string" },
+                  "evidence": { "type": "string" },
+                  "turn_1_upgrade": { "type": "string" }
+                }
+              }
+            },
+            "architectural_decisions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["decision", "rationale"],
+                "properties": {
+                  "decision": { "type": "string" },
+                  "rationale": { "type": "string" }
+                }
+              }
+            },
+            "rejected_dead_ends": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["path", "why_rejected"],
+                "properties": {
+                  "path": { "type": "string" },
+                  "why_rejected": { "type": "string" }
+                }
+              }
+            },
+            "live_state_and_checklist": {
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          }
+        },
+        "deterministic_fallback": {
+          "action": "retain_prior_capsule_with_repair_flag",
+          "fail_open_disposition": "escalate",
+          "upstream_node": "s2_synthesize_handoff_capsule",
+          "summary": "If the targeted repair call fails, retain the prior capsule, preserve 100% verbatim S0 Founder turns, and report fidelity_passed=false honestly."
+        }
+      },
+      "target_id": "portal:embedded_s2"
+    }
+  ],
+  "topo_order": [
+    "s0_harvest_full_session",
+    "s2_synthesize_handoff_capsule",
+    "s1_handoff_capsule_semantic_fidelity_gate",
+    "s2_repair_handoff_capsule"
+  ]
+}

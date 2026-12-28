@@ -79,6 +79,78 @@ _PRIORITY_PERMUTATIONS: tuple[tuple[str, str, str], ...] = (
     ("p2", "p0", "p1"),
 )
 
+_SUBSYSTEM_KEYWORDS: tuple[str, ...] = (
+    "auth",
+    "billing",
+    "cli",
+    "database",
+    "frontend",
+    "api",
+    "telemetry",
+    "ci",
+    "scheduler",
+    "board",
+    "security",
+    "payments",
+    "infra",
+    "deploy",
+    "docs",
+    "mobile",
+    "search",
+    "notifications",
+    "storage",
+    "cache",
+)
+
+_SUBSYSTEM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (name, re.compile(rf"\b{re.escape(name)}\b")) for name in _SUBSYSTEM_KEYWORDS
+)
+
+_EXPLICIT_FILE_COUNT_RE: re.Pattern[str] = re.compile(r"\b(\d+)\+?\s+files?\b", re.IGNORECASE)
+_FILE_PATH_RE: re.Pattern[str] = re.compile(r"[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]{1,8}")
+_KNOWN_CODE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        "py",
+        "pyi",
+        "js",
+        "jsx",
+        "ts",
+        "tsx",
+        "mjs",
+        "cjs",
+        "rs",
+        "go",
+        "java",
+        "kt",
+        "c",
+        "h",
+        "cpp",
+        "hpp",
+        "cs",
+        "rb",
+        "php",
+        "swift",
+        "sql",
+        "sh",
+        "ps1",
+        "bat",
+        "json",
+        "yaml",
+        "yml",
+        "toml",
+        "ini",
+        "cfg",
+        "xml",
+        "html",
+        "css",
+        "scss",
+        "md",
+        "rst",
+        "txt",
+        "blood",
+    }
+)
+
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("openai_sk", re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}\b"), "[REDACTED_SECRET]"),
     ("google_aiza", re.compile(r"\bAIza[0-9A-Za-z_\-]{12,}\b"), "[REDACTED_SECRET]"),
@@ -188,6 +260,8 @@ class AtomicityPriorityResult:
     atomicity_probability: float
     gear_used: str
     error: str | None = None
+    split_recommended: bool = False
+    split_recommendation: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -719,6 +793,71 @@ def screen_duplicates_jev(
         )
 
 
+def _detect_bloat_signals(title: str, body: str) -> list[str]:
+    """Detect multi-subsystem breadth and >20-file scope bloat signals."""
+    raw = f"{title}\n{body}"
+    lowered = raw.lower()
+    signals: list[str] = [
+        name for name, pattern in _SUBSYSTEM_PATTERNS if pattern.search(lowered)
+    ]
+
+    has_large_file_count = any(
+        int(match.group(1)) > 20 for match in _EXPLICIT_FILE_COUNT_RE.finditer(lowered)
+    )
+    if not has_large_file_count:
+        distinct_files: set[str] = set()
+        for match in _FILE_PATH_RE.finditer(raw):
+            candidate = match.group(0).strip(".,;:()[]{}\"'`")
+            if not candidate or "://" in candidate:
+                continue
+            ext = candidate.rsplit(".", 1)[-1].lower()
+            has_slash = ("/" in candidate) or ("\\" in candidate)
+            if has_slash or ext in _KNOWN_CODE_EXTENSIONS:
+                norm_path = candidate.replace("\\", "/").lower()
+                distinct_files.add(norm_path)
+        if len(distinct_files) > 20:
+            has_large_file_count = True
+
+    if has_large_file_count:
+        signals.append("file_count>20")
+    return signals
+
+
+def build_split_recommendation(
+    title: str,
+    body: str,
+    *,
+    atomicity_probability: float,
+    priority: str,
+    detected_subsystems: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Build structured split guidance for non-atomic or bloated issues."""
+    del title, body
+    prob_rounded = round(float(atomicity_probability), 4)
+    subsystems = list(detected_subsystems)
+    if subsystems:
+        reason = (
+            f"Detected scope bloat signals ({', '.join(subsystems)}); "
+            f"atomicity probability is {prob_rounded:.4f}."
+        )
+    else:
+        reason = (
+            f"Atomicity probability ({prob_rounded:.4f}) is below 0.5; "
+            "issue appears too broad for a single atomic slice."
+        )
+    return {
+        "recommended": True,
+        "reason": reason,
+        "detected_subsystems": subsystems,
+        "suggested_action": (
+            "Split into smaller atomic sub-issues (<=20 files, single subsystem) "
+            "or plan via 'fractalpus gh-portal plan'."
+        ),
+        "atomicity_probability": prob_rounded,
+        "priority": priority,
+    }
+
+
 def score_atomicity_and_priority_jev(
     title: str,
     body: str,
@@ -727,6 +866,7 @@ def score_atomicity_and_priority_jev(
 ) -> AtomicityPriorityResult:
     """Single-request cyclic-permuted ``Choice`` priority + ``Noul`` atomicity (fail-open)."""
     scrubbed = scrub_issue_payload(title, body)
+    bloat_signals = _detect_bloat_signals(scrubbed.title, scrubbed.body)
     state: dict[str, Any] = {
         "task": "gh_portal_atomicity_priority",
         "title": scrubbed.title,
@@ -772,12 +912,27 @@ def score_atomicity_and_priority_jev(
         avg_probs = {opt: round(val / len(_PRIORITY_PERMUTATIONS), 4) for opt, val in agg.items()}
         best_priority = max(_PRIORITY_CHOICES, key=lambda p: avg_probs[p])
         atom_prob = round(_extract_noul_prob(answers.get("is_atomic")), 4)
+        is_atomic = atom_prob >= 0.5
+        split_recommended = not is_atomic
+        split_recommendation = (
+            build_split_recommendation(
+                scrubbed.title,
+                scrubbed.body,
+                atomicity_probability=atom_prob,
+                priority=best_priority,
+                detected_subsystems=bloat_signals,
+            )
+            if split_recommended
+            else None
+        )
         return AtomicityPriorityResult(
             priority=best_priority,
             priority_probabilities=avg_probs,
-            is_atomic=atom_prob >= 0.5,
+            is_atomic=is_atomic,
             atomicity_probability=atom_prob,
             gear_used="S1_jev",
+            split_recommended=split_recommended,
+            split_recommendation=split_recommendation,
         )
     except Exception as exc:
         # Fail-open deterministic S0 heuristic
@@ -791,14 +946,33 @@ def score_atomicity_and_priority_jev(
         has_ac = any(
             k in combined for k in ("acceptance", "verify", "test", "criteria", "- [ ]")
         )
-        atom_prob = 0.75 if has_ac else 0.4
+        is_bloated = len(bloat_signals) >= 3 or "file_count>20" in bloat_signals
+        if is_bloated:
+            atom_prob = 0.25
+        else:
+            atom_prob = 0.85 if has_ac else 0.7
+        is_atomic = atom_prob >= 0.5
+        split_recommended = not is_atomic
+        split_recommendation = (
+            build_split_recommendation(
+                scrubbed.title,
+                scrubbed.body,
+                atomicity_probability=atom_prob,
+                priority=prio,
+                detected_subsystems=bloat_signals,
+            )
+            if split_recommended
+            else None
+        )
         return AtomicityPriorityResult(
             priority=prio,
             priority_probabilities={p: (1.0 if p == prio else 0.0) for p in _PRIORITY_CHOICES},
-            is_atomic=atom_prob >= 0.5,
+            is_atomic=is_atomic,
             atomicity_probability=atom_prob,
             gear_used="S0_fallback",
             error=f"{type(exc).__name__}: {exc}",
+            split_recommended=split_recommended,
+            split_recommendation=split_recommendation,
         )
 
 

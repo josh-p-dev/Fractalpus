@@ -80,9 +80,46 @@ def _cmd_screen(args: argparse.Namespace) -> int:
 def _cmd_file_issue(args: argparse.Namespace) -> int:
     body = _read_text_input(args.body, args.input)
     labels = [x.strip() for x in (args.label or []) if x.strip()]
+    scrubbed = scrub_issue_payload(args.title, body)
+    quality = score_atomicity_and_priority_jev(scrubbed.title, scrubbed.body)
+    bypass = bool(getattr(args, "force", False) or getattr(args, "allow_non_atomic", False))
+    if quality.split_recommended and not bypass:
+        _emit(
+            {
+                "ok": False,
+                "blocked_by": "atomicity_gate",
+                "quality": quality.to_dict(),
+                "split_recommendation": quality.split_recommendation,
+            },
+            as_json=args.json,
+            summary=(
+                f"file-issue blocked by atomicity_gate: issue is non-atomic "
+                f"(priority={quality.priority}); split recommended or pass --force/--allow-non-atomic"
+            ),
+        )
+        return 2
+    if args.repo and not getattr(args, "no_dedup", False) and not bypass and not args.dry_run:
+        existing = gh_list_open_issues(args.repo)
+        top_candidates = compute_dedup_candidates(scrubbed.title, scrubbed.body, existing)
+        dedup = screen_duplicates_jev(scrubbed.title, scrubbed.body, top_candidates)
+        if dedup.is_duplicate:
+            _emit(
+                {
+                    "ok": False,
+                    "blocked_by": "dedup_gate",
+                    "dedup": dedup.to_dict(),
+                    "quality": quality.to_dict(),
+                },
+                as_json=args.json,
+                summary=(
+                    f"file-issue blocked by dedup_gate: duplicate detected "
+                    f"(p={dedup.probability:.2f}, gear={dedup.gear_used}); pass --force or --no-dedup to bypass"
+                ),
+            )
+            return 2
     created = gh_create_issue(
-        args.title,
-        body,
+        scrubbed.title,
+        scrubbed.body,
         labels=labels,
         repo=args.repo,
         dry_run=args.dry_run,
@@ -104,7 +141,7 @@ def _cmd_file_issue(args: argparse.Namespace) -> int:
                 repo=args.repo,
                 dry_run=False,
             )
-    payload = {"issue": created, "link": link_result}
+    payload = {"issue": created, "link": link_result, "quality": quality.to_dict()}
     _emit(
         payload,
         as_json=args.json,
@@ -134,6 +171,33 @@ def _cmd_mint_epic(args: argparse.Namespace) -> int:
             {"ok": False, "validation_errors": errors},
             as_json=args.json,
             summary="mint-epic blocked by S0 schema validator: " + "; ".join(errors),
+        )
+        return 2
+
+    bypass = bool(getattr(args, "force", False) or getattr(args, "allow_non_atomic", False))
+    atomicity_blocked: list[dict[str, Any]] = []
+    for idx, sub in enumerate(plan_dict["sub_issues"]):
+        quality = score_atomicity_and_priority_jev(sub["title"], sub["body"])
+        if quality.split_recommended:
+            atomicity_blocked.append(
+                {
+                    "index": idx,
+                    "title": sub["title"],
+                    "split_recommendation": quality.split_recommendation,
+                }
+            )
+    if atomicity_blocked and not bypass:
+        _emit(
+            {
+                "ok": False,
+                "blocked_by": "atomicity_gate",
+                "atomicity_blocked": atomicity_blocked,
+            },
+            as_json=args.json,
+            summary=(
+                f"mint-epic blocked by atomicity_gate: {len(atomicity_blocked)} sub-issue(s) "
+                "flagged as non-atomic; split or pass --force/--allow-non-atomic"
+            ),
         )
         return 2
 
@@ -227,12 +291,17 @@ def register_parser(
     p_file.add_argument("--repo", default=None, help="Optional owner/repo slug.")
     p_file.add_argument("--epic", type=int, default=None, help="Optional parent epic number.")
     p_file.add_argument("--dry-run", action="store_true", help="Print scrubbed argv without mutating GitHub.")
+    p_file.add_argument("--force", action="store_true", help="Bypass atomicity/dedup blocking gates.")
+    p_file.add_argument("--allow-non-atomic", action="store_true", help="Allow filing a non-atomic issue without splitting.")
+    p_file.add_argument("--no-dedup", action="store_true", help="Skip duplicate screening before filing.")
     p_file.add_argument("--json", action="store_true", help="Emit JSON.")
 
     p_mint = sub.add_parser("mint-epic", help="Validate and mint a MegaEpicPlanV1 JSON.")
     p_mint.add_argument("--input", required=True, help="Path to MegaEpicPlanV1 JSON or '-' for stdin.")
     p_mint.add_argument("--repo", default=None, help="Optional owner/repo slug.")
     p_mint.add_argument("--dry-run", action="store_true", help="Validate and preview without mutating GitHub.")
+    p_mint.add_argument("--force", action="store_true", help="Bypass atomicity blocking gate.")
+    p_mint.add_argument("--allow-non-atomic", action="store_true", help="Allow minting sub-issues flagged as non-atomic.")
     p_mint.add_argument("--json", action="store_true", help="Emit JSON.")
 
     p.set_defaults(func=cmd_gh_portal)

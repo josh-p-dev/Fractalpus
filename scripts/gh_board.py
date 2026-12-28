@@ -9,7 +9,9 @@ from __future__ import annotations
 
 # ruff: noqa: F822
 
+import argparse
 import importlib.util
+import json
 import pathlib
 import sys
 from typing import Any
@@ -139,14 +141,254 @@ def __dir__() -> list[str]:
     return sorted(set(globals().keys()) | set(_CELLS_MOD.list_exported_symbols()))
 
 
+_BASE_BUILD_PARSER = _CELLS_MOD.resolve_symbol("_build_parser")
+_BASE_CMD_CREATE = _CELLS_MOD.resolve_symbol("cmd_create")
+
+
+def cmd_plan_epic(args: argparse.Namespace) -> int:
+    """Plan (and optionally mint) a Mega-Epic via ``fractalpus.board.gh_portal``."""
+    from fractalpus.board import gh_portal
+
+    prompt = getattr(args, "prompt", None)
+    input_ref = getattr(args, "input", None)
+    if prompt is not None:
+        raw_intent = str(prompt)
+    elif input_ref == "-":
+        raw_intent = sys.stdin.read()
+    elif input_ref:
+        raw_intent = pathlib.Path(str(input_ref)).read_text(encoding="utf-8")
+    else:
+        raw_intent = ""
+
+    if not raw_intent.strip():
+        print(json.dumps({"ok": False, "error": "empty_intent"}))
+        return 2
+
+    dry_run = bool(getattr(args, "dry_run", False))
+    repo = (getattr(args, "repo", "") or "").strip()
+    existing: list[Any] = []
+    if repo and not dry_run:
+        try:
+            existing = gh_portal.gh_list_open_issues(repo)
+        except Exception:
+            existing = []
+
+    plan = gh_portal.plan_mega_epic(raw_intent, existing_issues=existing)
+    errors = gh_portal.validate_mega_epic_plan(plan)
+    if errors:
+        print(json.dumps({"ok": False, "validation_errors": errors}, indent=2, sort_keys=True))
+        return 2
+
+    if bool(getattr(args, "mint", False)) and not dry_run:
+        epic_res = gh_portal.gh_create_issue(
+            plan.epic_title,
+            plan.epic_body,
+            labels=plan.labels,
+            repo=repo or None,
+            dry_run=False,
+        )
+        sub_results: list[dict[str, Any]] = []
+        epic_num = epic_res.get("number")
+        for sub_issue in getattr(plan, "sub_issues", []) or []:
+            sub_res = gh_portal.gh_create_issue(
+                sub_issue.title,
+                sub_issue.body,
+                labels=getattr(sub_issue, "labels", ()),
+                repo=repo or None,
+                dry_run=False,
+            )
+            sub_num = sub_res.get("number")
+            link_res = None
+            if epic_num and sub_num:
+                link_res = gh_portal.gh_link_sub_issue(
+                    epic_num,
+                    sub_num,
+                    repo=repo or None,
+                    dry_run=False,
+                )
+            sub_results.append({
+                "issue": sub_res,
+                "link": link_res,
+            })
+        print(json.dumps({
+            "ok": bool(epic_res.get("ok")),
+            "epic": epic_res,
+            "sub_issues": sub_results,
+            "plan": plan.to_dict(),
+        }, indent=2, sort_keys=True))
+        return 0 if epic_res.get("ok") else 1
+
+    print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_create(args: argparse.Namespace) -> int:
+    """Create issue with optional ``--no-dedup`` and ``--force`` bypasses."""
+    if getattr(args, "force", False):
+        args.allow_duplicate = True
+    if not getattr(args, "no_dedup", False):
+        return _BASE_CMD_CREATE(args)
+
+    def _noop_dedup(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return {"is_duplicate": False, "bypassed": True, "gear_used": "S0_skipped"}
+
+    facade_mod = sys.modules.get(__name__)
+    lifecycle_cell = _CELLS_MOD.load_cell("lifecycle")
+    had_facade = facade_mod is not None and hasattr(facade_mod, "check_duplicate_before_create")
+    orig_facade = getattr(facade_mod, "check_duplicate_before_create", None) if had_facade else None
+    had_cell = hasattr(lifecycle_cell, "check_duplicate_before_create")
+    orig_cell = getattr(lifecycle_cell, "check_duplicate_before_create", None) if had_cell else None
+    try:
+        if facade_mod is not None:
+            setattr(facade_mod, "check_duplicate_before_create", _noop_dedup)
+        if had_cell:
+            setattr(lifecycle_cell, "check_duplicate_before_create", _noop_dedup)
+        return _BASE_CMD_CREATE(args)
+    finally:
+        if facade_mod is not None:
+            if had_facade:
+                setattr(facade_mod, "check_duplicate_before_create", orig_facade)
+            elif hasattr(facade_mod, "check_duplicate_before_create"):
+                delattr(facade_mod, "check_duplicate_before_create")
+        if had_cell:
+            setattr(lifecycle_cell, "check_duplicate_before_create", orig_cell)
+
+
+def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
+    ap = _BASE_BUILD_PARSER(prog=prog)
+    sub_action = None
+    if ap._subparsers is not None:
+        for act in ap._subparsers._group_actions:
+            if isinstance(act, argparse._SubParsersAction) and "create" in act.choices:
+                sub_action = act
+                break
+    if sub_action is not None:
+        p_create = sub_action.choices["create"]
+        existing_opts = set(p_create._option_string_actions.keys())
+        if "--no-dedup" not in existing_opts:
+            p_create.add_argument(
+                "--no-dedup",
+                action="store_true",
+                default=False,
+                help="Skip Gear-0/Gear-1 semantic deduplication",
+            )
+        if "--force" not in existing_opts:
+            p_create.add_argument(
+                "--force",
+                action="store_true",
+                default=False,
+                help="Bypass duplicate-issue block",
+            )
+        if "--allow-duplicate" not in existing_opts:
+            p_create.add_argument(
+                "--allow-duplicate",
+                action="store_true",
+                default=False,
+                help="Alias for --force to bypass duplicate-issue block",
+            )
+        if "plan-epic" not in sub_action.choices:
+            p_pe = sub_action.add_parser(
+                "plan-epic",
+                help="Plan (and optionally mint) a schema-valid MegaEpicPlanV1",
+            )
+            p_pe.add_argument(
+                "--prompt",
+                default=None,
+                help="Inline architectural proposal / intent text",
+            )
+            p_pe.add_argument(
+                "--input",
+                default=None,
+                help="Path to intent file or '-' for stdin",
+            )
+            p_pe.add_argument(
+                "-R",
+                "--repo",
+                default="",
+                help="Optional owner/repo slug",
+            )
+            p_pe.add_argument(
+                "--dry-run",
+                action="store_true",
+                default=False,
+                help="Produce schema-valid MegaEpicPlanV1 JSON with zero GitHub mutations",
+            )
+            p_pe.add_argument(
+                "--mint",
+                action="store_true",
+                default=False,
+                help="Mint the planned epic and link native sub-issues via gh_portal; ignored when --dry-run is set",
+            )
+            p_pe.add_argument(
+                "--json",
+                action="store_true",
+                default=False,
+                help="Emit schema-valid MegaEpicPlanV1 JSON on stdout",
+            )
+            p_pe.set_defaults(func=cmd_plan_epic)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = _build_parser()
+    args = ap.parse_args(argv)
+    if args.self_test:
+        runner = _CELLS_MOD.resolve_symbol("_run_self_test")
+        return runner()
+    func = getattr(args, "func", None)
+    if not func:
+        ap.print_help()
+        return 2
+    _common = _CELLS_MOD.load_cell("_common")
+    handler = _common._facade_attr(func.__name__, func)
+    rc = handler(args)
+    emit_fn = getattr(_common, "emit_board_decision_receipt", None)
+    if callable(emit_fn):
+        cmd_name = str(getattr(args, "cmd", "") or "")
+        producer_id = str(getattr(handler, "__module__", "") or "fractalpus.board_cells.cli")
+        if producer_id == "fractalpus.board_cells.cli":
+            producer_id = f"fractalpus.board_cells.{cmd_name or 'command'}"
+        rc_int = int(rc) if rc is not None else 0
+        ops_dir_arg = str(getattr(args, "ops_dir", "") or "").strip() or None
+        is_crashed = (
+            rc_int not in (0, 1)
+            if cmd_name in {"audit", "apply-plan", "roadmap-export"}
+            else rc_int != 0
+        )
+        emit_fn(
+            producer_id=producer_id,
+            consumer_id="fractalpus.board_cells.cli",
+            activation_mechanism="fractalpus.board_cells.cli:main",
+            provenance="dry_run" if bool(getattr(args, "dry_run", False)) else "live_execution",
+            ops_dir=ops_dir_arg,
+            event_type="invoked",
+            behavioral_delta={
+                "changed": False,
+                "before": {"cmd": cmd_name, "dispatched": False},
+                "after": {"cmd": cmd_name, "dispatched": True, "exit_code": rc_int},
+                "receipt_id": f"board-cli:{cmd_name}:{rc_int}",
+            },
+            crashed=is_crashed,
+        )
+    return rc
+
+
+_cli_cell = _CELLS_MOD.load_cell("cli")
+if hasattr(_cli_cell, "_build_parser"):
+    _cli_cell._build_parser = _build_parser
+if hasattr(_cli_cell, "main"):
+    _cli_cell.main = main
+_lifecycle_cell = _CELLS_MOD.load_cell("lifecycle")
+if hasattr(_lifecycle_cell, "cmd_create"):
+    _lifecycle_cell.cmd_create = cmd_create
+
+
 # Preserve the monolith's wildcard surface, excluding new cell/bootstrap helpers.
 __all__ = sorted(
     name for name in globals()
     if not name.startswith("_")
     and name not in {"Callable", "Iterator", "get_facade_module", "set_facade_module"}
 )
-
-main = _CELLS_MOD.resolve_symbol("main")
 
 if __name__ == "__main__":
     raise SystemExit(main())

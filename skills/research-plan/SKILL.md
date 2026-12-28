@@ -16,11 +16,14 @@ Freeze a strictly disjoint, AST-verified, falsifiable contract on `plan.md` befo
 Preflight via Living CLI: `fractalpus status`, `fractalpus doctor --fix`, `fractalpus config`, and `fractalpus capabilities --verify-live`.
 
 ## 1. Rev 82 Autonomic Brain (Zero Babysitting) & Entry Topology
-- **Autonomic-First Triggering (Rev 82):** Never sit on a shelf waiting for a human to type `/research-plan`. Runtime/wave/tool signals — multi-subsystem scope, `> topology.sniper_max_files` diffs, brownfield session entry, or active scar/graveyard collisions — autonomously trigger Phase 1 planning via **Blood S0** structural/cone detection + hosted **`jev-1.16.0` S1** 3-outcome gating + **`$0.02/1M` DeepSeek `:floor` S2** synthesis.
+- **Autonomic-First Triggering (Rev 82):** Never sit on a shelf waiting for a human to type `/research-plan`. Runtime/wave/tool signals — multi-subsystem coupled scope, architectural/control-plane edits, brownfield session entry, or active scar/graveyard collisions — autonomously trigger Phase 1 planning via **Blood S0** structural/cone detection + hosted **`jev-1.16.0` S1** 3-outcome gating + **`$0.02/1M` DeepSeek `:floor` S2** synthesis.
 - **Brownfield Rule (`/recover-intent` + `/exorcise` First):** On any existing/brownfield codebase, invoke **`/recover-intent`** first to mine the human's dropped, repeated, or diluted prompts from repo history/transcripts, and pair with `/exorcise` when legacy drift or sandbagging is suspected — never freeze a plan that ossifies shrunken legacy assumptions.
-- **Unified Dispatch Threshold (`topology.sniper_max_files`, default `20` in `fractalpus.config.json`):**
-  - **Focused / isolated single-subsystem (`<= topology.sniper_max_files` files):** May use `fractalpus bus launch-sniper`.
-  - **Multi-subsystem epics or `> topology.sniper_max_files` files:** Strict 4-tier `L0 -> L1 -> L2 -> Mode A L3 -> Native /swarm` (`#unlimited` default parallelism — zero invented concurrency or slot caps; bounded strictly by AST disjointness + RAM/CPU/429 backpressure).
+- **3-Pillar Fractalpus Law (Zero File-Count Org-Decision Rot):**
+  - **Programs (System-0)** establish what is true, possible, permitted (hard safety/privacy walls & disjoint file locks), what resources are available, and what actually happened (receipts).
+  - **Intelligence (System-1 `jev-1.16.0` + System-2 `deepseek-v4.1-flash-1214:floor` / agents)** determines what those facts mean, which strategy/topology to pursue, and how ambitious that strategy should be.
+  - **Experience** continuously improves those judgments — NEVER amputating discovery space (e.g., never blocking a safe, disjoint 200-file codemod from attempting the sniper path!).
+  - **Focused / isolated single-subsystem or safe disjoint codemod:** May use `fractalpus bus launch-sniper`.
+  - **Multi-subsystem coupled epics or architectural/control-plane changes:** Strict 4-tier `L0 -> L1 -> L2 -> Mode A L3 -> Native /swarm` (`#unlimited` default parallelism — zero invented concurrency or slot caps; bounded strictly by AST disjointness + RAM/CPU/429 backpressure).
 
 ## 2. Phase 1 — Blind Multi-Mind Scouts & `a_1 -> a_2` Adversarial Synthesis (Zero Repo Edits)
 **Bus-Only Fan-Out at L0/L1/L2:** Phase 1 scouts at L0/L1/L2 **MUST** launch as real Fractalpus bus conversations via `fractalpus bus launch --manifest <manifest.json>` — **NEVER** native `invoke_subagent(TypeName="research")` (L3 leaf-only; coordinators may call `invoke_subagent` only for tool-native `browser`/`image-generator`).
@@ -57,10 +60,10 @@ Always use isolated `persistent_profile` / isolated desktops (never attach to th
 
 ## 3. Enforced 2-Tier Planning Gravity Well, `PlanContractV1` & Pre-Phase-2 Gate (Fail-Closed)
 
-### Founder Branch 2 Threshold (`fractalpus/planner_council/contract.py`)
-`requires_plan_contract(touched_paths, planned_globs, is_multi_lane, touches_architecture)` enforces a deterministic 2-tier boundary:
-- **Fast-Path (No Contract Required):** `<= topology.sniper_max_files` (`20`, from `fractalpus.config.json`) cumulative files inside an existing single module (no new package/organ, not multi-lane, not architectural).
-- **Contract-Gated (Sealed `PlanContractV1` Mandatory):** `> topology.sniper_max_files` (`20`, from `fractalpus.config.json`) cumulative files across parallel children (tracked atomically in `.ops/plan_contracts/scope_<work_id>.json` to prevent scope-laundering), **OR** any new package/organ under `fractalpus/` or `fractalpus-native/`, **OR** any multi-lane wave, **OR** any edit touching control-plane/architectural paths (`hooks/`, `bus/`, `autopilot/`, `fractalpus-native/hooks/`, or CI workflows).
+### Coupling & Risk Boundary (`fractalpus/planner_council/contract.py`)
+`requires_plan_contract(touched_paths, planned_globs, is_multi_lane, touches_architecture)` enforces a deterministic boundary based on coupling and blast radius (never arbitrary file-count caps on safe disjoint codemods):
+- **Fast-Path (No Contract Required):** Isolated edit inside an existing single module (no new package/organ, not multi-lane, not architectural).
+- **Contract-Gated (Sealed `PlanContractV1` Mandatory):** Any new package/organ under `fractalpus/` or `fractalpus-native/`, **OR** any multi-lane wave, **OR** any edit touching control-plane/architectural paths (`hooks/`, `bus/`, `autopilot/`, `fractalpus-native/hooks/`, or CI workflows).
 
 ### AmbitionMaxxing Planner Council (`fractalpus/planner_council/council.py`)
 Before sealing a contract for gated work, run the multi-mind council (`fractalpus plan-council seal`):

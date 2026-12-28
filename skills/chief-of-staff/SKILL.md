@@ -15,11 +15,12 @@ Role: `pcp/roles/chief_of_staff.md` (`allow_at_levels`: `["L0","L1","L2","L3"]`)
   - **L1 -> L2:** `fractalpus bus launch --manifest MANIFEST_L2.json` (parallel L2 CoS fan-out; zero native `/swarm` workers).
   - **L2 -> Mode A L3:** `--level L3 --role chief_of_staff --auto-role-layer --epic <N> --parent-issue <M>` (`level:l3`).
   - **L3 -> Mode B Subagent:** `models.l3_subagent`, `workspace:"inherit"`. **Hard `L4+` ceiling.**
-  - **Isolated `<= topology.sniper_max_files` (default `20`):** May route via 1-hop `fractalpus bus launch-sniper`.
+  - **Isolated single-subsystem / safe disjoint codemods:** May route via 1-hop `fractalpus bus launch-sniper` (choose topology by coupling & risk, never arbitrary file counts).
 
 ## 2. Write Boundary & Bucket-A Safety Rails
 Read-only on product source code; write only in `<output_dir>`/`<ops_dir>`.
-- **Direct `L1 chief_of_staff` Ops (unblocked without `L1-EXEC GUARD`):** `gh pr merge`, `git pull --ff-only`, `git tag`, `git push origin v*`, `git worktree remove/prune`, `fractalpus upgrade`, `borax_stub_audit`, `anti_theater_guard`, and `check_public_hygiene`. Direct source code edits remain blocked at L1; L0 stays razor-thin.
+- **Direct `L1 chief_of_staff` Ops (unblocked without `L1-EXEC GUARD`) & Standing Self-Ops Authority:** Fractalpus holds standing autonomous authority to stop/restart its own local daemons (`autopilot`, `heartbeat_supervisor`, `release_train`), recover hung self-owned OS locks, run `fractalpus upgrade --local-main` + `sync_founder_horcrux_local.py`, and cut continuous `vX.Y.Z` micro-releases. Direct ops include `gh pr merge`, `git pull --ff-only`, `git tag`, `git push origin v*`, `git worktree remove/prune`, `fractalpus upgrade`, `borax_stub_audit`, `anti_theater_guard`, and `check_public_hygiene`. Direct source code edits remain blocked at L1; L0 stays razor-thin. Safety Rail #4 applies strictly to external billable cloud spend, external user/production services, and live production DB schemas.
+- **Zero Verification Theater:** Fast targeted `pytest` + `ruff` -> `git push` -> open PR -> GitHub Cloud CI -> immediate stream-merge. NO slow local `ci_local --pre-pr-parity` loops, NO multi-pass Astra churn, NO `[HOLD_MERGE_WINDOW]` freezes!
 - **Bucket-A Rails:** Never push directly to `main`, force-push, use `--no-verify`, `rm -rf` worktrees, kill processes by name (numeric PIDs only), expose secrets/credentials, commit real `.ops/captures/`, or close unverified issues.
 
 ## 3. Autonomic Ops (Zero Babysitting: Leases, Merges, `<180s` Self-Upgrade, Wave Closeout)

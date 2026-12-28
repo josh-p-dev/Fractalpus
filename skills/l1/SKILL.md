@@ -13,8 +13,8 @@ You are **L1** (`models.l1`). Own one coherent domain workstream, partition it i
 - **Model & Gear SSOT:** Resolve L1/L2/L3/worker tiers and `banned_models` from `fractalpus.config.json` / `.ops/fractalpus.json` (`models.*`, `gears.*`, `topology.*`).
 - **Activation:** Read builtin `swarm_pane` skill; call `swarm{action:"title", title:"<L1-X Shift N>: <Goal>"}`; run 1–2 live checks (`fractalpus status`, `fractalpus capabilities --verify-live`), then dispatch immediately.
 - **Adaptive Topology (`#unlimited` default — zero invented slot/worker/budget caps):**
-  - **Multi-Subsystem Domain Waves (`> topology.sniper_max_files`, default `20`):** Strict `L0 -> L1 -> L2 -> Mode A L3 -> Native /swarm`. **ZERO native `/swarm` workers (`swarm{action:"add"}`), ZERO direct product source edits, and ZERO native `invoke_subagent(research)` at L1** (bus manifest fan-out only). Only L3 spawns native `/swarm` & leaf helpers. **Hard `L4+` ceiling.**
-  - **Isolated Single-Subsystem Tasks (`<= topology.sniper_max_files`, default `20`):** 1-hop `fractalpus bus launch-sniper`.
+  - **Multi-Subsystem Coupled Domain Waves:** Strict `L0 -> L1 -> L2 -> Mode A L3 -> Native /swarm`. **ZERO native `/swarm` workers (`swarm{action:"add"}`), ZERO direct product source edits, and ZERO native `invoke_subagent(research)` at L1** (bus manifest fan-out only). Only L3 spawns native `/swarm` & leaf helpers. **Hard `L4+` ceiling.**
+  - **Isolated Single-Subsystem Tasks / Safe Disjoint Codemods:** 1-hop `fractalpus bus launch-sniper`. Choose topology by coupling and risk, never by arbitrary file-count thresholds.
   - **Direct `L1 chief_of_staff` Ops:** Unblocked without `L1-EXEC GUARD` (`gh pr merge`, `git pull --ff-only`, `git tag`, `git push origin v*`, `git worktree remove/prune`, `fractalpus upgrade`, `borax_stub_audit`, `anti_theater_guard`, `check_public_hygiene`); source code edits stay blocked at L1.
 
 ## 2. Autonomic Brain, AST Sharding & Living MCP

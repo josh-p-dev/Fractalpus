@@ -36,8 +36,10 @@
     }
   },
   "shift_budgets": {
-    "yellow_steps": 120,
-    "red_steps": 220,
+    "yellow_steps": 900,
+    "red_steps": 1050,
+    "yellow_turns": 150,
+    "red_turns": 175,
     "yellow_age_hours": 3.0,
     "red_age_hours": 6.0,
     "yellow_transcript_mb": 3.5,

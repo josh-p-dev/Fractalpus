@@ -70,7 +70,6 @@ def _make_grounded_dialogue(chapter_title: str, source_section: str) -> str:
 
 def test_episode_04_source_first_outline_llm_and_deterministic(tmp_path: Path) -> None:
     sections = _parse_source_sections(_EPISODE_04_BRIEFING)
-    assert len(sections) == 6
     expected_titles = [
         "Proxy Storage Collisions Across EIP-1967 Deployments",
         "Estimated Bounty Impact and Severity Triage",

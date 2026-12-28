@@ -23,8 +23,8 @@ import tempfile
 from typing import Any
 
 from ._storage import _get_path_lock
+from .negative_ledger import DEFAULT_NEGATIVE_LEDGER_REL, append_placebo_demotion
 
-DEFAULT_NEGATIVE_LEDGER_REL: str = ".ops/specialization/negative_ledger.jsonl"
 DEFAULT_PLACEBO_ARM_ID: str = "+++++__+++++|a_2|placebo"
 DEFAULT_BAI_RHO: float = 30.0
 DEFAULT_BAI_ALPHA: float = 0.05
@@ -332,14 +332,42 @@ class _BAIArmStats:
         )
 
 
+def ensure_placebo_arm(
+    arm_ids: Sequence[str],
+    *,
+    placebo_arm_id: str | None = DEFAULT_PLACEBO_ARM_ID,
+    enforce_placebo: bool = True,
+) -> tuple[list[str], str | None]:
+    """Deduplicate ``arm_ids`` and optionally enforce/auto-inject a Placebo arm."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for raw_id in arm_ids:
+        aid = str(raw_id or "").strip()
+        if not aid:
+            raise ValueError("arm_ids cannot contain empty strings")
+        if aid not in seen:
+            seen.add(aid)
+            ordered.append(aid)
+
+    cleaned_placebo = str(placebo_arm_id).strip() if placebo_arm_id is not None else ""
+    if enforce_placebo:
+        if not cleaned_placebo:
+            raise ValueError("placebo_arm_id must be a non-empty string when enforce_placebo=True")
+        if cleaned_placebo not in seen:
+            seen.add(cleaned_placebo)
+            ordered.append(cleaned_placebo)
+        return (ordered, cleaned_placebo)
+
+    if cleaned_placebo:
+        if cleaned_placebo not in seen:
+            seen.add(cleaned_placebo)
+            ordered.append(cleaned_placebo)
+        return (ordered, cleaned_placebo)
+    return (ordered, None)
+
+
 def _append_negative_ledger(path: Path, receipt: BAIEliminationReceiptV1) -> None:
-    lock = _get_path_lock(path)
-    line = json.dumps(receipt.to_dict(), sort_keys=True, ensure_ascii=True) + "\n"
-    with lock:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(line)
-            fh.flush()
+    append_placebo_demotion(path=path, receipt=receipt)
 
 
 class NormalMixtureBAIRacer:
@@ -358,6 +386,7 @@ class NormalMixtureBAIRacer:
         alpha: float = DEFAULT_BAI_ALPHA,
         epsilon: float = 0.0,
         placebo_arm_id: str | None = None,
+        enforce_placebo: bool = False,
         negative_ledger_path: str | Path | None = None,
     ) -> None:
         if not math.isfinite(sigma) or sigma <= 0.0:
@@ -369,20 +398,23 @@ class NormalMixtureBAIRacer:
         if not math.isfinite(epsilon) or epsilon < 0.0:
             raise ValueError(f"epsilon must be finite and >= 0, got {epsilon!r}")
 
-        ordered: list[str] = []
-        seen: set[str] = set()
-        for raw_id in arm_ids:
-            aid = str(raw_id or "").strip()
-            if not aid:
-                raise ValueError("arm_ids cannot contain empty strings")
-            if aid not in seen:
-                seen.add(aid)
-                ordered.append(aid)
+        if enforce_placebo:
+            if placebo_arm_id is None:
+                effective_placebo: str | None = DEFAULT_PLACEBO_ARM_ID
+            elif str(placebo_arm_id).strip() == "":
+                raise ValueError(
+                    "placebo_arm_id cannot be blank when enforce_placebo=True"
+                )
+            else:
+                effective_placebo = str(placebo_arm_id).strip()
+        else:
+            effective_placebo = placebo_arm_id
 
-        resolved_placebo = str(placebo_arm_id).strip() if placebo_arm_id else None
-        if resolved_placebo and resolved_placebo not in seen:
-            seen.add(resolved_placebo)
-            ordered.append(resolved_placebo)
+        ordered, resolved_placebo = ensure_placebo_arm(
+            arm_ids,
+            placebo_arm_id=effective_placebo,
+            enforce_placebo=bool(enforce_placebo),
+        )
 
         if not ordered:
             raise ValueError("arm_ids must contain at least one arm")
@@ -391,6 +423,7 @@ class NormalMixtureBAIRacer:
         self.rho: float = float(rho)
         self.alpha: float = float(alpha)
         self.epsilon: float = float(epsilon)
+        self.enforce_placebo: bool = bool(enforce_placebo)
         self.placebo_arm_id: str | None = resolved_placebo
         self.negative_ledger_path: Path | None = (
             Path(negative_ledger_path) if negative_ledger_path is not None else None
@@ -399,6 +432,40 @@ class NormalMixtureBAIRacer:
         self._arms: dict[str, _BAIArmStats] = {aid: _BAIArmStats(arm_id=aid) for aid in ordered}
         self._receipts: list[BAIEliminationReceiptV1] = []
         self._winner: str | None = ordered[0] if len(ordered) == 1 else None
+
+    @classmethod
+    def with_mandatory_placebo(
+        cls,
+        arm_ids: Sequence[str],
+        *,
+        placebo_arm_id: str = DEFAULT_PLACEBO_ARM_ID,
+        **kwargs: Any,
+    ) -> NormalMixtureBAIRacer:
+        """Construct a racer with mandatory Placebo arm enforcement."""
+        if kwargs.get("enforce_placebo") is False:
+            raise ValueError("enforce_placebo cannot be False in with_mandatory_placebo")
+        if not str(placebo_arm_id or "").strip():
+            raise ValueError("placebo_arm_id must be a non-empty string")
+        kwargs.pop("enforce_placebo", None)
+        return cls(
+            arm_ids,
+            placebo_arm_id=placebo_arm_id,
+            enforce_placebo=True,
+            **kwargs,
+        )
+
+    def register_arm(self, arm_id: str) -> str:
+        """Register a new ACTIVE arm idempotently."""
+        aid = str(arm_id or "").strip()
+        if not aid:
+            raise ValueError("arm_id must be a non-empty string")
+        if aid in self._arms:
+            return aid
+        self._arm_order.append(aid)
+        self._arms[aid] = _BAIArmStats(arm_id=aid)
+        if len(self.active_arms) >= 2:
+            self._winner = None
+        return aid
 
     @property
     def k(self) -> int:
@@ -548,6 +615,7 @@ class NormalMixtureBAIRacer:
             "alpha": self.alpha,
             "epsilon": self.epsilon,
             "placebo_arm_id": self.placebo_arm_id,
+            "enforce_placebo": self.enforce_placebo,
             "negative_ledger_path": (
                 str(self.negative_ledger_path) if self.negative_ledger_path is not None else None
             ),
@@ -569,6 +637,7 @@ class NormalMixtureBAIRacer:
             alpha=float(data.get("alpha", DEFAULT_BAI_ALPHA)),
             epsilon=float(data.get("epsilon", 0.0)),
             placebo_arm_id=data.get("placebo_arm_id"),
+            enforce_placebo=bool(data.get("enforce_placebo", False)),
             negative_ledger_path=data.get("negative_ledger_path"),
         )
         raw_arms = data.get("arms")
@@ -630,6 +699,16 @@ def run_persona_oracle_probe(**kwargs: Any) -> dict[str, Any]:
     return _run_oracle(**kwargs)
 
 
+def run_table2_persona_sensitivity_pilot(**kwargs: Any) -> dict[str, Any]:
+    """Delegate to the Table-II persona sensitivity pilot in live_persona_oracle."""
+    from . import live_persona_oracle as _lpo
+
+    fn = getattr(_lpo, "run_table2_persona_sensitivity_pilot", None)
+    if callable(fn):
+        return fn(**kwargs)
+    return _lpo.run_persona_oracle_probe(**kwargs)
+
+
 __all__ = [
     "BAIEliminationReceiptV1",
     "DEFAULT_BAI_ALPHA",
@@ -638,9 +717,11 @@ __all__ = [
     "DEFAULT_PLACEBO_ARM_ID",
     "NormalMixtureBAIRacer",
     "calibrate_sigma_from_pilot",
+    "ensure_placebo_arm",
     "format_bai_arm_key",
     "normal_mixture_cs_width",
     "parse_bai_arm_key",
     "run_persona_oracle_probe",
+    "run_table2_persona_sensitivity_pilot",
     "validate_bai_context_key",
 ]

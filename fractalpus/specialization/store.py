@@ -39,8 +39,56 @@ from .worktree_store import (
 
 __all__ = [
     "_recompute_scorecard",
+    "validate_attributed_role_outcome",
     "SpecializationStore",
 ]
+
+
+_BANNED_ATTRIBUTION_PAIRS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("builder", "general"),
+        ("worker", "general"),
+        ("*", "*"),
+        ("*", "general"),
+    }
+)
+
+
+def validate_attributed_role_outcome(event: RoleOutcomeEventV1) -> None:
+    """Reject unattributed or laundered (e.g. (builder, general)) RoleOutcomeEventV1 rows."""
+    required_fields = (
+        ("persona_pair_id", event.persona_pair_id),
+        ("position_slot", event.position_slot),
+        ("overlay_id", event.overlay_id),
+        ("squad_id", event.squad_id),
+        ("semantic_task_family", event.semantic_task_family),
+    )
+    for name, raw_val in required_fields:
+        val = str(raw_val or "").strip()
+        if not val or val == "*":
+            raise ValueError(
+                f"RoleOutcomeEventV1 strict attribution failed: {name!r} must be non-empty and not '*'"
+            )
+
+    sem_fam = event.semantic_task_family.strip().lower()
+    if sem_fam in {"", "general", "*"}:
+        raise ValueError(
+            f"RoleOutcomeEventV1 strict attribution failed: semantic_task_family={event.semantic_task_family!r} is disallowed"
+        )
+
+    role_norm = str(event.role_id or "").strip().lower()
+    task_norm = str(event.task_family or "").strip().lower()
+    pair_norm = event.persona_pair_id.strip().lower()
+    for pair in ((role_norm, task_norm), (role_norm, sem_fam), (pair_norm, sem_fam)):
+        if pair in _BANNED_ATTRIBUTION_PAIRS:
+            raise ValueError(
+                f"RoleOutcomeEventV1 strict attribution rejected banned pair {pair!r}"
+            )
+
+    if event.utilized_behavior_verified is not True:
+        raise ValueError(
+            "RoleOutcomeEventV1 strict attribution failed: utilized_behavior_verified must be True"
+        )
 
 
 def _recompute_scorecard(
@@ -219,7 +267,10 @@ class SpecializationStore:
         *,
         baseline_pass_rate: float = 0.5,
         baseline_cost_usd: float = DEFAULT_BASELINE_COST_USD,
+        strict_attribution: bool = False,
     ) -> RoleScorecardV1:
+        if strict_attribution:
+            validate_attributed_role_outcome(event)
         _locked_append_jsonl(self.outcomes_path, event.to_dict())
 
         target_key = (event.role_id, event.prompt_sha256, event.task_family)
@@ -243,6 +294,20 @@ class SpecializationStore:
         _locked_rewrite_jsonl(self.scorecards_path, ordered)
         self._trigger_auto_evolve_fail_open()
         return updated
+
+    def ingest_attributed_outcome_event(
+        self,
+        event: RoleOutcomeEventV1,
+        *,
+        baseline_pass_rate: float = 0.5,
+        baseline_cost_usd: float = DEFAULT_BASELINE_COST_USD,
+    ) -> RoleScorecardV1:
+        return self.ingest_outcome_event(
+            event,
+            baseline_pass_rate=baseline_pass_rate,
+            baseline_cost_usd=baseline_cost_usd,
+            strict_attribution=True,
+        )
 
     def build_contextual_bandit(
         self,

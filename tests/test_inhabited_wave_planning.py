@@ -398,6 +398,28 @@ def test_cmd_launch_skips_voi_rejected_scout_and_binds_pre_dispatch_context(
         },
     )()
 
+    from datetime import datetime, timedelta, timezone
+    from fractalpus.planner_council.contract import default_contract_path, seal_plan_contract
+
+    _contract = seal_plan_contract(
+        work_id="manifest",
+        repo="josh-p-dev/Fractalpus",
+        base_sha="e5814998",
+        owned_globs=["src/l0.py", "src/low.py"],
+        intent="test voi scout skip and pre-dispatch binding",
+        alternatives_rejected=["skip"],
+        invariants=["goal at char zero"],
+        verification=["pytest"],
+        consumer_wiring_proof={"producer_paths": ["src/l0.py"], "runtime_callers": ["cmd_launch"], "autonomic_trigger": "bus launch"},
+        council_seats=["a1_proposer", "a2_skeptic"],
+        independent_verifier="codex",
+        a2_skeptic_verdict="SEALED",
+        expiry=(datetime.now(timezone.utc) + timedelta(days=7)).isoformat().replace("+00:00", "Z"),
+    )
+    _cpath = default_contract_path(repo, "manifest")
+    _cpath.parent.mkdir(parents=True, exist_ok=True)
+    _cpath.write_text(json.dumps(_contract.to_dict()), encoding="utf-8")
+
     rc = bus_launch.cmd_launch(ns, org_bus_mod=org_bus)
     assert rc == 0
     # ONLY L0 launched; skipped scout NEVER dispatched!

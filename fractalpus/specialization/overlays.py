@@ -743,17 +743,23 @@ class AutoOverlayResolutionV1:
 def _overlay_outcome_stats(
     overlay_id: str,
     outcomes: Sequence[RoleOutcomeEventV1],
-    scorecards: Mapping[tuple[str, str, str], RoleScorecardV1],
+    scorecards: Mapping[tuple[str, ...], RoleScorecardV1],
 ) -> tuple[int, float]:
-    matching = [e for e in outcomes if overlay_id in e.overlay_ids]
+    matching = [
+        e for e in outcomes if overlay_id in e.overlay_ids or getattr(e, "overlay_id", "") == overlay_id
+    ]
     if matching:
         n = len(matching)
         rate = sum(1 for e in matching if e.verified_pass) / n
         return (n, rate)
     best_n = 0
     best_rate = 0.0
-    for (role_id, _sha, _fam), sc in scorecards.items():
-        if role_id == overlay_id and sc.n_attempts > best_n:
+    for key, sc in scorecards.items():
+        if not isinstance(key, tuple) or len(key) < 3:
+            continue
+        role_id = key[0]
+        sc_overlay_id = key[5] if len(key) >= 6 else getattr(sc, "overlay_id", "")
+        if (role_id == overlay_id or sc_overlay_id == overlay_id) and sc.n_attempts > best_n:
             best_n = sc.n_attempts
             best_rate = (sc.n_verified / sc.n_attempts) if sc.n_attempts > 0 else 0.0
     return (best_n, best_rate)

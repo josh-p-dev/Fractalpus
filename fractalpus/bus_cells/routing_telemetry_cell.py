@@ -684,7 +684,7 @@ def _record_launch_specialization(
 def _replace_role_outcome(store: Any, event: Any, metadata: Mapping[str, Any]) -> None:
     """Supersede a conversation and refresh every affected specialization key."""
     from fractalpus.specialization.models import RoleOutcomeEventV1, RoleScorecardV1
-    from fractalpus.specialization.store import _recompute_scorecard
+    from fractalpus.specialization.store import _recompute_scorecard, _scorecard_key
     from fractalpus.storage_io import atomic_write_bytes, atomic_write_text, file_lock
 
     def read_snapshot(path: pathlib.Path) -> bytes:
@@ -702,28 +702,25 @@ def _replace_role_outcome(store: Any, event: Any, metadata: Mapping[str, Any]) -
     def encode(records: Iterable[dict[str, Any]]) -> str:
         return "".join(json.dumps(row, sort_keys=True, ensure_ascii=False) + "\n" for row in records)
 
-    def key(item: RoleOutcomeEventV1 | RoleScorecardV1) -> tuple[str, str, str]:
-        return item.role_id, item.prompt_sha256, item.task_family
-
     # Store.load_* and ingest_outcome_event take these same non-reentrant locks.
     # Hold the append lock from the initial snapshot through the complete replacement.
     with file_lock(store.outcomes_path), file_lock(store.scorecards_path):
         original = read_snapshot(store.outcomes_path)
         retained = []
-        affected = {key(event)}
-        grouped: dict[tuple[str, str, str], list[RoleOutcomeEventV1]] = {}
+        affected = {_scorecard_key(event)}
+        grouped: dict[tuple[str, ...], list[RoleOutcomeEventV1]] = {}
         for row in rows(original):
             prior = RoleOutcomeEventV1.from_dict(row)
             if event.conversation_id and prior.conversation_id.strip() == event.conversation_id:
-                affected.add(key(prior))
+                affected.add(_scorecard_key(prior))
                 continue
             retained.append(row)  # Keep extended verification fields on unrelated rows.
-            grouped.setdefault(key(prior), []).append(prior)
+            grouped.setdefault(_scorecard_key(prior), []).append(prior)
         retained.append({**event.to_dict(), **metadata})
-        grouped.setdefault(key(event), []).append(event)
+        grouped.setdefault(_scorecard_key(event), []).append(event)
 
         cards = {
-            key(RoleScorecardV1.from_dict(row)): row
+            _scorecard_key(RoleScorecardV1.from_dict(row)): row
             for row in rows(read_snapshot(store.scorecards_path))
         }
         for target in affected:

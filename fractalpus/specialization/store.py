@@ -91,14 +91,39 @@ def validate_attributed_role_outcome(event: RoleOutcomeEventV1) -> None:
         )
 
 
+def _scorecard_key(
+    item: RoleOutcomeEventV1 | RoleScorecardV1,
+) -> tuple[str, ...]:
+    """Return 8-tuple key for 5D-attributed items, or legacy 3-tuple key otherwise."""
+    attrs = (
+        str(getattr(item, "persona_pair_id", "") or "").strip(),
+        str(getattr(item, "position_slot", "") or "").strip(),
+        str(getattr(item, "overlay_id", "") or "").strip(),
+        str(getattr(item, "squad_id", "") or "").strip(),
+        str(getattr(item, "semantic_task_family", "") or "").strip(),
+    )
+    if all(attrs):
+        return (item.role_id, item.prompt_sha256, item.task_family, *attrs)
+    return (item.role_id, item.prompt_sha256, item.task_family)
+
+
 def _recompute_scorecard(
-    key: tuple[str, str, str],
+    key: tuple[str, ...],
     events: Sequence[RoleOutcomeEventV1],
     *,
     baseline_pass_rate: float = 0.5,
     baseline_cost_usd: float = DEFAULT_BASELINE_COST_USD,
 ) -> RoleScorecardV1:
-    role_id, prompt_sha256, task_family = key
+    role_id, prompt_sha256, task_family = key[0], key[1], key[2]
+    attr_fields: dict[str, str] = {}
+    if len(key) == 8:
+        attr_fields = {
+            "persona_pair_id": key[3],
+            "position_slot": key[4],
+            "overlay_id": key[5],
+            "squad_id": key[6],
+            "semantic_task_family": key[7],
+        }
     n_attempts = len(events)
     if n_attempts == 0:
         return RoleScorecardV1(
@@ -106,6 +131,7 @@ def _recompute_scorecard(
             prompt_sha256=prompt_sha256,
             task_family=task_family,
             updated_utc=_utc_now_iso(),
+            **attr_fields,
         )
 
     n_verified = sum(1 for e in events if e.verified_pass)
@@ -164,6 +190,7 @@ def _recompute_scorecard(
         utilized_behavior_verified=utilized_verified,
         saturation_flagged=saturation_flagged,
         updated_utc=_utc_now_iso(),
+        **attr_fields,
     )
 
 
@@ -220,12 +247,12 @@ class SpecializationStore:
         rows = _locked_read_jsonl(self.outcomes_path)
         return [RoleOutcomeEventV1.from_dict(r) for r in rows]
 
-    def load_scorecards(self) -> dict[tuple[str, str, str], RoleScorecardV1]:
+    def load_scorecards(self) -> dict[tuple[str, ...], RoleScorecardV1]:
         rows = _locked_read_jsonl(self.scorecards_path)
-        result: dict[tuple[str, str, str], RoleScorecardV1] = {}
+        result: dict[tuple[str, ...], RoleScorecardV1] = {}
         for row in rows:
             sc = RoleScorecardV1.from_dict(row)
-            result[(sc.role_id, sc.prompt_sha256, sc.task_family)] = sc
+            result[_scorecard_key(sc)] = sc
         return result
 
     def load_overlays_jsonl(self) -> list[dict[str, Any]]:
@@ -273,13 +300,9 @@ class SpecializationStore:
             validate_attributed_role_outcome(event)
         _locked_append_jsonl(self.outcomes_path, event.to_dict())
 
-        target_key = (event.role_id, event.prompt_sha256, event.task_family)
+        target_key = _scorecard_key(event)
         all_outcomes = self.load_outcomes()
-        matching = [
-            e
-            for e in all_outcomes
-            if (e.role_id, e.prompt_sha256, e.task_family) == target_key
-        ]
+        matching = [e for e in all_outcomes if _scorecard_key(e) == target_key]
 
         updated = _recompute_scorecard(
             target_key,

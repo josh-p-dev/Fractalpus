@@ -917,10 +917,17 @@ class OpenRouterClient:
             output_tokens=out_tok,
         )
 
-        if cache_key is not None and self._cache is not None and text:
+        actual_model = str(raw_resp.get("model") or "").strip()
+        if (
+            cache_key is not None
+            and self._cache is not None
+            and text
+            and actual_model
+            and actual_model.lower() == str(model or "").strip().lower()
+        ):
             self._cache.put(
                 cache_key,
-                model=model,
+                model=actual_model,
                 response_text=text,
                 input_tokens=in_tok,
                 output_tokens=out_tok,
@@ -931,7 +938,7 @@ class OpenRouterClient:
             IntelResult(
                 ok=True,
                 text=text,
-                model=str(raw_resp.get("model") or model),
+                model=actual_model,
                 input_tokens=in_tok,
                 output_tokens=out_tok,
                 estimated_cost_usd=actual_usd,

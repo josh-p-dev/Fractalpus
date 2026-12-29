@@ -168,28 +168,50 @@ def _emit_comms_decision_effect(
         return None
 
 
+def _has_repo_root_marker(candidate: Path) -> bool:
+    return (
+        (candidate / ".ops").exists()
+        or (candidate / ".git").exists()
+        or (candidate / "fractalpus.config.json").is_file()
+    )
+
+
 def _find_repo_root(start: str | Path | None = None) -> Path:
-    if _hook_find_repo_root is not None:
-        return _hook_find_repo_root(start)
-    origin = Path(start).resolve() if start is not None else Path(__file__).resolve().parent
-    if origin.is_file():
-        origin = origin.parent
-    for candidate in (origin, *origin.parents):
-        if (
-            (candidate / ".ops").exists()
-            or (candidate / ".git").exists()
-            or (candidate / "fractalpus.config.json").is_file()
-        ):
+    if start is not None:
+        if _hook_find_repo_root is not None:
+            return _hook_find_repo_root(start)
+        origin = Path(start).resolve()
+        if origin.is_file():
+            origin = origin.parent
+        for candidate in (origin, *origin.parents):
+            if _has_repo_root_marker(candidate):
+                return candidate
+        return origin
+
+    # When start is omitted, prefer the caller's cwd so standalone repos resolve
+    # <repo>/.ops/bus_directory.json without requiring --ops-dir.
+    cwd_origin = Path.cwd().resolve()
+    if cwd_origin.is_file():
+        cwd_origin = cwd_origin.parent
+    for candidate in (cwd_origin, *cwd_origin.parents):
+        if _has_repo_root_marker(candidate):
             return candidate
-    return origin
+
+    fallback_origin = Path(__file__).resolve().parent
+    if fallback_origin.is_file():
+        fallback_origin = fallback_origin.parent
+    for candidate in (fallback_origin, *fallback_origin.parents):
+        if _has_repo_root_marker(candidate):
+            return candidate
+    return cwd_origin
 
 
 def _resolve_ops_dir(repo_root: str | Path | None = None) -> Path:
-    if _hook_resolve_ops_dir is not None:
-        return _hook_resolve_ops_dir(repo_root)
     env_val = os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
     if env_val:
         return Path(env_val).expanduser()
+    if repo_root is not None and _hook_resolve_ops_dir is not None:
+        return _hook_resolve_ops_dir(repo_root)
     return _find_repo_root(repo_root) / ".ops"
 
 

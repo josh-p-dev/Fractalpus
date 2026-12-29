@@ -31,6 +31,7 @@ FAILURE_FAMILIES: tuple[str, ...] = (
     "static_lint_or_guard",
     "missing_env_unkeyed_ci",
     "merge_conflict",
+    "infra_billing_or_quota",
     "infra_flake",
 )
 
@@ -47,6 +48,10 @@ FAILURE_FAMILY_CRITERIA: dict[str, str] = {
     ),
     "merge_conflict": (
         "Git merge conflict markers or automatic merge failure against target branch."
+    ),
+    "infra_billing_or_quota": (
+        "External GitHub Actions billing, spending limit, payment failure, runner quota, "
+        "or zero-step job start failure (not fixable by a code PR)."
     ),
     "infra_flake": (
         "Transient CI runner, network, TLS, rate-limit, or 502/503 infrastructure flake."
@@ -66,6 +71,10 @@ _FAMILY_DIRECTIVES: dict[str, str] = {
     "merge_conflict": (
         "Rebase or merge origin/main into the PR branch and resolve all conflict markers."
     ),
+    "infra_billing_or_quota": (
+        "External CI billing/quota/runner-start blocker: do NOT dispatch code-fix snipers; "
+        "notify @l0/@cos to resolve account billing, spending limit, or runner quota."
+    ),
     "infra_flake": (
         "Confirm transient CI runner/network flake; rerun failed job if no code regression exists."
     ),
@@ -78,12 +87,36 @@ DETERMINISTIC_CI_CATEGORIES: tuple[str, ...] = (
     "test_regression",
     "merge_conflict",
     "missing_env",
+    "infra_billing_or_quota",
     "infra_flake",
 )
 
 _FAILING_CHECK_STATES: frozenset[str] = frozenset({"FAILURE", "ERROR", "TIMED_OUT"})
 _GREEN_CHECK_STATES: frozenset[str] = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
 _COMMS_ALERT_TARGETS: tuple[str, ...] = ("@cos", "#ci-heal")
+_INFRA_BILLING_ALERT_TARGETS: tuple[str, ...] = ("@l0", "@cos")
+BILLING_QUOTA_ALERT_COOLDOWN_SEC: float = 3600.0
+_ZERO_STEP_LOG_RE = re.compile(
+    r'(?:"steps"\s*:\s*\[\s*\]|\bsteps\s*:\s*\[\s*\]|\b0\s+steps?\b|\bno\s+steps?\s+(?:executed|ran|were\s+run)\b)'
+)
+_BILLING_QUOTA_TOKENS: tuple[str, ...] = (
+    "recent account payments have failed",
+    "spending limit needs to be increased",
+    "spending limit",
+    "billing limit",
+    "payment failed",
+    "account payments have failed",
+    "actions minutes",
+    "minutes quota",
+    "runner quota",
+    "hosted runner quota",
+    "job was not started",
+    "job was not acquired by runner",
+    "no hosted runner",
+    "actions is disabled",
+    "your account is locked",
+    "job failed before starting",
+)
 
 _RUN_JOB_RE = re.compile(r"/actions/runs/(\d+)/job/(\d+)")
 _RUN_ONLY_RE = re.compile(r"/actions/runs/(\d+)")
@@ -620,19 +653,53 @@ def build_ci_triage_sniper_cmd(
     return cmd
 
 
+def _is_zero_step_or_billing_failure(
+    log_text: str,
+    *,
+    check_name: str = "",
+    check: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True for zero-step job failures or GitHub Actions billing/spending/quota blockers."""
+    if isinstance(check, Mapping):
+        steps = check.get("steps")
+        if isinstance(steps, list) and len(steps) == 0:
+            return True
+    haystack = f"{check_name}\n{log_text}".lower()
+    if any(tok in haystack for tok in _BILLING_QUOTA_TOKENS):
+        return True
+    if "quota exceeded" in haystack and any(
+        ctx in haystack for ctx in ("actions", "billing", "runner", "minutes", "spending", "github")
+    ):
+        return True
+    if _ZERO_STEP_LOG_RE.search(haystack):
+        return True
+    return False
+
+
 def classify_failure(
     log_text: str,
     *,
     check_name: str = "",
     use_jev: bool = True,
     ops_dir: Path | None = None,
+    check: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Classify a CI failure log into canonical failure family and deterministic category.
 
     Runs deterministic pattern matching first, with optional hosted Jev
     verification via ``fractalpus.jev_adapter`` when ``JEV_API_KEY`` is set.
+    External billing/quota/zero-step failures short-circuit before Jev so
+    they never spawn code-fix snipers.
     """
     haystack = f"{check_name}\n{log_text}".lower()
+
+    if _is_zero_step_or_billing_failure(log_text, check_name=check_name, check=check):
+        return {
+            "family": "infra_billing_or_quota",
+            "deterministic_category": "infra_billing_or_quota",
+            "directive": _FAMILY_DIRECTIVES["infra_billing_or_quota"],
+            "used_jev": False,
+        }
 
     has_typecheck_marker = any(
         tok in haystack for tok in ("mypy", "pyright", "type check", "typecheck")
@@ -801,6 +868,9 @@ class CITriageSniperV2:
     use_jev: bool = True
     log_tail_chars: int = 3500
     deadline_sec: float = 20.0
+    include_drafts: bool = False
+    billing_alert_cooldown_sec: float = BILLING_QUOTA_ALERT_COOLDOWN_SEC
+    governor: Any = None
     subprocess_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None
     comms_emitter: Callable[..., dict[str, Any]] | None = None
     clock: Callable[[], float] = _now_ts
@@ -910,6 +980,25 @@ class CITriageSniperV2:
                 return current_wt
         return None
 
+    def _evaluate_spawn_governor(self) -> dict[str, Any]:
+        """Evaluate host RAM/CPU/429 backpressure before dispatching a CI-fix sniper."""
+        if self.governor is not None and callable(getattr(self.governor, "evaluate", None)):
+            try:
+                res = self.governor.evaluate()
+                if isinstance(res, dict):
+                    return res
+            except Exception as exc:
+                return {"can_spawn": True, "reason": f"governor_error:{type(exc).__name__}"}
+        if not self._is_default_runner():
+            return {"can_spawn": True, "reason": "no_governor_injected"}
+        try:
+            from fractalpus.autopilot.heartbeat_cells.governor import DynamicResourceGovernor
+
+            res = DynamicResourceGovernor(repo_root=self.repo_root).evaluate()
+            return res if isinstance(res, dict) else {"can_spawn": True, "reason": "invalid_governor"}
+        except Exception as exc:
+            return {"can_spawn": True, "reason": f"governor_unavailable:{type(exc).__name__}"}
+
     def _fetch_open_prs(self, *, timeout: float | None = None) -> list[dict[str, Any]]:
         proc = self._run_subprocess(
             [
@@ -919,7 +1008,7 @@ class CITriageSniperV2:
                 "--state",
                 "open",
                 "--json",
-                "number,headRefName,headRefOid,statusCheckRollup,url,title,files",
+                "number,headRefName,headRefOid,statusCheckRollup,url,title,files,isDraft",
             ],
             timeout=timeout,
         )
@@ -1033,6 +1122,10 @@ class CITriageSniperV2:
         brief_path: str,
         suspect_files: list[str],
         sniper_max_files: int,
+        targets: Sequence[str] = _COMMS_ALERT_TARGETS,
+        event_type: str = "CI_HEAL_SNIPER",
+        message_override: str | None = None,
+        idempotency_prefix: str = "ci-heal",
     ) -> list[dict[str, Any]]:
         emitter = self.comms_emitter
         if emitter is None:
@@ -1047,12 +1140,12 @@ class CITriageSniperV2:
                         "to": target,
                         "error": f"comms_router_unavailable: {exc}",
                     }
-                    for target in _COMMS_ALERT_TARGETS
+                    for target in targets
                 ]
 
         ops_dir = self.repo_root / ".ops"
         comms_payload = {
-            "event_type": "CI_HEAL_SNIPER",
+            "event_type": event_type,
             "pr_number": pr_number,
             "head_sha": head_sha,
             "deterministic_category": deterministic_category,
@@ -1061,13 +1154,13 @@ class CITriageSniperV2:
             "suspect_files": suspect_files,
             "sniper_max_files": sniper_max_files,
         }
-        message = (
+        message = message_override or (
             f"CI triage sniper dispatched for PR #{pr_number} ({branch} @ {head_sha[:12]}): "
             f"check='{check_name}' category={deterministic_category} family={family} "
             f"brief={brief_path}"
         )
         receipts: list[dict[str, Any]] = []
-        for target in _COMMS_ALERT_TARGETS:
+        for target in targets:
             try:
                 raw = emitter(
                     target,
@@ -1075,7 +1168,7 @@ class CITriageSniperV2:
                     message=message,
                     payload=comms_payload,
                     sender_role="ci_triage_v2",
-                    idempotency_key=f"ci-heal:{pr_number}:{head_sha}:{target}",
+                    idempotency_key=f"{idempotency_prefix}:{pr_number}:{head_sha}:{target}",
                     ops_dir=ops_dir,
                 )
                 if isinstance(raw, dict):
@@ -1121,25 +1214,42 @@ class CITriageSniperV2:
         effect_ops_dir: Path | None = None if self.dry_run else (self.repo_root / ".ops")
         state: dict[str, Any] = _read_json(
             self.state_path,
-            {"dispatched": {}, "open_incidents": {}, "mttg_history": []},
+            {"dispatched": {}, "open_incidents": {}, "mttg_history": [], "infra_alerts": {}},
         )
         dispatched: dict[str, Any] = state.setdefault("dispatched", {})
         open_incidents: dict[str, Any] = state.setdefault("open_incidents", {})
         mttg_history: list[dict[str, Any]] = state.setdefault("mttg_history", [])
+        infra_alerts: dict[str, Any] = state.setdefault("infra_alerts", {})
         prs = self._fetch_open_prs(timeout=_per_cmd_timeout())
         actions: list[dict[str, Any]] = []
         processed_prs: list[Any] = []
         deferred_prs: list[Any] = []
+        skipped_draft_prs: list[Any] = []
+        draft_pr_keys: set[str] = set()
         budget_exhausted = False
         open_pr_map: dict[str, dict[str, Any]] = {}
         live_l0_cid = resolve_live_l0_cid(self.repo_root)
         worktree_porcelain_cache: str | None = None
+        governor_snapshot: dict[str, Any] | None = None
 
         # Pre-collect failing PRs that need log fetches so we can parallelize `gh run view`.
         failing_candidates: list[tuple[dict[str, Any], dict[str, Any], str, str, str, bool]] = []
         log_keys_to_fetch: dict[tuple[str | None, str | None], None] = {}
         for pr in prs:
             pr_number = pr.get("number")
+            if not self.include_drafts and bool(pr.get("isDraft")):
+                if pr_number is not None:
+                    skipped_draft_prs.append(pr_number)
+                    draft_pr_keys.add(str(pr_number))
+                    self._emit(
+                        {
+                            "action": "skip_draft_pr",
+                            "pr_number": pr_number,
+                            "head_sha": str(pr.get("headRefOid") or "").strip(),
+                            "dry_run": self.dry_run,
+                        }
+                    )
+                continue
             head_sha = str(pr.get("headRefOid") or "").strip()
             branch = str(pr.get("headRefName") or "").strip()
             checks = pr.get("statusCheckRollup") or []
@@ -1244,6 +1354,7 @@ class CITriageSniperV2:
                         check_name=check_name,
                         use_jev=self.use_jev,
                         ops_dir=effect_ops_dir,
+                        check=first_fail,
                     )
                     open_incidents[pr_key] = {
                         "pr_number": pr_number,
@@ -1262,6 +1373,7 @@ class CITriageSniperV2:
                 check_name=check_name,
                 use_jev=self.use_jev,
                 ops_dir=effect_ops_dir,
+                check=first_fail,
             )
             if pr_key not in open_incidents:
                 open_incidents[pr_key] = {
@@ -1272,6 +1384,110 @@ class CITriageSniperV2:
                     "family": classification["family"],
                     "check_name": check_name,
                 }
+
+            # External infra billing/spending-limit/runner-quota/zero-step blocker:
+            # emit a rate-limited alert to @l0/@cos and NEVER spawn code-fix snipers.
+            if classification["family"] == "infra_billing_or_quota":
+                alert_key = "infra_billing_or_quota"
+                prev_alert = infra_alerts.get(alert_key)
+                prev_ts = (
+                    float(prev_alert.get("last_alert_ts", 0.0))
+                    if isinstance(prev_alert, dict)
+                    and isinstance(prev_alert.get("last_alert_ts"), (int, float))
+                    else None
+                )
+                cooldown = max(0.0, float(self.billing_alert_cooldown_sec))
+                within_cooldown = prev_ts is not None and (now - prev_ts) < cooldown
+                alert_receipts: list[dict[str, Any]] = []
+                if not within_cooldown:
+                    alert_msg = (
+                        f"[EXTERNAL CI BLOCKER: infra_billing_or_quota] PR #{pr_number} "
+                        f"({branch} @ {head_sha[:12]}) check='{check_name}' failed due to "
+                        "GitHub Actions billing/spending-limit/runner-quota or zero-step start failure. "
+                        "Code-fix sniper dispatch suppressed."
+                    )
+                    if not self.dry_run:
+                        alert_receipts = self._emit_comms_alerts(
+                            pr_number=pr_number,
+                            head_sha=head_sha,
+                            branch=branch,
+                            check_name=check_name,
+                            family="infra_billing_or_quota",
+                            deterministic_category="infra_billing_or_quota",
+                            brief_path="",
+                            suspect_files=[],
+                            sniper_max_files=0,
+                            targets=_INFRA_BILLING_ALERT_TARGETS,
+                            event_type="CI_INFRA_BILLING_OR_QUOTA",
+                            message_override=alert_msg,
+                            idempotency_prefix="ci-infra-billing",
+                        )
+                        infra_alerts[alert_key] = {
+                            "last_alert_ts": now,
+                            "pr_number": pr_number,
+                            "head_sha": head_sha,
+                            "check_name": check_name,
+                            "alert_targets": list(_INFRA_BILLING_ALERT_TARGETS),
+                            "alert_count": int(
+                                prev_alert.get("alert_count", 0)
+                                if isinstance(prev_alert, dict)
+                                else 0
+                            )
+                            + 1,
+                        }
+                    infra_event = {
+                        "action": "alert_infra_billing_or_quota",
+                        "pr_number": pr_number,
+                        "head_sha": head_sha,
+                        "branch": branch,
+                        "check_name": check_name,
+                        "family": "infra_billing_or_quota",
+                        "deterministic_category": "infra_billing_or_quota",
+                        "alert_targets": list(_INFRA_BILLING_ALERT_TARGETS),
+                        "comms_receipts": alert_receipts,
+                        "sniper_skipped": True,
+                        "launch_accepted": False,
+                        "dry_run": self.dry_run,
+                    }
+                else:
+                    infra_event = {
+                        "action": "skip_infra_billing_or_quota_rate_limited",
+                        "pr_number": pr_number,
+                        "head_sha": head_sha,
+                        "branch": branch,
+                        "check_name": check_name,
+                        "family": "infra_billing_or_quota",
+                        "deterministic_category": "infra_billing_or_quota",
+                        "sniper_skipped": True,
+                        "launch_accepted": False,
+                        "dry_run": self.dry_run,
+                    }
+                self._emit(infra_event)
+                actions.append(infra_event)
+                processed_prs.append(pr_number)
+                continue
+
+            # Honor RAM/CPU/429 spawn backpressure before dispatching code-fix snipers.
+            if governor_snapshot is None:
+                governor_snapshot = self._evaluate_spawn_governor()
+            if not bool(governor_snapshot.get("can_spawn", True)):
+                defer_event = {
+                    "action": "defer_ci_triage_governor",
+                    "pr_number": pr_number,
+                    "head_sha": head_sha,
+                    "branch": branch,
+                    "check_name": check_name,
+                    "family": classification["family"],
+                    "deterministic_category": classification["deterministic_category"],
+                    "reason": str(governor_snapshot.get("reason") or "ram_below_headroom"),
+                    "governor": dict(governor_snapshot),
+                    "launch_accepted": False,
+                    "dry_run": self.dry_run,
+                }
+                self._emit(defer_event)
+                actions.append(defer_event)
+                deferred_prs.append(pr_number)
+                continue
 
             if worktree_porcelain_cache is None:
                 worktree_porcelain_cache = self._list_worktree_porcelain(
@@ -1401,6 +1617,8 @@ class CITriageSniperV2:
 
         # Resolve tracked open incidents when PRs merge/close or become fully green.
         for pr_key, incident in list(open_incidents.items()):
+            if pr_key in draft_pr_keys:
+                continue
             resolution: str | None = None
             resolved_head_sha = str(incident.get("first_head_sha") or "")
             if pr_key not in open_pr_map:
@@ -1454,6 +1672,7 @@ class CITriageSniperV2:
             "mttg_metrics": mttg_metrics,
             "processed_prs": processed_prs,
             "deferred_prs": deferred_prs,
+            "skipped_draft_prs": skipped_draft_prs,
             "budget_exhausted": budget_exhausted,
             "elapsed_ms": elapsed_ms,
         }

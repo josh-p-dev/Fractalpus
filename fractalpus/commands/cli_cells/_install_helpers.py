@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -9,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -168,6 +170,84 @@ def _is_win_sharing_error(exc: BaseException) -> bool:
     return isinstance(exc, PermissionError)
 
 
+def _rename_with_win_retry(
+    src: Path,
+    dst: Path,
+    *,
+    replace: bool = False,
+    retries: int = 4,
+    base_delay: float = 0.025,
+) -> None:
+    """Rename or replace with bounded backoff retry on Windows WinError 5/32/33."""
+    op = os.replace if replace else os.rename
+    max_attempts = max(1, int(retries))
+    for attempt in range(max_attempts):
+        try:
+            op(src, dst)
+            return
+        except OSError as exc:
+            if not _is_win_sharing_error(exc) or attempt + 1 >= max_attempts:
+                raise
+            time.sleep(min(0.25, base_delay * (2**attempt)))
+
+
+def _resolve_python_executable(python_exe: str | None = None) -> str:
+    """Resolve an absolute Python executable path without mangling Windows paths."""
+    raw = str(python_exe if python_exe is not None else sys.executable).strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
+        raw = raw[1:-1].strip()
+    if not raw:
+        raw = sys.executable
+    if not os.path.isabs(raw):
+        found = shutil.which(raw)
+        raw = found if found else os.path.abspath(raw)
+    return raw
+
+
+def stamp_hooks_manifests_in_root(
+    target_root: Path | str,
+    *,
+    python_exe: str | None = None,
+    require_antigravity_hooks: bool = False,
+) -> dict[str, Any]:
+    """Stamp BOTH Antigravity ``hooks.json`` and ``.codex/hooks.json`` with absolute Python."""
+    from fractalpus.local_self_upgrade import stamp_installed_hooks_json_python
+
+    root = Path(target_root)
+    resolved_exe = _resolve_python_executable(python_exe)
+    manifests: list[tuple[str, Path, bool]] = [
+        ("antigravity", root / "hooks.json", require_antigravity_hooks),
+        ("codex", root / ".codex" / "hooks.json", False),
+    ]
+    results: dict[str, Any] = {}
+    errors: list[str] = []
+    stamped_total = 0
+
+    for label, path, required in manifests:
+        if not path.is_file():
+            if required:
+                err = f"missing required {label} hooks manifest: {path}"
+                results[label] = {"ok": False, "path": str(path), "error": err}
+                errors.append(err)
+            continue
+        res = stamp_installed_hooks_json_python(path, python_exe=resolved_exe)
+        results[label] = res
+        if not res.get("ok"):
+            errors.append(
+                f"failed to stamp absolute Python in {label} {path.name}: {res.get('error')}"
+            )
+        else:
+            stamped_total += int(res.get("stamped_count", 0))
+
+    return {
+        "ok": not errors,
+        "python_exe": resolved_exe,
+        "stamped_count": stamped_total,
+        "manifests": results,
+        "error": "; ".join(errors) if errors else "",
+    }
+
+
 def _clear_readonly_and_retry(func: Any, path: str, exc: BaseException) -> None:
     """shutil.rmtree error handler that clears read-only attributes and retries."""
     if not isinstance(exc, PermissionError):
@@ -315,7 +395,19 @@ def _atomic_copy_file_durable(
             shutil.copystat(src_path, tmp_path, follow_symlinks=follow_symlinks)
         except OSError:
             pass
-        os.replace(tmp_path, dst_path)
+        try:
+            _rename_with_win_retry(tmp_path, dst_path, replace=True)
+        except OSError as exc:
+            if (
+                _is_win_sharing_error(exc)
+                and dst_path.is_file()
+                and hashlib.sha256(src_path.read_bytes()).digest()
+                == hashlib.sha256(dst_path.read_bytes()).digest()
+            ):
+                tmp_path.unlink(missing_ok=True)
+                tmp_path = None
+                return str(dst_path)
+            raise
         tmp_path = None
     except BaseException:
         if tmp_path is not None:
@@ -465,30 +557,25 @@ def _install_plugin_target(
         if not manifest_ok:
             return False, "error", manifest_err
         staged_hooks_json = staged_dir / "hooks.json"
-        if (src_resolved / "hooks.json").is_file() or staged_hooks_json.is_file():
-            if not staged_hooks_json.is_file():
-                return (
-                    False,
-                    "error",
-                    f"staged plugin missing required hooks.json: {staged_hooks_json}",
-                )
-            from fractalpus.local_self_upgrade import stamp_installed_hooks_json_python
-
-            stamp_res = stamp_installed_hooks_json_python(
-                staged_hooks_json,
+        staged_codex_hooks_json = staged_dir / ".codex" / "hooks.json"
+        need_antigravity_hooks = (src_resolved / "hooks.json").is_file() or staged_hooks_json.is_file()
+        if need_antigravity_hooks or staged_codex_hooks_json.is_file():
+            stamp_summary = stamp_hooks_manifests_in_root(
+                staged_dir,
                 python_exe=sys.executable,
+                require_antigravity_hooks=need_antigravity_hooks,
             )
-            if not stamp_res.get("ok"):
+            if not stamp_summary.get("ok"):
                 return (
                     False,
                     "error",
-                    f"failed to stamp absolute Python in staged hooks.json: {stamp_res.get('error')}",
+                    str(stamp_summary.get("error") or "failed to stamp hooks manifests"),
                 )
         _fsync_dir_best_effort(staged_dir)
 
         if not dst_exists:
             try:
-                os.replace(staged_dir, dst_abs)
+                _rename_with_win_retry(staged_dir, dst_abs, replace=True)
             except OSError as exc:
                 if _is_win_sharing_error(exc):
                     shutil.copytree(
@@ -510,13 +597,13 @@ def _install_plugin_target(
 
         if dst_is_link:
             _remove_install_target(dst_abs)
-            os.replace(staged_dir, dst_abs)
+            _rename_with_win_retry(staged_dir, dst_abs, replace=True)
             _fsync_dir_best_effort(dst_abs.parent)
             return True, "copy", f"copied {src_resolved} -> {dst_abs}"
 
         backup_dir = state_dir / f"backup-{dst_abs.name}-{os.getpid()}-{os.urandom(4).hex()}"
         try:
-            os.rename(dst_abs, backup_dir)
+            _rename_with_win_retry(dst_abs, backup_dir)
         except OSError as exc:
             if _is_win_sharing_error(exc):
                 shutil.copytree(
@@ -536,12 +623,12 @@ def _install_plugin_target(
             raise
 
         try:
-            os.rename(staged_dir, dst_abs)
+            _rename_with_win_retry(staged_dir, dst_abs)
         except OSError as swap_exc:
             # Roll back backup -> dst_abs if activating staged copy fails.
             rollback_err: OSError | None = None
             try:
-                os.rename(backup_dir, dst_abs)
+                _rename_with_win_retry(backup_dir, dst_abs)
                 backup_dir = None
             except OSError as rb_exc:
                 rollback_err = rb_exc
@@ -608,6 +695,9 @@ BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
     "_is_same_or_within_norm",
     "_is_managed_install_target",
     "_is_win_sharing_error",
+    "_rename_with_win_retry",
+    "_resolve_python_executable",
+    "stamp_hooks_manifests_in_root",
     "_clear_readonly_and_retry",
     "_rmtree_safe",
     "_remove_install_target",

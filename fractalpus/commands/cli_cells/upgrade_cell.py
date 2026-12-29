@@ -164,6 +164,74 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         mode=effective_mode,
         dry_run=bool(args.dry_run),
     )
+    # Windows WinError 5/32/33 fallback: when directory rename during staged activation
+    # is blocked by sibling sessions, fall back to bounded-retry in-place atomic overlay.
+    if (
+        not args.dry_run
+        and plugin_report.get("status") == "error"
+        and effective_mode == "copy"
+        and any(
+            tok in str(plugin_report.get("reason") or "").lower()
+            for tok in ("winerror 5", "winerror 32", "winerror 33", "access is denied", "permissionerror")
+        )
+    ):
+        from fractalpus.commands.cli_cells._install_helpers import (
+            _install_plugin_target,
+            _is_junction,
+            _is_managed_install_target,
+        )
+
+        installed_target = plugins_dir / "fractalpus"
+        if (
+            installed_target.is_dir()
+            and not installed_target.is_symlink()
+            and not _is_junction(installed_target)
+            and _is_managed_install_target(installed_target)
+        ):
+            ok_fb, mode_fb, msg_fb = _install_plugin_target(
+                plugin_root, installed_target, "copy", force=True
+            )
+            if ok_fb:
+                plugin_report = dict(plugin_report)
+                plugin_report["status"] = "refreshed"
+                plugin_report["changed"] = True
+                plugin_report["install_mode_after"] = mode_fb
+                plugin_report["version_after"] = get_ver_fn(installed_target) or get_ver_fn(plugin_root)
+                plugin_report["reason"] = msg_fb
+                plugin_report["win_lock_fallback"] = True
+
+    # Ensure installed copy manifests (both Antigravity hooks.json and .codex/hooks.json)
+    # are stamped with the absolute resolved Python executable so stripped_path_canary passes.
+    if not args.dry_run and plugin_report.get("status") != "error":
+        from fractalpus.commands.cli_cells._install_helpers import _is_junction
+
+        installed_target = plugins_dir / "fractalpus"
+        if (
+            plugin_report.get("install_mode_after") == "copy"
+            and installed_target.is_dir()
+            and not installed_target.is_symlink()
+            and not _is_junction(installed_target)
+        ):
+            from fractalpus.commands.cli_cells._install_helpers import (
+                stamp_hooks_manifests_in_root,
+            )
+
+            stamp_rep = stamp_hooks_manifests_in_root(
+                installed_target,
+                python_exe=sys.executable,
+                require_antigravity_hooks=False,
+            )
+            plugin_report = dict(plugin_report)
+            plugin_report["hooks_stamped"] = stamp_rep
+            if not stamp_rep.get("ok"):
+                plugin_report["status"] = "error"
+                plugin_report["changed"] = False
+                plugin_report["reason"] = str(
+                    stamp_rep.get("error") or "failed to stamp installed hooks manifests"
+                )
+            elif stamp_rep.get("stamped_count", 0) > 0:
+                plugin_report["changed"] = True
+
     # Keep migrations and lockfiles at the previous version on failed activation.
     if plugin_report.get("status") == "error":
         msg = f"plugin refresh failed: {plugin_report['reason']}"

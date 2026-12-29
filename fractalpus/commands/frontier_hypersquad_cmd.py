@@ -16,11 +16,26 @@ from typing import Any
 
 from fractalpus.commands import CommandSpec
 
-_MOD_HYPERSQUAD = "fractalpus.frontier.hypersquad"
+_MOD_AIMD = "fractalpus.frontier.hypersquad.aimd_governor"
+_MOD_CRYSTALLIZER = "fractalpus.frontier.hypersquad.crystallizer_rung34"
+_MOD_JAIL = "fractalpus.frontier.hypersquad.repo_sandbox_jail"
+_MOD_LIAISONS = "fractalpus.frontier.hypersquad.specialist_liaisons"
 
 
-def _load_hypersquad() -> Any:
-    return importlib.import_module(_MOD_HYPERSQUAD)
+def _load_aimd() -> Any:
+    return importlib.import_module(_MOD_AIMD)
+
+
+def _load_crystallizer() -> Any:
+    return importlib.import_module(_MOD_CRYSTALLIZER)
+
+
+def _load_jail() -> Any:
+    return importlib.import_module(_MOD_JAIL)
+
+
+def _load_liaisons() -> Any:
+    return importlib.import_module(_MOD_LIAISONS)
 
 
 def _load_json_input(raw: str | None) -> Any:
@@ -47,7 +62,7 @@ def _emit(payload: dict[str, Any], *, as_json: bool = True) -> None:
 
 
 def _cmd_aimd_step(args: argparse.Namespace) -> int:
-    mod = _load_hypersquad()
+    mod = _load_aimd()
     data = _load_json_input(args.input_json) if args.input_json else {}
     if not isinstance(data, dict):
         data = {}
@@ -76,7 +91,7 @@ def _cmd_aimd_step(args: argparse.Namespace) -> int:
 
 
 def _cmd_benchmark_1000(args: argparse.Namespace) -> int:
-    mod = _load_hypersquad()
+    mod = _load_aimd()
     receipt = mod.run_1000_mind_benchmark(
         total_minds=int(args.total_minds),
         initial_concurrency=int(args.initial_concurrency),
@@ -92,7 +107,7 @@ def _cmd_benchmark_1000(args: argparse.Namespace) -> int:
 
 
 def _cmd_crystallize(args: argparse.Namespace) -> int:
-    mod = _load_hypersquad()
+    mod = _load_crystallizer()
     data = _load_json_input(args.input_json) if args.input_json else {}
     if not isinstance(data, dict):
         _emit({"ok": False, "error": "input_json must be a JSON object"}, as_json=True)
@@ -135,7 +150,7 @@ def _cmd_crystallize(args: argparse.Namespace) -> int:
 
 
 def _cmd_jail_check(args: argparse.Namespace) -> int:
-    mod = _load_hypersquad()
+    mod = _load_jail()
     data = _load_json_input(args.input_json) if args.input_json else {}
     if not isinstance(data, dict):
         data = {}
@@ -154,7 +169,10 @@ def _cmd_jail_check(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
-    mod = _load_hypersquad()
+    aimd_mod = _load_aimd()
+    crys_mod = _load_crystallizer()
+    liaison_mod = _load_liaisons()
+    jail_mod = _load_jail()
     extra = _load_json_input(args.input_json) if args.input_json else {}
     if not isinstance(extra, dict):
         extra = {}
@@ -163,19 +181,19 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
     # 1. AIMD expansion + 429 halving + Retry-After cooldown
     now_ref = [100.0]
-    gov = mod.AIMDBackpressureGovernor(
+    gov = aimd_mod.AIMDBackpressureGovernor(
         initial_concurrency=64,
         additive_step=32,
         clock=lambda: now_ref[0],
     )
     for _ in range(8):
         now_ref[0] += 1.0
-        gov.step(mod.ResourceTelemetry(ram_available_ratio=0.70, cpu_load_ratio=0.25))
+        gov.step(aimd_mod.ResourceTelemetry(ram_available_ratio=0.70, cpu_load_ratio=0.25))
     expanded_concurrency = gov.concurrency
     if expanded_concurrency <= 256:
         violations.append(f"aimd_failed_to_scale_past_256:{expanded_concurrency}")
     dec_429 = gov.step(
-        mod.ResourceTelemetry(
+        aimd_mod.ResourceTelemetry(
             ram_available_ratio=0.70,
             cpu_load_ratio=0.25,
             http_429=True,
@@ -186,24 +204,24 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         violations.append("aimd_did_not_halve_on_429")
 
     # 2. Real 1,000-mind benchmark
-    bench = mod.run_1000_mind_benchmark(total_minds=1000)
+    bench = aimd_mod.run_1000_mind_benchmark(total_minds=1000)
     if bench.total_spawned != 1000 or bench.total_dissolved != 1000 or bench.leaked_handles != 0:
         violations.append("benchmark_1000_leak_or_incomplete")
 
     # 3. 4-Rung Crystallizer promote, regression block, and N-1 rollback
-    eng = mod.CrystallizerEngine(recurrence_threshold=2)
+    eng = crys_mod.CrystallizerEngine(recurrence_threshold=2)
     eng.observe("self-verify-wf", ["scan", "triage"])
     eng.observe("self-verify-wf", ["scan", "triage"])
     eng.parameterize("self-verify-wf", template_schema={"inputs": ["repo"]})
     blocked = eng.graduate_to_rung4(
         "self-verify-wf",
-        mod.ShadowCanaryResult(total_runs=20, passed_runs=15, baseline_pass_rate=0.95),
+        crys_mod.ShadowCanaryResult(total_runs=20, passed_runs=15, baseline_pass_rate=0.95),
     )
     if blocked.promoted:
         violations.append("crystallizer_failed_to_block_regression")
     promoted = eng.graduate_to_rung4(
         "self-verify-wf",
-        mod.ShadowCanaryResult(total_runs=20, passed_runs=20, baseline_pass_rate=0.95),
+        crys_mod.ShadowCanaryResult(total_runs=20, passed_runs=20, baseline_pass_rate=0.95),
     )
     if not promoted.promoted or promoted.current_rung != 4:
         violations.append("crystallizer_failed_valid_rung4_promotion")
@@ -212,19 +230,19 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         violations.append("crystallizer_rollback_did_not_restore_rung3")
 
     # 4. SpecialistLiaison trio
-    pr_v = mod.PRForensicsLiaison().analyze(
+    pr_v = liaison_mod.PRForensicsLiaison().analyze(
         changed_files=["fractalpus/security/jail.py"],
         diff_lines_changed=300,
     )
     if pr_v.risk_level != "high" or not pr_v.coverage_gaps:
         violations.append("pr_forensics_failed_high_risk_detection")
-    disc_v = mod.DiscrepancyAuditor().audit(
+    disc_v = liaison_mod.DiscrepancyAuditor().audit(
         claimed={"exit_codes": {"pytest": 0}},
         observed={"exit_codes": {"pytest": 1}},
     )
     if disc_v.verified or disc_v.overclaim_count < 1:
         violations.append("discrepancy_auditor_missed_overclaim")
-    cve_v = mod.CVETriageMind().triage(
+    cve_v = liaison_mod.CVETriageMind().triage(
         manifest={"requests": "2.28.0", "unusedpkg": "1.0.0"},
         advisories=[
             {"cve_id": "CVE-2026-0001", "package": "requests", "severity": "critical"},
@@ -237,7 +255,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
     # 5. RepoSandboxJail
     with tempfile.TemporaryDirectory() as tmp_dir:
-        jail = mod.RepoSandboxJail(tmp_dir)
+        jail = jail_mod.RepoSandboxJail(tmp_dir)
         v_trav = jail.check_path("../escape.txt", mode="write")
         v_env = jail.check_path(".env", mode="read")
         v_ok = jail.check_path("src/app.py", mode="write")

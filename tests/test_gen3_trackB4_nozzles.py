@@ -66,8 +66,9 @@ def _fake_graphql_transport(
 
 
 def test_blind_council_algebra_pipeline_and_isolation(tmp_path: Path) -> None:
+    algebra = pytest.importorskip("smartscript_depot.core.algebra")
     assert blind_council.HAS_SMARTSCRIPT_DEPOT is True
-    from smartscript_depot.core.algebra import Comb, ExecContext
+    Comb, ExecContext = algebra.Comb, algebra.ExecContext
 
     client = _FakeCouncilClient()
     lenses = [
@@ -172,8 +173,9 @@ def test_blind_council_windows_long_prompt_cleans_up_on_failure(
 
 
 def test_board_batch_algebra_pipeline_dry_run_airlock_and_execute() -> None:
+    algebra = pytest.importorskip("smartscript_depot.core.algebra")
     assert board_batch.HAS_SMARTSCRIPT_DEPOT is True
-    from smartscript_depot.core.algebra import Comb, ExecContext
+    Comb, ExecContext = algebra.Comb, algebra.ExecContext
 
     board_batch.clear_metadata_cache()
     calls: list[tuple[str, dict[str, Any], dict[str, str]]] = []

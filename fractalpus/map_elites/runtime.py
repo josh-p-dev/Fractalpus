@@ -493,6 +493,11 @@ def update_archive_from_outcomes(
         )
 
     if emit_ledger and (cvt_inserted > 0 or cvt_before != cvt_after):
+        cvt_exec_id = (
+            decision.invocation["execution_id"]
+            if decision.invocation and decision.invocation.get("execution_id")
+            else (execution_id or uuid4().hex)
+        )
         record_organ_activation(
             "map_elites",
             phase="map_elites.cvt_archive_updated",
@@ -500,7 +505,11 @@ def update_archive_from_outcomes(
             effective=True,
             provenance="live_execution",
             ops_dir=root / ".ops",
-            execution_id=execution_id or uuid4().hex,
+            execution_id=cvt_exec_id,
+            detail={
+                "surface": "cvt_archive_update",
+                "event": "map_elites.cvt_archive_updated",
+            },
             decision_contract={
                 "schema_version": DECISION_CONTRACT_SCHEMA,
                 "producer_id": _CAPABILITY_ID,

@@ -29,6 +29,8 @@ subcommands:
   design    Design a Jev 1.16.0 starter pack (OpenRouter optional; deterministic fallback).
   patterns  Recommend canonical Jev 1.16.0 patterns for a task.
   cost      Estimate honest Jev 1.16.0 input cost ($0.021 promo vs $0.042 std).
+  tune      Empirically calibrate a Jev node from labeled outcomes and perturbations.
+  rollback  Atomically roll back a tuned Jev node to its previous N-1 snapshot.
 
 Run `fractalpus jev-craft <subcommand> --help` for subcommand options.
 """
@@ -162,12 +164,142 @@ def _cmd_cost(argv: list[str]) -> int:
     return 0
 
 
+def _cmd_tune(argv: list[str]) -> int:
+    from fractalpus.jev_cells.tuner import LabeledOutcome, PerturbationCase, tune_node
+
+    parser = argparse.ArgumentParser(
+        prog="fractalpus jev-craft tune",
+        description="Empirically calibrate a Jev 1.16.0 decision node with tamper-evident receipts.",
+    )
+    parser.add_argument("--pack", default="-", help="Path to node/pack JSON or '-' for stdin.")
+    parser.add_argument(
+        "--outcomes",
+        required=True,
+        help="Path to JSON list of LabeledOutcome dicts or {'outcomes': [...]}.",
+    )
+    parser.add_argument(
+        "--perturbations",
+        default=None,
+        help="Optional path to JSON list of perturbation cases/observations or {'cases': [...]} / {'perturbations': [...]}.",
+    )
+    parser.add_argument("--node", default=None, help="Optional node ID override.")
+    parser.add_argument(
+        "--state-dir",
+        default=None,
+        help="Optional path to tuning state/receipts directory (default: .ops/jev_tuning).",
+    )
+    parser.add_argument(
+        "--no-promote",
+        action="store_true",
+        help="Evaluate and record receipt without promoting the tuned snapshot.",
+    )
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+    args = parser.parse_args(argv)
+
+    node_def = _read_json_input(args.pack)
+    if not isinstance(node_def, dict):
+        raise ValueError("Pack JSON must be an object.")
+    node_def = dict(node_def)
+    if args.node is not None:
+        node_def["id"] = args.node
+
+    raw_outcomes = _read_json_input(args.outcomes)
+    if isinstance(raw_outcomes, dict):
+        if "outcomes" not in raw_outcomes or not isinstance(raw_outcomes["outcomes"], list):
+            raise ValueError("Outcomes JSON object must contain an 'outcomes' list.")
+        outcome_items = raw_outcomes["outcomes"]
+    elif isinstance(raw_outcomes, list):
+        outcome_items = raw_outcomes
+    else:
+        raise ValueError("Outcomes JSON must be a list or an object with an 'outcomes' list.")
+    if not all(isinstance(item, dict) for item in outcome_items):
+        raise ValueError("Each outcome entry must be a JSON object.")
+    outcomes = [LabeledOutcome.from_dict(item) for item in outcome_items]
+
+    perturbation_cases: list[PerturbationCase] | None = None
+    if args.perturbations is not None:
+        raw_pert = _read_json_input(args.perturbations)
+        if isinstance(raw_pert, dict):
+            if "cases" in raw_pert and isinstance(raw_pert["cases"], list):
+                pert_items = raw_pert["cases"]
+            elif "perturbations" in raw_pert and isinstance(raw_pert["perturbations"], list):
+                pert_items = raw_pert["perturbations"]
+            else:
+                raise ValueError(
+                    "Perturbations JSON object must contain a 'cases' or 'perturbations' list."
+                )
+        elif isinstance(raw_pert, list):
+            pert_items = raw_pert
+        else:
+            raise ValueError(
+                "Perturbations JSON must be a list or an object with a 'cases' or 'perturbations' list."
+            )
+        if not all(isinstance(item, dict) for item in pert_items):
+            raise ValueError("Each perturbation entry must be a JSON object.")
+        perturbation_cases = [PerturbationCase.from_dict(item) for item in pert_items]
+
+    state_dir = Path(args.state_dir) if args.state_dir else None
+    receipt = tune_node(
+        node_def,
+        outcomes,
+        state_dir=state_dir,
+        perturbation_cases=perturbation_cases,
+        promote=not args.no_promote,
+    )
+    cal = receipt.get("calibration") or {}
+    summary = (
+        f"jev-craft tune: node={receipt.get('node_id')} "
+        f"version={receipt.get('version')} "
+        f"promoted={receipt.get('promoted')} "
+        f"lint_ok={receipt.get('lint_ok')} "
+        f"threshold={cal.get('recommended_threshold')} "
+        f"receipt={receipt.get('receipt_path')}"
+    )
+    _emit(receipt, as_json=args.as_json, summary=summary)
+    return 0
+
+
+def _cmd_rollback(argv: list[str]) -> int:
+    from fractalpus.jev_cells.tuner import rollback_node
+
+    parser = argparse.ArgumentParser(
+        prog="fractalpus jev-craft rollback",
+        description="Atomically roll back a tuned Jev 1.16.0 node to its previous N-1 snapshot.",
+    )
+    parser.add_argument("--node", required=True, help="Node ID to roll back.")
+    parser.add_argument(
+        "--state-dir",
+        default=None,
+        help="Optional path to tuning state/receipts directory (default: .ops/jev_tuning).",
+    )
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+    args = parser.parse_args(argv)
+
+    state_dir = Path(args.state_dir) if args.state_dir else None
+    result = rollback_node(args.node, state_dir=state_dir)
+    if result.get("ok"):
+        summary = (
+            f"jev-craft rollback: node={result.get('node_id')} ok=True "
+            f"restored_hash={result.get('restored_hash')} "
+            f"receipt={result.get('receipt_path')}"
+        )
+    else:
+        summary = (
+            f"jev-craft rollback: node={args.node} ok=False "
+            f"reason={result.get('reason', 'rollback_failed')}"
+        )
+    _emit(result, as_json=args.as_json, summary=summary)
+    return 0 if result.get("ok") else 1
+
+
 _SUBCOMMAND_HANDLERS = {
     "lint": _cmd_lint,
     "permute": _cmd_permute,
     "design": _cmd_design,
     "patterns": _cmd_patterns,
     "cost": _cmd_cost,
+    "tune": _cmd_tune,
+    "rollback": _cmd_rollback,
 }
 
 

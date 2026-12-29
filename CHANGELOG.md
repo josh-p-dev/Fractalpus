@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.6.2] - 2026-12-29
+
+Forward-only release tag **Fractalpus v5.6.2** — regenerates living documentation (`llms.txt` and `docs/AGENT-SETUP.md`) with worktree `PYTHONPATH` so all 145 CLI commands (including `fractalpus catalog`, `fractalpus demo`, `fractalpus podcast`, and `fractalpus skill-config`) are in full parity with the packaged wheel (`#4307`).
+
 ## [5.6.1] - 2026-12-29
 
 Forward-only release tag **Fractalpus v5.6.1** — includes the `llms.txt` `fractalpus demo` doc-sync fix from `#4330` and the full `v5.6.0` feature set (Flagship `/podcast` Studio Engine, Universal Durable Skill Preferences, Self-Discovering SmartScripts Library Hub, and P0/P1/P2 Hardening).

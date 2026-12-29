@@ -11,14 +11,15 @@ humanizer and podcast modules:
 6. Artifact Writing, Conditional Render, and Fail-Closed Receipt
 """
 
+# ruff: noqa: BLE001
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
 import hashlib
 import inspect
 import json
-from pathlib import Path
 import re
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from fractalpus.humanizer.anti_slop_prose_gate import (
@@ -41,12 +42,7 @@ from fractalpus.humanizer.investigative_engine import (
     run_readonly_investigation,
     scrub_egress_text,
 )
-def plan_episode(*args: Any, **kwargs: Any) -> dict[str, Any]:
-    raise RuntimeError("fractalpus.podcast.pipeline was retired in v5.5.0 (see archive/frontier-2026-12-28).")
-
-
-def render_episode(*args: Any, **kwargs: Any) -> dict[str, Any]:
-    raise RuntimeError("fractalpus.podcast.pipeline was retired in v5.5.0 (see archive/frontier-2026-12-28).")
+from fractalpus.podcast.pipeline import plan_episode, render_episode
 from fractalpus.quality.deliverable_qa_gate import (
     validate_deliverable_qa_receipt,
     verify_deliverable_qa,
@@ -252,7 +248,7 @@ def _extract_source_points(raw_section: str) -> list[str]:
     in_fence = False
     for raw_line in (raw_section or "").splitlines():
         stripped = raw_line.strip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
+        if stripped.startswith(("```", "~~~")):
             in_fence = not in_fence
             continue
         if in_fence or not stripped:
@@ -282,7 +278,7 @@ def _parse_source_sections(source_text: str) -> list[dict[str, Any]]:
     in_fence = False
     for idx, line in enumerate(lines):
         stripped = line.strip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
+        if stripped.startswith(("```", "~~~")):
             in_fence = not in_fence
             continue
         if in_fence:
@@ -1202,6 +1198,7 @@ def _invoke_render_episode(
     wpm: int,
     speed: float,
     workers: int,
+    tts_provider: str = "auto",
     qa_receipt: Any = None,
     source_text: str | None = None,
 ) -> dict[str, Any]:
@@ -1214,6 +1211,8 @@ def _invoke_render_episode(
     params = inspect.signature(render_episode).parameters
     if "workers" in params:
         kwargs["workers"] = workers
+    if "tts_provider" in params:
+        kwargs["tts_provider"] = tts_provider
     if "qa_receipt" in params and qa_receipt is not None:
         kwargs["qa_receipt"] = qa_receipt
     if "source_text" in params and source_text is not None:
@@ -1228,12 +1227,19 @@ def produce_longform_podcast(
     source_text: str = "",
     repo_root: Path | str = ".",
     min_minutes: int = 45,
+    max_minutes: int | None = None,
     chapters: int | None = None,
     wpm: int = 148,
     hosts: Sequence[str] = ("Maya", "Leo"),
+    host_count: int | None = None,
     voices: Sequence[str] = ("af_heart", "am_michael"),
     speed: float = 1.0,
     workers: int = 3,
+    tone: str = "analytical",
+    technical_level: str = "senior",
+    scope: str = "deep_dive",
+    tts_provider: str = "auto",
+    style_notes: str = "",
     render: bool = True,
     deterministic: bool = False,
     allow_template_fallback: bool | None = None,
@@ -1270,11 +1276,18 @@ def produce_longform_podcast(
         effective_chapters = max(1, int(chapters))
 
     # Stage 2 — Showrunner Multi-Chapter Outline
+    eff_host_count = int(host_count) if host_count is not None else max(1, len(list(hosts)))
     plan = plan_episode(
         min_minutes=min_minutes,
+        max_minutes=max_minutes,
         wpm=wpm,
         chapters=effective_chapters,
         buffer_minutes=5,
+        host_count=eff_host_count,
+        hosts=hosts,
+        tone=tone,
+        technical_level=technical_level,
+        scope=scope,
     )
     raw_chapters = plan.get("chapters")
     plan_chapters = raw_chapters if isinstance(raw_chapters, list) else []
@@ -1594,6 +1607,7 @@ def produce_longform_podcast(
                         script_path,
                         out,
                         **render_kwargs,
+                        tts_provider=tts_provider,
                         qa_receipt=pre_render_qa_receipt,
                         source_text=source_text if source_text.strip() else None,
                     )
@@ -1726,8 +1740,15 @@ def produce_longform_podcast(
         "word_count": _count_words(script),
         "target_total_words": target_total_words,
         "min_minutes": int(min_minutes),
+        "max_minutes": plan.get("max_minutes"),
         "wpm": int(wpm),
+        "host_count": eff_host_count,
         "hosts": [host_a, host_b],
+        "tone": tone,
+        "technical_level": technical_level,
+        "scope": scope,
+        "tts_provider": tts_provider,
+        "style_notes": style_notes,
         "voices": voice_list,
         "speaker_voice_map": speaker_voice_map,
         "voice_counts": voice_counts,

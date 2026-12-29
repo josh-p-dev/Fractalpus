@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import ipaddress
 import json
 from pathlib import Path
 import time
@@ -392,6 +393,19 @@ def export_studio_html(
     return result
 
 
+def _is_loopback_host(host: str) -> bool:
+    """Return True iff ``host`` is a loopback address or ``localhost``."""
+    normalized = host.strip()
+    if normalized.startswith("[") and normalized.endswith("]"):
+        normalized = normalized[1:-1].strip()
+    if normalized.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
 def launch_studio_server(
     *,
     host: str = "127.0.0.1",
@@ -401,6 +415,20 @@ def launch_studio_server(
     duration_seconds: float | None = None,
 ) -> dict[str, Any]:
     """Start the loopback-only Studio server and stop cleanly on exit."""
+    if not _is_loopback_host(host):
+        return {
+            "ok": False,
+            "installed": False,
+            "available": False,
+            "version": None,
+            "host": host,
+            "port": port,
+            "url": None,
+            "stopped": True,
+            "error": f"Refusing to bind non-loopback host: {host!r}",
+            "missing_hint": None,
+        }
+
     probe = probe_studio_capability()
     if not probe["available"]:
         return {

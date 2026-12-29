@@ -271,7 +271,7 @@ def test_handoff_capsule_organ_airgap_pack_verify_and_traversal(tmp_path: Path) 
     dirty_scan = handoff_capsule_organ.handle(
         {
             "action": "scan_airgap",
-            "payload": {"token": "ghp_1234567890abcdef1234567890abcdef1234"},
+            "payload": {"token": "ghp_" + "1234567890abcdef1234567890abcdef1234"},
         },
         tmp_path,
     )

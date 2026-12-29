@@ -23,13 +23,27 @@ SCHEMA_VERSION = "1.0"
 DEFAULT_CONFIG_SCHEMA_URL = (
     "https://github.com/josh-p-dev/Fractalpus/fractalpus.config.schema.json"
 )
-DEFAULT_STARTER_MODELS: dict[str, str] = {
-    "l0": "gemini-4-neon-xhigh",
-    "l1": "gemini-4-neon-medium",
-    "l2": "gemini-helium-high",
-    "worker": "gemini-helium-medium",
-}
 DEFAULT_NEXT_COMMAND = "/fractalpus <your goal>"
+
+
+def _load_default_starter_models(plugin_root: Path) -> dict[str, str]:
+    """Derive starter tier model slugs from ``fractalpus.config.json`` when present."""
+    cfg_path = plugin_root / "fractalpus.config.json"
+    if cfg_path.is_file():
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            models = raw.get("models") if isinstance(raw, dict) else None
+            if isinstance(models, dict):
+                derived = {
+                    tier: str(models[tier]).strip()
+                    for tier in ("l0", "l1", "l2", "worker")
+                    if isinstance(models.get(tier), str) and str(models[tier]).strip()
+                }
+                if derived:
+                    return derived
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            pass
+    return {}
 
 
 def _plugin_root() -> Path:
@@ -152,7 +166,7 @@ def build_starter_config(repo_root: Path, org_name: str | None = None) -> dict[s
         "paths": {
             "current_state_path": ".ops/CURRENT.md",
         },
-        "models": dict(DEFAULT_STARTER_MODELS),
+        "models": _load_default_starter_models(_plugin_root()),
     }
 
 

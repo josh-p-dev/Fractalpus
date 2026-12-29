@@ -1027,6 +1027,154 @@ class MergeVerifyStageResult:
         return dataclasses.asdict(self)
 
 
+def _load_jev_enabled_config(repo_dir: Path) -> bool:
+    """Resolve ``jev.enabled`` from Fractalpus config (defaults to True)."""
+    try:
+        from scripts.config_loader import load_config
+
+        cfg = load_config(repo_dir)
+        jev_cfg = cfg.get("jev")
+        if isinstance(jev_cfg, Mapping) and "enabled" in jev_cfg:
+            return bool(jev_cfg["enabled"])
+    except Exception:
+        pass
+    for candidate in (repo_dir / ".ops" / "fractalpus.json", repo_dir / "fractalpus.config.json"):
+        if candidate.is_file():
+            try:
+                data = json.loads(candidate.read_text(encoding="utf-8"))
+                jev_cfg = data.get("jev") if isinstance(data, Mapping) else None
+                if isinstance(jev_cfg, Mapping) and "enabled" in jev_cfg:
+                    return bool(jev_cfg["enabled"])
+            except Exception:
+                continue
+    return True
+
+
+def _resolve_bon_mav_use_jev(
+    repo_dir: Path,
+    override: bool | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Dynamically resolve ``bon_mav_use_jev`` from config + ``JEV_API_KEY``.
+
+    Honors explicit ``True``/``False`` overrides while defaulting ``None`` to
+    auto-enable when ``jev.enabled`` is True and ``JEV_API_KEY`` is configured.
+    """
+    jev_enabled = _load_jev_enabled_config(repo_dir)
+    api_key_present = bool((os.environ.get("JEV_API_KEY") or "").strip())
+    if override is False:
+        return False, {
+            "override": False,
+            "jev_enabled_config": jev_enabled,
+            "jev_api_key_present": api_key_present,
+            "resolved_use_jev": False,
+            "reason": "explicit_false_override",
+        }
+    if override is True:
+        return True, {
+            "override": True,
+            "jev_enabled_config": jev_enabled,
+            "jev_api_key_present": api_key_present,
+            "resolved_use_jev": True,
+            "reason": "explicit_true_override" if api_key_present else "explicit_true_missing_api_key",
+        }
+    if not jev_enabled:
+        return False, {
+            "override": None,
+            "jev_enabled_config": False,
+            "jev_api_key_present": api_key_present,
+            "resolved_use_jev": False,
+            "reason": "jev_config_disabled",
+        }
+    if not api_key_present:
+        return False, {
+            "override": None,
+            "jev_enabled_config": True,
+            "jev_api_key_present": False,
+            "resolved_use_jev": False,
+            "reason": "jev_api_key_unconfigured",
+        }
+    return True, {
+        "override": None,
+        "jev_enabled_config": True,
+        "jev_api_key_present": True,
+        "resolved_use_jev": True,
+        "reason": "auto_enabled",
+    }
+
+
+def _annotate_bon_mav_jev_telemetry(
+    bon_mav_report: dict[str, Any],
+    *,
+    pr_ev: PREligibilityResult,
+    diff_text: str,
+    resolution: Mapping[str, Any],
+) -> tuple[str, str | None, dict[str, Any] | None]:
+    """Attach honest scorer_backend, jev_receipt_id, and fallback telemetry."""
+    verdicts = bon_mav_report.get("verdicts") or []
+    report_backend = str(bon_mav_report.get("scorer_backend") or "").strip().lower()
+    hosted_ran = report_backend in {"hosted_jev", "jev_live"} or any(
+        isinstance(v, Mapping) and str(v.get("backend") or "").strip().lower() in {"hosted_jev", "jev_live"}
+        for v in verdicts
+    )
+    if hosted_ran:
+        receipt_id = str(bon_mav_report.get("jev_receipt_id") or bon_mav_report.get("receipt_id") or "").strip()
+        if not receipt_id:
+            for v in verdicts:
+                if isinstance(v, Mapping):
+                    cand = str(v.get("jev_receipt_id") or v.get("receipt_id") or "").strip()
+                    if cand:
+                        receipt_id = cand
+                        break
+        if not receipt_id:
+            digest = hashlib.sha256(
+                f"{pr_ev.pr_number}:{pr_ev.head_sha}:{diff_text}".encode("utf-8", "surrogatepass")
+            ).hexdigest()[:16]
+            receipt_id = f"jev-mt-{digest}"
+        bon_mav_report["scorer_backend"] = "hosted_jev"
+        bon_mav_report["jev_receipt_id"] = receipt_id
+        bon_mav_report["jev_fallback"] = False
+        return "hosted_jev", receipt_id, None
+
+    override = resolution.get("override")
+    jev_enabled = bool(resolution.get("jev_enabled_config", True))
+    api_key_present = bool(resolution.get("jev_api_key_present", False))
+    if override is False:
+        scorer_backend = "deterministic_explicit_off"
+        telemetry: dict[str, Any] = {
+            "jev_fallback": False,
+            "reason": "explicit_false_override",
+            "scorer_backend": scorer_backend,
+            "jev_enabled_config": jev_enabled,
+            "jev_api_key_present": api_key_present,
+            "requested_override": False,
+            "pr_number": pr_ev.pr_number,
+            "head_sha": pr_ev.head_sha,
+        }
+    else:
+        scorer_backend = "deterministic_fallback"
+        if not jev_enabled and override is None:
+            fb_reason = "jev_config_disabled"
+        elif not api_key_present:
+            fb_reason = "jev_api_key_unconfigured"
+        else:
+            fb_reason = "hosted_jev_unavailable_fallback"
+        telemetry = {
+            "jev_fallback": True,
+            "reason": fb_reason,
+            "scorer_backend": scorer_backend,
+            "jev_enabled_config": jev_enabled,
+            "jev_api_key_present": api_key_present,
+            "requested_override": override,
+            "pr_number": pr_ev.pr_number,
+            "head_sha": pr_ev.head_sha,
+        }
+    bon_mav_report["scorer_backend"] = scorer_backend
+    bon_mav_report["jev_receipt_id"] = None
+    bon_mav_report["jev_fallback"] = bool(telemetry["jev_fallback"])
+    bon_mav_report["jev_fallback_telemetry"] = telemetry
+    return scorer_backend, None, telemetry
+
+
 @dataclass
 class MergeVerifyResult:
     """Aggregated fail-closed verification outcome across MergeVerifyPipeline."""
@@ -1041,6 +1189,9 @@ class MergeVerifyResult:
     visual_receipt: dict[str, Any] | None = None
     conflict_resolution: dict[str, Any] | None = None
     repair_packet: dict[str, Any] | None = None
+    scorer_backend: str | None = None
+    jev_receipt_id: str | None = None
+    jev_fallback_telemetry: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -1054,7 +1205,7 @@ class MergeVerifyPipeline:
         repo_dir: Path | str,
         *,
         enable_bon_mav: bool = True,
-        bon_mav_use_jev: bool = False,
+        bon_mav_use_jev: bool | None = None,
         enable_phase4_gate: bool = True,
         phase4_run_lint_type: bool = False,
         phase4_run_cone_tests: bool = False,
@@ -1070,7 +1221,10 @@ class MergeVerifyPipeline:
     ) -> None:
         self.repo_dir = Path(repo_dir).resolve()
         self.enable_bon_mav = enable_bon_mav
-        self.bon_mav_use_jev = bon_mav_use_jev
+        self.bon_mav_jev_override: bool | None = bon_mav_use_jev
+        resolved_use_jev, resolution = _resolve_bon_mav_use_jev(self.repo_dir, bon_mav_use_jev)
+        self.bon_mav_use_jev: bool = resolved_use_jev
+        self.bon_mav_jev_resolution: dict[str, Any] = resolution
         self.enable_phase4_gate = enable_phase4_gate
         self.phase4_run_lint_type = phase4_run_lint_type
         self.phase4_run_cone_tests = phase4_run_cone_tests
@@ -1134,6 +1288,9 @@ class MergeVerifyPipeline:
         phase4_result: dict[str, Any] | None = None
         visual_receipt: dict[str, Any] | None = None
         conflict_resolution: dict[str, Any] | None = None
+        scorer_backend: str | None = None
+        jev_receipt_id: str | None = None
+        jev_fallback_telemetry: dict[str, Any] | None = None
 
         # Pre-Stage 0: Peer-review receipt / lock gate (fail-closed for high-risk or >=5-file PRs)
         pr_allowed, pr_outcome, pr_reason, pr_payload = evaluate_peer_review_gate(pr_ev, self.repo_dir)
@@ -1353,6 +1510,13 @@ class MergeVerifyPipeline:
             else:
                 bon_mav_report = _to_json_dict(raw_report)
 
+            scorer_backend, jev_receipt_id, jev_fallback_telemetry = _annotate_bon_mav_jev_telemetry(
+                bon_mav_report,
+                pr_ev=pr_ev,
+                diff_text=resolved_diff,
+                resolution=self.bon_mav_jev_resolution,
+            )
+
             outcome = str(bon_mav_report.get("outcome") or "").upper()
             vetoed_by = list(bon_mav_report.get("vetoed_by") or [])
             approved_flag = bool(bon_mav_report.get("approved", False))
@@ -1376,6 +1540,9 @@ class MergeVerifyPipeline:
                     stages=stages,
                     bon_mav_report=bon_mav_report,
                     conflict_resolution=conflict_resolution,
+                    scorer_backend=scorer_backend,
+                    jev_receipt_id=jev_receipt_id,
+                    jev_fallback_telemetry=jev_fallback_telemetry,
                     repair_packet={
                         "verdict": "VETOED" if is_veto else "REJECT_ROUTE_TO_REPAIR",
                         "stage": "bon_mav",
@@ -1602,6 +1769,9 @@ class MergeVerifyPipeline:
             visual_receipt=visual_receipt,
             conflict_resolution=conflict_resolution,
             repair_packet=None,
+            scorer_backend=scorer_backend,
+            jev_receipt_id=jev_receipt_id,
+            jev_fallback_telemetry=jev_fallback_telemetry,
         )
 
 
@@ -1641,7 +1811,7 @@ class MergeTrainDaemonV2:
         runner: CommandRunner | None = None,
         pipeline: MergeVerifyPipeline | None = None,
         enable_bon_mav: bool = False,
-        bon_mav_use_jev: bool = False,
+        bon_mav_use_jev: bool | None = None,
         enable_phase4_gate: bool = True,
         phase4_run_lint_type: bool = False,
         phase4_run_cone_tests: bool = False,

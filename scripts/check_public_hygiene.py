@@ -917,6 +917,7 @@ def _evaluate_parity(repo_root: Path) -> tuple[dict[str, Any], list[dict[str, An
 
 
 _CORE_DOCS: tuple[str, ...] = ("README.md", "llms.txt", "docs/AGENT-SETUP.md")
+_CLI_INDEX_DOCS: frozenset[str] = frozenset({"llms.txt", "docs/AGENT-SETUP.md"})
 _CHANGELOG_DOC = "CHANGELOG.md"
 _DOC_SYNC_SURFACE_PATHS: tuple[str, ...] = (
     *_CORE_DOCS,
@@ -1397,14 +1398,15 @@ def _evaluate_doc_sync(
             continue
         docs_checked.append(rel_doc)
 
-        for cmd in cli_commands:
-            if not re.search(rf"fractalpus\s+{re.escape(cmd)}\b", text):
-                findings.append(_doc_sync_finding(
-                    "doc_missing_cli_command",
-                    rel_doc,
-                    f"{rel_doc} is missing CLI subcommand 'fractalpus {cmd}'.",
-                    severity="error" if strict_doc_parity else "warning",
-                ))
+        if rel_doc in _CLI_INDEX_DOCS:
+            for cmd in cli_commands:
+                if not re.search(rf"fractalpus\s+{re.escape(cmd)}\b", text):
+                    findings.append(_doc_sync_finding(
+                        "doc_missing_cli_command",
+                        rel_doc,
+                        f"{rel_doc} is missing CLI subcommand 'fractalpus {cmd}'.",
+                        severity="error" if strict_doc_parity else "warning",
+                    ))
         for role in pcp_roles:
             if not re.search(rf"(?<![A-Za-z0-9_-]){re.escape(role)}(?![A-Za-z0-9_-])", text):
                 findings.append(_doc_sync_finding(

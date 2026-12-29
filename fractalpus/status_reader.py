@@ -58,10 +58,23 @@ def _resolve_ops_dir(root: Path, *, filename: str | None = None) -> Path:
     Delegates to ``fractalpus.config_loader.resolve_ops_root`` (then
     ``scripts.config_loader.resolve_ops_root``), falling back to
     ``root / ".ops"`` so ``python -I`` / isolated runs never crash.
+
+    Fast path: if neither loader module is already imported, ``root`` is not a
+    linked git worktree (``.git`` is not a file), and ``root / ".ops"`` exists,
+    return ``root / ".ops"`` directly without paying loader import overhead.
     """
-    for mod_name in ("fractalpus.config_loader", "scripts.config_loader"):
+    mod_names = ("fractalpus.config_loader", "scripts.config_loader")
+    if (
+        not any(m in sys.modules for m in mod_names)
+        and not (root / ".git").is_file()
+        and (root / ".ops").is_dir()
+    ):
+        return root / ".ops"
+    for mod_name in mod_names:
         try:
-            mod = __import__(mod_name, fromlist=["resolve_ops_root"])
+            mod = sys.modules.get(mod_name)
+            if mod is None:
+                mod = __import__(mod_name, fromlist=["resolve_ops_root"])
             resolver = getattr(mod, "resolve_ops_root", None)
             if callable(resolver):
                 resolved = resolver(root, filename=filename)
@@ -72,6 +85,25 @@ def _resolve_ops_dir(root: Path, *, filename: str | None = None) -> Path:
     return root / ".ops"
 
 
+def _iter_jsonl_tail_lines(
+    path: Path,
+    *,
+    tail_bytes: int = MAX_FILE_BYTES,
+) -> tuple[list[bytes], str, str | None, tuple[int, int] | None]:
+    """Read raw non-empty lines from the bounded tail of a JSONL file."""
+    data, state, detail, truncated_head, stat_key = _read_bytes_with_retry(
+        path, tail_bytes=tail_bytes
+    )
+    if state != "ok" or data is None:
+        return [], state, detail, None
+    if truncated_head:
+        nl = data.find(b"\n")
+        if nl == -1:
+            return [], "ok", None, stat_key
+        data = data[nl + 1 :]
+    return data.splitlines(), "ok", None, stat_key
+
+
 def _count_jsonl_receipts(
     path: Path,
     *,
@@ -79,19 +111,56 @@ def _count_jsonl_receipts(
 ) -> tuple[int, str, str | None]:
     """Count valid JSON object lines in an optional receipt JSONL file.
 
-    Uses a bounded read (<= 2 MiB) and gracefully ignores missing or
-    corrupt lines so optional receipt files never degrade ``exit_code``.
+    Uses a bounded read (<= 2 MiB) and stream-parses lines without retaining
+    a list of decoded dicts. Never degrades ``exit_code``.
     """
-    recs, bad_lines, state, detail = _read_jsonl_tail(
-        path, cache=cache, tail_bytes=MAX_FILE_BYTES
+    cache_key = f"count:{MAX_FILE_BYTES}:{path}"
+    if cache is not None:
+        try:
+            st = path.stat()
+            stat_key = (st.st_mtime_ns, st.st_size)
+            cached = cache.get(cache_key)
+            if cached is not None and cached[0] == stat_key:
+                return int(cached[1]), "ok", None
+        except (FileNotFoundError, PermissionError, OSError):
+            pass
+
+    raw_lines, state, detail, stat_key = _iter_jsonl_tail_lines(
+        path, tail_bytes=MAX_FILE_BYTES
     )
     if state == "missing":
+        if cache is not None:
+            cache.pop(cache_key, None)
         return 0, "missing", None
-    if state == "ok":
-        return len(recs), "ok", None
-    if state == "corrupt":
-        return len(recs), "corrupt", detail or f"{bad_lines} corrupt JSONL line(s)"
-    return 0, state, detail
+    if state != "ok":
+        if cache is not None:
+            cache.pop(cache_key, None)
+        return 0, state, detail
+
+    count = 0
+    bad_lines = 0
+    loads = json.loads
+    for raw_line in raw_lines:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = loads(line)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            bad_lines += 1
+            continue
+        if isinstance(obj, dict):
+            count += 1
+        else:
+            bad_lines += 1
+
+    if bad_lines > 0:
+        if cache is not None:
+            cache.pop(cache_key, None)
+        return count, "corrupt", f"{bad_lines} corrupt JSONL line(s)"
+    if cache is not None and stat_key is not None:
+        cache[cache_key] = (stat_key, count)
+    return count, "ok", None
 
 
 def _read_jev_receipts(
@@ -102,36 +171,72 @@ def _read_jev_receipts(
     """Read hosted Jev API receipt JSONL and sum numeric ``cost_usd_est`` values.
 
     Returns ``(jev_calls, jev_cost_usd, priced_calls, state, detail)``.
+    Stream-parses lines without retaining a list of decoded dicts.
     Malformed JSON lines and missing, non-numeric, or negative ``cost_usd_est``
     values are ignored defensively; cache hits with ``cost_usd_est == 0``
     contribute ``0.0``. Never degrades ``exit_code``.
     """
-    recs, bad_lines, state, detail = _read_jsonl_tail(
-        path, cache=cache, tail_bytes=MAX_FILE_BYTES
+    cache_key = f"jev:{MAX_FILE_BYTES}:{path}"
+    if cache is not None:
+        try:
+            st = path.stat()
+            stat_key = (st.st_mtime_ns, st.st_size)
+            cached = cache.get(cache_key)
+            if cached is not None and cached[0] == stat_key:
+                c_calls, c_cost, c_priced = cached[1]
+                return int(c_calls), float(c_cost), int(c_priced), "ok", None
+        except (FileNotFoundError, PermissionError, OSError):
+            pass
+
+    raw_lines, state, detail, stat_key = _iter_jsonl_tail_lines(
+        path, tail_bytes=MAX_FILE_BYTES
     )
     if state == "missing":
+        if cache is not None:
+            cache.pop(cache_key, None)
         return 0, 0.0, 0, "missing", None
-    if state not in ("ok", "corrupt"):
+    if state != "ok":
+        if cache is not None:
+            cache.pop(cache_key, None)
         return 0, 0.0, 0, state, detail
 
+    jev_calls = 0
     jev_cost = 0.0
     priced_calls = 0
-    for rec in recs:
+    bad_lines = 0
+    loads = json.loads
+    for raw_line in raw_lines:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            rec = loads(line)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            bad_lines += 1
+            continue
+        if not isinstance(rec, dict):
+            bad_lines += 1
+            continue
+        jev_calls += 1
         val = _sanitize_cost(rec.get("cost_usd_est"))
         if val is not None and val >= 0.0:
             jev_cost += val
             priced_calls += 1
 
     jev_cost = round(jev_cost, 12)
-    if state == "corrupt":
+    if bad_lines > 0:
+        if cache is not None:
+            cache.pop(cache_key, None)
         return (
-            len(recs),
+            jev_calls,
             jev_cost,
             priced_calls,
             "corrupt",
-            detail or f"{bad_lines} corrupt JSONL line(s)",
+            f"{bad_lines} corrupt JSONL line(s)",
         )
-    return len(recs), jev_cost, priced_calls, "ok", None
+    if cache is not None and stat_key is not None:
+        cache[cache_key] = (stat_key, (jev_calls, jev_cost, priced_calls))
+    return jev_calls, jev_cost, priced_calls, "ok", None
 
 
 def _sanitize_cost(value: Any) -> float | None:
@@ -262,15 +367,29 @@ def _read_bytes_with_retry(
     *,
     max_bytes: int = MAX_FILE_BYTES,
     tail_bytes: int | None = None,
+    need_stat: bool = True,
 ) -> tuple[bytes | None, str, str | None, bool, tuple[int, int] | None]:
     """Read file bytes safely with 1 retry on Windows PermissionError.
 
     Returns ``(data, state, detail, truncated_head, stat_key)``.
     ``state`` is one of ``"ok"``, ``"missing"``, ``"locked"``, ``"oversized"``, ``"error"``.
+    When ``need_stat=False`` and ``tail_bytes is None``, skips ``os.fstat``
+    and enforces ``max_bytes`` via ``read(max_bytes + 1)``.
     """
     for attempt in range(2):
         try:
             with path.open("rb") as fh:
+                if tail_bytes is None and not need_stat:
+                    data = fh.read(max_bytes + 1)
+                    if len(data) > max_bytes:
+                        return (
+                            None,
+                            "oversized",
+                            f"exceeds {max_bytes} byte cap (>{max_bytes} bytes)",
+                            False,
+                            None,
+                        )
+                    return data, "ok", None, False, None
                 st = os.fstat(fh.fileno())
                 if not stat.S_ISREG(st.st_mode):
                     return None, "missing", "not a regular file", False, None
@@ -318,13 +437,15 @@ def _read_json_file(
         except (FileNotFoundError, PermissionError, OSError):
             pass
 
-    data, state, detail, _trunc, stat_key = _read_bytes_with_retry(path, max_bytes=MAX_FILE_BYTES)
+    data, state, detail, _trunc, stat_key = _read_bytes_with_retry(
+        path, max_bytes=MAX_FILE_BYTES, need_stat=(cache is not None)
+    )
     if state != "ok" or data is None:
         if cache is not None:
             cache.pop(cache_key, None)
         return None, state, detail
     try:
-        parsed = json.loads(data.decode("utf-8"))
+        parsed = json.loads(data)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         if cache is not None:
             cache.pop(cache_key, None)
@@ -374,12 +495,13 @@ def _read_jsonl_tail(
 
     records: list[dict[str, Any]] = []
     bad_lines = 0
+    loads = json.loads
     for raw_line in data.splitlines():
         line = raw_line.strip()
         if not line:
             continue
         try:
-            obj = json.loads(line.decode("utf-8"))
+            obj = loads(line)
         except (UnicodeDecodeError, json.JSONDecodeError):
             bad_lines += 1
             continue
@@ -442,7 +564,7 @@ def _read_sqlite_budget(path: Path) -> tuple[dict[str, Any], str, str | None]:
                 res_has_committed = False
                 res_total: float | None = None
                 res_rows = 0
-                if "reservations" in tables:
+                if not ws_has_positive and "reservations" in tables:
                     cur.execute("PRAGMA table_info(reservations)")
                     res_cols = [r[1] for r in cur.fetchall()]
                     if "actual_usd" in res_cols:
@@ -523,35 +645,65 @@ def _is_genuine_shift_card_filename(fname: str) -> bool:
 
 
 def _discover_shift_files(shifts_dir: Path) -> list[tuple[str, Path]]:
-    """Discover shift JSON files using ``os.walk(..., followlinks=False)``."""
-    if not shifts_dir.exists() or not shifts_dir.is_dir():
-        return []
-    discovered: list[tuple[str, Path]] = []
-    root_str = str(shifts_dir)
-    for dirpath, dirnames, filenames in os.walk(root_str, followlinks=False):
-        dirnames.sort()
-        filenames.sort()
-        dp = Path(dirpath)
-        rel_parts = dp.relative_to(shifts_dir).parts
-        depth = len(rel_parts)
-        if depth > 1:
-            # Only scan shifts_dir/*.json and shifts_dir/*/{pcp_card,DONE,manifest_telemetry_*}.json
-            dirnames[:] = []
-            continue
-        for fname in filenames:
-            if not fname.endswith(".json"):
-                continue
-            fpath = dp / fname
-            if depth == 0:
-                if not _is_genuine_shift_card_filename(fname):
+    """Discover shift JSON files using single-pass ``os.scandir`` (depth <= 1).
+
+    Avoids ``os.walk`` overhead, redundant Windows ``stat()`` calls, and
+    ``Path.relative_to`` allocations while preserving exact sort order and
+    symlink safety (``follow_symlinks=False``).
+    """
+    try:
+        if not shifts_dir.is_dir():
+            return []
+        top_files: list[tuple[str, str]] = []
+        subdirs: list[tuple[str, str]] = []
+        with os.scandir(shifts_dir) as it:
+            for entry in it:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        subdirs.append((entry.name, entry.path))
+                    elif entry.is_file(follow_symlinks=False):
+                        name = entry.name
+                        if _is_genuine_shift_card_filename(name):
+                            top_files.append((name, entry.path))
+                except OSError:
                     continue
-                discovered.append(("shift_card", fpath))
-            elif (
-                fname == "pcp_card.json"
-                or fname == "DONE.json"
-                or fname.startswith("manifest_telemetry_")
-            ):
-                discovered.append((fname, fpath))
+    except OSError:
+        return []
+
+    discovered: list[tuple[str, Path]] = []
+    if top_files:
+        top_files.sort()
+        for _name, fpath in top_files:
+            discovered.append(("shift_card", Path(fpath)))
+
+    if subdirs:
+        subdirs.sort()
+        for _dname, dpath in subdirs:
+            sub_matches: list[tuple[str, str]] = []
+            try:
+                with os.scandir(dpath) as sit:
+                    for sentry in sit:
+                        sname = sentry.name
+                        if not (
+                            sname == "pcp_card.json"
+                            or sname == "DONE.json"
+                            or (
+                                sname.startswith("manifest_telemetry_")
+                                and sname.endswith(".json")
+                            )
+                        ):
+                            continue
+                        try:
+                            if sentry.is_file(follow_symlinks=False):
+                                sub_matches.append((sname, sentry.path))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+            if sub_matches:
+                sub_matches.sort()
+                for sname, spath in sub_matches:
+                    discovered.append((sname, Path(spath)))
     return discovered
 
 
@@ -569,11 +721,13 @@ def read_status(
     root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
     explicit_ops = ops_dir is not None
     ops_path = Path(ops_dir) if explicit_ops else _resolve_ops_dir(root)
+    is_linked_worktree = (not explicit_ops) and (root / ".git").is_file()
     shifts_path = Path(shifts_dir) if shifts_dir is not None else (ops_path / "shifts")
 
     def _ops_file(fname: str) -> Path:
-        if explicit_ops:
-            return ops_path / fname
+        candidate = ops_path / fname
+        if explicit_ops or not is_linked_worktree or candidate.exists():
+            return candidate
         return _resolve_ops_dir(root, filename=fname) / fname
 
     source_status: list[dict[str, Any]] = []
@@ -676,7 +830,12 @@ def read_status(
     if b_state in ("corrupt", "locked", "oversized", "error"):
         exit_code = 1
 
-    # 5. Shift cards / DONE.json / manifest_telemetry_*.json (+ JSONL tails in parallel)
+    # 5. Shift cards / DONE.json / manifest_telemetry_*.json (+ JSONL tails, sqlite budget,
+    #    jev_receipts, and smartscripts exec_receipts all overlapped in one ThreadPoolExecutor)
+    db_path = ops_path / "budget_ledger.db"
+    jev_path = ops_path / "jev_receipts.jsonl"
+    ss_exec_path = ops_path / "smartscripts" / "exec_receipts.jsonl"
+
     shift_files = _discover_shift_files(shifts_path)
     if not include_telemetry:
         shift_files = [
@@ -686,17 +845,23 @@ def read_status(
     jsonl_results: list[tuple[list[dict[str, Any]], int, str, str | None]] = []
     stream_paths = [ops_path / stream_name for stream_name in JSONL_STREAMS] if include_telemetry else []
 
-    total_files = len(shift_files) + len(stream_paths)
+    total_files = len(shift_files) + len(stream_paths) + 3
     if total_files >= THREADPOOL_MIN_FILES:
         import concurrent.futures
 
         max_workers = _compute_status_reader_workers(total_files)
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-                shift_futs = [pool.submit(_read_json_file, item[1], cache=cache) for item in shift_files]
+                db_fut = pool.submit(_read_sqlite_budget, db_path)
+                jev_fut = pool.submit(_read_jev_receipts, jev_path, cache=cache)
+                ss_fut = pool.submit(_count_jsonl_receipts, ss_exec_path, cache=cache)
                 jsonl_futs = [pool.submit(_read_jsonl_tail, sp, cache=cache) for sp in stream_paths]
+                shift_futs = [pool.submit(_read_json_file, item[1], cache=cache) for item in shift_files]
                 shift_reads = [f.result() for f in shift_futs]
                 jsonl_results = [f.result() for f in jsonl_futs]
+                db_result = db_fut.result()
+                jev_result = jev_fut.result()
+                ss_result = ss_fut.result()
             # Retry only transient descriptor-exhaustion (EMFILE/ENFILE) reads serially after pool drains.
             def _is_fd_exhaustion(detail: str | None) -> bool:
                 if not detail:
@@ -716,12 +881,24 @@ def read_status(
                 else res
                 for idx, res in enumerate(jsonl_results)
             ]
+            if db_result[1] == "error" and _is_fd_exhaustion(db_result[2]):
+                db_result = _read_sqlite_budget(db_path)
+            if jev_result[3] == "error" and _is_fd_exhaustion(jev_result[4]):
+                jev_result = _read_jev_receipts(jev_path, cache=cache)
+            if ss_result[1] == "error" and _is_fd_exhaustion(ss_result[2]):
+                ss_result = _count_jsonl_receipts(ss_exec_path, cache=cache)
         except RuntimeError:
             shift_reads = [_read_json_file(fpath, cache=cache) for _k, fpath in shift_files]
             jsonl_results = [_read_jsonl_tail(sp, cache=cache) for sp in stream_paths]
+            db_result = _read_sqlite_budget(db_path)
+            jev_result = _read_jev_receipts(jev_path, cache=cache)
+            ss_result = _count_jsonl_receipts(ss_exec_path, cache=cache)
     else:
         shift_reads = [_read_json_file(fpath, cache=cache) for _k, fpath in shift_files]
         jsonl_results = [_read_jsonl_tail(sp, cache=cache) for sp in stream_paths]
+        db_result = _read_sqlite_budget(db_path)
+        jev_result = _read_jev_receipts(jev_path, cache=cache)
+        ss_result = _count_jsonl_receipts(ss_exec_path, cache=cache)
 
     cost_measured_values: list[float] = []
     unmeasured_count = 0
@@ -889,8 +1066,7 @@ def read_status(
                 )
 
     # 7. SQLite budget ledger (strictly read-only ?mode=ro)
-    db_path = ops_path / "budget_ledger.db"
-    db_info, db_state, db_detail = _read_sqlite_budget(db_path)
+    db_info, db_state, db_detail = db_result
     source_status.append(_source_entry("budget_ledger.db", db_path, db_state, detail=db_detail))
     if db_state in ("corrupt", "locked", "error"):
         exit_code = 1
@@ -898,10 +1074,7 @@ def read_status(
     ledger_spend_usd = round(db_cost, 12) if db_cost is not None else 0.0
 
     # 8. Optional hosted Jev API and $0 SmartScript receipts (never degrade exit_code)
-    jev_path = ops_path / "jev_receipts.jsonl"
-    jev_calls, jev_cost_usd, jev_priced_calls, jev_state, jev_detail = _read_jev_receipts(
-        jev_path, cache=cache
-    )
+    jev_calls, jev_cost_usd, jev_priced_calls, jev_state, jev_detail = jev_result
     source_status.append(
         _source_entry(
             "jev_receipts.jsonl",
@@ -912,8 +1085,7 @@ def read_status(
         )
     )
 
-    ss_exec_path = ops_path / "smartscripts" / "exec_receipts.jsonl"
-    smartscript_runs, ss_state, ss_detail = _count_jsonl_receipts(ss_exec_path, cache=cache)
+    smartscript_runs, ss_state, ss_detail = ss_result
     source_status.append(
         _source_entry(
             "smartscripts/exec_receipts.jsonl",

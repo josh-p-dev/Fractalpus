@@ -8,6 +8,7 @@ produces: ["ShatterSlicePlanV1", "TrialBriefV1"]
 consumes: ["IntentGapBundleV1", "UnhollowPlanV1"]
 triggers: ["research-plan", "cheap-scout", "falsifiable-plan", "plan-md"]
 cli_verb: "fractalpus plan-council"
+disable-slash-command: true
 ---
 
 # `/research-plan` — Holistic 2-Phase Scout to Falsifiable Plan

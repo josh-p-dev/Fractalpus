@@ -3,6 +3,7 @@ name: l3
 description: >-
   Scoped Execution Lead (L3 — deepest tier) in the strict 4-tier L0 -> L1 -> L2
   -> Top-Level Mode A L3 -> Native /swarm Atomic Workers & Subagents org.
+disable-slash-command: true
 ---
 
 # `/l3` — Scoped Execution Lead (Mode A & Mode B)

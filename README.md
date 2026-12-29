@@ -112,10 +112,10 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
 | :--- | :--- | :--- |
 | **Version** | `v5.5.0` | `pyproject.toml` |
 | **Top-Level CLI Commands** | `141` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
-| **Bundled Skills** | `26` | `skills/*/SKILL.md` |
+| **Bundled Skills** | `27` | `skills/*/SKILL.md` |
 | **PCP Matrix** | `5 × 16` (`5` levels × `16` core roles) | `pcp/levels/` × `pcp/roles/` |
 | **Live Scripts** | `76` | `scripts/*.py` |
-| **Core Python Modules** | `1098` | `fractalpus/**/*.py` |
+| **Core Python Modules** | `1094` | `fractalpus/**/*.py` |
 | **Native Blood Crates** | `18` | `fractalpus-native/*/package.blood` |
 | **Registered Organ Probes** | `10` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
 | **Model Defaults (`fractalpus.config.json`)** | L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` | `fractalpus.config.json` (`models`) |
@@ -126,14 +126,14 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
 | **`#368` Holdout Status** | 24-cluster: `PENDING / NOT YET MEASURED` · 12-cluster live: `FALSIFIED` (`e < 20`) | `docs/FOOM_RECEIPT.md` |
 
 <details>
-<summary>Compact Inventory (16 PCP roles · 26 skills · 18 Blood crates)</summary>
+<summary>Compact Inventory (16 PCP roles · 27 skills · 18 Blood crates)</summary>
 
 - **Native Blood Crates (18):** `architect` · `autopilot` · `bus_comms` · `cli` · `hooks` · `humanizer` · `intel` · `kernel` · `lifecycle` · `mcp` · `memory` · `octopus_brain` · `oracle_rsi` · `podcast` · `quality_gates`
   `smartscripts` · `sys_ffi` · `wire_mesh`
 - **PCP Roles (16):** `architect` · `blood_worker` · `bounty_hunter` · `builder` · `chief_of_staff` · `coordinator` · `formal_prover` · `ghost_hands_operator` · `integrator` · `mutation_verifier` · `oss_diplomat`
   `researcher` · `showrunner` · `skeptic` · `taste_critic` · `verifier`
-- **Skills (26):** `/astra-sniper` · `/blood` · `/borax-party` · `/chief-of-staff` · `/cul` · `/exorcise` · `/gh-board` · `/gh-portal` · `/humanizer` · `/init-org` · `/jev` · `/l0` · `/l1` · `/l2` · `/l3`
-  `/ops-delegate` · `/pcp` · `/peer-reviewer` · `/recover-intent` · `/research-plan` · `/rsi-loop` · `/setup-keys` · `/shatter` · `/shift-handoff` · `/smartscripts` · `/upgrade`
+- **Skills (27):** `/astra-sniper` · `/blood` · `/borax-party` · `/chief-of-staff` · `/cul` · `/exorcise` · `/gh-board` · `/gh-portal` · `/humanizer` · `/init-org` · `/jev` · `/l0` · `/l1` · `/l2` · `/l3`
+  `/ops-delegate` · `/pcp` · `/peer-reviewer` · `/recover-intent` · `/research-plan` · `/rsi-loop` · `/setup-keys` · `/shatter` · `/shift-handoff` · `/smartscripts` · `/status` · `/upgrade`
 
 </details>
 

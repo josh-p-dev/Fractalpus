@@ -3,6 +3,7 @@ name: l1
 description: >-
   Domain Coordinator (L1) in the strict 4-tier L0 -> L1 -> L2 -> Top-Level Mode
   A L3 -> Native /swarm Atomic Workers & Subagents org.
+disable-slash-command: true
 ---
 
 # `/l1` — Domain Coordinator / Shift Lead

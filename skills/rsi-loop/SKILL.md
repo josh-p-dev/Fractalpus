@@ -9,6 +9,7 @@ produces: ["IntentGapBundleV1", "MicroMindBlueprintV1"]
 consumes: ["TruthCheckReceiptV1", "TrialBriefV1"]
 triggers: ["rsi-loop", "friction", "mast", "compounding-roi"]
 cli_verb: "fractalpus rsi"
+disable-slash-command: true
 ---
 
 # `/rsi-loop` — Closed-Loop Compounding Operational RSI

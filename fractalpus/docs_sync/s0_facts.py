@@ -691,6 +691,29 @@ def _collect_levels(repo_root: Path) -> tuple[list[str], int]:
     return levels, len(levels)
 
 
+_FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
+_DISABLE_SLASH_CMD_RE = re.compile(
+    r"^disable-slash-command\s*:\s*([^#\r\n]*)",
+    re.MULTILINE | re.IGNORECASE,
+)
+
+
+def _skill_disables_slash_command(skill_md: Path) -> bool:
+    """Return True when a SKILL.md YAML frontmatter sets ``disable-slash-command: true``."""
+    try:
+        text = skill_md.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    fm_match = _FRONTMATTER_RE.match(text)
+    if fm_match is None:
+        return False
+    key_match = _DISABLE_SLASH_CMD_RE.search(fm_match.group(1))
+    if key_match is None:
+        return False
+    raw_val = key_match.group(1).strip().strip('"').strip("'").lower()
+    return raw_val in {"true", "yes", "on", "1"}
+
+
 def _collect_skills(repo_root: Path) -> tuple[list[str], int]:
     skills_dir = repo_root / "skills"
     if not skills_dir.is_dir():
@@ -703,6 +726,21 @@ def _collect_skills(repo_root: Path) -> tuple[list[str], int]:
     if not skills:
         return [], DEFAULT_SKILL_COUNT
     return skills, len(skills)
+
+
+def _collect_user_invocable_skills(repo_root: Path) -> tuple[list[str], int]:
+    """Collect bundled skills visible in the human ``/`` slash-command picker."""
+    skills_dir = repo_root / "skills"
+    if not skills_dir.is_dir():
+        return [], 0
+    visible = sorted(
+        entry.name
+        for entry in skills_dir.iterdir()
+        if entry.is_dir()
+        and (entry / "SKILL.md").is_file()
+        and not _skill_disables_slash_command(entry / "SKILL.md")
+    )
+    return visible, len(visible)
 
 
 def _collect_script_count(repo_root: Path) -> int:
@@ -1316,6 +1354,7 @@ def collect_canonical_facts(
     core_roles, role_count = _collect_core_roles(root)
     levels, level_count = _collect_levels(root)
     skills, skill_count = _collect_skills(root)
+    user_invocable_skills, user_invocable_skill_count = _collect_user_invocable_skills(root)
     script_count = _collect_script_count(root)
     fractalpus_py_modules_count = _collect_fractalpus_py_modules_count(root)
     blood_crates, blood_crate_count = _collect_blood_crates(root)
@@ -1337,6 +1376,8 @@ def collect_canonical_facts(
         "level_count": level_count,
         "skills": skills,
         "skill_count": skill_count,
+        "user_invocable_skills": user_invocable_skills,
+        "user_invocable_skill_count": user_invocable_skill_count,
         "script_count": script_count,
         "fractalpus_py_modules_count": fractalpus_py_modules_count,
         "blood_crates": blood_crates,
@@ -1806,12 +1847,17 @@ def _render_config_defaults(facts: dict[str, Any]) -> str:
 
 
 def _render_slash_commands(facts: dict[str, Any]) -> str:
-    """Dynamically render all discovered ``skills/*/SKILL.md`` slash commands."""
+    """Dynamically render user-invocable ``skills/*/SKILL.md`` slash commands."""
+    raw_skills = (
+        facts.get("user_invocable_skills")
+        if "user_invocable_skills" in facts
+        else facts.get("skills")
+    )
     skills = sorted(
-        {str(s).strip() for s in (facts.get("skills") or []) if isinstance(s, str) and s.strip()}
+        {str(s).strip() for s in (raw_skills or []) if isinstance(s, str) and s.strip()}
     )
     if not skills:
-        return "_No bundled `skills/*/SKILL.md` commands discovered._"
+        return "_No user-invocable `skills/*/SKILL.md` commands discovered._"
     return " · ".join(f"`/{skill}`" for skill in skills)
 
 

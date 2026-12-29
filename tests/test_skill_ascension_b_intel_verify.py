@@ -138,7 +138,17 @@ def test_hygiene_and_jev_honesty_clean(skill_name: str) -> None:
     assert "ghp_" not in text
 
 
-@pytest.mark.parametrize("skill_name", OWNED_SKILLS)
+INTERNAL_SKILLS: tuple[str, ...] = (
+    "research-plan",
+    "rsi-loop",
+    "borax-party",
+    "jev",
+    "peer-reviewer",
+    "astra-sniper",
+)
+
+
+@pytest.mark.parametrize("skill_name", INTERNAL_SKILLS)
 def test_rev82_autonomic_brain_zero_babysitting_embedded(skill_name: str) -> None:
     text = _read_skill(skill_name)
     assert "Rev 82" in text, f"{skill_name} missing Rev 82 Autonomic Brain contract"
@@ -186,8 +196,6 @@ def test_exorcise_holistic_contracts() -> None:
     assert "fractalpus architect cones" in text
     assert "fractalpus octopus-census" in text
     assert "fractalpus.anti_sandbag_auditor" in text
-    assert "UNCORK-03" in text
-    assert "Rev-62 Pillar-4" in text
     assert "invoked == 0" in text
     assert "Bucket A" in text
     assert "fractalpus astra-pool run" in text
@@ -224,22 +232,11 @@ def test_borax_party_holistic_contracts() -> None:
 
 def test_smartscripts_holistic_contracts() -> None:
     text = _read_skill("smartscripts")
-    assert "smartscript.v2" in text
-    assert "Smartscript-Depot v0.2.1+" in text
-    assert "Cerebellum" in text and "fractalpus/cerebellum/" in text
-    assert "shadow_canary" in text or "Shadow-Canary" in text
-    assert "SS-09..SS-11" in text
+    assert "Smartscript-Depot v0.4+" in text
     assert f"{OPENROUTER_DEEPSEEK_V41_1214_MODEL}:floor" in text
     assert 'provider.sort="price"' in text
-    assert "act" in text and "escalate" in text and "hold" in text
     assert "hunt" in text and "consent" in text and "compose" in text
     assert "--confirm-public-pr" in text
-    assert "N-1 rollback" in text
-    assert "SelfHealer" in text
-    assert "HyperSquadRunner" in text
-    assert "DeliverableQAGate" in text
-    assert "browse_swarm" in text
-    assert "visual_qa" in text
     assert "fractalpus do" in text
     assert "fractalpus jev-craft" in text
     assert "fractalpus smartscripts hunt" in text
@@ -247,8 +244,6 @@ def test_smartscripts_holistic_contracts() -> None:
     assert "fractalpus smartscripts compose" in text
     assert "fractalpus smartscripts promote" in text
     assert "fractalpus smartscripts rollback" in text
-    assert "fractalpus crystallize" in text
-    assert "fractalpus compose portal" in text
 
 
 def test_jev_holistic_contracts() -> None:

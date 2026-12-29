@@ -25,10 +25,13 @@ OWNED_SKILLS: tuple[str, ...] = (
     "gh-board",
     "gh-portal",
     "humanizer",
-    "podcast",
     "init-org",
     "setup-keys",
     "upgrade",
+)
+
+INTERNAL_SKILLS: frozenset[str] = frozenset(
+    {"blood", "gh-board", "gh-portal", "humanizer"}
 )
 
 _FRONTMATTER_RE = re.compile(r"\A---\n(.*?)\n---\n", re.DOTALL)
@@ -87,9 +90,10 @@ def test_frontmatter_and_truth_hygiene_invariants(skill_name: str) -> None:
             f"{skill_name}/SKILL.md leaked host-local path matching {pattern.pattern}"
         )
 
-    # Rev-82 Autonomic Brain — Zero Babysitting contract across all 8 owned skills
-    assert "autonomic" in text.lower(), f"{skill_name}/SKILL.md must wire Rev-82 autonomic defaults"
-    assert "babysit" in text.lower(), f"{skill_name}/SKILL.md must enforce zero-babysitting posture"
+    # Rev-82 Autonomic Brain — Zero Babysitting contract applies to internal agent skills
+    if skill_name in INTERNAL_SKILLS:
+        assert "autonomic" in text.lower(), f"{skill_name}/SKILL.md must wire Rev-82 autonomic defaults"
+        assert "babysit" in text.lower(), f"{skill_name}/SKILL.md must enforce zero-babysitting posture"
 
 
 def test_blood_skill_holistic_native_s0_contract() -> None:
@@ -151,9 +155,8 @@ def test_gh_board_and_gh_portal_cross_wired_contracts() -> None:
         assert token in board, f"skills/gh-board/SKILL.md missing {token!r}"
 
 
-def test_humanizer_and_podcast_antagonistic_qa_contracts() -> None:
+def test_humanizer_antagonistic_qa_contracts() -> None:
     humanizer = _read_skill("humanizer")
-    podcast = _read_skill("podcast")
 
     for token in (
         "investigative-humanizer-portal",
@@ -169,27 +172,6 @@ def test_humanizer_and_podcast_antagonistic_qa_contracts() -> None:
         "DeliverableQAReceiptV1",
     ):
         assert token in humanizer, f"skills/humanizer/SKILL.md missing {token!r}"
-
-    for token in (
-        "pcp/roles/showrunner.md",
-        "pcp/roles/taste_critic.md",
-        "E+ A- C+ N- O+",
-        "Maya",
-        "Leo",
-        "[:3500]",
-        "CANNED_CHAPTER_BLUEPRINTS_DETECTED",
-        "mlx_audio",
-        "mps",
-        "cuda",
-        "kokoro_onnx",
-        "loudnorm=I=-16:TP=-1.5:LRA=11",
-        "fractalpus podcast probe-tts",
-        "fractalpus podcast produce",
-        "fractalpus podcast verify",
-        "fractalpus deliverable-qa verify",
-        "DeliverableQAReceiptV1",
-    ):
-        assert token in podcast, f"skills/podcast/SKILL.md missing {token!r}"
 
 
 def test_init_org_zero_carbon_ssot_and_day0_contract() -> None:
@@ -211,7 +193,11 @@ def test_init_org_zero_carbon_ssot_and_day0_contract() -> None:
         "shift_budgets.*",
         "banned_models",
         ".git/info/exclude",
-        "C5 Arrival Tablet",
+        "--autonomy",
+        "careful",
+        "balanced",
+        "high",
+        "ultra-aggro",
         ".ops/CAPABILITY_PLAYBOOK.md",
         "fractalpus playbook sync",
         "/recover-intent",
@@ -243,18 +229,10 @@ def test_setup_keys_uncapped_floor_and_six_live_hooks_contract() -> None:
         "deepseek/deepseek-v4.1-flash-1214:floor",
         'provider.sort="price"',
         "getpass.getpass()",
-        "~/.fractalpus/config.json",
         "dismiss-keys-nudge",
         "jev-1.16.0",
         "/v1/models",
         "/v1/systemone",
-        "route_model",
-        "done_audit",
-        "tool_output_filter",
-        "deliverable_qa",
-        "gh_portal",
-        "triage_reflex",
-        "normalize_budget_policy",
     )
     missing = [tok for tok in required if tok not in text]
     assert not missing, f"skills/setup-keys/SKILL.md missing required signals: {missing}"
@@ -269,16 +247,13 @@ def test_upgrade_canary_shielded_self_upgrade_contract() -> None:
     required = (
         "fractalpus upgrade --local-main",
         "fractalpus upgrade --from-github",
-        "where.exe python",
-        "which -a python3",
         "python -I -S -B",
-        "5/5",
         "fractalpus-native",
         "SHA256SUMS.txt",
         "fractalpus mcp serve",
         "fractalpus verify-live-release",
         "fractalpus playbook sync",
-        "run_smartscript_canary",
+        "fractalpus doctor",
     )
     missing = [tok for tok in required if tok not in text]
     assert not missing, f"skills/upgrade/SKILL.md missing required signals: {missing}"

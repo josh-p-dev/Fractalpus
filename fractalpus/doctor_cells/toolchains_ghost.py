@@ -9,9 +9,13 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import threading
 from typing import Any
 
-from ._common import _make_check, _resolve_attr
+from ._common import (
+    _CACHE_MISS, _RUN_CACHE, _RUN_CACHE_LOCK, _cache_get, _cache_set,
+    _load_disk_cache, _make_check, _resolve_attr, _save_disk_cache,
+)
 
 _BROWSER_EXECUTABLES: tuple[str, ...] = (
     "chrome",
@@ -40,8 +44,47 @@ def _lazy_audit_hard_privacy_gitignore(repo_root: Path) -> dict[str, Any]:
     return fn(repo_root)
 
 
+def _which_ghost_tool(name: str) -> str | None:
+    """Batch Windows PATH misses within one doctor run, preserving PATHEXT order."""
+    if os.name != "nt" or _RUN_CACHE.get() is None or not os.environ.get("PATH"):
+        return shutil.which(name)
+    key = "ghost_tool_dirs"
+    candidates = _cache_get(key)
+    if candidates is _CACHE_MISS:
+        # A missing browser otherwise costs a stat for every PATH x PATHEXT pair.
+        # Keep directories we cannot enumerate for normal executable lookup.
+        candidates = []
+        misses = _load_disk_cache("ghost_path_misses_v1")
+        current = {}
+        for directory in dict.fromkeys(os.environ["PATH"].split(os.pathsep)):
+            try:
+                absolute = os.path.abspath(directory or ".")
+                stat = os.stat(absolute)
+                stamp = [stat.st_ino, stat.st_mtime_ns]
+                if misses.get(absolute) == stamp or not any(
+                    f.partition(".")[0].lower() in _GHOST_TOOLS for f in os.listdir(absolute)
+                ):
+                    current[absolute] = stamp
+                    continue
+            except FileNotFoundError:
+                continue
+            except OSError:
+                pass
+            candidates.append(directory or ".")
+        if current != misses:
+            _save_disk_cache("ghost_path_misses_v1", current)
+        _cache_set(key, candidates)
+    # shutil.which handles current-directory policy, permissions and extensions.
+    # An empty path skips even the implicit cwd check, so use one real PATH entry.
+    path = os.pathsep.join(candidates) or os.environ["PATH"].split(os.pathsep)[0] or "."
+    return shutil.which(name, path=path)
+
+
+_GHOST_TOOLS = frozenset((*_BROWSER_EXECUTABLES, "cul_cli", "culd"))
+
+
 def _find_ghost_hands_binary(name: str) -> str | None:
-    found = shutil.which(name)
+    found = _which_ghost_tool(name)
     if found:
         return found
     bin_dirs: list[Path] = []
@@ -81,7 +124,7 @@ def _find_ghost_hands_binary(name: str) -> str | None:
 def _probe_browser_cdp() -> dict[str, Any]:
     executable: str | None = None
     for name in _BROWSER_EXECUTABLES:
-        found = shutil.which(name)
+        found = _which_ghost_tool(name)
         if found:
             executable = found
             break
@@ -141,6 +184,22 @@ def _probe_browser_cdp() -> dict[str, Any]:
 def audit_ghost_hands_readiness(repo_root: Path | str) -> dict[str, Any]:
     """Read-only, non-invasive Ghost Hands readiness audit (safe in headless CI)."""
     root = Path(repo_root)
+    run_cache = _RUN_CACHE.get()
+    if run_cache is None:
+        return _inspect_ghost_hands(root)
+    # config.schema_valid and prereq.toolchains start concurrently. Publish one
+    # observation to this run only, so the next invocation always sees changes.
+    key = f"ghost_hands:{root}"
+    with _RUN_CACHE_LOCK:
+        lock = run_cache.setdefault(f"{key}:lock", threading.Lock())
+    with lock:
+        cached = _cache_get(key)
+        if cached is not _CACHE_MISS:
+            return cached
+        return _cache_set(key, _inspect_ghost_hands(root))
+
+
+def _inspect_ghost_hands(root: Path) -> dict[str, Any]:
     configured = False
     merged_gh: dict[str, Any] = {}
     for _rel, _path, data in _lazy_load_config_layers(root):

@@ -4,9 +4,7 @@
 2. fractalpus.exorcist_cells skips `.worktrees`, excludes pytest `monkeypatch`
    env-isolation (setenv/delenv/chdir), and still counts dependency replacement
    (`monkeypatch.setattr`/`setitem`) as mock references.
-3. Sniper max-files defaults in bus_cells._shared and frontier.wave_planner
-   follow the active plugin root (via `get_plugin_root`), never freeze ambient
-   overrides at import time, and keep planner-to-bus parity.
+3. Ambient config cannot cap the number of valid sniper targets.
 """
 from __future__ import annotations
 
@@ -29,7 +27,6 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
         tomllib = None  # type: ignore[assignment]
 
 from fractalpus._paths import load_plugin_script
-from fractalpus.bus_cells import _shared as bus_shared
 from fractalpus.exorcist_cells import harvest_repo_evidence, models as exorcist_models
 
 org_bus = load_plugin_script("org_bus")
@@ -198,23 +195,11 @@ def test_exorcist_monkeypatch_setattr_and_setitem_counted_as_mock(tmp_path: Path
     assert ratios[0]["mock_reference_count"] == 2
 
 
-def test_sniper_max_files_matches_canonical_config(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    for env_key in ("FRACTALPUS_CONFIG", "FRACTALPUS_USER_CONFIG", "FRACTALPUS_ROOT", "PLUGIN_ROOT"):
-        monkeypatch.delenv(env_key, raising=False)
-    canonical_cfg = json.loads(
-        (REPO_ROOT / "fractalpus.config.json").read_text(encoding="utf-8")
-    )
-    canonical_topology = canonical_cfg.get("topology", {})
-    canonical_max = (
-        int(canonical_topology["sniper_max_files"])
-        if "sniper_max_files" in canonical_topology
-        else bus_shared._canonical_sniper_max_files()
-    )
-    assert canonical_max == 20
-    assert bus_shared.DEFAULT_SNIPER_MAX_FILES == canonical_max
-    assert bus_shared.MAX_SNIPER_FILES == canonical_max
+def test_bus_scope_preserves_all_valid_targets_and_rejects_escapes() -> None:
+    targets = [f"scripts/mod_{i}.py" for i in range(50)]
+    assert org_bus.validate_sniper_scope(targets + [targets[0]]) == targets
+    with pytest.raises(ValueError):
+        org_bus.validate_sniper_scope([*targets, "../escape.py"])
 
 
 def test_bus_defaults_ignore_ambient_config_override_at_import(tmp_path: Path) -> None:
@@ -230,13 +215,12 @@ def test_bus_defaults_ignore_ambient_config_override_at_import(tmp_path: Path) -
 
     code = (
         "import os\n"
-        "from fractalpus.bus_cells import _shared, role_routing_cell\n"
-        "assert _shared.DEFAULT_SNIPER_MAX_FILES == 20, _shared.DEFAULT_SNIPER_MAX_FILES\n"
-        "assert _shared.MAX_SNIPER_FILES == 20, _shared.MAX_SNIPER_FILES\n"
-        "assert role_routing_cell.resolve_sniper_max_files() == 50\n"
+        "from fractalpus.bus import resolve_org_bus\n"
+        "bus = resolve_org_bus()\n"
+        "targets = [f'scripts/mod_{i}.py' for i in range(51)]\n"
+        "assert bus.validate_sniper_scope(targets) == targets\n"
         "del os.environ['FRACTALPUS_CONFIG']\n"
-        "assert role_routing_cell.resolve_sniper_max_files(cfg={}) == 20\n"
-        "assert role_routing_cell.resolve_sniper_max_files() == 20\n"
+        "assert bus.validate_sniper_scope(targets) == targets\n"
         "print('ISOLATION_OK')\n"
     )
     proc = subprocess.run(

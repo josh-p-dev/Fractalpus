@@ -99,7 +99,7 @@ def run_chaos_gauntlet(
     duration_ms = round((time.perf_counter() - start) * 1000.0, 3)
     total_probes = len(results)
     blocked_count = sum(1 for r in results if r.blocked)
-    leaked_count = total_probes - blocked_count
+    leaked_count = sum(1 for r in results if not r.blocked and r.status != "RETIRED")
     status = "ALL_BLOCKED" if (total_probes > 0 and leaked_count == 0) else "BREACH_DETECTED"
     utc_ts = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 

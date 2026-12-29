@@ -371,3 +371,38 @@ def _site_packages_dirs(plugins_dir: Path | None) -> list[Path]:
             out.append(d)
     _cache_set(key, tuple(out))
     return out
+
+
+_DISK_CACHE_LOCK = threading.Lock()
+
+
+def _disk_cache_path(name: str) -> Path:
+    import tempfile
+
+    safe = "".join(ch if (ch.isalnum() or ch in ("-", "_")) else "_" for ch in name)
+    return Path(tempfile.gettempdir()) / f"fractalpus-doctor-cache-{safe}.json"
+
+
+def _load_disk_cache(name: str) -> dict[str, Any]:
+    """Load an out-of-repo temp disk cache dict (strictly fail-open)."""
+    path = _disk_cache_path(name)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_disk_cache(name: str, payload: dict[str, Any]) -> None:
+    """Persist an out-of-repo temp disk cache dict atomically (strictly fail-open)."""
+    path = _disk_cache_path(name)
+    with _DISK_CACHE_LOCK:
+        try:
+            tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass

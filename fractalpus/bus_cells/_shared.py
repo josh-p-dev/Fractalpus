@@ -7,7 +7,6 @@ import math  # noqa: F401
 import os
 import pathlib
 import re
-import sys
 import threading
 import time
 import urllib.error
@@ -300,15 +299,12 @@ _LAZY_CONFIG_ATTRS: frozenset[str] = frozenset({
     "ALLOWED_L0_MODELS",
     "BANNED_MODEL_SUBSTRINGS",
     "UNIVERSAL_BANNED_SUBSTRINGS",
-    "DEFAULT_SNIPER_MAX_FILES",
-    "MAX_SNIPER_FILES",
 })
 
 
 def _populate_lazy_config_defaults() -> None:
     cl = _shared_dep("config_loader")
     default_cfg = cl.load_config()
-    default_sniper_max = _canonical_sniper_max_files()
     mod_globals = globals()
     mod_globals.setdefault("_DEFAULT_CFG", default_cfg)
     mod_globals.setdefault(
@@ -325,8 +321,6 @@ def _populate_lazy_config_defaults() -> None:
     mod_globals.setdefault("ALLOWED_L0_MODELS", cl.resolve_allowed_models(allow_l0=True, cfg=default_cfg))
     mod_globals.setdefault("BANNED_MODEL_SUBSTRINGS", cl.resolve_banned_substrings(allow_l0=False, cfg=default_cfg))
     mod_globals.setdefault("UNIVERSAL_BANNED_SUBSTRINGS", cl.resolve_banned_substrings(allow_l0=True, cfg=default_cfg))
-    mod_globals.setdefault("DEFAULT_SNIPER_MAX_FILES", default_sniper_max)
-    mod_globals.setdefault("MAX_SNIPER_FILES", default_sniper_max)
 CANONICAL_TERMINAL_STATUSES = frozenset({
     "completed",
     "partial",
@@ -403,136 +397,6 @@ _PCP_ENGINE_ROLE_FALLBACKS: dict[str, str] = {
     "mutation_verifier": "skeptic",
     "blood_worker": "builder",
 }
-def _parse_sniper_max_files_int(val: Any) -> int | None:
-    if isinstance(val, bool) or val is None:
-        return None
-    if isinstance(val, int):
-        return val if val >= 1 else None
-    if isinstance(val, str):
-        try:
-            parsed = int(val.strip())
-        except ValueError:
-            return None
-        return parsed if parsed >= 1 else None
-    return None
-
-
-def _extract_sniper_max_files(cfg: Any) -> int | None:
-    if not isinstance(cfg, dict):
-        return None
-    for section_name in ("topology", "adaptive_topology"):
-        section = cfg.get(section_name)
-        if not isinstance(section, dict):
-            continue
-        parsed = _parse_sniper_max_files_int(section.get("sniper_max_files"))
-        if parsed is not None:
-            return parsed
-    return None
-
-
-def _canonical_sniper_max_files() -> int:
-    cl = _shared_dep("config_loader")
-    plugin_defaults: dict[str, Any] | None = None
-    if hasattr(cl, "resolve_plugin_root") and hasattr(cl, "_read_json_dict"):
-        plugin_cfg_path = cl.resolve_plugin_root() / "fractalpus.config.json"
-        loaded = cl._read_json_dict(plugin_cfg_path)
-        if isinstance(loaded, dict):
-            plugin_defaults = loaded
-    for cfg in (plugin_defaults, getattr(cl, "_FALLBACK_DEFAULTS", None)):
-        val = _extract_sniper_max_files(cfg)
-        if val is not None:
-            return val
-    return 20
-
-
-def resolve_sniper_max_files_shared(
-    cwd: str | pathlib.Path | None = None,
-    *,
-    cfg: dict[str, Any] | None = None,
-    include_repo_root_config: bool = True,
-    strict_plugin_default: bool = False,
-) -> int:
-    """Single source of truth for resolving `sniper_max_files` across planner and bus.
-
-    Inspects each config layer independently (highest -> lowest) so a lower layer's
-    `topology.sniper_max_files` default never shadows a higher layer's documented
-    `adaptive_topology.sniper_max_files` override.
-    """
-    default_sniper_max = sys.modules[__name__].DEFAULT_SNIPER_MAX_FILES
-    if cfg is not None:
-        if not isinstance(cfg, dict):
-            return default_sniper_max
-        parsed = _extract_sniper_max_files(cfg)
-        return parsed if parsed is not None else default_sniper_max
-
-    cl = _shared_dep("config_loader")
-
-    def _read_layer_val(path: pathlib.Path) -> int | None:
-        if not hasattr(cl, "_read_json_dict"):
-            return None
-        return _extract_sniper_max_files(cl._read_json_dict(path))
-
-    explicit_cfg = os.environ.get("FRACTALPUS_CONFIG", "").strip()
-    if explicit_cfg:
-        val = _read_layer_val(pathlib.Path(explicit_cfg))
-        if val is not None:
-            return val
-
-    repo_root_path = pathlib.Path(cwd) if cwd else None
-    repo_candidates: list[pathlib.Path] = []
-    if repo_root_path is not None:
-        repo_candidates.append(repo_root_path)
-    if hasattr(cl, "find_repo_root"):
-        detected = cl.find_repo_root(repo_root_path)
-        if detected is not None and detected not in repo_candidates:
-            repo_candidates.append(detected)
-        if detected is not None:
-            disable_inherit = (
-                cl._is_truthy_env("FRACTALPUS_DISABLE_WORKTREE_CONFIG_INHERIT")
-                if hasattr(cl, "_is_truthy_env")
-                else os.environ.get("FRACTALPUS_DISABLE_WORKTREE_CONFIG_INHERIT", "").strip().lower()
-                in {"1", "true", "yes", "on"}
-            )
-            if not disable_inherit and hasattr(cl, "resolve_primary_repo_root"):
-                primary = cl.resolve_primary_repo_root(detected)
-                if primary is not None and primary not in repo_candidates:
-                    repo_candidates.append(primary)
-
-    for cur_root in repo_candidates:
-        for fname in ("fractalpus.local.json", "fractalpus.json", "ORG_CONFIG.json"):
-            val = _read_layer_val(cur_root / ".ops" / fname)
-            if val is not None:
-                return val
-
-    if hasattr(cl, "_default_user_config_paths"):
-        for ucfg_path in reversed(cl._default_user_config_paths()):
-            val = _read_layer_val(ucfg_path)
-            if val is not None:
-                return val
-
-    if include_repo_root_config and repo_root_path is not None:
-        val = _read_layer_val(repo_root_path / "fractalpus.config.json")
-        if val is not None:
-            return val
-
-    if strict_plugin_default:
-        from fractalpus._paths import get_plugin_root
-
-        cfg_path = get_plugin_root() / "fractalpus.config.json"
-        data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
-        if not isinstance(data, dict):
-            raise ValueError(f"Expected JSON object in {cfg_path}, got {type(data).__name__}")
-        val = _extract_sniper_max_files(data)
-        if val is not None:
-            return val
-        raise ValueError(
-            f"Missing or invalid positive integer sniper_max_files in {cfg_path} "
-            "(expected under 'topology' or 'adaptive_topology')."
-        )
-
-    return _canonical_sniper_max_files()
-
-
 RESERVATION_TTL_SECONDS = 120
 
 _MINIMAL_MANIFEST_EXAMPLE: dict[str, Any] = {

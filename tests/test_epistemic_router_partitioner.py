@@ -299,7 +299,7 @@ def test_partition_epic_wave_monolith_hub_strangler_recommendations(tmp_path: Pa
         _write_file(repo, extra, "def helper(v):\n    return v\n")
         all_files.append(extra)
 
-    manifest = partition_epic_wave(repo, target_files=all_files, min_epic_files=5)
+    manifest = partition_epic_wave(repo, target_files=all_files)
     recs = manifest.get("strangler_recommendations") or []
     assert recs, "Expected strangler_recommendations to flag the monolith hub"
 
@@ -358,7 +358,7 @@ def test_partition_epic_wave_coupling_cohesion_ast_and_git(tmp_path: Path) -> No
         "gamma/service.py",
         "delta/worker.py",
     ]
-    manifest = partition_epic_wave(repo, target_files=target_files, min_epic_files=3)
+    manifest = partition_epic_wave(repo, target_files=target_files)
     lanes = _assert_manifest_strictly_disjoint(manifest, expected_files=set(target_files))
 
     file_to_lane: dict[str, int] = {}

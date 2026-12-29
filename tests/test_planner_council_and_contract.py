@@ -159,7 +159,7 @@ def test_base_sha_mismatch_and_scope_violation_rejected(tmp_path: Path) -> None:
 
 def test_cumulative_scope_laundering_detection(tmp_path: Path) -> None:
     work_id = "launder-test"
-    for idx in range(1, 21):
+    for idx in range(1, 22):
         res = record_and_check_scope_touch(
             tmp_path,
             work_id,
@@ -171,22 +171,22 @@ def test_cumulative_scope_laundering_detection(tmp_path: Path) -> None:
         assert res.requires_contract is False
         assert res.cumulative_count == idx
 
-    # 21st distinct cumulative file crosses canonical sniper_max_files=20 threshold and fails closed.
-    res21 = record_and_check_scope_touch(
+    # Even a single touch in another module must account for the earlier work.
+    coupled = record_and_check_scope_touch(
         tmp_path,
         work_id,
-        ["scripts/helper_21.py"],
+        ["tests/test_helper.py"],
         repo="josh-p-dev/Fractalpus",
         current_base_sha=BASE_SHA,
     )
-    assert res21.requires_contract is True
-    assert res21.ok is False
-    assert res21.reason == "contract_missing"
+    assert coupled.requires_contract is True
+    assert coupled.ok is False
+    assert coupled.reason == "contract_missing"
 
-    # With a valid sealed contract covering scripts/helper_*.py, the 21st touch passes.
+    # The sealed contract must cover both modules.
     sealed = _make_valid_contract(
         work_id=work_id,
-        owned_globs=["scripts/helper_*.py"],
+        owned_globs=["scripts/helper_*.py", "tests/test_helper.py"],
     )
     contract_path = tmp_path / ".ops" / "plan_contracts" / f"contract_{work_id}.json"
     sealed.save_atomic(contract_path)
@@ -194,7 +194,7 @@ def test_cumulative_scope_laundering_detection(tmp_path: Path) -> None:
     res_ok = record_and_check_scope_touch(
         tmp_path,
         work_id,
-        ["scripts/helper_21.py"],
+        ["tests/test_helper.py"],
         contract_path=contract_path,
         repo="josh-p-dev/Fractalpus",
         current_base_sha=BASE_SHA,
@@ -202,37 +202,6 @@ def test_cumulative_scope_laundering_detection(tmp_path: Path) -> None:
     assert res_ok.requires_contract is True
     assert res_ok.ok is True
     assert res_ok.reason == "ok"
-
-    # Explicit config override (sniper_max_files=5): 5 files OK, 6th requires contract.
-    cfg_dir = tmp_path / "override_repo"
-    cfg_dir.mkdir(parents=True, exist_ok=True)
-    (cfg_dir / "fractalpus.config.json").write_text(
-        json.dumps({"topology": {"sniper_max_files": 5}}),
-        encoding="utf-8",
-    )
-    ov_work = "launder-override-test"
-    for idx in range(1, 6):
-        ov_res = record_and_check_scope_touch(
-            cfg_dir,
-            ov_work,
-            [f"scripts/ov_{idx}.py"],
-            repo="josh-p-dev/Fractalpus",
-            current_base_sha=BASE_SHA,
-        )
-        assert ov_res.ok is True
-        assert ov_res.requires_contract is False
-        assert ov_res.cumulative_count == idx
-
-    ov_res6 = record_and_check_scope_touch(
-        cfg_dir,
-        ov_work,
-        ["scripts/ov_6.py"],
-        repo="josh-p-dev/Fractalpus",
-        current_base_sha=BASE_SHA,
-    )
-    assert ov_res6.requires_contract is True
-    assert ov_res6.ok is False
-    assert ov_res6.reason == "contract_missing"
 
 
 def test_astra_findings_regressions(tmp_path: Path) -> None:
@@ -279,7 +248,7 @@ def test_astra_findings_regressions(tmp_path: Path) -> None:
         contract_path=other_path,
         repo="josh-p-dev/Fractalpus",
         current_base_sha=BASE_SHA,
-        max_fast_path_files=5,
+        is_multi_lane=True,
     )
     assert mismatch_res.ok is False
     assert mismatch_res.reason == "work_id_mismatch"

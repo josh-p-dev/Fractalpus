@@ -49,7 +49,6 @@ from fractalpus.intent_archaeology.harvesters import (
 )
 from fractalpus.intent_archaeology.plan_compiler import (
     ACTION_PLAN_FILENAME,
-    DEFAULT_SNIPER_MAX_FILES,
     EXECUTION_WAVE_MANIFEST_FILENAME,
     compile_intent_action_plan,
 )
@@ -62,7 +61,6 @@ __all__ = [
     "AUDIT_REPORT_JSON_FILENAME",
     "CORPUS_FILENAME",
     "CoverageReceiptV1",
-    "DEFAULT_SNIPER_MAX_FILES",
     "DYAD_MANIFEST_FILENAME",
     "EXECUTION_WAVE_MANIFEST_FILENAME",
     "EvidenceReceiptV1",

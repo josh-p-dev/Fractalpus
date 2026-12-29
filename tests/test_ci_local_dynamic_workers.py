@@ -133,7 +133,7 @@ def test_collect_changed_files_excludes_ops_runtime_paths(
     ]
 
 
-def test_migrate_repo_config_upgrades_sniper_max_files_10_to_20_idempotently(
+def test_migrate_repo_config_preserves_legacy_thresholds_idempotently(
     tmp_path: Path,
 ) -> None:
     plugin_root = Path(__file__).resolve().parent.parent
@@ -158,8 +158,8 @@ def test_migrate_repo_config_upgrades_sniper_max_files_10_to_20_idempotently(
     first = migrations.migrate_repo_config(repo_dir, plugin_root)
     assert first["changed"] is True
     updated = json.loads(cfg_path.read_text(encoding="utf-8"))
-    assert updated["topology"]["sniper_max_files"] == 20
-    assert updated["adaptive_topology"]["sniper_max_files"] == 20
+    assert updated["topology"]["sniper_max_files"] == 10
+    assert updated["adaptive_topology"]["sniper_max_files"] == 10
 
     second = migrations.migrate_repo_config(repo_dir, plugin_root)
     assert second["changed"] is False

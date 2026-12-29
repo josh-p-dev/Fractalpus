@@ -11,7 +11,6 @@ from typing import Any
 
 from ._shared import (
     CHEAP_WORKER_ROLES,
-    DEFAULT_SNIPER_MAX_FILES,
     _PCP_ENGINE_ROLE_FALLBACKS,
     _resolve_tier_model_safe,
     config_loader,
@@ -897,55 +896,6 @@ def build_dry_role_prompt(
         rest = body[first_nl + 1 :].lstrip()
         return f"{first_line}\n\n{header}\n\n{rest}\n" if rest else f"{first_line}\n\n{header}\n"
     return f"{header}\n\n{brief_text}"
-
-
-def _parse_positive_int(raw: Any) -> int | None:
-    """Parse a positive integer (>= 1), rejecting booleans and malformed values."""
-    if isinstance(raw, bool):
-        return None
-    if isinstance(raw, int):
-        return raw if raw >= 1 else None
-    if isinstance(raw, str):
-        try:
-            val = int(raw.strip())
-        except ValueError:
-            return None
-        return val if val >= 1 else None
-    return None
-
-
-def resolve_sniper_max_files(
-    cwd: str | pathlib.Path | None = None,
-    *,
-    cfg: dict[str, Any] | None = None,
-) -> int:
-    """Resolve the configured sniper file cap with strict precedence.
-
-    Precedence:
-    1. `topology.sniper_max_files` (per-repo override)
-    2. `adaptive_topology.sniper_max_files` (canonical plugin config default)
-    3. `DEFAULT_SNIPER_MAX_FILES` (fallback)
-
-    Invalid or non-positive values fall through to the next source.
-    Does not read `operational_caps.max_sniper_files`.
-    """
-    if cfg is None:
-        try:
-            loaded_cfg = config_loader.load_config(str(cwd) if cwd else None)
-        except Exception:
-            return DEFAULT_SNIPER_MAX_FILES
-    else:
-        loaded_cfg = cfg
-    if not isinstance(loaded_cfg, dict):
-        return DEFAULT_SNIPER_MAX_FILES
-    for section_name in ("topology", "adaptive_topology"):
-        section = loaded_cfg.get(section_name)
-        if not isinstance(section, dict):
-            continue
-        parsed = _parse_positive_int(section.get("sniper_max_files"))
-        if parsed is not None:
-            return parsed
-    return DEFAULT_SNIPER_MAX_FILES
 
 
 def validate_sniper_scope(

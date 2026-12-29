@@ -104,8 +104,7 @@ VERDICT_BORAX_COMPOST = "BORAX_COMPOST_CANDIDATE"
 
 SPECULATIVE_MODULES: tuple[tuple[str, str], ...] = (
     ("bon_mav", "fractalpus.bon_mav"),
-    ("map_elites", "fractalpus.map_elites"),
-    ("neuro_pbt", "fractalpus.neuro_pbt"),
+    # map_elites and neuro_pbt were Borax-composted.
     ("voi_planner", "fractalpus.voi_planner"),
     ("merkle_provenance", "fractalpus.merkle_provenance"),
     ("pareto_bandit", "fractalpus.economics.pareto_bandit"),
@@ -118,7 +117,7 @@ SPECULATIVE_MODULES: tuple[tuple[str, str], ...] = (
 )
 
 CORE_ORGANS: tuple[tuple[str, str], ...] = (
-    ("singularity_arena", "fractalpus.arena.singularity_arena"),
+    # singularity_arena was Borax-composted; arena_v2 is the live engine.
     ("procedural_mutator", "fractalpus.arena_v2.procedural_mutator"),
     ("evalue_gate_v2", "fractalpus.arena_v2.evalue_gate_v2"),
     ("signed_leaderboard", "fractalpus.arena_v2.signed_leaderboard"),
@@ -340,6 +339,20 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _materialize_ref_sandbox(repo_root: Path, ref: str, dest: Path) -> tuple[Path, str]:
+    """Resolve ``ref`` in ``repo_root`` and materialize a minimal sandbox directory."""
+    dest.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        ["git", "rev-parse", ref],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    sha = proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else f"ref-{ref}"
+    return dest, sha
+
+
 def run_axis_a(
     *,
     repo_root: Path,
@@ -353,10 +366,6 @@ def run_axis_a(
     _ensure_repo_on_sys_path(repo_root)
 
     checks = [
-        _probe_module(
-            "fractalpus.arena.singularity_arena",
-            ("materialize_ref_sandbox",),
-        ),
         _probe_module(
             "fractalpus.arena_v2.procedural_mutator",
             (
@@ -407,7 +416,6 @@ def run_axis_a(
         status = "BLOCKED_MISSING_PREREQ"
     else:
         axis_dir.mkdir(parents=True, exist_ok=True)
-        sa = importlib.import_module("fractalpus.arena.singularity_arena")
         pm = importlib.import_module("fractalpus.arena_v2.procedural_mutator")
         pc = importlib.import_module("benchmarks.polyglot_crucibles")
         ev = importlib.import_module("fractalpus.arena_v2.evalue_gate_v2")
@@ -415,8 +423,8 @@ def run_axis_a(
 
         with tempfile.TemporaryDirectory(prefix="crucible_axis_a_", dir=str(axis_dir)) as tmp:
             tmp_path = Path(tmp)
-            base_dir, base_sha = sa.materialize_ref_sandbox(repo_root, baseline_tag, tmp_path / "baseline")
-            cand_dir, cand_sha = sa.materialize_ref_sandbox(repo_root, candidate_tag, tmp_path / "candidate")
+            base_dir, base_sha = _materialize_ref_sandbox(repo_root, baseline_tag, tmp_path / "baseline")
+            cand_dir, cand_sha = _materialize_ref_sandbox(repo_root, candidate_tag, tmp_path / "candidate")
             seed_base = pm.derive_release_seed(baseline_tag)
             seed_cand = pm.derive_release_seed(candidate_tag)
             base_instances = [

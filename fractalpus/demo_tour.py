@@ -310,12 +310,30 @@ def _probe_smartscripts(repo_root: Path) -> dict[str, Any]:
     else:
         return {"source": "none", "packs_dir": None, "packs": []}
 
+    seen_paths: set[Path] = set()
+    candidates: list[tuple[str, Path]] = []
+    for pack_file in packs_dir.rglob("*.smartscript.json"):
+        if not pack_file.is_file():
+            continue
+        try:
+            resolved_path = pack_file.resolve()
+        except OSError:
+            continue
+        if resolved_path in seen_paths:
+            continue
+        seen_paths.add(resolved_path)
+        rel_posix = pack_file.relative_to(packs_dir).as_posix()
+        candidates.append((rel_posix, pack_file))
+
+    candidates.sort(key=lambda item: item[0])
+
     packs: list[dict[str, Any]] = []
-    for pack_file in sorted(packs_dir.glob("*.smartscript.json")):
+    for rel_posix, pack_file in candidates:
         data = _safe_read_json(pack_file)
         if not data:
             continue
         pack_id = str(data.get("id") or pack_file.stem.replace(".smartscript", ""))
+        rel_parts = rel_posix.split("/")
         stages_raw = data.get("stages")
         stages: list[dict[str, str]] = []
         if isinstance(stages_raw, list):
@@ -332,6 +350,8 @@ def _probe_smartscripts(repo_root: Path) -> dict[str, Any]:
                 "id": pack_id,
                 "name": str(data.get("name", pack_id)),
                 "schema": str(data.get("schema", "")),
+                "path": rel_posix,
+                "category": rel_parts[0] if len(rel_parts) > 1 else "root",
                 "highlighted": pack_id in _HIGHLIGHTED_PACK_IDS,
                 "stages": stages,
             }

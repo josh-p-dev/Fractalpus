@@ -15,7 +15,7 @@ import json
 import os
 import sys
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -54,7 +54,8 @@ def _ensure_local_fractalpus_package(repo_root: Path) -> None:
 
 _ensure_local_fractalpus_package(Path(__file__).resolve().parent.parent)
 
-from fractalpus.vitals.common import (
+# Preserve the legacy org_vitals import surface for callers of the original monolith.
+from fractalpus.vitals.common import (  # noqa: F401
     ALARM_REMEDIATION_HINTS,
     BOARD_AUDIT_CACHE_RELPATH,
     BOARD_AUDIT_CACHE_SCHEMA,
@@ -150,7 +151,7 @@ from fractalpus.vitals.common import (
     get_remediation_hint,
     load_raw_jev_overlay,
 )
-from fractalpus.vitals.observer import (
+from fractalpus.vitals.observer import (  # noqa: F401
     _empty_causal_chain,
     _empty_traffic_counts,
     _normalize_traffic_bucket,
@@ -160,7 +161,7 @@ from fractalpus.vitals.observer import (
     record_eligible_event,
     record_witnessed_event,
 )
-from fractalpus.vitals.checks_core import (
+from fractalpus.vitals.checks_core import (  # noqa: F401
     _check_backlog_queue,
     _check_borax_stub_audit,
     _check_compiled_code_guards,
@@ -172,8 +173,9 @@ from fractalpus.vitals.checks_core import (
     _is_receipt_recent,
     _is_valid_jev_routing_row,
 )
-from fractalpus.vitals.checks_astra import (
+from fractalpus.vitals.checks_astra import (  # noqa: F401
     _check_astra_coverage,
+    inspect_astra_coverage,
     _collect_bounded_dirs,
     _count_astra_receipts,
     _discover_sibling_ops_runs_dirs,
@@ -184,7 +186,7 @@ from fractalpus.vitals.checks_astra import (
     _resolve_extra_astra_dirs,
     _resolve_proportional_effort_state,
 )
-from fractalpus.vitals.checks_topology import (
+from fractalpus.vitals.checks_topology import (  # noqa: F401
     _check_topology_parallelism,
     _classify_topology_artifact,
     _extract_child_count,
@@ -199,7 +201,7 @@ from fractalpus.vitals.checks_topology import (
     _record_slot,
     check_topology_parallelism,
 )
-from fractalpus.vitals.checks_hygiene import (
+from fractalpus.vitals.checks_hygiene import (  # noqa: F401
     _check_organ_activation,
     _check_registry_entry_staleness,
     _collect_enabled_hook_commands,
@@ -212,7 +214,7 @@ from fractalpus.vitals.checks_hygiene import (
     check_plugin_version_drift,
     check_registry_worktree_hygiene,
 )
-from fractalpus.vitals.calibration import (
+from fractalpus.vitals.calibration import (  # noqa: F401
     _check_jev_calibration,
     _fallback_brier_score,
     _fallback_ece_10bin,
@@ -222,7 +224,7 @@ from fractalpus.vitals.calibration import (
     _validate_outcome_label,
     _validate_outcome_probability,
 )
-from fractalpus.vitals.friction_radar import (
+from fractalpus.vitals.friction_radar import (  # noqa: F401
     _classify_pr_checks,
     _compute_lane_last_activity_ts,
     _detect_starvation_blocker_local,
@@ -239,7 +241,7 @@ from fractalpus.vitals.friction_radar import (
     _resolve_role_cids,
     run_friction_radar,
 )
-from fractalpus.vitals.reporting import (
+from fractalpus.vitals.reporting import (  # noqa: F401
     _append_step_summary,
     _escape_md_cell,
     _has_failing_alarm,
@@ -263,6 +265,401 @@ from fractalpus.vitals.scoreboard_publisher import (
 from fractalpus.vitals.foom_receipt_compiler import (
     compile_foom_receipt,
 )
+
+
+def _cached_static_vital(
+    name: str,
+    compute: Callable[[], dict[str, Any]],
+    inputs: Callable[[], list[Path] | None],
+    root: Path,
+) -> dict[str, Any]:
+    """Reuse completed diagnostics only while all their inputs are unchanged."""
+    import hashlib
+
+    from fractalpus.doctor_cells._common import _load_disk_cache, _save_disk_cache
+
+    def fingerprint() -> str | None:
+        try:
+            paths = inputs()
+            if paths is None:
+                return None
+            digest = hashlib.sha256(str(root.resolve()).encode())
+            for path in [Path(__file__), *sorted(paths)]:
+                digest.update(os.fsencode(path))
+                digest.update(hashlib.sha256(path.read_bytes()).digest())
+            return digest.hexdigest()
+        except OSError:
+            return None
+
+    key = fingerprint()
+    if key is None:
+        return compute()
+    repo_id = hashlib.sha256(os.fsencode(root.absolute())).hexdigest()[:16]
+    slot = f"vitals_{name}_{repo_id}"
+    prior = _load_disk_cache(slot)
+    cached = prior.get("result")
+    reusable = {"ok", "healthy", "advisory"}
+    if prior.get("key") == key and isinstance(cached, dict) and cached.get("status") in reusable:
+        return {**cached, "cached": True}
+    result = compute()
+    if result.get("status") in reusable and key == fingerprint():
+        _save_disk_cache(slot, {"key": key, "result": result})
+    return result
+
+
+def run_fast_vitals(
+    *,
+    repo_root: Path | str | None = None,
+    config_path: Path | str | None = None,
+    fast_local_only: bool = True,
+    shifts_dir: Path | str | None = None,
+    runs_dir: Path | str | None = None,
+    plugins_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Run fast local vitals for ``doctor``, skipping heavy full-repo AST walks.
+
+    Skips ``borax_stub_audit`` (~15s full-repo AST scan) and marks it honestly
+    as ``status="skipped"`` (``reason="fast_local_only"``) rather than timing
+    out or faking a pass. All other real vitals checks execute in parallel.
+    """
+    import time
+
+    t0 = time.perf_counter()
+    root = Path(repo_root).expanduser() if repo_root is not None else Path.cwd()
+    ops_dir = root / ".ops"
+
+    overlay = load_raw_jev_overlay(repo_root=root, config_path=config_path)
+    jev_raw = overlay.get("jev")
+    jev_gates_raw = overlay.get("jev_gates")
+    jev_cfg = (
+        jev_raw
+        if isinstance(jev_raw, Mapping) and jev_raw
+        else (jev_gates_raw if isinstance(jev_gates_raw, Mapping) else {})
+    )
+    cul_cfg = overlay.get("cul") if isinstance(overlay.get("cul"), Mapping) else {}
+    gear_state = overlay.get("gear_state") if isinstance(overlay.get("gear_state"), Mapping) else {}
+    github_cfg = overlay.get("github") if isinstance(overlay.get("github"), Mapping) else {}
+    active_gear = _resolve_active_gear(gear_state)
+
+    alarms: list[dict[str, str]] = []
+    check_timings_ms: dict[str, float] = {}
+
+    timeout_s = float(os.environ.get("FRACTALPUS_VITALS_FAST_TIMEOUT_S", "4.0"))
+    results: dict[str, Any] = {}
+    errors: dict[str, BaseException] = {}
+    starts: dict[str, float] = {}
+    threads: dict[str, threading.Thread] = {}
+
+    def _launch(name: str, fn: Any) -> None:
+        ts = time.perf_counter()
+        starts[name] = ts
+
+        def _target() -> None:
+            try:
+                results[name] = fn()
+            except BaseException as exc:  # noqa: BLE001
+                errors[name] = exc
+            finally:
+                check_timings_ms[name] = round((time.perf_counter() - ts) * 1000.0, 3)
+
+        t = threading.Thread(target=_target, daemon=True)
+        t.start()
+        threads[name] = t
+
+    deadline = time.monotonic() + timeout_s
+    _launch("observer", lambda: reconcile_observer_events(ops_dir=ops_dir))
+    _launch("config_keys", lambda: _check_config_keys(jev_cfg, ops_dir=ops_dir))
+    _launch("backlog_queue", lambda: _check_backlog_queue(ops_dir, github_cfg))
+
+    def calibration() -> tuple[dict[str, Any], list[dict[str, str]]]:
+        # No samples to score. Avoid importing the calibration engine or
+        # crediting a close-wave invocation for this read-only doctor check.
+        outcomes = ops_dir / JEV_OUTCOMES_FILENAME
+        if not outcomes.is_file():
+            return {
+                "status": "no_opportunity",
+                "outcomes_path": str(outcomes),
+                "outcomes_exists": False,
+                "total_rows": 0,
+                "valid_count": 0,
+            }, []
+        return _check_jev_calibration(ops_dir)
+
+    _launch("jev_calibration", calibration)
+    source = Path(__file__).resolve().parent.parent
+
+    def guard_inputs() -> list[Path] | None:
+        # A graveyard scar can expire without a file write. Always recompute then.
+        if (ops_dir / "graveyard.jsonl").exists() or not root.is_dir():
+            return None
+        return [
+            source / "fractalpus/vitals/checks_core.py",
+            source / "fractalpus/rsi/daemon.py",
+            *sorted((source / "fractalpus/rsi_propose_cells").glob("*.py")),
+            source / "scripts/rsi_propose.py",
+            source / "scripts/ci_router.py",
+        ]
+
+    def hook_inputs() -> list[Path] | None:
+        # Installed plugins use a separate resolution path. Inspect those live.
+        if plugins_dir is not None or not (root / "hooks").is_dir():
+            return None
+        return [
+            source / "fractalpus/vitals/checks_hygiene.py",
+            root / "hooks.json",
+            *(root / "hooks").glob("*.py"),
+        ]
+
+    _launch(
+        "compiled_code_guards",
+        lambda: _cached_static_vital(
+            "guards", lambda: _check_compiled_code_guards(root), guard_inputs, root,
+        ),
+    )
+    _launch("cul_outcomes", lambda: _check_cul_outcomes(root, ops_dir, cul_cfg))
+    _launch(
+        "plugin_version_drift",
+        lambda: check_plugin_version_drift(
+            root,
+            plugins_dir=plugins_dir,
+            fast_local_only=fast_local_only,
+        ),
+    )
+    _launch(
+        "compounding_hooks_unwired",
+        lambda: _cached_static_vital(
+            "hooks", lambda: check_compounding_hooks_unwired(root, plugins_dir=plugins_dir), hook_inputs, root,
+        ),
+    )
+    _launch(
+        "organ_activation",
+        lambda: _check_organ_activation(root, fast_local_only=fast_local_only),
+    )
+    _launch(
+        "registry_worktree_hygiene",
+        lambda: check_registry_worktree_hygiene(root, fast_local_only=fast_local_only),
+    )
+
+    # Only these two probes depend on the topology result.
+    _t_topo = time.perf_counter()
+    topo_check, topo_alarms = check_topology_parallelism(
+        repo_root=root,
+        ops_dir=ops_dir,
+        shifts_dir=shifts_dir,
+        runs_dir=runs_dir,
+    )
+    check_timings_ms["topology_parallelism"] = round((time.perf_counter() - _t_topo) * 1000.0, 3)
+    alarms.extend(topo_alarms)
+    cold_day1_repo = _is_cold_day1_repo(root, ops_dir, topo_check)
+    ephemeral_worktree = _is_ephemeral_worktree(root, ops_dir)
+
+    _launch(
+        "jev_live",
+        lambda: _check_jev_live(
+            ops_dir,
+            jev_cfg,
+            active_gear,
+            cold_day1_repo=cold_day1_repo,
+            ephemeral_worktree=ephemeral_worktree,
+        ),
+    )
+    _launch(
+        "astra_coverage",
+        lambda: inspect_astra_coverage(
+            root,
+            ops_dir,
+            active_gear=active_gear,
+            overlay=overlay,
+            cold_day1_repo=cold_day1_repo,
+        ),
+    )
+
+    for name, t in threads.items():
+        rem = max(0.0, deadline - time.monotonic())
+        t.join(timeout=rem)
+        if name not in check_timings_ms and name in starts:
+            check_timings_ms[name] = round((time.perf_counter() - starts[name]) * 1000.0, 3)
+
+    def _error_check(name: str, exc: BaseException) -> dict[str, Any]:
+        return {
+            "status": "error",
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "alarms": [
+                {
+                    "code": "VITALS_CHECK_ERROR",
+                    "severity": "warning",
+                    "detail": f"Vitals check '{name}' failed ({type(exc).__name__}: {exc}).",
+                }
+            ],
+        }
+
+    def _timeout_check(name: str) -> dict[str, Any]:
+        return {
+            "status": "TIMED_OUT",
+            "ok": False,
+            "error": f"{name} timed out after {timeout_s:.1f}s",
+            "alarms": [
+                {
+                    "code": "VITALS_CHECK_TIMED_OUT",
+                    "severity": "warning",
+                    "detail": f"Vitals check '{name}' timed out after {timeout_s:.1f}s.",
+                }
+            ],
+        }
+
+    def _unpack_pair(name: str) -> tuple[dict[str, Any], list[dict[str, str]]]:
+        if name in results:
+            return results[name]
+        if name in errors:
+            fallback = _error_check(name, errors[name])
+            return fallback, list(fallback["alarms"])
+        fallback = _timeout_check(name)
+        return fallback, list(fallback["alarms"])
+
+    def _unpack_dict(name: str) -> dict[str, Any]:
+        if name in results:
+            return results[name]
+        if name in errors:
+            return _error_check(name, errors[name])
+        return _timeout_check(name)
+
+    config_keys_check, config_keys_alarms = _unpack_pair("config_keys")
+    alarms.extend(config_keys_alarms)
+    jev_live_check, jev_live_alarms = _unpack_pair("jev_live")
+    alarms.extend(jev_live_alarms)
+    showcase_check: dict[str, Any] = {"status": "skipped", "reason": "fast_local_only"}
+    backlog_check, backlog_alarms = _unpack_pair("backlog_queue")
+    alarms.extend(backlog_alarms)
+    jev_calibration_check, jev_calibration_alarms = _unpack_pair("jev_calibration")
+    alarms.extend(jev_calibration_alarms)
+    compiled_guards_check = _unpack_dict("compiled_code_guards")
+    alarms.extend(compiled_guards_check.get("alarms", []))
+    cul_check, cul_alarms = _unpack_pair("cul_outcomes")
+    if "cul_outcomes" not in results:
+        cul_check.setdefault("cul_outcomes_count", 0)
+        cul_check.setdefault("cul_task_success_rate", None)
+        cul_check.setdefault("cul_action_latency_ms_p50", None)
+        cul_check.setdefault("cul_dirty_rect_hit_rate", None)
+        cul_check.setdefault("cul_preemption_count", 0)
+        cul_check.setdefault("cul_abstention_rate", None)
+    alarms.extend(cul_alarms)
+    plugin_version_check = _unpack_dict("plugin_version_drift")
+    alarms.extend(plugin_version_check.get("alarms", []))
+    compounding_hooks_check = _unpack_dict("compounding_hooks_unwired")
+    alarms.extend(compounding_hooks_check.get("alarms", []))
+    borax_stub_audit_check: dict[str, Any] = {
+        "status": "skipped",
+        "reason": "fast_local_only",
+        "detail": "Skipped full-repo AST walk in fast doctor mode; run scripts/org_vitals.py for full scan.",
+    }
+    organ_activation_check, organ_activation_alarms = _unpack_pair("organ_activation")
+    alarms.extend(organ_activation_alarms)
+    hygiene_check = _unpack_dict("registry_worktree_hygiene")
+    alarms.extend(hygiene_check.get("alarms", []))
+    astra_coverage_check, astra_coverage_alarms = _unpack_pair("astra_coverage")
+    alarms.extend(astra_coverage_alarms)
+    if "observer" in results:
+        observer = results["observer"]
+    elif "observer" in errors:
+        observer = {
+            "health_state": "telemetry_unknown",
+            "missed_count": 0,
+            "causal_chain": [],
+            "traffic_counts": {},
+            "status": "error",
+            "error": f"{type(errors['observer']).__name__}: {errors['observer']}",
+        }
+    else:
+        observer = {
+            "health_state": "telemetry_unknown",
+            "missed_count": 0,
+            "causal_chain": [],
+            "traffic_counts": {},
+            "status": "TIMED_OUT",
+            "error": f"observer timed out after {timeout_s:.1f}s",
+        }
+    if observer["health_state"] == "degraded" and observer["missed_count"] > 0:
+        alarms.append(
+            {
+                "code": "OBSERVER_MISSED_EVENT",
+                "severity": "alarm",
+                "detail": (
+                    f"{observer['missed_count']} expected observer event(s) passed deadline "
+                    f"without independent witness."
+                ),
+            }
+        )
+    elif observer["health_state"] == "telemetry_unknown":
+        alarms.append(
+            {
+                "code": "TELEMETRY_UNKNOWN",
+                "severity": "warning",
+                "detail": "Upstream observer heartbeat is missing or stale; telemetry state unknown.",
+            }
+        )
+
+    health_state = _derive_health_state(
+        jev_cfg=jev_cfg,
+        jev_live_check=jev_live_check,
+        astra_check=astra_coverage_check,
+        config_keys_check=config_keys_check,
+        observer=observer,
+        topology_check=topo_check,
+        cul_check=cul_check,
+    )
+    remediation_hints: dict[str, str] = {}
+    enriched_alarms: list[dict[str, str]] = []
+    for item in alarms:
+        alarm_copy = dict(item)
+        code = str(alarm_copy.get("code", "")).strip()
+        hint = str(alarm_copy.get("remediation") or get_remediation_hint(code)).strip()
+        if hint:
+            alarm_copy["remediation"] = hint
+            if code and code not in remediation_hints:
+                remediation_hints[code] = hint
+        enriched_alarms.append(alarm_copy)
+    alarms = enriched_alarms
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    return {
+        "status": "alarm" if _has_failing_alarm(alarms) else "ok",
+        "health_state": health_state,
+        "alarms": alarms,
+        "remediation_hints": dict(sorted(remediation_hints.items())),
+        "checks": {
+            "jev_live": jev_live_check,
+            "jev_calibration": jev_calibration_check,
+            "config_keys": config_keys_check,
+            "showcase_sync": showcase_check,
+            "backlog_queue": backlog_check,
+            "compiled_code_guards": compiled_guards_check,
+            "topology_parallelism": topo_check,
+            "cul_outcomes": cul_check,
+            "plugin_version_drift": plugin_version_check,
+            "compounding_hooks_unwired": compounding_hooks_check,
+            "borax_stub_audit": borax_stub_audit_check,
+            "organ_activation": organ_activation_check,
+            "registry_worktree_hygiene": hygiene_check,
+            "astra_coverage": astra_coverage_check,
+        },
+        "jev_calibration": jev_calibration_check,
+        "borax_stub_audit": borax_stub_audit_check,
+        "organ_activation": organ_activation_check,
+        "cul": cul_check,
+        "cul_outcomes_count": cul_check["cul_outcomes_count"],
+        "cul_task_success_rate": cul_check["cul_task_success_rate"],
+        "cul_action_latency_ms_p50": cul_check["cul_action_latency_ms_p50"],
+        "cul_dirty_rect_hit_rate": cul_check["cul_dirty_rect_hit_rate"],
+        "cul_preemption_count": cul_check["cul_preemption_count"],
+        "cul_abstention_rate": cul_check["cul_abstention_rate"],
+        "causal_chain": observer["causal_chain"],
+        "traffic_counts": observer["traffic_counts"],
+        "observer": observer,
+        "intervention_ledger_count": len(HUMAN_INTERVENTION_LEDGER),
+        "check_timings_ms": check_timings_ms,
+        "elapsed_ms": elapsed_ms,
+        "fast_local_only": True,
+    }
 
 
 def _build_parser() -> argparse.ArgumentParser:

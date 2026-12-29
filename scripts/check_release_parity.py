@@ -93,12 +93,6 @@ _DRIFT_CLI_COUNT_RES: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bAll\s+(\d+)\s+Top-Level\s+Commands\b", re.IGNORECASE),
     re.compile(r"^##\s+(\d+)\s+Top-Level\s+CLI\s+Commands\b", re.MULTILINE),
 )
-_DRIFT_SNIPER_KV_RE = re.compile(
-    r"`?(?:(?:adaptive_topology|topology)\.)?sniper_max_files`?\s*[:=]\s*`?10\b",
-    re.IGNORECASE,
-)
-_DRIFT_SNIPER_LEQ_RE = re.compile(r"(?:<=|≤)\s*10\b")
-_DRIFT_SNIPER_HISTORICAL_RE = re.compile(r"(?:v3\.1\.0|Wave\s+4|#1596|\bL-4\b)", re.IGNORECASE)
 _DRIFT_AUTOGEN_BLOCK_RE = re.compile(
     r"<!--\s*FRACTALPUS:AUTOGEN(?::[A-Z0-9_]+)?:START(?:\s+[^>]*)?\s*-->.*?"
     r"<!--\s*FRACTALPUS:AUTOGEN(?::[A-Z0-9_]+)?:END(?:\s+[^>]*)?\s*-->",
@@ -584,26 +578,6 @@ def _check_doc_jev_honesty(
     return [], mismatches
 
 
-def _read_config_sniper_max_files(repo_root: Path) -> int | None:
-    """Read integer sniper_max_files from fractalpus.config.json if present."""
-    cfg_path = repo_root / "fractalpus.config.json"
-    if not cfg_path.is_file():
-        return None
-    try:
-        data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    for section in ("topology", "adaptive_topology"):
-        sec = data.get(section)
-        if isinstance(sec, dict):
-            val = sec.get("sniper_max_files")
-            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
-                return val
-    return None
-
-
 def _strip_autogen_blocks_preserving_lines(text: str) -> str:
     """Replace autogen block contents with matching newline counts so line numbers stay exact."""
     return _DRIFT_AUTOGEN_BLOCK_RE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
@@ -614,7 +588,7 @@ def _check_living_doc_drift_guards(
     doc_paths: list[str],
     strict_mode: bool,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Fail-closed drift guards across living docs (CLI counts, sniper_max_files, stale models)."""
+    """Fail-closed drift guards across living docs (CLI counts, stale models)."""
     matches: list[dict[str, Any]] = []
     mismatches: list[dict[str, Any]] = []
 
@@ -646,7 +620,6 @@ def _check_living_doc_drift_guards(
     except Exception:
         live_cli_count = 0
 
-    cfg_sniper_max_files = _read_config_sniper_max_files(repo_root)
     cli_count_occurrences: list[tuple[str, int, int, str]] = []
 
     for rel_path in scan_paths:
@@ -673,31 +646,7 @@ def _check_living_doc_drift_guards(
                         continue
                     cli_count_occurrences.append((rel_path, line_no, count_val, m.group(0)))
 
-        # 2. Stale sniper_max_files (when fractalpus.config.json sets sniper_max_files > 10).
-        if cfg_sniper_max_files is not None and cfg_sniper_max_files > 10:
-            for line_no, raw_line in enumerate(text.splitlines(), start=1):
-                if _DRIFT_SNIPER_HISTORICAL_RE.search(raw_line):
-                    continue
-                hit_text: str | None = None
-                kv_match = _DRIFT_SNIPER_KV_RE.search(raw_line)
-                if kv_match:
-                    hit_text = kv_match.group(0)
-                elif "sniper" in raw_line.lower():
-                    leq_match = _DRIFT_SNIPER_LEQ_RE.search(raw_line)
-                    if leq_match:
-                        hit_text = leq_match.group(0)
-                if hit_text is not None:
-                    entry: dict[str, Any] = {
-                        "file": rel_path,
-                        "label": "doc.drift.stale_sniper_max_files",
-                        "line": line_no,
-                        "found": hit_text,
-                        "expected": f"sniper_max_files: {cfg_sniper_max_files}",
-                    }
-                    entry["hint"] = _remediation_hint(entry)
-                    mismatches.append(entry)
-
-        # 3. Outdated pre-Rev-40 model defaults outside autogen blocks (skip docs/PEER-REVIEWERS.md).
+        # 2. Outdated pre-Rev-40 model defaults outside autogen blocks (skip docs/PEER-REVIEWERS.md).
         if rel_path != "docs/PEER-REVIEWERS.md":
             stripped_text = _strip_autogen_blocks_preserving_lines(text)
             in_fence = False
@@ -1150,11 +1099,6 @@ def _remediation_hint(item: dict[str, Any]) -> str:
         return (
             f"Reconcile contradictory or regressed CLI command count '{item.get('found', '')}' "
             f"in {file_name} (expected {expected}) — Run: {LIVING_DOCS_REMEDIATION_CMD}"
-        )
-    if label == "doc.drift.stale_sniper_max_files":
-        return (
-            f"Update stale sniper_max_files reference '{item.get('found', '')}' in {file_name} "
-            f"to match {expected} from fractalpus.config.json — Run: {LIVING_DOCS_REMEDIATION_CMD}"
         )
     if label == "doc.drift.stale_model_default":
         return (

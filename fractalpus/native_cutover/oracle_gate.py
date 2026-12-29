@@ -26,38 +26,67 @@ from typing import Any
 
 @dataclass(frozen=True)
 class GateThresholds:
-    min_pass_rate: float = 1.0
-    max_regressions: int = 0
-    min_e_value: float = 20.0
-    max_latency_ratio: float = 1.0
-    min_vectors: int = 1
-    require_zero_crashes: bool = True
-    extra: dict[str, Any] = field(default_factory=dict)
+    """Performance, parity, and sequential-testing gate thresholds for a subsystem."""
+
+    max_median_ms: float | None = None
+    min_speedup_vs_baseline: float | None = None
+    max_peak_ram_mb: float | None = None
+    min_parity_rate: float = 1.0
+    warmup_runs: int = 1
+    measured_runs: int = 1
+    alpha: float = 0.05
+    e_value_threshold: float = 20.0
 
 
 @dataclass(frozen=True)
 class ParityVector:
+    """Single deterministic parity or contract test vector for a native subsystem."""
+
     vector_id: str
-    payload: dict[str, Any] = field(default_factory=dict)
-    description: str = ""
-    category: str = "general"
-    tags: tuple[str, ...] = ()
-    expected_decision: str | None = None
+    category: str = "parity"
+    stdin_bytes: bytes = b""
+    args: tuple[str, ...] = ()
+    env_overrides: dict[str, str] = field(default_factory=dict)
+    fixture_spec: dict[str, Any] = field(default_factory=dict)
     expected_exit_code: int | None = None
+    expected_decision: str | None = None
+    harness: str = "antigravity"
+    timeout_s: float = 15.0
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class NormalizedOutcome:
+    """Normalized execution result used to compare baseline vs candidate parity."""
+
     exit_code: int
-    decision: str
-    payload: dict[str, Any] = field(default_factory=dict)
-    error: str = ""
-    stdout: str = ""
-    stderr: str = ""
-    crashed: bool = False
-    timed_out: bool = False
-    metadata: dict[str, Any] = field(default_factory=dict)
+    verdict: Any
+    ok: bool = True
+    error: str | None = None
+    raw_stdout_excerpt: str = ""
+    raw_stderr_excerpt: str = ""
+
+    def matches(self, other: NormalizedOutcome) -> bool:
+        """Return True iff both outcomes succeeded cleanly with identical exit code and verdict."""
+        return (
+            self.ok
+            and other.ok
+            and self.error is None
+            and other.error is None
+            and self.exit_code == other.exit_code
+            and self.verdict == other.verdict
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this outcome into a JSON-compatible dictionary."""
+        return {
+            "exit_code": self.exit_code,
+            "verdict": self.verdict,
+            "ok": self.ok,
+            "error": self.error,
+            "raw_stdout_excerpt": self.raw_stdout_excerpt,
+            "raw_stderr_excerpt": self.raw_stderr_excerpt,
+        }
 
 
 class NativeSubsystemSpec:

@@ -175,8 +175,8 @@ Full details: [`docs/GHOST-HANDS-CUL.md`](docs/GHOST-HANDS-CUL.md) · [`docs/OSS
 | :--- | :--- | :--- |
 | **Version** | `v5.5.1` | `pyproject.toml` |
 | **Top-Level CLI Commands** | `141` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
-| **Bundled Skills** | `28` | `skills/*/SKILL.md` |
-| **PCP Matrix** | `5 × 16` (`5` levels × `16` core roles) | `pcp/levels/` × `pcp/roles/` |
+| **Bundled Skills** | `28` (`9` human `/` commands) | `skills/*/SKILL.md` |
+| **Roles & Levels** | `5` levels × `16` core roles | `pcp/levels/` × `pcp/roles/` |
 | **Live Scripts** | `76` | `scripts/*.py` |
 | **Core Python Modules** | `1094` | `fractalpus/**/*.py` |
 | **Native Blood Crates** | `18` | `fractalpus-native/*/package.blood` |
@@ -185,8 +185,6 @@ Full details: [`docs/GHOST-HANDS-CUL.md`](docs/GHOST-HANDS-CUL.md) · [`docs/OSS
 | **Shift Budgets (Turns)** | L0 `150/175` · L1–L3 `150/175` | `fractalpus.config.json` (`shift_budgets`) |
 | **Gear & Auto-Transmission** | `cruise` (`auto_transmission: true`) | `fractalpus.config.json` (`gear_state`) |
 | **Topology & Sniper Fast Path** | `#unlimited` (`null` caps) · `sniper_max_files: 20` | `fractalpus.config.json` (`topology`) |
-| **Native Hook Latency (`<5ms` target)** | `PENDING / NOT YET MEASURED` | `docs/FOOM_RECEIPT.md` |
-| **`#368` Holdout Status** | 24-cluster: `PENDING / NOT YET MEASURED` · 12-cluster live: `FALSIFIED` (`e < 20`) | `docs/FOOM_RECEIPT.md` |
 
 <details>
 <summary>Compact Inventory (16 PCP roles · 28 skills · 18 Blood crates)</summary>

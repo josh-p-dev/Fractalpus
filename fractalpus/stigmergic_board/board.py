@@ -424,7 +424,7 @@ class StigmergicBoard:
         _emit_stigmergy_decision_effect(
             organ_id=_ORGAN_ID,
             action="post",
-            consumer_id="fractalpus.commands.stigmergy_cmd",
+            consumer_id="fractalpus.stigmergic_board",
             activation_mechanism="fractalpus/stigmergic_board/board.py:StigmergicBoard.post",
             before="unposted",
             after=f"posted:{result.kind}",
@@ -445,7 +445,7 @@ class StigmergicBoard:
         _emit_stigmergy_decision_effect(
             organ_id=_ORGAN_ID,
             action="get",
-            consumer_id="fractalpus.commands.stigmergy_cmd",
+            consumer_id="fractalpus.stigmergic_board",
             activation_mechanism="fractalpus/stigmergic_board/board.py:StigmergicBoard.get",
             before="lookup",
             after=f"found:{result.kind}" if result else "miss",
@@ -500,7 +500,7 @@ class StigmergicBoard:
         _emit_stigmergy_decision_effect(
             organ_id=_ORGAN_ID,
             action="reinforce",
-            consumer_id="fractalpus.commands.stigmergy_cmd",
+            consumer_id="fractalpus.stigmergic_board",
             activation_mechanism="fractalpus/stigmergic_board/board.py:StigmergicBoard.reinforce",
             before="active",
             after=f"access:{updated.access_count}" if updated else "miss",
@@ -529,7 +529,7 @@ class StigmergicBoard:
         _emit_stigmergy_decision_effect(
             organ_id=_ORGAN_ID,
             action="supersede",
-            consumer_id="fractalpus.commands.stigmergy_cmd",
+            consumer_id="fractalpus.stigmergic_board",
             activation_mechanism="fractalpus/stigmergic_board/board.py:StigmergicBoard.supersede",
             before="active",
             after=f"superseded:{replacement}" if marked else "unchanged",
@@ -647,7 +647,7 @@ class StigmergicBoard:
         _emit_stigmergy_decision_effect(
             organ_id=_ORGAN_ID,
             action="sweep_expired",
-            consumer_id="fractalpus.commands.stigmergy_cmd",
+            consumer_id="fractalpus.stigmergic_board",
             activation_mechanism="fractalpus/stigmergic_board/board.py:StigmergicBoard.sweep_expired",
             before="unpruned",
             after=f"removed:{removed}",
@@ -680,7 +680,7 @@ class StigmergicBoard:
         _emit_stigmergy_decision_effect(
             organ_id=_ORGAN_ID,
             action="export_snapshot",
-            consumer_id="fractalpus.commands.stigmergy_cmd",
+            consumer_id="fractalpus.stigmergic_board",
             activation_mechanism="fractalpus/stigmergic_board/board.py:StigmergicBoard.export_snapshot",
             before="in_db",
             after=f"snapshot:{len(active)}",
@@ -773,7 +773,7 @@ class StigmergicBoard:
         _emit_stigmergy_decision_effect(
             organ_id=_ORGAN_ID,
             action="digest_for_agent",
-            consumer_id="fractalpus.commands.stigmergy_cmd",
+            consumer_id="fractalpus.stigmergic_board",
             activation_mechanism="fractalpus/stigmergic_board/board.py:StigmergicBoard.digest_for_agent",
             before="active_board",
             after=f"digest:{base_digest['digest_mode']}:{len(hits)}",

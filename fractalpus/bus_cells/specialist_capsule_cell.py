@@ -38,11 +38,7 @@ except Exception as _exc:
     record_degraded_organ("squads.speciation_engine", _exc, context="specialist_capsule_cell.import", emit_stderr=False)
     _resolve_squad_for_task = None  # type: ignore[assignment]
 
-try:
-    from fractalpus.specialization.squads import evolve_and_select_squad as _evolve_and_select_squad
-except Exception as _exc:
-    record_degraded_organ("specialization.squads", _exc, context="specialist_capsule_cell.import", emit_stderr=False)
-    _evolve_and_select_squad = None  # type: ignore[assignment]
+_evolve_and_select_squad = None  # type: ignore[assignment]
 
 _DEFAULT_CARTRIDGE_SQUAD_MAX_CHARS = 1200
 

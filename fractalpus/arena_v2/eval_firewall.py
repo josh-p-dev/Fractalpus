@@ -58,7 +58,7 @@ from fractalpus.arena_v2.signed_leaderboard import (
 )
 from fractalpus.conformal_gate import ConformalGate
 from fractalpus.elegance_gate import check_elegance_regression
-from fractalpus.neuro_pbt.runner import run_firewalled_pbt_suite
+run_firewalled_pbt_suite = None  # Archived with fractalpus.neuro_pbt in v5.5.0
 from fractalpus.proof_verifier import scan_ast_safety_forbidden
 from fractalpus.rsi.immutable_rails import (
     IMMUTABLE_RAIL_EXIT_CODE,

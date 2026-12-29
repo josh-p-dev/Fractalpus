@@ -50,14 +50,8 @@ except ImportError:
     AnchoredCoevolutionForge = None  # type: ignore[assignment,misc]
     AnchorOracleSpec = None  # type: ignore[assignment,misc]
 
-try:
-    from fractalpus.stigmergic_bus_bridge import (  # type: ignore[attr-defined]
-        CalibratedBenchmarkConfig,
-        run_calibrated_mega_m_benchmark,
-    )
-except ImportError:
-    CalibratedBenchmarkConfig = None  # type: ignore[assignment,misc]
-    run_calibrated_mega_m_benchmark = None  # type: ignore[assignment,misc]
+CalibratedBenchmarkConfig = None  # type: ignore[assignment,misc]
+run_calibrated_mega_m_benchmark = None  # type: ignore[assignment,misc]
 
 
 __all__ = [

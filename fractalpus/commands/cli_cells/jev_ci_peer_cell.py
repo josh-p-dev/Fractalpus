@@ -67,32 +67,23 @@ def cmd_jev_probe(args: argparse.Namespace) -> int:
 
 
 def cmd_eval(args: argparse.Namespace) -> int:
-    from fractalpus.frontier_arena_v2 import FrontierArenaV2
-
-    payload = {"ok": True, "arena": FrontierArenaV2.__name__}
-    print(json.dumps(payload, indent=2) if getattr(args, "json", False) else f"eval arena ready={payload['arena']}")
-    return 0
+    payload = {
+        "ok": False,
+        "error": "FrontierArenaV2 was archived in v5.5.0 (archive/frontier-2026-12-28).",
+    }
+    print(json.dumps(payload, indent=2) if getattr(args, "json", False) else payload["error"])
+    return 1
 
 
 def cmd_specialization(args: argparse.Namespace) -> int:
-    from fractalpus.specialization_selector import SpecializationStore, select_specialist
-    from fractalpus.topology_ledger import append_ledger_record, read_ledger_records, validate_ledger_file
-
     subcmd = getattr(args, "spec_command", "select")
-    if subcmd == "scorecard":
-        ledger_path = Path(args.ledger) if getattr(args, "ledger", None) else Path(".ops/topology_ledger.jsonl")
-        valid = validate_ledger_file(ledger_path) if ledger_path.is_file() else True
-        records = read_ledger_records(ledger_path) if ledger_path.is_file() else []
-        payload = {"ok": bool(valid), "records": len(records), "ledger": str(ledger_path)}
-    else:
-        payload = {
-            "ok": True,
-            "store": SpecializationStore.__name__,
-            "selector": select_specialist.__name__,
-            "append_fn": append_ledger_record.__name__,
-        }
-    print(json.dumps(payload, indent=2) if getattr(args, "json", False) else f"specialization {subcmd} ok={payload['ok']}")
-    return 0 if payload.get("ok", True) else 1
+    payload = {
+        "ok": False,
+        "subcommand": subcmd,
+        "error": "fractalpus.specialization was archived in v5.5.0 (archive/frontier-2026-12-28).",
+    }
+    print(json.dumps(payload, indent=2) if getattr(args, "json", False) else payload["error"])
+    return 1
 
 
 def cmd_rsi(args: argparse.Namespace) -> int:

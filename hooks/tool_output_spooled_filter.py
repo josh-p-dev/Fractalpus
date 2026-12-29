@@ -1083,16 +1083,9 @@ def _project_context_membrane(
     raw_text: str,
     consumer_role: str | None,
 ) -> dict[str, Any] | None:
-    """Lazy, fail-open bridge to ``fractalpus.context_membrane.joint_sufficiency``."""
-    if not consumer_role or not isinstance(consumer_role, str) or not consumer_role.strip():
-        return None
-    try:
-        from fractalpus.context_membrane.joint_sufficiency import project_for_consumer
-
-        projection = project_for_consumer(raw_text, consumer_role=consumer_role.strip())
-        return projection.to_dict()
-    except Exception:
-        return None
+    """Removed context_membrane projection hook (returns None)."""
+    del raw_text, consumer_role
+    return None
 
 
 def filter_tool_output(

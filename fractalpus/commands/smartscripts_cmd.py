@@ -46,7 +46,9 @@ Pack runtime commands (forwarded to fractalpus.smartscripts.__main__):
 
 
 def _load_hunter() -> Any:
-    return importlib.import_module("fractalpus.smartscripts_hunter")
+    raise RuntimeError(
+        "fractalpus.smartscripts_hunter was archived in v5.5.0 (archive/frontier-2026-12-28)."
+    )
 
 
 def _emit(payload: Any, *, as_json: bool, summary: str = "") -> None:

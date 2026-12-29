@@ -927,53 +927,7 @@ def _bind_pre_dispatch_context(
 
     if resolved_cwd is not None and resolved_cwd.exists() and owned_globs:
         def _stage_cone_context() -> dict[str, Any] | None:
-            from fractalpus.context_membrane.cone_context import (
-                ContextNeedV1,
-                HostGrantV1,
-                build_cone_context,
-            )
-
-            norm_targets = tuple(
-                str(g).replace("\\", "/").lstrip("./").strip()
-                for g in owned_globs
-                if str(g).strip()
-            )
-            if not norm_targets:
-                return None
-            grant = HostGrantV1(
-                grant_id="bus_pre_dispatch",
-                allowed_scopes=("ast_cone", "scars", "doctrine", "plans"),
-                allowed_processing=("local_only",),
-                allowed_may_influence=("prompt_context",),
-                max_bytes=1024,
-                max_model_calls=0,
-            )
-            need = ContextNeedV1(
-                slot=str(slot or "repo_cone"),
-                mode="optional",
-                purpose="pre_dispatch_context",
-                decision=str(title or prompt_text[:200] or "").strip(),
-                repo_root=str(resolved_cwd),
-                target_paths=norm_targets,
-                scopes=("ast_cone", "scars", "doctrine", "plans"),
-                may_influence=("prompt_context",),
-                processing="local_only",
-                max_bytes=1024,
-                max_model_calls=0,
-            )
-            slice_obj = build_cone_context(need, grant=grant, enable_jev=False)
-            status = str(getattr(slice_obj, "status", "") or "").strip()
-            rendered = str(getattr(slice_obj, "rendered_text", "") or "").strip()
-            merkle_root = str(getattr(slice_obj, "merkle_root", "") or "").strip()
-            if not merkle_root:
-                merkle_obj = getattr(slice_obj, "merkle", None)
-                if merkle_obj is not None:
-                    merkle_root = str(getattr(merkle_obj, "merkle_root", "") or "").strip()
-            return {
-                "status": status,
-                "rendered_text": rendered,
-                "merkle_root": merkle_root,
-            }
+            return None
         parallel_stages["cone_context"] = _stage_cone_context
 
     stage_results, _stage_tel = _run_pre_dispatch_stages_parallel(parallel_stages)
@@ -1134,72 +1088,14 @@ def _bind_pre_dispatch_context(
         else (bool(eff_squad_id) or (not auto_overlay_disabled and bool(selected_overlay_ids)))
     )
     if should_resolve_chemistry:
-        try:
-            from fractalpus.specialization.selector import resolve_squad_chemistry_overlay
-
-            chem_info = resolve_squad_chemistry_overlay(
-                eff_squad_id,
-                overlay_ids=() if auto_overlay_disabled else selected_overlay_ids,
-                role=role,
-                task_text=prompt_text[:500],
-                hat_ids=hat_ids,
-                specialist_id=specialist_id,
-                owned_globs=owned_globs,
-                ops_dir=ops_dir,
-                raise_on_error=True,
-            )
-            chem_text = str(chem_info.get("overlay_text") or "").strip()
-            if chem_text:
-                canonical_sq_id = str(chem_info.get("squad_id") or eff_squad_id).strip()
-                sections.append(f"### Squad Chemistry Overlay\n{chem_text}")
-                meta["squad_chemistry_injected"] = True
-                meta["squad_chemistry_id"] = canonical_sq_id
-                if canonical_sq_id:
-                    meta["squad_id"] = canonical_sq_id
-                meta["squad_chemistry_synthesizer"] = str(chem_info.get("synthesizer_callsign") or "")
-                meta["squad_chemistry_sha256"] = hashlib.sha256(chem_text.encode("utf-8")).hexdigest()[:16]
-        except Exception as chem_exc:
-            meta["squad_chemistry_error"] = f"{type(chem_exc).__name__}: {chem_exc}"
-            try:
-                from fractalpus.bus_cells import _deps as _bus_deps
-
-                recorder = getattr(_bus_deps, "record_degraded_organ", None)
-                if callable(recorder):
-                    try:
-                        recorder("personality_chemistry.launch_overlay", chem_exc, ops_dir=ops_dir)
-                    except TypeError:
-                        recorder(
-                            "personality_chemistry.launch_overlay",
-                            f"{type(chem_exc).__name__}: {chem_exc}",
-                        )
-            except Exception:
-                pass
+        meta["squad_chemistry_skipped"] = "specialization_pruned"
     elif auto_overlay_disabled and (accepted_squad_id or selected_overlay_ids):
         meta["squad_chemistry_suppressed"] = True
 
     bound_prompt = prompt_text
     if sections:
         raw_sections_text = "\n\n".join(sections)
-        # 7. Consumer-specific Context Membrane (16384 bytes uncorked)
         membrane_input = raw_sections_text
-        try:
-            from fractalpus.context_membrane.joint_sufficiency import assemble_consumer_membrane
-
-            cm_proj = assemble_consumer_membrane(
-                raw_sections_text,
-                role=role or "builder_debug",
-                level=level or "",
-                owned_globs=owned_globs or (),
-                task_family=task_family or "",
-                max_bytes=16384,
-            )
-            meta["membrane_decision"] = str(cm_proj.decision)
-            meta["membrane_projected_bytes"] = int(cm_proj.projected_bytes)
-            meta["membrane_bytes_saved"] = int(cm_proj.bytes_saved)
-            if cm_proj.projected_text.strip():
-                membrane_input = cm_proj.projected_text
-        except Exception as cm_exc:
-            meta["membrane_error"] = f"{type(cm_exc).__name__}: {cm_exc}"
         if (
             not _is_coord
             and len(membrane_input) > 1600

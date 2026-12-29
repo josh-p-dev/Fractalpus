@@ -7,11 +7,6 @@ import os
 import pathlib
 from typing import Any
 
-from fractalpus.arena_v2.coevolving_shadow_ring import (
-    CoevolvingShadowRing,
-    ShadowRingConfig,
-    build_holdout_seal,
-)
 from fractalpus.bus import BusCommandSpec
 from fractalpus.contracts.schema_contracts import freeze_contract
 from fractalpus.contracts.z3_fixedpoint_verifier import (
@@ -78,18 +73,8 @@ def _emit_bus_decision_effect(
 def _contract_verification_metadata(
     name: str, producer: str, digest: str
 ) -> dict[str, Any]:
-    """Return typed fixed-point backend and shadow-ring holdout seal metadata."""
-    holdout_seal = build_holdout_seal(
-        {"contract": name, "producer": producer, "digest": digest}
-    )
-    ring_cfg = ShadowRingConfig(
-        release_tag=f"contract:{name}",
-        holdout_seal_sha256=holdout_seal,
-    )
-    ring = CoevolvingShadowRing(
-        ring_cfg,
-        holdout_manifest_digest=lambda: holdout_seal,
-    )
+    """Return typed fixed-point backend verification metadata."""
+    del name, producer, digest
     backend = resolve_backend("auto")
     conservation = verify_conservation_invariant(
         total_min=0,
@@ -99,7 +84,6 @@ def _contract_verification_metadata(
         backend=backend,
     )
     return {
-        "holdout_seal_sha256": ring.verify_holdout_seal(),
         "fixedpoint_backend": backend,
         "z3_available": z3_available(),
         "conservation_status": conservation.status,

@@ -47,5 +47,5 @@ Resolve models via `scripts/config_loader.py` (no hardcoded IDs/`--effort xhigh`
 
 ## 5. Invocable Slash Commands
 <!-- FRACTALPUS:AUTOGEN:SLASH_COMMANDS:START -->
-`/astra-sniper` · `/auto-composer` · `/blood` · `/bloodshot` · `/borax-party` · `/chief-of-staff` · `/compose-now` · `/cul` · `/exorcise` · `/gh-board` · `/gh-portal` · `/humanizer` · `/hunt-smartscripts` · `/init-org` · `/jev` · `/l0` · `/l1` · `/l2` · `/l3` · `/ops-delegate` · `/pcp` · `/peer-reviewer` · `/podcast` · `/recover-intent` · `/research-plan` · `/rsi-loop` · `/setup-keys` · `/shatter` · `/shift-handoff` · `/upgrade`
+`/astra-sniper` · `/blood` · `/bloodshot` · `/borax-party` · `/chief-of-staff` · `/cul` · `/exorcise` · `/gh-board` · `/gh-portal` · `/humanizer` · `/init-org` · `/jev` · `/l0` · `/l1` · `/l2` · `/l3` · `/ops-delegate` · `/pcp` · `/peer-reviewer` · `/podcast` · `/recover-intent` · `/research-plan` · `/rsi-loop` · `/setup-keys` · `/shatter` · `/shift-handoff` · `/smartscripts` · `/upgrade`
 <!-- FRACTALPUS:AUTOGEN:SLASH_COMMANDS:END -->

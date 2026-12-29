@@ -28,6 +28,7 @@ Workspace {
     "humanizer",
     "podcast",
     "intel",
+    "lifecycle",
   ],
   toolchain: "0.0.23",
 }

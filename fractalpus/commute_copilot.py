@@ -47,6 +47,7 @@ __all__ = [
     "build_commute_briefing",
     "check_hard_walls",
     "create_commute_server",
+    "load_latest_crucible24_summary",
     "parse_commute_reply",
     "route_commute_reply",
     "validate_loopback_host",
@@ -637,6 +638,48 @@ def _build_human_decisions_chapter(
     }
 
 
+def load_latest_crucible24_summary(
+    repo_root: str | Path = ".",
+    *,
+    report_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Load the latest Crucible-24 benchmark verdict summary via its bus cell."""
+    from fractalpus.bus_cells.crucible_24_cell import (
+        load_latest_crucible24_summary as _load_summary,
+    )
+
+    return _load_summary(repo_root=repo_root, report_path=report_path)
+
+
+def _build_crucible24_chapter(root: Path) -> tuple[BriefingChapter | None, dict[str, Any]]:
+    summary = load_latest_crucible24_summary(root)
+    if summary is None:
+        return None, {"present": False}
+
+    from fractalpus.bus_cells.crucible_24_cell import format_crucible24_spoken_summary
+
+    spoken = format_crucible24_spoken_summary(summary)
+    verdict = str(summary.get("verdict") or "INSUFFICIENT_EVIDENCE")
+    mode_label = "dry-run" if summary.get("is_dry_run") else "live"
+    integrity_label = "verified" if summary.get("integrity_verified") else "tampered"
+    chapter = BriefingChapter(
+        id="crucible-24",
+        title="Crucible-24 Verdict",
+        summary=f"{verdict} ({mode_label}, integrity={integrity_label}).",
+        spoken_text=spoken,
+        item_count=1,
+        items=[summary],
+    )
+    meta = {
+        "present": True,
+        "verdict": verdict,
+        "is_dry_run": bool(summary.get("is_dry_run")),
+        "live_verified": bool(summary.get("live_verified")),
+        "integrity_verified": bool(summary.get("integrity_verified")),
+    }
+    return chapter, meta
+
+
 def build_commute_briefing(
     repo_root: str | Path = ".",
     *,
@@ -651,8 +694,11 @@ def build_commute_briefing(
     swarm_chapter, swarm_meta = _read_swarm_status(root)
     prs_chapter, prs_source = _build_open_prs_chapter(root, open_prs=open_prs)
     decisions_chapter, decisions_meta = _build_human_decisions_chapter(root, inbox_path=inbox_path)
+    crucible_chapter, crucible_meta = _build_crucible24_chapter(root)
 
     chapters = [swarm_chapter, prs_chapter, decisions_chapter]
+    if crucible_chapter is not None:
+        chapters.append(crucible_chapter)
     full_script = "\n\n".join(c.spoken_text for c in chapters if c.spoken_text)
 
     tts_rendered = False
@@ -664,6 +710,7 @@ def build_commute_briefing(
         "swarm": swarm_meta,
         "prs_source": prs_source,
         "human_decisions": decisions_meta,
+        "crucible_24": crucible_meta,
     }
 
     if speak:

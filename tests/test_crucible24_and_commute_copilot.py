@@ -24,6 +24,11 @@ from typing import Any
 import pytest
 
 from fractalpus.bandwidth.btw_inbox import add_btw_note, list_btw_notes
+from fractalpus.bus_cells import discover_cell_names
+from fractalpus.bus_cells.crucible_24_cell import (
+    LATEST_REPORT_REL,
+    evaluate_crucible24_outcomes,
+)
 from fractalpus.commands import discover_commands
 from fractalpus.commute_copilot import (
     APPROVE_ACTIONS,
@@ -32,6 +37,7 @@ from fractalpus.commute_copilot import (
     build_commute_briefing,
     check_hard_walls,
     create_commute_server,
+    load_latest_crucible24_summary,
     parse_commute_reply,
     route_commute_reply,
     validate_loopback_host,
@@ -577,6 +583,58 @@ class TestCommuteBriefing:
         assert rendered_file.is_file()
         assert len(captured_scripts) == 1
         assert "Open pull requests" in captured_scripts[0]
+
+    def test_briefing_surfaces_crucible24_live_dryrun_and_tampered_verdicts(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        assert "crucible_24_cell" in discover_cell_names()
+        assert load_latest_crucible24_summary(tmp_path) is None
+
+        runner = Crucible24Runner()
+        report_path = tmp_path / LATEST_REPORT_REL
+
+        # 1. Live strong win -> briefing includes crucible-24 chapter with VERIFIED_WIN
+        live_report = runner.run_live(
+            treatment_fn=lambda c: _make_outcome(True, tokens_used=500, calls_used=1, digest_tag=f"t:{c.cluster_id}"),
+            baseline_fn=lambda c: _make_outcome(False, tokens_used=500, calls_used=1, digest_tag=f"b:{c.cluster_id}"),
+        )
+        live_report.save_json(report_path)
+        briefing_live = build_commute_briefing(repo_root=tmp_path, open_prs=[])
+        by_id = {c.id: c for c in briefing_live.chapters}
+        assert "crucible-24" in by_id
+        assert briefing_live.sources["crucible_24"]["present"] is True
+        assert briefing_live.sources["crucible_24"]["verdict"] == VERDICT_VERIFIED_WIN
+        assert briefing_live.sources["crucible_24"]["live_verified"] is True
+        assert briefing_live.sources["crucible_24"]["integrity_verified"] is True
+        assert "VERIFIED_WIN" in by_id["crucible-24"].spoken_text
+
+        # 2. Synthetic dry-run 24/24 -> honestly reported as INSUFFICIENT_EVIDENCE dry run
+        dry_report = runner.run_dry_run(seed=7, treatment_win_prob=1.0, baseline_win_prob=0.0)
+        dry_report.save_json(report_path)
+        briefing_dry = build_commute_briefing(repo_root=tmp_path, open_prs=[])
+        ch_dry = {c.id: c for c in briefing_dry.chapters}["crucible-24"]
+        assert briefing_dry.sources["crucible_24"]["is_dry_run"] is True
+        assert briefing_dry.sources["crucible_24"]["live_verified"] is False
+        assert briefing_dry.sources["crucible_24"]["verdict"] == VERDICT_INSUFFICIENT_EVIDENCE
+        assert "synthetic dry run" in ch_dry.spoken_text
+
+        # 3. Tampered live report -> fails SHA-256 check and downgrades verdict honestly
+        live_report.save_json(report_path)
+        tampered = json.loads(report_path.read_text(encoding="utf-8"))
+        tampered["clusters_evaluated"] = 999
+        report_path.write_text(json.dumps(tampered), encoding="utf-8")
+        briefing_tampered = build_commute_briefing(repo_root=tmp_path, open_prs=[])
+        ch_tamp = {c.id: c for c in briefing_tampered.chapters}["crucible-24"]
+        assert briefing_tampered.sources["crucible_24"]["integrity_verified"] is False
+        assert briefing_tampered.sources["crucible_24"]["live_verified"] is False
+        assert briefing_tampered.sources["crucible_24"]["verdict"] == VERDICT_INSUFFICIENT_EVIDENCE
+        assert "integrity verification" in ch_tamp.spoken_text
+
+        # 4. Direct bus-cell evaluation helper matches Crucible-24 verdict rules
+        eval_res = evaluate_crucible24_outcomes([True] * 12, [False] * 12, execution_mode="live")
+        assert eval_res["verdict"]["verdict"] == VERDICT_VERIFIED_WIN
+        assert eval_res["verdict"]["live_verified"] is True
 
 
 class TestCommuteReplyRoutingAndHardWalls:

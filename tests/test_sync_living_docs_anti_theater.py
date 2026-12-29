@@ -237,7 +237,7 @@ def test_dynamic_blood_crate_discovery_and_propagation(tmp_path: Path) -> None:
 
     for rel, needle in (
         ("README.md", "| **Native Blood Crates** | `2` |"),
-        ("README.md", "Unified `2`-Crate Native Blood Core"),
+        ("README.md", "`2` native Blood crates"),
         ("docs/ARCHITECTURE.md", "`2` native Blood crates"),
         ("docs/CAPABILITIES-AND-ROADMAP.md", "Unified `2`-Crate Native Blood Core"),
         ("llms.txt", "`2` native Blood crates"),
@@ -493,7 +493,7 @@ def test_one_shot_v400_release_bump_simulation_on_isolated_repo_copy(tmp_path: P
     assert 'alt="Version: 4.0.0"' in readme
     assert "badge/version-4.0.0-" in readme
     assert "releases/download/v4.0.0/fractalpus-4.0.0-py3-none-any.whl" in readme
-    assert "## What's Live in v4.0.0" in readme
+    assert "| **Version** | `v4.0.0` |" in readme
     assert "## What's New in v3.9.0" not in readme
     assert len(readme.splitlines()) <= MAX_FLAGSHIP_README_LINES
 

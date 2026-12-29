@@ -114,8 +114,13 @@ _NON_LIVE_RECEIPT_FLAGS: tuple[str, ...] = (
 _PLACEHOLDER_CERTIFIERS: frozenset[str] = frozenset({"none", "n/a", "na", "null", "unknown", "self", "producer", "tbd"})
 
 
+_SECRET_HINT_RE = re.compile(
+    r"(?i)(?:sk-|aiza|ghp_|github_pat_|xox[baprs]-|bearer\s|aws_secret|token|key|secret|pass)"
+)
+
+
 def _redact_text(text: str) -> str:
-    if not text:
+    if not text or not _SECRET_HINT_RE.search(text):
         return text
     for pat, repl in _SECRET_PATTERNS:
         text = pat.sub(repl, text)
@@ -480,6 +485,8 @@ _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 def strip_quoted_message_args(command: str) -> str:
     """Replace quoted commit/PR/issue message argument values with empty quotes."""
+    if ('"' not in command and "'" not in command) or ("-" not in command):
+        return command
     return _QUOTED_MSG_FLAG_RE.sub(r'\g<flag>\g<sep>""', command)
 
 
@@ -1057,10 +1064,11 @@ def _resolve_mode(explicit_mode: str | None, env: Mapping[str, str], ops_dir: Pa
 
 
 def _extract_raw_adhoc_reason(stripped_command: str, payload: Mapping[str, Any] | None) -> str | None:
-    for match in _RAW_ADHOC_REASON_RE.finditer(stripped_command):
-        cleaned = next((g for g in match.groups() if g is not None), "").strip()
-        if cleaned:
-            return cleaned
+    if "raw-adhoc-reason" in stripped_command.lower():
+        for match in _RAW_ADHOC_REASON_RE.finditer(stripped_command):
+            cleaned = next((g for g in match.groups() if g is not None), "").strip()
+            if cleaned:
+                return cleaned
     if isinstance(payload, Mapping):
         pv = payload.get("raw_adhoc_reason")
         if isinstance(pv, str) and pv.strip():
@@ -1069,7 +1077,7 @@ def _extract_raw_adhoc_reason(stripped_command: str, payload: Mapping[str, Any] 
 
 
 def _check_explicit_bypass(command: str, env: Mapping[str, str], payload: Mapping[str, Any] | None) -> str | None:
-    if _BYPASS_CMD_RE.search(command):
+    if "allow-adhoc" in command.lower() and _BYPASS_CMD_RE.search(command):
         return "command_bypass_flag"
     for key in ("FRACTALPUS_ALLOW_ADHOC", "FRACTALPUS_EMERGENCY_DEBUG"):
         if _is_truthy(env.get(key)):

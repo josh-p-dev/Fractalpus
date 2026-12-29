@@ -164,6 +164,41 @@ def cmd_podcast(args: argparse.Namespace) -> int:
         print(json.dumps(receipt, indent=2, sort_keys=True))
         return 0 if receipt.get("ok") else 1
 
+    if subcmd == "serve-feed":
+        from fractalpus.podcast.rss_feed_server import (
+            DEFAULT_FEED_DESCRIPTION,
+            DEFAULT_FEED_TITLE,
+            serve_feed_cli,
+        )
+
+        return serve_feed_cli(
+            episodes_dir=str(getattr(args, "dir", ".ops/podcasts")),
+            host=str(getattr(args, "host", "127.0.0.1")),
+            lan=bool(getattr(args, "lan", False)),
+            port=int(getattr(args, "port", 8787)),
+            title=str(getattr(args, "title", None) or DEFAULT_FEED_TITLE),
+            description=str(getattr(args, "description", None) or DEFAULT_FEED_DESCRIPTION),
+            qr=bool(getattr(args, "qr", False)),
+            print_url_only=bool(getattr(args, "print_url_only", False)),
+            as_json=bool(getattr(args, "json", False)),
+        )
+
+    if subcmd == "commute-briefing":
+        from fractalpus.smartscripts.library.media_packs import run_commute_briefing
+
+        receipt = run_commute_briefing(
+            repo_root=str(getattr(args, "repo_root", ".")),
+            topic=getattr(args, "topic", None),
+            commit_limit=int(getattr(args, "commit_limit", 10)),
+            days=int(getattr(args, "days", 2)),
+            target_wpm=int(getattr(args, "target_wpm", 150)),
+            audio_out_dir=getattr(args, "audio_out_dir", None),
+            tts_provider=str(getattr(args, "tts_provider", "auto")),
+            synthesize_audio=not bool(getattr(args, "no_render", False)),
+        )
+        print(json.dumps(receipt, indent=2, sort_keys=True))
+        return 0 if receipt.get("ok") else 1
+
     print(json.dumps({"ok": False, "error": f"unknown podcast subcommand: {subcmd}"}))
     return 2
 
@@ -241,6 +276,27 @@ def register_parser(subparsers: argparse._SubParsersAction) -> argparse.Argument
     p_prod.add_argument("--skip-stage", default=None)
     p_prod.add_argument("--dry-run", action="store_true")
     p_prod.add_argument("--json", action="store_true")
+
+    p_feed = sub.add_parser("serve-feed", help="Serve private local/LAN RSS 2.0 + iTunes podcast feed")
+    p_feed.add_argument("--dir", default=".ops/podcasts")
+    p_feed.add_argument("--host", default="127.0.0.1")
+    p_feed.add_argument("--lan", action="store_true")
+    p_feed.add_argument("--port", type=int, default=8787)
+    p_feed.add_argument("--title", default=None)
+    p_feed.add_argument("--description", default=None)
+    p_feed.add_argument("--qr", action="store_true")
+    p_feed.add_argument("--print-url-only", action="store_true")
+    p_feed.add_argument("--json", action="store_true")
+
+    p_commute = sub.add_parser("commute-briefing", help="Generate a commute briefing script and optional audio")
+    p_commute.add_argument("--repo-root", default=".")
+    p_commute.add_argument("--topic", default=None)
+    p_commute.add_argument("--commit-limit", type=int, default=10)
+    p_commute.add_argument("--days", type=int, default=2)
+    p_commute.add_argument("--target-wpm", type=int, default=150)
+    p_commute.add_argument("--audio-out-dir", default=None)
+    p_commute.add_argument("--tts-provider", default="auto")
+    p_commute.add_argument("--no-render", action="store_true")
 
     p.set_defaults(func=cmd_podcast)
     return p

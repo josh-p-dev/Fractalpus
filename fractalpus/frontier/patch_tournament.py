@@ -199,6 +199,7 @@ class PatchCandidate:
     deleted_files: tuple[str, ...] = ()
     tags: tuple[str, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
+    pcc_envelope: Any = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.candidate_id, str) or not self.candidate_id.strip():
@@ -223,7 +224,7 @@ class PatchCandidate:
         object.__setattr__(self, "metadata", dict(self.metadata))
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "candidate_id": self.candidate_id,
             "label": self.label,
             "description": self.description,
@@ -232,6 +233,10 @@ class PatchCandidate:
             "tags": list(self.tags),
             "metadata": dict(self.metadata),
         }
+        if self.pcc_envelope is not None:
+            env = self.pcc_envelope
+            payload["pcc_envelope"] = env.to_dict() if hasattr(env, "to_dict") else env
+        return payload
 
 
 @dataclass(frozen=True)
@@ -250,6 +255,7 @@ class TournamentSpec:
     negative_ledger_dir: str = ""
     prev_receipt_sha256: str = "GENESIS"
     metadata: dict[str, Any] = field(default_factory=dict)
+    require_pcc_proof: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -265,6 +271,7 @@ class TournamentSpec:
             "negative_ledger_dir": self.negative_ledger_dir,
             "prev_receipt_sha256": self.prev_receipt_sha256,
             "metadata": dict(self.metadata),
+            "require_pcc_proof": bool(self.require_pcc_proof),
         }
 
 
@@ -288,6 +295,8 @@ class GateOutcome:
     test_stderr_tail: str
     disqualified: bool
     disqualification_reasons: tuple[str, ...]
+    pcc_ok: bool = True
+    pcc_violations: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -307,6 +316,8 @@ class GateOutcome:
             "test_stderr_tail": self.test_stderr_tail,
             "disqualified": bool(self.disqualified),
             "disqualification_reasons": list(self.disqualification_reasons),
+            "pcc_ok": bool(self.pcc_ok),
+            "pcc_violations": list(self.pcc_violations),
         }
 
 
@@ -593,6 +604,30 @@ def _run_subprocess_timed(
         return (False, None, elapsed_ms, "", _tail_text(f"OSError: {exc}"))
 
 
+def verify_candidate_pcc_proof(
+    candidate: PatchCandidate,
+    *,
+    target_source: str | bytes | Path | None = None,
+    hmac_key: str | bytes | None = None,
+) -> Any:
+    """Verify a candidate's Proof-Carrying SmartScript envelope if present.
+
+    Returns ``None`` when ``candidate.pcc_envelope`` is ``None``; otherwise
+    returns the :class:`ProofVerificationResult` from
+    :func:`fractalpus.frontier.proof_carrying_smartscript.verify_proof_envelope`.
+    """
+    if candidate.pcc_envelope is None:
+        return None
+    from fractalpus.frontier.proof_carrying_smartscript import verify_proof_envelope
+
+    return verify_proof_envelope(
+        candidate.pcc_envelope,
+        target_source=target_source,
+        no_cache=True,
+        hmac_key=hmac_key,
+    )
+
+
 def _evaluate_candidate(
     candidate: PatchCandidate,
     spec: TournamentSpec,
@@ -602,6 +637,7 @@ def _evaluate_candidate(
     self_check_passed: int,
     self_check_total: int,
     guard_module: Any,
+    require_pcc_proof: bool = False,
 ) -> tuple[GateOutcome, PerfMetrics, str]:
     # Re-validate paths in case caller mutated dict after construction
     validated_updates: dict[str, str] = {}
@@ -623,6 +659,21 @@ def _evaluate_candidate(
     anti_theater_findings: list[dict[str, Any]] = []
     sys_path_violations: list[str] = []
     disqualification_reasons: list[str] = []
+    pcc_ok = True
+    pcc_violations: list[str] = []
+
+    # Gate 0: Proof-Carrying SmartScript proof verification
+    if candidate.pcc_envelope is not None:
+        pcc_result = verify_candidate_pcc_proof(candidate)
+        if pcc_result is None or not pcc_result.valid:
+            pcc_ok = False
+            violations = tuple(getattr(pcc_result, "violations", ()) or ())
+            pcc_violations.extend(violations if violations else ("pcc_proof_invalid",))
+            disqualification_reasons.append("pcc_proof_invalid")
+    elif require_pcc_proof:
+        pcc_ok = False
+        pcc_violations.append("pcc_proof_missing")
+        disqualification_reasons.append("pcc_proof_missing")
 
     rails_ok = self_check_ok
     rails_exit_code = 0 if self_check_ok else IMMUTABLE_RAIL_EXIT_CODE
@@ -751,8 +802,8 @@ def _evaluate_candidate(
         if not no_sys_path_ok:
             disqualification_reasons.append("sys_path_mutation")
 
-        # Gate 4: Real isolated test command (only run when Gates 1-3 passed)
-        if rails_ok and anti_theater_ok and no_sys_path_ok:
+        # Gate 4: Real isolated test command (only run when Gates 0-3 passed)
+        if pcc_ok and rails_ok and anti_theater_ok and no_sys_path_ok:
             tests_passed, test_exit_code, test_elapsed_ms, test_stdout_tail, test_stderr_tail = (
                 _run_subprocess_timed(
                     spec.test_command,
@@ -765,8 +816,8 @@ def _evaluate_candidate(
                     "test_timeout" if test_exit_code is None else f"test_failed_exit_{test_exit_code}"
                 )
 
-        # Gate 5: Real multi-trial benchmark (only run when Gates 1-4 passed)
-        if rails_ok and anti_theater_ok and no_sys_path_ok and tests_passed:
+        # Gate 5: Real multi-trial benchmark (only run when Gates 0-4 passed)
+        if pcc_ok and rails_ok and anti_theater_ok and no_sys_path_ok and tests_passed:
             if spec.benchmark_command:
                 num_trials = max(1, int(spec.benchmark_trials))
                 benchmark_ok = True
@@ -807,6 +858,8 @@ def _evaluate_candidate(
         test_stderr_tail=test_stderr_tail,
         disqualified=disqualified,
         disqualification_reasons=tuple(disqualification_reasons),
+        pcc_ok=pcc_ok,
+        pcc_violations=tuple(pcc_violations),
     )
 
     if samples_ms:
@@ -856,12 +909,16 @@ def _compare_candidates(
     if hygiene_a != hygiene_b:
         return 1 if hygiene_a else -1
 
-    # 3. Functional test suite
+    # 3. Proof-Carrying SmartScript gate
+    if gate_a.pcc_ok != gate_b.pcc_ok:
+        return 1 if gate_a.pcc_ok else -1
+
+    # 4. Functional test suite
     if gate_a.tests_passed != gate_b.tests_passed:
         return 1 if gate_a.tests_passed else -1
 
-    # If neither passed Gates 1-3 + tests, treat as tie
-    if not (gate_a.rails_ok and hygiene_a and gate_a.tests_passed):
+    # If neither passed Gates 0-3 + tests, treat as tie
+    if not (gate_a.rails_ok and hygiene_a and gate_a.pcc_ok and gate_a.tests_passed):
         return 0
 
     # 4. Benchmark pass/fail and noise-filtered paired dominance
@@ -893,6 +950,7 @@ def run_patch_tournament(
     spec: TournamentSpec,
     *,
     prev_receipt: TournamentReceiptV1 | Mapping[str, Any] | None = None,
+    require_pcc_proof: bool | None = None,
 ) -> TournamentReceiptV1:
     """Execute a sandboxed, hash-chained patch tournament."""
     if not spec.tournament_id or not spec.tournament_id.strip():
@@ -901,6 +959,10 @@ def run_patch_tournament(
         raise ValueError("TournamentSpec.candidates must contain at least one candidate")
     if not spec.test_command:
         raise ValueError("TournamentSpec.test_command must be non-empty")
+
+    effective_require_pcc = bool(
+        spec.require_pcc_proof if require_pcc_proof is None else require_pcc_proof
+    )
 
     source_root = Path(spec.source_dir).resolve()
     if not source_root.is_dir():
@@ -933,6 +995,7 @@ def run_patch_tournament(
             self_check_passed=self_check_passed,
             self_check_total=self_check_total,
             guard_module=guard_module,
+            require_pcc_proof=effective_require_pcc,
         )
         raw_results[cand.candidate_id] = (cand, gate_outcome, perf_metrics, patch_sha)
         ordered_ids.append(cand.candidate_id)
@@ -1118,6 +1181,45 @@ def run_patch_tournament(
     }
     receipt_sha256 = _sha256_canonical(unsigned_payload)
 
+    if effective_require_pcc or any(cand.pcc_envelope is not None for cand in spec.candidates):
+        try:
+            from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+            pcc_checked = sum(
+                1
+                for cand in spec.candidates
+                if cand.pcc_envelope is not None or effective_require_pcc
+            )
+            pcc_rejected = sum(1 for ev in ranked_evals if not ev.gate_outcome.pcc_ok)
+            record_organ_activation(
+                organ_id="proof_carrying_smartscript",
+                phase="patch_tournament_pcc_gate",
+                invoked=True,
+                effective=True,
+                decision_contract={
+                    "schema_version": "DecisionContractV1",
+                    "producer_id": "proof_carrying_smartscript",
+                    "identified_consumer": "fractalpus.frontier.patch_tournament.run_patch_tournament",
+                    "activation_mechanism": "patch_tournament_gate_0",
+                },
+                decision_effect={
+                    "schema_version": "DecisionEffectV1",
+                    "producer_id": "proof_carrying_smartscript",
+                    "claimed_state": "EFFECTIVE",
+                    "provenance": "live_execution",
+                    "behavioral_delta": {
+                        "changed": True,
+                        "candidates_checked": pcc_checked,
+                        "candidates_rejected": pcc_rejected,
+                        "winner_id": winner_id,
+                        "receipt_id": receipt_sha256,
+                    },
+                },
+                provenance="live_execution",
+            )
+        except Exception:
+            pass
+
     return TournamentReceiptV1(
         schema_version=SCHEMA_VERSION,
         tournament_id=spec.tournament_id,
@@ -1221,6 +1323,7 @@ def load_tournament_spec(path_or_dict: Path | str | Mapping[str, Any]) -> Tourna
                 deleted_files=tuple(item.get("deleted_files", ())),
                 tags=tuple(item.get("tags", ())),
                 metadata=dict(item.get("metadata", {})),
+                pcc_envelope=item.get("pcc_envelope"),
             )
         )
 
@@ -1244,6 +1347,7 @@ def load_tournament_spec(path_or_dict: Path | str | Mapping[str, Any]) -> Tourna
         negative_ledger_dir=str(raw.get("negative_ledger_dir", "")),
         prev_receipt_sha256=str(raw.get("prev_receipt_sha256", "GENESIS")),
         metadata=dict(raw.get("metadata", {})),
+        require_pcc_proof=bool(raw.get("require_pcc_proof", False)),
     )
 
 
@@ -1487,6 +1591,7 @@ __all__ = [
     "find_sys_path_mutations",
     "compute_bradley_terry_scores",
     "run_patch_tournament",
+    "verify_candidate_pcc_proof",
     "verify_tournament_receipt",
     "load_tournament_spec",
     "run_box_a_vs_box_z_live_demo",

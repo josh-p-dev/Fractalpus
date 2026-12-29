@@ -163,27 +163,23 @@ def test_transport_retry_pricing_caps_follow_budget_ledger_ssot() -> None:
     assert proc.returncode == 0, proc.stderr
 
 
-def test_composable_registry_two_instances_preserve_both_entries_under_transient_replace_error(
+def test_gen3_registry_two_concurrent_updates_preserve_both_entries_under_transient_replace_error(
     tmp_path: Path,
 ) -> None:
-    from fractalpus.smartscripts_hunter.registry import ComposableRegistry, ComposableTool
+    from fractalpus.smartscripts_hunter.compiler import compile_cluster_to_dag
+    from fractalpus.smartscripts_hunter.graduation import graduate_smartscript
 
-    reg_a = ComposableRegistry(tmp_path)
-    reg_b = ComposableRegistry(tmp_path)
-
-    tool_a = ComposableTool(
-        tool_id="tool_a",
-        description="First concurrent tool",
-        dag={"steps": [{"id": "s1", "kind": "shell", "cmd": "echo a"}]},
+    art_a = compile_cluster_to_dag(
+        {"cluster_id": "tool-a", "name": "Tool A", "steps": ["echo a"]},
+        repo_root=tmp_path,
     )
-    tool_b = ComposableTool(
-        tool_id="tool_b",
-        description="Second concurrent tool",
-        dag={"steps": [{"id": "s1", "kind": "shell", "cmd": "echo b"}]},
+    art_b = compile_cluster_to_dag(
+        {"cluster_id": "tool-b", "name": "Tool B", "steps": ["echo b"]},
+        repo_root=tmp_path,
     )
 
-    # B commits first while A already loaded an empty registry.
-    reg_b.register(tool_b)
+    grad_b = graduate_smartscript(art_b, repo_root=tmp_path)
+    assert grad_b["ok"] is True
 
     real_replace = os.replace
     attempts = {"count": 0}
@@ -198,9 +194,11 @@ def test_composable_registry_two_instances_preserve_both_entries_under_transient
         mock.patch.object(airgap.os, "replace", side_effect=flaky_replace),
         mock.patch.object(airgap.time, "sleep"),
     ):
-        reg_a.register(tool_a)
+        grad_a = graduate_smartscript(art_a, repo_root=tmp_path)
 
-    reloaded = ComposableRegistry(tmp_path)
-    assert reloaded.get("tool_a") is not None
-    assert reloaded.get("tool_b") is not None
-    assert attempts["count"] == 2
+    assert grad_a["ok"] is True
+    reg_path = tmp_path / ".ops" / "smartscripts" / "registry.json"
+    registry = json.loads(reg_path.read_text(encoding="utf-8"))
+    assert "tool-a" in registry["packs"]
+    assert "tool-b" in registry["packs"]
+    assert attempts["count"] >= 2

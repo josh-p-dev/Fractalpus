@@ -1,0 +1,37 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "swarm-repo-onboard-audit",
+  "name": "Swarm Repo Onboard Audit",
+  "description": "Audits a repository for languages, build manifests, test runners, legacy AI rule files, CI workflows, and git depth to recommend the optimal Fractalpus autonomy profile and onboarding commands.",
+  "category": "swarm",
+  "entrypoint": "fractalpus.smartscripts.library.swarm_packs:run_swarm_repo_onboard_audit",
+  "cost_tier": "s0_deterministic",
+  "tags": ["swarm", "onboarding", "audit", "autonomy", "brownfield"],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Path to the target repository root."
+      }
+    }
+  },
+  "stages": [
+    {
+      "id": "detect_stack",
+      "name": "Detect Languages, Manifests & Test Runners",
+      "kind": "deterministic"
+    },
+    {
+      "id": "discover_rules_ci",
+      "name": "Discover Legacy AI Rules & CI Workflows",
+      "kind": "deterministic"
+    },
+    {
+      "id": "recommend_profile",
+      "name": "Recommend Fractalpus Autonomy Profile & Next Commands",
+      "kind": "deterministic"
+    }
+  ]
+}

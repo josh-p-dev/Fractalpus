@@ -1,0 +1,52 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "swarm-wave-readiness",
+  "name": "Swarm Wave Readiness",
+  "description": "Validates git branch/dirty state, free disk space across repo and linked worktree drives, wave manifest glob disjointness, and .ops/fractalpus.json validity before launching a parallel swarm wave.",
+  "category": "swarm",
+  "entrypoint": "fractalpus.smartscripts.library.swarm_packs:run_swarm_wave_readiness",
+  "cost_tier": "s0_deterministic",
+  "tags": ["swarm", "wave", "readiness", "worktree", "preflight"],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Path to the target git repository root."
+      },
+      "manifest_path": {
+        "type": ["string", "null"],
+        "default": null,
+        "description": "Optional path to a wave manifest JSON file for glob overlap validation."
+      },
+      "min_free_gb": {
+        "type": "number",
+        "default": 5.0,
+        "description": "Minimum required free disk space in GB across repo and worktree drives."
+      }
+    }
+  },
+  "stages": [
+    {
+      "id": "git_state",
+      "name": "Inspect Git Branch, Dirty State & Worktrees",
+      "kind": "deterministic"
+    },
+    {
+      "id": "disk_space",
+      "name": "Check Free Disk Space Across Drives",
+      "kind": "deterministic"
+    },
+    {
+      "id": "manifest_overlap",
+      "name": "Validate Wave Manifest Glob Disjointness",
+      "kind": "deterministic"
+    },
+    {
+      "id": "ops_config",
+      "name": "Verify .ops/fractalpus.json",
+      "kind": "deterministic"
+    }
+  ]
+}

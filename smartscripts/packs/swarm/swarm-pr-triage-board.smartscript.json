@@ -1,0 +1,53 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "swarm-pr-triage-board",
+  "name": "Swarm PR Triage Board",
+  "description": "Reads open pull requests via read-only gh CLI, summarizes mergeability and CI check status, and computes a deterministic recommended merge order with graceful degradation if gh is unavailable.",
+  "category": "swarm",
+  "entrypoint": "fractalpus.smartscripts.library.swarm_packs:run_swarm_pr_triage_board",
+  "cost_tier": "s0_deterministic",
+  "tags": ["swarm", "pr", "triage", "merge-order", "github"],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Path to the target git repository root."
+      },
+      "repo": {
+        "type": ["string", "null"],
+        "default": null,
+        "description": "Optional GitHub owner/repo slug."
+      },
+      "limit": {
+        "type": "integer",
+        "default": 30,
+        "description": "Maximum number of PRs to fetch."
+      },
+      "state": {
+        "type": "string",
+        "default": "open",
+        "enum": ["open", "closed", "merged", "all"],
+        "description": "PR state filter."
+      }
+    }
+  },
+  "stages": [
+    {
+      "id": "fetch_prs",
+      "name": "Fetch Pull Requests via Read-Only gh CLI",
+      "kind": "deterministic"
+    },
+    {
+      "id": "summarize_checks",
+      "name": "Summarize Mergeability & CI Check Rollups",
+      "kind": "deterministic"
+    },
+    {
+      "id": "rank_merge_order",
+      "name": "Compute Deterministic Recommended Merge Order",
+      "kind": "deterministic"
+    }
+  ]
+}

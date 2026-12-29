@@ -115,13 +115,6 @@ priv fn smoke_humanizer() -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn smoke_bloodshot() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
-    provide { std.sys.Stdio.Capture } {
-        let code = fractalpus_bloodshot.run_cli_args(["--version"])
-        code == 0u8
-    }
-}
-
 priv fn smoke_podcast() -> bool needs { std.sys.Fs } {
     provide { std.sys.Stdio.Capture } {
         let code = fractalpus_podcast.run_cli_args(["--version"])
@@ -193,7 +186,6 @@ priv fn run_self_test(json: bool) -> u8 needs { AuditedCrypto, std.sys.Clock, st
     if smoke_humanizer() { passed_crates.push("humanizer") }
     if smoke_podcast() { passed_crates.push("podcast") }
     if smoke_intel() { passed_crates.push("intel") }
-    if smoke_bloodshot() { passed_crates.push("bloodshot") }
     if smoke_sys_ffi() { passed_crates.push("sys_ffi") }
     if smoke_cli() { passed_crates.push("cli") }
 
@@ -296,7 +288,6 @@ priv fn run_cli(args: [str]) -> u8 needs { AuditedCrypto, std.sys.Clock, std.sys
         "humanizer" => fractalpus_humanizer.run_cli_args(tail.view_of()),
         "podcast" => fractalpus_podcast.run_cli_args(tail.view_of()),
         "intel" => fractalpus_intel.run_cli_args(tail.view_of()),
-        "bloodshot" => fractalpus_bloodshot.run_cli_args(tail.view_of()),
         "sys-ffi" => run_sys_ffi_cmd(tail.view_of())?,
         _ => write_route_result(route_args(args))?,
     }

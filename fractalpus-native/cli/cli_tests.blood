@@ -25,7 +25,6 @@ priv fn assert_valid_health(out: str) needs {} {
     assert(std.text.contains(out, "\"humanizer\""))
     assert(std.text.contains(out, "\"podcast\""))
     assert(std.text.contains(out, "\"intel\""))
-    assert(std.text.contains(out, "\"bloodshot\""))
     assert(std.text.contains(out, "\"sys_ffi\""))
     assert(std.text.contains(out, "\"cli\""))
     assert(std.text.contains(out, "\"pending_modules\":[]"))
@@ -56,7 +55,6 @@ priv fn assert_valid_capabilities(out: str) needs {} {
     assert(std.text.contains(out, "\"wire-mesh\""))
     assert(std.text.contains(out, "\"humanizer\""))
     assert(std.text.contains(out, "\"podcast\""))
-    assert(std.text.contains(out, "\"bloodshot\""))
     assert(std.text.contains(out, "\"sys-ffi\""))
     assert(std.text.contains(out, "\"kernel\""))
     assert(std.text.contains(out, "\"hooks\""))
@@ -298,7 +296,6 @@ test "stdio capture run_cli self-test json" {
                 assert(std.text.contains(out, "\"humanizer\""))
                 assert(std.text.contains(out, "\"podcast\""))
                 assert(std.text.contains(out, "\"intel\""))
-                assert(std.text.contains(out, "\"bloodshot\""))
                 assert(std.text.contains(out, "\"sys_ffi\""))
                 assert(std.text.contains(out, "\"cli\""))
                 assert(err.is_empty())
@@ -372,25 +369,6 @@ test "stdio capture run_cli humanizer and podcast dispatch" {
                 assert(std.text.contains(out, "\"crate\":\"podcast\""))
                 assert(std.text.contains(out, "\"crate_name\":\"intel\""))
                 assert(std.text.contains(out, "\"PodcastPlanV1\""))
-            } catch {
-                std.sys.IoError { .. } => assert(false)
-                std.Malformed { .. } => assert(false)
-            }
-        }
-    }
-}
-
-test "stdio capture run_cli bloodshot version and parity json" {
-    provide { std.sys.Host, RawSys, AuditedCrypto.Live, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
-        provide { std.sys.Stdio.Capture } {
-            try {
-                let c1 = run_cli(["bloodshot", "--version"])?
-                assert(c1 == 0)
-                let c2 = run_cli(["bloodshot", "parity", "--json"])?
-                assert(c2 == 0)
-                let out = std.sys.Stdio.Capture.stdout_text()?
-                assert(std.text.contains(out, "fractalpus_bloodshot 0.1.0"))
-                assert(std.text.contains(out, "OPT-01"))
             } catch {
                 std.sys.IoError { .. } => assert(false)
                 std.Malformed { .. } => assert(false)

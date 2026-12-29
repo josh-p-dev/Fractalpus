@@ -920,7 +920,14 @@ def run_acceptance(
                 )
 
             mechanistic_results = {
-                "status": "passed" if all(r["status"] in ("passed", "skipped_missing_capability") for r in fault_results) else "failed",
+                "status": (
+                    "passed"
+                    if all(
+                        (r["status"] == "passed") if strict_release_gate else (r["status"] in ("passed", "skipped_missing_capability"))
+                        for r in fault_results
+                    )
+                    else "failed"
+                ),
                 "eight_state_ledger_states": list(EIGHT_CAPABILITY_STATES),
                 "scenarios_count": len(scenarios),
             }
@@ -964,25 +971,40 @@ def run_acceptance(
                 }
             )
 
-        faults_ok = all(r["status"] in ("passed", "skipped_missing_capability") for r in fault_results)
-        live_ok_all = all(r["status"] in ("passed", "skipped") for r in live_results)
-        nat_ok = naturalistic_results.get("status") in ("passed", "skipped", "unverified")
+        def _status_norm(item: dict[str, Any]) -> str:
+            return str(item.get("status", "")).strip().lower()
+
+        _unobserved_tokens = frozenset({"unobserved", "unverified", "not_observed"})
+        all_required_results = fault_results + live_results
+        skipped_count = sum(
+            1 for r in all_required_results if _status_norm(r).startswith("skipped")
+        )
+        unobserved_count = sum(
+            1 for r in all_required_results if _status_norm(r) in _unobserved_tokens
+        )
+
+        faults_ok = all(_status_norm(r) in ("passed", "skipped_missing_capability") for r in fault_results)
+        live_ok_all = all(_status_norm(r) in ("passed", "skipped") for r in live_results)
+        nat_ok = _status_norm(naturalistic_results) in ("passed", "skipped", "unverified")
 
         if strict_release_gate:
-            # Strict release gate: fail if ANY required criterion is skipped, stubbed, or failed.
-            # Unverified naturalistic telemetry blocks only when mode == "naturalistic" because
-            # default --mode both has no autonomous LLM runner wired (bootstrap failures still
-            # fail closed via nat_ok).
-            has_skipped_fault = any(r["status"] == "skipped_missing_capability" for r in fault_results)
-            has_skipped_live = any(r["status"] == "skipped" for r in live_results)
-            has_unverified_nat = (mode == "naturalistic") and (naturalistic_results.get("status") == "unverified")
+            # Strict fail-closed release gate: every required criterion must be "passed"
+            # (zero skipped, zero UNOBSERVED/unverified, zero failed) and the wheel must
+            # import strictly from the isolated venv site-packages.
+            all_strict_passed = bool(all_required_results) and all(
+                _status_norm(r) == "passed" for r in all_required_results
+            )
+            has_unverified_nat = (mode == "naturalistic") and (
+                _status_norm(naturalistic_results) in _unobserved_tokens
+                or _status_norm(naturalistic_results) == "failed"
+            )
             gate_passed = (
-                faults_ok
-                and live_ok_all
+                all_strict_passed
                 and nat_ok
-                and not has_skipped_fault
-                and not has_skipped_live
+                and skipped_count == 0
+                and unobserved_count == 0
                 and not has_unverified_nat
+                and venv_site_packages_only
                 and live
             )
         else:
@@ -1003,17 +1025,13 @@ def run_acceptance(
         )
         pip_cache_isolated = bool(scrubbed_check.get("PIP_CACHE_DIR") == str(temp_root / "pip_cache"))
         plugins_dir_isolated = bool(temp_plugins_dir.resolve().is_relative_to(temp_root.resolve()))
-        skipped_count = sum(
-            1
-            for r in (fault_results + live_results)
-            if str(r.get("status", "")).startswith("skipped")
-        )
 
         report: dict[str, Any] = {
             "wheel_version": wheel_version,
             "mode": mode,
             "gate_passed": gate_passed,
             "skipped_count": skipped_count,
+            "unobserved_count": unobserved_count,
             "venv_site_packages_only": venv_site_packages_only,
             "env_scrubbed": env_scrubbed,
             "pip_cache_isolated": pip_cache_isolated,

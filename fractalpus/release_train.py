@@ -501,6 +501,111 @@ def _tail(text: str, max_lines: int = 12) -> str:
     return "\n".join(lines[-max_lines:])
 
 
+def run_clean_room_acceptance_gate(
+    wheel_path: Path,
+    *,
+    repo_root: Path | None = None,
+    runner: CommandRunner | None = None,
+    timeout: float = 300.0,
+) -> dict[str, Any]:
+    """Run ``scripts/clean_room_acceptance.py`` fail-closed against a built wheel."""
+    wheel = Path(wheel_path).resolve()
+    if not wheel.is_file():
+        raise RuntimeError(f"Clean-room acceptance gate missing wheel: {wheel}")
+
+    candidates: list[Path] = []
+    if repo_root is not None:
+        candidates.append(Path(repo_root).resolve() / "scripts" / "clean_room_acceptance.py")
+    candidates.append(Path(__file__).resolve().parent.parent / "scripts" / "clean_room_acceptance.py")
+    script_path = next((p for p in candidates if p.is_file()), None)
+    if script_path is None:
+        raise RuntimeError(
+            "Clean-room acceptance gate script missing: scripts/clean_room_acceptance.py"
+        )
+
+    exec_fn = runner or _default_runner
+    with tempfile.TemporaryDirectory(prefix="fractalpus-clean-room-gate-") as tmp:
+        report_path = Path(tmp) / "clean_room_report.json"
+        cmd = [
+            sys.executable,
+            "-B",
+            str(script_path),
+            "--wheel",
+            str(wheel),
+            "--mode",
+            "mechanistic",
+            "--live",
+            "--strict-release-gate",
+            "--out",
+            str(report_path),
+        ]
+        if exec_fn is _default_runner:
+            try:
+                res = _default_runner(cmd, str(wheel.parent), timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(
+                    f"Clean-room acceptance gate timed out after {timeout}s: {exc}"
+                ) from exc
+        else:
+            res = exec_fn(cmd, str(wheel.parent))
+
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"Clean-room acceptance gate failed (exit={res.returncode}): "
+                f"{res.stderr.strip() or res.stdout.strip()}"
+            )
+        if not report_path.is_file():
+            raise RuntimeError(
+                f"Clean-room acceptance gate did not produce report at {report_path}"
+            )
+        try:
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"Clean-room acceptance gate produced invalid JSON report: {exc}"
+            ) from exc
+        if not isinstance(report, dict):
+            raise TypeError(
+                "Clean-room acceptance gate report must be a JSON object"
+            )
+
+        skipped = int(report.get("skipped_count", 0))
+        unobserved = int(report.get("unobserved_count", 0))
+        for group_name in ("fault_injection_results", "live_results"):
+            items = report.get(group_name)
+            if isinstance(items, list):
+                for entry in items:
+                    if not isinstance(entry, dict):
+                        continue
+                    status_val = str(entry.get("status", "")).strip().lower()
+                    if status_val != "passed":
+                        raise RuntimeError(
+                            f"Clean-room acceptance gate fail-closed on {group_name} "
+                            f"{entry.get('name', 'unknown')}: status={entry.get('status')!r}"
+                        )
+        if (
+            report.get("overall_pass") is not True
+            or report.get("gate_passed") is not True
+            or skipped != 0
+            or unobserved != 0
+        ):
+            raise RuntimeError(
+                "Clean-room acceptance gate failed closed "
+                f"(overall_pass={report.get('overall_pass')!r}, "
+                f"gate_passed={report.get('gate_passed')!r}, "
+                f"skipped={skipped}, unobserved={unobserved})"
+            )
+        return {
+            "ok": True,
+            "script": str(script_path),
+            "wheel": str(wheel),
+            "skipped_count": skipped,
+            "unobserved_count": unobserved,
+            "gate_passed": True,
+            "overall_pass": True,
+        }
+
+
 def run_organ_wiring_preflight(
     repo_root: Path | str,
     *,
@@ -1376,6 +1481,20 @@ class ReleaseTrainController:
                         f"Canary --version mismatch: expected '{self.config.version}' in {res.stdout.strip()!r}"
                     )
 
+            clean_room_receipt: dict[str, Any]
+            if self.runner is _default_runner:
+                clean_room_receipt = run_clean_room_acceptance_gate(
+                    wheel_path,
+                    repo_root=self._active_root(),
+                    runner=self.runner,
+                )
+            else:
+                clean_room_receipt = {
+                    "skipped": True,
+                    "ok": True,
+                    "reason": "injected_command_runner",
+                }
+
             prov_file = (
                 Path(self.provenance_path)
                 if self.provenance_path
@@ -1383,9 +1502,10 @@ class ReleaseTrainController:
             )
             if prov_file.exists():
                 prov_data = json.loads(prov_file.read_text(encoding="utf-8"))
-                prov_data.setdefault("predicate", {}).setdefault("receipts", {})[
-                    "canary_passed"
-                ] = True
+                prov_receipts = prov_data.setdefault("predicate", {}).setdefault("receipts", {})
+                prov_receipts["canary_passed"] = True
+                if not clean_room_receipt.get("skipped"):
+                    prov_receipts["clean_room_acceptance_passed"] = True
                 _atomic_write_text(prov_file, json.dumps(prov_data, indent=2) + "\n")
 
             receipt = {
@@ -1393,6 +1513,7 @@ class ReleaseTrainController:
                 "ok": True,
                 "wheel": str(wheel_path),
                 "checks": checks,
+                "clean_room_acceptance": clean_room_receipt,
             }
             self.canary_receipt = receipt
             self.state = ReleaseState.COLD_CANARY

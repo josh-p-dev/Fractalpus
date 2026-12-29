@@ -838,3 +838,205 @@ pub fn run_do_kernel_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, 
     let _ok = write_json_line("{\"ok\":false,\"error\":\"unknown do-kernel subcommand\"}")
     2
 }
+
+priv fn dk_format_route_decision(
+    ok: bool,
+    route: str,
+    allow_fast_path: bool,
+    allowed: bool,
+    code: str,
+    reason: str,
+    airlock: AirlockDecision,
+    stack: StackDecision,
+    kernel_ns: u64,
+    kernel_us: u64,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_str("{\"ok\":")
+    out.push_str(if ok { "true" } else { "false" })
+    push_json_str_field(mut out, false, "route", route)
+    out.push_str(",\"allow_fast_path\":")
+    out.push_str(if allow_fast_path { "true" } else { "false" })
+    out.push_str(",\"allowed\":")
+    out.push_str(if allowed { "true" } else { "false" })
+    push_json_str_field(mut out, false, "code", code)
+    push_json_str_field(mut out, false, "reason", reason)
+    out.push_str(",\"airlock_allowed\":")
+    out.push_str(if airlock.allowed { "true" } else { "false" })
+    push_json_str_field(mut out, false, "airlock_code", airlock.code)
+    out.push_str(",\"violations\":[")
+    let n = airlock.violations.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if i > 0 {
+            out.push_byte(44)
+        }
+        std.json.push_str(mut out, airlock.violations[i])
+        continue(i + 1)
+    }
+    out.push_str("],\"stack_allowed\":")
+    out.push_str(if stack.allowed { "true" } else { "false" })
+    push_json_str_field(mut out, false, "stack_code", stack.code)
+    out.push_str(",\"depth\":")
+    out.push_u64(stack.depth)
+    push_json_str_field(mut out, false, "next_stack", stack.next_stack)
+    out.push_str(",\"kernel_ns\":")
+    out.push_u64(kernel_ns)
+    out.push_str(",\"kernel_us\":")
+    out.push_u64(kernel_us)
+    push_json_str_field(mut out, false, "engine", "blood_native")
+    out.push_byte(125)
+    out.to_str() ?? "{\"ok\":false,\"route\":\"deny\",\"allow_fast_path\":false,\"allowed\":false,\"code\":\"FORMAT_ERROR\",\"reason\":\"\",\"airlock_allowed\":false,\"airlock_code\":\"FORMAT_ERROR\",\"violations\":[],\"stack_allowed\":false,\"stack_code\":\"FORMAT_ERROR\",\"depth\":0,\"next_stack\":\"\",\"kernel_ns\":0,\"kernel_us\":0,\"engine\":\"blood_native\"}"
+}
+
+/// Public CLI handler for `do-route`, executing leaf classification, optional
+/// stack check, and airlock scan in a single native Blood S0 process hop.
+pub fn run_do_route_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let raw = match dk_read_input_payload(args) {
+        .Ok(s) => s,
+        .Err(msg) => {
+            let _ok = write_json_line("{\"ok\":false,\"error\":\"$msg\"}")
+            return 2
+        }
+    }
+
+    let t0 = std.sys.Clock.now()
+    let root = parse_json_object_secure(raw) catch {
+        std.json.Bad { .. } => {
+            let t1 = std.sys.Clock.now()
+            let kernel_ns = if t1 >= t0 { t1 - t0 } else { 0 }
+            let air = AirlockDecision { allowed: false, code: "INVALID_JSON", violations: [] }
+            let stk = StackDecision { allowed: false, code: "INVALID_JSON", depth: 0, next_stack: "" }
+            let _ok = write_json_line(dk_format_route_decision(
+                false,
+                "deny",
+                false,
+                false,
+                "INVALID_JSON",
+                "failed to parse do-route input JSON",
+                air,
+                stk,
+                kernel_ns,
+                kernel_ns / 1000,
+            ))
+            return 1
+        }
+        std.sys.IoError { .. } => {
+            let t1 = std.sys.Clock.now()
+            let kernel_ns = if t1 >= t0 { t1 - t0 } else { 0 }
+            let air = AirlockDecision { allowed: false, code: "RANDOM_ERROR", violations: [] }
+            let stk = StackDecision { allowed: false, code: "RANDOM_ERROR", depth: 0, next_stack: "" }
+            let _ok = write_json_line(dk_format_route_decision(
+                false,
+                "deny",
+                false,
+                false,
+                "RANDOM_ERROR",
+                "failed to initialize SecureMap entropy",
+                air,
+                stk,
+                kernel_ns,
+                kernel_ns / 1000,
+            ))
+            return 1
+        }
+    }
+
+    let cmd = map_get_str(root, "command")
+    if cmd.is_empty() { cmd = map_get_str(root, "cmd") }
+    let tool = map_get_str(root, "tool")
+    if tool.is_empty() { tool = map_get_str(root, "tool_name") }
+    let args_s = dk_extract_leaf_args_str(root)
+
+    let leaf = if !cmd.is_empty() && !args_s.is_empty() {
+        dk_classify_leaf_cmd("$cmd $args_s", tool)
+    } else if cmd.is_empty() && !args_s.is_empty() {
+        if tool == "read_file" {
+            if dk_has_shell_injection(args_s) is .Some(pat) {
+                LeafDecision {
+                    allow_fast_path: false,
+                    code: "SHELL_INJECTION",
+                    reason: "shell chaining or injection token rejected in args: $pat",
+                }
+            } else {
+                LeafDecision { allow_fast_path: true, code: "OK", reason: "" }
+            }
+        } else {
+            dk_classify_leaf_cmd(args_s, tool)
+        }
+    } else {
+        dk_classify_leaf_cmd(cmd, tool)
+    }
+
+    let verb = map_get_str(root, "verb_id")
+    if verb.is_empty() { verb = map_get_str(root, "verb") }
+    let stack = if !verb.trim().is_empty() {
+        let sha = map_get_str(root, "sha256")
+        let args_digest = map_get_str(root, "args_digest")
+        let frames: Vec<str> = if root.get_view_str("stack") is .Some(sv) {
+            dk_parse_stack_from_value(sv)
+        } else if root.get_view_str("do_stack") is .Some(sv2) {
+            dk_parse_stack_from_value(sv2)
+        } else {
+            let env_stack = std.sys.Env.var("FRACTALPUS_DO_STACK") ?? ""
+            dk_parse_stack_str(env_stack)
+        }
+        dk_check_stack_frames(frames, verb, sha, args_digest)
+    } else {
+        StackDecision {
+            allowed: true,
+            code: "SKIPPED",
+            depth: 0,
+            next_stack: "",
+        }
+    }
+
+    let airlock_input = map_get_str(root, "payload")
+    if airlock_input.is_empty() { airlock_input = map_get_str(root, "text") }
+    if airlock_input.is_empty() { airlock_input = map_get_str(root, "content") }
+    if airlock_input.is_empty() { airlock_input = cmd }
+    let airlock = dk_scan_airlock_text(airlock_input)
+
+    let route = if !airlock.allowed || !stack.allowed || leaf.code == "SHELL_INJECTION" {
+        "deny"
+    } else if leaf.allow_fast_path {
+        "fast_leaf"
+    } else {
+        "full_do"
+    }
+    let allowed = route != "deny"
+    let top_code = if !airlock.allowed {
+        airlock.code
+    } else if !stack.allowed {
+        stack.code
+    } else if leaf.code == "SHELL_INJECTION" {
+        leaf.code
+    } else if leaf.allow_fast_path {
+        "OK"
+    } else {
+        leaf.code
+    }
+    let top_reason = if !airlock.allowed {
+        "airlock policy denied payload"
+    } else if !stack.allowed {
+        "recursive do stack guard denied invocation"
+    } else {
+        leaf.reason
+    }
+
+    let t1 = std.sys.Clock.now()
+    let kernel_ns = if t1 >= t0 { t1 - t0 } else { 0 }
+    let _ok = write_json_line(dk_format_route_decision(
+        true,
+        route,
+        leaf.allow_fast_path,
+        allowed,
+        top_code,
+        top_reason,
+        airlock,
+        stack,
+        kernel_ns,
+        kernel_ns / 1000,
+    ))
+    if allowed { 0 } else { 1 }
+}

@@ -567,19 +567,153 @@ class TestFrontierBeliefSwarmCLI:
         assert data["ok"] is True
         assert data["all_passed"] is True
         invariants = data["invariants"]
-        assert len(invariants) >= 1
+        assert len(invariants) == 3
 
-        required_fields = {"name", "passed", "observed", "threshold", "seed", "evidence_hash"}
+        required_fields = {"name", "status", "passed", "observed", "threshold", "seed", "evidence_hash"}
         by_name: dict[str, dict[str, Any]] = {}
         for inv in invariants:
             assert required_fields.issubset(inv.keys())
+            assert inv["status"] == "passed", f"Invariant {inv['name']} was not passed: {inv}"
+            assert inv["passed"] is True
+            assert isinstance(inv["observed"], dict)
+            ev_hash = inv["evidence_hash"]
+            assert isinstance(ev_hash, str) and len(ev_hash) == 64
+            int(ev_hash, 16)
             by_name[inv["name"]] = inv
 
-        assert "closed_airlock_noninterference" in by_name
+        expected_names = {
+            "closed_airlock_noninterference",
+            "exact_tree_subgraph_convergence",
+            "swarm_thermodynamics_stationary_balance",
+        }
+        assert expected_names <= set(by_name)
+
         nonint = by_name["closed_airlock_noninterference"]
-        assert nonint["passed"] is True
         assert nonint["observed"]["observed_delta"] == 0
+
+        tree = by_name["exact_tree_subgraph_convergence"]
+        assert tree["observed"]["tree_converged"] is True
+        assert tree["observed"]["max_abs_err"] < 1e-4
+        assert tree["observed"]["extreme_nan_count"] == 0
+        assert tree["observed"]["oscillatory_converged"] is False
+        assert tree["observed"]["oscillatory_fallback"] == "conservative_prior"
+
+        thermo = by_name["swarm_thermodynamics_stationary_balance"]
+        assert thermo["observed"]["helmholtz_residual"] < 1e-9
+        assert thermo["observed"]["min_prob"] >= thermo["observed"]["floor_bound"] - 1e-12
+        assert thermo["observed"]["temp_after_collapse"] > thermo["observed"]["temp_before"]
+        assert thermo["observed"]["temp_after_repel_spike"] > thermo["observed"]["temp_after_collapse"]
+        assert thermo["observed"]["monotonic_heat"] is True
 
     def test_verify_negative_seed_exits_2(self) -> None:
         proc = _run_cli("verify", "--json", "--fail-on-violation", "--seed", "-1")
         assert proc.returncode == 2, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+
+    def test_infer_cli_roundtrip(self) -> None:
+        graph_payload = {
+            "variables": [
+                {"var_id": "r", "cardinality": 2, "prior_log_potentials": [-0.7, -0.3]},
+                {"var_id": "a", "cardinality": 2},
+            ],
+            "factors": [
+                {
+                    "factor_id": "f_ra",
+                    "scope": ["r", "a"],
+                    "log_potentials": [0.8, -0.2, -0.3, 1.1],
+                    "kind": "table",
+                }
+            ],
+        }
+        proc = _run_cli(
+            "infer",
+            "--graph-json",
+            json.dumps(graph_payload),
+            "--mode",
+            "sum_product",
+            "--damping",
+            "0.5",
+            "--max-iter",
+            "50",
+            "--json",
+        )
+        assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+        data = json.loads(proc.stdout)
+        assert data["ok"] is True
+        res = data["result"]
+        assert res["schema_version"] == "BeliefInferenceReceiptV1"
+        assert res["converged"] is True
+        assert {"r", "a"} <= set(res["marginals"])
+        for probs in res["marginals"].values():
+            assert math.isclose(sum(probs), 1.0, abs_tol=1e-6)
+
+    def test_thermo_route_and_tick_cli_roundtrip(self) -> None:
+        arms_payload = [
+            {
+                "arm_id": "arm_a",
+                "scope": "scope/a",
+                "pheromone_strength": 3.0,
+                "energy_cost": 0.5,
+            },
+            {
+                "arm_id": "arm_b",
+                "scope": "scope/b",
+                "pheromone_strength": 0.5,
+                "energy_cost": 1.0,
+            },
+        ]
+        route_proc = _run_cli(
+            "thermo-route",
+            "--arms-json",
+            json.dumps(arms_payload),
+            "--temperature",
+            "1.0",
+            "--exploration-floor",
+            "0.05",
+            "--seed",
+            "42",
+            "--json",
+        )
+        assert route_proc.returncode == 0, f"stderr={route_proc.stderr}\nstdout={route_proc.stdout}"
+        route_data = json.loads(route_proc.stdout)
+        assert route_data["ok"] is True
+        route_res = route_data["result"]
+        assert route_res["schema_version"] == "ThermoRouteReceiptV1"
+        assert route_res["selected_arm"] in ("arm_a", "arm_b")
+        assert math.isclose(sum(route_res["probabilities"].values()), 1.0, abs_tol=1e-9)
+
+        tick_proc = _run_cli(
+            "thermo-tick",
+            "--arms-json",
+            json.dumps(arms_payload),
+            "--temperature",
+            "1.0",
+            "--repel-spike",
+            "1.5",
+            "--json",
+        )
+        assert tick_proc.returncode == 0, f"stderr={tick_proc.stderr}\nstdout={tick_proc.stdout}"
+        tick_data = json.loads(tick_proc.stdout)
+        assert tick_data["ok"] is True
+        tick_res = tick_data["result"]
+        assert tick_res["schema_version"] == "ThermoTickReceiptV1"
+        assert tick_res["new_temperature"] > tick_res["previous_temperature"]
+        assert tick_res["action"] == "heat"
+
+    def test_bridge_reopen_cli_roundtrip(self) -> None:
+        priors_payload = {"belief_old": 0.8, "belief_new": 0.7}
+        proc = _run_cli(
+            "bridge-reopen",
+            "--priors-json",
+            json.dumps(priors_payload),
+            "--contradicted",
+            "--threshold",
+            "0.6",
+            "--json",
+        )
+        assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+        data = json.loads(proc.stdout)
+        assert data["ok"] is True
+        res = data["result"]
+        assert res["schema_version"] == "BayesianReopenBridgeReceiptV1"
+        assert res["inference_receipt"]["schema_version"] == "BeliefInferenceReceiptV1"
+        assert sorted(res["contradicted_beliefs"]) == ["belief_new", "belief_old"]

@@ -18,8 +18,11 @@ import hashlib
 import importlib
 import importlib.util
 import json
+import math
 from pathlib import Path
+import random
 import sys
+import tempfile
 from typing import Any
 
 from fractalpus.commands import CommandSpec
@@ -184,6 +187,32 @@ def _unavailable_response(
     return 1
 
 
+def _parse_candidate_arms(mod: Any, arms_data: Any) -> list[Any]:
+    raw_arms = arms_data["arms"] if isinstance(arms_data, dict) and "arms" in arms_data else arms_data
+    if not isinstance(raw_arms, list):
+        raise ValueError("arms must be a JSON array of arm objects.")
+    candidates: list[Any] = []
+    for idx, item in enumerate(raw_arms):
+        if not isinstance(item, dict):
+            raise ValueError(f"arm at index {idx} must be a JSON object.")
+        arm_id = str(item.get("arm_id", f"arm_{idx}"))
+        scope = str(item.get("scope", arm_id))
+        candidates.append(
+            mod.CandidateArm(
+                arm_id=arm_id,
+                scope=scope,
+                pheromone_strength=float(item.get("pheromone_strength", 0.0)),
+                energy_cost=float(item.get("energy_cost", 0.0)),
+                repel_strength=float(item.get("repel_strength", 0.0)),
+                safe=bool(item.get("safe", True)),
+                metadata=dict(item.get("metadata", {}))
+                if isinstance(item.get("metadata"), dict)
+                else {},
+            )
+        )
+    return candidates
+
+
 def _handle_infer(args: argparse.Namespace, *, as_json: bool) -> int:
     mod = _lazy_import_module(_MOD_BELIEF_DAG)
     if mod is None:
@@ -203,27 +232,22 @@ def _handle_infer(args: argparse.Namespace, *, as_json: bool) -> int:
             raise ValueError(f"Unsupported inference mode: {mode!r}")
         if max_iter < 1:
             raise ValueError("max_iter must be >= 1")
-        if not (0.0 <= damping <= 1.0):
-            raise ValueError("damping must be in [0.0, 1.0]")
+        if not (0.0 <= damping < 1.0):
+            raise ValueError("damping must be in [0.0, 1.0)")
 
-        result: Any
-        if hasattr(mod, "infer_from_dict") and isinstance(graph_data, dict):
-            result = mod.infer_from_dict(graph_data, mode=mode, damping=damping, max_iter=max_iter)
-        elif hasattr(mod, "run_belief_propagation") and isinstance(graph_data, dict):
-            result = mod.run_belief_propagation(
-                graph_data, mode=mode, damping=damping, max_iter=max_iter
-            )
-        elif hasattr(mod, "infer") and isinstance(graph_data, dict):
-            result = mod.infer(graph_data, mode=mode, damping=damping, max_iter=max_iter)
+        if graph_data is None:
+            graph = mod.FactorGraph()
+        elif isinstance(graph_data, dict):
+            graph = mod.FactorGraph.from_dict(graph_data)
         else:
-            result = {
-                "module_loaded": True,
-                "mode": mode,
-                "damping": damping,
-                "max_iter": max_iter,
-                "graph_provided": graph_data is not None,
-            }
+            raise ValueError("graph must be a JSON object matching FactorGraph schema.")
 
+        result = mod.run_loopy_bp(
+            graph,
+            mode=mode,
+            damping=damping,
+            max_iter=max_iter,
+        )
         result_dict = result.to_dict() if hasattr(result, "to_dict") else result
         payload: dict[str, Any] = {
             "ok": True,
@@ -291,28 +315,15 @@ def _handle_thermo_route(args: argparse.Namespace, *, as_json: bool) -> int:
         if seed < 0:
             raise ValueError("seed must be >= 0")
 
-        if hasattr(mod, "route_arms"):
-            result = mod.route_arms(
-                arms_data,
-                temperature=temperature,
-                exploration_floor=exploration_floor,
-                seed=seed,
-            )
-        elif hasattr(mod, "boltzmann_route"):
-            result = mod.boltzmann_route(
-                arms_data,
-                temperature=temperature,
-                exploration_floor=exploration_floor,
-                seed=seed,
-            )
-        else:
-            result = {
-                "module_loaded": True,
-                "arms_count": len(arms_data) if isinstance(arms_data, (list, dict)) else 0,
-                "temperature": temperature,
-                "exploration_floor": exploration_floor,
-                "seed": seed,
-            }
+        candidates = _parse_candidate_arms(mod, arms_data)
+        state = mod.ThermoState(
+            temperature=temperature,
+            t_min=min(0.1, temperature),
+            t_max=max(10.0, temperature),
+            exploration_floor=exploration_floor,
+        )
+        controller = mod.SwarmThermodynamicsController(state=state)
+        result = controller.route(candidates, seed=seed)
 
         result_dict = result.to_dict() if hasattr(result, "to_dict") else result
         payload: dict[str, Any] = {
@@ -377,28 +388,18 @@ def _handle_thermo_tick(args: argparse.Namespace, *, as_json: bool) -> int:
         if temperature <= 0.0:
             raise ValueError("temperature must be > 0")
 
-        if hasattr(mod, "thermo_tick"):
-            result = mod.thermo_tick(
-                arms_data,
-                temperature=temperature,
-                repel_spike=repel_spike,
-                verified_win=verified_win,
-            )
-        elif hasattr(mod, "tick"):
-            result = mod.tick(
-                arms_data,
-                temperature=temperature,
-                repel_spike=repel_spike,
-                verified_win=verified_win,
-            )
-        else:
-            result = {
-                "module_loaded": True,
-                "arms_count": len(arms_data) if isinstance(arms_data, (list, dict)) else 0,
-                "temperature": temperature,
-                "repel_spike": repel_spike,
-                "verified_win": verified_win,
-            }
+        candidates = _parse_candidate_arms(mod, arms_data)
+        state = mod.ThermoState(
+            temperature=temperature,
+            t_min=min(0.1, temperature),
+            t_max=max(10.0, temperature),
+        )
+        controller = mod.SwarmThermodynamicsController(state=state)
+        result = controller.tick(
+            candidates,
+            repel_spike=repel_spike,
+            verified_win=verified_win,
+        )
 
         result_dict = result.to_dict() if hasattr(result, "to_dict") else result
         payload: dict[str, Any] = {
@@ -606,30 +607,34 @@ def _handle_bridge_reopen(args: argparse.Namespace, *, as_json: bool) -> int:
             label="priors",
             default={},
         )
+        if not isinstance(priors_data, dict):
+            raise ValueError("priors must be a JSON object.")
         contradicted = bool(getattr(args, "contradicted", False))
         threshold = float(getattr(args, "threshold", 0.5))
         if not (0.0 <= threshold <= 1.0):
             raise ValueError("threshold must be in [0.0, 1.0]")
 
-        if hasattr(mod, "evaluate_reopen"):
-            result = mod.evaluate_reopen(
-                priors_data,
-                contradicted=contradicted,
-                threshold=threshold,
-            )
-        elif hasattr(mod, "bridge_reopen"):
-            result = mod.bridge_reopen(
-                priors_data,
-                contradicted=contradicted,
-                threshold=threshold,
-            )
+        if "belief_priors" in priors_data and isinstance(priors_data["belief_priors"], dict):
+            belief_priors = {str(k): float(v) for k, v in priors_data["belief_priors"].items()}
+            raw_contra = priors_data.get("contradicted_beliefs", [])
+            if not isinstance(raw_contra, list):
+                raise ValueError("contradicted_beliefs must be a JSON array.")
+            contradicted_beliefs = [str(item) for item in raw_contra]
+            if contradicted and not contradicted_beliefs and belief_priors:
+                contradicted_beliefs = sorted(belief_priors.keys())
         else:
-            result = {
-                "module_loaded": True,
-                "contradicted": contradicted,
-                "threshold": threshold,
-                "priors_keys": sorted(priors_data.keys()) if isinstance(priors_data, dict) else [],
-            }
+            belief_priors = {str(k): float(v) for k, v in priors_data.items()}
+            contradicted_beliefs = sorted(belief_priors.keys()) if contradicted else []
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sup_graph = mod.SupersessionGraph(Path(tmpdir) / "supersession.jsonl")
+            bridge = mod.BayesianReopenBridge(sup_graph, radar_registry=None)
+            result = bridge.evaluate_and_bridge(
+                belief_priors=belief_priors,
+                contradicted_beliefs=contradicted_beliefs,
+                posterior_reopen_threshold=threshold,
+                record_to_radar=False,
+            )
 
         result_dict = result.to_dict() if hasattr(result, "to_dict") else result
         payload: dict[str, Any] = {
@@ -840,54 +845,149 @@ def _verify_exact_tree_subgraph_convergence(*, seed: int) -> dict[str, Any]:
             ),
         }
 
-    if hasattr(mod, "verify_tree_convergence"):
-        try:
-            check = mod.verify_tree_convergence(seed=seed)
-            passed = bool(check.get("passed", False)) if isinstance(check, dict) else bool(check)
-            observed = check
-            return {
-                "name": "exact_tree_subgraph_convergence",
-                "available": True,
-                "status": "passed" if passed else "violated",
-                "passed": passed,
-                "observed": observed,
-                "threshold": "<1e-4",
-                "seed": seed,
-                "evidence_hash": _sha256_hex(
-                    {"name": "exact_tree_subgraph_convergence", "observed": observed, "seed": seed}
-                ),
-            }
-        except Exception as exc:
-            observed = f"error:{type(exc).__name__}:{exc}"
-            return {
-                "name": "exact_tree_subgraph_convergence",
-                "available": True,
-                "status": "violated",
-                "passed": False,
-                "observed": observed,
-                "threshold": "<1e-4",
-                "seed": seed,
-                "evidence_hash": _sha256_hex(
-                    {"name": "exact_tree_subgraph_convergence", "observed": observed, "seed": seed}
-                ),
-            }
+    try:
+        rng = random.Random(seed)
 
-    observed = "module_installed_no_builtin_verifier"
-    return {
-        "name": "exact_tree_subgraph_convergence",
-        "available": True,
-        "status": "skipped_no_verifier",
-        "passed": True,
-        "observed": observed,
-        "threshold": "<1e-4",
-        "seed": seed,
-        "evidence_hash": _sha256_hex(
-            {"name": "exact_tree_subgraph_convergence", "observed": observed, "seed": seed}
-        ),
-    }
+        # Check A: Exact tree agreement (< 1e-4) on r -> a, r -> b, a -> c
+        tree_graph = mod.FactorGraph()
+        p_r = 0.35 + 0.30 * rng.random()
+        tree_graph.add_variable("r", 2, prior=[1.0 - p_r, p_r])
+        tree_graph.add_variable("a", 2)
+        tree_graph.add_variable("b", 2)
+        tree_graph.add_variable("c", 2)
+        tree_graph.add_noisy_or_factor(
+            "f_r_a",
+            "a",
+            ["r"],
+            parent_weights=[0.65 + 0.25 * rng.random()],
+            leak=0.05,
+        )
+        tree_graph.add_noisy_or_factor(
+            "f_r_b",
+            "b",
+            ["r"],
+            parent_weights=[0.55 + 0.30 * rng.random()],
+            leak=0.08,
+        )
+        w_ac = 0.8 + 0.8 * rng.random()
+        tree_graph.add_table_factor("f_a_c", ("a", "c"), (w_ac, -0.4, -0.5, w_ac + 0.3))
+        tree_graph.add_verification_evidence_factor(
+            "f_ver_c",
+            "c",
+            verified_score=0.70 + 0.25 * rng.random(),
+            strength=2.0,
+        )
+
+        exact = mod.exact_marginals(tree_graph)
+        bp = mod.run_loopy_bp(
+            tree_graph,
+            mode="sum_product",
+            damping=0.5,
+            max_iter=50,
+            tol=1e-6,
+        )
+        max_abs_err = max(
+            abs(bp.marginals[var_id][state_idx] - exact[var_id][state_idx])
+            for var_id in exact
+            for state_idx in range(len(exact[var_id]))
+        )
+        check_a = bool(bp.converged) and math.isfinite(max_abs_err) and (max_abs_err < 1e-4)
+
+        # Check B: Extreme log-potential NaN freedom (+500.0, -500.0, -inf)
+        extreme_graph = mod.FactorGraph()
+        extreme_graph.add_variable("e0", 2)
+        extreme_graph.add_variable("e1", 2)
+        extreme_graph.add_table_factor(
+            "f_extreme",
+            ("e0", "e1"),
+            (500.0, -500.0, -math.inf, 0.0),
+        )
+        extreme_bp = mod.run_loopy_bp(
+            extreme_graph,
+            mode="sum_product",
+            damping=0.5,
+            max_iter=50,
+            tol=1e-6,
+        )
+        extreme_nan_count = sum(
+            1
+            for probs in extreme_bp.marginals.values()
+            for p in probs
+            if math.isnan(p)
+        ) + (1 if math.isnan(extreme_bp.bethe_free_energy) else 0)
+        extreme_marginals_valid = bool(extreme_bp.marginals) and all(
+            all(math.isfinite(p) for p in probs) and abs(sum(probs) - 1.0) <= 1e-6
+            for probs in extreme_bp.marginals.values()
+        )
+        check_b = (extreme_nan_count == 0) and extreme_marginals_valid
+
+        # Check C: Oscillatory frustrated 3-cycle honest non-convergence fallback
+        osc_graph = mod.FactorGraph()
+        osc_graph.add_variable("x0", 2, prior=[0.7, 0.3])
+        osc_graph.add_variable("x1", 2)
+        osc_graph.add_variable("x2", 2)
+        osc_graph.add_table_factor("f_x0_x1", ("x0", "x1"), (0.0, 6.0, 6.0, 0.0))
+        osc_graph.add_table_factor("f_x1_x2", ("x1", "x2"), (0.0, 6.0, 6.0, 0.0))
+        osc_graph.add_table_factor("f_x2_x0", ("x2", "x0"), (0.0, 6.0, 6.0, 0.0))
+        osc_bp = mod.run_loopy_bp(
+            osc_graph,
+            mode="sum_product",
+            damping=0.95,
+            max_iter=10,
+            tol=1e-6,
+        )
+        osc_nan_count = sum(
+            1
+            for probs in osc_bp.marginals.values()
+            for p in probs
+            if math.isnan(p)
+        ) + (1 if math.isnan(osc_bp.bethe_free_energy) else 0)
+        check_c = (
+            (osc_bp.converged is False)
+            and (osc_bp.fallback_used == "conservative_prior")
+            and (osc_nan_count == 0)
+        )
+
+        passed = check_a and check_b and check_c
+        observed: dict[str, Any] = {
+            "max_abs_err": max_abs_err,
+            "tree_converged": bool(bp.converged),
+            "extreme_nan_count": extreme_nan_count,
+            "extreme_marginals_valid": extreme_marginals_valid,
+            "oscillatory_converged": bool(osc_bp.converged),
+            "oscillatory_fallback": osc_bp.fallback_used,
+            "oscillatory_nan_count": osc_nan_count,
+        }
+        return {
+            "name": "exact_tree_subgraph_convergence",
+            "available": True,
+            "status": "passed" if passed else "violated",
+            "passed": passed,
+            "observed": observed,
+            "threshold": "<1e-4",
+            "seed": seed,
+            "evidence_hash": _sha256_hex(
+                {"name": "exact_tree_subgraph_convergence", "observed": observed, "seed": seed}
+            ),
+        }
+    except Exception as exc:
+        observed_err = f"error:{type(exc).__name__}:{exc}"
+        return {
+            "name": "exact_tree_subgraph_convergence",
+            "available": True,
+            "status": "violated",
+            "passed": False,
+            "observed": observed_err,
+            "threshold": "<1e-4",
+            "seed": seed,
+            "evidence_hash": _sha256_hex(
+                {"name": "exact_tree_subgraph_convergence", "observed": observed_err, "seed": seed}
+            ),
+        }
 
 
 def _verify_swarm_thermodynamics_stationary_balance(*, seed: int) -> dict[str, Any]:
+    threshold = "pi_i>=eps/|A|,|F-(E-TH)|<1e-9,T_heat>T_0"
     spec_info = _check_organ_spec(_MOD_SWARM_THERMO)
     if not spec_info["available"]:
         observed = "module_not_installed"
@@ -897,7 +997,7 @@ def _verify_swarm_thermodynamics_stationary_balance(*, seed: int) -> dict[str, A
             "status": "skipped_not_installed",
             "passed": True,
             "observed": observed,
-            "threshold": "pi_i>=eps/|A|",
+            "threshold": threshold,
             "seed": seed,
             "evidence_hash": _sha256_hex(
                 {
@@ -918,7 +1018,7 @@ def _verify_swarm_thermodynamics_stationary_balance(*, seed: int) -> dict[str, A
             "status": "skipped_not_installed",
             "passed": True,
             "observed": observed,
-            "threshold": "pi_i>=eps/|A|",
+            "threshold": threshold,
             "seed": seed,
             "evidence_hash": _sha256_hex(
                 {
@@ -930,51 +1030,157 @@ def _verify_swarm_thermodynamics_stationary_balance(*, seed: int) -> dict[str, A
             ),
         }
 
-    if hasattr(mod, "verify_stationary_balance"):
-        try:
-            check = mod.verify_stationary_balance(seed=seed)
-            passed = bool(check.get("passed", False)) if isinstance(check, dict) else bool(check)
-            observed = check
-            return {
-                "name": "swarm_thermodynamics_stationary_balance",
-                "available": True,
-                "status": "passed" if passed else "violated",
-                "passed": passed,
-                "observed": observed,
-                "threshold": "pi_i>=eps/|A|",
-                "seed": seed,
-                "evidence_hash": _sha256_hex(
-                    {"name": "swarm_thermodynamics_stationary_balance", "observed": observed, "seed": seed}
-                ),
-            }
-        except Exception as exc:
-            observed = f"error:{type(exc).__name__}:{exc}"
-            return {
-                "name": "swarm_thermodynamics_stationary_balance",
-                "available": True,
-                "status": "violated",
-                "passed": False,
-                "observed": observed,
-                "threshold": "pi_i>=eps/|A|",
-                "seed": seed,
-                "evidence_hash": _sha256_hex(
-                    {"name": "swarm_thermodynamics_stationary_balance", "observed": observed, "seed": seed}
-                ),
-            }
+    try:
+        eps = 0.05
+        arms = [
+            mod.CandidateArm(
+                arm_id="arm_winner",
+                scope="scope/winner",
+                pheromone_strength=3.0,
+                energy_cost=0.4,
+            ),
+            mod.CandidateArm(
+                arm_id="arm_mid",
+                scope="scope/mid",
+                pheromone_strength=1.5,
+                energy_cost=0.6,
+            ),
+            mod.CandidateArm(
+                arm_id="arm_alt",
+                scope="scope/alt",
+                pheromone_strength=0.8,
+                energy_cost=0.8,
+            ),
+            mod.CandidateArm(
+                arm_id="arm_heavy",
+                scope="scope/heavy",
+                pheromone_strength=0.2,
+                energy_cost=2.5,
+            ),
+        ]
+        collapsed_arms = [
+            mod.CandidateArm(
+                arm_id="arm_dom",
+                scope="scope/dom",
+                pheromone_strength=50.0,
+                energy_cost=0.1,
+            ),
+            mod.CandidateArm(
+                arm_id="arm_weak_1",
+                scope="scope/weak_1",
+                pheromone_strength=0.0,
+                energy_cost=1.0,
+            ),
+            mod.CandidateArm(
+                arm_id="arm_weak_2",
+                scope="scope/weak_2",
+                pheromone_strength=0.0,
+                energy_cost=1.0,
+            ),
+            mod.CandidateArm(
+                arm_id="arm_weak_3",
+                scope="scope/weak_3",
+                pheromone_strength=0.0,
+                energy_cost=1.0,
+            ),
+        ]
 
-    observed = "module_installed_no_builtin_verifier"
-    return {
-        "name": "swarm_thermodynamics_stationary_balance",
-        "available": True,
-        "status": "skipped_no_verifier",
-        "passed": True,
-        "observed": observed,
-        "threshold": "pi_i>=eps/|A|",
-        "seed": seed,
-        "evidence_hash": _sha256_hex(
-            {"name": "swarm_thermodynamics_stationary_balance", "observed": observed, "seed": seed}
-        ),
-    }
+        # Check A: Helmholtz free energy identity & probability normalization
+        controller = mod.SwarmThermodynamicsController(
+            state=mod.ThermoState(
+                temperature=1.0,
+                exploration_floor=eps,
+                h_target=0.9,
+                deadband=0.02,
+            )
+        )
+        route = controller.route(arms, seed=seed)
+        helmholtz_residual = abs(
+            route.helmholtz_free_energy
+            - (route.expected_energy - route.temperature * route.shannon_entropy)
+        )
+        prob_sum_residual = abs(sum(route.probabilities.values()) - 1.0)
+        check_a = (helmholtz_residual < 1e-9) and (prob_sum_residual < 1e-9)
+
+        # Check B: Exploration floor preservation at low T=0.1 under huge score gap
+        low_t_controller = mod.SwarmThermodynamicsController(
+            state=mod.ThermoState(
+                temperature=0.1,
+                exploration_floor=eps,
+                h_target=0.9,
+                deadband=0.02,
+            )
+        )
+        low_t_route = low_t_controller.route(collapsed_arms, seed=seed)
+        min_prob = min(low_t_route.probabilities.values())
+        floor_bound = eps / len(collapsed_arms)
+        check_b = min_prob >= (floor_bound - 1e-12)
+
+        # Check C: Monotonic heating under entropy collapse & repel spike + evaporation monotonicity
+        temp_before = controller.state.temperature
+        evap_cool = controller.evaporation_rate(temp_before)
+        tick_collapse = controller.tick(collapsed_arms, repel_spike=0.0)
+        temp_after_collapse = tick_collapse.new_temperature
+
+        temp_before_spike = controller.state.temperature
+        tick_spike = controller.tick(arms, repel_spike=2.0)
+        temp_after_repel_spike = tick_spike.new_temperature
+        evap_hot = controller.evaporation_rate(temp_after_repel_spike)
+
+        monotonic_heat = (
+            (temp_after_collapse > temp_before)
+            and (temp_after_repel_spike > temp_before_spike)
+            and (evap_hot > evap_cool)
+        )
+        check_c = monotonic_heat
+
+        passed = check_a and check_b and check_c
+        observed: dict[str, Any] = {
+            "helmholtz_residual": helmholtz_residual,
+            "prob_sum_residual": prob_sum_residual,
+            "min_prob": min_prob,
+            "floor_bound": floor_bound,
+            "temp_before": temp_before,
+            "temp_after_collapse": temp_after_collapse,
+            "temp_after_repel_spike": temp_after_repel_spike,
+            "evap_cool": evap_cool,
+            "evap_hot": evap_hot,
+            "monotonic_heat": monotonic_heat,
+        }
+        return {
+            "name": "swarm_thermodynamics_stationary_balance",
+            "available": True,
+            "status": "passed" if passed else "violated",
+            "passed": passed,
+            "observed": observed,
+            "threshold": threshold,
+            "seed": seed,
+            "evidence_hash": _sha256_hex(
+                {
+                    "name": "swarm_thermodynamics_stationary_balance",
+                    "observed": observed,
+                    "seed": seed,
+                }
+            ),
+        }
+    except Exception as exc:
+        observed_err = f"error:{type(exc).__name__}:{exc}"
+        return {
+            "name": "swarm_thermodynamics_stationary_balance",
+            "available": True,
+            "status": "violated",
+            "passed": False,
+            "observed": observed_err,
+            "threshold": threshold,
+            "seed": seed,
+            "evidence_hash": _sha256_hex(
+                {
+                    "name": "swarm_thermodynamics_stationary_balance",
+                    "observed": observed_err,
+                    "seed": seed,
+                }
+            ),
+        }
 
 
 def _handle_verify(args: argparse.Namespace, *, as_json: bool) -> int:

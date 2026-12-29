@@ -191,6 +191,9 @@ def discover_gen3_organs(
     errors: list[dict[str, str]] = []
     organs: list[dict[str, Any]] = []
 
+    if is_default_dir:
+        from fractalpus.mcp_server import gen3_organs as _gen3_organs  # noqa: F401
+
     if not target_dir.is_dir():
         msg = f"Gen-3 organs directory does not exist: {target_dir}"
         logger.warning(msg)

@@ -1,0 +1,128 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "ship-feature",
+  "name": "ship-feature",
+  "description": "Validate feature branch state, run targeted tests, execute PR preflight hygiene checks, and assemble a concise PR review summary.",
+  "version": "1.0.0",
+  "tags": [
+    "playbook",
+    "ship",
+    "feature",
+    "git",
+    "pytest",
+    "pr"
+  ],
+  "inputs": {
+    "test_target": {
+      "type": "string",
+      "required": true,
+      "default": "tests",
+      "description": "Pytest target path or expression to run for the feature."
+    },
+    "base_branch": {
+      "type": "string",
+      "required": false,
+      "default": "main",
+      "description": "Base branch to guard against direct commits and compare diff stats."
+    }
+  },
+  "outputs": {
+    "git_state": "${{ steps.branch_check.outputs.git_state }}",
+    "test_report": "${{ steps.targeted_tests.outputs.test_report }}",
+    "audit": "${{ steps.pr_preflight.outputs.audit }}",
+    "summary": "${{ steps.review_summary.outputs.summary }}"
+  },
+  "steps": [
+    {
+      "id": "branch_check",
+      "name": "branch_check",
+      "kind": "det",
+      "description": "Verify the current checkout is on a non-main feature branch with clean working tree status.",
+      "depends_on": [],
+      "uses": "fractalpus/git-branch-guard@1.0.0",
+      "inputs": {
+        "base_branch": "${{ inputs.base_branch }}"
+      },
+      "command": "branch=$(git rev-parse --abbrev-ref HEAD) && test \"$branch\" != \"${{ inputs.base_branch }}\" && git status --short",
+      "outputs": [
+        {
+          "port": "git_state",
+          "schema_type": "GitState",
+          "description": "Validated feature branch name and working tree status snapshot."
+        }
+      ]
+    },
+    {
+      "id": "targeted_tests",
+      "name": "targeted_tests",
+      "kind": "det",
+      "description": "Run the targeted pytest suite for the requested test_target.",
+      "depends_on": [
+        "branch_check"
+      ],
+      "inputs": {
+        "test_target": "${{ inputs.test_target }}"
+      },
+      "command": "pytest -q \"${{ inputs.test_target }}\"",
+      "outputs": [
+        {
+          "port": "test_report",
+          "schema_type": "JsonObject",
+          "description": "Structured pytest execution result for the targeted suite."
+        }
+      ]
+    },
+    {
+      "id": "pr_preflight",
+      "name": "pr_preflight",
+      "kind": "det",
+      "description": "Run lint, formatting, and repository hygiene preflight checks before opening a PR.",
+      "depends_on": [
+        "branch_check",
+        "targeted_tests"
+      ],
+      "uses": "fractalpus/pr-preflight-hygiene@1.0.0",
+      "inputs": {
+        "git_state": "${{ steps.branch_check.outputs.git_state }}",
+        "test_report": "${{ steps.targeted_tests.outputs.test_report }}"
+      },
+      "command": "git diff --check",
+      "outputs": [
+        {
+          "port": "audit",
+          "schema_type": "AuditReport",
+          "description": "Preflight lint and hygiene audit report."
+        }
+      ]
+    },
+    {
+      "id": "review_summary",
+      "name": "review_summary",
+      "kind": "det",
+      "description": "Assemble a crisp PR review summary from branch state, targeted test report, and preflight audit.",
+      "depends_on": [
+        "branch_check",
+        "targeted_tests",
+        "pr_preflight"
+      ],
+      "inputs": {
+        "git_state": "${{ steps.branch_check.outputs.git_state }}",
+        "test_report": "${{ steps.targeted_tests.outputs.test_report }}",
+        "audit": "${{ steps.pr_preflight.outputs.audit }}"
+      },
+      "command": "python -c \"import json; print(json.dumps({'git_state': '${{ steps.branch_check.outputs.git_state }}', 'test_report': '${{ steps.targeted_tests.outputs.test_report }}', 'audit': '${{ steps.pr_preflight.outputs.audit }}'}))\"",
+      "outputs": [
+        {
+          "port": "summary",
+          "schema_type": "PrSummary",
+          "description": "Concise PR review summary combining branch, test, and preflight results."
+        }
+      ]
+    }
+  ],
+  "safety_rails": {
+    "no_destructive_mutations": true,
+    "redact_secrets": true,
+    "no_invented_caps": true
+  }
+}

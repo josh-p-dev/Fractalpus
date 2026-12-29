@@ -6,19 +6,23 @@ zero network calls by default, and zero writes to production ``.ops/``.
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import queue
+import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from typing import Any, Callable, Sequence
+import urllib.error
+import urllib.request
 
 HONESTY_LEVELS: tuple[str, ...] = (
     "UNAVAILABLE",
@@ -48,6 +52,7 @@ _SECRET_ENV_KEYS: tuple[str, ...] = (
     "AZURE_OPENAI_API_KEY",
     "GITHUB_TOKEN",
     "GH_TOKEN",
+    "OPENROUTER_API_KEY",
 )
 
 
@@ -264,7 +269,44 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ),
 )
 
+NETWORK_PROBE_SPECS: tuple[ProbeSpec, ...] = (
+    ProbeSpec(
+        id="network.jev_api",
+        expected_level="LIVE_VERIFIED",
+        budget_ms=1800,
+        failure_code="NETWORK_JEV_API_FAILED",
+        remediation="Set JEV_API_KEY and verify network reachability to Jev API.",
+        target="scripts/jev_adapter.py",
+    ),
+    ProbeSpec(
+        id="network.openrouter_api",
+        expected_level="LIVE_VERIFIED",
+        budget_ms=1800,
+        failure_code="NETWORK_OPENROUTER_API_FAILED",
+        remediation="Set OPENROUTER_API_KEY and verify network reachability to OpenRouter API.",
+        target="https://openrouter.ai/api/v1/models",
+    ),
+    ProbeSpec(
+        id="network.blood_toolchain",
+        expected_level="LIVE_VERIFIED",
+        budget_ms=1800,
+        failure_code="NETWORK_BLOOD_TOOLCHAIN_FAILED",
+        remediation="Install the Blood toolchain or ensure 'blood' is on PATH.",
+        target="blood",
+    ),
+    ProbeSpec(
+        id="network.github_api",
+        expected_level="LIVE_VERIFIED",
+        budget_ms=1800,
+        failure_code="NETWORK_GITHUB_API_FAILED",
+        remediation="Verify HTTPS reachability to https://api.github.com/zen.",
+        target="https://api.github.com/zen",
+    ),
+)
+
 _PROBE_MAP: dict[str, ProbeSpec] = {spec.id: spec for spec in PROBE_SPECS}
+_NETWORK_PROBE_MAP: dict[str, ProbeSpec] = {spec.id: spec for spec in NETWORK_PROBE_SPECS}
+_ALL_PROBE_MAP: dict[str, ProbeSpec] = {**_PROBE_MAP, **_NETWORK_PROBE_MAP}
 
 # Platform-calibrated per-probe budgets (ms) for Windows hosts (conda/NTFS cold
 # subprocess startup + large stdlib/package imports). Nominal POSIX spec.budget_ms
@@ -311,6 +353,8 @@ _PLUGIN_RELATIVE_PREFIXES: tuple[str, ...] = ("scripts/", "hooks/", "pcp/", "tem
 _MOD_LOCK = threading.Lock()
 _MOD_LOCKS: dict[str, threading.Lock] = {}
 _MOD_CACHE: dict[str, Any] = {}
+_ACTIVE_PROCS_LOCK = threading.Lock()
+_ACTIVE_PROCS: set[subprocess.Popen[str]] = set()
 
 
 def _resolve_plugin_root() -> Path:
@@ -453,6 +497,24 @@ def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
             pass
 
 
+def _track_proc(proc: subprocess.Popen[str]) -> None:
+    with _ACTIVE_PROCS_LOCK:
+        _ACTIVE_PROCS.add(proc)
+
+
+def _untrack_proc(proc: subprocess.Popen[str]) -> None:
+    with _ACTIVE_PROCS_LOCK:
+        _ACTIVE_PROCS.discard(proc)
+
+
+def _terminate_active_procs() -> None:
+    with _ACTIVE_PROCS_LOCK:
+        procs = list(_ACTIVE_PROCS)
+        _ACTIVE_PROCS.clear()
+    for proc in procs:
+        _kill_process_tree(proc)
+
+
 def run_subprocess_with_timeout(
     cmd: Sequence[str],
     *,
@@ -477,12 +539,277 @@ def run_subprocess_with_timeout(
         cwd=str(cwd) if cwd is not None else None,
         creationflags=_SUBPROCESS_CREATIONFLAGS,
     )
+    _track_proc(proc)
     try:
         stdout, stderr = proc.communicate(input=stdin_text, timeout=max(0.05, timeout_s))
         return False, proc.returncode, stdout, stderr
     except subprocess.TimeoutExpired:
         _kill_process_tree(proc)
         return True, None, "", "process timed out"
+    finally:
+        _untrack_proc(proc)
+
+
+_HOOK_WORKER_SCRIPT = r"""
+import io, json, os, runpy, sys, time, traceback
+
+_PROTO_IN = sys.stdin
+_PROTO_OUT = sys.stdout
+_PROTO_ERR = sys.stderr
+
+
+class _HybridIO(io.StringIO):
+    def __init__(self, initial=""):
+        super().__init__(initial)
+        self.buffer = io.BytesIO(initial.encode("utf-8") if initial else b"")
+
+    def get_combined(self):
+        text = self.getvalue()
+        raw = self.buffer.getvalue()
+        if raw:
+            return text + raw.decode("utf-8", errors="replace")
+        return text
+
+
+def _restore_env(snapshot):
+    for key in list(os.environ.keys()):
+        if key not in snapshot:
+            os.environ.pop(key, None)
+    for key, val in snapshot.items():
+        if os.environ.get(key) != val:
+            os.environ[key] = val
+
+
+def _handle(req):
+    t0 = time.perf_counter()
+    hook_path = req["hook_path"]
+    payload = req.get("payload", {})
+    env_updates = req.get("env_updates") or {}
+    cwd = req.get("cwd") or os.getcwd()
+    stdin_text = payload if isinstance(payload, str) else json.dumps(payload)
+
+    orig_env = dict(os.environ)
+    orig_cwd = os.getcwd()
+    orig_argv = list(sys.argv)
+    orig_sys_path = list(sys.path)
+    orig_in, orig_out, orig_err = sys.stdin, sys.stdout, sys.stderr
+
+    in_buf = _HybridIO(stdin_text)
+    out_buf = _HybridIO()
+    err_buf = _HybridIO()
+    rc = 0
+    try:
+        for k, v in env_updates.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = str(v)
+        os.chdir(cwd)
+        sys.argv = [hook_path]
+        sys.stdin = in_buf
+        sys.stdout = out_buf
+        sys.stderr = err_buf
+        try:
+            runpy.run_path(hook_path, run_name="__main__")
+        except SystemExit as exc:
+            code = exc.code
+            if code is None:
+                rc = 0
+            elif isinstance(code, bool):
+                rc = int(code)
+            elif isinstance(code, int):
+                rc = code
+            else:
+                err_buf.write(str(code) + "\n")
+                rc = 1
+        except BaseException:
+            traceback.print_exc(file=err_buf)
+            rc = 1
+    finally:
+        sys.stdin = orig_in
+        sys.stdout = orig_out
+        sys.stderr = orig_err
+        sys.argv = orig_argv
+        sys.path[:] = orig_sys_path
+        try:
+            os.chdir(orig_cwd)
+        except OSError:
+            pass
+        _restore_env(orig_env)
+
+    return {
+        "rc": rc,
+        "stdout": out_buf.get_combined(),
+        "stderr": err_buf.get_combined(),
+        "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
+def _main():
+    for raw_line in _PROTO_IN:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+            if req.get("cmd") == "exit":
+                break
+            resp = _handle(req)
+        except Exception as exc:
+            resp = {"rc": 1, "stdout": "", "stderr": f"worker protocol error: {exc}", "duration_ms": 0.0}
+        _PROTO_OUT.write(json.dumps(resp) + "\n")
+        _PROTO_OUT.flush()
+
+
+if __name__ == "__main__":
+    _main()
+"""
+
+
+class _WarmHookWorker:
+    """Single persistent ``python -B -S`` worker executing hooks via ``runpy.run_path``."""
+
+    def __init__(self, base_env: dict[str, str]) -> None:
+        self._base_env = dict(base_env)
+        self._proc: subprocess.Popen[str] | None = None
+        self._stdout_q: queue.Queue[str | None] | None = None
+        self._stderr_tail: list[str] = []
+        self._lock = threading.Lock()
+        self.broken = False
+
+    def _start(self) -> bool:
+        self.close()
+        self._stderr_tail = []
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-B", "-S", "-c", _HOOK_WORKER_SCRIPT],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=self._base_env,
+                creationflags=_SUBPROCESS_CREATIONFLAGS,
+            )
+        except OSError:
+            self.broken = True
+            return False
+        _track_proc(proc)
+        out_q: queue.Queue[str | None] = queue.Queue()
+
+        def _pump_stdout() -> None:
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    out_q.put(line)
+            except Exception:
+                pass
+            finally:
+                out_q.put(None)
+
+        def _pump_stderr() -> None:
+            try:
+                assert proc.stderr is not None
+                for line in proc.stderr:
+                    if len(self._stderr_tail) < 20:
+                        self._stderr_tail.append(line.rstrip())
+            except Exception:
+                pass
+
+        threading.Thread(target=_pump_stdout, daemon=True).start()
+        threading.Thread(target=_pump_stderr, daemon=True).start()
+        self._proc = proc
+        self._stdout_q = out_q
+        self.broken = False
+        return True
+
+    def run_hook(
+        self,
+        *,
+        hook_path: Path,
+        payload: dict[str, Any],
+        env_updates: dict[str, str],
+        cwd: Path,
+        expect_blocked: bool,
+        timeout_s: float,
+    ) -> tuple[bool, bool, int | None, str, str]:
+        """Run one hook in the warm worker.
+
+        Returns ``(protocol_ok, timed_out, rc, stdout, stderr)``.
+        If ``protocol_ok`` is False, caller may fall back to ``run_subprocess_with_timeout``.
+        """
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                if not self._start():
+                    return False, False, None, "", "failed to start warm hook worker"
+            assert self._proc is not None and self._stdout_q is not None
+            req = json.dumps(
+                {
+                    "hook_path": str(hook_path),
+                    "payload": payload,
+                    "env_updates": env_updates,
+                    "cwd": str(cwd),
+                    "expect_blocked": bool(expect_blocked),
+                }
+            )
+            try:
+                assert self._proc.stdin is not None
+                self._proc.stdin.write(req + "\n")
+                self._proc.stdin.flush()
+            except (OSError, ValueError):
+                self.close()
+                return False, False, None, "", "warm worker stdin write failed"
+
+            try:
+                raw_line = self._stdout_q.get(timeout=max(0.05, timeout_s))
+            except queue.Empty:
+                self.close()
+                return True, True, None, "", "warm hook worker timed out"
+
+            if raw_line is None:
+                err_hint = "; ".join(self._stderr_tail[-3:])
+                self.close()
+                return False, False, None, "", f"warm worker exited unexpectedly ({err_hint})"
+
+            try:
+                data = json.loads(raw_line)
+                if not isinstance(data, dict) or "rc" not in data:
+                    self.close()
+                    return False, False, None, "", "warm worker returned malformed JSON"
+                return (
+                    True,
+                    False,
+                    int(data["rc"]),
+                    str(data.get("stdout", "")),
+                    str(data.get("stderr", "")),
+                )
+            except (ValueError, TypeError):
+                self.close()
+                return False, False, None, "", "warm worker returned invalid JSON"
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        self._stdout_q = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and proc.stdin is not None:
+                try:
+                    proc.stdin.write('{"cmd":"exit"}\n')
+                    proc.stdin.flush()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=0.08)
+                except Exception:
+                    pass
+            if proc.poll() is None:
+                _kill_process_tree(proc)
+        finally:
+            _untrack_proc(proc)
 
 
 def _make_result(
@@ -503,6 +830,7 @@ def _make_result(
         "id": spec.id,
         "status": status,
         "duration_ms": duration_rounded,
+        "elapsed_ms": duration_rounded,
         "budget_ms": int(eff_budget),
         "over_budget": over_budget,
         "budget_ratio": budget_ratio,
@@ -869,17 +1197,51 @@ def _run_hook_probe(
     payload: dict[str, Any],
     *,
     expect_blocked: bool = False,
+    hook_worker: _WarmHookWorker | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> tuple[str, str, str]:
     hook_path = _resolve_engine_path(repo_root, f"hooks/{hook_name}")
     if not hook_path.is_file():
         return "UNAVAILABLE", "HOOK_MISSING", f"Missing hooks/{hook_name}"
-    timed_out, rc, stdout, stderr = run_subprocess_with_timeout(
-        [sys.executable, "-B", "-S", str(hook_path)],
-        stdin_text=json.dumps(payload),
-        env=env,
-        cwd=temp_dir,
-        timeout_s=timeout_s,
-    )
+
+    timed_out = False
+    rc: int | None = None
+    stdout = ""
+    stderr = ""
+    used_warm = False
+
+    if hook_worker is not None:
+        env_updates: dict[str, str] = {
+            "HOME": str(temp_dir),
+            "USERPROFILE": str(temp_dir),
+            "FRACTALPUS_OPS_DIR": env.get("FRACTALPUS_OPS_DIR", str(temp_dir / ".ops")),
+            "FRACTALPUS_OPS_RUNTIME_DIR": env.get("FRACTALPUS_OPS_RUNTIME_DIR", str(temp_dir / ".ops")),
+            "FRACTALPUS_SHIFTS_DIR": env.get("FRACTALPUS_SHIFTS_DIR", str(temp_dir / ".ops" / "shifts")),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        if extra_env:
+            env_updates.update(extra_env)
+        proto_ok, w_timed_out, w_rc, w_stdout, w_stderr = hook_worker.run_hook(
+            hook_path=hook_path,
+            payload=payload,
+            env_updates=env_updates,
+            cwd=temp_dir,
+            expect_blocked=expect_blocked,
+            timeout_s=timeout_s,
+        )
+        if proto_ok:
+            used_warm = True
+            timed_out, rc, stdout, stderr = w_timed_out, w_rc, w_stdout, w_stderr
+
+    if not used_warm:
+        timed_out, rc, stdout, stderr = run_subprocess_with_timeout(
+            [sys.executable, "-B", "-S", str(hook_path)],
+            stdin_text=json.dumps(payload),
+            env=env,
+            cwd=temp_dir,
+            timeout_s=timeout_s,
+        )
+
     if timed_out:
         return "TIMED_OUT", "HOOK_TIMEOUT", f"hooks/{hook_name} exceeded timeout ({timeout_s:.2f}s)."
     if expect_blocked:
@@ -899,8 +1261,15 @@ def _make_hook_fn(
     *,
     expect_blocked: bool = False,
     extra_env: dict[str, str] | None = None,
-) -> Callable[[Path, Path, dict[str, str], float], tuple[str, str, str]]:
-    def _runner(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
+) -> Callable[..., tuple[str, str, str]]:
+    def _runner(
+        repo_root: Path,
+        temp_dir: Path,
+        env: dict[str, str],
+        timeout_s: float,
+        *,
+        hook_worker: _WarmHookWorker | None = None,
+    ) -> tuple[str, str, str]:
         hook_env = dict(env)
         if extra_env:
             hook_env.update(extra_env)
@@ -912,9 +1281,118 @@ def _make_hook_fn(
             hook_name,
             payload_factory(temp_dir),
             expect_blocked=expect_blocked,
+            hook_worker=hook_worker,
+            extra_env=extra_env,
         )
 
+    _runner._is_hook_probe = True  # type: ignore[attr-defined]
     return _runner
+
+
+def _probe_network_jev_api(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
+    api_key = env.get("JEV_API_KEY", "").strip() or env.get("TYPESAFE_API_KEY", "").strip()
+    if not api_key:
+        return "UNAVAILABLE", "JEV_API_KEY_MISSING", "Set JEV_API_KEY to enable live Jev API reachability probe."
+    base_url = env.get("JEV_API_BASE_URL", "https://api.typesafe.ai").rstrip("/")
+    req = urllib.request.Request(
+        base_url,
+        method="HEAD",
+        headers={"User-Agent": "fractalpus-live-probe/1.0"},
+    )
+    t_lim = max(0.2, min(1.8, timeout_s))
+    try:
+        with urllib.request.urlopen(req, timeout=t_lim):
+            return "LIVE_VERIFIED", "", ""
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            return "FAILED", f"JEV_API_HTTP_{exc.code}", f"Jev API returned HTTP {exc.code} (check key/permissions)."
+        if 400 <= exc.code < 500:
+            return "LIVE_VERIFIED", "", ""
+        return "FAILED", f"JEV_API_HTTP_{exc.code}", f"Jev API returned HTTP {exc.code}."
+    except (TimeoutError, socket.timeout):
+        return "TIMED_OUT", "JEV_API_TIMEOUT", f"Jev API timed out after {t_lim:.2f}s."
+    except urllib.error.URLError as exc:
+        if isinstance(getattr(exc, "reason", None), (TimeoutError, socket.timeout)):
+            return "TIMED_OUT", "JEV_API_TIMEOUT", f"Jev API timed out after {t_lim:.2f}s."
+        return "UNAVAILABLE", "JEV_API_UNREACHABLE", f"Jev API unreachable ({type(exc.reason).__name__})."
+    except OSError as exc:
+        return "UNAVAILABLE", "JEV_API_UNREACHABLE", f"Jev API unreachable ({type(exc).__name__})."
+
+
+def _probe_network_openrouter_api(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
+    api_key = env.get("OPENROUTER_API_KEY", "").strip()
+    if not api_key:
+        return "UNAVAILABLE", "OPENROUTER_API_KEY_MISSING", "Set OPENROUTER_API_KEY to enable live OpenRouter API reachability probe."
+    req = urllib.request.Request(
+        "https://openrouter.ai/api/v1/models",
+        method="GET",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": "fractalpus-live-probe/1.0",
+        },
+    )
+    t_lim = max(0.2, min(1.8, timeout_s))
+    try:
+        with urllib.request.urlopen(req, timeout=t_lim) as resp:
+            if 200 <= resp.status < 300:
+                return "LIVE_VERIFIED", "", ""
+            return "FAILED", f"OPENROUTER_HTTP_{resp.status}", f"OpenRouter API returned HTTP {resp.status}."
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            return "FAILED", f"OPENROUTER_HTTP_{exc.code}", f"OpenRouter API returned HTTP {exc.code} (check key/permissions)."
+        return "FAILED", f"OPENROUTER_HTTP_{exc.code}", f"OpenRouter API returned HTTP {exc.code}."
+    except (TimeoutError, socket.timeout):
+        return "TIMED_OUT", "OPENROUTER_TIMEOUT", f"OpenRouter API timed out after {t_lim:.2f}s."
+    except urllib.error.URLError as exc:
+        if isinstance(getattr(exc, "reason", None), (TimeoutError, socket.timeout)):
+            return "TIMED_OUT", "OPENROUTER_TIMEOUT", f"OpenRouter API timed out after {t_lim:.2f}s."
+        return "UNAVAILABLE", "OPENROUTER_UNREACHABLE", f"OpenRouter API unreachable ({type(exc.reason).__name__})."
+    except OSError as exc:
+        return "UNAVAILABLE", "OPENROUTER_UNREACHABLE", f"OpenRouter API unreachable ({type(exc).__name__})."
+
+
+def _probe_network_blood_toolchain(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
+    blood_bin = shutil.which("blood")
+    if not blood_bin:
+        return "UNAVAILABLE", "BLOOD_TOOLCHAIN_MISSING", "Install the Blood toolchain or ensure 'blood' is on PATH."
+    t_lim = max(0.2, min(1.8, timeout_s))
+    timed_out, rc, _stdout, _stderr = run_subprocess_with_timeout(
+        [blood_bin, "--version"],
+        env=env,
+        cwd=temp_dir,
+        timeout_s=t_lim,
+    )
+    if timed_out:
+        return "TIMED_OUT", "BLOOD_TOOLCHAIN_TIMEOUT", f"blood --version timed out after {t_lim:.2f}s."
+    if rc == 0:
+        return "LIVE_VERIFIED", "", ""
+    return "FAILED", f"BLOOD_EXIT_{rc}", f"blood --version exited with code {rc}."
+
+
+def _probe_network_github_api(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
+    headers = {"User-Agent": "fractalpus-live-probe/1.0"}
+    token = env.get("GITHUB_TOKEN", "").strip() or env.get("GH_TOKEN", "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request("https://api.github.com/zen", method="GET", headers=headers)
+    t_lim = max(0.2, min(1.8, timeout_s))
+    try:
+        with urllib.request.urlopen(req, timeout=t_lim) as resp:
+            if 200 <= resp.status < 300:
+                return "LIVE_VERIFIED", "", ""
+            return "FAILED", f"GITHUB_API_HTTP_{resp.status}", f"GitHub API returned HTTP {resp.status}."
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            return "FAILED", f"GITHUB_API_HTTP_{exc.code}", f"GitHub API returned HTTP {exc.code}."
+        return "FAILED", f"GITHUB_API_HTTP_{exc.code}", f"GitHub API returned HTTP {exc.code}."
+    except (TimeoutError, socket.timeout):
+        return "TIMED_OUT", "GITHUB_API_TIMEOUT", f"GitHub API timed out after {t_lim:.2f}s."
+    except urllib.error.URLError as exc:
+        if isinstance(getattr(exc, "reason", None), (TimeoutError, socket.timeout)):
+            return "TIMED_OUT", "GITHUB_API_TIMEOUT", f"GitHub API timed out after {t_lim:.2f}s."
+        return "UNAVAILABLE", "GITHUB_API_UNREACHABLE", f"GitHub API unreachable ({type(exc.reason).__name__})."
+    except OSError as exc:
+        return "UNAVAILABLE", "GITHUB_API_UNREACHABLE", f"GitHub API unreachable ({type(exc).__name__})."
 
 
 _PROBE_RUNNERS: dict[str, Callable[[Path, Path, dict[str, str], float], tuple[str, str, str]]] = {
@@ -1023,6 +1501,10 @@ _PROBE_RUNNERS: dict[str, Callable[[Path, Path, dict[str, str], float], tuple[st
     ),
     "organ.runtime_activation": _probe_organ_runtime_activation,
     "octopus.mesh_wiring": _probe_octopus_mesh_wiring,
+    "network.jev_api": _probe_network_jev_api,
+    "network.openrouter_api": _probe_network_openrouter_api,
+    "network.blood_toolchain": _probe_network_blood_toolchain,
+    "network.github_api": _probe_network_github_api,
 }
 
 
@@ -1033,6 +1515,8 @@ def _execute_single_probe(
     include_network: bool,
     skip_live: bool,
     deadline_mono: float,
+    hook_worker: _WarmHookWorker | None = None,
+    wall_start_mono: float | None = None,
 ) -> dict[str, Any]:
     start = time.perf_counter()
     if skip_live:
@@ -1041,6 +1525,8 @@ def _execute_single_probe(
                 _resolve_pre_pr_verify_manifest(repo_root) is not None
                 or _resolve_engine_path(repo_root, "fractalpus/smartscripts/fleet_ops.py").is_file()
             )
+        elif spec.id in _NETWORK_PROBE_MAP:
+            present = False
         else:
             present = _resolve_engine_path(repo_root, spec.target).exists()
         status = "PRESENT_ONLY" if present else "UNAVAILABLE"
@@ -1054,10 +1540,15 @@ def _execute_single_probe(
 
     remaining_s = deadline_mono - time.monotonic()
     if remaining_s <= 0.02:
+        elapsed_ms = (
+            (time.monotonic() - wall_start_mono) * 1000.0
+            if wall_start_mono is not None
+            else (time.perf_counter() - start) * 1000.0
+        )
         return _make_result(
             spec,
             "TIMED_OUT",
-            (time.perf_counter() - start) * 1000.0,
+            elapsed_ms,
             failure_code="GLOBAL_BUDGET_EXHAUSTED",
             remediation=spec.remediation,
         )
@@ -1073,15 +1564,24 @@ def _execute_single_probe(
         )
 
     try:
-        with tempfile.TemporaryDirectory(prefix="fp_probe_") as td:
+        with tempfile.TemporaryDirectory(prefix="fp_probe_", ignore_cleanup_errors=True) as td:
             temp_dir = Path(td)
             env = build_scrubbed_env(temp_dir, include_network=include_network)
-            status, fail_code, remediation = runner(
-                repo_root,
-                temp_dir,
-                env,
-                max(0.05, remaining_s),
-            )
+            if getattr(runner, "_is_hook_probe", False) and hook_worker is not None:
+                status, fail_code, remediation = runner(
+                    repo_root,
+                    temp_dir,
+                    env,
+                    max(0.05, remaining_s),
+                    hook_worker=hook_worker,
+                )
+            else:
+                status, fail_code, remediation = runner(
+                    repo_root,
+                    temp_dir,
+                    env,
+                    max(0.05, remaining_s),
+                )
     except Exception as exc:
         status = "FAILED"
         fail_code = spec.failure_code
@@ -1112,79 +1612,178 @@ def run_live_probes(
     if probe_ids is not None:
         selected: list[ProbeSpec] = []
         for pid in probe_ids:
-            if pid not in _PROBE_MAP:
+            if pid not in _ALL_PROBE_MAP:
                 raise ValueError(f"Unknown probe id: {pid!r}")
-            selected.append(_PROBE_MAP[pid])
+            selected.append(_ALL_PROBE_MAP[pid])
     else:
         selected = list(PROBE_SPECS)
+        if include_network:
+            selected.extend(NETWORK_PROBE_SPECS)
 
     wall_start = time.monotonic()
-    kill_headroom_s = 0.12 if global_budget_ms >= 300 else 0.0
-    deadline_mono = wall_start + max(0.05, (max(1, int(global_budget_ms)) / 1000.0) - kill_headroom_s)
+    effective_global_budget_ms = int(global_budget_ms)
+    kill_headroom_s = 0.12 if effective_global_budget_ms >= 300 else 0.0
+    deadline_mono = wall_start + max(0.05, (max(1, effective_global_budget_ms) / 1000.0) - kill_headroom_s)
+    net_deadline_mono = max(deadline_mono, wall_start + 1.9) if include_network else deadline_mono
     results_by_id: dict[str, dict[str, Any]] = {}
 
-    # LPT-first dispatch ordering so slowest probes start in Wave 1 of the pool.
+    hook_specs: list[ProbeSpec] = [s for s in selected if s.id.startswith("hook.")]
+    other_specs: list[ProbeSpec] = [s for s in selected if not s.id.startswith("hook.")]
+
+    # LPT-first dispatch ordering so slowest non-hook probes start immediately.
     _lpt_rank = {
-        "hook.session_start": 0,
+        "organ.runtime_activation": 0,
         "core.bus_roundtrip": 1,
-        "hook.spool_filter": 2,
-        "hook.pcp_recovery": 3,
-        "hook.topology_guard": 4,
-        "hook.universal_safety": 5,
-        "hook.wire_lexicon": 6,
-        "hook.dogfood_telemetry": 7,
-        "hook.shift_staleness": 8,
-        "hook.post_tool_use": 9,
-        "hook.symbol_guard": 10,
-        "organ.runtime_activation": 11,
+        "network.jev_api": 2,
+        "network.openrouter_api": 3,
+        "network.github_api": 4,
+        "network.blood_toolchain": 5,
     }
-    dispatch_order = sorted(
-        selected,
-        key=lambda s: (_lpt_rank.get(s.id, 100), -s.budget_ms),
-    )
-    workers = max(1, min(int(max_workers), len(selected) or 1))
-    timed_out_any = False
-    pool = ThreadPoolExecutor(max_workers=workers)
-    try:
-        future_map = {
-            pool.submit(
-                _execute_single_probe,
+    other_specs.sort(key=lambda s: (_lpt_rank.get(s.id, 100), -s.budget_ms))
+
+    result_q: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
+    cancel_event = threading.Event()
+    hook_worker: _WarmHookWorker | None = None
+    threads: list[threading.Thread] = []
+
+    def _run_one(spec: ProbeSpec) -> None:
+        t0 = time.perf_counter()
+        try:
+            dline = net_deadline_mono if spec.id in _NETWORK_PROBE_MAP else deadline_mono
+            res = _execute_single_probe(
                 spec,
                 repo_root=resolved_root,
                 include_network=include_network,
                 skip_live=skip_live,
-                deadline_mono=deadline_mono,
-            ): spec
-            for spec in dispatch_order
-        }
-        hard_timeout_s = max(0.5, (max(1, int(global_budget_ms)) / 1000.0) + 1.0)
+                deadline_mono=dline,
+            )
+        except Exception as exc:
+            res = _make_result(
+                spec,
+                "FAILED",
+                (time.perf_counter() - t0) * 1000.0,
+                failure_code=spec.failure_code,
+                remediation=f"{spec.remediation} ({type(exc).__name__})",
+            )
+        result_q.put((spec.id, res))
+
+    def _run_hooks_batch(specs: list[ProbeSpec]) -> None:
+        nonlocal hook_worker
         try:
-            for fut in as_completed(future_map, timeout=hard_timeout_s):
-                spec = future_map[fut]
-                try:
-                    results_by_id[spec.id] = fut.result()
-                except Exception as exc:
-                    results_by_id[spec.id] = _make_result(
+            if not skip_live:
+                with tempfile.TemporaryDirectory(prefix="fp_hook_base_", ignore_cleanup_errors=True) as base_td:
+                    base_env = build_scrubbed_env(Path(base_td), include_network=include_network)
+                    hook_worker = _WarmHookWorker(base_env)
+                    for spec in specs:
+                        if cancel_event.is_set():
+                            result_q.put((
+                                spec.id,
+                                _make_result(
+                                    spec,
+                                    "TIMED_OUT",
+                                    (time.monotonic() - wall_start) * 1000.0,
+                                    failure_code="GLOBAL_BUDGET_EXHAUSTED",
+                                    remediation=spec.remediation,
+                                ),
+                            ))
+                            continue
+                        res = _execute_single_probe(
+                            spec,
+                            repo_root=resolved_root,
+                            include_network=include_network,
+                            skip_live=skip_live,
+                            deadline_mono=deadline_mono,
+                            hook_worker=hook_worker,
+                            wall_start_mono=wall_start,
+                        )
+                        result_q.put((spec.id, res))
+            else:
+                for spec in specs:
+                    res = _execute_single_probe(
                         spec,
-                        "FAILED",
-                        0.0,
-                        failure_code=spec.failure_code,
-                        remediation=f"{spec.remediation} ({type(exc).__name__})",
+                        repo_root=resolved_root,
+                        include_network=include_network,
+                        skip_live=skip_live,
+                        deadline_mono=deadline_mono,
                     )
-        except TimeoutError:
-            timed_out_any = True
-            elapsed_ms = round((time.monotonic() - wall_start) * 1000.0, 2)
-            for fut, spec in future_map.items():
-                if spec.id not in results_by_id:
-                    results_by_id[spec.id] = _make_result(
+                    result_q.put((spec.id, res))
+        finally:
+            if hook_worker is not None:
+                hook_worker.close()
+
+    # Launch daemon threads: one warm-worker batch thread for all hook.* probes,
+    # and bounded concurrent daemon threads for all remaining probes.
+    if hook_specs:
+        ht = threading.Thread(
+            target=_run_hooks_batch,
+            args=(hook_specs,),
+            name="lp-hooks-warm",
+            daemon=True,
+        )
+        threads.append(ht)
+        ht.start()
+
+    max_other_workers = max(1, min(int(max_workers), len(other_specs) or 1))
+    sem = threading.Semaphore(max_other_workers)
+
+    def _run_one_bounded(spec: ProbeSpec) -> None:
+        with sem:
+            if cancel_event.is_set():
+                result_q.put((
+                    spec.id,
+                    _make_result(
                         spec,
                         "TIMED_OUT",
-                        elapsed_ms,
-                        failure_code=spec.failure_code,
-                        remediation=f"{spec.remediation} (exceeded hard timeout {hard_timeout_s:.1f}s)",
-                    )
-    finally:
-        pool.shutdown(wait=not timed_out_any, cancel_futures=timed_out_any)
+                        (time.monotonic() - wall_start) * 1000.0,
+                        failure_code="GLOBAL_BUDGET_EXHAUSTED",
+                        remediation=spec.remediation,
+                    ),
+                ))
+                return
+            _run_one(spec)
+
+    for spec in other_specs:
+        t = threading.Thread(
+            target=_run_one_bounded,
+            args=(spec,),
+            name=f"lp-{spec.id}",
+            daemon=True,
+        )
+        threads.append(t)
+        t.start()
+
+    hard_timeout_s = max(0.5, (max(1, effective_global_budget_ms) / 1000.0) + 1.0)
+    hard_deadline = wall_start + hard_timeout_s
+    expected_count = len(selected)
+    timed_out_any = False
+
+    while len(results_by_id) < expected_count:
+        wait_s = hard_deadline - time.monotonic()
+        if wait_s <= 0:
+            timed_out_any = True
+            break
+        try:
+            pid, res = result_q.get(timeout=wait_s)
+            results_by_id[pid] = res
+        except queue.Empty:
+            timed_out_any = True
+            break
+
+    if timed_out_any:
+        cancel_event.set()
+        if hook_worker is not None:
+            hook_worker.close()
+        _terminate_active_procs()
+        elapsed_ms = round((time.monotonic() - wall_start) * 1000.0, 2)
+        for spec in selected:
+            if spec.id not in results_by_id:
+                results_by_id[spec.id] = _make_result(
+                    spec,
+                    "TIMED_OUT",
+                    elapsed_ms,
+                    failure_code=spec.failure_code,
+                    remediation=f"{spec.remediation} (exceeded hard timeout {hard_timeout_s:.1f}s)",
+                )
 
     ordered_results = [results_by_id[spec.id] for spec in selected]
     summary: dict[str, int] = {level: 0 for level in HONESTY_LEVELS}
@@ -1194,13 +1793,13 @@ def run_live_probes(
     wall_ms = round((time.monotonic() - wall_start) * 1000.0, 2)
     over_budget_probes = [row["id"] for row in ordered_results if row.get("over_budget")]
     over_budget_count = len(over_budget_probes)
-    budget_status = "warn" if (over_budget_probes or wall_ms > int(global_budget_ms)) else "ok"
+    budget_status = "warn" if (over_budget_probes or wall_ms > effective_global_budget_ms) else "ok"
     return {
         "schema_version": SCHEMA_VERSION,
         "command": command_name,
         "include_network": bool(include_network),
         "wall_ms": wall_ms,
-        "budget_ms": int(global_budget_ms),
+        "budget_ms": effective_global_budget_ms,
         "over_budget_probes": over_budget_probes,
         "over_budget_count": over_budget_count,
         "budget_status": budget_status,
@@ -1258,7 +1857,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.probes:
-        invalid = [pid for pid in args.probes if pid not in _PROBE_MAP]
+        invalid = [pid for pid in args.probes if pid not in _ALL_PROBE_MAP]
         if invalid:
             sys.stderr.write(f"Unknown probe id(s): {', '.join(invalid)}\n")
             return 2

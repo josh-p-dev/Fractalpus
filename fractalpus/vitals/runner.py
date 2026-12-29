@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -84,78 +85,197 @@ def run_vitals(
     active_gear = _resolve_active_gear(gear_state)
 
     alarms: list[dict[str, str]] = []
+    check_timings_ms: dict[str, float] = {}
 
+    _t_topo = time.perf_counter()
     topo_check, topo_alarms = check_topology_parallelism(
         repo_root=root,
         ops_dir=ops_dir,
         shifts_dir=shifts_dir,
         runs_dir=runs_dir,
     )
+    check_timings_ms["topology_parallelism"] = round((time.perf_counter() - _t_topo) * 1000.0, 3)
     alarms.extend(topo_alarms)
     cold_day1_repo = _is_cold_day1_repo(root, ops_dir, topo_check)
+    ephemeral_worktree = _is_ephemeral_worktree(root, ops_dir)
 
-    config_keys_check, config_keys_alarms = _check_config_keys(jev_cfg, ops_dir=ops_dir)
+    check_timeout_s = float(os.environ.get("FRACTALPUS_VITALS_CHECK_TIMEOUT_S", "15.0"))
+    results: dict[str, Any] = {}
+    errors: dict[str, BaseException] = {}
+    starts: dict[str, float] = {}
+    threads: dict[str, threading.Thread] = {}
+
+    def _launch(name: str, fn: Any) -> None:
+        ts = time.perf_counter()
+        starts[name] = ts
+
+        def _target() -> None:
+            try:
+                results[name] = fn()
+            except BaseException as exc:  # noqa: BLE001
+                errors[name] = exc
+            finally:
+                check_timings_ms[name] = round((time.perf_counter() - ts) * 1000.0, 3)
+
+        t = threading.Thread(target=_target, daemon=True)
+        t.start()
+        threads[name] = t
+
+    _launch("config_keys", lambda: _check_config_keys(jev_cfg, ops_dir=ops_dir))
+    _launch(
+        "jev_live",
+        lambda: _check_jev_live(
+            ops_dir,
+            jev_cfg,
+            active_gear,
+            cold_day1_repo=cold_day1_repo,
+            ephemeral_worktree=ephemeral_worktree,
+        ),
+    )
+    _launch("showcase_sync", lambda: _check_showcase_sync(root, fast_local_only=fast_local_only))
+    _launch("backlog_queue", lambda: _check_backlog_queue(ops_dir, github_cfg))
+    _launch("jev_calibration", lambda: _check_jev_calibration(ops_dir))
+    _launch("compiled_code_guards", lambda: _check_compiled_code_guards(root))
+    _launch("cul_outcomes", lambda: _check_cul_outcomes(root, ops_dir, cul_cfg))
+    _launch(
+        "plugin_version_drift",
+        lambda: check_plugin_version_drift(
+            root,
+            plugins_dir=plugins_dir,
+            fast_local_only=fast_local_only,
+        ),
+    )
+    _launch(
+        "compounding_hooks_unwired",
+        lambda: check_compounding_hooks_unwired(root, plugins_dir=plugins_dir),
+    )
+    _launch("borax_stub_audit", lambda: _check_borax_stub_audit(root))
+    _launch(
+        "organ_activation",
+        lambda: _check_organ_activation(root, fast_local_only=fast_local_only),
+    )
+    _launch(
+        "registry_worktree_hygiene",
+        lambda: check_registry_worktree_hygiene(root, fast_local_only=fast_local_only),
+    )
+    _launch(
+        "astra_coverage",
+        lambda: inspect_astra_coverage(
+            root,
+            ops_dir,
+            active_gear=active_gear,
+            overlay=overlay,
+            cold_day1_repo=cold_day1_repo,
+        ),
+    )
+    _launch("observer", lambda: reconcile_observer_events(ops_dir=ops_dir))
+
+    deadline = time.monotonic() + check_timeout_s
+    check_order = (
+        "config_keys",
+        "jev_live",
+        "showcase_sync",
+        "backlog_queue",
+        "jev_calibration",
+        "compiled_code_guards",
+        "cul_outcomes",
+        "plugin_version_drift",
+        "compounding_hooks_unwired",
+        "borax_stub_audit",
+        "organ_activation",
+        "registry_worktree_hygiene",
+        "astra_coverage",
+        "observer",
+    )
+    for name in check_order:
+        rem = max(0.0, deadline - time.monotonic())
+        threads[name].join(timeout=rem)
+        if name not in check_timings_ms and name in starts:
+            check_timings_ms[name] = round((time.perf_counter() - starts[name]) * 1000.0, 3)
+
+    for name in check_order:
+        if name in errors:
+            raise errors[name]
+
+    def _timeout_check(name: str) -> dict[str, Any]:
+        return {
+            "status": "TIMED_OUT",
+            "ok": False,
+            "error": f"{name} timed out after {check_timeout_s:.1f}s",
+            "alarms": [
+                {
+                    "code": "VITALS_CHECK_TIMED_OUT",
+                    "severity": "warning",
+                    "detail": f"Vitals check '{name}' timed out after {check_timeout_s:.1f}s.",
+                }
+            ],
+        }
+
+    def _unpack_pair(name: str) -> tuple[dict[str, Any], list[dict[str, str]]]:
+        if name in results:
+            return results[name]
+        fallback = _timeout_check(name)
+        return fallback, list(fallback["alarms"])
+
+    def _unpack_dict(name: str) -> dict[str, Any]:
+        return results[name] if name in results else _timeout_check(name)
+
+    config_keys_check, config_keys_alarms = _unpack_pair("config_keys")
     alarms.extend(config_keys_alarms)
 
-    ephemeral_worktree = _is_ephemeral_worktree(root, ops_dir)
-    jev_live_check, jev_live_alarms = _check_jev_live(
-        ops_dir,
-        jev_cfg,
-        active_gear,
-        cold_day1_repo=cold_day1_repo,
-        ephemeral_worktree=ephemeral_worktree,
-    )
+    jev_live_check, jev_live_alarms = _unpack_pair("jev_live")
     alarms.extend(jev_live_alarms)
 
-    showcase_check, showcase_alarms = _check_showcase_sync(root, fast_local_only=fast_local_only)
+    showcase_check, showcase_alarms = _unpack_pair("showcase_sync")
     alarms.extend(showcase_alarms)
 
-    backlog_check, backlog_alarms = _check_backlog_queue(ops_dir, github_cfg)
+    backlog_check, backlog_alarms = _unpack_pair("backlog_queue")
     alarms.extend(backlog_alarms)
 
-    jev_calibration_check, jev_calibration_alarms = _check_jev_calibration(ops_dir)
+    jev_calibration_check, jev_calibration_alarms = _unpack_pair("jev_calibration")
     alarms.extend(jev_calibration_alarms)
 
-    compiled_guards_check = _check_compiled_code_guards(root)
+    compiled_guards_check = _unpack_dict("compiled_code_guards")
 
-    cul_check, cul_alarms = _check_cul_outcomes(root, ops_dir, cul_cfg)
+    cul_check, cul_alarms = _unpack_pair("cul_outcomes")
+    if "cul_outcomes" not in results:
+        cul_check.setdefault("cul_outcomes_count", 0)
+        cul_check.setdefault("cul_task_success_rate", None)
+        cul_check.setdefault("cul_action_latency_ms_p50", None)
+        cul_check.setdefault("cul_dirty_rect_hit_rate", None)
+        cul_check.setdefault("cul_preemption_count", 0)
+        cul_check.setdefault("cul_abstention_rate", None)
     alarms.extend(cul_alarms)
 
-    plugin_version_check = check_plugin_version_drift(
-        root,
-        plugins_dir=plugins_dir,
-        fast_local_only=fast_local_only,
-    )
+    plugin_version_check = _unpack_dict("plugin_version_drift")
     alarms.extend(plugin_version_check.get("alarms", []))
 
-    compounding_hooks_check = check_compounding_hooks_unwired(root, plugins_dir=plugins_dir)
+    compounding_hooks_check = _unpack_dict("compounding_hooks_unwired")
     alarms.extend(compounding_hooks_check.get("alarms", []))
 
-    borax_stub_audit_check, borax_stub_alarms = _check_borax_stub_audit(root)
+    borax_stub_audit_check, borax_stub_alarms = _unpack_pair("borax_stub_audit")
     alarms.extend(borax_stub_alarms)
 
-    organ_activation_check, organ_activation_alarms = _check_organ_activation(
-        root,
-        fast_local_only=fast_local_only,
-    )
+    organ_activation_check, organ_activation_alarms = _unpack_pair("organ_activation")
     alarms.extend(organ_activation_alarms)
 
-    hygiene_check = check_registry_worktree_hygiene(
-        root,
-        fast_local_only=fast_local_only,
-    )
+    hygiene_check = _unpack_dict("registry_worktree_hygiene")
     alarms.extend(hygiene_check.get("alarms", []))
 
-    astra_coverage_check, astra_coverage_alarms = inspect_astra_coverage(
-        root,
-        ops_dir,
-        active_gear=active_gear,
-        overlay=overlay,
-        cold_day1_repo=cold_day1_repo,
-    )
+    astra_coverage_check, astra_coverage_alarms = _unpack_pair("astra_coverage")
     alarms.extend(astra_coverage_alarms)
 
-    observer = reconcile_observer_events(ops_dir=ops_dir)
+    if "observer" in results:
+        observer = results["observer"]
+    else:
+        observer = {
+            "health_state": "telemetry_unknown",
+            "missed_count": 0,
+            "causal_chain": [],
+            "traffic_counts": {},
+            "status": "TIMED_OUT",
+            "error": f"observer timed out after {check_timeout_s:.1f}s",
+        }
     if observer["health_state"] == "degraded" and observer["missed_count"] > 0:
         alarms.append(
             {
@@ -178,6 +298,7 @@ def run_vitals(
 
     friction_radar_report: dict[str, Any] | None = None
     if include_friction_radar:
+        _t_fr = time.perf_counter()
         friction_radar_report = run_friction_radar(
             repo_root=root,
             ops_dir=ops_dir,
@@ -185,6 +306,7 @@ def run_vitals(
             fetch_live_prs=False,
             emit_alerts=False,
         )
+        check_timings_ms["friction_radar"] = round((time.perf_counter() - _t_fr) * 1000.0, 3)
         alarms.extend(friction_radar_report.get("alarms", []))
     elif (ops_dir / "friction_families.jsonl").is_file():
         triage_mod = _load_ci_failure_triage()
@@ -272,6 +394,7 @@ def run_vitals(
         "traffic_counts": observer["traffic_counts"],
         "observer": observer,
         "intervention_ledger_count": len(HUMAN_INTERVENTION_LEDGER),
+        "check_timings_ms": check_timings_ms,
         "elapsed_ms": pre_emit_ms,
     }
     if friction_radar_report is not None:

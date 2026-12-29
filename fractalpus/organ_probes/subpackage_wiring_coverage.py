@@ -97,23 +97,14 @@ def _file_defines_any_symbol(py_file: Path, symbols: frozenset[str]) -> bool:
         return False
     try:
         source = py_file.read_text(encoding="utf-8", errors="replace")
-        if not any(sym in source for sym in symbols):
-            return False
-        tree = ast.parse(source, filename=str(py_file))
-    except (OSError, SyntaxError, ValueError):
+    except OSError:
         return False
-
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if node.name in symbols:
-                return True
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id in symbols:
-                    return True
-        elif isinstance(node, ast.AnnAssign):
-            if isinstance(node.target, ast.Name) and node.target.id in symbols:
-                return True
+    matched = [sym for sym in symbols if sym in source]
+    if not matched:
+        return False
+    pattern = "|".join(re.escape(sym) for sym in matched)
+    if re.search(rf"(?m)^[ \t]*(?:async[ \t]+def|def)[ \t]+(?:{pattern})\b|^[ \t]*(?:{pattern})[ \t]*(?::[^=\n]+)?=", source):
+        return True
     return False
 
 
@@ -283,15 +274,14 @@ def _discover_pyproject_console_files(repo_root: Path) -> list[Path]:
 
 def _discover_runtime_entrypoint_files(repo_root: Path) -> list[Path]:
     """Dynamically discover active runtime entrypoint files for ``repo_root``."""
-    seen: set[Path] = set()
+    seen: set[str] = set()
     result: list[Path] = []
 
     def _add(path: Path) -> None:
-        if path.is_file():
-            resolved = path.resolve()
-            if resolved not in seen:
-                seen.add(resolved)
-                result.append(path)
+        key = str(path)
+        if key not in seen and path.is_file():
+            seen.add(key)
+            result.append(path)
 
     for py_file in _iter_py_files(repo_root / "hooks"):
         _add(py_file)
@@ -335,15 +325,14 @@ def _discover_runtime_entrypoint_files(repo_root: Path) -> list[Path]:
 
 def _discover_cli_entrypoint_files(repo_root: Path) -> list[Path]:
     """Dynamically discover CLI entrypoint files for ``repo_root``."""
-    seen: set[Path] = set()
+    seen: set[str] = set()
     result: list[Path] = []
 
     def _add(path: Path) -> None:
-        if path.is_file():
-            resolved = path.resolve()
-            if resolved not in seen:
-                seen.add(resolved)
-                result.append(path)
+        key = str(path)
+        if key not in seen and path.is_file():
+            seen.add(key)
+            result.append(path)
 
     for py_file in _iter_py_files(repo_root / "scripts"):
         _add(py_file)
@@ -369,23 +358,22 @@ def _collect_group_files(
     glob_dirs: tuple[str, ...],
     explicit_files: tuple[str, ...] = (),
 ) -> list[Path]:
-    seen: set[Path] = set()
+    seen: set[str] = set()
     result: list[Path] = []
 
     for rel_dir in glob_dirs:
         for path in _iter_py_files(repo_root / rel_dir):
-            resolved = path.resolve()
-            if resolved not in seen:
-                seen.add(resolved)
+            key = str(path)
+            if key not in seen:
+                seen.add(key)
                 result.append(path)
 
     for rel_file in explicit_files:
         path = repo_root / rel_file
-        if path.is_file():
-            resolved = path.resolve()
-            if resolved not in seen:
-                seen.add(resolved)
-                result.append(path)
+        key = str(path)
+        if key not in seen and path.is_file():
+            seen.add(key)
+            result.append(path)
 
     result.sort()
     return result
@@ -393,9 +381,12 @@ def _collect_group_files(
 
 def _rel_posix(path: Path, repo_root: Path) -> str:
     try:
-        return path.resolve().relative_to(repo_root.resolve()).as_posix()
+        return path.relative_to(repo_root).as_posix()
     except ValueError:
-        return path.as_posix()
+        try:
+            return path.resolve().relative_to(repo_root.resolve()).as_posix()
+        except ValueError:
+            return path.as_posix()
 
 
 def _call_func_name(call: ast.Call) -> str | None:
@@ -407,15 +398,26 @@ def _call_func_name(call: ast.Call) -> str | None:
     return None
 
 
+_IMPORT_LINE_RE = re.compile(
+    r"""^[ \t]*(?:import[ \t]+([^\n#;]+)|from[ \t]+(\.+[A-Za-z0-9_.]*|[A-Za-z_][A-Za-z0-9_.]*)[ \t]+import[ \t]+(?:\(([^)]*)\)|([^\n#;]+)))""",
+    re.MULTILINE,
+)
+_DYNAMIC_CALL_RE = re.compile(
+    r"""\b([A-Za-z_][A-Za-z0-9_]*)[ \t]*\([ \t]*['"]([^'"]+)['"]"""
+)
+
+
 def _extract_imported_nodes(
     py_file: Path,
     repo_root: Path,
     discovered_subpkgs: frozenset[str],
     discovered_mods: frozenset[str],
     discovered_scripts: frozenset[str] = frozenset(),
+    *,
+    _fp: str | None = None,
 ) -> set[str]:
-    """Parse ``py_file`` with ``ast`` and return referenced ``pkg:*`` / ``mod:*`` / ``script:*`` nodes."""
-    fp = _schema_fingerprint(discovered_subpkgs, discovered_mods, discovered_scripts)
+    """Scan ``py_file`` for referenced ``pkg:*`` / ``mod:*`` / ``script:*`` nodes."""
+    fp = _fp if _fp is not None else _schema_fingerprint(discovered_subpkgs, discovered_mods, discovered_scripts)
     cache_key: tuple[str, int, int, str] | None = None
     try:
         st = py_file.stat()
@@ -429,15 +431,17 @@ def _extract_imported_nodes(
 
     try:
         source = py_file.read_text(encoding="utf-8", errors="replace")
-        tree = ast.parse(source, filename=str(py_file))
-    except (OSError, SyntaxError, ValueError):
+    except OSError:
         return set()
 
     rel_parts: tuple[str, ...] = ()
     try:
-        rel_parts = py_file.resolve().relative_to(repo_root.resolve()).parts
+        rel_parts = py_file.relative_to(repo_root).parts
     except ValueError:
-        rel_parts = ()
+        try:
+            rel_parts = py_file.resolve().relative_to(repo_root.resolve()).parts
+        except ValueError:
+            rel_parts = ()
 
     # Determine the enclosing package parts for relative imports inside fractalpus/
     pkg_parts: list[str] = []
@@ -452,12 +456,25 @@ def _extract_imported_nodes(
             return f"mod:{name}"
         return None
 
+    def _iter_names(raw: str) -> list[str]:
+        out: list[str] = []
+        for line in raw.splitlines():
+            clean = line.split("#", 1)[0]
+            for part in clean.split(","):
+                tok = part.strip()
+                if not tok:
+                    continue
+                first = tok.split(None, 1)[0].strip()
+                if first and first != "*":
+                    out.append(first)
+        return out
+
     refs: set[str] = set()
 
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                name = alias.name or ""
+    for m in _IMPORT_LINE_RE.finditer(source):
+        imp_names, from_mod, paren_names, line_names = m.groups()
+        if imp_names is not None:
+            for name in _iter_names(imp_names):
                 if name.startswith("fractalpus."):
                     parts = name.split(".")
                     if len(parts) >= 2:
@@ -472,13 +489,15 @@ def _extract_imported_nodes(
                     first = name.split(".", 1)[0]
                     if first in discovered_scripts:
                         refs.add(f"script:{first}")
-        elif isinstance(node, ast.ImportFrom):
-            level = int(node.level or 0)
-            mod = node.module or ""
+        elif from_mod is not None:
+            stripped = from_mod.lstrip(".")
+            level = len(from_mod) - len(stripped)
+            mod = stripped
+            names = _iter_names(paren_names if paren_names is not None else (line_names or ""))
             if level == 0:
                 if mod == "fractalpus":
-                    for alias in node.names:
-                        target = _classify_target(alias.name)
+                    for alias_name in names:
+                        target = _classify_target(alias_name)
                         if target:
                             refs.add(target)
                 elif mod.startswith("fractalpus."):
@@ -488,9 +507,9 @@ def _extract_imported_nodes(
                         if target:
                             refs.add(target)
                 elif mod == "scripts":
-                    for alias in node.names:
-                        if alias.name in discovered_scripts:
-                            refs.add(f"script:{alias.name}")
+                    for alias_name in names:
+                        if alias_name in discovered_scripts:
+                            refs.add(f"script:{alias_name}")
                 elif mod.startswith("scripts."):
                     parts = mod.split(".")
                     if len(parts) >= 2 and parts[1] in discovered_scripts:
@@ -517,8 +536,8 @@ def _extract_imported_nodes(
                                 refs.add(target)
                     else:
                         if len(base_parts) == 1:
-                            for alias in node.names:
-                                target = _classify_target(alias.name)
+                            for alias_name in names:
+                                target = _classify_target(alias_name)
                                 if target:
                                     refs.add(target)
                         elif len(base_parts) >= 2:
@@ -531,36 +550,73 @@ def _extract_imported_nodes(
                     if first in discovered_scripts:
                         refs.add(f"script:{first}")
                 else:
-                    for alias in node.names:
-                        if alias.name in discovered_scripts:
-                            refs.add(f"script:{alias.name}")
-        elif isinstance(node, ast.Call) and node.args:
-            first_arg = node.args[0]
-            if isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, str):
-                arg_str = first_arg.value.strip()
-                if arg_str:
-                    func_name = _call_func_name(node)
-                    if _is_script_loader_func(func_name):
-                        stem = arg_str[8:] if arg_str.startswith("scripts.") else arg_str
-                        stem = stem.split(".", 1)[0]
-                        if stem in discovered_scripts:
-                            refs.add(f"script:{stem}")
-                    elif _is_module_loader_func(func_name):
-                        if arg_str.startswith("fractalpus."):
-                            parts = arg_str.split(".")
-                            if len(parts) >= 2:
-                                target = _classify_target(parts[1])
-                                if target:
-                                    refs.add(target)
-                        elif arg_str.startswith("scripts."):
-                            parts = arg_str.split(".")
-                            if len(parts) >= 2 and parts[1] in discovered_scripts:
-                                refs.add(f"script:{parts[1]}")
+                    for alias_name in names:
+                        if alias_name in discovered_scripts:
+                            refs.add(f"script:{alias_name}")
+
+    if any(
+        k in source
+        for k in ("import_module", "find_spec", "_available", "script", "Script", "sibling", "Sibling")
+    ):
+        for m in _DYNAMIC_CALL_RE.finditer(source):
+            func_name, arg_str = m.group(1), m.group(2).strip()
+            if not arg_str:
+                continue
+            if _is_script_loader_func(func_name):
+                stem = arg_str[8:] if arg_str.startswith("scripts.") else arg_str
+                stem = stem.split(".", 1)[0]
+                if stem in discovered_scripts:
+                    refs.add(f"script:{stem}")
+            elif _is_module_loader_func(func_name):
+                if arg_str.startswith("fractalpus."):
+                    parts = arg_str.split(".")
+                    if len(parts) >= 2:
+                        target = _classify_target(parts[1])
+                        if target:
+                            refs.add(target)
+                elif arg_str.startswith("scripts."):
+                    parts = arg_str.split(".")
+                    if len(parts) >= 2 and parts[1] in discovered_scripts:
+                        refs.add(f"script:{parts[1]}")
 
     if cache_key is not None:
         with _AST_IMPORT_LOCK:
             _AST_IMPORT_MEM_CACHE[cache_key] = frozenset(refs)
     return refs
+
+
+_TEST_SUBPKG_RE = re.compile(
+    r"""(?:from\s+fractalpus\.([A-Za-z_][A-Za-z0-9_]*)\b"""
+    r"""|import\s+fractalpus\.([A-Za-z_][A-Za-z0-9_]*)\b"""
+    r"""|from\s+fractalpus\s+import\s+([A-Za-z0-9_,\s]+)"""
+    r"""|['"]fractalpus\.([A-Za-z_][A-Za-z0-9_]*)\b)"""
+)
+
+
+def _extract_test_subpackages_fast(
+    py_file: Path,
+    discovered: frozenset[str],
+) -> set[str]:
+    """Fast regex scan for ``fractalpus.<subpkg>`` references in test files."""
+    try:
+        source = py_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return set()
+    if "fractalpus" not in source:
+        return set()
+    found: set[str] = set()
+    for m in _TEST_SUBPKG_RE.finditer(source):
+        g1, g2, g3, g4 = m.groups()
+        cand = g1 or g2 or g4
+        if cand:
+            if cand in discovered:
+                found.add(cand)
+        elif g3:
+            for part in g3.split(","):
+                tok = part.strip().split(" ", 1)[0].strip()
+                if tok in discovered:
+                    found.add(tok)
+    return found
 
 
 def _extract_imported_subpackages(
@@ -591,9 +647,12 @@ def _owner_node_of_file(
     discovered_scripts: frozenset[str] = frozenset(),
 ) -> str | None:
     try:
-        rel_parts = py_file.resolve().relative_to(repo_root.resolve()).parts
+        rel_parts = py_file.relative_to(repo_root).parts
     except ValueError:
-        return None
+        try:
+            rel_parts = py_file.resolve().relative_to(repo_root.resolve()).parts
+        except ValueError:
+            return None
     if len(rel_parts) >= 3 and rel_parts[0] == "fractalpus":
         if rel_parts[1] in discovered_subpkgs:
             return f"pkg:{rel_parts[1]}"
@@ -650,7 +709,7 @@ def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
         owner = _owner_node_of_file(py_file, root, discovered, discovered_mods, discovered_scripts)
         rel = _rel_posix(py_file, root)
         for target in _extract_imported_nodes(
-            py_file, root, discovered, discovered_mods, discovered_scripts
+            py_file, root, discovered, discovered_mods, discovered_scripts, _fp=fp
         ):
             if target == owner:
                 continue
@@ -663,7 +722,7 @@ def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
         src = f"pkg:{subpkg}"
         for py_file in _iter_py_files(root / "fractalpus" / subpkg):
             for target in _extract_imported_nodes(
-                py_file, root, discovered, discovered_mods, discovered_scripts
+                py_file, root, discovered, discovered_mods, discovered_scripts, _fp=fp
             ):
                 if target != src:
                     graph_edges[src].add(target)
@@ -672,7 +731,7 @@ def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
         src = f"mod:{mod}"
         py_file = root / "fractalpus" / f"{mod}.py"
         for target in _extract_imported_nodes(
-            py_file, root, discovered, discovered_mods, discovered_scripts
+            py_file, root, discovered, discovered_mods, discovered_scripts, _fp=fp
         ):
             if target != src:
                 graph_edges[src].add(target)
@@ -681,7 +740,7 @@ def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
         src = f"script:{script_stem}"
         py_file = root / "scripts" / f"{script_stem}.py"
         for target in _extract_imported_nodes(
-            py_file, root, discovered, discovered_mods, discovered_scripts
+            py_file, root, discovered, discovered_mods, discovered_scripts, _fp=fp
         ):
             if target != src:
                 graph_edges[src].add(target)
@@ -734,11 +793,11 @@ def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
                 if not cli_callers[subpkg]:
                     cli_callers[subpkg].add(_node_transitive_label(curr))
 
-    # 5. Scan tests
+    # 5. Scan tests (fast regex scan avoids full ast.parse on hundreds of test files)
     test_files = _collect_group_files(root, ("tests",))
     for py_file in test_files:
         rel = _rel_posix(py_file, root)
-        for target in _extract_imported_subpackages(py_file, root, discovered):
+        for target in _extract_test_subpackages_fast(py_file, discovered):
             test_callers[target].add(rel)
 
     # 6. Classify every discovered subpackage

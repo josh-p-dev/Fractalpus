@@ -70,6 +70,64 @@ def _resolve_installed_wheel_version() -> str:
 
     site_dist_info_vers: list[str] = []
     any_dist_info_vers: list[str] = []
+    # Fast direct scan of sys.path entries for fractalpus*.dist-info (avoids
+    # iterating every installed distribution's metadata via _ilm.distributions()).
+    try:
+        seen_dirs: set[str] = set()
+        for entry in sys.path:
+            if not entry:
+                continue
+            try:
+                p = Path(entry)
+                if not p.is_dir():
+                    continue
+                key = os.path.normcase(str(p))
+                if key in seen_dirs:
+                    continue
+                seen_dirs.add(key)
+                p_low = key.replace("\\", "/")
+                is_site = "site-packages" in p_low or "dist-packages" in p_low
+                with os.scandir(p) as it:
+                    for dirent in it:
+                        dname = dirent.name
+                        dlow = dname.lower()
+                        if not (dlow.endswith(".dist-info") and dlow.startswith("fractalpus")):
+                            continue
+                        if not dirent.is_dir():
+                            continue
+                        meta_path = Path(dirent.path) / "METADATA"
+                        if not meta_path.is_file():
+                            continue
+                        try:
+                            name_val = ""
+                            ver_val = ""
+                            with meta_path.open("r", encoding="utf-8", errors="replace") as fh:
+                                for _ in range(40):
+                                    line = fh.readline()
+                                    if not line or line in ("\n", "\r\n"):
+                                        break
+                                    if line.startswith("Name:"):
+                                        name_val = line[5:].strip()
+                                    elif line.startswith("Version:"):
+                                        ver_val = line[8:].strip()
+                                    if name_val and ver_val:
+                                        break
+                            if name_val.lower() == "fractalpus" and ver_val:
+                                if is_site:
+                                    site_dist_info_vers.append(ver_val)
+                                else:
+                                    any_dist_info_vers.append(ver_val)
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+    except Exception:
+        pass
+
+    if site_dist_info_vers:
+        return site_dist_info_vers[0]
+    if any_dist_info_vers:
+        return any_dist_info_vers[0]
     try:
         for dist in _ilm.distributions():
             name = ""
@@ -378,42 +436,50 @@ def cmd_capabilities(args: argparse.Namespace) -> int:
     import threading
     import time
 
+    t0 = time.perf_counter()
     _cd_mod = _import_fractalpus_module("capability_discovery")
     probe_environment = _cd_mod.probe_environment
 
     repo_dir = Path(args.repo).expanduser().resolve() if getattr(args, "repo", None) else Path.cwd().resolve()
     plugin_root = _cli_attr("find_plugin_root", find_plugin_root)()
     verify_live = bool(getattr(args, "verify_live", False))
-    probe_timeout_s = float(os.environ.get("FRACTALPUS_CAPABILITIES_PROBE_TIMEOUT_S", "4.5"))
+    probe_timeout_s = float(os.environ.get("FRACTALPUS_CAPABILITIES_PROBE_TIMEOUT_S", "9.5"))
 
     results: dict[str, Any] = {}
     errors: dict[str, Exception] = {}
+    section_starts: dict[str, float] = {}
+    section_elapsed_ms: dict[str, float] = {}
 
     def _run_daemon(key: str, fn: Any, *fn_args: Any, **fn_kwargs: Any) -> threading.Thread:
+        ts = time.perf_counter()
+        section_starts[key] = ts
+
         def _target() -> None:
             try:
                 results[key] = fn(*fn_args, **fn_kwargs)
             except Exception as exc:  # noqa: BLE001
                 errors[key] = exc
+            finally:
+                section_elapsed_ms[key] = round((time.perf_counter() - ts) * 1000.0, 3)
 
         t = threading.Thread(target=_target, daemon=True)
         t.start()
         return t
 
     def _probe_env_compat() -> Any:
-        if not verify_live:
+        # When verify_live=True, live_probes already runs organ.runtime_activation
+        # and wiring runs audit_subpackage_wiring; skip duplicate execution here.
+        try:
+            return probe_environment(
+                repo_dir,
+                include_organ_activation=False,
+                include_subpackage_wiring=False,
+            )
+        except TypeError:
             try:
-                return probe_environment(
-                    repo_dir,
-                    include_organ_activation=False,
-                    include_subpackage_wiring=False,
-                )
+                return probe_environment(repo_dir, include_subpackage_wiring=False)
             except TypeError:
-                try:
-                    return probe_environment(repo_dir, include_subpackage_wiring=False)
-                except TypeError:
-                    return probe_environment(repo_dir)
-        return probe_environment(repo_dir)
+                return probe_environment(repo_dir)
 
     threads: dict[str, threading.Thread] = {
         "caps": _run_daemon("caps", _cli_attr("_collect_capabilities", _collect_capabilities), repo_dir, plugin_root),
@@ -434,19 +500,47 @@ def cmd_capabilities(args: argparse.Namespace) -> int:
     for key, t in threads.items():
         rem = max(0.0, deadline - time.monotonic())
         t.join(timeout=rem)
+        if key not in section_elapsed_ms and key in section_starts:
+            section_elapsed_ms[key] = round((time.perf_counter() - section_starts[key]) * 1000.0, 3)
 
     if "caps" in errors:
         raise errors["caps"]
-    payload = results.get("caps") or _cli_attr("_collect_capabilities", _collect_capabilities)(repo_dir, plugin_root)
+    caps_timed_out = False
+    if "caps" in results and isinstance(results["caps"], dict):
+        payload = results["caps"]
+    else:
+        caps_timed_out = True
+        payload = {
+            "ok": False,
+            "status": "TIMED_OUT",
+            "error": f"_collect_capabilities timed out after {probe_timeout_s:.1f}s",
+            "installed_version": {"wheel": "", "plugin": ""},
+            "repo_config_version": {
+                "schema_version": "",
+                "lock_version": "",
+                "lock_schema_version": "",
+            },
+            "stale_checkout_detected": False,
+            "stale_checkout_detail": f"TIMED_OUT after {probe_timeout_s:.1f}s",
+            "subsystems": {},
+            "peer_reviewers": {},
+            "windows_env": {},
+        }
     if "env" in results:
         payload["capability_discovery"] = results["env"]
+    elif "env" in errors:
+        payload["capability_discovery"] = {
+            "ok": False,
+            "status": "FAILED",
+            "error": str(errors["env"]),
+        }
     else:
         payload["capability_discovery"] = {
             "ok": False,
             "status": "TIMED_OUT",
             "error": f"probe_environment timed out after {probe_timeout_s:.1f}s",
         }
-    exit_code = 1 if payload.get("stale_checkout_detected") else 0
+    exit_code = 1 if (caps_timed_out or payload.get("stale_checkout_detected")) else 0
 
     lp_ok = True
     if verify_live:
@@ -479,7 +573,7 @@ def cmd_capabilities(args: argparse.Namespace) -> int:
         if has_probe_failure:
             exit_code = 1
 
-        payload["wiring_coverage"] = results.get(
+        wc = results.get(
             "wiring",
             {
                 "ok": False,
@@ -487,7 +581,12 @@ def cmd_capabilities(args: argparse.Namespace) -> int:
                 "error": f"wiring_coverage timed out after {probe_timeout_s:.1f}s",
             },
         )
-        payload["octopus_ledger_mcp"] = results.get(
+        if isinstance(wc, dict):
+            wc = dict(wc)
+            wc["elapsed_ms"] = section_elapsed_ms.get("wiring")
+        payload["wiring_coverage"] = wc
+
+        mcp = results.get(
             "mcp",
             {
                 "ok": False,
@@ -495,6 +594,13 @@ def cmd_capabilities(args: argparse.Namespace) -> int:
                 "error": f"octopus_ledger_mcp timed out after {probe_timeout_s:.1f}s",
             },
         )
+        if isinstance(mcp, dict):
+            mcp = dict(mcp)
+            mcp["elapsed_ms"] = section_elapsed_ms.get("mcp")
+        payload["octopus_ledger_mcp"] = mcp
+
+    payload["section_elapsed_ms"] = section_elapsed_ms
+    payload["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
 
     out_path = getattr(args, "out", None)
     if getattr(args, "json", False):

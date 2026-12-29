@@ -269,6 +269,71 @@ def _resolve_native_target_tag(
     return ("latest", "")
 
 
+def _sync_native_binary_path(binary_path: str | Path | None) -> dict[str, Any]:
+    """Audit PATH shadowing and atomically sync a refreshed native binary onto PATH.
+
+    Fail-safe: never raises or aborts a completed upgrade.
+    """
+    from fractalpus.native.path_installer import (
+        audit_path_shadowing,
+        default_install_dir,
+        install_binary_atomic,
+    )
+
+    raw_path = str(binary_path or "").strip()
+    if not raw_path:
+        return {"native_path_status": "skipped_no_binary"}
+    candidate = Path(raw_path)
+    if not candidate.is_file():
+        return {
+            "native_path_status": "skipped_missing_binary",
+            "native_path_source": str(candidate),
+        }
+
+    try:
+        dest_dir = default_install_dir()
+        audit = audit_path_shadowing(candidate.name, target_dir=dest_dir)
+        receipt: dict[str, Any] = {
+            "native_path_status": "verified" if audit.ok else "shadowing_warning",
+            "native_path_shadowing_detected": bool(audit.shadowing_detected),
+            "native_path_audit_reason": str(audit.reason),
+        }
+        if audit.shadowing_path:
+            receipt["native_path_shadowing_path"] = str(audit.shadowing_path)
+        if audit.healthy_path:
+            receipt["native_path_healthy_path"] = str(audit.healthy_path)
+
+        try:
+            already_in_dest = candidate.parent.resolve() == dest_dir.resolve()
+        except OSError:
+            already_in_dest = str(candidate.parent) == str(dest_dir)
+
+        if not already_in_dest:
+            install_res = install_binary_atomic(
+                candidate,
+                binary_name=candidate.name,
+                target_dir=dest_dir,
+            )
+            receipt["native_path_installed"] = bool(install_res.ok)
+            receipt["native_path_target"] = str(install_res.target_path)
+            receipt["native_path_install_reason"] = str(install_res.reason)
+            if install_res.ok:
+                receipt["native_path_status"] = "installed"
+            elif install_res.shadowing_detected:
+                receipt["native_path_status"] = "shadowing_warning"
+                receipt["native_path_shadowing_detected"] = True
+                if install_res.shadowing_path:
+                    receipt["native_path_shadowing_path"] = str(install_res.shadowing_path)
+            else:
+                receipt["native_path_status"] = "install_warning"
+        return receipt
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "native_path_status": "warn_path_sync_failed",
+            "native_path_warning": str(exc),
+        }
+
+
 def _refresh_native_blood_binaries(
     *,
     args: argparse.Namespace,
@@ -344,10 +409,12 @@ def _refresh_native_blood_binaries(
             "native_binaries_tag": target_tag,
             "native_binaries_warning": reason or "install failed",
         }
+    path_receipt = _sync_native_binary_path(binary_path)
     return {
         "native_binaries_refresh": "refreshed",
         "native_binaries_tag": target_tag,
         "native_binaries_path": str(binary_path or ""),
+        **path_receipt,
     }
 
 

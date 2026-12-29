@@ -32,9 +32,12 @@ def test_candidate_packs_dirs_order_and_dedup(monkeypatch, tmp_path: Path) -> No
     monkeypatch.setattr(pack_loader.importlib.metadata, "distribution", lambda _name: _FakeDist())
 
     candidates = pack_loader._candidate_packs_dirs()
-    assert candidates[0] == data_root / "share" / "fractalpus" / "smartscripts" / "packs"
-    assert candidates[1] == dist_packs
-    assert candidates[2] == Path(pack_loader.__file__).resolve().parents[1] / "_plugin_root" / "smartscripts" / "packs"
+    expected_repo = Path(pack_loader.__file__).resolve().parents[2] / "smartscripts" / "packs"
+    expected_bundled = Path(pack_loader.__file__).resolve().parents[1] / "_plugin_root" / "smartscripts" / "packs"
+    assert candidates[0] == expected_repo
+    assert candidates[1] == expected_bundled
+    assert candidates[2] == data_root / "share" / "fractalpus" / "smartscripts" / "packs"
+    assert candidates[3] == dist_packs
     assert len(candidates) == len(set(candidates))
 
 
@@ -46,24 +49,24 @@ def test_candidate_packs_dirs_handles_metadata_errors(monkeypatch) -> None:
     monkeypatch.setattr(pack_loader.importlib.metadata, "distribution", _boom)
 
     candidates = pack_loader._candidate_packs_dirs()
+    expected_repo = Path(pack_loader.__file__).resolve().parents[2] / "smartscripts" / "packs"
     expected_bundled = Path(pack_loader.__file__).resolve().parents[1] / "_plugin_root" / "smartscripts" / "packs"
-    assert candidates[0] == expected_bundled
+    assert candidates[0] == expected_repo
+    assert candidates[1] == expected_bundled
 
 
 def test_lazy_imports_do_not_eagerly_load_packs() -> None:
-    probe = "\n".join(
-        [
-            "import fractalpus.smartscripts.pack_loader as pl",
-            "def _fail(*args, **kwargs):",
-            "    raise AssertionError('eager pack load triggered during import')",
-            "pl.get_packs_dir = _fail",
-            "pl.load_declarative_packs_in_category = _fail",
-            "import fractalpus.smartscripts.fleet_ops as fo",
-            "import fractalpus.commands.humanizer_cmd as hc",
-            "assert fo._CATALOG is None",
-            "assert hc.COMMAND_SPEC.name == 'humanizer'",
-            "print('LAZY_IMPORT_OK')",
-        ]
+    probe = (
+        "import fractalpus.smartscripts.pack_loader as pl\n"
+        "def _fail(*args, **kwargs):\n"
+        "    raise AssertionError('eager pack load triggered during import')\n"
+        "pl.get_packs_dir = _fail\n"
+        "pl.load_declarative_packs_in_category = _fail\n"
+        "import fractalpus.smartscripts.fleet_ops as fo\n"
+        "import fractalpus.commands.humanizer_cmd as hc\n"
+        "assert fo._CATALOG is None\n"
+        "assert hc.COMMAND_SPEC.name == 'humanizer'\n"
+        "print('LAZY_IMPORT_OK')"
     )
     proc = subprocess.run(
         [sys.executable, "-B", "-c", probe],

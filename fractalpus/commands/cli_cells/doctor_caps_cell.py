@@ -3,13 +3,8 @@
 from __future__ import annotations
 
 import argparse
-import importlib.metadata as _ilm
-import importlib.util as _ilu
 import json
 import os
-import platform as _platform
-import shutil
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -29,8 +24,26 @@ from fractalpus.commands.cli_cells._shared import (
 from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
 
 
+def _get_importlib_metadata() -> Any:
+    """Lazily resolve ``importlib.metadata`` (honoring any monkeypatched ``_ilm``)."""
+    cached = globals().get("_ilm")
+    if cached is not None:
+        return cached
+    import importlib.metadata as ilm
+
+    return ilm
+
+
+def __getattr__(name: str) -> Any:
+    if name == "_ilm":
+        return _get_importlib_metadata()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def _check_unborn_head(repo_dir: Path) -> tuple[bool, str]:
     """Return ``(is_unborn, detail)`` for a git repository."""
+    import subprocess
+
     try:
         wt = subprocess.run(
             ["git", "-C", str(repo_dir), "rev-parse", "--is-inside-work-tree"],
@@ -61,8 +74,9 @@ def _check_unborn_head(repo_dir: Path) -> tuple[bool, str]:
 
 def _resolve_installed_wheel_version() -> str:
     """Resolve installed ``fractalpus`` wheel version, preferring ``.dist-info`` over stale ``.egg-info``."""
+    ilm = _get_importlib_metadata()
     try:
-        dist = _ilm.distribution("fractalpus")
+        dist = ilm.distribution("fractalpus")
         ver = str(getattr(dist, "version", "") or "").strip()
         raw_path = getattr(dist, "_path", None)
         path_str = str(raw_path).replace("\\", "/").lower() if raw_path is not None else ""
@@ -132,7 +146,7 @@ def _resolve_installed_wheel_version() -> str:
     if any_dist_info_vers:
         return any_dist_info_vers[0]
     try:
-        for dist in _ilm.distributions():
+        for dist in ilm.distributions():
             name = ""
             try:
                 meta = dist.metadata
@@ -162,7 +176,7 @@ def _resolve_installed_wheel_version() -> str:
     if any_dist_info_vers:
         return any_dist_info_vers[0]
     try:
-        return _ilm.version("fractalpus")
+        return ilm.version("fractalpus")
     except Exception:
         return ""
 
@@ -257,6 +271,8 @@ def _collect_capabilities(repo_dir: Path, plugin_root: Path) -> dict[str, Any]:
         for sdir in search_dirs:
             if any((sdir / c).is_file() for c in candidates):
                 return True
+        import importlib.util as _ilu
+
         for c in candidates:
             stem = Path(c).stem
             for mod_name in (f"fractalpus.{stem}", stem):
@@ -355,6 +371,9 @@ def _collect_capabilities(repo_dir: Path, plugin_root: Path) -> dict[str, Any]:
     except Exception:
         pass
     subsystems["peer_reviewers"].update(peer_reviewers_summary)
+
+    import platform as _platform
+    import shutil
 
     is_win = os.name == "nt"
     return {

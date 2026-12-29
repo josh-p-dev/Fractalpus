@@ -448,7 +448,16 @@ def test_clean_room_acceptance_strict_gate_fails_closed_on_skipped_or_unobserved
 
 def test_release_workflow_wires_clean_room_gate_between_build_and_publish() -> None:
     """release.yml invokes clean_room_acceptance.py --strict-release-gate after build and before publish."""
+    import ast
+    import re
+
     import yaml
+
+    def _parse_embedded_python(step: dict[str, object]) -> ast.Module:
+        script = str(step.get("run", ""))
+        match = re.search(r"<<'PY'\n(.*?)\nPY\s*$", script, re.DOTALL)
+        assert match is not None, f"Expected embedded Python heredoc in step {step.get('name')!r}"
+        return ast.parse(match.group(1))
 
     workflow_path = (
         Path(__file__).resolve().parent.parent / ".github" / "workflows" / "release.yml"
@@ -463,15 +472,58 @@ def test_release_workflow_wires_clean_room_gate_between_build_and_publish() -> N
 
     assert build_idx < gate_idx < publish_idx
 
-    gate_run = str(steps[gate_idx].get("run", ""))
-    assert "scripts/clean_room_acceptance.py" in gate_run
-    assert "--wheel" in gate_run
-    assert "--strict-release-gate" in gate_run
-    assert "--live" in gate_run
-    assert "skipped_count" in gate_run
-    assert "unobserved_count" in gate_run
+    gate_tree = _parse_embedded_python(steps[gate_idx])
+    cmd_args: list[str] = []
+    report_keys: set[str] = set()
+    for node in ast.walk(gate_tree):
+        if (
+            isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "cmd" for t in node.targets)
+            and isinstance(node.value, ast.List)
+        ):
+            cmd_args.extend(
+                elt.value
+                for elt in node.value.elts
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+            )
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "get"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "report"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        ):
+            report_keys.add(node.args[0].value)
+
+    assert {
+        "scripts/clean_room_acceptance.py",
+        "--wheel",
+        "--strict-release-gate",
+        "--live",
+    }.issubset(cmd_args)
+    assert {"skipped_count", "unobserved_count"}.issubset(report_keys)
 
     prov_idx = names.index(
         "Generate and verify SHA256SUMS and SLSA provenance manifest"
     )
-    assert "cleanRoomAcceptanceGate" in str(steps[prov_idx].get("run", ""))
+    prov_tree = _parse_embedded_python(steps[prov_idx])
+    receipts: dict[str, object] = {}
+    for node in ast.walk(prov_tree):
+        if (
+            isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "manifest" for t in node.targets)
+            and isinstance(node.value, ast.Dict)
+        ):
+            for k, v in zip(node.value.keys, node.value.values):
+                if isinstance(k, ast.Constant) and k.value == "predicate" and isinstance(v, ast.Dict):
+                    for pk, pv in zip(v.keys, v.values):
+                        if isinstance(pk, ast.Constant) and pk.value == "runDetails" and isinstance(pv, ast.Dict):
+                            for rk, rv in zip(pv.keys, pv.values):
+                                if isinstance(rk, ast.Constant) and rk.value == "verificationReceipts" and isinstance(rv, ast.Dict):
+                                    for wk, wv in zip(rv.keys, rv.values):
+                                        if isinstance(wk, ast.Constant) and isinstance(wv, ast.Constant):
+                                            receipts[str(wk.value)] = wv.value
+    assert receipts.get("cleanRoomAcceptanceGate") == "PASS"

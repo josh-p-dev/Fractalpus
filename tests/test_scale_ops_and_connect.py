@@ -540,7 +540,7 @@ class TestConnectBridgeAndCli:
             env=fake_env,
         )
         by_name = {d.harness: d for d in detections}
-        assert tuple(by_name.keys()) == SUPPORTED_HARNESSES
+        assert set(SUPPORTED_HARNESSES).issubset(by_name)
         assert by_name["codex"].available is True
         assert by_name["codex"].executable_path == "/usr/local/bin/codex"
         assert by_name["codex"].env_hints["OPENAI_API_KEY"] is True

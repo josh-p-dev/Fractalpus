@@ -182,6 +182,7 @@ Unified Living CLI: `fractalpus --help` groups commands into 15 domain verbs (pa
 - `fractalpus contradiction-scan` (`run|status`) — detect semantic contradictions between candidate invariants and active beliefs/policies.
 - `fractalpus fault-taxonomy` (`classify|verify-receipt|taxonomy`) — 4-way contested-failure fault taxonomy classifier with blind-witness isolation.
 - `fractalpus shatter` (`partition|dispatch|status|handoff|mcp`) — optional override CLI for AST-disjoint wave shattering.
+- `fractalpus demo` — interactive guided demo and showcase of Fractalpus capabilities.
 
 ## 29 Bundled Skills (`skills/*/SKILL.md`)
 

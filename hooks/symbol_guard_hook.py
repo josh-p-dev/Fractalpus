@@ -79,6 +79,38 @@ _CODEX_EDIT_TOOLS: frozenset[str] = frozenset({"Edit", "Write", "MultiEdit", "ap
 _PUBLIC_CTORS: frozenset[str] = frozenset({"__init__", "__new__"})
 LOG_REL_PATH = ".ops/cache/symbol_guard_hook.log"
 CACHE_DB_REL_PATH = ".ops/cache/code_graph.db"
+DEFAULT_CODE_GRAPH_MAX_MB = 128.0
+CODE_GRAPH_MAX_MB_ENV = "FRACTALPUS_CODE_GRAPH_MAX_MB"
+_BYTES_PER_MB = 1024 * 1024
+
+
+def _get_code_graph_max_bytes() -> int:
+    """Return the configured hard DB cap in bytes (default 128 MiB)."""
+    raw = os.environ.get(CODE_GRAPH_MAX_MB_ENV, "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0.0 and val == val and val != float("inf"):
+                return max(1, int(val * _BYTES_PER_MB))
+        except ValueError:
+            pass
+    return int(DEFAULT_CODE_GRAPH_MAX_MB * _BYTES_PER_MB)
+
+
+def _db_exceeds_size_cap(db_path: str) -> bool:
+    """Return True if ``db_path`` (plus ``-wal``/``-shm`` sidecars) exceeds the hard cap."""
+    max_bytes = _get_code_graph_max_bytes()
+    total = 0
+    for suffix in ("", "-wal", "-shm"):
+        candidate = f"{db_path}{suffix}" if suffix else db_path
+        try:
+            if os.path.isfile(candidate):
+                total += os.path.getsize(candidate)
+        except OSError:
+            continue
+        if total > max_bytes:
+            return True
+    return False
 
 _MAX_SUMMARY_LEN = 600
 _MAX_SIGNATURE_LEN = 160
@@ -1127,16 +1159,26 @@ def handle_payload(payload: object, *, event_override: str | None = None) -> dic
             if not resolved_ops:
                 return {}
 
-            repo_root = resolved_ops[0][1]
-            symbol_guard, repo_graph = _import_guard_modules(repo_root)
-            all_findings: list[dict[str, object]] = []
-            files_with_findings: list[str] = []
-
             ops_by_root: dict[str, list[tuple[dict[str, object], str, str]]] = {}
             for op, op_root, rel_p, full_p in resolved_ops:
                 ops_by_root.setdefault(op_root, []).append((op, rel_p, full_p))
 
-            for op_root, root_ops in ops_by_root.items():
+            eligible_roots = {
+                op_root: root_ops
+                for op_root, root_ops in ops_by_root.items()
+                if not _db_exceeds_size_cap(
+                    os.path.join(op_root, *CACHE_DB_REL_PATH.split("/"))
+                )
+            }
+            if not eligible_roots:
+                return {}
+
+            repo_root = next(iter(eligible_roots))
+            symbol_guard, repo_graph = _import_guard_modules(repo_root)
+            all_findings: list[dict[str, object]] = []
+            files_with_findings: list[str] = []
+
+            for op_root, root_ops in eligible_roots.items():
                 db_path = os.path.join(op_root, *CACHE_DB_REL_PATH.split("/"))
                 db_existed = os.path.isfile(db_path)
                 with repo_graph.RepoGraph.for_repo(op_root) as graph:
@@ -1191,10 +1233,13 @@ def handle_payload(payload: object, *, event_override: str | None = None) -> dic
             return {}
 
         rel_path, full_path = _compute_rel_and_full(target_path, repo_root, cwd)
+        db_path = os.path.join(repo_root, *CACHE_DB_REL_PATH.split("/"))
+        if _db_exceeds_size_cap(db_path):
+            return {}
+
         pairs, full_content, explicit_symbols, hint_line = _extract_edit_data(tool_input)
 
         symbol_guard, repo_graph = _import_guard_modules(repo_root)
-        db_path = os.path.join(repo_root, *CACHE_DB_REL_PATH.split("/"))
         db_existed = os.path.isfile(db_path)
 
         with repo_graph.RepoGraph.for_repo(repo_root) as graph:

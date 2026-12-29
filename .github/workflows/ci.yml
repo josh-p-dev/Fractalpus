@@ -96,6 +96,11 @@ jobs:
           else
             echo "changed_tests=false" >> "$GITHUB_OUTPUT"
           fi
+          if [ -n "$(git diff --name-only --diff-filter=ACMR "origin/${BASE_REF}...HEAD" -- 'fractalpus/*/*.py' 'fractalpus/*/**/*.py' || true)" ]; then
+            echo "subpkg_py_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "subpkg_py_changed=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Run docs-only fast check (skip pip install & pytest)
         if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path == 'docs_only'
@@ -158,6 +163,20 @@ jobs:
           fi
           # shellcheck disable=SC2086
           PYTHONPATH="" python -B scripts/anti_theater_guard.py --files $CHANGED_PY --strict --skip-organ-wiring --format text
+
+      - name: Diff-scoped Organ Wiring Check (UNIT_ONLY_UNWIRED)
+        if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only' && steps.scope.outputs.subpkg_py_changed == 'true'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          CHANGED_SUBPKG_PY="$(git diff --name-only --diff-filter=ACMR "origin/${BASE_REF}...HEAD" -- 'fractalpus/*/*.py' 'fractalpus/*/**/*.py' || true)"
+          if [ -z "$CHANGED_SUBPKG_PY" ]; then
+            echo "No changed fractalpus/*/*.py files; skipping diff-scoped organ wiring check."
+            exit 0
+          fi
+          # shellcheck disable=SC2086
+          python -B -m fractalpus.organ_activation_audit --changed-files $CHANGED_SUBPKG_PY --strict-wiring --json
 
       - name: Sterile fractalpus/commands/* Import Check
         if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only' && steps.scope.outputs.commands_changed == 'true'

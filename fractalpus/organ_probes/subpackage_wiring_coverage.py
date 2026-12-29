@@ -903,6 +903,291 @@ def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
     return report
 
 
+def _extract_target_subpackages_from_changed_files(
+    repo_root: Path,
+    changed_files: Sequence[str | Path],
+    discovered: frozenset[str],
+    explicit_subpackages: Sequence[str] = (),
+) -> list[str]:
+    """Resolve sorted target subpackage names touched by ``changed_files`` or ``explicit_subpackages``."""
+    targets: set[str] = set()
+    root_resolved = repo_root.resolve()
+
+    for raw_subpkg in explicit_subpackages:
+        name = str(raw_subpkg).strip().strip("/\\")
+        if name.startswith("fractalpus/"):
+            name = name[len("fractalpus/"):].split("/", 1)[0]
+        elif name.startswith("fractalpus."):
+            name = name[len("fractalpus."):].split(".", 1)[0]
+        if name and name in discovered:
+            targets.add(name)
+
+    for raw_path in changed_files:
+        text = str(raw_path).strip()
+        if not text:
+            continue
+        p = Path(text)
+        rel_str: str
+        if p.is_absolute():
+            try:
+                rel_str = p.resolve().relative_to(root_resolved).as_posix()
+            except ValueError:
+                rel_str = p.as_posix()
+        else:
+            rel_str = text.replace("\\", "/")
+            while rel_str.startswith("./"):
+                rel_str = rel_str[2:]
+        parts = [part for part in rel_str.split("/") if part]
+        if len(parts) >= 3 and parts[0] == "fractalpus" and parts[1] in discovered:
+            targets.add(parts[1])
+
+    return sorted(targets)
+
+
+def audit_changed_files_wiring(
+    repo_root: Path | str,
+    changed_files: Sequence[str | Path] = (),
+    *,
+    subpackages: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Fast diff-scoped wiring check for only the ``fractalpus/<subpkg>/`` packages touched.
+
+    Reuses Blood S0 ``is_canonical_skip_dir`` traversal and ``.ops/.cache`` AST import
+    cache when present, skipping ``tests/`` scans and stopping BFS as soon as all
+    target subpackages are proven reachable from active runtime entrypoints.
+    """
+    t0 = time.perf_counter()
+    root = Path(repo_root).resolve()
+    discovered_list = _discover_subpackages(root)
+    discovered = frozenset(discovered_list)
+
+    checked = _extract_target_subpackages_from_changed_files(
+        root, changed_files, discovered, explicit_subpackages=subpackages
+    )
+    if not checked:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {
+            "ok": True,
+            "verdict": "ACTIVE_DEFAULT",
+            "exit_code": 0,
+            "repo_root": str(root),
+            "checked_subpackages": [],
+            "unwired_subpackages": [],
+            "cli_only_shelfware": [],
+            "subpackages": {},
+            "elapsed_ms": elapsed_ms,
+        }
+
+    plumbing_symbols = frozenset({"BUS_COMMAND_SPEC", "register_parser"})
+    probe_pkg_name = Path(__file__).resolve().parent.name
+    core_plumbing: set[str] = set()
+    for subpkg in checked:
+        if subpkg == probe_pkg_name or subpkg == "hooks" or subpkg == "commands" or subpkg.startswith("bus"):
+            core_plumbing.add(subpkg)
+            continue
+        for py_file in _iter_py_files(root / "fractalpus" / subpkg):
+            if _file_defines_any_symbol(py_file, plumbing_symbols):
+                core_plumbing.add(subpkg)
+                break
+
+    runtime_callers: dict[str, set[str]] = {s: set() for s in checked}
+    cli_callers: dict[str, set[str]] = {s: set() for s in checked}
+    resolved_runtime: set[str] = {s for s in checked if s in core_plumbing}
+    unresolved: set[str] = set(checked) - resolved_runtime
+
+    if unresolved:
+        discovered_mods_list = _discover_top_level_modules(root)
+        discovered_mods = frozenset(discovered_mods_list)
+        discovered_scripts_list = _discover_scripts(root)
+        discovered_scripts = frozenset(discovered_scripts_list)
+        fp = _schema_fingerprint(discovered, discovered_mods, discovered_scripts)
+        _load_disk_ast_cache(root, fp)
+
+        # 1. Fast runtime entrypoints (hooks, console scripts, cli.py, enabled config subpkgs, bus*)
+        fast_runtime_files: list[Path] = []
+        seen_rt: set[str] = set()
+
+        def _add_rt(p: Path) -> None:
+            k = str(p)
+            if k not in seen_rt and p.is_file():
+                seen_rt.add(k)
+                fast_runtime_files.append(p)
+
+        for py_file in _iter_py_files(root / "hooks"):
+            _add_rt(py_file)
+        for py_file in _discover_pyproject_console_files(root):
+            _add_rt(py_file)
+        cfg_path = root / "fractalpus.config.json"
+        if cfg_path.is_file():
+            try:
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, ValueError):
+                cfg = {}
+            if isinstance(cfg, dict):
+                for key, val in cfg.items():
+                    if isinstance(val, dict) and val.get("enabled") is True:
+                        sub_dir = root / "fractalpus" / key
+                        if sub_dir.is_dir():
+                            for py_file in _iter_py_files(sub_dir):
+                                _add_rt(py_file)
+        for subpkg in discovered_list:
+            if subpkg.startswith("bus"):
+                for py_file in _iter_py_files(root / "fractalpus" / subpkg):
+                    _add_rt(py_file)
+
+        direct_runtime_nodes: set[str] = set()
+        for py_file in fast_runtime_files:
+            owner = _owner_node_of_file(py_file, root, discovered, discovered_mods, discovered_scripts)
+            rel = _rel_posix(py_file, root)
+            for target in _extract_imported_nodes(
+                py_file, root, discovered, discovered_mods, discovered_scripts, _fp=fp
+            ):
+                if target == owner:
+                    continue
+                direct_runtime_nodes.add(target)
+                if target.startswith("pkg:"):
+                    sub = target[4:]
+                    if sub in unresolved:
+                        runtime_callers[sub].add(rel)
+                        resolved_runtime.add(sub)
+                        unresolved.discard(sub)
+
+        # 2. Lazy BFS from runtime entrypoints (stops immediately once all targets are resolved)
+        node_edges_cache: dict[str, set[str]] = {}
+
+        def _edges_for_node(node: str) -> set[str]:
+            cached = node_edges_cache.get(node)
+            if cached is not None:
+                return cached
+            edges: set[str] = set()
+            if node.startswith("pkg:"):
+                sub = node[4:]
+                for py_file in _iter_py_files(root / "fractalpus" / sub):
+                    for tgt in _extract_imported_nodes(
+                        py_file, root, discovered, discovered_mods, discovered_scripts, _fp=fp
+                    ):
+                        if tgt != node:
+                            edges.add(tgt)
+            elif node.startswith("mod:"):
+                py_file = root / "fractalpus" / f"{node[4:]}.py"
+                if py_file.is_file():
+                    for tgt in _extract_imported_nodes(
+                        py_file, root, discovered, discovered_mods, discovered_scripts, _fp=fp
+                    ):
+                        if tgt != node:
+                            edges.add(tgt)
+            elif node.startswith("script:"):
+                py_file = root / "scripts" / f"{node[7:]}.py"
+                if py_file.is_file():
+                    for tgt in _extract_imported_nodes(
+                        py_file, root, discovered, discovered_mods, discovered_scripts, _fp=fp
+                    ):
+                        if tgt != node:
+                            edges.add(tgt)
+            node_edges_cache[node] = edges
+            return edges
+
+        if unresolved:
+            visited: set[str] = set(direct_runtime_nodes)
+            queue: deque[str] = deque(sorted(direct_runtime_nodes))
+            while queue and unresolved:
+                curr = queue.popleft()
+                for nxt in sorted(_edges_for_node(curr)):
+                    if nxt not in visited:
+                        visited.add(nxt)
+                        queue.append(nxt)
+                    if nxt.startswith("pkg:"):
+                        sub = nxt[4:]
+                        if sub in unresolved:
+                            runtime_callers[sub].add(_node_transitive_label(curr))
+                            resolved_runtime.add(sub)
+                            unresolved.discard(sub)
+                            if not unresolved:
+                                break
+
+        # 3. For any remaining unresolved targets, check CLI entrypoints to distinguish
+        #    CLI_ONLY_SHELFWARE from UNIT_ONLY_UNWIRED.
+        if unresolved:
+            cli_files = _discover_cli_entrypoint_files(root)
+            direct_cli_nodes: set[str] = set()
+            for py_file in cli_files:
+                owner = _owner_node_of_file(py_file, root, discovered, discovered_mods, discovered_scripts)
+                rel = _rel_posix(py_file, root)
+                for target in _extract_imported_nodes(
+                    py_file, root, discovered, discovered_mods, discovered_scripts, _fp=fp
+                ):
+                    if target == owner:
+                        continue
+                    direct_cli_nodes.add(target)
+                    if target.startswith("pkg:"):
+                        sub = target[4:]
+                        if sub in unresolved:
+                            cli_callers[sub].add(rel)
+
+            cli_mod_visited: set[str] = {
+                n for n in direct_cli_nodes if n.startswith(("mod:", "script:"))
+            }
+            cli_queue: deque[str] = deque(sorted(cli_mod_visited))
+            while cli_queue:
+                curr = cli_queue.popleft()
+                for nxt in sorted(_edges_for_node(curr)):
+                    if nxt.startswith(("mod:", "script:")) and nxt not in cli_mod_visited:
+                        cli_mod_visited.add(nxt)
+                        cli_queue.append(nxt)
+                    elif nxt.startswith("pkg:"):
+                        sub = nxt[4:]
+                        if sub in unresolved and not cli_callers[sub]:
+                            cli_callers[sub].add(_node_transitive_label(curr))
+
+        _save_disk_ast_cache(root, fp, str(root))
+
+    subpackages_report: dict[str, dict[str, Any]] = {}
+    unwired_subpackages: list[str] = []
+    cli_only_shelfware: list[str] = []
+
+    for subpkg in checked:
+        is_core = subpkg in core_plumbing
+        r_callers = sorted(runtime_callers[subpkg])
+        c_callers = sorted(cli_callers[subpkg])
+        if is_core or subpkg in resolved_runtime:
+            classification = "WIRED_IN_DEFAULT_LOOP"
+        elif c_callers:
+            classification = "CLI_ONLY_SHELFWARE"
+            cli_only_shelfware.append(subpkg)
+        else:
+            classification = "UNIT_ONLY_UNWIRED"
+            unwired_subpackages.append(subpkg)
+        subpackages_report[subpkg] = {
+            "classification": classification,
+            "runtime_callers": r_callers,
+            "cli_callers": c_callers,
+            "is_core_plumbing": is_core,
+        }
+
+    if unwired_subpackages:
+        verdict = "UNIT_ONLY_UNWIRED"
+        ok = False
+    elif cli_only_shelfware:
+        verdict = "CLI_ONLY_SHELFWARE"
+        ok = False
+    else:
+        verdict = "ACTIVE_DEFAULT"
+        ok = True
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return {
+        "ok": ok,
+        "verdict": verdict,
+        "exit_code": 0 if ok else 1,
+        "repo_root": str(root),
+        "checked_subpackages": checked,
+        "unwired_subpackages": sorted(unwired_subpackages),
+        "cli_only_shelfware": sorted(cli_only_shelfware),
+        "subpackages": subpackages_report,
+        "elapsed_ms": elapsed_ms,
+    }
+
+
 _VERIFIED_STATE_PRIORITY: dict[str, int] = {
     "CONSUMED": 1,
     "EFFECTIVE": 2,

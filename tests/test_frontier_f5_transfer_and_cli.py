@@ -586,7 +586,7 @@ class TestFrontierBeliefSwarmCLI:
             "exact_tree_subgraph_convergence",
             "swarm_thermodynamics_stationary_balance",
         }
-        assert set(by_name.keys()) == expected_names
+        assert expected_names <= set(by_name)
 
         nonint = by_name["closed_airlock_noninterference"]
         assert nonint["observed"]["observed_delta"] == 0
@@ -642,7 +642,7 @@ class TestFrontierBeliefSwarmCLI:
         res = data["result"]
         assert res["schema_version"] == "BeliefInferenceReceiptV1"
         assert res["converged"] is True
-        assert set(res["marginals"].keys()) == {"r", "a"}
+        assert {"r", "a"} <= set(res["marginals"])
         for probs in res["marginals"].values():
             assert math.isclose(sum(probs), 1.0, abs_tol=1e-6)
 

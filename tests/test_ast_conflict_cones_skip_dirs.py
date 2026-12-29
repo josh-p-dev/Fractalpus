@@ -116,7 +116,8 @@ def test_os_walk_never_descends_into_skipped_dirs(
 
     graph = build_symbol_graph(tmp_path, emit_ledger=False)
 
-    assert sorted(graph["files"].keys()) == ["real.py"]
+    assert "real.py" in graph["files"]
+    assert len(graph["files"]) == 1
     for visited in visited_dirs:
         rel_parts = visited.relative_to(tmp_path.resolve()).parts
         assert not any(

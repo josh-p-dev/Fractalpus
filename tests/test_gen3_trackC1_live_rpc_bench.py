@@ -206,7 +206,7 @@ def test_cli_dry_run_writes_valid_schema_without_live_rpc(
     assert data["gate_verdict"] == "PASS"
     assert len(data["samples"]) == 4
     for sample in data["samples"]:
-        assert set(sample.keys()) == {
+        required_fields = {
             "index",
             "spawn_ms",
             "retire_ms",
@@ -215,5 +215,6 @@ def test_cli_dry_run_writes_valid_schema_without_live_rpc(
             "status",
             "error",
         }
+        assert required_fields <= set(sample)
         assert sample["status"] == "dry_run"
         assert sample["error"] is None

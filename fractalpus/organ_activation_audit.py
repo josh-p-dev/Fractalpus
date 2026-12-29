@@ -659,7 +659,29 @@ def run_organ_activation_audit(
     for o in organs:
         oid = o["id"]
         if oid in gate_per_organ:
-            o["utilization_state"] = gate_per_organ[oid]["utilization_state"]
+            stats = gate_per_organ[oid]
+            invoked_n = int(stats.get("invoked", 0))
+            effective_n = int(stats.get("effective", 0))
+            effective_benefit_n = int(stats.get("effective_with_benefit", 0))
+            util_state = stats["utilization_state"]
+            o["utilization_state"] = util_state
+            o["invoked"] = invoked_n
+            o["effective"] = effective_n
+            o["effective_with_benefit"] = effective_benefit_n
+            o["status"] = util_state
+            # Honesty rail: NEVER report a 0-invocation organ as ACTIVE_LIVE.
+            if o.get("verdict") == "ACTIVE_LIVE" and invoked_n == 0:
+                o["verdict"] = "DORMANT"
+                zero_note = (
+                    f"invoked=0, effective={effective_n} [{util_state}]; "
+                    "cannot report as ACTIVE_LIVE without live invocations."
+                )
+                o["reason"] = f"{o.get('reason', '').rstrip('. ')}. {zero_note}".lstrip(". ")
+                if not o.get("remediation"):
+                    o["remediation"] = (
+                        f"Exercise {oid} in live execution so .ops/capability_ledger.jsonl "
+                        "records invoked > 0 and verified benefit."
+                    )
 
     gate_failing_organs: list[str] = []
     if gate_enabled:
@@ -749,18 +771,37 @@ def run_organ_activation_audit(
         fail_set = fail_set | EFFECTIVE_WORK_FAILING_VERDICTS
 
     failing_organs: list[str] = []
+    unrealized_required_organs: list[str] = []
 
     for o in organs:
         verdict = o["verdict"]
         key = verdict.lower()
         if key in counts:
             counts[key] += 1
-        if verdict in fail_set or (gate_enabled and o["id"] in gate_failing_organs):
+        is_optional = verdict == "OPTIONAL_UNMERGED"
+        is_unrealized = (
+            not is_optional
+            and bool(o.get("required", True))
+            and o.get("invoked", 0) == 0
+            and o.get("utilization_state") == STATUS_UNREALIZED_POTENTIAL
+        )
+        if is_unrealized:
+            unrealized_required_organs.append(o["id"])
+        # Fail closed on 0-invocation required organs unless caller explicitly opted into --strict-wiring.
+        fail_for_unrealized = is_unrealized and not strict_wiring
+        if (
+            verdict in fail_set
+            or (gate_enabled and o["id"] in gate_failing_organs)
+            or fail_for_unrealized
+        ):
             failing_organs.append(o["id"])
 
-    gate_passed = not gate_enabled or (
-        effective_work_summary["ledger_exists"] and not gate_failing_organs
-    )
+    if gate_enabled:
+        gate_passed = effective_work_summary["ledger_exists"] and not gate_failing_organs
+    elif strict_wiring:
+        gate_passed = True
+    else:
+        gate_passed = not unrealized_required_organs
     ok = not failing_organs and gate_passed
     exit_code = 0 if ok else 1
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -837,6 +878,7 @@ def run_organ_activation_audit(
             "unit_only_unwired": counts["unit_only_unwired"],
             "ineffective_shelfware": counts["ineffective_shelfware"],
             "dormant": counts["dormant"],
+            "unrealized_potential": len(effective_work_summary["unrealized_potential_organs"]),
             "optional_unmerged": counts["optional_unmerged"],
             "failing": len(failing_organs),
         },
@@ -1128,6 +1170,7 @@ def format_human(report: dict[str, Any]) -> str:
             f"unit_only_unwired={s.get('unit_only_unwired', 0)} "
             f"ineffective_shelfware={s.get('ineffective_shelfware', 0)} "
             f"dormant={s.get('dormant', 0)} "
+            f"unrealized_potential={s.get('unrealized_potential', 0)} "
             f"optional_unmerged={s.get('optional_unmerged', 0)} failing={s.get('failing', 0)}"
         ),
     ]

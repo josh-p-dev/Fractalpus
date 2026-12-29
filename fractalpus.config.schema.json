@@ -343,12 +343,6 @@
           "enum": ["off", "nudge", "strict"],
           "default": "strict"
         },
-        "sniper_max_files": {
-          "type": "integer",
-          "minimum": 1,
-          "default": 20,
-          "description": "Canonical SSOT maximum number of target files allowed in 1-hop sniper mode (default 20)."
-        },
         "auto_pin_levels": {
           "type": "array",
           "items": { "type": "string", "minLength": 1 },
@@ -362,13 +356,6 @@
       "additionalProperties": false,
       "description": "Adaptive topology defaults (direct L1 chief_of_staff ops).",
       "properties": {
-        "sniper_max_files": {
-          "type": "integer",
-          "minimum": 1,
-          "default": 20,
-          "deprecated": true,
-          "description": "Deprecated duplicate of topology.sniper_max_files; retained as optional for external repos."
-        },
         "direct_l1_cos_ops": {
           "type": "boolean",
           "default": true,
@@ -582,7 +569,7 @@
         "fail_open": { "type": "boolean", "default": true },
         "redact_egress": { "type": "boolean", "default": true },
         "cache_enabled": { "type": "boolean", "default": true },
-        "daily_budget_usd": { "type": "number", "minimum": 0, "default": 1.0 },
+        "daily_budget_usd": { "type": ["number", "null"], "minimum": 0, "default": null },
         "timeout_seconds": { "type": "number", "minimum": 1, "default": 30 }
       }
     },
@@ -646,7 +633,6 @@
       "description": "External cross-model peer reviewer CLI configuration (e.g. Codex, Claude Code). Models here are independent of local orchestration banned_models.",
       "properties": {
         "max_passes_per_pr": { "type": "integer", "minimum": 0, "default": 1 },
-        "skip_trivial_under_files": { "type": "integer", "minimum": 0, "default": 4 },
         "auto_leverage_when_enabled": { "type": "boolean", "default": true },
         "codex": {
           "type": "object",

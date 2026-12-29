@@ -683,7 +683,7 @@ def test_pillar4_amdahl_wave_partitioning_over_15_files(tmp_path: Path) -> None:
     )
     assert decision["needs_partition"] is True
 
-    manifest = partition_epic_wave(repo, target_files=py_files, min_epic_files=15)
+    manifest = partition_epic_wave(repo, target_files=py_files)
     assert manifest["is_epic_wave"] is True
     assert manifest["disjoint_verified"] is True
     assert manifest["overlap_count"] == 0
@@ -822,7 +822,7 @@ def test_cross_track_full_pipeline_composition(tmp_path: Path) -> None:
     assert race_report.winner_branch_id is not None
 
     # Chain into Track 4: Amdahl-aware disjoint wave partitioning
-    part_manifest = partition_epic_wave(repo, target_files=py_files, min_epic_files=15)
+    part_manifest = partition_epic_wave(repo, target_files=py_files)
     assert part_manifest["disjoint_verified"] is True
     assert part_manifest["overlap_count"] == 0
     assert part_manifest["is_epic_wave"] is True

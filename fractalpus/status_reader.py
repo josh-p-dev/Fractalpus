@@ -25,6 +25,7 @@ JSONL_TAIL_BYTES = 256 * 1024  # 256 KiB
 MAX_SUMMARY_BYTES = 2047
 MIN_INTERVAL_SECONDS = 0.5
 DEFAULT_INTERVAL_SECONDS = 2.0
+DEFAULT_STALE_SHIFT_SECONDS = 4 * 3600  # 4 hours without update -> stale/historical
 PERMISSION_RETRY_DELAY_S = 0.025  # 25ms
 THREADPOOL_MIN_FILES = 64
 
@@ -265,6 +266,53 @@ def _sanitize_cost(value: Any) -> float | None:
             return None
         return fval
     return None
+
+
+def _parse_iso_epoch(value: Any) -> float | None:
+    """Parse an ISO-8601 UTC timestamp string or numeric epoch into seconds."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        fval = float(value)
+        return fval if math.isfinite(fval) else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        from datetime import datetime, timezone
+
+        norm = text[:-1] + "+00:00" if text.endswith("Z") else text
+        try:
+            dt = datetime.fromisoformat(norm)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    return None
+
+
+def _shift_last_activity_epoch(obj: dict[str, Any], fpath: Path) -> float | None:
+    """Return best-known last-activity epoch seconds for a shift record."""
+    for key in (
+        "updated_utc",
+        "updated_at",
+        "heartbeat_utc",
+        "heartbeat_at",
+        "ts_utc",
+        "timestamp_utc",
+        "timestamp",
+        "ts",
+        "launch_utc",
+        "created_at",
+    ):
+        epoch = _parse_iso_epoch(obj.get(key))
+        if epoch is not None:
+            return epoch
+    try:
+        return fpath.stat().st_mtime
+    except OSError:
+        return None
 
 
 def _normalize_timestamp(record: dict[str, Any]) -> str | None:
@@ -905,8 +953,23 @@ def read_status(
     done_count = 0
     working_count = 0
     stuck_count = 0
+    stale_count = 0
     shift_corrupt = 0
     shift_locked = 0
+    now_epoch = time.time()
+
+    # Pre-scan DONE.json records so sibling pcp_card.json / matching top-level
+    # shift cards are never double-counted as still "working".
+    done_dirs: set[Path] = set()
+    done_cids: set[str] = set()
+    for (kind, fpath), (obj, f_state, _f_detail) in zip(shift_files, shift_reads):
+        if f_state != "ok" or not isinstance(obj, dict):
+            continue
+        if kind == "DONE.json":
+            done_dirs.add(fpath.parent)
+            cid = obj.get("conversation_id")
+            if isinstance(cid, str) and cid.strip():
+                done_cids.add(cid.strip())
 
     for (kind, fpath), (obj, f_state, f_detail) in zip(shift_files, shift_reads):
         if f_state != "ok" or not isinstance(obj, dict):
@@ -924,6 +987,16 @@ def read_status(
                 exit_code = 1
                 source_status.append(_source_entry(fpath.name, fpath, f_state, detail=f_detail))
             continue
+
+        # Skip pcp_card.json if sibling DONE.json already represents this shift
+        if kind == "pcp_card.json" and fpath.parent in done_dirs:
+            continue
+
+        # Skip top-level shift card superseded by a DONE.json with the same conversation_id
+        if kind == "shift_card":
+            cid = obj.get("conversation_id")
+            if isinstance(cid, str) and cid.strip() in done_cids:
+                continue
 
         # Verify genuine shift-card schema for top-level shift cards (skip non-card metadata JSON)
         if kind == "shift_card" and not any(
@@ -950,7 +1023,17 @@ def read_status(
             unmeasured_count += 1
 
         raw_status = str(obj.get("status") or obj.get("state") or ("done" if kind == "DONE.json" else "active")).lower()
-        is_retired_or_archived = bool(obj.get("retired_at") or obj.get("archived_at") or obj.get("archived") is True)
+        is_retired_or_archived = bool(
+            obj.get("retired_at")
+            or obj.get("retired_utc")
+            or obj.get("retired") is True
+            or obj.get("archived_at")
+            or obj.get("archived_utc")
+            or obj.get("archived") is True
+            or obj.get("completed_at")
+            or obj.get("completed_utc")
+            or obj.get("active") is False
+        )
         if is_retired_or_archived or raw_status in (
             "done",
             "complete",
@@ -969,18 +1052,34 @@ def read_status(
         elif raw_status in ("stuck", "blocked", "failed", "error"):
             stuck_count += 1
             norm_state = "STUCK"
+        elif raw_status == "stale":
+            stale_count += 1
+            norm_state = "STALE"
         else:
-            working_count += 1
-            norm_state = "WORK"
+            last_epoch = _shift_last_activity_epoch(obj, fpath)
+            if (
+                last_epoch is not None
+                and (now_epoch - last_epoch) > DEFAULT_STALE_SHIFT_SECONDS
+            ):
+                stale_count += 1
+                norm_state = "STALE"
+            else:
+                working_count += 1
+                norm_state = "WORK"
 
-        lane_name = str(
+        raw_lane_name = (
             obj.get("lane")
             or obj.get("worker")
             or obj.get("shift_id")
-            or fpath.parent.name
-            if fpath.parent != shifts_path
-            else fpath.stem
+            or obj.get("slot")
+            or (
+                f"{obj.get('level')}-{obj.get('role')}"
+                if obj.get("level") and obj.get("role")
+                else obj.get("level") or obj.get("role")
+            )
+            or (fpath.parent.name if fpath.parent != shifts_path else fpath.stem)
         )
+        lane_name = str(raw_lane_name)
         lanes.append(
             {
                 "name": lane_name,
@@ -1131,6 +1230,7 @@ def read_status(
             "done": done_count,
             "working": working_count,
             "stuck": stuck_count,
+            "stale": stale_count,
         },
         "lanes": lanes,
         "blockers": blockers,
@@ -1232,10 +1332,16 @@ def format_dad(view: dict[str, Any]) -> str:
     done = int(progress.get("done") or 0)
     working = int(progress.get("working") or 0)
     stuck = int(progress.get("stuck") or 0)
+    stale = int(progress.get("stale") or 0)
     cost_label = _format_cost_label(cost)
-    lines.append(
-        f"[OK] Progress: {done}/{total} done, {working} working, {stuck} stuck | Cost: {cost_label}"
-    )
+    if stale > 0:
+        lines.append(
+            f"[OK] Progress: {done}/{total} done, {working} working, {stale} stale, {stuck} stuck | Cost: {cost_label}"
+        )
+    else:
+        lines.append(
+            f"[OK] Progress: {done}/{total} done, {working} working, {stuck} stuck | Cost: {cost_label}"
+        )
 
     # Show up to 5 blockers, each with an explicit runnable Fix: hint
     for blk in blockers[:5]:
@@ -1248,13 +1354,18 @@ def format_dad(view: dict[str, Any]) -> str:
             continue
         lines.append(f"[{sev}] {msg} | Fix: {fix}")
 
-    # Show up to 5 active/recent lanes within the 15-line budget
+    # Prioritize active/stuck lanes before stale/done lanes within the 15-line budget
+    _state_rank = {"WORK": 0, "STUCK": 1, "DEGRADED": 1, "WARN": 2, "NEXT": 2, "STALE": 3, "DONE": 4}
+    ordered_lanes = sorted(
+        lanes,
+        key=lambda ln: _state_rank.get(_clean_text(ln.get("state") or "WORK").upper(), 5),
+    )
     remaining = max(0, 15 - len(lines) - 1)
-    for lane in lanes[: min(5, remaining)]:
+    for lane in ordered_lanes[: min(5, remaining)]:
         l_state = _clean_text(lane.get("state") or "WORK").upper()
-        if l_state not in ("OK", "DONE", "WORK", "NEXT", "WARN", "STUCK", "DEGRADED"):
+        if l_state not in ("OK", "DONE", "WORK", "NEXT", "WARN", "STUCK", "DEGRADED", "STALE"):
             l_state = "WORK"
-        l_name = _clean_text(lane.get("name") or "lane")
+        l_name = _clean_text(lane.get("name") or "") or "lane"
         l_sum = _clean_text(lane.get("summary") or "")
         if l_sum:
             lines.append(f"[{l_state}] {l_name}: {l_sum[:72]}")
@@ -1273,20 +1384,44 @@ def format_dad(view: dict[str, Any]) -> str:
 def format_tree(view: dict[str, Any]) -> str:
     """Format hierarchical tree view of mission and lanes."""
     mission = view.get("mission") or {}
+    progress = view.get("progress") if isinstance(view.get("progress"), dict) else {}
+    total = int(progress.get("total") or 0)
+    done = int(progress.get("done") or 0)
+    working = int(progress.get("working") or 0)
+    stuck = int(progress.get("stuck") or 0)
+    stale = int(progress.get("stale") or 0)
+    prog_line = (
+        f"  Progress: {done}/{total} done, {working} working, {stale} stale, {stuck} stuck"
+        if stale > 0
+        else f"  Progress: {done}/{total} done, {working} working, {stuck} stuck"
+    )
     lines = [
         f"Mission: {mission.get('title', 'Unknown')} [{mission.get('state', 'unknown')}]",
+        prog_line,
         f"  Cost: {_format_cost_label(view.get('cost') or {})}",
     ]
     lanes = view.get("lanes") or []
     if not lanes:
         lines.append("  +-- (no shift lanes found)")
-    for idx, lane in enumerate(lanes):
-        branch = "`--" if idx == len(lanes) - 1 else "|--"
+        return "\n".join(lines)
+
+    active = [ln for ln in lanes if ln.get("state") in ("WORK", "STUCK")]
+    historical = [ln for ln in lanes if ln.get("state") not in ("WORK", "STUCK")]
+    historical_limit = 15
+    shown = active + historical[:historical_limit]
+    omitted = max(0, len(historical) - historical_limit)
+
+    for idx, lane in enumerate(shown):
+        is_last = idx == len(shown) - 1 and omitted == 0
+        branch = "`--" if is_last else "|--"
         cost_str = "unmeasured" if lane.get("cost_usd") is None else _format_usd(float(lane["cost_usd"]))
+        l_name = _clean_text(lane.get("name") or "") or "lane"
         lines.append(
-            f"  {branch} [{lane.get('state', 'WORK')}] {lane.get('name', 'lane')} "
+            f"  {branch} [{lane.get('state', 'WORK')}] {l_name} "
             f"(model={lane.get('model') or 'unspecified'}, cost={cost_str})"
         )
+    if omitted > 0:
+        lines.append(f"  `-- (... {omitted} more historical/stale/done lane(s) omitted)")
     return "\n".join(lines)
 
 
@@ -1601,12 +1736,21 @@ def main(argv: list[str] | None = None) -> int:
         except KeyboardInterrupt:
             return 0
 
-    view = _try_dispatch_native_status(
+    # Use the same reader as 'status --json'. Native status lacks worktree
+    # inheritance and can count historical cards as active lanes.
+    reader = read_status if args.tree else _try_dispatch_native_status
+    view = reader(
         args.repo,
         shifts_dir=args.shifts_dir,
         cache=cache,
     )
     print(_render(view, args))
+    # Like JSON, a successful tree display reports source health separately
+    # from command success (e.g. a new repository with no mission yet).
+    if args.tree:
+        if view.get("exit_code"):
+            print("Warning: incomplete status sources; see status --verbose", file=sys.stderr)
+        return 0
     return int(view.get("exit_code", 0))
 
 

@@ -55,24 +55,8 @@ from fractalpus.intent_archaeology.audit_pipeline import (
 ACTION_PLAN_FILENAME = "ACTION_PLAN.json"
 BOARD_APPLY_PLAN_FILENAME = "BOARD_APPLY_PLAN.json"
 EXECUTION_WAVE_MANIFEST_FILENAME = "MANIFEST_EXECUTION_WAVE.json"
-DEFAULT_SNIPER_MAX_FILES = 20
 
 _SUBSYSTEM_SLUG_RE = re.compile(r"[^a-z0-9]+")
-
-
-def _load_sniper_max_files(repo_root: Path) -> int:
-    try:
-        from scripts import config_loader
-
-        cfg = config_loader.load_config(repo_root)
-        topo = cfg.get("topology") if isinstance(cfg, Mapping) else None
-        if isinstance(topo, Mapping) and topo.get("sniper_max_files") is not None:
-            val = int(topo["sniper_max_files"])
-            if val >= 1:
-                return val
-    except Exception:  # noqa: BLE001
-        pass
-    return DEFAULT_SNIPER_MAX_FILES
 
 
 def _subsystem_bucket(rel_path: str) -> str:
@@ -282,10 +266,9 @@ def compile_intent_action_plan(
 
     all_target_files = sorted(set(existing_targets) | set(net_new_targets))
     subsystems = sorted({_subsystem_bucket(f) for f in all_target_files})
-    sniper_max_files = _load_sniper_max_files(root)
     topology_mode = (
         "sniper"
-        if (0 < len(all_target_files) <= sniper_max_files and len(subsystems) <= 1)
+        if (bool(all_target_files) and len(subsystems) <= 1)
         else "four_tier_swarm"
     )
 
@@ -441,7 +424,6 @@ def compile_intent_action_plan(
         "schema_version": "RecoverIntentActionPlanV1",
         "run_id": run_id,
         "topology_mode": topology_mode,
-        "sniper_max_files": sniper_max_files,
         "disjoint_verified": True,
         "overlap_count": 0,
         "coverage": coverage_dict,
@@ -530,7 +512,6 @@ def compile_intent_action_plan(
         "metadata": {
             "pipeline": "recover_intent_execution_wave",
             "topology_mode": topology_mode,
-            "sniper_max_files": sniper_max_files,
             "parallelism_mode": "unlimited",
             "disjoint_verified": True,
             "overlap_count": 0,
@@ -572,7 +553,6 @@ def compile_intent_action_plan(
         "dry_run": dry_run,
         "run_id": run_id,
         "topology_mode": topology_mode,
-        "sniper_max_files": sniper_max_files,
         "disjoint_verified": True,
         "overlap_count": 0,
         "lane_count": len(public_lanes),
@@ -592,7 +572,6 @@ def compile_intent_action_plan(
 
 __all__ = [
     "ACTION_PLAN_FILENAME",
-    "DEFAULT_SNIPER_MAX_FILES",
     "EXECUTION_WAVE_MANIFEST_FILENAME",
     "compile_intent_action_plan",
 ]

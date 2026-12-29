@@ -25,11 +25,40 @@ def register_parser(subparsers: Any) -> argparse.ArgumentParser:
         action="store_true",
         help="Emit machine-readable JSON output",
     )
+    parser.add_argument(
+        "--list",
+        action="store_true",
+        help="List discovered SmartScript packs only.",
+    )
     parser.set_defaults(func=cmd_demo)
     return parser
 
 
 def cmd_demo(args: argparse.Namespace) -> int:
+    if getattr(args, "list", False):
+        from pathlib import Path
+
+        from fractalpus.demo_tour import _probe_smartscripts
+
+        probe = _probe_smartscripts(Path(getattr(args, "repo_root", ".")).resolve())
+        packs = probe.get("packs", [])
+        source = probe.get("source", "none")
+        if getattr(args, "as_json", False):
+            payload = {
+                "schema": "fractalpus.demo.packs.v1",
+                "source": source,
+                "packs_dir": probe.get("packs_dir"),
+                "count": len(packs),
+                "packs": packs,
+            }
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"SmartScript Packs ({len(packs)} found, source={source}):")
+            for pack in packs:
+                marker = "* " if pack.get("highlighted") else ""
+                print(f"{marker}{pack['id']} ({pack['path']}) - {pack['name']}")
+        return 0
+
     from fractalpus.demo_tour import format_demo_tour, run_demo_tour
 
     report = run_demo_tour(getattr(args, "repo_root", "."))

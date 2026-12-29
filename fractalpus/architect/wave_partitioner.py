@@ -485,7 +485,6 @@ def partition_epic_wave(
     *,
     epic_issue: int | str | None = None,
     parent_cid: str = "",
-    min_epic_files: int = 15,
     include_tests: bool = False,
     max_commits: int = 200,
     granularity: str = "cluster",
@@ -499,7 +498,6 @@ def partition_epic_wave(
     root = Path(repo_root).resolve()
     files = _discover_files(root, target_files, include_tests=include_tests)
     file_set = set(files)
-    is_epic_wave = len(files) >= int(min_epic_files)
     parent_cid_str = str(parent_cid or "")
 
     if not files:
@@ -520,7 +518,6 @@ def partition_epic_wave(
             "repo_root": str(root.as_posix()),
             "epic_issue": epic_issue,
             "parent_conversation_id": parent_cid_str,
-            "min_epic_files": int(min_epic_files),
             "granularity": granularity,
             "file_count": 0,
             "lane_count": 0,
@@ -684,6 +681,8 @@ def partition_epic_wave(
 
     signals, repo_stack, archetypes, infer_fn, discover_fn = _load_specialization_context(root)
 
+    subsystems = {posixpath.dirname(f) or "." for f in files}
+    is_epic_wave = bool(monolith_paths or len(lane_specs) > 1 or len(subsystems) > 1)
     pad_width = max(2, len(str(len(lane_specs))))
     level = "L2" if is_epic_wave else "L3"
     conversations: list[dict[str, Any]] = []
@@ -780,7 +779,6 @@ def partition_epic_wave(
         "repo_root": str(root.as_posix()),
         "epic_issue": epic_issue,
         "parent_conversation_id": parent_cid_str,
-        "min_epic_files": int(min_epic_files),
         "granularity": granularity,
         "file_count": int(len(files)),
         "lane_count": int(len(conversations)),

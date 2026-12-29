@@ -19,7 +19,7 @@ from fractalpus.autopilot.ci_triage_v2 import (
 from fractalpus.bus import resolve_org_bus
 from fractalpus.bus.launch import _enforce_plan_contract_gate
 from fractalpus.bus_cells.role_routing_cell import _dispatch_wire_mesh_route
-from fractalpus.frontier.wave_planner import classify_lane_topology
+from fractalpus.wire_mesh_portal import route_task_python
 
 
 def test_validate_sniper_scope_allows_200_disjoint_files_and_blocks_unsafe_paths() -> None:
@@ -55,17 +55,14 @@ def test_enforce_plan_contract_gate_does_not_block_on_file_count(tmp_path: Path)
     assert res["skipped"] is True
 
 
-def test_classify_lane_topology_allows_200_file_single_subsystem_sniper() -> None:
-    files = [f"fractalpus/bus/mod_{i:03d}.py" for i in range(200)]
-    topo, reason, subsystems = classify_lane_topology(files, sniper_max_files=20)
-    assert topo == "1-hop_sniper", reason
-    assert subsystems == 1
+def test_mesh_routes_by_subsystem_coupling_instead_of_file_count() -> None:
+    isolated = route_task_python(tier="L3", gear="cruise", files=200, subsystems=1)
+    assert isolated["topology"] == "SingleAgent"
+    assert isolated["use_sniper_fast_lane"] is True
 
-    # Multi-subsystem coupling still routes to strict_4_tier.
-    multi_sub = ["fractalpus/bus/a.py", "fractalpus/autopilot/b.py"]
-    topo_multi, reason_multi, subsystems_multi = classify_lane_topology(multi_sub)
-    assert topo_multi == "strict_4_tier", reason_multi
-    assert subsystems_multi == 2
+    coupled = route_task_python(tier="L3", gear="cruise", files=2, subsystems=2)
+    assert coupled["topology"] == "Heterogeneous4Tier"
+    assert coupled["use_sniper_fast_lane"] is False
 
 
 def test_role_routing_wire_mesh_fallback_does_not_force_4tier_on_file_count() -> None:
@@ -104,6 +101,5 @@ def test_ci_triage_v2_preserves_all_200_suspect_files_without_truncation(tmp_pat
         brief_md_path=tmp_path / "brief.md",
         repo_root=tmp_path,
         suspect_files=files,
-        sniper_max_files=20,
     )
     assert cmd.count("--sniper-file") == 200

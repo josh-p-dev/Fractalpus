@@ -95,9 +95,13 @@ def test_real_repo_audit_schema_and_detects_real_findings() -> None:
     assert report["summary"]["total"] == len(ORGANS_REGISTRY)
     assert _EXPECTED_SUMMARY_KEYS.issubset(report["summary"].keys())
     assert [o["id"] for o in report["organs"]] == [o["id"] for o in ORGANS_REGISTRY]
-    assert report["ok"] is True
-    assert report["exit_code"] == 0
-    assert report["failing_organs"] == []
+    uninvoked = {
+        o["id"] for o in report["organs"]
+        if o.get("required", True) and o["verdict"] != "OPTIONAL_UNMERGED" and not o["invoked"]
+    }
+    assert uninvoked <= set(report["failing_organs"])
+    assert report["ok"] == (not report["failing_organs"])
+    assert report["exit_code"] == int(not report["ok"])
 
     for organ in report["organs"]:
         assert organ["verdict"] in VERDICTS
@@ -174,7 +178,7 @@ def test_fault_injection_missing_default_path_fails_half_wired(tmp_path: Path) -
     assert report["exit_code"] == 1
 
 
-def test_dormant_warns_default_fails_strict_live(tmp_path: Path) -> None:
+def test_dormant_without_invocations_fails_default_and_strict_live(tmp_path: Path) -> None:
     # Repo with smartscripts runtime present, non-empty routing_ledger (not fresh),
     # and empty .ops/smartscripts/ (no receipts for smartscripts_cerebellum).
     (tmp_path / "fractalpus" / "smartscripts").mkdir(parents=True)
@@ -198,8 +202,9 @@ def test_dormant_warns_default_fails_strict_live(tmp_path: Path) -> None:
         config_override=healthy,
     )
     assert _organ_by_id(default_report, "smartscripts_cerebellum")["verdict"] == "DORMANT"
-    assert default_report["ok"] is True
-    assert default_report["exit_code"] == 0
+    assert default_report["organs"][0]["invoked"] == 0
+    assert default_report["ok"] is False
+    assert default_report["exit_code"] == 1
 
     strict_report = run_organ_activation_audit(
         repo_root=tmp_path,
@@ -214,7 +219,7 @@ def test_dormant_warns_default_fails_strict_live(tmp_path: Path) -> None:
     assert strict_report["exit_code"] == 1
 
 
-def test_all_healthy_active_default_and_active_live(tmp_path: Path) -> None:
+def test_auto_transmission_needs_a_live_invocation_in_addition_to_routing(tmp_path: Path) -> None:
     healthy = _healthy_config()
 
     default_report = run_organ_activation_audit(
@@ -225,13 +230,26 @@ def test_all_healthy_active_default_and_active_live(tmp_path: Path) -> None:
         config_override=copy.deepcopy(healthy),
     )
     assert _organ_by_id(default_report, "auto_transmission")["verdict"] == "ACTIVE_DEFAULT"
-    assert default_report["ok"] is True
-    assert default_report["exit_code"] == 0
+    assert default_report["organs"][0]["invoked"] == 0
+    assert default_report["ok"] is False
+    assert default_report["exit_code"] == 1
 
     ops_dir = tmp_path / ".ops"
     ops_dir.mkdir(parents=True)
     (ops_dir / "routing_ledger.jsonl").write_text('{"event": "route"}\n', encoding="utf-8")
 
+    routed = run_organ_activation_audit(
+        repo_root=tmp_path,
+        include_downstream_init=False,
+        organ_ids=["auto_transmission"],
+        shipped_config_override=healthy,
+        config_override=healthy,
+    )
+    assert routed["organs"][0]["verdict"] == "DORMANT"
+    assert routed["failing_organs"] == ["auto_transmission"]
+
+    event = {"capability_id": "auto_transmission", "state": "invoked", "provenance": "live_execution"}
+    (ops_dir / "capability_ledger.jsonl").write_text(json.dumps(event) + "\n", encoding="utf-8")
     live_report = run_organ_activation_audit(
         repo_root=tmp_path,
         include_downstream_init=False,
@@ -321,7 +339,8 @@ def test_default_repo_root_prefers_repo_like_cwd(tmp_path: Path, monkeypatch: An
     assert Path(report["repo_root"]).resolve() == tmp_path.resolve()
     organ = _organ_by_id(report, "budget_ledger_privacy")
     assert organ["verdict"] in {"ACTIVE_DEFAULT", "ACTIVE_LIVE"}
-    assert report["ok"] is True
+    assert report["failing_organs"] == ["budget_ledger_privacy"]
+    assert report["ok"] is False
 
 
 def test_auto_transmission_allows_valid_eco_gear_helium_routing(tmp_path: Path, monkeypatch: Any) -> None:
@@ -415,7 +434,9 @@ def test_budget_ledger_privacy_fresh_uninitialized_clone_vs_initialized_repo(tmp
     assert fresh_organ["levels"]["l1_config_default_on"]["status"] == "pass"
     assert fresh_organ["levels"]["l1_config_default_on"]["evidence"].get("uninitialized_repo") is True
     assert fresh_organ["verdict"] in {"ACTIVE_DEFAULT", "ACTIVE_LIVE"}
-    assert fresh_report["ok"] is True
+    assert fresh_organ["invoked"] == 0
+    assert fresh_report["failing_organs"] == ["budget_ledger_privacy"]
+    assert fresh_report["ok"] is False
 
     # 2. Fresh uninitialized clone with disabled safety_rails still fails closed BYPASSED
     bad_rails = copy.deepcopy(healthy)

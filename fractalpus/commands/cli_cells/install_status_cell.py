@@ -309,6 +309,15 @@ def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None
         p_status.add_argument("--repo", help="Repository directory to inspect (defaults to cwd).")
         p_status.add_argument("--plugins-dir", help="Plugins parent directory (defaults to ~/.gemini/config/plugins).")
         p_status.add_argument("--json", action="store_true", help="Output JSON.")
+        p_status.add_argument("--tree", action="store_true", help="Show hierarchical mission and live lane tree.")
+        p_status.add_argument("--swarm", action="store_true", help="Show compact swarm summary.")
+        p_status.add_argument("--verbose", action="store_true", help="Show source health and schema warnings.")
+        p_status.add_argument("--summary", action="store_true", help="Show compact <=2047-byte summary.")
+        p_status.add_argument("--watch", action="store_true", help="Poll status until interrupted (TTY only).")
+        p_status.add_argument("--interval", type=float, default=None, help="Watch refresh interval in seconds.")
+        p_status.add_argument("--shifts-dir", default=None, help="Override shifts directory path.")
+        p_status.add_argument("--native", action="store_true", help="Route through the native Blood CLI binary when available.")
+        p_status.add_argument("--fast", action="store_true", help="Alias for --native fast-path status.")
         p_status.set_defaults(func=cmd_status)
 
     if "fleet" not in skip:
@@ -332,13 +341,34 @@ def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None
         p_f_remove.set_defaults(func=cmd_fleet_remove)
 
 
+_STATUS_READER_FLAGS: frozenset[str] = frozenset({
+    "--tree",
+    "--swarm",
+    "--verbose",
+    "--summary",
+    "--watch",
+    "--interval",
+    "--shifts-dir",
+    "--native",
+    "--fast",
+})
+
+
 def passthrough_dispatch(raw_argv: list[str]) -> int | None:
     if raw_argv and raw_argv[0] == "status" and "-h" not in raw_argv[1:] and "--help" not in raw_argv[1:]:
+        rest = raw_argv[1:]
+        if any(
+            arg in _STATUS_READER_FLAGS
+            or arg.startswith("--interval=")
+            or arg.startswith("--shifts-dir=")
+            for arg in rest
+        ):
+            return None
         p_fast = argparse.ArgumentParser(prog="fractalpus status", add_help=False)
         p_fast.add_argument("--repo", default=None)
         p_fast.add_argument("--plugins-dir", default=None)
         p_fast.add_argument("--json", action="store_true")
-        return int(_cli_attr("cmd_status", cmd_status)(p_fast.parse_args(raw_argv[1:])))
+        return int(_cli_attr("cmd_status", cmd_status)(p_fast.parse_args(rest)))
     return None
 
 

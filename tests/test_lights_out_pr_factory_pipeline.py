@@ -20,7 +20,6 @@ import pytest
 
 from fractalpus.autopilot.ci_triage_v2 import (
     CITriageSniperV2,
-    resolve_sniper_max_files,
 )
 from fractalpus.autopilot.merge_train_v2 import (
     MergeTrainDaemonV2,
@@ -755,11 +754,9 @@ class TestSuite2MergeVerifyPipelineE2E:
 
 
 class TestSuite3CITriageV2AndMTTGE2E:
-    def test_four_categories_bounded_suspects_briefs_comms_and_exact_mttg(
+    def test_four_categories_all_suspects_briefs_comms_and_exact_mttg(
         self, tmp_path: Path
     ) -> None:
-        assert resolve_sniper_max_files(tmp_path) == 20
-
         many_files_log = "\n".join(
             [f"FAILED tests/test_mod_{idx:02d}.py::test_behavior - AssertionError" for idx in range(28)]
         )
@@ -897,7 +894,7 @@ class TestSuite3CITriageV2AndMTTGE2E:
                 assert env["payload"]["event_type"] == "CI_HEAL_SNIPER"
                 assert env["payload"]["deterministic_category"] == spec["expected_category"]
 
-        # Verify all 28 real suspect files are preserved without artificial sniper_max_files=20 truncation
+        # Verify all 28 real suspect files are preserved without truncation
         expected_suspects = 28
         reg_action = actions_by_pr[404]
         assert len(reg_action["suspect_files"]) == expected_suspects

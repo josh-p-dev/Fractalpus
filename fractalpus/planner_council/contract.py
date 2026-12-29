@@ -336,33 +336,6 @@ def is_new_package_or_organ(rel_path: str, repo_root: str | Path | None = None) 
     return False
 
 
-def resolve_fast_path_max_files(
-    repo_root: str | Path | None = None,
-    *,
-    default: int = FAST_PATH_MAX_CUMULATIVE_FILES,
-) -> int:
-    """Resolve ``topology.sniper_max_files`` from config + ``.ops`` overlay (pure stdlib)."""
-    root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[2]
-    resolved = default
-    for rel in ("fractalpus.config.json", ".ops/fractalpus.json"):
-        cfg_path = root / rel
-        if not cfg_path.is_file():
-            continue
-        try:
-            data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if not isinstance(data, Mapping):
-            continue
-        topology = data.get("topology")
-        if not isinstance(topology, Mapping):
-            continue
-        val = topology.get("sniper_max_files")
-        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
-            resolved = val
-    return resolved
-
-
 def requires_plan_contract(
     touched_paths: Sequence[str],
     planned_globs: Sequence[str] = (),
@@ -372,30 +345,23 @@ def requires_plan_contract(
     repo_root: str | Path | None = None,
     max_fast_path_files: int | None = None,
 ) -> bool:
-    """Founder Branch 2 threshold determining whether a sealed PlanContractV1 is mandatory.
+    """Coupling and blast-radius gate determining whether a sealed PlanContractV1 is mandatory.
 
-    Returns False (fast-path) only when cumulative files stay within the resolved
-    ``topology.sniper_max_files`` threshold (via ``resolve_fast_path_max_files``)
-    inside an existing single module with no new package/organ, not multi-lane,
-    and not architectural.
+    Returns False (fast-path) only when changes stay within an existing single
+    module with no new package/organ, not multi-lane, and not architectural.
+    Never gates solely on an arbitrary file-count cutoff (``max_fast_path_files``
+    is retained as a backwards-compatible ignored keyword).
     """
+    _ = max_fast_path_files
     if is_multi_lane or touches_architecture:
         return True
 
-    threshold = (
-        max_fast_path_files
-        if max_fast_path_files is not None
-        else resolve_fast_path_max_files(repo_root)
-    )
-
-    unique_paths: set[str] = set()
     modules: set[str] = set()
     for raw in touched_paths:
         try:
             norm = normalize_repo_path(raw)
         except ValueError:
             return True
-        unique_paths.add(norm)
         modules.add(_module_key(norm))
         if _is_architectural_path(norm) or is_new_package_or_organ(norm, repo_root=repo_root):
             return True
@@ -408,12 +374,8 @@ def requires_plan_contract(
         if _is_architectural_path(norm) or is_new_package_or_organ(norm, repo_root=repo_root):
             return True
         modules.add(_module_key(norm))
-        if not any(ch in norm for ch in "*?"):
-            unique_paths.add(norm)
 
-    if len(modules) > 1:
-        return True
-    return len(unique_paths) > threshold
+    return len(modules) > 1
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -1016,7 +978,6 @@ __all__ = [
     "record_and_check_scope_touch",
     "requires_cross_family_redteam",
     "requires_plan_contract",
-    "resolve_fast_path_max_files",
     "seal_plan_contract",
     "validate_plan_contract_dict",
     "verify_plan_contract",

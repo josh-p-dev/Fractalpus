@@ -8,7 +8,7 @@ Discovers violations of Fractalpus's core philosophy:
 
 Three violation classes:
   1. ``HEURISTIC_ORG_DECIDER``: Deterministic code using hardcoded numeric cutoffs
-     (e.g. ``len(files) > N``, ``sniper_max_files``, ``diff_lines > N``,
+     (e.g. ``len(files) > N``, ``sniper_max_<unit>``, ``diff_lines > N``,
      ``max_workers``) to decide org behavior, topology routing, planning depth,
      or strategy instead of System-1/System-2 + Experience.
   2. ``CONSTITUTION_CONTRADICTION``: Self-contradictory directives across
@@ -102,9 +102,9 @@ _SAFETY_RAIL_TOKENS: frozenset[str] = frozenset(
 )
 
 # Identifiers in Python AST that signal org/topology/strategy numeric cutoffs.
+_SNIPER_CAP_IDENT_RE = re.compile(r"\bsniper_(?:max|limit|cap)_\w+\b", re.I)
 _ORG_METRIC_IDENTIFIERS: frozenset[str] = frozenset(
     {
-        "sniper_max_files",
         "max_workers",
         "max_tabs",
         "max_parallel",
@@ -210,7 +210,7 @@ _MANDATE_CAP_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.I,
     ),
     re.compile(
-        r"\bsniper_max_files\b[^.\n]{0,60}\b(?:mandate|block|reject|forbid|must\s+not|cannot)\b",
+        r"\bsniper_(?:max|limit|cap)_\w+\b[^.\n]{0,60}\b(?:mandate|block|reject|forbid|must\s+not|cannot)\b",
         re.I,
     ),
 )
@@ -400,6 +400,9 @@ def _compare_uses_org_cutoff(comp: ast.Compare) -> tuple[bool, str]:
     matched_metric = all_names & _ORG_METRIC_IDENTIFIERS
     if matched_metric:
         return True, sorted(matched_metric)[0]
+    matched_sniper_cap = sorted(n for n in all_names if _SNIPER_CAP_IDENT_RE.fullmatch(n))
+    if matched_sniper_cap:
+        return True, matched_sniper_cap[0]
     if has_numeric and len_desc is not None:
         return True, len_desc
     return False, ""
@@ -496,7 +499,11 @@ def _extract_python_candidates(path: Path, repo_root: Path) -> list[dict[str, An
                     )
                     break
 
-                if (body_names & _ORG_CONTEXT_TOKENS) or (metric_desc in _ORG_METRIC_IDENTIFIERS):
+                if (
+                    (body_names & _ORG_CONTEXT_TOKENS)
+                    or (metric_desc in _ORG_METRIC_IDENTIFIERS)
+                    or _SNIPER_CAP_IDENT_RE.fullmatch(metric_desc)
+                ):
                     seen_lines.add(lineno)
                     candidates.append(
                         {
@@ -778,7 +785,7 @@ def audit_philosophy_diff(
             continue
         if fpath.endswith(".py"):
             if re.search(
-                r"\bif\b[^:\n]*(?:len\(\s*(?:files|changed_files|workers|tasks)\s*\)|sniper_max_files|diff_lines|max_workers)\s*(?:>|>=|<|<=)\s*(?:[2-9]|\d{2,})\b",
+                r"\bif\b[^:\n]*(?:len\(\s*(?:files|changed_files|workers|tasks)\s*\)|sniper_(?:max|limit|cap)_\w+|diff_lines|max_workers)\s*(?:>|>=|<|<=)\s*(?:[2-9]|\d{2,})\b",
                 stripped,
             ):
                 violations.append(

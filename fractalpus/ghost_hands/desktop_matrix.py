@@ -170,13 +170,57 @@ def _coerce_desktop_tier(value: DesktopTier | str) -> DesktopTier:
     return normalize_desktop_tier(value)
 
 
-def _coerce_action_kind(value: InputActionKind | str) -> InputActionKind:
+_INPUT_ACTION_ALIASES: dict[str, InputActionKind] = {
+    "type_text": InputActionKind.TYPE_UNICODE,
+    "type": InputActionKind.TYPE_UNICODE,
+    "input_text": InputActionKind.TYPE_UNICODE,
+    "write": InputActionKind.TYPE_UNICODE,
+    "type_unicode": InputActionKind.TYPE_UNICODE,
+    "hotkey": InputActionKind.KEY_CHORD,
+    "shortcut": InputActionKind.KEY_CHORD,
+    "chord": InputActionKind.KEY_CHORD,
+    "key_chord": InputActionKind.KEY_CHORD,
+    "click": InputActionKind.LEFT_CLICK,
+    "left_click": InputActionKind.LEFT_CLICK,
+    "mouse_click": InputActionKind.LEFT_CLICK,
+    "right_click": InputActionKind.RIGHT_CLICK,
+    "context_click": InputActionKind.RIGHT_CLICK,
+    "middle_click": InputActionKind.MIDDLE_CLICK,
+    "double_click": InputActionKind.DOUBLE_CLICK,
+    "dblclick": InputActionKind.DOUBLE_CLICK,
+    "drag": InputActionKind.DRAG,
+    "mouse_drag": InputActionKind.DRAG,
+    "move": InputActionKind.MOVE,
+    "mouse_move": InputActionKind.MOVE,
+    "hover": InputActionKind.MOVE,
+    "scroll": InputActionKind.WHEEL_SCROLL,
+    "wheel_scroll": InputActionKind.WHEEL_SCROLL,
+    "mouse_wheel": InputActionKind.WHEEL_SCROLL,
+    "key_press": InputActionKind.KEY_PRESS,
+    "press": InputActionKind.KEY_PRESS,
+    "key": InputActionKind.KEY_PRESS,
+    "key_down": InputActionKind.KEY_DOWN,
+    "key_up": InputActionKind.KEY_UP,
+    "mouse_down": InputActionKind.MOUSE_DOWN,
+    "mouse_up": InputActionKind.MOUSE_UP,
+}
+
+
+def normalize_input_action_kind(value: InputActionKind | str) -> InputActionKind:
+    """Normalize an ``InputActionKind`` or verb alias string to its canonical enum value."""
     if isinstance(value, InputActionKind):
         return value
     if isinstance(value, str):
-        normalized = "scroll" if value == "wheel_scroll" else value
-        return InputActionKind(normalized)
+        key = value.strip().lower()
+        kind = _INPUT_ACTION_ALIASES.get(key)
+        if kind is not None:
+            return kind
+        return InputActionKind(key)
     raise ValueError(f"action must be an InputActionKind or str, got {value!r}")
+
+
+def _coerce_action_kind(value: InputActionKind | str) -> InputActionKind:
+    return normalize_input_action_kind(value)
 
 
 def _validate_hwnd(hwnd: Any, *, allow_owned_demo: bool = True) -> int | str:
@@ -1267,6 +1311,8 @@ class DesktopMatrix:
         timeout: float = 30.0,
         platform_name: str | None = None,
         repo_root: str | Path | None = None,
+        daemon_binary_path: str | Path | None = None,
+        auto_start_daemon: bool = True,
     ) -> None:
         self._cul_cli_path = Path(cul_cli_path) if cul_cli_path is not None else None
         self._repo_root = Path(repo_root) if repo_root is not None else None
@@ -1276,6 +1322,9 @@ class DesktopMatrix:
         self.kill_switch_path = _resolve_kill_switch_path(kill_switch_path)
         self._tracked_desktops: list[str] = []
         self._next_rpc_id = 1
+        self._daemon_binary_path = daemon_binary_path
+        self._auto_start_daemon = auto_start_daemon
+        self._daemon_supervisor: Any = None
 
         if culd_client is not None:
             self._culd_client: CuldClient | None = culd_client
@@ -1326,7 +1375,28 @@ class DesktopMatrix:
 
     def _require_culd(self, operation: str) -> CuldClient:
         if self._culd_client is None:
-            raise CulError(f"{operation} requires a persistent culd connection")
+            if self._auto_start_daemon and self._transport_runner is None:
+                from fractalpus.ghost_hands.daemon_supervisor import (
+                    GhostHandsDaemonError,
+                    GhostHandsDaemonSupervisor,
+                )
+
+                supervisor = GhostHandsDaemonSupervisor(
+                    binary_path=self._daemon_binary_path,
+                    repo_root=self._repo_root,
+                    kill_switch_path=self.kill_switch_path,
+                    timeout=self._timeout,
+                )
+                try:
+                    self._daemon_supervisor = supervisor
+                    self._culd_client = supervisor.start()
+                    self._owns_culd_client = True
+                except GhostHandsDaemonError as exc:
+                    raise CulError(
+                        _redact_user_paths(f"{operation} failed to start ghost-handsd: {exc}")
+                    ) from exc
+            else:
+                raise CulError(f"{operation} requires a persistent culd connection")
         return self._culd_client
 
     def _call_culd(self, op: str, params: Mapping[str, Any]) -> dict[str, Any]:
@@ -1541,8 +1611,11 @@ class DesktopMatrix:
         desktop_name: str | None = None,
         title_contains: str | None = None,
         pid: int | None = None,
+        tier: DesktopTier | str | None = None,
     ) -> list[DesktopWindow]:
         """Discover top-level windows across an isolated or active desktop."""
+        if tier is not None:
+            normalize_desktop_tier(tier)
         _require_opt_non_empty_str(desktop_name, "desktop_name")
         _require_opt_non_empty_str(title_contains, "title_contains")
         _require_opt_int(pid, "pid", min_value=1)
@@ -2298,12 +2371,19 @@ class DesktopMatrix:
                 self._culd_client.close()
             except Exception:
                 pass
+        if self._daemon_supervisor is not None:
+            try:
+                self._daemon_supervisor.stop()
+            except Exception:
+                pass
+            self._daemon_supervisor = None
 
 
 __all__ = [
     "DesktopTier",
     "normalize_desktop_tier",
     "InputActionKind",
+    "normalize_input_action_kind",
     "DesktopCapabilities",
     "DesktopLease",
     "DesktopWindow",

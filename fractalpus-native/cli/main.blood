@@ -129,6 +129,13 @@ priv fn smoke_intel() -> bool needs { std.sys.Fs } {
     }
 }
 
+priv fn smoke_lifecycle() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    provide { std.sys.Stdio.Capture } {
+        let code = fractalpus_lifecycle.run_cli_args(["--version"])
+        code == 0u8
+    }
+}
+
 priv fn sys_ffi_self_check() -> bool needs { AuditedCrypto } {
     let digest = try sha256_bytes(std.bytes.of_str("abc"))
     match digest {
@@ -186,6 +193,7 @@ priv fn run_self_test(json: bool) -> u8 needs { AuditedCrypto, std.sys.Clock, st
     if smoke_humanizer() { passed_crates.push("humanizer") }
     if smoke_podcast() { passed_crates.push("podcast") }
     if smoke_intel() { passed_crates.push("intel") }
+    if smoke_lifecycle() { passed_crates.push("lifecycle") }
     if smoke_sys_ffi() { passed_crates.push("sys_ffi") }
     if smoke_cli() { passed_crates.push("cli") }
 
@@ -288,6 +296,8 @@ priv fn run_cli(args: [str]) -> u8 needs { AuditedCrypto, std.sys.Clock, std.sys
         "humanizer" => fractalpus_humanizer.run_cli_args(tail.view_of()),
         "podcast" => fractalpus_podcast.run_cli_args(tail.view_of()),
         "intel" => fractalpus_intel.run_cli_args(tail.view_of()),
+        "lifecycle" => fractalpus_lifecycle.run_cli_args(tail.view_of()),
+        "init" | "upgrade" | "doctor" | "vitals" => fractalpus_lifecycle.run_cli_args(args),
         "sys-ffi" => run_sys_ffi_cmd(tail.view_of())?,
         _ => write_route_result(route_args(args))?,
     }

@@ -295,7 +295,8 @@ class TestPreRoutingSafetyFilter:
 
         receipt = ctrl.route(arms)
 
-        assert list(receipt.probabilities.keys()) == ["good"]
+        assert "good" in receipt.probabilities
+        assert len(receipt.probabilities) == 1
         assert receipt.selected_arm == "good"
         assert set(receipt.filtered_unsafe_arms) == {
             "unsafe_flag",

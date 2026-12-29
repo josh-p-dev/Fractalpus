@@ -18,6 +18,11 @@ DEFAULT_EXCLUDE_PATTERNS: tuple[str, ...] = (
     ".ops/smartscripts/composable_registry.json",
     ".ops/smartscripts/jev_tuning/",
     ".ops/smartscripts/synthesized/",
+    ".ops/smartscripts/packs/",
+    ".ops/smartscripts/history/",
+    ".ops/smartscripts/registry.json",
+    ".ops/smartscripts/public_staging/",
+    ".ops/smartscripts_consent.json",
 )
 
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -58,12 +63,28 @@ def scrub_secrets(text: str) -> tuple[str, int]:
     out = text
     for name, pattern in _SECRET_PATTERNS:
         if name == "env_secret_assignment":
-            out, n = pattern.subn(lambda m: f"{m.group(1)}={m.group(2)}[REDACTED:{name}]{m.group(2)}", out)
+            def _sub_env(m: re.Match[str], _name: str = name) -> str:
+                nonlocal total
+                val = m.group(3)
+                if val.startswith("[REDACTED:"):
+                    return m.group(0)
+                total += 1
+                return f"{m.group(1)}={m.group(2)}[REDACTED:{_name}]{m.group(2)}"
+
+            out = pattern.sub(_sub_env, out)
         elif name == "cli_secret_flag":
-            out, n = pattern.subn(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED:{name}]{m.group(2)}", out)
+            def _sub_cli(m: re.Match[str], _name: str = name) -> str:
+                nonlocal total
+                val = m.group(3)
+                if val.startswith("[REDACTED:"):
+                    return m.group(0)
+                total += 1
+                return f"{m.group(1)}{m.group(2)}[REDACTED:{_name}]{m.group(2)}"
+
+            out = pattern.sub(_sub_cli, out)
         else:
             out, n = pattern.subn(f"[REDACTED:{name}]", out)
-        total += n
+            total += n
     return out, total
 
 

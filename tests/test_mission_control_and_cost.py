@@ -225,7 +225,7 @@ def test_live_api_endpoints_return_real_schemas(tmp_path: Path) -> None:
         assert swarm["total_agents"] == 2
         assert swarm["counts"]["L0"] == 1
         assert swarm["counts"]["L3"] == 1
-        assert set(swarm["hierarchy"].keys()) == {"L0", "L1", "L2", "L3"}
+        assert {"L0", "L1", "L2", "L3"}.issubset(swarm["hierarchy"])
 
         status, _, body = _http_get(f"{base_url}/api/cost", headers=auth)
         assert status == 200

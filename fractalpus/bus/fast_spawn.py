@@ -8,20 +8,37 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
+import sys
 import threading
 import time
 from typing import Any, Callable
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
 
 __all__ = [
     "AsyncEnrichmentQueue",
     "DEFAULT_ENRICHMENT_TASKS",
+    "FastSpawnError",
     "FastSpawnReceipt",
     "fast_spawn",
     "handle_launch_one_fast_spawn",
     "is_fast_spawn_enabled",
+    "is_valid_conversation_uuid",
+    "validate_conversation_id",
 ]
 
 _FAST_SPAWN_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_CS_CREATE_CONVERSATION_PATH = "/product.v1.ConversationService/CreateConversation"
+
+
+class FastSpawnError(RuntimeError):
+    """Raised when fast_spawn fails closed (e.g. synthetic ID or unreachable RPC)."""
 
 _STOP_SENTINEL = object()
 _DEFAULT_QUEUE_LOCK = threading.Lock()
@@ -228,8 +245,182 @@ DEFAULT_ENRICHMENT_TASKS: tuple[Callable[[dict[str, Any]], dict[str, Any]], ...]
 )
 
 
+def is_valid_conversation_uuid(cid: Any) -> bool:
+    """Return True strictly for canonical UUID strings (never ``shell-*``)."""
+    raw = str(cid or "").strip()
+    if not raw or raw.lower().startswith("shell-"):
+        return False
+    if not _UUID_RE.match(raw):
+        return False
+    try:
+        return str(uuid.UUID(raw)) == raw.lower()
+    except (ValueError, AttributeError, TypeError):
+        return False
+
+
+def validate_conversation_id(
+    cid: Any,
+    *,
+    source: str,
+    allow_synthetic: bool = False,
+) -> str:
+    """Validate that ``cid`` is a real canonical UUID unless ``allow_synthetic=True``."""
+    raw = str(cid or "").strip()
+    if not raw:
+        raise FastSpawnError(f"Empty conversation_id returned by {source}.")
+    if raw.lower().startswith("shell-"):
+        if allow_synthetic:
+            return raw
+        raise FastSpawnError(
+            f"Rejected synthetic conversation_id {raw!r} from {source} "
+            "(allow_synthetic=False); real Antigravity CreateConversation UUID required."
+        )
+    if not is_valid_conversation_uuid(raw):
+        if allow_synthetic:
+            return raw
+        raise FastSpawnError(
+            f"Rejected non-UUID conversation_id {raw!r} from {source}; "
+            "expected canonical UUID from CreateConversation."
+        )
+    return raw
+
+
+def _normalize_create_conversation_url(raw_url: str) -> str:
+    url = str(raw_url or "").strip()
+    if not url:
+        return ""
+    if "://" not in url:
+        url = f"http://{url}"
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise FastSpawnError(f"Invalid CreateConversation RPC URL: {raw_url!r}")
+    path = parsed.path.rstrip("/")
+    if not path.endswith(_CS_CREATE_CONVERSATION_PATH):
+        path = f"{path}{_CS_CREATE_CONVERSATION_PATH}" if path else _CS_CREATE_CONVERSATION_PATH
+    return urllib.parse.urlunparse((parsed.scheme, parsed.netloc, path, "", "", ""))
+
+
+def _discover_cs_rpc_endpoint(
+    *,
+    repo_root: Path,
+    rpc_url: str | None = None,
+    csrf_token: str | None = None,
+) -> tuple[str, str]:
+    """Resolve ``(create_conversation_url, csrf_token)`` from explicit args, env, or endpoint store."""
+    env_csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    eff_csrf = str(csrf_token or "").strip() or env_csrf
+
+    explicit = str(rpc_url or "").strip() or os.environ.get("FRACTALPUS_CS_RPC_URL", "").strip()
+    if explicit:
+        return _normalize_create_conversation_url(explicit), eff_csrf
+
+    env_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    if env_addr:
+        return _normalize_create_conversation_url(env_addr), eff_csrf
+
+    try:
+        from fractalpus.bus_cells._cs_endpoint_store import load_fresh_cs_endpoint
+
+        store_addr, store_csrf = load_fresh_cs_endpoint(ops_dir=repo_root / ".ops")
+        if store_addr:
+            return _normalize_create_conversation_url(store_addr), (eff_csrf or store_csrf)
+    except Exception:
+        pass
+
+    return "", eff_csrf
+
+
+def _extract_conversation_id_from_rpc(data: Any) -> str:
+    if not isinstance(data, dict):
+        return ""
+    conv = data.get("conversation")
+    if isinstance(conv, dict):
+        cid = str(conv.get("id") or conv.get("conversation_id") or conv.get("conversationId") or "").strip()
+        if cid:
+            return cid
+    return str(data.get("id") or data.get("conversation_id") or data.get("conversationId") or "").strip()
+
+
+def _call_create_conversation_rpc(
+    *,
+    slot: str,
+    title: str,
+    prompt: str,
+    repo_root: Path,
+    rpc_url: str | None = None,
+    csrf_token: str | None = None,
+    project_id: str = "",
+    model: str = "",
+    tags: list[str] | None = None,
+    timeout_s: float = 5.0,
+) -> tuple[str, float]:
+    """Perform a real HTTP ``CreateConversation`` RPC and return ``(uuid, rpc_ms)``."""
+    target_url, eff_csrf = _discover_cs_rpc_endpoint(
+        repo_root=repo_root,
+        rpc_url=rpc_url,
+        csrf_token=csrf_token,
+    )
+    if not target_url:
+        raise FastSpawnError(
+            "fast_spawn fail-closed: bus daemon is unavailable and no Antigravity "
+            "CreateConversation RPC endpoint is configured (set FRACTALPUS_CS_RPC_URL, "
+            "ANTIGRAVITY_LS_ADDRESS, or .ops/.cs_endpoint.json)."
+        )
+
+    payload: dict[str, Any] = {
+        "projectId": project_id,
+        "title": title or slot,
+        "model": model,
+        "tags": list(tags) if tags is not None else ([f"slot:{slot}"] if slot else []),
+        "prompt": [{"text": prompt or title or slot}],
+    }
+    headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+    }
+    if eff_csrf:
+        headers["x-antigravity-csrf-token"] = eff_csrf
+
+    req = urllib.request.Request(
+        target_url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    eff_timeout = max(0.1, float(timeout_s))
+    t_rpc0 = time.perf_counter()
+    try:
+        with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
+            raw_body = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise FastSpawnError(
+            f"CreateConversation RPC failed with HTTP {exc.code} at {target_url}: {body}"
+        ) from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise FastSpawnError(
+            f"CreateConversation RPC unreachable at {target_url}: {exc}"
+        ) from exc
+    rpc_ms = max(0.001, round((time.perf_counter() - t_rpc0) * 1000.0, 3))
+
+    try:
+        parsed = json.loads(raw_body)
+    except json.JSONDecodeError as exc:
+        raise FastSpawnError(
+            f"CreateConversation RPC returned invalid JSON from {target_url}: {exc}"
+        ) from exc
+
+    raw_cid = _extract_conversation_id_from_rpc(parsed)
+    conversation_id = validate_conversation_id(
+        raw_cid,
+        source="CreateConversation RPC",
+        allow_synthetic=False,
+    )
+    return conversation_id, rpc_ms
+
+
 def _default_thin_dispatch(conversation_id: str, worktree_path: str, prompt: str) -> dict[str, Any]:
-    """Minimal local dispatch when no remote RPC dispatcher is injected."""
+    """Minimal local dispatch when ``allow_synthetic=True`` and no remote RPC dispatcher is injected."""
     return {
         "ok": True,
         "conversation_id": conversation_id,
@@ -253,10 +444,22 @@ def fast_spawn(
     dispatch_fn: Callable[[str, str, str], dict[str, Any]] | None = None,
     enrichment_callbacks: list[Callable[[dict[str, Any]], Any]] | None = None,
     timeout_s: float = 5.0,
+    rpc_url: str | None = None,
+    csrf_token: str | None = None,
+    project_id: str = "",
+    model: str = "",
+    tags: list[str] | None = None,
+    allow_synthetic: bool = False,
+    dry_run: bool = False,
 ) -> FastSpawnReceipt:
-    """Spawn a slot via the resident bus daemon or local warm pool with async enrichment."""
+    """Spawn a slot via resident bus daemon, validated warm pool, or CreateConversation RPC.
+
+    Fails closed with :class:`FastSpawnError` instead of minting synthetic ``shell-*``
+    conversation IDs unless ``allow_synthetic=True`` or ``dry_run=True`` is explicitly passed.
+    """
     t_total0 = time.perf_counter()
     resolved_root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
+    eff_allow_synthetic = bool(allow_synthetic or dry_run)
 
     if use_daemon:
         try:
@@ -276,38 +479,118 @@ def fast_spawn(
                     timeout_s=timeout_s,
                 )
                 if isinstance(resp, dict) and resp.get("ok") and isinstance(resp.get("receipt"), dict):
-                    return FastSpawnReceipt(**resp["receipt"])
+                    receipt = FastSpawnReceipt(**resp["receipt"])
+                    receipt.conversation_id = validate_conversation_id(
+                        receipt.conversation_id,
+                        source="bus_daemon",
+                        allow_synthetic=eff_allow_synthetic,
+                    )
+                    return receipt
+        except FastSpawnError:
+            raise
         except Exception:
             pass
 
     cold_start_ms = 0.0
-    active_pool = pool
-    if active_pool is None:
-        from fractalpus.bus.session_pool import SessionPool
+    pool_claim_ms = 0.0
+    dispatch_ms = 0.0
+    rpc_ms = 0.0
+    worktree_pool_hit = False
+    session_shell_hit = False
+    conversation_id = ""
+    worktree_path = str(resolved_root)
 
-        t_cold0 = time.perf_counter()
-        active_pool = SessionPool(repo_root=resolved_root)
-        cold_start_ms = round((time.perf_counter() - t_cold0) * 1000.0, 3)
+    if eff_allow_synthetic:
+        active_pool = pool
+        if active_pool is None:
+            from fractalpus.bus.session_pool import SessionPool
 
-    t_claim0 = time.perf_counter()
-    warm_slot = active_pool.claim_warm_slot(slot_name=slot, branch_name=branch_name)
-    pool_claim_ms = round((time.perf_counter() - t_claim0) * 1000.0, 3)
+            t_cold0 = time.perf_counter()
+            active_pool = SessionPool(repo_root=resolved_root)
+            cold_start_ms = round((time.perf_counter() - t_cold0) * 1000.0, 3)
 
-    t_disp0 = time.perf_counter()
-    if dispatch_fn is not None:
-        disp_res = dispatch_fn(warm_slot.conversation_id, warm_slot.worktree_path, prompt)
+        t_claim0 = time.perf_counter()
+        warm_slot = active_pool.claim_warm_slot(slot_name=slot, branch_name=branch_name)
+        pool_claim_ms = round((time.perf_counter() - t_claim0) * 1000.0, 3)
+
+        t_disp0 = time.perf_counter()
+        if dispatch_fn is not None:
+            disp_res = dispatch_fn(warm_slot.conversation_id, warm_slot.worktree_path, prompt)
+        else:
+            disp_res = _default_thin_dispatch(warm_slot.conversation_id, warm_slot.worktree_path, prompt)
+        dispatch_ms = round((time.perf_counter() - t_disp0) * 1000.0, 3)
+
+        if isinstance(disp_res, dict):
+            rpc_ms = round(float(disp_res.get("rpc_ms", 0.0) or 0.0), 3)
+            conversation_id = str(disp_res.get("conversation_id") or warm_slot.conversation_id)
+            worktree_path = str(disp_res.get("worktree_path") or warm_slot.worktree_path)
+        else:
+            rpc_ms = 0.0
+            conversation_id = str(warm_slot.conversation_id)
+            worktree_path = str(warm_slot.worktree_path)
+
+        worktree_pool_hit = bool(getattr(warm_slot, "worktree_pool_hit", False))
+        session_shell_hit = bool(getattr(warm_slot, "session_shell_hit", False))
     else:
-        disp_res = _default_thin_dispatch(warm_slot.conversation_id, warm_slot.worktree_path, prompt)
-    dispatch_ms = round((time.perf_counter() - t_disp0) * 1000.0, 3)
+        warm_slot = None
+        if pool is not None:
+            t_claim0 = time.perf_counter()
+            warm_slot = pool.claim_warm_slot(slot_name=slot, branch_name=branch_name)
+            pool_claim_ms = round((time.perf_counter() - t_claim0) * 1000.0, 3)
+            worktree_path = str(warm_slot.worktree_path)
+            worktree_pool_hit = bool(getattr(warm_slot, "worktree_pool_hit", False))
+            session_shell_hit = bool(getattr(warm_slot, "session_shell_hit", False))
+            validate_conversation_id(
+                warm_slot.conversation_id,
+                source="session_pool",
+                allow_synthetic=False,
+            )
 
-    if isinstance(disp_res, dict):
-        rpc_ms = round(float(disp_res.get("rpc_ms", 0.0) or 0.0), 3)
-        conversation_id = str(disp_res.get("conversation_id") or warm_slot.conversation_id)
-        worktree_path = str(disp_res.get("worktree_path") or warm_slot.worktree_path)
-    else:
-        rpc_ms = 0.0
-        conversation_id = str(warm_slot.conversation_id)
-        worktree_path = str(warm_slot.worktree_path)
+        if dispatch_fn is not None:
+            t_disp0 = time.perf_counter()
+            base_cid = str(warm_slot.conversation_id) if warm_slot is not None else ""
+            disp_res = dispatch_fn(base_cid, worktree_path, prompt)
+            dispatch_ms = round((time.perf_counter() - t_disp0) * 1000.0, 3)
+            if isinstance(disp_res, dict):
+                rpc_ms = round(float(disp_res.get("rpc_ms", 0.0) or 0.0), 3)
+                cand_cid = str(disp_res.get("conversation_id") or base_cid)
+                worktree_path = str(disp_res.get("worktree_path") or worktree_path)
+            else:
+                rpc_ms = 0.0
+                cand_cid = base_cid
+            conversation_id = validate_conversation_id(
+                cand_cid,
+                source="dispatch_fn",
+                allow_synthetic=False,
+            )
+            if rpc_ms <= 0.0:
+                conversation_id, rpc_ms = _call_create_conversation_rpc(
+                    slot=slot,
+                    title=title,
+                    prompt=prompt,
+                    repo_root=resolved_root,
+                    rpc_url=rpc_url,
+                    csrf_token=csrf_token,
+                    project_id=project_id,
+                    model=model,
+                    tags=tags,
+                    timeout_s=timeout_s,
+                )
+        else:
+            t_disp0 = time.perf_counter()
+            conversation_id, rpc_ms = _call_create_conversation_rpc(
+                slot=slot,
+                title=title,
+                prompt=prompt,
+                repo_root=resolved_root,
+                rpc_url=rpc_url,
+                csrf_token=csrf_token,
+                project_id=project_id,
+                model=model,
+                tags=tags,
+                timeout_s=timeout_s,
+            )
+            dispatch_ms = round((time.perf_counter() - t_disp0) * 1000.0, 3)
 
     eq = enrichment_queue if enrichment_queue is not None else _get_default_enrichment_queue()
     callbacks = (
@@ -330,8 +613,8 @@ def fast_spawn(
     return FastSpawnReceipt(
         cold_start_ms=cold_start_ms,
         daemon_hit=False,
-        worktree_pool_hit=bool(getattr(warm_slot, "worktree_pool_hit", False)),
-        session_shell_hit=bool(getattr(warm_slot, "session_shell_hit", False)),
+        worktree_pool_hit=worktree_pool_hit,
+        session_shell_hit=session_shell_hit,
         pool_claim_ms=pool_claim_ms,
         dispatch_ms=dispatch_ms,
         rpc_ms=rpc_ms,
@@ -361,14 +644,39 @@ def handle_launch_one_fast_spawn(args: Any, *, ob: Any = None) -> int:
                 prompt = ""
     branch_name = str(getattr(args, "branch_name", "") or "").strip() or None
     state_path = str(getattr(args, "daemon_state", "") or "").strip() or None
-    receipt = fast_spawn(
-        slot=slot,
-        title=title,
-        prompt=prompt,
-        repo_root=repo_root,
-        branch_name=branch_name,
-        use_daemon=True,
-        state_path=state_path,
-    )
+    rpc_url = str(getattr(args, "rpc_url", "") or "").strip() or None
+    model = str(getattr(args, "model", "") or "").strip()
+    project_id = str(getattr(args, "project_id", "") or "").strip()
+    allow_synthetic = bool(getattr(args, "allow_synthetic", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    try:
+        receipt = fast_spawn(
+            slot=slot,
+            title=title,
+            prompt=prompt,
+            repo_root=repo_root,
+            branch_name=branch_name,
+            use_daemon=True,
+            state_path=state_path,
+            rpc_url=rpc_url,
+            project_id=project_id,
+            model=model,
+            allow_synthetic=allow_synthetic,
+            dry_run=dry_run,
+        )
+    except FastSpawnError as exc:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": "fast_spawn_fail_closed",
+                    "message": str(exc),
+                    "slot": slot,
+                }
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
     print(json.dumps(receipt.to_dict()), flush=True)
     return 0

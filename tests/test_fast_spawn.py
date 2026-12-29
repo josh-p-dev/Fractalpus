@@ -220,6 +220,7 @@ def test_async_enrichment_runs_off_critical_path(tmp_path: Path) -> None:
             pool=pool,
             enrichment_queue=queue,
             enrichment_callbacks=[blocking_enrichment],
+            allow_synthetic=True,
         )
         assert receipt.async_enrichment_queued is True
         assert receipt.worktree_pool_hit is True
@@ -276,6 +277,7 @@ def test_gen3_fm05_top_level_spawn_under_3s_p95(tmp_path: Path) -> None:
                 use_daemon=True,
                 state_path=state_path,
                 timeout_s=10.0,
+                allow_synthetic=True,
             )
 
         # 14 sequential spawns against pre-warmed pool.

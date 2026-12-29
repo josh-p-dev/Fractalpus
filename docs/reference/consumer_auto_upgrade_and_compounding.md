@@ -77,7 +77,7 @@ flowchart LR
 Every `SessionStart` appends `build_compounding_heartbeat()` (`_COMPOUNDING_HEARTBEAT`, a single fixed-budget line `<= 220` characters) on both active and fail-closed `MISSION.json` paths, outside `CURRENT.md` truncation:
 
 ```text
-[COMPOUNDING ACTIVE] symbol_guard | dogfood_telemetry/graveyard scars | BudgetLedger | CUL visual-qa
+[COMPOUNDING ACTIVE] symbol_guard | dogfood_telemetry/graveyard scars | BudgetLedger | Ghost Hands visual-qa
 ```
 
 | Heartbeat Capability | Codebase Component | Role Surfaced at Boot |
@@ -85,7 +85,7 @@ Every `SessionStart` appends `build_compounding_heartbeat()` (`_COMPOUNDING_HEAR
 | `symbol_guard` | `scripts/symbol_guard.py` | Repo graph & symbol safety guardrails |
 | `dogfood_telemetry` / graveyard scars | `hooks/dogfood_telemetry_hook.py` | Fail-open tool telemetry & repeat-mistake scar advisories |
 | `BudgetLedger` | `fractalpus.budget` | Atomic SQLite-backed spend reservation & window accounting |
-| `CUL visual-qa` | `CUL` (Computer Use Layer) | Isolated visual verification capability (`visual-qa` is a W18 heartbeat label) |
+| `Ghost Hands visual-qa` | `Ghost Hands` | Isolated visual verification capability (`visual-qa` is a W18 heartbeat label) |
 
 Keeping the heartbeat under `220` characters keeps `SessionStart` injection compact while making active org capabilities immediately visible after session start or compaction.
 
@@ -127,7 +127,7 @@ pip install <wheel>
 fractalpus init --auto
 fractalpus doctor
 fractalpus status
-fractalpus cul status
+fractalpus hands status
 ```
 
 ### Bundled Wheel Payload (`fractalpus/_plugin_root/`)
@@ -143,7 +143,7 @@ fractalpus cul status
 - `auto_sync_plugin_if_needed()` upgrades stale copy-mode plugins in place, skips `__pycache__` / `.pyc`, preserves user config, returns `""` on synced no-ops (`<50ms`), honors `FRACTALPUS_NO_AUTO_PLUGIN_SYNC=1`, handles `PermissionError` on locked non-manifest files and locked `plugin.json`, and returns `""` on missing/corrupt `plugin.json`.
 - `build_compounding_heartbeat()` returns the single-line `[COMPOUNDING ACTIVE]` heartbeat (`<= 220` chars) naming all 5 engines, and `build_session_injection()` injects it outside `CURRENT.md` truncation and on fail-closed missing/corrupt `MISSION.json` paths.
 - `check_plugin_version_drift()` detects lag and clears when synced, `check_compounding_hooks_unwired()` flags unwired `*_hook.py` / `*_guard.py` while excluding `_*` internal helpers, and `run_vitals()` surfaces both checks.
-- An isolated cold consumer CLI walkthrough (`fractalpus init --auto`, `doctor`, `status`, `cul status`) succeeds without relying on a raw source checkout, and wheel `_plugin_root` bundle parity includes `hooks.json`, `hooks/`, `scripts/`, `skills/`, and `assets/`.
+- An isolated cold consumer CLI walkthrough (`fractalpus init --auto`, `doctor`, `status`, `hands status`) succeeds without relying on a raw source checkout, and wheel `_plugin_root` bundle parity includes `hooks.json`, `hooks/`, `scripts/`, `skills/`, and `assets/`.
 
 ### Existing CLI Subcommands Referenced
 
@@ -154,7 +154,7 @@ fractalpus cul status
 | `fractalpus status` | `--repo`, `--plugins-dir`, `--json` |
 | `fractalpus upgrade` | `--from-github`, `--auto-upgrade`, `--ref`, `--mode`, `--force`, `--all-repos`, `--dry-run`, `--migrate-legacy` |
 | `fractalpus doctor` | `--repo`, `--plugins-dir`, `--json` |
-| `fractalpus cul status` | Read-only backend + kill-switch query (exit `0`/`1`/`2`) |
+| `fractalpus hands status` | Read-only backend + kill-switch query (exit `0`/`1`/`2`) |
 
 ---
 
@@ -171,4 +171,4 @@ fractalpus cul status
 - [ ] Run `python -B scripts/check_public_hygiene.py` and confirm exit code `0`.
 - [ ] Verify manual copy-mode refresh works cleanly with `fractalpus install --mode copy --force` while leaving `~/.config/fractalpus/config.json` and repo `.ops/` intact.
 - [ ] Verify `FRACTALPUS_NO_AUTO_PLUGIN_SYNC=1` disables automatic wheel-to-plugin syncing when pinned/manual control is required.
-- [ ] Run `fractalpus doctor`, `fractalpus status`, `fractalpus cul status`, and `pytest tests/test_w18_consumer_oob_parity.py` to close the loop from *Intended* to *Tested* and *Verified Live*.
+- [ ] Run `fractalpus doctor`, `fractalpus status`, `fractalpus hands status`, and `pytest tests/test_w18_consumer_oob_parity.py` to close the loop from *Intended* to *Tested* and *Verified Live*.

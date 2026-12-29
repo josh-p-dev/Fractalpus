@@ -6,7 +6,7 @@ Wires together all six shipped Fractalpus engines on real repo/ops inputs:
   3. Modality Router + WAL Workflow Skill Compiler (``modality_router``, ``skill_compiler``)
   4. Zero-Trust Federated Tablets Publisher/Verifier (``federated_tablets``)
   5. Live Shadow-Evolution Cycle (``evolve_engine``)
-  6. Authorized CUL Session Pool Host Verification (``cul_pool``)
+  6. Authorized Ghost Hands Session Pool Host Verification (``cul_pool``)
 
 Pure Python 3.10+ standard library + internal ``fractalpus.*`` modules only.
 All file writes are confined strictly to ``ops_dir`` (and explicit ``--json-out``)
@@ -1812,7 +1812,7 @@ def _run_stage_cul_pool(ops_dir: Path, live_mode: bool) -> EngineStageReceipt:
     )
     return EngineStageReceipt(
         engine_id="cul_pool_host_verification",
-        stage_name="Authorized CUL Session Pool Host Verification",
+        stage_name="Authorized Ghost Hands Session Pool Host Verification",
         status="ok" if ok else "degraded",
         unit_verified=bool(ok),
         live_verified=False,
@@ -2460,7 +2460,7 @@ def run_self_host_dogfood_cycle(
         ),
         _run_stage_safely(
             "cul_pool_host_verification",
-            "Authorized CUL Session Pool Host Verification",
+            "Authorized Ghost Hands Session Pool Host Verification",
             lambda: _run_stage_cul_pool(ops_path, live_mode),
         ),
     ]

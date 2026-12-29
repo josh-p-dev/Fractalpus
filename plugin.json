@@ -11,7 +11,7 @@
     "/status Check overall health, active work, open PRs, blockers, and disk or worktree hygiene",
     "/upgrade Check your Fractalpus version, upgrade cleanly, and verify doctor passes",
     "/exorcise Audit this repository to separate real safety invariants from outdated cruft",
-    "/cul Automate desktop apps or parallel browsers with Ghost Hands (pauses for logins, MFA, CAPTCHAs, and payments)"
+    "/ghost-hands Automate desktop apps or parallel browsers with Ghost Hands (pauses for logins, MFA, CAPTCHAs, and payments)"
   ],
   "author": {
     "name": "Fractalpus Contributors"

@@ -319,7 +319,7 @@ def test_release_parity_doc_relative_links_and_reports_exclusion(tmp_path: Path)
         ),
     )
     _write(
-        repo / "docs" / "cul" / "README.md",
+        repo / "docs" / "ghost-hands" / "README.md",
         "# CUL\n\nBroken CUL link: [gone](nope.md)\n",
     )
     _write(
@@ -336,7 +336,7 @@ def test_release_parity_doc_relative_links_and_reports_exclusion(tmp_path: Path)
     broken_pairs = {(item["file"], item["found"]) for item in broken_links}
 
     assert ("docs/GUIDE.md", "DOES_NOT_EXIST.md") in broken_pairs
-    assert ("docs/cul/README.md", "nope.md") in broken_pairs
+    assert ("docs/ghost-hands/README.md", "nope.md") in broken_pairs
     assert ("docs/GUIDE.md", "missing.md") not in broken_pairs
     assert ("docs/GUIDE.md", "also_missing.md") not in broken_pairs
     assert all(not item["file"].startswith("docs/reports/") for item in broken_links)

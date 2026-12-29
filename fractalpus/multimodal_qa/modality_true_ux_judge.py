@@ -28,7 +28,7 @@ from typing import Any, Literal
 import zlib
 
 from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
-from fractalpus.cul.gta1_grounding_judge import (
+from fractalpus.ghost_hands.gta1_grounding_judge import (
     MonitorDpiGeometry,
     RoiNormMilli,
     roi_norm_milli_to_px_box,

@@ -37,14 +37,14 @@ from urllib.parse import quote
 
 import pytest
 
-from fractalpus.cul import blood_browser_installer as bbi
-from fractalpus.cul import privacy_rail, web_swarm
-from fractalpus.cul.binary_installer import (
+from fractalpus.ghost_hands import blood_browser_installer as bbi
+from fractalpus.ghost_hands import privacy_rail, web_swarm
+from fractalpus.ghost_hands.binary_installer import (
     ChecksumVerificationError,
     UnsafeArchiveError,
     safe_extract_gzip_binary,
 )
-from fractalpus.cul.blood_browser_adapter import (
+from fractalpus.ghost_hands.blood_browser_adapter import (
     BloodBrowserFetchResult,
     BloodBrowserMcpClient,
     BloodBrowserSidecarPool,
@@ -55,9 +55,9 @@ from fractalpus.cul.blood_browser_adapter import (
     _PROTOCOL_MAX_CALLS_PER_SEC_PER_SIDECAR,
     detect_escalation_reason,
 )
-from fractalpus.cul.errors import KillSwitchError, PermissionDeniedError
-from fractalpus.cul.privacy_rail import PrivatePathViolationError
-from fractalpus.cul.tier_policy import (
+from fractalpus.ghost_hands.errors import KillSwitchError, PermissionDeniedError
+from fractalpus.ghost_hands.privacy_rail import PrivatePathViolationError
+from fractalpus.ghost_hands.tier_policy import (
     ActionTier,
     AuthCredentialRejectedError,
     InjectionTelemetry,
@@ -352,7 +352,7 @@ class TestBloodBrowserInstaller:
             safe_extract_gzip_binary(gz_path, dest_path, chmod_executable=True)
             assert (dest_path.stat().st_mode & 0o777) == 0o755
         else:
-            from fractalpus.cul import binary_installer as _bi
+            from fractalpus.ghost_hands import binary_installer as _bi
 
             chmod_calls: list[tuple[Path, int]] = []
             real_os = _bi.os
@@ -519,7 +519,7 @@ class TestSsrfRedirectDowngradeMatrix:
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
     ) -> None:
-        from fractalpus.cul import blood_browser_adapter as bba
+        from fractalpus.ghost_hands import blood_browser_adapter as bba
 
         docker_calls: list[dict[str, Any]] = []
 

@@ -1,4 +1,4 @@
-"""Organ probe cell: Ghost Hands / MAX CUL."""
+"""Organ probe cell: Ghost Hands."""
 
 from __future__ import annotations
 
@@ -36,8 +36,12 @@ def _has_nonempty_field(obj: dict[str, Any], key: str) -> bool:
 
 
 def _validate_cul_ops_receipts(ops: Path) -> tuple[str, str, dict[str, Any]]:
-    """Validate structured JSON/JSONL CUL receipt files under .ops/."""
-    outcomes_path = ops / "cul_outcomes.jsonl"
+    """Validate structured JSON/JSONL Ghost Hands receipt files under .ops/."""
+    outcomes_path = ops / "ghost_hands_outcomes.jsonl"
+    if not outcomes_path.exists():
+        legacy_outcomes = ops / "cul_outcomes.jsonl"
+        if legacy_outcomes.exists():
+            outcomes_path = legacy_outcomes
     probe_path = ops / "ghost_hands_probe.json"
 
     present: list[str] = []
@@ -120,25 +124,25 @@ def _validate_cul_ops_receipts(ops: Path) -> tuple[str, str, dict[str, Any]]:
         "details": details,
     }
     if not present:
-        return "missing", "No cul_outcomes.jsonl or ghost_hands_probe.json.", evidence
+        return "missing", "No ghost_hands_outcomes.jsonl or ghost_hands_probe.json.", evidence
     if invalid:
         bad = "; ".join(f"{name} ({reason})" for name, reason in invalid.items())
-        return "fail", f"Invalid CUL receipt(s): {bad}.", evidence
-    return "pass", f"Validated CUL receipt(s): {', '.join(valid)}.", evidence
+        return "fail", f"Invalid Ghost Hands receipt(s): {bad}.", evidence
+    return "pass", f"Validated Ghost Hands receipt(s): {', '.join(valid)}.", evidence
 
 
 def _run_cul_runtime_smoke() -> tuple[bool, str, dict[str, Any]]:
     """Execute a real zero-flag TierPolicy + kill-switch smoke check in a temp dir."""
     t0 = time.perf_counter()
     try:
-        from fractalpus.cul.tier_policy import ActionTier, TierPolicy
+        from fractalpus.ghost_hands.tier_policy import ActionTier, TierPolicy
     except Exception as exc:
-        return False, f"Failed to import fractalpus.cul.tier_policy: {exc}", {"error": str(exc)}
+        return False, f"Failed to import fractalpus.ghost_hands.tier_policy: {exc}", {"error": str(exc)}
 
     try:
-        with tempfile.TemporaryDirectory(prefix="fp_probe_cul_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="fp_probe_ghost_hands_") as tmp:
             tmp_dir = Path(tmp)
-            ks_path = tmp_dir / ".ops" / "cul_kill_switch"
+            ks_path = tmp_dir / ".ops" / "ghost_hands_kill_switch"
             policy = TierPolicy(repo_root=tmp_dir, kill_switch_path=ks_path)
 
             dec_a = policy.evaluate("read_text", "http://localhost:3000/")
@@ -184,9 +188,9 @@ def dogfood_ghost_hands_cul(
 ) -> dict[str, Any]:
     """Zero-mock dogfood: evaluate Tier A, Tier B, and kill-switch toggle on real TierPolicy."""
     t0 = time.perf_counter()
-    ks_path = sandbox_root / ".ops" / "dogfood_cul_ks"
+    ks_path = sandbox_root / ".ops" / "dogfood_ghost_hands_ks"
     try:
-        from fractalpus.cul.tier_policy import ActionTier, TierPolicy
+        from fractalpus.ghost_hands.tier_policy import ActionTier, TierPolicy
 
         policy = TierPolicy(repo_root=sandbox_root, kill_switch_path=ks_path)
         dec_a = policy.evaluate("read_text", "http://localhost:3000/")
@@ -241,7 +245,7 @@ def dogfood_ghost_hands_cul(
 
 @register_organ_probe(
     id="ghost_hands_cul",
-    name="Ghost Hands / MAX CUL",
+    name="Ghost Hands",
     required=True,
     optional_until_merged=False,
     order=20,
@@ -256,46 +260,54 @@ def audit_ghost_hands_cul(ctx: OrganProbeContext) -> dict[str, Any]:
     init_res = ctx.init_res
     has_prior_waves = ctx.has_prior_waves
 
-    s_cul = shipped_cfg.get("cul") if isinstance(shipped_cfg.get("cul"), dict) else {}
-    a_cul = active_cfg.get("cul") if isinstance(active_cfg.get("cul"), dict) else {}
-    s_en = s_cul.get("enabled")
-    a_en = a_cul.get("enabled")
+    s_gh = (
+        shipped_cfg.get("ghost_hands")
+        if isinstance(shipped_cfg.get("ghost_hands"), dict)
+        else (shipped_cfg.get("cul") if isinstance(shipped_cfg.get("cul"), dict) else {})
+    )
+    a_gh = (
+        active_cfg.get("ghost_hands")
+        if isinstance(active_cfg.get("ghost_hands"), dict)
+        else (active_cfg.get("cul") if isinstance(active_cfg.get("cul"), dict) else {})
+    )
+    s_en = s_gh.get("enabled")
+    a_en = a_gh.get("enabled")
 
     l1_verdict: str | None = None
     if s_en is False or a_en is False:
         l1_verdict = "FLAG_GATED"
         l1 = _make_level(
             "fail",
-            f"cul.enabled must be True by default (shipped={s_en!r}, active={a_en!r}).",
+            f"ghost_hands.enabled must be True by default (shipped={s_en!r}, active={a_en!r}).",
             {"shipped_enabled": s_en, "active_enabled": a_en},
         )
     elif s_en is not True and a_en is not True:
         l1_verdict = "FLAG_GATED"
         l1 = _make_level(
             "fail",
-            f"cul.enabled is missing or non-boolean True (shipped={s_en!r}, active={a_en!r}).",
+            f"ghost_hands.enabled is missing or non-boolean True (shipped={s_en!r}, active={a_en!r}).",
             {"shipped_enabled": s_en, "active_enabled": a_en},
         )
     else:
         l1 = _make_level(
             "pass",
-            "cul.enabled is True by default in shipped and active config.",
+            "ghost_hands.enabled is True by default in shipped and active config.",
             {"shipped_enabled": s_en, "active_enabled": a_en},
         )
 
-    gh_path = _find_repo_file(repo_root, package_root, "fractalpus/cul/ghost_hands.py")
-    client_path = _find_repo_file(repo_root, package_root, "fractalpus/cul/culd_client.py")
+    gh_path = _find_repo_file(repo_root, package_root, "fractalpus/ghost_hands/ghost_hands.py")
+    client_path = _find_repo_file(repo_root, package_root, "fractalpus/ghost_hands/culd_client.py")
     missing = [
         name
         for name, p in (
-            ("fractalpus/cul/ghost_hands.py", gh_path),
-            ("fractalpus/cul/culd_client.py", client_path),
+            ("fractalpus/ghost_hands/ghost_hands.py", gh_path),
+            ("fractalpus/ghost_hands/culd_client.py", client_path),
         )
         if p is None
     ]
     if missing:
         l2_verdict: str | None = "HALF_WIRED"
-        l2 = _make_level("fail", f"Missing CUL runtime file(s): {', '.join(missing)}.", {"missing": missing})
+        l2 = _make_level("fail", f"Missing Ghost Hands runtime file(s): {', '.join(missing)}.", {"missing": missing})
     else:
         smoke_ok, smoke_msg, smoke_ev = _run_cul_runtime_smoke()
         smoke_ev["files"] = [str(gh_path), str(client_path)]
@@ -308,10 +320,14 @@ def audit_ghost_hands_cul(ctx: OrganProbeContext) -> dict[str, Any]:
 
     def _check_l3(res: dict[str, Any]) -> dict[str, Any]:
         gen = res.get("generated_config") or {}
-        gen_cul = gen.get("cul") if isinstance(gen.get("cul"), dict) else {}
-        if gen_cul.get("enabled") is False:
-            return _make_level("fail", "Downstream init disabled cul.enabled.", {"cul_enabled": False})
-        return _make_level("pass", "Downstream init preserves cul.enabled default.", {"cul_enabled": gen_cul.get("enabled")})
+        gen_gh = (
+            gen.get("ghost_hands")
+            if isinstance(gen.get("ghost_hands"), dict)
+            else (gen.get("cul") if isinstance(gen.get("cul"), dict) else {})
+        )
+        if gen_gh.get("enabled") is False:
+            return _make_level("fail", "Downstream init disabled ghost_hands.enabled.", {"ghost_hands_enabled": False})
+        return _make_level("pass", "Downstream init preserves ghost_hands.enabled default.", {"ghost_hands_enabled": gen_gh.get("enabled")})
 
     l3 = _l3_level_from_shared(init_res, _check_l3)
 

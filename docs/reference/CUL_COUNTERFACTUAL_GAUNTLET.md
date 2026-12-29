@@ -1,4 +1,4 @@
-# CUL Counterfactual Browser Gauntlet (`#1358`, Epic `#1093`)
+# Ghost Hands Counterfactual Browser Gauntlet (`#1358`, Epic `#1093`)
 
 A bounded, reusable parallel counterfactual browser gauntlet that evaluates the
 same user objective (`load_fresh_report`) across 6 controlled application
@@ -23,13 +23,13 @@ Deterministic self-test (no external browser required):
 python scripts/cul_counterfactual_gauntlet.py --mode both --self-test --json --output receipt.json
 ```
 
-Live CDP browser mode (reuses `fractalpus.cul.cdp_channel` isolated tabs):
+Live CDP browser mode (reuses `fractalpus.ghost_hands.cdp_channel` isolated tabs):
 
 ```bash
 python scripts/cul_counterfactual_gauntlet.py --mode both --use-browser --json --output receipt.json
 ```
 
-## Receipt Schema (`fractalpus.cul.counterfactual_gauntlet.v1`)
+## Receipt Schema (`fractalpus.ghost_hands.counterfactual_gauntlet.v1`)
 
 - `correct_outcomes`, `false_positives`, `false_negatives`
 - `sequential_ms`, `parallel_ms`, `speedup_ratio`

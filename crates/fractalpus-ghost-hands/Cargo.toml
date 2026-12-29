@@ -1,0 +1,52 @@
+[package]
+name = "fractalpus-ghost-hands"
+version = "0.1.0"
+edition = "2021"
+publish = false
+default-run = "ghost-hands-cli"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = "2"
+windows = { version = "0.58", optional = true, features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Gdi",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Accessibility",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_System_Com",
+  "Win32_System_JobObjects",
+  "Win32_System_LibraryLoader",
+  "Win32_System_IO",
+  "Win32_System_Pipes",
+  "Win32_System_StationsAndDesktops",
+  "Win32_System_Threading",
+  "Win32_System_Variant",
+  "Win32_Storage_FileSystem",
+  "Win32_Storage_Xps",
+  "Win32_Security",
+] }
+
+[features]
+default = []
+win_fixture = []
+windows_live = ["dep:windows", "win_fixture"]
+
+[[bin]]
+name = "ghost-hands-cli"
+path = "src/bin/ghost_hands_cli.rs"
+
+[[bin]]
+name = "ghost-handsd"
+path = "src/bin/ghost_handsd.rs"
+
+[[bin]]
+name = "ghost-hands-live-win32-proof"
+path = "src/bin/ghost_hands_live_win32_proof.rs"

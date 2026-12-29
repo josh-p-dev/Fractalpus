@@ -5,15 +5,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from fractalpus.cul.blood_browser_adapter import (
+from fractalpus.ghost_hands.blood_browser_adapter import (
     BloodBrowserSwarmAdapter,
     EscalationReason,
     TierAffinityCache,
 )
-from fractalpus.cul.blood_browser_installer import BloodBrowserConfig, BloodBrowserRuntimeProbe
-from fractalpus.cul.browser_farm_v2 import TabJob, TieredBrowserFarmBackend
-from fractalpus.cul.errors import KillSwitchError, PermissionDeniedError
-from fractalpus.cul.tier_policy import AuthCredentialRejectedError, SsrfBlockedError
+from fractalpus.ghost_hands.blood_browser_installer import BloodBrowserConfig, BloodBrowserRuntimeProbe
+from fractalpus.ghost_hands.browser_farm_v2 import TabJob, TieredBrowserFarmBackend
+from fractalpus.ghost_hands.errors import KillSwitchError, PermissionDeniedError
+from fractalpus.ghost_hands.tier_policy import AuthCredentialRejectedError, SsrfBlockedError
 
 ORIGIN = "https://research.example.org"
 PRIVATE_IP = ".".join(map(str, (10, 0, 0, 9)))

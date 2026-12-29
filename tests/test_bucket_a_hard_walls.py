@@ -8,8 +8,8 @@ from typing import Any
 
 import pytest
 
-from fractalpus.cul.errors import AuthGateError, PermissionDeniedError
-from fractalpus.cul.standing_authority import (
+from fractalpus.ghost_hands.errors import AuthGateError, PermissionDeniedError
+from fractalpus.ghost_hands.standing_authority import (
     BUCKET_A_IMMUTABLE_HARD_WALLS,
     BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND,
     EXTERNAL_COMMS_PHRASES,
@@ -18,7 +18,7 @@ from fractalpus.cul.standing_authority import (
     STANDING_AUTHORITY_RULE_ID,
     StandingAuthorityEnvelope,
 )
-from fractalpus.cul.tier_policy import ActionTier, TierPolicy
+from fractalpus.ghost_hands.tier_policy import ActionTier, TierPolicy
 
 
 _PUBLIC_EVM_ADDRESS = "0x1111111111111111111111111111111111111111"

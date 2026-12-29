@@ -48,12 +48,12 @@ def test_readme_clarity_and_release_metadata() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. docs/GHOST-HANDS-CUL.md hype removal & Bucket A invariants
+# 2. docs/GHOST-HANDS.md hype removal & Bucket A invariants
 # ---------------------------------------------------------------------------
 
 
 def test_ghost_hands_cul_no_hype_and_bucket_a_preserved() -> None:
-    text = _read_text("docs/GHOST-HANDS-CUL.md")
+    text = _read_text("docs/GHOST-HANDS.md")
     assert "40,000x" not in text
     assert "CAPTCHA" in text
     assert "[UNTRUSTED_WEB_CONTENT]" in text
@@ -75,7 +75,7 @@ def test_bucket_a_protected_sections_preserved() -> None:
     assert "git worktree remove" in agents
     assert "billable cloud spend" in agents
 
-    cul_skill = _read_text("skills/cul/SKILL.md")
+    cul_skill = _read_text("skills/ghost-hands/SKILL.md")
     assert "TIER_B_HUMAN_CONFIRM" in cul_skill
     assert "BLOCKED_SSRF" in cul_skill
     assert "BLOCKED_ROBOTS" in cul_skill
@@ -168,7 +168,7 @@ def test_prompt_skill_ssot_invariants() -> None:
     assert "v1.11.0" not in contributing
     assert "Wave 7" not in contributing
 
-    cul_skill = _read_text("skills/cul/SKILL.md")
+    cul_skill = _read_text("skills/ghost-hands/SKILL.md")
     assert f"v{SEMVER_3_0_0}" not in cul_skill
     assert "8-32 tabs" not in cul_skill
 
@@ -382,7 +382,7 @@ def test_docs_reorganization_invariants() -> None:
     assert len(guide_files) >= 1, "Expected at least one guide in docs/guide/"
     assert (docs_root / "reference" / "README.md").is_file()
     assert (docs_root / "archive" / "research" / "README.md").is_file()
-    assert (docs_root / "cul" / "Fractalpus-CUL-Lab.html").is_file()
+    assert (docs_root / "ghost-hands" / "Fractalpus-Ghost-Hands-Lab.html").is_file()
 
     root_files = [p.name for p in docs_root.iterdir() if p.is_file()]
     clutter = [

@@ -385,7 +385,7 @@ def test_partition_files_into_disjoint_globs_rust_win32_cul_pattern() -> None:
     cul_files = [
         "docs/CUL_GUIDE.md",
         "docs/archive/cul_v1.md",
-        "crates/fractalpus-cul/src/lib.rs",
+        "crates/fractalpus-ghost-hands/src/lib.rs",
         "scripts/cul_cli.py",
         "scripts/sub/helper.py",
     ]
@@ -464,7 +464,7 @@ def test_validate_squad_blueprint_disjointness_and_registry(tmp_path: Path) -> N
         owned_globs=(
             "docs/CUL_GUIDE.md",
             "docs/archive/cul_v1.md",
-            "crates/fractalpus-cul/src/lib.rs",
+            "crates/fractalpus-ghost-hands/src/lib.rs",
             "scripts/cul_cli.py",
             "scripts/sub/helper.py",
         ),

@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from fractalpus.cul.defect_ticket import (
+from fractalpus.ghost_hands.defect_ticket import (
     VALID_RECEIPT_KINDS,
     DefectTicket,
     build_defect_ticket,
@@ -82,7 +82,7 @@ def _make_ticket_kwargs(**overrides: Any) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def test_sanitize_public_issue_payload_scrubs_all_canary_classes() -> None:
-    from fractalpus.cul.dogfood_redactor import sanitize_public_issue_payload
+    from fractalpus.ghost_hands.dogfood_redactor import sanitize_public_issue_payload
 
     canaries = _build_canaries()
     raw_title = (
@@ -109,7 +109,7 @@ def test_sanitize_public_issue_payload_scrubs_all_canary_classes() -> None:
 
 
 def test_scrub_text_and_scan_for_leaks_detect_and_remove_secrets() -> None:
-    from fractalpus.cul.dogfood_redactor import scan_for_leaks, scrub_text
+    from fractalpus.ghost_hands.dogfood_redactor import scan_for_leaks, scrub_text
 
     canaries = _build_canaries()
     payload = " | ".join(
@@ -137,7 +137,7 @@ def test_scrub_text_and_scan_for_leaks_detect_and_remove_secrets() -> None:
 
 
 def test_strip_forbidden_keys_removes_media_and_secret_fields() -> None:
-    from fractalpus.cul.dogfood_redactor import strip_forbidden_keys
+    from fractalpus.ghost_hands.dogfood_redactor import strip_forbidden_keys
 
     dirty = {
         "defect_id": "d-1",
@@ -165,8 +165,8 @@ def test_triage_and_file_defect_blocks_fail_closed_when_leak_remains(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import fractalpus.cul.defect_board_filer as filer
-    import fractalpus.cul.dogfood_redactor as redactor
+    import fractalpus.ghost_hands.defect_board_filer as filer
+    import fractalpus.ghost_hands.dogfood_redactor as redactor
 
     gh_calls: list[list[str]] = []
 
@@ -211,7 +211,7 @@ def test_triage_and_file_defect_blocks_fail_closed_when_leak_remains(
 # ---------------------------------------------------------------------------
 
 def test_build_dogfood_defect_record_fingerprint_determinism() -> None:
-    from fractalpus.cul.defect_emitter import build_dogfood_defect_record
+    from fractalpus.ghost_hands.defect_emitter import build_dogfood_defect_record
 
     rec_a = build_dogfood_defect_record(
         track="dogfood",
@@ -249,7 +249,7 @@ def test_build_dogfood_defect_record_fingerprint_determinism() -> None:
 
 
 def test_deduplicate_defects_collapses_and_keeps_highest_severity() -> None:
-    from fractalpus.cul.defect_emitter import deduplicate_defects
+    from fractalpus.ghost_hands.defect_emitter import deduplicate_defects
 
     records = [
         {
@@ -284,7 +284,7 @@ def test_deduplicate_defects_collapses_and_keeps_highest_severity() -> None:
 
 
 def test_load_defects_jsonl_skips_missing_and_malformed_lines(tmp_path: Path) -> None:
-    from fractalpus.cul.defect_emitter import load_defects_jsonl
+    from fractalpus.ghost_hands.defect_emitter import load_defects_jsonl
 
     missing = tmp_path / "does_not_exist.jsonl"
     assert load_defects_jsonl([missing]) == []
@@ -307,7 +307,7 @@ def test_load_defects_jsonl_skips_missing_and_malformed_lines(tmp_path: Path) ->
 
 
 def test_append_defect_jsonl_drops_forbidden_keys(tmp_path: Path) -> None:
-    from fractalpus.cul.defect_emitter import append_defect_jsonl, load_defects_jsonl
+    from fractalpus.ghost_hands.defect_emitter import append_defect_jsonl, load_defects_jsonl
 
     out = tmp_path / "defects.jsonl"
     record = {
@@ -331,7 +331,7 @@ def test_append_defect_jsonl_drops_forbidden_keys(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 def test_triage_and_file_defect_dry_run_default_never_calls_gh(tmp_path: Path) -> None:
-    from fractalpus.cul.defect_board_filer import triage_and_file_defect
+    from fractalpus.ghost_hands.defect_board_filer import triage_and_file_defect
 
     gh_calls: list[list[str]] = []
 
@@ -365,7 +365,7 @@ def test_triage_and_file_defect_dry_run_default_never_calls_gh(tmp_path: Path) -
 # ---------------------------------------------------------------------------
 
 def test_live_mode_p2_p3_digested_local_without_gh(tmp_path: Path) -> None:
-    from fractalpus.cul.defect_board_filer import triage_and_file_defect
+    from fractalpus.ghost_hands.defect_board_filer import triage_and_file_defect
 
     gh_calls: list[list[str]] = []
 
@@ -392,7 +392,7 @@ def test_live_mode_p2_p3_digested_local_without_gh(tmp_path: Path) -> None:
 
 
 def test_live_mode_p0_comments_on_existing_open_issue(tmp_path: Path) -> None:
-    from fractalpus.cul.defect_board_filer import triage_and_file_defect
+    from fractalpus.ghost_hands.defect_board_filer import triage_and_file_defect
 
     fp16 = "1234567890abcdef"
     gh_calls: list[list[str]] = []
@@ -440,7 +440,7 @@ def test_live_mode_p0_comments_on_existing_open_issue(tmp_path: Path) -> None:
 
 
 def test_live_mode_p1_creates_issue_with_labels_and_no_raw_canary(tmp_path: Path) -> None:
-    from fractalpus.cul.defect_board_filer import labels_for_severity, triage_and_file_defect
+    from fractalpus.ghost_hands.defect_board_filer import labels_for_severity, triage_and_file_defect
 
     canaries = _build_canaries()
     gh_calls: list[list[str]] = []

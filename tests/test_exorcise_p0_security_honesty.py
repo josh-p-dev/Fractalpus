@@ -24,7 +24,7 @@ import pytest
 
 from fractalpus._paths import load_plugin_script
 from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
-from fractalpus.cul.axis_b_gauntlet import (
+from fractalpus.ghost_hands.axis_b_gauntlet import (
     SIMULATED_JEV_VISION_EXECUTION_KIND,
     _run_visual_pr_gate_check,
     _validate_hosted_jev_response,

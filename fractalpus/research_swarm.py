@@ -24,8 +24,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from fractalpus.cul.pool_scheduler import probe_live_host_headroom
-from fractalpus.cul.web_swarm import (
+from fractalpus.ghost_hands.pool_scheduler import probe_live_host_headroom
+from fractalpus.ghost_hands.web_swarm import (
     DEFAULT_DOMAIN_MIN_INTERVALS_S,
     DEFAULT_EST_RAM_PER_TAB_MB,
     DEFAULT_MAX_429_RETRIES,

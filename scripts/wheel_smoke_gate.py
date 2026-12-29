@@ -32,7 +32,7 @@ CRITICAL_IMPORTS: tuple[str, ...] = (
     "fractalpus.cli",
     "fractalpus.disk_guard",
     "fractalpus.consolidation.sleep_engine",
-    "fractalpus.cul",
+    "fractalpus.ghost_hands",
     "fractalpus.rsi",
     "fractalpus.rsi.immutable_rails",
     "fractalpus.smartscripts.fleet_ops",
@@ -691,7 +691,7 @@ def run_wheel_smoke_gate(
             ([str(venv_fractalpus), "--version"], False),
             ([str(venv_fractalpus), "doctor", "--json"], True),
             ([str(venv_fractalpus), "rsi", "--help"], False),
-            ([str(venv_fractalpus), "cul", "--help"], False),
+            ([str(venv_fractalpus), "hands", "--help"], False),
             (
                 [
                     str(venv_python),

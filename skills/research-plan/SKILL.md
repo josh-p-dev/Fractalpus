@@ -48,7 +48,7 @@ Preflight via Living CLI: `fractalpus status`, `fractalpus doctor --fix`, `fract
 | `@skeptic` | `skeptic.md` | `E+ A- C+ N- O+` ColMAD dual-check red-team (anti-sycophancy): premise breaks, sandbag/proxy traps, P0/P1 vs P2/P3. |
 | `@chief-of-staff` | `issues_spec.md` | `gh issue view`, `fractalpus board board`, worktree/ops-dir layout, Epic/Sub-Issue graph. |
 
-**Ghost Hands Live Web RAG & Universal Actuation (Default-ON — `/cul`):** For JS-rendered docs, SOTA references, GitHub prior art, or live UI inspection, `@researcher` scouts run:
+**Ghost Hands Live Web RAG & Universal Actuation (Default-ON — `/ghost-hands`):** For JS-rendered docs, SOTA references, GitHub prior art, or live UI inspection, `@researcher` scouts run:
 ```bash
 python -B -m fractalpus.research_swarm --topic "<query>" --out "<ops_dir>/research" --json
 fractalpus hands browse --urls "<url1>" "<url2>" --mode persistent_profile --json

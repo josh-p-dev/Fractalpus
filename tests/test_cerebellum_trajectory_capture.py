@@ -13,14 +13,14 @@ from typing import Any
 
 import pytest
 
-from fractalpus.cul.browser_executor import (
+from fractalpus.ghost_hands.browser_executor import (
     TAB_STATUS_COMPLETED,
     BrowserExecutor,
     BrowserExecutorConfig,
     BrowserTask,
     LoopbackHttpTransport,
 )
-from fractalpus.cul.cerebellum_daemon import (
+from fractalpus.ghost_hands.cerebellum_daemon import (
     DAEMON_STATE_FILENAME,
     CerebellumDistillerDaemon,
     append_cul_outcome_record,
@@ -28,9 +28,9 @@ from fractalpus.cul.cerebellum_daemon import (
     outcome_record_to_trajectory,
     redact_sensitive_payload,
 )
-from fractalpus.cul.ghost_hands import GhostHands, GhostHandsConfig
-from fractalpus.cul.tier_policy import SignedLoopbackGrant, TierPolicy
-from fractalpus.cul.trace_validator import validate_cul_trajectory_record
+from fractalpus.ghost_hands.ghost_hands import GhostHands, GhostHandsConfig
+from fractalpus.ghost_hands.tier_policy import SignedLoopbackGrant, TierPolicy
+from fractalpus.ghost_hands.trace_validator import validate_cul_trajectory_record
 
 
 class _LoopbackPageHandler(http.server.BaseHTTPRequestHandler):
@@ -130,7 +130,7 @@ def test_loopback_flows_capture_ingest_idempotent_and_distill(
             repo_root=tmp_path,
             outcomes_log_path=".ops/cul_outcomes.jsonl",
         ),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     gh_res = gh.browse_swarm(
         [f"{base_url}/flow-c"],
@@ -287,7 +287,7 @@ def test_ghost_hands_desktop_flow_emits_verified_trajectory(
 
     gh = GhostHands(
         GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
 
     def _desktop_backend(payload: dict[str, Any]) -> dict[str, Any]:
@@ -513,7 +513,7 @@ def test_p1_03_ghost_hands_single_canonical_enriched_record(
 
     gh = GhostHands(
         GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     gh_res = gh.browse_swarm(
         [f"{base_url}/flow-a"],
@@ -730,16 +730,16 @@ def test_p1_08_preparation_only_backends_not_verified(
 
     gh = GhostHands(
         GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     # Simulate optional live CUL backend modules being unavailable at the import boundary.
     real_import_module = importlib.import_module
     unavailable_backends = frozenset(
         {
-            "fractalpus.cul.browser_farm_v2",
-            "fractalpus.cul.web_swarm",
-            "fractalpus.cul.real_browser_bridge",
-            "fractalpus.cul.desktop_matrix",
+            "fractalpus.ghost_hands.browser_farm_v2",
+            "fractalpus.ghost_hands.web_swarm",
+            "fractalpus.ghost_hands.real_browser_bridge",
+            "fractalpus.ghost_hands.desktop_matrix",
         }
     )
 
@@ -924,7 +924,7 @@ def test_p2_12_fully_paused_ghost_hands_emits_no_invalid_v1_record(
 
     gh = GhostHands(
         GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     res = gh.browse_swarm(
         ["https://stripe.com/pay/checkout"],
@@ -973,7 +973,7 @@ def test_r2_p1_01_browse_swarm_paused_handoff_not_verified(
 
     gh = GhostHands(
         GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
 
     res = gh.browse_swarm(
@@ -1018,7 +1018,7 @@ def test_r2_p1_02_computer_do_abstained_backend_not_verified(
 
     gh = GhostHands(
         GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     backend = _AbstainedDesktop()
 
@@ -1260,7 +1260,7 @@ def test_r2_p2_08_browse_swarm_returns_matching_trajectory_id(
 
     gh = GhostHands(
         GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     res = gh.browse_swarm(
         [f"{base_url}/flow-a"],
@@ -1291,7 +1291,7 @@ def test_r2_p2_09_computer_do_preserves_desktop_anchor(
 
     gh = GhostHands(
         GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     gh.computer_do(
         "MyAnchorWindow",
@@ -1488,7 +1488,7 @@ def test_r3_p1_05_computer_do_vision_pyramid_without_backend_not_verified(
 
     gh = GhostHands(
         GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     res = gh.computer_do(
         "CalcWindow",
@@ -1513,7 +1513,7 @@ def test_r3_p1_06_computer_do_none_or_paused_backend_not_verified(
 
     gh = GhostHands(
         GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
 
     res_none = gh.computer_do(
@@ -1547,7 +1547,7 @@ def test_r3_p1_07_browse_swarm_dry_run_and_nested_failure_not_verified(
 
     gh = GhostHands(
         GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
 
     res_dry = gh.browse_swarm(
@@ -1587,7 +1587,7 @@ def test_r3_p1_08_computer_do_distinct_uia_anchors_for_different_buttons(
 
     gh = GhostHands(
         GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     def ok_backend(_spec: Any) -> Any:
         return SimpleNamespace(ok=True, dispatched=True, abstained=False, reason="ok")
@@ -1771,7 +1771,7 @@ def test_r3_p2_12_browse_swarm_invalid_handoff_count_does_not_abort_siblings(
 
     gh = GhostHands(
         GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     res = gh.browse_swarm(
         ["http://127.0.0.1:12345/bad-handoff", "http://127.0.0.1:12345/healthy"],
@@ -1883,7 +1883,7 @@ def test_r4_02_ghost_hands_preserves_quarantine_context_browser_and_desktop(
     }
     gh = GhostHands(
         GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     gh.browse_swarm(
         ["http://127.0.0.1:12345/q-browser"],
@@ -1961,7 +1961,7 @@ def test_r4_04_missing_or_error_browser_receipts_not_executed(
 
     gh = GhostHands(
         GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     for bad_receipt in (None, {"error": "timeout"}, {}):
         res = gh.browse_swarm(
@@ -1989,7 +1989,7 @@ def test_r4_05_desktop_dispatch_rejects_failure_values(
 
     gh = GhostHands(
         GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     for bad_result in (False, "error", "arbitrary failure string", SimpleNamespace(reason="no_evidence")):
         res = gh.computer_do(
@@ -2018,7 +2018,7 @@ def test_r4_06_desktop_anchor_identity_preserved_across_distillation(
 
     gh = GhostHands(
         GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
 
     def ok_backend(_spec: Any) -> Any:
@@ -2319,7 +2319,7 @@ def test_p1_01_desktop_bucket_a_quarantine_direct_and_outcomes_and_daemon(
     """P1 #1: Desktop Bucket A quarantine preserved on direct recorder & .ops/cul_outcomes.jsonl and never distilled."""
     from types import SimpleNamespace
 
-    from fractalpus.cul.cerebellum_daemon import LiveTrajectoryRecorder
+    from fractalpus.ghost_hands.cerebellum_daemon import LiveTrajectoryRecorder
 
     ops_dir = tmp_path / ".ops"
     outcomes_path = ops_dir / "cul_outcomes.jsonl"
@@ -2330,7 +2330,7 @@ def test_p1_01_desktop_bucket_a_quarantine_direct_and_outcomes_and_daemon(
     recorder = LiveTrajectoryRecorder(state_dir=direct_dir, repo_root=tmp_path)
     gh = GhostHands(
         GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
         trajectory_recorder=recorder,
     )
     gh.computer_do(
@@ -2383,7 +2383,7 @@ def test_p1_02_per_action_and_per_tab_quarantine_override_permissive_base_contex
     }
     gh = GhostHands(
         GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     gh.computer_do(
         "OverrideWindow",
@@ -2433,7 +2433,7 @@ def test_p1_03_desktop_sensitive_redacted_redacts_uia_fields_both_paths(
     """P1 #3: Desktop action with sensitive_redacted=True redacts UIA fields and preserves flag on both paths."""
     from types import SimpleNamespace
 
-    from fractalpus.cul.cerebellum_daemon import LiveTrajectoryRecorder
+    from fractalpus.ghost_hands.cerebellum_daemon import LiveTrajectoryRecorder
 
     ops_dir = tmp_path / ".ops"
     outcomes_path = ops_dir / "cul_outcomes.jsonl"
@@ -2443,7 +2443,7 @@ def test_p1_03_desktop_sensitive_redacted_redacts_uia_fields_both_paths(
     recorder = LiveTrajectoryRecorder(state_dir=direct_dir, repo_root=tmp_path)
     gh = GhostHands(
         GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
         trajectory_recorder=recorder,
     )
     secrets = ("secret-uia-name", "secret-uia-label", "secret-target", "secret-text", "secret-val")
@@ -2495,7 +2495,7 @@ def test_p1_04_webswarm_click_zero_steps_dry_run_not_dispatched_unverified(
     }
     gh = GhostHands(
         GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     gh.browse_swarm(
         list(responses.keys()),
@@ -2886,8 +2886,8 @@ def test_p1_cure_03_nested_restrictive_metadata_overrides_permissive_outer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Cure P1 #3: Nested requires_tier2=True and tier='BLOCKED' override permissive outer fields."""
-    from fractalpus.cul import browser_executor as be_mod
-    from fractalpus.cul.browser_executor import BrowserExecutor, BrowserExecutorConfig, BrowserTask
+    from fractalpus.ghost_hands import browser_executor as be_mod
+    from fractalpus.ghost_hands.browser_executor import BrowserExecutor, BrowserExecutorConfig, BrowserTask
 
     monkeypatch.setattr(
         be_mod,
@@ -2951,7 +2951,7 @@ def test_p1_cure_03_nested_restrictive_metadata_overrides_permissive_outer(
 
 def test_p1_cure_04_dom_save_failed_not_marked_postcondition_verified() -> None:
     """Cure P1 #4: Clicking Save that mutates DOM to 'Save failed' sets postcondition_verified=False."""
-    from fractalpus.cul.browser_executor import CDPLiveTransport
+    from fractalpus.ghost_hands.browser_executor import CDPLiveTransport
 
     class _FakeTab:
         session_id = "tab-1"
@@ -3033,7 +3033,7 @@ def test_p1_cure_05_step_outputs_dry_run_undispatched_rejected_and_unverified(tm
 
 def test_p1_cure_06_os_file_lock_no_stale_theft_and_dedup_support(tmp_path: Path) -> None:
     """Cure P1 #6: Live OS file lock cannot be stolen by stale_sec=0, and duplicate trajectory_ids never yield support 2."""
-    from fractalpus.cul.cerebellum_daemon import _file_lock
+    from fractalpus.ghost_hands.cerebellum_daemon import _file_lock
 
     lock_file = tmp_path / ".test.lock"
     with _file_lock(lock_file, timeout_sec=1.0, stale_sec=0.0):

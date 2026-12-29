@@ -9,12 +9,12 @@ from unittest.mock import patch
 
 import pytest
 
-from fractalpus.cul.errors import (
+from fractalpus.ghost_hands.errors import (
     AuthGateError,
     KillSwitchError,
     PermissionDeniedError,
 )
-from fractalpus.cul.standing_authority import (
+from fractalpus.ghost_hands.standing_authority import (
     IMMUTABLE_HARD_WALLS,
     QA_RECEIPT_SCHEMA_VERSION,
     STANDING_AUTHORITY_RULE_ID,
@@ -22,7 +22,7 @@ from fractalpus.cul.standing_authority import (
     hydrate_standing_authority_summary,
     render_session_start_standing_authority_block,
 )
-from fractalpus.cul.tier_policy import ActionTier, TierPolicy
+from fractalpus.ghost_hands.tier_policy import ActionTier, TierPolicy
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -548,7 +548,7 @@ def test_ledger_telemetry_emits_and_fails_open_on_oserror(tmp_path: Path) -> Non
     assert dec.authorized is True
     assert len(recorded) == 1
     args, kwargs = recorded[0]
-    assert args[0] == "fractalpus.cul.standing_authority"
+    assert args[0] == "fractalpus.ghost_hands.standing_authority"
     assert kwargs["decision_contract"]["schema_version"] == "DecisionContractV1"
     assert kwargs["decision_effect"]["schema_version"] == "DecisionEffectV1"
 

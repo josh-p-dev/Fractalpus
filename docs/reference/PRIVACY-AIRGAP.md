@@ -46,4 +46,4 @@ To prevent proprietary terms, internal hostnames, or sensitive identifiers from 
 
 ## Hard Privacy Rail
 
-Real desktop and browser captures stay strictly local/private outside git (`.ops/`, `.ops/captures/`, `*.cul-capture.png`, and `*.cul-capture.mp4` are excluded via `.gitignore`). The public repository contains approved synthetic artwork and SVGs only—never real PC screenshots or recordings.
+Real desktop and browser captures stay strictly local/private outside git (`.ops/`, `.ops/captures/`, `*.ghost-hands-capture.png`, and `*.ghost-hands-capture.mp4` are excluded via `.gitignore`). The public repository contains approved synthetic artwork and SVGs only—never real PC screenshots or recordings.

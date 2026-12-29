@@ -30,11 +30,12 @@ from typing import Any, Callable, Iterator
 
 import pytest
 
-from fractalpus.cul.culd_client import CuldClient, CuldError
+from fractalpus.ghost_hands.culd_client import CuldClient, CuldError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-_BIN_NAME = "culd.exe" if sys.platform == "win32" else "culd"
-_CRATE_DIR = REPO_ROOT / "crates" / "fractalpus-cul"
+_BIN_NAME = "ghost-handsd.exe" if sys.platform == "win32" else "ghost-handsd"
+_LEGACY_BIN_NAME = "culd.exe" if sys.platform == "win32" else "culd"
+_CRATE_DIR = REPO_ROOT / "crates" / "fractalpus-ghost-hands"
 _RELEASE_BIN = _CRATE_DIR / "target" / "release" / _BIN_NAME
 _DEBUG_BIN = _CRATE_DIR / "target" / "debug" / _BIN_NAME
 _LISTEN_RE = re.compile(r"127\.0\.0\.1:(\d+)")
@@ -68,41 +69,47 @@ def _candidate_culd_paths(
     cargo_target_dir: str | None = None,
     which_culd: str | None = None,
 ) -> list[Path]:
-    bin_name = _culd_binary_name(platform)
+    resolved_platform = sys.platform if platform is None else platform
+    bin_names = (
+        ("ghost-handsd.exe", "culd.exe")
+        if resolved_platform == "win32"
+        else ("ghost-handsd", "culd")
+    )
     resolved_crate = _CRATE_DIR if crate_dir is None else crate_dir
     candidates: list[Path] = []
-    if cargo_target_dir:
-        target_root = Path(cargo_target_dir)
-        candidates.append(target_root / "release" / bin_name)
-        candidates.append(target_root / "debug" / bin_name)
-    candidates.append(resolved_crate / "target" / "release" / bin_name)
-    candidates.append(resolved_crate / "target" / "debug" / bin_name)
+    for bin_name in bin_names:
+        if cargo_target_dir:
+            target_root = Path(cargo_target_dir)
+            candidates.append(target_root / "release" / bin_name)
+            candidates.append(target_root / "debug" / bin_name)
+        candidates.append(resolved_crate / "target" / "release" / bin_name)
+        candidates.append(resolved_crate / "target" / "debug" / bin_name)
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            candidates.append(Path(local_app_data) / "fractalpus" / "bin" / bin_name)
     if which_culd:
         candidates.append(Path(which_culd))
     return candidates
 
 
 def _locate_culd_binary() -> Path:
-    bin_name = _culd_binary_name()
-    release_bin = _CRATE_DIR / "target" / "release" / bin_name
-    debug_bin = _CRATE_DIR / "target" / "debug" / bin_name
     candidates = _candidate_culd_paths(
         platform=sys.platform,
         crate_dir=_CRATE_DIR,
         cargo_target_dir=os.environ.get("CARGO_TARGET_DIR"),
-        which_culd=shutil.which("culd"),
+        which_culd=shutil.which("ghost-handsd") or shutil.which("culd"),
     )
     for candidate in candidates:
         if candidate.is_file():
             return candidate
 
     require_bin = _is_truthy_env(os.environ.get("FRACTALPUS_REQUIRE_CULD_BIN"))
-    if sys.platform != "win32" and not require_bin:
+    if not require_bin:
         pytest.skip("compiled culd binary not present on this Python-only runner")
 
     pytest.fail(
-        f"Compiled {bin_name} not found at {release_bin} or {debug_bin} "
-        "(or on PATH via shutil.which('culd')). Build crates/fractalpus-cul first."
+        f"Compiled {_BIN_NAME} (or {_LEGACY_BIN_NAME}) not found at {candidates} "
+        "(or on PATH). Build crates/fractalpus-ghost-hands first."
     )
 
 
@@ -806,14 +813,17 @@ def _run_loopback_tcp_server(
         thread.join(timeout=5.0)
 
 
-def test_culd_binary_candidate_resolution_cross_platform(tmp_path: Path) -> None:
+def test_culd_binary_candidate_resolution_cross_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
     assert _culd_binary_name("win32") == "culd.exe"
     assert _culd_binary_name("linux") == "culd"
     assert _culd_binary_name("darwin") == "culd"
 
     cargo_target = tmp_path / "custom_target"
     crate_dir = tmp_path / "crate"
-    path_bin = tmp_path / "bin" / "culd"
+    path_bin = tmp_path / "bin" / "ghost-handsd"
 
     posix_candidates = _candidate_culd_paths(
         platform="linux",
@@ -822,6 +832,10 @@ def test_culd_binary_candidate_resolution_cross_platform(tmp_path: Path) -> None
         which_culd=str(path_bin),
     )
     assert posix_candidates == [
+        cargo_target / "release" / "ghost-handsd",
+        cargo_target / "debug" / "ghost-handsd",
+        crate_dir / "target" / "release" / "ghost-handsd",
+        crate_dir / "target" / "debug" / "ghost-handsd",
         cargo_target / "release" / "culd",
         cargo_target / "debug" / "culd",
         crate_dir / "target" / "release" / "culd",
@@ -836,6 +850,8 @@ def test_culd_binary_candidate_resolution_cross_platform(tmp_path: Path) -> None
         which_culd=None,
     )
     assert win_candidates == [
+        crate_dir / "target" / "release" / "ghost-handsd.exe",
+        crate_dir / "target" / "debug" / "ghost-handsd.exe",
         crate_dir / "target" / "release" / "culd.exe",
         crate_dir / "target" / "debug" / "culd.exe",
     ]

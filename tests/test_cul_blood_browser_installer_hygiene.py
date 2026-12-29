@@ -1,4 +1,4 @@
-"""Hygiene and fail-closed tests for ``fractalpus.cul.blood_browser_installer``."""
+"""Hygiene and fail-closed tests for ``fractalpus.ghost_hands.blood_browser_installer``."""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ import sys
 
 import pytest
 
-from fractalpus.cul import blood_browser_installer as bbi
-from fractalpus.cul.binary_installer import ChecksumVerificationError
+from fractalpus.ghost_hands import blood_browser_installer as bbi
+from fractalpus.ghost_hands.binary_installer import ChecksumVerificationError
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _ASSET_NAME = bbi.BLOOD_BROWSER_ASSET_NAMES["linux-x64"]

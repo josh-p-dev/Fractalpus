@@ -7,9 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from fractalpus.cul import ghost_hands as gh_mod
-from fractalpus.cul import visual_qa_runner as vqa_mod
-from fractalpus.cul import web_swarm as ws_mod
+from fractalpus.ghost_hands import ghost_hands as gh_mod
+from fractalpus.ghost_hands import visual_qa_runner as vqa_mod
+from fractalpus.ghost_hands import web_swarm as ws_mod
 from fractalpus.rsi import lineage as lineage_mod
 from fractalpus.sovereign import squad_process as sp_mod
 from fractalpus import train_autopilot as ta_mod

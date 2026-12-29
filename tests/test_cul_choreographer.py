@@ -1,4 +1,4 @@
-"""Behavioral tests for fractalpus.cul.choreographer."""
+"""Behavioral tests for fractalpus.ghost_hands.choreographer."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from fractalpus.budget.ledger import (
     HOSTED_JEV_MODEL_ID,
     estimate_hosted_jev_cost_usd,
 )
-from fractalpus.cul.choreographer import (
+from fractalpus.ghost_hands.choreographer import (
     ALLOWED_CAPTURE_JPEG_QUALITIES,
     HUMAN_HANDOFF_REQUIRED,
     PROVENANCE_LIVE,
@@ -35,8 +35,8 @@ from fractalpus.cul.choreographer import (
     write_ghost_trace_v2,
     write_private_artifact,
 )
-from fractalpus.cul.errors import PermissionDeniedError
-from fractalpus.cul.grounding_cascade import (
+from fractalpus.ghost_hands.errors import PermissionDeniedError
+from fractalpus.ghost_hands.grounding_cascade import (
     AXNode,
     EXECUTION_KIND_HOSTED_JEV,
     EXECUTION_KIND_LOCAL,
@@ -54,14 +54,14 @@ from fractalpus.cul.grounding_cascade import (
     resolve_tier2_hosted_jev,
     run_grounding_benchmark,
 )
-from fractalpus.cul.jev_vision_pyramid import (
+from fractalpus.ghost_hands.jev_vision_pyramid import (
     JevVisualPyramid,
     VisionSearchBudget,
     encode_png_rgb,
     load_png_rgb,
     redact_png_regions,
 )
-from fractalpus.cul.pool_scheduler import (
+from fractalpus.ghost_hands.pool_scheduler import (
     SURFACE_BROWSER_TAB_GROUP,
     SURFACE_DESKTOP_HDESK,
     probe_live_host_headroom,
@@ -259,8 +259,8 @@ def test_msix_and_symlink_executable_guard_fails_closed(tmp_path: Path) -> None:
 def test_kill_switch_halts_fail_closed_with_zero_lane_execution(
     tmp_path: Path,
 ) -> None:
-    """Engaged .ops/cul_kill_switch halts before executing any lane."""
-    kill_switch = tmp_path / ".ops" / "cul_kill_switch"
+    """Engaged .ops/ghost_hands_kill_switch halts before executing any lane."""
+    kill_switch = tmp_path / ".ops" / "ghost_hands_kill_switch"
     kill_switch.parent.mkdir(parents=True, exist_ok=True)
     kill_switch.write_text("STOP\n", encoding="utf-8")
 
@@ -403,7 +403,7 @@ def test_cli_verify_plan_json() -> None:
     """CLI self-probe exits 0 with valid JSON and honesty_label == 'unit_verified'."""
     repo_root = Path(__file__).resolve().parents[1]
     proc = subprocess.run(
-        [sys.executable, "-B", "-m", "fractalpus.cul.choreographer", "--verify-plan", "--json"],
+        [sys.executable, "-B", "-m", "fractalpus.ghost_hands.choreographer", "--verify-plan", "--json"],
         cwd=repo_root,
         capture_output=True,
         text=True,
@@ -791,7 +791,7 @@ def test_choreographer_resolve_step_grounding_and_run_receipt_recording(
 
 
 # ---------------------------------------------------------------------------
-# 3. fractalpus.cul.grounding_cascade core behaviors
+# 3. fractalpus.ghost_hands.grounding_cascade core behaviors
 # ---------------------------------------------------------------------------
 
 
@@ -986,7 +986,7 @@ def test_run_grounding_benchmark_proves_cascade_beats_single_tier_baselines() ->
 
 
 # ---------------------------------------------------------------------------
-# 4. fractalpus.cul.jev_vision_pyramid redaction & locate()
+# 4. fractalpus.ghost_hands.jev_vision_pyramid redaction & locate()
 # ---------------------------------------------------------------------------
 
 

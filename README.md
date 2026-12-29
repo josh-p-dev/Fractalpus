@@ -155,7 +155,7 @@ Ghost Hands lets agents operate real desktop apps and parallel browser tabs in i
 | **Local desktop & browser automation (UIA / DXGI / DOM / SmartScripts)** | `$0` local (host-dependent) | `UNIT_VERIFIED` |
 | **Optional hosted `jev-1.16.0` visual grounding (`https://api.typesafe.ai`)** | Paid hosted HTTPS API (optional via `JEV_API_KEY`) | `LIVE_VERIFIED` |
 
-Full details: [`docs/GHOST-HANDS-CUL.md`](docs/GHOST-HANDS-CUL.md) · [`docs/OSS-SECURITY-SHIELD.md`](docs/OSS-SECURITY-SHIELD.md).
+Full details: [`docs/GHOST-HANDS.md`](docs/GHOST-HANDS.md) · [`docs/OSS-SECURITY-SHIELD.md`](docs/OSS-SECURITY-SHIELD.md).
 
 ---
 
@@ -169,7 +169,7 @@ Full details: [`docs/GHOST-HANDS-CUL.md`](docs/GHOST-HANDS-CUL.md) · [`docs/OSS
 | [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md) | Cross-OS install, config schemas, and onboarding contract |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Control-plane, topology, hook, and organ architecture |
 | [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md) | Verified capability matrix and runtime inventory |
-| [`docs/GHOST-HANDS-CUL.md`](docs/GHOST-HANDS-CUL.md) | Ghost Hands desktop & browser actuation |
+| [`docs/GHOST-HANDS.md`](docs/GHOST-HANDS.md) | Ghost Hands desktop & browser actuation |
 | [`docs/OSS-SECURITY-SHIELD.md`](docs/OSS-SECURITY-SHIELD.md) | Security shield, privacy rail, and threat model |
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | Active milestones and next-version plans |
 | [`CHANGELOG.md`](CHANGELOG.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`llms.txt`](llms.txt) | Release ledger, PR verification rules, and compact agent contract |
@@ -181,11 +181,11 @@ Full details: [`docs/GHOST-HANDS-CUL.md`](docs/GHOST-HANDS-CUL.md) · [`docs/OSS
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
 | **Version** | `v5.6.1` | `pyproject.toml` |
-| **Top-Level CLI Commands** | `145` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
+| **Top-Level CLI Commands** | `144` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
 | **Bundled Skills** | `29` (`10` human `/` commands) | `skills/*/SKILL.md` |
 | **Roles & Levels** | `5` levels × `16` core roles | `pcp/levels/` × `pcp/roles/` |
-| **Live Scripts** | `76` | `scripts/*.py` |
-| **Core Python Modules** | `1123` | `fractalpus/**/*.py` |
+| **Live Scripts** | `77` | `scripts/*.py` |
+| **Core Python Modules** | `1122` | `fractalpus/**/*.py` |
 | **Native Blood Crates** | `18` | `fractalpus-native/*/package.blood` |
 | **Registered Organ Probes** | `10` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
 | **Model Defaults (`fractalpus.config.json`)** | L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` | `fractalpus.config.json` (`models`) |
@@ -200,12 +200,12 @@ Full details: [`docs/GHOST-HANDS-CUL.md`](docs/GHOST-HANDS-CUL.md) · [`docs/OSS
   `smartscripts` · `sys_ffi` · `wire_mesh`
 - **PCP Roles (16):** `architect` · `blood_worker` · `bounty_hunter` · `builder` · `chief_of_staff` · `coordinator` · `formal_prover` · `ghost_hands_operator` · `integrator` · `mutation_verifier` · `oss_diplomat`
   `researcher` · `showrunner` · `skeptic` · `taste_critic` · `verifier`
-- **Skills (29):** `/astra-sniper` · `/blood` · `/borax-party` · `/chief-of-staff` · `/cul` · `/exorcise` · `/fractalpus` · `/gh-board` · `/gh-portal` · `/humanizer` · `/init-org` · `/jev` · `/l0` · `/l1` · `/l2` · `/l3`
-  `/ops-delegate` · `/pcp` · `/peer-reviewer` · `/podcast` · `/recover-intent` · `/research-plan` · `/rsi-loop` · `/setup-keys` · `/shatter` · `/shift-handoff` · `/smartscripts` · `/status` · `/upgrade`
+- **Skills (29):** `/astra-sniper` · `/blood` · `/borax-party` · `/chief-of-staff` · `/exorcise` · `/fractalpus` · `/gh-board` · `/gh-portal` · `/ghost-hands` · `/humanizer` · `/init-org` · `/jev` · `/l0` · `/l1` · `/l2`
+  `/l3` · `/ops-delegate` · `/pcp` · `/peer-reviewer` · `/podcast` · `/recover-intent` · `/research-plan` · `/rsi-loop` · `/setup-keys` · `/shatter` · `/shift-handoff` · `/smartscripts` · `/status` · `/upgrade`
 
 </details>
 
-Full CLI inventory (145 commands): see [`llms.txt`](llms.txt) and [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md).
+Full CLI inventory (144 commands): see [`llms.txt`](llms.txt) and [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md).
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:END -->
 
 </details>

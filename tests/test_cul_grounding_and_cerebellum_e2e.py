@@ -18,13 +18,13 @@ from fractalpus.budget.ledger import (
     TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
     estimate_hosted_jev_cost_usd,
 )
-from fractalpus.cul.choreographer import (
+from fractalpus.ghost_hands.choreographer import (
     PROVENANCE_LIVE,
     PROVENANCE_SYNTHETIC,
     GhostTraceV2,
     MultiAppChoreographer,
 )
-from fractalpus.cul.grounding_cascade import (
+from fractalpus.ghost_hands.grounding_cascade import (
     EXECUTION_KIND_HOSTED_JEV,
     EXECUTION_KIND_LOCAL,
     TIER_0_AXTREE,
@@ -40,7 +40,7 @@ from fractalpus.cul.grounding_cascade import (
     resolve_tier2_hosted_jev,
     run_grounding_benchmark,
 )
-from fractalpus.cul.jev_vision_pyramid import encode_png_rgb
+from fractalpus.ghost_hands.jev_vision_pyramid import encode_png_rgb
 from fractalpus.smartscripts.cerebellum_compiler import (
     GroundingCascadeDriftResolver,
     compile_from_ghost_traces,

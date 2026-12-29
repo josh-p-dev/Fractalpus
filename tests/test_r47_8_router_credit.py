@@ -4,13 +4,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from fractalpus.cul.blood_browser_adapter import BloodBrowserFetchResult, EscalationReason
-from fractalpus.cul.element_store import ElementStore
-from fractalpus.cul.errors import AuthGateError, PermissionDeniedError
-from fractalpus.cul.modality_router import CulModalityRouter
-from fractalpus.cul.native_bridge import NativeBridge
-from fractalpus.cul.pool_scheduler import PoolScheduler
-from fractalpus.cul.tier_policy import SsrfBlockedError, fence_web_content_with_telemetry
+from fractalpus.ghost_hands.blood_browser_adapter import BloodBrowserFetchResult, EscalationReason
+from fractalpus.ghost_hands.element_store import ElementStore
+from fractalpus.ghost_hands.errors import AuthGateError, PermissionDeniedError
+from fractalpus.ghost_hands.modality_router import CulModalityRouter
+from fractalpus.ghost_hands.native_bridge import NativeBridge
+from fractalpus.ghost_hands.pool_scheduler import PoolScheduler
+from fractalpus.ghost_hands.tier_policy import SsrfBlockedError, fence_web_content_with_telemetry
 
 ORIGIN = "https://docs.example.org"
 PAGE = {"ok": True, "url": ORIGIN, "status_code": 200, "markdown": "# Introduction"}

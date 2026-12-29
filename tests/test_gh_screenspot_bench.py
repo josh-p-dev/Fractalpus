@@ -35,7 +35,7 @@ from fractalpus.budget.ledger import (
     estimate_hosted_jev_cost_usd,
 )
 from fractalpus.commands import discover_commands, get_command_spec
-from fractalpus.cul.grounding_cascade import (
+from fractalpus.ghost_hands.grounding_cascade import (
     TIER_0_AXTREE,
     TIER_1_VISUAL_LOCAL,
     TIER_2_HOSTED_JEV,

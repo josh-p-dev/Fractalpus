@@ -10,8 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import CommandSpec
-from fractalpus.cul.privacy_rail import PrivatePathViolationError
-from fractalpus.cul.screenspot_grounding_bench import (
+from fractalpus.ghost_hands.privacy_rail import PrivatePathViolationError
+from fractalpus.ghost_hands.screenspot_grounding_bench import (
     DEFAULT_ALPHA,
     DEFAULT_SUITES,
     ORGAN_ID,

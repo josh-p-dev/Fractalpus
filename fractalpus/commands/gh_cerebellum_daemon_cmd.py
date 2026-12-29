@@ -58,7 +58,7 @@ def _build_demo_executor(*, simulate_drift: bool = False):
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    from fractalpus.cul.cerebellum_daemon import CerebellumDistillerDaemon
+    from fractalpus.ghost_hands.cerebellum_daemon import CerebellumDistillerDaemon
 
     daemon = CerebellumDistillerDaemon(state_dir=args.state_dir)
     _emit(daemon.status(), as_json=bool(args.json))
@@ -66,7 +66,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_record_demo(args: argparse.Namespace) -> int:
-    from fractalpus.cul.cerebellum_daemon import LiveTrajectoryRecorder
+    from fractalpus.ghost_hands.cerebellum_daemon import LiveTrajectoryRecorder
     from fractalpus.smartscripts.trajectory_cerebellum import BrowserAnchor, CliAnchor
 
     recorder = LiveTrajectoryRecorder(state_dir=args.state_dir)
@@ -126,7 +126,7 @@ def _cmd_record_demo(args: argparse.Namespace) -> int:
 
 
 def _cmd_distill(args: argparse.Namespace) -> int:
-    from fractalpus.cul.cerebellum_daemon import CerebellumDistillerDaemon
+    from fractalpus.ghost_hands.cerebellum_daemon import CerebellumDistillerDaemon
 
     daemon = CerebellumDistillerDaemon(
         state_dir=args.state_dir,
@@ -140,7 +140,7 @@ def _cmd_distill(args: argparse.Namespace) -> int:
 
 
 def _cmd_replay(args: argparse.Namespace) -> int:
-    from fractalpus.cul.cerebellum_daemon import PlaybookStore, SelfHealingReplayRunner
+    from fractalpus.ghost_hands.cerebellum_daemon import PlaybookStore, SelfHealingReplayRunner
 
     state_dir = Path(args.state_dir) if args.state_dir else None
     store_dir = (state_dir / "playbooks") if state_dir is not None else (Path(".ops") / "cerebellum" / "playbooks")

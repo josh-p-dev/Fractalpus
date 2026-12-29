@@ -205,7 +205,7 @@ def test_discovered_cli_status_manifest_and_pr(codex, capsys):
 def release_history(tmp_path_factory):
     root = tmp_path_factory.mktemp("history")
     _git(root, "init")
-    code = root / "crates/fractalpus-cul/lib.rs"
+    code = root / "crates/fractalpus-ghost-hands/lib.rs"
     code.parent.mkdir(parents=True)
     code.write_bytes(b"original")
     _git(root, "add", ".")
@@ -224,7 +224,7 @@ def release_history(tmp_path_factory):
 ])
 def test_release_reuse_runs_embedded_step(tmp_path, monkeypatch, case, release_history):
     workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
-    step = workflow.split("id: cul_reuse", 1)[1].split("<<'PY'\n", 1)[1]
+    step = workflow.split("id: ghost_hands_reuse", 1)[1].split("<<'PY'\n", 1)[1]
     source = textwrap.dedent(step.split("\n          PY\n", 1)[0])
     monkeypatch.chdir(tmp_path)
     output = tmp_path / "outputs"
@@ -233,17 +233,17 @@ def test_release_reuse_runs_embedded_step(tmp_path, monkeypatch, case, release_h
 
     shutil.copytree(release_history, tmp_path, dirs_exist_ok=True)
     if case == "changed":
-        Path("crates/fractalpus-cul/lib.rs").write_bytes(b"new")
+        Path("crates/fractalpus-ghost-hands/lib.rs").write_bytes(b"new")
         _git(tmp_path, "commit", "-am", "CUL changed")
         _git(tmp_path, "tag", "v3")
 
-    cli = "cul_cli-windows-x86_64.exe"
-    daemon = "culd-windows-x86_64.exe"
-    archive = "fractalpus-cul-windows-x86_64.zip"
+    cli = "ghost-hands-cli-windows-x86_64.exe"
+    daemon = "ghost-handsd-windows-x86_64.exe"
+    archive = "fractalpus-ghost-hands-windows-x86_64.zip"
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as z:
-        z.writestr("cul_cli.exe", b"old" if case == "bad_zip" else b"cli")
-        z.writestr("culd.exe", b"daemon")
+        z.writestr("ghost-hands-cli.exe", b"old" if case == "bad_zip" else b"cli")
+        z.writestr("ghost-handsd.exe", b"daemon")
     assets = {cli: b"cli", daemon: b"daemon", archive: buf.getvalue()}
     calls = []
     run = subprocess.run
@@ -277,7 +277,7 @@ def test_release_reuse_runs_embedded_step(tmp_path, monkeypatch, case, release_h
         return subprocess.CompletedProcess(argv, 0, stdout="[]" if case == "smoke_array" else "{}")
 
     monkeypatch.setattr(subprocess, "run", external)
-    exec(compile(source, "cul_reuse", "exec"), {})
+    exec(compile(source, "ghost_hands_reuse", "exec"), {})
     expected = case == "success"
     assert output.read_text().strip() == f"reused={str(expected).lower()}"
     assert calls == ([] if case == "changed" else ["download"] + (

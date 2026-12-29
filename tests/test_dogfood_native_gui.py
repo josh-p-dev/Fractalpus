@@ -10,21 +10,21 @@ from unittest.mock import patch
 
 import pytest
 
-from fractalpus.cul import dogfood_chaos_probes
-from fractalpus.cul.dogfood_chaos_probes import (
+from fractalpus.ghost_hands import dogfood_chaos_probes
+from fractalpus.ghost_hands.dogfood_chaos_probes import (
     FocusClipboardMonitor,
     detect_opaque_black_frame,
     probe_copilot_preemption,
     probe_uia_timeout_and_fallback,
     run_opaque_black_synthetic_probe,
 )
-from fractalpus.cul.dogfood_fixtures import (
+from fractalpus.ghost_hands.dogfood_fixtures import (
     BANNED_MSIX_STUBS,
     FIXTURE_SPECS,
     assert_safe_non_msix,
     is_msix_or_reparse_stub,
 )
-from fractalpus.cul.dogfood_native_gui import (
+from fractalpus.ghost_hands.dogfood_native_gui import (
     BudgetLedger,
     DiskGuardError,
     EXIT_DISK_GUARD_FAIL_CLOSED,

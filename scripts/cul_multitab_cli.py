@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Single runnable multi-tab / multi-window concurrency CLI for Fractalpus CUL.
+"""Single runnable multi-tab / multi-window concurrency CLI for Fractalpus Ghost Hands.
 
-Wraps the CUL multi-tab, WebRAG, and R7 Dad-Proof report stack behind one CLI:
+Wraps the Ghost Hands multi-tab, WebRAG, and R7 Dad-Proof report stack behind one CLI:
 - ``run``: Run N parallel isolated research/QA lanes via ``cul_web_rag``
   (``cul_research_scout`` -> ``cul_jev_parser``) with wall-clock speedup
   measurement, ``focus_stolen`` verification, and char/token compression stats.
@@ -9,7 +9,7 @@ Wraps the CUL multi-tab, WebRAG, and R7 Dad-Proof report stack behind one CLI:
 - ``check-frames``: Build a self-contained R7 report over captured frame images.
 - ``compare``: Build a self-contained R7 A/B comparison report.
 - ``digest``: Build a self-contained R7 multi-tab research digest report.
-- ``web-swarm``: Run concurrent tabs dynamically via ``fractalpus.cul.web_swarm``.
+- ``web-swarm``: Run concurrent tabs dynamically via ``fractalpus.ghost_hands.web_swarm``.
 - ``attach-browser``: Discover and attach to a user browser via CDP, or print launch hints.
 - ``bench-cdp``: Lazy-load and delegate to ``benchmarks/cul/cul_cdp_multitab_bench.py``.
 - ``bench-hwnd``: Lazy-load and delegate to ``benchmarks/cul/cul_hwnd_scaling_bench.py``.
@@ -34,7 +34,7 @@ import time
 from types import ModuleType
 from typing import Any
 
-from fractalpus.cul.web_swarm import (
+from fractalpus.ghost_hands.web_swarm import (
     TabActionStep,
     TabTaskSpec,
     WebSwarmOrchestrator,
@@ -42,7 +42,7 @@ from fractalpus.cul.web_swarm import (
 )
 
 try:
-    from fractalpus.cul.real_browser_bridge import (
+    from fractalpus.ghost_hands.real_browser_bridge import (
         DEFAULT_SWARM_TAB_GROUP_COLOR,
         DEFAULT_SWARM_TAB_GROUP_NAME,
         attach_user_browser,
@@ -642,7 +642,7 @@ def _resolve_real_browser_bridge() -> tuple[Any, Any, Any]:
         or generate_user_cdp_launch_hint is None
     ):
         try:
-            from fractalpus.cul import real_browser_bridge as _rbb
+            from fractalpus.ghost_hands import real_browser_bridge as _rbb
 
             DEFAULT_SWARM_TAB_GROUP_COLOR = getattr(
                 _rbb, "DEFAULT_SWARM_TAB_GROUP_COLOR", DEFAULT_SWARM_TAB_GROUP_COLOR
@@ -807,7 +807,7 @@ def _render_attach_browser_markdown(payload: Mapping[str, Any]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Unified multi-tab / multi-window concurrency & R7 report CLI for Fractalpus CUL"
+        description="Unified multi-tab / multi-window concurrency & R7 report CLI for Fractalpus Ghost Hands"
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
@@ -888,7 +888,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_swarm = sub.add_parser(
         "web-swarm",
-        help="Run concurrent multi-tab web tasks via fractalpus.cul.web_swarm",
+        help="Run concurrent multi-tab web tasks via fractalpus.ghost_hands.web_swarm",
     )
     p_swarm.add_argument("--urls", nargs="*", default=None, help="Space- or comma-separated URLs.")
     p_swarm.add_argument("--urls-file", default=None, help="JSON list/object or newline-delimited URLs file.")

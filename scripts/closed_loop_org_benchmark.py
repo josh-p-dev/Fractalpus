@@ -106,7 +106,7 @@ def run_scar_replay_suite(worktree_path: Path) -> dict[str, Any]:
         (
             "scar_1320_cdp_discovery_only_guard",
             "#1320",
-            "fractalpus/cul/hybrid_dispatch.py",
+            "fractalpus/ghost_hands/hybrid_dispatch.py",
             ("discover", "cdp"),
         ),
         (
@@ -118,7 +118,7 @@ def run_scar_replay_suite(worktree_path: Path) -> dict[str, Any]:
         (
             "scar_1324_css_hidden_button_detection",
             "#1324",
-            "fractalpus/cul/visual_hunt.py",
+            "fractalpus/ghost_hands/visual_hunt.py",
             ("hidden", "display"),
         ),
     ]

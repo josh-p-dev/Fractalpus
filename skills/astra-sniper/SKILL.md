@@ -66,7 +66,7 @@ For parallel read-only audits, launch background tasks and wake reactively — *
 2. **Jev Proportional Effort (`--effort auto` default — never hardcode `xhigh`):** Let `jev_gates.py` (hosted `jev-1.16.0` S1 `noul`, uncertainty, blast radius) + `gear_shifting.py` select:
    - `skip` (`0s`): docs-only/mechanical diffs (`needs_astra_sniper < 0.30`) or `pass_index >= 2` with deterministic tests green.
    - `low` (`~35s`): localized non-core diffs.
-   - `medium` (`~90s`): **Pass-1 core-diff floor (`>= medium`)** on `scripts/`, `hooks/`, `cul`, and `bus` diffs.
+   - `medium` (`~90s`): **Pass-1 core-diff floor (`>= medium`)** on `scripts/`, `hooks/`, `ghost_hands`, and `bus` diffs.
    - `high` (`~3m`): core state/hook/bus diffs (`0.75–0.90` risk).
    - `xhigh` (`~8m`): **Pass-1 ONLY** on critical security/secret/concurrency forensics (`has_secret_or_leak >= 0.70` or `needs_astra_sniper >= 0.90` in `high`/`overdrive`, or explicit human `--force-effort xhigh`).
 3. **No Full Suites in Read-Only Audit:** Pass local test receipts and inspect diffs directly; verify every `file:line` citation locally before editing.

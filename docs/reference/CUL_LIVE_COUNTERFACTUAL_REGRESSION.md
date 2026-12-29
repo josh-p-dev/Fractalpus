@@ -1,4 +1,4 @@
-# CUL Live Counterfactual Regression Suite (#1370, Epic #1093)
+# Ghost Hands Live Counterfactual Regression Suite (#1370, Epic #1093)
 
 Extends `#1360` (`scripts/cul_counterfactual_gauntlet.py`) into a live-capable
 counterfactual regression suite with honest verification labeling, configurable
@@ -33,9 +33,9 @@ python scripts/cul_live_counterfactual_regression.py \
   --json --output receipt.json
 ```
 
-## Receipt Schema (`fractalpus.cul.live_counterfactual_regression.v1`)
+## Receipt Schema (`fractalpus.ghost_hands.live_counterfactual_regression.v1`)
 
-- `schema`: `fractalpus.cul.live_counterfactual_regression.v1`
+- `schema`: `fractalpus.ghost_hands.live_counterfactual_regression.v1`
 - `verification_level`: `live_verified` or `unit_verified`
 - `verdict`: `PASS` or `FAIL`
 - `sla`: configured `max_false_positives`, `max_false_negatives`, `max_latency_ms`

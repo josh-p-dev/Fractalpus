@@ -16,7 +16,7 @@ The enforcer operates across two complementary layers:
      - `fractalpus/cli.py`
      - `scripts/org_bus*.py`
      - registered `hooks/*.py` (referenced in `hooks.json` / `.claude-plugin/hooks.json`, or transitively imported by a registered hook)
-   - Scans Python production code and entrypoints for active `NotImplementedError` raises and stub/placeholder handler dicts, and scans Rust source under `crates/fractalpus-cul/src` (after stripping comments and `#[cfg(test)]` blocks) for mock-only `*Client` traits.
+   - Scans Python production code and entrypoints for active `NotImplementedError` raises and stub/placeholder handler dicts, and scans Rust source under `crates/fractalpus-ghost-hands/src` (after stripping comments and `#[cfg(test)]` blocks) for mock-only `*Client` traits.
    - Scans dogfood/benchmark modules for `live_verified` claims paired with synthetic fixture markers without provenance guards.
    - Cross-checks `hooks/*.py` against `hooks.json` and `.claude-plugin/hooks.json`, including transitive helper imports from registered hooks.
    - Outputs a deterministic `BoraxAuditReport` (schema v1.0) with a per-module `wiring_scorecard`, structured `alarms`, and rollup `summary`.
@@ -60,7 +60,7 @@ Defined as `SYNTHETIC_THEATER_ERROR_CODE = "SYNTHETIC_THEATER_VIOLATION"`. When 
 | Alarm Class | Severity | What It Detects |
 |---|---|---|
 | `DEAD_SHELFWARE_ENGINE` | `P0` for core compounding engines (`skill_compiler`, `trace_jit`, `evolve_engine`, `blackboard_g1`, `cognitive_profiler`, `federated_tablets`); `P1` otherwise | A production module under `fractalpus/` has 0 reachability from any real production entrypoint. |
-| `STUB_HANDLER_IN_PROD` | `P0` | (a) Active non-abstract Python function raises `NotImplementedError` (exempt strictly for `@abstractmethod`/`@overload` methods and `Protocol` class declarations — concrete methods inside `ABC` subclasses are flagged); (b) `handler` / `*_handler` keyword passes a stub/placeholder dict (`stub`, `placeholder`, `mock`, `not_implemented`, `todo`, or `"escalated": True`); (c) Rust `*Client` trait in `crates/fractalpus-cul/src` is implemented only by mock struct(s). |
+| `STUB_HANDLER_IN_PROD` | `P0` | (a) Active non-abstract Python function raises `NotImplementedError` (exempt strictly for `@abstractmethod`/`@overload` methods and `Protocol` class declarations — concrete methods inside `ABC` subclasses are flagged); (b) `handler` / `*_handler` keyword passes a stub/placeholder dict (`stub`, `placeholder`, `mock`, `not_implemented`, `todo`, or `"escalated": True`); (c) Rust `*Client` trait in `crates/fractalpus-ghost-hands/src` is implemented only by mock struct(s). |
 | `SYNTHETIC_THEATER_LIVE_CLAIM` | `P0` | A function in `fractalpus/self_host_dogfood.py` or a `*dogfood*.py`/`*bench*.py` file passes non-false/non-`None` `live_verified` either alongside a non-live `evidence_class` literal (`"synthetic_smoke"`, `"mock_only"`, `"degraded"`) or alongside a synthetic fixture marker (`wal-hygiene-001`, `DEFAULT_SEED_SCARS`, `isolated_control_plane_simulated`, `deterministic_seed`) unconditionally `True` or without a provenance guard (`evidence_class`, `provenance`, `is_live_external`, `live_external_receipt`, `live_local_os_or_fs`). Explicit `live_verified=False` / `live_verified=None` is allowed. |
 | `HOOK_UNREGISTERED_IN_MANIFEST` | `P1` | A non-test, non-private hook script in `hooks/*.py` is neither referenced in `hooks.json` / `.claude-plugin/hooks.json` nor transitively imported by a registered hook. |
 
@@ -127,7 +127,7 @@ None. `fractalpus/self_host_dogfood.py` gates `live_verified` with `evidence_cla
 ### `STUB_HANDLER_IN_PROD` Findings (1)
 | Severity | Path | Line | Symbol | Finding |
 |---|---|---|---|---|
-| P0 | `crates/fractalpus-cul/src/perception/vision_adapter.rs` | 144 | `VisionClient` | Rust trait `VisionClient` is implemented only by mock struct(s) (`LocalMockVisionClient`) in production code. |
+| P0 | `crates/fractalpus-ghost-hands/src/perception/vision_adapter.rs` | 144 | `VisionClient` | Rust trait `VisionClient` is implemented only by mock struct(s) (`LocalMockVisionClient`) in production code. |
 
 ### `HOOK_UNREGISTERED_IN_MANIFEST` Findings (2)
 | Severity | Path | Line | Symbol | Finding |
@@ -146,11 +146,11 @@ None. `fractalpus/self_host_dogfood.py` gates `live_verified` with `evidence_cla
 | P1 | `fractalpus.budget.ledger` | `fractalpus/budget/ledger.py` |
 | P1 | `fractalpus.bus_contract` | `fractalpus/bus_contract.py` |
 | P1 | `fractalpus.config_loader` | `fractalpus/config_loader.py` |
-| P1 | `fractalpus.cul.element_store` | `fractalpus/cul/element_store.py` |
-| P1 | `fractalpus.cul.modality_router` | `fractalpus/cul/modality_router.py` |
-| P1 | `fractalpus.cul.native_bridge` | `fractalpus/cul/native_bridge.py` |
-| P1 | `fractalpus.cul.pool_scheduler` | `fractalpus/cul/pool_scheduler.py` |
-| P1 | `fractalpus.cul_pool` | `fractalpus/cul_pool.py` |
+| P1 | `fractalpus.ghost_hands.element_store` | `fractalpus/ghost_hands/element_store.py` |
+| P1 | `fractalpus.ghost_hands.modality_router` | `fractalpus/ghost_hands/modality_router.py` |
+| P1 | `fractalpus.ghost_hands.native_bridge` | `fractalpus/ghost_hands/native_bridge.py` |
+| P1 | `fractalpus.ghost_hands.pool_scheduler` | `fractalpus/ghost_hands/pool_scheduler.py` |
+| P1 | `fractalpus.ghost_hands_pool` | `fractalpus/ghost_hands_pool.py` |
 | P1 | `fractalpus.evolve_calibration` | `fractalpus/evolve_calibration.py` |
 | P1 | `fractalpus.gh_board` | `fractalpus/gh_board.py` |
 | P1 | `fractalpus.infra.resilience` | `fractalpus/infra/resilience.py` |
@@ -163,6 +163,6 @@ None. `fractalpus/self_host_dogfood.py` gates `live_verified` with `evidence_cla
 
 ### Concise Remediation Map (W18-A..M)
 - **Core compounding engines (5 P0 `DEAD_SHELFWARE_ENGINE`):** `blackboard_g1`, `cognitive_profiler`, `federated_tablets`, `skill_compiler`, `trace_jit` — wire into live CLI/org entrypoints (W18-A..M compounding wiring lanes).
-- **Production Rust stub (1 P0 `STUB_HANDLER_IN_PROD`):** `VisionClient` in `crates/fractalpus-cul/src/perception/vision_adapter.rs` — add a non-mock production `impl VisionClient` or remove mock-only fallback from production builds.
+- **Production Rust stub (1 P0 `STUB_HANDLER_IN_PROD`):** `VisionClient` in `crates/fractalpus-ghost-hands/src/perception/vision_adapter.rs` — add a non-mock production `impl VisionClient` or remove mock-only fallback from production builds.
 - **Unregistered hooks (2 P1 `HOOK_UNREGISTERED_IN_MANIFEST`):** `hooks/dogfood_telemetry_hook.py` and `hooks/wire_lexicon_guard.py` — register in `hooks.json` / `.claude-plugin/hooks.json` or remove if superseded.
-- **Remaining shelfware modules (17 P1 `DEAD_SHELFWARE_ENGINE`):** `budget.ledger`, `bus_contract`, `config_loader`, `cul.*`, `cul_pool`, `evolve_calibration`, `gh_board`, `infra.resilience`, `migrations`, `modality_router`, `org_bus`, `pivot_controller`, `quorum_policy`, `wire_protocol` — wire into live production entrypoints (`fractalpus/cli.py` or `scripts/org_bus*.py`) or prune dead code under W18-A..M.
+- **Remaining shelfware modules (17 P1 `DEAD_SHELFWARE_ENGINE`):** `budget.ledger`, `bus_contract`, `config_loader`, `ghost_hands.*`, `cul_pool`, `evolve_calibration`, `gh_board`, `infra.resilience`, `migrations`, `modality_router`, `org_bus`, `pivot_controller`, `quorum_policy`, `wire_protocol` — wire into live production entrypoints (`fractalpus/cli.py` or `scripts/org_bus*.py`) or prune dead code under W18-A..M.

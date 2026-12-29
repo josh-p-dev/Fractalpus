@@ -24,7 +24,7 @@ Canonical SLOC uses Python `tokenize`, excluding `{COMMENT, NL, ENCODING, ENDMAR
 In `af637f6..fdd6be6` (`54` prod deleted, `3` renamed, `40` added, `102` modified):
 
 - **Web Cockpit (`fractalpus/cockpit/`):** `8 -> 0` files, `5,458 -> 0` raw, `3,669 -> 0` SLOC (`-100%`). Deleted: `__init__.py`, `anomaly.py`, `controls.py`, `event_bus.py`, `fleet_bridge.py`, `server.py`, `state_index.py`, `static_ui.py`.
-- **CUL prod (`*cul*`):** `32 -> 28` files (`-4`), `23,087 -> 22,936` raw (`-151`), `19,761 -> 19,561` SLOC (`-200`, `-1.01%`). Deleted: `visual_qa_engine.py` (`-1,626`), `live_cockpit_qa.py` (`-1,290`), `visual_hunt.py` (`-1,098`), `visual_repair.py` (`-917`), `autocurriculum.py` (`-768`).
+- **Ghost Hands prod (`*ghost_hands*`):** `32 -> 28` files (`-4`), `23,087 -> 22,936` raw (`-151`), `19,761 -> 19,561` SLOC (`-200`, `-1.01%`). Deleted: `visual_qa_engine.py` (`-1,626`), `live_cockpit_qa.py` (`-1,290`), `visual_hunt.py` (`-1,098`), `visual_repair.py` (`-917`), `autocurriculum.py` (`-768`).
 - **Other large deletions:** `skill_compiler.py` (`-1,550`), `stigmergy_compiler.py` (`-1,174`), `trace_jit.py` (`-767`).
 - **`scripts/` -> `benchmarks/` (`8` renames, `R057`–`R100`):** `cul_cdp_multitab_bench.py`, `cul_hwnd_scaling_bench.py`, `north_star_cul_demo.py`, `topology_race.py`, `octopus_cycle.py`, `rsi_live_transfer_benchmark.py`, `rsi_recursion_experiment.py`, `rsi_transfer_eval.py`. Pre-W3b: `duplicate_non_shims: 2 -> 0`, `test_only: 54 -> 17`.
 
@@ -49,7 +49,7 @@ The entire `+16,437` strict SLOC delta at `fdd6be6` reconciles exactly across th
 | Subsystem / Module | Files | Raw LOC (`base -> rc`) | Strict SLOC (`base -> rc`) | Delta | Rationale |
 | :--- | :--- | :--- | :--- | ---: | :--- |
 | `fractalpus/rsi/` | `4 -> 20` | `1,931 -> 13,672` | `1,697 -> 11,886` | `+10,189` | Closed-loop RSI telemetry & mutation |
-| `fractalpus/cul/` | `17 -> 16` | `14,464 -> 13,188` | `12,342 -> 11,275` | `-1,067` | Pruned legacy visual QA surface |
+| `fractalpus/ghost_hands/` | `17 -> 16` | `14,464 -> 13,188` | `12,342 -> 11,275` | `-1,067` | Pruned legacy visual QA surface |
 | `fractalpus/smartscripts/` | `7 -> 10` | `6,319 -> 12,998` | `5,625 -> 11,499` | `+5,874` | Unified deterministic tool runtime |
 | `fractalpus/blackboard_g1.py` | `1 -> 1` | `1,345 -> 1,897` | `1,179 -> 1,662` | `+483` | CRDT blackboard state convergence |
 | `fractalpus/specialization_selector.py` | `0 -> 1` | `0 -> 1,109` | `0 -> 952` | `+952` | Role/model specialization routing |
@@ -74,4 +74,4 @@ Note: `fractalpus/blackboard_crdt.py` does not exist; CRDT blackboard logic live
 ## 5. Verification & Consequences
 
 - **Reproducibility:** Recompute strict `tokenize` SLOC against `af637f6` and `fdd6be6` with `git ls-tree -r --name-only` over `fractalpus/`, `scripts/`, `hooks/`, and `tests/`, tokenizing each `.py` blob and excluding `{COMMENT, NL, ENCODING, ENDMARKER, NEWLINE}`.
-- **Consequences:** Accepted net growth is bounded (`+9.71%` at `fdd6be6`, projected `+5.78%` after `#1553`), while removing the web cockpit and consolidating CUL keeps the repository smaller in file count (`-14` prod files) and net-negative in non-Python `docs/` bytes.
+- **Consequences:** Accepted net growth is bounded (`+9.71%` at `fdd6be6`, projected `+5.78%` after `#1553`), while removing the web cockpit and consolidating Ghost Hands keeps the repository smaller in file count (`-14` prod files) and net-negative in non-Python `docs/` bytes.

@@ -122,11 +122,11 @@ CORE_ORGANS: tuple[tuple[str, str], ...] = (
     ("procedural_mutator", "fractalpus.arena_v2.procedural_mutator"),
     ("evalue_gate_v2", "fractalpus.arena_v2.evalue_gate_v2"),
     ("signed_leaderboard", "fractalpus.arena_v2.signed_leaderboard"),
-    ("hdesk_barrier", "fractalpus.cul.hdesk_barrier"),
-    ("som_zoom_grounder", "fractalpus.cul.som_zoom_grounder"),
-    ("browser_farm_v2", "fractalpus.cul.browser_farm_v2"),
-    ("zero_axtree_gauntlet", "fractalpus.cul.zero_axtree_gauntlet"),
-    ("cerebellum_daemon", "fractalpus.cul.cerebellum_daemon"),
+    ("hdesk_barrier", "fractalpus.ghost_hands.hdesk_barrier"),
+    ("som_zoom_grounder", "fractalpus.ghost_hands.som_zoom_grounder"),
+    ("browser_farm_v2", "fractalpus.ghost_hands.browser_farm_v2"),
+    ("zero_axtree_gauntlet", "fractalpus.ghost_hands.zero_axtree_gauntlet"),
+    ("cerebellum_daemon", "fractalpus.ghost_hands.cerebellum_daemon"),
     ("gauntlet_runner", "fractalpus.chaos.gauntlet_runner"),
     ("gh_actions_bridge", "fractalpus.bridges.gh_actions_bridge"),
 )
@@ -502,7 +502,7 @@ def run_axis_b(
 
     checks = [
         _probe_module(
-            "fractalpus.cul.hdesk_barrier",
+            "fractalpus.ghost_hands.hdesk_barrier",
             (
                 "BarrierPhase",
                 "ChoreographyBarrier",
@@ -511,7 +511,7 @@ def run_axis_b(
             ),
         ),
         _probe_module(
-            "fractalpus.cul.som_zoom_grounder",
+            "fractalpus.ghost_hands.som_zoom_grounder",
             ("SomZoomGrounder", "build_som_overlay"),
         ),
         _probe_module(
@@ -519,15 +519,15 @@ def run_axis_b(
             ("run_screenspot_benchmark", "PROVENANCE_SYNTHETIC_OFFLINE"),
         ),
         _probe_module(
-            "fractalpus.cul.browser_farm_v2",
+            "fractalpus.ghost_hands.browser_farm_v2",
             ("parse_retry_after",),
         ),
         _probe_module(
-            "fractalpus.cul.zero_axtree_gauntlet",
+            "fractalpus.ghost_hands.zero_axtree_gauntlet",
             ("SCENARIO_NAMES", "PROVENANCE_SYNTHETIC_HEADLESS"),
         ),
         _probe_module(
-            "fractalpus.cul.cerebellum_daemon",
+            "fractalpus.ghost_hands.cerebellum_daemon",
             ("CerebellumDistillerDaemon", "redact_sensitive_payload"),
         ),
     ]
@@ -553,10 +553,10 @@ def run_axis_b(
         status = "BLOCKED_MISSING_PREREQ"
     else:
         private_dir.mkdir(parents=True, exist_ok=True)
-        hb = importlib.import_module("fractalpus.cul.hdesk_barrier")
+        hb = importlib.import_module("fractalpus.ghost_hands.hdesk_barrier")
         ss = importlib.import_module("benchmarks.screenspot.runner")
-        zag = importlib.import_module("fractalpus.cul.zero_axtree_gauntlet")
-        cb = importlib.import_module("fractalpus.cul.cerebellum_daemon")
+        zag = importlib.import_module("fractalpus.ghost_hands.zero_axtree_gauntlet")
+        cb = importlib.import_module("fractalpus.ghost_hands.cerebellum_daemon")
 
         phase = hb.BarrierPhase(phase_id="crucible_sync", expected_lanes=("lane_a", "lane_b"))
         registry = hb.DeterministicTeardownRegistry()

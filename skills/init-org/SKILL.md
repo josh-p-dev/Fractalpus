@@ -54,7 +54,7 @@ fractalpus init --autonomy balanced --autopilot --no-auto-upgrade --ghost-hands 
 - `--autopilot` / `--no-autopilot` — Background rescue, merge, and CI automation.
 - `--auto-upgrade` / `--no-auto-upgrade` — Background Fractalpus release upgrades (off by default on downstream repos; major versions stay blocked unless explicitly allowed).
 - `--release-train` / `--no-release-train` — Continuous micro-releases.
-- `--ghost-hands` / `--no-ghost-hands` — Browser and desktop automation (syncs `cul.enabled`).
+- `--ghost-hands` / `--no-ghost-hands` — Browser and desktop automation (syncs `ghost_hands.enabled`).
 - `--adhoc-mode {off,advisory,enforce}` — Controls SmartScript adhoc interception.
 - `--airgap` — Configures airgap privacy mode and repo-isolated `.ops/` paths.
 - `--auto` — Profiles your project stack (Python, Rust, TypeScript, Godot, Blood) and tailors project defaults.
@@ -95,7 +95,7 @@ python -B -m fractalpus.polyglot_onboard --repo . --interactive
 
 ## 4. Ghost Hands Privacy Defaults
 
-When `ghost_hands` is enabled (`balanced`, `high`, `ultra-aggro`), browser and desktop automation run autonomously for safe observation and testing, while pausing automatically for logins, MFA, CAPTCHAs, payments, or destructive actions. Screenshots and recordings stay local and excluded from git (`.ops/`, `.ops/captures/`, `*.cul-capture.png`, `*.cul-capture.mp4`).
+When `ghost_hands` is enabled (`balanced`, `high`, `ultra-aggro`), browser and desktop automation run autonomously for safe observation and testing, while pausing automatically for logins, MFA, CAPTCHAs, payments, or destructive actions. Screenshots and recordings stay local and excluded from git (`.ops/`, `.ops/captures/`, `*.ghost-hands-capture.png`, `*.ghost-hands-capture.mp4`).
 
 ## 5. Optional Next Steps
 

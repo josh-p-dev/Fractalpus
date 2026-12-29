@@ -34,7 +34,7 @@ Custom user/repo gears can be defined alongside the built-in ladder with explici
 
 Each gear defines:
 - `rank`: numeric sort rank used for `[min_gear, max_gear]` clamping (optional; defaults per tier above)
-- `models`: candidate lists for `l0`, `l1`, `l2`, `l3`, `worker`, `cul`, `peer_sniper`
+- `models`: candidate lists for `l0`, `l1`, `l2`, `l3`, `worker`, `ghost_hands`, `peer_sniper`
 - `ratios`: named routing ratios (optional)
 - `intelligence_range`: `[min_effort, max_effort]`
 - `shift_up_when`: thresholds (`noul_min`, `score_min`, `risk_globs`, `repeated_errors_min`)

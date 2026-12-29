@@ -1,10 +1,10 @@
-# CUL Element Store, Native Bridge, and Tiered Scheduler
+# Ghost Hands Element Store, Native Bridge, and Tiered Scheduler
 
-Deterministic-first UI element indexing, framed local native messaging, tiered concurrency isolation, and fail-closed routing for the Computer Use Layer (`fractalpus.cul`).
+Deterministic-first UI element indexing, framed local native messaging, tiered concurrency isolation, and fail-closed routing for the Computer Use Layer (`fractalpus.ghost_hands`).
 
 ## 1. Architecture Overview
 
-The `fractalpus.cul` subsystem resolves UI actions through a strict `Tier 0 -> 1 -> 2 -> 3` escalation ladder (`CulTier`), preferring cached deterministic locators and structured trees before ever touching paid vision inference:
+The `fractalpus.ghost_hands` subsystem resolves UI actions through a strict `Tier 0 -> 1 -> 2 -> 3` escalation ladder (`CulTier`), preferring cached deterministic locators and structured trees before ever touching paid vision inference:
 
 | Tier | Enum Member | Cost Domain | Description |
 | :--- | :--- | :--- | :--- |
@@ -36,7 +36,7 @@ Terminal errors (`AuthGateError`, `BlockedOriginError`, `PermissionDeniedError`,
 
 ## 2. ElementStore (SQLite WAL + FTS5/BM25F)
 
-Implemented in `fractalpus/cul/element_store.py` (`ElementStore`, `ElementRecord`, `ElementSearchHit`).
+Implemented in `fractalpus/ghost_hands/element_store.py` (`ElementStore`, `ElementRecord`, `ElementSearchHit`).
 
 ### Schema & Pragmas
 
@@ -89,7 +89,7 @@ Non-top hits in the returned list receive `gap_top2 = 0.0`, `clarity_score = 0.0
 
 ## 3. NativeBridge Framing & Origin Pinning
 
-Implemented in `fractalpus/cul/native_bridge.py` (`NativeBridge`, `normalize_origin`, `encode_frame`, `decode_frame`).
+Implemented in `fractalpus/ghost_hands/native_bridge.py` (`NativeBridge`, `normalize_origin`, `encode_frame`, `decode_frame`).
 
 ### Binary Length-Prefixed Framing
 
@@ -107,7 +107,7 @@ Implemented in `fractalpus/cul/native_bridge.py` (`NativeBridge`, `normalize_ori
 
 ## 4. Security & Budget Invariants
 
-Defined in `fractalpus/cul/errors.py`:
+Defined in `fractalpus/ghost_hands/errors.py`:
 
 - **Authorized local transport only**: `NativeBridge` operates solely over caller-supplied `stdin_stream`/`stdout_stream` stdio pipes or an in-process `transport_handler`. It opens zero TCP listening ports and performs zero shell execution or dynamic JS evaluation.
 - **Fail-closed terminal errors**: Subclasses of `TerminalUIError` (`retryable = False`, `terminal = True`):
@@ -123,7 +123,7 @@ Defined in `fractalpus/cul/errors.py`:
 
 ## 5. PoolScheduler Isolation & Control Plane
 
-Implemented in `fractalpus/cul/pool_scheduler.py` (`PoolScheduler`, `TierLease`).
+Implemented in `fractalpus/ghost_hands/pool_scheduler.py` (`PoolScheduler`, `TierLease`).
 
 ### Tier Concurrency Isolation
 
@@ -159,19 +159,19 @@ Every `execute()` / `aexecute()` call acquires a `TierLease` backed by SQLite WA
 
 `make_modality_router_adapters(cul_router, ...)` registers two adapters into `ModalityRouter` without modifying `fractalpus/modality_router.py`:
 
-- **`ModalityTier.BROWSER_DOM_UIA`**: executes CUL Tiers `0–2` at `$0.00` paid cost.
-- **`ModalityTier.CUL_DIRTY_TILE_VISION`**: executes CUL Tier `3` only under the paid budget.
+- **`ModalityTier.BROWSER_DOM_UIA`**: executes Ghost Hands Tiers `0–2` at `$0.00` paid cost.
+- **`ModalityTier.CUL_DIRTY_TILE_VISION`**: executes Ghost Hands Tier `3` only under the paid budget.
 
 Because `ModalityRouter.route()` catches adapter exceptions and continues to subsequent tiers, the adapter pair maintains a **bounded per-`task_id` terminal-error latch**. If `BROWSER_DOM_UIA` encounters a `TerminalUIError`, it records the latch for that `task_id` so the subsequent `CUL_DIRTY_TILE_VISION` adapter immediately aborts fail-closed without ever invoking Tier 3.
 
 ### Relationship to B-2 `CulSessionPool`
 
-`fractalpus/cul_pool.py` and `fractalpus/cul/pool_scheduler.py` own complementary control-plane responsibilities:
+`fractalpus/ghost_hands_pool.py` and `fractalpus/ghost_hands/pool_scheduler.py` own complementary control-plane responsibilities:
 
 | Component | Module | Responsibility |
 | :--- | :--- | :--- |
-| `CulSessionPool` | `fractalpus/cul_pool.py` | Isolated/exclusive session backend handles (`headless_browser_cdp`, `virtual_display_container`, `local_desktop_exclusive`), OS-level host desktop lock file, monotonic TTL expiry, kill-switch handle revocation, and durable JSONL action telemetry |
-| `PoolScheduler` | `fractalpus/cul/pool_scheduler.py` | Tier `0–2` vs Tier `3` concurrency semaphores, SQLite WAL fencing leases, per-app circuit breakers, and Tier-3 paid budget reservation/commit/refund |
+| `CulSessionPool` | `fractalpus/ghost_hands_pool.py` | Isolated/exclusive session backend handles (`headless_browser_cdp`, `virtual_display_container`, `local_desktop_exclusive`), OS-level host desktop lock file, monotonic TTL expiry, kill-switch handle revocation, and durable JSONL action telemetry |
+| `PoolScheduler` | `fractalpus/ghost_hands/pool_scheduler.py` | Tier `0–2` vs Tier `3` concurrency semaphores, SQLite WAL fencing leases, per-app circuit breakers, and Tier-3 paid budget reservation/commit/refund |
 
 ## 7. Acceptance Test Matrix
 

@@ -1,8 +1,8 @@
 """Pure-stdlib PreToolUse guard cell steering browser subagents to Ghost Hands.
 
 Intercepts ``invoke_subagent`` / ``agent`` / ``task`` calls targeting the
-built-in ``browser`` subagent when Ghost Hands (``ghost_hands.enabled``) or
-CUL (``cul.enabled``) is enabled in config.
+built-in ``browser`` subagent when Ghost Hands (``ghost_hands.enabled``,
+falling back silently to legacy ``cul.enabled``) is enabled in config.
 
 NOTE: Intentionally does NOT call ``@register_guard``. It is invoked directly
 by ``hooks/guards/autonomic_organ_bypass_guard.py`` so it runs on both the
@@ -376,9 +376,9 @@ def _append_capability_gap_log(
 def _build_deny_reason(*, short_reason: bool) -> str:
     msg = (
         "[GHOST-HANDS-BROWSER-GUARD] Blocked built-in `browser` subagent call because "
-        "Ghost Hands / CUL is enabled. Use the faster, parallel Ghost Hands organ instead: "
-        "`fractalpus cul multitab` (multi-tab browsing), "
-        "`fractalpus cul web-rag` (web extraction/RAG), or "
+        "Ghost Hands is enabled. Use the faster, parallel Ghost Hands organ instead: "
+        "`fractalpus hands multitab` (multi-tab browsing), "
+        "`fractalpus hands web-rag` (web extraction/RAG), or "
         "`GhostHands().browse_swarm(..., mode=\"auto_dual\")` (programmatic swarm). "
         "For genuine Tier-B/webview-only cases (e.g. interactive user-pane OAuth login or "
         "payment), include an audited escape hatch in `Prompt`: "

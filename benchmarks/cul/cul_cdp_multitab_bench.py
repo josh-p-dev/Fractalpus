@@ -30,7 +30,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from fractalpus.cul.cdp_channel import (
+from fractalpus.ghost_hands.cdp_channel import (
     CDPChannelManager,
     CDPCommand,
     TargetAllowlist,

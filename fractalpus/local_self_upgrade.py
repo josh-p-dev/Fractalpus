@@ -85,7 +85,7 @@ _PLUGIN_COPY_CORE_DOCS: tuple[str, ...] = (
     "docs/AGENT-SETUP.md",
     "docs/CAPABILITIES-AND-ROADMAP.md",
     "docs/ARCHITECTURE.md",
-    "docs/GHOST-HANDS-CUL.md",
+    "docs/GHOST-HANDS.md",
 )
 _PLUGIN_COPY_EXCLUDES: frozenset[str] = frozenset(
     {

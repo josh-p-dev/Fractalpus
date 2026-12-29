@@ -23,7 +23,7 @@ EXPECTED_CRITICAL_IMPORTS: tuple[str, ...] = (
     "fractalpus.cli",
     "fractalpus.disk_guard",
     "fractalpus.consolidation.sleep_engine",
-    "fractalpus.cul",
+    "fractalpus.ghost_hands",
     "fractalpus.rsi",
     "fractalpus.rsi.immutable_rails",
     "fractalpus.smartscripts.fleet_ops",

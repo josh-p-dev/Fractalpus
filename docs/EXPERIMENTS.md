@@ -28,4 +28,4 @@ Every result is reported under its exact evidence tier:
 
 - [`README.md`](README.md) — Documentation hub.
 - [`CAPABILITIES-AND-ROADMAP.md`](CAPABILITIES-AND-ROADMAP.md) — Current capability verification status.
-- [`GHOST-HANDS-CUL.md`](GHOST-HANDS-CUL.md) — Ghost Hands (`MAX CUL v4`) verification matrix (`UNIT_VERIFIED` vs host-/API-dependent runtime surfaces).
+- [`GHOST-HANDS.md`](GHOST-HANDS.md) — Ghost Hands (`Ghost Hands v4`) verification matrix (`UNIT_VERIFIED` vs host-/API-dependent runtime surfaces).

@@ -254,7 +254,7 @@ def test_l0_three_substrate_and_rolling_watermark_contract() -> None:
         "DeliverableQAReceiptV1",
         "upgrade --local-main",
         "Standing Human Authority",
-        "fractalpus cul",
+        "fractalpus hands",
         "shift_budgets",
         "/goal",
     ):
@@ -309,7 +309,7 @@ def test_l3_deepest_tier_swarm_and_anti_cement_contract() -> None:
         "l3_subagents_count >= 1",
         "E+ A- C+ N- O+",
         "enforce_contract_safety_regime",
-        "fractalpus cul",
+        "fractalpus hands",
         "TDD_THEATER",
         "cement",
         "DeliverableQAReceiptV1",

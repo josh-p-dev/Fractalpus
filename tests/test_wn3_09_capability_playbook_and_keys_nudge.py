@@ -101,8 +101,8 @@ def test_render_capability_playbook_contains_all_required_recipes(tmp_path: Path
         "fractalpus bus launch-one",
         "fractalpus bus launch-sniper",
         # Ghost Hands
-        "fractalpus cul multitab",
-        "fractalpus cul web-rag",
+        "fractalpus hands multitab",
+        "fractalpus hands web-rag",
         "fractalpus hands",
         "Tier A",
         "Tier B",

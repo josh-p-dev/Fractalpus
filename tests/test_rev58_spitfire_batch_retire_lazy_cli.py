@@ -26,7 +26,7 @@ HEAVY_SUBSYSTEM_PREFIXES: tuple[str, ...] = (
     "fractalpus.exorcist",
     "fractalpus.mcp_server",
     "fractalpus.autopilot",
-    "fractalpus.cul",
+    "fractalpus.ghost_hands",
     "fractalpus.evolution",
     "fractalpus.budget",
     "fractalpus.stigmergic_bus_bridge",

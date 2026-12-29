@@ -1,7 +1,7 @@
 """Behavioral wiring tests for all WN1-02 CUL privacy, replay, scheduler, and visual organs.
 
-Covers all 17 non-__init__ CUL organs plus fractalpus.cul and
-fractalpus.cul.dogfood_fixtures package exports:
+Covers all 17 non-__init__ CUL organs plus fractalpus.ghost_hands and
+fractalpus.ghost_hands.dogfood_fixtures package exports:
 - Paired invoked + effective ledger events (execution_id match,
   provenance == "live_execution", decision_effect_state == "EFFECTIVE",
   operational_credit == 1.0, DecisionContractV1 default_on/identified_consumer)
@@ -44,8 +44,8 @@ except Exception:
     MODEL_SLUG_JEV_1_16_0 = "jev-1.16.0"
 from scripts.org_vitals import SEMVER_3_0_0 as ORG_VITALS_SEMVER_3_0_0  # noqa: E402
 
-import fractalpus.cul as cul_pkg  # noqa: E402
-from fractalpus.cul import (  # noqa: E402
+import fractalpus.ghost_hands as cul_pkg  # noqa: E402
+from fractalpus.ghost_hands import (  # noqa: E402
     dogfood_fixtures,
     native_bridge,
     native_probe,
@@ -61,7 +61,7 @@ from fractalpus.cul import (  # noqa: E402
     web_swarm,
     zero_axtree_gauntlet,
 )
-from fractalpus.cul.dogfood_fixtures import (  # noqa: E402
+from fractalpus.ghost_hands.dogfood_fixtures import (  # noqa: E402
     tk_form_grid,
     win32_modal_bleed,
     zero_uia_canvas,
@@ -240,7 +240,7 @@ def _assert_invoked_only(
 def test_lane_a_privacy_rail_wiring_and_containment(
     ops_dir: Path, tmp_path: Path
 ) -> None:
-    organ = "fractalpus.cul.privacy_rail"
+    organ = "fractalpus.ghost_hands.privacy_rail"
     private_dir = tmp_path / "private_captures"
     validated_dir = privacy_rail.validate_private_output_dir(private_dir, create=True)
     assert validated_dir.is_dir()
@@ -285,7 +285,7 @@ def test_lane_a_privacy_rail_wiring_and_containment(
 
 
 def test_lane_a_native_bridge_wiring(ops_dir: Path, tmp_path: Path) -> None:
-    organ = "fractalpus.cul.native_bridge"
+    organ = "fractalpus.ghost_hands.native_bridge"
     payload = {"op": "ping", "seq": 1}
     frame = native_bridge.encode_frame(payload)
     assert isinstance(frame, bytes) and frame
@@ -317,7 +317,7 @@ def test_lane_a_native_bridge_wiring(ops_dir: Path, tmp_path: Path) -> None:
 
 
 def test_lane_a_native_probe_wiring(ops_dir: Path, tmp_path: Path) -> None:
-    organ = "fractalpus.cul.native_probe"
+    organ = "fractalpus.ghost_hands.native_probe"
     rt = native_probe.probe_native_bridge_roundtrip()
     assert rt.get("passed") is True
     _assert_paired_effective(
@@ -342,14 +342,14 @@ def test_lane_a_native_probe_wiring(ops_dir: Path, tmp_path: Path) -> None:
 def test_lane_a_dogfood_fixtures_and_exports_wiring(
     ops_dir: Path, tmp_path: Path
 ) -> None:
-    # Package exports from fractalpus.cul
+    # Package exports from fractalpus.ghost_hands
     assert hasattr(cul_pkg, "build_modal_bleed_spec")
     assert callable(cul_pkg.build_modal_bleed_spec)
     assert hasattr(cul_pkg, "resolve_fixture_contract")
     assert callable(cul_pkg.resolve_fixture_contract)
 
     # 1. win32_modal_bleed
-    bleed_organ = "fractalpus.cul.dogfood_fixtures.win32_modal_bleed"
+    bleed_organ = "fractalpus.ghost_hands.dogfood_fixtures.win32_modal_bleed"
     spec = win32_modal_bleed.build_modal_bleed_spec("dual")
     assert spec.get("mode") == "dual"
     _assert_paired_effective(
@@ -370,7 +370,7 @@ def test_lane_a_dogfood_fixtures_and_exports_wiring(
     )
 
     # 2. tk_form_grid
-    tk_organ = "fractalpus.cul.dogfood_fixtures.tk_form_grid"
+    tk_organ = "fractalpus.ghost_hands.dogfood_fixtures.tk_form_grid"
     state = tk_form_grid.build_default_state("wn1_02_form_title")
     assert isinstance(state, dict) and state.get("title") == "wn1_02_form_title"
     _assert_paired_effective(
@@ -390,7 +390,7 @@ def test_lane_a_dogfood_fixtures_and_exports_wiring(
     )
 
     # 3. zero_uia_canvas
-    canvas_organ = "fractalpus.cul.dogfood_fixtures.zero_uia_canvas"
+    canvas_organ = "fractalpus.ghost_hands.dogfood_fixtures.zero_uia_canvas"
     targets = list(zero_uia_canvas.DEFAULT_TARGETS)
     assert targets
     first = targets[0]
@@ -416,7 +416,7 @@ def test_lane_a_dogfood_fixtures_and_exports_wiring(
     )
 
     # 4. dogfood_fixtures.__init__ (resolve_fixture_contract + assert_safe_non_msix)
-    pkg_organ = "fractalpus.cul.dogfood_fixtures"
+    pkg_organ = "fractalpus.ghost_hands.dogfood_fixtures"
     resolved = dogfood_fixtures.resolve_fixture_contract("win32_modal_bleed", mode="modal")
     assert isinstance(resolved, dict) and resolved
     _assert_paired_effective(
@@ -455,7 +455,7 @@ def test_lane_a_dogfood_fixtures_and_exports_wiring(
 
 
 def test_lane_b_pool_scheduler_wiring(ops_dir: Path, tmp_path: Path) -> None:
-    organ = "fractalpus.cul.pool_scheduler"
+    organ = "fractalpus.ghost_hands.pool_scheduler"
     slots = pool_scheduler.compute_headroom_slots()
     assert isinstance(slots, int) and slots >= 1
     _assert_paired_effective(
@@ -509,7 +509,7 @@ def test_lane_b_pool_scheduler_wiring(ops_dir: Path, tmp_path: Path) -> None:
 
 
 def test_lane_b_tier_policy_wiring(ops_dir: Path, tmp_path: Path) -> None:
-    organ = "fractalpus.cul.tier_policy"
+    organ = "fractalpus.ghost_hands.tier_policy"
     policy = tier_policy.TierPolicy()
     decision = policy.evaluate("read_dom", target="wn1_02_page")
     assert decision.allowed is True
@@ -555,7 +555,7 @@ def test_lane_b_tier_policy_wiring(ops_dir: Path, tmp_path: Path) -> None:
 
 
 def test_lane_b_swarm_choreographer_wiring(ops_dir: Path, tmp_path: Path) -> None:
-    organ = "fractalpus.cul.swarm_choreographer"
+    organ = "fractalpus.ghost_hands.swarm_choreographer"
     surface = swarm_choreographer.SurfaceSpec(
         surface_kind="browser_tab_group",
         surface_id="wn1_02_tab_group",
@@ -612,7 +612,7 @@ def test_lane_b_swarm_choreographer_wiring(ops_dir: Path, tmp_path: Path) -> Non
 
 
 def test_lane_b_web_swarm_wiring(ops_dir: Path, tmp_path: Path) -> None:
-    organ = "fractalpus.cul.web_swarm"
+    organ = "fractalpus.ghost_hands.web_swarm"
     report = web_swarm.WebSwarmReport(
         mode="persistent_profile",
         honesty_label="unit_verified",
@@ -655,7 +655,7 @@ def test_lane_b_web_swarm_wiring(ops_dir: Path, tmp_path: Path) -> None:
 
 
 def test_lane_b_real_browser_bridge_wiring(ops_dir: Path, tmp_path: Path) -> None:
-    organ = "fractalpus.cul.real_browser_bridge"
+    organ = "fractalpus.ghost_hands.real_browser_bridge"
 
     # Spin up a tiny loopback HTTP server serving /json/version for live discovery
     class _CDPHandler(BaseHTTPRequestHandler):
@@ -719,7 +719,7 @@ def test_lane_b_real_browser_bridge_wiring(ops_dir: Path, tmp_path: Path) -> Non
 
 
 def test_lane_c_visual_pr_gate_wiring(ops_dir: Path, tmp_path: Path) -> None:
-    organ = "fractalpus.cul.visual_pr_gate"
+    organ = "fractalpus.ghost_hands.visual_pr_gate"
     valid_svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="50" height="50"/></svg>'
     ok, findings = visual_pr_gate.check_svg_structural_invariants(valid_svg)
     assert ok is True
@@ -755,7 +755,7 @@ def test_lane_c_visual_pr_gate_wiring(ops_dir: Path, tmp_path: Path) -> None:
 
 
 def test_lane_c_visual_qa_runner_wiring(ops_dir: Path, tmp_path: Path) -> None:
-    organ = "fractalpus.cul.visual_qa_runner"
+    organ = "fractalpus.ghost_hands.visual_qa_runner"
     cap_root = tmp_path / "qa_captures"
     cap_root.mkdir(parents=True, exist_ok=True)
     cap_file = cap_root / "wn1_02_qa_target.jpg"
@@ -803,7 +803,7 @@ def test_lane_c_visual_qa_runner_wiring(ops_dir: Path, tmp_path: Path) -> None:
 
 
 def test_lane_c_trace_validator_wiring(ops_dir: Path, tmp_path: Path) -> None:
-    organ = "fractalpus.cul.trace_validator"
+    organ = "fractalpus.ghost_hands.trace_validator"
     ndjson = trace_validator.serialize_trace_v1([])
     assert ndjson == ""
     _assert_paired_effective(
@@ -826,7 +826,7 @@ def test_lane_c_trace_validator_wiring(ops_dir: Path, tmp_path: Path) -> None:
 
 
 def test_lane_c_som_zoom_grounder_wiring(ops_dir: Path, tmp_path: Path) -> None:
-    organ = "fractalpus.cul.som_zoom_grounder"
+    organ = "fractalpus.ghost_hands.som_zoom_grounder"
     crop = som_zoom_grounder.compute_zoom_crop_bbox((100, 100, 80, 40), (1280, 720))
     assert crop[2] > 0 and crop[3] > 0
     _assert_paired_effective(
@@ -848,7 +848,7 @@ def test_lane_c_som_zoom_grounder_wiring(ops_dir: Path, tmp_path: Path) -> None:
 
 
 def test_lane_c_zero_axtree_gauntlet_wiring(ops_dir: Path, tmp_path: Path) -> None:
-    organ = "fractalpus.cul.zero_axtree_gauntlet"
+    organ = "fractalpus.ghost_hands.zero_axtree_gauntlet"
     art_dir = tmp_path / "gauntlet_artifacts"
     art_dir.mkdir(parents=True, exist_ok=True)
     resolved = zero_axtree_gauntlet.assert_private_artifacts_dir(art_dir)
@@ -938,11 +938,11 @@ def test_p1_sentinel_redaction_across_visual_qa_som_and_fixtures(
         with pytest.raises(visual_qa_runner.CaptureContainmentError):
             visual_qa_runner.validate_private_capture_path(_REPO_ROOT / canary_filename)
     vqa_events = _events_for(
-        vqa_ops, "fractalpus.cul.visual_qa_runner", "validate_private_capture_path"
+        vqa_ops, "fractalpus.ghost_hands.visual_qa_runner", "validate_private_capture_path"
     )
     _assert_invoked_only(
         vqa_events,
-        organ_id="fractalpus.cul.visual_qa_runner",
+        organ_id="fractalpus.ghost_hands.visual_qa_runner",
         action="validate_private_capture_path",
     )
     assert canary_filename not in json.dumps(vqa_events)
@@ -971,11 +971,11 @@ def test_p1_sentinel_redaction_across_visual_qa_som_and_fixtures(
         with pytest.raises(ValueError):
             dogfood_fixtures.assert_safe_non_msix(bad_exe)
     msix_events = _events_for(
-        msix_ops, "fractalpus.cul.dogfood_fixtures", "assert_safe_non_msix"
+        msix_ops, "fractalpus.ghost_hands.dogfood_fixtures", "assert_safe_non_msix"
     )
     _assert_invoked_only(
         msix_events,
-        organ_id="fractalpus.cul.dogfood_fixtures",
+        organ_id="fractalpus.ghost_hands.dogfood_fixtures",
         action="assert_safe_non_msix",
     )
     assert secret_exe_marker not in json.dumps(msix_events)
@@ -997,11 +997,11 @@ def test_p1_sentinel_redaction_across_visual_qa_som_and_fixtures(
         with pytest.raises(ValueError):
             dogfood_fixtures.launch_fixture_command("canary_unsafe_fixture")
     launch_events = _events_for(
-        launch_ops, "fractalpus.cul.dogfood_fixtures", "launch_fixture_command"
+        launch_ops, "fractalpus.ghost_hands.dogfood_fixtures", "launch_fixture_command"
     )
     _assert_invoked_only(
         launch_events,
-        organ_id="fractalpus.cul.dogfood_fixtures",
+        organ_id="fractalpus.ghost_hands.dogfood_fixtures",
         action="launch_fixture_command",
     )
     assert secret_launch_marker not in json.dumps(launch_events)
@@ -1016,11 +1016,11 @@ def test_p1_visual_qa_surrogate_path_raises_containment_error(tmp_path: Path) ->
         with pytest.raises(visual_qa_runner.CaptureContainmentError):
             visual_qa_runner.validate_private_capture_path(surrogate_path)
     events = _events_for(
-        surr_ops, "fractalpus.cul.visual_qa_runner", "validate_private_capture_path"
+        surr_ops, "fractalpus.ghost_hands.visual_qa_runner", "validate_private_capture_path"
     )
     _assert_invoked_only(
         events,
-        organ_id="fractalpus.cul.visual_qa_runner",
+        organ_id="fractalpus.ghost_hands.visual_qa_runner",
         action="validate_private_capture_path",
     )
 
@@ -1037,14 +1037,14 @@ def test_p1_fixture_contract_deep_copy_isolation(ops_dir: Path) -> None:
     argv = dogfood_fixtures.launch_fixture_command("zero_uia_canvas")
     assert "--corrupted-arg" not in argv
     _assert_paired_effective(
-        _events_for(ops_dir, "fractalpus.cul.dogfood_fixtures", "launch_fixture_command"),
-        organ_id="fractalpus.cul.dogfood_fixtures",
+        _events_for(ops_dir, "fractalpus.ghost_hands.dogfood_fixtures", "launch_fixture_command"),
+        organ_id="fractalpus.ghost_hands.dogfood_fixtures",
         action="launch_fixture_command",
     )
 
 
 def test_p1_pool_scheduler_release_lease_double_and_stale_fencing(tmp_path: Path) -> None:
-    organ = "fractalpus.cul.pool_scheduler"
+    organ = "fractalpus.ghost_hands.pool_scheduler"
     sched = pool_scheduler.PoolScheduler(tmp_path / "pool_fencing.sqlite")
     try:
         # 1st release -> paired invoked + effective
@@ -1101,7 +1101,7 @@ def test_p1_pool_scheduler_release_lease_double_and_stale_fencing(tmp_path: Path
 def test_p1_real_browser_bridge_close_swarm_tabs_failed_retention_and_credit(
     tmp_path: Path,
 ) -> None:
-    organ = "fractalpus.cul.real_browser_bridge"
+    organ = "fractalpus.ghost_hands.real_browser_bridge"
 
     class _FakeCloseTransport:
         def __init__(self) -> None:
@@ -1196,7 +1196,7 @@ def test_p1_real_browser_bridge_close_swarm_tabs_failed_retention_and_credit(
 def test_p1_trace_validator_nonempty_roundtrip_and_corrupted_transition(
     ops_dir: Path, tmp_path: Path
 ) -> None:
-    organ = "fractalpus.cul.trace_validator"
+    organ = "fractalpus.ghost_hands.trace_validator"
     base_event: dict[str, Any] = {
         "v": trace_validator.SCHEMA_VERSION,
         "run": "wn1_02_run",
@@ -1254,7 +1254,7 @@ def test_p1_trace_validator_nonempty_roundtrip_and_corrupted_transition(
 def test_p1_zero_axtree_gauntlet_execution_mode_and_credit(
     ops_dir: Path, tmp_path: Path
 ) -> None:
-    organ = "fractalpus.cul.zero_axtree_gauntlet"
+    organ = "fractalpus.ghost_hands.zero_axtree_gauntlet"
     art_dir = tmp_path / "gauntlet_exec_mode_artifacts"
     art_dir.mkdir(parents=True, exist_ok=True)
     gauntlet = zero_axtree_gauntlet.ZeroAxTreeGauntlet(

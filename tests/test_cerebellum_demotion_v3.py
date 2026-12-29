@@ -33,28 +33,28 @@ from fractalpus.budget.ledger import (
     HOSTED_JEV_MODEL_ID,
     estimate_hosted_jev_cost_usd,
 )
-from fractalpus.cul.cerebellum_daemon import (
+from fractalpus.ghost_hands.cerebellum_daemon import (
     CerebellumDistillerDaemon,
     LiveTrajectoryRecorder,
     PlaybookStore,
     SelfHealingReplayRunner,
 )
-from fractalpus.cul.element_store import ElementStore
-from fractalpus.cul.errors import (
+from fractalpus.ghost_hands.element_store import ElementStore
+from fractalpus.ghost_hands.errors import (
     AuthGateError,
     BlockedOriginError,
     KillSwitchError,
     PermissionDeniedError,
     RetryableUIError,
 )
-from fractalpus.cul.grounding_cascade import EXECUTION_KIND_LOCAL
-from fractalpus.cul.modality_router import (
+from fractalpus.ghost_hands.grounding_cascade import EXECUTION_KIND_LOCAL
+from fractalpus.ghost_hands.modality_router import (
     CulModalityRouter,
     CulTier,
 )
-from fractalpus.cul.native_bridge import NativeBridge
-from fractalpus.cul.pool_scheduler import PoolScheduler
-from fractalpus.cul.tier_policy import TierPolicy
+from fractalpus.ghost_hands.native_bridge import NativeBridge
+from fractalpus.ghost_hands.pool_scheduler import PoolScheduler
+from fractalpus.ghost_hands.tier_policy import TierPolicy
 from fractalpus.smartscripts._primitives import SkillCondition
 from fractalpus.smartscripts.cerebellum_compiler import (
     DEFAULT_DEMOTION_RULES,
@@ -216,7 +216,7 @@ def _make_router_deps(
 ) -> tuple[ElementStore, NativeBridge, PoolScheduler, TierPolicy | None]:
     store = ElementStore(tmp_path / "elements.db")
     bridge = NativeBridge(allowed_origins=allowed_origins)
-    ks_path = kill_switch_path or (tmp_path / ".ops" / "cul_kill_switch")
+    ks_path = kill_switch_path or (tmp_path / ".ops" / "ghost_hands_kill_switch")
     policy = (
         TierPolicy(
             repo_root=tmp_path,
@@ -713,7 +713,7 @@ def test_modality_router_execution_kind_per_tier_and_hosted_vision(tmp_path: Pat
 
 
 def test_modality_router_guards_block_demotion_short_circuit(tmp_path: Path) -> None:
-    ks_path = tmp_path / ".ops" / "cul_kill_switch"
+    ks_path = tmp_path / ".ops" / "ghost_hands_kill_switch"
     store, bridge, scheduler, policy = _make_router_deps(tmp_path, kill_switch_path=ks_path)
     invoked = {"demotion": 0, "runner": 0}
 

@@ -19,7 +19,7 @@ from fractalpus.budget.ledger import (
     estimate_hosted_jev_cost_usd,
 )
 from fractalpus.commands import CommandSpec
-from fractalpus.cul.grounding_cascade import (
+from fractalpus.ghost_hands.grounding_cascade import (
     TIER_0_AXTREE,
     TIER_1_VISUAL_LOCAL,
     TIER_2_HOSTED_JEV,
@@ -30,7 +30,7 @@ from fractalpus.cul.grounding_cascade import (
     resolve_tier0_axtree,
     resolve_tier1_visual_local,
 )
-from fractalpus.cul.jev_vision_pyramid import compute_iou, encode_png_rgb
+from fractalpus.ghost_hands.jev_vision_pyramid import compute_iou, encode_png_rgb
 
 _PACKAGED_SCHEMA_VERSION = "fractalpus.screenspot_bench.v1"
 _PACKAGED_RUNNER_ORIGIN = "packaged_minimal_fallback"

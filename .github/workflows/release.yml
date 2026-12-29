@@ -21,8 +21,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-cul-windows:
-    name: Build Windows Ghost Hands Binaries (cul_cli & culd)
+  build-ghost-hands-windows:
+    name: Build Windows Ghost Hands Binaries (ghost-hands-cli & ghost-handsd)
     runs-on: windows-latest
     timeout-minutes: 25
     permissions:
@@ -40,8 +40,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Reuse verified Windows Ghost Hands binaries if CUL is unchanged
-        id: cul_reuse
+      - name: Reuse verified Windows Ghost Hands binaries if Ghost Hands crate is unchanged
+        id: ghost_hands_reuse
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -55,9 +55,9 @@ jobs:
           import tempfile
           import zipfile
 
-          cli = "cul_cli-windows-x86_64.exe"
-          daemon = "culd-windows-x86_64.exe"
-          archive = "fractalpus-cul-windows-x86_64.zip"
+          cli = "ghost-hands-cli-windows-x86_64.exe"
+          daemon = "ghost-handsd-windows-x86_64.exe"
+          archive = "fractalpus-ghost-hands-windows-x86_64.zip"
           assets = (cli, daemon, archive)
 
           def reuse():
@@ -67,9 +67,9 @@ jobs:
                   text=True,
               ).strip()
               if subprocess.check_output([
-                  "git", "diff", "--name-only", f"refs/tags/{previous}..HEAD", "--", "crates/fractalpus-cul/",
+                  "git", "diff", "--name-only", f"refs/tags/{previous}..HEAD", "--", "crates/fractalpus-ghost-hands/",
               ]):
-                  print("CUL changed; building from source")
+                  print("Ghost Hands crate changed; building from source")
                   return False
 
               # Keep partial downloads and the previous manifest out of dist-win/*.
@@ -91,9 +91,9 @@ jobs:
                           raise ValueError(f"SHA-256 mismatch for {name}")
 
                   with zipfile.ZipFile(root / archive) as zf:
-                      if sorted(zf.namelist()) != ["cul_cli.exe", "culd.exe"]:
-                          raise ValueError("Unexpected CUL archive entries")
-                      for member, name in (("cul_cli.exe", cli), ("culd.exe", daemon)):
+                      if sorted(zf.namelist()) != ["ghost-hands-cli.exe", "ghost-handsd.exe"]:
+                          raise ValueError("Unexpected Ghost Hands archive entries")
+                      for member, name in (("ghost-hands-cli.exe", cli), ("ghost-handsd.exe", daemon)):
                           if zf.read(member) != (root / name).read_bytes():
                               raise ValueError(f"Archive mismatch for {name}")
 
@@ -103,47 +103,47 @@ jobs:
                       env={k: v for k, v in os.environ.items() if k != "GH_TOKEN"},
                   )
                   if not isinstance(json.loads(smoke.stdout), dict):
-                      raise ValueError("Expected JSON object from cul_cli status --json")
+                      raise ValueError("Expected JSON object from ghost-hands-cli status --json")
 
                   stage = root / "verified"
                   stage.mkdir()
                   for name in assets:
                       (root / name).rename(stage / name)
                   stage.rename("dist-win")
-              print(f"Verified and reused Windows CUL artifacts from {previous}")
+              print(f"Verified and reused Windows Ghost Hands artifacts from {previous}")
               return True
 
           try:
               reused = reuse()
           except Exception as exc:
-              print(f"CUL reuse unavailable; building from source ({exc})")
+              print(f"Ghost Hands reuse unavailable; building from source ({exc})")
               reused = False
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               output.write(f"reused={str(reused).lower()}\n")
           PY
 
       - name: Set up Rust toolchain
-        if: steps.cul_reuse.outputs.reused != 'true'
+        if: steps.ghost_hands_reuse.outputs.reused != 'true'
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo registry and target
-        if: steps.cul_reuse.outputs.reused != 'true'
+        if: steps.ghost_hands_reuse.outputs.reused != 'true'
         uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            crates/fractalpus-cul/target
-          key: ${{ runner.os }}-cargo-cul-${{ hashFiles('crates/fractalpus-cul/Cargo.lock', 'crates/fractalpus-cul/Cargo.toml') }}
+            crates/fractalpus-ghost-hands/target
+          key: ${{ runner.os }}-cargo-ghost-hands-${{ hashFiles('crates/fractalpus-ghost-hands/Cargo.lock', 'crates/fractalpus-ghost-hands/Cargo.toml') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-cul-
+            ${{ runner.os }}-cargo-ghost-hands-
 
       - name: Build Windows Ghost Hands release binaries
-        if: steps.cul_reuse.outputs.reused != 'true'
-        run: cargo build --manifest-path crates/fractalpus-cul/Cargo.toml --release --features windows_live --bins
+        if: steps.ghost_hands_reuse.outputs.reused != 'true'
+        run: cargo build --manifest-path crates/fractalpus-ghost-hands/Cargo.toml --release --features windows_live --bins
 
       - name: Verify & package Windows Ghost Hands binaries
-        if: steps.cul_reuse.outputs.reused != 'true'
+        if: steps.ghost_hands_reuse.outputs.reused != 'true'
         shell: bash
         run: |
           python -B - <<'PY'
@@ -155,35 +155,35 @@ jobs:
 
           _ZIP_DATE_TIME = (2020, 1, 1, 0, 0, 0)
 
-          release_dir = pathlib.Path("crates/fractalpus-cul/target/release")
-          cul_cli = release_dir / "cul_cli.exe"
-          culd = release_dir / "culd.exe"
-          assert cul_cli.is_file(), f"Missing built binary: {cul_cli}"
-          assert culd.is_file(), f"Missing built binary: {culd}"
+          release_dir = pathlib.Path("crates/fractalpus-ghost-hands/target/release")
+          ghost_hands_cli = release_dir / "ghost-hands-cli.exe"
+          ghost_handsd = release_dir / "ghost-handsd.exe"
+          assert ghost_hands_cli.is_file(), f"Missing built binary: {ghost_hands_cli}"
+          assert ghost_handsd.is_file(), f"Missing built binary: {ghost_handsd}"
 
           smoke = subprocess.run(
-              [str(cul_cli.resolve()), "status", "--json"],
+              [str(ghost_hands_cli.resolve()), "status", "--json"],
               capture_output=True,
               text=True,
               check=False,
           )
           assert smoke.returncode == 0, (
-              f"cul_cli.exe status --json exited {smoke.returncode}: "
+              f"ghost-hands-cli.exe status --json exited {smoke.returncode}: "
               f"stdout={smoke.stdout!r}, stderr={smoke.stderr!r}"
           )
           payload = json.loads(smoke.stdout)
           assert isinstance(payload, dict), (
-              f"Expected JSON object from cul_cli.exe status --json, got {type(payload).__name__}"
+              f"Expected JSON object from ghost-hands-cli.exe status --json, got {type(payload).__name__}"
           )
 
           dist_win = pathlib.Path("dist-win")
           dist_win.mkdir(parents=True, exist_ok=True)
-          shutil.copy2(cul_cli, dist_win / "cul_cli-windows-x86_64.exe")
-          shutil.copy2(culd, dist_win / "culd-windows-x86_64.exe")
+          shutil.copy2(ghost_hands_cli, dist_win / "ghost-hands-cli-windows-x86_64.exe")
+          shutil.copy2(ghost_handsd, dist_win / "ghost-handsd-windows-x86_64.exe")
 
-          zip_path = dist_win / "fractalpus-cul-windows-x86_64.zip"
+          zip_path = dist_win / "fractalpus-ghost-hands-windows-x86_64.zip"
           with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-              for arcname, src in (("cul_cli.exe", cul_cli), ("culd.exe", culd)):
+              for arcname, src in (("ghost-hands-cli.exe", ghost_hands_cli), ("ghost-handsd.exe", ghost_handsd)):
                   zinfo = zipfile.ZipInfo(filename=arcname, date_time=_ZIP_DATE_TIME)
                   zinfo.compress_type = zipfile.ZIP_DEFLATED
                   zinfo.external_attr = 0o100755 << 16
@@ -191,7 +191,7 @@ jobs:
 
           with zipfile.ZipFile(zip_path, "r") as zf:
               names = sorted(zf.namelist())
-              assert names == ["cul_cli.exe", "culd.exe"], (
+              assert names == ["ghost-hands-cli.exe", "ghost-handsd.exe"], (
                   f"Unexpected entries in {zip_path.name}: {names}"
               )
 
@@ -201,7 +201,7 @@ jobs:
       - name: Upload Windows Ghost Hands binaries
         uses: actions/upload-artifact@v4
         with:
-          name: cul-windows-x86_64
+          name: ghost-hands-windows-x86_64
           path: dist-win/*
           if-no-files-found: error
 
@@ -654,7 +654,7 @@ jobs:
 
   release:
     name: Build, Verify & Publish Release
-    needs: [build-cul-windows, build-native-blood]
+    needs: [build-ghost-hands-windows, build-native-blood]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -801,7 +801,7 @@ jobs:
               "skills/astra-sniper/SKILL.md",
               "skills/borax-party/SKILL.md",
               "skills/chief-of-staff/SKILL.md",
-              "skills/cul/SKILL.md",
+              "skills/ghost-hands/SKILL.md",
               "skills/exorcise/SKILL.md",
               "skills/gh-board/SKILL.md",
               "skills/init-org/SKILL.md",
@@ -827,7 +827,7 @@ jobs:
               "docs/AGENT-SETUP.md",
               "docs/CAPABILITIES-AND-ROADMAP.md",
               "docs/ARCHITECTURE.md",
-              "docs/GHOST-HANDS-CUL.md",
+              "docs/GHOST-HANDS.md",
           )
 
           # Wheel inspection
@@ -1050,7 +1050,7 @@ jobs:
       - name: Download prebuilt Windows Ghost Hands binaries
         uses: actions/download-artifact@v4
         with:
-          name: cul-windows-x86_64
+          name: ghost-hands-windows-x86_64
           path: dist
 
       - name: Download prebuilt unified native Blood CLI binaries
@@ -1080,9 +1080,9 @@ jobs:
 
           dist = pathlib.Path("dist")
           required_win_names = (
-              "fractalpus-cul-windows-x86_64.zip",
-              "cul_cli-windows-x86_64.exe",
-              "culd-windows-x86_64.exe",
+              "fractalpus-ghost-hands-windows-x86_64.zip",
+              "ghost-hands-cli-windows-x86_64.exe",
+              "ghost-handsd-windows-x86_64.exe",
           )
           win_artifacts = []
           for req_name in required_win_names:

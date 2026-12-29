@@ -44,9 +44,9 @@ Welcome to the **Fractalpus** documentation hub. Every document follows the **Ho
 
 | Document | What You'll Learn |
 | :--- | :--- |
-| [`GHOST-HANDS-CUL.md`](GHOST-HANDS-CUL.md) | Project Ghost Hands (`MAX CUL v4`): Multi-HDESK isolation, Procedural Cerebellum `<40ms` replay, Tier A/B safety envelope, optional hosted `jev-1.16.0` Vision API (`https://api.typesafe.ai`), and Honesty Ladder matrix. |
+| [`GHOST-HANDS.md`](GHOST-HANDS.md) | Project Ghost Hands (`Ghost Hands v4`): Multi-HDESK isolation, Procedural Cerebellum `<40ms` replay, Tier A/B safety envelope, optional hosted `jev-1.16.0` Vision API (`https://api.typesafe.ai`), and Honesty Ladder matrix. |
 | [`OSS-SECURITY-SHIELD.md`](OSS-SECURITY-SHIELD.md) | Bucket A Security Shield, Hard Privacy Rail, `[UNTRUSTED_WEB_CONTENT]` fencing, and threat-model controls. |
-| [`cul/README.md`](cul/README.md) | CUL trace/predict schemas, replay fixtures, and deterministic offline verification lab. |
+| [`ghost-hands/README.md`](ghost-hands/README.md) | Ghost Hands trace/predict schemas, replay fixtures, and deterministic offline verification lab. |
 | [`guide/JEV-SETUP.md`](guide/JEV-SETUP.md) | Optional hosted `jev-1.16.0` API setup (`https://api.typesafe.ai`) and deterministic offline parity. |
 
 ---

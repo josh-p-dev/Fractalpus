@@ -52,14 +52,14 @@ Active architecture specifications, ADRs, verification gates, and subsystem tech
 - [jev_visual_pyramid.md](jev_visual_pyramid.md) — Jev visual pyramid
 - [jev_watch.md](jev_watch.md) — JEV watch daemon
 
-## Ghost Hands / CUL (Computer Use Layer)
+## Ghost Hands
 
 - [THERE_IS_NO_SPOON_ARCHITECTURE.md](THERE_IS_NO_SPOON_ARCHITECTURE.md) — World state & action channel architecture
 - [cul_element_store_and_bridge.md](cul_element_store_and_bridge.md) — Element store, native bridge & tiered scheduler
 - [cul_compounding_visual_qa.md](cul_compounding_visual_qa.md) — Compounding visual QA engine
 - [CUL_COUNTERFACTUAL_GAUNTLET.md](CUL_COUNTERFACTUAL_GAUNTLET.md) — Counterfactual browser gauntlet
 - [CUL_LIVE_COUNTERFACTUAL_REGRESSION.md](CUL_LIVE_COUNTERFACTUAL_REGRESSION.md) — Live counterfactual regression suite
-- [cul_merge_radar_verifier.md](cul_merge_radar_verifier.md) — Merge radar CUL verifier
+- [cul_merge_radar_verifier.md](cul_merge_radar_verifier.md) — Merge radar Ghost Hands verifier
 - [browser_farm_plan.md](browser_farm_plan.md) — Browser farm plan
 
 ## Verification, Guards & Merge Train

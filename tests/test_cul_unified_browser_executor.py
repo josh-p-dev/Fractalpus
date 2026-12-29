@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from fractalpus.cul.browser_executor import (
+from fractalpus.ghost_hands.browser_executor import (
     AIMDBackoffController,
     BLOCKED_SSRF_MARKER,
     BloodBrowserTransport,
@@ -31,8 +31,8 @@ from fractalpus.cul.browser_executor import (
     parse_retry_after,
     validate_navigation_url,
 )
-from fractalpus.cul.errors import KillSwitchError
-from fractalpus.cul.tier_policy import (
+from fractalpus.ghost_hands.errors import KillSwitchError
+from fractalpus.ghost_hands.tier_policy import (
     ActionTier,
     PolicyDecision,
     SignedLoopbackGrant,
@@ -241,7 +241,7 @@ def test_kill_switch_fails_closed(tmp_path: Path) -> None:
     assert not is_kill_switch_engaged(ops_dir)
     check_kill_switch(ops_dir)
 
-    kill_file = ops_dir / "cul_kill_switch"
+    kill_file = ops_dir / "ghost_hands_kill_switch"
     kill_file.write_text("engaged", encoding="utf-8")
     assert is_kill_switch_engaged(ops_dir)
 
@@ -307,7 +307,7 @@ def test_dynamic_concurrency_governor_scales_above_one_tab() -> None:
 
 
 def test_public_import_compatibility_smoke() -> None:
-    from fractalpus.cul import (
+    from fractalpus.ghost_hands import (
         blood_browser_adapter,
         browser_farm_v2,
         cdp_channel,
@@ -328,8 +328,8 @@ def test_public_import_compatibility_smoke() -> None:
 
 
 def test_emit_cul_decision_effect_alias_and_export() -> None:
-    from fractalpus.cul import browser_executor
-    from fractalpus.cul.browser_executor import (
+    from fractalpus.ghost_hands import browser_executor
+    from fractalpus.ghost_hands.browser_executor import (
         _emit_cul_decision_effect,
         emit_cul_decision_effect,
     )
@@ -341,7 +341,7 @@ def test_emit_cul_decision_effect_alias_and_export() -> None:
 def test_emit_cul_decision_effect_effective_payload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from fractalpus.cul.browser_executor import _emit_cul_decision_effect
+    from fractalpus.ghost_hands.browser_executor import _emit_cul_decision_effect
     import fractalpus.octopus_ledger.emitter as ledger_emitter
 
     captured: list[tuple[str, dict[str, Any]]] = []
@@ -354,7 +354,7 @@ def test_emit_cul_decision_effect_effective_payload(
 
     ops_dir = tmp_path / ".ops"
     result = _emit_cul_decision_effect(
-        "fractalpus.cul.browser_executor",
+        "fractalpus.ghost_hands.browser_executor",
         action="test_action",
         consumer_id="test_consumer",
         activation_mechanism="direct",
@@ -370,7 +370,7 @@ def test_emit_cul_decision_effect_effective_payload(
     assert result == {"id": "rec-1"}
     assert len(captured) == 1
     organ_id, call = captured[0]
-    assert organ_id == "fractalpus.cul.browser_executor"
+    assert organ_id == "fractalpus.ghost_hands.browser_executor"
     assert call["phase"] == "cul:test_action"
     assert call["invoked"] is True
     assert call["effective"] is True
@@ -378,7 +378,7 @@ def test_emit_cul_decision_effect_effective_payload(
     contract = call["decision_contract"]
     effect = call["decision_effect"]
     assert contract["schema_version"] == "DecisionContractV1"
-    assert contract["producer_id"] == "fractalpus.cul.browser_executor"
+    assert contract["producer_id"] == "fractalpus.ghost_hands.browser_executor"
     assert contract["identified_consumer"] == "test_consumer"
     assert effect["schema_version"] == "DecisionEffectV1"
     assert effect["claimed_state"] == "EFFECTIVE"
@@ -391,7 +391,7 @@ def test_emit_cul_decision_effect_effective_payload(
 def test_emit_cul_decision_effect_invoked_and_crash_count(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from fractalpus.cul.browser_executor import emit_cul_decision_effect
+    from fractalpus.ghost_hands.browser_executor import emit_cul_decision_effect
     import fractalpus.octopus_ledger.emitter as ledger_emitter
 
     captured: list[tuple[str, dict[str, Any]]] = []
@@ -403,7 +403,7 @@ def test_emit_cul_decision_effect_invoked_and_crash_count(
     monkeypatch.setattr(ledger_emitter, "record_organ_activation", _fake_record)
 
     emit_cul_decision_effect(
-        "fractalpus.cul.browser_executor",
+        "fractalpus.ghost_hands.browser_executor",
         action="test_action",
         consumer_id="test_consumer",
         activation_mechanism="direct",
@@ -426,7 +426,7 @@ def test_emit_cul_decision_effect_invoked_and_crash_count(
 def test_emit_cul_decision_effect_fail_safe_on_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from fractalpus.cul.browser_executor import _emit_cul_decision_effect
+    from fractalpus.ghost_hands.browser_executor import _emit_cul_decision_effect
     import fractalpus.octopus_ledger.emitter as ledger_emitter
 
     def _boom(*args: Any, **kwargs: Any) -> Any:
@@ -435,7 +435,7 @@ def test_emit_cul_decision_effect_fail_safe_on_error(
     monkeypatch.setattr(ledger_emitter, "record_organ_activation", _boom)
 
     result = _emit_cul_decision_effect(
-        "fractalpus.cul.browser_executor",
+        "fractalpus.ghost_hands.browser_executor",
         action="test_action",
         consumer_id="test_consumer",
         activation_mechanism="direct",
@@ -452,7 +452,7 @@ def test_emit_cul_decision_effect_fail_safe_on_error(
 
 def test_finding1_cdp_live_transport_contract(monkeypatch: pytest.MonkeyPatch) -> None:
     import inspect
-    from fractalpus.cul import cdp_channel, real_browser_bridge
+    from fractalpus.ghost_hands import cdp_channel, real_browser_bridge
 
     assert CDPLiveTransport().mode == "auto"
     assert CDPLiveTransport(mode="auto_dual").mode == "auto"
@@ -534,7 +534,7 @@ def test_finding1_cdp_live_transport_contract(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_finding2_action_safety_transports(monkeypatch: pytest.MonkeyPatch) -> None:
-    from fractalpus.cul import cdp_channel, real_browser_bridge
+    from fractalpus.ghost_hands import cdp_channel, real_browser_bridge
 
     with _LoopbackTestServer() as server:
         t = LoopbackHttpTransport(loopback_grant=SignedLoopbackGrant.mint("127.0.0.1", _server_port(server)))
@@ -713,7 +713,7 @@ def test_finding3_policy_and_authority_enforced_before_dispatch(tmp_path: Path) 
 
 
 def test_finding4_blood_browser_fetch_result_contract(tmp_path: Path) -> None:
-    from fractalpus.cul.blood_browser_adapter import BloodBrowserFetchResult
+    from fractalpus.ghost_hands.blood_browser_adapter import BloodBrowserFetchResult
 
     ok_result = BloodBrowserFetchResult(
         url="https://example.com/bb",
@@ -777,7 +777,7 @@ def test_finding4_blood_browser_fetch_result_contract(tmp_path: Path) -> None:
 def test_finding5_dynamic_concurrency_governor_ram_available_bytes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import fractalpus.cul.browser_executor as be_mod
+    import fractalpus.ghost_hands.browser_executor as be_mod
 
     gov = DynamicConcurrencyGovernor(per_tab_ram_mb=32.0)
 
@@ -898,7 +898,7 @@ def test_finding8_execute_tasks_isolates_exceptions_and_propagates_kill_switch(t
 
 
 def test_finding9_web_swarm_measure_serial_runs_serial_batch() -> None:
-    from fractalpus.cul.web_swarm import TabTaskSpec, WebSwarmOrchestrator
+    from fractalpus.ghost_hands.web_swarm import TabTaskSpec, WebSwarmOrchestrator
 
     class _CountingTransport:
         def __init__(self) -> None:

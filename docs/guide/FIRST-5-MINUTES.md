@@ -74,6 +74,6 @@ See [PODCAST-STUDIO.md](PODCAST-STUDIO.md) for natural-language prompts and TTS 
 Once the basics feel natural, unlock the rest of the toolkit whenever you need it:
 
 - **`/setup-keys`** — Securely configure optional API keys (OpenRouter, Jev, Gemini/OpenAI/ElevenLabs TTS) without ever echoing secrets to your terminal or git.
-- **`/cul`** — Ghost Hands desktop & parallel browser automation (pauses automatically for logins, MFA, CAPTCHAs, and payments; captures stay strictly local).
+- **`/ghost_hands`** — Ghost Hands desktop & parallel browser automation (pauses automatically for logins, MFA, CAPTCHAs, and payments; captures stay strictly local).
 - **`/exorcise`** — Brownfield repository cleanup that separates real safety invariants from outdated cruft and archives before pruning.
 - **`/smartscripts`** — Compile repeated multi-step workflows into fast, reusable declarative packs.

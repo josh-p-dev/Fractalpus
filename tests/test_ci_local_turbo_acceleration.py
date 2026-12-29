@@ -237,7 +237,7 @@ def test_packaging_hygiene_not_unconditional_for_unrelated_module(
         encoding="utf-8",
     )
     (tmp_path / "tests" / "test_tier_policy.py").write_text(
-        "from fractalpus.cul.tier_policy import tier\n\ndef test_tier():\n    assert tier() == 'A'\n",
+        "from fractalpus.ghost_hands.tier_policy import tier\n\ndef test_tier():\n    assert tier() == 'A'\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(

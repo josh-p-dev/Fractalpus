@@ -1,6 +1,6 @@
 # Fractalpus (`5.6.1`)
 
-> **Multi-level agent organization OS** (*Octopus fractalis agenticus*). **Pragmatic 3-Substrate** stack: pure Python 3.10+ stdlib control plane (`schema_version: "1.0"`) + dual-mode native Blood (`fractalpus-native/`, SHA-256 3-OS binaries with fail-closed Python fallback) + Rust CUL (`crates/fractalpus-cul/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`). Strict 4-tier `L0 -> L1 -> L2 -> Mode A L3 -> Native /swarm` topology, `5x16` DRY PCP context recovery, 3-Layer Anti-Brick Shield, Living MCP Server, GitHub Epics/Sub-Issues memory, lossless shift handoffs, and living RSI telemetry. **Codex/Astra and Jev are strictly optional/opt-in and never block users without Codex installed.**
+> **Multi-level agent organization OS** (*Octopus fractalis agenticus*). **Pragmatic 3-Substrate** stack: pure Python 3.10+ stdlib control plane (`schema_version: "1.0"`) + dual-mode native Blood (`fractalpus-native/`, SHA-256 3-OS binaries with fail-closed Python fallback) + Rust Ghost Hands (`crates/fractalpus-ghost-hands/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`). Strict 4-tier `L0 -> L1 -> L2 -> Mode A L3 -> Native /swarm` topology, `5x16` DRY PCP context recovery, 3-Layer Anti-Brick Shield, Living MCP Server, GitHub Epics/Sub-Issues memory, lossless shift handoffs, and living RSI telemetry. **Codex/Astra and Jev are strictly optional/opt-in and never block users without Codex installed.**
 > **Start here:** Run `/fractalpus <goal>` in any normal Antigravity chat to bootstrap a dedicated `[L0]` project lead, or read [`docs/AGENT-ONBOARDING-INTERVIEW.md`](docs/guide/AGENT-ONBOARDING-INTERVIEW.md) | [`docs/README.md`](docs/README.md) | [`README.md`](README.md) | [`CHANGELOG.md`](CHANGELOG.md) | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md)
 
 ## Quickstart & Release Wheel
@@ -35,7 +35,7 @@ fractalpus upgrade --all-repos
 - **Dual-Mode Native Blood Core & 3-Layer Anti-Brick Shield:** `fractalpus-native/` (Blood crates with typed `needs`/`fails` effects; live crate count synced below) separates runtime SHA-256 binary dispatch (`scripts/dual_mode_dispatch.py` with fail-closed Python fallback) from cutover Pareto verdict gating (`fractalpus/native_cutover/dispatcher.py` + `oracle_gate.py` `NativeParetoOracle`). Hooks are protected by pure-stdlib Bucket-A rules, `python -I -S -B` isolation canaries (`fractalpus/hook_isolation_canary.py`), and atomic A/B rollback + watchdog (`fractalpus/autopilot/daemon_supervisor.py`).
 - **Shift Budgets & `gear_state`:** Shift limits are `150/175` turns and `900/1050` steps across live `fractalpus.config.json`, `pcp_rotation_compactions: 1`. `gear_state` defaults to `auto_transmission: true`, `default: "cruise"`, `min_gear: "eco"`, `max_gear: "overdrive"`, `fanout_cap: null` across all 4 gears.
 
-## 145 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
+## 144 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
 
 Unified Living CLI: `fractalpus --help` groups commands into 15 domain verbs (pass `--all` for legacy top-level command compatibility). Aliases: `fractalpus init-org` -> `fractalpus init`, `fractalpus worktrees` -> `fractalpus worktree`, `fractalpus stack-profile` -> `fractalpus init stack-profile`. `fractalpus/cli.py` also exposes `evolve` and `elegance`.
 
@@ -89,8 +89,10 @@ Unified Living CLI: `fractalpus --help` groups commands into 15 domain verbs (pa
 - `fractalpus capsule` | `fractalpus tablets` — proof-carrying capsules and `FederatedRegistry` tablets.
 - `fractalpus discover` — capability discovery and cross-harness bridge export/drift check.
 - `fractalpus jev` (`receipts|calibrate`) | `fractalpus watch` — Jeverage hosted `jev-1.16.0` API (`https://api.typesafe.ai`, optional with deterministic offline parity) receipts, calibration, and standing watches.
-- `fractalpus cul` — fail-closed Computer Use Layer (`status`, `topology`, `web-rag`, `scout`, `multitab`, `probe`, `defect`, `visual-gate`, `cdp`, `modality`, `validate-trace`, `find`, `replay`, `auth`, `kill-switch`).
-- `fractalpus hands` — Ghost Hands universal OS Desktop Apps/GUIs (Isolated HDESKs, Virtual Desktops 2..N, Co-Pilot — FIRST/EQUAL) + Parallel Real Browsers; Tier-A auto / Tier-B human-gated (`status`, `desktop`, `act`, `windows`, `capture`, `browse`, `attach`, `policy`).
+- `fractalpus hands` — fail-closed Ghost Hands desktop & browser automation (`status`, `topology`, `web-rag`, `scout`, `multitab`, `probe`, `defect`, `visual-gate`, `cdp`, `modality`, `validate-trace`, `find`, `replay`, `auth`, `kill-switch`).
+- `fractalpus ghost-hands` — alias for `fractalpus hands` (Ghost Hands universal OS Desktop Apps/GUIs across Isolated HDESKs, Virtual Desktops 2..N, Co-Pilot — FIRST/EQUAL — + Parallel Real Browsers; Tier-A auto / Tier-B human-gated).
+- `fractalpus catalog` — browse and inspect bundled skills, SmartScripts, and capabilities.
+- `fractalpus skill-config` — inspect or update per-skill configuration (`get`, `parse-nl`, `set`, e.g., `ghost-hands`).
 - `fractalpus topology` | `fractalpus route` (`recommend|ledger|budget`) | `fractalpus race` | `fractalpus specialization` (`select|propose|eval|scorecard`) — adaptive routing, races, and scorecards.
 - `fractalpus architect` — Polyglot Amdahl Contention Radar + Strangler-Fig Cellular Splitter.
 - `fractalpus epistemic` — Rev-51 executable epistemic organs (`tablets`, `null-work`, `radar`, `reopen`, `p3`, `crucible`, `tournament`, `extinction`).
@@ -186,7 +188,7 @@ Unified Living CLI: `fractalpus --help` groups commands into 15 domain verbs (pa
 
 ## 29 Bundled Skills (`skills/*/SKILL.md`)
 
-`astra-sniper`, `auto-composer`, `blood`, `bloodshot`, `borax-party`, `chief-of-staff`, `compose-now`, `cul`, `exorcise`, `gh-board`, `gh-portal`, `humanizer`, `hunt-smartscripts`, `init-org`, `jev`, `l0`, `l1`, `l2`, `l3`, `ops-delegate` (`/ops-delegate`), `pcp`, `peer-reviewer`, `podcast`, `recover-intent`, `research-plan`, `rsi-loop`, `setup-keys`, `shatter`, `shift-handoff`, `upgrade`.
+`astra-sniper`, `auto-composer`, `blood`, `bloodshot`, `borax-party`, `chief-of-staff`, `compose-now`, `exorcise`, `gh-board`, `gh-portal`, `ghost-hands`, `humanizer`, `hunt-smartscripts`, `init-org`, `jev`, `l0`, `l1`, `l2`, `l3`, `ops-delegate` (`/ops-delegate`), `pcp`, `peer-reviewer`, `podcast`, `recover-intent`, `research-plan`, `rsi-loop`, `setup-keys`, `shatter`, `shift-handoff`, `upgrade`.
 
 ## 5x16 DRY PCP Matrix (`scripts/pcp_engine.py`)
 
@@ -198,7 +200,7 @@ Evolved from v2.8.0's 5x8 (40-pair) PCP matrix to 5x16 (80-pair) with `mutation_
 <!-- FRACTALPUS:AUTOGEN:START -->
 ## Live `v5.6.1` Capabilities & Parity Snapshot
 
-- **Parity & Sync:** `v5.6.1` · `145` top-level CLI commands · `5` PCP levels × `16` core PCP roles · `29` bundled skills · `76` scripts · `18` native Blood crates (`fractalpus-native/`) · `10` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
+- **Parity & Sync:** `v5.6.1` · `144` top-level CLI commands · `5` PCP levels × `16` core PCP roles · `29` bundled skills · `77` scripts · `18` native Blood crates (`fractalpus-native/`) · `10` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
 - **Model Tier Defaults (`fractalpus.config.json`):** L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` (`gear_default=cruise`).
 - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus `topology.sniper_max_files: 20`.
 - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
@@ -221,11 +223,11 @@ Deterministic 6-layer precedence (lowest to highest):
 6. `FRACTALPUS_*` env vars (`ANTIGRAVITY_PROJECT_ID`)
 
 - **Auto-detect & Assets:** `init --auto` populates `github.repo` via `origin` auto-detect. `assets/logo.svg` is bundled as `share/fractalpus/assets/logo.svg`.
-- **Live Scripts (`76` `scripts/*.py` modules):** Highlights include `rsi_metrics.py`, `pcp_engine.py`, `check_public_hygiene.py`, `check_release_parity.py`, `anti_theater_guard.py`, `borax_stub_audit.py`, `config_loader.py`, `fractalpus_cli.py`, `org_bus.py`, `org_bus_supervisor.py`, `org_vitals.py`, `gh_board.py`, `ci_router.py`, `merge_train.py`, `behavioral_crosscheck.py`, `repo_profiler.py`, `migrations.py`, `peer_reviewer.py`, `gear_shifting.py`, `jev_adapter.py`, `jev_gates.py`, `jev_tile_search.py`, `jev_watch.py`, `graveyard_graph.py`, `routing_bandit.py`, `rsi_propose.py`, `live_activation_verify.py`, `clean_room_acceptance.py`, and `invoke_astra_portable.py`.
+- **Live Scripts (`77` `scripts/*.py` modules):** Highlights include `rsi_metrics.py`, `pcp_engine.py`, `check_public_hygiene.py`, `check_release_parity.py`, `anti_theater_guard.py`, `borax_stub_audit.py`, `config_loader.py`, `fractalpus_cli.py`, `org_bus.py`, `org_bus_supervisor.py`, `org_vitals.py`, `gh_board.py`, `ci_router.py`, `merge_train.py`, `behavioral_crosscheck.py`, `repo_profiler.py`, `migrations.py`, `peer_reviewer.py`, `gear_shifting.py`, `jev_adapter.py`, `jev_gates.py`, `jev_tile_search.py`, `jev_watch.py`, `graveyard_graph.py`, `routing_bandit.py`, `rsi_propose.py`, `live_activation_verify.py`, `clean_room_acceptance.py`, and `invoke_astra_portable.py`.
 
 ## Docs Index
 
 - **Onboarding & Ops:** [`README.md`](README.md), [`docs/README.md`](docs/README.md), [`CHANGELOG.md`](CHANGELOG.md), [`LICENSE`](LICENSE), [`docs/AGENT-ONBOARDING-INTERVIEW.md`](docs/guide/AGENT-ONBOARDING-INTERVIEW.md), [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md), [`docs/UPGRADING.md`](docs/reference/UPGRADING.md), [`docs/UPGRADE-AND-MIGRATION.md`](docs/reference/UPGRADE-AND-MIGRATION.md)
 - **Architecture & Philosophy:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/ORIGIN_AND_PHILOSOPHY.md`](docs/reference/ORIGIN_AND_PHILOSOPHY.md), [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md), [`docs/FRONTIER-RESEARCH.md`](docs/reference/FRONTIER-RESEARCH.md), [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md)
 - **Gearing, Reviewers & Co-Swarm:** [`docs/GEAR_SHIFTING.md`](docs/guide/GEAR_SHIFTING.md), [`docs/MODEL_GEARING_CONFIG.md`](docs/reference/MODEL_GEARING_CONFIG.md), [`docs/PEER-REVIEWERS.md`](docs/reference/PEER-REVIEWERS.md), [`docs/W23E_MULTI_HUMAN_COSWARM.md`](docs/archive/research/W23E_MULTI_HUMAN_COSWARM.md), [`docs/wave11_cli.md`](docs/archive/research/wave11_cli.md)
-- **Vitals, Jev & CUL:** [`docs/META_RSI_VITALS.md`](docs/reference/META_RSI_VITALS.md), [`docs/borax_anti_stub_enforcer.md`](docs/reference/borax_anti_stub_enforcer.md), [`docs/JEV-SETUP.md`](docs/guide/JEV-SETUP.md), [`docs/JEV_HOT_LOOP.md`](docs/reference/JEV_HOT_LOOP.md), [`docs/JEV_LIVE_INTEGRATION.md`](docs/reference/JEV_LIVE_INTEGRATION.md), [`docs/cul/README.md`](docs/cul/README.md)
+- **Vitals, Jev & Ghost Hands:** [`docs/META_RSI_VITALS.md`](docs/reference/META_RSI_VITALS.md), [`docs/borax_anti_stub_enforcer.md`](docs/reference/borax_anti_stub_enforcer.md), [`docs/JEV-SETUP.md`](docs/guide/JEV-SETUP.md), [`docs/JEV_HOT_LOOP.md`](docs/reference/JEV_HOT_LOOP.md), [`docs/JEV_LIVE_INTEGRATION.md`](docs/reference/JEV_LIVE_INTEGRATION.md), [`docs/ghost-hands/README.md`](docs/ghost-hands/README.md)

@@ -33,12 +33,12 @@ from fractalpus.budget.ledger import (
     HOSTED_JEV_MODEL_ID,
     estimate_hosted_jev_cost_usd,
 )
-from fractalpus.cul.grounding_cascade import (
+from fractalpus.ghost_hands.grounding_cascade import (
     EXECUTION_KIND_HOSTED_JEV,
     TIER_2_HOSTED_JEV,
     GroundingReceipt,
 )
-from fractalpus.cul.jev_vision_pyramid import encode_png_rgb
+from fractalpus.ghost_hands.jev_vision_pyramid import encode_png_rgb
 from fractalpus.smartscripts._primitives import SkillCondition
 from fractalpus.smartscripts.cerebellum_compiler import (
     TIER_LOCAL_CODE,

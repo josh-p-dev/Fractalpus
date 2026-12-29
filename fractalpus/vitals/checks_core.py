@@ -1,4 +1,4 @@
-"""Core vitals checks: config keys, Jev live receipts, showcase sync, backlog, guards, CUL, stubs."""
+"""Core vitals checks: config keys, Jev live receipts, showcase sync, backlog, guards, Ghost Hands, stubs."""
 
 from __future__ import annotations
 
@@ -584,9 +584,11 @@ def _check_cul_outcomes(
     ops_dir: Path,
     cul_cfg: Mapping[str, Any],
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
-    """Summarize CUL outcome JSONL telemetry without emitting false alarms."""
+    """Summarize Ghost Hands outcome JSONL telemetry without emitting false alarms."""
     enabled = bool(cul_cfg.get("enabled") is True)
-    outcomes_rel = str(cul_cfg.get("outcomes_log_path") or ".ops/cul_outcomes.jsonl").strip() or ".ops/cul_outcomes.jsonl"
+    outcomes_rel = str(cul_cfg.get("outcomes_log_path") or ".ops/ghost_hands_outcomes.jsonl").strip() or ".ops/ghost_hands_outcomes.jsonl"
+    if outcomes_rel == ".ops/ghost_hands_outcomes.jsonl" and not (root / outcomes_rel).is_file() and (root / ".ops/cul_outcomes.jsonl").is_file():
+        outcomes_rel = ".ops/cul_outcomes.jsonl"
     outcomes_path = Path(outcomes_rel)
     if not outcomes_path.is_absolute():
         outcomes_path = root / outcomes_path
@@ -647,7 +649,7 @@ def _check_cul_outcomes(
                 "code": "CUL_ALL_ABSTAINED" if abstention_count == count else "CUL_NO_LIVE_SUCCESS",
                 "severity": "alarm",
                 "detail": (
-                    f"CUL outcomes log has {count} row(s) but 0 non-abstained live successes "
+                    f"Ghost Hands outcomes log has {count} row(s) but 0 non-abstained live successes "
                     f"(task_success_rate={task_success_rate}, abstention_rate={abstention_rate})."
                 ),
             }

@@ -164,7 +164,7 @@ def _refresh_cul_binaries(
     if getattr(args, "skip_cul_binaries", False):
         return {"cul_binaries_refresh": "skipped_flag"}
 
-    from fractalpus.cul import binary_installer
+    from fractalpus.ghost_hands import binary_installer
 
     support = binary_installer.resolve_platform_support()
     if not support.get("supported"):
@@ -232,7 +232,7 @@ def _resolve_native_target_tag(
 ) -> tuple[str, str]:
     """Resolve ``(tag, version)`` as ``('vX.Y.Z', 'X.Y.Z')`` or ``('latest', '')``."""
     try:
-        from fractalpus.cul import binary_installer
+        from fractalpus.ghost_hands import binary_installer
 
         resolved = _resolve_cul_target_tag(
             ref=ref,
@@ -1588,7 +1588,7 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
     p_upgrade.add_argument(
         "--skip-cul-binaries",
         action="store_true",
-        help="Skip auto-refreshing Windows Ghost Hands binaries (cul_cli.exe/culd.exe) after a GitHub upgrade.",
+        help="Skip auto-refreshing Windows Ghost Hands binaries (ghost-hands-cli.exe/ghost-handsd.exe) after a GitHub upgrade.",
     )
     p_upgrade.add_argument(
         "--skip-native-binaries",

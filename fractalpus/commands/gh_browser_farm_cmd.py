@@ -8,7 +8,7 @@ import json
 from typing import Any
 
 from fractalpus.commands import CommandSpec
-from fractalpus.cul.browser_farm_v2 import (
+from fractalpus.ghost_hands.browser_farm_v2 import (
     DynamicFarmGovernor,
     HyperParallelBrowserFarmV2,
     LoopbackHTTPFarmBackend,
@@ -16,7 +16,7 @@ from fractalpus.cul.browser_farm_v2 import (
     TabJob,
     _origin_of,
 )
-from fractalpus.cul.dogfood_loopback_server import DogfoodLoopbackServer
+from fractalpus.ghost_hands.dogfood_loopback_server import DogfoodLoopbackServer
 
 
 def _run_farm_cli(args: argparse.Namespace) -> dict[str, Any]:
@@ -153,5 +153,5 @@ COMMAND_SPEC = CommandSpec(
     help="Run hyper-parallel 32+ tab Chrome/Edge research & E2E farm with dynamic RAM/429 backpressure.",
     register_parser=register_parser,
     handler=cmd_gh_browser_farm,
-    group="cul",
+    group="ghost-hands",
 )

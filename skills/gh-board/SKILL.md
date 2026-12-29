@@ -67,7 +67,7 @@ fractalpus bus retire --conversation-id <cid> --archive
 ```
 
 ## Immutable Safety, Privacy & Verification Gates
-- **Strict Public/Private Airlock (Bucket-A Rail):** NEVER leak personal prompts, private vaults, API secrets, host-local user-home paths, or raw Ghost Hands captures (`*.cul-capture.*`) into GitHub issue titles, bodies, or comments. Scrub all intake through `fractalpus gh-portal` Blood S0 first.
+- **Strict Public/Private Airlock (Bucket-A Rail):** NEVER leak personal prompts, private vaults, API secrets, host-local user-home paths, or raw Ghost Hands captures (`*.ghost-hands-capture.*`) into GitHub issue titles, bodies, or comments. Scrub all intake through `fractalpus gh-portal` Blood S0 first.
 - **Pre-Launch:** `github.enforce_issue_binding: true` blocks unbound L1–L3 launches unless `--no-gh-issue`.
 - **Pre-Closeout:** `fractalpus bus validate --kind done --file <DONE.json>` requires `"gh_issue_updated": true` + exact verified PR head SHA (never reuse receipts across PRs or skip explicit repo verification).
 - **Peer-Swarm Co-Ownership:** `github.peer_swarms` flags `owner:<peer>` below `min_ready_feature_tickets` and blocks poaching/launches under threshold.

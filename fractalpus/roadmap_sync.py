@@ -1134,14 +1134,14 @@ LIVING_ROADMAP_MILESTONES: tuple[dict[str, str], ...] = (
     {
         "id": "M340",
         "version": "v3.4.0",
-        "title": "Project Ghost Hands (MAX CUL v4)",
+        "title": "Project Ghost Hands",
         "default_status": "planned",
         "scope": (
             "3-tier Windows HDESK + Watchable Virtual Desktops + Dual-Mode Real Chrome/Edge "
             "Swarm Bridge + Hard Privacy Rail (private local captures only; public repo "
             "contains approved synthetic artwork/SVGs only)"
         ),
-        "epic": "Project Ghost Hands (MAX CUL v4)",
+        "epic": "Project Ghost Hands",
     },
     {
         "id": "M350",

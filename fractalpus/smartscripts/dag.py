@@ -272,8 +272,8 @@ def reduce_g8_verdicts(
 
 
 def _default_headroom_probe() -> dict[str, Any]:
-    """Call ``fractalpus.cul.pool_scheduler.probe_live_host_headroom()``."""
-    from fractalpus.cul.pool_scheduler import probe_live_host_headroom
+    """Call ``fractalpus.ghost_hands.pool_scheduler.probe_live_host_headroom()``."""
+    from fractalpus.ghost_hands.pool_scheduler import probe_live_host_headroom
 
     return dict(probe_live_host_headroom())
 
@@ -288,7 +288,7 @@ def resolve_adaptive_concurrency(
     """Resolve effective concurrency without static hard caps (Rev 28).
 
     When ``requested`` is ``None``, probes live host headroom via
-    ``fractalpus.cul.pool_scheduler.probe_live_host_headroom()`` and derives
+    ``fractalpus.ghost_hands.pool_scheduler.probe_live_host_headroom()`` and derives
     an advisory count from live CPU count and available RAM.
     """
     if min_workers < 1:

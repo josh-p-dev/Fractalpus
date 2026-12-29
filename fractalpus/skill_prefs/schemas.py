@@ -606,7 +606,7 @@ SKILL_SCHEMAS: dict[str, dict[str, Any]] = {
     },
     "cul": {
         "skill": "cul",
-        "title": "Ghost Hands (CUL) Preferences",
+        "title": "Ghost Hands Preferences",
         "description": "Configure desktop isolation, browser mode, and visual grounding.",
         "defaults": {
             "desktop_isolation": "isolated_hdesk",

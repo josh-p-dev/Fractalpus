@@ -858,7 +858,7 @@ class AutopilotDaemonSupervisor:
                 "dry_run": True,
                 "status": "skipped_dry_run",
             }
-        from fractalpus.cul.cerebellum_daemon import CerebellumDistillerDaemon
+        from fractalpus.ghost_hands.cerebellum_daemon import CerebellumDistillerDaemon
 
         daemon = CerebellumDistillerDaemon(repo_root=self.repo_dir)
         report = daemon.run_distillation_cycle()

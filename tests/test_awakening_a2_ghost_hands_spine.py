@@ -18,36 +18,36 @@ from typing import Any
 
 import pytest
 
-from fractalpus.cul.browser_farm_v2 import (
+from fractalpus.ghost_hands.browser_farm_v2 import (
     DynamicFarmGovernor,
     TabFetchOutcome,
     TabJob,
     TAB_STATUS_COMPLETED,
     TAB_STATUS_PAUSED_FOR_HUMAN_HANDOFF,
 )
-from fractalpus.cul.choreographer import (
+from fractalpus.ghost_hands.choreographer import (
     ChoreographyLaneSpec,
     ChoreographyPlan,
     MultiAppChoreographer,
     validate_capture_spec,
 )
-from fractalpus.cul.dogfood_native_gui import compute_dynamic_hdesk_lane_count
-from fractalpus.cul.errors import PermissionDeniedError
-from fractalpus.cul.ghost_hands import GhostHands, GhostHandsConfig
-from fractalpus.cul.grounding_cascade import (
+from fractalpus.ghost_hands.dogfood_native_gui import compute_dynamic_hdesk_lane_count
+from fractalpus.ghost_hands.errors import PermissionDeniedError
+from fractalpus.ghost_hands.ghost_hands import GhostHands, GhostHandsConfig
+from fractalpus.ghost_hands.grounding_cascade import (
     GroundingTarget,
     TIER_1_VISUAL_LOCAL,
     TieredGroundingCascade,
 )
-from fractalpus.cul.hdesk_barrier import (
+from fractalpus.ghost_hands.hdesk_barrier import (
     DeterministicTeardownRegistry,
     ForegroundFocusGuard,
     ForegroundSnapshot,
 )
-from fractalpus.cul.jev_vision_pyramid import compute_dhash_64, encode_png_rgb
-from fractalpus.cul.pool_scheduler import SURFACE_DESKTOP_HDESK
-from fractalpus.cul.swarm_choreographer import VisualAssertionSpec
-from fractalpus.cul.tier_policy import TierPolicy
+from fractalpus.ghost_hands.jev_vision_pyramid import compute_dhash_64, encode_png_rgb
+from fractalpus.ghost_hands.pool_scheduler import SURFACE_DESKTOP_HDESK
+from fractalpus.ghost_hands.swarm_choreographer import VisualAssertionSpec
+from fractalpus.ghost_hands.tier_policy import TierPolicy
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -334,7 +334,7 @@ def test_ghost_hands_cerebellum_trajectory_recording_and_redaction(tmp_path: Pat
 
 def test_bucket_a_safety_kill_switch_tier_b_and_privacy_rail(tmp_path: Path) -> None:
     """Bucket A Immutable: kill-switch fail-closed, Tier-B confirmation, and Hard Privacy Rail."""
-    ks_path = tmp_path / ".ops" / "cul_kill_switch"
+    ks_path = tmp_path / ".ops" / "ghost_hands_kill_switch"
     ks_path.parent.mkdir(parents=True, exist_ok=True)
     ks_path.write_text("STOP", encoding="utf-8")
 

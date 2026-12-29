@@ -15,22 +15,22 @@ import pytest
 
 from fractalpus.budget.ledger import estimate_hosted_jev_cost_usd
 from fractalpus.commands import CommandSpec, dispatch_passthrough, get_command_spec
-from fractalpus.cul.grounding_cascade import (
+from fractalpus.ghost_hands.grounding_cascade import (
     EXECUTION_KIND_LOCAL,
     TIER_0_AXTREE,
     decode_image_rgb,
     redact_sensitive_regions,
 )
-from fractalpus.cul.gta1_grounding_judge import (
+from fractalpus.ghost_hands.gta1_grounding_judge import (
     MonitorDpiGeometry,
     RoiNormMilli,
     px_box_to_roi_norm_milli,
     roi_norm_milli_to_px_box,
     verify_redacted_regions_black,
 )
-from fractalpus.cul.jev_vision_pyramid import load_png_rgb
-from fractalpus.cul.privacy_rail import PrivatePathViolationError
-from fractalpus.cul.screenspot_grounding_bench import (
+from fractalpus.ghost_hands.jev_vision_pyramid import load_png_rgb
+from fractalpus.ghost_hands.privacy_rail import PrivatePathViolationError
+from fractalpus.ghost_hands.screenspot_grounding_bench import (
     CATEGORIES,
     EXECUTION_KIND_FAIL_CLOSED,
     EXECUTION_KIND_HOSTED_JEV,

@@ -213,10 +213,10 @@ _AUTONOMIC_REFLEX = (
     "Autonomic Fractalpus Reflex: (1) L0->L1->L2->L3->/swarm via `fractalpus bus` — zero native `/swarm` or direct code edits at L0/L1/L2 (ONLY L3 spawns `/swarm`); "
     "(2) offload ops/bookkeeping to `chief_of_staff`; (3) run `/research-plan` before non-trivial builds; "
     "(4) live-sync GitHub Issues (`fractalpus board`); (5) update docs in every code PR; "
-    "(6) use compounding engines (symbol_guard, telemetry/graveyard, BudgetLedger, CUL, Fractalpus)."
+    "(6) use compounding engines (symbol_guard, telemetry/graveyard, BudgetLedger, Ghost Hands, Fractalpus)."
 )
 _COMPOUNDING_HEARTBEAT = (
-    "[COMPOUNDING ACTIVE] symbol_guard | dogfood_telemetry/graveyard scars | BudgetLedger | CUL visual-qa | Fractalpus Org OS"
+    "[COMPOUNDING ACTIVE] symbol_guard | dogfood_telemetry/graveyard scars | BudgetLedger | Ghost Hands visual-qa | Fractalpus Org OS"
 )
 
 
@@ -317,12 +317,12 @@ _AUTONOMIC_BOOTSTRAP_MOD: Any = None
 
 
 def _load_autonomic_bootstrap() -> Any:
-    """Load `fractalpus.cul.autonomic_bootstrap` without mutating `sys.path`."""
+    """Load `fractalpus.ghost_hands.autonomic_bootstrap` without mutating `sys.path`."""
     global _AUTONOMIC_BOOTSTRAP_MOD
     if _AUTONOMIC_BOOTSTRAP_MOD is not None:
         return _AUTONOMIC_BOOTSTRAP_MOD
 
-    existing_pkg = sys.modules.get("fractalpus.cul.autonomic_bootstrap")
+    existing_pkg = sys.modules.get("fractalpus.ghost_hands.autonomic_bootstrap")
     if existing_pkg is not None:
         _AUTONOMIC_BOOTSTRAP_MOD = existing_pkg
         return existing_pkg
@@ -333,7 +333,7 @@ def _load_autonomic_bootstrap() -> Any:
         _AUTONOMIC_BOOTSTRAP_MOD = existing
         return existing
 
-    mod_path = _HOOKS_DIR.parent / "fractalpus" / "cul" / "autonomic_bootstrap.py"
+    mod_path = _HOOKS_DIR.parent / "fractalpus" / "ghost_hands" / "autonomic_bootstrap.py"
     if mod_path.is_file():
         try:
             spec = importlib.util.spec_from_file_location(mod_name, mod_path)
@@ -351,7 +351,7 @@ def _load_autonomic_bootstrap() -> Any:
             pass
 
     try:
-        from fractalpus.cul import autonomic_bootstrap as _mod
+        from fractalpus.ghost_hands import autonomic_bootstrap as _mod
 
         _AUTONOMIC_BOOTSTRAP_MOD = _mod
         return _mod
@@ -363,7 +363,7 @@ def build_ghost_hands_readiness_hint(ws_root: Path | None, *, cache_only: bool =
     """Return compact Ghost Hands readiness hint (<15ms, cached, no socket probe) or empty string."""
     if ws_root is None:
         return ""
-    if cache_only and "fractalpus.cul.autonomic_bootstrap" not in sys.modules:
+    if cache_only and "fractalpus.ghost_hands.autonomic_bootstrap" not in sys.modules:
         ops_dir = Path(ws_root) / ".ops"
         for rel in ("ghost_hands_readiness.json", "cache/ghost_hands.json"):
             data = _read_json_stdlib(ops_dir / rel)

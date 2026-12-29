@@ -28,13 +28,13 @@ from benchmarks.cartridge_transfer.runner import (
 )
 from benchmarks.polyglot_crucibles.fixtures import materialize_sandbox
 from benchmarks.screenspot.fixtures import build_screenspot_suite
-from fractalpus.cul.grounding_cascade import (
+from fractalpus.ghost_hands.grounding_cascade import (
     decode_image_rgb,
     parse_dense_ui_regions,
     resolve_tier0_axtree,
     resolve_tier1_visual_local,
 )
-from fractalpus.cul.jev_vision_pyramid import compute_iou
+from fractalpus.ghost_hands.jev_vision_pyramid import compute_iou
 
 from .blind_grader import (
     BlindGrade,

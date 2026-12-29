@@ -195,8 +195,8 @@ def main(argv: list[str] | None = None, *, _domain_resolved: bool = False) -> in
         if cli_cell_rc is not None:
             return int(cli_cell_rc)
 
-        if len(raw_argv) >= 2 and raw_argv[0] == "cul" and raw_argv[1] in {"web-rag", "scout", "multitab"}:
-            from fractalpus.commands.cul_cmd import dispatch_cul_passthrough
+        if len(raw_argv) >= 2 and raw_argv[0] in {"hands", "ghost-hands", "cul"} and raw_argv[1] in {"web-rag", "scout", "multitab"}:
+            from fractalpus.commands.hands_cmd import dispatch_cul_passthrough
 
             return dispatch_cul_passthrough(raw_argv)
 
@@ -206,7 +206,7 @@ def main(argv: list[str] | None = None, *, _domain_resolved: bool = False) -> in
 
 
 _COMPAT_CELL_MODULES = (
-    "fractalpus.commands.cul_cmd",
+    "fractalpus.commands.hands_cmd",
     "fractalpus.commands.profile_cmd",
     "fractalpus.commands.gear_cmd",
     "fractalpus.commands.architect_cmd",

@@ -6,7 +6,7 @@ import math
 from typing import Any, Mapping, Sequence
 
 try:
-    from fractalpus.cul.jev_vision_pyramid import load_png_rgb as _load_png_rgb
+    from fractalpus.ghost_hands.jev_vision_pyramid import load_png_rgb as _load_png_rgb
 except Exception:  # pragma: no cover - optional fallback to grounding_cascade
     _load_png_rgb = None
 
@@ -303,7 +303,7 @@ def _decode_frame_to_rgb(
             except Exception:
                 return None
         try:
-            from fractalpus.cul import grounding_cascade as _gc
+            from fractalpus.ghost_hands import grounding_cascade as _gc
 
             decode_fn = getattr(_gc, "decode_image_rgb", None)
             if callable(decode_fn):

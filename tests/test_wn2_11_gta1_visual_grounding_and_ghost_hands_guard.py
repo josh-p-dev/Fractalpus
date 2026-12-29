@@ -19,7 +19,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from fractalpus.budget.ledger import HOSTED_JEV_ENDPOINT, HOSTED_JEV_MODEL_ID  # noqa: E402
-from fractalpus.cul.gta1_grounding_judge import (  # noqa: E402
+from fractalpus.ghost_hands.gta1_grounding_judge import (  # noqa: E402
     EXECUTION_KIND_FAIL_CLOSED,
     EXECUTION_KIND_HOSTED_API,
     OUTCOME_ACT,
@@ -36,13 +36,13 @@ from fractalpus.cul.gta1_grounding_judge import (  # noqa: E402
     roi_norm_milli_to_px_box,
     verify_redacted_regions_black,
 )
-from fractalpus.cul.element_store import ElementStore  # noqa: E402
-from fractalpus.cul.grounding_cascade import (  # noqa: E402
+from fractalpus.ghost_hands.element_store import ElementStore  # noqa: E402
+from fractalpus.ghost_hands.grounding_cascade import (  # noqa: E402
     GroundingTarget,
     TieredGroundingCascade,
     resolve_gta1_disambiguation,
 )
-from fractalpus.cul.jev_vision_pyramid import (  # noqa: E402
+from fractalpus.ghost_hands.jev_vision_pyramid import (  # noqa: E402
     JevVisualPyramid,
     encode_png_rgb,
     load_png_rgb,
@@ -238,8 +238,8 @@ def test_browser_subagent_denied_autonomically_on_both_dispatch_paths(
 
     assert _is_deny(resp), f"expected deny (native_s0={use_native_s0}), got {resp}"
     text = _response_text(resp)
-    assert "fractalpus cul multitab" in text
-    assert "fractalpus cul web-rag" in text
+    assert "fractalpus hands multitab" in text
+    assert "fractalpus hands web-rag" in text
     assert "GhostHands().browse_swarm" in text
 
 
@@ -274,8 +274,8 @@ def test_agent_and_task_browser_subagent_variants_denied(
 
     assert _is_deny(resp), f"expected deny for {tool_name}({arg_key}={arg_val!r}), got {resp}"
     text = _response_text(resp)
-    assert "fractalpus cul multitab" in text
-    assert "fractalpus cul web-rag" in text
+    assert "fractalpus hands multitab" in text
+    assert "fractalpus hands web-rag" in text
     assert "GhostHands().browse_swarm" in text
 
 

@@ -56,7 +56,7 @@ Every Fractalpus worker authoring, testing, or reviewing `.blood` code MUST enfo
 5. **Zero unaudited Blood crypto/TLS:** Do NOT use `std.crypto`, BLAKE3, `pkg/tls`, `pkg/merkle`, `pkg/jwt`, `pkg/bls`, `pkg/kzg`, or `pkg/secp256k1` for production secrets, HTTPS, or SLSA signing.
 6. **Zero `std.Unsafe` in restricted crates (Zero-Unsafe Ring-Fence):** Zero `std.Unsafe` in `kernel/` (`caps: []`), `hooks/`, and all non-FFI crates (isolate FFI strictly to `sys_ffi/`).
 7. **Windows preflight:** Verify `VCRUNTIME140.dll`, Clang 16+, `blood --version`, and a 1-second `blood check` — **NEVER run `blood doctor`**, which exits `2` on Windows!
-8. **Keep Rust `crates/fractalpus-cul/` intact:** Retain `crates/fractalpus-cul/` behind the Blood Tier-A/B Effect Handler for Ghost Hands (`cul`).
+8. **Keep Rust `crates/fractalpus-ghost-hands/` intact:** Retain `crates/fractalpus-ghost-hands/` behind the Blood Tier-A/B Effect Handler for Ghost Hands (`fractalpus hands`).
 9. **Preserve pure-Python fallback:** Keep `hooks/*.py` / `fractalpus.cli` intact behind `scripts/dual_mode_dispatch.py` and `fractalpus/native_cutover/dispatcher.py` (with fail-closed SHA-256 verification) so broken/mismatched binaries fail closed to verified Python parity.
 10. **`BLOOD_CALLS` telemetry & `4×` circuit breaker:** Log `BLOOD_CALLS` retry telemetry on every lane. Pause expansion automatically if retry ratio exceeds `4×` vs. Python baseline, Windows CI stays red `>72h`, or any ownership-soundness memory corruption is observed.
 

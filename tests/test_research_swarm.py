@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from fractalpus.cul.web_swarm import STATUS_ERROR, STATUS_HUMAN_HANDOFF_REQUIRED, STATUS_OK
+from fractalpus.ghost_hands.web_swarm import STATUS_ERROR, STATUS_HUMAN_HANDOFF_REQUIRED, STATUS_OK
 from fractalpus.smartscripts.jev_s1_adapter import HOSTED_JEV_MODEL_ID, JevS1Decision
 
 
@@ -374,7 +374,7 @@ def test_auto_mode_falls_back_to_http_when_browser_returns_zero_ok(
 ) -> None:
     import types
     import fractalpus.research_swarm as rs
-    from fractalpus.cul.web_swarm import WebSwarmOrchestrator
+    from fractalpus.ghost_hands.web_swarm import WebSwarmOrchestrator
 
     base_url, _ = local_server
     urls = [f"{base_url}/normal", f"{base_url}/slow/1"]
@@ -781,8 +781,8 @@ def test_w1_05_cul_scripts_default_to_auto_and_drop_clamp_hyper_parallel_concurr
 
 def test_w1_05_allow_public_https_default_true_and_ssrf_remains_fail_closed() -> None:
     import inspect
-    from fractalpus.cul.web_swarm import WebSwarmOrchestrator, _validate_redirect_hop_ssrf
-    from fractalpus.cul.blood_browser_adapter import SsrfBlockedError
+    from fractalpus.ghost_hands.web_swarm import WebSwarmOrchestrator, _validate_redirect_hop_ssrf
+    from fractalpus.ghost_hands.blood_browser_adapter import SsrfBlockedError
 
     sig = inspect.signature(WebSwarmOrchestrator.__init__)
     assert sig.parameters["allow_public_https"].default is True
@@ -798,7 +798,7 @@ def test_w1_05_allow_public_https_default_true_and_ssrf_remains_fail_closed() ->
 
 
 def test_w1_05_standing_authority_five_immutable_hard_walls() -> None:
-    from fractalpus.cul import standing_authority as sa
+    from fractalpus.ghost_hands import standing_authority as sa
 
     expected_walls = {
         "captcha_or_turnstile",

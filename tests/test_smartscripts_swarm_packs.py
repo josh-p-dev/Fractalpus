@@ -375,15 +375,13 @@ def test_repo_onboard_audit_brownfield_repo(tmp_path: Path) -> None:
     _assert_contract(res, "swarm-repo-onboard-audit")
     assert res["ok"] is True
     m = res["metrics"]
-    assert "Python" in m["languages"]
-    assert "JavaScript/TypeScript" in m["languages"]
-    assert "pytest" in m["test_runners"]
-    assert "vitest" in m["test_runners"]
-    assert "CLAUDE.md" in m["legacy_ai_rules"]
-    assert ".gitlab-ci.yml" in m["ci_workflows"]
+    assert m["languages"] == ["JavaScript/TypeScript", "Python"]
+    assert m["test_runners"] == ["pytest", "vitest"]
+    assert m["legacy_ai_rules"] == ["CLAUDE.md"]
+    assert len(m["ci_workflows"]) == 1
     assert m["git_commit_count"] >= 1
     assert m["recommended_autonomy_profile"] == "balanced"
-    assert "/exorcise" in m["recommended_commands"]
+    assert any(cmd == "/exorcise" for cmd in m["recommended_commands"])
 
 
 # ---------------------------------------------------------------------------

@@ -226,12 +226,12 @@ def test_argument_validation_errors(
     _assert_telemetry_contract(payload)
 
 
-@pytest.mark.skipif(
-    _engine_available(),
-    reason="Only runs when core engine is absent",
-)
-def test_list_32_when_engine_absent(capsys: pytest.CaptureFixture[str]) -> None:
-    rc, payload = _invoke_in_process(["list-32", "--json"], capsys)
+def test_unavailable_response_contract(capsys: pytest.CaptureFixture[str]) -> None:
+    from fractalpus.commands.frontier_persona_chemistry_cmd import _unavailable_response
+
+    rc = _unavailable_response(command="list-32", as_json=True)
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
     assert rc == 2
     assert payload["ok"] is False
     assert payload["available"] is False
@@ -239,12 +239,6 @@ def test_list_32_when_engine_absent(capsys: pytest.CaptureFixture[str]) -> None:
     _assert_telemetry_contract(payload)
 
 
-@pytest.mark.skipif(
-    not _engine_available(),
-    reason=(
-        "Core engine psychometric_persona_space not present on isolated CLI branch"
-    ),
-)
 def test_live_list_32_and_filter_builder_only(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -267,12 +261,6 @@ def test_live_list_32_and_filter_builder_only(
     _assert_telemetry_contract(payload_filt)
 
 
-@pytest.mark.skipif(
-    not _engine_available(),
-    reason=(
-        "Core engine psychometric_persona_space not present on isolated CLI branch"
-    ),
-)
 def test_live_score_dyad_custom_domain(capsys: pytest.CaptureFixture[str]) -> None:
     rc, payload = _invoke_in_process(
         [
@@ -294,12 +282,6 @@ def test_live_score_dyad_custom_domain(capsys: pytest.CaptureFixture[str]) -> No
     _assert_telemetry_contract(payload)
 
 
-@pytest.mark.skipif(
-    not _engine_available(),
-    reason=(
-        "Core engine psychometric_persona_space not present on isolated CLI branch"
-    ),
-)
 def test_live_race_receipt(capsys: pytest.CaptureFixture[str]) -> None:
     rc, payload = _invoke_in_process(
         ["race", "--max-rounds", "40", "--seed", "42", "--json"], capsys
@@ -312,12 +294,6 @@ def test_live_race_receipt(capsys: pytest.CaptureFixture[str]) -> None:
     _assert_telemetry_contract(payload)
 
 
-@pytest.mark.skipif(
-    not _engine_available(),
-    reason=(
-        "Core engine psychometric_persona_space not present on isolated CLI branch"
-    ),
-)
 def test_live_verify_fail_on_violation(capsys: pytest.CaptureFixture[str]) -> None:
     rc, payload = _invoke_in_process(
         ["verify", "--json", "--fail-on-violation"], capsys

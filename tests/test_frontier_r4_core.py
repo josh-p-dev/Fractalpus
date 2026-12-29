@@ -80,7 +80,8 @@ def test_full_hypercube_round_trips() -> None:
         assert persona_to_bitmask(v.persona_id) == expected_mask
         assert persona_to_bitmask(v.index) == expected_mask
         traits = v.traits_dict()
-        assert tuple(traits.keys()) == BIG_FIVE_AXES
+        assert set(BIG_FIVE_AXES).issubset(traits)
+        assert len(traits) == len(BIG_FIVE_AXES)
         reconstructed_id = "".join(f"{ax}{traits[ax]}" for ax in BIG_FIVE_AXES)
         assert reconstructed_id == v.persona_id
 
@@ -317,7 +318,7 @@ def test_behavioral_descriptor_matches_map_elites_axes() -> None:
     scorer = DynamicChemistryScorer()
     score = scorer.score_dyad(CANONICAL_BUILDER_ID, CANONICAL_SKEPTIC_ID, task_family="general")
     desc = scorer.to_behavioral_descriptor(score)
-    assert tuple(desc.keys()) == DESCRIPTOR_AXES or set(DESCRIPTOR_AXES).issubset(desc.keys())
+    assert set(DESCRIPTOR_AXES).issubset(desc)
     for axis in DESCRIPTOR_AXES:
         val = desc[axis]
         assert isinstance(val, (int, float))

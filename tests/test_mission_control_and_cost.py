@@ -15,12 +15,6 @@ from pathlib import Path
 import pytest
 
 from fractalpus.cli import main as cli_main
-from fractalpus.cockpit.server import (
-    CockpitHTTPServer,
-    create_cockpit_server,
-    is_loopback_host,
-    validate_loopback_host,
-)
 from fractalpus.cost_arbitrage import (
     SCHEMA_VERSION as COST_SCHEMA_VERSION,
 )
@@ -28,6 +22,12 @@ from fractalpus.cost_arbitrage import (
     SOURCE_KEYS,
     collect_cost_arbitrage,
     format_cost_summary,
+)
+from fractalpus.mission_control.server import (
+    CockpitHTTPServer,
+    create_cockpit_server,
+    is_loopback_host,
+    validate_loopback_host,
 )
 
 
@@ -87,7 +87,7 @@ def test_loopback_binding_uses_ephemeral_port(tmp_path: Path) -> None:
         assert len(token) >= 20
 
 
-@pytest.mark.parametrize("bad_host", ["0.0.0.0", "::", "192.168.1.10", "example.com", "evil.local"])
+@pytest.mark.parametrize("bad_host", ["0.0.0.0", "::", "203.0.113.1", "example.com", "evil.local"])
 def test_non_loopback_hosts_rejected_explicitly(tmp_path: Path, bad_host: str) -> None:
     assert not is_loopback_host(bad_host)
     with pytest.raises(ValueError, match="non-loopback"):

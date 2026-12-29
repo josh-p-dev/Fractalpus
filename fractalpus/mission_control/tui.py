@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from fractalpus.cockpit.data import collect_snapshot
+from fractalpus.mission_control.data import collect_snapshot
 
 _RESET = "\x1b[0m"
 _BOLD = "\x1b[1m"

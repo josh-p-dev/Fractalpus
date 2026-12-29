@@ -13,13 +13,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from fractalpus.cockpit.data import (
+from fractalpus.mission_control.data import (
     collect_cost_status,
     collect_handoffs_status,
     collect_snapshot,
     collect_swarm_status,
 )
-from fractalpus.cockpit.html import render_dashboard_html
+from fractalpus.mission_control.html import render_dashboard_html
 
 STRICT_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
 

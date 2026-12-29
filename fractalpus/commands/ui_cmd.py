@@ -13,9 +13,12 @@ from fractalpus.commands import CommandSpec
 
 def cmd_ui(args: argparse.Namespace) -> int:
     """Launch the $0 local web or ANSI TUI Mission Control cockpit."""
-    from fractalpus.cockpit.data import collect_snapshot
-    from fractalpus.cockpit.server import create_cockpit_server, validate_loopback_host
-    from fractalpus.cockpit.tui import run_tui
+    from fractalpus.mission_control.data import collect_snapshot
+    from fractalpus.mission_control.server import (
+        create_cockpit_server,
+        validate_loopback_host,
+    )
+    from fractalpus.mission_control.tui import run_tui
 
     repo_root = Path(args.repo).resolve() if getattr(args, "repo", None) else Path.cwd().resolve()
     include_prs = not bool(getattr(args, "no_prs", False))

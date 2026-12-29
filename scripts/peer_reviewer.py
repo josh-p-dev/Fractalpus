@@ -296,11 +296,22 @@ def _get_config_loader() -> Any | None:
     return _load_sibling("config_loader")
 
 
-def _resolve_ssot_default_model(provider_key: str) -> str | None:
+def _resolve_ssot_default_model(provider_key: str, *, cwd: Path | None = None) -> str | None:
     """Resolve SSOT default model slug from config_loader without duplicating literals."""
     cfg_loader = _get_config_loader()
     if cfg_loader is None:
         return None
+    if provider_key == "codex" and hasattr(cfg_loader, "load_config"):
+        try:
+            loaded = cfg_loader.load_config(cwd or Path.cwd())
+            if isinstance(loaded, dict):
+                models_cfg = loaded.get("models")
+                if isinstance(models_cfg, dict):
+                    peer_sniper = models_cfg.get("peer_sniper")
+                    if isinstance(peer_sniper, str) and peer_sniper.strip():
+                        return peer_sniper.strip()
+        except Exception:
+            pass
     attr_name = (
         "MODEL_SLUG_CLAUDE_OPUS_4_6"
         if provider_key == "claude_code"
@@ -428,17 +439,19 @@ def detect_peer_reviewers(cwd: Path | None = None) -> dict[str, Any]:
     # Codex info
     codex_enabled = bool(codex_cfg.get("enabled", _DEFAULT_CONFIG["codex"]["enabled"]))
     codex_cli = str(codex_cfg.get("cli", _DEFAULT_CONFIG["codex"]["cli"]))
-    codex_cli_available = bool(shutil.which(codex_cli)) or (Path(codex_cli).is_file() and os.access(codex_cli, os.X_OK))
-    codex_available = codex_cli_available or _can_discover_codex()
-    codex_model = codex_cfg.get("default_model") or _resolve_ssot_default_model("codex")
+    codex_direct = bool(shutil.which(codex_cli)) or (Path(codex_cli).is_file() and os.access(codex_cli, os.X_OK))
+    codex_available = codex_direct or _can_discover_codex()
+    codex_cli_available = codex_available
+    codex_model = codex_cfg.get("default_model") or _resolve_ssot_default_model("codex", cwd=eff_cwd)
     codex_effort = str(codex_cfg.get("effort", _DEFAULT_CONFIG["codex"]["effort"]))
 
     # Claude Code info
     claude_enabled = bool(claude_cfg.get("enabled", _DEFAULT_CONFIG["claude_code"]["enabled"]))
     claude_cli = str(claude_cfg.get("cli", _DEFAULT_CONFIG["claude_code"]["cli"]))
-    claude_cli_available = bool(shutil.which(claude_cli)) or (Path(claude_cli).is_file() and os.access(claude_cli, os.X_OK))
-    claude_available = claude_cli_available or _can_discover_claude()
-    claude_model = claude_cfg.get("default_model") or _resolve_ssot_default_model("claude_code")
+    claude_direct = bool(shutil.which(claude_cli)) or (Path(claude_cli).is_file() and os.access(claude_cli, os.X_OK))
+    claude_available = claude_direct or _can_discover_claude()
+    claude_cli_available = claude_available
+    claude_model = claude_cfg.get("default_model") or _resolve_ssot_default_model("claude_code", cwd=eff_cwd)
     claude_effort = str(claude_cfg.get("effort", _DEFAULT_CONFIG["claude_code"]["effort"]))
 
     providers = {
@@ -537,6 +550,10 @@ def set_peer_reviewer_enabled(
     prov_cfg["enabled"] = bool(enabled)
     if model and model.strip():
         prov_cfg["default_model"] = model.strip()
+    elif enabled and not str(prov_cfg.get("default_model") or "").strip():
+        inherited_model = _resolve_ssot_default_model(provider_key, cwd=eff_cwd)
+        if inherited_model:
+            prov_cfg["default_model"] = inherited_model
     if effort and effort.strip():
         prov_cfg["effort"] = effort.strip()
 

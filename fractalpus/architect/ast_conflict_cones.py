@@ -1973,6 +1973,19 @@ def build_symbol_graph(
         out = dict(graph_payload)
         out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
         return out
+
+    cached_file_entries: dict[str, dict[str, Any]] = {}
+    if isinstance(disk_cache, dict) and isinstance(disk_cache.get("file_entries"), dict):
+        cached_file_entries = disk_cache["file_entries"]
+
+    file_stats: dict[str, tuple[int, int]] = {}
+    for rel, abs_p, _lang in walked:
+        try:
+            st = os.stat(abs_p)
+            file_stats[rel] = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            file_stats[rel] = (-1, -1)
+
     file_set = {rel for rel, _, _ in walked}
     py_index = _build_python_module_index(file_set)
     go_dirs = _build_go_dir_index(file_set)
@@ -1985,25 +1998,57 @@ def build_symbol_graph(
     if has_gd or has_blood:
         for rel, abs_p, lang in walked:
             if (has_gd and lang == "gdscript") or (has_blood and lang == "blood"):
+                mtime_ns, size = file_stats[rel]
+                ce = cached_file_entries.get(rel)
+                if (
+                    isinstance(ce, dict)
+                    and ce.get("mtime_ns") == mtime_ns
+                    and ce.get("size") == size
+                    and ce.get("lang") == lang
+                    and isinstance(ce.get("info"), dict)
+                ):
+                    continue
                 pre_read_texts[rel] = _read_bounded_text(abs_p)
 
-    gd_class_index = _build_gd_class_index(pre_read_texts) if has_gd else {}
-    blood_symbol_index = _build_blood_symbol_index(pre_read_texts) if has_blood else {}
+    gd_class_index = _build_gd_class_index(pre_read_texts) if (has_gd and pre_read_texts) else {}
+    blood_symbol_index = _build_blood_symbol_index(pre_read_texts) if (has_blood and pre_read_texts) else {}
 
     files_data: dict[str, dict[str, Any]] = {}
     lang_counts: Counter[str] = Counter()
     py_texts: dict[str, str] = {}
+    py_abs_paths: dict[str, Path] = {}
+    new_file_entries: dict[str, dict[str, Any]] = {}
 
-    # Stage 1: read all files once; use fast regex for Python when focus_files is set
+    # Stage 1: reuse per-file mtime+size cache; only read/parse changed files
     for rel, abs_p, lang in walked:
         lang_counts[lang] += 1
+        mtime_ns, size = file_stats[rel]
+        ce = cached_file_entries.get(rel)
+        need_full_py = lang == "python" and focus_files is None
+        if (
+            isinstance(ce, dict)
+            and ce.get("mtime_ns") == mtime_ns
+            and ce.get("size") == size
+            and ce.get("lang") == lang
+            and isinstance(ce.get("info"), dict)
+            and (not need_full_py or bool(ce.get("full")))
+        ):
+            files_data[rel] = ce["info"]
+            new_file_entries[rel] = ce
+            if lang == "python":
+                py_abs_paths[rel] = abs_p
+            continue
+
         text = pre_read_texts.get(rel)
         if text is None:
             text = _read_bounded_text(abs_p)
+        is_full = True
         if lang == "python":
+            py_abs_paths[rel] = abs_p
             if focus_files is not None:
                 py_texts[rel] = text
                 info = _extract_python_imports_fast(rel, text, py_index)
+                is_full = False
             else:
                 info = _extract_python_file(rel, text, py_index)
         elif lang in ("typescript", "javascript"):
@@ -2022,10 +2067,17 @@ def build_symbol_graph(
         else:
             continue
         files_data[rel] = info
+        new_file_entries[rel] = {
+            "mtime_ns": mtime_ns,
+            "size": size,
+            "lang": lang,
+            "full": is_full,
+            "info": info,
+        }
 
     # Stage 2: demand-driven full ast.parse on focus_files (+ reverse-cone
     # files that use module_import/submodule_import and need attribute resolution)
-    if focus_files is not None and py_texts:
+    if focus_files is not None and py_abs_paths:
         rev_adj: dict[str, set[str]] = defaultdict(set)
         for src, info in files_data.items():
             for imp in info["imports"]:
@@ -2056,9 +2108,23 @@ def build_symbol_graph(
                         ast_targets.add(nxt)
 
         for rel in ast_targets:
+            ce = new_file_entries.get(rel)
+            if isinstance(ce, dict) and ce.get("full") is True:
+                continue
             text = py_texts.get(rel)
+            if text is None and rel in py_abs_paths:
+                text = _read_bounded_text(py_abs_paths[rel])
             if text is not None:
-                files_data[rel] = _extract_python_file(rel, text, py_index)
+                full_info = _extract_python_file(rel, text, py_index)
+                files_data[rel] = full_info
+                mtime_ns, size = file_stats[rel]
+                new_file_entries[rel] = {
+                    "mtime_ns": mtime_ns,
+                    "size": size,
+                    "lang": "python",
+                    "full": True,
+                    "info": full_info,
+                }
 
     # Refine Go package imports to attach symbols only to files that export them
     for rel, info in files_data.items():
@@ -2150,7 +2216,12 @@ def build_symbol_graph(
     save_ops_cache_json(
         root,
         _GRAPH_CACHE_FILENAME,
-        {"cache_key": cache_key, "tree_sig": tree_sig, "graph": result_graph},
+        {
+            "cache_key": cache_key,
+            "tree_sig": tree_sig,
+            "graph": result_graph,
+            "file_entries": new_file_entries,
+        },
     )
     return result_graph
 
@@ -2583,6 +2654,29 @@ def _load_lanes_arg(raw_arg: str) -> list[dict[str, Any]]:
     )
 
 
+_MISNAMED_GLOB_KEYS: tuple[str, ...] = ("files", "paths", "globs")
+
+
+def _validate_lanes_schema(lanes: list[dict[str, Any]]) -> str | None:
+    """Validate lane dicts for misnamed glob keys (e.g. 'files', 'paths', 'globs')."""
+    for idx, item in enumerate(lanes):
+        if not isinstance(item, dict):
+            continue
+        slot = str(
+            item.get("lane")
+            or item.get("slot")
+            or item.get("name")
+            or f"lane-{idx + 1}"
+        )
+        for bad_key in _MISNAMED_GLOB_KEYS:
+            if bad_key in item:
+                return (
+                    f"Invalid lane '{slot}': unknown key '{bad_key}' — "
+                    f"use 'owned_globs' instead."
+                )
+    return None
+
+
 def main(argv: list[str] | None = None, prog: str | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog=prog or "python -m fractalpus.architect.ast_conflict_cones",
@@ -2606,6 +2700,11 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
         help="Include test directories and test files in the symbol graph.",
     )
     parser.add_argument(
+        "--allow-empty-lanes",
+        action="store_true",
+        help="Allow non-read-only lanes whose owned_globs match 0 files (e.g. brand-new file creation).",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
@@ -2625,12 +2724,41 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
         print(f"error: invalid --lanes input: {exc}", file=sys.stderr)
         return 1
 
+    schema_err = _validate_lanes_schema(lanes)
+    if schema_err is not None:
+        print(f"error: {schema_err}", file=sys.stderr)
+        return 2
+
     report = analyze_conflict_cones(
         args.repo,
         lanes,
         exclude_tests=not args.include_tests,
         max_depth=max(1, args.max_depth),
     )
+
+    if not args.allow_empty_lanes:
+        read_only_by_slot: dict[str, bool] = {}
+        for idx, item in enumerate(lanes):
+            if not isinstance(item, dict):
+                continue
+            slot = str(
+                item.get("lane")
+                or item.get("slot")
+                or item.get("name")
+                or f"lane-{idx + 1}"
+            )
+            read_only_by_slot[slot] = bool(item.get("read_only"))
+        for cone in report.get("cones", []):
+            slot = str(cone.get("lane") or "")
+            if read_only_by_slot.get(slot, False):
+                continue
+            if not cone.get("matched_files"):
+                print(
+                    f"error: Lane '{slot}' matched 0 files for owned_globs={cone.get('owned_globs', [])} "
+                    "(pass --allow-empty-lanes if creating brand-new files).",
+                    file=sys.stderr,
+                )
+                return 2
 
     if args.as_json:
         print(json.dumps(report, indent=2))

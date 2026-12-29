@@ -201,7 +201,7 @@ _WORKTREE_POOL_META_KEYS = (
 )
 _ROUTE_LOCK = threading.Lock()
 _DEFAULT_PRE_DISPATCH_TIMEOUT_S = 4.0
-_DEFAULT_HANDOFF_TIMEOUT_S = 15.0
+_DEFAULT_HANDOFF_TIMEOUT_S = 45.0
 _DEFAULT_BATCH_LAUNCH_TIMEOUT_S = 120.0
 _DEFAULT_PREFLIGHT_CONES_TIMEOUT_S = 5.0
 _PREFLIGHT_CONE_EXCLUDED_DIRS = frozenset(
@@ -1743,8 +1743,20 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 entry["tags"] = tags
 
             parent_issue_val = str(entry.get("parent_issue") or snap_manifest.get("parent_issue") or "").strip()
-            raw_epic = str(entry.get("epic_issue") or snap_manifest.get("epic_issue") or "").strip()
-            ticket_val = str(entry.get("ticket_issue") or "").strip()
+            raw_epic = str(
+                entry.get("epic_issue")
+                or entry.get("epic")
+                or snap_manifest.get("epic_issue")
+                or snap_manifest.get("epic")
+                or ""
+            ).strip()
+            ticket_val = str(
+                entry.get("ticket_issue")
+                or entry.get("issue")
+                or snap_manifest.get("ticket_issue")
+                or snap_manifest.get("issue")
+                or ""
+            ).strip()
             epic_val = raw_epic or parent_issue_val
             is_l3 = norm_bus_lvl == "l3"
             explicit_no_gh = bool(args.no_gh_issue or entry.get("no_gh_issue") or snap_manifest.get("no_gh_issue"))
@@ -1957,8 +1969,20 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                     norm_bus_lvl = "l2"
                     pcp_level = "L2"
                 parent_issue_val = str(live_entry.get("parent_issue") or manifest.get("parent_issue") or "").strip()
-                raw_epic = str(live_entry.get("epic_issue") or manifest.get("epic_issue") or "").strip()
-                ticket_val = str(live_entry.get("ticket_issue") or "").strip()
+                raw_epic = str(
+                    live_entry.get("epic_issue")
+                    or live_entry.get("epic")
+                    or manifest.get("epic_issue")
+                    or manifest.get("epic")
+                    or ""
+                ).strip()
+                ticket_val = str(
+                    live_entry.get("ticket_issue")
+                    or live_entry.get("issue")
+                    or manifest.get("ticket_issue")
+                    or manifest.get("issue")
+                    or ""
+                ).strip()
                 epic_val = raw_epic or parent_issue_val
                 is_l3 = norm_bus_lvl == "l3"
                 explicit_no_gh = bool(args.no_gh_issue or live_entry.get("no_gh_issue") or manifest.get("no_gh_issue"))
@@ -3083,9 +3107,31 @@ def _synthesize_handoff_from_cid_inner(
             "reason": f"transcript_not_found_for_{cid}",
         }
 
-    raw_text = transcript_path.read_text(encoding="utf-8", errors="replace")
+    # Fast bounded tail read for large transcripts (> 256 KB) + structured extraction
+    _MAX_TAIL_BYTES = 200_000
+    try:
+        file_size = transcript_path.stat().st_size
+    except OSError:
+        file_size = 0
+    if file_size > 262_144:
+        with open(transcript_path, "rb") as _tfh:
+            _tfh.seek(max(0, file_size - _MAX_TAIL_BYTES))
+            raw_text = _tfh.read().decode("utf-8", errors="replace")
+    else:
+        raw_text = transcript_path.read_text(encoding="utf-8", errors="replace")
+
+    issue_refs = sorted(set(re.findall(r"#\d{2,6}", raw_text)))[:40]
+    pr_refs = sorted(set(re.findall(r"pull/\d{2,6}", raw_text)))[:20]
+    branch_refs = sorted(set(re.findall(r"(?:fix|feat|chore|refactor)/[A-Za-z0-9._/-]+", raw_text)))[:15]
+
     compressed_md = ""
-    compressor_meta: dict[str, Any] = {}
+    compressor_meta: dict[str, Any] = {
+        "transcript_bytes": file_size,
+        "tail_bounded": file_size > 262_144,
+        "issue_refs": issue_refs,
+        "pr_refs": pr_refs,
+        "branch_refs": branch_refs,
+    }
     try:
         from fractalpus.consolidation.lossless_handoff_compressor import compress_handoff
 
@@ -3106,8 +3152,19 @@ def _synthesize_handoff_from_cid_inner(
     except Exception as exc:
         compressor_meta = {"compressor_error": f"{type(exc).__name__}: {exc}"}
 
-    if not compressed_md:
-        compressed_md = f"# Lossless Shift Handoff ({cid})\n\n{raw_text}\n"
+    if not compressed_md or len(compressed_md.splitlines()) < 6:
+        sections = [
+            f"# Shift Handoff Capsule ({cid})",
+            "",
+            "## Extracted Milestones & References",
+            f"- Issues referenced: {', '.join(issue_refs) if issue_refs else 'none'}",
+            f"- PRs referenced: {', '.join(pr_refs) if pr_refs else 'none'}",
+            f"- Branches referenced: {', '.join(branch_refs) if branch_refs else 'none'}",
+            "",
+            "## Recent Transcript Tail",
+            raw_text[-12000:],
+        ]
+        compressed_md = "\n".join(sections) + "\n"
 
     md_path.write_text(compressed_md, encoding="utf-8")
     payload = {

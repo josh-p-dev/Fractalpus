@@ -267,22 +267,32 @@ def _peer_reviewer_unavailable(args: argparse.Namespace) -> int:
 
 
 def cmd_peer_review_enable(args: argparse.Namespace) -> int:
+    provider = getattr(args, "provider", None) or getattr(args, "harness", None)
+    if not provider:
+        err = "Specify a provider (e.g. 'fractalpus peer-review enable codex' or '--harness codex')."
+        print(json.dumps({"ok": False, "error": err}, indent=2) if getattr(args, "json", False) else err, file=sys.stderr)
+        return 2
     repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
     mod = _cli_attr("_load_peer_reviewer_module", _load_peer_reviewer_module)()
     if mod is None or not callable(getattr(mod, "set_peer_reviewer_enabled", None)):
         return _peer_reviewer_unavailable(args)
-    result = mod.set_peer_reviewer_enabled(repo_dir, args.provider, True, model=args.model, effort=args.effort)
-    print(json.dumps(result, indent=2) if getattr(args, "json", False) else f"Enabled peer reviewer '{args.provider}' in {repo_dir}")
+    result = mod.set_peer_reviewer_enabled(repo_dir, provider, True, model=args.model, effort=args.effort)
+    print(json.dumps(result, indent=2) if getattr(args, "json", False) else f"Enabled peer reviewer '{provider}' in {repo_dir}")
     return 0 if result.get("ok", True) else 1
 
 
 def cmd_peer_review_disable(args: argparse.Namespace) -> int:
+    provider = getattr(args, "provider", None) or getattr(args, "harness", None)
+    if not provider:
+        err = "Specify a provider (e.g. 'fractalpus peer-review disable codex' or '--harness codex')."
+        print(json.dumps({"ok": False, "error": err}, indent=2) if getattr(args, "json", False) else err, file=sys.stderr)
+        return 2
     repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
     mod = _cli_attr("_load_peer_reviewer_module", _load_peer_reviewer_module)()
     if mod is None or not callable(getattr(mod, "set_peer_reviewer_enabled", None)):
         return _peer_reviewer_unavailable(args)
-    result = mod.set_peer_reviewer_enabled(repo_dir, args.provider, False)
-    print(json.dumps(result, indent=2) if getattr(args, "json", False) else f"Disabled peer reviewer '{args.provider}' in {repo_dir}")
+    result = mod.set_peer_reviewer_enabled(repo_dir, provider, False)
+    print(json.dumps(result, indent=2) if getattr(args, "json", False) else f"Disabled peer reviewer '{provider}' in {repo_dir}")
     return 0 if result.get("ok", True) else 1
 
 
@@ -344,14 +354,16 @@ def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None
         p_pr = subparsers.add_parser("peer-review", help="Configure and run external cross-family peer reviewers.")
         pr_sub = p_pr.add_subparsers(dest="peer_review_command", required=True)
         p_pr_en = pr_sub.add_parser("enable", help="Enable a peer reviewer provider in .ops/fractalpus.json.")
-        p_pr_en.add_argument("provider", choices=["claude-code", "codex"], help="Peer reviewer provider.")
+        p_pr_en.add_argument("provider", nargs="?", default=None, choices=["claude-code", "codex"], help="Peer reviewer provider.")
+        p_pr_en.add_argument("--harness", dest="harness", default=None, choices=["claude-code", "codex"], help="Alias for provider.")
         p_pr_en.add_argument("--model", default=None, help="Optional default model override.")
         p_pr_en.add_argument("--effort", default=None, help="Optional default effort override.")
         p_pr_en.add_argument("--repo", default=None, help="Target repository directory (default: cwd).")
         p_pr_en.add_argument("--json", action="store_true", help="Emit JSON output.")
         p_pr_en.set_defaults(func=cmd_peer_review_enable)
         p_pr_dis = pr_sub.add_parser("disable", help="Disable a peer reviewer provider in .ops/fractalpus.json.")
-        p_pr_dis.add_argument("provider", choices=["claude-code", "codex"], help="Peer reviewer provider.")
+        p_pr_dis.add_argument("provider", nargs="?", default=None, choices=["claude-code", "codex"], help="Peer reviewer provider.")
+        p_pr_dis.add_argument("--harness", dest="harness", default=None, choices=["claude-code", "codex"], help="Alias for provider.")
         p_pr_dis.add_argument("--repo", default=None, help="Target repository directory (default: cwd).")
         p_pr_dis.add_argument("--json", action="store_true", help="Emit JSON output.")
         p_pr_dis.set_defaults(func=cmd_peer_review_disable)

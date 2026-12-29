@@ -422,6 +422,19 @@ def run_proprioception(
         )
 
         classification = _extract_classification(verdict)
+        if classification == "drift_warning":
+            snap_map = _to_mapping(snapshot) or {}
+            metrics_map = snap_map.get("metrics") if isinstance(snap_map.get("metrics"), Mapping) else {}
+            ci_map = snap_map.get("ci") if isinstance(snap_map.get("ci"), Mapping) else {}
+            max_pr_gate_s = snap_map.get("max_pr_gate_s", ci_map.get("max_pr_gate_s", metrics_map.get("max_pr_gate_s")))
+            active_shifts = snap_map.get("active_shifts", metrics_map.get("active_shifts"))
+            telemetry_records = snap_map.get("telemetry_records", metrics_map.get("telemetry_records"))
+            if (
+                max_pr_gate_s is None
+                and (active_shifts is None or active_shifts == 0)
+                and (telemetry_records is None or telemetry_records == 0)
+            ):
+                classification = "insufficient_telemetry"
         receipt = {
             "status": "ok",
             "classification": classification,

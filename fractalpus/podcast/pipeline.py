@@ -88,7 +88,7 @@ _NON_SPEAKER_LABELS = frozenset(
     }
 )
 _LEAKED_SPEAKER_RE = re.compile(
-    r"^\s*(?:Maya|Leo|Narrator|Host|Speaker|Guest|Interviewer|Co-Host|Cohost)\s*:",
+    r"^\s*(?:[-•*]\s+)?(?:\*\*)?\[?(?:Maya|Leo|Narrator|(?:Co-?)?Host(?:\s*\d+)?|Guest(?:\s*[A-Za-z0-9]+)?|Interviewer(?:\s*\d+)?|Speaker(?:[_\s-]*[A-Za-z0-9]+)?)\]?\s*(?::\*\*|\*\*:|:)",
     re.IGNORECASE,
 )
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
@@ -111,6 +111,10 @@ _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 TARGET_RMS = 0.085
 PEAK_CEILING_DBTP = -1.5
 PEAK_CEILING = 10.0 ** (PEAK_CEILING_DBTP / 20.0)
+EBU_R128_TARGET_I_LUFS = -16.0
+EBU_R128_TARGET_TP_DBTP = -1.5
+EBU_R128_TARGET_LRA_LU = 11.0
+EBU_R128_LOUDNORM_FILTER = "loudnorm=I=-16:TP=-1.5:LRA=11"
 
 _PYTHON_MASTER_SCRIPT = r"""
 import json
@@ -237,9 +241,26 @@ def _replace_subcent_dollar(match: re.Match[str]) -> str:
     return f"{cents_str} cents"
 
 
+def has_leaked_speaker_prefix(text: str) -> bool:
+    """Return ``True`` if ``text`` begins with a spoken speaker label prefix."""
+    return bool(_LEAKED_SPEAKER_RE.search(text or ""))
+
+
+def strip_speaker_prefixes(text: str) -> str:
+    """Repeatedly strip leading speaker label prefixes (plain, bold, bracketed, numbered)."""
+    cleaned = text or ""
+    while True:
+        match = _LEAKED_SPEAKER_RE.match(cleaned)
+        if not match:
+            break
+        cleaned = cleaned[match.end() :].lstrip()
+    return cleaned
+
+
 def normalize_spoken_text(text: str) -> str:
     """Normalize script text into natural spoken English for TTS synthesis."""
-    cleaned = _MD_LINK_RE.sub(r"\1", text or "")
+    cleaned = strip_speaker_prefixes(text or "")
+    cleaned = _MD_LINK_RE.sub(r"\1", cleaned)
     cleaned = _URL_RE.sub("", cleaned)
     cleaned = _SHA_RE.sub("", cleaned)
     cleaned = _VERSION_RE.sub(_replace_version, cleaned)
@@ -250,6 +271,7 @@ def normalize_spoken_text(text: str) -> str:
     cleaned = _DOUBLE_DASH_RE.sub(" ", cleaned)
     cleaned = _PIPE_RE.sub(" ", cleaned)
     cleaned = _MD_SYNTAX_RE.sub("", cleaned)
+    cleaned = strip_speaker_prefixes(cleaned)
     cleaned = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned
@@ -386,24 +408,31 @@ def _normalize_cue_sheet(raw: Mapping[str, Any], *, voice_list: list[str]) -> di
     total_words = 0
 
     for ch in chapters:
+        sanitized_segs: list[dict[str, Any]] = []
         for seg in ch.get("segments") or []:
             if not isinstance(seg, Mapping):
                 continue
+            seg_dict = dict(seg)
             total_segments += 1
-            text = str(seg.get("text") or "")
+            raw_text = str(seg_dict.get("text") or "")
+            text = strip_speaker_prefixes(raw_text)
+            seg_dict["text"] = text
             total_words += len(text.split())
             if _LEAKED_SPEAKER_RE.search(text):
                 leaked += 1
-            speaker = str(seg.get("speaker") or "").strip()
-            voice = str(seg.get("voice") or "").strip()
+            speaker = str(seg_dict.get("speaker") or "").strip()
+            voice = str(seg_dict.get("voice") or "").strip()
             if speaker and not voice:
                 if speaker not in speaker_voice_map:
                     speaker_voice_map[speaker] = voice_list[len(speaker_voice_map) % len(voice_list)]
                 voice = speaker_voice_map[speaker]
+                seg_dict["voice"] = voice
             elif speaker and voice and speaker not in speaker_voice_map:
                 speaker_voice_map[speaker] = voice
             if voice:
                 voice_counts[voice] = voice_counts.get(voice, 0) + 1
+            sanitized_segs.append(seg_dict)
+        ch["segments"] = sanitized_segs
 
     out["speaker_voice_map"] = speaker_voice_map
     out["voice_counts"] = voice_counts
@@ -618,6 +647,8 @@ def verify_manifest(
     min_minutes: int = 45,
     expected_voices: int | None = None,
     cue_sheet: Mapping[str, Any] | None = None,
+    audio_path: Path | str | None = None,
+    require_audio: bool = False,
     prefer_native: bool = True,
 ) -> dict[str, Any]:
     """Fail-closed verification of a synthesis or episode manifest."""
@@ -716,6 +747,27 @@ def verify_manifest(
                     )
     if leaked_speaker_prefixes > 0:
         policy_reasons.append(f"leaked_speaker_prefixes: {leaked_speaker_prefixes}")
+
+    if manifest.get("mastering_ok") is False:
+        policy_reasons.append("mastering_failed")
+
+    resolved_audio_path: Path | None = None
+    if audio_path is not None:
+        resolved_audio_path = Path(audio_path)
+    elif require_audio:
+        for key in ("podcast_mp3", "podcast_wav", "audio_path"):
+            val = manifest.get(key)
+            if val:
+                resolved_audio_path = Path(str(val))
+                break
+
+    if audio_path is not None or require_audio:
+        if resolved_audio_path is None or not resolved_audio_path.is_file():
+            policy_reasons.append("missing_audio_artifact")
+        elif resolved_audio_path.stat().st_size <= 0:
+            policy_reasons.append("empty_audio_artifact")
+    elif "output_audio_size_bytes" in manifest and int(manifest.get("output_audio_size_bytes") or 0) <= 0:
+        policy_reasons.append("empty_audio_artifact")
 
     if prefer_native:
         native_payload = dict(manifest)
@@ -991,6 +1043,166 @@ def _measure_audio_duration(audio_path: Path) -> float:
     return 0.0
 
 
+def _format_lufs_param(val: float) -> str:
+    return f"{int(val)}" if float(val).is_integer() else f"{val:g}"
+
+
+def build_ebu_r128_ffmpeg_cmd(
+    ffmpeg_bin: str,
+    concat_list: Path | str,
+    out_wav: Path | str,
+    *,
+    target_i_lufs: float = EBU_R128_TARGET_I_LUFS,
+    target_tp_dbtp: float = EBU_R128_TARGET_TP_DBTP,
+    target_lra_lu: float = EBU_R128_TARGET_LRA_LU,
+) -> list[str]:
+    """Build explicit ffmpeg concat + EBU R128 loudnorm command."""
+    loudnorm_filter = (
+        f"loudnorm=I={_format_lufs_param(target_i_lufs)}"
+        f":TP={_format_lufs_param(target_tp_dbtp)}"
+        f":LRA={_format_lufs_param(target_lra_lu)}"
+    )
+    return [
+        ffmpeg_bin,
+        "-y",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        str(concat_list),
+        "-af",
+        loudnorm_filter,
+        str(out_wav),
+    ]
+
+
+def master_audio_ebu_r128(
+    chapter_wavs: Sequence[Path],
+    concat_list: Path,
+    podcast_wav: Path,
+    podcast_mp3: Path,
+    *,
+    output_format: str = "mp3",
+    python_exe: str | None = None,
+    ffmpeg_bin: str | None = None,
+    strict_ffmpeg: bool = False,
+    target_i_lufs: float = EBU_R128_TARGET_I_LUFS,
+    target_tp_dbtp: float = EBU_R128_TARGET_TP_DBTP,
+    target_lra_lu: float = EBU_R128_TARGET_LRA_LU,
+) -> dict[str, Any]:
+    """Master chapter WAVs with EBU R128 loudnorm (ffmpeg) and honest fail-closed receipt."""
+    ffmpeg = shutil.which("ffmpeg") if ffmpeg_bin is None else (ffmpeg_bin or None)
+    loudnorm_filter = (
+        f"loudnorm=I={_format_lufs_param(target_i_lufs)}"
+        f":TP={_format_lufs_param(target_tp_dbtp)}"
+        f":LRA={_format_lufs_param(target_lra_lu)}"
+    )
+    if output_format != "mp3" or not ffmpeg:
+        podcast_mp3.unlink(missing_ok=True)
+
+    mastering_ok = False
+    ebu_r128_applied = False
+    mastering_engine = "none"
+    mastering_fallback_used = False
+    mastering_warnings: list[str] = []
+
+    if ffmpeg and chapter_wavs:
+        try:
+            cmd = build_ebu_r128_ffmpeg_cmd(
+                ffmpeg,
+                concat_list,
+                podcast_wav,
+                target_i_lufs=target_i_lufs,
+                target_tp_dbtp=target_tp_dbtp,
+                target_lra_lu=target_lra_lu,
+            )
+            subprocess.run(
+                cmd,
+                shell=False,
+                capture_output=True,
+                text=True,
+                check=True,
+                **windows_silent_subprocess_kwargs(),
+            )
+            if not podcast_wav.is_file() or podcast_wav.stat().st_size <= 0:
+                podcast_wav.unlink(missing_ok=True)
+                podcast_mp3.unlink(missing_ok=True)
+                mastering_warnings.append("ffmpeg_mastering_empty_output")
+            else:
+                if output_format == "mp3":
+                    subprocess.run(
+                        [
+                            ffmpeg,
+                            "-y",
+                            "-i",
+                            str(podcast_wav),
+                            "-codec:a",
+                            "libmp3lame",
+                            "-b:a",
+                            "192k",
+                            str(podcast_mp3),
+                        ],
+                        shell=False,
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                        **windows_silent_subprocess_kwargs(),
+                    )
+                    if not podcast_mp3.is_file() or podcast_mp3.stat().st_size <= 0:
+                        podcast_mp3.unlink(missing_ok=True)
+                        podcast_wav.unlink(missing_ok=True)
+                        mastering_warnings.append("ffmpeg_mp3_empty_output")
+                    else:
+                        mastering_ok = True
+                        ebu_r128_applied = True
+                        mastering_engine = "ffmpeg"
+                else:
+                    mastering_ok = True
+                    ebu_r128_applied = True
+                    mastering_engine = "ffmpeg"
+        except (OSError, subprocess.SubprocessError) as exc:
+            mastering_ok = False
+            ebu_r128_applied = False
+            podcast_mp3.unlink(missing_ok=True)
+            podcast_wav.unlink(missing_ok=True)
+            mastering_warnings.append(f"ffmpeg_mastering_failed:{exc}")
+    elif strict_ffmpeg:
+        mastering_warnings.append("ffmpeg_unavailable")
+
+    if not mastering_ok and chapter_wavs and not strict_ffmpeg:
+        mastering_ok = _master_chapters_python(chapter_wavs, podcast_wav, python_exe=python_exe)
+        if mastering_ok:
+            mastering_engine = "python"
+            ebu_r128_applied = False
+            if ffmpeg:
+                mastering_fallback_used = True
+
+    final_audio = podcast_mp3 if (output_format == "mp3" and podcast_mp3.is_file()) else podcast_wav
+    audio_exists = final_audio.is_file() and final_audio.stat().st_size > 0
+    if not audio_exists:
+        mastering_ok = False
+        ebu_r128_applied = False
+    output_bytes = final_audio.stat().st_size if audio_exists else 0
+    measured_duration = _measure_audio_duration(final_audio) if audio_exists else 0.0
+
+    return {
+        "ok": mastering_ok and audio_exists,
+        "ebu_r128_applied": ebu_r128_applied,
+        "loudnorm_filter": loudnorm_filter,
+        "target_i_lufs": float(target_i_lufs),
+        "target_tp_dbtp": float(target_tp_dbtp),
+        "target_lra_lu": float(target_lra_lu),
+        "measured_duration_seconds": round(measured_duration, 3),
+        "mastering_engine": mastering_engine,
+        "mastering_fallback_used": mastering_fallback_used,
+        "mastering_warnings": mastering_warnings,
+        "final_audio": final_audio,
+        "audio_exists": audio_exists,
+        "output_bytes": output_bytes,
+    }
+
+
 def render_episode(
     script_path: Path | str,
     out_dir: Path | str,
@@ -1008,6 +1220,7 @@ def render_episode(
     source_path: Path | str | None = None,
     max_receipt_age_seconds: float | None = 3600.0,
     deterministic_qa: bool = True,
+    strict_ffmpeg: bool = False,
 ) -> dict[str, Any]:
     """Compile cues, synthesize via Kokoro GPU driver, loudness-master, and fail-closed verify."""
     src = Path(script_path)
@@ -1183,72 +1396,22 @@ def render_episode(
 
     podcast_wav = out / "podcast.wav"
     podcast_mp3 = out / "podcast.mp3"
-    ffmpeg = shutil.which("ffmpeg")
-    if output_format != "mp3" or not ffmpeg:
-        podcast_mp3.unlink(missing_ok=True)
-
-    mastering_ok = False
-    mastering_engine = "none"
-    mastering_fallback_used = False
-    mastering_warnings: list[str] = []
-    if ffmpeg and chapter_wavs:
-        try:
-            subprocess.run(
-                [
-                    ffmpeg,
-                    "-y",
-                    "-f",
-                    "concat",
-                    "-safe",
-                    "0",
-                    "-i",
-                    str(concat_list),
-                    "-af",
-                    "loudnorm=I=-16:TP=-1.5:LRA=11",
-                    str(podcast_wav),
-                ],
-                shell=False,
-                capture_output=True,
-                text=True,
-                check=True,
-                **windows_silent_subprocess_kwargs(),
-            )
-            if output_format == "mp3":
-                subprocess.run(
-                    [
-                        ffmpeg,
-                        "-y",
-                        "-i",
-                        str(podcast_wav),
-                        "-codec:a",
-                        "libmp3lame",
-                        "-b:a",
-                        "192k",
-                        str(podcast_mp3),
-                    ],
-                    shell=False,
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                    **windows_silent_subprocess_kwargs(),
-                )
-            mastering_ok = True
-            mastering_engine = "ffmpeg"
-        except (OSError, subprocess.SubprocessError) as exc:
-            mastering_ok = False
-            podcast_mp3.unlink(missing_ok=True)
-            podcast_wav.unlink(missing_ok=True)
-            mastering_warnings.append(f"ffmpeg_mastering_failed:{exc}")
-    if not mastering_ok and chapter_wavs:
-        mastering_ok = _master_chapters_python(chapter_wavs, podcast_wav, python_exe=python_exe)
-        if mastering_ok:
-            mastering_engine = "python"
-            if ffmpeg:
-                mastering_fallback_used = True
-
-    final_audio = podcast_mp3 if (output_format == "mp3" and podcast_mp3.is_file()) else podcast_wav
-    audio_exists = final_audio.is_file() and final_audio.stat().st_size > 0
-    measured_duration = _measure_audio_duration(final_audio) if audio_exists else 0.0
+    mastering = master_audio_ebu_r128(
+        chapter_wavs,
+        concat_list,
+        podcast_wav,
+        podcast_mp3,
+        output_format=output_format,
+        python_exe=python_exe,
+        strict_ffmpeg=strict_ffmpeg,
+    )
+    mastering_ok = bool(mastering["ok"])
+    mastering_engine = str(mastering["mastering_engine"])
+    mastering_fallback_used = bool(mastering["mastering_fallback_used"])
+    mastering_warnings = list(mastering["mastering_warnings"])
+    final_audio = Path(mastering["final_audio"])
+    audio_exists = bool(mastering["audio_exists"])
+    measured_duration = float(mastering["measured_duration_seconds"])
     manifest["actual_duration_seconds"] = round(measured_duration, 3)
 
     verification = verify_manifest(
@@ -1256,6 +1419,7 @@ def render_episode(
         min_minutes=min_minutes,
         expected_voices=len(set(voice_list)),
         cue_sheet=cue_sheet,
+        audio_path=final_audio if audio_exists else None,
     )
     if not mastering_ok or not audio_exists:
         reasons = list(verification.get("reasons") or [])
@@ -1329,6 +1493,12 @@ def render_episode(
         "mastering_engine": mastering_engine,
         "mastering_fallback_used": mastering_fallback_used,
         "mastering_warnings": mastering_warnings,
+        "ebu_r128_applied": bool(mastering["ebu_r128_applied"]),
+        "loudnorm_filter": str(mastering["loudnorm_filter"]),
+        "target_i_lufs": float(mastering["target_i_lufs"]),
+        "target_tp_dbtp": float(mastering["target_tp_dbtp"]),
+        "target_lra_lu": float(mastering["target_lra_lu"]),
+        "measured_duration_seconds": round(measured_duration, 3),
         "manifest": manifest,
         "verification": verification,
     }

@@ -38,7 +38,10 @@ except ImportError:  # pragma: no cover - optional in minimal stdlib-only envs
     np = None  # type: ignore[assignment]
 
 SILENCE_RMS_THRESHOLD = 1e-4
-LEAKED_SPEAKER_RE = re.compile(r"^\s*(?:Maya|Leo|Narrator|Host|Speaker)\s*:", re.IGNORECASE)
+LEAKED_SPEAKER_RE = re.compile(
+    r"^\s*(?:[-•*]\s+)?(?:\*\*)?\[?(?:Maya|Leo|Narrator|(?:Co-?)?Host(?:\s*\d+)?|Guest(?:\s*[A-Za-z0-9]+)?|Interviewer(?:\s*\d+)?|Speaker(?:[_\s-]*[A-Za-z0-9]+)?)\]?\s*(?::\*\*|\*\*:|:)",
+    re.IGNORECASE,
+)
 
 VALID_PRECISIONS = frozenset({"fp32", "tf32", "bf16", "fp16", "auto"})
 
@@ -120,14 +123,22 @@ def configure_ada_tensor_cores(torch_mod: Any, config: TurboConfig) -> dict[str,
     is unavailable or the GPU is older than sm_80.
     """
     cuda_mod = getattr(torch_mod, "cuda", None)
-    cuda_available = bool(cuda_mod is not None and getattr(cuda_mod, "is_available", lambda: False)())
+    raw_cuda_available = bool(
+        cuda_mod is not None and getattr(cuda_mod, "is_available", lambda: False)()
+    )
 
+    cuda_available = False
     device_capability: tuple[int, int] | None = None
-    if cuda_available:
+    if raw_cuda_available:
         try:
-            cap = cuda_mod.get_device_capability(0)
-            device_capability = (int(cap[0]), int(cap[1]))
+            count_fn = getattr(cuda_mod, "device_count", None)
+            device_count = int(count_fn()) if callable(count_fn) else 1
+            if device_count > 0:
+                cap = cuda_mod.get_device_capability(0)
+                device_capability = (int(cap[0]), int(cap[1]))
+                cuda_available = True
         except Exception:
+            cuda_available = False
             device_capability = None
 
     is_sm80_plus = bool(
@@ -863,19 +874,24 @@ try:
     import torch
     out["torch_version"] = str(getattr(torch, "__version__", ""))
     out["cuda_version"] = getattr(getattr(torch, "version", None), "cuda", None)
-    cuda_ok = bool(torch.cuda.is_available())
-    out["cuda_available"] = cuda_ok
-    if cuda_ok:
-        out["gpu_name"] = str(torch.cuda.get_device_name(0))
-        cap = torch.cuda.get_device_capability(0)
-        major, minor = int(cap[0]), int(cap[1])
-        out["device_capability"] = [major, minor]
-        out["sm_arch"] = f"sm_{major}{minor}"
-        out["is_ampere_or_newer"] = major >= 8
-        out["is_ada_or_newer"] = (major, minor) >= (8, 9)
-        out["tf32_supported"] = major >= 8
-        bf16_fn = getattr(torch.cuda, "is_bf16_supported", None)
-        out["bf16_supported"] = bool(bf16_fn()) if callable(bf16_fn) else (major >= 8)
+    raw_cuda_ok = bool(torch.cuda.is_available())
+    if raw_cuda_ok:
+        count_fn = getattr(torch.cuda, "device_count", None)
+        dev_count = int(count_fn()) if callable(count_fn) else 1
+        if dev_count > 0:
+            gpu_name = str(torch.cuda.get_device_name(0))
+            cap = torch.cuda.get_device_capability(0)
+            major, minor = int(cap[0]), int(cap[1])
+            if gpu_name.strip():
+                out["cuda_available"] = True
+                out["gpu_name"] = gpu_name
+                out["device_capability"] = [major, minor]
+                out["sm_arch"] = f"sm_{major}{minor}"
+                out["is_ampere_or_newer"] = major >= 8
+                out["is_ada_or_newer"] = (major, minor) >= (8, 9)
+                out["tf32_supported"] = major >= 8
+                bf16_fn = getattr(torch.cuda, "is_bf16_supported", None)
+                out["bf16_supported"] = bool(bf16_fn()) if callable(bf16_fn) else (major >= 8)
 except Exception:
     pass
 
@@ -964,7 +980,10 @@ from kokoro import KPipeline
 
 SAMPLE_RATE = 24000
 SILENCE_RMS_THRESHOLD = 1e-4
-LEAKED_SPEAKER_RE = re.compile(r"^\s*(?:Maya|Leo|Narrator|Host|Speaker)\s*:", re.IGNORECASE)
+LEAKED_SPEAKER_RE = re.compile(
+    r"^\s*(?:[-•*]\s+)?(?:\*\*)?\[?(?:Maya|Leo|Narrator|(?:Co-?)?Host(?:\s*\d+)?|Guest(?:\s*[A-Za-z0-9]+)?|Interviewer(?:\s*\d+)?|Speaker(?:[_\s-]*[A-Za-z0-9]+)?)\]?\s*(?::\*\*|\*\*:|:)",
+    re.IGNORECASE,
+)
 
 
 def trim_tail(audio: np.ndarray, threshold: float = 0.003, keep_samples: int = 2400) -> np.ndarray:

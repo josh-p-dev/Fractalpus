@@ -8,13 +8,6 @@ from pathlib import Path
 import sys
 
 from fractalpus.commands import CommandSpec
-from fractalpus.podcast.kokoro_driver import discover_kokoro_runtime
-from fractalpus.podcast.pipeline import (
-    compile_cues,
-    plan_episode,
-    render_episode,
-    verify_manifest,
-)
 
 
 def _read_text(input_arg: str | None) -> str:
@@ -29,11 +22,15 @@ def cmd_podcast(args: argparse.Namespace) -> int:
     subcmd = getattr(args, "podcast_cmd", None) or "probe-tts"
 
     if subcmd == "probe-tts":
-        info = discover_kokoro_runtime()
+        from fractalpus.podcast.kokoro_driver import discover_kokoro_runtime
+
+        info = discover_kokoro_runtime(deep_import=True)
         print(json.dumps(info, indent=2, sort_keys=True))
         return 0 if info.get("available") else 1
 
     if subcmd == "plan":
+        from fractalpus.podcast.pipeline import plan_episode
+
         plan = plan_episode(
             min_minutes=int(getattr(args, "min_minutes", 45)),
             wpm=int(getattr(args, "wpm", 148)),
@@ -44,6 +41,8 @@ def cmd_podcast(args: argparse.Namespace) -> int:
         return 0
 
     if subcmd == "compile-cues":
+        from fractalpus.podcast.pipeline import compile_cues
+
         raw = _read_text(getattr(args, "input", None))
         voices_raw = str(getattr(args, "voices", "af_heart,am_michael") or "af_heart,am_michael")
         voices = tuple(v.strip() for v in voices_raw.split(",") if v.strip())
@@ -60,6 +59,8 @@ def cmd_podcast(args: argparse.Namespace) -> int:
         return 0
 
     if subcmd == "render":
+        from fractalpus.podcast.pipeline import render_episode
+
         voices_raw = str(getattr(args, "voices", "af_heart,am_michael") or "af_heart,am_michael")
         voices = tuple(v.strip() for v in voices_raw.split(",") if v.strip())
         receipt = render_episode(
@@ -112,12 +113,15 @@ def cmd_podcast(args: argparse.Namespace) -> int:
         return 0 if receipt.get("ok") else 1
 
     if subcmd == "verify":
+        from fractalpus.podcast.pipeline import verify_manifest
+
         raw = _read_text(getattr(args, "input", None))
         manifest = json.loads(raw) if raw.strip() else {}
         verdict = verify_manifest(
             manifest,
             min_minutes=int(getattr(args, "min_minutes", 45)),
             expected_voices=getattr(args, "expected_voices", None),
+            audio_path=getattr(args, "audio", None),
         )
         print(json.dumps(verdict, indent=2, sort_keys=True))
         return 0 if verdict.get("ok") else 1
@@ -201,6 +205,11 @@ def register_parser(
         type=int,
         default=None,
         help="Expected number of distinct active voices.",
+    )
+    p_verify.add_argument(
+        "--audio",
+        default=None,
+        help="Optional mastered audio file path to verify exists and is non-empty.",
     )
     p_verify.add_argument("--json", action="store_true")
     p_verify.set_defaults(func=cmd_podcast)

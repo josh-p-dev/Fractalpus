@@ -3,17 +3,27 @@
 from __future__ import annotations
 
 import atexit
-from collections import deque
 import errno
 import http.client
 import io
 import ipaddress
+import math
 import select
 import socket
 import ssl
 import threading
 import urllib.parse
+from collections import deque
+from contextlib import suppress
 
+from fractalpus.effective_work import PLUMBING_CS_METHODS
+
+from ._cs_endpoint_store import (
+    load_fresh_cs_endpoint,  # noqa: F401
+    publish_cs_endpoint,
+    refresh_cs_credentials,
+    resolve_cs_credentials,
+)
 from ._shared import (
     Any,
     ErrorClass,
@@ -30,15 +40,6 @@ from ._shared import (
     timezone,
     urllib,
 )
-
-
-from ._cs_endpoint_store import (
-    load_fresh_cs_endpoint,  # noqa: F401
-    publish_cs_endpoint,
-    refresh_cs_credentials,
-    resolve_cs_credentials,
-)
-from fractalpus.effective_work import PLUMBING_CS_METHODS
 
 _PLUMBING_CS_METHODS = PLUMBING_CS_METHODS
 
@@ -143,10 +144,8 @@ def _pool_key(scheme: str, host: str, port: int) -> tuple[str, str, int, str]:
 def _safe_close_conn(conn: http.client.HTTPConnection | None) -> None:
     if conn is None:
         return
-    try:
+    with suppress(Exception):
         conn.close()
-    except Exception:
-        pass
 
 
 def _is_idle_socket_alive(conn: http.client.HTTPConnection) -> bool:
@@ -283,7 +282,7 @@ def _emit_cell_decision_effect(
 ) -> dict[str, Any] | None:
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
-    except Exception:
+    except Exception:  # noqa: BLE001 - optional telemetry must never alter delivery
         return None
     organ_id = "fractalpus.bus_cells.cs_transport_cell"
     eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
@@ -332,7 +331,7 @@ def _emit_cell_decision_effect(
             detail=eff_detail,
             ops_dir=eff_ops,
         )
-    except Exception:
+    except Exception:  # noqa: BLE001 - optional telemetry must never alter delivery
         return None
 
 
@@ -402,7 +401,7 @@ def check_cs_backpressure(*, ops_dir: pathlib.Path | str | None = None) -> float
             data = json.loads(bp_path.read_text(encoding="utf-8-sig"))
         until = float(data.get("cooldown_until_epoch") or 0.0)
         return max(0.0, until - time.time())
-    except Exception:
+    except Exception:  # noqa: BLE001 - an unreadable cooldown must remain fail-open
         return 0.0
 
 
@@ -440,11 +439,21 @@ def _verify_retry_target_cid(method: str, payload: dict[str, Any]) -> bool:
     return bool(_UUID_RE.match(target_cid))
 
 
+def _default_cs_timeout(method: str) -> float:
+    try:
+        seconds = float(os.environ.get("FRACTALPUS_CS_TIMEOUT_SECONDS", ""))
+    except ValueError:
+        seconds = 0.0
+    if math.isfinite(seconds) and seconds > 0:
+        return seconds
+    return 120.0 if method == "CreateConversation" else 60.0
+
+
 def call_cs(
     method: str,
     payload: dict[str, Any],
     *,
-    timeout: float = 30.0,
+    timeout: float | None = None,
     ops_dir: pathlib.Path | str | None = None,
 ) -> dict[str, Any]:
     addr, csrf = resolve_cs_credentials(ops_dir=ops_dir)
@@ -467,7 +476,7 @@ def call_cs(
             method="POST",
         )
 
-    eff_timeout = max(0.1, float(timeout))
+    eff_timeout = max(0.1, _default_cs_timeout(method) if timeout is None else float(timeout))
     body_bytes = json.dumps(payload).encode("utf-8")
     ob = get_org_bus()
     cs_circuit_name = ob._CS_CIRCUIT_NAME
@@ -640,10 +649,8 @@ def call_cs(
                 time.sleep(delay_s)
                 continue
             if not definite_pre_delivery:
-                try:
-                    setattr(exc, "uncertain_delivery", True)
-                except Exception:
-                    pass
+                with suppress(Exception):
+                    exc.uncertain_delivery = True
             if registry is not None and ErrorClass is not None:
                 registry.record_failure(
                     cs_circuit_name,

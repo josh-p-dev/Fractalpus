@@ -11,11 +11,13 @@ from __future__ import annotations
 import argparse
 import ast
 import fnmatch
+import hashlib
 import json
 import os
 import posixpath
 import re
 import sys
+import threading
 import time
 from collections import Counter, defaultdict, deque
 from pathlib import Path
@@ -30,6 +32,12 @@ from fractalpus.architect.contention_radar import (
     TEST_DIRS,
     TEST_FILE_PATTERNS,
 )
+from fractalpus.native_cutover.blood_s0_fastpath import (
+    CANONICAL_SKIP_DIRS,
+    is_canonical_skip_dir,
+    load_ops_cache_json,
+    save_ops_cache_json,
+)
 
 # Defensive merge so GDScript/TSCN/Blood work even if contention_radar.py lags.
 _EFFECTIVE_EXT_TO_LANG: dict[str, str] = {
@@ -38,26 +46,11 @@ _EFFECTIVE_EXT_TO_LANG: dict[str, str] = {
     ".tscn": "gdscript",
     ".blood": "blood",
 }
-_EFFECTIVE_SKIP_DIRS: set[str] = set(SKIP_DIRS) | {
-    ".godot",
-    ".import",
-    ".blood",
-    ".worktrees",
-    ".ops",
-    ".worktree",
-    "worktrees",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".ruff_cache",
-    "target",
-    "dist",
-    "build",
-    "node_modules",
-    ".git",
-    ".venv",
-    "venv",
-    "__pycache__",
-}
+_EFFECTIVE_SKIP_DIRS: set[str] = set(SKIP_DIRS) | set(CANONICAL_SKIP_DIRS)
+
+_GRAPH_CACHE_LOCK = threading.Lock()
+_GRAPH_MEM_CACHE: dict[str, tuple[str, dict[str, Any]]] = {}
+_GRAPH_CACHE_FILENAME = "ast_conflict_cones_graph_cache.json"
 
 # ---------------------------------------------------------------------------
 # Linear regexes for polyglot extraction (no catastrophic backtracking)
@@ -192,6 +185,7 @@ def _walk_source_files(root: Path, exclude_tests: bool) -> list[tuple[str, Path,
             d
             for d in dirnames
             if d not in _EFFECTIVE_SKIP_DIRS
+            and not is_canonical_skip_dir(d)
             and (not exclude_tests or d not in TEST_DIRS)
             and _path_within_root(root, Path(dirpath) / d)
         )
@@ -1948,6 +1942,37 @@ def build_symbol_graph(
         if _walked is not None
         else _walk_source_files(root, exclude_tests=exclude_tests)
     )
+    focus_sig = ",".join(sorted(focus_files)) if focus_files is not None else "*"
+    cache_key = f"{root}|{SCHEMA_VERSION}|{int(exclude_tests)}|{focus_sig}|{max_depth}"
+    tree_hasher = hashlib.sha256()
+    for rel, abs_p, lang in walked:
+        try:
+            st = os.stat(abs_p)
+            tree_hasher.update(f"{rel}\0{lang}\0{st.st_mtime_ns}\0{st.st_size}\n".encode("utf-8", errors="replace"))
+        except OSError:
+            tree_hasher.update(f"{rel}\0{lang}\0missing\n".encode("utf-8", errors="replace"))
+    tree_sig = tree_hasher.hexdigest()[:24]
+
+    with _GRAPH_CACHE_LOCK:
+        mem_hit = _GRAPH_MEM_CACHE.get(cache_key)
+    if mem_hit is not None and mem_hit[0] == tree_sig:
+        cached = dict(mem_hit[1])
+        cached["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        return cached
+
+    disk_cache = load_ops_cache_json(root, _GRAPH_CACHE_FILENAME)
+    if (
+        isinstance(disk_cache, dict)
+        and disk_cache.get("cache_key") == cache_key
+        and disk_cache.get("tree_sig") == tree_sig
+        and isinstance(disk_cache.get("graph"), dict)
+    ):
+        graph_payload = dict(disk_cache["graph"])
+        with _GRAPH_CACHE_LOCK:
+            _GRAPH_MEM_CACHE[cache_key] = (tree_sig, graph_payload)
+        out = dict(graph_payload)
+        out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        return out
     file_set = {rel for rel, _, _ in walked}
     py_index = _build_python_module_index(file_set)
     go_dirs = _build_go_dir_index(file_set)
@@ -2110,7 +2135,7 @@ def build_symbol_graph(
                 "languages": dict(sorted(lang_counts.items())),
             },
         )
-    return {
+    result_graph = {
         "schema_version": SCHEMA_VERSION,
         "repo_root": str(root),
         "elapsed_ms": elapsed_ms,
@@ -2120,6 +2145,14 @@ def build_symbol_graph(
         "forward_edges": dict(forward_edges),
         "reverse_edges": dict(reverse_edges),
     }
+    with _GRAPH_CACHE_LOCK:
+        _GRAPH_MEM_CACHE[cache_key] = (tree_sig, result_graph)
+    save_ops_cache_json(
+        root,
+        _GRAPH_CACHE_FILENAME,
+        {"cache_key": cache_key, "tree_sig": tree_sig, "graph": result_graph},
+    )
+    return result_graph
 
 
 # ---------------------------------------------------------------------------

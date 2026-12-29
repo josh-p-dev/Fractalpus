@@ -12,12 +12,21 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
 import re
 import threading
 import time
 from collections import deque
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+
+from fractalpus.native_cutover.blood_s0_fastpath import (
+    is_canonical_skip_dir,
+    load_ops_cache_json,
+    save_ops_cache_json,
+    scan_diff_batch_fast,
+)
 
 from . import register_organ_probe
 from ._common import OrganProbeContext, _l3_level_from_shared, _make_level
@@ -25,6 +34,8 @@ from ._common import OrganProbeContext, _l3_level_from_shared, _make_level
 _AST_IMPORT_MEM_CACHE: dict[tuple[str, int, int, str], frozenset[str]] = {}
 _AST_IMPORT_DISK_LOADED: set[str] = set()
 _AST_IMPORT_LOCK = threading.Lock()
+_REPORT_MEM_CACHE: dict[str, tuple[str, dict[str, Any]]] = {}
+_REPORT_CACHE_FILENAME = "subpackage_wiring_report_cache.json"
 
 
 def _schema_fingerprint(
@@ -44,48 +55,42 @@ def _load_disk_ast_cache(repo_root: Path, fp: str) -> None:
         if root_key in _AST_IMPORT_DISK_LOADED:
             return
         _AST_IMPORT_DISK_LOADED.add(root_key)
-    cache_path = repo_root / ".ops" / ".cache" / "subpackage_wiring_ast_cache.json"
-    if not cache_path.is_file():
+    raw = load_ops_cache_json(repo_root, "subpackage_wiring_ast_cache.json")
+    if not isinstance(raw, dict) or raw.get("fingerprint") != fp:
         return
-    try:
-        raw = json.loads(cache_path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict) or raw.get("fingerprint") != fp:
-            return
-        entries = raw.get("entries")
-        if not isinstance(entries, dict):
-            return
-        with _AST_IMPORT_LOCK:
-            for fpath_str, rec in entries.items():
-                if isinstance(rec, list) and len(rec) == 3:
-                    mtime_ns, size, nodes = rec
-                    if isinstance(mtime_ns, int) and isinstance(size, int) and isinstance(nodes, list):
-                        _AST_IMPORT_MEM_CACHE[(fpath_str, mtime_ns, size, fp)] = frozenset(str(n) for n in nodes)
-    except Exception:
+    entries = raw.get("entries")
+    if not isinstance(entries, dict):
         return
+    with _AST_IMPORT_LOCK:
+        for fpath_str, rec in entries.items():
+            if isinstance(rec, list) and len(rec) == 3:
+                mtime_ns, size, nodes = rec
+                if isinstance(mtime_ns, int) and isinstance(size, int) and isinstance(nodes, list):
+                    _AST_IMPORT_MEM_CACHE[(fpath_str, mtime_ns, size, fp)] = frozenset(str(n) for n in nodes)
 
 
 def _save_disk_ast_cache(repo_root: Path, fp: str, root_str: str) -> None:
-    ops_dir = repo_root / ".ops"
-    if not ops_dir.is_dir():
-        return
-    cache_dir = ops_dir / ".cache"
-    cache_path = cache_dir / "subpackage_wiring_ast_cache.json"
-    try:
-        with _AST_IMPORT_LOCK:
-            entries = {
-                fpath_str: [mtime_ns, size, sorted(nodes)]
-                for (fpath_str, mtime_ns, size, entry_fp), nodes in _AST_IMPORT_MEM_CACHE.items()
-                if entry_fp == fp and fpath_str.startswith(root_str)
-            }
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        tmp_path = cache_path.with_suffix(".tmp")
-        tmp_path.write_text(
-            json.dumps({"fingerprint": fp, "entries": entries}, separators=(",", ":")),
-            encoding="utf-8",
-        )
-        tmp_path.replace(cache_path)
-    except Exception:
-        return
+    with _AST_IMPORT_LOCK:
+        entries = {
+            fpath_str: [mtime_ns, size, sorted(nodes)]
+            for (fpath_str, mtime_ns, size, entry_fp), nodes in _AST_IMPORT_MEM_CACHE.items()
+            if entry_fp == fp and fpath_str.startswith(root_str)
+        }
+    save_ops_cache_json(
+        repo_root,
+        "subpackage_wiring_ast_cache.json",
+        {"fingerprint": fp, "entries": entries},
+    )
+
+
+def run_hygiene_fast_probe(
+    files: Sequence[dict[str, str]],
+    *,
+    repo_root: Path | str | None = None,
+    prefer_native: bool = True,
+) -> dict[str, Any]:
+    """Run Track Q `hygiene_fast` diff scanner for organ/wiring probes."""
+    return scan_diff_batch_fast(files, repo_root=repo_root, prefer_native=prefer_native)
 
 
 def _code_root() -> Path:
@@ -202,11 +207,11 @@ def _iter_py_files(base_dir: Path) -> list[Path]:
         return []
     files: list[Path] = []
     try:
-        for path in base_dir.rglob("*.py"):
-            if "__pycache__" in path.parts:
-                continue
-            if path.is_file():
-                files.append(path)
+        for dirpath, dirnames, filenames in os.walk(str(base_dir), topdown=True):
+            dirnames[:] = sorted(d for d in dirnames if not is_canonical_skip_dir(d))
+            for fname in filenames:
+                if fname.endswith(".py"):
+                    files.append(Path(dirpath) / fname)
     except OSError:
         return []
     files.sort()
@@ -681,6 +686,26 @@ def _node_transitive_label(node: str) -> str:
     return f"{node} (transitive)"
 
 
+def _wiring_tree_fingerprint(repo_root: Path, fp: str) -> str:
+    h = hashlib.sha256()
+    h.update(fp.encode("utf-8"))
+    for sub in ("fractalpus", "hooks", "scripts", "tests"):
+        for py_file in _iter_py_files(repo_root / sub):
+            try:
+                st = os.stat(py_file)
+                h.update(f"{py_file}\0{st.st_mtime_ns}\0{st.st_size}\n".encode("utf-8", errors="replace"))
+            except OSError:
+                continue
+    pyproject = repo_root / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            st = os.stat(pyproject)
+            h.update(f"pyproject\0{st.st_mtime_ns}\0{st.st_size}\n".encode("utf-8", errors="replace"))
+        except OSError:
+            pass
+    return h.hexdigest()[:24]
+
+
 def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
     """Scan ``repo_root`` with Python ``ast`` and classify every ``fractalpus/<subpkg>``."""
     root = Path(repo_root).resolve()
@@ -691,6 +716,25 @@ def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
     discovered_scripts_list = _discover_scripts(root)
     discovered_scripts = frozenset(discovered_scripts_list)
     fp = _schema_fingerprint(discovered, discovered_mods, discovered_scripts)
+    tree_sig = _wiring_tree_fingerprint(root, fp)
+    root_key = str(root)
+
+    with _AST_IMPORT_LOCK:
+        mem_hit = _REPORT_MEM_CACHE.get(root_key)
+    if mem_hit is not None and mem_hit[0] == tree_sig:
+        return dict(mem_hit[1])
+
+    disk_report = load_ops_cache_json(root, _REPORT_CACHE_FILENAME)
+    if (
+        isinstance(disk_report, dict)
+        and disk_report.get("tree_sig") == tree_sig
+        and isinstance(disk_report.get("report"), dict)
+    ):
+        rep = dict(disk_report["report"])
+        with _AST_IMPORT_LOCK:
+            _REPORT_MEM_CACHE[root_key] = (tree_sig, rep)
+        return dict(rep)
+
     _load_disk_ast_cache(root, fp)
 
     runtime_callers: dict[str, set[str]] = {s: set() for s in discovered_list}
@@ -844,7 +888,7 @@ def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
     }
 
     _save_disk_ast_cache(root, fp, str(root))
-    return {
+    report = {
         "repo_root": str(root),
         "subpackages": subpackages_report,
         "counts": counts,
@@ -853,6 +897,10 @@ def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
         "wired_in_default_loop": sorted(wired_in_default_loop),
         "hook_or_bus_wired": sorted(hook_or_bus_wired),
     }
+    with _AST_IMPORT_LOCK:
+        _REPORT_MEM_CACHE[root_key] = (tree_sig, report)
+    save_ops_cache_json(root, _REPORT_CACHE_FILENAME, {"tree_sig": tree_sig, "report": report})
+    return report
 
 
 _VERIFIED_STATE_PRIORITY: dict[str, int] = {

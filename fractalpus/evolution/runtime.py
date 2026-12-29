@@ -568,41 +568,41 @@ def evolve_repo_strategies(
 
             is_effective = bool(changed or dgm_updated or arena_frontier_size > 0)
             claimed_state = "EFFECTIVE" if is_effective else "INVOKED"
-            for producer_id, delta_after in (
-                ("dgm_lineage_tournament", dgm_summary),
-                ("cross_family_pareto_arena", pareto_summary),
-            ):
-                record_organ_activation(
-                    producer_id,
-                    phase="evolution:runtime",
-                    provenance="live_execution",
-                    ops_dir=root / ".ops",
-                    execution_id=execution_id,
-                    detail={
-                        "identified_consumer": "evolution.runtime.evolve_repo_strategies",
-                        "surface": "strategy_selection",
-                    },
-                    decision_contract={
-                        "schema_version": "DecisionContractV1",
-                        "producer_id": producer_id,
-                        "identified_consumer": "evolution.runtime.evolve_repo_strategies",
-                        "activation_mechanism": "fractalpus/evolution/runtime.py:evolve_repo_strategies",
-                        "default_on": True,
-                    },
-                    decision_effect={
-                        "schema_version": "DecisionEffectV1",
-                        "producer_id": producer_id,
-                        "provenance": "live_execution",
-                        "claimed_state": claimed_state,
-                        "behavioral_delta": {
-                            "changed": is_effective,
-                            "before": len(before),
-                            "after": delta_after,
-                            "receipt_id": execution_id,
+            producer_id = "fractalpus.octopus_brain.dgm_pareto_evolution"
+            record_organ_activation(
+                producer_id,
+                phase="evolution:runtime",
+                provenance="live_execution",
+                ops_dir=root / ".ops",
+                execution_id=execution_id,
+                detail={
+                    "identified_consumer": "evolution.runtime.evolve_repo_strategies",
+                    "surface": "strategy_selection",
+                },
+                decision_contract={
+                    "schema_version": "DecisionContractV1",
+                    "producer_id": producer_id,
+                    "identified_consumer": "evolution.runtime.evolve_repo_strategies",
+                    "activation_mechanism": "fractalpus/evolution/runtime.py:evolve_repo_strategies",
+                    "default_on": True,
+                },
+                decision_effect={
+                    "schema_version": "DecisionEffectV1",
+                    "producer_id": producer_id,
+                    "provenance": "live_execution",
+                    "claimed_state": claimed_state,
+                    "behavioral_delta": {
+                        "changed": is_effective,
+                        "before": len(before),
+                        "after": {
+                            "dgm_lineage": dgm_summary,
+                            "pareto_arena": pareto_summary,
                         },
+                        "receipt_id": execution_id,
                     },
-                    effective=is_effective,
-                )
+                },
+                effective=is_effective,
+            )
         except Exception:
             pass
 

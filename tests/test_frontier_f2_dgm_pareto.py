@@ -559,20 +559,23 @@ def test_evolve_repo_strategies_wiring_and_ledger(tmp_path: Path) -> None:
     loaded_archive = DGMLineageArchive.load(dgm_archive_path)
     assert len(loaded_archive.nodes) >= 1
 
-    ledger_path = tmp_path / ".ops" / "capability_ledger.jsonl"
-    assert ledger_path.is_file()
-    events = [
-        json.loads(line)
-        for line in ledger_path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    matching = [
-        ev for ev in events
-        if ev.get("detail", {}).get("decision_contract", {}).get("identified_consumer")
-        == "evolution.runtime.evolve_repo_strategies"
-    ]
+    from fractalpus.octopus_brain.ledger import read_ledger_events
+
+    canonical_id = "fractalpus.octopus_brain.dgm_pareto_evolution"
+    default_events = read_ledger_events(tmp_path)
+    assert all(
+        ev.get("capability_id") != canonical_id and ev.get("organ_id") != canonical_id
+        for ev in default_events
+    )
+
+    matching = read_ledger_events(tmp_path, capability_id=canonical_id)
     assert len(matching) >= 1
     assert any(ev.get("provenance") == "live_execution" for ev in matching)
+    assert any(
+        ev.get("detail", {}).get("decision_contract", {}).get("identified_consumer")
+        == "evolution.runtime.evolve_repo_strategies"
+        for ev in matching
+    )
     assert any(
         ev.get("detail", {}).get("decision_contract", {}).get("schema_version")
         == "DecisionContractV1"
@@ -581,6 +584,14 @@ def test_evolve_repo_strategies_wiring_and_ledger(tmp_path: Path) -> None:
     assert any(
         ev.get("detail", {}).get("decision_effect", {}).get("schema_version")
         == "DecisionEffectV1"
+        and isinstance(
+            ev.get("detail", {}).get("decision_effect", {}).get("behavioral_delta"),
+            dict,
+        )
+        and "dgm_lineage"
+        in ev["detail"]["decision_effect"]["behavioral_delta"].get("after", {})
+        and "pareto_arena"
+        in ev["detail"]["decision_effect"]["behavioral_delta"].get("after", {})
         for ev in matching
     )
 

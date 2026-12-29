@@ -35,6 +35,86 @@ def _has_nonempty_field(obj: dict[str, Any], key: str) -> bool:
     return not isinstance(val, str)
 
 
+_GHOST_HANDS_LEDGER_PREFIXES = ("fractalpus.ghost_hands", "ghost_hands.")
+_NON_LIVE_PROVENANCES = frozenset({"synthetic_test", "dry_run"})
+
+
+def _scan_ghost_hands_ledger_evidence(ledger_path: Path) -> tuple[bool, int, str | None]:
+    """Scan ``.ops/capability_ledger.jsonl`` for live Ghost Hands activation records."""
+    try:
+        raw = ledger_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return False, 0, f"unreadable: {exc}"
+    live_count = 0
+    for line in raw.splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        organ_id = str(obj.get("organ_id") or obj.get("capability_id") or "").strip()
+        if not organ_id.startswith(_GHOST_HANDS_LEDGER_PREFIXES):
+            continue
+        prov = str(obj.get("provenance") or "").strip().lower()
+        if prov in _NON_LIVE_PROVENANCES:
+            continue
+        live_count += 1
+    return live_count > 0, live_count, None
+
+
+def _validate_json_object_or_list(path: Path) -> tuple[bool, str | None, dict[str, Any]]:
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return False, f"unreadable: {exc}", {}
+    if not raw.strip():
+        return False, "empty file", {}
+    try:
+        obj = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return False, f"invalid JSON: {exc.msg}", {}
+    if isinstance(obj, dict):
+        matched_keys = [k for k in obj if _has_nonempty_field(obj, k)]
+        if not matched_keys:
+            return False, "missing non-empty structured fields", {}
+        return True, None, {"keys": matched_keys}
+    if isinstance(obj, list):
+        nonempty = [item for item in obj if isinstance(item, dict) and any(_has_nonempty_field(item, k) for k in item)]
+        if not nonempty:
+            return False, "no non-empty structured objects in JSON array", {}
+        return True, None, {"records": len(nonempty)}
+    return False, "top-level JSON value is not an object or array", {}
+
+
+def _validate_jsonl_structured(path: Path) -> tuple[bool, str | None, dict[str, Any]]:
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return False, f"unreadable: {exc}", {}
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if not lines:
+        return False, "empty file", {}
+    parsed_count = 0
+    structured_count = 0
+    for idx, line in enumerate(lines, start=1):
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError as exc:
+            return False, f"invalid JSON on line {idx}: {exc.msg}", {}
+        if not isinstance(obj, dict):
+            return False, f"line {idx} is not a JSON object", {}
+        parsed_count += 1
+        if any(_has_nonempty_field(obj, k) for k in obj):
+            structured_count += 1
+    if structured_count == 0:
+        return False, "no JSON object with any non-empty structured field", {}
+    return True, None, {"records": parsed_count, "structured_records": structured_count}
+
+
 def _validate_cul_ops_receipts(ops: Path) -> tuple[str, str, dict[str, Any]]:
     """Validate structured JSON/JSONL Ghost Hands receipt files under .ops/."""
     outcomes_path = ops / "ghost_hands_outcomes.jsonl"
@@ -43,79 +123,42 @@ def _validate_cul_ops_receipts(ops: Path) -> tuple[str, str, dict[str, Any]]:
         if legacy_outcomes.exists():
             outcomes_path = legacy_outcomes
     probe_path = ops / "ghost_hands_probe.json"
+    trajectories_path = ops / "ghost_hands_trajectories.jsonl"
+    handoffs_path = ops / "ghost_hands_handoffs.json"
+    prove_receipt_path = ops / "prove_live_receipt.json"
+    ledger_path = ops / "capability_ledger.jsonl"
 
     present: list[str] = []
     valid: list[str] = []
     invalid: dict[str, str] = {}
     details: dict[str, Any] = {}
 
-    if outcomes_path.exists():
-        present.append(outcomes_path.name)
-        try:
-            raw = outcomes_path.read_text(encoding="utf-8")
-        except OSError as exc:
-            invalid[outcomes_path.name] = f"unreadable: {exc}"
-        else:
-            lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-            if not lines:
-                invalid[outcomes_path.name] = "empty file"
+    for jsonl_path in (outcomes_path, trajectories_path):
+        if jsonl_path.exists():
+            present.append(jsonl_path.name)
+            ok, err, info = _validate_jsonl_structured(jsonl_path)
+            if not ok:
+                invalid[jsonl_path.name] = err or "invalid JSONL"
             else:
-                parsed_count = 0
-                structured_count = 0
-                parse_err: str | None = None
-                for idx, line in enumerate(lines, start=1):
-                    try:
-                        obj = json.loads(line)
-                    except json.JSONDecodeError as exc:
-                        parse_err = f"invalid JSON on line {idx}: {exc.msg}"
-                        break
-                    if not isinstance(obj, dict):
-                        parse_err = f"line {idx} is not a JSON object"
-                        break
-                    parsed_count += 1
-                    if any(_has_nonempty_field(obj, k) for k in obj):
-                        structured_count += 1
-                if parse_err:
-                    invalid[outcomes_path.name] = parse_err
-                elif structured_count == 0:
-                    invalid[outcomes_path.name] = (
-                        "no JSON object with any non-empty structured field"
-                    )
-                else:
-                    valid.append(outcomes_path.name)
-                    details[outcomes_path.name] = {
-                        "records": parsed_count,
-                        "structured_records": structured_count,
-                    }
+                valid.append(jsonl_path.name)
+                details[jsonl_path.name] = info
 
-    if probe_path.exists():
-        present.append(probe_path.name)
-        try:
-            raw = probe_path.read_text(encoding="utf-8")
-        except OSError as exc:
-            invalid[probe_path.name] = f"unreadable: {exc}"
-        else:
-            if not raw.strip():
-                invalid[probe_path.name] = "empty file"
+    for json_path in (probe_path, handoffs_path, prove_receipt_path):
+        if json_path.exists():
+            present.append(json_path.name)
+            ok, err, info = _validate_json_object_or_list(json_path)
+            if not ok:
+                invalid[json_path.name] = err or "invalid JSON"
             else:
-                try:
-                    obj = json.loads(raw)
-                except json.JSONDecodeError as exc:
-                    invalid[probe_path.name] = f"invalid JSON: {exc.msg}"
-                else:
-                    if not isinstance(obj, dict):
-                        invalid[probe_path.name] = "top-level JSON value is not an object"
-                    else:
-                        matched_keys = [
-                            k for k in obj if _has_nonempty_field(obj, k)
-                        ]
-                        if not matched_keys:
-                            invalid[probe_path.name] = (
-                                "missing non-empty probe fields"
-                            )
-                        else:
-                            valid.append(probe_path.name)
-                            details[probe_path.name] = {"keys": matched_keys}
+                valid.append(json_path.name)
+                details[json_path.name] = info
+
+    if ledger_path.exists():
+        has_live, live_count, ledger_err = _scan_ghost_hands_ledger_evidence(ledger_path)
+        if ledger_err is None and has_live:
+            present.append(ledger_path.name)
+            valid.append(ledger_path.name)
+            details[ledger_path.name] = {"live_ghost_hands_events": live_count}
 
     evidence: dict[str, Any] = {
         "files": present,
@@ -124,7 +167,14 @@ def _validate_cul_ops_receipts(ops: Path) -> tuple[str, str, dict[str, Any]]:
         "details": details,
     }
     if not present:
-        return "missing", "No ghost_hands_outcomes.jsonl or ghost_hands_probe.json.", evidence
+        return (
+            "missing",
+            (
+                "No ghost_hands_outcomes.jsonl, ghost_hands_probe.json, ghost_hands_trajectories.jsonl, "
+                "ghost_hands_handoffs.json, prove_live_receipt.json, or live ghost_hands capability_ledger events."
+            ),
+            evidence,
+        )
     if invalid:
         bad = "; ".join(f"{name} ({reason})" for name, reason in invalid.items())
         return "fail", f"Invalid Ghost Hands receipt(s): {bad}.", evidence
@@ -296,12 +346,12 @@ def audit_ghost_hands_cul(ctx: OrganProbeContext) -> dict[str, Any]:
         )
 
     gh_path = _find_repo_file(repo_root, package_root, "fractalpus/ghost_hands/ghost_hands.py")
-    client_path = _find_repo_file(repo_root, package_root, "fractalpus/ghost_hands/culd_client.py")
+    runtime_path = _find_repo_file(repo_root, package_root, "fractalpus/ghost_hands/runtime.py")
     missing = [
         name
         for name, p in (
             ("fractalpus/ghost_hands/ghost_hands.py", gh_path),
-            ("fractalpus/ghost_hands/culd_client.py", client_path),
+            ("fractalpus/ghost_hands/runtime.py", runtime_path),
         )
         if p is None
     ]
@@ -310,7 +360,7 @@ def audit_ghost_hands_cul(ctx: OrganProbeContext) -> dict[str, Any]:
         l2 = _make_level("fail", f"Missing Ghost Hands runtime file(s): {', '.join(missing)}.", {"missing": missing})
     else:
         smoke_ok, smoke_msg, smoke_ev = _run_cul_runtime_smoke()
-        smoke_ev["files"] = [str(gh_path), str(client_path)]
+        smoke_ev["files"] = [str(gh_path), str(runtime_path)]
         if not smoke_ok:
             l2_verdict = "HALF_WIRED"
             l2 = _make_level("fail", smoke_msg, smoke_ev)

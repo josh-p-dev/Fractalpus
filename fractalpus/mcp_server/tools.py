@@ -12,10 +12,11 @@ import json
 import os
 import re
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import unquote, urlparse
 
 _WIN_DRIVE_RELATIVE_RE = re.compile(r"^[A-Za-z]:(?![\\/])")
@@ -89,18 +90,23 @@ _DEFAULT_TOOLS_BOOTSTRAPPED: bool = False
 _WORKSPACE_ROOT_ENV = "FRACTALPUS_WORKSPACE_ROOT"
 
 
+_LAST_BOOTSTRAPPED_MODULES: tuple[str, ...] = ()
+
+
 def _ensure_default_tools_registered() -> None:
     """Lazily, idempotently, and fail-open discover and register opted-in MCP tool modules."""
-    global _DEFAULT_TOOLS_BOOTSTRAPPED
+    global _DEFAULT_TOOLS_BOOTSTRAPPED, _LAST_BOOTSTRAPPED_MODULES
     if _DEFAULT_TOOLS_BOOTSTRAPPED:
         return
     try:
         from fractalpus.mcp_server.discovery import discover_tool_modules
 
-        discover_tool_modules()
+        _LAST_BOOTSTRAPPED_MODULES = tuple(discover_tool_modules())
         _DEFAULT_TOOLS_BOOTSTRAPPED = True
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001 - fail-open bootstrap
+        import logging
+
+        logging.getLogger(__name__).warning("MCP default tool bootstrap failed: %s", exc)
 
 
 def _is_plugin_install_dir(path: Path) -> bool:
@@ -110,9 +116,7 @@ def _is_plugin_install_dir(path: Path) -> bool:
         return True
     if (path / "_plugin_root").is_dir():
         return True
-    if (path / "fractalpus" / "_plugin_root").is_dir():
-        return True
-    return False
+    return bool((path / "fractalpus" / "_plugin_root").is_dir())
 
 
 def parse_root_uri_or_path(raw: str | Path | None) -> Path | None:
@@ -294,9 +298,7 @@ def _is_effective_mcp_result(result: dict[str, Any]) -> bool:
     if result.get("mode") == "dry_run":
         return False
     status = str(result.get("status") or "").strip().lower()
-    if status in {"error", "failed", "skipped", "dry_run", "unavailable", "disabled"}:
-        return False
-    return True
+    return status not in {"error", "failed", "skipped", "dry_run", "unavailable", "disabled"}
 
 
 # Tools that read the capability ledger directly or already emit self-consistent
@@ -321,9 +323,7 @@ def _should_record_mcp_ledger(tool_name: str, args: dict[str, Any]) -> bool:
     if args.get("emit_ledger") is False:
         return False
     params = args.get("params")
-    if isinstance(params, dict) and params.get("emit_ledger") is False:
-        return False
-    return True
+    return not (isinstance(params, dict) and params.get("emit_ledger") is False)
 
 
 def _resolve_active_wave_id(repo_root: Path, args: dict[str, Any] | None = None) -> str:
@@ -694,7 +694,7 @@ def get_active_do_stage(repo_root: str | Path | None = None) -> int:
                         parsed = _extract_stage_int(val)
                         if parsed is not None:
                             return parsed
-    except Exception:
+    except Exception:  # noqa: BLE001, S110 - optional stage controller fallback
         pass
 
     # 2. Fallback to <root>/.ops/smartscripts/capability_stages.json.
@@ -763,7 +763,7 @@ def list_tools(
         from fractalpus.mcp_server.discovery import discover_gen3_organs
 
         organ_names = [o["name"] for o in discover_gen3_organs()]
-    except Exception:
+    except Exception:  # noqa: BLE001 - fail-open organ schema enrichment
         organ_names = []
     if organ_names:
         for tool in all_tools:
@@ -1319,7 +1319,7 @@ def _tool_fractalpus_memory_query(args: dict[str, Any], repo_root: Path) -> dict
             use_cache=False,
             include_scars=include_scars,
         )
-    except Exception:
+    except Exception:  # noqa: BLE001, S110 - optional RSI consult context
         pass
 
     tokens = [tok.lower() for tok in re.findall(r"[A-Za-z0-9_.\-]{2,}", query)]

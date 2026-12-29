@@ -9,7 +9,7 @@ import importlib
 import importlib.util
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +80,57 @@ def _invoke_tool_module_registration(mod: Any) -> bool:
     return False
 
 
+def _register_builtin_tool_modules(
+    registered: list[str],
+    errors: list[dict[str, str]],
+) -> set[str]:
+    """Lazily import and register built-in auto-registered MCP tool modules fail-open."""
+    seen: set[str] = set()
+
+    def _run_registrar(stem: str, loader: Any) -> None:
+        seen.add(stem)
+        try:
+            tool_names = loader()
+        except Exception as exc:  # noqa: BLE001 - fail-open for optional modules
+            logger.warning("Failed to register built-in MCP tool module %s: %s", stem, exc)
+            errors.append({"module": stem, "error": str(exc)})
+            return
+        if tool_names:
+            registered.append(stem)
+
+    def _reg_comms() -> list[str]:
+        from fractalpus.mcp_server.comms_tools import register_comms_tools
+
+        return register_comms_tools()
+
+    def _reg_federation() -> list[str]:
+        from fractalpus.mcp_server.federation_tools import register_federation_tools
+
+        return register_federation_tools()
+
+    def _reg_ghost_hands() -> list[str]:
+        from fractalpus.mcp_server.ghost_hands_tools import register_ghost_hands_tools
+
+        return register_ghost_hands_tools()
+
+    def _reg_octopus_unified() -> list[str]:
+        from fractalpus.mcp_server.octopus_unified_tools import (
+            register_octopus_unified_tools,
+        )
+
+        return register_octopus_unified_tools()
+
+    for stem, loader in (
+        ("comms_tools", _reg_comms),
+        ("federation_tools", _reg_federation),
+        ("ghost_hands_tools", _reg_ghost_hands),
+        ("octopus_unified_tools", _reg_octopus_unified),
+    ):
+        _run_registrar(stem, loader)
+
+    return seen
+
+
 def discover_tool_modules(
     package_dir: Path | None = None,
     *,
@@ -96,6 +147,10 @@ def discover_tool_modules(
 
     errors: list[dict[str, str]] = []
     registered: list[str] = []
+    seen_stems: set[str] = set()
+
+    if is_default_dir:
+        seen_stems = _register_builtin_tool_modules(registered, errors)
 
     if not target_dir.is_dir():
         msg = f"Tool package directory does not exist: {target_dir}"
@@ -104,7 +159,7 @@ def discover_tool_modules(
     else:
         for py_file in sorted(target_dir.glob("*.py")):
             stem = py_file.stem
-            if stem.startswith("_"):
+            if stem.startswith("_") or stem in seen_stems:
                 continue
             try:
                 mod = _load_module_from_path(
@@ -146,7 +201,7 @@ class Gen3OrganCell:
     priority: int = 100
     tags: tuple[str, ...] = ()
 
-    _meta: dict[str, Any] = {}
+    _meta: ClassVar[dict[str, Any]] = {}
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -190,9 +245,18 @@ def discover_gen3_organs(
 
     errors: list[dict[str, str]] = []
     organs: list[dict[str, Any]] = []
+    seen_stems: set[str] = set()
 
     if is_default_dir:
-        from fractalpus.mcp_server import gen3_organs as _gen3_organs  # noqa: F401
+        from fractalpus.mcp_server.gen3_organs import load_builtin_gen3_organs
+
+        builtin_organs = load_builtin_gen3_organs()
+        for entry in builtin_organs:
+            organs.append(entry)
+            mod_obj = entry.get("module")
+            mod_name = getattr(mod_obj, "__name__", "")
+            if mod_name:
+                seen_stems.add(mod_name.rsplit(".", 1)[-1])
 
     if not target_dir.is_dir():
         msg = f"Gen-3 organs directory does not exist: {target_dir}"
@@ -201,7 +265,7 @@ def discover_gen3_organs(
     else:
         for py_file in sorted(target_dir.glob("*.py")):
             stem = py_file.stem
-            if stem.startswith("_"):
+            if stem.startswith("_") or stem in seen_stems:
                 continue
             try:
                 mod = _load_module_from_path(

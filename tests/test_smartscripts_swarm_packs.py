@@ -355,7 +355,7 @@ def test_cost_and_gear_report_empty_and_populated(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_repo_onboard_audit_brownfield_repo(tmp_path: Path) -> None:
+def _create_brownfield_repo(tmp_path: Path) -> Path:
     repo = _init_git_repo(tmp_path)
     (repo / "pyproject.toml").write_text(
         '[project]\nname = "app"\n[tool.pytest.ini_options]\n', encoding="utf-8"
@@ -364,8 +364,12 @@ def test_repo_onboard_audit_brownfield_repo(tmp_path: Path) -> None:
         json.dumps({"devDependencies": {"vitest": "^2.0.0"}}), encoding="utf-8"
     )
     (repo / "CLAUDE.md").write_text("# Old rules\n", encoding="utf-8")
-    (repo / ".github" / "workflows").mkdir(parents=True)
-    (repo / ".github" / "workflows" / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+    (repo / ".gitlab-ci.yml").write_text("stages:\n  - test\n", encoding="utf-8")
+    return repo
+
+
+def test_repo_onboard_audit_brownfield_repo(tmp_path: Path) -> None:
+    repo = _create_brownfield_repo(tmp_path)
 
     res = run_swarm_repo_onboard_audit(repo_root=repo)
     _assert_contract(res, "swarm-repo-onboard-audit")
@@ -376,7 +380,7 @@ def test_repo_onboard_audit_brownfield_repo(tmp_path: Path) -> None:
     assert "pytest" in m["test_runners"]
     assert "vitest" in m["test_runners"]
     assert "CLAUDE.md" in m["legacy_ai_rules"]
-    assert ".github/workflows/ci.yml" in m["ci_workflows"]
+    assert ".gitlab-ci.yml" in m["ci_workflows"]
     assert m["git_commit_count"] >= 1
     assert m["recommended_autonomy_profile"] == "balanced"
     assert "/exorcise" in m["recommended_commands"]

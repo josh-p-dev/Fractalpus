@@ -436,9 +436,9 @@ def _collect_freshness_doc_paths(repo_root: Path) -> list[str]:
                 rel = entry.relative_to(repo_root).as_posix()
                 if not rel.startswith("docs/reports/"):
                     paths.add(rel)
-    cul_readme = repo_root / "docs" / "cul" / "README.md"
+    cul_readme = repo_root / "docs" / "ghost-hands" / "README.md"
     if cul_readme.is_file():
-        paths.add("docs/cul/README.md")
+        paths.add("docs/ghost-hands/README.md")
     return sorted(paths)
 
 

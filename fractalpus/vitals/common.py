@@ -145,6 +145,7 @@ _FEAT_FIX_RE = re.compile(r"^(feat|fix)(\([^)]*\))?!?:", re.IGNORECASE)
 
 _TOP_LEVEL_SECTIONS: tuple[str, ...] = (
     "jev",
+    "ghost_hands",
     "cul",
     "gear_state",
     "github",
@@ -221,10 +222,10 @@ ALARM_REMEDIATION_HINTS: dict[str, str] = {
         "and persist the receipt under `.ops/`."
     ),
     "CUL_ALL_ABSTAINED": (
-        "Inspect CUL preconditions/policy thresholds and verify an owned target window is visible."
+        "Inspect Ghost Hands preconditions/policy thresholds and verify an owned target window is visible."
     ),
     "CUL_NO_LIVE_SUCCESS": (
-        "Check recent CUL outcome logs under `.ops/` for action errors and rerun the live probe."
+        "Check recent Ghost Hands outcome logs under `.ops/` for action errors and rerun the live probe."
     ),
     "PLUGIN_VERSION_DRIFT": (
         "Sync the installed Fractalpus plugin with the repo version using `fractalpus upgrade`."

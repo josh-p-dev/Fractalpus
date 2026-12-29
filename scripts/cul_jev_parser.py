@@ -397,7 +397,7 @@ def _call_jev_live(
         sig = inspect.signature(ask_pack)
         kwargs: dict[str, Any] = {}
         if "caller_scope" in sig.parameters:
-            kwargs["caller_scope"] = "cul.jev_parser"
+            kwargs["caller_scope"] = "ghost_hands.jev_parser"
         if "parent_event_id" in sig.parameters:
             kwargs["parent_event_id"] = parent_event_id
         raw_response = ask_pack(payload, questions, **kwargs)

@@ -20,21 +20,21 @@ from fractalpus.budget.ledger import (
     HOSTED_JEV_MODEL_ID,
 )
 from fractalpus.commands import gh_browser_farm_cmd, gh_cerebellum_daemon_cmd, gh_screenspot_cmd
-from fractalpus.cul.browser_farm_v2 import (
+from fractalpus.ghost_hands.browser_farm_v2 import (
     RealBrowserBridgeBackend,
     TabJob,
 )
-from fractalpus.cul.cerebellum_daemon import (
+from fractalpus.ghost_hands.cerebellum_daemon import (
     HostedJevDriftResolverAdapter,
     _extract_anchor_patch_from_jev_decision,
 )
-from fractalpus.cul.errors import PermissionDeniedError
-from fractalpus.cul.real_browser_bridge import (
+from fractalpus.ghost_hands.errors import PermissionDeniedError
+from fractalpus.ghost_hands.real_browser_bridge import (
     DiscoveredCDPEndpoint,
     UserBrowserSession,
     acquire_real_browser,
 )
-from fractalpus.cul.zero_axtree_gauntlet import (
+from fractalpus.ghost_hands.zero_axtree_gauntlet import (
     EXECUTION_MODE_LIVE_HDESK_VERIFIED,
     EXECUTION_MODE_SIMULATED_IN_MEMORY,
     PROVENANCE_LIVE_HDESK,
@@ -82,7 +82,7 @@ def test_real_browser_bridge_backend_calls_valid_acquire_signature_and_wraps_per
         captured_kwargs.update(kwargs)
         return _FakePersistentBrowser()
 
-    monkeypatch.setattr("fractalpus.cul.browser_farm_v2.acquire_real_browser", _fake_acquire)
+    monkeypatch.setattr("fractalpus.ghost_hands.browser_farm_v2.acquire_real_browser", _fake_acquire)
 
     backend = RealBrowserBridgeBackend(
         mode="persistent_profile",
@@ -127,7 +127,7 @@ def test_real_browser_bridge_backend_applies_tab_group_on_user_session_and_enfor
         assert kwargs["allow_live_browser_attach"] is True
         return user_session
 
-    monkeypatch.setattr("fractalpus.cul.browser_farm_v2.acquire_real_browser", _fake_acquire)
+    monkeypatch.setattr("fractalpus.ghost_hands.browser_farm_v2.acquire_real_browser", _fake_acquire)
 
     backend_allowed = RealBrowserBridgeBackend(
         mode="attach_user",

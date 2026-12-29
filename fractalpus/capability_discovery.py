@@ -1367,25 +1367,26 @@ def analyze_primitive_gaps(
             "fractalpus discover --export-bridges",
         )
 
-    # 9. cul_visual_qa
-    cul_ops = _resolve_ops_dir(root, filename="cul.json")
-    if (cfg.get("cul") or {}).get("enabled") or (cul_ops / "cul.json").is_file():
+    # 9. cul_visual_qa (Ghost Hands)
+    gh_ops = _resolve_ops_dir(root, filename="cul.json")
+    gh_cfg = cfg.get("ghost_hands") or cfg.get("cul") or {}
+    if gh_cfg.get("enabled") or (gh_ops / "cul.json").is_file():
         _add(
             "p2",
             "cul_visual_qa",
             "configured",
-            "CUL visual QA is configured for desktop/window verification.",
-            "cul config present",
-            "fractalpus cul status",
+            "Ghost Hands visual QA is configured for desktop/window verification.",
+            "ghost_hands config present",
+            "fractalpus hands status",
         )
     else:
         _add(
             "p2",
             "cul_visual_qa",
             "under_utilized",
-            "CUL visual QA is not configured (optional unless verifying desktop/GUI apps).",
-            "no cul config in .ops/fractalpus.json",
-            "fractalpus cul status",
+            "Ghost Hands visual QA is not configured (optional unless verifying desktop/GUI apps).",
+            "no ghost_hands config in .ops/fractalpus.json",
+            "fractalpus hands status",
         )
 
     gaps.sort(key=lambda item: (_PRIORITY_ORDER.get(item["priority"], 99), item["primitive"]))

@@ -14,7 +14,7 @@ from fractalpus.budget.ledger import (
     estimate_hosted_jev_cost_usd,
 )
 from fractalpus.commands import discover_commands, get_command_spec
-from fractalpus.cul.cerebellum_daemon import (
+from fractalpus.ghost_hands.cerebellum_daemon import (
     CerebellumDistillerDaemon,
     DAEMON_STATE_FILENAME,
     HostedJevDriftResolverAdapter,

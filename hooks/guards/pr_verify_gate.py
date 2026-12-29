@@ -5,7 +5,7 @@ Auto-wires five orthogonal verification organs before a PR is opened:
 2. BoN-MAV weak-to-strong diff verification (`fractalpus.bon_mav.verifier`) — fail-closed on hard veto / P0.
 3. Cement-test anti-pattern scan — advisory.
 4. Epistemic calibration + CAGE-Cal quorum debiasing (`fractalpus.calibration`, `fractalpus.economics.cage_cal`) — advisory.
-5. Visual PR reflex + web asset contract (`fractalpus.cul.auto_pr_visual_reflex`, `fractalpus.contracts.web_asset_contract`) — fail-closed on path traversal / forbidden script tags.
+5. Visual PR reflex + web asset contract (`fractalpus.ghost_hands.auto_pr_visual_reflex`, `fractalpus.contracts.web_asset_contract`) — fail-closed on path traversal / forbidden script tags.
 
 All `fractalpus.*` imports are lazy inside helper functions so importing this
 guard cell has zero overhead and zero circular-import risk.
@@ -522,7 +522,7 @@ def _run_visual_and_web_asset_checks(
     }
     if existing_visual_files:
         try:
-            from fractalpus.cul.auto_pr_visual_reflex import run_auto_pr_visual_reflex
+            from fractalpus.ghost_hands.auto_pr_visual_reflex import run_auto_pr_visual_reflex
 
             reflex_result = run_auto_pr_visual_reflex(
                 repo_root=repo_root,

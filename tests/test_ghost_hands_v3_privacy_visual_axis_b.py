@@ -11,21 +11,21 @@ from typing import Any
 
 import pytest
 
-from fractalpus.cul import (
+from fractalpus.ghost_hands import (
     PrivatePathViolationError,
     is_inside_git_repo_or_worktree,
     run_axis_b_gauntlet,
     validate_private_capture_path,
     validate_private_output_dir,
 )
-from fractalpus.cul.axis_b_gauntlet import RECEIPT_FILENAME
-from fractalpus.cul.grounding_cascade import EXECUTION_KIND_LOCAL
-from fractalpus.cul.jev_vision_pyramid import encode_png_rgb
-from fractalpus.cul.visual_pr_gate import (
+from fractalpus.ghost_hands.axis_b_gauntlet import RECEIPT_FILENAME
+from fractalpus.ghost_hands.grounding_cascade import EXECUTION_KIND_LOCAL
+from fractalpus.ghost_hands.jev_vision_pyramid import encode_png_rgb
+from fractalpus.ghost_hands.visual_pr_gate import (
     VisualPrGate,
     VisualPrGateConfig,
 )
-from fractalpus.cul.visual_qa_runner import CaptureContainmentError
+from fractalpus.ghost_hands.visual_qa_runner import CaptureContainmentError
 from fractalpus.smartscripts.trajectory_cerebellum import (
     HOSTED_JEV_VISION_EXECUTION_KIND,
 )

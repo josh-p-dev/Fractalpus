@@ -80,7 +80,7 @@ _LAB_GROUP_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "Ghost Hands & Media",
         (
-            "cul",
+            "ghost-hands",
             "gh-",
             "hands",
             "screenspot",
@@ -289,7 +289,6 @@ PRIMARY_DOMAINS: tuple[DomainSpec, ...] = (
             "policy",
         ),
         nested_routes=(
-            ("cul", "cul"),
             ("browser-farm", "gh-browser-farm"),
             ("gh-browser-farm", "gh-browser-farm"),
             ("cerebellum", "gh-cerebellum"),

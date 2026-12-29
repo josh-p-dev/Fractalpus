@@ -1,6 +1,6 @@
 # Jev Visual Pyramid
 
-`fractalpus.cul.jev_vision_pyramid` implements a cost-bounded, fail-closed, coarse-to-fine visual localization and defect-inspection pipeline backed by `jev-1.16.0` image `assets`. When paired with `ElementStore` and `CulModalityRouter`, resolved targets are written back into Tier-0 so repeat lookups run locally in `<1ms` at `$0.00`.
+`fractalpus.ghost_hands.jev_vision_pyramid` implements a cost-bounded, fail-closed, coarse-to-fine visual localization and defect-inspection pipeline backed by `jev-1.16.0` image `assets`. When paired with `ElementStore` and `CulModalityRouter`, resolved targets are written back into Tier-0 so repeat lookups run locally in `<1ms` at `$0.00`.
 
 ## Architecture Overview
 
@@ -36,8 +36,8 @@ When Pillow (`PIL.Image`) is installed, the module automatically uses it as a fa
 ### Direct Target Localization (`find_target`)
 
 ```python
-from fractalpus.cul.element_store import ElementStore
-from fractalpus.cul.jev_vision_pyramid import JevVisualPyramid, VisionSearchBudget
+from fractalpus.ghost_hands.element_store import ElementStore
+from fractalpus.ghost_hands.jev_vision_pyramid import JevVisualPyramid, VisionSearchBudget
 
 store = ElementStore("<repo>/element_store.sqlite")
 budget = VisionSearchBudget(
@@ -74,7 +74,7 @@ if not result.abstained and result.matches:
 ### Visual Defect Inspection (`inspect_visual_defects`)
 
 ```python
-from fractalpus.cul.jev_vision_pyramid import JevVisualPyramid, VisionSearchBudget
+from fractalpus.ghost_hands.jev_vision_pyramid import JevVisualPyramid, VisionSearchBudget
 
 pyramid = JevVisualPyramid()
 result = pyramid.inspect_visual_defects(
@@ -88,9 +88,9 @@ print(result.abstained, len(result.matches), result.prune_ratio)
 ### Integration with `CulModalityRouter` (`make_jev_vision_handler`)
 
 ```python
-from fractalpus.cul.element_store import ElementStore
-from fractalpus.cul.jev_vision_pyramid import JevVisualPyramid, make_jev_vision_handler
-from fractalpus.cul.modality_router import CulModalityRouter
+from fractalpus.ghost_hands.element_store import ElementStore
+from fractalpus.ghost_hands.jev_vision_pyramid import JevVisualPyramid, make_jev_vision_handler
+from fractalpus.ghost_hands.modality_router import CulModalityRouter
 
 store = ElementStore("<repo>/element_store.sqlite")
 pyramid = JevVisualPyramid()
@@ -118,12 +118,12 @@ The CLI is **dry-run by default** and never makes paid API calls unless `--live`
 
 ```bash
 # Dry-run (default, $0.00)
-python -m fractalpus.cul.jev_vision_pyramid find \
+python -m fractalpus.ghost_hands.jev_vision_pyramid find \
   --image <image.png> \
   --query "Submit button"
 
 # Live run with Tier-0 ElementStore write-back
-python -m fractalpus.cul.jev_vision_pyramid find \
+python -m fractalpus.ghost_hands.jev_vision_pyramid find \
   --image <image.png> \
   --query "Submit button" \
   --db <repo>/element_store.sqlite \
@@ -137,12 +137,12 @@ python -m fractalpus.cul.jev_vision_pyramid find \
 
 ```bash
 # Dry-run (default, $0.00)
-python -m fractalpus.cul.jev_vision_pyramid inspect \
+python -m fractalpus.ghost_hands.jev_vision_pyramid inspect \
   --image <image.png> \
   --rubric "Check for clipped text or overlapping buttons"
 
 # Live run
-python -m fractalpus.cul.jev_vision_pyramid inspect \
+python -m fractalpus.ghost_hands.jev_vision_pyramid inspect \
   --image <image.png> \
   --rubric "Check for clipped text or overlapping buttons" \
   --live

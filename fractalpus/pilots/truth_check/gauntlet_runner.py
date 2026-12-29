@@ -9,7 +9,7 @@ branch, or deliverable:
    blind-witness judge decision (missing judge fails closed via ``grade_blind_witness``).
 2. **Real Execution Smoke / Ghost Hands Proof**: runs a real subprocess smoke
    command with a strict process-tree timeout and/or verifies an affirmative,
-   successful Ghost Hands (CUL) receipt. ZERO fake pass on timeout, non-zero
+   successful Ghost Hands receipt. ZERO fake pass on timeout, non-zero
    exit, paused-only receipt, proxy mode, or missing proof.
 3. **DeliverableQAGate Full-Content Grounding** (reusing
    ``fractalpus.quality.deliverable_qa_gate``): validates full-content readback

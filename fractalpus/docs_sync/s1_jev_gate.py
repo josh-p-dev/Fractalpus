@@ -18,7 +18,7 @@ _CALL_ID_ATTRS = ("call_id", "request_id", "receipt_id", "provider_id")
 
 _TRUTH_POLICY_BULLETS: tuple[str, ...] = (
     "Jev Vision and System-1 triage invoke the hosted HTTPS Jev API; never claim local-only, $0, or in-process Jev execution.",
-    "Fractalpus uses a 3-substrate architecture: Python orchestration + Blood runtime + Rust CUL (never claim zero-Rust).",
+    "Fractalpus uses a 3-substrate architecture: Python orchestration + Blood runtime + Rust Ghost Hands (never claim zero-Rust).",
     "v4.0.0 is FOOM (not 'Autonomous Multi-Repo Federation').",
 )
 
@@ -37,10 +37,10 @@ _QUESTION_SPECS: tuple[dict[str, str], ...] = (
         "id": "contradicts_3substrate_architecture",
         "type": "noul",
         "label": "contradicts_3substrate_architecture",
-        "hint": "Doc must accurately reflect the Python + Blood + Rust CUL 3-substrate architecture.",
+        "hint": "Doc must accurately reflect the Python + Blood + Rust Ghost Hands 3-substrate architecture.",
         "instructions": (
             "Does this doc falsely claim zero-Rust or omit/contradict the "
-            "Python + Blood + Rust CUL 3-substrate architecture?"
+            "Python + Blood + Rust Ghost Hands 3-substrate architecture?"
         ),
     },
     {

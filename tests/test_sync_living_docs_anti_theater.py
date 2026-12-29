@@ -329,7 +329,7 @@ def _copy_isolated_live_repo(tmp_path: Path, name: str) -> Path:
         Path("CHANGELOG.md"),
         Path("LICENSE"),
         Path("CONTRIBUTING.md"),
-        Path("crates/fractalpus-cul/README.md"),
+        Path("crates/fractalpus-ghost-hands/README.md"),
         Path("docs/LIVING_DOCS_MANIFEST.json"),
         Path("README.md"),
         Path("llms.txt"),

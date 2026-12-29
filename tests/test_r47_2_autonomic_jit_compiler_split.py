@@ -101,7 +101,7 @@ def test_cerebellum_cells_uses_lazy_pep562_discovery() -> None:
                 "assert 'fractalpus.smartscripts.cerebellum_cells.compiler' not in sys.modules; "
                 "import fractalpus.smartscripts.cerebellum_compiler as compiler; "
                 "assert compiler.EXECUTION_KIND_LOCAL == 'local_zero_cost'; "
-                "assert 'fractalpus.cul.grounding_cascade' not in sys.modules"
+                "assert 'fractalpus.ghost_hands.grounding_cascade' not in sys.modules"
             ),
         ],
         cwd=str(REPO_ROOT),

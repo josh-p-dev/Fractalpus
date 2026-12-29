@@ -13,12 +13,12 @@ from fractalpus.budget.ledger import (
 )
 from fractalpus.commands import discover_commands, get_command_spec
 from fractalpus.commands.gh_som_zoom_cmd import cmd_gh_som_zoom, register_parser
-from fractalpus.cul.jev_vision_pyramid import (
+from fractalpus.ghost_hands.jev_vision_pyramid import (
     VisionSearchBudget,
     encode_png_rgb,
     load_png_rgb,
 )
-from fractalpus.cul.som_zoom_grounder import (
+from fractalpus.ghost_hands.som_zoom_grounder import (
     SomZoomGrounder,
     assign_mark_id,
     bbox_to_roi_norm_milli,

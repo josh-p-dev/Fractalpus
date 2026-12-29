@@ -13,14 +13,14 @@ from typing import Any
 
 import pytest
 
-from fractalpus.cul.browser_executor import (
+from fractalpus.ghost_hands.browser_executor import (
     TAB_STATUS_COMPLETED,
     BrowserExecutor,
     BrowserExecutorConfig,
     BrowserTask,
     LoopbackHttpTransport,
 )
-from fractalpus.cul.cerebellum_daemon import (
+from fractalpus.ghost_hands.cerebellum_daemon import (
     DAEMON_STATE_FILENAME,
     CerebellumDistillerDaemon,
     append_cul_outcome_record,
@@ -28,9 +28,9 @@ from fractalpus.cul.cerebellum_daemon import (
     outcome_record_to_trajectory,
     redact_sensitive_payload,
 )
-from fractalpus.cul.ghost_hands import GhostHands, GhostHandsConfig
-from fractalpus.cul.tier_policy import SignedLoopbackGrant, TierPolicy
-from fractalpus.cul.trace_validator import validate_cul_trajectory_record
+from fractalpus.ghost_hands.ghost_hands import GhostHands, GhostHandsConfig
+from fractalpus.ghost_hands.tier_policy import SignedLoopbackGrant, TierPolicy
+from fractalpus.ghost_hands.trace_validator import validate_cul_trajectory_record
 
 
 class _LoopbackPageHandler(http.server.BaseHTTPRequestHandler):
@@ -82,7 +82,7 @@ def test_loopback_flows_capture_ingest_idempotent_and_distill(
 ) -> None:
     base_url, port = loopback_server
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     cerebellum_dir = ops_dir / "cerebellum"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
@@ -128,9 +128,9 @@ def test_loopback_flows_capture_ingest_idempotent_and_distill(
     gh = GhostHands(
         GhostHandsConfig(
             repo_root=tmp_path,
-            outcomes_log_path=".ops/cul_outcomes.jsonl",
+            outcomes_log_path=".ops/ghost_hands_outcomes.jsonl",
         ),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     gh_res = gh.browse_swarm(
         [f"{base_url}/flow-c"],
@@ -141,7 +141,7 @@ def test_loopback_flows_capture_ingest_idempotent_and_distill(
     assert gh_res["ok"] is True
     assert gh_res["executed_count"] == 1
 
-    # 3. Verify 3 validated trajectory records landed in .ops/cul_outcomes.jsonl with zero leaks.
+    # 3. Verify 3 validated trajectory records landed in .ops/ghost_hands_outcomes.jsonl with zero leaks.
     records = _read_jsonl(outcomes_path)
     assert len(records) == 3
     for rec in records:
@@ -181,7 +181,7 @@ def test_loopback_flows_capture_ingest_idempotent_and_distill(
 
 
 def test_trajectory_capture_redacts_secrets_images_and_host_paths(tmp_path: Path) -> None:
-    outcomes_path = tmp_path / ".ops" / "cul_outcomes.jsonl"
+    outcomes_path = tmp_path / ".ops" / "ghost_hands_outcomes.jsonl"
     fake_api_key = "sk" + "-" + "syntheticKey123456"
     fake_pat = "ghp" + "_" + "syntheticTok1234567890"
     fake_pwd = "synthetic" + "-secret-pwd"
@@ -235,7 +235,7 @@ def test_trajectory_capture_redacts_secrets_images_and_host_paths(tmp_path: Path
 
 def test_tier_b_and_bucket_a_excluded_from_autonomous_compilation(tmp_path: Path) -> None:
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     cerebellum_dir = ops_dir / "cerebellum"
 
     for idx in range(2):
@@ -282,12 +282,12 @@ def test_ghost_hands_desktop_flow_emits_verified_trajectory(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     gh = GhostHands(
-        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/ghost_hands_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
 
     def _desktop_backend(payload: dict[str, Any]) -> dict[str, Any]:
@@ -387,7 +387,7 @@ def test_p1_01_strict_bool_verification_rejects_non_bools_and_tracks_malformed(
 
     # Failed outcomes never compile into verified playbooks.
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     cerebellum_dir = ops_dir / "cerebellum"
     for idx in range(2):
         append_cul_outcome_record(
@@ -443,7 +443,7 @@ def test_p1_01_strict_bool_verification_rejects_non_bools_and_tracks_malformed(
 def test_p1_02_legacy_steps_tier_b_quarantine(tmp_path: Path) -> None:
     """P1 #2: legacy steps records with Tier-B indicators are quarantined like action_sequence."""
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     cerebellum_dir = ops_dir / "cerebellum"
 
     legacy_records = [
@@ -502,7 +502,7 @@ def test_p1_03_ghost_hands_single_canonical_enriched_record(
     """P1 #3: GhostHands browse_swarm emits ONE record preserving metadata.is_local_or_staging & anchors."""
     base_url, _port = loopback_server
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     def _loopback_transport(tab: dict[str, Any]) -> dict[str, Any]:
@@ -512,8 +512,8 @@ def test_p1_03_ghost_hands_single_canonical_enriched_record(
             return {"status": "ok", "status_code": int(resp.status), "content": body}
 
     gh = GhostHands(
-        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/ghost_hands_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     gh_res = gh.browse_swarm(
         [f"{base_url}/flow-a"],
@@ -539,7 +539,7 @@ def test_p1_04_failed_recorder_write_leaves_cursor_and_id_uncommitted(
 ) -> None:
     """P1 #4: OSError during record_trajectory keeps cursor before failed line and retries cleanly."""
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     cerebellum_dir = ops_dir / "cerebellum"
 
     rec = build_cul_trajectory_record(
@@ -585,7 +585,7 @@ def test_p1_04_failed_recorder_write_leaves_cursor_and_id_uncommitted(
 def test_p1_05_malformed_latency_row_isolated_valid_row_ingested(tmp_path: Path) -> None:
     """P1 #5: malformed row (latency_ms='N/A') is skipped and counted; next valid row ingests."""
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     cerebellum_dir = ops_dir / "cerebellum"
     ops_dir.mkdir(parents=True, exist_ok=True)
 
@@ -630,7 +630,7 @@ def test_p1_06_browser_escalation_not_certified_verified(
     """P1 #6: BrowserExecutor result with metadata.requires_tier2=True does not log outcome_verified=True."""
     base_url, port = loopback_server
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     class _SpaShellTransport(LoopbackHttpTransport):
@@ -683,7 +683,7 @@ def test_p1_07_browser_text_entry_actions_excluded(
     """P1 #7: BrowserExecutor fill/type actions (case-insensitive) are excluded and task.value never logged."""
     base_url, port = loopback_server
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     secret_val = "SuperPrivateFormInput98765"
@@ -725,21 +725,21 @@ def test_p1_08_preparation_only_backends_not_verified(
 ) -> None:
     """P1 #8: preparation-only dispatch (local_dispatch / cdp_manager) emits outcome_verified=False."""
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     gh = GhostHands(
-        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/ghost_hands_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     # Simulate optional live CUL backend modules being unavailable at the import boundary.
     real_import_module = importlib.import_module
     unavailable_backends = frozenset(
         {
-            "fractalpus.cul.browser_farm_v2",
-            "fractalpus.cul.web_swarm",
-            "fractalpus.cul.real_browser_bridge",
-            "fractalpus.cul.desktop_matrix",
+            "fractalpus.ghost_hands.browser_farm_v2",
+            "fractalpus.ghost_hands.web_swarm",
+            "fractalpus.ghost_hands.real_browser_bridge",
+            "fractalpus.ghost_hands.desktop_matrix",
         }
     )
 
@@ -812,7 +812,7 @@ def test_p1_09_numeric_and_scalar_sensitive_fields_redacted_and_rejected(
         assert verdict["valid"] is False, f"Validator failed to reject {key}={val!r}"
 
     # Serialized JSONL output via append_cul_outcome_record must not leak values.
-    outcomes_path = tmp_path / ".ops" / "cul_outcomes.jsonl"
+    outcomes_path = tmp_path / ".ops" / "ghost_hands_outcomes.jsonl"
     rec = build_cul_trajectory_record(
         surface="browser",
         workflow_name="redact.scalars",
@@ -831,7 +831,7 @@ def test_p1_09_numeric_and_scalar_sensitive_fields_redacted_and_rejected(
 def test_p2_10_partial_jsonl_write_not_skipped(tmp_path: Path) -> None:
     """P2 #10: partial line without trailing newline is not skipped; ingested once completed."""
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     cerebellum_dir = ops_dir / "cerebellum"
     ops_dir.mkdir(parents=True, exist_ok=True)
 
@@ -900,7 +900,7 @@ def test_p2_11_same_second_executions_have_distinct_ids_and_explicit_id_retained
     assert id1.startswith("cul-") and len(id1) == 20
     assert id2.startswith("cul-") and len(id2) == 20
 
-    outcomes_path = tmp_path / ".ops" / "cul_outcomes.jsonl"
+    outcomes_path = tmp_path / ".ops" / "ghost_hands_outcomes.jsonl"
     explicit = build_cul_trajectory_record(
         surface="browser",
         workflow_name="dup.check",
@@ -919,12 +919,12 @@ def test_p2_12_fully_paused_ghost_hands_emits_no_invalid_v1_record(
 ) -> None:
     """P2 #12: fully paused Tier-B GhostHands writes only a receipt dict, no invalid v1 trajectory."""
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     gh = GhostHands(
-        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/ghost_hands_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     res = gh.browse_swarm(
         ["https://stripe.com/pay/checkout"],
@@ -963,7 +963,7 @@ def test_r2_p1_01_browse_swarm_paused_handoff_not_verified(
     from types import SimpleNamespace
 
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     @dataclass
@@ -972,8 +972,8 @@ def test_r2_p1_01_browse_swarm_paused_handoff_not_verified(
         results: list[Any] = field(default_factory=lambda: [SimpleNamespace(status="HUMAN_HANDOFF_REQUIRED")])
 
     gh = GhostHands(
-        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/ghost_hands_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
 
     res = gh.browse_swarm(
@@ -997,7 +997,7 @@ def test_r2_p1_02_computer_do_abstained_backend_not_verified(
     from types import SimpleNamespace
 
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     class _AbstainedDesktop:
@@ -1017,8 +1017,8 @@ def test_r2_p1_02_computer_do_abstained_backend_not_verified(
             return SimpleNamespace(ok=False, dispatched=False, abstained=True, reason="blocked")
 
     gh = GhostHands(
-        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/ghost_hands_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     backend = _AbstainedDesktop()
 
@@ -1038,7 +1038,7 @@ def test_r2_p1_02_computer_do_abstained_backend_not_verified(
 def test_r2_p1_03_string_false_succeeded_rejected_and_zero_playbooks(tmp_path: Path) -> None:
     """R2 P1 #3: action_sequence with succeeded='false' fails validation and produces 0 playbooks."""
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     cerebellum_dir = ops_dir / "cerebellum"
     ops_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1072,7 +1072,7 @@ def test_r2_p1_03_string_false_succeeded_rejected_and_zero_playbooks(tmp_path: P
 def test_r2_p1_04_nested_tier_b_and_bucket_a_quarantined(tmp_path: Path) -> None:
     """R2 P1 #4: nested metadata.nested.tier='TIER_B' and step metadata.ctx.bucket='A' are quarantined."""
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     cerebellum_dir = ops_dir / "cerebellum"
     ops_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1108,7 +1108,7 @@ def test_r2_p1_04_nested_tier_b_and_bucket_a_quarantined(tmp_path: Path) -> None
 def test_r2_p1_05_concurrent_distillation_no_duplicate_support(tmp_path: Path) -> None:
     """R2 P1 #5: Two concurrent threads calling run_distillation_cycle() on 1 record yield support <= 1."""
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     cerebellum_dir = ops_dir / "cerebellum"
     ops_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1154,7 +1154,7 @@ def test_r2_p1_05_concurrent_distillation_no_duplicate_support(tmp_path: Path) -
 def test_r2_p1_06_malformed_legacy_steps_does_not_stall_ingestion(tmp_path: Path) -> None:
     """R2 P1 #6: Legacy record with steps=[{'action': 'bogus'}] increments malformed count and does not stall."""
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     cerebellum_dir = ops_dir / "cerebellum"
     ops_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1200,7 +1200,7 @@ def test_r2_p1_07_title_pin_redacted_in_payload_and_browser_executor(
 
     base_url, port = loopback_server
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     class _PinTitleTransport(LoopbackHttpTransport):
@@ -1246,10 +1246,10 @@ def test_r2_p2_08_browse_swarm_returns_matching_trajectory_id(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """R2 P2 #8: Normal GhostHands.browse_swarm returns trajectory_id matching cul_outcomes.jsonl."""
+    """R2 P2 #8: Normal GhostHands.browse_swarm returns trajectory_id matching ghost_hands_outcomes.jsonl."""
     base_url, _port = loopback_server
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     def _loopback_transport(tab: dict[str, Any]) -> dict[str, Any]:
@@ -1259,8 +1259,8 @@ def test_r2_p2_08_browse_swarm_returns_matching_trajectory_id(
             return {"status": "ok", "status_code": int(resp.status), "content": body}
 
     gh = GhostHands(
-        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/ghost_hands_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     res = gh.browse_swarm(
         [f"{base_url}/flow-a"],
@@ -1285,13 +1285,13 @@ def test_r2_p2_09_computer_do_preserves_desktop_anchor(
     from types import SimpleNamespace
 
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     cerebellum_dir = ops_dir / "cerebellum"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     gh = GhostHands(
-        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/ghost_hands_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     gh.computer_do(
         "MyAnchorWindow",
@@ -1316,9 +1316,9 @@ def test_r2_p2_09_computer_do_preserves_desktop_anchor(
 
 
 def test_r2_p2_10_same_length_file_replacement_resets_cursor(tmp_path: Path) -> None:
-    """R2 P2 #10: Replacing cul_outcomes.jsonl with same-byte-length file containing new id ingests it."""
+    """R2 P2 #10: Replacing ghost_hands_outcomes.jsonl with same-byte-length file containing new id ingests it."""
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     cerebellum_dir = ops_dir / "cerebellum"
     ops_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1380,7 +1380,7 @@ def test_r3_p1_01_browser_executor_preserves_quarantine_markers(
     """R3 P1 #1: BrowserExecutor preserves bucket/tier_b_quarantined markers and does not certify Tier-A verified."""
     base_url, port = loopback_server
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     async def _run() -> None:
@@ -1483,12 +1483,12 @@ def test_r3_p1_05_computer_do_vision_pyramid_without_backend_not_verified(
 ) -> None:
     """R3 P1 #5: computer_do with vision_pyramid grounding and backend=None does not certify executed/verified."""
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     gh = GhostHands(
-        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/ghost_hands_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     res = gh.computer_do(
         "CalcWindow",
@@ -1508,12 +1508,12 @@ def test_r3_p1_06_computer_do_none_or_paused_backend_not_verified(
 ) -> None:
     """R3 P1 #6: computer_do backend returning None or paused_tier_b is neither executed nor verified."""
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     gh = GhostHands(
-        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/ghost_hands_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
 
     res_none = gh.computer_do(
@@ -1542,12 +1542,12 @@ def test_r3_p1_07_browse_swarm_dry_run_and_nested_failure_not_verified(
 ) -> None:
     """R3 P1 #7: browse_swarm dry_run/undispatched or nested failure is not executed/verified."""
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     gh = GhostHands(
-        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/ghost_hands_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
 
     res_dry = gh.browse_swarm(
@@ -1582,12 +1582,12 @@ def test_r3_p1_08_computer_do_distinct_uia_anchors_for_different_buttons(
     from types import SimpleNamespace
 
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     gh = GhostHands(
-        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/ghost_hands_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     def ok_backend(_spec: Any) -> Any:
         return SimpleNamespace(ok=True, dispatched=True, abstained=False, reason="ok")
@@ -1621,7 +1621,7 @@ def test_r3_p1_08_computer_do_distinct_uia_anchors_for_different_buttons(
 def test_r3_p1_09_two_daemon_instances_concurrent_no_duplicate_append(tmp_path: Path) -> None:
     """R3 P1 #9: Two distinct CerebellumDistillerDaemon instances sharing state_dir/outcomes_log_path do not duplicate-append."""
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     cerebellum_dir = ops_dir / "cerebellum"
     ops_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1679,7 +1679,7 @@ def test_r3_p1_10_browser_executor_click_requires_postcondition(
     """R3 P1 #10: BrowserExecutor click without postcondition emits outcome_verified=False; with postcondition emits True."""
     base_url, port = loopback_server
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     class _ClickNoPostconditionTransport(LoopbackHttpTransport):
@@ -1770,8 +1770,8 @@ def test_r3_p2_12_browse_swarm_invalid_handoff_count_does_not_abort_siblings(
         return {"status": "ok", "status_code": 200, "content": "<html><body>healthy</body></html>"}
 
     gh = GhostHands(
-        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/ghost_hands_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     res = gh.browse_swarm(
         ["http://127.0.0.1:12345/bad-handoff", "http://127.0.0.1:12345/healthy"],
@@ -1796,7 +1796,7 @@ def test_r4_01_browser_transport_quarantine_markers_from_metadata_and_context(
     """R4 #1: Quarantine markers preserved from both transport result.metadata and task context."""
     base_url, port = loopback_server
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     class _QuarantineMetaTransport(LoopbackHttpTransport):
@@ -1871,7 +1871,7 @@ def test_r4_02_ghost_hands_preserves_quarantine_context_browser_and_desktop(
     from types import SimpleNamespace
 
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     q_ctx = {
@@ -1882,8 +1882,8 @@ def test_r4_02_ghost_hands_preserves_quarantine_context_browser_and_desktop(
         "tier_b_quarantined": True,
     }
     gh = GhostHands(
-        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/ghost_hands_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     gh.browse_swarm(
         ["http://127.0.0.1:12345/q-browser"],
@@ -1917,7 +1917,7 @@ def test_r4_03_browser_click_zero_completed_steps_not_verified(
     """R4 #3: Browser click with steps=() emits no verified click trajectory."""
     base_url, port = loopback_server
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     class _EmptyStepsTransport(LoopbackHttpTransport):
@@ -1956,12 +1956,12 @@ def test_r4_04_missing_or_error_browser_receipts_not_executed(
 ) -> None:
     """R4 #4: Missing/error browser receipts (None, {'error': 'timeout'}, {}) are not executed/verified."""
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     gh = GhostHands(
-        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/ghost_hands_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     for bad_receipt in (None, {"error": "timeout"}, {}):
         res = gh.browse_swarm(
@@ -1984,12 +1984,12 @@ def test_r4_05_desktop_dispatch_rejects_failure_values(
     from types import SimpleNamespace
 
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     gh = GhostHands(
-        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/ghost_hands_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     for bad_result in (False, "error", "arbitrary failure string", SimpleNamespace(reason="no_evidence")):
         res = gh.computer_do(
@@ -2012,13 +2012,13 @@ def test_r4_06_desktop_anchor_identity_preserved_across_distillation(
     from types import SimpleNamespace
 
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     cerebellum_dir = ops_dir / "cerebellum"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     gh = GhostHands(
-        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/ghost_hands_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
 
     def ok_backend(_spec: Any) -> Any:
@@ -2084,7 +2084,7 @@ def test_r4_07_browser_click_negative_evidence_forces_unverified(
     """R4 #7: Negative click evidence forces outcome_verified=False even with dom_changed=True."""
     base_url, port = loopback_server
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     cases = [
@@ -2133,7 +2133,7 @@ def test_r4_07_browser_click_negative_evidence_forces_unverified(
 
 def test_r4_08_sensitive_redacted_flag_and_payload_preserved(tmp_path: Path) -> None:
     """R4 #8: sensitive_redacted=True preserved on steps and params/outputs redacted before persistence."""
-    outcomes_path = tmp_path / ".ops" / "cul_outcomes.jsonl"
+    outcomes_path = tmp_path / ".ops" / "ghost_hands_outcomes.jsonl"
     rec = build_cul_trajectory_record(
         surface="browser",
         workflow_name="r4.sensitive.flag",
@@ -2164,7 +2164,7 @@ def test_r4_08_sensitive_redacted_flag_and_payload_preserved(tmp_path: Path) -> 
 def test_r4_09_daemon_recognizes_tier_b_quarantined_without_metadata(tmp_path: Path) -> None:
     """R4 #9: Daemon recognizes tier='TIER_B_QUARANTINED' and lowercase variant without companion metadata."""
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     cerebellum_dir = ops_dir / "cerebellum"
     ops_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2215,7 +2215,7 @@ def test_r4_10_contradictory_verification_flags_rejected() -> None:
 def test_r4_11_concurrent_daemons_monotonic_cursor_and_counts(tmp_path: Path) -> None:
     """R4 #11: Concurrent daemons merge monotonic cursor offset and ingested counts in daemon_state.json."""
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     cerebellum_dir = ops_dir / "cerebellum"
     ops_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2284,7 +2284,7 @@ def test_r4_12_browser_extract_does_not_copy_unobserved_selector_anchor(
     """R4 #12: Browser extract does not copy requested selector into dom_or_ax_anchors unless observed."""
     base_url, port = loopback_server
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     async def _run() -> None:
@@ -2316,21 +2316,21 @@ def test_p1_01_desktop_bucket_a_quarantine_direct_and_outcomes_and_daemon(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """P1 #1: Desktop Bucket A quarantine preserved on direct recorder & .ops/cul_outcomes.jsonl and never distilled."""
+    """P1 #1: Desktop Bucket A quarantine preserved on direct recorder & .ops/ghost_hands_outcomes.jsonl and never distilled."""
     from types import SimpleNamespace
 
-    from fractalpus.cul.cerebellum_daemon import LiveTrajectoryRecorder
+    from fractalpus.ghost_hands.cerebellum_daemon import LiveTrajectoryRecorder
 
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     direct_dir = ops_dir / "direct_recorder"
     cerebellum_dir = ops_dir / "cerebellum"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     recorder = LiveTrajectoryRecorder(state_dir=direct_dir, repo_root=tmp_path)
     gh = GhostHands(
-        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/ghost_hands_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
         trajectory_recorder=recorder,
     )
     gh.computer_do(
@@ -2371,7 +2371,7 @@ def test_p1_02_per_action_and_per_tab_quarantine_override_permissive_base_contex
     from types import SimpleNamespace
 
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     permissive_ctx = {
@@ -2382,8 +2382,8 @@ def test_p1_02_per_action_and_per_tab_quarantine_override_permissive_base_contex
         "requires_human_handoff": False,
     }
     gh = GhostHands(
-        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/ghost_hands_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     gh.computer_do(
         "OverrideWindow",
@@ -2433,17 +2433,17 @@ def test_p1_03_desktop_sensitive_redacted_redacts_uia_fields_both_paths(
     """P1 #3: Desktop action with sensitive_redacted=True redacts UIA fields and preserves flag on both paths."""
     from types import SimpleNamespace
 
-    from fractalpus.cul.cerebellum_daemon import LiveTrajectoryRecorder
+    from fractalpus.ghost_hands.cerebellum_daemon import LiveTrajectoryRecorder
 
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     direct_dir = ops_dir / "direct_recorder"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     recorder = LiveTrajectoryRecorder(state_dir=direct_dir, repo_root=tmp_path)
     gh = GhostHands(
-        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/ghost_hands_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
         trajectory_recorder=recorder,
     )
     secrets = ("secret-uia-name", "secret-uia-label", "secret-target", "secret-text", "secret-val")
@@ -2484,7 +2484,7 @@ def test_p1_04_webswarm_click_zero_steps_dry_run_not_dispatched_unverified(
 ) -> None:
     """P1 #4: WebSwarm click with steps_completed=0 / nested / dry_run=True / dispatched=False is unverified."""
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     responses = {
@@ -2494,8 +2494,8 @@ def test_p1_04_webswarm_click_zero_steps_dry_run_not_dispatched_unverified(
         "http://127.0.0.1:12345/p1-nodisp": {"status": "ok", "status_code": 200, "dispatched": False},
     }
     gh = GhostHands(
-        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
-        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/ghost_hands_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "ghost_hands_kill_switch"),
     )
     gh.browse_swarm(
         list(responses.keys()),
@@ -2516,7 +2516,7 @@ def test_p1_05_browser_executor_rejects_dry_run_undispatched_and_zero_steps(
     """P1 #5: BrowserExecutor rejects dry_run=True, dispatched=False, and click with steps_completed=0."""
     base_url, port = loopback_server
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     class _FlagTransport(LoopbackHttpTransport):
@@ -2570,7 +2570,7 @@ def test_p1_06_browser_executor_merges_restrictive_nested_metadata_quarantine(
     """P1 #6: BrowserExecutor merges restrictive nested payload['metadata'] quarantine markers over permissive defaults."""
     base_url, port = loopback_server
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
     class _NestedQuarantineTransport(LoopbackHttpTransport):
@@ -2625,7 +2625,7 @@ def test_p1_06_browser_executor_merges_restrictive_nested_metadata_quarantine(
 def test_p1_07_daemon_same_inode_truncation_resets_cursor(tmp_path: Path) -> None:
     """P1 #7: Same-inode truncation (truncate-to-0 and truncate-and-rewrite) resets daemon cursor."""
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     cerebellum_dir = ops_dir / "cerebellum"
     ops_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2672,7 +2672,7 @@ def test_p1_07_daemon_same_inode_truncation_resets_cursor(tmp_path: Path) -> Non
 def test_p1_08_concurrent_distillation_cycles_no_deadlock(tmp_path: Path) -> None:
     """P1 #8: Concurrent run_distillation_cycle calls complete without deadlock."""
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     cerebellum_dir = ops_dir / "cerebellum"
     ops_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2718,7 +2718,7 @@ def test_p1_08_concurrent_distillation_cycles_no_deadlock(tmp_path: Path) -> Non
 def test_p1_09_recorder_oserror_aborts_ingestion_without_advancing_cursor(tmp_path: Path) -> None:
     """P1 #9: OSError/read failure during ingestion aborts cleanly without advancing cursor or duplicating support."""
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     cerebellum_dir = ops_dir / "cerebellum"
     ops_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2886,8 +2886,8 @@ def test_p1_cure_03_nested_restrictive_metadata_overrides_permissive_outer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Cure P1 #3: Nested requires_tier2=True and tier='BLOCKED' override permissive outer fields."""
-    from fractalpus.cul import browser_executor as be_mod
-    from fractalpus.cul.browser_executor import BrowserExecutor, BrowserExecutorConfig, BrowserTask
+    from fractalpus.ghost_hands import browser_executor as be_mod
+    from fractalpus.ghost_hands.browser_executor import BrowserExecutor, BrowserExecutorConfig, BrowserTask
 
     monkeypatch.setattr(
         be_mod,
@@ -2925,7 +2925,7 @@ def test_p1_cure_03_nested_restrictive_metadata_overrides_permissive_outer(
     )
     res1 = asyncio.run(exec1.execute_task(BrowserTask(url="https://example.local/t2", action="extract")))
     assert res1.metadata.get("requires_tier2") is True
-    outcomes1 = ops1 / "cul_outcomes.jsonl"
+    outcomes1 = ops1 / "ghost_hands_outcomes.jsonl"
     assert not outcomes1.exists()
 
     ops2 = tmp_path / "ops2"
@@ -2943,7 +2943,7 @@ def test_p1_cure_03_nested_restrictive_metadata_overrides_permissive_outer(
     )
     res2 = asyncio.run(exec2.execute_task(BrowserTask(url="https://example.local/blk", action="extract")))
     assert res2.metadata.get("tier") == "BLOCKED"
-    outcomes2 = ops2 / "cul_outcomes.jsonl"
+    outcomes2 = ops2 / "ghost_hands_outcomes.jsonl"
     if outcomes2.exists():
         rows = [json.loads(line) for line in outcomes2.read_text(encoding="utf-8").splitlines() if line.strip()]
         assert all(r.get("outcome_verified") is False for r in rows)
@@ -2951,7 +2951,7 @@ def test_p1_cure_03_nested_restrictive_metadata_overrides_permissive_outer(
 
 def test_p1_cure_04_dom_save_failed_not_marked_postcondition_verified() -> None:
     """Cure P1 #4: Clicking Save that mutates DOM to 'Save failed' sets postcondition_verified=False."""
-    from fractalpus.cul.browser_executor import CDPLiveTransport
+    from fractalpus.ghost_hands.browser_executor import CDPLiveTransport
 
     class _FakeTab:
         session_id = "tab-1"
@@ -2994,7 +2994,7 @@ def test_p1_cure_04_dom_save_failed_not_marked_postcondition_verified() -> None:
 def test_p1_cure_05_step_outputs_dry_run_undispatched_rejected_and_unverified(tmp_path: Path) -> None:
     """Cure P1 #5: Step outputs={'dry_run': True, 'dispatched': False} fails validation and cannot compile."""
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     cerebellum_dir = ops_dir / "cerebellum"
     ops_dir.mkdir(parents=True, exist_ok=True)
 
@@ -3033,7 +3033,7 @@ def test_p1_cure_05_step_outputs_dry_run_undispatched_rejected_and_unverified(tm
 
 def test_p1_cure_06_os_file_lock_no_stale_theft_and_dedup_support(tmp_path: Path) -> None:
     """Cure P1 #6: Live OS file lock cannot be stolen by stale_sec=0, and duplicate trajectory_ids never yield support 2."""
-    from fractalpus.cul.cerebellum_daemon import _file_lock
+    from fractalpus.ghost_hands.cerebellum_daemon import _file_lock
 
     lock_file = tmp_path / ".test.lock"
     with _file_lock(lock_file, timeout_sec=1.0, stale_sec=0.0):
@@ -3042,7 +3042,7 @@ def test_p1_cure_06_os_file_lock_no_stale_theft_and_dedup_support(tmp_path: Path
                 pass
 
     ops_dir = tmp_path / ".ops"
-    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     cerebellum_dir = ops_dir / "cerebellum"
     ops_dir.mkdir(parents=True, exist_ok=True)
 

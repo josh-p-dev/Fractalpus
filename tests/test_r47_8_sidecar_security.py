@@ -6,7 +6,7 @@ from urllib.response import addinfourl
 
 import pytest
 
-from fractalpus.cul.blood_browser_adapter import (
+from fractalpus.ghost_hands.blood_browser_adapter import (
     BloodBrowserSidecarPool,
     BloodBrowserSwarmAdapter,
     BrowserPreflightError,
@@ -14,8 +14,8 @@ from fractalpus.cul.blood_browser_adapter import (
     EscalationReason,
     TierAffinityCache,
 )
-from fractalpus.cul.blood_browser_installer import BloodBrowserRuntimeProbe
-from fractalpus.cul.errors import PermissionDeniedError
+from fractalpus.ghost_hands.blood_browser_installer import BloodBrowserRuntimeProbe
+from fractalpus.ghost_hands.errors import PermissionDeniedError
 
 
 URL = "https://example.org/article"

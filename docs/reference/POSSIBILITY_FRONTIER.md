@@ -76,11 +76,11 @@ python scripts/possibility_frontier.py --since v2.12.0 --top 5 --format markdown
 - **Commits scanned:** 18
 - **Issues scanned:** 200
 
-1. **[#1093](https://github.com/josh-p-dev/Fractalpus/issues/1093)** — `[MEGA-EPIC P] There Is No Spoon — 1000+ Hz Multi-Agent Simultaneous CUL & Shared World-State Daemon` (`OPEN`, score `1.2`, `high`)
+1. **[#1093](https://github.com/josh-p-dev/Fractalpus/issues/1093)** — `[MEGA-EPIC P] There Is No Spoon — 1000+ Hz Multi-Agent Simultaneous Ghost Hands & Shared World-State Daemon` (`OPEN`, score `1.2`, `high`)
    - Unlock commits: `0775c5c`, `2f70c49`, `4354b36`
    - Primitives: `astra_hook`, `autonomous_scientist`, `ci_triage`, `cul_regression`, `eval_pack`, `graveyard_recall`, `holdout_gate`, `jev_watch`, `scar_bench`
    - Falsification check: Trigger the astra hook dry-run on `#1093` and inspect the findings list.
-2. **[#1226](https://github.com/josh-p-dev/Fractalpus/issues/1226)** — `[MEGA-EPIC Q] CUL Dogfooding - Live Parallel Web Research, Jev Semantic Parsing & Visual QA` (`CLOSED`, score `1.2`, `high`)
+2. **[#1226](https://github.com/josh-p-dev/Fractalpus/issues/1226)** — `[MEGA-EPIC Q] Ghost Hands Dogfooding - Live Parallel Web Research, Jev Semantic Parsing & Visual QA` (`CLOSED`, score `1.2`, `high`)
    - Unlock commits: `0775c5c`, `2f70c49`, `4354b36`
    - Primitives: `autonomous_scientist`, `ci_triage`, `cul_regression`, `eval_pack`, `graveyard_recall`, `holdout_gate`, `jev_watch`, `scar_bench`
    - Falsification check: Queue one bounded hypothesis from `#1226` and verify structured result capture.
@@ -88,7 +88,7 @@ python scripts/possibility_frontier.py --since v2.12.0 --top 5 --format markdown
    - Unlock commits: `0775c5c`, `2f70c49`, `4354b36`
    - Primitives: `autonomous_scientist`, `ci_triage`, `cul_regression`, `eval_pack`, `graveyard_recall`, `holdout_gate`, `jev_watch`, `rotation_handoff`, `scar_bench`
    - Falsification check: Queue one bounded hypothesis from `#1227` and verify structured result capture.
-4. **[#1318](https://github.com/josh-p-dev/Fractalpus/issues/1318)** — `feat(cul): wire real live CDP/NativeBridge action backend in cmd_cul_dispatch (non-fixture)` (`CLOSED`, score `1.2`, `high`)
+4. **[#1318](https://github.com/josh-p-dev/Fractalpus/issues/1318)** — `feat(ghost_hands): wire real live CDP/NativeBridge action backend in cmd_cul_dispatch (non-fixture)` (`CLOSED`, score `1.2`, `high`)
    - Unlock commits: `0775c5c`, `4354b36`, `653e2c9`
    - Primitives: `astra_hook`, `cul_regression`, `graveyard_recall`, `holdout_gate`, `jev_watch`, `rotation_handoff`, `scar_bench`
    - Falsification check: Trigger the astra hook dry-run on `#1318` and inspect the findings list.

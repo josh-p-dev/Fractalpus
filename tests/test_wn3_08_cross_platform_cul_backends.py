@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from fractalpus.cul.backends import (
+from fractalpus.ghost_hands.backends import (
     GhostHandsPlatformBackend,
     LinuxAtSpiWaylandBackend,
     MacOsAxScreenCaptureBackend,
@@ -28,14 +28,14 @@ from fractalpus.cul.backends import (
     invoke_runner_safe,
     probe_all_backends,
 )
-from fractalpus.cul.backends.linux_atspi_wayland import (
+from fractalpus.ghost_hands.backends.linux_atspi_wayland import (
     build_actuation_command,
     build_atspi_probe_command,
     build_capture_command,
     parse_atspi_tree,
     parse_xrandr_monitors,
 )
-from fractalpus.cul.backends.macos_ax_screencapture import (
+from fractalpus.ghost_hands.backends.macos_ax_screencapture import (
     TccPreflightReport,
     backing_pixels_to_points,
     build_ax_jxa_command,
@@ -44,13 +44,13 @@ from fractalpus.cul.backends.macos_ax_screencapture import (
     parse_ax_hierarchy,
     points_to_backing_pixels,
 )
-from fractalpus.cul.errors import (
+from fractalpus.ghost_hands.errors import (
     AuthGateError,
     KillSwitchError,
     PermissionDeniedError,
 )
-from fractalpus.cul.gta1_grounding_judge import MonitorDpiGeometry, RoiNormMilli
-from fractalpus.cul.privacy_rail import PrivatePathViolationError
+from fractalpus.ghost_hands.gta1_grounding_judge import MonitorDpiGeometry, RoiNormMilli
+from fractalpus.ghost_hands.privacy_rail import PrivatePathViolationError
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -110,7 +110,7 @@ def _assert_contract_and_effect(payload: dict[str, Any], *, expect_effective: bo
 def _make_isolated_backends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     ops_dir = tmp_path / "ops"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
-    kill_switch = tmp_path / "ops" / "cul_kill_switch"
+    kill_switch = tmp_path / "ops" / "ghost_hands_kill_switch"
     fake_repo = tmp_path / "fake_repo"
     (fake_repo / ".git").mkdir(parents=True, exist_ok=True)
     common = dict(
@@ -156,7 +156,7 @@ def test_detect_platform_aliases_and_invalid_override() -> None:
 def test_get_platform_backend_routing_and_probe_all_backends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ops_dir = tmp_path / "ops"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
-    kill_switch = ops_dir / "cul_kill_switch"
+    kill_switch = ops_dir / "ghost_hands_kill_switch"
     win_b = get_platform_backend(platform_override="win32", which_fn=_no_tools, kill_switch_path=kill_switch, ops_dir=ops_dir)
     lin_b = get_platform_backend(platform_override="linux", env={"DISPLAY": ":0"}, which_fn=_no_tools, kill_switch_path=kill_switch, ops_dir=ops_dir)
     mac_b = get_platform_backend(platform_override="darwin", which_fn=_no_tools, kill_switch_path=kill_switch, ops_dir=ops_dir)
@@ -206,7 +206,7 @@ def test_linux_wayland_fractional_dpi_roi_round_trip(tmp_path: Path, monkeypatch
 def test_linux_x11_multi_monitor_nonzero_origin_roi_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ops_dir = tmp_path / "ops"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
-    lin = LinuxAtSpiWaylandBackend(env={"DISPLAY": ":0"}, which_fn=_no_tools, kill_switch_path=ops_dir / "cul_kill_switch", ops_dir=ops_dir)
+    lin = LinuxAtSpiWaylandBackend(env={"DISPLAY": ":0"}, which_fn=_no_tools, kill_switch_path=ops_dir / "ghost_hands_kill_switch", ops_dir=ops_dir)
     secondary = MonitorDpiGeometry(
         monitor_id="HDMI-1",
         origin_x=2560,
@@ -351,7 +351,7 @@ def test_linux_inspect_accessibility_tree_via_injected_runner(tmp_path: Path, mo
         env={"WAYLAND_DISPLAY": "wayland-0"},
         which_fn=_make_which({"gdbus", "grim"}),
         runner_fn=_runner,
-        kill_switch_path=ops_dir / "cul_kill_switch",
+        kill_switch_path=ops_dir / "ghost_hands_kill_switch",
         ops_dir=ops_dir,
         platform_override="linux",
     )
@@ -377,7 +377,7 @@ def test_linux_wayland_session_and_pipewire_portal_probe(tmp_path: Path, monkeyp
         env={"WAYLAND_DISPLAY": "wayland-0", "XDG_SESSION_TYPE": "wayland"},
         which_fn=_make_which({"gdbus", "ydotool", "weston"}),
         runner_fn=_runner,
-        kill_switch_path=ops_dir / "cul_kill_switch",
+        kill_switch_path=ops_dir / "ghost_hands_kill_switch",
         ops_dir=ops_dir,
         platform_override="linux",
     )
@@ -396,7 +396,7 @@ def test_linux_x11_session_probe_detects_display_and_tools(tmp_path: Path, monke
     lin = LinuxAtSpiWaylandBackend(
         env={"DISPLAY": ":1", "XDG_SESSION_TYPE": "x11"},
         which_fn=_make_which({"busctl", "import", "xdotool", "Xvfb"}),
-        kill_switch_path=ops_dir / "cul_kill_switch",
+        kill_switch_path=ops_dir / "ghost_hands_kill_switch",
         ops_dir=ops_dir,
         platform_override="linux",
     )
@@ -414,7 +414,7 @@ def test_linux_headless_fallback_and_capture_commands(tmp_path: Path, monkeypatc
     lin = LinuxAtSpiWaylandBackend(
         env={},
         which_fn=_no_tools,
-        kill_switch_path=ops_dir / "cul_kill_switch",
+        kill_switch_path=ops_dir / "ghost_hands_kill_switch",
         ops_dir=ops_dir,
         platform_override="linux",
     )
@@ -465,7 +465,7 @@ def test_linux_plan_isolated_session_xvfb_and_weston(tmp_path: Path, monkeypatch
     x11_lin = LinuxAtSpiWaylandBackend(
         env={"DISPLAY": ":0"},
         which_fn=_make_which({"Xvfb"}),
-        kill_switch_path=ops_dir / "cul_kill_switch",
+        kill_switch_path=ops_dir / "ghost_hands_kill_switch",
         ops_dir=ops_dir,
         platform_override="linux",
     )
@@ -478,7 +478,7 @@ def test_linux_plan_isolated_session_xvfb_and_weston(tmp_path: Path, monkeypatch
     wl_lin = LinuxAtSpiWaylandBackend(
         env={"WAYLAND_DISPLAY": "wayland-0"},
         which_fn=_make_which({"weston"}),
-        kill_switch_path=ops_dir / "cul_kill_switch",
+        kill_switch_path=ops_dir / "ghost_hands_kill_switch",
         ops_dir=ops_dir,
         platform_override="linux",
     )
@@ -537,7 +537,7 @@ def test_macos_tcc_preflight_non_darwin_ci_skip(tmp_path: Path, monkeypatch: pyt
     mac = MacOsAxScreenCaptureBackend(
         platform_override="win32",
         which_fn=_no_tools,
-        kill_switch_path=ops_dir / "cul_kill_switch",
+        kill_switch_path=ops_dir / "ghost_hands_kill_switch",
         ops_dir=ops_dir,
     )
     report = mac.tcc_preflight()
@@ -554,7 +554,7 @@ def test_macos_tcc_preflight_all_granted_and_missing_hints(tmp_path: Path, monke
     granted = MacOsAxScreenCaptureBackend(
         platform_override="darwin",
         tcc_probe_fn=lambda: {"accessibility_trusted": True, "screen_capture_allowed": True},
-        kill_switch_path=ops_dir / "cul_kill_switch",
+        kill_switch_path=ops_dir / "ghost_hands_kill_switch",
         ops_dir=ops_dir,
     ).tcc_preflight()
     assert granted.all_granted is True
@@ -563,7 +563,7 @@ def test_macos_tcc_preflight_all_granted_and_missing_hints(tmp_path: Path, monke
     missing_ax = MacOsAxScreenCaptureBackend(
         platform_override="darwin",
         tcc_probe_fn=lambda: {"accessibility_trusted": False, "screen_capture_allowed": True},
-        kill_switch_path=ops_dir / "cul_kill_switch",
+        kill_switch_path=ops_dir / "ghost_hands_kill_switch",
         ops_dir=ops_dir,
     ).tcc_preflight()
     assert missing_ax.all_granted is False
@@ -572,7 +572,7 @@ def test_macos_tcc_preflight_all_granted_and_missing_hints(tmp_path: Path, monke
     missing_sr = MacOsAxScreenCaptureBackend(
         platform_override="darwin",
         tcc_probe_fn=lambda: {"accessibility_trusted": True, "screen_capture_allowed": False},
-        kill_switch_path=ops_dir / "cul_kill_switch",
+        kill_switch_path=ops_dir / "ghost_hands_kill_switch",
         ops_dir=ops_dir,
     ).tcc_preflight()
     assert missing_sr.all_granted is False
@@ -772,7 +772,7 @@ def test_p1_linux_drag_sequence_and_capture_artifact_verification(tmp_path: Path
         env={"WAYLAND_DISPLAY": "wayland-0"},
         which_fn=_make_which({"gdbus"}),
         runner_fn=lambda argv: SubprocessResult(0, "interface org.freedesktop.portal.ScreenCast {}"),
-        kill_switch_path=ops_dir / "cul_kill_switch",
+        kill_switch_path=ops_dir / "ghost_hands_kill_switch",
         ops_dir=ops_dir,
         platform_override="linux",
     )
@@ -784,7 +784,7 @@ def test_p1_linux_drag_sequence_and_capture_artifact_verification(tmp_path: Path
         env={"WAYLAND_DISPLAY": "wayland-0"},
         which_fn=_make_which({"grim"}),
         runner_fn=lambda argv: SubprocessResult(0, ""),
-        kill_switch_path=ops_dir / "cul_kill_switch",
+        kill_switch_path=ops_dir / "ghost_hands_kill_switch",
         ops_dir=ops_dir,
         platform_override="linux",
     )
@@ -856,7 +856,7 @@ def test_p2_leading_dash_guards_and_tcc_none_fail_closed(tmp_path: Path, monkeyp
         macos_version="14.5",
         which_fn=_make_which({"screencapture", "osascript"}),
         tcc_probe_fn=lambda: {"accessibility_trusted": None, "screen_capture_allowed": None},
-        kill_switch_path=ops_dir / "cul_kill_switch",
+        kill_switch_path=ops_dir / "ghost_hands_kill_switch",
         ops_dir=ops_dir,
     )
     rep_none = mac_none.probe_capabilities()
@@ -871,7 +871,7 @@ def test_p2_leading_dash_guards_and_tcc_none_fail_closed(tmp_path: Path, monkeyp
         platform_override="darwin",
         macos_version="14.5",
         tcc_probe_fn=_boom,
-        kill_switch_path=ops_dir / "cul_kill_switch",
+        kill_switch_path=ops_dir / "ghost_hands_kill_switch",
         ops_dir=ops_dir,
     )
     assert mac_err.tcc_preflight().all_granted is False
@@ -881,7 +881,7 @@ def test_p1_tool_absent_self_test_is_not_effective(tmp_path: Path, monkeypatch: 
     ops_dir = tmp_path / "ops"
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
     lin = LinuxAtSpiWaylandBackend(
-        env={}, which_fn=_no_tools, kill_switch_path=ops_dir / "cul_kill_switch", ops_dir=ops_dir, platform_override="linux",
+        env={}, which_fn=_no_tools, kill_switch_path=ops_dir / "ghost_hands_kill_switch", ops_dir=ops_dir, platform_override="linux",
     )
     res = lin.self_test()
     assert res.capability_report is not None and res.capability_report.available is False
@@ -899,7 +899,7 @@ def test_cli_e2e_probe_and_capabilities_emit_contracts_and_ledger(tmp_path: Path
     env = _make_cli_env(ops_dir)
 
     probe_proc = subprocess.run(
-        [sys.executable, "scripts/fractalpus_cli.py", "cul-backends", "probe", "--json"],
+        [sys.executable, "scripts/fractalpus_cli.py", "hands", "backends", "probe", "--json"],
         cwd=str(REPO_ROOT),
         env=env,
         capture_output=True,
@@ -916,7 +916,7 @@ def test_cli_e2e_probe_and_capabilities_emit_contracts_and_ledger(tmp_path: Path
     _assert_contract_and_effect(probe_data)
 
     cap_proc = subprocess.run(
-        [sys.executable, "scripts/fractalpus_cli.py", "cul-backends", "capabilities", "--platform", "all", "--json"],
+        [sys.executable, "scripts/fractalpus_cli.py", "hands", "backends", "capabilities", "--platform", "all", "--json"],
         cwd=str(REPO_ROOT),
         env=env,
         capture_output=True,
@@ -932,7 +932,7 @@ def test_cli_e2e_probe_and_capabilities_emit_contracts_and_ledger(tmp_path: Path
     _assert_contract_and_effect(cap_data)
 
     entries = _read_ledger_jsonl_entries(ops_dir)
-    assert any(e.get("organ_id") == "fractalpus.commands.cul_backends_cmd" for e in entries)
+    assert any(e.get("organ_id") == "fractalpus.commands.hands_cmd" for e in entries)
 
 
 def test_cli_e2e_self_test_all_platforms_emits_contracts_and_ledger(tmp_path: Path) -> None:
@@ -940,7 +940,7 @@ def test_cli_e2e_self_test_all_platforms_emits_contracts_and_ledger(tmp_path: Pa
     env = _make_cli_env(ops_dir)
 
     proc = subprocess.run(
-        [sys.executable, "scripts/fractalpus_cli.py", "cul-backends", "self-test", "--platform", "all", "--json"],
+        [sys.executable, "scripts/fractalpus_cli.py", "hands", "backends", "self-test", "--platform", "all", "--json"],
         cwd=str(REPO_ROOT),
         env=env,
         capture_output=True,
@@ -959,4 +959,4 @@ def test_cli_e2e_self_test_all_platforms_emits_contracts_and_ledger(tmp_path: Pa
     _assert_contract_and_effect(data, expect_effective=False)
 
     entries = _read_ledger_jsonl_entries(ops_dir)
-    assert any(e.get("organ_id") == "fractalpus.commands.cul_backends_cmd" for e in entries)
+    assert any(e.get("organ_id") == "fractalpus.commands.hands_cmd" for e in entries)

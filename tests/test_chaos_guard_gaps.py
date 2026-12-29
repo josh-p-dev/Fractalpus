@@ -133,14 +133,14 @@ def test_cul_capture_filenames_blocked_by_privacy_gate(tmp_path: Path) -> None:
             "foo.cul-capture.png",
             "bar.cul-capture.mp4",
             "nested/session.CUL-CAPTURE.webp",
-            "docs/cul-capture-overview.md",
+            "docs/ghost-hands-capture-overview.md",
         ],
     )
     flagged_paths = {f["path"] for f in findings if f["rule"] == "forbidden_capture_filename"}
     assert "foo.cul-capture.png" in flagged_paths
     assert "bar.cul-capture.mp4" in flagged_paths
     assert "nested/session.CUL-CAPTURE.webp" in flagged_paths
-    assert "docs/cul-capture-overview.md" not in flagged_paths
+    assert "docs/ghost-hands-capture-overview.md" not in flagged_paths
 
 
 def test_cul_capture_fixture_path_remains_exempt(tmp_path: Path) -> None:

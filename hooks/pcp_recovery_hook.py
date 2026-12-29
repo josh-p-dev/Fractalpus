@@ -151,12 +151,12 @@ def _get_pcp_engine() -> Any:
 
 
 def _load_autonomic_bootstrap() -> Any:
-    """Lazy-load `fractalpus.cul.autonomic_bootstrap` without mutating `sys.path`."""
+    """Lazy-load `fractalpus.ghost_hands.autonomic_bootstrap` without mutating `sys.path`."""
     global _AUTONOMIC_BOOTSTRAP_MOD
     if _AUTONOMIC_BOOTSTRAP_MOD is not None:
         return _AUTONOMIC_BOOTSTRAP_MOD
 
-    existing_pkg = sys.modules.get("fractalpus.cul.autonomic_bootstrap")
+    existing_pkg = sys.modules.get("fractalpus.ghost_hands.autonomic_bootstrap")
     if existing_pkg is not None:
         _AUTONOMIC_BOOTSTRAP_MOD = existing_pkg
         return existing_pkg
@@ -167,7 +167,7 @@ def _load_autonomic_bootstrap() -> Any:
         _AUTONOMIC_BOOTSTRAP_MOD = existing
         return existing
 
-    mod_path = Path(__file__).resolve().parent.parent / "fractalpus" / "cul" / "autonomic_bootstrap.py"
+    mod_path = Path(__file__).resolve().parent.parent / "fractalpus" / "ghost_hands" / "autonomic_bootstrap.py"
     if mod_path.is_file():
         try:
             spec = importlib.util.spec_from_file_location(mod_name, mod_path)
@@ -185,7 +185,7 @@ def _load_autonomic_bootstrap() -> Any:
             _warn_degraded("autonomic_bootstrap.load", exc)
 
     try:
-        from fractalpus.cul import autonomic_bootstrap as _mod
+        from fractalpus.ghost_hands import autonomic_bootstrap as _mod
 
         _AUTONOMIC_BOOTSTRAP_MOD = _mod
         return _mod
@@ -2378,7 +2378,7 @@ def _run_self_test() -> int:
         # 9. Ghost Hands readiness hint injection (guarded when autonomic_bootstrap.py is present)
         if _load_autonomic_bootstrap() is not None:
             saved_disable = os.environ.get("FRACTALPUS_DISABLE_GHOST_HANDS_HINT")
-            kill_switch_path = root / ".ops" / "cul_kill_switch"
+            kill_switch_path = root / ".ops" / "ghost_hands_kill_switch"
             try:
                 os.environ.pop("FRACTALPUS_DISABLE_GHOST_HANDS_HINT", None)
                 kill_switch_path.unlink(missing_ok=True)

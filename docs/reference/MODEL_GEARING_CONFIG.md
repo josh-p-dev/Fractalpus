@@ -37,7 +37,7 @@ By default in `fractalpus.config.json` and `fractalpus/config_loader.py`, extern
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `mode` | `"merge" \| "replace"` | `"merge"` | `"merge"` unions substrings with lower layers; `"replace"` replaces the inherited ban lists entirely. |
-| `universal_substrings` | `string[]` | `[]` | Substrings banned across all tiers (L0, L1, L2, L3, worker, CUL). |
+| `universal_substrings` | `string[]` | `[]` | Substrings banned across all tiers (L0, L1, L2, L3, worker, Ghost Hands). |
 | `child_only_substrings` | `string[]` | `[]` | Substrings banned only for child/sub-agent tiers. |
 | `unban_substrings` | `string[]` | `[]` | Substrings removed from `universal_substrings` (case-insensitive substring match). |
 | `child_only_unban_substrings` | `string[]` | `[]` | Substrings removed from `child_only_substrings`. |
@@ -73,8 +73,8 @@ Canonical default model tiers in `fractalpus.config.json`:
 ### Gear Fields
 
 - `rank`: numeric sort rank used to evaluate `[min_gear, max_gear]` clamps.
-- `models`: per-tier candidate lists (`l0`, `l1`, `l2`, `l3`, `worker`, `cul`, `peer_sniper`).
-- `ratios`: named routing ratios (e.g., `l1_routine`, `l1_critical`, `l2_critical`, `l3_complex`, `cul`).
+- `models`: per-tier candidate lists (`l0`, `l1`, `l2`, `l3`, `worker`, `ghost_hands`, `peer_sniper`).
+- `ratios`: named routing ratios (e.g., `l1_routine`, `l1_critical`, `l2_critical`, `l3_complex`, `ghost_hands`).
 - `intelligence_range`: `[min_effort, max_effort]`.
 - `max_escalation_pct`: budget guardrail (`0`–`100`).
 - `rationale`: human- and agent-readable description.
@@ -102,7 +102,7 @@ Canonical default model tiers in `fractalpus.config.json`:
         "l2": ["gemini-helium-high", "gemini-helium-medium", "gemini-helium-low"],
         "l3": ["gemini-helium-medium", "gemini-helium-low"],
         "worker": ["gemini-helium-low"],
-        "cul": ["gemini-helium-low"],
+        "ghost_hands": ["gemini-helium-low"],
         "peer_sniper": ["gpt-6.3-astra"]
       },
       "ratios": {
@@ -110,11 +110,11 @@ Canonical default model tiers in `fractalpus.config.json`:
         "l1_critical": "gemini-4-neon-high",
         "l2_critical": "gemini-helium-high",
         "l3_complex": "gemini-helium-medium",
-        "cul": "gemini-helium-low"
+        "ghost_hands": "gemini-helium-low"
       },
       "intelligence_range": ["low", "high"],
       "max_escalation_pct": 100,
-      "rationale": "Full-effort Wave 11 envelope: Carbon High L0, Neon Low..High L1, Helium Low..High L2, Helium Low..Medium L3, Helium Low L4/CUL."
+      "rationale": "Full-effort Wave 11 envelope: Carbon High L0, Neon Low..High L1, Helium Low..High L2, Helium Low..Medium L3, Helium Low L4/Ghost Hands."
     }
   }
 }

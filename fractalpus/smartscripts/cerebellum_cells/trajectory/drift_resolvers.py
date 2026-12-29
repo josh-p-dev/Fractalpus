@@ -263,7 +263,7 @@ def _lazy_import_grounding_cascade() -> tuple[dict[str, str], Any | None, Any | 
         "EXECUTION_KIND_HOSTED_JEV": "hosted_api",
     }
     try:
-        from fractalpus.cul import grounding_cascade as _gc
+        from fractalpus.ghost_hands import grounding_cascade as _gc
 
         for key in list(constants.keys()):
             val = getattr(_gc, key, None)

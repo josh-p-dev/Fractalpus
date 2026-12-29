@@ -33,7 +33,7 @@ def handle(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
 
     daemon_available = False
     try:
-        from fractalpus.cul import cerebellum_daemon  # noqa: F401
+        from fractalpus.ghost_hands import cerebellum_daemon  # noqa: F401
 
         daemon_available = True
     except Exception:  # noqa: BLE001

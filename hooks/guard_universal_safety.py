@@ -143,6 +143,7 @@ _DESTRUCTIVE_OR_WRAPPER_CMDS = frozenset({
     "sh",
     "iex",
     "invoke-expression",
+    "ghost-hands-cli",
     "cul_cli",
     "fractalpus",
 })
@@ -251,7 +252,8 @@ _APPLY_PATCH_HEADER_RE = re.compile(
     r"^\*{3}\s+(?:Update File|Add File|Delete File|Move to):\s*(.+?)\s*$",
     re.MULTILINE | re.IGNORECASE,
 )
-_DEFAULT_CUL_KILL_SWITCH_PATH = ".ops/cul_kill_switch"
+_DEFAULT_GHOST_HANDS_KILL_SWITCH_PATH = ".ops/ghost_hands_kill_switch"
+_LEGACY_CUL_KILL_SWITCH_PATH = ".ops/cul_kill_switch"
 _MAX_BLOB_BYTES = 50 * 1024 * 1024
 _PRE_PR_BYPASS_ENV = "FRACTALPUS_SKIP_PRE_PR_GATE"
 _PRE_PR_BYPASS_FLAG = "--bypass-pre-pr-receipt"
@@ -638,21 +640,40 @@ def _resolve_kill_switch_path(
     if explicit:
         raw_path = explicit
     else:
-        raw_path = _DEFAULT_CUL_KILL_SWITCH_PATH
+        raw_path = _DEFAULT_GHOST_HANDS_KILL_SWITCH_PATH
         try:
             loaded = cfg if isinstance(cfg, dict) else config_loader.load_config(cwd)
-            cul_cfg = loaded.get("cul") if isinstance(loaded, dict) else None
-            if isinstance(cul_cfg, dict):
-                configured = cul_cfg.get("kill_switch_path")
+            gh_cfg = loaded.get("ghost_hands") if isinstance(loaded, dict) else None
+            if not isinstance(gh_cfg, dict) and isinstance(loaded, dict):
+                gh_cfg = loaded.get("cul")
+            if isinstance(gh_cfg, dict):
+                configured = gh_cfg.get("kill_switch_path")
                 if isinstance(configured, str) and configured.strip():
                     raw_path = configured.strip()
         except Exception as exc:
             _log_degraded("kill_switch_path", exc)
-            raw_path = _DEFAULT_CUL_KILL_SWITCH_PATH
+            raw_path = _DEFAULT_GHOST_HANDS_KILL_SWITCH_PATH
     ks_path = Path(raw_path)
     if not ks_path.is_absolute():
         ks_path = base_dir / ks_path
     return ks_path
+
+
+def _find_active_kill_switch(
+    tokens: list[str],
+    cwd: str | None,
+    cfg: dict[str, Any] | None = None,
+) -> Path | None:
+    """Return the active kill-switch sentinel path (checking legacy fallback if no explicit path)."""
+    ks_path = _resolve_kill_switch_path(tokens, cwd, cfg=cfg)
+    if ks_path.exists():
+        return ks_path
+    if not _extract_kill_switch_path_arg(tokens):
+        base_dir = Path(cwd) if cwd else Path.cwd()
+        legacy_path = base_dir / _LEGACY_CUL_KILL_SWITCH_PATH
+        if legacy_path.exists():
+            return legacy_path
+    return None
 
 
 def _extract_subcommand(tokens: list[str]) -> tuple[str, list[str]]:
@@ -675,11 +696,11 @@ def _detect_cul_target(tokens: list[str]) -> tuple[str, str, list[str]] | None:
     if not rem:
         return None
     head = _cmd_basename(rem[0])
-    if head == "cul_cli":
+    if head in ("ghost-hands-cli", "cul_cli"):
         subcmd, sub_rest = _extract_subcommand(rem[1:])
-        return ("cul_cli", subcmd, rem[1:] if not subcmd else sub_rest)
+        return (head, subcmd, rem[1:] if not subcmd else sub_rest)
     if head == "fractalpus":
-        if len(rem) >= 2 and _strip_outer_quotes(rem[1]).lower() == "cul":
+        if len(rem) >= 2 and _strip_outer_quotes(rem[1]).lower() in ("hands", "ghost-hands", "cul"):
             subcmd, sub_rest = _extract_subcommand(rem[2:])
             return ("fractalpus", subcmd, rem[2:] if not subcmd else sub_rest)
         return None
@@ -688,7 +709,7 @@ def _detect_cul_target(tokens: list[str]) -> tuple[str, str, list[str]] | None:
         if idx < len(rem) and _strip_outer_quotes(rem[idx]) == "-B":
             idx += 1
         if idx < len(rem) and _cmd_basename(rem[idx]) == "fractalpus_cli.py":
-            if idx + 1 < len(rem) and _strip_outer_quotes(rem[idx + 1]).lower() == "cul":
+            if idx + 1 < len(rem) and _strip_outer_quotes(rem[idx + 1]).lower() in ("hands", "ghost-hands", "cul"):
                 subcmd, sub_rest = _extract_subcommand(rem[idx + 2 :])
                 return ("fractalpus", subcmd, rem[idx + 2 :] if not subcmd else sub_rest)
     return None
@@ -706,7 +727,7 @@ def _check_cul_safety(text: str, cwd: str | None, cfg: dict[str, Any] | None = N
         if _RAW_INPUT_INJECTION_RE.search(seg):
             return (
                 "Blocked: raw OS input injection (`SendInput` / `user32.SendInput` / "
-                "`mouse_event` / `keybd_event`) is forbidden outside leased CUL runtime paths."
+                "`mouse_event` / `keybd_event`) is forbidden outside leased Ghost Hands runtime paths."
             )
 
         target = _detect_cul_target(tokens)
@@ -714,8 +735,8 @@ def _check_cul_safety(text: str, cwd: str | None, cfg: dict[str, Any] | None = N
             continue
         kind, subcmd, rest = target
 
-        # Rule B: Direct unguarded `cul_cli operator` bypass without `--owned-window-demo`.
-        if kind == "cul_cli" and subcmd == "operator":
+        # Rule B: Direct unguarded `ghost-hands-cli operator` / legacy `cul_cli operator` bypass without `--owned-window-demo`.
+        if kind in ("ghost-hands-cli", "cul_cli") and subcmd == "operator":
             has_demo = any(
                 _strip_outer_quotes(tok) == "--owned-window-demo"
                 or _strip_outer_quotes(tok).startswith("--owned-window-demo=")
@@ -723,17 +744,17 @@ def _check_cul_safety(text: str, cwd: str | None, cfg: dict[str, Any] | None = N
             )
             if not has_demo:
                 return (
-                    "Blocked: direct `cul_cli operator` requires `--owned-window-demo`. "
-                    "Use `fractalpus cul operator` for non-demo operator runs."
+                    f"Blocked: direct `{kind} operator` requires `--owned-window-demo`. "
+                    "Use `fractalpus hands operator` for non-demo operator runs."
                 )
 
         # Rule C: Kill-switch fail-closed gate for operator/capture runs.
         if subcmd in ("operator", "capture"):
-            ks_path = _resolve_kill_switch_path(rest, cwd, cfg=cfg)
-            if ks_path.exists():
+            ks_path = _find_active_kill_switch(rest, cwd, cfg=cfg)
+            if ks_path is not None:
                 return (
-                    f"Blocked: CUL kill-switch sentinel is active at '{ks_path}'. "
-                    "Run `fractalpus cul kill-switch clear` before executing operator/capture commands."
+                    f"Blocked: Ghost Hands kill-switch sentinel is active at '{ks_path}'. "
+                    "Run `fractalpus hands kill-switch clear` before executing operator/capture commands."
                 )
     return None
 
@@ -2531,10 +2552,15 @@ def _run_self_test() -> int:
 
     with tempfile.TemporaryDirectory() as tmp_inactive:
         inactive_cases: list[tuple[str, str, str | None]] = [
+            ("ghost-hands-cli operator --json", "deny", tmp_inactive),
             ("cul_cli operator --json", "deny", tmp_inactive),
             (r"C:\tools\cul_cli.exe operator --json", "deny", tmp_inactive),
+            ("ghost-hands-cli.exe operator --owned-window-demo --json", "allow", tmp_inactive),
             ("cul_cli.exe operator --owned-window-demo --json", "allow", tmp_inactive),
+            ("fractalpus hands operator --json", "allow", tmp_inactive),
+            ("fractalpus ghost-hands operator --json", "allow", tmp_inactive),
             ("fractalpus cul operator --json", "allow", tmp_inactive),
+            ("python -B scripts/fractalpus_cli.py hands operator --json", "allow", tmp_inactive),
             ("python -B scripts/fractalpus_cli.py cul operator --json", "allow", tmp_inactive),
         ]
         for cmd, exp, cwd in cases + inactive_cases:
@@ -2543,24 +2569,31 @@ def _run_self_test() -> int:
 
     total = len(cases) + len(inactive_cases)
 
-    # Rule C: Kill-switch fail-closed gate (default .ops/cul_kill_switch)
+    # Rule C: Kill-switch fail-closed gate (default .ops/ghost_hands_kill_switch)
     with tempfile.TemporaryDirectory() as tmp_active:
-        ks_file = Path(tmp_active) / ".ops" / "cul_kill_switch"
+        ks_file = Path(tmp_active) / ".ops" / "ghost_hands_kill_switch"
         ks_file.parent.mkdir(parents=True, exist_ok=True)
         ks_file.write_text("engaged\n", encoding="utf-8")
         active_cases = [
+            ("fractalpus hands operator --json", "deny"),
             ("fractalpus cul operator --json", "deny"),
+            ("python -B scripts/fractalpus_cli.py hands operator --json", "deny"),
             ("python -B scripts/fractalpus_cli.py cul operator --json", "deny"),
+            ("ghost-hands-cli operator --owned-window-demo --json", "deny"),
             ("cul_cli operator --owned-window-demo --json", "deny"),
+            ("fractalpus hands capture --hwnd owned-demo --json", "deny"),
             ("fractalpus cul capture --hwnd owned-demo --json", "deny"),
             ("python -B scripts/fractalpus_cli.py cul capture --hwnd owned-demo --json", "deny"),
             ("cul_cli capture --hwnd owned-demo --json", "deny"),
+            ("fractalpus hands status --json", "allow"),
             ("fractalpus cul status --json", "allow"),
+            ("fractalpus hands kill-switch status --json", "allow"),
             ("fractalpus cul kill-switch status --json", "allow"),
             ("fractalpus cul kill-switch clear --json", "allow"),
             ("fractalpus cul kill-switch engage --json", "allow"),
             ("fractalpus cul auth --json", "allow"),
             ("fractalpus cul replay --json", "allow"),
+            ("ghost-hands-cli status --json", "allow"),
             ("cul_cli status --json", "allow"),
             ("cul_cli kill-switch status --json", "allow"),
         ]
@@ -2568,6 +2601,22 @@ def _run_self_test() -> int:
             got = evaluate_command(cmd, cwd=tmp_active).get("decision")
             assert got == exp, f"FAIL (kill-switch active): {cmd!r} -> {got} (expected {exp})"
         total += len(active_cases)
+
+    # Rule C: Kill-switch fail-closed gate (legacy .ops/cul_kill_switch fallback)
+    with tempfile.TemporaryDirectory() as tmp_legacy:
+        legacy_ks_file = Path(tmp_legacy) / ".ops" / "cul_kill_switch"
+        legacy_ks_file.parent.mkdir(parents=True, exist_ok=True)
+        legacy_ks_file.write_text("engaged\n", encoding="utf-8")
+        legacy_cases = [
+            ("fractalpus hands operator --json", "deny"),
+            ("ghost-hands-cli operator --owned-window-demo --json", "deny"),
+            ("fractalpus hands capture --hwnd owned-demo --json", "deny"),
+            ("fractalpus hands status --json", "allow"),
+        ]
+        for cmd, exp in legacy_cases:
+            got = evaluate_command(cmd, cwd=tmp_legacy).get("decision")
+            assert got == exp, f"FAIL (legacy kill-switch active): {cmd!r} -> {got} (expected {exp})"
+        total += len(legacy_cases)
 
     # Rule C: Kill-switch fail-closed gate (explicit --kill-switch-path)
     with tempfile.TemporaryDirectory() as tmp_custom:

@@ -101,7 +101,7 @@ _DISALLOWED_SVG_TAGS: frozenset[str] = frozenset({
 })
 
 _CORE_LIVE_ORGANS: tuple[tuple[str, str, str], ...] = (
-    ("Ghost Hands (cul)", "Isolated browser & desktop automation", "#38bdf8"),
+    ("Ghost Hands", "Isolated browser & desktop automation", "#38bdf8"),
     ("Living MCP (mcp)", "Typed tool mesh & live protocol bridge", "#a78bfa"),
     ("SmartScripts", "Deterministic reusable workflow scripts", "#34d399"),
     ("Octopus Brain", "Ledger, routing, immune & RSI reflexes", "#fbbf24"),

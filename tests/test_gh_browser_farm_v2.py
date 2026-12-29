@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from fractalpus.commands.gh_browser_farm_cmd import COMMAND_SPEC, cmd_gh_browser_farm
-from fractalpus.cul.browser_farm_v2 import (
+from fractalpus.ghost_hands.browser_farm_v2 import (
     CDPReconnectSupervisor,
     DynamicFarmGovernor,
     HyperParallelBrowserFarmV2,
@@ -27,8 +27,8 @@ from fractalpus.cul.browser_farm_v2 import (
     TabJob,
     parse_retry_after,
 )
-from fractalpus.cul.errors import BridgeError
-from fractalpus.cul.tier_policy import is_fenced_web_content
+from fractalpus.ghost_hands.errors import BridgeError
+from fractalpus.ghost_hands.tier_policy import is_fenced_web_content
 
 
 class _StressLoopbackServer:

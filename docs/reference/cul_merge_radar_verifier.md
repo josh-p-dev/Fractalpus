@@ -1,4 +1,4 @@
-# Merge Radar CUL Verifier
+# Merge Radar Ghost Hands Verifier
 
 `scripts/cul_merge_radar_verifier.py` is a pure Python stdlib post-upgrade verifier that checks rendered Merge Radar PR state against GitHub CLI truth data (`gh pr list --json number,title,state,isDraft,statusCheckRollup,headRefName,url`).
 

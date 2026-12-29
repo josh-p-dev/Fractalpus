@@ -223,7 +223,7 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "forbidden_path_patterns": [
             r"(?:^|[\\/])\.env(?:\.|$)",
             r"""(?:^|[\\/\s'"=])(?:id_rsa|id_ed25519|id_ecdsa|id_dsa)(?=$|[\s'";|&(){}])""",
-            r"""(?:^|[\\/\s'"=])[^\\/\s'"=]+\.(?:pem|key|p12|pfx)(?=$|[\s'";|&(){}])""",
+            r"""(?:^|[\\/\s'"=(])(?!\$)[^\\/\s'"=()$]+\.(?:pem|key|p12|pfx)(?=$|[\s'";|&(){}])""",
             r"""(?:^|[\\/\s'"=])\.aws[\\/]credentials(?=$|[\s'";|&(){}])""",
             r"""(?:^|[\\/\s'"=])(?:application_default_credentials|credentials)\.json(?=$|[\s'";|&(){}])""",
         ],

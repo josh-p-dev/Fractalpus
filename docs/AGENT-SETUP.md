@@ -132,7 +132,7 @@ fractalpus keys set --both --prompt --whitelist-recommended --verify-live
 > - **Parallelism & Adaptive Topology:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) plus coupling-based 1-hop sniper fast path — zero arbitrary slot or file-count caps; bounded only by disjoint file ownership and physical backpressure.
 > - **Model Tier Defaults (`fractalpus.config.json`):** L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` (`models.peer_sniper_enabled: false`).
 > - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
-> - **Verified Surface Parity:** `149` top-level `fractalpus` CLI commands · `5` PCP levels × `16` core PCP roles · `29` bundled skills · `76` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
+> - **Verified Surface Parity:** `148` top-level `fractalpus` CLI commands · `5` PCP levels × `16` core PCP roles · `29` bundled skills · `77` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
 > - **Single-Source Sync Gate:** `python -B scripts/sync_living_docs.py --write` (deterministic, offline-safe CI parity check).
 <!-- FRACTALPUS:AUTOGEN:END -->
 
@@ -140,9 +140,9 @@ fractalpus keys set --both --prompt --whitelist-recommended --verify-live
 
 ---
 
-## 4. Native CLI Reference (All 149 Top-Level Commands — v5.6.2)
+## 4. Native CLI Reference (All 148 Top-Level Commands — v5.6.2)
 
-Fractalpus `v5.6.2` exposes **149 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v5.6.2` exposes **148 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
 
 ### Unified Living CLI — 15 Domain Verbs (`fractalpus --help`)
 
@@ -169,7 +169,7 @@ Fractalpus `v5.6.2` exposes **149 top-level `fractalpus` commands**. Always invo
 Key nested v3 surfaces:
 - **Dad-mode diagnostics:** `fractalpus v3-status`, `fractalpus v3-doctor`, `fractalpus live-probes`, `fractalpus capabilities --verify-live`
 - **Jeverage & train:** `fractalpus jev receipts`, `fractalpus jev calibrate`, `fractalpus train autopilot`, `fractalpus train release`
-- **CUL:** `fractalpus cul web-rag`, `scout`, `multitab`, `probe`, `defect`, `visual-gate`, `cdp`, `modality`, `validate-trace`
+- **Ghost Hands:** `fractalpus hands web-rag`, `scout`, `multitab`, `probe`, `defect`, `visual-gate`, `cdp`, `modality`, `validate-trace`
 - **Autonomous RSI:** `fractalpus graveyard`, `fractalpus scar [triage|draft-repro]`, `fractalpus smartscripts`, `fractalpus pheromones`, `fractalpus rsi`
 - **Collective IQ & Eval/CI:** `fractalpus specialization [select|propose|eval|scorecard]`, `fractalpus route [recommend|ledger|budget]`, `fractalpus race`, `fractalpus capsule`, `fractalpus eval`, `fractalpus ci [affected|local|graph]`
 
@@ -193,12 +193,18 @@ Key nested v3 surfaces:
 | `fractalpus jev-craft` | `lint\|permute\|design\|patterns\|cost` | Jev 1.16.0 LTSafe craft advisor: lint packs, permute Choice options, recommend patterns, design starter packs, and estimate costs |
 | `fractalpus bus` | `launch`, `launch-one`, `launch-sniper`, `send`, `directory`, `inbox`, `done`, `status`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift` | Multi-level conversation bus (forwards verbatim to `org_bus`), Push-First Comms v2 (`send`, `directory`, `inbox`, `done`), ASCII 4-tier tree (`status --tree`), blackboard, worktree audit, and shift lifecycle |
 | `fractalpus capabilities` | `[--repo <dir>]`, `[--json]`, `[--out <path>]` | Machine-readable CLI & runtime capability manifest (`--out` writes UTF-8 without BOM) |
+| `fractalpus catalog` | `[options]` | Browse and inspect bundled skills, SmartScripts, and capabilities |
+| `fractalpus demo` | `[options]` | Interactive guided demo and showcase of Fractalpus capabilities |
+| `fractalpus btw` | `[options]` | Quick side-question / background context query without derailing the active mission |
+| `fractalpus script-hunt` | `[options]` | Hunt and propose reusable SmartScript candidates from recent repo workflows |
+| `fractalpus start` | `[options]` | Guided quick-start entry point to launch Fractalpus in a repository |
+| `fractalpus skill-config` | `get\|parse-nl\|set <skill> ...` | Inspect or update per-skill configuration (e.g., `ghost-hands`) |
 | `fractalpus ci-local` | `[--repo <dir>] [--json] [options]` | Run local CI verification gates (lint, unit tests, hygiene) |
 | `fractalpus config` | `models`, `gear`, `preset`, `route`, `topology`, `jev` | Unified configuration hub for model tiers, auto-transmission gears, presets, routing economy, topology, and Jev calibration |
 | `fractalpus contribute` | `[subcmd] [options]` | Contributor economy ledger, bounty/attestation, and reward accounting |
 | `fractalpus crosscheck` | `--base <sha> --a <sha> --b <sha> [options]` | 4-variant behavioral crosscheck CLI backed by `behavioral_crosscheck` ([`docs/wave11_cli.md`](archive/research/wave11_cli.md)) |
-| `fractalpus cul` | `status`, `topology`, `operator --owned-window-demo`, `capture --hwnd owned-demo`, `probe --text <query>`, `find --image <path> --query <text>`, `replay`, `auth`, `kill-switch {engage\|status\|clear}` | Fail-closed Computer Use Layer wrapper (with safety hook & optional Rust `cul_cli` binary) for owned-window perception, transactional input, atomic kill-switch, and `.ops/cul_outcomes.jsonl` telemetry ([`skills/cul/SKILL.md`](../skills/cul/SKILL.md)) |
-| `fractalpus hands` | `status`, `desktop`, `act`, `windows`, `capture`, `browse`, `attach`, `policy` | Ghost Hands universal OS Desktop Apps/GUIs across Isolated HDESKs, Virtual Desktops 2..N, and Co-Pilot (FIRST/EQUAL) + Parallel Real Browsers; Tier-A auto / Tier-B human-gated |
+| `fractalpus hands` (alias `fractalpus ghost-hands`) | `status`, `topology`, `operator --owned-window-demo`, `capture --hwnd owned-demo`, `probe --text <query>`, `find --image <path> --query <text>`, `replay`, `auth`, `kill-switch {engage\|status\|clear}` | Fail-closed Computer Use Layer wrapper (with safety hook & optional Rust `ghost-hands-cli` binary) for owned-window perception, transactional input, atomic kill-switch, and `.ops/ghost_hands_outcomes.jsonl` telemetry ([`skills/ghost-hands/SKILL.md`](../skills/ghost-hands/SKILL.md)) |
+| `fractalpus ghost-hands` | `status`, `desktop`, `act`, `windows`, `capture`, `browse`, `attach`, `policy` | Ghost Hands universal OS Desktop Apps/GUIs across Isolated HDESKs, Virtual Desktops 2..N, and Co-Pilot (FIRST/EQUAL) + Parallel Real Browsers; Tier-A auto / Tier-B human-gated |
 | `fractalpus doctor` | `[--repo <dir>] [--fix] [--json]` | Verify config, schema, hooks, `git`/`gh` CLIs, core runtime scripts, `.ops/` health, offline-safe `repo_toolchains` (detected binaries on `PATH` as `PASS`/`WARN`), and advisory `accelerators` (`jev` and `astra` as `ready` vs `degraded_offline_safe` — never `FAIL`); `--fix` auto-fixes lockfile version drift and orphaned staging dirs |
 | `fractalpus dogfood` | `run [--ops-dir <dir>] [--repo-root <dir>] [--unit-only] [--json] [--json-out <path>]` | Run the self-host 6-engine dogfood cycle |
 | `fractalpus fleet` | `add`, `list`, `remove` | Manage the multi-repo fleet registry for batch upgrades |
@@ -266,7 +272,7 @@ Key nested v3 surfaces:
 | `fractalpus frontier-replay` | `[verify\|replay\|retract] [--json]` | Frontier F11 Hippocampal Sleep-Replay Stigmergic Index & Transitive Auto-Retraction Engine |
 | `fractalpus frontier-egraph` | `[verify\|optimize\|saturate] [--json]` | Frontier F6 Effect-Aware E-Graph Equality Saturation & DAG Superoptimizer |
 | `fractalpus sovereign` | `[status\|failover\|arbitrage\|verify] [--json]` | Sovereign Harness-Agnostic Executive Runtime & Subscription Arbitrage CLI |
-| `fractalpus frontier-cul-hardening` | `[verify\|matrix\|playbook\|ssrf] [--json]` | Frontier R2 Ghost Hands Cross-OS Hardening, Cerebellum Playbooks & S0 SSRF Guard |
+| `fractalpus frontier-ghost-hands-hardening` | `[verify\|matrix\|playbook\|ssrf] [--json]` | Frontier R2 Ghost Hands Cross-OS Hardening, Cerebellum Playbooks & S0 SSRF Guard |
 | `fractalpus frontier-reopen-wisdom` | `[verify\|scan\|status] [--json]` | Frontier R1 840x Reopen-Ideas Fast Scanner & Graveyard Wisdom Pipeline |
 | `fractalpus frontier-acd` | `[verify\|forge\|eval] [--json]` | Frontier F9 Automated Capability Discovery & Leakage-Free Alice/Bob Skill Forge |
 | `fractalpus frontier-cognition` | `[verify\|mesh\|status] [--json]` | Frontier Wave-4A Rev66 SS-01/SS-02/SS-08 Cognition Mesh |
@@ -316,7 +322,7 @@ Key nested v3 surfaces:
 | `fractalpus perturbation` | `audit [options]` | Audit Jev/S1 packs and repository gates against SS-09/SS-10/SS-11 and render `LegibleNetScoreboardV2` |
 | `fractalpus rubric-antibodies` | `rubric-optimize\|antibodies-compile\|antibodies-check` | Diagnose/optimize Jev rubrics and compile/check negative-ledger antibodies |
 | `fractalpus crucible-gen4` | `status\|solve\|seal-check\|ablate` | Gen-4 slim-tablet BoN diversity solver and sealed `#368-v2` crucible harness |
-| `fractalpus cul-backends` | `probe\|capabilities\|self-test` | Probe and self-test cross-platform Ghost Hands native backends (Windows/Linux/macOS) |
+| `fractalpus hands-backends` | `probe\|capabilities\|self-test` | Probe and self-test cross-platform Ghost Hands native backends (Windows/Linux/macOS) |
 | `fractalpus epistemic-cal` | `score-verifiers\|recalibrate\|audit-scope` | Calibrate verifier predictions and audit diffs for scope-narrowing |
 | `fractalpus feature-bench` | `run\|score-roi\|leaderboard` | FeatureBench multi-commit synthesis harness & SWE-Lancer economic-value frontier scorer |
 | `fractalpus headless-audit` | `scan\|self-test` | Audit and self-test zero-console-popup Windows headless subprocess spawning |
@@ -362,9 +368,6 @@ Key nested v3 surfaces:
 | `fractalpus contradiction-scan` | `run\|status` | Detect semantic contradictions between candidate invariants and active beliefs/policies |
 | `fractalpus fault-taxonomy` | `classify\|verify-receipt\|taxonomy` | 4-way contested-failure fault taxonomy classifier with blind-witness isolation |
 | `fractalpus shatter` | `partition\|dispatch\|status\|handoff\|mcp` | Optional override CLI for AST-disjoint wave shattering |
-| `fractalpus demo` | `[--json]` | Interactive 10-second guided demo and showcase of Fractalpus capabilities |
-| `fractalpus catalog` | `list\|search\|show\|run\|doctor [--json]` | Self-discovering SmartScripts library hub across 8 executable packs |
-| `fractalpus skill-config` | `get\|set\|list\|reset [--skill <name>] [--json]` | Universal durable per-skill preference and first-run onboarding store |
 
 > **Merge-train crosscheck:** `fractalpus train run --branches feature-a feature-b --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` runs the 4-variant behavioral crosscheck during train execution (`--branches` is required; defaults to enabled with `gate_p0` for 2+ branches, `advisory` otherwise) and attaches `crosscheck_result` to the receipt (see [`docs/wave11_cli.md`](archive/research/wave11_cli.md)).
 
@@ -472,7 +475,7 @@ L0 (org_bus:L1) -> L1 (org_bus:L2) -> L2 (org_bus:L3) -> Top-Level Mode A L3 -> 
 
 - **Core Orchestration & Tiers:** `init-org`, `setup-keys`, `upgrade`, `l0`, `l1`, `l2`, `l3`, `chief-of-staff`, `ops-delegate`
 - **Planning, Board & Recovery:** `research-plan`, `gh-board`, `gh-portal`, `jev`, `pcp`, `shatter`, `shift-handoff`, `rsi-loop`
-- **Computer Use, Native & Adversarial QA:** `cul`, `blood`, `bloodshot`, `astra-sniper`, `borax-party`, `exorcise`, `peer-reviewer`, `recover-intent`
+- **Computer Use, Native & Adversarial QA:** `ghost_hands`, `blood`, `bloodshot`, `astra-sniper`, `borax-party`, `exorcise`, `peer-reviewer`, `recover-intent`
 - **Composable Media & Humanization:** `auto-composer`, `compose-now`, `humanizer`, `hunt-smartscripts`, `podcast`
 
 ### RSI Ethos
@@ -543,6 +546,7 @@ Controls the strict 4-tier fan-out contract enforced by `hooks/fractal_topology_
 | `max_subagents_per_l3` | `integer \| null` | `null` | `#unlimited` default (`null` / `0` = unlimited); set a positive integer to cap concurrent Mode B atomic subagents per `L3` |
 | `l2_direct_edit_soft_limit` | `integer` | `0` | Direct-edit threshold before `L2 -> L3` strict enforcement triggers |
 | `l2_enforce_mode` | `string` | `"strict"` | `L2 -> L3` enforcement mode (`"strict"` default since `v1.4.0`; `"nudge"` supported as override) |
+| `sniper_max_files` *(under `topology` & `adaptive_topology`)* | `integer` | `20` | Maximum disjoint file count eligible for the 1-hop sniper fast path (`fractalpus bus launch-sniper`) |
 
 ### `shift_budgets`
 
@@ -581,7 +585,7 @@ Controls the strict 4-tier fan-out contract enforced by `hooks/fractal_topology_
 
 ### Control Plane & Runtime Config Sections (Live in `v5.6.2`)
 
-All six configuration sections below are schema-validated in `fractalpus.config.json` / `fractalpus.config.schema.json` and backed by live bundled modules in `scripts/` (`org_bus_supervisor.py`, `graveyard_graph.py`, `merge_train.py`, `routing_bandit.py`, `rsi_propose.py`, `org_vitals.py`, `ci_router.py`) and native CLI commands (`fractalpus top`, `fractalpus train`, `fractalpus crosscheck`, `fractalpus cul`, `fractalpus gear`, `fractalpus vitals`, `fractalpus watch`).
+All six configuration sections below are schema-validated in `fractalpus.config.json` / `fractalpus.config.schema.json` and backed by live bundled modules in `scripts/` (`org_bus_supervisor.py`, `graveyard_graph.py`, `merge_train.py`, `routing_bandit.py`, `rsi_propose.py`, `org_vitals.py`, `ci_router.py`) and native CLI commands (`fractalpus top`, `fractalpus train`, `fractalpus crosscheck`, `fractalpus hands`, `fractalpus gear`, `fractalpus vitals`, `fractalpus watch`).
 
 #### `supervisor`
 
@@ -639,19 +643,19 @@ All six configuration sections below are schema-validated in `fractalpus.config.
 | `max_gear` | `string` | `"overdrive"` | Maximum allowed gear |
 | `scopes` | `object` | `{}` | Optional per-epic/slot/path overrides (`fanout_cap: null` across all 4 gears) |
 
-#### `cul` (Ghost Hands — Default-ON, Zero-Rust Binary Install)
+#### `ghost_hands` (Ghost Hands — Default-ON, Zero-Rust Binary Install)
 
-Ghost Hands is **default-ON** (`ghost_hands.enabled: true`): **Tier-A** runs autonomous hyper-parallel real-browser and native desktop automation in isolated virtual desktops/tab groups, while **Tier-B** auto-pauses per-tab/action for explicit human confirmation on payments, external posts/messages, destructive mutations, or login/MFA/CAPTCHA walls. The native binary (`cul_cli.exe` / prebuilt binary) downloads automatically during `fractalpus upgrade --from-github` (no local Rust toolchain required). Under the **Hard Privacy Rail**, real desktop/browser captures stay strictly local/private outside git (`.ops/`, `.ops/captures/`, `*.cul-capture.png`, `*.cul-capture.mp4` excluded via `.gitignore`).
+Ghost Hands is **default-ON** (`ghost_hands.enabled: true`): **Tier-A** runs autonomous hyper-parallel real-browser and native desktop automation in isolated virtual desktops/tab groups, while **Tier-B** auto-pauses per-tab/action for explicit human confirmation on payments, external posts/messages, destructive mutations, or login/MFA/CAPTCHA walls. The native binary (`ghost-hands-cli.exe` / prebuilt binary) downloads automatically during `fractalpus upgrade --from-github` (no local Rust toolchain required). Under the **Hard Privacy Rail**, real desktop/browser captures stay strictly local/private outside git (`.ops/`, `.ops/captures/`, `*.ghost-hands-capture.png`, `*.ghost-hands-capture.mp4` excluded via `.gitignore`).
 
 | Key | Type | Default |
 | :--- | :--- | :--- |
 | `enabled` | `boolean` | `true` |
-| `kill_switch_path` | `string` | `".ops/cul_kill_switch"` |
+| `kill_switch_path` | `string` | `".ops/ghost_hands_kill_switch"` |
 | `max_lease_ttl_sec` | `integer` | `120` |
 | `allowed_tiers` | `string[]` | `["L0", "L1", "L2", "L3"]` |
 | `hwnd_allowlist` | `string[]` | `[]` |
 | `process_allowlist` | `string[]` | `[]` |
-| `outcomes_log_path` | `string` | `".ops/cul_outcomes.jsonl"` |
+| `outcomes_log_path` | `string` | `".ops/ghost_hands_outcomes.jsonl"` |
 
 #### `jev` (Hosted System-1 Reflex API)
 
@@ -686,7 +690,7 @@ Registered in [`../hooks.json`](../hooks.json) under `PreInvocation` and `PreToo
 4. **Non-`add` Swarm Actions Allowed:** Coordinators can always call `swarm` `status`, `kill`, `model`, `title`, etc.
 5. **Per-Repo Opt-Out / Customization:** Override `topology.l2_enforce_mode`, `topology.forbid_direct_code_edits_at`, or set `"enforce_topology_hook": false` in `.ops/fractalpus.json` for single-agent micro-repos.
 
-Companion hooks bundled in `hooks/` use **1-process-per-phase hook consolidation** to minimize per-turn spawn overhead: `guard_universal_safety.py` (universal safety rails including CUL fail-closed checks), `session_start.py` (`.ops/CURRENT.md` + mechanical Mega-Epic cold-start continuity), `pcp_recovery_hook.py` (incremental compaction recovery & Mega-Epic continuity), `shift_staleness_guard.py`, `post_tool_use.py`, `tool_output_spooled_filter.py`, and `stop_push_hook.py` (Comms v2 auto-push on `DONE.json` / PR open / unexpected stop).
+Companion hooks bundled in `hooks/` use **1-process-per-phase hook consolidation** to minimize per-turn spawn overhead: `guard_universal_safety.py` (universal safety rails including Ghost Hands fail-closed checks), `session_start.py` (`.ops/CURRENT.md` + mechanical Mega-Epic cold-start continuity), `pcp_recovery_hook.py` (incremental compaction recovery & Mega-Epic continuity), `shift_staleness_guard.py`, `post_tool_use.py`, `tool_output_spooled_filter.py`, and `stop_push_hook.py` (Comms v2 auto-push on `DONE.json` / PR open / unexpected stop).
 
 ---
 
@@ -759,7 +763,7 @@ fractalpus models show --repo /path/to/your-repo --json
 ## 12. How Downstream Agents Use Fractalpus's Full Power
 
 1. **4-System Yin-Yang Stack:** `Blood S0` (`<5ms` `fractalpus-native`) + `Jev S1` (`jev-1.16.0` 3-outcome `act/escalate/hold` Legible Net & `fractalpus jev-craft`) + `Embedded DeepSeek S2` (`deepseek/deepseek-v4.1-flash-1214` via `fractalpus intel`, SmartScripts `embedded_s2`, `fractalpus compose` Auto-Composer, and `HyperSquadRunner` 100–1,000 parallel micro-minds) + `Frontier L0–L4 Swarm` (`fractalpus bus launch --manifest` & 1-hop `fractalpus bus launch-sniper`).
-2. **Ghost Hands (`MAX CUL v4`):** `fractalpus cul` / `fractalpus hands` (`multitab`, `web-rag`, isolated desktop/browser actuation; Tier-A autonomous, Tier-B human confirm, captures gitignored).
+2. **Ghost Hands (`Ghost Hands v4`):** `fractalpus hands` / `fractalpus hands` (`multitab`, `web-rag`, isolated desktop/browser actuation; Tier-A autonomous, Tier-B human confirm, captures gitignored).
 3. **Living 23-Tool MCP Server & Day-0 `C5` Arrival Tablets:** `octopus_brain`, `wave_compile`, `octopus_quality`, `epistemic_tablets`, and `astra_sniper`.
 4. **Shift-Left Quality, Speculative Coding Races & Media:** `fractalpus verify-falsify`, `fractalpus bon-mav race`, `fractalpus humanizer` (investigative zero-slop narrative), and `fractalpus podcast` (dual-voice zero-slop EBU R128 Kokoro audio).
 

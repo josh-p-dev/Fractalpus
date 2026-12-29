@@ -93,7 +93,7 @@ CORE_DOCS: tuple[str, ...] = (
     "docs/AGENT-SETUP.md",
     "docs/CAPABILITIES-AND-ROADMAP.md",
     "docs/ARCHITECTURE.md",
-    "docs/GHOST-HANDS-CUL.md",
+    "docs/GHOST-HANDS.md",
 )
 
 EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(

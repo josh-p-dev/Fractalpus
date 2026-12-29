@@ -26,7 +26,7 @@ import time
 from typing import Any
 import zipfile
 
-from fractalpus.cul.binary_installer import (
+from fractalpus.ghost_hands.binary_installer import (
     DEFAULT_GITHUB_REPO,
     EXPECTED_WINDOWS_BINARIES,
     WINDOWS_BUNDLE_ASSET,

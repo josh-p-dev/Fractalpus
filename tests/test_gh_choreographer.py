@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest
 
-from fractalpus.cul.choreographer import (
+from fractalpus.ghost_hands.choreographer import (
     ChoreographyLaneSpec,
     ChoreographyPlan,
     MultiAppChoreographer,
@@ -30,8 +30,8 @@ from fractalpus.cul.choreographer import (
     main as choreographer_main,
     validate_capture_spec,
 )
-from fractalpus.cul.errors import PermissionDeniedError
-from fractalpus.cul.hdesk_barrier import (
+from fractalpus.ghost_hands.errors import PermissionDeniedError
+from fractalpus.ghost_hands.hdesk_barrier import (
     BarrierPhase,
     BarrierPoisonedError,
     BarrierTimeoutError,
@@ -41,12 +41,12 @@ from fractalpus.cul.hdesk_barrier import (
     ForegroundFocusGuard,
     ForegroundSnapshot,
 )
-from fractalpus.cul.pool_scheduler import (
+from fractalpus.ghost_hands.pool_scheduler import (
     SURFACE_BROWSER_TAB_GROUP,
     SURFACE_DESKTOP_HDESK,
     SURFACE_DESKTOP_WATCHABLE_VD,
 )
-from fractalpus.cul.tier_policy import TierPolicy
+from fractalpus.ghost_hands.tier_policy import TierPolicy
 
 
 class _FakeFocusProbe:

@@ -11,7 +11,7 @@ import json
 from typing import Any
 
 from fractalpus.commands import CommandSpec
-from fractalpus.cul.zero_axtree_gauntlet import (
+from fractalpus.ghost_hands.zero_axtree_gauntlet import (
     DEFAULT_ARTIFACTS_DIR,
     DEFAULT_DEFECTS_JSONL,
     DEFAULT_LATENCY_SLA_MS,
@@ -117,7 +117,7 @@ COMMAND_SPEC = CommandSpec(
     help="Run Ghost Hands zero-AXTree multi-app adversarial dogfood gauntlet",
     register_parser=register_parser,
     handler=cmd_gh_gauntlet,
-    group="cul",
+    group="ghost-hands",
 )
 
 __all__ = ["COMMAND_SPEC", "register_parser", "cmd_gh_gauntlet"]

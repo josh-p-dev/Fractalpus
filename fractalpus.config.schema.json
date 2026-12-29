@@ -465,7 +465,7 @@
     },
     "gears": {
       "type": "object",
-      "description": "Named transmission gear definitions (built-ins eco, cruise, high, overdrive and custom slugs like full-effort or sprint-cul).",
+      "description": "Named transmission gear definitions (built-ins eco, cruise, high, overdrive and custom slugs like full-effort or sprint-fast).",
       "propertyNames": { "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
       "patternProperties": {
         "^[a-z0-9][a-z0-9_-]{0,63}$": {
@@ -573,13 +573,13 @@
         "timeout_seconds": { "type": "number", "minimum": 1, "default": 30 }
       }
     },
-    "cul": {
+    "ghost_hands": {
       "type": "object",
-      "description": "Optional CUL (Computer-Use Lease) configuration for gated desktop/window automation.",
+      "description": "Optional Ghost Hands configuration for gated desktop/window automation.",
       "additionalProperties": false,
       "properties": {
         "enabled": { "type": "boolean", "default": false },
-        "kill_switch_path": { "type": "string", "minLength": 1, "default": ".ops/cul_kill_switch" },
+        "kill_switch_path": { "type": "string", "minLength": 1, "default": ".ops/ghost_hands_kill_switch" },
         "max_lease_ttl_sec": { "type": "integer", "minimum": 1, "default": 120 },
         "allowed_tiers": {
           "type": "array",
@@ -596,7 +596,7 @@
           "items": { "type": "string", "minLength": 1 },
           "default": []
         },
-        "outcomes_log_path": { "type": "string", "minLength": 1, "default": ".ops/cul_outcomes.jsonl" }
+        "outcomes_log_path": { "type": "string", "minLength": 1, "default": ".ops/ghost_hands_outcomes.jsonl" }
       }
     },
     "v2_api": {

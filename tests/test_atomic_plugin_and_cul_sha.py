@@ -9,7 +9,7 @@ import zipfile
 
 import pytest
 
-from fractalpus.cul.binary_installer import (
+from fractalpus.ghost_hands.binary_installer import (
     CHECKSUMS_ASSET,
     RECEIPT_FILENAME,
     WINDOWS_BUNDLE_ASSET,

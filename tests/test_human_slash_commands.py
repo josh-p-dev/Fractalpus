@@ -11,9 +11,9 @@ from fractalpus.docs_sync import s0_facts
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 USER_INVOCABLE_SKILLS: tuple[str, ...] = (
-    "cul",
     "exorcise",
     "fractalpus",
+    "ghost-hands",
     "init-org",
     "podcast",
     "recover-intent",
@@ -94,7 +94,7 @@ def test_plugin_suggested_prompts_exclude_internal_commands() -> None:
 
     assert leading_cmds[0] == "fractalpus"
     assert leading_cmds[1] == "podcast"
-    for expected in ("fractalpus", "podcast", "init-org", "status", "upgrade", "exorcise", "cul"):
+    for expected in ("fractalpus", "podcast", "init-org", "status", "upgrade", "exorcise", "ghost-hands"):
         assert expected in leading_cmds
 
 

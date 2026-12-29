@@ -1239,7 +1239,7 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
             "**`v5.0.0`**",
             '"Sovereign Yin-Yang Native-First"',
             _v500_state(),
-            "Pragmatic 3-Substrate architecture (Python orchestrator + native Blood hooks/kernel + Rust `crates/fractalpus-cul/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`). Per `docs/FOOM_RECEIPT.md`: `<5ms` native hook latency **PENDING / NOT YET MEASURED**; 24-cluster `#368` holdout **PENDING / NOT YET MEASURED** (12-cluster live holdout **FALSIFIED**, `e < 20`).",
+            "Pragmatic 3-Substrate architecture (Python orchestrator + native Blood hooks/kernel + Rust `crates/fractalpus-ghost-hands/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`). Per `docs/FOOM_RECEIPT.md`: `<5ms` native hook latency **PENDING / NOT YET MEASURED**; 24-cluster `#368` holdout **PENDING / NOT YET MEASURED** (12-cluster live holdout **FALSIFIED**, `e < 20`).",
         ),
     ])
     if (4, 0, 0) < ver_tuple < (5, 0, 0) or ver_tuple > (5, 0, 0):
@@ -1276,7 +1276,7 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
         "```mermaid",
         "flowchart LR",
         f'    V4X["v4.x: FOOM - {blood_crate_count} Blood Crates, Anti-Brick Shield and Living MCP ({repo})"]',
-        '    V50["v5.0: Pragmatic 3-Substrate (Python + Blood + Rust CUL)"]',
+        '    V50["v5.0: Pragmatic 3-Substrate (Python + Blood + Rust Ghost Hands)"]',
         f'    VCUR["v{ver}: Current Gen-2 Living Organism Baseline"]',
         '    VFUT["v5.x / Future: Resource Leases, QA Gates and Consent-Gated Federation"]',
         "",
@@ -1288,7 +1288,7 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
         "## Active Strategic Epics & Offline Provenance",
         "",
         f"- **`v4.x` — \"FOOM\" ({_v400_state().replace('**', '')}):** Unified `{blood_crate_count}`-crate 3-OS `fractalpus-native` static binary (`v0.0.23`, SHA-256 verified via `scripts/dual_mode_dispatch.py`, Pareto verdict gating via `fractalpus/native_cutover/dispatcher.py` + `oracle_gate.py`, fail-closed Python fallback), Living MCP Server (`roots/list`), silent `CREATE_NO_WINDOW` Windows subprocesses, 3-Layer Anti-Brick Shield, Sharded CoS Pool, and Real-RSI evaluator cure.",
-        f"- **`v5.0` — \"Sovereign Yin-Yang Native-First\" ({_v500_state().replace('**', '')}):** Pragmatic 3-Substrate architecture (Python orchestrator + native Blood hooks/kernel with subtractive parity cutover + Rust `crates/fractalpus-cul/` for Win32/DXGI; experimental Mojo losslessly archived at git tag `archive/experimental-mojo`). Honesty Ladder (`docs/FOOM_RECEIPT.md`): `<5ms` native hook latency **PENDING / NOT YET MEASURED**; 24-cluster `#368` holdout **PENDING / NOT YET MEASURED** (12-cluster live holdout **FALSIFIED**, `e < 20`).",
+        f"- **`v5.0` — \"Sovereign Yin-Yang Native-First\" ({_v500_state().replace('**', '')}):** Pragmatic 3-Substrate architecture (Python orchestrator + native Blood hooks/kernel with subtractive parity cutover + Rust `crates/fractalpus-ghost-hands/` for Win32/DXGI; experimental Mojo losslessly archived at git tag `archive/experimental-mojo`). Honesty Ladder (`docs/FOOM_RECEIPT.md`): `<5ms` native hook latency **PENDING / NOT YET MEASURED**; 24-cluster `#368` holdout **PENDING / NOT YET MEASURED** (12-cluster live holdout **FALSIFIED**, `e < 20`).",
         "- **Unlimited Parallelism (`#unlimited` / `null` default):** Zero arbitrary slot caps across all orchestration tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`); bounded only by disjoint ownership and host resources, plus coupling-based 1-hop sniper fast path.",
         "- **Hosted `jev-1.16.0` API vs `$0` Local Deterministic Tiers:** `jev-1.16.0` runs via the hosted HTTPS API (`https://api.typesafe.ai`, strictly optional with deterministic offline parity). Only local deterministic tiers (UIA, DXGI, DOM, SmartScripts) execute at `$0` local.",
         "- **Hard Privacy Rail (Project Ghost Hands):** Real desktop and browser captures stay strictly local and private; the public repository contains approved synthetic artwork and sanitized SVGs only.",
@@ -1451,7 +1451,7 @@ def _render_capabilities_and_roadmap(facts: dict[str, Any]) -> str:
         )
     if ver_tuple >= (3, 4, 0):
         lines.append(
-            "| **Project Ghost Hands (MAX CUL v4)** | 3-tier Windows HDESK + Watchable Virtual Desktops + Dual-Mode Real Chrome/Edge Swarm Bridge + Pragmatic 3-Substrate stack (Python orchestrator + native Blood hooks/kernel + Rust `crates/fractalpus-cul/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`) + Autonomic Tier A/B policy + **Hard Privacy Rail** (private local captures only; public repo contains approved synthetic artwork/SVGs only). | *\"Drive desktop apps or parallel browsers with Ghost Hands under Tier A/B safety rails.\"* | `fractalpus hands status` / `fractalpus cul status` |"
+            "| **Project Ghost Hands** | 3-tier Windows HDESK + Watchable Virtual Desktops + Dual-Mode Real Chrome/Edge Swarm Bridge + Pragmatic 3-Substrate stack (Python orchestrator + native Blood hooks/kernel + Rust `crates/fractalpus-ghost-hands/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`) + Autonomic Tier A/B policy + **Hard Privacy Rail** (private local captures only; public repo contains approved synthetic artwork/SVGs only). | *\"Drive desktop apps or parallel browsers with Ghost Hands under Tier A/B safety rails.\"* | `fractalpus hands status` |"
         )
     root_path = Path(facts["repo_root"]) if facts.get("repo_root") else None
     jev_setup_link = (
@@ -1468,7 +1468,7 @@ def _render_capabilities_and_roadmap(facts: dict[str, Any]) -> str:
         f"| **Config-Driven Model Routing (`fractalpus.config.json`)** | Live default tiers: L0 `{m_l0}`, L1 `{m_l1}`, L2 `{m_l2}`, L3 `{m_l3}`, Worker `{m_worker}` (`shift_budgets`: L0 `{l0_y}/{l0_r}`, L1–L3 `{sub_y}/{sub_r}` turns) with auto-transmission gears (`eco` / `cruise` / `high` / `overdrive`). | *\"Inspect active model tiers and auto-transmission gear routing.\"* | `fractalpus models show` / `fractalpus gear show` |",
         "| **Sleep Consolidation & Living Brain Engine** | Auto-graveyard antibody injection, cognitive-trace to `$0` local SmartScript mining, GEPA evolving specialization overlays, watch/shift compaction, and post-release sleep consolidation. | *\"Run sleep consolidation and inspect recent graveyard antibodies.\"* | `fractalpus rsi cycle` / `fractalpus script list` |",
         "| **RepoGraph Co-Change Disjoint Wave Planner & Box-A/Box-Z Tournament** | Incremental AST + co-change wave planner (`0` file overlaps) paired with Box-A/Box-Z speculative patch tournaments for safe parallel execution. | *\"Plan disjoint parallel waves from the RepoGraph co-change index.\"* | `fractalpus status` / `fractalpus capabilities --json` |",
-        "| **Auto-CUL Visual PR Gate & MAX CUL v4 Offline Replay Lab** | Deterministic-first UI automation (`fractalpus/cul/`), Rust `crates/fractalpus-cul/` Win32/DXGI binaries, Playwright visual QA, and offline static `docs/cul/Fractalpus-CUL-Lab.html`. | *\"Run the CUL visual QA gate or offline replay validator.\"* | `fractalpus cul visual-qa` / `node docs/cul/check.mjs --self-test` |",
+        "| **Auto-Ghost-Hands Visual PR Gate & Offline Replay Lab** | Deterministic-first UI automation (`fractalpus/ghost_hands/`), Rust `crates/fractalpus-ghost-hands/` Win32/DXGI binaries, Playwright visual QA, and offline static `docs/ghost-hands/Fractalpus-Ghost-Hands-Lab.html`. | *\"Run the Ghost Hands visual QA gate or offline replay validator.\"* | `fractalpus hands visual-qa` / `node docs/ghost-hands/check.mjs --self-test` |",
         f"| **Hosted `jev-1.16.0` Auto-Transmission ({auto_tx}) + `$0` Local Deterministic Tiers** | Hosted HTTPS API (`https://api.typesafe.ai`, model `jev-1.16.0`, `gear_state.auto_transmission` {auto_tx}, with deterministic offline parity) for sub-200ms triage and vision; only local deterministic tiers (UIA/DXGI/DOM/SmartScripts) run at `$0` local. See [JEV-SETUP.md]({jev_setup_link}). | *\"Check hosted Jev API configuration or run deterministic offline parity.\"* | `fractalpus jev calibrate` / `fractalpus doctor --json` |",
         "| **Unlimited Parallelism (`#unlimited` / `null` Default)** | Zero arbitrary slot caps across all orchestration tiers (`max_parallel_l1: null`, `max_parallel_l2_per_l1: null`, `max_workers_per_l2: null`, `max_parallel_l3_per_l2: null`, `max_subagents_per_l3: null`). Bounded only by disjoint file ownership and host resources. | *\"Fan out all disjoint specialist slices without artificial slot caps.\"* | `fractalpus capabilities --json` |",
         "| **Strict 4-Tier Parallel Specialists & 1-Hop Sniper Fast Path** | Hierarchical **L0 -> L1 -> L2 -> Mode A L3 -> Native `/swarm`** orchestration with strictly disjoint file ownership and isolated git worktrees, plus a coupling-based 1-hop sniper fast path for isolated/single-subsystem fixes (`#unlimited` — no file-count cap). | *\"Spin up specialist workers on disjoint files, or use a 1-hop sniper for isolated fixes.\"* | `fractalpus dispatch --help` / `fractalpus bus launch-sniper` |",
@@ -1492,7 +1492,7 @@ def _render_capabilities_and_roadmap(facts: dict[str, Any]) -> str:
         ),
         (
             (5, 0, 0),
-            '- **`v5.0` — "Sovereign Yin-Yang Native-First"**: Pragmatic 3-Substrate architecture (Python orchestrator + native Blood hooks/kernel + Rust `crates/fractalpus-cul/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`). Per `docs/FOOM_RECEIPT.md`: `<5ms` native hook latency **PENDING / NOT YET MEASURED**; 24-cluster `#368` holdout **PENDING / NOT YET MEASURED** (12-cluster live holdout **FALSIFIED**, `e < 20`).',
+            '- **`v5.0` — "Sovereign Yin-Yang Native-First"**: Pragmatic 3-Substrate architecture (Python orchestrator + native Blood hooks/kernel + Rust `crates/fractalpus-ghost-hands/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`). Per `docs/FOOM_RECEIPT.md`: `<5ms` native hook latency **PENDING / NOT YET MEASURED**; 24-cluster `#368` holdout **PENDING / NOT YET MEASURED** (12-cluster live holdout **FALSIFIED**, `e < 20`).',
         ),
     ]
     emitted_planned = [bullet for target_ver, bullet in planned_milestones if target_ver > ver_tuple]
@@ -1530,8 +1530,8 @@ def _render_architecture_runtime_snapshot(facts: dict[str, Any]) -> str:
         f"> **Synced Snapshot (`v{ver}`):** Self-registering Cellular Kernel (`{organs_count}` registered organ probes, Honesty Ladder `LIVE_VERIFIED` receipts via `fractalpus capabilities --verify-live`), "
         f"Dual-Mode Native Blood Core (`{blood_crate_count}` crates in `fractalpus-native/`, pinned Blood `v0.0.23`, fail-closed Python fallback) + **3-Layer Anti-Brick Shield** (`python -I -S -B` hook isolation canary, atomic A/B rollback, watchdog), "
         f"Procedural Cerebellum Auto-Compiler, `fractalpus architect` Amdahl Scan, `fractalpus exorcise`, and config-driven model routing "
-        f"(L0 `{m_l0}`, L1 `{m_l1}`, L2 `{m_l2}`, L3 `{m_l3}`, Worker `{m_worker}`) + **Project Ghost Hands (`MAX CUL v4`)** "
-        f"(Pragmatic 3-Substrate: Python orchestrator + native Blood hooks/kernel + Rust `crates/fractalpus-cul/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`; Auto-CUL Visual PR Gate, Playwright Visual QA, offline replay lab) + **Hosted `jev-1.16.0` Auto-Transmission** "
+        f"(L0 `{m_l0}`, L1 `{m_l1}`, L2 `{m_l2}`, L3 `{m_l3}`, Worker `{m_worker}`) + **Project Ghost Hands** "
+        f"(Pragmatic 3-Substrate: Python orchestrator + native Blood hooks/kernel + Rust `crates/fractalpus-ghost-hands/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`; Auto-Ghost-Hands Visual PR Gate, Playwright Visual QA, offline replay lab) + **Hosted `jev-1.16.0` Auto-Transmission** "
         f"(`https://api.typesafe.ai`, {auto_tx}, deterministic offline parity) vs **`$0` local deterministic tiers** (UIA/DXGI/DOM/SmartScripts) + "
         f"**Shift Budgets** (`{sub_y}/{sub_r}` turns sub-L0, `{l0_y}/{l0_r}` turns L0) + **Unlimited Fractal Topology** (`#unlimited` / `null` default caps across all tiers, "
         f"coupling-based 1-hop sniper fast path, `{cli_count}` top-level CLI commands, `{role_count}` core PCP roles, `{skill_count}` bundled skills, "

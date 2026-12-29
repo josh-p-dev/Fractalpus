@@ -2,8 +2,8 @@
 
 import pytest
 
-from fractalpus.cul.blood_browser_adapter import BloodBrowserSwarmAdapter
-from fractalpus.cul.tier_policy import (
+from fractalpus.ghost_hands.blood_browser_adapter import BloodBrowserSwarmAdapter
+from fractalpus.ghost_hands.tier_policy import (
     AuthCredentialRejectedError,
     validate_headless_browse_url,
     validate_unauthenticated_headers,

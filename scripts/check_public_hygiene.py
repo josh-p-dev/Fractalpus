@@ -1539,7 +1539,7 @@ _FORBIDDEN_SCRIPT_PREFIXES: tuple[str, ...] = (
     "static/",
 )
 _UI_ASSET_ALLOWLIST: frozenset[str] = frozenset({
-    "docs/cul/Fractalpus-CUL-Lab.html",
+    "docs/ghost-hands/Fractalpus-Ghost-Hands-Lab.html",
     "docs/foom_scorecard.html",
 })
 

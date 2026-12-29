@@ -98,4 +98,4 @@ Planning runs the public airgap gate before writing `.ops/intent_archaeology/ACT
   ```bash
   fractalpus recover-intent run --repo-root . --audit-json .ops/intent_archaeology/audit_report.json --parent-cid <CID> --execute --json
   ```
-- **Verify live behavior:** Use `/cul` for interactive UI/browser flows (captures stay private under `.ops/captures/`), run `fractalpus deliverable-qa verify` when sealing deliverables, and re-run `fractalpus recover-intent audit` to confirm targeted gaps are now `REALIZED_LIVE`.
+- **Verify live behavior:** Use `/ghost-hands` for interactive UI/browser flows (captures stay private under `.ops/captures/`), run `fractalpus deliverable-qa verify` when sealing deliverables, and re-run `fractalpus recover-intent audit` to confirm targeted gaps are now `REALIZED_LIVE`.

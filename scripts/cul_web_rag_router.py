@@ -1,4 +1,4 @@
-"""Fast URL router and hybrid relevance scorer for CUL Web RAG.
+"""Fast URL router and hybrid relevance scorer for Ghost Hands Web RAG.
 
 Pure Python 3.10+ standard library + existing sibling modules loaded via
 ``_sibling_loader`` with an ``importlib.util.spec_from_file_location`` fallback.
@@ -688,7 +688,7 @@ def route_url(
                 sig = inspect.signature(ask_pack)
                 kwargs: dict[str, Any] = {}
                 if "caller_scope" in sig.parameters:
-                    kwargs["caller_scope"] = "cul.web_rag_router"
+                    kwargs["caller_scope"] = "ghost_hands.web_rag_router"
                 if "parent_event_id" in sig.parameters:
                     kwargs["parent_event_id"] = parent_event_id
                 decision = ask_pack(payload, questions, **kwargs)

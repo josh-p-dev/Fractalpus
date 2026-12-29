@@ -9,16 +9,16 @@ from threading import Event
 
 import pytest
 
-from fractalpus.cul.blood_browser_adapter import (
+from fractalpus.ghost_hands.blood_browser_adapter import (
     BloodBrowserFetchResult,
     BrowserPreflightError,
     EscalationReason,
     TierAffinityCache,
 )
-from fractalpus.cul.hybrid_dispatch import HybridDispatcher
-from fractalpus.cul.errors import PermissionDeniedError
-from fractalpus.cul.privacy_rail import PrivatePathViolationError
-from fractalpus.cul.tier_policy import SsrfBlockedError, fence_web_content_with_telemetry
+from fractalpus.ghost_hands.hybrid_dispatch import HybridDispatcher
+from fractalpus.ghost_hands.errors import PermissionDeniedError
+from fractalpus.ghost_hands.privacy_rail import PrivatePathViolationError
+from fractalpus.ghost_hands.tier_policy import SsrfBlockedError, fence_web_content_with_telemetry
 
 
 def test_turnstile_retry_requires_verified_clearance_even_after_cache_clear(tmp_path: Path) -> None:
@@ -200,7 +200,7 @@ def test_pause_survives_process_exit_until_authenticated_clearance(tmp_path: Pat
     producer = """
 import sys
 from pathlib import Path
-from fractalpus.cul.hybrid_dispatch import HybridDispatcher
+from fractalpus.ghost_hands.hybrid_dispatch import HybridDispatcher
 dispatcher = HybridDispatcher(
     tier_b_state_dir=Path(sys.argv[1]),
     blood_browser_invoker=lambda **kwargs: {"html": "<div class='cf-turnstile'></div>"},

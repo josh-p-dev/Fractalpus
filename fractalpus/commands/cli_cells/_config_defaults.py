@@ -165,17 +165,14 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
         "high_risk_threshold": 0.7,
         "min_samples_for_rec": 5,
     },
-    "cul": {
-        "enabled": False,
-        "kill_switch_path": ".ops/cul_kill_switch",
+    "ghost_hands": {
+        "enabled": True,
+        "kill_switch_path": ".ops/ghost_hands_kill_switch",
         "max_lease_ttl_sec": 120,
         "allowed_tiers": ["L0", "L1", "L2", "L3"],
         "hwnd_allowlist": [],
         "process_allowlist": [],
-        "outcomes_log_path": ".ops/cul_outcomes.jsonl",
-    },
-    "ghost_hands": {
-        "enabled": True,
+        "outcomes_log_path": ".ops/ghost_hands_outcomes.jsonl",
     },
     "autopilot": {
         "enabled": False,

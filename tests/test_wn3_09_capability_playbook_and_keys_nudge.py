@@ -101,8 +101,8 @@ def test_render_capability_playbook_contains_all_required_recipes(tmp_path: Path
         "fractalpus bus launch-one",
         "fractalpus bus launch-sniper",
         # Ghost Hands
-        "fractalpus cul multitab",
-        "fractalpus cul web-rag",
+        "fractalpus hands multitab",
+        "fractalpus hands web-rag",
         "fractalpus hands",
         "Tier A",
         "Tier B",
@@ -133,7 +133,7 @@ def test_collect_live_metadata_discovers_playbook_and_live_commands(tmp_path: Pa
 
     rendered = render_capability_playbook(tmp_path, metadata=meta)
     assert "`playbook`" in rendered
-    assert "`fractalpus playbook`" in rendered
+    assert "`fractalpus lab playbook`" in rendered
 
 
 def test_sync_capability_playbook_create_idempotent_drift_force_and_dry_run(

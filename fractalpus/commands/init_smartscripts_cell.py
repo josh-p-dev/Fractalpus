@@ -42,7 +42,7 @@ _PLAYBOOK_SECTION = (
     "`Jev S1` (`act/escalate/hold`, `fractalpus jev-craft`) + "
     "`Embedded DeepSeek S2` (`intel`, `embedded_s2`, `compose`, `HyperSquadRunner`) + "
     "`Frontier L0-L4` (`bus launch --manifest`, `launch-sniper`).\n"
-    "- **Ghost Hands (`MAX CUL v4`):** `fractalpus cul` / `hands`.\n"
+    "- **Ghost Hands (`v4`):** `fractalpus hands`.\n"
     "- **23-Tool MCP & `C5` Tablets:** `octopus_brain`, `wave_compile`, "
     "`octopus_quality`, `epistemic_tablets`, `astra_sniper`.\n"
     "- **Quality/Races/Media:** `verify-falsify`, `bon-mav race`, "

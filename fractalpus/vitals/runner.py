@@ -78,7 +78,11 @@ def run_vitals(
         jev_cfg = jev_gates_raw
     else:
         jev_cfg = {}
-    cul_cfg = overlay.get("cul") if isinstance(overlay.get("cul"), Mapping) else {}
+    cul_cfg = (
+        overlay.get("ghost_hands")
+        if isinstance(overlay.get("ghost_hands"), Mapping)
+        else (overlay.get("cul") if isinstance(overlay.get("cul"), Mapping) else {})
+    )
     gear_state = overlay.get("gear_state") if isinstance(overlay.get("gear_state"), Mapping) else {}
     github_cfg = overlay.get("github") if isinstance(overlay.get("github"), Mapping) else {}
 

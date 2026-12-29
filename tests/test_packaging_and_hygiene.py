@@ -651,7 +651,7 @@ def test_ag63_cul_lab_allowlist_is_exact_and_case_sensitive(tmp_path: Path) -> N
     # Exact allowlisted path passes.
     ok_repo = _copy_manifest_repo(tmp_path / "cul_ok")
     _init_git_repo(ok_repo)
-    allowed = ok_repo / "docs" / "cul" / "Fractalpus-CUL-Lab.html"
+    allowed = ok_repo / "docs" / "ghost-hands" / "Fractalpus-Ghost-Hands-Lab.html"
     allowed.parent.mkdir(parents=True, exist_ok=True)
     allowed.write_text("<html><body>CUL Lab</body></html>\n", encoding="utf-8")
 
@@ -664,7 +664,7 @@ def test_ag63_cul_lab_allowlist_is_exact_and_case_sensitive(tmp_path: Path) -> N
     # Wrong-case path is NOT allowlisted and fails closed.
     bad_repo = _copy_manifest_repo(tmp_path / "cul_wrong_case")
     _init_git_repo(bad_repo)
-    wrong_case = bad_repo / "docs" / "cul" / "fractalpus-cul-lab.html"
+    wrong_case = bad_repo / "docs" / "ghost-hands" / "fractalpus-ghost-hands-lab.html"
     wrong_case.parent.mkdir(parents=True, exist_ok=True)
     wrong_case.write_text("<html><body>CUL Lab</body></html>\n", encoding="utf-8")
 
@@ -674,7 +674,7 @@ def test_ag63_cul_lab_allowlist_is_exact_and_case_sensitive(tmp_path: Path) -> N
     assert any(
         f["kind"] == "web_cockpit_ui_bloat"
         and f["rule"] == "AG-6.3"
-        and f["path"] == "docs/cul/fractalpus-cul-lab.html"
+        and f["path"] == "docs/ghost-hands/fractalpus-ghost-hands-lab.html"
         for f in bad_payload["findings"]
     ), bad_payload["findings"]
 
@@ -764,7 +764,7 @@ def test_upgrade_from_github_refreshes_cul_binaries_with_target_tag(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     from fractalpus.commands import upgrade_cmd
-    from fractalpus.cul import binary_installer
+    from fractalpus.ghost_hands import binary_installer
 
     _isolate_upgrade_env(tmp_path, monkeypatch)
     calls: list[dict[str, object]] = []
@@ -795,7 +795,7 @@ def test_upgrade_from_github_branch_ref_uses_installed_version_tag(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     from fractalpus.commands import upgrade_cmd
-    from fractalpus.cul import binary_installer
+    from fractalpus.ghost_hands import binary_installer
 
     _isolate_upgrade_env(tmp_path, monkeypatch)
     calls: list[dict[str, object]] = []
@@ -826,7 +826,7 @@ def test_upgrade_from_github_warns_offline_without_aborting(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     from fractalpus.commands import upgrade_cmd
-    from fractalpus.cul import binary_installer
+    from fractalpus.ghost_hands import binary_installer
 
     _isolate_upgrade_env(tmp_path, monkeypatch)
 
@@ -854,7 +854,7 @@ def test_upgrade_cul_refresh_skips_non_windows_and_flags(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     from fractalpus.commands import upgrade_cmd
-    from fractalpus.cul import binary_installer
+    from fractalpus.ghost_hands import binary_installer
 
     _isolate_upgrade_env(tmp_path, monkeypatch)
     called = False

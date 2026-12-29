@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 from fractalpus.commands import CommandSpec
-from fractalpus.cul.som_zoom_grounder import SomZoomGrounder, build_som_overlay
+from fractalpus.ghost_hands.som_zoom_grounder import SomZoomGrounder, build_som_overlay
 
 
 def _parse_rect_arg(raw: str) -> tuple[int, int, int, int]:

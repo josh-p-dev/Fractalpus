@@ -1,7 +1,7 @@
 # There Is No Spoon — P-3 World State & Action Channel Architecture
 
 > **Status:** Design & core implementation (Issue #1098, Part of #1093)
-> **Crate:** `fractalpus-cul` (`crates/fractalpus-cul/src/world_state/`)
+> **Crate:** `fractalpus-ghost-hands` (`crates/fractalpus-ghost-hands/src/world_state/`)
 > **Dependencies:** Zero external dependencies, zero `unsafe` in `world_state`.
 
 ## 1. Purpose
@@ -69,15 +69,15 @@ Summary of verified Wave 6, Wave 7, Wave 8, Wave 9, Wave 10, Wave 11, Wave 12, a
 | Issue / Commit | Status | Key Result / Notes |
 |---|---|---|
 | `#1152` (P-9c, `f459f600`) | `live_verified` | `PostMessageW` scaling: 1w=`133.477 kHz`, 2w=`56.843 kHz`, 4w=`50.377 kHz`, 8w=`45.391 kHz`, `0` drops, `cursor_stolen=false`, `foreground_stolen=false`. |
-| `#1153` (P-9b, `aadcd86d`) | `measured` | `culd` world-state: `29,751 Hz`, `torn_reads=0`, `p50=142.10us`, `p95=244.70us`, `p99=285.70us`. |
+| `#1153` (P-9b, `aadcd86d`) | `measured` | `ghost-handsd` world-state: `29,751 Hz`, `torn_reads=0`, `p50=142.10us`, `p95=244.70us`, `p99=285.70us`. |
 | `#1155` (P-9a, `a82398d3`) | `live_verified_with_blocker` | `85.13 Hz`, `cursor_stolen=false`, `foreground_stolen=true`. **Blocker:** Win32 `BUTTON` `InvokePattern::Invoke` stole foreground despite `SW_SHOWNOACTIVATE`. |
 | `#1167` (`#1158`, `c6c944e2`) | `unit_verified` | `ActionChannelRouter` (`6/6` passed). |
-| `#1168` (`#1159`, `338f5120`) | `live_verified` | Python `CuldClient` -> `culd.exe` -> real Win32 `HWND_MESSAGE` multi-HWND `PostMessageW`: 1w=`5,529 Hz`, 2w=`24,075 Hz`, 4w=`16,297 Hz`, 8w=`9,324 Hz`, `0` drops, `cursor_stolen=False`, `foreground_stolen=False` (Rust `WorldState` + `MultiSurfaceArbiter`, `unit_verified`: 1s=`319k Hz`, 2s=`800.6k Hz`, 4s=`1.508M Hz`, 8s=`1.456M Hz`, `0` drops). |
-| `#1174` (`#1169`, `a5bfc073`) | `unit_verified` | Exported `ActionChannelRouter` from `fractalpus-cul` with public API routing tests. |
+| `#1168` (`#1159`, `338f5120`) | `live_verified` | Python `CuldClient` -> `ghost-handsd.exe` -> real Win32 `HWND_MESSAGE` multi-HWND `PostMessageW`: 1w=`5,529 Hz`, 2w=`24,075 Hz`, 4w=`16,297 Hz`, 8w=`9,324 Hz`, `0` drops, `cursor_stolen=False`, `foreground_stolen=False` (Rust `WorldState` + `MultiSurfaceArbiter`, `unit_verified`: 1s=`319k Hz`, 2s=`800.6k Hz`, 4s=`1.508M Hz`, 8s=`1.456M Hz`, `0` drops). |
+| `#1174` (`#1169`, `a5bfc073`) | `unit_verified` | Exported `ActionChannelRouter` from `fractalpus-ghost-hands` with public API routing tests. |
 | `#1175` (`#1170`, `c9fb52c0`) | `live_verified` | Wave 8 head-to-head visible-window (`SW_SHOWNOACTIVATE`) probe: `PostMessageW(BM_CLICK)` `94,268.48 Hz` (`p50=2 us`, `p95=7 us`, `p99=8 us`, `cursor_stolen=false 0/50`, `foreground_stolen=false 0/50`); `PostMessageW(WM_CHAR)` `144,508.67 Hz` (`p50=3 us`, `p95=4 us`, `p99=7 us`, `cursor_stolen=false 0/50`, `foreground_stolen=false 0/50`); `UIA InvokePattern` `226.70 Hz` (`p50=3,863 us`, `p95=7,605 us`, `p99=10,707 us`, `cursor_stolen=false 0/50`, `foreground_stolen=false 0/50`). |
-| `#1186` (`#1179`, P-12a, `8d9491a5`) | `unit_verified` | Wave 9 `culd` router protocol + `CuldClient` helpers (`ActionChannelRouter` + `PostMessageW` `BM_CLICK`/`WM_CHAR`): cargo `3/3` passed, pytest `3/3` passed. |
-| `#1187` (`#1180`, P-12b, `c9beba06`) | `live_verified` | Wave 9 visible `SW_SHOWNOACTIVATE` multi-HWND `CuldClient` -> `culd.exe`: `4w=528 Hz` (`drops=0`, `cursor_stolen=False`, `fg_stolen_by_self=True`), `8w=592 Hz` (`drops=0`, `cursor_stolen=True`, `fg_stolen_by_self=True`). |
-| `#1196` (`#1192`, P-13b, `c65a1e68`) | `unit_verified` | Wave 10 `tests/test_culd_router_e2e.py` live `culd.exe` smoke test (`6/6` pytest, `3/3` cargo test). |
+| `#1186` (`#1179`, P-12a, `8d9491a5`) | `unit_verified` | Wave 9 `ghost-handsd` router protocol + `CuldClient` helpers (`ActionChannelRouter` + `PostMessageW` `BM_CLICK`/`WM_CHAR`): cargo `3/3` passed, pytest `3/3` passed. |
+| `#1187` (`#1180`, P-12b, `c9beba06`) | `live_verified` | Wave 9 visible `SW_SHOWNOACTIVATE` multi-HWND `CuldClient` -> `ghost-handsd.exe`: `4w=528 Hz` (`drops=0`, `cursor_stolen=False`, `fg_stolen_by_self=True`), `8w=592 Hz` (`drops=0`, `cursor_stolen=True`, `fg_stolen_by_self=True`). |
+| `#1196` (`#1192`, P-13b, `c65a1e68`) | `unit_verified` | Wave 10 `tests/test_culd_router_e2e.py` live `ghost-handsd.exe` smoke test (`6/6` pytest, `3/3` cargo test). |
 | `#1197` (`#1191`, P-13a, `8e78fdfb`) | `live_verified` | Wave 10 visible `SW_SHOWNOACTIVATE` + `WS_EX_NOACTIVATE` multi-HWND: `4w=4,277 Hz` (`p50=460 us`, `drops=0`, `cursor_stolen=False`, `foreground_stolen=False`, `fg_stolen_by_self=False`); `8w=5,585 Hz` (`p50=720.90 us`, `drops=0`, `foreground_stolen=False`, `fg_stolen_by_self=False`; 1-px host cursor jitter). |
 | `#1202` (`#1198`, P-14a, `4e0d8434f7b431d9031eac0695300c3bf47f271d`) | `unit_verified` | Wave 11 `virtual_desktop.rs` placement/teardown helper + tests (`7/7` `cargo test --test virtual_desktop`). |
 | `#1206` (`#1199`, P-14b, `4cdf868a6c36d824b3e60c78ce07b80ae0071f50`) | `live_verified` | Wave 11 `scripts/cul_cdp_multitab_bench.py`: real Chrome on Windows 11 (`1t=517.41`, `2t=1,140.51`, `4t=4,339.36`, `8t=5,861.32 cmds/sec`, `0` errors, `per_tab_isolation_ok: true`); `unit_verified`: `11/11` pytest. |
@@ -89,7 +89,7 @@ Summary of verified Wave 6, Wave 7, Wave 8, Wave 9, Wave 10, Wave 11, Wave 12, a
 | `#1232` (`#1223`, P-16a, `4220c65fa08d469f7ca2a169c6016cca88187c0f`) | `unit_verified` | `scripts/cul_research_scout.py` parallel multi-tab CDP web research scout (`6 passed`, merged). |
 | `#1233` (`#1224`, P-16b, `aba84cba749b4c207c4462aab2812ca707e7a363`) | `unit_verified` | `scripts/cul_jev_parser.py` Jev System-1 semantic parser & evidence filter (`5 passed`, merged). |
 
-## 7. `/research-plan` Phase 1 CUL+Jev Scout
+## 7. `/research-plan` Phase 1 Ghost Hands+Jev Scout
 
 Phase 1 read-only scouts in `/research-plan` gather and compress multi-tab web research by invoking `scripts/cul_research_scout.py` and piping the captured page payloads through `scripts/cul_jev_parser.py`:
 
@@ -101,5 +101,5 @@ Wave 14 runs the first real live multi-tab web research + Jev compression dogfoo
 
 ### Related Persistent Mega-Epics
 
-- `[MEGA-EPIC Q]` (`#1226`) — CUL Dogfooding (parallel CDP web research, Jev semantic parsing, visual QA)
+- `[MEGA-EPIC Q]` (`#1226`) — Ghost Hands Dogfooding (parallel CDP web research, Jev semantic parsing, visual QA)
 - `[MEGA-EPIC R]` (`#1227`) — Superhuman Foom Lab

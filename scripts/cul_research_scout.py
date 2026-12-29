@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Concurrent multi-tab CDP research scout for fractalpus.cul.cdp_channel.
+"""Concurrent multi-tab CDP research scout for fractalpus.ghost_hands.cdp_channel.
 
 Extracts compact, sanitized JSON research capsules (title, headings, text
 blocks, code blocks, links, console errors) across multiple URLs in parallel
@@ -11,7 +11,7 @@ Modes:
 - ``live``: Headless Chromium/Edge via ``OwnedBrowser`` +
   ``WebSocketCDPTransport`` + ``CDPChannelManager``, multiplexing flattened
   ``sessionId`` commands over a single browser-level WebSocket.
-- ``ghost_hands``: Optional bridge to ``fractalpus.cul.web_swarm`` with
+- ``ghost_hands``: Optional bridge to ``fractalpus.ghost_hands.web_swarm`` with
   graceful fallback to ``mock`` or static HTTP when unavailable.
 - ``auto``: Selects the best available transport cleanly.
 """
@@ -57,14 +57,14 @@ compute_cache_key = _cache.compute_cache_key
 read_cache = _cache.read_cache
 write_cache = _cache.write_cache
 
-from fractalpus.cul.cdp_channel import (  # noqa: E402
+from fractalpus.ghost_hands.cdp_channel import (  # noqa: E402
     CDPChannelManager,
     OwnedBrowser,
     TargetAllowlist,
     WebSocketCDPTransport,
     find_chromium_executable,
 )
-from fractalpus.cul.pool_scheduler import PoolScheduler  # noqa: E402
+from fractalpus.ghost_hands.pool_scheduler import PoolScheduler  # noqa: E402
 from fractalpus.research.bitemporal_pyramid import (  # noqa: E402
     DEFAULT_PYRAMID_PATH,
     refresh_pyramid,
@@ -482,13 +482,13 @@ def classify_source_kind(url: str) -> str:
 
 
 def try_load_web_swarm_orchestrator() -> tuple[Any | None, str | None]:
-    """Dynamically import ``fractalpus.cul.web_swarm`` if available.
+    """Dynamically import ``fractalpus.ghost_hands.web_swarm`` if available.
 
     Returns ``(module, None)`` when ``WebSwarmOrchestrator``, ``TabTaskSpec``,
     and ``TabActionStep`` are all exposed, else ``(None, reason_str)``.
     """
     try:
-        mod = importlib.import_module("fractalpus.cul.web_swarm")
+        mod = importlib.import_module("fractalpus.ghost_hands.web_swarm")
     except Exception as exc:
         return None, f"web_swarm_import_unavailable: {type(exc).__name__}: {exc}"
     required = ("WebSwarmOrchestrator", "TabTaskSpec", "TabActionStep")
@@ -2761,7 +2761,7 @@ def scout_urls(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Concurrent multi-tab CDP research scout for fractalpus.cul.cdp_channel"
+        description="Concurrent multi-tab CDP research scout for fractalpus.ghost_hands.cdp_channel"
     )
     parser.add_argument(
         "--urls",

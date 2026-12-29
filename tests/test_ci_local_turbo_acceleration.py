@@ -231,19 +231,19 @@ def test_packaging_hygiene_not_unconditional_for_unrelated_module(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _init_mini_repo(tmp_path)
-    (tmp_path / "fractalpus" / "cul").mkdir(parents=True)
-    (tmp_path / "fractalpus" / "cul" / "tier_policy.py").write_text(
+    (tmp_path / "fractalpus" / "ghost_hands").mkdir(parents=True)
+    (tmp_path / "fractalpus" / "ghost_hands" / "tier_policy.py").write_text(
         "def tier() -> str:\n    return 'A'\n",
         encoding="utf-8",
     )
     (tmp_path / "tests" / "test_tier_policy.py").write_text(
-        "from fractalpus.cul.tier_policy import tier\n\ndef test_tier():\n    assert tier() == 'A'\n",
+        "from fractalpus.ghost_hands.tier_policy import tier\n\ndef test_tier():\n    assert tier() == 'A'\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(
         incremental_ci,
         "discover_changed_files_checked",
-        lambda _root, base_ref="origin/main": (["fractalpus/cul/tier_policy.py"], None),
+        lambda _root, base_ref="origin/main": (["fractalpus/ghost_hands/tier_policy.py"], None),
     )
 
     result = incremental_ci.select_pre_pr_impacted_tests(tmp_path, base_ref="origin/main")
@@ -352,7 +352,7 @@ def test_real_router_skips_packaging_for_unrelated_python_and_keeps_on_mixed_fal
     monkeypatch.setattr(
         ci_local,
         "collect_changed_files",
-        lambda _root, _ref: ["fractalpus/cul/tier_policy.py"],
+        lambda _root, _ref: ["fractalpus/ghost_hands/tier_policy.py"],
     )
     unrelated_receipt = ci_local.run_fast_gate(
         repo_root,

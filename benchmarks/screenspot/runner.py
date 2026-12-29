@@ -33,7 +33,7 @@ from fractalpus.budget.ledger import (
     HOSTED_JEV_MODEL_ID,
     estimate_hosted_jev_cost_usd,
 )
-from fractalpus.cul.grounding_cascade import (
+from fractalpus.ghost_hands.grounding_cascade import (
     TIER_0_AXTREE,
     TIER_1_VISUAL_LOCAL,
     TIER_2_HOSTED_JEV,
@@ -47,7 +47,7 @@ from fractalpus.cul.grounding_cascade import (
     resolve_tier1_visual_local,
     resolve_tier2_hosted_jev,
 )
-from fractalpus.cul.jev_vision_pyramid import (
+from fractalpus.ghost_hands.jev_vision_pyramid import (
     DEFAULT_WIRE_JPEG_QUALITY,
     JevVisualPyramid,
     VisionSearchBudget,

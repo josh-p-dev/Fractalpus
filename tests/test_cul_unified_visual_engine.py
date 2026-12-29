@@ -7,10 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from fractalpus.cul import ab_diff_runner, visual_pr_gate, visual_qa_runner
-from fractalpus.cul.errors import KillSwitchError
-from fractalpus.cul.jev_vision_pyramid import encode_png_rgb
-from fractalpus.cul.visual_engine import (
+from fractalpus.ghost_hands import ab_diff_runner, visual_pr_gate, visual_qa_runner
+from fractalpus.ghost_hands.errors import KillSwitchError
+from fractalpus.ghost_hands.jev_vision_pyramid import encode_png_rgb
+from fractalpus.ghost_hands.visual_engine import (
     IMMUTABLE_WALLS,
     MODEL_SLUG_JEV_1_16_0,
     SEMVER_3_0_0,
@@ -110,7 +110,7 @@ def test_engine_detects_seeded_pixel_regression(tmp_path: Path) -> None:
     before_path.write_bytes(encode_png_rgb(64, 64, _make_rgb(64, 64, regression_box=False)))
     after_path.write_bytes(encode_png_rgb(64, 64, _make_rgb(64, 64, regression_box=True)))
 
-    from fractalpus.cul.visual_engine import compute_image_diff_metrics
+    from fractalpus.ghost_hands.visual_engine import compute_image_diff_metrics
 
     same_metrics = compute_image_diff_metrics(before_path, before_path)
     diff_metrics = compute_image_diff_metrics(before_path, after_path)
@@ -143,7 +143,7 @@ def test_engine_emits_schema_valid_defect_receipt(tmp_path: Path) -> None:
 def test_kill_switch_and_privacy_rail_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ops_dir = tmp_path / ".ops"
     ops_dir.mkdir(parents=True)
-    ks_file = ops_dir / "cul_kill_switch"
+    ks_file = ops_dir / "ghost_hands_kill_switch"
     ks_file.write_text("1", encoding="utf-8")
 
     engine = VisualVerificationEngine(ops_dir=ops_dir)
@@ -166,7 +166,7 @@ def test_kill_switch_and_privacy_rail_fail_closed(tmp_path: Path, monkeypatch: p
 def test_resolve_visual_qa_capture_root_portable_when_env_unset(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from fractalpus.cul.visual_engine import resolve_visual_qa_capture_root
+    from fractalpus.ghost_hands.visual_engine import resolve_visual_qa_capture_root
 
     monkeypatch.delenv("FRACTALPUS_VISUAL_QA_CAPTURE_ROOT", raising=False)
     monkeypatch.delenv("FRACTALPUS_OPS_ROOT", raising=False)
@@ -181,7 +181,7 @@ def test_resolve_visual_qa_capture_root_portable_when_env_unset(
 
 
 def test_visual_engine_has_no_hardcoded_fractalpus_ops_path() -> None:
-    src_path = Path(__file__).resolve().parents[1] / "fractalpus" / "cul" / "visual_engine.py"
+    src_path = Path(__file__).resolve().parents[1] / "fractalpus" / "ghost_hands" / "visual_engine.py"
     text = src_path.read_text(encoding="utf-8")
     assert "fractalpus-ops" not in text.lower()
     assert "d:/fractalpus-ops" not in text.lower()
@@ -192,7 +192,7 @@ def test_live_cli_visual_gate_and_review_ux_entrypoints(
 ) -> None:
     from fractalpus.cli import main as cli_main
 
-    gate_rc = cli_main(["cul", "visual-gate", "--json"])
+    gate_rc = cli_main(["hands", "visual-gate", "--json"])
     assert gate_rc == 0
     gate_payload = json.loads(capsys.readouterr().out)
     assert gate_payload["ok"] is True
@@ -204,13 +204,13 @@ def test_live_cli_visual_gate_and_review_ux_entrypoints(
     after_path.write_bytes(encode_png_rgb(64, 64, _make_rgb(64, 64, regression_box=True)))
 
     same_rc = cli_main(
-        ["cul", "review-ux", "--before", str(before_path), "--after", str(before_path), "--json"]
+        ["hands", "review-ux", "--before", str(before_path), "--after", str(before_path), "--json"]
     )
     assert same_rc == 0
     same_payload = json.loads(capsys.readouterr().out)
 
     diff_rc = cli_main(
-        ["cul", "review-ux", "--before", str(before_path), "--after", str(after_path), "--json"]
+        ["hands", "review-ux", "--before", str(before_path), "--after", str(after_path), "--json"]
     )
     assert diff_rc == 0
     diff_payload = json.loads(capsys.readouterr().out)
@@ -219,7 +219,7 @@ def test_live_cli_visual_gate_and_review_ux_entrypoints(
 
 
 def test_run_visual_qa_missing_target_does_not_raise_typeerror() -> None:
-    from fractalpus.cul.visual_engine import run_visual_qa
+    from fractalpus.ghost_hands.visual_engine import run_visual_qa
 
     try:
         res = run_visual_qa(target="missing.html")
@@ -233,7 +233,7 @@ def test_run_visual_qa_missing_target_does_not_raise_typeerror() -> None:
 def test_assert_kill_switch_clear_signals_and_sentinels(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from fractalpus.cul.visual_engine import _assert_kill_switch_clear
+    from fractalpus.ghost_hands.visual_engine import _assert_kill_switch_clear
 
     monkeypatch.delenv("FRACTALPUS_CUL_KILL_SWITCH", raising=False)
     monkeypatch.delenv("CUL_KILL_SWITCH", raising=False)
@@ -259,15 +259,15 @@ def test_assert_kill_switch_clear_signals_and_sentinels(
     # ops_dir directory sentinel containing cul_kill_switch
     ops_dir = tmp_path / "ops_dir"
     ops_dir.mkdir()
-    ops_ks = ops_dir / "cul_kill_switch"
+    ops_ks = ops_dir / "ghost_hands_kill_switch"
     ops_ks.write_text("1", encoding="utf-8")
     with pytest.raises(KillSwitchError):
         _assert_kill_switch_clear(ops_dir=ops_dir)
 
-    # repo_root .ops/cul_kill_switch
+    # repo_root .ops/ghost_hands_kill_switch
     repo_root = tmp_path / "repo"
     (repo_root / ".ops").mkdir(parents=True)
-    repo_ks = repo_root / ".ops" / "cul_kill_switch"
+    repo_ks = repo_root / ".ops" / "ghost_hands_kill_switch"
     repo_ks.write_text("yes", encoding="utf-8")
     with pytest.raises(KillSwitchError):
         _assert_kill_switch_clear(repo_root=repo_root)
@@ -290,7 +290,7 @@ def test_capture_tab_snapshot_dhash_fallback_uses_in_module_decoder(
     import asyncio
     import base64
 
-    import fractalpus.cul.visual_engine as ve
+    import fractalpus.ghost_hands.visual_engine as ve
 
     png_bytes = encode_png_rgb(8, 8, _make_rgb(8, 8))
     b64 = base64.b64encode(png_bytes).decode("ascii")
@@ -339,7 +339,7 @@ def test_capture_tab_snapshot_dhash_fallback_uses_in_module_decoder(
 def test_run_visual_qa_emits_visual_qa_runner_organ_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import fractalpus.cul.visual_engine as ve
+    import fractalpus.ghost_hands.visual_engine as ve
     import fractalpus.octopus_ledger.emitter as ledger_emitter
 
     emitted: list[tuple[str, dict]] = []
@@ -357,8 +357,8 @@ def test_run_visual_qa_emits_visual_qa_runner_organ_id(
             vision_mode="dom-only",
         )
     assert emitted
-    assert emitted[-1][0] == "fractalpus.cul.visual_qa_runner"
-    assert emitted[-1][1]["decision_contract"]["identified_consumer"] == "fractalpus.cul.visual_qa_runner"
+    assert emitted[-1][0] == "fractalpus.ghost_hands.visual_qa_runner"
+    assert emitted[-1][1]["decision_contract"]["identified_consumer"] == "fractalpus.ghost_hands.visual_qa_runner"
 
     # Success / non-exception path
     emitted.clear()
@@ -371,14 +371,14 @@ def test_run_visual_qa_emits_visual_qa_runner_organ_id(
         vision_mode="dom-only",
     )
     assert emitted
-    assert emitted[-1][0] == "fractalpus.cul.visual_qa_runner"
-    assert emitted[-1][1]["decision_contract"]["identified_consumer"] == "fractalpus.cul.visual_qa_runner"
+    assert emitted[-1][0] == "fractalpus.ghost_hands.visual_qa_runner"
+    assert emitted[-1][1]["decision_contract"]["identified_consumer"] == "fractalpus.ghost_hands.visual_qa_runner"
 
 
 def test_facade_consumes_ops_dir_and_enforces_kill_switch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import fractalpus.cul.visual_engine as ve
+    import fractalpus.ghost_hands.visual_engine as ve
 
     ops_dir = tmp_path / ".ops"
     ops_dir.mkdir()
@@ -407,7 +407,7 @@ def test_facade_consumes_ops_dir_and_enforces_kill_switch(
         assert seen_kwargs[name]["extra"] == "val"
 
     # pr_gate_safe must enforce kill-switch preflight
-    (ops_dir / "cul_kill_switch").write_text("1", encoding="utf-8")
+    (ops_dir / "ghost_hands_kill_switch").write_text("1", encoding="utf-8")
     with pytest.raises(KillSwitchError):
         engine.pr_gate_safe(ops_dir=ops_dir)
 

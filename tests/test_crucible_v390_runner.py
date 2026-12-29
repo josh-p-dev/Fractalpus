@@ -53,13 +53,12 @@ def test_axis_a_non_dry_run_exercises_real_mutator_auditor_and_harness(
     # Keep git ref checks & sandbox materialization fast and local while running the real
     # procedural_mutator, ContaminationAuditor.measure_overlap, and PolyglotCrucibleHarness.run.
     import benchmarks.polyglot_crucibles as pc
-    import fractalpus.arena.singularity_arena as sa
 
     def _fake_materialize(_repo: Path, ref: str, dest: Path) -> tuple[Path, str]:
         dest.mkdir(parents=True, exist_ok=True)
         return dest, f"sha-{ref}"
 
-    monkeypatch.setattr(sa, "materialize_ref_sandbox", _fake_materialize)
+    monkeypatch.setattr(runner, "_materialize_ref_sandbox", _fake_materialize)
 
     captured_run_kwargs: dict[str, Any] = {}
     real_harness_run = pc.PolyglotCrucibleHarness.run

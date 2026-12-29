@@ -486,7 +486,7 @@ def build_dyad_manifest(
         "   - `REPEATED_FRICTION`: Recurring failure/correction pattern requiring a permanent deterministic gate or graduated `smartscript.v2` portal.",
         "3. Attach concrete `receipts[]` (`file_path`, `line_start`, `line_end`, `receipt_type`, `summary`) for every `REALIZED_LIVE` and `HOLLOWED_OUT` verdict.",
         "4. Recommend concrete Fractalpus organs per gap (`architect.wave_compile`, `auto-composer.smartscript_v2`, "
-        f"`{HOSTED_JEV_MODEL_ID}`, `openrouter.floor`, `epistemic.tablets`, `cul.ghost_hands`, `deliverable_qa_gate`).",
+        f"`{HOSTED_JEV_MODEL_ID}`, `openrouter.floor`, `epistemic.tablets`, `ghost_hands`, `deliverable_qa_gate`).",
         "5. Ensure all titles/summaries are clean first-principles engineering prose (Bucket-A airgap: zero verbatim user quotes, zero secrets, zero local home paths).",
         "",
     ])

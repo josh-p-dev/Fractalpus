@@ -1926,7 +1926,7 @@ def _emit_cerebellum_trajectory(
 ) -> None:
     if not steps:
         return
-    from fractalpus.cul.cerebellum_daemon import LiveTrajectoryRecorder
+    from fractalpus.ghost_hands.cerebellum_daemon import LiveTrajectoryRecorder
     from fractalpus.smartscripts.trajectory_cerebellum import ActionTrajectory
 
     traj = ActionTrajectory(

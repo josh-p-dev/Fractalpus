@@ -16,7 +16,7 @@ from pathlib import Path
 import sys
 from typing import Any, Sequence
 
-from fractalpus.cul.trace_validator import (
+from fractalpus.ghost_hands.trace_validator import (
     CROP_BYTE_LEN,
     CROP_CHANNELS,
     CROP_HEIGHT,
@@ -610,7 +610,7 @@ def run_north_star_demo(
 
 def run_pr_gate_demo() -> dict[str, Any]:
     """Exercise VisualPrGate with a clean SVG pass and injected regression negative controls."""
-    from fractalpus.cul.visual_pr_gate import VisualPrGate
+    from fractalpus.ghost_hands.visual_pr_gate import VisualPrGate
 
     gate = VisualPrGate()
     valid_svg = (

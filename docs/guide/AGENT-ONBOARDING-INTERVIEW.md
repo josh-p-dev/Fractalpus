@@ -24,7 +24,7 @@
 - **Native Blood S0 Hooks (`<5ms`):** `fractalpus-native` executes lifecycle hooks directly in native Blood (`<5ms` hot path, zero third-party deps).
 - **4-System Yin-Yang Intelligence Stack:** Unites `Blood S0` (deterministic `<5ms` substrate) + `Jev S1` (`jev-1.16.0` hosted reflex) + `Embedded DeepSeek S2` (`deepseek/deepseek-v4.1-flash-1214` via OpenRouter) + `Frontier L0–L4 Swarm` (coordinated multi-agent execution).
 - **Push-First Comms v2:** Zero per-agent `bus watch` polling — children push via `send_message` / `fractalpus bus send` (`@l0`, `@cos`, `@parent`, `#pr-ready`), backed by durable `.ops/bus_inbox/` and ONE singleton `autopilot` heartbeat watchdog.
-- **Ghost Hands `MAX CUL v4` Default-ON + Hard Privacy Rail:** Tier-A runs autonomous isolated browser/desktop actuation; Tier-B auto-pauses for explicit human confirmation on payments, external posts/messages, destructive actions, or login/MFA/CAPTCHA walls; real captures stay strictly local outside git.
+- **Ghost Hands `Ghost Hands v4` Default-ON + Hard Privacy Rail:** Tier-A runs autonomous isolated browser/desktop actuation; Tier-B auto-pauses for explicit human confirmation on payments, external posts/messages, destructive actions, or login/MFA/CAPTCHA walls; real captures stay strictly local outside git.
 - **Living 23-Tool MCP Server & Day-0 `C5` Arrival Tablets:** Exposes `octopus_brain`, `wave_compile`, `octopus_quality`, `epistemic_tablets`, and `astra_sniper` across harnesses.
 - **Unified Living CLI:** 15 crisp domain verbs (`fractalpus --help`: `init`, `status`, `doctor`, `bus`, `board`, `ship`, `hands`, `memory`, `evolve`, `autopilot`, `config`, `eval`, `architect`, `exorcise`, `upgrade`) plus `--all` for backward-compatible legacy commands.
 
@@ -80,7 +80,7 @@ Handle automatically based on Phase 0 findings, and link to [`AGENT-SETUP.md`](.
 ## How Downstream Agents Use Fractalpus's Full Power
 
 1. **4-System Yin-Yang Stack:** Combine `Blood S0` (`<5ms` `fractalpus-native`), `Jev S1` (`jev-1.16.0` 3-outcome `act/escalate/hold` Legible Net & `fractalpus jev-craft`), `Embedded DeepSeek S2` (`deepseek/deepseek-v4.1-flash-1214` via `fractalpus intel`, SmartScripts `embedded_s2`, `fractalpus compose` Auto-Composer, and `HyperSquadRunner` 100–1,000 parallel micro-minds), and `Frontier L0–L4 Swarm` (`fractalpus bus launch --manifest` & 1-hop `fractalpus bus launch-sniper`).
-2. **Ghost Hands (`MAX CUL v4`):** Run `fractalpus cul` / `fractalpus hands` (`multitab`, `web-rag`, isolated desktop/browser actuation; Tier-A autonomous, Tier-B human confirm, captures gitignored).
+2. **Ghost Hands (`Ghost Hands v4`):** Run `fractalpus hands` / `fractalpus hands` (`multitab`, `web-rag`, isolated desktop/browser actuation; Tier-A autonomous, Tier-B human confirm, captures gitignored).
 3. **Living 23-Tool MCP Server & Day-0 `C5` Arrival Tablets:** Expose `octopus_brain`, `wave_compile`, `octopus_quality`, `epistemic_tablets`, and `astra_sniper` to any MCP-compatible harness.
 4. **Shift-Left Quality, Speculative Coding Races & Media:** Use `fractalpus verify-falsify`, `fractalpus bon-mav race`, `fractalpus humanizer` (investigative zero-slop narrative), and `fractalpus podcast` (dual-voice zero-slop EBU R128 Kokoro audio).
 

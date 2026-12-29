@@ -28,13 +28,13 @@ from typing import Any
 
 import pytest
 
-from fractalpus.cul.blood_browser_adapter import (
+from fractalpus.ghost_hands.blood_browser_adapter import (
     BloodBrowserFetchResult,
     EscalationReason,
     FencedWebContent,
     InjectionTelemetry,
 )
-from fractalpus.cul.browser_farm_v2 import (
+from fractalpus.ghost_hands.browser_farm_v2 import (
     DynamicFarmGovernor,
     HyperParallelBrowserFarmV2,
     RealBrowserBridgeBackend,
@@ -46,17 +46,17 @@ from fractalpus.cul.browser_farm_v2 import (
     TabJob,
     TieredBrowserFarmBackend,
 )
-from fractalpus.cul.cerebellum_daemon import PlaybookStore, ReplayReceipt
-from fractalpus.cul.culd_client import CuldError
-from fractalpus.cul.dogfood_rate_limiter import DomainRateLimiter
-from fractalpus.cul.element_store import ElementStore
-from fractalpus.cul.errors import CulError
-from fractalpus.cul.ghost_hands import GhostHands
-from fractalpus.cul.hybrid_dispatch import HybridDispatcher
-from fractalpus.cul.modality_router import CulModalityRouter
-from fractalpus.cul.native_bridge import NativeBridge
-from fractalpus.cul.pool_scheduler import PoolScheduler, compute_headroom_slots
-from fractalpus.cul.web_swarm import TabTaskSpec, WebSwarmOrchestrator
+from fractalpus.ghost_hands.cerebellum_daemon import PlaybookStore, ReplayReceipt
+from fractalpus.ghost_hands.culd_client import CuldError
+from fractalpus.ghost_hands.dogfood_rate_limiter import DomainRateLimiter
+from fractalpus.ghost_hands.element_store import ElementStore
+from fractalpus.ghost_hands.errors import CulError
+from fractalpus.ghost_hands.ghost_hands import GhostHands
+from fractalpus.ghost_hands.hybrid_dispatch import HybridDispatcher
+from fractalpus.ghost_hands.modality_router import CulModalityRouter
+from fractalpus.ghost_hands.native_bridge import NativeBridge
+from fractalpus.ghost_hands.pool_scheduler import PoolScheduler, compute_headroom_slots
+from fractalpus.ghost_hands.web_swarm import TabTaskSpec, WebSwarmOrchestrator
 from fractalpus.cul_pool import (
     BACKEND_BLOOD_BROWSER_MCP,
     BloodBrowserMcpDriver,
@@ -410,7 +410,7 @@ def test_tiered_farm_fallback_to_tier2_when_tier01_unavailable_or_disabled(
 
     # Case A: adapter missing (None)
     with monkeypatch.context() as patch:
-        patch.setattr("fractalpus.cul.browser_farm_v2.BloodBrowserSwarmAdapter", None)
+        patch.setattr("fractalpus.ghost_hands.browser_farm_v2.BloodBrowserSwarmAdapter", None)
         b_none = TieredBrowserFarmBackend(tier01_adapter=None, tier2_backend=tier2)
     out_none = asyncio.run(b_none.execute_tab(TabJob(job_id="m1", url="https://93.184.216.34")))
     assert out_none.target_id == "chrome-m1"

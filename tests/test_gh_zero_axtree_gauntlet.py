@@ -10,10 +10,10 @@ import pytest
 
 from fractalpus.commands import discover_commands
 from fractalpus.commands.gh_gauntlet_cmd import COMMAND_SPEC, cmd_gh_gauntlet, register_parser
-from fractalpus.cul.defect_emitter import load_defects_jsonl
-from fractalpus.cul.defect_ticket import validate_defect_ticket
-from fractalpus.cul.dogfood_native_gui import EXIT_OK, EXIT_P0_CHAOS_BREACH
-from fractalpus.cul.zero_axtree_gauntlet import (
+from fractalpus.ghost_hands.defect_emitter import load_defects_jsonl
+from fractalpus.ghost_hands.defect_ticket import validate_defect_ticket
+from fractalpus.ghost_hands.dogfood_native_gui import EXIT_OK, EXIT_P0_CHAOS_BREACH
+from fractalpus.ghost_hands.zero_axtree_gauntlet import (
     PROVENANCE_SYNTHETIC_HEADLESS,
     SCENARIO_NAMES,
     FaultInjectionConfig,

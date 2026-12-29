@@ -52,7 +52,7 @@ _REQUIRED_CORE_DOCS: tuple[str, ...] = (
     "docs/AGENT-SETUP.md",
     "docs/CAPABILITIES-AND-ROADMAP.md",
     "docs/ARCHITECTURE.md",
-    "docs/GHOST-HANDS-CUL.md",
+    "docs/GHOST-HANDS.md",
 )
 _REQUIRED_PAYLOAD_PREFIXES: tuple[str, ...] = (
     "skills/",
@@ -500,7 +500,7 @@ def _build_zip_bytes(entries: Sequence[tuple[str, bytes]]) -> bytes:
 def _check_binary_installer_fail_closed_security(tmp_root: Path) -> dict[str, Any]:
     name = "binary_installer_fail_closed_security"
     try:
-        from fractalpus.cul import binary_installer as bi
+        from fractalpus.ghost_hands import binary_installer as bi
 
         errors: list[str] = []
         sub_results: dict[str, bool] = {}

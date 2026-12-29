@@ -12,7 +12,7 @@ import math
 from dataclasses import dataclass
 from typing import Sequence
 
-from fractalpus.cul.grounding_cascade import (
+from fractalpus.ghost_hands.grounding_cascade import (
     TIER_0_AXTREE,
     TIER_1_VISUAL_LOCAL,
     TIER_2_HOSTED_JEV,
@@ -20,7 +20,7 @@ from fractalpus.cul.grounding_cascade import (
     GroundingTarget,
     parse_dense_ui_regions,
 )
-from fractalpus.cul.jev_vision_pyramid import encode_png_rgb
+from fractalpus.ghost_hands.jev_vision_pyramid import encode_png_rgb
 
 ACTION_CLICK: str = "click"
 ACTION_DRAG: str = "drag"

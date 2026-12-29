@@ -921,7 +921,7 @@ _BUILTIN_COMBO_SPECS: tuple[dict[str, Any], ...] = (
         "why_impossible_alone": "Pure LLM GUI loops are slow and fragile; pure scripts break on minor UI changes without an adaptive tournament fallback.",
         "first_action_command": "fractalpus hands desktop",
         "activation_steps": (
-            "Record native desktop actuation receipts in <repo>/.ops/cul_outcomes.jsonl.",
+            "Record native desktop actuation receipts in <repo>/.ops/ghost_hands_outcomes.jsonl.",
             "Compile stable steps into a versioned SmartScript.",
             "Route broken selectors into a scoped self-healing tournament.",
         ),
@@ -1346,8 +1346,10 @@ def discover_live_organs(
     probe = _read_json_safe(resolved_ops / "ghost_hands_probe.json")
     shift_dirs = _resolve_shift_dirs(resolved_ops, shifts_dir, fractalpus_cfg)
 
-    # Read cul_outcomes.jsonl once and partition into browser vs desktop receipts.
-    cul_rows, cul_truncated = _read_jsonl_tail(resolved_ops / "cul_outcomes.jsonl")
+    # Read ghost_hands_outcomes.jsonl (with legacy cul_outcomes.jsonl fallback) once and partition into browser vs desktop receipts.
+    _gh_outcomes = resolved_ops / "ghost_hands_outcomes.jsonl"
+    _outcomes_path = _gh_outcomes if _gh_outcomes.is_file() else (resolved_ops / "cul_outcomes.jsonl")
+    cul_rows, cul_truncated = _read_jsonl_tail(_outcomes_path)
     browser_count = 0
     browser_latest: datetime | None = None
     desktop_count = 0
@@ -1415,7 +1417,7 @@ def discover_live_organs(
     )
     organs["ghost_hands_desktop"] = OrganNode(
         organ_id="ghost_hands_desktop",
-        display_name="Ghost Hands Desktop (CUL Native)",
+        display_name="Ghost Hands Desktop (Native)",
         category="actuation",
         status=desk_status,
         available=desk_available,
@@ -1432,8 +1434,8 @@ def discover_live_organs(
             "cul_cli_path": cul_cli_label,
             "culd_path": culd_label,
             "tiers": probe_tiers,
-            "module_desktop_matrix": _module_available("fractalpus.cul.desktop_matrix"),
-            "module_ghost_hands": _module_available("fractalpus.cul.ghost_hands"),
+            "module_desktop_matrix": _module_available("fractalpus.ghost_hands.desktop_matrix"),
+            "module_ghost_hands": _module_available("fractalpus.ghost_hands.ghost_hands"),
             "cul_outcomes_tail_truncated": cul_truncated,
         },
         activation_command="fractalpus hands status",
@@ -1493,8 +1495,8 @@ def discover_live_organs(
             "browser_available": br_available,
             "cdp_live": cdp_live,
             "binary_path": br_binary_label,
-            "module_real_browser_bridge": _module_available("fractalpus.cul.real_browser_bridge"),
-            "module_web_swarm": _module_available("fractalpus.cul.web_swarm"),
+            "module_real_browser_bridge": _module_available("fractalpus.ghost_hands.real_browser_bridge"),
+            "module_web_swarm": _module_available("fractalpus.ghost_hands.web_swarm"),
             "cul_outcomes_tail_truncated": cul_truncated,
         },
         activation_command="fractalpus hands browse",
@@ -3584,7 +3586,7 @@ def compose_portal_with_triage_and_oracle(
 
         owns_pool = pool is None
         active_pool = pool if pool is not None else CulSessionPool(
-            kill_switch_path=root / ".ops" / "cul_kill_switch",
+            kill_switch_path=root / ".ops" / "ghost_hands_kill_switch",
             telemetry_path=None,
             allow_simulated=False,
         )

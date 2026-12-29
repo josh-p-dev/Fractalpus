@@ -19,11 +19,11 @@ This document describes the three System-1 routing and self-repair components in
 - **L0 Wake Policy** (`scripts/ci_router.py:8-10, 620-658`): Wakes L0 only on `wave_merged` (all wave PRs merged) or `two_strike_escalation` (`STRIKE_ESCALATION_THRESHOLD = 2`).
 - **Deterministic `<5s` Triage** (`classify_ci_failure`, `scripts/ci_router.py:302-341`; `_deterministic_classify`, `scripts/ci_router.py:208-299`): Classifies logs into `CI_FAILURE_CATEGORIES` (`flake_runner_latency`, `public_hygiene`, `borax_p0_stub`, `python_unit_regression`, `rust_compile_or_test`, `dependency_env`), extracts file/line/symbol/test_id pinpoints (`_extract_pinpoint`, `scripts/ci_router.py:128-172`), and builds structured remediation (`_build_remediation`, `scripts/ci_router.py:175-205`). `run_benchmark_triage` (`scripts/ci_router.py:367-387`) enforces `elapsed < 5.0` and `accuracy >= 0.90`.
 
-### 1.3 `fractalpus/cul/visual_repair.py` + `fractalpus/cul/visual_qa_engine.py` — Closed-Loop Visual Self-Repair
-`VisualRepairEngine` (`fractalpus/cul/visual_repair.py:189-328`) implements a bounded Tier-3 visual repair loop (`detect -> propose_fix -> apply_in_sandbox -> reverify`) wired to `JevVisualPyramid` and `visual_qa_engine.py` safety primitives:
-- **Detection & Reverification**: Renders HTML/SVG fixtures deterministically (`_render_ui_fixture_png`, `fractalpus/cul/visual_repair.py:79-128`) and inspects defects via `JevVisualPyramid.inspect_visual_defects`.
-- **Sandbox Isolation**: Writes repaired HTML only to `sandbox_dir` (`<stem>.repaired.html`), never mutating the source target (`fractalpus/cul/visual_repair.py:267-293`).
-- **DOM & Visual QA Engine** (`VisualQaEngine`, `fractalpus/cul/visual_qa_engine.py:1104`, `run_visual_qa`, `fractalpus/cul/visual_qa_engine.py:1505`): Provides local HTML/SVG parsing, loopback-only HTTP/HTTPS fetching, tile hashing via `scripts.jev_tile_search`, and `verify_kill_switch_fail_closed` (`fractalpus/cul/visual_qa_engine.py:1046`).
+### 1.3 `fractalpus/ghost_hands/visual_repair.py` + `fractalpus/ghost_hands/visual_qa_engine.py` — Closed-Loop Visual Self-Repair
+`VisualRepairEngine` (`fractalpus/ghost_hands/visual_repair.py:189-328`) implements a bounded Tier-3 visual repair loop (`detect -> propose_fix -> apply_in_sandbox -> reverify`) wired to `JevVisualPyramid` and `visual_qa_engine.py` safety primitives:
+- **Detection & Reverification**: Renders HTML/SVG fixtures deterministically (`_render_ui_fixture_png`, `fractalpus/ghost_hands/visual_repair.py:79-128`) and inspects defects via `JevVisualPyramid.inspect_visual_defects`.
+- **Sandbox Isolation**: Writes repaired HTML only to `sandbox_dir` (`<stem>.repaired.html`), never mutating the source target (`fractalpus/ghost_hands/visual_repair.py:267-293`).
+- **DOM & Visual QA Engine** (`VisualQaEngine`, `fractalpus/ghost_hands/visual_qa_engine.py:1104`, `run_visual_qa`, `fractalpus/ghost_hands/visual_qa_engine.py:1505`): Provides local HTML/SVG parsing, loopback-only HTTP/HTTPS fetching, tile hashing via `scripts.jev_tile_search`, and `verify_kill_switch_fail_closed` (`fractalpus/ghost_hands/visual_qa_engine.py:1046`).
 
 ---
 
@@ -58,12 +58,12 @@ This document describes the three System-1 routing and self-repair components in
 - `--triage-log`: Path to raw CI failure log file (or `-` for stdin) to classify and exit.
 - `--benchmark-triage`: Run deterministic multi-category CI triage benchmark and exit.
 
-### 2.3 `fractalpus/cul/visual_repair.py` (`_build_cli_parser`, `fractalpus/cul/visual_repair.py:494-507`)
+### 2.3 `fractalpus/ghost_hands/visual_repair.py` (`_build_cli_parser`, `fractalpus/ghost_hands/visual_repair.py:494-507`)
 - `--demo`: Run visual repair demo.
 - `--out-dir`: Output directory for demo artifacts (default: `artifacts/visual_repair_demo`).
 - `--offline`: Use deterministic offline heuristic simulator instead of the live hosted `https://api.typesafe.ai` `jev-1.16.0` API endpoint.
 
-*(Note: `fractalpus/cul/visual_qa_engine.py` is a library module and exposes no `argparse` CLI.)*
+*(Note: `fractalpus/ghost_hands/visual_qa_engine.py` is a library module and exposes no `argparse` CLI.)*
 
 ---
 
@@ -81,17 +81,17 @@ This document describes the three System-1 routing and self-repair components in
 ## 4. Safety Invariants
 
 1. **Bounded Loops & Timeouts**:
-   - `VisualRepairEngine.repair` clamps `max_iterations` to `[MIN_ITERATIONS=1, MAX_ITERATIONS=5]` with `DEFAULT_MAX_ITERATIONS=3` (`fractalpus/cul/visual_repair.py:35-44, 227`).
+   - `VisualRepairEngine.repair` clamps `max_iterations` to `[MIN_ITERATIONS=1, MAX_ITERATIONS=5]` with `DEFAULT_MAX_ITERATIONS=3` (`fractalpus/ghost_hands/visual_repair.py:35-44, 227`).
    - `ci_router.py` bounds every `gh` subprocess call with `DEFAULT_GH_TIMEOUT_SECONDS = 30` (`scripts/ci_router.py:27, 35-43`).
 2. **Clean-Frame Abstention**:
-   - If `detect_res.abstained or not detect_res.matches`, `VisualRepairEngine.repair` returns immediately with `abstained=True`, `iterations=0`, `sandbox_path=None`, `applied_fixes=[]`—performing 0 sandbox writes and 0 source mutations (`fractalpus/cul/visual_repair.py:247-265`).
+   - If `detect_res.abstained or not detect_res.matches`, `VisualRepairEngine.repair` returns immediately with `abstained=True`, `iterations=0`, `sandbox_path=None`, `applied_fixes=[]`—performing 0 sandbox writes and 0 source mutations (`fractalpus/ghost_hands/visual_repair.py:247-265`).
 3. **`KillSwitchError` Fail-Closed**:
-   - `_assert_kill_switch_clear` (`fractalpus/cul/visual_qa_engine.py:161-172`) raises `KillSwitchError` (`code="KILL_SWITCH_ACTIVE"`) if `FRACTALPUS_CUL_KILL_SWITCH` is truthy or `.ops/cul_kill_switch` exists.
-   - `VisualRepairEngine._assert_stage_clear` (`fractalpus/cul/visual_repair.py:205-213`) enforces this before every stage (`detect`, `propose_fix`, `apply_in_sandbox`, `reverify`) with 0 retries (`fractalpus/cul/visual_repair.py:4, 239, 282, 290, 296`).
+   - `_assert_kill_switch_clear` (`fractalpus/ghost_hands/visual_qa_engine.py:161-172`) raises `KillSwitchError` (`code="KILL_SWITCH_ACTIVE"`) if `FRACTALPUS_GHOST_HANDS_KILL_SWITCH` is truthy or `.ops/ghost_hands_kill_switch` exists.
+   - `VisualRepairEngine._assert_stage_clear` (`fractalpus/ghost_hands/visual_repair.py:205-213`) enforces this before every stage (`detect`, `propose_fix`, `apply_in_sandbox`, `reverify`) with 0 retries (`fractalpus/ghost_hands/visual_repair.py:4, 239, 282, 290, 296`).
 4. **`BlockedOriginError`**:
-   - `_validate_target_and_origin` (`fractalpus/cul/visual_qa_engine.py:277-332`) and `_LoopbackOnlyRedirectHandler` (`fractalpus/cul/visual_qa_engine.py:260-274`) raise `BlockedOriginError` before any network or filesystem call for UNC/device paths, unsupported schemes, or non-loopback hosts (only `127.0.0.1`, `localhost`, `::1` allowed).
-   - `VisualRepairEngine.repair` additionally requires `local_path is not None`, raising `BlockedOriginError` otherwise (`fractalpus/cul/visual_repair.py:228-233`).
+   - `_validate_target_and_origin` (`fractalpus/ghost_hands/visual_qa_engine.py:277-332`) and `_LoopbackOnlyRedirectHandler` (`fractalpus/ghost_hands/visual_qa_engine.py:260-274`) raise `BlockedOriginError` before any network or filesystem call for UNC/device paths, unsupported schemes, or non-loopback hosts (only `127.0.0.1`, `localhost`, `::1` allowed).
+   - `VisualRepairEngine.repair` additionally requires `local_path is not None`, raising `BlockedOriginError` otherwise (`fractalpus/ghost_hands/visual_repair.py:228-233`).
 5. **Offline Deterministic Fallback**:
    - `jev_gates.py` defaults to dry-run heuristics (`_local_pr_gate_heuristic`, `_local_done_audit_heuristic`) with zero network calls.
    - `ci_router.py` runs `_deterministic_classify` (`live=False` default) and only optionally queries `jev_adapter.ask_pack` when `live=True and confidence < 0.75` (`scripts/ci_router.py:315-330`).
-   - `visual_repair.py` provides `--offline` (`_demo_ask_pack_factory`, `fractalpus/cul/visual_repair.py:357-405`) and automatically falls back to deterministic offline heuristics if the live hosted Typesafe AI API endpoint is unavailable during `run_visual_repair_demo` (`fractalpus/cul/visual_repair.py:452-463`).
+   - `visual_repair.py` provides `--offline` (`_demo_ask_pack_factory`, `fractalpus/ghost_hands/visual_repair.py:357-405`) and automatically falls back to deterministic offline heuristics if the live hosted Typesafe AI API endpoint is unavailable during `run_visual_repair_demo` (`fractalpus/ghost_hands/visual_repair.py:452-463`).

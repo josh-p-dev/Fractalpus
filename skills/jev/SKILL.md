@@ -112,4 +112,4 @@ Use the empirical tuning loop whenever labeled outcomes accumulate for a Jev `1.
   4. **Brier / F1 / SS-31 Threshold Calibration:** sweeps candidate thresholds optimizing utility (`f1 - 0.15 * missed_prevented_failures`) alongside Brier score, precision, and recall. Pass `--no-promote` to evaluate without promoting.
 - **`fractalpus jev-craft rollback --node <id>`** atomically restores the previous `N-1` snapshot (`previous_snapshot`) from the receipt and records the restored hash (exit code `0` on success, `1` if missing).
 
-Cross-wire Jev packs into `/smartscripts` (`jev_s1` DAG nodes), `/borax-party` & `/exorcise` (7-Noul Frontier Sandbag Inquisitor), `/cul` (`fractalpus hands` visual grounding), and `/rsi-loop` (`evo-daemon` & `crystallize` ConformalGate).
+Cross-wire Jev packs into `/smartscripts` (`jev_s1` DAG nodes), `/borax-party` & `/exorcise` (7-Noul Frontier Sandbag Inquisitor), `/ghost-hands` (`fractalpus hands` visual grounding), and `/rsi-loop` (`evo-daemon` & `crystallize` ConformalGate).

@@ -1,6 +1,6 @@
 # Fractalpus Frontier Research & Architecture Blueprint (2024–2026)
 
-> **Status:** Historical Wave 18 (`v1.10.0`, "The Zero-Stub Singularity") research synthesis preserved on the **`v3.6.0`** baseline (`62` top-level CLI commands, `18` bundled skills, `5` levels × `9` core roles, `gear_state.default: "cruise"` with `auto_transmission: true`, `#unlimited` `topology.max_parallel_*` / `fanout_cap: null`, `adaptive_routing.mode: "active"`, `cul.enabled: true`, and optional hosted `jev-1.16.0` API) — preserving Wave 1–7 foundational literature (129-shift forensics) and Wave 16–18 harness specifications, `C-3` (`FractalWire`), `G-2`, Wave 2 dogfood empirical receipts, and Wave 18 2nd-Gen Grand Experiment verdicts.  
+> **Status:** Historical Wave 18 (`v1.10.0`, "The Zero-Stub Singularity") research synthesis preserved on the **`v3.6.0`** baseline (`62` top-level CLI commands, `18` bundled skills, `5` levels × `9` core roles, `gear_state.default: "cruise"` with `auto_transmission: true`, `#unlimited` `topology.max_parallel_*` / `fanout_cap: null`, `adaptive_routing.mode: "active"`, `ghost_hands.enabled: true`, and optional hosted `jev-1.16.0` API) — preserving Wave 1–7 foundational literature (129-shift forensics) and Wave 16–18 harness specifications, `C-3` (`FractalWire`), `G-2`, Wave 2 dogfood empirical receipts, and Wave 18 2nd-Gen Grand Experiment verdicts.  
 > **Honesty Rung:** Every claim is badged explicitly (`MEASURED_BENEFIT`, `UNIT_VERIFIED`, `SIM_ONLY`, `NEGATIVE`, `INCONCLUSIVE`, `HYPOTHESIS`, `PLANNED`). Deterministic offline evaluators and modeled token savings are **never** conflated with active live-LLM production runs.  
 > **Companion Specs:** [`../rules/AGENTS.md`](../../rules/AGENTS.md) · [`../skills/research-plan/SKILL.md`](../../skills/research-plan/SKILL.md) · [`../skills/rsi-loop/SKILL.md`](../../skills/rsi-loop/SKILL.md) · [`./AGENT-SETUP.md`](../AGENT-SETUP.md) · [`./ARCHITECTURE.md`](../ARCHITECTURE.md)
 
@@ -187,7 +187,7 @@ Source: [`self_host_dogfood_loop.md`](../archive/research/self_host_dogfood_loop
 
 - **Overall:** `overall_status: ok`, `6/6` stages `ok`. Total **modeled** tokens saved: `2800` (Stages 1 & 3 — explicitly labeled modeled, not live SLA).
 - **Stage 5 (Shadow-Evolution Engine):** `firewalled_subprocess_used: true`, `split_isolation_ok: true`, `candidates_evaluated: 2`, `candidates_promoted: 1` (`dogfood_scar_advisory_v1`), `candidates_rejected: 1` (`dogfood_noop_regression_v1`, `candidate_b_mcnemar_p: 0.000488`, reasons `not_pareto_dominant`, `e_process_not_significant`), `negative_ledger_entries: 1`.
-- **Stage 6 (Isolated CUL Pool):** `driver_mode: isolated_control_plane_simulated` (zero physical OS input), `isolation_checks_passed: 2`, `fencing_check_passed: true`, `exclusive_contention_passed: true`, `kill_switch_revoked_count: 2`.
+- **Stage 6 (Isolated Ghost Hands Pool):** `driver_mode: isolated_control_plane_simulated` (zero physical OS input), `isolation_checks_passed: 2`, `fencing_check_passed: true`, `exclusive_contention_passed: true`, `kill_switch_revoked_count: 2`.
 
 ### 4.4 Wave 16–17 Research Harnesses & Deep-Dive Specs (`UNIT_VERIFIED` Harnesses)
 
@@ -196,7 +196,7 @@ These docs define the statistical harnesses, self-tests, and safety gates. Where
 | Mega-Epic / Lane | Issue(s) | Doc Link | Honesty Rung | Key Harness Constants & Statistical Gates |
 | :--- | :--- | :--- | :--- | :--- |
 | **`A-3`** Telemetry & Graveyard Hook | `#457`, `#440` | [`../CHANGELOG.md`](../../CHANGELOG.md) | `LIVE_VERIFIED` | `live_verified: true` (`6/6` stages `ok`, `1.093ms` fail-open telemetry/graveyard hook). |
-| **`B-2`** CUL Multi-Agent Pool | `#398` (refs `#314`) | [`cul_multi_agent_pool_b2.md`](../archive/research/cul_multi_agent_pool_b2.md) | `UNIT_VERIFIED` / `SIM_ONLY` | Isolated control-plane fencing, exclusive contention, atomic kill-switch revocation. |
+| **`B-2`** Ghost Hands Multi-Agent Pool | `#398` (refs `#314`) | [`cul_multi_agent_pool_b2.md`](../archive/research/cul_multi_agent_pool_b2.md) | `UNIT_VERIFIED` / `SIM_ONLY` | Isolated control-plane fencing, exclusive contention, atomic kill-switch revocation. |
 | **`C-3`** `FractalWire` Comms | `#460`, `#447` | [`fractalwire_agent_comms.md`](fractalwire_agent_comms.md) · [`../CHANGELOG.md`](../../CHANGELOG.md) | `UNIT_VERIFIED` / `MEASURED_BENEFIT` (offline det.) | `live_llm_mode: false`; `C3` Gen 3/4 `+90.4%` primed vs `B1` Compact JSON `+31.3%`; Gen-2 `C1`/`C2` lost under codebook/retry tax. |
 | **`E-2`** Federated Swarm Protocol | — | [`federated_swarm_protocol_e2.md`](../archive/research/federated_swarm_protocol_e2.md) | `UNIT_VERIFIED` | `ARTIFACT_TYPES` (`knowledge_tablet`, `graveyard_scar`, `eval_receipt`), `TRUST_TIERS` (`locally_verified`, `rejected_local_check`, `quarantined`, `superseded`, `expired`). |
 | **`F-1` / `F-2`** Shadow Evolution | `#348`, `#384`, `#345` | [`shadow_evolution_f2.md`](../archive/research/shadow_evolution_f2.md) | `UNIT_VERIFIED` | `ALLOWED_TARGET_SURFACES` (`routing`, `prompts`, `memory`, `cul_heuristics`), `MAX_PATCH_KEYS=8`, `MAX_PATCH_BYTES=8192`, `SymmetricEProcess(alpha=0.05, p1=0.75)` (threshold `40.0`). |

@@ -1,4 +1,4 @@
-"""Static, self-contained, XSS-escaped Dad-Proof reports for Fractalpus CUL v3.0.0 R7.
+"""Static, self-contained, XSS-escaped Dad-Proof reports for Fractalpus Ghost Hands v3.0.0 R7.
 
 Pure Python 3.10+ stdlib only. Zero ``sys.path`` mutations, zero external CSS/JS/font/image
 assets, zero ``<script>`` tags, and zero external LLM/Astra/Codex calls.
@@ -19,7 +19,7 @@ from types import ModuleType
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import urlsplit
 
-SCHEMA_VERSION = "fractalpus.cul.r7_report.v1"
+SCHEMA_VERSION = "fractalpus.ghost_hands.r7_report.v1"
 
 ALLOWED_LINK_SCHEMES = frozenset({"http", "https"})
 SUPPORTED_FRAME_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})

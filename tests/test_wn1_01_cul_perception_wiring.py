@@ -1,4 +1,4 @@
-"""Behavioral wiring tests for the WN1-01 fractalpus.cul perception & Ghost Hands modules.
+"""Behavioral wiring tests for the WN1-01 fractalpus.ghost_hands perception & Ghost Hands modules.
 
 Verifies live public entrypoints, real behavioral outputs/state changes,
 paired invoked + effective capability ledger rows (DecisionContractV1,
@@ -27,7 +27,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from fractalpus.cul import (  # noqa: E402
+from fractalpus.ghost_hands import (  # noqa: E402
     ab_diff_runner,
     auto_pr_visual_reflex,
     autonomic_bootstrap,
@@ -60,9 +60,9 @@ from fractalpus.cul import (  # noqa: E402
     jev_vision_pyramid,
     modality_router,
 )
-from fractalpus.cul.native_bridge import NativeBridge  # noqa: E402
-from fractalpus.cul import pool_scheduler  # noqa: E402
-from fractalpus.cul.pool_scheduler import PoolScheduler  # noqa: E402
+from fractalpus.ghost_hands.native_bridge import NativeBridge  # noqa: E402
+from fractalpus.ghost_hands import pool_scheduler  # noqa: E402
+from fractalpus.ghost_hands.pool_scheduler import PoolScheduler  # noqa: E402
 from fractalpus.octopus_ledger.emitter import read_ledger_events  # noqa: E402
 
 
@@ -191,8 +191,8 @@ def test_ab_diff_runner_wiring(ops_dir: Path) -> None:
         screenshot_dhash="0000000000000000",
     )
     receipt = ab_diff_runner.compare_tab_snapshots(baseline, candidate)
-    assert receipt.schema_version == "fractalpus.cul.ab_diff.v1"
-    _assert_paired_effective(ops_dir, "fractalpus.cul.ab_diff_runner")
+    assert receipt.schema_version == "fractalpus.ghost_hands.ab_diff.v1"
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.ab_diff_runner")
 
 
 # ---------------------------------------------------------------------------
@@ -214,7 +214,7 @@ def test_auto_pr_visual_reflex_wiring(ops_dir: Path, tmp_path: Path) -> None:
         if line.strip()
     ]
     assert lines and lines[0]["pr"] == 101
-    _assert_paired_effective(ops_dir, "fractalpus.cul.auto_pr_visual_reflex")
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.auto_pr_visual_reflex")
 
 
 # ---------------------------------------------------------------------------
@@ -230,7 +230,7 @@ def test_autonomic_bootstrap_wiring(ops_dir: Path, tmp_path: Path) -> None:
     )
     assert isinstance(result, dict)
     assert "windows" in result
-    _assert_paired_effective(ops_dir, "fractalpus.cul.autonomic_bootstrap")
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.autonomic_bootstrap")
 
 
 # ---------------------------------------------------------------------------
@@ -251,7 +251,7 @@ def test_axis_b_gauntlet_wiring(ops_dir: Path, tmp_path: Path) -> None:
     )
     assert isinstance(report, dict)
     assert out_dir.exists()
-    _assert_paired_effective(ops_dir, "fractalpus.cul.axis_b_gauntlet")
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.axis_b_gauntlet")
 
 
 # ---------------------------------------------------------------------------
@@ -270,7 +270,7 @@ def test_binary_installer_wiring(ops_dir: Path, tmp_path: Path) -> None:
     )
     assert res["ok"] is True
     assert not res.get("missing")
-    _assert_paired_effective(ops_dir, "fractalpus.cul.binary_installer")
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.binary_installer")
 
 
 # ---------------------------------------------------------------------------
@@ -301,7 +301,7 @@ def test_blood_browser_adapter_wiring(ops_dir: Path) -> None:
     assert client.is_alive() is True
     pool.close()
     assert client.closed is True
-    _assert_paired_effective(ops_dir, "fractalpus.cul.blood_browser_adapter")
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.blood_browser_adapter")
 
 
 # ---------------------------------------------------------------------------
@@ -314,12 +314,12 @@ def test_blood_browser_installer_wiring(ops_dir: Path) -> None:
     assert probe is not None
     assert hasattr(probe, "available")
     if probe.available:
-        _assert_paired_effective(ops_dir, "fractalpus.cul.blood_browser_installer")
+        _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.blood_browser_installer")
     else:
-        events = _events_for_organ(ops_dir, "fractalpus.cul.blood_browser_installer")
+        events = _events_for_organ(ops_dir, "fractalpus.ghost_hands.blood_browser_installer")
         invoked = [e for e in events if e.get("event_type") == "invoked"]
         effective = [e for e in events if e.get("event_type") == "effective"]
-        assert invoked, f"expected invoked event for fractalpus.cul.blood_browser_installer, got {events}"
+        assert invoked, f"expected invoked event for fractalpus.ghost_hands.blood_browser_installer, got {events}"
         assert not effective, (
             f"unexpected effective event when probe.available is False: {effective}"
         )
@@ -351,7 +351,7 @@ def test_browser_farm_v2_wiring_and_unbounded_backpressure(ops_dir: Path) -> Non
 
     backoff = asyncio.run(high_ram_gov.record_429("example.test", retry_after=1.0))
     assert backoff >= 1.0
-    _assert_paired_effective(ops_dir, "fractalpus.cul.browser_farm_v2")
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.browser_farm_v2")
 
 
 # ---------------------------------------------------------------------------
@@ -388,7 +388,7 @@ def test_cdp_channel_wiring(ops_dir: Path) -> None:
         url="http://127.0.0.1:8080/app",
     )
     assert tab.target_id == "tab-1"
-    _assert_paired_effective(ops_dir, "fractalpus.cul.cdp_channel")
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.cdp_channel")
 
 
 # ---------------------------------------------------------------------------
@@ -406,7 +406,7 @@ def test_cerebellum_daemon_wiring(ops_dir: Path, tmp_path: Path) -> None:
     pb.playbook_sha256 = pb.compute_sha256()
     registered = store.register(pb)
     assert Path(registered).is_file()
-    _assert_paired_effective(ops_dir, "fractalpus.cul.cerebellum_daemon")
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.cerebellum_daemon")
 
 
 # ---------------------------------------------------------------------------
@@ -446,7 +446,7 @@ def test_choreographer_wiring_and_unbounded_concurrency(
         assert receipt is not None
     finally:
         orch.close()
-    _assert_paired_effective(ops_dir, "fractalpus.cul.choreographer")
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.choreographer")
 
 
 # ---------------------------------------------------------------------------
@@ -461,7 +461,7 @@ def test_counterfactual_harness_wiring(ops_dir: Path) -> None:
     )
     assert isinstance(defects, list)
     assert len(defects) >= 1
-    _assert_paired_effective(ops_dir, "fractalpus.cul.counterfactual_harness")
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.counterfactual_harness")
 
 
 # ---------------------------------------------------------------------------
@@ -481,7 +481,7 @@ def test_culd_client_wiring(ops_dir: Path) -> None:
     finally:
         client.close()
         srv.close()
-    _assert_paired_effective(ops_dir, "fractalpus.cul.culd_client")
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.culd_client")
 
 
 # ---------------------------------------------------------------------------
@@ -509,7 +509,7 @@ def test_defect_pipeline_emitter_filer_reporter_wiring(
     defects_path = tmp_path / "defects.jsonl"
     defect_emitter.append_defect_jsonl(defects_path, record)
     assert defects_path.is_file()
-    _assert_paired_effective(ops_dir, "fractalpus.cul.defect_emitter")
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.defect_emitter")
 
     labels = defect_board_filer.labels_for_severity("P1")
     assert isinstance(labels, list) and len(labels) >= 1
@@ -523,8 +523,8 @@ def test_defect_pipeline_emitter_filer_reporter_wiring(
     )
     assert isinstance(filing, dict)
     assert filing.get("status") or filing.get("mode")
-    _assert_paired_effective(ops_dir, "fractalpus.cul.defect_board_filer")
-    _assert_paired_effective(ops_dir, "fractalpus.cul.dogfood_reporter")
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.defect_board_filer")
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.dogfood_reporter")
 
 
 # ---------------------------------------------------------------------------
@@ -538,7 +538,7 @@ def test_defect_ticket_wiring(ops_dir: Path) -> None:
     )
     assert isinstance(found, list)
     assert len(found) >= 1
-    _assert_paired_effective(ops_dir, "fractalpus.cul.defect_ticket")
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.defect_ticket")
 
 
 # ---------------------------------------------------------------------------
@@ -572,7 +572,7 @@ def test_desktop_matrix_wiring(ops_dir: Path, tmp_path: Path) -> None:
     )
     lease = matrix.create_isolated_desktop("lease-wn1-01", "wn1-01 wiring verification")
     assert lease.lease_id == "lease-wn1-01"
-    _assert_paired_effective(ops_dir, "fractalpus.cul.desktop_matrix")
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.desktop_matrix")
 
 
 # ---------------------------------------------------------------------------
@@ -593,7 +593,7 @@ def test_dogfood_browser_swarm_loopback_and_rate_limiter_wiring(
         wait_s = asyncio.run(limiter.acquire("127.0.0.1"))
         assert wait_s >= 0.0
         limiter.record_http_status("127.0.0.1", 200)
-        _assert_paired_effective(ops_dir, "fractalpus.cul.dogfood_rate_limiter")
+        _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.dogfood_rate_limiter")
 
         captcha_hit = dogfood_browser_swarm.detect_captcha_gate(
             "Please complete the reCAPTCHA verification to continue",
@@ -614,10 +614,10 @@ def test_dogfood_browser_swarm_loopback_and_rate_limiter_wiring(
         )
         assert defects_out.is_file()
         assert written is not None
-        _assert_paired_effective(ops_dir, "fractalpus.cul.dogfood_browser_swarm")
+        _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.dogfood_browser_swarm")
     finally:
         srv.stop()
-    _assert_paired_effective(ops_dir, "fractalpus.cul.dogfood_loopback_server")
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.dogfood_loopback_server")
 
 
 # ---------------------------------------------------------------------------
@@ -630,7 +630,7 @@ def test_dogfood_chaos_probes_wiring(ops_dir: Path) -> None:
     assert isinstance(probe, dict)
     assert probe.get("passed") is True
     assert probe.get("frame_analysis", {}).get("is_opaque_black") is True
-    _assert_paired_effective(ops_dir, "fractalpus.cul.dogfood_chaos_probes")
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.dogfood_chaos_probes")
 
 
 # ---------------------------------------------------------------------------
@@ -645,7 +645,7 @@ def test_dogfood_native_gui_wiring(ops_dir: Path) -> None:
     )
     assert isinstance(lanes, dict)
     assert int(lanes.get("effective_hdesk_count") or 0) >= 1
-    _assert_paired_effective(ops_dir, "fractalpus.cul.dogfood_native_gui")
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.dogfood_native_gui")
 
 
 # ---------------------------------------------------------------------------
@@ -660,7 +660,7 @@ def test_dogfood_redactor_wiring(ops_dir: Path) -> None:
     )
     assert synthetic_token not in scrubbed
     assert len(hits) >= 1
-    _assert_paired_effective(ops_dir, "fractalpus.cul.dogfood_redactor")
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.dogfood_redactor")
 
 
 # ---------------------------------------------------------------------------
@@ -684,7 +684,7 @@ def test_element_store_wiring(ops_dir: Path, tmp_path: Path) -> None:
         assert count >= 1
     finally:
         store.close()
-    _assert_paired_effective(ops_dir, "fractalpus.cul.element_store")
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.element_store")
 
 
 # ---------------------------------------------------------------------------
@@ -696,7 +696,7 @@ def test_errors_wiring(ops_dir: Path) -> None:
     err = cul_errors.CulError("transient timeout", code="CUL_TIMEOUT")
     assert err.code == "CUL_TIMEOUT"
     _ = cul_errors.is_retryable_error(err)
-    _assert_paired_effective(ops_dir, "fractalpus.cul.errors")
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.errors")
 
 
 # ---------------------------------------------------------------------------
@@ -732,7 +732,7 @@ def test_modality_router_hybrid_dispatch_ghost_hands_wiring(
             params={"selector": "#login"},
         )
         assert route_res is not None
-        _assert_paired_effective(ops_dir, "fractalpus.cul.modality_router")
+        _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.modality_router")
 
         dispatcher = hybrid_dispatch.HybridDispatcher(
             element_store=store,
@@ -761,7 +761,7 @@ def test_modality_router_hybrid_dispatch_ghost_hands_wiring(
             viewport_hash="vp-login",
         )
         assert disp_res is not None
-        _assert_paired_effective(ops_dir, "fractalpus.cul.hybrid_dispatch")
+        _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.hybrid_dispatch")
 
         gh = ghost_hands.GhostHands(
             modality_router=router,
@@ -781,7 +781,7 @@ def test_modality_router_hybrid_dispatch_ghost_hands_wiring(
         )
         assert gh_res is not None
         assert gh_res.get("ok") is True
-        _assert_paired_effective(ops_dir, "fractalpus.cul.ghost_hands")
+        _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.ghost_hands")
     finally:
         scheduler.close()
         store.close()
@@ -809,7 +809,7 @@ def test_grounding_cascade_wiring(ops_dir: Path) -> None:
     receipt = grounding_cascade.resolve_tier0_axtree(target, ax_nodes)
     assert receipt.hit is True
     assert receipt.tier_used == "tier0_axtree"
-    _assert_paired_effective(ops_dir, "fractalpus.cul.grounding_cascade")
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.grounding_cascade")
 
 
 # ---------------------------------------------------------------------------
@@ -826,7 +826,7 @@ def test_hdesk_barrier_wiring(ops_dir: Path) -> None:
     report = registry.teardown_all()
     assert 999999 in terminated
     assert report.errors == 0
-    _assert_paired_effective(ops_dir, "fractalpus.cul.hdesk_barrier")
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.hdesk_barrier")
 
 
 # ---------------------------------------------------------------------------
@@ -883,7 +883,7 @@ def test_jev_vision_pyramid_wiring(ops_dir: Path) -> None:
     )
     res = pyramid.locate(_PNG_1X1, "target")
     assert res is not None
-    _assert_paired_effective(ops_dir, "fractalpus.cul.jev_vision_pyramid")
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.jev_vision_pyramid")
 
 
 # ---------------------------------------------------------------------------
@@ -1182,7 +1182,7 @@ def test_finding3_modality_router_ledger_redacts_raw_query(
     assert synthetic_code not in raw_jsonl
     assert synthetic_email not in raw_jsonl
 
-    route_events = _events_for_action(ops_dir, "fractalpus.cul.modality_router", "route")
+    route_events = _events_for_action(ops_dir, "fractalpus.ghost_hands.modality_router", "route")
     assert any(
         (ev.get("detail") or {}).get("error_type") for ev in route_events
     ), f"expected denied/errored route event in {route_events}"
@@ -1209,7 +1209,7 @@ def test_finding4_autonomic_bootstrap_dry_run_emits_no_effective_credit(
     assert d_res["dry_run"] is True
     _assert_invoked_no_effective(
         ops_dir,
-        "fractalpus.cul.autonomic_bootstrap",
+        "fractalpus.ghost_hands.autonomic_bootstrap",
         action="dispatch_hands_desktop",
         expected_provenance="dry_run",
     )
@@ -1223,7 +1223,7 @@ def test_finding4_autonomic_bootstrap_dry_run_emits_no_effective_credit(
     assert b_res["dry_run"] is True
     _assert_invoked_no_effective(
         ops_dir,
-        "fractalpus.cul.autonomic_bootstrap",
+        "fractalpus.ghost_hands.autonomic_bootstrap",
         action="dispatch_hands_browse",
         expected_provenance="dry_run",
     )
@@ -1238,7 +1238,7 @@ def test_finding4_autonomic_bootstrap_dry_run_emits_no_effective_credit(
     assert a_res["dry_run"] is True
     _assert_invoked_no_effective(
         ops_dir,
-        "fractalpus.cul.autonomic_bootstrap",
+        "fractalpus.ghost_hands.autonomic_bootstrap",
         action="dispatch_hands_act",
         expected_provenance="dry_run",
     )
@@ -1298,7 +1298,7 @@ def test_finding5_choreographer_resolve_step_grounding_miss_no_credit(
 
     _assert_invoked_no_effective(
         ops_dir,
-        "fractalpus.cul.choreographer",
+        "fractalpus.ghost_hands.choreographer",
         action="resolve_step_grounding",
         expected_after="grounded:miss",
     )
@@ -1330,7 +1330,7 @@ def test_finding5_choreographer_resolve_step_grounding_real_hit_effective(
 
     eff = _assert_paired_effective(
         ops_dir,
-        "fractalpus.cul.choreographer",
+        "fractalpus.ghost_hands.choreographer",
         action="resolve_step_grounding",
     )
     last_delta = (eff[-1]["detail"]["decision_effect"]["behavioral_delta"])
@@ -1412,7 +1412,7 @@ def test_finding7_element_store_record_failure_missing_vs_existing(
         assert missing_count == 0
         miss_inv = _assert_invoked_no_effective(
             ops_dir,
-            "fractalpus.cul.element_store",
+            "fractalpus.ghost_hands.element_store",
             action="record_failure",
             expected_after="updated:0",
         )
@@ -1440,7 +1440,7 @@ def test_finding7_element_store_record_failure_missing_vs_existing(
 
     eff = _assert_paired_effective(
         ops_dir,
-        "fractalpus.cul.element_store",
+        "fractalpus.ghost_hands.element_store",
         action="record_failure",
     )
     eff_delta = eff[-1]["detail"]["decision_effect"]["behavioral_delta"]

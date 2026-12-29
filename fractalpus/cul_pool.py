@@ -39,7 +39,7 @@ if os.name == "nt":
 else:
     import fcntl
 
-DEFAULT_KILL_SWITCH_PATH = ".ops/cul_kill_switch"
+DEFAULT_KILL_SWITCH_PATH = ".ops/ghost_hands_kill_switch"
 DEFAULT_TELEMETRY_PATH = ".ops/cul_pool_telemetry.jsonl"
 DEFAULT_HOST_DESKTOP_LOCK_FILENAME = "fractalpus_cul_host_desktop.lock"
 
@@ -108,7 +108,7 @@ def _release_os_file_lock(fh: Any) -> None:
 
 
 class CulPoolError(RuntimeError):
-    """Base error for all CUL session pool failures."""
+    """Base error for all Ghost Hands session pool failures."""
 
 
 class KillSwitchTrippedError(CulPoolError):
@@ -202,7 +202,7 @@ class _ActiveLease:
 
 
 class SessionBackendDriver(Protocol):
-    """Protocol implemented by all CUL session backend drivers."""
+    """Protocol implemented by all Ghost Hands session backend drivers."""
 
     @property
     def name(self) -> str: ...
@@ -412,7 +412,7 @@ class LocalDesktopExclusiveDriver:
 def _default_headroom_probe() -> dict[str, Any]:
     """Lazily probe live host headroom via pool_scheduler with OS cpu_count fallback."""
     try:
-        from fractalpus.cul.pool_scheduler import probe_live_host_headroom
+        from fractalpus.ghost_hands.pool_scheduler import probe_live_host_headroom
 
         return dict(probe_live_host_headroom())
     except Exception:
@@ -505,13 +505,13 @@ class BloodBrowserMcpDriver:
         if self._adapter is not None:
             return self._adapter
         try:
-            from fractalpus.cul.blood_browser_adapter import BloodBrowserSwarmAdapter
+            from fractalpus.ghost_hands.blood_browser_adapter import BloodBrowserSwarmAdapter
         except ImportError:
             return None
 
         config = None
         try:
-            from fractalpus.cul.blood_browser_installer import load_blood_browser_config
+            from fractalpus.ghost_hands.blood_browser_installer import load_blood_browser_config
 
             config = load_blood_browser_config(repo_root=self._repo_root)
         except Exception:
@@ -627,7 +627,7 @@ def _safe_close_handle(driver: SessionBackendDriver, handle: BackendHandle) -> N
 
 
 class CulSessionPool:
-    """Thread-safe pool managing isolated and exclusive CUL sessions."""
+    """Thread-safe pool managing isolated and exclusive Ghost Hands sessions."""
 
     def __init__(
         self,
@@ -1635,7 +1635,7 @@ class CulSessionPool:
             raise KillSwitchTrippedError(
                 f"Kill switch is active: {self._kill_switch_reason}"
             )
-        from fractalpus.cul.visual_pr_gate import (
+        from fractalpus.ghost_hands.visual_pr_gate import (
             run_visual_pr_gate as _run_visual_pr_gate,
         )
 
@@ -1770,7 +1770,7 @@ class CulSessionPool:
 
 
 def validate_synthetic_capture_payload(payload: dict[str, Any] | None) -> tuple[bool, tuple[str, ...]]:
-    """Validate that a CUL probe payload obeys the Hard Privacy Rail (synthetic/local-only)."""
+    """Validate that a Ghost Hands probe payload obeys the Hard Privacy Rail (synthetic/local-only)."""
     from fractalpus.eval_firewall import check_synthetic_privacy_rail
 
     return check_synthetic_privacy_rail(dict(payload or {}))
@@ -1801,8 +1801,8 @@ def run_visual_pr_gate(
     target_label: str = "frame",
     ask_pack_fn: Any = None,
 ) -> Any:
-    """Module-level delegation to ``fractalpus.cul.visual_pr_gate.run_visual_pr_gate``."""
-    from fractalpus.cul.visual_pr_gate import (
+    """Module-level delegation to ``fractalpus.ghost_hands.visual_pr_gate.run_visual_pr_gate``."""
+    from fractalpus.ghost_hands.visual_pr_gate import (
         run_visual_pr_gate as _run_visual_pr_gate,
     )
 

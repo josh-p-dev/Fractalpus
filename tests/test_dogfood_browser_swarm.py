@@ -47,7 +47,7 @@ def _http_get_head_bytes(url: str, max_bytes: int = 1024) -> tuple[int, int, byt
 
 
 def test_domain_rate_limiter_enforces_arxiv_and_github_spacing() -> None:
-    from fractalpus.cul.dogfood_rate_limiter import DomainRateLimiter
+    from fractalpus.ghost_hands.dogfood_rate_limiter import DomainRateLimiter
 
     clock = _FakeClock()
     limiter = DomainRateLimiter(clock=clock, sleep_fn=clock.sleep)
@@ -73,7 +73,7 @@ def test_domain_rate_limiter_enforces_arxiv_and_github_spacing() -> None:
 
 
 def test_domain_rate_limiter_handles_429_retry_after_backoff_with_jitter() -> None:
-    from fractalpus.cul.dogfood_rate_limiter import DomainRateLimiter
+    from fractalpus.ghost_hands.dogfood_rate_limiter import DomainRateLimiter
 
     clock = _FakeClock()
     limiter = DomainRateLimiter(clock=clock, sleep_fn=clock.sleep)
@@ -102,7 +102,7 @@ def test_domain_rate_limiter_handles_429_retry_after_backoff_with_jitter() -> No
 
 
 def test_loopback_server_serves_all_dogfood_routes() -> None:
-    from fractalpus.cul.dogfood_loopback_server import DogfoodLoopbackServer
+    from fractalpus.ghost_hands.dogfood_loopback_server import DogfoodLoopbackServer
 
     with DogfoodLoopbackServer() as server:
         for route in ("/canvas", "/forms", "/dynamic-dom"):
@@ -133,7 +133,7 @@ def test_loopback_server_serves_all_dogfood_routes() -> None:
 
 @pytest.mark.parametrize("bad_mode", ["auto", "attach_user"])
 def test_browser_swarm_rejects_disallowed_modes(bad_mode: str, tmp_path: Path) -> None:
-    from fractalpus.cul.dogfood_browser_swarm import (
+    from fractalpus.ghost_hands.dogfood_browser_swarm import (
         PolicyBlockError,
         run_browser_dogfood_gauntlet,
     )
@@ -145,7 +145,7 @@ def test_browser_swarm_rejects_disallowed_modes(bad_mode: str, tmp_path: Path) -
 def test_build_dogfood_chrome_args_includes_isolation_and_anti_throttling(
     tmp_path: Path,
 ) -> None:
-    from fractalpus.cul.dogfood_browser_swarm import build_dogfood_chrome_args
+    from fractalpus.ghost_hands.dogfood_browser_swarm import build_dogfood_chrome_args
 
     args = build_dogfood_chrome_args(profile_dir=tmp_path / "profile")
     joined = " ".join(args)
@@ -176,7 +176,7 @@ def test_build_dogfood_chrome_args_includes_isolation_and_anti_throttling(
     ],
 )
 def test_cdp_denylist_blocks_sensitive_methods(denied_method: str) -> None:
-    from fractalpus.cul.dogfood_browser_swarm import is_cdp_method_denied
+    from fractalpus.ghost_hands.dogfood_browser_swarm import is_cdp_method_denied
 
     assert is_cdp_method_denied(denied_method) is True
 
@@ -189,7 +189,7 @@ def test_cdp_denylist_blocks_sensitive_methods(denied_method: str) -> None:
     ],
 )
 def test_cdp_denylist_allows_benign_read_methods(allowed_method: str) -> None:
-    from fractalpus.cul.dogfood_browser_swarm import is_cdp_method_denied
+    from fractalpus.ghost_hands.dogfood_browser_swarm import is_cdp_method_denied
 
     assert is_cdp_method_denied(allowed_method) is False
 
@@ -202,7 +202,7 @@ def test_cdp_denylist_allows_benign_read_methods(allowed_method: str) -> None:
 def test_16_tab_gauntlet_isolates_tab_16_and_reports_honest_metrics(
     tmp_path: Path,
 ) -> None:
-    from fractalpus.cul.dogfood_browser_swarm import run_browser_dogfood_gauntlet
+    from fractalpus.ghost_hands.dogfood_browser_swarm import run_browser_dogfood_gauntlet
 
     report = run_browser_dogfood_gauntlet(
         mode="persistent_profile",
@@ -242,7 +242,7 @@ def test_16_tab_gauntlet_isolates_tab_16_and_reports_honest_metrics(
 
 
 def test_ring_buffer_enforces_ttl_video_ban_and_max_bytes(tmp_path: Path) -> None:
-    from fractalpus.cul.dogfood_browser_swarm import enforce_ring_buffer_and_ttl
+    from fractalpus.ghost_hands.dogfood_browser_swarm import enforce_ring_buffer_and_ttl
 
     old_file = tmp_path / "old.jpg"
     old_file.write_bytes(b"o" * 64)
@@ -276,7 +276,7 @@ def test_ring_buffer_enforces_ttl_video_ban_and_max_bytes(tmp_path: Path) -> Non
 def test_redacted_defects_jsonl_strips_forbidden_keys_and_user_paths(
     tmp_path: Path,
 ) -> None:
-    from fractalpus.cul.dogfood_browser_swarm import write_redacted_defects_jsonl
+    from fractalpus.ghost_hands.dogfood_browser_swarm import write_redacted_defects_jsonl
 
     fake_user = "example_operator"
     raw_defect = {
@@ -326,7 +326,7 @@ def test_redacted_defects_jsonl_strips_forbidden_keys_and_user_paths(
 def test_public_surface_audit_detects_stale_versions_and_writes_artifacts(
     tmp_path: Path,
 ) -> None:
-    from fractalpus.cul.dogfood_browser_swarm import run_public_surface_audit
+    from fractalpus.ghost_hands.dogfood_browser_swarm import run_public_surface_audit
 
     def _fake_fetcher(url: str) -> tuple[int, str]:
         return 200, "<html><body>Fractalpus v1.0.0 legacy release notes</body></html>"

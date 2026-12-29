@@ -239,7 +239,7 @@ def test_sync_living_docs_write_then_check_is_idempotent(tmp_path: Path) -> None
     assert check_result["mismatches"] == []
 
     llms_text = (repo / "llms.txt").read_text(encoding="utf-8")
-    assert f"## {expected_cli_count} Top-Level CLI Commands (scripts/fractalpus_cli.py)" in llms_text
+    assert f"## {expected_cli_count} Top-Level CLI Commands (`scripts/fractalpus_cli.py`)" in llms_text
 
     readme_text = (repo / "README.md").read_text(encoding="utf-8")
     assert "### `v3.6.0` — Latest, Live on `main`" in readme_text
@@ -302,6 +302,21 @@ def test_release_parity_doc_relative_links_and_reports_exclusion(tmp_path: Path)
     )
     _write(repo / "docs" / "TARGET.md", "# Target\n")
     _write(
+        repo / "docs" / "LIVING_DOCS_MANIFEST.json",
+        json.dumps(
+            {
+                "docs": [{"path": "README.md"}],
+                "truth_invariants": {
+                    "forbidden_phrases": [
+                        {"id": "no_local_jev", "pattern": r"\blocal\s+Jev\b", "message": "Jev is hosted-only."},
+                        {"id": "no_zero_dollar_jev", "pattern": r"\$0\s+Jev\b", "message": "Jev is not $0."},
+                        {"id": "no_in_process_jev", "pattern": r"\bJev\s+in-process\b", "message": "Jev is not in-process."},
+                    ]
+                },
+            }
+        ),
+    )
+    _write(
         repo / "docs" / "GUIDE.md",
         "\n".join(
             [
@@ -319,7 +334,7 @@ def test_release_parity_doc_relative_links_and_reports_exclusion(tmp_path: Path)
         ),
     )
     _write(
-        repo / "docs" / "cul" / "README.md",
+        repo / "docs" / "ghost-hands" / "README.md",
         "# CUL\n\nBroken CUL link: [gone](nope.md)\n",
     )
     _write(
@@ -336,7 +351,7 @@ def test_release_parity_doc_relative_links_and_reports_exclusion(tmp_path: Path)
     broken_pairs = {(item["file"], item["found"]) for item in broken_links}
 
     assert ("docs/GUIDE.md", "DOES_NOT_EXIST.md") in broken_pairs
-    assert ("docs/cul/README.md", "nope.md") in broken_pairs
+    assert ("docs/ghost-hands/README.md", "nope.md") in broken_pairs
     assert ("docs/GUIDE.md", "missing.md") not in broken_pairs
     assert ("docs/GUIDE.md", "also_missing.md") not in broken_pairs
     assert all(not item["file"].startswith("docs/reports/") for item in broken_links)
@@ -349,6 +364,21 @@ def test_release_parity_jev_honesty_scan_across_docs(tmp_path: Path) -> None:
     _write(
         repo / "README.md",
         '# Fractalpus\n\n<img alt="Version: 3.6.0" src="https://example.com/v.svg" />\n',
+    )
+    _write(
+        repo / "docs" / "LIVING_DOCS_MANIFEST.json",
+        json.dumps(
+            {
+                "docs": [{"path": "README.md"}],
+                "truth_invariants": {
+                    "forbidden_phrases": [
+                        {"id": "no_local_jev", "pattern": r"\blocal\s+Jev\b", "message": "Jev is hosted-only."},
+                        {"id": "no_zero_dollar_jev", "pattern": r"\$0\s+Jev\b", "message": "Jev is not $0."},
+                        {"id": "no_in_process_jev", "pattern": r"\bJev\s+in-process\b", "message": "Jev is not in-process."},
+                    ]
+                },
+            }
+        ),
     )
     _write(
         repo / "docs" / "GUIDE.md",
@@ -457,16 +487,15 @@ def test_roadmap_milestones_reflect_v360_shipped_and_v370_planned(tmp_path: Path
                 return line
         raise AssertionError(f"Missing roadmap table row for {version_tag} in:\n{roadmap_block}")
 
-    v340_row = _row_for("v3.4.0")
-    v350_row = _row_for("v3.5.0")
     v360_row = _row_for("v3.6.0")
-    v370_row = _row_for("v3.7.0")
+    v400_row = _row_for("v4.0.0")
+    v500_row = _row_for("v5.0.0")
 
-    assert "Shipped" in v340_row
-    assert "Shipped" in v350_row
     assert "Shipped (Current)" in v360_row
-    assert "Shipped" not in v370_row
-    assert ("In Progress" in v370_row) or ("Planned" in v370_row)
+    assert "Shipped" not in v400_row
+    assert ("In Progress" in v400_row) or ("Planned" in v400_row)
+    assert "Shipped" not in v500_row
+    assert ("In Progress" in v500_row) or ("Planned" in v500_row)
 
 
 def test_cli_command_discovery_includes_cli_cells_direct_and_loop_registrations(tmp_path: Path) -> None:
@@ -676,7 +705,7 @@ def test_llms_additive_capability_counts_advisory_and_config_drift_fails_closed(
         item["label"] for item in default_res["advisories"] if item["file"] == "llms.txt"
     }
     assert {
-        "living_doc.llms.top_level_cli_heading",
+        "living_doc.version_replacement.top_level_cli_heading",
         "living_doc.llms.bundled_skills_heading",
         "living_doc.llms.live_scripts_count",
     }.issubset(llms_advisory_labels)
@@ -687,7 +716,7 @@ def test_llms_additive_capability_counts_advisory_and_config_drift_fails_closed(
         item["label"] for item in strict_res["mismatches"] if item["file"] == "llms.txt"
     }
     assert {
-        "living_doc.llms.top_level_cli_heading",
+        "living_doc.version_replacement.top_level_cli_heading",
         "living_doc.llms.bundled_skills_heading",
         "living_doc.llms.live_scripts_count",
     }.issubset(llms_strict_labels)

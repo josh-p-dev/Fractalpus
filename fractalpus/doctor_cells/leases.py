@@ -43,6 +43,7 @@ def normalize_crlf_receipts(repo_root: Path | str, *, dry_run: bool = True) -> d
 
     candidates: list[Path] = [
         ops_dir / "jev_receipts.jsonl",
+        ops_dir / "ghost_hands_outcomes.jsonl",
         ops_dir / "cul_outcomes.jsonl",
         *sorted(ops_dir.glob("heterarchy*.jsonl")),
     ]

@@ -116,8 +116,9 @@ RISK_GLOBS: tuple[str, ...] = ("hooks/**", "*secret*", "*auth*", "scripts/org_bu
 CORE_CODE_GLOBS: tuple[str, ...] = (
     "scripts/**",
     "hooks/**",
+    "fractalpus/ghost_hands/**",
     "fractalpus/cul/**",
-    "crates/fractalpus-cul/**",
+    "crates/fractalpus-ghost-hands/**",
     "scripts/cul_*.py",
     "cul/**",
     "**/cul/**",

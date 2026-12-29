@@ -1,4 +1,4 @@
-"""Behavioral contract tests for fractalpus.cul.autonomic_bootstrap."""
+"""Behavioral contract tests for fractalpus.ghost_hands.autonomic_bootstrap."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import pytest
 MODULE_PATH = (
     Path(__file__).resolve().parent.parent
     / "fractalpus"
-    / "cul"
+    / "ghost_hands"
     / "autonomic_bootstrap.py"
 )
 
@@ -82,7 +82,7 @@ def test_kill_switch_fail_closed(tmp_path: Path):
     mod = _load_standalone()
     ops = tmp_path / ".ops"
     ops.mkdir()
-    (ops / "cul_kill_switch").write_text("paused\n", encoding="utf-8")
+    (ops / "ghost_hands_kill_switch").write_text("paused\n", encoding="utf-8")
 
     hint = mod.format_ghost_hands_hint(tmp_path, use_cache=False)
     assert "PAUSED" in hint or "kill-switch" in hint.lower()

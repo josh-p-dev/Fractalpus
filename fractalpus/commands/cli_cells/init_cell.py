@@ -769,7 +769,7 @@ def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None
         dest="ghost_hands",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Enable or disable Ghost Hands browser & desktop automation (syncs cul.enabled).",
+        help="Enable or disable Ghost Hands browser & desktop automation (syncs ghost_hands.enabled).",
     )
     p_init.add_argument(
         "--adhoc-mode",

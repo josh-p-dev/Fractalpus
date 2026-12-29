@@ -147,7 +147,11 @@ def _load_json_or_path(raw: str | None, *, label: str) -> Any:
     if raw is None:
         return None
     candidate = Path(raw)
-    if candidate.is_file():
+    try:
+        is_file = candidate.is_file()
+    except OSError:
+        is_file = False
+    if is_file:
         try:
             return json.loads(candidate.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:

@@ -106,3 +106,47 @@ def test_degraded_organ_fallback_preserved_on_import_failure(monkeypatch: pytest
     assert _deps.ShiftCapsuleV1 is None
     organs = [row["organ"] for row in _deps.get_degraded_organs()]
     assert "shift_capsule" in organs
+
+
+def test_all_bus_submodules_and_org_bus_import_cleanly() -> None:
+    """Every ``fractalpus.bus_cells.*``, ``fractalpus.bus.*``, ``scripts.org_bus``, and ``bus retire --help`` imports cleanly."""
+    probe = (
+        "import importlib, json, pathlib\n"
+        "root = pathlib.Path('fractalpus')\n"
+        "errors = []\n"
+        "imported = []\n"
+        "for sub in ('bus_cells', 'bus'):\n"
+        "    d = root / sub\n"
+        "    if not d.is_dir(): continue\n"
+        "    for p in sorted(d.glob('*.py')):\n"
+        "        mod = f'fractalpus.{sub}' if p.name == '__init__.py' else f'fractalpus.{sub}.{p.stem}'\n"
+        "        try:\n"
+        "            importlib.import_module(mod)\n"
+        "            imported.append(mod)\n"
+        "        except Exception as exc:\n"
+        "            errors.append({'module': mod, 'error': f'{type(exc).__name__}: {exc}'})\n"
+        "try:\n"
+        "    importlib.import_module('scripts.org_bus')\n"
+        "    imported.append('scripts.org_bus')\n"
+        "except Exception as exc:\n"
+        "    errors.append({'module': 'scripts.org_bus', 'error': f'{type(exc).__name__}: {exc}'})\n"
+        "print(json.dumps({'imported_count': len(imported), 'errors': errors}))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", probe],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    data = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert data["imported_count"] > 0
+    assert data["errors"] == [], f"Bus submodule import failures: {data['errors']}"
+
+    retire_help = subprocess.run(
+        [sys.executable, "-B", "-m", "fractalpus", "bus", "retire", "--help"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert retire_help.returncode == 0
+    assert "usage:" in retire_help.stdout.lower() or "retire" in retire_help.stdout.lower()

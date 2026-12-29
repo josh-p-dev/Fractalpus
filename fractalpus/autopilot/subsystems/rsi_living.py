@@ -1,0 +1,378 @@
+"""Drop-in autopilot subsystem driving the living RSI tick.
+
+Discovered automatically via ``SUBSYSTEM_SPEC`` with zero edits to
+``daemon_supervisor.py``.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import tempfile
+from collections.abc import Mapping
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from fractalpus.quality import astra_scar_ingestor
+from fractalpus.rsi._io import suppress_rsi_telemetry
+from fractalpus.rsi.daemon import ShadowRSIDaemon
+from fractalpus.rsi.pareto_evolver import (
+    enforce_mutation_firewall,
+    harvest_execution_traces,
+)
+from fractalpus.rsi_propose_cells.borax_tournament import (
+    _resolve_repo_root,
+    run_borax_tournament,
+)
+from fractalpus.rsi_propose_cells.guard_compiler import (
+    compile_code_guards,
+    compile_wave_guards,
+)
+from fractalpus.rsi_propose_cells.ops_miner import mine_ops_dir
+from fractalpus.rsi_propose_cells.pathology_detector import classify_findings
+from fractalpus.rsi_propose_cells.scar_triage import build_scars, triage_scars
+from fractalpus.rsi_propose_cells.wave_brief import (
+    build_wave_plan,
+    render_markdown_brief,
+)
+
+SUBSYSTEM_NAME = "rsi_living"
+DEFAULT_CADENCE_SEC = 600.0
+DEFAULT_TIMEOUT_SEC = 45.0
+
+RSI_DIR_REL_PATH = Path(".ops") / "rsi"
+LIVING_CYCLE_FILENAME = "living_cycle_latest.json"
+COMPILED_GUARDS_FILENAME = "compiled_guards_latest.json"
+SCARS_TRIAGED_FILENAME = "scars_triaged_latest.json"
+WAVE_BRIEF_FILENAME = "wave_brief_latest.md"
+PENDING_TOURNAMENT_FILENAME = "borax_tournament_pending.json"
+_FIREWALL_TARGET_PATH = "docs/rsi_living_overlay.md"
+
+
+def _utc_iso() -> str:
+    """Return an ISO-8601 UTC timestamp string ending in ``Z``."""
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _atomic_write_text(target: Path, content: str) -> str | None:
+    """Atomically write UTF-8 text to ``target`` using temp file + ``os.replace``.
+
+    Returns an error string on failure or ``None`` on success.
+    """
+    tmp_path: Path | None = None
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.name}_",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(content)
+            handle.flush()
+        os.replace(tmp_path, target)
+        tmp_path = None
+        return None
+    except OSError as exc:
+        return f"{type(exc).__name__}: {exc}"
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _atomic_write_json(target: Path, payload: Any) -> str | None:
+    """Atomically serialize ``payload`` as formatted JSON to ``target``."""
+    try:
+        text = json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n"
+    except (TypeError, ValueError) as exc:
+        return f"{type(exc).__name__}: {exc}"
+    return _atomic_write_text(target, text)
+
+
+def _ingest_astra_scars(repo_path: Path) -> dict[str, Any]:
+    """Ingest verified Astra scars if ``ingest_astra_scars_from_ops`` is available."""
+    ingest_fn = getattr(astra_scar_ingestor, "ingest_astra_scars_from_ops", None)
+    if not callable(ingest_fn):
+        return {
+            "status": "pending_ingestor",
+            "accepted_count": 0,
+            "deduplicated_count": 0,
+            "rejected_count": 0,
+            "verified_count": 0,
+        }
+    report = ingest_fn(repo_path, strict=False)
+    return {
+        "status": "ok",
+        "accepted_count": len(getattr(report, "accepted", ())),
+        "deduplicated_count": int(getattr(report, "deduplicated_count", 0)),
+        "rejected_count": len(getattr(report, "rejected", ())),
+        "verified_count": int(getattr(report, "verified_count", 0)),
+    }
+
+
+def _maybe_run_pending_tournament(
+    *,
+    rsi_dir: Path,
+    tournament_root: Path,
+    brief_report: dict[str, Any],
+    dry_run: bool,
+) -> dict[str, Any]:
+    """Run a queued Borax tournament when ``borax_tournament_pending.json`` exists."""
+    pending_path = rsi_dir / PENDING_TOURNAMENT_FILENAME
+    if dry_run or not pending_path.is_file():
+        return {"status": "idle", "repo_root": str(tournament_root)}
+
+    try:
+        raw_spec = json.loads(pending_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        return {
+            "status": "error",
+            "repo_root": str(tournament_root),
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    if not isinstance(raw_spec, Mapping):
+        return {
+            "status": "error",
+            "repo_root": str(tournament_root),
+            "error": "pending_spec_not_mapping",
+        }
+
+    kwargs: dict[str, Any] = {}
+    for key in (
+        "mode",
+        "k",
+        "oracle_cmd",
+        "challenger_cmd",
+        "worktree_root",
+        "timeout",
+    ):
+        if key in raw_spec:
+            kwargs[key] = raw_spec[key]
+
+    try:
+        result = run_borax_tournament(
+            brief_report,
+            repo_root=tournament_root,
+            **kwargs,
+        )
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        return {
+            "status": "error",
+            "repo_root": str(tournament_root),
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    return {
+        "status": "ran",
+        "repo_root": str(tournament_root),
+        "result": result,
+    }
+
+
+def run_rsi_living_tick(
+    repo_root: Path | str,
+    config: Mapping[str, Any] | None = None,
+    *,
+    dry_run: bool | None = None,
+) -> dict[str, Any]:
+    """Execute one living RSI tick across mining, triage, guards, brief, and scars."""
+    repo_path = Path(repo_root).resolve()
+    ops_dir = repo_path / ".ops"
+    rsi_dir = repo_path / RSI_DIR_REL_PATH
+    now_iso = _utc_iso()
+
+    if dry_run is not None:
+        effective_dry_run = bool(dry_run)
+    elif isinstance(config, Mapping):
+        effective_dry_run = bool(config.get("dry_run", False))
+    else:
+        effective_dry_run = False
+
+    telemetry_ctx: contextlib.AbstractContextManager[Any] = (
+        suppress_rsi_telemetry() if effective_dry_run else contextlib.nullcontext()
+    )
+    with telemetry_ctx:
+        astra_result = _ingest_astra_scars(repo_path)
+
+        daemon = ShadowRSIDaemon(repo_root=repo_path)
+        daemon_ready = daemon.readiness()
+
+        trace_bundle = harvest_execution_traces(repo_path, ops_dir=ops_dir)
+        trace_summary = {
+            "trace_count": int(trace_bundle.trace_count),
+            "summary": str(trace_bundle.summary),
+        }
+        firewall_result = enforce_mutation_firewall(
+            _FIREWALL_TARGET_PATH,
+            before_text="",
+            after_text="",
+            repo_root=repo_path,
+            ops_dir=ops_dir,
+        )
+        firewall_summary = {
+            "target_path": _FIREWALL_TARGET_PATH,
+            "allowed": bool(firewall_result.allowed),
+            "violations": list(firewall_result.violations),
+        }
+
+        if ops_dir.is_dir():
+            mined = mine_ops_dir(ops_dir)
+        else:
+            mined = {"events": [], "artifact_stats": {}, "warnings": []}
+
+        classified = classify_findings(mined, min_frequency=1)
+        findings = list(classified.get("findings") or [])
+
+        scars = build_scars(findings, generated_utc=now_iso)
+        triaged_scars = triage_scars(scars, live=False)
+
+        code_guards = compile_code_guards(
+            findings,
+            repo_root=repo_path,
+            now_utc=now_iso,
+        )
+        wave_guards = compile_wave_guards(
+            repo_root=repo_path,
+            now_utc=now_iso,
+        )
+
+        plan = build_wave_plan(
+            findings,
+            repo=repo_path.name,
+            source_ops_dir=ops_dir.name,
+            generated_utc=now_iso,
+        )
+        brief_report: dict[str, Any] = {
+            "summary": {
+                "generated_utc": now_iso,
+                "min_frequency": 1,
+                "total_raw_events": len(mined.get("events") or []),
+                "total_raw_findings": len(findings),
+                "total_filtered_findings": len(findings),
+            },
+            "artifact_stats": dict(mined.get("artifact_stats") or {}),
+            "mast_breakdown": dict(classified.get("mast_breakdown") or {}),
+            "findings": findings,
+            "scars": triaged_scars,
+            "plan": plan,
+            "disjointness": {
+                "verified": bool(plan.get("disjointness_verified", False)),
+                "epic_overlaps": 0,
+                "sub_issue_overlaps": 0,
+            },
+        }
+        markdown_brief = render_markdown_brief(brief_report)
+
+        tournament_root = _resolve_repo_root(repo_path)
+        tournament_state = _maybe_run_pending_tournament(
+            rsi_dir=rsi_dir,
+            tournament_root=tournament_root,
+            brief_report=brief_report,
+            dry_run=effective_dry_run,
+        )
+
+    compiled_guards_payload: dict[str, Any] = {
+        "generated_utc": now_iso,
+        "repo_root": str(repo_path),
+        "code_guards": code_guards,
+        "wave_guards": wave_guards,
+    }
+    scars_triaged_payload: dict[str, Any] = {
+        "generated_utc": now_iso,
+        "repo_root": str(repo_path),
+        "count": len(triaged_scars),
+        "scars": triaged_scars,
+    }
+
+    receipt: dict[str, Any] = {
+        "status": "ok",
+        "subsystem": SUBSYSTEM_NAME,
+        "timestamp_utc": now_iso,
+        "dry_run": effective_dry_run,
+        "repo_root": str(repo_path),
+        "astra_scars": astra_result,
+        "daemon_ready": daemon_ready,
+        "traces": trace_summary,
+        "firewall": firewall_summary,
+        "mining": {
+            "events_count": len(mined.get("events") or []),
+            "findings_count": len(findings),
+            "warnings_count": len(mined.get("warnings") or []),
+        },
+        "scars_count": len(triaged_scars),
+        "guards": {
+            "code_guards_count": len(code_guards),
+            "wave_guards_count": len(wave_guards),
+        },
+        "plan": {
+            "epics_count": len(plan.get("epics") or []),
+            "disjointness_verified": bool(plan.get("disjointness_verified", False)),
+        },
+        "borax_tournament": tournament_state,
+        "persisted_files": [],
+    }
+
+    if not effective_dry_run:
+        persist_errors: dict[str, str] = {}
+        writes: tuple[tuple[str, str | None], ...] = (
+            (
+                LIVING_CYCLE_FILENAME,
+                _atomic_write_json(rsi_dir / LIVING_CYCLE_FILENAME, receipt),
+            ),
+            (
+                COMPILED_GUARDS_FILENAME,
+                _atomic_write_json(
+                    rsi_dir / COMPILED_GUARDS_FILENAME, compiled_guards_payload
+                ),
+            ),
+            (
+                SCARS_TRIAGED_FILENAME,
+                _atomic_write_json(
+                    rsi_dir / SCARS_TRIAGED_FILENAME, scars_triaged_payload
+                ),
+            ),
+            (
+                WAVE_BRIEF_FILENAME,
+                _atomic_write_text(rsi_dir / WAVE_BRIEF_FILENAME, markdown_brief),
+            ),
+        )
+        persisted: list[str] = []
+        for filename, err in writes:
+            if err is not None:
+                persist_errors[filename] = err
+            else:
+                persisted.append(str((RSI_DIR_REL_PATH / filename).as_posix()))
+        receipt["persisted_files"] = persisted
+        if persist_errors:
+            receipt["persist_errors"] = persist_errors
+
+    return receipt
+
+
+SUBSYSTEM_SPEC: dict[str, Any] = {
+    "name": SUBSYSTEM_NAME,
+    "cadence_sec": DEFAULT_CADENCE_SEC,
+    "timeout_sec": DEFAULT_TIMEOUT_SEC,
+    "run": run_rsi_living_tick,
+}
+
+__all__ = [
+    "COMPILED_GUARDS_FILENAME",
+    "DEFAULT_CADENCE_SEC",
+    "DEFAULT_TIMEOUT_SEC",
+    "LIVING_CYCLE_FILENAME",
+    "PENDING_TOURNAMENT_FILENAME",
+    "RSI_DIR_REL_PATH",
+    "SCARS_TRIAGED_FILENAME",
+    "SUBSYSTEM_NAME",
+    "SUBSYSTEM_SPEC",
+    "WAVE_BRIEF_FILENAME",
+    "run_rsi_living_tick",
+]

@@ -162,6 +162,9 @@ jobs:
           )
 
           T0="$(date +%s)"
+          echo "=== Workspace blood pkg fetch ==="
+          (cd fractalpus-native && env -u BLOOD_DAEMON "${BLOOD_EXE}" pkg fetch)
+
           echo "=== Workspace blood check ==="
           (cd fractalpus-native && "${BLOOD_EXE}" check --db "${SHARED_DB}")
           T_CHECK=$(( $(date +%s) - T0 ))

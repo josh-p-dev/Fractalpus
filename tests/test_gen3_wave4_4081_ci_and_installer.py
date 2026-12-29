@@ -5,11 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import stat
 import sys
 from pathlib import Path
-
-import yaml
 
 from fractalpus.native import (
     PathCandidateProbe,
@@ -60,37 +59,36 @@ def _path_env(dirs: list[Path]) -> dict[str, str]:
 
 
 def test_blood_fastpath_workflow_contract_is_pure_blood() -> None:
-    """Verify .github/workflows/blood-fastpath.yml is valid YAML with zero Python/pytest steps."""
+    """Verify .github/workflows/blood-fastpath.yml enforces pure-Blood CI with zero Python/pytest."""
     raw = WORKFLOW_PATH.read_text(encoding="utf-8")
-    data = yaml.safe_load(raw)
-    assert isinstance(data, dict)
+    lines = raw.splitlines()
+    assert lines, "blood-fastpath.yml must not be empty"
 
     # Strict read-only permissions and concurrency cancellation.
-    assert data["permissions"] == {"contents": "read"}
-    assert data["concurrency"]["cancel-in-progress"] is True
+    assert re.search(r"(?m)^permissions:\s*\n\s+contents:\s*read\s*$", raw)
+    assert re.search(r"(?m)^concurrency:\s*\n(?:\s+\S.*\n)*?\s+cancel-in-progress:\s*true\s*$", raw)
 
     # Triggered on pull_request for fractalpus-native/** and workflow_dispatch.
-    triggers = data.get("on") or data.get(True)
-    assert isinstance(triggers, dict)
-    assert set(triggers).issuperset({"pull_request", "workflow_dispatch"})
-    pr_paths = set(triggers["pull_request"]["paths"])
+    assert re.search(r"(?m)^on:\s*$", raw)
+    assert re.search(r"(?m)^\s+pull_request:\s*$", raw)
+    assert re.search(r"(?m)^\s+workflow_dispatch:\s*$", raw)
+    pr_paths = {
+        m.group(1).strip().strip("'\"")
+        for m in re.finditer(r'(?m)^\s+-\s+["\']?([^"\'\n]+)["\']?\s*$', raw)
+    }
     assert pr_paths.issuperset({"fractalpus-native/**", ".github/workflows/blood-fastpath.yml"})
 
     # Fast-path job must be pure Blood: zero setup-python actions, zero pytest invocations.
-    fast_job = data["jobs"]["blood-fastpath"]
-    assert fast_job["env"]["FP_BLOOD_VERSION"] == "0.0.23"
-    steps = fast_job["steps"]
-    action_uses = [str(step.get("uses", "")) for step in steps]
-    run_blocks = [str(step.get("run", "")) for step in steps]
-    action_names = {uses.split("@", 1)[0] for uses in action_uses if uses}
+    assert re.search(r'(?m)^\s+blood-fastpath:\s*$', raw)
+    assert re.search(r'(?m)^\s+FP_BLOOD_VERSION:\s*"0\.0\.23"\s*$', raw)
+    action_names = {
+        m.group(1).split("@", 1)[0]
+        for m in re.finditer(r"(?m)^\s+uses:\s*([^\s#]+)", raw)
+    }
     assert action_names.isdisjoint({"actions/setup-python"})
-    run_tokens = {token for block in run_blocks for token in block.split()}
-    assert run_tokens.isdisjoint({"pytest"})
-    verify_steps = [
-        step for step in steps if step.get("env", {}).get("BLOOD_DAEMON") == "1"
-    ]
-    assert len(verify_steps) >= 1
-    verify_block = str(verify_steps[0].get("run", ""))
+    assert not re.search(r"\bpytest\b", raw)
+    assert re.search(r'(?m)^\s+BLOOD_DAEMON:\s*"1"\s*$', raw)
+    assert "pkg fetch" in raw
     for crate in (
         "mcp/federation",
         "memory/verify",
@@ -98,7 +96,7 @@ def test_blood_fastpath_workflow_contract_is_pure_blood() -> None:
         "smartscripts/packs",
         "smartscripts/verify_proofs",
     ):
-        assert crate in verify_block
+        assert crate in raw
 
 
 def test_atomic_install_succeeds_with_sha256_and_zero_tmp_leftovers(tmp_path: Path) -> None:

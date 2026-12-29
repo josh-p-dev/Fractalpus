@@ -100,7 +100,8 @@ def test_end_to_end_composition_and_ledger_receipts(tmp_path: Path) -> None:
     assert child_data["lineage_stats"]["node_count"] == 2
     assert child_data["lineage_stats"]["edge_count"] == 1
     probs = child_data["selection_probabilities"]
-    assert set(probs.keys()) == {"root-v1", "child-v1"}
+    assert {"root-v1", "child-v1"}.issubset(probs)
+    assert len(probs) == 2
     assert abs(sum(probs.values()) - 1.0) < 1e-9
     # Child has higher score AND fewer children (0 vs 1), so higher selection probability.
     assert probs["child-v1"] > probs["root-v1"]

@@ -926,6 +926,45 @@ def _match_fractalpus_status(stripped: str, raw: str, facts: CommandFacts | None
     return bool(f.has_loop and f.has_sleep and ("done.json" in norm or ".ops/shifts" in norm))
 
 
+def _is_benign_diag_source_segment(seg: CommandSegment) -> bool:
+    """Return True if ``seg`` is a benign read-only diagnostic command (not an arch LOC scan)."""
+    if seg.executable == "git":
+        if seg.subcommand in ("status", "log", "diff", "show"):
+            return True
+        if seg.subcommand == "worktree":
+            k = 0
+            while k < len(seg.args):
+                tok = seg.args[k]
+                if tok in _GIT_VALUE_FLAGS:
+                    k += 2
+                elif tok.startswith("-"):
+                    k += 1
+                else:
+                    if tok.lower() == "worktree" and k + 1 < len(seg.args):
+                        return seg.args[k + 1].lower() == "list"
+                    return False
+            return False
+    if (
+        seg.executable == "gh"
+        and len(seg.args) >= 2
+        and seg.args[0].lower() == "pr"
+        and seg.args[1].lower() in ("list", "view", "status", "checks")
+    ):
+        return True
+    return False
+
+
+def _iter_segment_pipelines(segments: Sequence[CommandSegment]) -> list[list[CommandSegment]]:
+    """Group lexical segments into contiguous pipelines separated by non-pipe boundaries."""
+    pipelines: list[list[CommandSegment]] = []
+    for seg in segments:
+        if seg.is_piped_from_prev and pipelines:
+            pipelines[-1].append(seg)
+        else:
+            pipelines.append([seg])
+    return pipelines
+
+
 def _match_fractalpus_architect_scan(stripped: str, raw: str, facts: CommandFacts | None = None) -> bool:
     f = _facts_for(stripped, raw, facts)
     if f.touches_memory_path:
@@ -935,7 +974,21 @@ def _match_fractalpus_architect_scan(stripped: str, raw: str, facts: CommandFact
     has_lc = _has_phrase(w, ("measure-object", "-line")) or _has_phrase(w, ("wc", "-l"))
     has_arch = any(k in _ARCH_INTENT_WORDS for k in w) or any(k in norm for k in ("god-file", "god_file", "god file", "import ast", "ast.parse"))
     if has_lc:
-        return has_arch or any(ext in norm for ext in _CODE_GLOB_EXTS)
+        pipelines = _iter_segment_pipelines(f.segments)
+        for pipe in pipelines:
+            if not pipe or _is_benign_diag_source_segment(pipe[0]):
+                continue
+            pipe_raw = " | ".join(s.raw for s in pipe)
+            pipe_w = _iter_word_tokens(pipe_raw)
+            if not (_has_phrase(pipe_w, ("measure-object", "-line")) or _has_phrase(pipe_w, ("wc", "-l"))):
+                continue
+            pipe_norm = _norm_slashes(pipe_raw)
+            pipe_arch = any(k in _ARCH_INTENT_WORDS for k in pipe_w) or any(
+                k in pipe_norm for k in ("god-file", "god_file", "god file", "import ast", "ast.parse")
+            )
+            if pipe_arch or any(ext in pipe_norm for ext in _CODE_GLOB_EXTS):
+                return True
+        return False
     return bool(f.has_inline_interpreter and any(t in norm for t in ("ast.parse", "os.walk", "rglob(")) and (has_arch or _counts_python_lines(f.stripped)))
 
 

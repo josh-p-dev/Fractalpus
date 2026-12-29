@@ -81,8 +81,14 @@ def _stamp_hooks_json_python_stdlib(
     hooks_json_path: Path,
     python_exe: str | None = None,
 ) -> bool:
-    """Pure-stdlib idempotent stamper: rewrite bare leading python -> quoted sys.executable."""
+    """Pure-stdlib idempotent stamper: rewrite bare leading python -> quoted sys.executable.
+
+    Supports both Codex (``{"hooks": {"SessionStart": [...]}}``) and Antigravity plugin
+    (``{"group-name": {"enabled": true, "SessionStart": [...], "PreToolUse": [...]}}``) schemas.
+    """
     exe = str(python_exe or sys.executable or "").strip()
+    if len(exe) >= 2 and exe[0] == exe[-1] and exe[0] in ('"', "'"):
+        exe = exe[1:-1].strip()
     if not exe or not hooks_json_path.is_file():
         return False
     try:
@@ -91,15 +97,17 @@ def _stamp_hooks_json_python_stdlib(
         return False
     if not isinstance(payload, dict):
         return False
-    hooks_map = payload.get("hooks")
-    if not isinstance(hooks_map, dict):
-        return False
 
     quoted_exe = f'"{exe}"'
     changed = False
-    for entries in hooks_map.values():
-        if _stamp_command_list_stdlib(entries, quoted_exe):
-            changed = True
+    for value in payload.values():
+        if isinstance(value, list):
+            if _stamp_command_list_stdlib(value, quoted_exe):
+                changed = True
+        elif isinstance(value, dict):
+            for nested in value.values():
+                if isinstance(nested, list) and _stamp_command_list_stdlib(nested, quoted_exe):
+                    changed = True
     if not changed:
         return False
     try:

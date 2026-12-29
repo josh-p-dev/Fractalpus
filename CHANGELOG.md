@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.7.2] - 2026-12-29
+
+Forward-only release tag **Fractalpus v5.7.2** — updates the final two stale `cul` assertions in `fractalpus/downstream_transfer_gate.py` (`binary_installer_fail_closed_security` and `release_workflow_windows_binaries_parity`) to verify `build-ghost-hands-windows`, `fractalpus-ghost-hands-windows-x86_64.zip`, `ghost-hands-cli-windows-x86_64.exe`, and `ghost-handsd-windows-x86_64.exe` so the full `release.yml` pre-publish transfer gate passes end-to-end.
+
 ## [5.7.1] - 2026-12-29
 
 Forward-only release tag **Fractalpus v5.7.1** — syncs all 9 newly shipped CLI subcommands (`commute`, `connect`, `cost`, `hands-record`, `hands-swarm`, `lease`, `new`, `replay-card`, `ui`) into `llms.txt` and `docs/AGENT-SETUP.md` so `CI=true` public hygiene passes with 0 findings, and ships the first live Ghost Hands `windows_live` & 3-OS native Blood parity release.

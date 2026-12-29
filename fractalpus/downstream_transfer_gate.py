@@ -61,8 +61,8 @@ _REQUIRED_PAYLOAD_PREFIXES: tuple[str, ...] = (
     "templates/",
 )
 _PROFILER_MODULE_NAME = "_fractalpus_downstream_repo_profiler"
-_WINDOWS_ZIP_NAME = "fractalpus-cul-windows-x86_64.zip"
-_WINDOWS_BINARIES: tuple[str, ...] = ("cul_cli.exe", "culd.exe")
+_WINDOWS_ZIP_NAME = "fractalpus-ghost-hands-windows-x86_64.zip"
+_WINDOWS_BINARIES: tuple[str, ...] = ("ghost-hands-cli.exe", "ghost-handsd.exe")
 _CHECKSUMS_NAME = "SHA256SUMS.txt"
 
 
@@ -505,10 +505,10 @@ def _check_binary_installer_fail_closed_security(tmp_root: Path) -> dict[str, An
         errors: list[str] = []
         sub_results: dict[str, bool] = {}
 
-        cli_bytes = b"MZ-synthetic-cul-cli-v3.4.0"
-        culd_bytes = b"MZ-synthetic-culd-v3.4.0"
+        cli_bytes = b"MZ-synthetic-ghost-hands-cli-v3.4.0"
+        daemon_bytes = b"MZ-synthetic-ghost-handsd-v3.4.0"
         valid_zip = _build_zip_bytes(
-            [("cul_cli.exe", cli_bytes), ("culd.exe", culd_bytes)]
+            [("ghost-hands-cli.exe", cli_bytes), ("ghost-handsd.exe", daemon_bytes)]
         )
         valid_sha256 = hashlib.sha256(valid_zip).hexdigest().lower()
         sums_bytes = f"{valid_sha256}  {_WINDOWS_ZIP_NAME}\n".encode("utf-8")
@@ -535,10 +535,10 @@ def _check_binary_installer_fail_closed_security(tmp_root: Path) -> dict[str, An
             install_res.get("ok") is True
             and install_res.get("status") == "installed"
             and install_res.get("verified_sha256") is True
-            and (valid_dir / "cul_cli.exe").is_file()
-            and (valid_dir / "cul_cli.exe").read_bytes() == cli_bytes
-            and (valid_dir / "culd.exe").is_file()
-            and (valid_dir / "culd.exe").read_bytes() == culd_bytes
+            and (valid_dir / "ghost-hands-cli.exe").is_file()
+            and (valid_dir / "ghost-hands-cli.exe").read_bytes() == cli_bytes
+            and (valid_dir / "ghost-handsd.exe").is_file()
+            and (valid_dir / "ghost-handsd.exe").read_bytes() == daemon_bytes
             and verify_res.get("ok") is True
         )
         sub_results["valid_atomic_install"] = valid_ok
@@ -549,7 +549,7 @@ def _check_binary_installer_fail_closed_security(tmp_root: Path) -> dict[str, An
 
         # (b) Tampered SHA-256 fail-closed
         tampered_zip = _build_zip_bytes(
-            [("cul_cli.exe", b"TAMPERED-CLI"), ("culd.exe", b"TAMPERED-CULD")]
+            [("ghost-hands-cli.exe", b"TAMPERED-CLI"), ("ghost-handsd.exe", b"TAMPERED-DAEMON")]
         )
 
         def tampered_fetcher(url: str) -> bytes:
@@ -662,7 +662,7 @@ def _needs_references_job(release_block: str, job_name: str) -> bool:
             continue
         value = match.group(1).strip()
         if value:
-            # Inline scalar or flow sequence: `needs: build-cul-windows` or `needs: [build-cul-windows]`
+            # Inline scalar or flow sequence: `needs: build-ghost-hands-windows` or `needs: [build-ghost-hands-windows]`
             cleaned = value.split("#", 1)[0].strip()
             if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(job_name)}(?![A-Za-z0-9_-])", cleaned):
                 return True
@@ -727,34 +727,38 @@ def _check_release_workflow_windows_binaries_parity(repo_root: Path) -> dict[str
             errors.append("release.yml is missing top-level 'jobs:' block")
 
         jobs_lines = jobs_block.splitlines()
-        build_block = _extract_yaml_section(jobs_lines, "build-cul-windows", expected_indent=2)
+        build_block = _extract_yaml_section(jobs_lines, "build-ghost-hands-windows", expected_indent=2)
         release_block = _extract_yaml_section(jobs_lines, "release", expected_indent=2)
 
         if not build_block:
-            errors.append("release.yml is missing 'jobs.build-cul-windows:' job")
+            errors.append("release.yml is missing 'jobs.build-ghost-hands-windows:' job")
         if not release_block:
             errors.append("release.yml is missing 'jobs.release:' job")
 
-        needs_ok = bool(release_block) and _needs_references_job(release_block, "build-cul-windows")
+        needs_ok = bool(release_block) and _needs_references_job(release_block, "build-ghost-hands-windows")
         if release_block and not needs_ok:
-            errors.append("jobs.release does not declare 'needs' referencing 'build-cul-windows'")
+            errors.append("jobs.release does not declare 'needs' referencing 'build-ghost-hands-windows'")
 
         build_markers = (
             "runs-on: windows-latest",
             "--features windows_live",
             "actions/cache",
             _WINDOWS_ZIP_NAME,
+            "ghost-hands-cli-windows-x86_64.exe",
+            "ghost-handsd-windows-x86_64.exe",
             "actions/upload-artifact",
         )
         missing_build_markers = [m for m in build_markers if m not in build_block]
         if build_block and missing_build_markers:
             errors.append(
-                f"jobs.build-cul-windows missing markers: {missing_build_markers}"
+                f"jobs.build-ghost-hands-windows missing markers: {missing_build_markers}"
             )
 
         release_markers = (
             "actions/download-artifact",
             _WINDOWS_ZIP_NAME,
+            "ghost-hands-cli-windows-x86_64.exe",
+            "ghost-handsd-windows-x86_64.exe",
             _CHECKSUMS_NAME,
             "https://slsa.dev/provenance/v1",
             *_REQUIRED_CORE_DOCS,
@@ -769,7 +773,7 @@ def _check_release_workflow_windows_binaries_parity(repo_root: Path) -> dict[str
 
         ok = not errors
         detail = (
-            "release.yml passed YAML hygiene, build-cul-windows wiring, provenance, CORE_DOCS, and transfer-gate parity."
+            "release.yml passed YAML hygiene, build-ghost-hands-windows wiring, provenance, CORE_DOCS, and transfer-gate parity."
             if ok
             else "; ".join(errors)
         )
@@ -781,9 +785,9 @@ def _check_release_workflow_windows_binaries_parity(repo_root: Path) -> dict[str
                 "workflow_exists": True,
                 "has_tabs": has_tabs,
                 "has_warning_annotation": has_warning_cmd,
-                "has_build_cul_windows": bool(build_block),
+                "has_build_ghost_hands_windows": bool(build_block),
                 "has_release_job": bool(release_block),
-                "release_needs_build_cul_windows": needs_ok,
+                "release_needs_build_ghost_hands_windows": needs_ok,
                 "missing_build_markers": missing_build_markers,
                 "missing_release_markers": missing_release_markers,
             },

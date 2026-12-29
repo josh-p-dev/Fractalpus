@@ -81,7 +81,7 @@ jobs:
           else
             echo "changed_py=false" >> "$GITHUB_OUTPUT"
           fi
-          if [ -n "$(git diff --name-only "origin/${BASE_REF}...HEAD" -- 'fractalpus/commands/' 'scripts/' 'skills/' || true)" ]; then
+          if [ -n "$(git diff --name-only "origin/${BASE_REF}...HEAD" -- 'README.md' 'llms.txt' 'docs/ARCHITECTURE.md' 'docs/AGENT-SETUP.md' 'docs/CAPABILITIES-AND-ROADMAP.md' 'docs/ROADMAP.md' 'pyproject.toml' 'plugin.json' || true)" ]; then
             echo "doc_sync_needed=true" >> "$GITHUB_OUTPUT"
           else
             echo "doc_sync_needed=false" >> "$GITHUB_OUTPUT"

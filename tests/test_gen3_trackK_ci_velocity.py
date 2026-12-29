@@ -338,6 +338,44 @@ def test_ci_workflow_single_job_has_diff_scoped_pr_gates() -> None:
     assert doc_sync_steps, "Expected conditional sync_living_docs.py --check step"
     assert _steps_have_condition(doc_sync_steps, "doc_sync_needed")
 
+    classify_steps = [
+        step
+        for step in steps
+        if isinstance(step, dict) and "Classify PR scope" in str(step.get("name") or "")
+    ]
+    assert classify_steps, "Expected 'Classify PR scope' step in ci.yml"
+    run_lines = str(classify_steps[0].get("run") or "").splitlines()
+    trigger_idx = next(
+        (i for i, line in enumerate(run_lines) if "doc_sync_needed=true" in line),
+        None,
+    )
+    assert trigger_idx is not None, (
+        "Expected doc_sync_needed=true assignment in 'Classify PR scope' step"
+    )
+    if_idx = trigger_idx - 1
+    while if_idx >= 0 and not run_lines[if_idx].lstrip().startswith("if "):
+        if_idx -= 1
+    assert if_idx >= 0, "Expected 'if' condition preceding doc_sync_needed=true"
+    doc_sync_trigger_block = "\n".join(run_lines[if_idx:trigger_idx])
+
+    for surface_file in (
+        "README.md",
+        "llms.txt",
+        "docs/ARCHITECTURE.md",
+        "docs/AGENT-SETUP.md",
+        "docs/CAPABILITIES-AND-ROADMAP.md",
+        "docs/ROADMAP.md",
+        "pyproject.toml",
+        "plugin.json",
+    ):
+        assert surface_file in doc_sync_trigger_block, (
+            f"Expected {surface_file!r} in doc_sync_needed trigger block"
+        )
+    for excluded_dir in ("'fractalpus/commands/'", "'scripts/'", "'skills/'"):
+        assert excluded_dir not in doc_sync_trigger_block, (
+            f"Did not expect {excluded_dir} in doc_sync_needed trigger block"
+        )
+
 
 @pytest.mark.parametrize(
     ("module_name", "max_import_s"),

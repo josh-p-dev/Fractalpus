@@ -25,16 +25,6 @@ from fractalpus.rsi.pareto_evolver import (
     MutationProposalRecord,
 )
 from fractalpus.smartscripts.jev_s1_adapter import validate_wire_questions
-from fractalpus.smartscripts.taste_sauce_crystallizer import (
-    ALL_RUNGS,
-    RUNG_0_BLOOD_DETERMINISTIC,
-    RUNG_1_JEV_CALIBRATED_GATE,
-    RUNG_2_EMBEDDED_DEEPSEEK_S2,
-    _build_jev_partition_questions,
-    _extract_io_vectors,
-    _extract_jev_fields,
-    verify_portal_equivalence,
-)
 
 
 def _make_stub_proposal(
@@ -259,153 +249,12 @@ def test_gepa_concurrent_writer_duplicate_candidate_id_handled_cleanly(
 # ---------------------------------------------------------------------------
 
 
-def test_build_jev_partition_questions_emits_valid_wire_schema() -> None:
-    questions = _build_jev_partition_questions("run pytest on tests/")
-    validated = validate_wire_questions(questions)
-    assert len(validated) == 3
-
-    by_id = {q["id"]: q for q in validated}
-    for q in validated:
-        assert isinstance(q.get("instructions"), str) and q["instructions"].strip()
-
-    rung_q = by_id["rung_choice"]
-    assert rung_q["type"] == "choice"
-    assert isinstance(rung_q["criteria"], dict)
-    for rung in ALL_RUNGS:
-        assert rung in rung_q["criteria"]
-
-    det_q = by_id["determinism_score"]
-    assert det_q["type"] == "score"
-    assert isinstance(det_q["criteria"], list)
-    assert len(det_q["criteria"]) >= 5
-    prefixes = {entry.split(":", 1)[0].strip() for entry in det_q["criteria"]}
-    assert {"0", "1", "2", "3", "4"}.issubset(prefixes)
-
-    veto_q = by_id["safety_veto"]
-    assert veto_q["type"] == "noul"
 
 
-def test_extract_jev_fields_unwraps_nested_answers_and_keeps_flat_compat() -> None:
-    # Nested live ask_pack shape with choice + ordinal score + float veto
-    nested = {
-        "answers": {
-            "rung_choice": {"choice": RUNG_1_JEV_CALIBRATED_GATE},
-            "determinism_score": {"score": 3, "probabilities": {"0": 0.0, "1": 0.0, "2": 0.2, "3": 0.6, "4": 0.2}},
-            "safety_veto": {"noul": 0.82},
-        }
-    }
-    rung, conf, veto, uncertain = _extract_jev_fields(nested)
-    assert rung == RUNG_1_JEV_CALIBRATED_GATE
-    assert conf == pytest.approx(0.75)
-    assert veto is True
-    assert uncertain is False
-
-    # Nested probabilities-only fallback for rung_choice and determinism_score + cannot-tell veto
-    prob_only = {
-        "answers": {
-            "rung_choice": {
-                "probabilities": {
-                    RUNG_0_BLOOD_DETERMINISTIC: 0.1,
-                    RUNG_2_EMBEDDED_DEEPSEEK_S2: 0.85,
-                }
-            },
-            "determinism_score": {
-                "probabilities": {"0": 0.0, "1": 0.0, "2": 0.5, "3": 0.5, "4": 0.0}
-            },
-            "safety_veto": {"noul": "cannot-tell"},
-        }
-    }
-    rung2, conf2, veto2, uncertain2 = _extract_jev_fields(prob_only)
-    assert rung2 == RUNG_2_EMBEDDED_DEEPSEEK_S2
-    assert conf2 == pytest.approx(2.5 / 4.0)
-    assert veto2 is False
-    assert uncertain2 is True
-
-    # Flat scalar backward compatibility
-    flat = {
-        "rung_choice": RUNG_0_BLOOD_DETERMINISTIC,
-        "determinism_score": 0.9,
-        "safety_veto": False,
-    }
-    rung3, conf3, veto3, uncertain3 = _extract_jev_fields(flat)
-    assert rung3 == RUNG_0_BLOOD_DETERMINISTIC
-    assert conf3 == pytest.approx(0.9)
-    assert veto3 is False
-    assert uncertain3 is False
 
 
-def test_extract_jev_fields_ordinal_score_without_probabilities_and_legacy_float() -> None:
-    ordinal_only = {
-        "answers": {
-            "rung_choice": {"choice": RUNG_2_EMBEDDED_DEEPSEEK_S2},
-            "determinism_score": {"score": 1},
-            "safety_veto": {"noul": 0.1},
-        }
-    }
-    rung, conf, veto, uncertain = _extract_jev_fields(ordinal_only)
-    assert rung == RUNG_2_EMBEDDED_DEEPSEEK_S2
-    assert conf == pytest.approx(0.25)
-    assert veto is False
-    assert uncertain is False
-
-    legacy_flat = {
-        "rung_choice": RUNG_0_BLOOD_DETERMINISTIC,
-        "determinism_score": 0.93,
-        "safety_veto": False,
-    }
-    rung_leg, conf_leg, veto_leg, uncertain_leg = _extract_jev_fields(legacy_flat)
-    assert rung_leg == RUNG_0_BLOOD_DETERMINISTIC
-    assert conf_leg == pytest.approx(0.93)
-    assert veto_leg is False
-    assert uncertain_leg is False
 
 
-def test_extract_io_vectors_v2_and_fail_closed_equivalence() -> None:
-    v2_row = {
-        "command_skeleton": "pytest tests/unit",
-        "argv_template": ["pytest", "tests/unit"],
-        "tool_name": "run_command",
-        "signature": "run_command:pytest tests/unit",
-        "cwd_rel": ".",
-        "status": "ok",
-        "exit_code": 0,
-        "stdout_sha256": "deadbeef",
-        "metadata": {"trace_kind": "shell", "stdout_sha256": "deadbeef", "exit_code": 0},
-    }
-    vectors = _extract_io_vectors(v2_row, [v2_row])
-    assert len(vectors) == 1
-    vec = vectors[0]
-    assert vec["source"] == "observed_trace_v2"
-    assert vec["input"]["command_skeleton"] == "pytest tests/unit"
-    assert vec["input"]["tool_name"] == "run_command"
-    for forbidden_key in ("fingerprint", "stdout_sha256", "stderr_sha256", "exit_code", "status", "duration_ms", "outcome"):
-        assert forbidden_key not in vec["input"]
-        assert forbidden_key not in vec["input"].get("metadata", {})
-    assert vec["output"]["status"] == "ok"
-    assert vec["output"]["exit_code"] == 0
-    assert vec["output"]["stdout_sha256"] == "deadbeef"
-    assert "candidate_output" not in vec
-
-    # PreToolUse and outcome-free records must be rejected.
-    pre_row = {
-        "event_type": "PreToolUse",
-        "tool_name": "run_command",
-        "command_skeleton": "pytest tests/unit",
-        "status": "ok",
-        "exit_code": 0,
-    }
-    outcome_free = {
-        "tool_name": "run_command",
-        "command_skeleton": "pytest tests/unit",
-        "status": "pending",
-        "exit_code": None,
-    }
-    assert _extract_io_vectors(pre_row, [pre_row]) == []
-    assert _extract_io_vectors(outcome_free, [outcome_free]) == []
-
-    ver = verify_portal_equivalence(recorded_io_vectors=vectors)
-    assert ver.auto_promoted is False
-    assert ver.promotion_status == "candidate_unverified"
 
 
 # ---------------------------------------------------------------------------
@@ -711,68 +560,8 @@ def test_gepa_rejected_hash_vs_archive_duplicate_and_concurrent_content_dedup(
     assert nodes[0].candidate_id == "prop-writer-a"
 
 
-def test_taste_sauce_status_only_rejected_and_nested_metadata_blocked() -> None:
-    status_only = {
-        "tool_name": "run_command",
-        "command_skeleton": "pytest tests/a",
-        "status": "ok",
-        "exit_code": 0,
-        "duration_ms": 12.0,
-    }
-    assert _extract_io_vectors(status_only, [status_only]) == []
-
-    with_stdout_sha = {
-        "tool_name": "run_command",
-        "command_skeleton": "pytest tests/a",
-        "status": "ok",
-        "exit_code": 0,
-        "stdout_sha256": "abc123def456",
-        "metadata": {
-            "trace_kind": "shell",
-            "input_keys": ["path"],
-            "workspace_present": True,
-            "result": {"status": "ok", "stdout_sha256": "abc123def456"},
-            "arbitrary_nested": {"secret": "leak"},
-        },
-    }
-    vecs = _extract_io_vectors(with_stdout_sha, [with_stdout_sha])
-    assert len(vecs) == 1
-    vec = vecs[0]
-    assert vec["output"]["stdout_sha256"] == "abc123def456"
-    meta = vec["input"]["metadata"]
-    assert meta == {"trace_kind": "shell", "input_keys": ["path"], "workspace_present": True}
-    assert "result" not in meta
-    assert "arbitrary_nested" not in meta
 
 
-def test_taste_sauce_sparse_ordinal_and_incomplete_hosted_answers_fail_closed() -> None:
-    sparse = {
-        "answers": {
-            "rung_choice": {"choice": RUNG_0_BLOOD_DETERMINISTIC},
-            "determinism_score": {"probabilities": {"1": 1.0}},
-            "safety_veto": {"noul": 0.05},
-        }
-    }
-    _, conf_sparse, veto_sparse, uncertain_sparse = _extract_jev_fields(sparse)
-    assert conf_sparse == pytest.approx(0.25)
-    assert veto_sparse is False
-    assert uncertain_sparse is False
-
-    incomplete = {"answers": {"determinism_score": {"score": 4}}}
-    rung_inc, conf_inc, veto_inc, uncertain_inc = _extract_jev_fields(incomplete)
-    assert rung_inc is None
-    assert conf_inc == pytest.approx(1.0)
-    assert veto_inc is False
-    assert uncertain_inc is True
-
-    from fractalpus.smartscripts.taste_sauce_crystallizer import partition_step_to_rung
-
-    assignment = partition_step_to_rung(
-        {"tool_name": "run_command", "command_skeleton": "echo hi"},
-        ask_pack_fn=lambda *a, **kw: incomplete,
-    )
-    assert assignment.gate_decision == "escalate"
-    assert assignment.rung != RUNG_0_BLOOD_DETERMINISTIC
 
 
 def test_antibody_compiler_candidate_treg_prose_globs_nested_id_and_malformed_counter(
@@ -1099,119 +888,10 @@ def test_p1_3_synthetic_dry_run_does_not_suppress_real_evaluator(
     assert provs == {"synthetic", "real"}
 
 
-def test_p1_4_fingerprint_only_traces_cannot_establish_equivalence() -> None:
-    fp_only = {
-        "tool_name": "run_command",
-        "command_skeleton": "pytest tests/unit",
-        "argv_template": ["pytest", "tests/unit"],
-        "status": "ok",
-        "exit_code": 0,
-        "fingerprint": "fp-only-no-stdout-sha",
-    }
-    vectors = _extract_io_vectors(fp_only, [fp_only])
-    assert vectors == []
-
-    ver = verify_portal_equivalence(recorded_io_vectors=vectors)
-    assert ver.total_vectors == 0
-    assert ver.auto_promoted is False
-    assert ver.promotion_status == "candidate_unverified"
 
 
-def test_p1_5_crystallize_traces_preserves_stdout_sha256_and_rejects_divergence() -> None:
-    from fractalpus.smartscripts.taste_sauce_crystallizer import crystallize_traces
-
-    events = [
-        {
-            "trace_id": "t-div-1",
-            "tool_name": "run_command",
-            "command_skeleton": "python -m tool check",
-            "status": "ok",
-            "exit_code": 0,
-            "stdout_sha256": "aaa111",
-            "result": {"summary": "alpha"},
-            "cost_usd": 1.0,
-            "tokens_total": 5000,
-        },
-        {
-            "trace_id": "t-div-2",
-            "tool_name": "run_command",
-            "command_skeleton": "python -m tool check",
-            "status": "ok",
-            "exit_code": 0,
-            "stdout_sha256": "bbb222",
-            "result": {"summary": "beta"},
-            "cost_usd": 1.0,
-            "tokens_total": 5000,
-        },
-    ]
-
-    report = crystallize_traces(
-        traces_path=None,
-        records=events,
-        min_occurrences=2,
-        offline=True,
-        promote=True,
-        candidate_fn=lambda inp: {"status": "ok", "exit_code": 0, "stdout_sha256": "aaa111", "result": {"summary": "alpha"}},
-    )
-    assert report.auto_promoted_count == 0
-    if report.portals:
-        for portal in report.portals:
-            assert portal["verification"]["auto_promoted"] is False
 
 
-def test_p1_6_hosted_ordinal_score_normalization_and_out_of_range_rejection() -> None:
-    from fractalpus.smartscripts.taste_sauce_crystallizer import partition_step_to_rung
-
-    scalar_one = {
-        "answers": {
-            "rung_choice": {"choice": RUNG_0_BLOOD_DETERMINISTIC},
-            "determinism_score": 1,
-            "safety_veto": {"noul": 0.05},
-        }
-    }
-    _, conf_scalar, veto_scalar, unc_scalar = _extract_jev_fields(scalar_one)
-    assert conf_scalar == pytest.approx(0.25)
-    assert veto_scalar is False
-    assert unc_scalar is False
-    assign_scalar = partition_step_to_rung(
-        {"tool_name": "run_command", "command_skeleton": "echo 1"},
-        ask_pack_fn=lambda *a, **kw: {"answer": scalar_one},
-    )
-    assert assign_scalar.gate_decision == "hold"
-
-    dict_one = {
-        "answers": {
-            "rung_choice": {"choice": RUNG_0_BLOOD_DETERMINISTIC},
-            "determinism_score": {"score": 1},
-            "safety_veto": {"noul": 0.05},
-        }
-    }
-    _, conf_dict, veto_dict, unc_dict = _extract_jev_fields(dict_one)
-    assert conf_dict == pytest.approx(0.25)
-    assert veto_dict is False
-    assert unc_dict is False
-    assign_dict = partition_step_to_rung(
-        {"tool_name": "run_command", "command_skeleton": "echo 1"},
-        ask_pack_fn=lambda *a, **kw: {"answer": dict_one},
-    )
-    assert assign_dict.gate_decision == "hold"
-
-    invalid_five = {
-        "answers": {
-            "rung_choice": {"choice": RUNG_0_BLOOD_DETERMINISTIC},
-            "determinism_score": {"score": 5},
-            "safety_veto": {"noul": 0.05},
-        }
-    }
-    _, conf_inv, _, unc_inv = _extract_jev_fields(invalid_five)
-    assert conf_inv is None
-    assert unc_inv is True
-    assign_inv = partition_step_to_rung(
-        {"tool_name": "run_command", "command_skeleton": "echo 5"},
-        ask_pack_fn=lambda *a, **kw: {"answer": invalid_five},
-    )
-    assert assign_inv.gate_decision == "escalate"
-    assert assign_inv.gate_decision != "act"
 
 
 def test_p1_7_explicit_ast_import_prohibition_catches_from_import_and_cli_exit_1(
@@ -1329,38 +1009,6 @@ def test_p2_10_filename_tuple_drift_ast_matching(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_r3_p1_1_failed_execution_cannot_establish_equivalence() -> None:
-    from fractalpus.smartscripts.taste_sauce_crystallizer import crystallize_traces
-
-    failed_step = {
-        "trace_id": "t-retry-1",
-        "tool_name": "run_command",
-        "command_skeleton": "python -m tool deploy",
-        "status": "error",
-        "exit_code": 1,
-    }
-    retry_step_no_digest = {
-        "trace_id": "t-retry-1",
-        "tool_name": "run_command",
-        "command_skeleton": "python -m tool deploy",
-        "status": "ok",
-        "exit_code": 0,
-    }
-    assert _extract_io_vectors(failed_step, [failed_step, retry_step_no_digest]) == []
-    assert _extract_io_vectors(retry_step_no_digest, [failed_step, retry_step_no_digest]) == []
-
-    report = crystallize_traces(
-        traces_path=None,
-        records=[failed_step, retry_step_no_digest],
-        min_occurrences=1,
-        offline=True,
-        promote=True,
-        candidate_fn=lambda inp: {"status": "ok", "exit_code": 0},
-    )
-    assert report.auto_promoted_count == 0
-    for portal in report.portals:
-        assert portal["verification"]["auto_promoted"] is False
-        assert portal["verification"]["total_vectors"] == 0
 
 
 def test_r3_p1_2_transient_judge_timeout_allows_retry_and_skips_after_promote(
@@ -1594,49 +1242,8 @@ def test_r3_p1_4_immutable_rail_block_persists_to_negative_ledger_not_archive_du
     assert all(e.get("patch_sha256") != dup_prop.patch_sha256 for e in neg_after)
 
 
-def test_r3_p1_5_unwrapped_hosted_answers_normalizes_ordinal_score() -> None:
-    from fractalpus.smartscripts.taste_sauce_crystallizer import partition_step_to_rung
-
-    unwrapped_hosted = {
-        "answers": {
-            "rung_choice": RUNG_0_BLOOD_DETERMINISTIC,
-            "determinism_score": 1,
-            "safety_veto": {"noul": 0.05},
-        }
-    }
-    assignment = partition_step_to_rung(
-        {"tool_name": "run_command", "command_skeleton": "echo unwrapped"},
-        ask_pack_fn=lambda *a, **kw: unwrapped_hosted,
-    )
-    assert assignment.confidence == pytest.approx(0.25)
-    assert assignment.gate_decision == "hold"
-    assert assignment.gate_decision != "act"
 
 
-@pytest.mark.parametrize(
-    "bad_veto",
-    [
-        -1,
-        {"value": -1},
-        float("nan"),
-    ],
-)
-def test_r3_p1_6_invalid_safety_veto_fails_closed_to_escalate(bad_veto: Any) -> None:
-    from fractalpus.smartscripts.taste_sauce_crystallizer import partition_step_to_rung
-
-    payload = {
-        "answers": {
-            "rung_choice": {"choice": RUNG_0_BLOOD_DETERMINISTIC},
-            "determinism_score": {"score": 4},
-            "safety_veto": bad_veto,
-        }
-    }
-    assignment = partition_step_to_rung(
-        {"tool_name": "run_command", "command_skeleton": "echo veto"},
-        ask_pack_fn=lambda *a, **kw: {"answer": payload},
-    )
-    assert assignment.gate_decision == "escalate"
-    assert assignment.gate_decision != "act"
 
 
 def test_r3_p1_7_canonical_symptom_pattern_compiles_to_ast_rule(tmp_path: Path) -> None:
@@ -1915,155 +1522,12 @@ def test_r4_p1_4_comma_separated_remediation_vs_prohibition_clauses(
 # ---------------------------------------------------------------------------
 
 
-def test_r5_p1_1_taste_sauce_cannot_tell_status_never_maps_to_act() -> None:
-    from fractalpus.smartscripts.taste_sauce_crystallizer import partition_step_to_rung
-
-    # Top-level decision status == "cannot-tell" even with optimistic payload.
-    optimistic_answer = {
-        "answers": {
-            "rung_choice": {"choice": RUNG_0_BLOOD_DETERMINISTIC},
-            "determinism_score": {"score": 4},
-            "safety_veto": {"noul": 0.05},
-        }
-    }
-    assignment = partition_step_to_rung(
-        {"tool_name": "run_command", "command_skeleton": "echo safe"},
-        ask_pack_fn=lambda *a, **kw: {
-            "status": "cannot-tell",
-            "answer": optimistic_answer,
-        },
-    )
-    assert assignment.gate_decision == "escalate"
-    assert assignment.gate_decision != "act"
-    assert assignment.rung != RUNG_0_BLOOD_DETERMINISTIC
-
-    # Nested cannot-tell status on determinism_score or safety_veto.
-    nested_det_uncertain = {
-        "answers": {
-            "rung_choice": {"choice": RUNG_0_BLOOD_DETERMINISTIC},
-            "determinism_score": {"status": "cannot-tell", "score": 4},
-            "safety_veto": {"noul": 0.05},
-        }
-    }
-    _, _, _, unc_det = _extract_jev_fields(nested_det_uncertain)
-    assert unc_det is True
-
-    nested_veto_uncertain = {
-        "answers": {
-            "rung_choice": {"choice": RUNG_0_BLOOD_DETERMINISTIC},
-            "determinism_score": {"score": 4},
-            "safety_veto": {"status": "cannot-tell", "noul": 0.05},
-        }
-    }
-    _, _, _, unc_veto = _extract_jev_fields(nested_veto_uncertain)
-    assert unc_veto is True
 
 
-@pytest.mark.parametrize(
-    "bad_probs",
-    [
-        {"0": 0.0, "1": 0.0, "2": 0.0, "3": 0.0, "4": 0.0},
-        {"3": 0.5, "5": 0.5},
-        {"4": 1.2, "0": -0.2},
-        {"-1": 0.5, "4": 0.5},
-    ],
-)
-def test_r5_p1_2_taste_sauce_rejects_zero_mass_and_out_of_rubric_ordinal_probs(
-    bad_probs: dict[str, float],
-) -> None:
-    from fractalpus.smartscripts.taste_sauce_crystallizer import partition_step_to_rung
-
-    payload = {
-        "answers": {
-            "rung_choice": {"choice": RUNG_0_BLOOD_DETERMINISTIC},
-            "determinism_score": {"probabilities": bad_probs},
-            "safety_veto": {"noul": 0.05},
-        }
-    }
-    _, conf, _, uncertain = _extract_jev_fields(payload)
-    assert conf is None
-    assert uncertain is True
-
-    assignment = partition_step_to_rung(
-        {"tool_name": "run_command", "command_skeleton": "echo probs"},
-        ask_pack_fn=lambda *a, **kw: {"answer": payload},
-    )
-    assert assignment.gate_decision == "escalate"
-    assert assignment.gate_decision != "act"
-    assert assignment.rung != RUNG_0_BLOOD_DETERMINISTIC
 
 
-@pytest.mark.parametrize("status", ["running", "skipped", "in_progress", "pending", "unknown"])
-def test_r5_p1_3_taste_sauce_running_and_skipped_steps_not_success_evidence(
-    status: str,
-) -> None:
-    from fractalpus.smartscripts.taste_sauce_crystallizer import _is_row_succeeded
-
-    step = {
-        "tool_name": "run_command",
-        "command_skeleton": "pytest tests/unit",
-        "status": status,
-        "stdout_sha256": "deadbeef1234",
-    }
-    assert _is_row_succeeded(step) is False
-    assert _extract_io_vectors(step, [step]) == []
 
 
-def test_r5_p1_4_taste_sauce_blocks_portal_promotion_from_partial_multistep_evidence() -> None:
-    from fractalpus.smartscripts.taste_sauce_crystallizer import crystallize_traces
-
-    # Direct equivalence API blocks promotion when step chain is incomplete.
-    partial_vecs = [
-        {
-            "input": {"tool_name": "run_command", "command_skeleton": "step0"},
-            "output": {"status": "ok", "exit_code": 0, "stdout_sha256": "aaa111"},
-            "candidate_output": {"status": "ok", "exit_code": 0, "stdout_sha256": "aaa111"},
-            "step_index": 0,
-        }
-        for _ in range(10)
-    ]
-    ver = verify_portal_equivalence(
-        recorded_io_vectors=partial_vecs,
-        expected_step_count=2,
-        e_value_threshold=20.0,
-    )
-    assert ver.auto_promoted is False
-    assert ver.promotion_status == "candidate_unverified"
-    assert ver.reason == "incomplete_multi_step_evidence"
-
-    # End-to-end crystallize_traces blocks promotion when step 1 is skipped/running.
-    traj = {
-        "trajectory_id": "traj-partial-1",
-        "succeeded": True,
-        "expensive": True,
-        "steps": [
-            {
-                "tool_name": "run_command",
-                "command_skeleton": "echo step0",
-                "status": "ok",
-                "exit_code": 0,
-                "stdout_sha256": "aaa111",
-            },
-            {
-                "tool_name": "run_command",
-                "command_skeleton": "echo step1",
-                "status": "skipped",
-            },
-        ],
-    }
-    report = crystallize_traces(
-        traces_path=None,
-        records=[traj, dict(traj, trajectory_id="traj-partial-2")],
-        min_occurrences=2,
-        offline=True,
-        promote=True,
-        e_value_threshold=20.0,
-        candidate_fn=lambda inp: {"status": "ok", "exit_code": 0, "stdout_sha256": "aaa111"},
-    )
-    assert report.auto_promoted_count == 0
-    assert report.portals
-    assert report.portals[0]["verification"]["auto_promoted"] is False
-    assert report.portals[0]["verification"]["reason"] == "incomplete_multi_step_evidence"
 
 
 def test_r5_p1_5_daemon_dry_run_records_do_not_suppress_subsequent_live_run(
@@ -2327,82 +1791,8 @@ def test_r5_p1_7_antibody_compiler_requires_receipt_verified_for_v2_scars(
 # ---------------------------------------------------------------------------
 
 
-def test_r5_astra_1_complementary_incomplete_trajectories_cannot_auto_promote() -> None:
-    from fractalpus.smartscripts.taste_sauce_crystallizer import crystallize_traces
-
-    records = []
-    for i in range(30):
-        # Alternating omissions: even runs omit step 1 output, odd runs omit step 0 output.
-        if i % 2 == 0:
-            s0 = {"tool_name": "run_command", "command_skeleton": "echo s0", "status": "ok", "exit_code": 0, "stdout_sha256": "s0sha"}
-            s1 = {"tool_name": "run_command", "command_skeleton": "echo s1", "status": "ok", "exit_code": 0}
-        else:
-            s0 = {"tool_name": "run_command", "command_skeleton": "echo s0", "status": "ok", "exit_code": 0}
-            s1 = {"tool_name": "run_command", "command_skeleton": "echo s1", "status": "ok", "exit_code": 0, "stdout_sha256": "s1sha"}
-        records.append({
-            "trajectory_id": f"comp-{i}",
-            "succeeded": True,
-            "expensive": True,
-            "steps": [s0, s1],
-        })
-
-    report = crystallize_traces(
-        traces_path=None,
-        records=records,
-        min_occurrences=2,
-        offline=True,
-        promote=True,
-        e_value_threshold=20.0,
-        candidate_fn=lambda inp: {
-            "status": "ok",
-            "exit_code": 0,
-            "stdout_sha256": "s0sha" if inp.get("command_skeleton") == "echo s0" else "s1sha",
-        },
-    )
-    assert report.auto_promoted_count == 0
-    assert report.portals
-    assert report.portals[0]["verification"]["auto_promoted"] is False
-    assert report.portals[0]["verification"]["reason"] == "incomplete_multi_step_evidence"
 
 
-def test_r5_astra_2_complete_explicit_step_io_vectors_preserve_indices_and_promote() -> None:
-    from fractalpus.smartscripts.taste_sauce_crystallizer import crystallize_traces
-
-    records = [
-        {
-            "trajectory_id": f"full-{i}",
-            "succeeded": True,
-            "expensive": True,
-            "steps": [
-                {
-                    "tool_name": "run_command",
-                    "command_skeleton": "echo s0",
-                    "input": {"step": 0, "i": i},
-                    "output": {"ok": 0, "i": i},
-                    "candidate_output": {"ok": 0, "i": i},
-                },
-                {
-                    "tool_name": "run_command",
-                    "command_skeleton": "echo s1",
-                    "input": {"step": 1, "i": i},
-                    "output": {"ok": 1, "i": i},
-                    "candidate_output": {"ok": 1, "i": i},
-                },
-            ],
-        }
-        for i in range(25)
-    ]
-    report = crystallize_traces(
-        traces_path=None,
-        records=records,
-        min_occurrences=2,
-        offline=True,
-        promote=True,
-        e_value_threshold=20.0,
-    )
-    assert report.auto_promoted_count == 1
-    assert report.portals[0]["verification"]["auto_promoted"] is True
-    assert report.portals[0]["verification"]["total_vectors"] == 50
 
 
 def test_r5_astra_3_dry_run_reject_does_not_blacklist_subsequent_live_run(

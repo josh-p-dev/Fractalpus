@@ -81,11 +81,83 @@ from fractalpus.cul.pool_scheduler import (
     ClipboardLease,
     SurfaceSlotLease,
 )
-from fractalpus.stigmergic_bus_bridge import (
-    ChoreographyArtifact,
-    ChoreographyWakeEvent,
-    StigmergicBusBridge,
-)
+@dataclass(frozen=True)
+class ChoreographyArtifact:
+    """Verified JSON-serializable artifact shared across choreography lanes."""
+
+    artifact_id: str
+    run_id: str
+    topic: str
+    source_lane: str
+    source_surface: str
+    target_lanes: tuple[str, ...]
+    payload: dict[str, Any]
+    content_sha256: str
+    verified: bool
+    fencing_token: int
+    created_at: float
+    ttl_s: float | None = 300.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "artifact_id": self.artifact_id,
+            "run_id": self.run_id,
+            "topic": self.topic,
+            "source_lane": self.source_lane,
+            "source_surface": self.source_surface,
+            "target_lanes": list(self.target_lanes),
+            "payload": dict(self.payload),
+            "content_sha256": self.content_sha256,
+            "verified": bool(self.verified),
+            "fencing_token": int(self.fencing_token),
+            "created_at": float(self.created_at),
+            "ttl_s": float(self.ttl_s) if self.ttl_s is not None else None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ChoreographyArtifact:
+        raw_targets = data.get("target_lanes", ())
+        target_lanes = (
+            tuple(str(item) for item in raw_targets)
+            if isinstance(raw_targets, (list, tuple, set, frozenset))
+            else ()
+        )
+        raw_payload = data.get("payload", {})
+        payload = dict(raw_payload) if isinstance(raw_payload, Mapping) else {}
+        ttl_raw = data.get("ttl_s", 300.0)
+        ttl_s = float(ttl_raw) if ttl_raw is not None else None
+        return cls(
+            artifact_id=str(data["artifact_id"]),
+            run_id=str(data["run_id"]),
+            topic=str(data["topic"]),
+            source_lane=str(data["source_lane"]),
+            source_surface=str(data.get("source_surface", "browser_tab_group")),
+            target_lanes=target_lanes,
+            payload=payload,
+            content_sha256=str(data["content_sha256"]),
+            verified=bool(data.get("verified", True)),
+            fencing_token=int(data.get("fencing_token", 0)),
+            created_at=float(data["created_at"]),
+            ttl_s=ttl_s,
+        )
+
+
+@dataclass(frozen=True)
+class ChoreographyWakeEvent:
+    """Zero-polling wake notification delivered to a subscribed choreography lane."""
+
+    event_id: str
+    run_id: str
+    topic: str
+    artifact: ChoreographyArtifact | None
+    pheromone_kind: str
+    target_lane: str
+    reason: str
+    woke_at: float
+    llm_tokens_used: int = 0
+
+
+StigmergicBusBridge = Any
 from fractalpus.cul.tier_policy import (
     ActionTier,
     PolicyDecision,

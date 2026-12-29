@@ -1312,69 +1312,9 @@ def _run_skills_mesh_pre_tool_use(
     payload: dict[str, Any],
     event: Any | None = None,
 ) -> str:
-    """Fail-open fast-path PreToolUse dispatch into ``fractalpus.skills_mesh.autonomic_dispatcher``.
-
-    Fast-paths out (<1ms, zero ``fractalpus.*`` import) when ``.ops/skills_mesh_index.json``
-    is absent or contains no ``PreToolUse`` token. Never hits live network Jev APIs.
-    """
-    try:
-        found = _extract_skills_mesh_index(payload, event=event)
-        if found is None:
-            return ""
-        ws_root, index_path = found
-        try:
-            raw_index = index_path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            return ""
-        if "pretooluse" not in raw_index.casefold():
-            return ""
-        tool_input = getattr(event, "tool_input", None) if event is not None else None
-        if not isinstance(tool_input, dict):
-            tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
-        tool_name = str(
-            (getattr(event, "tool_name", "") if event is not None else "")
-            or payload.get("tool_name")
-            or payload.get("toolName")
-            or ""
-        )
-        command = str(
-            tool_input.get("CommandLine")
-            or tool_input.get("command")
-            or tool_input.get("cmd")
-            or payload.get("command")
-            or ""
-        )
-        target_path = str(
-            tool_input.get("Path")
-            or tool_input.get("TargetFile")
-            or tool_input.get("path")
-            or tool_input.get("file_path")
-            or ""
-        )
-        # Fail-open optional extension: check find_spec first so isolated stdlib-only
-        # invocations (python -I -S -B) return cleanly without raising ModuleNotFoundError
-        # or introducing any static fractalpus.* AST import.
-        if importlib.util.find_spec("fractalpus.skills_mesh.autonomic_dispatcher") is None:
-            return ""
-        autonomic_dispatcher = importlib.import_module("fractalpus.skills_mesh.autonomic_dispatcher")
-
-        receipt = autonomic_dispatcher.dispatch_event(
-            "PreToolUse",
-            {
-                "event_type": "PreToolUse",
-                "tool_name": tool_name,
-                "command": command,
-                "path": target_path,
-                "workspace_root": str(ws_root),
-            },
-            repo_root=ws_root,
-            index_path=index_path,
-            enable_jev=False,
-        )
-        return _format_skills_mesh_receipt("PreToolUse", receipt)
-    except Exception as exc:
-        _log_stderr("skills_mesh_dispatcher degraded", f"{type(exc).__name__}: {exc}")
-        return ""
+    """Removed skills_mesh dispatch (returns empty string)."""
+    del payload, event
+    return ""
 
 
 def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True) -> dict[str, Any]:

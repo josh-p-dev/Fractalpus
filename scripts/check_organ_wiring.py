@@ -241,7 +241,6 @@ _CLI_PASSIVE_ENTRYPOINTS = frozenset(
 _AUTONOMIC_ORGAN_PREFIXES: tuple[str, ...] = (
     "fractalpus/metacognition/",
     "fractalpus/reopen_radar/",
-    "fractalpus/context_membrane/",
     "fractalpus/evals/",
     "fractalpus/eval/",
     "fractalpus/faculty_formation/",
@@ -249,7 +248,6 @@ _AUTONOMIC_ORGAN_PREFIXES: tuple[str, ...] = (
     "fractalpus/routing/",
     "fractalpus/rsi/",
     "fractalpus/planner_council/",
-    "fractalpus/smartscripts_hunter/",
 )
 _KNOWN_LIVE_ENTRYPOINTS = (
     _RUNTIME_AUTONOMIC_ENTRYPOINTS

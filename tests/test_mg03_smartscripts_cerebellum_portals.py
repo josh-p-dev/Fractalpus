@@ -16,25 +16,9 @@ from typing import Any
 
 import pytest
 
-from fractalpus import cli as fractalpus_cli
-from fractalpus.commands import compose_cmd
 from fractalpus.effective_work import evaluate_decision_effect_gates
 from fractalpus.smartscripts import __main__ as smartscripts_cli
 from fractalpus.smartscripts import adhoc_interceptor as interceptor
-from fractalpus.smartscripts.auto_composer import (
-    PortalCompositionV1,
-    discover_portal_catalog,
-    render_smartscript_v2_dag,
-    validate_portal_plan,
-)
-from fractalpus.smartscripts.auto_composer_packs import (
-    CURATED_PORTAL_PACK_IDS,
-    get_curated_pack_registry,
-    get_curated_portal_pack,
-    list_curated_portal_packs,
-    match_curated_portal_for_command,
-    validate_curated_portal_packs,
-)
 from fractalpus.smartscripts.cerebellum_cells import compiler as cb_compiler
 from fractalpus.smartscripts.cerebellum_cells import trajectory as cb_trajectory
 from fractalpus.smartscripts.cerebellum_cells.compiler import (
@@ -537,15 +521,6 @@ def test_live_smartscripts_and_root_cli_entrypoints(tmp_path: Path) -> None:
     assert rc_list == 0
     assert json.loads(buf_list.getvalue())["ok"] is True
 
-    buf_cat = io.StringIO()
-    with redirect_stdout(buf_cat):
-        rc_cat = fractalpus_cli.main(["compose", "catalog", "--repo-root", str(REPO_ROOT), "--json"])
-    assert rc_cat == 0
-    cat_payload = json.loads(buf_cat.getvalue())
-    node_ids = {n["id"] for n in cat_payload["nodes"]}
-    assert any(nid.startswith("blood:") for nid in node_ids)
-    assert "portal:jev_s1" in node_ids
-
 
 # ---------------------------------------------------------------------------
 # Pillar 1B: cerebellum_cells.trajectory
@@ -928,134 +903,10 @@ def test_trajectory_cerebellum_star_import_and_inferred_replay_inputs() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_curated_portal_pack_registry_and_cache_isolation() -> None:
-    expected_ids = (
-        "pre-pr-full-gate",
-        "perturbation-jev-audit",
-        "strangler-cell-verify",
-        "release-activation-parity",
-    )
-    assert CURATED_PORTAL_PACK_IDS == expected_ids
-
-    packs = list_curated_portal_packs()
-    assert [p["composition"]["composition_id"] for p in packs] == list(expected_ids)
-
-    assert get_curated_portal_pack("does-not-exist-pack") is None
-
-    # Verify deep-copy isolation across calls.
-    first = get_curated_portal_pack("pre-pr-full-gate")
-    assert first is not None
-    first["composition"]["goal"] = "MUTATED_BY_TEST"
-    second = get_curated_portal_pack("pre-pr-full-gate")
-    assert second is not None
-    assert second["composition"]["goal"] != "MUTATED_BY_TEST"
-
-    registry = get_curated_pack_registry()
-    assert registry["pack_ids"] == expected_ids
-    assert callable(registry["list_packs"])
-    assert callable(registry["get_pack"])
-    assert callable(registry["validate_packs"])
-    assert callable(registry["match_command"])
-
-    validation = validate_curated_portal_packs(REPO_ROOT)
-    assert validation["valid"] is True
-    assert validation["validated_count"] == 4
-    assert validation["errors"] == []
 
 
-@pytest.mark.parametrize(
-    "pack_id",
-    [
-        "pre-pr-full-gate",
-        "perturbation-jev-audit",
-        "strangler-cell-verify",
-        "release-activation-parity",
-    ],
-)
-def test_each_curated_portal_pack_satisfies_v2_and_three_gear_invariants(pack_id: str) -> None:
-    pack = get_curated_portal_pack(pack_id)
-    assert pack is not None
-
-    # Exact content_sha256 integrity over canonical_json_dumps(body_without_sha).
-    body_without_sha = {k: v for k, v in pack.items() if k != "content_sha256"}
-    expected_sha = hashlib.sha256(canonical_json_dumps(body_without_sha).encode("utf-8")).hexdigest()
-    assert pack["content_sha256"] == expected_sha
-
-    # Zero needs_synthesis: true anywhere.
-    assert _find_needs_synthesis_true(pack) == []
-
-    # Gear-0 validation and smartscript.v2 DAG rendering.
-    catalog = discover_portal_catalog(REPO_ROOT)
-    comp = PortalCompositionV1.from_dict(pack["composition"])
-    report = validate_portal_plan(comp, catalog=catalog, raise_on_error=False)
-    assert report.valid is True
-    assert report.errors == ()
-
-    rendered_dag = render_smartscript_v2_dag(comp, catalog=catalog)
-    assert rendered_dag["schema_version"] == "smartscript.v2"
-
-    # Required 3-Gear nodes: blood:* S0 + portal:jev_s1 + portal:embedded_s2 + portal:branch.
-    tri_state = {"act", "escalate", "hold"}
-    assert any(n.kind == "call" and n.target_id.startswith("blood:") for n in comp.nodes)
-    assert any(
-        n.kind == "jev_s1"
-        and n.target_id == "portal:jev_s1"
-        and n.spec.get("wire_type") == "choice"
-        and tri_state.issubset(set(n.spec.get("outcomes", ())))
-        for n in comp.nodes
-    )
-    assert any(
-        n.kind == "embedded_s2"
-        and n.target_id == "portal:embedded_s2"
-        and n.spec.get("model") == "deepseek/deepseek-v4.1-flash-1214"
-        for n in comp.nodes
-    )
-    assert any(
-        n.kind == "branch"
-        and n.target_id == "portal:branch"
-        and tri_state.issubset(set((n.spec.get("routes") or {})))
-        for n in comp.nodes
-    )
 
 
-def test_compose_cmd_and_cli_verify_all_curated_packs() -> None:
-    import argparse
-
-    for pack_id in CURATED_PORTAL_PACK_IDS:
-        pack_path = (
-            REPO_ROOT
-            / "fractalpus"
-            / "smartscripts"
-            / "auto_composer_packs"
-            / f"{pack_id}.portal.json"
-        )
-        assert pack_path.is_file()
-
-        # Direct compose_cmd invocation.
-        parser = argparse.ArgumentParser()
-        sub = parser.add_subparsers(dest="cmd", required=True)
-        compose_cmd.register_parser(sub)
-        args = parser.parse_args(
-            ["compose", "verify", "--input", str(pack_path), "--repo-root", str(REPO_ROOT), "--json"]
-        )
-        buf_direct = io.StringIO()
-        with redirect_stdout(buf_direct):
-            rc_direct = compose_cmd.cmd_compose(args)
-        assert rc_direct == 0
-        payload_direct = json.loads(buf_direct.getvalue())
-        assert payload_direct["valid"] is True
-        assert payload_direct["errors"] == []
-
-        # Live fractalpus.cli.main invocation.
-        buf_cli = io.StringIO()
-        with redirect_stdout(buf_cli):
-            rc_cli = fractalpus_cli.main(
-                ["compose", "verify", "--input", str(pack_path), "--repo-root", str(REPO_ROOT), "--json"]
-            )
-        assert rc_cli == 0
-        payload_cli = json.loads(buf_cli.getvalue())
-        assert payload_cli["valid"] is True
-        assert payload_cli["errors"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -1097,33 +948,8 @@ def test_evaluate_shell_command_redirects_core_smartscripts_with_inputs(tmp_path
     assert re.search(r"--input\s+repo_root=\.(?=\s|$)", repo_root_dec.replacement_command) is None
 
 
-def test_match_curated_portal_for_command_positives_and_negatives() -> None:
-    assert match_curated_portal_for_command("ruff check . && pytest -q")["pack_id"] == "pre-pr-full-gate"  # type: ignore[index]
-    assert match_curated_portal_for_command("python perturbation_test.py --jev") ["pack_id"] == "perturbation-jev-audit"  # type: ignore[index]
-    assert match_curated_portal_for_command("python check_organ_wiring.py --cell foo && pytest")["pack_id"] == "strangler-cell-verify"  # type: ignore[index]
-    assert match_curated_portal_for_command("pip install dist/pkg.whl && git tag v1.2.3")["pack_id"] == "release-activation-parity"  # type: ignore[index]
-
-    assert match_curated_portal_for_command("") is None
-    assert match_curated_portal_for_command(None) is None  # type: ignore[arg-type]
-    assert match_curated_portal_for_command("fractalpus status --json") is None
-    assert match_curated_portal_for_command("pytest -q") is None
 
 
-def test_evaluate_shell_command_redirects_curated_portal_pack(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    dec = interceptor.evaluate_shell_command("ruff check . && pytest -q", ws_root=tmp_path)
-    assert dec.action == "advisory"
-    assert dec.matched is True
-    assert dec.target_id == "pre-pr-full-gate"
-    assert dec.bypass_reason is None
-    assert dec.replacement_command is not None
-    assert "pre-pr-full-gate.portal.json" in dec.replacement_command
-
-    monkeypatch.setattr(interceptor, "get_curated_portal_pack", lambda _id: None)
-    unavail_dec = interceptor.evaluate_shell_command("ruff check . && pytest -q", ws_root=tmp_path)
-    assert unavail_dec.action == "allow"
-    assert unavail_dec.bypass_reason == "curated_portal_unavailable: pre-pr-full-gate"
 
 
 def test_evaluate_shell_command_fail_open_and_self_heal_ticket(tmp_path: Path) -> None:
@@ -1176,66 +1002,6 @@ def test_evaluate_shell_command_fail_open_and_self_heal_ticket(tmp_path: Path) -
     assert "REDACTED" in ticket["reason"]
 
 
-def test_live_pre_tool_use_guard_and_dispatcher_curated_portal(tmp_path: Path) -> None:
-    ops_dir = tmp_path / ".ops"
-    ops_dir.mkdir(parents=True, exist_ok=True)
-
-    matching_payload = {
-        "toolCall": {
-            "name": "run_command",
-            "args": {"CommandLine": "ruff check . && pytest -q", "Cwd": str(tmp_path)},
-        },
-        "workspacePaths": [str(tmp_path)],
-    }
-    benign_payload = {
-        "toolCall": {
-            "name": "run_command",
-            "args": {"CommandLine": "git status", "Cwd": str(tmp_path)},
-        },
-        "workspacePaths": [str(tmp_path)],
-    }
-
-    # Direct standalone guard entrypoint (curated portal is advisory-only, never denies).
-    guard_adv = smartscript_adhoc_guard.evaluate_pre_tool_use(matching_payload)
-    assert str(guard_adv.get("decision", "")).lower() != "deny"
-    assert "pre-pr-full-gate" in json.dumps(guard_adv)
-
-    guard_allow = smartscript_adhoc_guard.evaluate_pre_tool_use(benign_payload)
-    assert str(guard_allow.get("decision", "")).lower() != "deny"
-    assert "pre-pr-full-gate" not in json.dumps(guard_allow)
-
-    # Guard cell handler (_handle_pre_tool_use) passes through advisory matches (returns None)
-    # while still invoking auto_composer_packs.catalog via live smartscript_adhoc_guard.
-    ctx_match = GuardContext(
-        payload=matching_payload,
-        ws_root=tmp_path,
-        topo={},
-        tool_name="run_command",
-        args={"CommandLine": "ruff check . && pytest -q", "Cwd": str(tmp_path)},
-        harness="antigravity",
-        level="L3",
-        velocity_tier="standard",
-        forbid_edit_levels=set(),
-        law_val="",
-        l2_mode="",
-        sniper_max_files=5,
-        is_cmd=True,
-        cmd_text="ruff check . && pytest -q",
-    )
-    assert smartscript_adhoc_guard._handle_pre_tool_use(ctx_match) is None
-
-    ctx_benign = copy.copy(ctx_match)
-    ctx_benign.cmd_text = "git status"
-    ctx_benign.args = {"CommandLine": "git status", "Cwd": str(tmp_path)}
-    assert smartscript_adhoc_guard._handle_pre_tool_use(ctx_benign) is None
-
-    # Full PreToolUse dispatcher entrypoint (RULE 3 live entrypoint).
-    disp_match = pre_tool_use_dispatcher.dispatch_pre_tool_use(matching_payload, allow_native=False)
-    assert str(disp_match.get("decision", "")).lower() != "deny"
-
-    disp_allow = pre_tool_use_dispatcher.dispatch_pre_tool_use(benign_payload, allow_native=False)
-    assert str(disp_allow.get("decision", "")).lower() != "deny"
-    assert "pre-pr-full-gate" not in json.dumps(disp_allow)
 
 
 def test_decision_effect_receipts_pass_effective_work_gates(tmp_path: Path) -> None:
@@ -1245,7 +1011,10 @@ def test_decision_effect_receipts_pass_effective_work_gates(tmp_path: Path) -> N
 
     # 1) Without consumer_receipt -> conservative dry_run / INVOKED, credit=0.0.
     unconfirmed_dec = interceptor.evaluate_shell_command(
-        "ruff check . && pytest -q", ws_root=tmp_path, mode="enforce", write_ledger=True
+        "python scripts/anti_theater_guard.py && python scripts/check_public_hygiene.py",
+        ws_root=tmp_path,
+        mode="enforce",
+        write_ledger=True,
     )
     assert unconfirmed_dec.decision_contract is not None and unconfirmed_dec.decision_effect is not None
     unconfirmed_gate = evaluate_decision_effect_gates(
@@ -1262,7 +1031,10 @@ def test_decision_effect_receipts_pass_effective_work_gates(tmp_path: Path) -> N
     assert "latency_ms" in unconfirmed_dec.decision_effect["measured_benefit"]
 
     adv_unconfirmed = interceptor.evaluate_shell_command(
-        "ruff check . && pytest -q", ws_root=tmp_path, mode="advisory", write_ledger=False
+        "python scripts/anti_theater_guard.py && python scripts/check_public_hygiene.py",
+        ws_root=tmp_path,
+        mode="advisory",
+        write_ledger=False,
     )
     assert adv_unconfirmed.decision_effect is not None
     assert adv_unconfirmed.decision_effect["provenance"] == "dry_run"
@@ -1340,7 +1112,6 @@ def test_decision_effect_receipts_pass_effective_work_gates(tmp_path: Path) -> N
     ]
     assert len(ledger_rows) >= 2
     target_kinds = {row["detail"]["target_kind"] for row in ledger_rows}
-    assert "curated_portal" in target_kinds
     assert "smartscript" in target_kinds
     for ledger_row in ledger_rows:
         row_gate = evaluate_decision_effect_gates(ledger_row)

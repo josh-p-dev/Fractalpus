@@ -35,7 +35,6 @@ NEW_AUTONOMIC_SUBSYSTEMS = (
     "reopen_radar",
     "blind_witness",
     "faculty_formation",
-    "smartscripts_hunter",
 )
 
 
@@ -91,7 +90,6 @@ def test_supervisor_registers_four_autonomic_subsystems_with_cadences() -> None:
     assert DEFAULT_SUBSYSTEM_CADENCES["reopen_radar"] == 300.0
     assert DEFAULT_SUBSYSTEM_CADENCES["blind_witness"] == 600.0
     assert DEFAULT_SUBSYSTEM_CADENCES["faculty_formation"] == 900.0
-    assert DEFAULT_SUBSYSTEM_CADENCES["smartscripts_hunter"] == 600.0
 
 
 def test_supervisor_dry_run_tick_for_autonomic_subsystems(tmp_path: Path) -> None:
@@ -112,10 +110,7 @@ def test_supervisor_dry_run_tick_for_autonomic_subsystems(tmp_path: Path) -> Non
         assert receipt["status"] == "dry_run"
         assert isinstance(receipt["summary"], dict)
         assert receipt["summary"]["organ"] == name
-    assert tick["subsystems"]["smartscripts_hunter"]["summary"]["status"] in {
-        "skipped",
-        "dry_run_fast_path",
-    }
+    assert "smartscripts_hunter" not in tick["subsystems"]
 
 
 def test_supervisor_live_temp_repo_executes_all_four_subsystems(
@@ -194,31 +189,7 @@ def test_supervisor_live_temp_repo_executes_all_four_subsystems(
     assert ff["chain_ok"] is True
     assert ff["entries"] == 1
     assert ff["active_families"] == ["seam_check"]
-
-    sh = tick["subsystems"]["smartscripts_hunter"]["summary"]
-    assert sh["organ"] == "smartscripts_hunter"
-    assert sh["status"] in {"skipped", "unavailable", "ok"}
-    if sh["status"] == "skipped":
-        assert sh["reason"] == "organ_not_yet_installed"
-
-    # Now verify smartscripts_hunter runs when installed.
-    fake_mod = types.ModuleType("fractalpus.smartscripts_hunter")
-
-    def _run_hunt_cycle(*, repo_root: Path, dry_run: bool = False) -> dict[str, Any]:
-        return {
-            "status": "ok",
-            "organ": "smartscripts_hunter",
-            "repo_root": str(repo_root),
-            "dry_run": dry_run,
-            "hunted": 2,
-        }
-
-    fake_mod.run_hunt_cycle = _run_hunt_cycle  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "fractalpus.smartscripts_hunter", fake_mod)
-    live_sh = sup._run_smartscripts_hunter(dry_run=False)
-    assert live_sh["status"] == "ok"
-    assert live_sh["hunted"] == 2
-    assert live_sh["repo_root"] == str(tmp_path.resolve())
+    assert "smartscripts_hunter" not in tick["subsystems"]
 
 
 def test_blind_witness_reports_degraded_on_corrupted_quarantine_ledger(tmp_path: Path) -> None:
@@ -251,7 +222,6 @@ def test_entrypoint_partition_is_disjoint_and_covers_autonomic_prefixes() -> Non
         "fractalpus/eval/",
         "fractalpus/evals/",
         "fractalpus/faculty_formation/",
-        "fractalpus/smartscripts_hunter/",
     ):
         assert expected in wiring_gate._AUTONOMIC_ORGAN_PREFIXES
 

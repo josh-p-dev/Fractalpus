@@ -249,50 +249,26 @@ def _run_graveyard_cells_recall(
     max_chars: int = DEFAULT_MAX_MEMORY_CHARS,
     max_scars: int = 3,
 ) -> tuple[str, dict[str, Any]]:
-    """Run bounded scope-preserving read-only scar recall via ``fractalpus.graveyard_cells``."""
+    """Run bounded read-only scar recall from ``.ops/graveyard.jsonl`` (pure stdlib)."""
+    del owned_globs
     scar_path = Path(repo_root) / SCAR_SSOT_REL_PATH
     if not scar_path.is_file() or max_chars <= 0:
         return _empty_graveyard_result()
     t0 = time.perf_counter()
-    path_filters = (owned_globs.strip(),) if isinstance(owned_globs, str) and owned_globs.strip() else (
-        tuple(str(g).strip() for g in owned_globs if isinstance(g, str) and g.strip()) if isinstance(owned_globs, Sequence) else ()
+    fb_block, fb_count = _read_active_graveyard_scars(
+        repo_root,
+        max_chars=max_chars,
+        max_scars=max_scars,
     )
-    try:
-        from fractalpus.graveyard_cells.recall import query_graveyard_recall
-
-        res = query_graveyard_recall(repo_root, paths=path_filters, graveyard_path=scar_path)
-        verified: list[Mapping[str, Any]] = list(res.get("verified_dead_ends") or ())
-        candidates = verified if verified else [
-            s for s in (res.get("stale_entries") or ())
-            if isinstance(s, Mapping)
-            and s.get("_stale_reason") in ("unverified_note", "missing_receipt")
-            and str(s.get("status") or "").strip().lower() == "active"
-        ]
-        # Repo-wide global scars (no declared scope) may still apply when no scoped scar matched,
-        # but scoped scars from foreign cones (e.g. beta/**) NEVER cross ownership boundaries.
-        if not candidates and path_filters:
-            unscoped_res = query_graveyard_recall(repo_root, graveyard_path=scar_path)
-            u_ver = [e for e in (unscoped_res.get("verified_dead_ends") or ()) if isinstance(e, Mapping) and not _has_declared_scope(e)]
-            candidates = u_ver if u_ver else [
-                s for s in (unscoped_res.get("stale_entries") or ())
-                if isinstance(s, Mapping)
-                and not _has_declared_scope(s)
-                and s.get("_stale_reason") in ("unverified_note", "missing_receipt")
-                and str(s.get("status") or "").strip().lower() == "active"
-            ]
-        block, count = _format_graveyard_recall_entries(candidates, max_chars=max_chars, max_scars=max_scars)
-        return block, {
-            "available": True, "invoked": True, "effective": count > 0 and bool(block),
-            "scar_hits": count, "chars": len(block),
-            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3), "source": "graveyard_cells",
-        }
-    except Exception:
-        fb_block, fb_count = _read_active_graveyard_scars(repo_root, max_chars=max_chars, max_scars=max_scars)
-        return fb_block, {
-            "available": False, "invoked": False, "effective": fb_count > 0 and bool(fb_block),
-            "scar_hits": fb_count, "chars": len(fb_block),
-            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3), "source": "stdlib_fallback",
-        }
+    return fb_block, {
+        "available": False,
+        "invoked": False,
+        "effective": fb_count > 0 and bool(fb_block),
+        "scar_hits": fb_count,
+        "chars": len(fb_block),
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        "source": "stdlib_fallback",
+    }
 
 
 def _empty_onboarding_result() -> tuple[str, dict[str, Any]]:

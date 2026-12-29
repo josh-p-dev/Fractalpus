@@ -1508,91 +1508,9 @@ def _record_active_bai_and_specialist_memory_on_retire(
     eff_reward = float(evidence.get("reward_scalar") or (1.0 if five_state == "VERIFIED_PASS" else 0.0))
     fallback_arm = f"{specialist_id}|{','.join(overlay_ids) or 'base'}|{gear_val or 'active'}"
 
-    # 1. Single live ACTIVE NormalMixtureBAIRacer (zero SHADOW_EVAL) under cross-process lock
-    if evidence.get("outcome_verified") is True or five_state == "ROLLED_BACK":
-        try:
-            from fractalpus.specialization.bai_racing import (
-                DEFAULT_PLACEBO_ARM_ID,
-                NormalMixtureBAIRacer,
-                format_bai_arm_key,
-            )
-
-            eff_slot = str(position_slot or "").strip().lower() or "a_2"
-            eff_fam = str(task_family or "").strip().lower()
-            if is_placebo or str(persona_pair_id or "").strip().lower() == "placebo":
-                if eff_fam and eff_fam not in {"general", "placebo", "*"}:
-                    eff_arm = format_bai_arm_key("+++++__+++++", eff_slot, eff_fam)
-                else:
-                    eff_arm = DEFAULT_PLACEBO_ARM_ID
-            else:
-                try:
-                    eff_arm = format_bai_arm_key(persona_pair_id, position_slot, task_family)
-                except ValueError:
-                    eff_arm = fallback_arm
-
-            neg_ledger_path = target_ops / "specialization" / "negative_ledger.jsonl"
-            racer_path = target_ops / "specialization" / "bai_racer_state.json"
-            racer_path.parent.mkdir(parents=True, exist_ok=True)
-            obs_id = str(observation_id or f"retire:{cid}").strip()
-
-            def _create_fresh() -> NormalMixtureBAIRacer:
-                return NormalMixtureBAIRacer(
-                    arm_ids=(eff_arm,),
-                    enforce_placebo=True,
-                    placebo_arm_id=DEFAULT_PLACEBO_ARM_ID,
-                    negative_ledger_path=neg_ledger_path,
-                )
-
-            def _apply_observation(racer: NormalMixtureBAIRacer) -> dict[str, Any]:
-                racer.enforce_placebo = True
-                racer.placebo_arm_id = racer.placebo_arm_id or DEFAULT_PLACEBO_ARM_ID
-                racer.negative_ledger_path = neg_ledger_path
-                racer.register_arm(racer.placebo_arm_id)
-                racer.register_arm(eff_arm)
-                return racer.record(eff_arm, eff_reward, observation_id=obs_id)
-
-            racer, _rec_res = NormalMixtureBAIRacer.update_atomic(
-                racer_path,
-                _apply_observation,
-                create_if_missing=_create_fresh,
-            )
-            out["bai_racer_updated"] = True
-            out["bai_arm_id"] = eff_arm
-            out["bai_racer_path"] = str(racer_path)
-            out["placebo_arm_id"] = racer.placebo_arm_id
-            out["enforce_placebo"] = True
-            out["is_placebo_arm"] = bool(
-                is_placebo
-                or eff_arm == racer.placebo_arm_id
-                or eff_arm.startswith("+++++__+++++|")
-            )
-        except Exception as exc:
-            _log_degraded_hook("bai_racer_active", exc, ops_dir=target_ops)
-
-    # 2. Persistent specialist_memory independent-uplift/anti-LARP receipt
-    if evidence.get("outcome_verified") is True:
-        try:
-            from fractalpus.specialization.specialist_memory import record_lifecycle_receipt
-
-            ev_refs: list[dict[str, Any]] = []
-            if evidence.get("candidate_sha"):
-                ev_refs.append({"commit_sha": str(evidence["candidate_sha"])})
-            if evidence.get("pr_number"):
-                ev_refs.append({"pr_number": int(evidence["pr_number"])})
-            if not ev_refs:
-                ev_refs.append({"verified_receipt": f"retire:{cid}:{five_state}"})
-            mem_rcpt = record_lifecycle_receipt(
-                specialist_id=specialist_id,
-                base_role=role_val,
-                status="PROPOSED",
-                reason=f"retire:{five_state}:{task_family}:squad={squad_id}:hats={','.join(hat_ids)}:overlays={','.join(overlay_ids)}",
-                evidence_refs=ev_refs,
-                measured_delta=eff_reward,
-                ops_dir=target_ops,
-            )
-            out["specialist_memory_recorded"] = mem_rcpt is not None
-        except Exception as exc:
-            _log_degraded_hook("specialist_memory", exc, ops_dir=target_ops)
+    # 1. BAI racer pruned (fractalpus.specialization removed in v5.5.0)
+    _ = (eff_reward, fallback_arm, position_slot, is_placebo, persona_pair_id, observation_id, target_ops, cid)
+    # 2. Persistent specialist_memory pruned (fractalpus.specialization removed in v5.5.0)
 
     # 3. Live personality_chemistry trait evolution -> <ops_dir>/specialization/personas.jsonl (state='ACTIVE')
     # Gate strictly on decisive verified outcomes (VERIFIED_PASS / VERIFIED_FAIL / ROLLED_BACK);
@@ -2493,24 +2411,7 @@ def _run_amortized_speciation_and_evolve(
             _log_degraded_hook("speciation_amortize_stamp", exc, ops_dir=target_ops)
         return auto_evolve_ran, speciation_ran
 
-    try:
-        from fractalpus.specialization import SpecializationStore
-        from fractalpus.specialization.auto_evolver import maybe_auto_evolve_store
-
-        spec_dir = target_ops / "specialization"
-        try:
-            store = SpecializationStore(
-                spec_dir,
-                resolve_worktree=False,
-                auto_evolve=False,
-                repo_root=repo_root,
-            )
-        except TypeError:
-            store = SpecializationStore(spec_dir)
-        ae_res = maybe_auto_evolve_store(store)
-        auto_evolve_ran = ae_res is not None
-    except Exception as exc:
-        _log_degraded_hook("auto_evolver", exc, ops_dir=target_ops)
+    # SpecializationStore / auto_evolver removed in v5.5.0 shelfware prune.
 
     try:
         from fractalpus.squads.speciation_engine import run_speciation_cycle
@@ -2871,68 +2772,7 @@ def _run_post_retire_hooks(
                 ctx, evidence, _done_data, card, _merged_pre_bind, _merged_sq_ov
             )
             attribution_rejected = False
-            if evidence["outcome_verified"] and target_ops.exists():
-                try:
-                    from fractalpus.bus_cells.routing_telemetry_cell import _replace_role_outcome
-                    from fractalpus.specialization.models import RoleOutcomeEventV1
-                    from fractalpus.specialization.store import (
-                        SpecializationStore,
-                        validate_attributed_role_outcome,
-                    )
-
-                    spec_store = SpecializationStore(
-                        target_ops / "specialization",
-                        resolve_worktree=False,
-                        auto_evolve=False,
-                        repo_root=repo_root,
-                    )
-                    outcome_event = RoleOutcomeEventV1(
-                        event_id=f"retire:{cid}:{resolved_wave_id}",
-                        outcome_link_id=str(card.get("outcome_link_id") or ""),
-                        receipt_id=str(card.get("selection_receipt_id") or ""),
-                        conversation_id=cid,
-                        role_id=role_val,
-                        overlay_ids=attribution["overlay_ids"],
-                        prompt_sha256=str(card.get("prompt_sha256") or ""),
-                        task_family=eff_task_family,
-                        verified_pass=bool(evidence["verified_pass"]) and not evidence["rolled_back"],
-                        first_pass_merge=bool(evidence["first_pass_merge"]) and not evidence["rolled_back"],
-                        ci_passed=bool(evidence["ci_passed"]),
-                        independent_verifier_passed=bool(evidence["independent_verifier_passed"]),
-                        token_cost_usd=usd_val,
-                        latency_sec=wall_s,
-                        utilized_behavior_verified=utilized_behavior_verified,
-                        recorded_utc=_utc_now_iso(),
-                        persona_pair_id=attribution["persona_pair_id"],
-                        position_slot=attribution["position_slot"],
-                        overlay_id=attribution["overlay_id"],
-                        squad_id=eff_squad_id,
-                        semantic_task_family=eff_task_family,
-                    )
-                    validate_attributed_role_outcome(outcome_event)
-                    _replace_role_outcome(
-                        spec_store,
-                        outcome_event,
-                        {
-                            "outcome_verified": True,
-                            "pr_number": evidence["pr_number"],
-                            "candidate_sha": str(evidence["candidate_sha"] or "").strip(),
-                            "wave_id": str(resolved_wave_id or ""),
-                            "verifier_verdict": str(evidence["verifier_verdict"] or "").strip().upper(),
-                            "rolled_back": bool(evidence["rolled_back"]),
-                            "verified_non_pr_outcome": evidence["verified_non_pr_outcome"] is True,
-                            "active_gear": str(gear_val or "").strip().lower(),
-                        },
-                    )
-                    result["role_outcomes_emitted"] += 1
-                except ValueError as exc:
-                    attribution_rejected = True
-                    _log_degraded_hook("role_outcome_laundering_rejected", exc, ops_dir=target_ops)
-                    result.setdefault("role_outcome_rejections", []).append(
-                        f"{type(exc).__name__}: {exc}"
-                    )
-                except Exception as exc:
-                    _log_degraded_hook("specialization_store", exc, ops_dir=target_ops)
+            # SpecializationStore outcome persistence removed in v5.5.0 shelfware prune.
             five_state = _classify_five_state_outcome(evidence, rolled_back=rollback_flag)
             eff_hat_ids = [
                 str(x).strip()

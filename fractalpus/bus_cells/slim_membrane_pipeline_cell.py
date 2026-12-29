@@ -726,25 +726,7 @@ class SlimMembraneBusPipeline:
         )
 
         prepared_brief = membrane_ctx.rendered_text
-        consumer_membrane_summary: dict[str, Any] = {}
-        try:
-            from fractalpus.context_membrane.joint_sufficiency import assemble_consumer_membrane
-
-            cm_proj = assemble_consumer_membrane(
-                prepared_brief,
-                role=str(self.consumer_id or "builder_debug"),
-                active_scars=scars_seq,
-                max_bytes=self.max_bytes,
-            )
-            consumer_membrane_summary = {
-                "decision": cm_proj.decision,
-                "projected_bytes": int(cm_proj.projected_bytes),
-                "bytes_saved": int(cm_proj.bytes_saved),
-                "included_shards": len(cm_proj.included_shard_ids),
-            }
-            # Preserve DALA-exempt and lossless-anchor output in prepared_brief.
-        except Exception as cm_exc:
-            consumer_membrane_summary = {"error": f"{type(cm_exc).__name__}: {cm_exc}"}
+        consumer_membrane_summary: dict[str, Any] = {"decision": "skipped_pruned"}
         final_truncated = False
         if _utf8_len(prepared_brief) > self.max_bytes:
             prepared_brief, final_truncated = _truncate_utf8_safe(prepared_brief, self.max_bytes)

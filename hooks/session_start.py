@@ -1067,93 +1067,9 @@ def _dispatch_skills_mesh_session_start(
     event_type: str = "SessionStart",
     body: str = "",
 ) -> str:
-    """Fail-open fast-path SessionStart dispatch into ``fractalpus.skills_mesh.autonomic_dispatcher``."""
-    index_path = ws_root / ".ops" / "skills_mesh_index.json"
-    try:
-        if not index_path.is_file():
-            return ""
-        raw_index = index_path.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return ""
-    raw_folded = raw_index.casefold()
-    if not any(
-        tok in raw_folded
-        for tok in (
-            "sessionstart",
-            "session_start",
-            "session-start",
-            "brownfield_detect",
-            "brownfield-detect",
-        )
-    ):
-        return ""
-    if "fractalpus.skills_mesh.autonomic_dispatcher" not in sys.modules:
-        return ""
-    try:
-        from fractalpus.skills_mesh import autonomic_dispatcher  # noqa: PLC0415
-
-        def _telemetry_sink(receipt_obj: Any) -> None:
-            if not getattr(receipt_obj, "matched_skills", ()):
-                return
-            from fractalpus.skills_mesh.mesh_telemetry import (  # noqa: PLC0415
-                SkillsMeshTelemetryLedger,
-            )
-
-            ledger = SkillsMeshTelemetryLedger(repo_root=ws_root)
-            verdict = getattr(receipt_obj, "jev_verdict", None)
-            verdict_status = getattr(verdict, "status", "")
-            is_live_jev = verdict_status in {"ok", "live", "evaluated", "jev_evaluated"}
-            jev_outcome = getattr(verdict, "outcome", None) if is_live_jev else None
-            jev_model = getattr(verdict, "model", None) if is_live_jev else None
-            gate_meta = {
-                "gate_status": verdict_status,
-                "gate_outcome": getattr(verdict, "outcome", None),
-                "gate_live_jev": is_live_jev,
-            }
-            outcome_map = {
-                getattr(item, "skill_name", ""): getattr(item, "status", "")
-                for item in getattr(receipt_obj, "handler_outcomes", ())
-            }
-            boundary = getattr(receipt_obj, "boundary", "SessionStart")
-            reason = getattr(receipt_obj, "status", None)
-            for skill_name in receipt_obj.matched_skills:
-                ledger.record_dispatch(
-                    skill_name,
-                    stage="attempted",
-                    trigger_mode="autonomic",
-                    jev_outcome=jev_outcome,
-                    jev_model=jev_model,
-                    boundary=boundary,
-                    reason=reason,
-                    metadata=gate_meta,
-                )
-                if outcome_map.get(skill_name) == "executed":
-                    ledger.record_stage_transition(
-                        skill_name,
-                        "executed",
-                        trigger_mode="autonomic",
-                        boundary=boundary,
-                        reason=reason,
-                        metadata=gate_meta,
-                    )
-
-        receipt = autonomic_dispatcher.dispatch_event(
-            "SessionStart",
-            {
-                "event_type": event_type,
-                "harness": harness,
-                "conversation_id": cid,
-                "workspace_root": str(ws_root),
-                "text": body[:1500] if body else "",
-            },
-            repo_root=ws_root,
-            index_path=index_path,
-            enable_jev=False,
-            receipt_sink=_telemetry_sink,
-        )
-    except Exception:  # noqa: BLE001
-        return ""
-    return _format_skills_mesh_receipt("SessionStart", receipt)
+    """Removed skills_mesh SessionStart dispatch (returns empty string)."""
+    del ws_root, cid, harness, event_type, body
+    return ""
 
 
 def _dispatch_recover_intent_session_trigger(
@@ -1217,9 +1133,8 @@ def _dispatch_recover_intent_session_trigger(
 def _lazy_optional_organ_refs() -> tuple[Any, Any]:
     """Lazy-only reference preserving static organ-wiring reachability for optional cells."""
     from fractalpus.federation_consent import onboarding  # noqa: PLC0415
-    from fractalpus.graveyard_cells import recall  # noqa: PLC0415
 
-    return onboarding, recall
+    return onboarding, None
 
 
 def main() -> int:

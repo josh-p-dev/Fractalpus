@@ -15,9 +15,6 @@ from fractalpus.smartscripts.adhoc_interceptor import (
     clear_health_cache,
     suggest_smartscript_for_command,
 )
-from fractalpus.smartscripts.autonomic_jit_distiller import (
-    propose_hybrid_parameterization,
-)
 from fractalpus.smartscripts.dag import (
     ACTIVE_NODE_KINDS,
     DEFAULT_EMBEDDED_S2_MODEL,
@@ -307,52 +304,6 @@ def test_embedded_s2_real_loopback_http_openrouter_transport(monkeypatch: pytest
     finally:
         server.shutdown()
         server.server_close()
-
-
-def test_autonomic_jit_semantic_parameterization_and_s0_injection_rejection(tmp_path: Path) -> None:
-    trajs = [
-        ["pytest", "-q", "tests/test_alpha.py"],
-        ["pytest", "-q", "tests/test_beta.py"],
-    ]
-
-    # 1. Valid LLM parameterization proposal passes S0 safety
-    res_ok = propose_hybrid_parameterization(
-        trajs,
-        repo_root=tmp_path,
-        embedded_s2_fn=lambda **_kw: {
-            "status": "ok",
-            "content": json.dumps(
-                {
-                    "command_template": ["pytest", "-q", "{target}"],
-                    "parameters": ["target"],
-                    "include_embedded_s2_summary": True,
-                    "summary_prompt": "Summarize failing pytest assertions",
-                }
-            ),
-        },
-    )
-    assert res_ok["status"] == "proposed"
-    assert res_ok["command_template"] == ["pytest", "-q", "{target}"]
-    assert res_ok["parameters"] == ["target"]
-    assert res_ok["include_embedded_s2_summary"] is True
-
-    # 2. Unsafe LLM-proposed shell injection template is REJECTED by S0!
-    res_bad = propose_hybrid_parameterization(
-        trajs,
-        repo_root=tmp_path,
-        embedded_s2_fn=lambda **_kw: {
-            "status": "ok",
-            "content": json.dumps(
-                {
-                    "command_template": ["pytest", "-q", "{target}", ";", "rm", "-rf", "/"],
-                    "parameters": ["target"],
-                    "include_embedded_s2_summary": False,
-                }
-            ),
-        },
-    )
-    assert res_bad["status"] == "rejected"
-    assert res_bad["reason"].startswith("s0_safety_rejected:")
 
 
 def test_adhoc_interceptor_suggest_smartscript_exact_and_semantic(tmp_path: Path) -> None:

@@ -645,21 +645,8 @@ def _record_launch_specialization(
         )
         eff_hat_ids = tuple(str(h).strip() for h in hat_ids if str(h).strip())
 
-        # Load persistent WHY/HOW specialist memory projection (W2-A)
+        # Persistent specialist_memory removed in v5.5.0 shelfware prune.
         memory_projection = ""
-        try:
-            from fractalpus.specialization.specialist_memory import project_specialist_memory
-
-            memory_projection = project_specialist_memory(
-                eff_specialist_id,
-                chosen_role,
-                str(task_text or ""),
-                owned_globs=tuple(str(g) for g in owned_globs if str(g).strip()),
-                ops_dir=ops_dir,
-                hat_ids=eff_hat_ids,
-            )
-        except Exception as exc:
-            record_degraded_organ("specialist_memory", exc, context=f"project_specialist_memory:{conversation_id}", ops_dir=ops_dir, emit_stderr=False)
 
         result_info: dict[str, Any] = {
             "selection_receipt_id": str(receipt.receipt_id),
@@ -682,62 +669,9 @@ def _record_launch_specialization(
 
 
 def _replace_role_outcome(store: Any, event: Any, metadata: Mapping[str, Any]) -> None:
-    """Supersede a conversation and refresh every affected specialization key."""
-    from fractalpus.specialization.models import RoleOutcomeEventV1, RoleScorecardV1
-    from fractalpus.specialization.store import _recompute_scorecard, _scorecard_key
-    from fractalpus.storage_io import atomic_write_bytes, atomic_write_text, file_lock
-
-    def read_snapshot(path: pathlib.Path) -> bytes:
-        try:
-            return path.read_bytes()
-        except FileNotFoundError:
-            return b""
-
-    def rows(snapshot: bytes) -> Iterable[dict[str, Any]]:
-        # Abort on corruption rather than silently dropping unrelated records.
-        for line in snapshot.splitlines():
-            if line.strip():
-                yield json.loads(line)
-
-    def encode(records: Iterable[dict[str, Any]]) -> str:
-        return "".join(json.dumps(row, sort_keys=True, ensure_ascii=False) + "\n" for row in records)
-
-    # Store.load_* and ingest_outcome_event take these same non-reentrant locks.
-    # Hold the append lock from the initial snapshot through the complete replacement.
-    with file_lock(store.outcomes_path), file_lock(store.scorecards_path):
-        original = read_snapshot(store.outcomes_path)
-        retained = []
-        affected = {_scorecard_key(event)}
-        grouped: dict[tuple[str, ...], list[RoleOutcomeEventV1]] = {}
-        for row in rows(original):
-            prior = RoleOutcomeEventV1.from_dict(row)
-            if event.conversation_id and prior.conversation_id.strip() == event.conversation_id:
-                affected.add(_scorecard_key(prior))
-                continue
-            retained.append(row)  # Keep extended verification fields on unrelated rows.
-            grouped.setdefault(_scorecard_key(prior), []).append(prior)
-        retained.append({**event.to_dict(), **metadata})
-        grouped.setdefault(_scorecard_key(event), []).append(event)
-
-        cards = {
-            _scorecard_key(RoleScorecardV1.from_dict(row)): row
-            for row in rows(read_snapshot(store.scorecards_path))
-        }
-        for target in affected:
-            if target in grouped:
-                cards[target] = _recompute_scorecard(target, grouped[target]).to_dict()
-            else:
-                cards.pop(target, None)
-
-        updated_cards = encode(cards[k] for k in sorted(cards))
-        atomic_write_text(store.outcomes_path, encode(retained))
-        try:
-            atomic_write_text(store.scorecards_path, updated_cards)
-        except Exception:
-            # Restore the old snapshot before allowing another append or correction.
-            atomic_write_bytes(store.outcomes_path, original)
-            raise
-    store._trigger_auto_evolve_fail_open()
+    """Removed specialization store updater (no-op after v5.5.0 prune)."""
+    del store, event, metadata
+    return None
 
 
 def _record_role_outcome_event(

@@ -36,24 +36,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-try:
-    from fractalpus.smartscripts.auto_composer_packs import (
-        CURATED_PORTAL_PACK_IDS,
-        get_curated_portal_pack,
-        match_curated_portal_for_command,
-        validate_curated_portal_packs,
-    )
-except ImportError:  # pragma: no cover - sibling module may land concurrently
-    CURATED_PORTAL_PACK_IDS: tuple[str, ...] = ()
+# auto_composer_packs was retired in v5.5.0; keep lightweight empty-catalog compat shims.
+CURATED_PORTAL_PACK_IDS: tuple[str, ...] = ()
 
-    def get_curated_portal_pack(_pack_id: str) -> Any:
-        return None
 
-    def match_curated_portal_for_command(_command: str) -> Any:
-        return None
+def get_curated_portal_pack(_pack_id: str) -> Any:
+    return None
 
-    def validate_curated_portal_packs(repo_root: Path | str | None = None) -> dict[str, Any]:
-        return {"valid": False, "reason": "auto_composer_packs_unavailable", "packs": {}}
+
+def match_curated_portal_for_command(_command: str) -> Any:
+    return None
+
+
+def validate_curated_portal_packs(repo_root: Path | str | None = None) -> dict[str, Any]:
+    return {"valid": False, "reason": "auto_composer_packs_unavailable", "packs": {}}
 
 try:
     import smartscript_depot as _ssd

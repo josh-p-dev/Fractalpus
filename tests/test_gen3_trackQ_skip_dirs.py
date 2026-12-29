@@ -81,11 +81,14 @@ def test_skip_dirs_blood_native_tests_pass() -> None:
                 f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
             )
         finally:
-            subprocess.run(
-                [str(blood_bin), "cache", "prune"],
-                cwd=str(ARCHITECT_DIR),
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
+            try:
+                subprocess.run(
+                    [str(blood_bin), "--db", tmp_db, "cache", "prune"],
+                    cwd=str(ARCHITECT_DIR),
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+            except (subprocess.TimeoutExpired, OSError):
+                pass

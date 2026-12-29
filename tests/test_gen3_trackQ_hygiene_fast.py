@@ -116,11 +116,14 @@ def test_hygiene_fast_blood_native_suite_and_sub10ms_kernel() -> None:
                 f"STDOUT:\n{bench_proc.stdout}\nSTDERR:\n{bench_proc.stderr}"
             )
         finally:
-            subprocess.run(
-                [str(blood_bin), "cache", "prune"],
-                cwd=str(REPO_ROOT),
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
+            try:
+                subprocess.run(
+                    [str(blood_bin), "--db", tmp_db, "cache", "prune"],
+                    cwd=str(REPO_ROOT),
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+            except (subprocess.TimeoutExpired, OSError):
+                pass

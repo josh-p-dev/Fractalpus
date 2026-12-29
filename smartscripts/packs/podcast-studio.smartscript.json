@@ -1,0 +1,69 @@
+{
+  "schema": "smartscript.v2",
+  "id": "podcast-studio",
+  "name": "Modular Multi-Host Podcast Studio (Local & Cloud TTS)",
+  "standalone_outside_harness": true,
+  "runtime": {
+    "provider": "openrouter",
+    "model": "deepseek/deepseek-v4.1-flash-1214",
+    "offline_fallback": "blood_s0_deterministic",
+    "tts_providers": [
+      "kokoro_local",
+      "gemini_tts",
+      "openai_tts",
+      "elevenlabs_tts",
+      "os_native",
+      "script_only"
+    ]
+  },
+  "stages": [
+    {
+      "id": "stage_1_research_swarm",
+      "tier": "S0+S2_embedded",
+      "kind": "readonly_repo_investigation",
+      "entrypoint": "fractalpus.podcast.smartscript_runner:run_podcast_studio",
+      "depends_on": [],
+      "description": "Repo, git, PR, doc, and topic grounding with S0 factual claim anchoring."
+    },
+    {
+      "id": "stage_2_humanizer_showrunner",
+      "tier": "S2_embedded",
+      "kind": "multihost_showrunner",
+      "entrypoint": "fractalpus.podcast.pipeline:plan_episode",
+      "depends_on": ["stage_1_research_swarm"],
+      "description": "Configurable 1..N host cast, tone, technical level, length bounds, and metaphor pack."
+    },
+    {
+      "id": "stage_3_anti_slop_gate",
+      "tier": "S0",
+      "kind": "deterministic_blood",
+      "entrypoint": "fractalpus.humanizer.anti_slop_prose_gate:ProseSlopAuditor",
+      "depends_on": ["stage_2_humanizer_showrunner"],
+      "description": "ProseSlopAuditor + spoken-audio hygiene + targeted repair loop."
+    },
+    {
+      "id": "stage_4_cuesheet_compile",
+      "tier": "S0",
+      "kind": "deterministic_blood",
+      "entrypoint": "fractalpus.podcast.pipeline:compile_cues",
+      "depends_on": ["stage_3_anti_slop_gate"],
+      "description": "Blood-first CueSheetV1 compilation + 1..N speaker-to-voice mapping."
+    },
+    {
+      "id": "stage_5_tts_render",
+      "tier": "local_or_cloud_tts",
+      "kind": "pluggable_tts_router",
+      "entrypoint": "fractalpus.podcast.tts_providers.router:synthesize_with_router",
+      "depends_on": ["stage_4_cuesheet_compile"],
+      "description": "Modular TTS provider cell dispatch (auto|kokoro_local|gemini_tts|openai_tts|elevenlabs_tts|os_native|script_only)."
+    },
+    {
+      "id": "stage_6_master_and_qa",
+      "tier": "S0+S1",
+      "kind": "mastering_and_qa_gate",
+      "entrypoint": "fractalpus.podcast.pipeline:render_episode",
+      "depends_on": ["stage_5_tts_render"],
+      "description": "EBU R128 mastering, show notes with chapter timestamps, audio_gate.py, and fail-closed DeliverableQAReceiptV1."
+    }
+  ]
+}

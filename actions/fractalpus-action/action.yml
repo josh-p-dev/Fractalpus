@@ -1,0 +1,80 @@
+name: 'Fractalpus Quality Gates'
+description: 'Reusable composite GitHub Action running Fractalpus quality gates (oss-shield, tdd-slop-guard, smartscripts-ci).'
+
+inputs:
+  gates:
+    description: 'Comma-separated list of quality gates to run (oss-shield, tdd-slop-guard, smartscripts-ci).'
+    required: false
+    default: 'oss-shield,tdd-slop-guard,smartscripts-ci'
+  python-version:
+    description: 'Python version to set up for running the quality gates.'
+    required: false
+    default: '3.11'
+  fail-on:
+    description: "Failure threshold: 'block' or 'review'."
+    required: false
+    default: 'block'
+  comment-pr:
+    description: "Whether to post or update a summary comment on pull requests ('true' or 'false')."
+    required: false
+    default: 'false'
+
+outputs:
+  summary:
+    description: 'Short single-line summary string (e.g. status=pass; findings=0; gates=3).'
+    value: ${{ steps.run-gates.outputs.summary }}
+  status:
+    description: 'Overall gate status (pass, review, or block).'
+    value: ${{ steps.run-gates.outputs.status }}
+  findings-count:
+    description: 'Total integer findings count across executed gates.'
+    value: ${{ steps.run-gates.outputs.findings-count }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Run Fractalpus gates
+      id: run-gates
+      shell: bash
+      env:
+        INPUT_GATES: ${{ inputs.gates }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        ACTION_PATH: ${{ github.action_path }}
+        BASE_REF: ${{ github.base_ref }}
+        HEAD_SHA: ${{ github.sha }}
+        EVENT_NAME: ${{ github.event_name }}
+        COMMENT_FILE: ${{ runner.temp }}/fractalpus-gates-summary.md
+      run: |
+        python "${ACTION_PATH}/run_gates.py"
+
+    - name: Comment on PR
+      if: inputs.comment-pr == 'true' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        COMMENT_FILE: ${{ runner.temp }}/fractalpus-gates-summary.md
+      run: |
+        set -euo pipefail
+        if [ -z "${PR_NUMBER:-}" ] || [ ! -f "${COMMENT_FILE:-}" ]; then
+          echo "Skipping PR comment: PR_NUMBER or COMMENT_FILE is unavailable."
+          exit 0
+        fi
+        MARKER="<!-- fractalpus-gates-comment -->"
+        EXISTING_ID="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate \
+          --jq ".[] | select(.body | contains(\"${MARKER}\")) | .id" | head -n 1 || true)"
+        if [ -n "${EXISTING_ID}" ]; then
+          gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${EXISTING_ID}" \
+            -F "body=@${COMMENT_FILE}" >/dev/null
+          echo "Updated existing Fractalpus PR comment (${EXISTING_ID})."
+        else
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+            -F "body=@${COMMENT_FILE}" >/dev/null
+          echo "Created Fractalpus PR comment."
+        fi

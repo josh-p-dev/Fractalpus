@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from . import patch_tournament
+from . import proof_carrying_smartscript
 from .patch_tournament import (
     SCHEMA_VERSION,
     CandidateEvaluation,
@@ -18,7 +19,26 @@ from .patch_tournament import (
     run_box_a_vs_box_z_live_demo,
     run_pareto_guided_tournament,
     run_patch_tournament,
+    verify_candidate_pcc_proof,
     verify_tournament_receipt,
+)
+from .proof_carrying_smartscript import (
+    CHECKER_VERSION,
+    S0_CONTRACT_IR_SCHEMA,
+    SCHEMA_VERSION as PCC_SCHEMA_VERSION,
+    EffectAuditResult,
+    ProofBindingV1,
+    ProofCarryingSmartScriptV1,
+    ProofVerificationResult,
+    S0ContractIR,
+    audit_effect_signature,
+    build_s0_contract_ir,
+    canonicalize_python_ast,
+    compile_proof_carrying_smartscript,
+    compute_proof_binding,
+    export_blood_s0_skeleton,
+    normalize_source,
+    verify_proof_envelope,
 )
 
 try:
@@ -30,8 +50,26 @@ except ImportError:
 
 __all__ = [
     "patch_tournament",
+    "proof_carrying_smartscript",
     "wave_planner",
     "SCHEMA_VERSION",
+    "PCC_SCHEMA_VERSION",
+    "CHECKER_VERSION",
+    "S0_CONTRACT_IR_SCHEMA",
+    "EffectAuditResult",
+    "ProofBindingV1",
+    "ProofCarryingSmartScriptV1",
+    "ProofVerificationResult",
+    "S0ContractIR",
+    "audit_effect_signature",
+    "build_s0_contract_ir",
+    "canonicalize_python_ast",
+    "compile_proof_carrying_smartscript",
+    "compute_proof_binding",
+    "export_blood_s0_skeleton",
+    "normalize_source",
+    "verify_proof_envelope",
+    "verify_candidate_pcc_proof",
     "PatchCandidate",
     "TournamentSpec",
     "GateOutcome",

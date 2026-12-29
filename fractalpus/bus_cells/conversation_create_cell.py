@@ -618,7 +618,25 @@ def create_full_conversation(
         "prompt": [{"text": final_prompt}],
     }
     # Never silently downgrade or retry on HTTP 5xx (risks duplicate children or unverified alias routing!)
-    resp = ob.call_cs("CreateConversation", payload)
+    try:
+        resp = ob.call_cs("CreateConversation", payload)
+    except TimeoutError as exc:
+        record_degraded_organ(
+            "create_conversation_timeout",
+            exc,
+            context=f"create_full_conversation:{project_id}; hint: run 'fractalpus bus tidy' to reap any empty untitled orphan",
+            emit_stderr=False,
+        )
+        with contextlib.suppress(Exception):
+            from fractalpus.bus.tidy import reap_empty_untitled_orphans
+
+            reap_empty_untitled_orphans(
+                repo_root=str(cwd) if cwd is not None else "",
+                dry_run=False,
+                min_age_seconds=120.0,
+                org_bus_mod=ob,
+            )
+        raise
     conv = _safe_dict(resp.get("conversation")) if isinstance(resp, dict) and "conversation" in resp else _safe_dict(resp)
     ob._verify_returned_model(conv, wire_model, allow_l0=eff_allow_l0, level=level, cwd=cwd)
     if auto_pin is not None or bool(str(level or "").strip()) or bool(ephemeral):

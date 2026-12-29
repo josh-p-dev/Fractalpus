@@ -172,7 +172,8 @@ def _spawn_background_daemon(
         "cwd": str(cwd),
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
-        "stderr": stderr_fh,
+        "stderr": stderr_fh if stderr_fh is not None else subprocess.DEVNULL,
+        "close_fds": True,
     }
     if target_platform == "win32":
         fallback_kwargs = windows_silent_subprocess_kwargs(
@@ -819,18 +820,43 @@ class AutopilotDaemonSupervisor:
         from fractalpus.bus.reap_orphans import sweep_orphans
 
         try:
-            return sweep_orphans(
+            result = sweep_orphans(
                 repo_root=str(self.repo_dir),
                 shifts_dir=str(self.shifts_dir),
                 dry_run=dry_run,
                 include_workspace_sweep=not dry_run,
             )
         except TypeError:
-            return sweep_orphans(
+            result = sweep_orphans(
                 repo_root=str(self.repo_dir),
                 shifts_dir=str(self.shifts_dir),
                 dry_run=dry_run,
             )
+
+        # Autonomic periodic sweep of empty untitled timeout-zombie conversations (>= 5 min throttle).
+        now_ts = float(self._clock())
+        last_ts = getattr(self, "_last_untitled_orphan_sweep_ts", None)
+        if last_ts is None or (now_ts - float(last_ts)) >= 300.0:
+            self._last_untitled_orphan_sweep_ts = now_ts
+            try:
+                from fractalpus.bus.tidy import reap_empty_untitled_orphans
+
+                untitled_receipt = reap_empty_untitled_orphans(
+                    repo_root=str(self.repo_dir),
+                    dry_run=dry_run,
+                    min_age_seconds=120.0,
+                    now_ts=now_ts,
+                )
+                if isinstance(result, dict):
+                    result["untitled_orphan_sweep"] = untitled_receipt
+            except Exception as exc:
+                if isinstance(result, dict):
+                    result["untitled_orphan_sweep"] = {
+                        "ok": False,
+                        "skipped": True,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+        return result
 
     def _run_stigmergic_reaper(self, *, dry_run: bool) -> dict[str, Any]:
         if dry_run:

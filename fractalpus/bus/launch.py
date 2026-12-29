@@ -39,8 +39,10 @@ __all__ = [
     "_resolve_lane_worktree_pool",
     "_run_pre_dispatch_stages_parallel",
     "_run_preflight_architect_cones",
+    "allocate_ghost_hands_lane_lease",
     "cmd_launch",
     "cmd_launch_one",
+    "enrich_lane_with_ghost_hands_context",
     "register_launch_commands",
     "synthesize_and_attach_handoff_from_cid",
 ]
@@ -835,6 +837,77 @@ def _extract_bridge_route_summary(bridge_result: Any) -> dict[str, Any]:
     return out
 
 
+def allocate_ghost_hands_lane_lease(
+    slot: str,
+    *,
+    surface: str = "hybrid",
+    lane_id: str = "",
+) -> dict[str, str]:
+    """Allocate deterministic, isolated per-lane Ghost Hands lease identifiers."""
+    eff_slot = str(slot or "lane")
+    eff_surface = str(surface or "hybrid")
+    eff_lane = str(lane_id or eff_slot or "default")
+    safe_slot = re.sub(r"[^a-zA-Z0-9_-]+", "-", eff_slot).strip("-").lower()[:24] or "lane"
+    digest = hashlib.sha256(f"{eff_slot}:{eff_lane}:{eff_surface}".encode("utf-8")).hexdigest()[:8]
+    return {
+        "ghost_hands_lease_id": f"gh-{safe_slot}-{digest}",
+        "hdesk_name": f"Fractalpus_GH_{safe_slot}_{digest}",
+        "tab_group_id": f"gh-tab-{safe_slot}-{digest}",
+        "surface": eff_surface,
+    }
+
+
+def enrich_lane_with_ghost_hands_context(
+    *,
+    prompt_text: str,
+    title: str = "",
+    tags: list[str] | tuple[str, ...] = (),
+    slot: str = "lane",
+    lane_id: str = "",
+) -> tuple[str, dict[str, Any]]:
+    """Classify Ghost Hands intent for a lane and attach an isolated lease section if matched."""
+    try:
+        from fractalpus.do_router import classify_ghost_hands_intent
+
+        tag_text = " ".join(str(t) for t in (tags or ()) if str(t).strip())
+        combined = "\n".join(
+            part
+            for part in (str(title or "").strip(), tag_text, str(prompt_text or "")[:800])
+            if part
+        )
+        if not combined.strip():
+            return "", {}
+        reflex = classify_ghost_hands_intent(combined, use_s1=False)
+        if not isinstance(reflex, dict) or not reflex.get("matched"):
+            return "", {}
+        surface = str(reflex.get("surface") or "hybrid")
+        reason = str(reflex.get("reason") or "")
+        preview_recommended = bool(reflex.get("preview_recommended", True))
+        lease = allocate_ghost_hands_lane_lease(slot, surface=surface, lane_id=lane_id)
+        gh_meta: dict[str, Any] = {
+            "ghost_hands_auto_routed": True,
+            "ghost_hands_surface": surface,
+            "ghost_hands_reason": reason,
+            "ghost_hands_preview_recommended": preview_recommended,
+            **lease,
+        }
+        lines = [
+            "### Ghost Hands Auto-Route & Isolated Lane Lease",
+            f"- surface={surface}, preview_recommended={preview_recommended}, reason={reason}",
+            (
+                f"- lease_id={lease['ghost_hands_lease_id']}, "
+                f"hdesk_name={lease['hdesk_name']}, "
+                f"tab_group_id={lease['tab_group_id']}"
+            ),
+        ]
+        hint = str(reflex.get("hint") or "").strip()
+        if hint:
+            lines.append(f"- {hint}")
+        return "\n".join(lines), gh_meta
+    except Exception:
+        return "", {}
+
+
 def _bind_pre_dispatch_context(
     ob: Any,
     *,
@@ -1091,6 +1164,18 @@ def _bind_pre_dispatch_context(
         meta["squad_chemistry_skipped"] = "specialization_pruned"
     elif auto_overlay_disabled and (accepted_squad_id or selected_overlay_ids):
         meta["squad_chemistry_suppressed"] = True
+
+    # 7. Ghost Hands auto-route & isolated per-lane lease (fail-open)
+    gh_section, gh_meta = enrich_lane_with_ghost_hands_context(
+        prompt_text=prompt_text,
+        title=title,
+        tags=tags,
+        slot=slot,
+    )
+    if gh_section:
+        sections.append(gh_section)
+    if gh_meta:
+        meta.update(gh_meta)
 
     bound_prompt = prompt_text
     if sections:

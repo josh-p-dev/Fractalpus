@@ -15,17 +15,19 @@ from typing import Any
 from uuid import uuid4
 
 from fractalpus.do_cells import discover_cells
+from fractalpus.do_cells.ghost_hands_reflex_cell import (
+    build_ghost_hands_reflex_hint,
+    classify_ghost_hands_intent,
+)
 from fractalpus.do_cells.pin_rollback import PinRollbackManager
+
+__all__ = ["DoRouter", "build_ghost_hands_reflex_hint", "classify_ghost_hands_intent", "dispatch_do"]
 
 try:
     from smartscript_depot import __version__ as _DEPOT_VERSION
-except ImportError:
-    _DEPOT_VERSION = None  # type: ignore[assignment]
-try:
-    from smartscript_depot.constitution.kernel import sign_receipt as _depot_sign_receipt
-except ImportError:
-    _depot_sign_receipt = None
-try:
+    from smartscript_depot.constitution.kernel import (
+        sign_receipt as _depot_sign_receipt,
+    )
     from smartscript_depot.core.algebra import (
         AlgebraicResult,
         Comb,
@@ -34,22 +36,12 @@ try:
         Invoke,
         Pipe,
     )
-    _HAS_ALGEBRA = True
-except ImportError:
-    AlgebraicResult = Comb = ExecContext = FanOut = Invoke = Pipe = None  # type: ignore[assignment]
-    _HAS_ALGEBRA = False
-try:
     from smartscript_depot.core.factory import SmartScriptFactory
-    _HAS_FACTORY = True
-except ImportError:
-    SmartScriptFactory = None  # type: ignore[assignment]
-    _HAS_FACTORY = False
-try:
     from smartscript_depot.meta.do_router import DoRouter as DepotDoRouter
-    _HAS_META_DO_ROUTER = True
+    _HAS_ALGEBRA = _HAS_FACTORY = _HAS_META_DO_ROUTER = True
 except ImportError:
-    DepotDoRouter = None  # type: ignore[assignment]
-    _HAS_META_DO_ROUTER = False
+    _DEPOT_VERSION = _depot_sign_receipt = AlgebraicResult = Comb = ExecContext = FanOut = Invoke = Pipe = SmartScriptFactory = DepotDoRouter = None  # type: ignore[assignment]
+    _HAS_ALGEBRA = _HAS_FACTORY = _HAS_META_DO_ROUTER = False
 
 _DEPOT_ACTIVE: bool = bool(_HAS_ALGEBRA and _HAS_FACTORY and _depot_sign_receipt is not None)
 _ALGEBRA_PIPELINE: str = (
@@ -130,7 +122,7 @@ def _run_route_stage(ctx: dict[str, Any], pin_state: dict[str, Any]) -> dict[str
         for cell in discover_cells("post_route"):
             cell["handle"](ctx)
         return route_outcome
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         err_msg = f"{type(exc).__name__}: {exc}"
         fail_state = pin_mgr.record_failure(err_msg)
         return {
@@ -221,6 +213,9 @@ def dispatch_do(
     receipt["depot_backend_active"] = _DEPOT_ACTIVE
     receipt["depot_version"] = _DEPOT_VERSION
     receipt["algebra_pipeline"] = _ALGEBRA_PIPELINE
+    gh_reflex = classify_ghost_hands_intent(intent, use_s1=False)
+    if gh_reflex["matched"]:
+        receipt["ghost_hands_reflex"] = gh_reflex
     return _sign_receipt(receipt, secret)
 
 

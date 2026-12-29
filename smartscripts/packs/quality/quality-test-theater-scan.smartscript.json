@@ -1,0 +1,40 @@
+{
+  "id": "quality-test-theater-scan",
+  "schema_version": "smartscript.v2",
+  "category": "quality",
+  "entrypoint": "fractalpus.smartscripts.library.quality_packs:run_quality_test_theater_scan",
+  "cost_tier": "s0_deterministic",
+  "description": "AST-scan Python test suites for hollow assert True checks, pass-only bodies, zero-assertion tests, and mock-only tautologies.",
+  "tags": ["quality", "testing", "ast", "anti-theater", "s0"],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "description": "Repository root directory to scan."
+      },
+      "targets": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Optional relative test files or directories (defaults to tests/**/*.py)."
+      }
+    }
+  },
+  "stages": [
+    {
+      "id": "scan",
+      "kind": "deterministic",
+      "description": "Discover Python test files and parse their ASTs."
+    },
+    {
+      "id": "analyze",
+      "kind": "deterministic",
+      "description": "Inspect every test function for constant truthy asserts, pass/ellipsis bodies, missing assertions, and mock-only assertions."
+    },
+    {
+      "id": "report",
+      "kind": "deterministic",
+      "description": "Emit structured test-theater findings and Markdown report with exact file:line citations."
+    }
+  ]
+}

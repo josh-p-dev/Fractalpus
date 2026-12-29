@@ -1,0 +1,40 @@
+{
+  "id": "quality-doc-link-verify",
+  "schema_version": "smartscript.v2",
+  "category": "quality",
+  "entrypoint": "fractalpus.smartscripts.library.quality_packs:run_quality_doc_link_verify",
+  "cost_tier": "s0_deterministic",
+  "description": "Verify that every local relative Markdown link and HTML src/href asset across README.md and docs/**/*.md exists on disk.",
+  "tags": ["quality", "docs", "links", "markdown", "verification", "s0"],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "description": "Repository root directory to scan."
+      },
+      "targets": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Optional relative Markdown files or directories (defaults to README.md and docs/**/*.md)."
+      }
+    }
+  },
+  "stages": [
+    {
+      "id": "scan",
+      "kind": "deterministic",
+      "description": "Collect README.md and docs/**/*.md files while skipping fenced code blocks."
+    },
+    {
+      "id": "analyze",
+      "kind": "deterministic",
+      "description": "Extract local Markdown links and HTML src/href targets and resolve them against disk."
+    },
+    {
+      "id": "report",
+      "kind": "deterministic",
+      "description": "Emit structured broken-link findings and Markdown summary with exact file:line citations."
+    }
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "id": "quality-windows-headless-check",
+  "schema_version": "smartscript.v2",
+  "category": "quality",
+  "entrypoint": "fractalpus.smartscripts.library.quality_packs:run_quality_windows_headless_check",
+  "cost_tier": "s0_deterministic",
+  "description": "AST-scan Python files for subprocess calls missing Windows headless creationflags or silent subprocess helpers.",
+  "tags": ["quality", "windows", "subprocess", "headless", "ast", "s0"],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "description": "Repository root directory to scan."
+      },
+      "targets": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Optional relative Python files or directories to scan."
+      }
+    }
+  },
+  "stages": [
+    {
+      "id": "scan",
+      "kind": "deterministic",
+      "description": "Discover Python source files and parse their ASTs."
+    },
+    {
+      "id": "analyze",
+      "kind": "deterministic",
+      "description": "Inspect subprocess.run/Popen/check_output/call/check_call invocations for headless kwargs or CREATE_NO_WINDOW flags."
+    },
+    {
+      "id": "report",
+      "kind": "deterministic",
+      "description": "Emit structured headless-compliance findings and Markdown report with exact file:line citations."
+    }
+  ]
+}

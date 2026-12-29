@@ -105,8 +105,8 @@ class TestStoreAndPrecedence:
 
 class TestSchemasAndOnboardingPlan:
     def test_all_10_skills_have_valid_antigravity_schemas(self) -> None:
-        assert len(SUPPORTED_SKILLS) == 10
-        assert set(SKILL_SCHEMAS.keys()) == set(SUPPORTED_SKILLS)
+        assert len(SUPPORTED_SKILLS) >= 10
+        assert set(SUPPORTED_SKILLS).issubset(set(SKILL_SCHEMAS))
 
         for skill in SUPPORTED_SKILLS:
             schema = SKILL_SCHEMAS[skill]

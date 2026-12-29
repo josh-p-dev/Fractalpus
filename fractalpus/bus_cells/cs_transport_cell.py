@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+import atexit
+from collections import deque
 import errno
 import http.client
+import io
+import ipaddress
+import select
 import socket
+import ssl
+import threading
+import urllib.parse
 
 from ._shared import (
     Any,
@@ -33,6 +41,229 @@ from ._cs_endpoint_store import (
 from fractalpus.effective_work import PLUMBING_CS_METHODS
 
 _PLUMBING_CS_METHODS = PLUMBING_CS_METHODS
+
+_IDEMPOTENT_CS_METHODS: frozenset[str] = frozenset({
+    "UpdateConversation",
+    "GetConversation",
+    "ListConversations",
+    "GetAllCascadeTrajectories",
+    "GetCascadeTrajectory",
+    "GetUserStatus",
+    "Ping",
+})
+_IDEMPOTENT_RETRY_BACKOFFS: tuple[float, ...] = (0.05, 0.15)
+_IDEMPOTENT_TRANSIENT_EXCS = (
+    TimeoutError,
+    socket.timeout,
+    ConnectionResetError,
+    http.client.RemoteDisconnected,
+)
+
+_ORIG_URLOPEN = urllib.request.urlopen
+
+_CS_POOL_LOCK = threading.Lock()
+_CS_IDLE_POOL: dict[tuple[str, str, int, str], deque[http.client.HTTPConnection]] = {}
+
+
+def _parse_cs_endpoint(addr: str) -> tuple[str, str, int, str, str]:
+    """Parse bare host[:port] or full http(s):// URL and normalize loopback hosts.
+
+    Returns ``(scheme, host, port, base_path, netloc)`` where ``localhost``,
+    ``::1``, and ``[::1]`` (case-insensitive) are normalized to ``127.0.0.1``.
+    Non-localhost hostnames, schemes (``http`` vs ``https``), and explicit/default
+    ports are preserved.
+    """
+    raw = str(addr or "").strip()
+    if not raw:
+        raise ValueError("Empty ConversationService endpoint address.")
+
+    if "://" in raw:
+        parsed = urllib.parse.urlsplit(raw)
+        scheme = (parsed.scheme or "http").lower()
+        if scheme not in ("http", "https"):
+            raise ValueError(f"Unsupported ConversationService scheme: {scheme!r}")
+        raw_host = parsed.hostname or ""
+        explicit_port = parsed.port
+        base_path = parsed.path or ""
+    else:
+        candidate = raw
+        if not candidate.startswith("[") and candidate.count(":") > 1:
+            try:
+                ipaddress.ip_address(candidate)
+                candidate = f"[{candidate}]"
+            except ValueError:
+                host_part, port_part = candidate.rsplit(":", 1)
+                if port_part.isdigit():
+                    try:
+                        ipaddress.ip_address(host_part)
+                        candidate = f"[{host_part}]:{port_part}"
+                    except ValueError:
+                        pass
+        parsed = urllib.parse.urlsplit(f"http://{candidate}")
+        scheme = "http"
+        raw_host = parsed.hostname or ""
+        explicit_port = parsed.port
+        base_path = parsed.path or ""
+
+    if not raw_host:
+        raise ValueError(f"Invalid ConversationService endpoint address: {addr!r}")
+
+    lower_host = raw_host.strip("[]").lower()
+    if lower_host in ("localhost", "::1"):
+        host = "127.0.0.1"
+    else:
+        host = raw_host.strip("[]")
+
+    default_port = 443 if scheme == "https" else 80
+    port = int(explicit_port) if explicit_port is not None else default_port
+
+    host_for_url = f"[{host}]" if ":" in host else host
+    if explicit_port is not None:
+        netloc = f"{host_for_url}:{port}"
+    else:
+        netloc = host_for_url
+
+    return scheme, host, port, base_path, netloc
+
+
+def normalize_cs_address(addr: str) -> str:
+    """Normalize a ConversationService address or URL for loopback keep-alive reuse."""
+    raw = str(addr or "").strip()
+    scheme, _host, _port, base_path, netloc = _parse_cs_endpoint(raw)
+    if "://" in raw:
+        return f"{scheme}://{netloc}{base_path}"
+    return f"{netloc}{base_path}"
+
+
+def _pool_key(scheme: str, host: str, port: int) -> tuple[str, str, int, str]:
+    ssl_mode = "tls_default" if scheme == "https" else "plain"
+    return (scheme, host, int(port), ssl_mode)
+
+
+def _safe_close_conn(conn: http.client.HTTPConnection | None) -> None:
+    if conn is None:
+        return
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _is_idle_socket_alive(conn: http.client.HTTPConnection) -> bool:
+    """Non-blocking probe to evict peer-closed or desynced idle sockets before send."""
+    sock = getattr(conn, "sock", None)
+    if sock is None:
+        return False
+    try:
+        readable, _, errored = select.select([sock], [], [sock], 0)
+    except (OSError, ValueError):
+        return False
+    if errored:
+        return False
+    if not readable:
+        return True
+    prev_timeout: float | None = None
+    try:
+        prev_timeout = sock.gettimeout()
+        sock.settimeout(0.0)
+        sock.recv(1, socket.MSG_PEEK)
+        # Either EOF (b"") or unexpected unread bytes on an idle socket: evict it.
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        if prev_timeout is not None:
+            try:
+                sock.settimeout(prev_timeout)
+            except OSError:
+                pass
+
+
+def _should_keep_alive(resp: http.client.HTTPResponse) -> bool:
+    if getattr(resp, "will_close", False):
+        return False
+    conn_hdr = resp.getheader("Connection") or ""
+    tokens = {tok.strip().lower() for tok in conn_hdr.split(",") if tok.strip()}
+    return "close" not in tokens
+
+
+def _make_cs_connection(scheme: str, host: str, port: int, timeout: float) -> http.client.HTTPConnection:
+    if scheme == "https":
+        return http.client.HTTPSConnection(
+            host,
+            port,
+            timeout=timeout,
+            context=ssl.create_default_context(),
+        )
+    return http.client.HTTPConnection(host, port, timeout=timeout)
+
+
+def _borrow_cs_connection(
+    scheme: str,
+    host: str,
+    port: int,
+    timeout: float,
+) -> tuple[http.client.HTTPConnection, bool]:
+    key = _pool_key(scheme, host, port)
+    while True:
+        with _CS_POOL_LOCK:
+            bucket = _CS_IDLE_POOL.get(key)
+            conn = bucket.pop() if bucket else None
+        if conn is None:
+            return _make_cs_connection(scheme, host, port, timeout), False
+        if not _is_idle_socket_alive(conn):
+            _safe_close_conn(conn)
+            continue
+        conn.timeout = timeout
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            try:
+                sock.settimeout(timeout)
+            except OSError:
+                _safe_close_conn(conn)
+                continue
+        return conn, True
+
+
+def _return_cs_connection(
+    scheme: str,
+    host: str,
+    port: int,
+    conn: http.client.HTTPConnection,
+) -> None:
+    if getattr(conn, "sock", None) is None:
+        _safe_close_conn(conn)
+        return
+    key = _pool_key(scheme, host, port)
+    with _CS_POOL_LOCK:
+        bucket = _CS_IDLE_POOL.get(key)
+        if bucket is None:
+            bucket = deque()
+            _CS_IDLE_POOL[key] = bucket
+        bucket.append(conn)
+
+
+def close_cs_connection_pool() -> int:
+    """Close and discard all idle pooled ConversationService connections."""
+    conns: list[http.client.HTTPConnection] = []
+    with _CS_POOL_LOCK:
+        for bucket in _CS_IDLE_POOL.values():
+            while bucket:
+                conns.append(bucket.pop())
+        _CS_IDLE_POOL.clear()
+    for conn in conns:
+        _safe_close_conn(conn)
+    return len(conns)
+
+
+def reset_cs_connection_pool() -> int:
+    """Alias for ``close_cs_connection_pool`` for test isolation."""
+    return close_cs_connection_pool()
+
+
+atexit.register(close_cs_connection_pool)
 
 
 def _emit_cell_decision_effect(
@@ -220,33 +451,90 @@ def call_cs(
     if not addr or not csrf:
         raise RuntimeError("ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN missing in environment.")
 
-    def _build_req(target_addr: str, target_csrf: str) -> urllib.request.Request:
-        url = f"http://{target_addr}/product.v1.ConversationService/{method}"
+    def _build_headers(target_csrf: str) -> dict[str, str]:
+        return {
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": target_csrf,
+            "Connection": "keep-alive",
+        }
+
+    def _build_req(target_url: str, target_csrf: str, body_bytes: bytes) -> urllib.request.Request:
         return urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Connect-Protocol-Version": "1",
-                "x-antigravity-csrf-token": target_csrf,
-            },
+            target_url,
+            data=body_bytes,
+            headers=_build_headers(target_csrf),
             method="POST",
         )
 
     eff_timeout = max(0.1, float(timeout))
+    body_bytes = json.dumps(payload).encode("utf-8")
     ob = get_org_bus()
     cs_circuit_name = ob._CS_CIRCUIT_NAME
     registry = ob.get_cs_circuit_registry()
+    use_monkeypatched_urlopen = urllib.request.urlopen is not _ORIG_URLOPEN
     refreshed_once = False
+    idempotent_retries_used = 0
+    is_idempotent = method in _IDEMPOTENT_CS_METHODS
     while True:
-        req = _build_req(addr, csrf)
+        scheme, host, port, base_path, netloc = _parse_cs_endpoint(addr)
+        rpc_path = f"{base_path.rstrip('/')}/product.v1.ConversationService/{method}"
+        url = f"{scheme}://{netloc}{rpc_path}"
+        headers = _build_headers(csrf)
         permit = registry.acquire(cs_circuit_name, key=method) if registry is not None else None
         outcome_recorded = False
         response_received = False
         try:
-            with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
+            if use_monkeypatched_urlopen:
+                req = _build_req(url, csrf, body_bytes)
+                with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
+                    response_received = True
+                    parsed = json.loads(resp.read().decode("utf-8"))
+            else:
+                allow_stale_retry = True
+                while True:
+                    conn, reused = _borrow_cs_connection(scheme, host, port, eff_timeout)
+                    try:
+                        conn.request("POST", rpc_path, body=body_bytes, headers=headers)
+                        resp = conn.getresponse()
+                    except (
+                        http.client.RemoteDisconnected,
+                        BrokenPipeError,
+                        ConnectionResetError,
+                    ):
+                        _safe_close_conn(conn)
+                        if reused and allow_stale_retry and not response_received:
+                            allow_stale_retry = False
+                            continue
+                        raise
+                    except Exception:
+                        _safe_close_conn(conn)
+                        raise
+                    break
+
                 response_received = True
-                parsed = json.loads(resp.read().decode("utf-8"))
+                try:
+                    raw_body = resp.read()
+                except Exception:
+                    _safe_close_conn(conn)
+                    raise
+                status = int(resp.status)
+                keep_alive = _should_keep_alive(resp)
+                resp_headers = resp.headers
+                resp_reason = resp.reason or ""
+                if keep_alive:
+                    _return_cs_connection(scheme, host, port, conn)
+                else:
+                    _safe_close_conn(conn)
+                if status >= 400:
+                    raise urllib.error.HTTPError(
+                        url=url,
+                        code=status,
+                        msg=resp_reason,
+                        hdrs=resp_headers,
+                        fp=io.BytesIO(raw_body),
+                    )
+                parsed = json.loads(raw_body.decode("utf-8"))
             if registry is not None:
                 registry.record_success(cs_circuit_name, key=method, permit=permit)
                 outcome_recorded = True
@@ -339,6 +627,18 @@ def call_cs(
                     addr, csrf = fresh_addr, fresh_csrf
                     refreshed_once = True
                     continue
+            if (
+                is_idempotent
+                and isinstance(exc, _IDEMPOTENT_TRANSIENT_EXCS)
+                and idempotent_retries_used < len(_IDEMPOTENT_RETRY_BACKOFFS)
+            ):
+                delay_s = _IDEMPOTENT_RETRY_BACKOFFS[idempotent_retries_used]
+                idempotent_retries_used += 1
+                if registry is not None and permit is not None:
+                    registry.release_without_outcome(permit)
+                    outcome_recorded = True
+                time.sleep(delay_s)
+                continue
             if not definite_pre_delivery:
                 try:
                     setattr(exc, "uncertain_delivery", True)

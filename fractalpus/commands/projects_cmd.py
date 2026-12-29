@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
-from typing import Any, Callable
+import os
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
 
 from fractalpus.commands import CommandSpec
 
@@ -88,6 +91,223 @@ def _format_transfer_human(result: dict[str, Any]) -> str:
     )
 
 
+def _resolve_signing_key(args: argparse.Namespace) -> tuple[str | None, str | None]:
+    """Resolve signing key from env var name or UTF-8 key file without exposing the key."""
+    env_name = getattr(args, "signing_key_env", None)
+    key_file = getattr(args, "signing_key_file", None)
+    if env_name and key_file:
+        return None, "Specify only one of --signing-key-env or --signing-key-file."
+    if not env_name and not key_file:
+        return None, "Missing signing key: provide --signing-key-env or --signing-key-file."
+    if env_name:
+        norm_env = str(env_name).strip()
+        if not norm_env:
+            return None, "--signing-key-env must be a non-empty environment variable name."
+        raw = os.environ.get(norm_env, "")
+        key = raw.strip()
+        if not key:
+            return None, f"Signing key environment variable {norm_env!r} is unset or empty."
+        return key, None
+    key_path = Path(str(key_file))
+    try:
+        key = key_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None, f"Unable to read signing key file: {key_path}"
+    if not key:
+        return None, f"Signing key file is empty: {key_path}"
+    return key, None
+
+
+def _load_mailbox_payload(args: argparse.Namespace) -> tuple[dict[str, Any] | None, str | None]:
+    raw_json = getattr(args, "payload_json", None)
+    payload_file = getattr(args, "payload_file", None)
+    if raw_json is not None and payload_file is not None:
+        return None, "Specify only one of --payload-json or --payload-file."
+    if raw_json is None and payload_file is None:
+        return None, "Missing payload: provide --payload-json or --payload-file."
+    try:
+        if payload_file is not None:
+            raw_text = Path(str(payload_file)).read_text(encoding="utf-8")
+        else:
+            raw_text = str(raw_json)
+        parsed = json.loads(raw_text)
+    except OSError as exc:
+        return None, f"Unable to read payload file: {exc}"
+    except json.JSONDecodeError as exc:
+        return None, f"Invalid JSON payload: {exc}"
+    if not isinstance(parsed, dict) or not parsed:
+        return None, "Payload must be a non-empty JSON object."
+    return parsed, None
+
+
+def _format_mailbox_send_human(result: dict[str, Any]) -> str:
+    if not result.get("ok"):
+        return f"ERROR: mailbox send failed ({result.get('error', 'send_failed')})"
+    return (
+        f"Sent mailbox capsule {result.get('message_id')} (seq={result.get('seq')}): "
+        f"{result.get('from_project_id')} -> {result.get('to_project_id')} [topic={result.get('topic')}]\n"
+        f"  inbox:  {result.get('target_inbox_path')}\n"
+        f"  outbox: {result.get('source_outbox_path')}"
+    )
+
+
+def _format_mailbox_read_human(result: dict[str, Any]) -> str:
+    if not result.get("ok"):
+        return f"ERROR: mailbox read failed ({result.get('error', 'read_failed')})"
+    verified = result.get("verified") or []
+    rejected = result.get("rejected") or []
+    lines = [f"Mailbox inbox: {len(verified)} verified, {len(rejected)} rejected."]
+    for item in verified:
+        lines.append(
+            f"  [OK] {item.get('message_id')} seq={item.get('seq')} "
+            f"{item.get('from_project_id')} -> {item.get('to_project_id')} topic={item.get('topic')}"
+        )
+    for item in rejected:
+        lines.append(
+            f"  [REJECTED] {item.get('message_id') or item.get('envelope_path')}: {item.get('reason')}"
+        )
+    return "\n".join(lines)
+
+
+def _format_mailbox_ack_human(result: dict[str, Any]) -> str:
+    if not result.get("ok"):
+        return f"ERROR: mailbox ack failed ({result.get('error', 'ack_failed')})"
+    return (
+        f"Acked mailbox message {result.get('message_id')} (status={result.get('status')}):\n"
+        f"  target_ack: {result.get('target_ack_path')}\n"
+        f"  source_ack: {result.get('source_ack_path')}"
+    )
+
+
+def _format_mailbox_verify_human(result: dict[str, Any]) -> str:
+    if not result.get("ok"):
+        reason = result.get("reason") or result.get("error") or "verification_failed"
+        return f"INVALID mailbox envelope: {reason}"
+    return (
+        f"VALID mailbox envelope {result.get('message_id')} (seq={result.get('seq')}): "
+        f"{result.get('from_project_id')} -> {result.get('to_project_id')} topic={result.get('topic')}"
+    )
+
+
+def _cmd_mailbox_send(args: argparse.Namespace) -> int:
+    from fractalpus.projects.mailbox import MailboxError, send_mailbox_capsule
+
+    as_json = bool(getattr(args, "json", False))
+    signing_key, key_err = _resolve_signing_key(args)
+    if key_err or signing_key is None:
+        return _emit_result({"ok": False, "error": key_err or "missing_signing_key"}, as_json=as_json, human_formatter=_format_mailbox_send_human)
+    payload, payload_err = _load_mailbox_payload(args)
+    if payload_err or payload is None:
+        return _emit_result({"ok": False, "error": payload_err or "invalid_payload"}, as_json=as_json, human_formatter=_format_mailbox_send_human)
+    try:
+        result = send_mailbox_capsule(
+            args.source_repo,
+            args.target_repo,
+            from_project_id=args.from_project_id,
+            to_project_id=args.to_project_id,
+            from_l0_cid=args.from_l0_cid,
+            payload=payload,
+            signing_key=signing_key,
+            topic=str(getattr(args, "topic", "federation") or "federation"),
+            seq=getattr(args, "seq", None),
+            key_id=str(getattr(args, "key_id", "default") or "default"),
+        )
+    except MailboxError as exc:
+        result = {"ok": False, "error": str(exc)}
+    return _emit_result(result, as_json=as_json, human_formatter=_format_mailbox_send_human)
+
+
+def _cmd_mailbox_read(args: argparse.Namespace) -> int:
+    from fractalpus.projects.mailbox import MailboxError, read_mailbox_inbox
+
+    as_json = bool(getattr(args, "json", False))
+    signing_key, key_err = _resolve_signing_key(args)
+    if key_err or signing_key is None:
+        return _emit_result({"ok": False, "error": key_err or "missing_signing_key"}, as_json=as_json, human_formatter=_format_mailbox_read_human)
+    try:
+        raw = read_mailbox_inbox(
+            args.repo,
+            signing_key=signing_key,
+            mark_seen=bool(getattr(args, "mark_seen", False)),
+        )
+        result: dict[str, Any] = {"ok": True, **raw}
+    except MailboxError as exc:
+        result = {"ok": False, "error": str(exc)}
+    return _emit_result(result, as_json=as_json, human_formatter=_format_mailbox_read_human)
+
+
+def _cmd_mailbox_ack(args: argparse.Namespace) -> int:
+    from fractalpus.projects.mailbox import MailboxError, ack_mailbox_message
+
+    as_json = bool(getattr(args, "json", False))
+    signing_key, key_err = _resolve_signing_key(args)
+    if key_err or signing_key is None:
+        return _emit_result({"ok": False, "error": key_err or "missing_signing_key"}, as_json=as_json, human_formatter=_format_mailbox_ack_human)
+
+    message_id = getattr(args, "message_id", None)
+    envelope_path = getattr(args, "envelope", None)
+    if not message_id and envelope_path:
+        try:
+            env_data = json.loads(Path(str(envelope_path)).read_text(encoding="utf-8"))
+            if isinstance(env_data, dict):
+                message_id = env_data.get("message_id")
+        except (OSError, json.JSONDecodeError) as exc:
+            return _emit_result(
+                {"ok": False, "error": f"Unable to read envelope for message_id: {exc}"},
+                as_json=as_json,
+                human_formatter=_format_mailbox_ack_human,
+            )
+    if not message_id or not str(message_id).strip():
+        return _emit_result(
+            {"ok": False, "error": "Provide --message-id (or --envelope containing message_id)."},
+            as_json=as_json,
+            human_formatter=_format_mailbox_ack_human,
+        )
+
+    try:
+        result = ack_mailbox_message(
+            args.target_repo,
+            args.source_repo,
+            message_id=str(message_id),
+            ack_l0_cid=args.ack_l0_cid,
+            status=str(getattr(args, "status", "acked") or "acked"),
+            detail=str(getattr(args, "detail", "") or ""),
+            signing_key=signing_key,
+            key_id=str(getattr(args, "key_id", "default") or "default"),
+        )
+    except MailboxError as exc:
+        result = {"ok": False, "error": str(exc)}
+    return _emit_result(result, as_json=as_json, human_formatter=_format_mailbox_ack_human)
+
+
+def _cmd_mailbox_verify(args: argparse.Namespace) -> int:
+    from fractalpus.projects.mailbox import verify_mailbox_envelope
+
+    as_json = bool(getattr(args, "json", False))
+    signing_key, key_err = _resolve_signing_key(args)
+    if key_err or signing_key is None:
+        return _emit_result(
+            {"ok": False, "valid": False, "error": key_err or "missing_signing_key"},
+            as_json=as_json,
+            human_formatter=_format_mailbox_verify_human,
+        )
+    raw = verify_mailbox_envelope(
+        args.envelope,
+        signing_key=signing_key,
+        seen_store=getattr(args, "seen_store", None),
+    )
+    result: dict[str, Any] = {"ok": bool(raw.get("valid")), **raw}
+    return _emit_result(result, as_json=as_json, human_formatter=_format_mailbox_verify_human)
+
+
+def _cmd_mailbox(args: argparse.Namespace) -> int:
+    mb_func = getattr(args, "mailbox_func", None)
+    if callable(mb_func):
+        return int(mb_func(args))
+    print("Usage: fractalpus projects mailbox {send,read,ack,verify} ...")
+    return 1
+
+
 def _cmd_discover(args: argparse.Namespace) -> int:
     from fractalpus.projects.discovery import discover_projects
 
@@ -146,7 +366,7 @@ def cmd_projects(args: argparse.Namespace) -> int:
     sub_func = getattr(args, "projects_func", None)
     if callable(sub_func):
         return int(sub_func(args))
-    print("Usage: fractalpus projects {discover,bootstrap,launch,transfer-swarm} ...")
+    print("Usage: fractalpus projects {discover,bootstrap,launch,transfer-swarm,mailbox} ...")
     return 1
 
 
@@ -208,6 +428,69 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
     p_transfer.add_argument("--dry-run", action="store_true", help="Write handoff artifacts and dry-run target L0 launch.")
     p_transfer.add_argument("--json", action="store_true", help="Output JSON.")
     p_transfer.set_defaults(func=cmd_projects, projects_func=_cmd_transfer_swarm)
+
+    p_mailbox = proj_sub.add_parser(
+        "mailbox",
+        help="Send, read, acknowledge, and verify signed cross-project mailbox envelopes.",
+    )
+    p_mailbox.set_defaults(func=cmd_projects, projects_func=_cmd_mailbox)
+    mb_sub = p_mailbox.add_subparsers(dest="mailbox_command")
+
+    def _add_key_args(parser: argparse.ArgumentParser) -> None:
+        key_group = parser.add_mutually_exclusive_group()
+        key_group.add_argument(
+            "--signing-key-env",
+            default=None,
+            help="Environment variable name holding the HMAC signing key.",
+        )
+        key_group.add_argument(
+            "--signing-key-file",
+            default=None,
+            help="Path to a UTF-8 file containing the HMAC signing key.",
+        )
+
+    p_mb_send = mb_sub.add_parser("send", help="Pack, sign, and deliver a cross-project mailbox capsule.")
+    p_mb_send.add_argument("--source-repo", required=True, help="Source repository directory.")
+    p_mb_send.add_argument("--target-repo", required=True, help="Target repository directory.")
+    p_mb_send.add_argument("--from-project-id", required=True, help="Sender Antigravity project ID.")
+    p_mb_send.add_argument("--to-project-id", required=True, help="Recipient Antigravity project ID.")
+    p_mb_send.add_argument("--from-l0-cid", required=True, help="Sender L0 conversation ID.")
+    p_mb_send.add_argument("--topic", default="federation", help="Mailbox topic label (default: federation).")
+    payload_group = p_mb_send.add_mutually_exclusive_group()
+    payload_group.add_argument("--payload-json", default=None, help="Inline JSON object string for capsule payload.")
+    payload_group.add_argument("--payload-file", default=None, help="Path to UTF-8 JSON object file for capsule payload.")
+    p_mb_send.add_argument("--seq", type=int, default=None, help="Optional explicit positive sequence number.")
+    p_mb_send.add_argument("--key-id", default="default", help="Optional signing key ID (default: default).")
+    _add_key_args(p_mb_send)
+    p_mb_send.add_argument("--json", action="store_true", help="Output JSON.")
+    p_mb_send.set_defaults(func=cmd_projects, projects_func=_cmd_mailbox, mailbox_func=_cmd_mailbox_send)
+
+    p_mb_read = mb_sub.add_parser("read", help="Scan and verify signed envelopes in a repo's mailbox inbox.")
+    p_mb_read.add_argument("--repo", "--target-repo", dest="repo", required=True, help="Target repository directory.")
+    p_mb_read.add_argument("--mark-seen", action="store_true", help="Record verified messages in the seen replay ledger.")
+    _add_key_args(p_mb_read)
+    p_mb_read.add_argument("--json", action="store_true", help="Output JSON.")
+    p_mb_read.set_defaults(func=cmd_projects, projects_func=_cmd_mailbox, mailbox_func=_cmd_mailbox_read)
+
+    p_mb_ack = mb_sub.add_parser("ack", help="Write a signed acknowledgment to both target and source repos.")
+    p_mb_ack.add_argument("--target-repo", required=True, help="Target (receiving) repository directory.")
+    p_mb_ack.add_argument("--source-repo", required=True, help="Source (sending) repository directory.")
+    p_mb_ack.add_argument("--message-id", default=None, help="Message ID to acknowledge (or infer from --envelope).")
+    p_mb_ack.add_argument("--envelope", default=None, help="Optional envelope JSON path to infer --message-id.")
+    p_mb_ack.add_argument("--ack-l0-cid", required=True, help="Acknowledging L0 conversation ID.")
+    p_mb_ack.add_argument("--status", default="acked", help="Ack status string (default: acked).")
+    p_mb_ack.add_argument("--detail", default="", help="Optional ack detail message.")
+    p_mb_ack.add_argument("--key-id", default="default", help="Optional signing key ID (default: default).")
+    _add_key_args(p_mb_ack)
+    p_mb_ack.add_argument("--json", action="store_true", help="Output JSON.")
+    p_mb_ack.set_defaults(func=cmd_projects, projects_func=_cmd_mailbox, mailbox_func=_cmd_mailbox_ack)
+
+    p_mb_verify = mb_sub.add_parser("verify", help="Verify a mailbox envelope fail-closed.")
+    p_mb_verify.add_argument("--envelope", required=True, help="Path to mailbox envelope JSON file.")
+    p_mb_verify.add_argument("--seen-store", default=None, help="Optional path to seen-ledger JSON for replay checks.")
+    _add_key_args(p_mb_verify)
+    p_mb_verify.add_argument("--json", action="store_true", help="Output JSON.")
+    p_mb_verify.set_defaults(func=cmd_projects, projects_func=_cmd_mailbox, mailbox_func=_cmd_mailbox_verify)
 
     return p_projects
 

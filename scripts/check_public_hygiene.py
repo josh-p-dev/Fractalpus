@@ -1852,6 +1852,116 @@ def check_media_privacy_gate(
     return findings
 
 
+_RELEASE_NOTES_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_RELEASE_NOTES_BARE_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.+-])@([A-Za-z0-9][A-Za-z0-9_-]*)")
+
+
+def _mask_inline_code_spans(line: str) -> str:
+    """Replace Markdown inline code spans (`...`, ``...``, etc.) with spaces, preserving column offsets."""
+    out: list[str] = []
+    idx = 0
+    n = len(line)
+    while idx < n:
+        if line[idx] == "`":
+            end_ticks = idx
+            while end_ticks < n and line[end_ticks] == "`":
+                end_ticks += 1
+            ticks = line[idx:end_ticks]
+            close_idx = line.find(ticks, end_ticks)
+            if close_idx != -1:
+                span_end = close_idx + len(ticks)
+                out.append(" " * (span_end - idx))
+                idx = span_end
+                continue
+            out.append(ticks)
+            idx = end_ticks
+            continue
+        out.append(line[idx])
+        idx += 1
+    return "".join(out)
+
+
+def scan_release_notes_text(rel_path: str, text: str) -> list[dict[str, Any]]:
+    """Fail-closed System-0 sanitizer for CHANGELOG.md and extracted GitHub release notes.
+
+    Rejects:
+    1. Raw ASCII control characters (ord(ch) < 32) except \\n, \\r, \\t (even inside code spans/blocks).
+    2. Bare GitHub @mentions outside fenced code blocks and inline code spans.
+    """
+    norm_path = rel_path.replace("\\", "/")
+    findings: list[dict[str, Any]] = []
+    # Split strictly on \n so \x0b (\v) and \x0c (\f) are NOT silently swallowed by str.splitlines().
+    raw_lines = text.split("\n")
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    for line_no, raw_line in enumerate(raw_lines, start=1):
+        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+
+        # 1. Raw ASCII control characters (even inside code blocks/spans)
+        for col_idx, ch in enumerate(line, start=1):
+            code = ord(ch)
+            if code < 32 and ch not in ("\t", "\n", "\r"):
+                findings.append({
+                    "kind": "hygiene",
+                    "rule": "release_notes_control_char",
+                    "path": norm_path,
+                    "line": line_no,
+                    "column": col_idx,
+                    "match": f"0x{code:02x}",
+                    "message": (
+                        f"Raw ASCII control character 0x{code:02x} ({ch!r}) detected in release notes; "
+                        "escape or remove control characters."
+                    ),
+                })
+
+        # Track fenced code blocks (``` or ~~~)
+        fence_match = _RELEASE_NOTES_FENCE_RE.match(line)
+        if fence_match:
+            marker = fence_match.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+                continue
+            if marker[0] == fence_char and len(marker) >= fence_len:
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+                continue
+
+        if in_fence:
+            continue
+
+        # 2. Bare @mentions outside inline code spans
+        masked = _mask_inline_code_spans(line)
+        for match in _RELEASE_NOTES_BARE_MENTION_RE.finditer(masked):
+            findings.append({
+                "kind": "hygiene",
+                "rule": "release_notes_bare_mention",
+                "path": norm_path,
+                "line": line_no,
+                "column": match.start() + 1,
+                "match": match.group(0),
+                "message": (
+                    f"Bare GitHub mention {match.group(0)!r} outside backticks in release notes; "
+                    f"wrap in backticks like `{match.group(0)}`."
+                ),
+            })
+
+    return findings
+
+
+def check_release_notes_text(text: str, *, source: str = "CHANGELOG.md") -> list[str]:
+    """Return human-readable System-0 sanitizer violations for CHANGELOG/release notes text."""
+    violations: list[str] = []
+    for item in scan_release_notes_text(source, text):
+        loc = f"{item['path']}:{item['line']}:{item['column']}"
+        violations.append(f"[{item['rule']}] {loc}: {item['message']} [{item['match']}]")
+    return violations
+
+
 def scan_jev_honesty_text(rel_path: str, text: str) -> list[dict[str, Any]]:
     """Flag dishonest claims describing hosted Jev API as local, $0, zero-cost, free-local, or offline."""
     norm_path = rel_path.replace("\\", "/")
@@ -1988,6 +2098,8 @@ def scan_repo(
         files_scanned += 1
         findings.extend(scan_file_text(rel_path, text))
         findings.extend(scan_jev_honesty_text(rel_path, text))
+        if rel_path.replace("\\", "/") == "CHANGELOG.md":
+            findings.extend(scan_release_notes_text(rel_path, text))
         findings.extend(_scan_text_for_denylist(rel_path, text, denylist_patterns))
 
     if not is_scoped:

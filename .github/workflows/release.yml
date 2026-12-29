@@ -1271,6 +1271,10 @@ jobs:
           import os
           import pathlib
           import re
+          import sys
+
+          sys.path.insert(0, str(pathlib.Path("scripts").resolve()))
+          from check_public_hygiene import check_release_notes_text
 
           version = os.environ["VERSION"]
           changelog = pathlib.Path("CHANGELOG.md")
@@ -1284,7 +1288,14 @@ jobs:
               )
               match = pattern.search(text)
               if match and match.group(1).strip():
-                  notes_path.write_text(match.group(1).strip() + "\n", encoding="utf-8")
+                  extracted = match.group(1).strip() + "\n"
+                  violations = check_release_notes_text(extracted, source="release_notes.md")
+                  if violations:
+                      print("ERROR: Release notes failed System-0 sanitizer:", file=sys.stderr)
+                      for violation in violations:
+                          print(f"  - {violation}", file=sys.stderr)
+                      sys.exit(1)
+                  notes_path.write_text(extracted, encoding="utf-8")
                   found = True
           gh_output = os.environ.get("GITHUB_OUTPUT")
           if gh_output:

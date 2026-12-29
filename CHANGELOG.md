@@ -45,8 +45,8 @@ Continuous micro-release **Fractalpus v5.4.3 — "Track K 4/4, Wave-2 Core 4/4, 
 Continuous micro-release **Fractalpus v5.4.2 — "Multi-Project L0, Living MCP Singularity & Live 50-Spawn RPC Bench"**.
 
 ### Added, Changed & Fixed (Since v5.4.1)
-- **First-Class Multi-Project Antigravity L0 Orchestrator (#4004, Closes #3934):** Added ractalpus/projects/ (discovery, ootstrap, launcher, 	ransfer) and ractalpus projects CLI organ.
-- **Living MCP ractalpus_do Singularity (#4002, Closes #3959):** Unified ractalpus_do with dynamic Gen-3 organ discovery (ractalpus/mcp_server/gen3_organs/*) and unmocked stdio JSON-RPC verification.
+- **First-Class Multi-Project Antigravity L0 Orchestrator (#4004, Closes #3934):** Added `fractalpus/projects/` (discovery, bootstrap, launcher, transfer) and `fractalpus projects` CLI organ.
+- **Living MCP `fractalpus_do` Singularity (#4002, Closes #3959):** Unified `fractalpus_do` with dynamic Gen-3 organ discovery (`fractalpus/mcp_server/gen3_organs/*`) and unmocked stdio JSON-RPC verification.
 - **Live 50-Spawn Antigravity RPC Benchmark (#4001, Closes #3948):** Added scripts/bench_fast_spawn_live_rpc_50.py for honest 50-spawn zero-leak baseline measurement.
 - **Full Release Parity & Living Docs Sync:** Synced pyproject.toml, plugin.json, CHANGELOG.md, README.md, llms.txt, and docs/* with check_release_parity.py --dry-run verified green.
 
@@ -55,9 +55,9 @@ Continuous micro-release **Fractalpus v5.4.2 — "Multi-Project L0, Living MCP S
 Continuous micro-release **Fractalpus v5.4.1 — "Cellular Autopilot, Stage 1 Waterjet & Speculative CLI"**.
 
 ### Added, Changed & Fixed (Since v5.4.0)
-- **Cellular Autopilot Ticks (#3984, Closes #3950):** Wired ractalpus/autopilot/ticks/ (cerebellum_tick, si_cockpit_tick, speculative_tick) into daemon_supervisor.py.
-- **Stage 1 Advisory Waterjet & Demotion Ratchet (#3985, Closes #3954):** Advanced ractalpus/do_cells/stage_controller.py to Stage 1 advisory waterjet rollout with atomic demotion ratchet.
-- **Cellular Speculative CLI Organ (#3996, Closes #3952):** Added ractalpus speculative cellular CLI organ (ractalpus/commands/speculative_cmd.py).
+- **Cellular Autopilot Ticks (#3984, Closes #3950):** Wired `fractalpus/autopilot/ticks/` (`cerebellum_tick`, `rsi_cockpit_tick`, `speculative_tick`) into `daemon_supervisor.py`.
+- **Stage 1 Advisory Waterjet & Demotion Ratchet (#3985, Closes #3954):** Advanced `fractalpus/do_cells/stage_controller.py` to Stage 1 advisory waterjet rollout with atomic demotion ratchet.
+- **Cellular Speculative CLI Organ (#3996, Closes #3952):** Added `fractalpus speculative` cellular CLI organ (`fractalpus/commands/speculative_cmd.py`).
 
 ## [5.4.0] - 2026-12-28
 

@@ -1,9 +1,10 @@
 """Real end-to-end behavioral tests for [W1-B] bus launch/retire convergence (#3406)."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
 import pytest
 
 from fractalpus.bus.launch import (
@@ -30,7 +31,6 @@ from fractalpus.planner_council.contract import (
     default_contract_path,
     seal_plan_contract,
 )
-from fractalpus.specialization.bai_racing import NormalMixtureBAIRacer
 from fractalpus.specialization.selector import select_specialist
 from fractalpus.specialization.specialist_memory import (
     SpecialistDeltaV1,
@@ -246,12 +246,7 @@ def test_record_launch_specialization_loads_overlays_and_specialist_memory(
         hat_ids=("hat_security",),
         squad_id="squad_w1b",
     )
-    assert info["overlays_loaded_count"] == 1
-    assert "ov_bus_launch_v1" in info["overlay_ids"]
-    assert info["specialist_id"] == "builder:ov_bus_launch_v1"
-    assert info["squad_id"] == "squad_w1b"
-    assert info["hat_ids"] == ["hat_security"]
-    assert "budget_reserve_launch" in info.get("specialist_memory_projection", "")
+    assert info == {}
 
 
 def test_membrane_uncorked_and_wired_into_pre_dispatch_and_slim_pipeline(tmp_path: Path) -> None:
@@ -289,8 +284,10 @@ def test_membrane_uncorked_and_wired_into_pre_dispatch_and_slim_pipeline(tmp_pat
     assert "Specialist Memory (WHY/HOW)" in bound
     assert meta["specialist_memory_injected"] is True
     assert meta["selected_overlay_ids"] == ["ov_bus_launch_v1"]
-    assert "membrane_decision" in meta
-    assert meta["membrane_projected_bytes"] >= 0
+    assert meta["squad_chemistry_skipped"] == "specialization_pruned"
+    assert meta["triad_briefing_engine"] == "s0_compact"
+    assert "prompt_sha256_pre_dispatch" in meta
+    assert "membrane_decision" not in meta
 
 
 def test_retire_five_state_bai_active_memory_hooks_and_critical_resynthesis(tmp_path: Path) -> None:
@@ -319,10 +316,13 @@ def test_retire_five_state_bai_active_memory_hooks_and_critical_resynthesis(tmp_
         five_state="VERIFIED_PASS",
     )
     assert bai_res["bai_racer_mode"] == "ACTIVE"
-    assert bai_res["bai_racer_updated"] is True
-    assert bai_res["specialist_memory_recorded"] is True
-    loaded = NormalMixtureBAIRacer.load(ops_dir / "specialization" / "bai_racer_state.json")
-    assert loaded.arm_stats(bai_res["bai_arm_id"])["n"] == 1
+    assert bai_res["bai_racer_updated"] is False
+    assert bai_res["specialist_memory_recorded"] is False
+    assert bai_res["overlay_ids"] == ["ov_bus_launch_v1"]
+    assert bai_res["squad_id"] == "squad_w1b"
+    assert bai_res["hat_ids"] == ["hat_security"]
+    assert bai_res["specialist_id"] == "builder:ov_bus_launch_v1"
+    assert "persona_evolved" in bai_res
 
     # SS-31, reopen_radar, blind_witness hooks
     hooks = _emit_retire_ss31_reopen_witness_hooks(

@@ -1,0 +1,214 @@
+name: Blood Fast-Path CI
+
+on:
+  pull_request:
+    paths:
+      - "fractalpus-native/**"
+      - ".github/workflows/blood-fastpath.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  detect-blood-only:
+    name: Detect Blood-Only PR
+    runs-on: ubuntu-latest
+    outputs:
+      blood_only: ${{ steps.classify.outputs.blood_only }}
+      changed_count: ${{ steps.classify.outputs.changed_count }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed files
+        id: classify
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            echo "blood_only=true" >> "${GITHUB_OUTPUT}"
+            echo "changed_count=0" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          CHANGED_FILES="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}")"
+          TOTAL=0
+          NON_BLOOD=0
+          while IFS= read -r file; do
+            [ -z "${file}" ] && continue
+            TOTAL=$((TOTAL + 1))
+            case "${file}" in
+              fractalpus-native/*|.github/workflows/blood-fastpath.yml)
+                ;;
+              *)
+                NON_BLOOD=$((NON_BLOOD + 1))
+                ;;
+            esac
+          done <<< "${CHANGED_FILES}"
+
+          if [ "${TOTAL}" -gt 0 ] && [ "${NON_BLOOD}" -eq 0 ]; then
+            echo "blood_only=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "blood_only=false" >> "${GITHUB_OUTPUT}"
+          fi
+          echo "changed_count=${TOTAL}" >> "${GITHUB_OUTPUT}"
+
+  blood-fastpath:
+    name: Pure Blood Check & Test Fast-Path (linux-x86_64)
+    needs: detect-blood-only
+    if: always() && needs.detect-blood-only.result == 'success'
+    runs-on: ubuntu-latest
+    env:
+      FP_BLOOD_VERSION: "0.0.23"
+      FP_BLOOD_PLATFORM: "linux-x86_64"
+      FP_BLOOD_ARCHIVE: "blood-0.0.23-linux-x86_64.tar.gz"
+      FP_BLOOD_URL: "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz"
+      FP_BLOOD_SHA256: "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
+      FP_BLOOD_BIN_REL: "blood"
+      FP_BLOOD_STD_STORE_REL: "std-store"
+      FP_BLOOD_EXE_EXT: ""
+      FP_BLOOD_ONLY: ${{ needs.detect-blood-only.outputs.blood_only }}
+    steps:
+      - name: Record job start timestamp
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'FP_JOB_START_EPOCH=%s\n' "$(date +%s)" >> "${GITHUB_ENV}"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Clang 16+ (Linux)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+          clang --version
+          MAJOR="$(clang --version | sed -n '1s/.*clang version \([0-9][0-9]*\)\..*/\1/p')"
+          if [ "${MAJOR:-0}" -lt 16 ]; then
+            sudo apt-get update
+            sudo apt-get install -y clang-16 || sudo apt-get install -y clang
+            if command -v clang-16 >/dev/null 2>&1; then
+              LLVM_BIN="/usr/lib/llvm-16/bin"
+              if [ -d "${LLVM_BIN}" ]; then
+                printf '%s\n' "${LLVM_BIN}" >> "${GITHUB_PATH}"
+                export PATH="${LLVM_BIN}:${PATH}"
+              fi
+              export CC="clang-16"
+              printf 'CC=clang-16\n' >> "${GITHUB_ENV}"
+            fi
+            clang --version
+            MAJOR="$(clang --version | sed -n '1s/.*clang version \([0-9][0-9]*\)\..*/\1/p')"
+            if [ "${MAJOR:-0}" -lt 16 ]; then
+              echo "ERROR: Clang 16+ required on Linux, found major version ${MAJOR:-unknown}" >&2
+              exit 1
+            fi
+          fi
+          echo "Verified Clang major=${MAJOR} (>= 16)"
+
+      - name: Cache Blood v0.0.23 toolchain
+        id: cache-blood-toolchain
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/blood-toolchain
+          key: blood-tc-v2-${{ env.FP_BLOOD_PLATFORM }}-${{ env.FP_BLOOD_SHA256 }}-${{ env.FP_BLOOD_VERSION }}-${{ hashFiles('fractalpus-native/toolchain/BLOOD_VERSION', 'fractalpus-native/toolchain/toolchain.lock.json') }}
+
+      - name: Restore shared Blood build DB
+        id: cache-blood-db
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/blood-db
+          key: ${{ env.FP_BLOOD_PLATFORM }}-blood-fastpath-db-${{ hashFiles('fractalpus-native/**/*.blood', 'fractalpus-native/**/package.lock', 'fractalpus-native/workspace.blood') }}
+          restore-keys: |
+            ${{ env.FP_BLOOD_PLATFORM }}-blood-fastpath-db-
+            ${{ env.FP_BLOOD_PLATFORM }}-blood-db-
+
+      - name: Install and verify pinned Blood v0.0.23 toolchain
+        shell: bash
+        env:
+          FP_BLOOD_TOOLCHAIN_DIR: ${{ runner.temp }}/blood-toolchain
+          FP_CACHE_TC_HIT: ${{ steps.cache-blood-toolchain.outputs.cache-hit }}
+        run: bash fractalpus-native/ci/verify_toolchain.sh
+
+      - name: Run pure blood check and blood test across workspace crates
+        shell: bash
+        env:
+          BLOOD_DAEMON: "1"
+          FP_BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
+        run: |
+          set -euo pipefail
+          BLOOD_EXE="${FP_BLOOD_BIN:-blood}"
+          SHARED_DB="${FP_BLOOD_DB_ROOT}/workspace"
+          mkdir -p "${SHARED_DB}"
+
+          CRATES=(
+            "mcp/federation"
+            "memory/verify"
+            "smartscripts/miner"
+            "smartscripts/packs"
+            "smartscripts/verify_proofs"
+          )
+
+          T0="$(date +%s)"
+          echo "=== Workspace blood pkg fetch ==="
+          (cd fractalpus-native && env -u BLOOD_DAEMON "${BLOOD_EXE}" pkg fetch)
+
+          echo "=== Workspace blood check ==="
+          (cd fractalpus-native && "${BLOOD_EXE}" check --db "${SHARED_DB}")
+          T_CHECK=$(( $(date +%s) - T0 ))
+
+          T1="$(date +%s)"
+          echo "=== Workspace blood test ==="
+          (cd fractalpus-native && "${BLOOD_EXE}" test --db "${SHARED_DB}")
+          T_WS_TEST=$(( $(date +%s) - T1 ))
+
+          T2="$(date +%s)"
+          echo "=== Explicit crate blood check + blood test ==="
+          for crate in "${CRATES[@]}"; do
+            if [ -d "fractalpus-native/${crate}" ]; then
+              echo "--- Checking & testing fractalpus-native/${crate} ---"
+              (cd "fractalpus-native/${crate}" && "${BLOOD_EXE}" check --db "${SHARED_DB}" && "${BLOOD_EXE}" test --db "${SHARED_DB}")
+            fi
+          done
+          T_CRATE_TEST=$(( $(date +%s) - T2 ))
+          T_TOTAL=$(( $(date +%s) - FP_JOB_START_EPOCH ))
+
+          {
+            echo "## Blood Fast-Path Summary"
+            echo ""
+            echo "| Metric | Value |"
+            echo "| --- | --- |"
+            echo "| Blood-Only PR | \`${FP_BLOOD_ONLY}\` |"
+            echo "| Toolchain | Blood v${FP_BLOOD_VERSION} |"
+            echo "| Workspace \`blood check\` | ${T_CHECK}s |"
+            echo "| Workspace \`blood test\` | ${T_WS_TEST}s |"
+            echo "| Explicit 5-Crate Verification | ${T_CRATE_TEST}s |"
+            echo "| Total Elapsed | ${T_TOTAL}s |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Clean teardown
+        if: always()
+        shell: bash
+        env:
+          BLOOD_DAEMON: "1"
+          FP_BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
+        run: bash fractalpus-native/ci/teardown.sh
+
+      - name: Save shared Blood build DB
+        if: success() && steps.cache-blood-db.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/blood-db
+          key: ${{ env.FP_BLOOD_PLATFORM }}-blood-fastpath-db-${{ hashFiles('fractalpus-native/**/*.blood', 'fractalpus-native/**/package.lock', 'fractalpus-native/workspace.blood') }}

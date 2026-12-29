@@ -1025,6 +1025,18 @@ def _is_allowed_closeout_git_segment(tokens: list[str]) -> bool:
     return False
 
 
+def _is_benign_output_segment(segment: str) -> bool:
+    """Return True for benign stdout-only ``echo`` / ``Write-Output`` segments (no redirections/pipes)."""
+    seg = segment.strip()
+    if not seg or any(op in seg for op in ("<", ">", "|", "$(", "`")):
+        return False
+    tokens, ok = _shell_split.tokenize_shell_segment(seg)
+    if not ok or not tokens:
+        return False
+    first_exe = _basename_lower(_shell_split.strip_shell_quotes(tokens[0]))
+    return first_exe in ("echo", "write-output")
+
+
 def _is_allowed_command_segment(segment: str) -> bool:
     """Validate a single command segment against safe inspection/rotation allowlist."""
     seg = segment.strip()
@@ -1034,6 +1046,7 @@ def _is_allowed_command_segment(segment: str) -> bool:
     tokens, ok = _shell_split.tokenize_shell_segment(seg)
     if not ok or not tokens:
         return False
+
     # Git can redirect output itself, even with shell redirection disabled.
     if re.match(r"^git(?:\.exe)?\s+(?:(?:--no-pager|--no-optional-locks)\s+)*(status|diff|rev-parse|branch|log)(?:\s+.*)?$", seg, re.IGNORECASE):
         return not any(
@@ -1085,6 +1098,20 @@ def _is_allowed_command_segment(segment: str) -> bool:
         subcmd = cli_args[0][1].lower()
         if subcmd == "handoff-compress":
             return True
+        if subcmd == "doctor":
+            unquoted_rest = [u.lower() for _, u in cli_args[1:]]
+            if "--fix" in unquoted_rest or not unquoted_rest:
+                return True
+            if all(
+                arg in ("--json", "--quiet", "--verbose", "--help", "-h", "--repo", "--repo-root")
+                or not arg.startswith("-")
+                for arg in unquoted_rest
+            ):
+                return True
+        if subcmd == "upgrade":
+            unquoted_rest = [u.lower() for _, u in cli_args[1:]]
+            if "--repair" in unquoted_rest or "--local-main" in unquoted_rest:
+                return True
         if len(cli_args) >= 2:
             verb = cli_args[1][1].lower()
             if subcmd == "board" and verb in ("comment", "transition"):
@@ -1163,15 +1190,18 @@ def _is_allowed_command(command: str) -> bool:
     parts = _shell_split.split_shell_segments(command)
     if not parts:
         return False
+    has_substantive_allowed = False
     for part in parts:
         _, ok = _shell_split.tokenize_shell_segment(part)
         if not ok:
             return False
         if _has_unquoted_single_ampersand(part):
             return False
-        if not _is_allowed_command_segment(part):
+        if _is_allowed_command_segment(part):
+            has_substantive_allowed = True
+        elif not _is_benign_output_segment(part):
             return False
-    return True
+    return has_substantive_allowed
 
 
 _ZONE_RANK = {"unknown": -1, "green": 0, "yellow": 1, "red": 2}

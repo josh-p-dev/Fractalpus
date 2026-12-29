@@ -186,7 +186,14 @@ def _spawn_background_daemon(
         spawn_kwargs = primary_kwargs
         fallback_reason = None
         try:
-            proc = subprocess.Popen(cmd, **base_kwargs, **primary_kwargs)
+            proc = subprocess.Popen(
+                cmd,
+                **base_kwargs,
+                **windows_silent_subprocess_kwargs(
+                    creationflags=WIN32_CREATE_NEW_PROCESS_GROUP | WIN32_CREATE_BREAKAWAY_FROM_JOB,
+                    platform=target_platform,
+                ),
+            )
         except OSError as exc:
             # Prefer WinError since unrelated failures can also map to EACCES.
             winerror = getattr(exc, "winerror", None)
@@ -196,7 +203,14 @@ def _spawn_background_daemon(
                 raise
             spawn_kwargs = fallback_kwargs
             fallback_reason = f"{type(exc).__name__}: {exc}"
-            proc = subprocess.Popen(cmd, **base_kwargs, **fallback_kwargs)
+            proc = subprocess.Popen(
+                cmd,
+                **base_kwargs,
+                **windows_silent_subprocess_kwargs(
+                    creationflags=WIN32_CREATE_NEW_PROCESS_GROUP,
+                    platform=target_platform,
+                ),
+            )
 
         flags = int(spawn_kwargs.get("creationflags", 0))
         independent = _win32_job_independent(proc)
@@ -209,7 +223,13 @@ def _spawn_background_daemon(
             "creationflags": flags,
         }
 
-    proc = subprocess.Popen(cmd, **base_kwargs, start_new_session=True, creationflags=0)
+    proc = subprocess.Popen(
+        cmd,
+        **base_kwargs,
+        start_new_session=True,
+        creationflags=0,
+        **windows_silent_subprocess_kwargs(platform=target_platform),
+    )
     return proc, {
         "breakaway_requested": False,
         "breakaway_applied": False,
@@ -524,6 +544,8 @@ class AutopilotDaemonSupervisor:
         self._hook_watchdog: threading.Thread | None = None
         self._last_hook_watchdog_event: dict[str, Any] | None = None
         self._next_hook_check = 0.0
+        self._live_cfg_cache_sig: tuple[int, int] | None = None
+        self._live_cfg_cache_data: dict[str, Any] = {}
         atexit.register(self._terminate_all_in_flight_processes)
 
     def check_and_heal_plugin_hooks(
@@ -873,9 +895,7 @@ class AutopilotDaemonSupervisor:
         cwd: Path | None = None,
     ) -> dict[str, Any]:
         """Run a lock-acquiring subsystem command in a killable child subprocess."""
-        extra_kwargs: dict[str, Any] = dict(windows_silent_subprocess_kwargs())
-        if os.name != "nt":
-            extra_kwargs["start_new_session"] = True
+        posix_kwargs: dict[str, Any] = {"start_new_session": True} if os.name != "nt" else {}
         proc = subprocess.Popen(
             list(cmd),
             cwd=str(cwd or self.repo_dir),
@@ -884,7 +904,8 @@ class AutopilotDaemonSupervisor:
             text=True,
             encoding="utf-8",
             errors="replace",
-            **extra_kwargs,
+            **windows_silent_subprocess_kwargs(),
+            **posix_kwargs,
         )
         state = getattr(_CURRENT_IN_FLIGHT_STATE, "state", None)
         if isinstance(state, dict):
@@ -1918,6 +1939,55 @@ class AutopilotDaemonSupervisor:
     def _write_status(self, payload: dict[str, Any]) -> None:
         _atomic_write_json(self.status_path, payload)
 
+    def _load_live_autopilot_config(self) -> dict[str, Any]:
+        """Hot-reload ``.ops/fractalpus.json`` per tick using (mtime_ns, size) cache; fail-open to ``{}``."""
+        cfg_path = self.repo_dir / ".ops" / "fractalpus.json"
+        try:
+            st = cfg_path.stat()
+        except OSError:
+            self._live_cfg_cache_sig = None
+            self._live_cfg_cache_data = {}
+            return {}
+        sig = (st.st_mtime_ns, st.st_size)
+        if self._live_cfg_cache_sig == sig:
+            return self._live_cfg_cache_data
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+            data = raw if isinstance(raw, dict) else {}
+        except (OSError, ValueError, TypeError):
+            data = {}
+        self._live_cfg_cache_sig = sig
+        self._live_cfg_cache_data = data
+        return data
+
+    def _is_subsystem_disabled_by_config(
+        self,
+        name: str,
+        live_cfg: Mapping[str, Any],
+    ) -> tuple[bool, str]:
+        """Return ``(disabled, reason)`` from live ``.ops/fractalpus.json`` flags."""
+        if not isinstance(live_cfg, Mapping) or not live_cfg:
+            return False, ""
+        autopilot_cfg = live_cfg.get("autopilot")
+        auto_upgrade_cfg = live_cfg.get("auto_upgrade")
+        if name == "ci_triage" and isinstance(autopilot_cfg, Mapping):
+            if autopilot_cfg.get("ci_triage_v2") is False:
+                return True, "autopilot.ci_triage_v2=false"
+            if autopilot_cfg.get("ci_triage") is False:
+                return True, "autopilot.ci_triage=false"
+        if name == "downstream_auto_upgrade":
+            if isinstance(auto_upgrade_cfg, Mapping) and auto_upgrade_cfg.get("enabled") is False:
+                return True, "auto_upgrade.enabled=false"
+            if isinstance(autopilot_cfg, Mapping) and autopilot_cfg.get("downstream_auto_upgrade") is False:
+                return True, "autopilot.downstream_auto_upgrade=false"
+        if isinstance(autopilot_cfg, Mapping):
+            if autopilot_cfg.get(name) is False:
+                return True, f"autopilot.{name}=false"
+            subsystems_map = autopilot_cfg.get("subsystems")
+            if isinstance(subsystems_map, Mapping) and subsystems_map.get(name) is False:
+                return True, f"autopilot.subsystems.{name}=false"
+        return False, ""
+
     def tick(self, *, dry_run: bool = False, force_all: bool = True) -> dict[str, Any]:
         """Run one coordinated non-blocking pass across active subsystems and persist heartbeat."""
         t0 = time.perf_counter()
@@ -1928,6 +1998,7 @@ class AutopilotDaemonSupervisor:
         if not dry_run:
             self._schedule_hook_watchdog(now_ts)
 
+        live_cfg = self._load_live_autopilot_config()
         backpressure = self.evaluate_backpressure()
         subsystems_out: dict[str, dict[str, Any]] = {}
         errors: list[str] = []
@@ -1937,6 +2008,21 @@ class AutopilotDaemonSupervisor:
         immediate_receipts: dict[str, SubsystemReceipt] = {}
 
         for name in self.active_subsystems:
+            disabled, disable_reason = self._is_subsystem_disabled_by_config(name, live_cfg)
+            if disabled:
+                disabled_receipt = SubsystemReceipt(
+                    name=name,
+                    ok=True,
+                    status="disabled_by_config",
+                    ran_utc=now_iso,
+                    duration_ms=0.0,
+                    cadence_sec=self.cadences[name],
+                    summary={"reason": disable_reason, "hot_reloaded": True},
+                    error=None,
+                )
+                self._last_receipts[name] = disabled_receipt.to_dict()
+                immediate_receipts[name] = disabled_receipt
+                continue
             if name in self.async_subsystems and not dry_run:
                 async_receipt = self._dispatch_async_subsystem(
                     name,

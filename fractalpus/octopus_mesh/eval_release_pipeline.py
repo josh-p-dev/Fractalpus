@@ -342,7 +342,13 @@ def run_arena_eval(
     eval_spec: dict[str, Any],
     repo_root: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Run integrated arena, arena_v2, frontier_arena_v2, and research_swarm evaluation.
+    """Run integrated arena, arena_v2, research_swarm evaluation.
+
+    Exercises ``fractalpus.arena_v2`` promotion gates (``evalue_gate_v2``,
+    ``eval_firewall``, ``signed_leaderboard``) plus the live shadow-ring,
+    cross-family Pareto frontier, and anytime-valid BAI router organs
+    (``coevolving_shadow_ring``, ``cross_family_pareto_arena``,
+    ``evalue_bai_router``).
 
     Uses isolated temporary storage unless ``eval_spec["state_dir"]`` is set,
     and avoids outbound network requests unless ``eval_spec["run_research_swarm"]``
@@ -367,7 +373,7 @@ def run_arena_eval(
 
     arena_result: dict[str, Any] = {}
     arena_v2_result: dict[str, Any] = {}
-    frontier_result: dict[str, Any] = {}
+    arena_v2_ring_pareto_bai_result: dict[str, Any] = {}
     research_swarm_result: dict[str, Any] = {}
 
     try:
@@ -492,24 +498,227 @@ def run_arena_eval(
             )
         )
 
-        # 1c. fractalpus.frontier_arena_v2 was retired in v5.5.0 (see archive/frontier-2026-12-28).
-        frontier_result = {
-            "ok": False,
-            "retired": True,
-            "error": "fractalpus.frontier_arena_v2 was retired in v5.5.0",
-        }
-        lbl = OutcomeLabel.UNOBSERVED
+        # 1c. fractalpus.arena_v2.{coevolving_shadow_ring, cross_family_pareto_arena, evalue_bai_router}
+        try:
+            from fractalpus.arena_v2.coevolving_shadow_ring import (
+                HOLDOUT_SEAL_SHA256,
+                CoevolvingShadowRing,
+                ShadowRingConfig,
+            )
+            from fractalpus.arena_v2.cross_family_pareto_arena import (
+                CandidateEvaluation,
+                CrossFamilyParetoArena,
+                FixedBudgetSpec,
+            )
+            from fractalpus.arena_v2.evalue_bai_router import (
+                ArmSpec,
+                EValueBAIRouter,
+                run_bai_benchmark,
+            )
 
-        organs_invoked.append("frontier_arena_v2")
+            eff_ops_dir = ledger_root / ".ops" if can_credit else None
+
+            # --- CoevolvingShadowRing ---
+            shadow_cfg = ShadowRingConfig(
+                saturation_threshold=float(spec.get("saturation_threshold", 0.85)),
+                initial_difficulty=int(spec.get("initial_difficulty", 1)),
+                release_tag=str(spec.get("release_tag", "eval-release-shadow-v1")),
+                salt=str(spec.get("shadow_salt", execution_id)),
+                holdout_seal_sha256=str(
+                    spec.get("holdout_seal_sha256", HOLDOUT_SEAL_SHA256)
+                ),
+                ops_dir=eff_ops_dir,
+            )
+            shadow_ring = CoevolvingShadowRing(shadow_cfg)
+            holdout_seal = shadow_ring.verify_holdout_seal()
+            shadow_receipt = shadow_ring.run_round(
+                solver_pass_rate=float(spec.get("solver_pass_rate", 0.5)),
+                candidate_probes=tuple(spec.get("candidate_probes") or ()),
+                synth_count=int(spec.get("shadow_synth_count", 0)),
+                consumer_receipt=spec.get("shadow_consumer_receipt"),
+            )
+            shadow_ok = shadow_receipt.seal_verified and (
+                shadow_receipt.holdout_seal_post_sha256 == holdout_seal
+            )
+
+            # --- CrossFamilyParetoArena ---
+            pareto_budget_spec = spec.get("pareto_budget")
+            if isinstance(pareto_budget_spec, FixedBudgetSpec):
+                pareto_budget = pareto_budget_spec
+            elif isinstance(pareto_budget_spec, Mapping):
+                p_tasks = tuple(pareto_budget_spec.get("task_ids") or ("t1", "t2"))
+                pareto_budget = FixedBudgetSpec(
+                    budget_id=str(
+                        pareto_budget_spec.get("budget_id", f"{execution_id}:pareto")
+                    ),
+                    task_ids=p_tasks,
+                    max_tasks=int(
+                        pareto_budget_spec.get("max_tasks", max(len(p_tasks), 1))
+                    ),
+                    seed=int(pareto_budget_spec.get("seed", 0)),
+                )
+            else:
+                p_tasks = tuple(spec.get("pareto_task_ids") or ("t1", "t2"))
+                pareto_budget = FixedBudgetSpec(
+                    budget_id=f"{execution_id}:pareto",
+                    task_ids=p_tasks,
+                    max_tasks=max(len(p_tasks), 1),
+                    seed=int(spec.get("pareto_seed", 0)),
+                )
+
+            pareto_arena = CrossFamilyParetoArena(
+                pareto_budget,
+                negative_ledger_path=work_dir / "pareto_negative_ledger.jsonl",
+                holdout_seal_sha256=holdout_seal,
+                shadow_ring=shadow_ring,
+                holdout_gap_tolerance=float(spec.get("holdout_gap_tolerance", 0.15)),
+                n_resamples=int(spec.get("pareto_n_resamples", 200)),
+                alpha=float(spec.get("alpha", 0.05)),
+                repo_root=ledger_root,
+                require_evalue_gate=bool(spec.get("pareto_require_evalue_gate", False)),
+            )
+            raw_pareto_candidates = spec.get("pareto_candidates") or ()
+            pareto_receipts: list[dict[str, Any]] = []
+            for raw_cand in raw_pareto_candidates:
+                if isinstance(raw_cand, CandidateEvaluation):
+                    cand_eval = raw_cand
+                elif isinstance(raw_cand, Mapping):
+                    cand_eval = CandidateEvaluation(
+                        candidate_id=str(raw_cand["candidate_id"]),
+                        family=str(raw_cand["family"]),
+                        budget_id=str(
+                            raw_cand.get("budget_id", pareto_budget.budget_id)
+                        ),
+                        per_task_objectives=dict(raw_cand["per_task_objectives"]),
+                        train_score=raw_cand.get("train_score"),
+                        holdout_score=raw_cand.get("holdout_score"),
+                        holdout_seal_sha256=raw_cand.get(
+                            "holdout_seal_sha256", holdout_seal
+                        ),
+                        immutable_rails_clean=bool(
+                            raw_cand.get("immutable_rails_clean", True)
+                        ),
+                        target_path=str(raw_cand.get("target_path", "")),
+                        proposal_id=str(raw_cand.get("proposal_id", "")),
+                        metadata=dict(raw_cand.get("metadata") or {}),
+                    )
+                else:
+                    raise TypeError(
+                        f"Unsupported pareto candidate entry: {type(raw_cand).__name__}"
+                    )
+                receipt = pareto_arena.evaluate_and_admit(cand_eval)
+                pareto_receipts.append(_to_json_safe(receipt))
+
+            frontier_invariant_ok, frontier_violations = (
+                pareto_arena.verify_frontier_invariant()
+            )
+            pareto_ok = frontier_invariant_ok and not pareto_arena.freeze_state.frozen
+
+            # --- EValueBAIRouter ---
+            raw_bai_arms = spec.get("bai_arms")
+            if raw_bai_arms:
+                bai_arms = [
+                    arm if isinstance(arm, ArmSpec) else ArmSpec.from_dict(arm)
+                    for arm in raw_bai_arms
+                ]
+            else:
+                bai_arms = [
+                    ArmSpec(arm_id="baseline", kind="eval_candidate", unit_cost=1.0),
+                    ArmSpec(arm_id="challenger", kind="eval_candidate", unit_cost=1.0),
+                ]
+            bai_router = EValueBAIRouter(
+                bai_arms,
+                delta=float(spec.get("bai_delta", 0.05)),
+                enable_shift_monitor=bool(spec.get("bai_enable_shift_monitor", True)),
+                ops_dir=eff_ops_dir,
+            )
+            bai_observations = spec.get("bai_observations") or ()
+            bai_obs_receipts: list[dict[str, Any]] = []
+            for obs in bai_observations:
+                if isinstance(obs, Mapping):
+                    obs_arm = str(obs["arm_id"])
+                    obs_reward = float(obs["reward"])
+                    obs_cost = obs.get("cost")
+                    obs_lat = obs.get("latency_ms")
+                else:
+                    obs_arm, obs_reward = str(obs[0]), float(obs[1])
+                    obs_cost = None
+                    obs_lat = None
+                bai_obs_receipts.append(
+                    _to_json_safe(
+                        bai_router.observe(
+                            obs_arm,
+                            obs_reward,
+                            cost=obs_cost,
+                            latency_ms=obs_lat,
+                        )
+                    )
+                )
+            bai_selection = bai_router.select()
+            bai_status = bai_router.status()
+            bai_benchmark = None
+            if spec.get("bai_run_benchmark") is True:
+                bai_benchmark = _to_json_safe(
+                    run_bai_benchmark(
+                        seed=int(spec.get("bai_seed", 42)),
+                        num_runs=int(spec.get("bai_num_runs", 25)),
+                        delta=float(spec.get("bai_delta", 0.05)),
+                    )
+                )
+            bai_ok = bool(bai_selection.arm_id) and bool(bai_status.get("active_arms"))
+
+            arena_v2_modules_ok = shadow_ok and pareto_ok and bai_ok
+            arena_v2_ring_pareto_bai_result = {
+                "ok": arena_v2_modules_ok,
+                "coevolving_shadow_ring": {
+                    "ok": shadow_ok,
+                    "holdout_seal_sha256": holdout_seal,
+                    "round_receipt": _to_json_safe(shadow_receipt),
+                },
+                "cross_family_pareto_arena": {
+                    "ok": pareto_ok,
+                    "budget": _to_json_safe(pareto_budget),
+                    "frontier_size": len(pareto_arena.frontier),
+                    "frontier_ids": sorted(pareto_arena.frontier.keys()),
+                    "frontier_invariant_ok": frontier_invariant_ok,
+                    "violations": _to_json_safe(frontier_violations),
+                    "known_families": list(pareto_arena.known_families),
+                    "freeze_state": _to_json_safe(pareto_arena.freeze_state),
+                    "receipts": pareto_receipts,
+                },
+                "evalue_bai_router": {
+                    "ok": bai_ok,
+                    "selection": _to_json_safe(bai_selection),
+                    "status": _to_json_safe(bai_status),
+                    "observation_count": len(bai_obs_receipts),
+                    "observations": bai_obs_receipts,
+                    "benchmark": bai_benchmark,
+                },
+            }
+            lbl = OutcomeLabel.SOUND if arena_v2_modules_ok else OutcomeLabel.UNSOUND
+        except Exception as exc:
+            arena_v2_ring_pareto_bai_result = {
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+            lbl = OutcomeLabel.UNSOUND
+
+        organs_invoked.append("arena_v2_shadow_pareto_bai")
         organ_labels.append(lbl)
         ledger_events.extend(
             _emit_organ_lifecycle(
                 ledger_root,
                 pipeline_exec_id=execution_id,
-                capability_id="frontier_arena_v2",
+                capability_id="arena_v2_shadow_pareto_bai",
                 outcome_label=lbl,
-                effective=False,
-                provenance=None,
+                effective=can_credit and lbl is OutcomeLabel.SOUND,
+                provenance={
+                    "holdout_seal_sha256": holdout_seal,
+                    "frontier_size": len(pareto_arena.frontier),
+                    "bai_selected_arm": bai_selection.arm_id,
+                }
+                if lbl is OutcomeLabel.SOUND
+                else None,
             )
         )
 
@@ -599,7 +808,7 @@ def run_arena_eval(
             "execution_id": execution_id,
             "arena_result": arena_result,
             "arena_v2_result": arena_v2_result,
-            "frontier_result": frontier_result,
+            "arena_v2_ring_pareto_bai_result": arena_v2_ring_pareto_bai_result,
             "research_swarm_result": research_swarm_result,
             "outcome_label": agg_label.value,
             "organs_invoked": organs_invoked,

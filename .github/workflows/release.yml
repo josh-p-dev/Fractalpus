@@ -1044,6 +1044,66 @@ jobs:
               print("OK: live isolated-venv wheel install, copy install, init, doctor, bus & board passed")
           PY
 
+      - name: Run clean-room packaged-wheel acceptance gate
+        run: |
+          python -B - <<'PY'
+          import json
+          import pathlib
+          import subprocess
+          import sys
+          import tempfile
+
+          wheels = sorted(pathlib.Path("dist").glob("*.whl"))
+          assert len(wheels) == 1, f"Expected 1 wheel, found: {wheels}"
+          whl_path = wheels[0].resolve()
+
+          with tempfile.TemporaryDirectory(prefix="fractalpus-clean-room-") as tmp:
+              report_path = pathlib.Path(tmp) / "clean_room_report.json"
+              cmd = [
+                  sys.executable,
+                  "-B",
+                  "scripts/clean_room_acceptance.py",
+                  "--wheel",
+                  str(whl_path),
+                  "--mode",
+                  "mechanistic",
+                  "--live",
+                  "--strict-release-gate",
+                  "--out",
+                  str(report_path),
+              ]
+              proc = subprocess.run(cmd, check=False)
+              if not report_path.is_file():
+                  raise SystemExit(
+                      f"clean_room_acceptance.py did not produce report (exit={proc.returncode})"
+                  )
+              report = json.loads(report_path.read_text(encoding="utf-8"))
+              skipped = int(report.get("skipped_count", 0))
+              unobserved = int(report.get("unobserved_count", 0))
+              if (
+                  proc.returncode != 0
+                  or report.get("overall_pass") is not True
+                  or report.get("gate_passed") is not True
+                  or skipped != 0
+                  or unobserved != 0
+              ):
+                  raise SystemExit(
+                      f"Clean-room acceptance gate failed closed (exit={proc.returncode}, "
+                      f"overall_pass={report.get('overall_pass')!r}, "
+                      f"gate_passed={report.get('gate_passed')!r}, "
+                      f"skipped={skipped}, unobserved={unobserved})"
+                  )
+              for group_name in ("fault_injection_results", "live_results"):
+                  for entry in report.get(group_name, []):
+                      status_val = str(entry.get("status", "")).strip().lower()
+                      if status_val != "passed":
+                          raise SystemExit(
+                              f"Clean-room acceptance gate refused non-passed criterion: "
+                              f"{group_name}.{entry.get('name')}={entry.get('status')!r}"
+                          )
+              print(f"OK: clean-room packaged-wheel acceptance passed ({whl_path.name})")
+          PY
+
       - name: Run downstream transferability gate
         run: python -B -m fractalpus.downstream_transfer_gate --json
 
@@ -1184,6 +1244,7 @@ jobs:
                           "startedOn": timestamp_utc,
                       },
                       "verificationReceipts": {
+                          "cleanRoomAcceptanceGate": "PASS",
                           "downstreamTransferGate": "PASS",
                           "isolatedVenvCanary": "PASS",
                           "unifiedNativeBloodBinaries": "PASS",

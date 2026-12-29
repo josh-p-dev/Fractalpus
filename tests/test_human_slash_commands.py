@@ -13,6 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 USER_INVOCABLE_SKILLS: tuple[str, ...] = (
     "cul",
     "exorcise",
+    "fractalpus",
     "init-org",
     "recover-intent",
     "setup-keys",
@@ -59,19 +60,19 @@ def _is_hidden(skill_name: str) -> bool:
     return m.group(1).strip().strip('"').strip("'").lower() in {"true", "yes", "on", "1"}
 
 
-def test_exact_8_user_invocable_and_19_hidden_skills() -> None:
+def test_exact_9_user_invocable_and_19_hidden_skills() -> None:
     all_skills = sorted(p.parent.name for p in (REPO_ROOT / "skills").glob("*/SKILL.md"))
     visible = [name for name in all_skills if not _is_hidden(name)]
     hidden = [name for name in all_skills if _is_hidden(name)]
 
     assert visible == list(USER_INVOCABLE_SKILLS)
     assert hidden == list(INTERNAL_HIDDEN_SKILLS)
-    assert len(all_skills) == 27
+    assert len(all_skills) == 28
 
     facts = s0_facts.collect_canonical_facts(REPO_ROOT)
-    assert facts["skill_count"] == 27
+    assert facts["skill_count"] == 28
     assert facts["user_invocable_skills"] == list(USER_INVOCABLE_SKILLS)
-    assert facts["user_invocable_skill_count"] == 8
+    assert facts["user_invocable_skill_count"] == 9
 
 
 def test_plugin_suggested_prompts_exclude_internal_commands() -> None:
@@ -90,7 +91,8 @@ def test_plugin_suggested_prompts_exclude_internal_commands() -> None:
                 f"Internal command /{internal} leaked into suggestedPrompts: {prompt!r}"
             )
 
-    for expected in ("init-org", "status", "upgrade", "exorcise", "cul"):
+    assert leading_cmds[0] == "fractalpus"
+    for expected in ("fractalpus", "init-org", "status", "upgrade", "exorcise", "cul"):
         assert expected in leading_cmds
 
 

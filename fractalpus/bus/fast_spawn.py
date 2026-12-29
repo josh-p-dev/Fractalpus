@@ -193,8 +193,16 @@ def _enrich_gh_label_sync(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def is_fast_spawn_enabled(args: Any = None, *, env: Mapping[str, str] | None = None) -> bool:
-    """Return True unless disabled via ``--no-fast-spawn`` or ``FRACTALPUS_FAST_SPAWN``."""
+    """Return True unless disabled via ``--no-fast-spawn``, L0 launch flags, or ``FRACTALPUS_FAST_SPAWN``."""
     if args is not None:
+        raw_level = str(getattr(args, "level", "") or "").strip().lower()
+        if raw_level in ("l0", "0", "level0", "level-0", "level_0"):
+            return False
+        if bool(getattr(args, "allow_l0_model", False)):
+            return False
+        raw_goal = getattr(args, "goal", None)
+        if raw_goal is not None and raw_goal is not False:
+            return False
         if bool(getattr(args, "no_fast_spawn", False)):
             return False
         if getattr(args, "fast_spawn", None) is False:

@@ -175,7 +175,7 @@ Full details: [`docs/GHOST-HANDS-CUL.md`](docs/GHOST-HANDS-CUL.md) · [`docs/OSS
 | :--- | :--- | :--- |
 | **Version** | `v5.5.1` | `pyproject.toml` |
 | **Top-Level CLI Commands** | `141` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
-| **Bundled Skills** | `27` (`8` human `/` commands) | `skills/*/SKILL.md` |
+| **Bundled Skills** | `28` (`9` human `/` commands) | `skills/*/SKILL.md` |
 | **Roles & Levels** | `5` levels × `16` core roles | `pcp/levels/` × `pcp/roles/` |
 | **Live Scripts** | `76` | `scripts/*.py` |
 | **Core Python Modules** | `1094` | `fractalpus/**/*.py` |
@@ -187,13 +187,13 @@ Full details: [`docs/GHOST-HANDS-CUL.md`](docs/GHOST-HANDS-CUL.md) · [`docs/OSS
 | **Topology & Sniper Fast Path** | `#unlimited` (`null` caps) · `sniper_max_files: 20` | `fractalpus.config.json` (`topology`) |
 
 <details>
-<summary>Compact Inventory (16 PCP roles · 27 skills · 18 Blood crates)</summary>
+<summary>Compact Inventory (16 PCP roles · 28 skills · 18 Blood crates)</summary>
 
 - **Native Blood Crates (18):** `architect` · `autopilot` · `bus_comms` · `cli` · `hooks` · `humanizer` · `intel` · `kernel` · `lifecycle` · `mcp` · `memory` · `octopus_brain` · `oracle_rsi` · `podcast` · `quality_gates`
   `smartscripts` · `sys_ffi` · `wire_mesh`
 - **PCP Roles (16):** `architect` · `blood_worker` · `bounty_hunter` · `builder` · `chief_of_staff` · `coordinator` · `formal_prover` · `ghost_hands_operator` · `integrator` · `mutation_verifier` · `oss_diplomat`
   `researcher` · `showrunner` · `skeptic` · `taste_critic` · `verifier`
-- **Skills (27):** `/astra-sniper` · `/blood` · `/borax-party` · `/chief-of-staff` · `/cul` · `/exorcise` · `/gh-board` · `/gh-portal` · `/humanizer` · `/init-org` · `/jev` · `/l0` · `/l1` · `/l2` · `/l3`
+- **Skills (28):** `/astra-sniper` · `/blood` · `/borax-party` · `/chief-of-staff` · `/cul` · `/exorcise` · `/fractalpus` · `/gh-board` · `/gh-portal` · `/humanizer` · `/init-org` · `/jev` · `/l0` · `/l1` · `/l2` · `/l3`
   `/ops-delegate` · `/pcp` · `/peer-reviewer` · `/recover-intent` · `/research-plan` · `/rsi-loop` · `/setup-keys` · `/shatter` · `/shift-handoff` · `/smartscripts` · `/status` · `/upgrade`
 
 </details>

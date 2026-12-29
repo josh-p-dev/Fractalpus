@@ -2,9 +2,10 @@
   "name": "fractalpus",
   "displayName": "Fractalpus Org OS",
   "version": "5.5.1",
-  "description": "Octopus v4 Dual-Scale (Solo 1-agent + #unlimited L0->L3 /swarm conversations & atomic subagents) with Day-0 zero-friction awakening and Living MCP (fractalpus mcp serve). Portable Org OS featuring single-source-of-truth config, DRY 5x8 Role+LevelN /pcp post-compaction recovery, Jira-style GitHub Epics/Sub-Issues via /gh-board, shift-handoff continuity, depth/verifier RSI telemetry, and cross-harness peer sniper red-teaming for any repository.",
+  "description": "The Antigravity plugin that turns one chat into a parallel engineering team — isolated git worktrees, smart model gearing, lossless shift handoffs, honest verification, and optional Ghost Hands desktop/browser automation.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
+    "/fractalpus Start a dedicated pinned [L0] project lead to plan, fan out parallel work, and ship the full thing",
     "/init-org Set up Fractalpus in this repository with an autonomy profile and feature toggles",
     "/status Check overall health, active work, open PRs, blockers, and disk or worktree hygiene",
     "/upgrade Check your Fractalpus version, upgrade cleanly, and verify doctor passes",

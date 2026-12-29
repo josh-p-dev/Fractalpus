@@ -1,0 +1,59 @@
+---
+name: fractalpus
+description: >-
+  Start a dedicated pinned Fractalpus [L0] project lead from any normal chat —
+  handles first-time setup if needed, recovers intent, aligns with you, and fans
+  out parallel work.
+---
+
+# `/fractalpus` — Start a Pinned `[L0]` Project Lead
+
+Use `/fractalpus` (or `/fractalpus <goal>`) from any normal chat to bootstrap a dedicated, pinned `[L0]` Fractalpus project lead that owns the mission end-to-end and fans out parallel work.
+
+## 1. Check Repo Readiness (Zero-Friction Bootstrap)
+
+1. Check whether `.ops/fractalpus.json` exists in the current workspace.
+2. **If missing (first-time setup in this repo):**
+   - Walk the user through interactive setup so they can pick an autonomy profile (`careful`, `balanced`, `high`, or `ultra-aggro`) and per-feature toggles:
+     ```bash
+     fractalpus init --interactive
+     ```
+   - Confirm `fractalpus doctor --repo .` passes before spawning `[L0]`.
+3. **If already initialized:**
+   - Run a quick `fractalpus doctor --repo .` check.
+   - If minor drift is reported, repair it automatically with `fractalpus doctor --fix` without blocking the launch.
+
+## 2. Capture the Human's Goal Cleanly
+
+- **If the user provided a goal (`/fractalpus <goal>`):**
+  - Carry their exact words verbatim into the `[L0]` launch via `--goal "<exact user words>"` (or a brief file for rich multi-paragraph missions).
+- **If the user ran bare `/fractalpus` with no extra text:**
+  - **Existing repository with code/history:** Instruct the spawned `[L0]` to run `/recover-intent` plus parallel read-only scouts to map real repo state vs. gaps, then interview the user via `/grill-me` to lock the exact vision before writing code.
+  - **Empty / greenfield repository:** Instruct the spawned `[L0]` to run `/grill-me` to capture vision, architecture, and definition of done before writing code.
+
+## 3. Spawn an Official Pinned `[L0]` Conversation
+
+Launch the dedicated `[L0]` using the repo's configured `models.l0` and active `ANTIGRAVITY_PROJECT_ID`:
+
+```bash
+fractalpus bus launch-one --level L0 --role coordinator --allow-l0-model --goal "<user goal or bootstrap directive>"
+```
+
+For rich multi-paragraph missions, write a brief file and pass `--brief-file`:
+
+```bash
+fractalpus bus launch-one --level L0 --role coordinator --allow-l0-model --brief-file .ops/briefs/l0_mission.md
+```
+
+What `launch-one --level L0` handles automatically:
+- Pins the new `[L0]` conversation (`annotations.pinned=true`).
+- Uses the repository's configured `models.l0` and injects `/goal` mode on line 1.
+- Defaults `--slot` to `l0` and `--title` from `--goal` (or `[L0] Fractalpus Project Lead` when no goal string is passed).
+- Does **not** require a pre-existing GitHub `--epic` / `--issue` when bootstrapping a fresh mission.
+
+## 4. Confirm, Hand Off, and Clean Up
+
+1. Verify the new `[L0]` started cleanly (`RUN_STATE_RUNNING` or a `[HANDOFF_ACK]` message received back in this bootstrap chat).
+2. Reply with a crisp, friendly handoff message containing a **direct clickable conversation link**:
+   - `[Open Pinned L0](conversation://<new-cid>)`
+3. Offer to archive this bootstrap chat cleanly once the user has switched into their new pinned `[L0]`.

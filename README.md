@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-6d28d9?style=flat-square&amp;labelColor=0f172a" /></a>
-  <img alt="Version: 5.4.1" src="https://img.shields.io/badge/version-5.4.1-7e22ce?style=flat-square&amp;labelColor=0f172a" />
+  <img alt="Version: 5.4.2" src="https://img.shields.io/badge/version-5.4.2-7e22ce?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Python 3.10+ and Native Blood" src="https://img.shields.io/badge/runtime-Python%203.10%2B%20%2B%20Blood-0e7490?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Dependencies: zero" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
   <a href="llms.txt"><img alt="Agent-Native: llms.txt" src="https://img.shields.io/badge/agent--native-llms.txt-6b21a8?style=flat-square&amp;labelColor=0f172a" /></a>
@@ -43,7 +43,7 @@ Single-thread AI chat feels fast for twenty minutes — then context rots, paral
 
 ```bash
 pip install \
-  https://github.com/josh-p-dev/Fractalpus/releases/download/v5.4.1/fractalpus-5.4.1-py3-none-any.whl
+  https://github.com/josh-p-dev/Fractalpus/releases/download/v5.4.2/fractalpus-5.4.2-py3-none-any.whl
 # Or track main: pip install git+https://github.com/josh-p-dev/Fractalpus.git
 # Releases: https://github.com/josh-p-dev/Fractalpus/releases/latest
 fractalpus install --mode copy
@@ -63,7 +63,7 @@ fractalpus capabilities --verify-live
 
 <a id="whats-live"></a>
 <!-- FRACTALPUS:AUTOGEN:README_HIGHLIGHTS:START -->
-## What's Live in v5.4.1
+## What's Live in v5.4.2
 
 | Pillar | Verified Runtime Capability |
 | :--- | :--- |
@@ -110,12 +110,12 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:START -->
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
-| **Version** | `v5.4.1` | `pyproject.toml` |
-| **Top-Level CLI Commands** | `155` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
-| **Bundled Skills** | `30` | `skills/*/SKILL.md` |
+| **Version** | `v5.4.2` | `pyproject.toml` |
+| **Top-Level CLI Commands** | `159` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
+| **Bundled Skills** | `28` | `skills/*/SKILL.md` |
 | **PCP Matrix** | `5 × 16` (`5` levels × `16` core roles) | `pcp/levels/` × `pcp/roles/` |
-| **Live Scripts** | `80` | `scripts/*.py` |
-| **Core Python Modules** | `1096` | `fractalpus/**/*.py` |
+| **Live Scripts** | `81` | `scripts/*.py` |
+| **Core Python Modules** | `1125` | `fractalpus/**/*.py` |
 | **Native Blood Crates** | `19` | `fractalpus-native/*/package.blood` |
 | **Registered Organ Probes** | `10` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
 | **Model Defaults (`fractalpus.config.json`)** | L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` | `fractalpus.config.json` (`models`) |
@@ -126,19 +126,18 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
 | **`#368` Holdout Status** | 24-cluster: `PENDING / NOT YET MEASURED` · 12-cluster live: `FALSIFIED` (`e < 20`) | `docs/FOOM_RECEIPT.md` |
 
 <details>
-<summary>Compact Inventory (16 PCP roles · 30 skills · 19 Blood crates)</summary>
+<summary>Compact Inventory (16 PCP roles · 28 skills · 19 Blood crates)</summary>
 
 - **Native Blood Crates (19):** `architect` · `autopilot` · `bloodshot` · `bus_comms` · `cli` · `hooks` · `humanizer` · `intel` · `kernel` · `lifecycle` · `mcp` · `memory` · `octopus_brain` · `oracle_rsi` · `podcast`
   `quality_gates` · `smartscripts` · `sys_ffi` · `wire_mesh`
 - **PCP Roles (16):** `architect` · `blood_worker` · `bounty_hunter` · `builder` · `chief_of_staff` · `coordinator` · `formal_prover` · `ghost_hands_operator` · `integrator` · `mutation_verifier` · `oss_diplomat`
   `researcher` · `showrunner` · `skeptic` · `taste_critic` · `verifier`
-- **Skills (30):** `/astra-sniper` · `/auto-composer` · `/blood` · `/bloodshot` · `/borax-party` · `/chief-of-staff` · `/compose-now` · `/cul` · `/exorcise` · `/gh-board` · `/gh-portal` · `/humanizer`
-  `/hunt-smartscripts` · `/init-org` · `/jev` · `/l0` · `/l1` · `/l2` · `/l3` · `/ops-delegate` · `/pcp` · `/peer-reviewer` · `/podcast` · `/recover-intent` · `/research-plan` · `/rsi-loop` · `/setup-keys` · `/shatter`
-  `/shift-handoff` · `/upgrade`
+- **Skills (28):** `/astra-sniper` · `/blood` · `/bloodshot` · `/borax-party` · `/chief-of-staff` · `/cul` · `/exorcise` · `/gh-board` · `/gh-portal` · `/humanizer` · `/init-org` · `/jev` · `/l0` · `/l1` · `/l2` · `/l3`
+  `/ops-delegate` · `/pcp` · `/peer-reviewer` · `/podcast` · `/recover-intent` · `/research-plan` · `/rsi-loop` · `/setup-keys` · `/shatter` · `/shift-handoff` · `/smartscripts` · `/upgrade`
 
 </details>
 
-Full CLI inventory (155 commands): see [`llms.txt`](llms.txt) and [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md).
+Full CLI inventory (159 commands): see [`llms.txt`](llms.txt) and [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md).
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:END -->
 
 Release history lives in [`CHANGELOG.md`](CHANGELOG.md). Benchmark receipts, negative results, and historical wave logs live in [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md).

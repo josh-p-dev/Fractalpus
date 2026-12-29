@@ -692,6 +692,100 @@ def _run_local_main_sync_upgrade(
     )
 
 
+def _is_path_link_or_junction(path: Path) -> bool:
+    """Return True if ``path`` is a symlink or Windows NTFS junction/reparse point."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction):
+        try:
+            if is_junction():
+                return True
+        except OSError:
+            return True
+    try:
+        from fractalpus.plugin_recovery import is_link
+
+        return bool(is_link(path))
+    except Exception:
+        return False
+
+
+def _stamp_installed_plugin_hooks_json(
+    *,
+    plugins_dir: Path,
+    repo_root: Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Stamp bare python tokens in installed ``plugins_dir/fractalpus/hooks.json``.
+
+    Guards against mutating a symlinked/junctioned plugin directory or a
+    manifest that resolves into the source git working tree.
+    """
+    plugin_dir = plugins_dir / "fractalpus"
+    hooks_json = plugin_dir / "hooks.json"
+    if not plugin_dir.is_dir() or not hooks_json.is_file():
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "hooks_json_absent",
+            "commands_rewritten": 0,
+        }
+    if _is_path_link_or_junction(plugin_dir) or _is_path_link_or_junction(hooks_json):
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "linked_plugin_dir_guarded",
+            "hooks_json_path": str(hooks_json),
+            "commands_rewritten": 0,
+        }
+    if repo_root is not None:
+        try:
+            resolved_hooks = hooks_json.resolve()
+            resolved_repo = repo_root.resolve()
+            if resolved_hooks == (resolved_repo / "hooks.json").resolve() or resolved_hooks.is_relative_to(
+                resolved_repo
+            ):
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "reason": "source_repo_hooks_guarded",
+                    "hooks_json_path": str(hooks_json),
+                    "commands_rewritten": 0,
+                }
+        except OSError:
+            return {
+                "ok": True,
+                "skipped": True,
+                "reason": "resolve_failed_guarded",
+                "hooks_json_path": str(hooks_json),
+                "commands_rewritten": 0,
+            }
+    if dry_run:
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "dry_run",
+            "hooks_json_path": str(hooks_json),
+            "commands_rewritten": 0,
+        }
+    from fractalpus.native_cutover.hooks_rewriter import stamp_hooks_json_python_exe
+
+    try:
+        res = stamp_hooks_json_python_exe(hooks_json, python_exe=sys.executable)
+        return res.to_dict()
+    except Exception as exc:
+        return {
+            "ok": False,
+            "hooks_json_path": str(hooks_json),
+            "commands_rewritten": 0,
+            "reason": f"stamp_failed:{type(exc).__name__}:{exc}",
+        }
+
+
 def _finalize_github_activation(
     *,
     repo_root: Path,
@@ -725,6 +819,10 @@ def _finalize_github_activation(
 
     plugin_dir = plugins_dir / "fractalpus"
     if plugin_dir.is_dir():
+        info["hooks_python_stamp"] = _stamp_installed_plugin_hooks_json(
+            plugins_dir=plugins_dir,
+            repo_root=repo_root,
+        )
         plugin_json_version = read_plugin_json_version(plugin_dir)
         activated_version = ""
         activated_commit_sha = ""
@@ -852,6 +950,12 @@ def _emit_local_main_result(
     raw_rc = result.get("rc", result.get("exit_code"))
     if result.get("ok"):
         rc = 0
+        if not bool(getattr(args, "dry_run", False)) and "hooks_python_stamp" not in result:
+            result["hooks_python_stamp"] = _stamp_installed_plugin_hooks_json(
+                plugins_dir=resolved_plugins,
+                repo_root=resolved_repo,
+                dry_run=False,
+            )
     elif isinstance(raw_rc, int) and not isinstance(raw_rc, bool) and raw_rc != 0:
         rc = raw_rc
     else:
@@ -926,6 +1030,13 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 "errors": [err_msg],
                 "error": err_msg,
             }
+
+        if report.get("ok") and not dry_run and "hooks_python_stamp" not in report:
+            report["hooks_python_stamp"] = _stamp_installed_plugin_hooks_json(
+                plugins_dir=resolved_plugins,
+                repo_root=resolved_repo,
+                dry_run=False,
+            )
 
         if getattr(args, "verify_live_release", False) and report.get("ok"):
             gate = _run_live_release_gate(

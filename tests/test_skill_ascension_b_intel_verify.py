@@ -35,7 +35,7 @@ OWNED_SKILLS: tuple[str, ...] = (
     "exorcise",
     "rsi-loop",
     "borax-party",
-    "auto-composer",
+    "smartscripts",
     "jev",
     "peer-reviewer",
     "astra-sniper",
@@ -222,16 +222,31 @@ def test_borax_party_holistic_contracts() -> None:
     assert "fractalpus deliverable-qa verify" in text
 
 
-def test_auto_composer_holistic_contracts() -> None:
-    text = _read_skill("auto-composer")
+def test_smartscripts_holistic_contracts() -> None:
+    text = _read_skill("smartscripts")
     assert "smartscript.v2" in text
+    assert "Smartscript-Depot v0.2.1+" in text
+    assert "Cerebellum" in text and "fractalpus/cerebellum/" in text
+    assert "shadow_canary" in text or "Shadow-Canary" in text
+    assert "SS-09..SS-11" in text
     assert f"{OPENROUTER_DEEPSEEK_V41_1214_MODEL}:floor" in text
     assert 'provider.sort="price"' in text
+    assert "act" in text and "escalate" in text and "hold" in text
+    assert "hunt" in text and "consent" in text and "compose" in text
+    assert "--confirm-public-pr" in text
+    assert "N-1 rollback" in text
+    assert "SelfHealer" in text
     assert "HyperSquadRunner" in text
     assert "DeliverableQAGate" in text
     assert "browse_swarm" in text
     assert "visual_qa" in text
-    assert "act" in text and "escalate" in text and "hold" in text
+    assert "fractalpus do" in text
+    assert "fractalpus jev-craft" in text
+    assert "fractalpus smartscripts hunt" in text
+    assert "fractalpus smartscripts consent" in text
+    assert "fractalpus smartscripts compose" in text
+    assert "fractalpus smartscripts promote" in text
+    assert "fractalpus smartscripts rollback" in text
     assert "fractalpus crystallize" in text
     assert "fractalpus compose portal" in text
 

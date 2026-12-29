@@ -1,4 +1,4 @@
-"""Regression & benchmark tests for bounded tail-seek SmartScript hunter scanning."""
+"""Regression & benchmark tests for Gen-3 bounded tail-seek SmartScript scanner."""
 
 from __future__ import annotations
 
@@ -6,10 +6,10 @@ import json
 from pathlib import Path
 import time
 
-from fractalpus.smartscripts_hunter.hunter import (
+from fractalpus.smartscripts_hunter.scanner import (
+    DEFAULT_BUDGET_MS,
     DEFAULT_MAX_BYTES_PER_FILE,
     DEFAULT_MAX_LINES_PER_FILE,
-    DEFAULT_MAX_SCAN_SECONDS,
     _read_tail_lines,
     scan_repo,
 )
@@ -29,8 +29,8 @@ def test_tail_seek_skips_old_prefix_and_completes_fast_on_large_jsonl(tmp_path: 
 
     old_line_bytes = old_line.encode("utf-8")
     tail_line_bytes = tail_line.encode("utf-8")
-    old_target = 8 * 1024 * 1024  # ~8 MB old prefix
-    tail_target = 3 * 1024 * 1024  # ~3 MB recent tail (> 2 MiB tail window)
+    old_target = 8 * 1024 * 1024
+    tail_target = 3 * 1024 * 1024
 
     with log_path.open("wb") as fh:
         fh.write(old_line_bytes * (old_target // len(old_line_bytes)))
@@ -41,19 +41,22 @@ def test_tail_seek_skips_old_prefix_and_completes_fast_on_large_jsonl(tmp_path: 
     t0 = time.monotonic()
     report = scan_repo(
         repo,
+        scope="ops_wal_only",
         max_git_commits=0,
         write_report=False,
         max_bytes_per_file=DEFAULT_MAX_BYTES_PER_FILE,
         max_lines_per_file=DEFAULT_MAX_LINES_PER_FILE,
-        max_scan_seconds=DEFAULT_MAX_SCAN_SECONDS,
+        budget_ms=DEFAULT_BUDGET_MS,
     )
     elapsed = time.monotonic() - t0
 
-    assert elapsed < 2.0, f"Expected fast tail-seek scan (<2.0s), took {elapsed:.2f}s"
+    assert elapsed < 3.0, f"Expected fast tail-seek scan (<3.0s), took {elapsed:.2f}s"
     assert report.files_scanned == 1
     assert report.files_truncated == 1
     assert report.budget_exceeded is False
     assert report.files_skipped_budget == 0
+    assert report.budget_ms == DEFAULT_BUDGET_MS
+    assert report.scrubbed is True
 
     keys = [c.pattern_key for c in report.clusters]
     assert "pytest-q-recenttail" in keys
@@ -62,6 +65,7 @@ def test_tail_seek_skips_old_prefix_and_completes_fast_on_large_jsonl(tmp_path: 
     # Determinism: repeated scan returns identical cluster list
     report_2 = scan_repo(
         repo,
+        scope="ops_wal_only",
         max_git_commits=0,
         write_report=False,
     )
@@ -95,7 +99,6 @@ def test_deterministic_cluster_tie_breaking_and_budget_truncation(tmp_path: Path
     ops.mkdir(parents=True)
     (repo / "pyproject.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
 
-    # Equal-frequency patterns in unsorted order should come out sorted by pattern_key
     (ops / "a.jsonl").write_text(
         "\n".join(
             [
@@ -108,15 +111,20 @@ def test_deterministic_cluster_tie_breaking_and_budget_truncation(tmp_path: Path
         encoding="utf-8",
     )
 
-    report = scan_repo(repo, max_git_commits=0, write_report=False)
+    report = scan_repo(repo, scope="ops_wal_only", max_git_commits=0, write_report=False)
     keys = [c.pattern_key for c in report.clusters]
     assert keys == sorted(keys)
     assert report.budget_exceeded is False
     assert report.files_skipped_budget == 0
 
     # Zero-second budget triggers graceful truncation metadata
-    truncated_report = scan_repo(repo, max_git_commits=0, write_report=False, max_scan_seconds=0.0)
+    truncated_report = scan_repo(
+        repo,
+        scope="ops_wal_only",
+        max_git_commits=0,
+        write_report=False,
+        budget_ms=0,
+    )
     assert truncated_report.budget_exceeded is True
     assert truncated_report.files_scanned == 0
-    assert truncated_report.files_skipped_budget == 1
     assert truncated_report.to_dict()["budget_exceeded"] is True

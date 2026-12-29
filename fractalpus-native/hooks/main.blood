@@ -18,7 +18,7 @@ priv fn run_cli_args_with_clock(args: [str]) -> u8 needs { std.sys.Stdio, std.sy
         return 0
     }
     if subcmd == "--help" || subcmd == "-h" || subcmd == "help" {
-        let _ok = write_json_line("usage: fractalpus-hooks [hook|hooks] [pre-tool-use|post-tool-use|pre-invocation|session-start|stop|safety|isolation-canary|do-kernel|merkle-check|--version|--help]")
+        let _ok = write_json_line("usage: fractalpus-hooks [hook|hooks] [pre-tool-use|post-tool-use|pre-invocation|session-start|stop|safety|isolation-canary|do-kernel|do-route|merkle-check|merkle-fresh|--version|--help]")
         return 0
     }
     if subcmd == "safety" { return run_safety() }
@@ -32,7 +32,12 @@ priv fn run_cli_args_with_clock(args: [str]) -> u8 needs { std.sys.Stdio, std.sy
         let _ok = write_json_line("{\"ok\":false,\"error\":\"do-kernel requires std.sys.Env; invoke via main or run_cli_args_with_env\"}")
         return 2
     }
+    if subcmd == "do-route" {
+        let _ok = write_json_line("{\"ok\":false,\"error\":\"do-route requires std.sys.Env; invoke via main or run_cli_args_with_env\"}")
+        return 2
+    }
     if subcmd == "merkle-check" { return run_merkle_check_cli(eff_args[1..]) }
+    if subcmd == "merkle-fresh" { return run_merkle_fresh_cli(eff_args[1..]) }
     let _ok = write_json_line("{\"ok\":false,\"error\":\"unknown hook verb\"}")
     2
 }
@@ -49,6 +54,9 @@ pub fn run_cli_args_with_env(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.F
     }
     if !eff_args.is_empty() && eff_args[0] == "do-kernel" {
         return run_do_kernel_cli(eff_args[1..])
+    }
+    if !eff_args.is_empty() && eff_args[0] == "do-route" {
+        return run_do_route_cli(eff_args[1..])
     }
     run_cli_args(args)
 }

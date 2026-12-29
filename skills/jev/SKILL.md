@@ -88,6 +88,12 @@ fractalpus jev-craft design --prompt "triage PR diffs for security regressions" 
 # Estimate honest hosted input cost ($0.021 promo through 2026-12-31 UTC vs $0.042 std; output=$0)
 fractalpus jev-craft cost --input-tokens 1000000 --json
 
+# Empirical calibration loop: lint, cyclic Choice permutation stability, SS-09..SS-11 sensitivity, Brier/F1/SS-31 threshold tuning
+fractalpus jev-craft tune --pack pack.json --outcomes outcomes.json --perturbations perturbations.json --json
+
+# Instant atomic N-1 rollback from the versioned tuning receipt
+fractalpus jev-craft rollback --node my_node --json
+
 # Audit SS-09..SS-11 perturbation compliance & render 1-Page Legible Net Scoreboard
 fractalpus perturbation audit --input pack.json --json
 fractalpus perturbation scoreboard --repo . --format markdown
@@ -95,4 +101,14 @@ fractalpus perturbation scoreboard --repo . --format markdown
 # Self-optimize rubrics from observed outcomes & compile negative-ledger antibodies
 fractalpus rubric-antibodies --help
 ```
-Cross-wire Jev packs into `/auto-composer` (`jev_s1` DAG nodes), `/borax-party` & `/exorcise` (7-Noul Frontier Sandbag Inquisitor), `/cul` (`fractalpus hands` visual grounding), and `/rsi-loop` (`evo-daemon` & `crystallize` ConformalGate).
+
+## 7. Empirical Calibration & Instant N-1 Rollback (`jev-craft tune` / `rollback`)
+Use the empirical tuning loop whenever labeled outcomes accumulate for a Jev `1.16.0` decision node:
+- **`fractalpus jev-craft tune`** runs four gates in order and writes a secret-scrubbed, SHA-256 hash-chained receipt under `.ops/jev_tuning/<node_id>.receipt.json` (git-excluded via `.git/info/exclude`):
+  1. **Jaggedness Lint:** validates pack hygiene against all 9 failure modes.
+  2. **Cyclic `Choice` Permutation Stability:** rotates `choice` `criteria` order to detect order bias (`order_bias_detected` / `stable`).
+  3. **`SS-09..SS-11` Perturbation Sensitivity:** fail-closed check requiring distinct `PASS` / `FAIL` / `CANNOT_TELL` variants (live evaluator or pre-recorded observations) to flip downstream behavior.
+  4. **Brier / F1 / SS-31 Threshold Calibration:** sweeps candidate thresholds optimizing utility (`f1 - 0.15 * missed_prevented_failures`) alongside Brier score, precision, and recall. Pass `--no-promote` to evaluate without promoting.
+- **`fractalpus jev-craft rollback --node <id>`** atomically restores the previous `N-1` snapshot (`previous_snapshot`) from the receipt and records the restored hash (exit code `0` on success, `1` if missing).
+
+Cross-wire Jev packs into `/smartscripts` (`jev_s1` DAG nodes), `/borax-party` & `/exorcise` (7-Noul Frontier Sandbag Inquisitor), `/cul` (`fractalpus hands` visual grounding), and `/rsi-loop` (`evo-daemon` & `crystallize` ConformalGate).

@@ -3,6 +3,18 @@
 from __future__ import annotations
 
 from fractalpus.multimodal_qa.audio_gate import evaluate_audio_qa
+from fractalpus.multimodal_qa.modality_true_ux_judge import (
+    ExpectedVisualDelta,
+    HOSTED_VISION_ALLOWED_PROVENANCES,
+    HostedJevVisionBoundary,
+    MODEL_SLUG_JEV_1_16_0,
+    ModalityTrueUXJudge,
+    ModalityTrueUXVerdict,
+    ReplanRecommendation,
+    decode_png_rgb,
+    encode_png_rgb,
+    redact_png_regions_black,
+)
 from fractalpus.multimodal_qa.runner import (
     run_audio_qa_gate,
     run_multimodal_qa_gate,
@@ -50,4 +62,15 @@ __all__ = [
     "run_audio_qa_gate",
     "run_multimodal_qa_gate",
     "run_smartscript_qa_gate",
+    # modality_true_ux_judge
+    "HOSTED_VISION_ALLOWED_PROVENANCES",
+    "MODEL_SLUG_JEV_1_16_0",
+    "ExpectedVisualDelta",
+    "HostedJevVisionBoundary",
+    "ModalityTrueUXJudge",
+    "ModalityTrueUXVerdict",
+    "ReplanRecommendation",
+    "decode_png_rgb",
+    "encode_png_rgb",
+    "redact_png_regions_black",
 ]

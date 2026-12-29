@@ -3,12 +3,77 @@
 from __future__ import annotations
 
 import importlib
+import os
 from collections.abc import Mapping
 from typing import Any
 
-from smartscript_depot.constitution.kernel import check_intelligence_availability
-
 from fractalpus.smartscripts.jev_s1_adapter import ask_s1_pack
+
+try:
+    import smartscript_depot as _smartscript_depot
+
+    _DEPOT_VERSION: str | None = getattr(_smartscript_depot, "__version__", None)
+except ImportError:
+    _smartscript_depot = None
+    _DEPOT_VERSION = None
+
+try:
+    from smartscript_depot.constitution.kernel import (
+        check_intelligence_availability as _depot_check_intelligence_availability,
+    )
+except ImportError:
+    _depot_check_intelligence_availability = None
+
+
+def check_intelligence_availability(env: Mapping[str, str] | None = None) -> str:
+    """Return AVAILABLE when JEV_API_KEY or OPENROUTER_API_KEY is configured."""
+    if _depot_check_intelligence_availability is not None:
+        return _depot_check_intelligence_availability(env)
+    source = os.environ if env is None else env
+    jev_key = str(source.get("JEV_API_KEY", "") or "").strip()
+    openrouter_key = str(source.get("OPENROUTER_API_KEY", "") or "").strip()
+    if not jev_key and not openrouter_key:
+        return "INTELLIGENCE_UNAVAILABLE"
+    return "AVAILABLE"
+
+
+try:
+    from smartscript_depot.core.algebra import (
+        AlgebraicResult,
+        Comb,
+        ExecContext,
+        FanOut,
+        Invoke,
+        Pipe,
+    )
+
+    _HAS_DEPOT_ALGEBRA = True
+except ImportError:
+    AlgebraicResult = None  # type: ignore[assignment,misc]
+    Comb = None  # type: ignore[assignment,misc]
+    ExecContext = None  # type: ignore[assignment,misc]
+    FanOut = None  # type: ignore[assignment,misc]
+    Invoke = None  # type: ignore[assignment,misc]
+    Pipe = None  # type: ignore[assignment,misc]
+    _HAS_DEPOT_ALGEBRA = False
+
+try:
+    from smartscript_depot.core.factory import SmartScriptFactory
+
+    _HAS_DEPOT_FACTORY = True
+except ImportError:
+    SmartScriptFactory = None  # type: ignore[assignment,misc]
+    _HAS_DEPOT_FACTORY = False
+
+try:
+    from smartscript_depot.meta.do_router import DoRouter as DepotDoRouter
+
+    _HAS_DEPOT_DO_ROUTER = True
+except ImportError:
+    DepotDoRouter = None  # type: ignore[assignment,misc]
+    _HAS_DEPOT_DO_ROUTER = False
+
+_DEPOT_BACKEND_ACTIVE = _HAS_DEPOT_DO_ROUTER
 
 CELL_META: dict[str, Any] = {
     "name": "s1_router_cell",
@@ -111,52 +176,192 @@ def _as_choice(value: Any) -> str:
     return str(value).strip().upper()
 
 
-def classify_s1_answers(answers: Mapping[str, Any]) -> dict[str, Any]:
-    """Classify the 6 S1 meta-question answers into a deterministic route."""
-    route_action = _as_choice(answers.get("route_action"))
-    existing_fit = _as_float(answers.get("existing_fit_confidence"), 0.0)
-    composition_tractable = _as_float(answers.get("composition_tractable"), 0.0)
-    authority_fence_clear = _as_float(answers.get("authority_fence_clear"), 0.0)
-    non_convergence_risk = _as_float(answers.get("non_convergence_risk"), 0.0)
-    friction_fuel = _as_float(answers.get("friction_fuel_worth_harvesting"), 0.0)
+def _normalize_s1_scores(answers: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize the 6 S1 meta-question answers, fail-closed on missing authority fence."""
+    return {
+        "route_action": _as_choice(answers.get("route_action")),
+        "existing_fit_confidence": _as_float(
+            answers.get("existing_fit_confidence"), 0.0
+        ),
+        "composition_tractable": _as_float(
+            answers.get("composition_tractable"), 0.0
+        ),
+        # Fail-closed default: absent authority_fence_clear MUST be 0.0 (HOLD).
+        "authority_fence_clear": _as_float(
+            answers.get("authority_fence_clear"), 0.0
+        ),
+        "non_convergence_risk": _as_float(
+            answers.get("non_convergence_risk"), 0.0
+        ),
+        "friction_fuel_worth_harvesting": _as_float(
+            answers.get("friction_fuel_worth_harvesting"), 0.0
+        ),
+    }
+
+
+def _route_from_scores_stdlib(scores: Mapping[str, Any]) -> str:
+    route_action = str(scores["route_action"])
+    existing_fit = float(scores["existing_fit_confidence"])
+    composition_tractable = float(scores["composition_tractable"])
+    authority_fence_clear = float(scores["authority_fence_clear"])
+    non_convergence_risk = float(scores["non_convergence_risk"])
 
     if authority_fence_clear < 0.50 or non_convergence_risk >= 0.80:
-        route = "HOLD"
-    elif (
+        return "HOLD"
+    if (
         route_action == "ROUTE_TO_EXISTING"
         and existing_fit >= 0.82
         and authority_fence_clear >= 0.85
         and non_convergence_risk < 0.70
     ):
-        route = "ROUTE_TO_EXISTING"
-    elif route_action == "AUTO_COMPOSE_NOW" or (
+        return "ROUTE_TO_EXISTING"
+    if route_action == "AUTO_COMPOSE_NOW" or (
         0.45 <= existing_fit < 0.82 and composition_tractable >= 0.65
     ):
-        route = "AUTO_COMPOSE_NOW"
-    else:
-        route = "PASS_THROUGH"
+        return "AUTO_COMPOSE_NOW"
+    return "PASS_THROUGH"
 
+
+def _evaluate_route_with_depot(scores: dict[str, Any]) -> tuple[str, bool]:
+    """Delegate routing to DepotDoRouter when available, preserving fail-closed semantics."""
+    if DepotDoRouter is None:
+        return _route_from_scores_stdlib(scores), False
+
+    decision = DepotDoRouter().evaluate_s1_router(
+        intent="",
+        candidates=[],
+        s1_scores=scores,
+    )
+    route = str(decision.get("route", "PASS_THROUGH")).upper()
+    authority_fence_clear = float(scores["authority_fence_clear"])
+    non_convergence_risk = float(scores["non_convergence_risk"])
+    if route not in {"HOLD", "ROUTE_TO_EXISTING", "AUTO_COMPOSE_NOW", "PASS_THROUGH"}:
+        route = "PASS_THROUGH"
+    elif (
+        route == "HOLD"
+        and authority_fence_clear >= 0.50
+        and non_convergence_risk < 0.80
+    ):
+        route = "PASS_THROUGH"
+    return route, True
+
+
+def _build_s1_classifier_pipeline() -> tuple[Any | None, Any | None]:
+    """Pre-compile a lightweight Comb/Pipe/FanOut SmartScript classifier when available."""
+    if not (_HAS_DEPOT_ALGEBRA and _HAS_DEPOT_FACTORY):
+        return None, None
+
+    def _normalize_step(raw_answers: Mapping[str, Any], _ctx: Any) -> Any:
+        return AlgebraicResult(value=_normalize_s1_scores(raw_answers))
+
+    def _safety_step(scores: Mapping[str, Any], _ctx: Any) -> Any:
+        auth_ok = float(scores["authority_fence_clear"]) >= 0.50
+        conv_ok = float(scores["non_convergence_risk"]) < 0.80
+        return AlgebraicResult(
+            value={"safe": auth_ok and conv_ok, "scores": dict(scores)}
+        )
+
+    def _route_step(scores: Mapping[str, Any], _ctx: Any) -> Any:
+        route, depot_active = _evaluate_route_with_depot(dict(scores))
+        return AlgebraicResult(
+            value={"route": route, "depot_backend_active": depot_active}
+        )
+
+    def _merge_step(pair: tuple[dict[str, Any], dict[str, Any]], _ctx: Any) -> Any:
+        safety_out, route_out = pair
+        scores = safety_out["scores"]
+        route = "HOLD" if not safety_out["safe"] else str(route_out["route"])
+        depot_active = bool(route_out["depot_backend_active"])
+        return AlgebraicResult(
+            value={
+                "status": "hold" if route == "HOLD" else "ok",
+                "route": route,
+                "scores": scores,
+                "friction_fuel_worth_harvesting": (
+                    float(scores["friction_fuel_worth_harvesting"]) >= 0.5
+                ),
+                "depot_backend_active": depot_active,
+                "depot_version": _DEPOT_VERSION,
+            }
+        )
+
+    normalize_comb = Comb(_normalize_step, op="s1_normalize")
+    safety_comb = Comb(_safety_step, op="s1_safety_check")
+    route_comb = Comb(_route_step, op="s1_route_eval")
+    merge_comb = Comb(_merge_step, op="s1_merge")
+
+    graph = Pipe(Pipe(normalize_comb, FanOut(safety_comb, route_comb)), merge_comb)
+    script_cls = SmartScriptFactory.compose(
+        "s1_router_classifier",
+        graph,
+        ability="s1_router",
+        version=_DEPOT_VERSION or "0.2.0",
+    )
+    return graph, script_cls
+
+
+_S1_CLASSIFIER_GRAPH, _S1_CLASSIFIER_SCRIPT = _build_s1_classifier_pipeline()
+
+
+def classify_s1_answers(answers: Mapping[str, Any]) -> dict[str, Any]:
+    """Classify the 6 S1 meta-question answers into a deterministic route."""
+    if _S1_CLASSIFIER_GRAPH is not None and ExecContext is not None:
+        algebra_res = _S1_CLASSIFIER_GRAPH(answers, ExecContext())
+        if algebra_res.ok and isinstance(algebra_res.value, dict):
+            return algebra_res.value
+
+    scores = _normalize_s1_scores(answers)
+    route, depot_active = _evaluate_route_with_depot(scores)
     return {
         "status": "hold" if route == "HOLD" else "ok",
         "route": route,
-        "scores": {
-            "route_action": route_action,
-            "existing_fit_confidence": existing_fit,
-            "composition_tractable": composition_tractable,
-            "authority_fence_clear": authority_fence_clear,
-            "non_convergence_risk": non_convergence_risk,
-            "friction_fuel_worth_harvesting": friction_fuel,
-        },
-        "friction_fuel_worth_harvesting": friction_fuel >= 0.5,
+        "scores": scores,
+        "friction_fuel_worth_harvesting": (
+            float(scores["friction_fuel_worth_harvesting"]) >= 0.5
+        ),
+        "depot_backend_active": depot_active,
+        "depot_version": _DEPOT_VERSION,
     }
 
 
+def _extract_s1_receipt(decision: Any) -> dict[str, Any]:
+    """Extract verifiable receipt fields from a live ask_s1_pack decision."""
+    receipt: dict[str, Any] = {}
+    for attr in ("call_id", "cost_usd", "latency_ms"):
+        val = getattr(decision, attr, None)
+        if val is not None:
+            receipt[attr] = val
+    return receipt
+
+
 def get_depot_runtime() -> dict[str, Any]:
-    """Dynamically load smartscript_depot runtime primitives and optional algebra."""
-    depot_mod = importlib.import_module("smartscript_depot")
-    executor_mod = importlib.import_module("smartscript_depot.core.executor")
-    registry_mod = importlib.import_module("smartscript_depot.core.registry")
-    kernel_mod = importlib.import_module("smartscript_depot.constitution.kernel")
+    """Dynamically load smartscript_depot runtime primitives without crashing on ImportError."""
+    depot_available = False
+    version: str | None = _DEPOT_VERSION
+    try:
+        depot_mod = importlib.import_module("smartscript_depot")
+        depot_available = True
+        version = getattr(depot_mod, "__version__", version)
+    except ImportError:
+        pass
+
+    try:
+        executor_mod = importlib.import_module("smartscript_depot.core.executor")
+        dag_executor: Any = getattr(executor_mod, "DagExecutor", None)
+    except ImportError:
+        dag_executor = None
+
+    try:
+        registry_mod = importlib.import_module("smartscript_depot.core.registry")
+        pack_registry: Any = getattr(registry_mod, "PackRegistry", None)
+    except ImportError:
+        pack_registry = None
+
+    try:
+        kernel_mod = importlib.import_module("smartscript_depot.constitution.kernel")
+        constitution_kernel: Any = getattr(kernel_mod, "ConstitutionKernel", None)
+    except ImportError:
+        constitution_kernel = None
 
     try:
         algebra_mod: Any = importlib.import_module("smartscript_depot.core.algebra")
@@ -165,13 +370,34 @@ def get_depot_runtime() -> dict[str, Any]:
         algebra_mod = None
         has_algebra = False
 
+    try:
+        factory_mod: Any = importlib.import_module("smartscript_depot.core.factory")
+        factory_cls: Any = getattr(factory_mod, "SmartScriptFactory", None)
+        has_factory = factory_cls is not None
+    except ImportError:
+        factory_cls = None
+        has_factory = False
+
+    try:
+        meta_do_mod: Any = importlib.import_module("smartscript_depot.meta.do_router")
+        depot_do_router: Any = getattr(meta_do_mod, "DoRouter", None)
+        has_meta_do_router = depot_do_router is not None
+    except ImportError:
+        depot_do_router = None
+        has_meta_do_router = False
+
     return {
-        "version": getattr(depot_mod, "__version__", "unknown"),
-        "DagExecutor": executor_mod.DagExecutor,
-        "PackRegistry": registry_mod.PackRegistry,
-        "ConstitutionKernel": kernel_mod.ConstitutionKernel,
+        "depot_available": depot_available,
+        "version": version,
+        "DagExecutor": dag_executor,
+        "PackRegistry": pack_registry,
+        "ConstitutionKernel": constitution_kernel,
         "has_algebra": has_algebra,
         "algebra": algebra_mod,
+        "has_factory": has_factory,
+        "SmartScriptFactory": factory_cls,
+        "has_meta_do_router": has_meta_do_router,
+        "DepotDoRouter": depot_do_router,
     }
 
 
@@ -186,6 +412,7 @@ def handle(ctx: dict[str, Any]) -> dict[str, Any]:
         "stack_context": ctx.get("stack_context"),
     }
 
+    s1_receipt: dict[str, Any] = {}
     ask_fn = ctx.get("ask_fn")
     if ask_fn is None:
         availability = check_intelligence_availability(ctx.get("env"))
@@ -196,20 +423,32 @@ def handle(ctx: dict[str, Any]) -> dict[str, Any]:
                 "reason": "No JEV_API_KEY or OPENROUTER_API_KEY configured",
                 "tier": "S1",
                 "llm_calls": 0,
+                "depot_backend_active": _DEPOT_BACKEND_ACTIVE,
+                "depot_version": _DEPOT_VERSION,
             }
         decision = ask_s1_pack(
             state,
             S1_META_QUESTIONS,
             caller_scope="fractalpus.do.s1_router",
         )
+        s1_receipt = _extract_s1_receipt(decision)
         if decision.status != "ok" or decision.answer is None:
-            return {
+            unavailable: dict[str, Any] = {
                 "status": "INTELLIGENCE_UNAVAILABLE",
                 "route": "INTELLIGENCE_UNAVAILABLE",
                 "reason": decision.skipped_reason or decision.status,
                 "tier": "S1",
                 "llm_calls": 0,
+                "depot_backend_active": _DEPOT_BACKEND_ACTIVE,
+                "depot_version": _DEPOT_VERSION,
             }
+            if s1_receipt:
+                unavailable["s1_receipt"] = s1_receipt
+                if s1_receipt.get("call_id") is not None:
+                    unavailable["call_id"] = s1_receipt["call_id"]
+                if s1_receipt.get("cost_usd") is not None:
+                    unavailable["cost_usd"] = s1_receipt["cost_usd"]
+            return unavailable
         answers: Mapping[str, Any] = decision.answer
         llm_calls = 1
     else:
@@ -239,4 +478,12 @@ def handle(ctx: dict[str, Any]) -> dict[str, Any]:
     result["tier"] = "S1"
     result["answers"] = dict(answers)
     result["llm_calls"] = llm_calls
+    result.setdefault("depot_backend_active", _DEPOT_BACKEND_ACTIVE)
+    result.setdefault("depot_version", _DEPOT_VERSION)
+    if s1_receipt:
+        result["s1_receipt"] = s1_receipt
+        if s1_receipt.get("call_id") is not None:
+            result["call_id"] = s1_receipt["call_id"]
+        if s1_receipt.get("cost_usd") is not None:
+            result["cost_usd"] = s1_receipt["cost_usd"]
     return result

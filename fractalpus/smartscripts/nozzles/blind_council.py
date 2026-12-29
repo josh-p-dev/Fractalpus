@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
 import json
@@ -24,6 +24,33 @@ from fractalpus.intel.openrouter_client import (
     redact_egress_text,
     resolve_openrouter_key,
 )
+try:
+    from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+except ImportError:  # pragma: no cover - defensive standalone fallback
+    def windows_silent_subprocess_kwargs(
+        creationflags: int = 0, *, platform: str | None = None
+    ) -> dict[str, Any]:
+        return {"creationflags": int(creationflags)} if creationflags else {}
+
+try:
+    from smartscript_depot.core.algebra import (
+        AlgebraicResult,
+        Comb,
+        ExecContext,
+        FanOut,
+        Map,
+        Pipe,
+    )
+
+    HAS_SMARTSCRIPT_DEPOT = True
+except ImportError:
+    HAS_SMARTSCRIPT_DEPOT = False
+    AlgebraicResult = None  # type: ignore[assignment,misc]
+    Comb = None  # type: ignore[assignment,misc]
+    ExecContext = None  # type: ignore[assignment,misc]
+    FanOut = None  # type: ignore[assignment,misc]
+    Map = None  # type: ignore[assignment,misc]
+    Pipe = None  # type: ignore[assignment,misc]
 
 NOZZLE_ID = "depot://org/blind-council"
 NOZZLE_CLI_NAME = "blind-council"
@@ -356,18 +383,33 @@ def _invoke_astra_subprocess(
     repo_root: Path,
     timeout_seconds: float,
 ) -> dict[str, Any]:
-    with tempfile.NamedTemporaryFile(
-        mode="w+", suffix=".md", prefix="blind-council-astra-", delete=False, encoding="utf-8"
-    ) as tmp:
-        out_path = Path(tmp.name)
+    prompt_path: Path | None = None
+    out_path: Path | None = None
     try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            suffix=".md",
+            prefix="blind-council-astra-prompt-",
+            delete=False,
+            encoding="utf-8",
+        ) as p_tmp:
+            p_tmp.write(prompt)
+            prompt_path = Path(p_tmp.name)
+        with tempfile.NamedTemporaryFile(
+            mode="w+",
+            suffix=".md",
+            prefix="blind-council-astra-",
+            delete=False,
+            encoding="utf-8",
+        ) as tmp:
+            out_path = Path(tmp.name)
         cmd = [
             sys.executable,
             str(script_path),
             "--mode",
             "audit",
-            "--prompt",
-            prompt,
+            "--prompt-file",
+            str(prompt_path),
             "--cwd",
             str(repo_root),
             "--output",
@@ -380,6 +422,7 @@ def _invoke_astra_subprocess(
             text=True,
             timeout=timeout_seconds,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if proc.returncode != 0:
             stderr_snip = (proc.stderr or proc.stdout or "").strip()[:240]
@@ -395,11 +438,13 @@ def _invoke_astra_subprocess(
             "cost_usd": 0.0,
         }
     finally:
-        try:
-            if out_path.exists():
-                out_path.unlink()
-        except OSError:
-            pass
+        for path in (out_path, prompt_path):
+            if path is not None:
+                try:
+                    if path.exists():
+                        path.unlink()
+                except OSError:
+                    pass
 
 
 def _run_single_lens(
@@ -679,6 +724,184 @@ def _sign_receipt(receipt: dict[str, Any], hmac_secret: str | None) -> dict[str,
     return receipt
 
 
+def _build_receipt_base(
+    *,
+    status: str,
+    redacted_question: str,
+    elapsed_ms: float,
+    blocked_files: list[str],
+    used_files: list[str],
+    lens_receipts: list[dict[str, Any]],
+    total_cost: float,
+    total_tokens: int,
+    synthesis: dict[str, list[str]],
+    markdown: str,
+    error: str | None = None,
+    synthesis_error: str | None = None,
+) -> dict[str, Any]:
+    receipt: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "receipt_schema": RECEIPT_SCHEMA,
+        "nozzle_id": NOZZLE_ID,
+        "status": status,
+        "question": redacted_question,
+        "sidebar_tabs_spawned": 0,
+        "elapsed_ms": elapsed_ms,
+        "blocked_context_files": blocked_files,
+        "context_files_used": used_files,
+        "lens_receipts": lens_receipts,
+        "total_cost_usd": total_cost,
+        "total_tokens": total_tokens,
+        "synthesis": synthesis,
+        "markdown": markdown,
+    }
+    if error:
+        receipt["error"] = error
+    if synthesis_error:
+        receipt["synthesis_error"] = synthesis_error
+    return receipt
+
+
+def build_blind_council_pipeline(
+    *,
+    redacted_question: str,
+    context_blob: str,
+    root: Path,
+    client: Any,
+    include_astra: bool,
+    astra_runner: Callable[..., dict[str, Any]] | None,
+    codex_available: bool | None,
+    hmac_secret: str | None,
+    timeout_seconds: float,
+    used_files: Sequence[str] = (),
+    blocked_files: Sequence[str] = (),
+    t_start: float | None = None,
+) -> Any:
+    """Build the blind-council pipeline (real Comb when smartscript_depot is available)."""
+    start_ts = t_start if t_start is not None else time.perf_counter()
+    used_list = list(used_files)
+    blocked_list = list(blocked_files)
+
+    def _exec_lens(lens: Mapping[str, str]) -> tuple[dict[str, Any], str]:
+        return _run_single_lens(
+            lens,
+            redacted_question,
+            context_blob,
+            root,
+            client,
+            include_astra,
+            astra_runner,
+            codex_available,
+            timeout_seconds,
+        )
+
+    def _audit_meta(lenses: Sequence[Mapping[str, str]]) -> dict[str, Any]:
+        return {
+            "lens_order": [str(lens["id"]) for lens in lenses],
+            "context_files_used": used_list,
+            "blocked_context_files": blocked_list,
+            "sidebar_tabs_spawned": 0,
+        }
+
+    def _synthesize_stage(
+        lens_outputs: Sequence[tuple[dict[str, Any], str]],
+        audit_meta: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        receipt_by_id = {rec["lens_id"]: rec for rec, _ in lens_outputs}
+        memos = {rec["lens_id"]: memo for rec, memo in lens_outputs}
+        lens_order = list(audit_meta.get("lens_order") or receipt_by_id.keys())
+        lens_receipts = [receipt_by_id[lid] for lid in lens_order if lid in receipt_by_id]
+        ok_count = sum(1 for r in lens_receipts if r.get("ok"))
+        total_cost = round(sum(float(r.get("cost_usd", 0.0)) for r in lens_receipts), 8)
+        total_tokens = sum(
+            int(r.get("prompt_tokens", 0)) + int(r.get("completion_tokens", 0))
+            for r in lens_receipts
+        )
+
+        if ok_count == 0 and client is None:
+            return _build_receipt_base(
+                status="intelligence_unavailable",
+                error="openrouter_key_missing",
+                redacted_question=redacted_question,
+                elapsed_ms=round((time.perf_counter() - start_ts) * 1000.0, 2),
+                blocked_files=list(audit_meta.get("blocked_context_files", blocked_list)),
+                used_files=list(audit_meta.get("context_files_used", used_list)),
+                lens_receipts=lens_receipts,
+                total_cost=total_cost,
+                total_tokens=total_tokens,
+                synthesis={
+                    "agreements": [],
+                    "conflicts": [],
+                    "skeptic_challenges": [],
+                    "recommended_actions": [],
+                },
+                markdown=(
+                    "# Blind Council Unavailable\n\n"
+                    "**Status:** `intelligence_unavailable` (`openrouter_key_missing`)\n"
+                    f"**Question:** {redacted_question}"
+                ),
+            )
+
+        synthesis, markdown, synthesis_error, syn_tokens, syn_cost = _run_synthesis(
+            redacted_question, memos, lens_receipts, client
+        )
+        total_tokens += syn_tokens
+        total_cost = round(total_cost + syn_cost, 8)
+        status = "ok" if ok_count == len(lens_receipts) else ("partial" if ok_count > 0 else "error")
+        return _build_receipt_base(
+            status=status,
+            redacted_question=redacted_question,
+            elapsed_ms=round((time.perf_counter() - start_ts) * 1000.0, 2),
+            blocked_files=list(audit_meta.get("blocked_context_files", blocked_list)),
+            used_files=list(audit_meta.get("context_files_used", used_list)),
+            lens_receipts=lens_receipts,
+            total_cost=total_cost,
+            total_tokens=total_tokens,
+            synthesis=synthesis,
+            markdown=markdown,
+            synthesis_error=synthesis_error,
+        )
+
+    if HAS_SMARTSCRIPT_DEPOT:
+        lens_comb = Comb(
+            lambda lens, _ctx: AlgebraicResult(value=_exec_lens(lens), ok=True),
+            op="blind_council:lens",
+        )
+        fanout_stage = FanOut(
+            Map(lens_comb, max_workers=None),
+            Comb(
+                lambda lenses, _ctx: AlgebraicResult(value=_audit_meta(lenses), ok=True),
+                op="blind_council:audit_meta",
+            ),
+        )
+        synthesis_stage = Comb(
+            lambda paired, _ctx: AlgebraicResult(
+                value=_synthesize_stage(paired[0], paired[1]),
+                ok=True,
+            ),
+            op="blind_council:synthesize",
+        )
+        sign_stage = Comb(
+            lambda rec, _ctx: AlgebraicResult(
+                value=_sign_receipt(rec, hmac_secret),
+                ok=True,
+            ),
+            op="blind_council:sign",
+        )
+        return Pipe(Pipe(fanout_stage, synthesis_stage), sign_stage)
+
+    def _stdlib_pipeline(lenses: Sequence[Mapping[str, str]], _ctx: Any = None) -> dict[str, Any]:
+        items = list(lenses)
+        if len(items) <= 1:
+            lens_outputs = [_exec_lens(lens) for lens in items]
+        else:
+            with ThreadPoolExecutor(max_workers=len(items)) as executor:
+                lens_outputs = list(executor.map(_exec_lens, items))
+        return _sign_receipt(_synthesize_stage(lens_outputs, _audit_meta(items)), hmac_secret)
+
+    return _stdlib_pipeline
+
+
 def run_blind_council(
     question: str,
     lenses: Sequence[Mapping[str, Any] | str] | None = None,
@@ -727,32 +950,27 @@ def run_blind_council(
             }
             for lens in redacted_lenses
         ]
-        elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
-        receipt: dict[str, Any] = {
-            "schema_version": SCHEMA_VERSION,
-            "receipt_schema": RECEIPT_SCHEMA,
-            "nozzle_id": NOZZLE_ID,
-            "status": "dry_run",
-            "question": redacted_question,
-            "sidebar_tabs_spawned": 0,
-            "elapsed_ms": elapsed_ms,
-            "blocked_context_files": blocked_files,
-            "context_files_used": used_files,
-            "lens_receipts": lens_receipts,
-            "total_cost_usd": 0.0,
-            "total_tokens": 0,
-            "synthesis": {
+        receipt = _build_receipt_base(
+            status="dry_run",
+            redacted_question=redacted_question,
+            elapsed_ms=round((time.perf_counter() - t_start) * 1000.0, 2),
+            blocked_files=blocked_files,
+            used_files=used_files,
+            lens_receipts=lens_receipts,
+            total_cost=0.0,
+            total_tokens=0,
+            synthesis={
                 "agreements": [],
                 "conflicts": [],
                 "skeptic_challenges": [],
                 "recommended_actions": [],
             },
-            "markdown": (
+            markdown=(
                 f"# Blind Council Dry Run ({len(redacted_lenses)} lenses)\n\n"
                 f"**Question:** {redacted_question}\n\n"
                 f"Lenses: {', '.join(lens['id'] for lens in redacted_lenses)}"
             ),
-        }
+        )
         return _sign_receipt(receipt, hmac_secret)
 
     active_client = client
@@ -764,103 +982,22 @@ def run_blind_council(
                 timeout_seconds=timeout_seconds,
             )
 
-    # Unbounded parallel fan-out across all N blind lenses
-    memos: dict[str, str] = {}
-    receipt_by_id: dict[str, dict[str, Any]] = {}
-    with ThreadPoolExecutor(max_workers=len(redacted_lenses)) as executor:
-        future_map = {
-            executor.submit(
-                _run_single_lens,
-                lens,
-                redacted_question,
-                context_blob,
-                root,
-                active_client,
-                include_astra,
-                astra_runner,
-                codex_available,
-                timeout_seconds,
-            ): lens["id"]
-            for lens in redacted_lenses
-        }
-        for future in as_completed(future_map):
-            lens_id = future_map[future]
-            rec, memo = future.result()
-            receipt_by_id[lens_id] = rec
-            memos[lens_id] = memo
-
-    # Preserve deterministic lens ordering in receipt
-    lens_receipts = [receipt_by_id[lens["id"]] for lens in redacted_lenses]
-    ok_count = sum(1 for r in lens_receipts if r.get("ok"))
-    total_cost = round(sum(float(r.get("cost_usd", 0.0)) for r in lens_receipts), 8)
-    total_tokens = sum(
-        int(r.get("prompt_tokens", 0)) + int(r.get("completion_tokens", 0))
-        for r in lens_receipts
+    pipeline = build_blind_council_pipeline(
+        redacted_question=redacted_question,
+        context_blob=context_blob,
+        root=root,
+        client=active_client,
+        include_astra=include_astra,
+        astra_runner=astra_runner,
+        codex_available=codex_available,
+        hmac_secret=hmac_secret,
+        timeout_seconds=timeout_seconds,
+        used_files=used_files,
+        blocked_files=blocked_files,
+        t_start=t_start,
     )
-
-    if ok_count == 0 and active_client is None:
-        elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
-        receipt = {
-            "schema_version": SCHEMA_VERSION,
-            "receipt_schema": RECEIPT_SCHEMA,
-            "nozzle_id": NOZZLE_ID,
-            "status": "intelligence_unavailable",
-            "error": "openrouter_key_missing",
-            "question": redacted_question,
-            "sidebar_tabs_spawned": 0,
-            "elapsed_ms": elapsed_ms,
-            "blocked_context_files": blocked_files,
-            "context_files_used": used_files,
-            "lens_receipts": lens_receipts,
-            "total_cost_usd": total_cost,
-            "total_tokens": total_tokens,
-            "synthesis": {
-                "agreements": [],
-                "conflicts": [],
-                "skeptic_challenges": [],
-                "recommended_actions": [],
-            },
-            "markdown": (
-                f"# Blind Council Unavailable\n\n"
-                f"**Status:** `intelligence_unavailable` (`openrouter_key_missing`)\n"
-                f"**Question:** {redacted_question}"
-            ),
-        }
-        return _sign_receipt(receipt, hmac_secret)
-
-    synthesis, markdown, synthesis_error, syn_tokens, syn_cost = _run_synthesis(
-        redacted_question, memos, lens_receipts, active_client
-    )
-    total_tokens += syn_tokens
-    total_cost = round(total_cost + syn_cost, 8)
-
-    if ok_count == len(lens_receipts):
-        status = "ok"
-    elif ok_count > 0:
-        status = "partial"
-    else:
-        status = "error"
-
-    elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
-    receipt = {
-        "schema_version": SCHEMA_VERSION,
-        "receipt_schema": RECEIPT_SCHEMA,
-        "nozzle_id": NOZZLE_ID,
-        "status": status,
-        "question": redacted_question,
-        "sidebar_tabs_spawned": 0,
-        "elapsed_ms": elapsed_ms,
-        "blocked_context_files": blocked_files,
-        "context_files_used": used_files,
-        "lens_receipts": lens_receipts,
-        "total_cost_usd": total_cost,
-        "total_tokens": total_tokens,
-        "synthesis": synthesis,
-        "markdown": markdown,
-    }
-    if synthesis_error:
-        receipt["synthesis_error"] = synthesis_error
-    return _sign_receipt(receipt, hmac_secret)
+    result = pipeline(redacted_lenses, ExecContext() if HAS_SMARTSCRIPT_DEPOT else None)
+    return result.value if (HAS_SMARTSCRIPT_DEPOT and isinstance(result, AlgebraicResult)) else result
 
 
 def register_subparser(subparsers: Any) -> argparse.ArgumentParser:

@@ -44,6 +44,7 @@ except ImportError:
     _hook_safe_cid = None  # type: ignore[assignment]
 
 __all__ = [
+    "StaleFencingTokenError",
     "resolve_comms_ops_dir",
     "load_directory",
     "register_entry",
@@ -102,6 +103,10 @@ _URGENT_KINDS = frozenset({
 _DEFAULT_TOPIC_SUBSCRIBERS: dict[str, list[str]] = {
     "#pr-ready": ["@cos"],
 }
+
+
+class StaleFencingTokenError(ValueError):
+    """Raised when a stale fencing token or retired CID attempts to overwrite a leased role."""
 
 
 def _utc_now_iso() -> str:
@@ -521,6 +526,60 @@ def load_directory(ops_dir: str | Path | None = None) -> dict[str, Any]:
     }
 
 
+def _parse_positive_int(value: Any, *, field_name: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be an integer >= 1")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} must be an integer >= 1") from exc
+    if parsed < 1:
+        raise ValueError(f"{field_name} must be >= 1, got {parsed}")
+    return parsed
+
+
+def _coerce_rotation_seq(raw: Any) -> int:
+    if isinstance(raw, bool):
+        return 0
+    try:
+        return max(0, int(raw or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _is_l0_entry(
+    role_key: str,
+    *,
+    level: str = "",
+    role: str = "",
+    existing: dict[str, Any] | None = None,
+) -> bool:
+    if str(role_key or "").strip().lower() == "@l0":
+        return True
+    if str(level or "").strip().upper() == "L0":
+        return True
+    if str(role or "").strip().lower() in ("l0", "l0_orchestrator"):
+        return True
+    if isinstance(existing, dict):
+        if str(existing.get("level") or "").strip().upper() == "L0":
+            return True
+        if str(existing.get("role") or "").strip().lower() in ("l0", "l0_orchestrator"):
+            return True
+    return False
+
+
+def _max_journal_rotation_seq(ops_dir: str | Path | None = None) -> int:
+    journal_path = _rotation_journal_file(ops_dir)
+    if not journal_path.is_file():
+        return 0
+    max_rot_seq = 0
+    for jrec in _read_jsonl_records(journal_path):
+        rseq = _coerce_rotation_seq(jrec.get("rotation_seq"))
+        if rseq > max_rot_seq:
+            max_rot_seq = rseq
+    return max_rot_seq
+
+
 def register_entry(
     role_key: str,
     conversation_id: str,
@@ -531,6 +590,9 @@ def register_entry(
     parent_cid: str = "",
     owned_globs: list[str] | None = None,
     topics: list[str] | None = None,
+    rotation_seq: int | None = None,
+    expected_cid: str | None = None,
+    force: bool = False,
     ops_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Register or update a logical directory entry and optional topic subscriptions."""
@@ -540,6 +602,13 @@ def register_entry(
         raise ValueError("role_key must be non-empty")
     if not clean_cid:
         raise ValueError("conversation_id must be non-empty")
+
+    req_seq = _parse_positive_int(rotation_seq, field_name="rotation_seq") if rotation_seq is not None else None
+    clean_expected_cid = (
+        redact_secret_text(str(expected_cid).strip(), max_len=240)
+        if expected_cid is not None and str(expected_cid).strip()
+        else None
+    )
 
     clean_slot = redact_secret_text(str(slot).strip(), max_len=240) if slot else ""
     clean_role = redact_secret_text(str(role).strip(), max_len=240) if role else ""
@@ -554,19 +623,76 @@ def register_entry(
         existing = directory["entries"].get(clean_key)
         previous_cids: list[str] = []
         preserved_rebound_at_utc = ""
+        existing_fenced_at_utc = ""
+        current_seq = 0
+        old_cid = ""
         if isinstance(existing, dict):
             prev = existing.get("previous_cids")
             if isinstance(prev, list):
                 previous_cids = [str(c) for c in prev if c]
-            old_cid = str(existing.get("conversation_id") or "")
-            if old_cid and old_cid != clean_cid and old_cid not in previous_cids:
-                previous_cids.append(old_cid)
-            if old_cid == clean_cid:
+            old_cid = str(existing.get("conversation_id") or "").strip()
+            current_seq = _coerce_rotation_seq(existing.get("rotation_seq"))
+            raw_fenced = existing.get("fenced_at_utc")
+            if isinstance(raw_fenced, str) and raw_fenced.strip():
+                existing_fenced_at_utc = raw_fenced.strip()
+
+        is_fenced = (
+            _is_l0_entry(
+                clean_key,
+                level=clean_level,
+                role=clean_role,
+                existing=existing if isinstance(existing, dict) else None,
+            )
+            or current_seq >= 1
+        )
+        now = _utc_now_iso()
+
+        if isinstance(existing, dict) and old_cid:
+            if clean_expected_cid is not None and old_cid != clean_expected_cid and not force:
+                raise StaleFencingTokenError(
+                    f"Active lease mismatch for {clean_key}: expected_cid={clean_expected_cid!r}, current={old_cid!r}"
+                )
+            if old_cid != clean_cid:
+                if req_seq is not None and current_seq > 0 and req_seq <= current_seq and not force:
+                    raise StaleFencingTokenError(
+                        f"Stale rotation_seq {req_seq} for {clean_key} (current={current_seq})"
+                    )
+                if is_fenced and clean_cid in previous_cids and not force:
+                    raise StaleFencingTokenError(
+                        f"Retired/superseded CID {clean_cid!r} cannot reclaim {clean_key} (active={old_cid!r})"
+                    )
+                if (
+                    is_fenced
+                    and current_seq >= 1
+                    and req_seq is None
+                    and not force
+                    and clean_expected_cid is None
+                ):
+                    raise StaleFencingTokenError(
+                        f"Cannot overwrite active leased {clean_key} (active={old_cid!r}, rotation_seq={current_seq}) "
+                        f"with {clean_cid!r} without a strictly newer rotation_seq"
+                    )
+                if old_cid not in previous_cids:
+                    previous_cids.append(old_cid)
+                if req_seq is not None:
+                    next_seq = max(req_seq, current_seq + 1) if force else req_seq
+                else:
+                    next_seq = current_seq + 1
+                fenced_at_utc = now
+            else:
+                if req_seq is not None and req_seq < current_seq and not force:
+                    raise StaleFencingTokenError(
+                        f"Stale rotation_seq {req_seq} for {clean_key} (current={current_seq})"
+                    )
+                next_seq = req_seq if req_seq is not None else max(current_seq, 1)
+                fenced_at_utc = existing_fenced_at_utc or now
                 raw_rebound = existing.get("rebound_at_utc")
                 if isinstance(raw_rebound, str) and raw_rebound.strip():
                     preserved_rebound_at_utc = raw_rebound.strip()
+        else:
+            next_seq = req_seq if req_seq is not None else 1
+            fenced_at_utc = now
 
-        now = _utc_now_iso()
         entry: dict[str, Any] = {
             "role_key": clean_key,
             "conversation_id": clean_cid,
@@ -577,6 +703,9 @@ def register_entry(
             "owned_globs": clean_globs,
             "topics": clean_topics,
             "previous_cids": previous_cids,
+            "rotation_seq": next_seq,
+            "lease_cid": clean_cid,
+            "fenced_at_utc": fenced_at_utc,
             "updated_at_utc": now,
         }
         if preserved_rebound_at_utc:
@@ -855,6 +984,10 @@ def rebind_logical_role(
     old_cid: str | None = None,
     slot: str | None = None,
     parent_cid: str | None = None,
+    rotation_seq: int | None = None,
+    expected_rotation_seq: int | None = None,
+    expected_cid: str | None = None,
+    force: bool = False,
     ops_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Atomically rebind `role_key` to `new_cid`, migrating undrained envelopes and logging rotation."""
@@ -864,6 +997,23 @@ def rebind_logical_role(
         raise ValueError("role_key must be non-empty")
     if not clean_new_cid:
         raise ValueError("new_cid must be non-empty")
+
+    req_seq = _parse_positive_int(rotation_seq, field_name="rotation_seq") if rotation_seq is not None else None
+    exp_seq = (
+        _parse_positive_int(expected_rotation_seq, field_name="expected_rotation_seq")
+        if expected_rotation_seq is not None
+        else None
+    )
+    clean_old_cid = (
+        redact_secret_text(str(old_cid).strip(), max_len=240)
+        if old_cid is not None and str(old_cid).strip()
+        else ""
+    )
+    clean_expected_cid = (
+        redact_secret_text(str(expected_cid).strip(), max_len=240)
+        if expected_cid is not None and str(expected_cid).strip()
+        else ""
+    )
 
     clean_slot = (
         redact_secret_text(str(slot).strip(), max_len=240)
@@ -879,19 +1029,58 @@ def rebind_logical_role(
     dir_path = _directory_path(ops_dir)
     prior_cid = ""
     slot_source_keys: list[str] = []
+    persisted_rotation_seq = 1
     with _file_lock(_directory_lock_path(ops_dir)):
         directory = load_directory(ops_dir)
         existing = directory["entries"].get(clean_key)
         now = _utc_now_iso()
         prior_slot = ""
+        with _file_lock(_rotation_journal_lock_file(ops_dir)):
+            journal_seq = _max_journal_rotation_seq(ops_dir)
 
         if isinstance(existing, dict):
             entry = dict(existing)
             prior_slot = str(entry.get("slot") or "").strip()
             previous_cids = [str(c) for c in entry.get("previous_cids", []) if c]
             prior = str(entry.get("conversation_id") or "").strip()
-            prior_cid = redact_secret_text(prior or str(old_cid or "").strip(), max_len=240)
-            for candidate in (prior, old_cid or ""):
+            current_entry_seq = _coerce_rotation_seq(entry.get("rotation_seq"))
+            is_idempotent_retry = bool(
+                prior
+                and prior == clean_new_cid
+                and clean_old_cid
+                and clean_old_cid in previous_cids
+            )
+
+            if exp_seq is not None and current_entry_seq != exp_seq and not force:
+                raise StaleFencingTokenError(
+                    f"Expected rotation_seq {exp_seq} for {clean_key}, but current is {current_entry_seq}"
+                )
+            if req_seq is not None and req_seq <= current_entry_seq and not force:
+                raise StaleFencingTokenError(
+                    f"Stale rotation_seq {req_seq} for {clean_key} (current={current_entry_seq})"
+                )
+            if clean_expected_cid and prior and prior != clean_expected_cid and not force:
+                raise StaleFencingTokenError(
+                    f"Active lease mismatch for {clean_key}: expected_cid={clean_expected_cid!r}, current={prior!r}"
+                )
+            if clean_old_cid and prior and prior != clean_old_cid and not is_idempotent_retry and not force:
+                raise StaleFencingTokenError(
+                    f"Active lease mismatch for {clean_key}: old_cid={clean_old_cid!r}, current={prior!r}"
+                )
+            if clean_new_cid in previous_cids and not force:
+                raise StaleFencingTokenError(
+                    f"Retired/superseded CID {clean_new_cid!r} cannot reclaim {clean_key} (active={prior!r})"
+                )
+
+            base_seq = max(current_entry_seq, journal_seq)
+            if req_seq is not None:
+                next_seq = max(req_seq, base_seq + 1) if force else max(req_seq, journal_seq + 1)
+            else:
+                next_seq = base_seq + 1
+            persisted_rotation_seq = next_seq
+
+            prior_cid = redact_secret_text(prior or clean_old_cid, max_len=240)
+            for candidate in (prior, clean_old_cid):
                 c = redact_secret_text(str(candidate).strip(), max_len=240) if candidate else ""
                 if c and c != clean_new_cid and c not in previous_cids:
                     previous_cids.append(c)
@@ -902,15 +1091,27 @@ def rebind_logical_role(
             if clean_parent_cid is not None:
                 entry["parent_cid"] = clean_parent_cid
             entry["previous_cids"] = previous_cids
+            entry["rotation_seq"] = persisted_rotation_seq
+            entry["lease_cid"] = clean_new_cid
+            entry["fenced_at_utc"] = now
             entry["rebound_at_utc"] = now
             entry["updated_at_utc"] = now
         else:
+            if exp_seq is not None and not force:
+                raise StaleFencingTokenError(
+                    f"Expected rotation_seq {exp_seq} for {clean_key}, but entry does not exist"
+                )
+            if req_seq is not None:
+                next_seq = max(req_seq, journal_seq + 1)
+            else:
+                next_seq = journal_seq + 1
+            persisted_rotation_seq = next_seq
+
             previous_cids = []
-            if old_cid:
-                c = redact_secret_text(str(old_cid).strip(), max_len=240)
-                prior_cid = c
-                if c and c != clean_new_cid:
-                    previous_cids.append(c)
+            if clean_old_cid:
+                prior_cid = clean_old_cid
+                if clean_old_cid != clean_new_cid:
+                    previous_cids.append(clean_old_cid)
             entry = {
                 "role_key": clean_key,
                 "conversation_id": clean_new_cid,
@@ -921,6 +1122,9 @@ def rebind_logical_role(
                 "owned_globs": [],
                 "topics": [],
                 "previous_cids": previous_cids,
+                "rotation_seq": persisted_rotation_seq,
+                "lease_cid": clean_new_cid,
+                "fenced_at_utc": now,
                 "rebound_at_utc": now,
                 "updated_at_utc": now,
             }
@@ -1116,20 +1320,12 @@ def rebind_logical_role(
     # 4. Append monotonic redacted rotation journal entry
     journal_path = _rotation_journal_file(ops_dir)
     journal_path.parent.mkdir(parents=True, exist_ok=True)
-    rotation_seq = 1
     with _file_lock(_rotation_journal_lock_file(ops_dir)):
-        existing_journal = _read_jsonl_records(journal_path)
-        max_rot_seq = 0
-        for jrec in existing_journal:
-            try:
-                rseq = int(jrec.get("rotation_seq") or 0)
-            except (TypeError, ValueError):
-                rseq = 0
-            if rseq > max_rot_seq:
-                max_rot_seq = rseq
-        rotation_seq = max_rot_seq + 1
+        max_rot_seq = _max_journal_rotation_seq(ops_dir)
+        journal_rotation_seq = max_rot_seq + 1
         journal_entry = redact_payload({
-            "rotation_seq": rotation_seq,
+            "rotation_seq": journal_rotation_seq,
+            "entry_rotation_seq": persisted_rotation_seq,
             "role_key": clean_key,
             "old_cid": prior_cid,
             "new_cid": clean_new_cid,
@@ -1149,7 +1345,8 @@ def rebind_logical_role(
                 pass
 
     result = dict(entry)
-    result["rotation_seq"] = rotation_seq
+    result["rotation_seq"] = persisted_rotation_seq
+    result["journal_rotation_seq"] = journal_rotation_seq
     result["migrated_count"] = migrated_count
     _emit_comms_decision_effect(
         action="rebind_logical_role",
@@ -1157,7 +1354,7 @@ def rebind_logical_role(
         activation_mechanism="fractalpus/comms/directory.py:rebind_logical_role",
         before=prior_cid or "unbound",
         after=clean_new_cid,
-        receipt_id=f"{clean_key}:rot:{rotation_seq}",
+        receipt_id=f"{clean_key}:rot:{persisted_rotation_seq}",
         effective=True,
         ops_dir=ops_dir,
     )
@@ -1279,13 +1476,17 @@ def _entry_to_recipient(
     cid = str(entry.get("conversation_id") or "").strip()
     if not cid:
         return None
-    return {
+    rec: dict[str, Any] = {
         "conversation_id": cid,
         "logical_key": logical_key,
         "slot": str(entry.get("slot") or ""),
         "role": str(entry.get("role") or ""),
         "source": source,
     }
+    rot_seq = _coerce_rotation_seq(entry.get("rotation_seq"))
+    if rot_seq >= 1:
+        rec["rotation_seq"] = rot_seq
+    return rec
 
 
 def _card_to_recipient(card: dict[str, Any], logical_key: str, source: str) -> dict[str, Any] | None:

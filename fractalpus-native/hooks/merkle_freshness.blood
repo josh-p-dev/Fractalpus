@@ -529,3 +529,96 @@ pub fn run_merkle_check_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs
     }
     mk_run_verify(args)
 }
+
+priv fn mk_emit_fresh_result(
+    ok: bool,
+    fresh: bool,
+    verdict: str,
+    code: str,
+    mut stale_paths: Vec<str>,
+    mut missing_paths: Vec<str>,
+    computed_root: str,
+    kernel_ns: u64,
+    kernel_us: u64,
+) -> u8 needs { std.sys.Stdio } {
+    let ok_s = if ok { "true" } else { "false" }
+    let fresh_s = if fresh { "true" } else { "false" }
+    let verdict_esc = mk_json_escape(verdict)
+    let code_esc = mk_json_escape(code)
+    let stale_json = mk_json_str_array(mut stale_paths)
+    let missing_json = mk_json_str_array(mut missing_paths)
+    let root_esc = mk_json_escape(computed_root)
+    let line = "{\"ok\":$ok_s,\"fresh\":$fresh_s,\"verdict\":\"$verdict_esc\",\"code\":\"$code_esc\",\"stale_paths\":$stale_json,\"missing_paths\":$missing_json,\"computed_merkle_root\":\"$root_esc\",\"kernel_ns\":$kernel_ns,\"kernel_us\":$kernel_us,\"engine\":\"blood_native\"}"
+    let _ok = write_json_line(line)
+    if fresh { 0 } else { 1 }
+}
+
+/// Public CLI handler for `merkle-fresh`, reusing FIPS-180-4 SHA-256 & Merkle
+/// verification with S0 timing and structured cutover fields.
+pub fn run_merkle_fresh_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(raw_json) = mk_read_input_json(args) else {
+        let empty_stale: Vec<str> = []
+        let empty_missing: Vec<str> = []
+        return mk_emit_fresh_result(false, false, "error", "CONTEXT_STALE", mut empty_stale, mut empty_missing, "", 0, 0)
+    }
+
+    let t0 = std.sys.Clock.now()
+    let root = try {
+        parse_json_object_secure(raw_json)?
+    } catch {
+        std.json.Bad { .. } => {
+            let t1 = std.sys.Clock.now()
+            let kernel_ns = if t1 >= t0 { t1 - t0 } else { 0 }
+            let empty_stale: Vec<str> = []
+            let empty_missing: Vec<str> = []
+            return mk_emit_fresh_result(false, false, "error", "CONTEXT_STALE", mut empty_stale, mut empty_missing, "", kernel_ns, kernel_ns / 1000)
+        }
+        std.sys.IoError { .. } => {
+            let t1 = std.sys.Clock.now()
+            let kernel_ns = if t1 >= t0 { t1 - t0 } else { 0 }
+            let empty_stale: Vec<str> = []
+            let empty_missing: Vec<str> = []
+            return mk_emit_fresh_result(false, false, "error", "CONTEXT_STALE", mut empty_stale, mut empty_missing, "", kernel_ns, kernel_ns / 1000)
+        }
+    }
+
+    let _git_head = map_get_str(root, "git_head_sha").trim()
+    let expected_root = ascii_lower(map_get_str(root, "expected_merkle_root").trim())
+    let specs = mk_extract_file_specs(root)
+
+    let k = mk_sha256_k()
+    let kv = k.view_of()
+    let stale_paths: Vec<str> = []
+    let missing_paths: Vec<str> = []
+    let leaves: Vec<MkLeaf> = []
+
+    for spec in specs {
+        let bytes_opt: Option<Vec<u8>> = try {
+            let b = std.sys.Fs.read(spec.raw_path)?
+            .Some(b)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(file_bytes) = bytes_opt else {
+            missing_paths.push(spec.norm_path.clone())
+            continue
+        }
+        let actual_sha = mk_sha256_bytes_with_k(file_bytes.view_of(), kv)
+        if !spec.expected_sha.is_empty() && actual_sha != spec.expected_sha {
+            stale_paths.push(spec.norm_path.clone())
+        }
+        leaves.push(MkLeaf {
+            norm_path: spec.norm_path.clone(),
+            actual_sha: actual_sha,
+        })
+    }
+
+    let computed_root = mk_compute_root_with_k(mut leaves, kv)
+    let root_mismatch = !expected_root.is_empty() && expected_root != computed_root
+    let is_fresh = missing_paths.is_empty() && stale_paths.is_empty() && !root_mismatch
+    let verdict = if is_fresh { "fresh" } else { "stale" }
+    let code = if is_fresh { "OK" } else { "CONTEXT_STALE" }
+    let t1 = std.sys.Clock.now()
+    let kernel_ns = if t1 >= t0 { t1 - t0 } else { 0 }
+    mk_emit_fresh_result(true, is_fresh, verdict, code, mut stale_paths, mut missing_paths, computed_root, kernel_ns, kernel_ns / 1000)
+}

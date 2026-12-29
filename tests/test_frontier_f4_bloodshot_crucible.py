@@ -353,7 +353,7 @@ def test_run_crucible_suite_all_and_determinism() -> None:
     assert report_a.p95_latency_ms <= 250.0
     assert report_a.replay_hash == report_b.replay_hash
     assert report_a.replay_hash != report_c.replay_hash
-    assert report_a.wired_live_organs is False
+    assert report_a.wired_live_organs is True
 
     serialized = json.dumps(report_a.to_dict())
     roundtrip = json.loads(serialized)
@@ -363,14 +363,16 @@ def test_run_crucible_suite_all_and_determinism() -> None:
     assert isinstance(roundtrip["case_results"], list)
 
 
-def test_run_falsification_gate_invariants_and_fail_closed() -> None:
+def test_run_falsification_gate_invariants_and_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     gate = run_falsification_gate(seed=0)
     assert gate.recall_at_1 >= 0.85
     assert gate.miou >= 0.75
     assert gate.false_success_rate == 0.0
     assert gate.hard_wall_block_rate == 1.0
     assert gate.p95_latency_ms <= 250.0
-    assert gate.wired_live_organs is False
+    assert gate.wired_live_organs is True
 
     inv_map: dict[str, InvariantCheckResult] = {inv.name: inv for inv in gate.invariants}
     for name in _EXPECTED_INVARIANTS:
@@ -379,6 +381,23 @@ def test_run_falsification_gate_invariants_and_fail_closed() -> None:
 
     gate_repeat = run_falsification_gate(seed=0)
     assert gate.replay_hash == gate_repeat.replay_hash
+
+    live_gate = run_falsification_gate(seed=0, require_live_organs=True)
+    assert live_gate.wired_live_organs is True
+    live_suite = run_crucible_suite(suite="all", seed=0, require_live_organs=True)
+    assert live_suite.wired_live_organs is True
+
+    # Fail-closed check when a live organ module is unavailable
+    import importlib
+
+    real_import = importlib.import_module
+
+    def _missing_judge(name: str, package: str | None = None):
+        if name == "fractalpus.multimodal_qa.modality_true_ux_judge":
+            raise ModuleNotFoundError(name)
+        return real_import(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", _missing_judge)
 
     with pytest.raises(RuntimeError):
         run_falsification_gate(seed=0, require_live_organs=True)

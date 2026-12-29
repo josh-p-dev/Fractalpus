@@ -1412,7 +1412,7 @@ def _discover_live_organs(
         if sp_cls is not None and gw_cls is not None and jd_cls is not None:
             try:
                 sp = spatial_adapter if spatial_adapter is not None else sp_cls()
-                gw = gateway_adapter if gateway_adapter is not None else gw_cls()
+                gw = gateway_adapter if gateway_adapter is not None else gw_cls(sp)
                 jd = judge_adapter if judge_adapter is not None else jd_cls()
                 return (True, sp, gw, jd)
             except Exception:

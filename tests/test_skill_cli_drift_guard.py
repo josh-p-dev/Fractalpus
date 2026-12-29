@@ -12,10 +12,6 @@ from fractalpus.smartscripts import __main__ as smartscripts_cli
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-# Verbs landing in parallel sibling PRs (L1-1 skill-config & L1-2 podcast).
-# Once registered in the live CLI, they are automatically enforced via live discovery.
-PENDING_PARALLEL_VERBS: frozenset[str] = frozenset({"skill-config", "podcast"})
-
 # Deprecated/removed smartscripts subcommands that must never reappear in SKILL.md docs.
 REMOVED_SMARTSCRIPTS_SUBCOMMANDS: frozenset[str] = frozenset(
     {"hunt", "consent", "compose", "promote", "info"}
@@ -67,11 +63,10 @@ def _live_root_cli_verbs() -> set[str]:
 
 def test_all_skill_cli_top_level_verbs_are_registered() -> None:
     live_verbs = _live_root_cli_verbs()
-    allowed_verbs = live_verbs | PENDING_PARALLEL_VERBS
 
     unknown: list[str] = []
     for skill_path, verb, rest in _iter_skill_cli_invocations():
-        if verb not in allowed_verbs:
+        if verb not in live_verbs:
             rel = skill_path.relative_to(REPO_ROOT).as_posix()
             unknown.append(f"{rel}: `fractalpus {verb} {rest}`".strip())
 

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.6.0] - 2026-12-29
+
+Feature & ecosystem release **Fractalpus v5.6.0 — "Flagship `/podcast` Studio Engine, Universal Durable Skill Preferences, Self-Discovering SmartScripts Library Hub & P0/P1/P2 Hardening"**.
+
+### Added, Changed & Fixed (Since v5.5.2)
+- **Flagship `/podcast` Studio Engine (`fractalpus podcast`):** Multi-host podcast & voice memo studio powered by modular SmartScripts and pluggable Local/Cloud TTS providers (Kokoro, OS native, Gemini, OpenAI, ElevenLabs), plus `docs/guide/PODCAST-STUDIO.md`.
+- **Universal Durable Skill Preferences & Interactive First-Run Onboarding:** Added `fractalpus skill-config` for durable per-skill preferences, interactive `ask_question` first-run onboarding across all 10 human `/` commands, and automated CLI-to-SKILL drift guard (`tests/test_skill_cli_drift_guard.py`).
+- **Self-Discovering SmartScripts Library Hub (`fractalpus catalog`):** Added `fractalpus catalog` and 28 new executable SmartScripts across `dev/*`, `quality/*`, `media/*`, `polyglot/*`, and `swarm/*` (all packaged in the wheel under `smartscripts/packs/*`).
+- **10-Second Interactive Tour & Launch Guides:** Added `fractalpus demo` CLI tour and `docs/guide/FIRST-5-MINUTES.md`.
+- **P0/P1/P2 Hardening:** Shift-safe `auto-upgrade`, `ci_triage_v2` infra guard, autopilot hot-reload, Windows headless `CREATE_NO_WINDOW` migrations, Day-0 sealed `smartscripts doctor`, CLI/PowerShell 5.1 parity, and `#4049` Codex discovery.
+
 ## [5.5.2] - 2026-12-29
 
 UX & onboarding release **Fractalpus v5.5.2 — "Human-Native README Overhaul, Animated Obsidian Hero Assets & `/fractalpus` L0 Bootstrap"**.

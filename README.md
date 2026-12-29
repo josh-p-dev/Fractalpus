@@ -20,7 +20,7 @@
       <p>Type <strong><code>/fractalpus</code></strong> in any Antigravity chat to spin up a dedicated project lead (<code>[L0]</code>), or paste a setup prompt below.</p>
       <p>
         <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-6d28d9?style=flat-square&amp;labelColor=0f172a" /></a>
-        <img alt="Version: 5.5.2" src="https://img.shields.io/badge/version-5.5.2-7e22ce?style=flat-square&amp;labelColor=0f172a" />
+        <img alt="Version: 5.6.0" src="https://img.shields.io/badge/version-5.6.0-7e22ce?style=flat-square&amp;labelColor=0f172a" />
         <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-0e7490?style=flat-square&amp;labelColor=0f172a" />
         <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
       </p>
@@ -88,11 +88,13 @@ Turn our plan into a strictly disjoint GitHub Epic + Sub-Issue roadmap and build
 
 ```bash
 pip install \
-  https://github.com/josh-p-dev/Fractalpus/releases/download/v5.5.2/fractalpus-5.5.2-py3-none-any.whl
+  https://github.com/josh-p-dev/Fractalpus/releases/download/v5.6.0/fractalpus-5.6.0-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus init --interactive       # pick autonomy: careful | balanced | high | ultra-aggro
 fractalpus doctor                   # verify hooks, rules, and environment health
 fractalpus status                   # live org state & active shifts
+fractalpus demo                     # 10-second interactive tour of Fractalpus
+fractalpus catalog                  # browse 50+ executable SmartScripts across 8 packs
 ```
 
 | Profile | Gear | Parallelism | Autopilot | Auto-Upgrade | Release Train | Ghost Hands |
@@ -126,9 +128,12 @@ L0 Project Lead (strategy & ground-truth)
 
 ## Slash Commands
 
+Every `/` command includes interactive first-run setup saved durably via `fractalpus skill-config`. Featured highlight: **`/podcast`** turns your repo, git history, or swarm into a multi-host podcast or voice memo via modular SmartScripts and pluggable Local/Cloud TTS (Kokoro, OS native, Gemini, OpenAI, ElevenLabs).
+
 | Command | What It Does |
 | :--- | :--- |
 | `/fractalpus` | Start a dedicated pinned `[L0]` project lead from any normal chat (handles setup, intent recovery, alignment, and parallel fan-out) |
+| `/podcast` | Turn your repo, git history, swarm run, or topic into a multi-host podcast or voice memo via modular SmartScripts + Local/Cloud TTS |
 | `/init-org` | Set up Fractalpus in a repository with an autonomy profile and feature toggles |
 | `/status` | One-tap plain-English health, active work, open PRs, blockers, and disk/worktree summary |
 | `/upgrade` | Check your installed version, upgrade cleanly, and verify `fractalpus doctor` passes |
@@ -158,6 +163,8 @@ Full details: [`docs/GHOST-HANDS-CUL.md`](docs/GHOST-HANDS-CUL.md) · [`docs/OSS
 
 | Document | Purpose |
 | :--- | :--- |
+| [`docs/guide/FIRST-5-MINUTES.md`](docs/guide/FIRST-5-MINUTES.md) | 5-minute hands-on launch guide (`fractalpus demo`, `/fractalpus`, `fractalpus catalog`) |
+| [`docs/guide/PODCAST-STUDIO.md`](docs/guide/PODCAST-STUDIO.md) | `/podcast` Studio Engine guide (modular SmartScripts + Local/Cloud TTS providers) |
 | [`docs/README.md`](docs/README.md) | Complete documentation hub organized by reader journey |
 | [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md) | Cross-OS install, config schemas, and onboarding contract |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Control-plane, topology, hook, and organ architecture |
@@ -173,12 +180,12 @@ Full details: [`docs/GHOST-HANDS-CUL.md`](docs/GHOST-HANDS-CUL.md) · [`docs/OSS
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:START -->
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
-| **Version** | `v5.5.2` | `pyproject.toml` |
-| **Top-Level CLI Commands** | `141` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
+| **Version** | `v5.6.0` | `pyproject.toml` |
+| **Top-Level CLI Commands** | `145` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
 | **Bundled Skills** | `29` (`10` human `/` commands) | `skills/*/SKILL.md` |
 | **Roles & Levels** | `5` levels × `16` core roles | `pcp/levels/` × `pcp/roles/` |
 | **Live Scripts** | `76` | `scripts/*.py` |
-| **Core Python Modules** | `1094` | `fractalpus/**/*.py` |
+| **Core Python Modules** | `1123` | `fractalpus/**/*.py` |
 | **Native Blood Crates** | `18` | `fractalpus-native/*/package.blood` |
 | **Registered Organ Probes** | `10` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
 | **Model Defaults (`fractalpus.config.json`)** | L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` | `fractalpus.config.json` (`models`) |
@@ -198,7 +205,7 @@ Full details: [`docs/GHOST-HANDS-CUL.md`](docs/GHOST-HANDS-CUL.md) · [`docs/OSS
 
 </details>
 
-Full CLI inventory (141 commands): see [`llms.txt`](llms.txt) and [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md).
+Full CLI inventory (145 commands): see [`llms.txt`](llms.txt) and [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md).
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:END -->
 
 </details>

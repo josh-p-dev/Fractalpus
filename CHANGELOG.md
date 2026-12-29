@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.7.1] - 2026-12-29
+
+Forward-only release tag **Fractalpus v5.7.1** — syncs all 9 newly shipped CLI subcommands (`commute`, `connect`, `cost`, `hands-record`, `hands-swarm`, `lease`, `new`, `replay-card`, `ui`) into `llms.txt` and `docs/AGENT-SETUP.md` so `CI=true` public hygiene passes with 0 findings, and ships the first live Ghost Hands `windows_live` & 3-OS native Blood parity release.
+
 ## [5.7.0] - 2026-12-29
 
 Major feature release **Fractalpus v5.7.0 — "Ghost Hands Awakened, Sub-200ms CLI & Warm Hook Daemon, SmartScripts & `/podcast` Studio v2, Universal MCP & Gen-3 Scale"**.

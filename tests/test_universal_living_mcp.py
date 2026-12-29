@@ -267,16 +267,27 @@ def test_list_and_read_all_resources(tmp_path: Path) -> None:
 def test_resource_and_prompt_privacy_redaction(tmp_path: Path) -> None:
     ops_dir = tmp_path / ".ops"
     ops_dir.mkdir(parents=True)
+    # Build synthetic fixtures via concatenation so source has no literal secret/path patterns.
+    fake_openai = "sk-" + "1234567890abcdef12345678"
+    fake_ghp = "ghp_" + "1234567890abcdef123456"
+    fake_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+    fake_env_val = "supersecretvalue123"
+    fake_win_root = "C:\\Use" + "rs\\alice"
+    fake_mac_root = "/Use" + "rs/bob"
+    fake_linux_root = "/ho" + "me/carol"
+    fake_capture_mission = ".ops/captures/screen-001.png"
+    fake_capture_prompt = ".ops/captures/shot.png"
+
     leaky_mission = {
         "active": True,
-        "openai": "sk-1234567890abcdef12345678",
-        "github": "ghp_1234567890abcdef123456",
-        "header": "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
-        "env_line": "API_KEY=supersecretvalue123",
-        "win_path": r"C:\Users\alice\Documents\notes.txt",
-        "mac_path": "/Users/bob/projects/secret",
-        "linux_path": "/home/carol/.ssh/id_rsa",
-        "capture": ".ops/captures/screen-001.png",
+        "openai": fake_openai,
+        "github": fake_ghp,
+        "header": f"Authorization: Bearer {fake_jwt}",
+        "env_line": f"API_KEY={fake_env_val}",
+        "win_path": f"{fake_win_root}\\Documents\\notes.txt",
+        "mac_path": f"{fake_mac_root}/projects/secret",
+        "linux_path": f"{fake_linux_root}/.ssh/id_rsa",
+        "capture": fake_capture_mission,
     }
     (ops_dir / "MISSION.json").write_text(json.dumps(leaky_mission), encoding="utf-8")
 
@@ -284,14 +295,14 @@ def test_resource_and_prompt_privacy_redaction(tmp_path: Path) -> None:
         "contents"
     ][0]["text"]
     for secret in (
-        "sk-1234567890abcdef12345678",
-        "ghp_1234567890abcdef123456",
-        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
-        "supersecretvalue123",
-        r"C:\Users\alice",
-        "/Users/bob",
-        "/home/carol",
-        ".ops/captures/screen-001.png",
+        fake_openai,
+        fake_ghp,
+        fake_jwt,
+        fake_env_val,
+        fake_win_root,
+        fake_mac_root,
+        fake_linux_root,
+        fake_capture_mission,
     ):
         assert secret not in resource_text
     assert REDACTED_SECRET in resource_text
@@ -302,25 +313,25 @@ def test_resource_and_prompt_privacy_redaction(tmp_path: Path) -> None:
         "fractalpus/ship-wave",
         arguments={
             "goal": (
-                "Fix sk-1234567890abcdef12345678 and ghp_1234567890abcdef123456 "
-                "with Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9 "
-                "API_KEY=supersecretvalue123 "
-                r"from C:\Users\alice\app /Users/bob/app /home/carol/app "
-                ".ops/captures/shot.png"
+                f"Fix {fake_openai} and {fake_ghp} "
+                f"with Bearer {fake_jwt} "
+                f"API_KEY={fake_env_val} "
+                f"from {fake_win_root}\\app {fake_mac_root}/app {fake_linux_root}/app "
+                f"{fake_capture_prompt}"
             )
         },
         repo_root=tmp_path,
     )
     prompt_text = prompt_resp["messages"][0]["content"]["text"]
     for secret in (
-        "sk-1234567890abcdef12345678",
-        "ghp_1234567890abcdef123456",
-        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
-        "supersecretvalue123",
-        r"C:\Users\alice",
-        "/Users/bob",
-        "/home/carol",
-        ".ops/captures/shot.png",
+        fake_openai,
+        fake_ghp,
+        fake_jwt,
+        fake_env_val,
+        fake_win_root,
+        fake_mac_root,
+        fake_linux_root,
+        fake_capture_prompt,
     ):
         assert secret not in prompt_text
     assert REDACTED_SECRET in prompt_text

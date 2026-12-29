@@ -1,0 +1,130 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "morning-briefing",
+  "name": "morning-briefing",
+  "description": "Generates a concise daily morning briefing summarizing git repository status, open pull requests, a markdown digest, and an optional audio voice memo.",
+  "version": "1.0.0",
+  "tags": [
+    "briefing",
+    "daily",
+    "git",
+    "github",
+    "digest",
+    "audio"
+  ],
+  "inputs": {
+    "repo_path": {
+      "type": "string",
+      "required": false,
+      "default": ".",
+      "description": "Path to the git repository to inspect."
+    },
+    "commit_limit": {
+      "type": "integer",
+      "required": false,
+      "default": 10,
+      "description": "Maximum number of recent commits to include in the snapshot."
+    },
+    "include_audio": {
+      "type": "boolean",
+      "required": false,
+      "default": false,
+      "description": "Whether to synthesize an optional audio digest via fractalpus podcast."
+    }
+  },
+  "outputs": {
+    "git_state": "${{ steps.repo_status.outputs.git_state }}",
+    "prs": "${{ steps.open_prs.outputs.prs }}",
+    "brief": "${{ steps.markdown_digest.outputs.brief }}",
+    "track": "${{ steps.audio_digest.outputs.track }}"
+  },
+  "steps": [
+    {
+      "id": "repo_status",
+      "name": "Repo Status Snapshot",
+      "kind": "det",
+      "description": "Collect current git branch, working tree status, and recent commits.",
+      "depends_on": [],
+      "uses": "fractalpus/git-status-snapshot@1.0.0",
+      "inputs": {
+        "repo_path": "${{ inputs.repo_path }}",
+        "commit_limit": "${{ inputs.commit_limit }}"
+      },
+      "command": "git -C \"${{ inputs.repo_path }}\" status --short --branch && git -C \"${{ inputs.repo_path }}\" log -n ${{ inputs.commit_limit }} --oneline",
+      "outputs": [
+        {
+          "port": "git_state",
+          "schema_type": "GitState",
+          "description": "Structured snapshot of branch, working tree status, and recent commits."
+        }
+      ]
+    },
+    {
+      "id": "open_prs",
+      "name": "List Open Pull Requests",
+      "kind": "det",
+      "description": "List open pull requests and their check rollups via gh with a safe empty-list fallback.",
+      "depends_on": [],
+      "inputs": {
+        "repo_path": "${{ inputs.repo_path }}"
+      },
+      "command": "gh pr list --json number,title,headRefName,statusCheckRollup || echo '[]'",
+      "outputs": [
+        {
+          "port": "prs",
+          "schema_type": "JsonObject",
+          "description": "Open pull requests metadata and status check rollups."
+        }
+      ]
+    },
+    {
+      "id": "markdown_digest",
+      "name": "Render Markdown Digest",
+      "kind": "det",
+      "description": "Render a crisp markdown morning briefing from the git snapshot and open pull requests.",
+      "depends_on": [
+        "repo_status",
+        "open_prs"
+      ],
+      "inputs": {
+        "git_state": "${{ steps.repo_status.outputs.git_state }}",
+        "prs": "${{ steps.open_prs.outputs.prs }}"
+      },
+      "command": "python -c \"import json, sys; print('# Morning Briefing\\n\\n## Git State\\n' + str(sys.argv[1]) + '\\n\\n## Open PRs\\n' + str(sys.argv[2]))\" \"${{ steps.repo_status.outputs.git_state }}\" \"${{ steps.open_prs.outputs.prs }}\"",
+      "outputs": [
+        {
+          "port": "brief",
+          "schema_type": "MarkdownBrief",
+          "description": "Concise markdown digest combining repository state and open pull requests."
+        }
+      ]
+    },
+    {
+      "id": "audio_digest",
+      "name": "Synthesize Audio Digest",
+      "kind": "call",
+      "description": "Optionally synthesize an audio voice memo from the markdown digest via fractalpus podcast.",
+      "depends_on": [
+        "markdown_digest"
+      ],
+      "uses": "fractalpus/podcast-digest@1.0.0",
+      "inputs": {
+        "brief": "${{ steps.markdown_digest.outputs.brief }}",
+        "enabled": "${{ inputs.include_audio }}"
+      },
+      "command": "fractalpus podcast --input-text \"${{ steps.markdown_digest.outputs.brief }}\"",
+      "outputs": [
+        {
+          "port": "track",
+          "schema_type": "AudioTrack",
+          "description": "Optional synthesized audio track for the morning briefing."
+        }
+      ]
+    }
+  ],
+  "safety_rails": {
+    "no_destructive_mutations": true,
+    "redact_secrets": true,
+    "no_invented_caps": true
+  }
+}

@@ -44,6 +44,7 @@ from fractalpus.map_elites.cvt_archive import (
     verify_admission_receipt,
 )
 from fractalpus.map_elites.runtime import update_archive_from_outcomes
+from fractalpus.octopus_brain.ledger import read_ledger_events
 
 
 def _make_axes(dim: int) -> tuple[str, ...]:
@@ -83,23 +84,6 @@ def _make_archive_with_centroids(
     if archive_path is not None:
         loaded.save(archive_path)
     return loaded
-
-
-def _find_cvt_ledger_event(ledger_path: Path) -> dict[str, Any] | None:
-    if not ledger_path.is_file():
-        return None
-    for line in ledger_path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        obj = json.loads(line)
-        detail = obj.get("detail") if isinstance(obj.get("detail"), dict) else {}
-        dc = obj.get("decision_contract")
-        if not isinstance(dc, dict):
-            dc = detail.get("decision_contract") if isinstance(detail.get("decision_contract"), dict) else {}
-        if dc.get("identified_consumer") == "map_elites.runtime.update_archive_from_outcomes":
-            return obj
-    return None
 
 
 def _extract_contract_and_effect(event: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -605,16 +589,31 @@ def test_update_archive_from_outcomes_wires_cvt_and_ledger(tmp_path: Path) -> No
         )
 
     # Verify capability_ledger.jsonl recorded the CVT activation contract & effect.
-    ledger_path = tmp_path / ".ops" / "capability_ledger.jsonl"
-    assert ledger_path.is_file()
-    cvt_event = _find_cvt_ledger_event(ledger_path)
-    assert cvt_event is not None, "Expected CVT event in capability_ledger.jsonl"
+    cap_id = "fractalpus.octopus_brain.cvt_map_elites"
+    cvt_events = read_ledger_events(tmp_path, capability_id=cap_id)
+    assert cvt_events, f"Expected {cap_id} events in capability_ledger.jsonl"
+
+    cvt_event = next(
+        (
+            ev
+            for ev in cvt_events
+            if _extract_contract_and_effect(ev)[0].get("identified_consumer")
+            == "map_elites.runtime.update_archive_from_outcomes"
+        ),
+        None,
+    )
+    assert cvt_event is not None, "Expected matching CVT event in capability_ledger.jsonl"
+    assert cvt_event.get("capability_id") == cap_id
+    if cvt_event.get("organ_id") is not None:
+        assert cvt_event.get("organ_id") == cap_id
     assert cvt_event.get("provenance") == "live_execution"
 
     dc, de = _extract_contract_and_effect(cvt_event)
     assert dc.get("schema_version") == DECISION_CONTRACT_SCHEMA
+    assert dc.get("producer_id") == cap_id
     assert dc.get("identified_consumer") == "map_elites.runtime.update_archive_from_outcomes"
     assert de.get("schema_version") == DECISION_EFFECT_SCHEMA
+    assert de.get("producer_id") == cap_id
     delta = de.get("behavioral_delta")
     assert isinstance(delta, dict)
     assert delta.get("changed") is True

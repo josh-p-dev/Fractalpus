@@ -490,6 +490,7 @@ def update_archive_from_outcomes(
         decision.verify_change(
             before, after, archive_updates=inserted, displaced=displaced,
             tokens_saved_est=tokens_saved_est, ms_saved=ms_saved,
+            cvt_inserted=cvt_inserted, cvt_centroid_version=cvt_archive.centroid_version,
         )
 
     if emit_ledger and (cvt_inserted > 0 or cvt_before != cvt_after):
@@ -499,7 +500,7 @@ def update_archive_from_outcomes(
             else (execution_id or uuid4().hex)
         )
         record_organ_activation(
-            "map_elites",
+            "fractalpus.octopus_brain.cvt_map_elites",
             phase="map_elites.cvt_archive_updated",
             invoked=True,
             effective=True,
@@ -512,14 +513,14 @@ def update_archive_from_outcomes(
             },
             decision_contract={
                 "schema_version": DECISION_CONTRACT_SCHEMA,
-                "producer_id": _CAPABILITY_ID,
+                "producer_id": "fractalpus.octopus_brain.cvt_map_elites",
                 "identified_consumer": "map_elites.runtime.update_archive_from_outcomes",
                 "activation_mechanism": "update_archive_from_outcomes",
                 "default_on": True,
             },
             decision_effect={
                 "schema_version": DECISION_EFFECT_SCHEMA,
-                "producer_id": _CAPABILITY_ID,
+                "producer_id": "fractalpus.octopus_brain.cvt_map_elites",
                 "claimed_state": "EFFECTIVE",
                 "provenance": "live_execution",
                 "crash_count": 0,

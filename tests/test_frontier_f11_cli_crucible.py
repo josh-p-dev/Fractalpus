@@ -439,7 +439,7 @@ def test_e2e_retract_persists_signed_receipt_and_blocks_reuse(tmp_path: Path) ->
     assert payload["signature_valid"] is True
     receipt = payload["receipt"]
     assert set(receipt["retracted_claim_ids"]) == {"A", "B", "C", "D"}
-    assert "E" in receipt["untouched_active_claim_ids"]
+    assert receipt["untouched_active_count"] == 1
 
     reloaded = retract_mod.TransitiveAutoRetractionEngine.load(graph_path)
     assert reloaded.query_belief("E")["usable"] is True

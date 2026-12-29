@@ -1,0 +1,51 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "media-weekly-digest",
+  "name": "Weekly Engineering Digest & 2-Host Dialogue",
+  "description": "Scans recent commits and release tags over a rolling window to produce a scannable plain-English weekly digest plus a spoken-clean Maya & Leo 2-host dialogue seed.",
+  "category": "media",
+  "entrypoint": "fractalpus.smartscripts.library.media_packs:run_media_weekly_digest",
+  "cost_tier": "s0_deterministic",
+  "tags": [
+    "media",
+    "humanizer",
+    "weekly-digest",
+    "dialogue",
+    "two-host",
+    "spoken-clean"
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Path to the target git repository root."
+      },
+      "days": {
+        "type": "integer",
+        "default": 7,
+        "minimum": 1,
+        "description": "Number of days to look back for commits and tags."
+      }
+    },
+    "required": []
+  },
+  "stages": [
+    {
+      "id": "scan_window",
+      "kind": "s0_git_scan",
+      "description": "Collect commits and release tags from the requested day window."
+    },
+    {
+      "id": "render_digest",
+      "kind": "s0_render",
+      "description": "Build a scannable plain-English weekly engineering digest with concrete counts and highlights."
+    },
+    {
+      "id": "render_dialogue_seed",
+      "kind": "s0_render",
+      "description": "Generate a spoken-clean Maya & Leo 2-host dialogue seed with egress scrubbing."
+    }
+  ]
+}

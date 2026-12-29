@@ -1,0 +1,65 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "media-voice-memo",
+  "name": "Solo Voice Memo Briefing",
+  "description": "Generates a crisp 3-5 minute spoken-clean solo voice-memo script grounded in recent git commits and an optional topic, stripped of SHAs, URLs, CLI flags, and file paths.",
+  "category": "media",
+  "entrypoint": "fractalpus.smartscripts.library.media_packs:run_media_voice_memo",
+  "cost_tier": "s0_deterministic",
+  "tags": [
+    "media",
+    "humanizer",
+    "voice-memo",
+    "spoken-clean",
+    "tts-ready",
+    "podcast"
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Path to the target git repository root."
+      },
+      "topic": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional focus topic to anchor the spoken briefing."
+      },
+      "commit_limit": {
+        "type": "integer",
+        "default": 12,
+        "minimum": 1,
+        "description": "Maximum number of recent commits to inspect."
+      },
+      "target_wpm": {
+        "type": "integer",
+        "default": 150,
+        "minimum": 80,
+        "description": "Target speaking rate in words per minute."
+      }
+    },
+    "required": []
+  },
+  "stages": [
+    {
+      "id": "harvest_commits",
+      "kind": "s0_git_scan",
+      "description": "Collect recent git commit history from the repository."
+    },
+    {
+      "id": "scrub_and_sanitize_spoken",
+      "kind": "s0_sanitize",
+      "description": "Scrub egress secrets/paths and strip SHAs, URLs, CLI flags, and raw paths for TTS-ready delivery."
+    },
+    {
+      "id": "compose_voice_memo",
+      "kind": "s0_render",
+      "description": "Compose a 3-5 minute solo spoken script with duration metrics and soft podcast module probe."
+    }
+  ]
+}

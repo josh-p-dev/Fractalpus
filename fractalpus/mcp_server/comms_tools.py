@@ -19,6 +19,8 @@ from fractalpus.mcp_server.tools import (
     validate_safe_repo_path,
 )
 
+MCP_AUTO_REGISTER = True
+
 BUS_MESSAGE_KINDS: tuple[str, ...] = (
     "BLOCKED",
     "GLOB_REQUEST",

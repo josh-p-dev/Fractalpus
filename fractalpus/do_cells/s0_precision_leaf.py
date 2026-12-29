@@ -12,6 +12,35 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+_DEPOT_VERSION: str | None = None
+_DEPOT_ACTIVE: bool = False
+AlgebraicResult: Any = None
+Comb: Any = None
+ExecContext: Any = None
+Invoke: Any = None
+Pipe: Any = None
+
+try:
+    import smartscript_depot as _smartscript_depot
+    from smartscript_depot.core.algebra import (
+        AlgebraicResult,
+        Comb,
+        ExecContext,
+        Invoke,
+        Pipe,
+    )
+
+    _DEPOT_VERSION = getattr(_smartscript_depot, "__version__", None)
+    _DEPOT_ACTIVE = True
+except ImportError:
+    _DEPOT_VERSION = None
+    _DEPOT_ACTIVE = False
+    AlgebraicResult = None
+    Comb = None
+    ExecContext = None
+    Invoke = None
+    Pipe = None
+
 CELL_META: dict[str, Any] = {
     "name": "s0_precision_leaf",
     "phase": "pre_route",
@@ -100,6 +129,91 @@ def _compute_cache_key(
     return hashlib.sha256(payload).hexdigest()
 
 
+def _s0_parse_and_check(payload: dict[str, Any]) -> dict[str, Any]:
+    """Stage 1: extract request fields, cache key, and read-only verdict."""
+    request = payload["request"]
+    cache = payload.get("cache")
+    intent = str(request.get("intent", "") or "")
+    scope = request.get("scope") if isinstance(request.get("scope"), dict) else {}
+    constraints = (
+        request.get("constraints") if isinstance(request.get("constraints"), dict) else {}
+    )
+    raw_paths = request.get("target_paths")
+    if raw_paths is None:
+        raw_paths = scope.get("target_paths")
+    target_paths = list(raw_paths) if isinstance(raw_paths, (list, tuple)) else None
+    dry_run = bool(
+        request["dry_run"] if "dry_run" in request else constraints.get("dry_run", False)
+    )
+
+    key = _compute_cache_key(intent, target_paths, dry_run)
+    read_only = is_precision_read_only(intent, target_paths)
+    cache_hit = cache is not None and key in cache
+    return {
+        "cache_hit": cache_hit,
+        "cache_key": key,
+        "read_only": read_only,
+        "cached_value": cache[key] if cache_hit else None,
+    }
+
+
+def _s0_build_receipt(parsed: dict[str, Any]) -> dict[str, Any] | None:
+    """Stage 2: construct the S0 fast-path receipt or return None."""
+    if parsed["cache_hit"]:
+        return {
+            "status": "s0_fast_path",
+            "route": "S0_FAST_PATH",
+            "cache_hit": True,
+            "cache_key": parsed["cache_key"],
+            "read_only": parsed["read_only"],
+            "result": parsed["cached_value"],
+            "tier": "S0",
+            "llm_calls": 0,
+            "depot_backend_active": _DEPOT_ACTIVE,
+            "depot_version": _DEPOT_VERSION,
+        }
+
+    if parsed["read_only"]:
+        return {
+            "status": "s0_fast_path",
+            "route": "S0_FAST_PATH",
+            "cache_hit": False,
+            "cache_key": parsed["cache_key"],
+            "read_only": True,
+            "leaf_class": "read_only_diagnostic",
+            "tier": "S0",
+            "llm_calls": 0,
+            "depot_backend_active": _DEPOT_ACTIVE,
+            "depot_version": _DEPOT_VERSION,
+        }
+
+    return None
+
+
+def _compile_s0_pipeline() -> Comb[Any, Any] | None:
+    """Pre-compile the two-stage S0 Comb pipeline once at module load."""
+    if not _DEPOT_ACTIVE or Invoke is None or Pipe is None:
+        return None
+    stage_check = Invoke(
+        kind="local",
+        fn=_s0_parse_and_check,
+        opaque_s0_leaf=True,
+        effect_row="read_only",
+        io_schema={"in": "dict", "out": "dict"},
+    )
+    stage_build = Invoke(
+        kind="local",
+        fn=_s0_build_receipt,
+        opaque_s0_leaf=True,
+        effect_row="read_only",
+        io_schema={"in": "dict", "out": "dict_or_none"},
+    )
+    return stage_check >> stage_build
+
+
+_S0_COMB_PIPELINE = _compile_s0_pipeline()
+
+
 def try_s0_fast_path(
     request: dict[str, Any],
     *,
@@ -107,43 +221,19 @@ def try_s0_fast_path(
     ops_dir: Path | None = None,  # noqa: ARG001 - reserved for caller signature
 ) -> dict[str, Any] | None:
     """Execute zero-LLM S0 fast-path check in <5ms."""
-    intent = str(request.get("intent", "") or "")
-    scope = request.get("scope") if isinstance(request.get("scope"), dict) else {}
-    constraints = request.get("constraints") if isinstance(request.get("constraints"), dict) else {}
-    raw_paths = request.get("target_paths")
-    if raw_paths is None:
-        raw_paths = scope.get("target_paths")
-    target_paths = list(raw_paths) if isinstance(raw_paths, (list, tuple)) else None
-    dry_run = bool(request["dry_run"] if "dry_run" in request else constraints.get("dry_run", False))
+    payload = {"request": request, "cache": cache}
+    if (
+        _DEPOT_ACTIVE
+        and _S0_COMB_PIPELINE is not None
+        and ExecContext is not None
+        and AlgebraicResult is not None
+    ):
+        res = _S0_COMB_PIPELINE(payload, ExecContext(inputs={"cell": "s0_precision_leaf"}))
+        if isinstance(res, AlgebraicResult):
+            return res.value if res.ok else None
+        return res
 
-    key = _compute_cache_key(intent, target_paths, dry_run)
-    read_only = is_precision_read_only(intent, target_paths)
-
-    if cache is not None and key in cache:
-        return {
-            "status": "s0_fast_path",
-            "route": "S0_FAST_PATH",
-            "cache_hit": True,
-            "cache_key": key,
-            "read_only": read_only,
-            "result": cache[key],
-            "tier": "S0",
-            "llm_calls": 0,
-        }
-
-    if read_only:
-        return {
-            "status": "s0_fast_path",
-            "route": "S0_FAST_PATH",
-            "cache_hit": False,
-            "cache_key": key,
-            "read_only": True,
-            "leaf_class": "read_only_diagnostic",
-            "tier": "S0",
-            "llm_calls": 0,
-        }
-
-    return None
+    return _s0_build_receipt(_s0_parse_and_check(payload))
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:

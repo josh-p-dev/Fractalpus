@@ -1,6 +1,8 @@
 {
   "_delegated_hooks": {
-    "tool_output_spooled_filter.py": "delegated_via post_tool_use.py (single-fire; no duplicate PostToolUse Bash entry)"
+    "tool_output_spooled_filter.py": "delegated_via post_tool_use.py (single-fire; no duplicate PostToolUse Bash entry)",
+    "composition_reflex_hook.py": "delegated_via post_tool_use_dispatcher.py (single-fire; no duplicate PostToolUse run_command entry)",
+    "stop_truth_check_hook.py": "delegated_via session_end_octopus_hook.py (single-fire; no duplicate Stop entry)"
   },
   "hooks": {
     "SessionStart": [

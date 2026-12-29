@@ -88,7 +88,7 @@ def test_blood_fastpath_workflow_contract_is_pure_blood() -> None:
     assert action_names.isdisjoint({"actions/setup-python"})
     assert not re.search(r"\bpytest\b", raw)
     assert re.search(r'(?m)^\s+BLOOD_DAEMON:\s*"1"\s*$', raw)
-    assert "pkg fetch" in raw
+    assert re.search(r"\bpkg\s+fetch\b", raw)
     for crate in (
         "mcp/federation",
         "memory/verify",

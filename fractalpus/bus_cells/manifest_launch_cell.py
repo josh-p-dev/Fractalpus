@@ -436,6 +436,9 @@ _LAUNCH_MANIFEST_ALLOWED_KEYS = frozenset({
     "cwd",
     "shifts_dir",
     "epic_issue",
+    "epic",
+    "issue",
+    "ticket_issue",
     "parent_issue",
     "run_id",
     "schema_version",
@@ -453,6 +456,26 @@ _LAUNCH_MANIFEST_ALLOWED_KEYS = frozenset({
     "red_handoff",
     "touches_architecture",
 })
+
+
+def _normalize_manifest_issue_aliases(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Normalize shorthand `epic`/`issue` aliases to canonical `epic_issue`/`ticket_issue`."""
+    if not isinstance(manifest, dict):
+        return manifest
+    if manifest.get("epic") and not manifest.get("epic_issue"):
+        manifest["epic_issue"] = str(manifest["epic"])
+    if manifest.get("issue") and not manifest.get("ticket_issue"):
+        manifest["ticket_issue"] = str(manifest["issue"])
+    convs = manifest.get("conversations")
+    if isinstance(convs, list):
+        for entry in convs:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("epic") and not entry.get("epic_issue"):
+                entry["epic_issue"] = str(entry["epic"])
+            if entry.get("issue") and not entry.get("ticket_issue"):
+                entry["ticket_issue"] = str(entry["issue"])
+    return manifest
 
 
 def _validate_launch_manifest_schema(manifest: Any) -> dict[str, Any] | None:

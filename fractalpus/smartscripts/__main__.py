@@ -199,10 +199,30 @@ def _emit_error(
         print(f"error: {message}", file=sys.stderr)
 
 
+def _resolve_record_cmd(args: argparse.Namespace) -> list[str]:
+    """Resolve command argv from positional REMAINDER or --cmd (PowerShell 5.1 safe)."""
+    import shlex
+
+    cmd = _strip_leading_dashdash(getattr(args, "cmd", None))
+    if cmd:
+        return cmd
+    cmd_opt = getattr(args, "cmd_opt", None)
+    if isinstance(cmd_opt, str) and cmd_opt.strip():
+        try:
+            return shlex.split(cmd_opt)
+        except ValueError:
+            return cmd_opt.split()
+    return []
+
+
 def _cmd_record(args: argparse.Namespace) -> int:
-    cmd = _strip_leading_dashdash(args.cmd)
+    cmd = _resolve_record_cmd(args)
     if not cmd:
-        _emit_error("record requires a command after --", as_json=args.json, verb="record")
+        _emit_error(
+            "record requires a command after -- (or via --cmd '<command>')",
+            as_json=args.json,
+            verb="record",
+        )
         return 2
     inputs = _parse_inputs(args.input)
     with TrajectoryRecorder(
@@ -237,9 +257,13 @@ def _cmd_record_start(args: argparse.Namespace) -> int:
 
 
 def _cmd_record_step(args: argparse.Namespace) -> int:
-    cmd = _strip_leading_dashdash(args.cmd)
+    cmd = _resolve_record_cmd(args)
     if not cmd:
-        _emit_error("record-step requires a command after --", as_json=args.json, verb="record-step")
+        _emit_error(
+            "record-step requires a command after -- (or via --cmd '<command>')",
+            as_json=args.json,
+            verb="record-step",
+        )
         return 2
     step = append_session_step(
         args.session,
@@ -1363,6 +1387,12 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="K=V",
         help="Workflow input key=value pair (repeatable).",
     )
+    p_record.add_argument(
+        "--cmd",
+        dest="cmd_opt",
+        default=None,
+        help="Command string (PowerShell 5.1 friendly alternative to -- <cmd>).",
+    )
     p_record.add_argument("cmd", nargs=argparse.REMAINDER, help="Command after --.")
     p_record.set_defaults(func=_cmd_record)
 
@@ -1399,6 +1429,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--session-dir",
         default=DEFAULT_SESSION_DIR,
         help="Session state directory.",
+    )
+    p_step.add_argument(
+        "--cmd",
+        dest="cmd_opt",
+        default=None,
+        help="Command string (PowerShell 5.1 friendly alternative to -- <cmd>).",
     )
     p_step.add_argument("cmd", nargs=argparse.REMAINDER, help="Command after --.")
     p_step.set_defaults(func=_cmd_record_step)
@@ -1546,9 +1582,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_status.set_defaults(func=_cmd_status)
 
-    # inspect
+    # inspect (alias: info)
     p_inspect = subparsers.add_parser(
         "inspect",
+        aliases=["info"],
         help="Inspect a SmartScript manifest and verify integrity.",
         parents=[json_parent],
     )

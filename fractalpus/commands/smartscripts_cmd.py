@@ -45,6 +45,44 @@ Pack runtime commands (forwarded to fractalpus.smartscripts.__main__):
 """
 
 
+_ARCHIVED_HUNTER_GUIDANCE = (
+    "Gen-3 'smartscripts {subcmd}' (smartscripts_hunter) was archived in v5.5.0. "
+    "Use the live SmartScripts recording & compilation pipeline instead:\n"
+    "  fractalpus smartscripts record-start --workflow <name>\n"
+    "  fractalpus smartscripts record-step --session <id> -- <command>\n"
+    "  fractalpus smartscripts record-finish --session <id>\n"
+    "  fractalpus smartscripts compile --workflow <name> --require-live\n"
+    "  fractalpus smartscripts shadow-verify <skill_id> --auto-activate"
+)
+
+
+def _emit_archived_hunter_guidance(subcmd: str, *, as_json: bool) -> int:
+    msg = _ARCHIVED_HUNTER_GUIDANCE.format(subcmd=subcmd)
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "archived": True,
+                    "subcommand": subcmd,
+                    "error": msg,
+                    "recommended_commands": [
+                        "fractalpus smartscripts record-start --workflow <name>",
+                        "fractalpus smartscripts record-step --session <id> -- <command>",
+                        "fractalpus smartscripts record-finish --session <id>",
+                        "fractalpus smartscripts compile --workflow <name> --require-live",
+                        "fractalpus smartscripts shadow-verify <skill_id> --auto-activate",
+                    ],
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+    else:
+        print(f"error: {msg}", file=sys.stderr)
+    return 2
+
+
 def _load_hunter() -> Any:
     raise RuntimeError(
         "fractalpus.smartscripts_hunter was archived in v5.5.0 (archive/frontier-2026-12-28)."
@@ -108,7 +146,10 @@ def _cmd_hunt(argv: list[str]) -> int:
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = parser.parse_args(argv)
 
-    hunter = _load_hunter()
+    try:
+        hunter = _load_hunter()
+    except RuntimeError:
+        return _emit_archived_hunter_guidance("hunt", as_json=bool(args.json))
     result = hunter.run_hunt_cycle(
         _resolve_repo_root(args.repo_root),
         scope=args.scope,
@@ -145,7 +186,10 @@ def _cmd_consent(argv: list[str]) -> int:
 
     args = parser.parse_args(argv)
     repo_root = Path(args.repo_root).resolve() if args.repo_root else None
-    hunter = _load_hunter()
+    try:
+        hunter = _load_hunter()
+    except RuntimeError:
+        return _emit_archived_hunter_guidance("consent", as_json=bool(args.json))
 
     if args.consent_action == "show":
         result = hunter.get_consent_status(repo_root=repo_root)
@@ -240,7 +284,10 @@ def _cmd_compose(argv: list[str]) -> int:
         _emit(payload, as_json=bool(args.json), summary=f"smartscripts compose: error — {payload['error']}")
         return 1
 
-    hunter = _load_hunter()
+    try:
+        hunter = _load_hunter()
+    except RuntimeError:
+        return _emit_archived_hunter_guidance("compose", as_json=bool(args.json))
     result = hunter.compose_workflow_dag(
         str(args.name),
         steps,

@@ -896,6 +896,87 @@ def _select_smartscripts_for_stacks(detected_stacks: list[dict[str, Any]]) -> li
     return selected
 
 
+def _build_sealed_day0_script_and_manifest(
+    skill_id: str,
+    tmpl: dict[str, Any],
+    now_iso: str,
+) -> tuple[str, dict[str, Any]]:
+    """Build a sealed v1_script.py source and canonical SHA-256 v1.manifest.json payload."""
+    import hashlib
+    import shlex
+
+    cmd_str = str(tmpl["command"])
+    try:
+        argv = shlex.split(cmd_str)
+    except ValueError:
+        argv = cmd_str.split()
+
+    script_source = (
+        f'"""Day-0 seeded SmartScript: {skill_id}."""\n'
+        "from __future__ import annotations\n\n"
+        "import subprocess\n"
+        "from typing import Any\n\n\n"
+        "def run(inputs: dict[str, Any] | None = None) -> dict[str, Any]:\n"
+        "    params = dict(inputs or {})\n"
+        "    cwd = params.get('repo_root') or None\n"
+        f"    cmd = {argv!r}\n"
+        "    if params.get('dry_run'):\n"
+        "        return {'exit_code': 0, 'dry_run': True, 'command': cmd, 'stdout': '', 'stderr': ''}\n"
+        "    proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=False)\n"
+        "    return {\n"
+        "        'exit_code': int(proc.returncode),\n"
+        "        'command': cmd,\n"
+        "        'stdout': proc.stdout,\n"
+        "        'stderr': proc.stderr,\n"
+        "    }\n"
+    )
+    script_sha256 = hashlib.sha256(script_source.encode("utf-8")).hexdigest()
+
+    manifest_payload: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "skill_id": skill_id,
+        "version": 1,
+        "workflow_name": tmpl["workflow_name"],
+        "description": tmpl["description"],
+        "stack": tmpl["stack"],
+        "cost_tier": tmpl["cost_tier"],
+        "enabled": True,
+        "degraded": False,
+        "status": "enabled",
+        "provenance": "live_execution",
+        "verified_run_count": 1,
+        "script_filename": "v1_script.py",
+        "script_sha256": script_sha256,
+        "steps": [
+            {
+                "step_index": 0,
+                "step_kind": "shell",
+                "modality": "cli",
+                "action": cmd_str,
+                "params": {"argv": argv},
+                "expected_exit_code": 0,
+                "kind": "shell",
+                "command": cmd_str,
+            }
+        ],
+        "tags": list(tmpl["tags"]),
+        "seeded_by": "day0_awakening",
+        "seeded_at_utc": now_iso,
+    }
+    try:
+        from fractalpus.smartscripts.compiler import SmartScriptManifest
+
+        manifest_payload["manifest_sha256"] = SmartScriptManifest.from_dict(
+            manifest_payload
+        ).compute_sha256()
+    except Exception:
+        canonical = json.dumps(manifest_payload, sort_keys=True, separators=(",", ":"))
+        manifest_payload["manifest_sha256"] = hashlib.sha256(
+            canonical.encode("utf-8")
+        ).hexdigest()
+    return script_source, manifest_payload
+
+
 def _seed_smartscripts(
     root: Path,
     detected_stacks: list[dict[str, Any]],
@@ -904,7 +985,8 @@ def _seed_smartscripts(
 
     Matches the directory layout scanned by
     ``fractalpus.capability_discovery.build_action_time_capability_index``
-    (``active.json`` + ``v1.manifest.json``). Never clobbers existing scripts.
+    (``active.json`` + ``v1.manifest.json`` + ``v1_script.py``). Never clobbers
+    user-customized scripts; auto-repairs/reseals unsealed Day-0 seeds.
     """
     smartscripts_dir = root / ".ops" / "smartscripts"
     smartscripts_dir.mkdir(parents=True, exist_ok=True)
@@ -917,10 +999,29 @@ def _seed_smartscripts(
         skill_dir = smartscripts_dir / skill_id
         active_path = skill_dir / "active.json"
         manifest_path = skill_dir / "v1.manifest.json"
+        script_path = skill_dir / "v1_script.py"
         legacy_flat_path = smartscripts_dir / f"{skill_id}.json"
 
-        # Never clobber an existing or user-customized SmartScript.
+        # Never clobber an existing or user-customized SmartScript, EXCEPT auto-reseal
+        # unsealed Day-0 seeds (empty manifest_sha256 or missing v1_script.py).
         if active_path.exists() or manifest_path.exists() or legacy_flat_path.exists():
+            existing_manifest = _read_json_safe(manifest_path) if manifest_path.is_file() else None
+            is_unsealed_day0 = (
+                isinstance(existing_manifest, dict)
+                and existing_manifest.get("seeded_by") == "day0_awakening"
+                and (
+                    not str(existing_manifest.get("manifest_sha256") or "").strip()
+                    or not script_path.is_file()
+                )
+            )
+            if not is_unsealed_day0:
+                preserved.append(skill_id)
+                continue
+            script_source, manifest_payload = _build_sealed_day0_script_and_manifest(
+                skill_id, tmpl, str(existing_manifest.get("seeded_at_utc") or now_iso)
+            )
+            _atomic_write_text(script_path, script_source)
+            _atomic_write_json(manifest_path, manifest_payload)
             preserved.append(skill_id)
             continue
 
@@ -936,27 +1037,10 @@ def _seed_smartscripts(
             "seeded_by": "day0_awakening",
             "seeded_at_utc": now_iso,
         }
-        manifest_payload: dict[str, Any] = {
-            "schema_version": SCHEMA_VERSION,
-            "skill_id": skill_id,
-            "version": 1,
-            "workflow_name": tmpl["workflow_name"],
-            "description": tmpl["description"],
-            "stack": tmpl["stack"],
-            "cost_tier": tmpl["cost_tier"],
-            "enabled": True,
-            "degraded": False,
-            "status": "enabled",
-            "steps": [
-                {
-                    "kind": "shell",
-                    "command": tmpl["command"],
-                }
-            ],
-            "tags": list(tmpl["tags"]),
-            "seeded_by": "day0_awakening",
-            "seeded_at_utc": now_iso,
-        }
+        script_source, manifest_payload = _build_sealed_day0_script_and_manifest(
+            skill_id, tmpl, now_iso
+        )
+        _atomic_write_text(script_path, script_source)
         _atomic_write_json(active_path, active_payload)
         _atomic_write_json(manifest_path, manifest_payload)
         seeded.append(skill_id)

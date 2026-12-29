@@ -15,6 +15,19 @@ from typing import Any
 from fractalpus.bus import register_bus_command, resolve_org_bus
 
 _COLLISION_GUARDED_COMMANDS = frozenset(("send", "inbox"))
+_BARE_LOGICAL_ROLE_KEYS = frozenset({"l0", "l1", "l2", "l3", "cos", "parent", "chief_of_staff", "coordinator"})
+
+
+def _normalize_role_key_arg(raw: str) -> str:
+    """Normalize bare role keys (e.g. 'l0', 'cos', 'parent') to '@<key>' for PowerShell 5.1 safety."""
+    val = str(raw or "").strip()
+    if not val:
+        return val
+    if val.startswith(("@", "#")):
+        return val
+    if val.lower() in _BARE_LOGICAL_ROLE_KEYS:
+        return f"@{val.lower()}"
+    return val
 
 
 def _emit_bus_decision_effect(
@@ -98,7 +111,7 @@ def _install_subparser_collision_guard(subparsers: Any) -> None:
 
 
 def _handle_send(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
-    to = str(getattr(args, "to", "") or "").strip()
+    to = _normalize_role_key_arg(str(getattr(args, "to", "") or "").strip())
     kind = str(getattr(args, "kind", "") or "").strip()
     ops_dir = str(getattr(args, "ops_dir", "") or "").strip() or None
 
@@ -236,7 +249,7 @@ def _handle_directory(args: argparse.Namespace) -> int:
         unregister_entry,
     )
 
-    action = str(getattr(args, "dir_action", "") or "").strip()
+    action = str(getattr(args, "dir_action", "") or "list").strip() or "list"
     ops_dir = str(getattr(args, "ops_dir", "") or "").strip() or None
 
     try:
@@ -257,7 +270,7 @@ def _handle_directory(args: argparse.Namespace) -> int:
 
         if action == "register":
             entry = register_entry(
-                role_key=str(getattr(args, "role_key", "") or "").strip(),
+                role_key=_normalize_role_key_arg(str(getattr(args, "role_key", "") or "").strip()),
                 conversation_id=str(getattr(args, "conversation_id", "") or "").strip(),
                 slot=str(getattr(args, "slot", "") or "").strip(),
                 role=str(getattr(args, "role", "") or "").strip(),
@@ -280,7 +293,7 @@ def _handle_directory(args: argparse.Namespace) -> int:
             return 0
 
         if action == "unregister":
-            role_key = str(getattr(args, "role_key", "") or "").strip()
+            role_key = _normalize_role_key_arg(str(getattr(args, "role_key", "") or "").strip())
             conversation_id = str(getattr(args, "conversation_id", "") or "").strip()
             key_or_cid = role_key or conversation_id
             if not key_or_cid:
@@ -300,7 +313,7 @@ def _handle_directory(args: argparse.Namespace) -> int:
             return 0
 
         if action == "resolve":
-            address = str(getattr(args, "address", "") or "").strip()
+            address = _normalize_role_key_arg(str(getattr(args, "address", "") or "").strip())
             if not address:
                 raise ValueError("Specify --address/--target for directory resolve")
             resolved = resolve_address(
@@ -323,7 +336,7 @@ def _handle_directory(args: argparse.Namespace) -> int:
 
         if action == "subscribe":
             topic = str(getattr(args, "topic", "") or "").strip()
-            subscriber = str(getattr(args, "subscriber", "") or "").strip()
+            subscriber = _normalize_role_key_arg(str(getattr(args, "subscriber", "") or "").strip())
             if not topic or not subscriber:
                 raise ValueError("Specify both --topic and --subscriber for directory subscribe")
             subscription = subscribe_topic(
@@ -345,7 +358,7 @@ def _handle_directory(args: argparse.Namespace) -> int:
             return 0
 
         if action == "rebind":
-            role_key = str(getattr(args, "role_key", "") or "").strip()
+            role_key = _normalize_role_key_arg(str(getattr(args, "role_key", "") or "").strip())
             new_cid = str(getattr(args, "new_cid", "") or "").strip()
             old_cid = str(getattr(args, "old_cid", "") or "").strip()
             slot = str(getattr(args, "slot", "") or "").strip()
@@ -545,8 +558,10 @@ def register_subcommands(subparsers: Any, *, org_bus_mod: Any = None) -> None:
     )
     p_dir.add_argument(
         "dir_action",
+        nargs="?",
+        default="list",
         choices=["list", "register", "unregister", "resolve", "subscribe", "rebind"],
-        help="Directory action to execute",
+        help="Directory action to execute (default: list)",
     )
     p_dir.add_argument("--role-key", "--key", dest="role_key", default="", help="Logical role key")
     p_dir.add_argument(

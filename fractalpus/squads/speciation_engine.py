@@ -1506,10 +1506,21 @@ class SpeciationEngine:
         split_ids: list[str] = []
         actions: list[SpeciationAction] = []
 
+        # Pre-load banned_models substrings to silently filter built-in/discovered
+        # domain templates BEFORE boundary-firewall validation (zero degraded-organ spam).
+        _policy = load_banned_models_from_config(config=config, is_child=True)
+        _banned_subs = tuple(
+            str(b).strip().lower()
+            for b in (_policy.get("banned_substrings") or ())
+            if str(b).strip()
+        )
+
         # 1. Birth missing domain squads from repository telemetry.
         for dom_squad_id in telemetry.detected_domains:
             norm_id = _squad_id_for_domain(dom_squad_id)
             if norm_id in squads_by_id:
+                continue
+            if _banned_subs and any(b in norm_id.lower() for b in _banned_subs):
                 continue
             dom_files = telemetry.domain_files.get(dom_squad_id, ())
             fam = norm_id.removesuffix("-squad")
@@ -1551,6 +1562,10 @@ class SpeciationEngine:
                 continue
             fam_squad_id = _squad_id_for_domain(fam)
             if fam_squad_id in squads_by_id:
+                continue
+            if _banned_subs and any(
+                b in fam_squad_id.lower() or b in fam.lower() for b in _banned_subs
+            ):
                 continue
             new_squad = self.birth_squad(
                 fam_squad_id,

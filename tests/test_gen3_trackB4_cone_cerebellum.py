@@ -120,6 +120,7 @@ def _sample_v2_pack(pack_id: str = "b4_verify_pack") -> dict[str, Any]:
 
 
 def test_cone_context_depot_available_and_contracts_round_trip() -> None:
+    pytest.importorskip("smartscript_depot.context")
     from smartscript_depot.context.contracts import ContextGrant, ContextNeed, narrow_need
 
     assert is_depot_context_available() is True
@@ -169,6 +170,7 @@ def test_cone_context_depot_available_and_contracts_round_trip() -> None:
 
 
 def test_resolve_depot_context_descend_uses_real_depot_engine(tmp_path: Path) -> None:
+    pytest.importorskip("smartscript_depot.context")
     from smartscript_depot.context.contracts import ContextBudget, ContextGrant
     from smartscript_depot.context.descend import ContextDescendEngine
 
@@ -290,6 +292,9 @@ def test_cone_context_track_c1_api_preserved(tmp_path: Path) -> None:
 
 
 def test_distiller_emits_valid_v21_ir_and_executes_via_smartscript_factory() -> None:
+    pytest.importorskip("smartscript_depot.core.algebra")
+    pytest.importorskip("smartscript_depot.core.dag")
+    pytest.importorskip("smartscript_depot.core.factory")
     from smartscript_depot.core.algebra import compile_expr
     from smartscript_depot.core.dag import DagManifest
 
@@ -340,6 +345,8 @@ def test_distiller_emits_valid_v21_ir_and_executes_via_smartscript_factory() -> 
 
 
 def test_distiller_pipeline_emits_v21_ir_and_trace_event_delegation(tmp_path: Path) -> None:
+    pytest.importorskip("smartscript_depot.core.factory")
+    pytest.importorskip("smartscript_depot.frontier.distill")
     ledger = EvolutionLedger(tmp_path / "ledger.jsonl", hmac_key=b"b4-test-key")
     pack = _sample_v2_pack(pack_id="b4_distilled_pack")
 

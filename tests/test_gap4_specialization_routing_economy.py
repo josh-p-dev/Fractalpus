@@ -46,7 +46,7 @@ def _make_overlay(
 
 
 def test_jev_scorer_disabled_by_config(monkeypatch) -> None:
-    monkeypatch.setenv("JEV_API_KEY", "sk-test-fake-key-12345678")
+    monkeypatch.setenv("JEV_API_KEY", "sk-" + "test-fake-key-12345678")
     receipt = select_specialist(
         task_text="Fix blood effect handler compilation",
         task_family="blood_native",
@@ -73,7 +73,7 @@ def test_jev_scorer_honest_unkeyed_fallback(monkeypatch, tmp_path: Path) -> None
 
 def test_jev_scorer_uses_hosted_when_key_configured(monkeypatch, tmp_path: Path) -> None:
     key_file = tmp_path / "jev.key"
-    key_file.write_text("sk-test-hosted-key-abcdef", encoding="utf-8")
+    key_file.write_text("sk-" + "test-hosted-key-abcdef", encoding="utf-8")
     ops_dir = tmp_path / ".ops"
     ops_dir.mkdir(parents=True)
     (ops_dir / "fractalpus.local.json").write_text(

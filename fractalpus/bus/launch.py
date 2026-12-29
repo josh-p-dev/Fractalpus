@@ -3268,24 +3268,90 @@ def synthesize_and_attach_handoff_from_cid(
     return result_box["result"]
 
 
+_L0_LEVEL_TOKENS = frozenset({"l0", "0", "level0", "level-0", "level_0"})
+
+
+def _is_l0_launch_args(args: Any) -> bool:
+    """Return True when launch-one args target an L0 conversation."""
+    raw_lvl = str(getattr(args, "level", "") or "").strip().lower()
+    if raw_lvl in _L0_LEVEL_TOKENS:
+        return True
+    if bool(getattr(args, "allow_l0_model", False)):
+        return True
+    raw_goal = getattr(args, "goal", None)
+    return raw_goal is not None and raw_goal is not False
+
+
+def _default_l0_title(goal: Any) -> str:
+    """Synthesize a crisp default [L0] conversation title from ``--goal``."""
+    if isinstance(goal, str) and goal.strip():
+        collapsed = re.sub(r"\s+", " ", goal.strip())
+        if len(collapsed) > 72:
+            clipped = collapsed[:69].rstrip()
+            space_idx = clipped.rfind(" ")
+            if space_idx >= 32:
+                clipped = clipped[:space_idx].rstrip()
+            collapsed = f"{clipped}..."
+        return f"[L0] {collapsed}"
+    return "[L0] Fractalpus Project Lead"
+
+
+def _synthesize_l0_bootstrap_brief(*, goal: Any = None, parent_cid: str = "") -> str:
+    """Synthesize a clean L0 kickoff brief when ``--brief-file`` is omitted."""
+    clean_parent = str(parent_cid or "").strip()
+    if clean_parent and clean_parent.lower() != "human":
+        ack_line = (
+            f'- Immediately send `[HANDOFF_ACK]` to bootstrap parent `{clean_parent}` '
+            f'via `send_message(Recipient="{clean_parent}", '
+            'Message="[HANDOFF_ACK] Pinned [L0] online and taking ownership.")`.'
+        )
+    else:
+        ack_line = "- Confirm startup cleanly to the user once you have oriented."
+    if isinstance(goal, str) and goal.strip():
+        return (
+            "# Fractalpus [L0] Mission Brief\n\n"
+            "## Mission Goal\n"
+            f"{goal.strip()}\n\n"
+            "## L0 Bootstrap Protocol\n"
+            f"{ack_line}\n"
+            "- Read `.ops/CURRENT.md` and `.ops/MISSION.json` if present to orient on live state.\n"
+            "- Plan the mission cleanly, align with the user on any ambiguities, and fan out parallel L1 workstreams.\n"
+        )
+    return (
+        "# Fractalpus [L0] Project Lead — Bootstrap Brief\n\n"
+        "## L0 Bootstrap Protocol\n"
+        f"{ack_line}\n"
+        "- Read `.ops/CURRENT.md` and `.ops/MISSION.json` if present to orient on live state.\n"
+        "- **Existing repository with code/history:** Run `/recover-intent` and parallel read-only scouts "
+        "to map real state vs. gaps, then run `/grill-me` with the user to lock exact vision before writing code.\n"
+        "- **Empty / greenfield repository:** Run `/grill-me` with the user to capture vision, architecture, "
+        "and definition of done before writing code.\n"
+        "- Once aligned, fan out parallel L1 workstreams to deliver the mission end-to-end.\n"
+    )
+
+
 def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     ob = resolve_org_bus(org_bus_mod)
-    raw_fast_spawn_env = str(os.environ.get("FRACTALPUS_FAST_SPAWN", "") or "").strip().lower()
-    env_disabled = raw_fast_spawn_env in ("0", "false", "no", "off")
-    no_fast_spawn = bool(getattr(args, "no_fast_spawn", False))
-    explicit_fast_spawn = (
-        bool(getattr(args, "fast_spawn", False))
-        or raw_fast_spawn_env in ("1", "true", "yes", "on")
-    ) and not no_fast_spawn and not env_disabled
-    if explicit_fast_spawn:
-        use_fast_spawn = True
+    if _is_l0_launch_args(args):
+        use_fast_spawn = False
+        explicit_fast_spawn = False
     else:
-        try:
-            from fractalpus.bus.fast_spawn import is_fast_spawn_enabled
+        raw_fast_spawn_env = str(os.environ.get("FRACTALPUS_FAST_SPAWN", "") or "").strip().lower()
+        env_disabled = raw_fast_spawn_env in ("0", "false", "no", "off")
+        no_fast_spawn = bool(getattr(args, "no_fast_spawn", False))
+        explicit_fast_spawn = (
+            bool(getattr(args, "fast_spawn", False))
+            or raw_fast_spawn_env in ("1", "true", "yes", "on")
+        ) and not no_fast_spawn and not env_disabled
+        if explicit_fast_spawn:
+            use_fast_spawn = True
+        else:
+            try:
+                from fractalpus.bus.fast_spawn import is_fast_spawn_enabled
 
-            use_fast_spawn = bool(is_fast_spawn_enabled(args))
-        except Exception:
-            use_fast_spawn = not no_fast_spawn and not env_disabled
+                use_fast_spawn = bool(is_fast_spawn_enabled(args))
+            except Exception:
+                use_fast_spawn = not no_fast_spawn and not env_disabled
     if use_fast_spawn:
         can_use_fast_spawn = explicit_fast_spawn
         if not can_use_fast_spawn:
@@ -3327,6 +3393,29 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
 
 def _cmd_launch_one_impl(args: argparse.Namespace, *, ob: Any) -> int:
     resolved_cwd = pathlib.Path(args.repo_root) if args.repo_root else None
+    raw_slot_in = str(getattr(args, "slot", "") or "").strip()
+    raw_title_in = str(getattr(args, "title", "") or "").strip()
+    tags_preview = [t.strip() for t in str(getattr(args, "tags", "") or "").split(",") if t.strip()]
+    is_sniper_preview = bool(getattr(args, "sniper", False))
+    inferred_lvl_preview, _ = ob._infer_level_and_role(
+        slot=raw_slot_in,
+        tags=tags_preview,
+        title=raw_title_in,
+    )
+    raw_lvl_preview = str(getattr(args, "level", "") or "").strip() or (
+        "L2" if is_sniper_preview else inferred_lvl_preview
+    )
+    norm_lvl_preview = ob.normalize_bus_level(raw_lvl_preview)
+    if norm_lvl_preview == "l0":
+        if not raw_slot_in:
+            args.slot = "l0"
+        if not raw_title_in:
+            args.title = _default_l0_title(getattr(args, "goal", None))
+    else:
+        if not raw_slot_in:
+            raise ValueError("--slot is required for launch-one (unless --level L0).")
+        if not raw_title_in:
+            raise ValueError("--title is required for launch-one (unless --level L0).")
     pool_disabled = _is_worktree_pool_disabled(args)
     lane_pool_plan = _resolve_lane_worktree_pool(
         resolved_cwd or pathlib.Path.cwd(),
@@ -3390,8 +3479,15 @@ def _cmd_launch_one_impl(args: argparse.Namespace, *, ob: Any) -> int:
     brief_file_str = str(getattr(args, "brief_file", "") or "").strip()
     handoff_from_cid = str(getattr(args, "handoff_from_cid", "") or "").strip()
     if not brief_file_str and not handoff_from_cid:
-        raise ValueError("Either --brief-file or --handoff-from-cid is required for launch-one.")
-    brief_text = pathlib.Path(brief_file_str).read_text(encoding="utf-8") if brief_file_str else ""
+        if norm_lvl_preview == "l0":
+            brief_text = _synthesize_l0_bootstrap_brief(
+                goal=getattr(args, "goal", None),
+                parent_cid=cli_parent_cid or ob._resolve_env_parent_cid(),
+            )
+        else:
+            raise ValueError("Either --brief-file or --handoff-from-cid is required for launch-one.")
+    else:
+        brief_text = pathlib.Path(brief_file_str).read_text(encoding="utf-8") if brief_file_str else ""
     handoff_synthesis_summary: dict[str, Any] = {}
     if handoff_from_cid:
         _syn = synthesize_and_attach_handoff_from_cid(
@@ -4239,8 +4335,8 @@ def register_launch_commands(subparsers, org_bus_mod=None):
     p_launch.set_defaults(func=_cmd_launch)
 
     p_one = subparsers.add_parser("launch-one", allow_abbrev=False)
-    p_one.add_argument("--slot", required=True)
-    p_one.add_argument("--title", required=True)
+    p_one.add_argument("--slot", default="", help="Slot identifier (defaults to 'l0' for --level L0; required for other levels)")
+    p_one.add_argument("--title", default="", help="Conversation title (defaults from --goal for --level L0; required for other levels)")
     p_one.add_argument("--model", default="", help="Model slug; defaults from fractalpus.config.json / .ops/fractalpus.json tier routing")
     p_one.add_argument("--tags", default="")
     p_one.add_argument("--brief-file", default="")

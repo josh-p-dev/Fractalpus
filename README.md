@@ -143,7 +143,7 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
 | :--- | :--- | :--- |
 | **Version** | `v5.5.1` | `pyproject.toml` |
 | **Top-Level CLI Commands** | `141` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
-| **Bundled Skills** | `27` | `skills/*/SKILL.md` |
+| **Bundled Skills** | `28` | `skills/*/SKILL.md` |
 | **PCP Matrix** | `5 × 16` (`5` levels × `16` core roles) | `pcp/levels/` × `pcp/roles/` |
 | **Live Scripts** | `76` | `scripts/*.py` |
 | **Core Python Modules** | `1094` | `fractalpus/**/*.py` |
@@ -157,13 +157,13 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
 | **`#368` Holdout Status** | 24-cluster: `PENDING / NOT YET MEASURED` · 12-cluster live: `FALSIFIED` (`e < 20`) | `docs/FOOM_RECEIPT.md` |
 
 <details>
-<summary>Compact Inventory (16 PCP roles · 27 skills · 18 Blood crates)</summary>
+<summary>Compact Inventory (16 PCP roles · 28 skills · 18 Blood crates)</summary>
 
 - **Native Blood Crates (18):** `architect` · `autopilot` · `bus_comms` · `cli` · `hooks` · `humanizer` · `intel` · `kernel` · `lifecycle` · `mcp` · `memory` · `octopus_brain` · `oracle_rsi` · `podcast` · `quality_gates`
   `smartscripts` · `sys_ffi` · `wire_mesh`
 - **PCP Roles (16):** `architect` · `blood_worker` · `bounty_hunter` · `builder` · `chief_of_staff` · `coordinator` · `formal_prover` · `ghost_hands_operator` · `integrator` · `mutation_verifier` · `oss_diplomat`
   `researcher` · `showrunner` · `skeptic` · `taste_critic` · `verifier`
-- **Skills (27):** `/astra-sniper` · `/blood` · `/borax-party` · `/chief-of-staff` · `/cul` · `/exorcise` · `/gh-board` · `/gh-portal` · `/humanizer` · `/init-org` · `/jev` · `/l0` · `/l1` · `/l2` · `/l3`
+- **Skills (28):** `/astra-sniper` · `/blood` · `/borax-party` · `/chief-of-staff` · `/cul` · `/exorcise` · `/fractalpus` · `/gh-board` · `/gh-portal` · `/humanizer` · `/init-org` · `/jev` · `/l0` · `/l1` · `/l2` · `/l3`
   `/ops-delegate` · `/pcp` · `/peer-reviewer` · `/recover-intent` · `/research-plan` · `/rsi-loop` · `/setup-keys` · `/shatter` · `/shift-handoff` · `/smartscripts` · `/status` · `/upgrade`
 
 </details>

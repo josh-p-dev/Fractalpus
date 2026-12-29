@@ -255,7 +255,7 @@
     "fail_open": true,
     "redact_egress": true,
     "cache_enabled": true,
-    "daily_budget_usd": 1000000.0,
+    "daily_budget_usd": null,
     "timeout_seconds": 30
   },
   "gear_state": {
@@ -377,7 +377,6 @@
   },
   "peer_reviewers": {
     "max_passes_per_pr": 1,
-    "skip_trivial_under_files": 4,
     "auto_leverage_when_enabled": true
   },
   "autopilot": {
@@ -403,10 +402,6 @@
     "neuro_pbt": true,
     "epistemic_calibration": true,
     "visual_pr_reflex": true
-  },
-  "pr_verify_gate": {
-    "require_create_receipt": false,
-    "require_merge_receipt": false
   },
   "evolution": {
     "enabled": true,

@@ -806,7 +806,6 @@ def _read_config_defaults(repo_root: Path) -> dict[str, Any]:
         "shift_l0_red_turns": 175,
         "shift_sub_l0_yellow_turns": 150,
         "shift_sub_l0_red_turns": 175,
-        "sniper_max_files": 20,
         "models": dict(_FALLBACK_MODELS),
         "banned_models_universal": list(_DEFAULT_BANNED_MODELS_UNIVERSAL),
         "gears": {},
@@ -818,7 +817,6 @@ def _read_config_defaults(repo_root: Path) -> dict[str, Any]:
             "max_subagents_per_l3": None,
             "l2_enforce_mode": "strict",
             "l2_direct_edit_soft_limit": 0,
-            "sniper_max_files": 20,
         },
         "shift_budgets": {
             "yellow_steps": 900,
@@ -892,9 +890,7 @@ def _read_config_defaults(repo_root: Path) -> dict[str, Any]:
         defaults["gears"] = parsed_gears
 
     topo_cfg = data.get("topology")
-    adapt_cfg = data.get("adaptive_topology")
     topo_out = dict(defaults["topology"])
-    sniper_val: int | None = None
     if isinstance(topo_cfg, dict):
         for key in (
             "max_parallel_l1",
@@ -907,16 +903,6 @@ def _read_config_defaults(repo_root: Path) -> dict[str, Any]:
         ):
             if key in topo_cfg:
                 topo_out[key] = topo_cfg[key]
-        raw_sniper = topo_cfg.get("sniper_max_files")
-        if isinstance(raw_sniper, int) and not isinstance(raw_sniper, bool) and raw_sniper > 0:
-            sniper_val = raw_sniper
-    if sniper_val is None and isinstance(adapt_cfg, dict):
-        raw_sniper = adapt_cfg.get("sniper_max_files")
-        if isinstance(raw_sniper, int) and not isinstance(raw_sniper, bool) and raw_sniper > 0:
-            sniper_val = raw_sniper
-    if sniper_val is not None:
-        defaults["sniper_max_files"] = sniper_val
-        topo_out["sniper_max_files"] = sniper_val
     defaults["topology"] = topo_out
 
     shift_budgets = data.get("shift_budgets")
@@ -1209,7 +1195,6 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
     role_count = int(facts.get("role_count", DEFAULT_ROLE_COUNT))
     skill_count = int(facts.get("skill_count", DEFAULT_SKILL_COUNT))
     blood_crate_count = int(facts.get("blood_crate_count", 0))
-    sniper_max_files = int(facts.get("sniper_max_files", 20))
 
     def _v400_state() -> str:
         if ver_tuple == (4, 0, 0):
@@ -1263,7 +1248,7 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
                 f"**`v{ver}`**",
                 "Current Gen-2 Release Baseline",
                 "**Shipped (Current)**",
-                f"Active `v{ver}` baseline (`{cli_count}` CLI commands, `{role_count}` PCP roles, `{skill_count}` skills, `{blood_crate_count}` native Blood crates; L0 `{m_l0}`, L1 `{m_l1}`, L2 `{m_l2}`, L3 `{m_l3}`, Worker `{m_worker}`, `sniper_max_files: {sniper_max_files}`).",
+                f"Active `v{ver}` baseline (`{cli_count}` CLI commands, `{role_count}` PCP roles, `{skill_count}` skills, `{blood_crate_count}` native Blood crates; L0 `{m_l0}`, L1 `{m_l1}`, L2 `{m_l2}`, L3 `{m_l3}`, Worker `{m_worker}`, coupling-based 1-hop sniper fast path).",
             )
         )
     rows.append(
@@ -1304,7 +1289,7 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
         "",
         f"- **`v4.x` — \"FOOM\" ({_v400_state().replace('**', '')}):** Unified `{blood_crate_count}`-crate 3-OS `fractalpus-native` static binary (`v0.0.23`, SHA-256 verified via `scripts/dual_mode_dispatch.py`, Pareto verdict gating via `fractalpus/native_cutover/dispatcher.py` + `oracle_gate.py`, fail-closed Python fallback), Living MCP Server (`roots/list`), silent `CREATE_NO_WINDOW` Windows subprocesses, 3-Layer Anti-Brick Shield, Sharded CoS Pool, and Real-RSI evaluator cure.",
         f"- **`v5.0` — \"Sovereign Yin-Yang Native-First\" ({_v500_state().replace('**', '')}):** Pragmatic 3-Substrate architecture (Python orchestrator + native Blood hooks/kernel with subtractive parity cutover + Rust `crates/fractalpus-cul/` for Win32/DXGI; experimental Mojo losslessly archived at git tag `archive/experimental-mojo`). Honesty Ladder (`docs/FOOM_RECEIPT.md`): `<5ms` native hook latency **PENDING / NOT YET MEASURED**; 24-cluster `#368` holdout **PENDING / NOT YET MEASURED** (12-cluster live holdout **FALSIFIED**, `e < 20`).",
-        f"- **Unlimited Parallelism (`#unlimited` / `null` default):** Zero arbitrary slot caps across all orchestration tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`); bounded only by disjoint ownership and host resources, plus `topology.sniper_max_files: {sniper_max_files}`.",
+        "- **Unlimited Parallelism (`#unlimited` / `null` default):** Zero arbitrary slot caps across all orchestration tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`); bounded only by disjoint ownership and host resources, plus coupling-based 1-hop sniper fast path.",
         "- **Hosted `jev-1.16.0` API vs `$0` Local Deterministic Tiers:** `jev-1.16.0` runs via the hosted HTTPS API (`https://api.typesafe.ai`, strictly optional with deterministic offline parity). Only local deterministic tiers (UIA, DXGI, DOM, SmartScripts) execute at `$0` local.",
         "- **Hard Privacy Rail (Project Ghost Hands):** Real desktop and browser captures stay strictly local and private; the public repository contains approved synthetic artwork and sanitized SVGs only.",
         f"- **Offline Deterministic CI Parity (`{repo}`):** Synced offline with zero network calls via `{REMEDIATION_COMMAND}`.",
@@ -1395,7 +1380,6 @@ def collect_canonical_facts(
         "shift_l0_red_turns": config_defaults["shift_l0_red_turns"],
         "shift_sub_l0_yellow_turns": config_defaults["shift_sub_l0_yellow_turns"],
         "shift_sub_l0_red_turns": config_defaults["shift_sub_l0_red_turns"],
-        "sniper_max_files": config_defaults["sniper_max_files"],
         "models": config_defaults["models"],
         "banned_models_universal": config_defaults["banned_models_universal"],
         "gears": config_defaults["gears"],
@@ -1423,7 +1407,6 @@ def _render_capabilities_and_roadmap(facts: dict[str, Any]) -> str:
     skill_count = facts["skill_count"]
     script_count = facts["script_count"]
     blood_crate_count = int(facts.get("blood_crate_count", 0))
-    sniper_max_files = int(facts.get("sniper_max_files", 20))
     registered_organs_count = int(facts.get("registered_organs_count", 0))
     l0_y = facts.get("shift_l0_yellow_turns", 150)
     l0_r = facts.get("shift_l0_red_turns", 175)
@@ -1488,7 +1471,7 @@ def _render_capabilities_and_roadmap(facts: dict[str, Any]) -> str:
         "| **Auto-CUL Visual PR Gate & MAX CUL v4 Offline Replay Lab** | Deterministic-first UI automation (`fractalpus/cul/`), Rust `crates/fractalpus-cul/` Win32/DXGI binaries, Playwright visual QA, and offline static `docs/cul/Fractalpus-CUL-Lab.html`. | *\"Run the CUL visual QA gate or offline replay validator.\"* | `fractalpus cul visual-qa` / `node docs/cul/check.mjs --self-test` |",
         f"| **Hosted `jev-1.16.0` Auto-Transmission ({auto_tx}) + `$0` Local Deterministic Tiers** | Hosted HTTPS API (`https://api.typesafe.ai`, model `jev-1.16.0`, `gear_state.auto_transmission` {auto_tx}, with deterministic offline parity) for sub-200ms triage and vision; only local deterministic tiers (UIA/DXGI/DOM/SmartScripts) run at `$0` local. See [JEV-SETUP.md]({jev_setup_link}). | *\"Check hosted Jev API configuration or run deterministic offline parity.\"* | `fractalpus jev calibrate` / `fractalpus doctor --json` |",
         "| **Unlimited Parallelism (`#unlimited` / `null` Default)** | Zero arbitrary slot caps across all orchestration tiers (`max_parallel_l1: null`, `max_parallel_l2_per_l1: null`, `max_workers_per_l2: null`, `max_parallel_l3_per_l2: null`, `max_subagents_per_l3: null`). Bounded only by disjoint file ownership and host resources. | *\"Fan out all disjoint specialist slices without artificial slot caps.\"* | `fractalpus capabilities --json` |",
-        f"| **Strict 4-Tier Parallel Specialists & `<={sniper_max_files}`-File Sniper Fast Path** | Hierarchical **L0 -> L1 -> L2 -> Mode A L3 -> Native `/swarm`** orchestration with strictly disjoint file ownership and isolated git worktrees, plus a 1-hop sniper fast path for focused fixes (`topology.sniper_max_files: {sniper_max_files}`). | *\"Spin up specialist workers on disjoint files, or use a 1-hop sniper for `<={sniper_max_files}` files.\"* | `fractalpus dispatch --help` / `fractalpus bus launch-sniper` |",
+        "| **Strict 4-Tier Parallel Specialists & 1-Hop Sniper Fast Path** | Hierarchical **L0 -> L1 -> L2 -> Mode A L3 -> Native `/swarm`** orchestration with strictly disjoint file ownership and isolated git worktrees, plus a coupling-based 1-hop sniper fast path for isolated/single-subsystem fixes (`#unlimited` — no file-count cap). | *\"Spin up specialist workers on disjoint files, or use a 1-hop sniper for isolated fixes.\"* | `fractalpus dispatch --help` / `fractalpus bus launch-sniper` |",
         f"| **Automatic Context & Shift Rotation (`{level_count}x{role_count}` DRY PCP)** | Tracks token/turn budgets (`{sub_y}/{sub_r}` turns sub-L0, `{l0_y}/{l0_r}` turns L0), rotates stale shifts losslessly via `SHIFT_HANDOFF.md`/`.json`, and renders canonical Post-Compaction Prompts (**PCP `{level_count}x{role_count}`** matrix: {level_count} levels x {role_count} roles). | *\"Check shift budgets and rotate to a fresh shift with a lossless handoff.\"* | `fractalpus pcp render` |",
         "| **Living RSI & Hash-Sealed Receipts** | Closed-loop self-improvement (`fractalpus/rsi/`) with SHA-256 / HMAC-sealed holdout receipts (`fractalpus/holdout_gate.py`) and `SingularityArena` regression gating. | *\"Check RSI status and verify hash-sealed holdout receipts.\"* | `fractalpus rsi status` / `fractalpus doctor --json` |",
         "| **GitHub Issues & Project v2 Coordination** | Syncs Epics, native Sub-Issues, `level:L0..L3` labels, PR-closing links, and GitHub Project v2 status columns directly from the CLI. | *\"Sync this epic and its sub-issues with the GitHub Project board.\"* | `fractalpus board sync` / `fractalpus project-sync` |",
@@ -1533,7 +1516,6 @@ def _render_architecture_runtime_snapshot(facts: dict[str, Any]) -> str:
     py_mods = facts.get("fractalpus_py_modules_count", 0)
     blood_crate_count = int(facts.get("blood_crate_count", 0))
     organs_count = int(facts.get("registered_organs_count", 0))
-    sniper_max_files = int(facts.get("sniper_max_files", 20))
     l0_y = facts.get("shift_l0_yellow_turns", 150)
     l0_r = facts.get("shift_l0_red_turns", 175)
     sub_y = facts.get("shift_sub_l0_yellow_turns", 150)
@@ -1552,7 +1534,7 @@ def _render_architecture_runtime_snapshot(facts: dict[str, Any]) -> str:
         f"(Pragmatic 3-Substrate: Python orchestrator + native Blood hooks/kernel + Rust `crates/fractalpus-cul/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`; Auto-CUL Visual PR Gate, Playwright Visual QA, offline replay lab) + **Hosted `jev-1.16.0` Auto-Transmission** "
         f"(`https://api.typesafe.ai`, {auto_tx}, deterministic offline parity) vs **`$0` local deterministic tiers** (UIA/DXGI/DOM/SmartScripts) + "
         f"**Shift Budgets** (`{sub_y}/{sub_r}` turns sub-L0, `{l0_y}/{l0_r}` turns L0) + **Unlimited Fractal Topology** (`#unlimited` / `null` default caps across all tiers, "
-        f"`sniper_max_files: {sniper_max_files}`, `{cli_count}` top-level CLI commands, `{role_count}` core PCP roles, `{skill_count}` bundled skills, "
+        f"coupling-based 1-hop sniper fast path, `{cli_count}` top-level CLI commands, `{role_count}` core PCP roles, `{skill_count}` bundled skills, "
         f"`{script_count}` scripts, `{py_mods}` `fractalpus/` Python modules, `{blood_crate_count}` native Blood crates). Deterministically synced via `{REMEDIATION_COMMAND}`."
     )
 
@@ -1608,7 +1590,6 @@ def _render_readme_live_metrics(facts: dict[str, Any]) -> str:
     py_mods = facts.get("fractalpus_py_modules_count", 0)
     blood_crate_count = int(facts.get("blood_crate_count", 0))
     organs_count = int(facts.get("registered_organs_count", 0))
-    sniper_max_files = int(facts.get("sniper_max_files", 20))
     l0_y = facts.get("shift_l0_yellow_turns", 150)
     l0_r = facts.get("shift_l0_red_turns", 175)
     sub_y = facts.get("shift_sub_l0_yellow_turns", 150)
@@ -1634,7 +1615,7 @@ def _render_readme_live_metrics(facts: dict[str, Any]) -> str:
         f"| **Model Defaults (`fractalpus.config.json`)** | L0 `{m_l0}` · L1 `{m_l1}` · L2 `{m_l2}` · L3 `{m_l3}` · Worker `{m_worker}` | `fractalpus.config.json` (`models`) |",
         f"| **Shift Budgets (Turns)** | L0 `{l0_y}/{l0_r}` · L1–L3 `{sub_y}/{sub_r}` | `fractalpus.config.json` (`shift_budgets`) |",
         f"| **Gear & Auto-Transmission** | `{gear_default}` (`auto_transmission: {auto_tx}`) | `fractalpus.config.json` (`gear_state`) |",
-        f"| **Topology & Sniper Fast Path** | `#unlimited` (`null` caps) · `sniper_max_files: {sniper_max_files}` | `fractalpus.config.json` (`topology`) |",
+        "| **Topology & Sniper Fast Path** | `#unlimited` (`null` caps) · coupling-based 1-hop sniper | `fractalpus.config.json` (`topology`) |",
     ]
     core_roles = sorted(
         {str(r).strip() for r in (facts.get("core_roles") or []) if isinstance(r, str) and r.strip()}
@@ -1698,7 +1679,6 @@ def _render_agent_setup_live_summary(facts: dict[str, Any]) -> str:
     skill_count = facts["skill_count"]
     script_count = facts["script_count"]
     organs_count = int(facts.get("registered_organs_count", 0))
-    sniper_max_files = int(facts.get("sniper_max_files", 20))
     models = facts.get("models") or {}
     m_l0 = _model_default(facts, "l0")
     m_l1 = _model_default(facts, "l1")
@@ -1709,7 +1689,7 @@ def _render_agent_setup_live_summary(facts: dict[str, Any]) -> str:
     changelog_ver = facts.get("changelog_version")
     lines = [
         f"> **Live Release Summary (`v{ver}` — Auto-Synced):**",
-        f"> - **Parallelism & Adaptive Topology:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) plus `topology.sniper_max_files: {sniper_max_files}` — zero arbitrary slot caps; bounded only by disjoint file ownership and physical backpressure.",
+        "> - **Parallelism & Adaptive Topology:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) plus coupling-based 1-hop sniper fast path — zero arbitrary slot or file-count caps; bounded only by disjoint file ownership and physical backpressure.",
         f"> - **Model Tier Defaults (`fractalpus.config.json`):** L0 `{m_l0}` · L1 `{m_l1}` · L2 `{m_l2}` · L3 `{m_l3}` · Worker `{m_worker}` (`models.peer_sniper_enabled: {str(bool(models.get('peer_sniper_enabled', False))).lower()}`).",
         "> - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.",
         f"> - **Verified Surface Parity:** `{cli_count}` top-level `fractalpus` CLI commands · `{level_count}` PCP levels × `{role_count}` core PCP roles · `{skill_count}` bundled skills · `{script_count}` scripts · `{organs_count}` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).",
@@ -1734,7 +1714,6 @@ def _render_llms_live_snapshot(facts: dict[str, Any]) -> str:
     script_count = facts["script_count"]
     blood_crate_count = int(facts.get("blood_crate_count", 0))
     organs_count = int(facts.get("registered_organs_count", 0))
-    sniper_max_files = int(facts.get("sniper_max_files", 20))
     m_l0 = _model_default(facts, "l0")
     m_l1 = _model_default(facts, "l1")
     m_l2 = _model_default(facts, "l2")
@@ -1751,7 +1730,7 @@ def _render_llms_live_snapshot(facts: dict[str, Any]) -> str:
         "",
         f"- **Parity & Sync:** `v{ver}` · `{cli_count}` top-level CLI commands · `{level_count}` PCP levels × `{role_count}` core PCP roles · `{skill_count}` bundled skills · `{script_count}` scripts · `{blood_crate_count}` native Blood crates (`fractalpus-native/`) · `{organs_count}` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).",
         f"- **Model Tier Defaults (`fractalpus.config.json`):** L0 `{m_l0}` · L1 `{m_l1}` · L2 `{m_l2}` · L3 `{m_l3}` · Worker `{m_worker}` (`gear_default={facts.get('gear_default', 'cruise')}`).",
-        f"- **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus `topology.sniper_max_files: {sniper_max_files}`.",
+        "- **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus coupling-based 1-hop sniper fast path.",
         "- **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.",
         f"- **Capability Index (`fractalpus.capability_discovery`):** `smartscripts_count={smartscripts_count}`, `enabled_capabilities_count={enabled_caps_count}` (verify live receipts via `fractalpus capabilities --verify-live`).",
     ]
@@ -1769,7 +1748,6 @@ def _render_config_defaults(facts: dict[str, Any]) -> str:
     gears = facts.get("gears") or {}
     topo = facts.get("topology") or {}
     sb = facts.get("shift_budgets") or {}
-    sniper_max_files = int(facts.get("sniper_max_files", 20))
 
     def _fmt_cap(val: Any) -> str:
         return "`null` (`#unlimited`)" if val is None else f"`{val}`"
@@ -1829,7 +1807,6 @@ def _render_config_defaults(facts: dict[str, Any]) -> str:
         f"| `topology.max_subagents_per_l3` | {_fmt_cap(topo.get('max_subagents_per_l3'))} |",
         f"| `topology.l2_enforce_mode` | `{topo.get('l2_enforce_mode', 'strict')}` |",
         f"| `topology.l2_direct_edit_soft_limit` | `{topo.get('l2_direct_edit_soft_limit', 0)}` |",
-        f"| `topology.sniper_max_files` | `{sniper_max_files}` |",
         "",
         "#### Shift Budgets (`shift_budgets`)",
         "",

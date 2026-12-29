@@ -216,12 +216,6 @@ def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         help="Optional parent conversation ID.",
     )
     part_parser.add_argument(
-        "--min-epic-files",
-        type=int,
-        default=15,
-        help="File threshold to classify the wave as an epic wave (default: 15).",
-    )
-    part_parser.add_argument(
         "--include-tests",
         action="store_true",
         help="Include test files when discovering repository files.",
@@ -589,7 +583,6 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
                 target_files=args.target_file or None,
                 epic_issue=epic_issue,
                 parent_cid=args.parent_cid,
-                min_epic_files=args.min_epic_files,
                 include_tests=bool(args.include_tests),
                 max_commits=args.max_commits,
             )

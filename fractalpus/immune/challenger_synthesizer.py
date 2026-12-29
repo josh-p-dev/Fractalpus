@@ -11,7 +11,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-import json
 import os
 from pathlib import Path
 from typing import Any
@@ -31,7 +30,6 @@ from fractalpus.immune.rail_gate import validate_targets_immutable_rails
 from fractalpus.rsi._io import sha256_canonical_json
 from fractalpus.rsi.immutable_rails import ImmutableRailViolation
 
-_DEFAULT_SNIPER_MAX_FILES = 10
 _CALLER_SCOPE = "fractalpus.immune.challenger_synthesizer"
 _ORGAN_ID = "fractalpus.immune.challenger_synthesizer"
 _CONSUMER_ID = "fractalpus.immune.tournament_consumer"
@@ -131,34 +129,16 @@ def _derive_test_path(target_file: str) -> str:
     return f"tests/test_{stem}_regression.py"
 
 
-def _resolve_sniper_max_files(
-    work_dir: Path | None = None,
-    ops_dir: Path | None = None,
-) -> int:
-    candidates: list[Path] = []
-    if ops_dir is not None:
-        candidates.append(Path(ops_dir) / "fractalpus.json")
-    if work_dir is not None:
-        candidates.append(Path(work_dir) / ".ops" / "fractalpus.json")
-        candidates.append(Path(work_dir) / "fractalpus.config.json")
-    else:
-        candidates.append(Path(__file__).resolve().parents[2] / "fractalpus.config.json")
-    for cfg_path in candidates:
-        if not cfg_path.is_file():
-            continue
-        try:
-            data = json.loads(cfg_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if not isinstance(data, Mapping):
-            continue
-        topology = data.get("topology")
-        if not isinstance(topology, Mapping):
-            continue
-        value = topology.get("sniper_max_files")
-        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-            return value
-    return _DEFAULT_SNIPER_MAX_FILES
+def _subsystem_buckets(target_files: Sequence[str]) -> set[str]:
+    buckets: set[str] = set()
+    for raw in target_files:
+        norm = normalize_posix_path(raw)
+        parts = [p for p in norm.split("/") if p]
+        if len(parts) >= 2 and parts[0] in {"fractalpus", "src", "packages", "apps"}:
+            buckets.add(f"{parts[0]}/{parts[1]}")
+        elif parts:
+            buckets.add(parts[0])
+    return buckets
 
 
 def _emit_immune_synth_decision_effect(
@@ -220,14 +200,8 @@ def _build_launch_command(
     target_files: Sequence[str],
     epic_issue: int | None = None,
     parent_cid: str | None = None,
-    sniper_max_files: int | None = None,
 ) -> tuple[str, tuple[str, ...]]:
-    threshold = (
-        sniper_max_files
-        if isinstance(sniper_max_files, int) and not isinstance(sniper_max_files, bool) and sniper_max_files > 0
-        else _resolve_sniper_max_files()
-    )
-    if len(target_files) <= threshold:
+    if len(_subsystem_buckets(target_files)) <= 1:
         mode = "launch-sniper"
         cmd: list[str] = ["fractalpus", "bus", "launch-sniper", "--title", title]
     else:
@@ -552,21 +526,17 @@ def synthesize_challenger_packet(
     box_a_title = f"[Box-A Tactical] Fix {friction.title}"
     box_z_title = f"[Box-Z Structural] Eliminate root-cause family for {friction.title}"
 
-    sniper_max_files = _resolve_sniper_max_files(work_dir=resolved_work, ops_dir=resolved_ops)
-
     box_a_mode, box_a_cmd = _build_launch_command(
         title=box_a_title,
         target_files=box_a_targets,
         epic_issue=epic_issue,
         parent_cid=parent_cid,
-        sniper_max_files=sniper_max_files,
     )
     box_z_mode, box_z_cmd = _build_launch_command(
         title=box_z_title,
         target_files=box_z_targets,
         epic_issue=epic_issue,
         parent_cid=parent_cid,
-        sniper_max_files=sniper_max_files,
     )
 
     repro_base = {
@@ -603,7 +573,7 @@ def synthesize_challenger_packet(
         ),
         target_files=box_z_targets,
         repro_fixture_spec={**repro_base, "fixture_kind": "family_invariant_gate"},
-        blast_radius="high" if len(box_z_targets) > sniper_max_files else "medium",
+        blast_radius="high" if len(_subsystem_buckets(box_z_targets)) > 1 else "medium",
         leverage_score=box_z_leverage,
         launch_mode=box_z_mode,
         launch_command=box_z_cmd,
@@ -651,7 +621,6 @@ def synthesize_challenger_packet(
         detail={
             "scoring_mode": scoring_mode,
             "recommended_strategy": recommended,
-            "sniper_max_files": sniper_max_files,
         },
     )
 

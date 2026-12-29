@@ -236,14 +236,6 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
         target="hooks/dogfood_telemetry_hook.py",
     ),
     ProbeSpec(
-        id="hook.wire_lexicon",
-        expected_level="LIVE_VERIFIED",
-        budget_ms=100,
-        failure_code="HOOK_WIRE_LEXICON_FAILED",
-        remediation="Check hooks/wire_lexicon_guard.py under FRACTALPUS_WIRE_ENFORCE=audit.",
-        target="hooks/wire_lexicon_guard.py",
-    ),
-    ProbeSpec(
         id="hook.spool_filter",
         expected_level="LIVE_VERIFIED",
         budget_ms=130,
@@ -333,7 +325,6 @@ WINDOWS_BUDGET_MS: dict[str, int] = {
     "hook.post_tool_use": 1000,
     "hook.symbol_guard": 760,
     "hook.dogfood_telemetry": 1450,
-    "hook.wire_lexicon": 1320,
     "hook.spool_filter": 1750,
     "organ.runtime_activation": 900,
     "octopus.mesh_wiring": 500,
@@ -1486,16 +1477,6 @@ _PROBE_RUNNERS: dict[str, Callable[[Path, Path, dict[str, str], float], tuple[st
             },
             "cwd": str(d),
         },
-    ),
-    "hook.wire_lexicon": _make_hook_fn(
-        "wire_lexicon_guard.py",
-        lambda d: {
-            "hook_event_name": "PreToolUse",
-            "tool_name": "send_message",
-            "tool_input": {"text": "probe audit check"},
-            "cwd": str(d),
-        },
-        extra_env={"FRACTALPUS_WIRE_ENFORCE": "audit"},
     ),
     "hook.spool_filter": _make_hook_fn(
         "tool_output_spooled_filter.py",

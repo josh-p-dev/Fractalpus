@@ -95,7 +95,7 @@ def run_doctor(
                     symptom=f"Unknown check ID: {check!r}",
                     root_cause="Check ID is not registered in CHECK_IDS.",
                     evidence={"valid_checks": list(check_ids)},
-                    remediation="Run `fractalpus doctor --json` to list all valid check IDs.",
+                    remediation="Valid check IDs: " + ", ".join(check_ids),
                 )
             ],
         }

@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import ast
 import copy
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import sys
 import tempfile
+import time
 from typing import Any
 
-from ._common import _make_check, _read_json
+from ._common import _load_disk_cache, _make_check, _read_json, _save_disk_cache
 
 _HOOK_SCRIPT_RE = re.compile(r"hooks[\\/]+([A-Za-z0-9_.-]+\.py)")
 _STRIPPED_PATH_CANARY_TIMEOUT_FLOOR = 20.0
@@ -187,6 +191,44 @@ def _collect_hook_commands(hooks_json: dict[str, Any]) -> list[tuple[str, bool, 
     return out
 
 
+def _hook_digest(root: Path, manifest: dict[str, Any], *, installed: bool) -> str | None:
+    """Hash the input tree, including delegated scripts and the checker itself.
+
+    Installers may re-stamp identical files. Hashing also catches same-size
+    edits with restored timestamps. A read failure always forces a live run.
+    """
+    digest = hashlib.sha256(json.dumps(manifest).encode())
+    digest.update(sys.version.encode())
+    try:
+        files = [Path(__file__)]
+        if installed:
+            from fractalpus import hook_isolation_canary
+
+            files.append(Path(hook_isolation_canary.__file__))
+            digest.update(hook_isolation_canary.stripped_path_env()["PATH"].encode())
+            commands = {cmd for _, enabled, cmd in _collect_hook_commands(manifest) if enabled}
+            for command in sorted(commands):
+                match = re.match(r"""^\s*(?:"([^"]+)"|'([^']+)'|(\S+))""", command)
+                if match is None:
+                    return None
+                executable = Path(next(part for part in match.groups() if part))
+                if not executable.is_absolute():
+                    return None
+                st = executable.stat()
+                digest.update(str((st.st_mtime_ns, st.st_size, st.st_mode)).encode())
+        else:
+            rewriter = root / "fractalpus" / "native_cutover" / "hooks_rewriter.py"
+            if rewriter.is_file():
+                files.append(rewriter)
+        files.extend(sorted((root / "hooks").rglob("*.py")))
+        for source in files:
+            digest.update(str(source).encode())
+            digest.update(hashlib.sha256(source.read_bytes()).digest())
+    except (OSError, ValueError):
+        return None
+    return digest.hexdigest()
+
+
 def _check_hooks_registration(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
     cid = "hooks.registration"
     hooks_dir = repo_root / "hooks"
@@ -227,11 +269,20 @@ def _check_hooks_registration(repo_root: Path, ctx: dict[str, Any]) -> dict[str,
         if hooks_dir.is_dir()
         else []
     )
-    reachable = (
-        _resolve_reachable_hook_scripts(repo_root, hooks_dir, registered, on_disk)
-        if hooks_dir.is_dir()
-        else set(registered)
+    signature = (
+        _hook_digest(repo_root, data, installed=False)
+        if ctx.get("fast_default_run") and hooks_dir.is_dir() else None
     )
+    cache_key = str(repo_root)
+    cache = _load_disk_cache("hooks_registration_v1") if signature else {}
+    cached = bool(signature and cache.get(cache_key) == signature)
+    if cached:
+        # Only a fully reachable tree is saved, so a match needs no AST walk.
+        reachable = set(on_disk)
+    elif hooks_dir.is_dir():
+        reachable = _resolve_reachable_hook_scripts(repo_root, hooks_dir, registered, on_disk)
+    else:
+        reachable = set(registered)
     missing = [name for name in on_disk if name not in reachable]
     if missing or disabled:
         return _make_check(
@@ -249,6 +300,10 @@ def _check_hooks_registration(repo_root: Path, ctx: dict[str, Any]) -> dict[str,
             remediation="Register and enable all hooks/*.py entries in hooks.json.",
         )
 
+    if signature and not cached:
+        cache[cache_key] = signature
+        _save_disk_cache("hooks_registration_v1", cache)
+
     return _make_check(
         cid,
         severity="ERROR",
@@ -259,6 +314,7 @@ def _check_hooks_registration(repo_root: Path, ctx: dict[str, Any]) -> dict[str,
         ),
         evidence={
             "count": len(on_disk),
+            "cached": cached,
             "registered": sorted(registered),
             "reachable": sorted(reachable),
         },
@@ -372,6 +428,39 @@ def _check_hooks_stripped_path_canary(repo_root: Path, ctx: dict[str, Any]) -> d
         float(raw_floor) if isinstance(raw_floor, (int, float)) and not isinstance(raw_floor, bool) else 0.0,
     )
     manifest_data, manifest_err = _read_json(hooks_file)
+    canary_cache_key = os.path.normcase(os.path.abspath(str(hooks_file)))
+    canary_sig = None
+    if manifest_err is None and isinstance(manifest_data, dict):
+        canary_sig = _hook_digest(installed_plugin, manifest_data, installed=True)
+    cache = _load_disk_cache("hooks_canary_v2") if canary_sig else {}
+    receipt = cache.get(canary_cache_key)
+    if (
+        ctx.get("fast_default_run") and canary_sig and isinstance(receipt, dict)
+        and receipt.get("sig") == canary_sig and receipt.get("timeout") == timeout_floor
+        and isinstance(receipt.get("time"), (int, float))
+        and 0 <= time.time() - receipt["time"] < 900
+        and isinstance(receipt.get("checked_count"), int)
+        and receipt["checked_count"] > 0
+        and receipt.get("passed_count") == receipt["checked_count"]
+    ):
+        count = receipt["checked_count"]
+        return _make_check(
+            cid,
+            severity="ERROR",
+            status="ok",
+            symptom=(
+                f"All {count}/{count} unique installed hook command(s) "
+                "succeeded under stripped OS/GUI PATH (cached receipt; unchanged hooks)."
+            ),
+            evidence={
+                "passed_count": count,
+                "checked_count": count,
+                "failed_count": 0,
+                "stripped_path": receipt.get("stripped_path"),
+                "cached": True,
+                "checked_at": receipt["time"],
+            },
+        )
     if manifest_err is None and isinstance(manifest_data, dict):
         bumped, changed = _apply_timeout_floor(manifest_data, timeout_floor)
         if changed:
@@ -406,7 +495,11 @@ def _check_hooks_stripped_path_canary(repo_root: Path, ctx: dict[str, Any]) -> d
         if raw_results
         else max(0, checked_count - failed_count)
     )
-    if not result.get("ok"):
+    if not result.get("ok") or not checked_count or passed_count != checked_count or failed_count:
+        # A failing explicit probe supersedes any warm success.
+        if canary_cache_key in cache:
+            cache.pop(canary_cache_key)
+            _save_disk_cache("hooks_canary_v2", cache)
         failed = [r for r in raw_results if isinstance(r, dict) and not r.get("ok")]
         first_err = (
             failed[0].get("error")
@@ -438,6 +531,16 @@ def _check_hooks_stripped_path_canary(repo_root: Path, ctx: dict[str, Any]) -> d
                 "the quoted absolute sys.executable path."
             ),
         )
+    if canary_sig:
+        cache[canary_cache_key] = {
+            "sig": canary_sig,
+            "timeout": timeout_floor,
+            "time": time.time(),
+            "passed_count": passed_count,
+            "checked_count": checked_count,
+            "stripped_path": result.get("stripped_path"),
+        }
+        _save_disk_cache("hooks_canary_v2", cache)
     return _make_check(
         cid,
         severity="ERROR",

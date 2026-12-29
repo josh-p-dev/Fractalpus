@@ -438,50 +438,24 @@ def test_challenger_synthesizer_config_scoping_and_telemetry(
     twelve_files = tuple(f"pkg/mod_{i}.py" for i in range(12))
     friction_12 = _make_sample_friction("fric-12", file_scope=twelve_files)
 
-    # Case A: Isolated work_dir with NO config falls back to default 10 -> launch-one
-    no_cfg_dir = tmp_path / "no_cfg"
-    (no_cfg_dir / ".ops").mkdir(parents=True)
-    pkt_default = synthesize_challenger_packet(
-        friction_12,
-        work_dir=no_cfg_dir,
-        ops_dir=no_cfg_dir / ".ops",
-    )
-    assert pkt_default.box_a.launch_mode == "launch-one"
-    assert pkt_default.box_z.launch_mode == "launch-one"
+    # Generated tests couple a package edit to another subsystem.
+    pkt = synthesize_challenger_packet(friction_12, work_dir=tmp_path, ops_dir=ops_ledger_dir)
+    assert pkt.box_a.launch_mode == "launch-one"
+    assert pkt.box_z.launch_mode == "launch-one"
+    assert pkt.box_z.blast_radius == "high"
 
-    # Case B: work_dir/fractalpus.config.json sets sniper_max_files = 20 -> launch-sniper
-    cfg_20_dir = tmp_path / "cfg_20"
-    (cfg_20_dir / ".ops").mkdir(parents=True)
-    (cfg_20_dir / "fractalpus.config.json").write_text(
-        json.dumps({"topology": {"sniper_max_files": 20}}),
+    # Even a very restrictive legacy overlay cannot split a tests-only scope.
+    (ops_ledger_dir / "fractalpus.json").write_text(
+        json.dumps({"topology": {"sniper_max_files": 1}}),
         encoding="utf-8",
     )
-    pkt_cfg_20 = synthesize_challenger_packet(
-        friction_12,
-        work_dir=cfg_20_dir,
-        ops_dir=cfg_20_dir / ".ops",
+    tests_only = _make_sample_friction(
+        "fric-tests", file_scope=tuple(f"tests/test_mod_{i}.py" for i in range(24))
     )
-    assert pkt_cfg_20.box_a.launch_mode == "launch-sniper"
-    assert pkt_cfg_20.box_z.launch_mode == "launch-sniper"
-
-    # Case C: work_dir/.ops/fractalpus.json overrides fractalpus.config.json
-    override_dir = tmp_path / "cfg_override"
-    (override_dir / ".ops").mkdir(parents=True)
-    (override_dir / "fractalpus.config.json").write_text(
-        json.dumps({"topology": {"sniper_max_files": 20}}),
-        encoding="utf-8",
-    )
-    (override_dir / ".ops" / "fractalpus.json").write_text(
-        json.dumps({"topology": {"sniper_max_files": 5}}),
-        encoding="utf-8",
-    )
-    pkt_override = synthesize_challenger_packet(
-        friction_12,
-        work_dir=override_dir,
-        ops_dir=override_dir / ".ops",
-    )
-    assert pkt_override.box_a.launch_mode == "launch-one"
-    assert pkt_override.box_z.launch_mode == "launch-one"
+    isolated = synthesize_challenger_packet(tests_only, work_dir=tmp_path, ops_dir=ops_ledger_dir)
+    assert isolated.box_a.launch_mode == "launch-sniper"
+    assert isolated.box_z.launch_mode == "launch-sniper"
+    assert isolated.box_z.blast_radius == "medium"
 
     records = _read_jsonl(resolve_ledger_path())
     _assert_paired_emitter_events(

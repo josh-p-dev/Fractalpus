@@ -34,8 +34,8 @@ def test_contract_loads_cleanly_under_isolated_stdlib() -> None:
         "spec.loader.exec_module(mod); "
         "bad = [k for k in sys.modules if k == 'fractalpus' or k.startswith('fractalpus.')]; "
         "assert not bad, f'Unexpected fractalpus imports: {bad}'; "
-        "assert mod.FAST_PATH_MAX_CUMULATIVE_FILES == 20; "
-        "assert callable(mod.resolve_fast_path_max_files)"
+        "assert not mod.requires_plan_contract(['scripts/helper.py']); "
+        "assert mod.requires_plan_contract(['hooks/guard.py'])"
     )
     proc = subprocess.run(
         [sys.executable, "-I", "-S", "-B", "-c", code],
@@ -53,35 +53,18 @@ def test_requires_plan_contract_allows_routine_10_file_single_module_fast_path()
     assert contract.requires_plan_contract(files, repo_root=REPO_ROOT) is False
 
 
-def test_resolve_fast_path_max_files_and_overlay(tmp_path: Path) -> None:
-    """requires_plan_contract dynamically respects topology.sniper_max_files and .ops overlay."""
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_legacy_config_and_overlay_cannot_change_plan_gate(tmp_path: Path, encoding: str) -> None:
     (tmp_path / "fractalpus" / "intel").mkdir(parents=True)
-    (tmp_path / "fractalpus.config.json").write_text(
-        json.dumps({"topology": {"sniper_max_files": 3}}),
-        encoding="utf-8",
-    )
-
-    assert contract.resolve_fast_path_max_files(tmp_path) == 3
-
-    three_files = [f"fractalpus/intel/f{i}.py" for i in range(3)]
-    four_files = [f"fractalpus/intel/f{i}.py" for i in range(4)]
-
-    assert contract.requires_plan_contract(three_files, repo_root=tmp_path) is False
-    assert contract.requires_plan_contract(four_files, repo_root=tmp_path) is True
-
-    # .ops/fractalpus.json overlay overrides base fractalpus.config.json
-    ops_dir = tmp_path / ".ops"
-    ops_dir.mkdir(parents=True)
-    (ops_dir / "fractalpus.json").write_text(
-        json.dumps({"topology": {"sniper_max_files": 5}}),
-        encoding="utf-8",
-    )
-
-    assert contract.resolve_fast_path_max_files(tmp_path) == 5
-    five_files = [f"fractalpus/intel/f{i}.py" for i in range(5)]
-    six_files = [f"fractalpus/intel/f{i}.py" for i in range(6)]
-    assert contract.requires_plan_contract(five_files, repo_root=tmp_path) is False
-    assert contract.requires_plan_contract(six_files, repo_root=tmp_path) is True
+    (tmp_path / ".ops").mkdir()
+    files = [f"fractalpus/intel/f{i}.py" for i in range(30)]
+    for rel, limit in [("fractalpus.config.json", 3), (".ops/fractalpus.json", 100)]:
+        (tmp_path / rel).write_text(
+            json.dumps({"topology": {"sniper_max_files": limit}}),
+            encoding=encoding,
+        )
+        assert contract.requires_plan_contract(files, repo_root=tmp_path) is False
+        assert contract.requires_plan_contract([files[0], "scripts/a.py"], repo_root=tmp_path) is True
 
 
 @pytest.mark.parametrize(
@@ -117,23 +100,6 @@ def test_requires_plan_contract_forces_contract_on_new_organ(tmp_path: Path) -> 
 def test_requires_plan_contract_covers_all_github_workflows() -> None:
     """All CI workflows under .github/workflows/ (not just ci.yml) require a PlanContractV1."""
     assert contract.requires_plan_contract([".github/workflows/blood-ci.yml"], repo_root=REPO_ROOT) is True
-
-
-def test_resolve_fast_path_max_files_reads_utf8_bom_configs(tmp_path: Path) -> None:
-    """resolve_fast_path_max_files reads UTF-8 BOM fractalpus.config.json and .ops/fractalpus.json overlay."""
-    (tmp_path / "fractalpus.config.json").write_text(
-        json.dumps({"topology": {"sniper_max_files": 4}}),
-        encoding="utf-8-sig",
-    )
-    assert contract.resolve_fast_path_max_files(tmp_path) == 4
-
-    ops_dir = tmp_path / ".ops"
-    ops_dir.mkdir(parents=True)
-    (ops_dir / "fractalpus.json").write_text(
-        json.dumps({"topology": {"sniper_max_files": 7}}),
-        encoding="utf-8-sig",
-    )
-    assert contract.resolve_fast_path_max_files(tmp_path) == 7
 
 
 # ---------------------------------------------------------------------------
@@ -288,7 +254,7 @@ def test_fractalpus_config_json_invariants_and_parity() -> None:
 
     assert isinstance(cfg, dict)
     assert cfg["planning"].get("speculative_fork_k") is None
-    assert cfg["topology"]["sniper_max_files"] == 20
+    assert "sniper_max_files" not in cfg["topology"]
     assert cfg["cul"]["max_lease_ttl_sec"] == 3600
 
     parity = config_loader.check_config_defaults_parity(cfg)

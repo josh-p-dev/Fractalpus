@@ -124,7 +124,6 @@ class ConfigError(ValueError):
     """Raised when a Fractalpus configuration file or value is invalid."""
 
 DEFAULT_OPERATIONAL_CAPS: dict[str, int] = {
-    "max_sniper_files": 3,
     "stall_seconds": 300,
     "reservation_ttl_seconds": 120,
     "unbranched_cmd_steps_limit": 8,
@@ -260,7 +259,6 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "l2_enforce_mode": "strict",
     },
     "adaptive_topology": {
-        "sniper_max_files": 20,
         "direct_l1_cos_ops": True,
     },
     "antigravity_project_id": "",
@@ -351,7 +349,6 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
     },
     "peer_reviewers": {
         "max_passes_per_pr": 1,
-        "skip_trivial_under_files": 4,
         "auto_leverage_when_enabled": True,
         "codex": {
             "enabled": False,
@@ -2081,9 +2078,10 @@ def resolve_peer_reviewers_config(
     base = copy.deepcopy(_FALLBACK_DEFAULTS["peer_reviewers"])
     ov = loaded.get("peer_reviewers")
     if isinstance(ov, dict):
-        for key in ("max_passes_per_pr", "skip_trivial_under_files"):
-            if key in ov:
-                base[key] = _coerce_int_min(ov[key], base[key], 0)
+        if "max_passes_per_pr" in ov:
+            base["max_passes_per_pr"] = _coerce_int_min(
+                ov["max_passes_per_pr"], base["max_passes_per_pr"], 0
+            )
         if "auto_leverage_when_enabled" in ov:
             base["auto_leverage_when_enabled"] = _coerce_bool(
                 ov["auto_leverage_when_enabled"], base["auto_leverage_when_enabled"]
@@ -2750,7 +2748,6 @@ CANONICAL_DEFAULT_INVARIANTS: dict[str, Any] = {
     "shift_budgets.yellow_transcript_mb": 1.5,
     "shift_budgets.yellow_turns": 150,
     "topology.l2_enforce_mode": "strict",
-    "topology.sniper_max_files": 20,
 }
 
 

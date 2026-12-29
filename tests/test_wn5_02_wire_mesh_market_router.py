@@ -157,7 +157,6 @@ def main(argv: list[str]) -> int:
     allow_s2 = False
     shared = False
     risk_high = False
-    sniper_max = 0
 
     i = 2
     while i < len(argv):
@@ -186,9 +185,6 @@ def main(argv: list[str]) -> int:
         elif a == "--risk-high":
             risk_high = True
             i += 1
-        elif a == "--sniper-max-files" and i + 1 < len(argv):
-            sniper_max = int(argv[i + 1])
-            i += 2
         else:
             sys.stderr.write(f"route: unknown arg {{a}}\n")
             return 2
@@ -474,7 +470,6 @@ def test_empty_and_whitespace_model_rejected(tier: str) -> None:
         ({"files": 20, "subsystems": 1}, "SingleAgent", True, "isolated_single_subsystem_sniper"),
         ({"files": 25, "subsystems": 1}, "SingleAgent", True, "isolated_single_subsystem_sniper"),
         ({"files": 200, "subsystems": 1}, "SingleAgent", True, "isolated_single_subsystem_sniper"),
-        ({"files": 25, "subsystems": 1, "sniper_max_files": 5}, "SingleAgent", True, "isolated_single_subsystem_sniper"),
         ({"files": 1, "subsystems": 2}, "Heterogeneous4Tier", False, "multi_subsystem_requires_4tier"),
         ({"files": 1, "subsystems": 1, "shared_contracts": True}, "Heterogeneous4Tier", False, "shared_contracts_requires_4tier"),
         ({"files": 1, "subsystems": 1, "risk_high": True}, "Heterogeneous4Tier", False, "high_risk_requires_4tier"),
@@ -561,8 +556,6 @@ def test_modality_budgets_and_escalation_ladder() -> None:
         {"tier": "L2", "gear": "cruise", "files": True, "subsystems": 1},
         {"tier": "L2", "gear": "cruise", "files": 1, "subsystems": -2},
         {"tier": "L2", "gear": "cruise", "files": 1, "subsystems": False},
-        {"tier": "L2", "gear": "cruise", "files": 1, "subsystems": 1, "sniper_max_files": -5},
-        {"tier": "L2", "gear": "cruise", "files": 1, "subsystems": 1, "sniper_max_files": True},
     ],
 )
 def test_route_task_rejects_invalid_inputs(kwargs: dict[str, Any]) -> None:
@@ -1304,7 +1297,6 @@ def test_cli_subprocess_huge_max_usd_returns_clean_invalid_request(tmp_path: Pat
     [
         ("--files", str(_U64_OVERFLOW)),
         ("--subsystems", str(_U64_OVERFLOW)),
-        ("--sniper-max-files", str(_U64_OVERFLOW)),
     ],
 )
 def test_cli_subprocess_u64_overflow_counts_rejected(
@@ -1316,7 +1308,6 @@ def test_cli_subprocess_u64_overflow_counts_rejected(
     base_args = {
         "--files": "1",
         "--subsystems": "1",
-        "--sniper-max-files": "0",
     }
     base_args[flag] = value
     proc = _run_cli_subprocess([
@@ -1325,7 +1316,6 @@ def test_cli_subprocess_u64_overflow_counts_rejected(
         "--gear", "cruise",
         "--files", base_args["--files"],
         "--subsystems", base_args["--subsystems"],
-        "--sniper-max-files", base_args["--sniper-max-files"],
         "--ops-dir", str(ops_dir),
         "--json",
     ])
@@ -1340,7 +1330,6 @@ def test_cli_subprocess_u64_overflow_counts_rejected(
     [
         {"files": _U64_OVERFLOW, "subsystems": 1},
         {"files": 1, "subsystems": _U64_OVERFLOW},
-        {"files": 1, "subsystems": 1, "sniper_max_files": _U64_OVERFLOW},
     ],
 )
 def test_route_task_python_rejects_u64_overflow(kwargs: dict[str, Any]) -> None:

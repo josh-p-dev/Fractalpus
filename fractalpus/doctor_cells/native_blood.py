@@ -16,10 +16,12 @@ from typing import Any
 
 from ._common import (
     SCHEMA_VERSION,
+    _load_disk_cache,
     _make_check,
     _read_json,
     _resolve_attr,
     _resolve_ops_dir,
+    _save_disk_cache,
     _sha256_file,
     windows_silent_subprocess_kwargs,
 )
@@ -99,17 +101,18 @@ def _probe_python_fractalpus_versions() -> list[dict[str, Any]]:
     import threading
     import time
 
+    use_disk_cache = not bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    now_s = time.time()
+    py_cache = _load_disk_cache("python_versions_v1") if use_disk_cache else {}
+    py_cache_dirty = False
+
     candidates: list[str] = [sys.executable]
+    # Discover interpreters live. Never launch an executable named by a disk cache.
     cmd = ["where.exe", "python"] if os.name == "nt" else ["which", "-a", "python3", "python"]
     try:
         proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-            shell=False,
-            check=False,
-            **windows_silent_subprocess_kwargs(),
+            cmd, capture_output=True, text=True, timeout=2.0,
+            shell=False, check=False, **windows_silent_subprocess_kwargs(),
         )
         if proc.returncode == 0 and proc.stdout:
             candidates.extend(line.strip() for line in proc.stdout.splitlines() if line.strip())
@@ -181,9 +184,28 @@ def _probe_python_fractalpus_versions() -> list[dict[str, Any]]:
             except Exception as exc:  # noqa: BLE001
                 entry["error"] = f"{type(exc).__name__}"
         else:
-            t = threading.Thread(target=_probe_secondary, args=(idx, abs_path), daemon=True)
-            t.start()
-            secondary_threads.append((idx, t))
+            cached_sec = py_cache.get(canon) if use_disk_cache else None
+            exe_sig: list[int] | None = None
+            if use_disk_cache:
+                try:
+                    st = Path(abs_path).stat()
+                    exe_sig = [st.st_mtime_ns, st.st_size]
+                except OSError:
+                    exe_sig = None
+            if (
+                isinstance(cached_sec, dict)
+                and exe_sig is not None
+                and cached_sec.get("sig") == exe_sig
+                and isinstance(cached_sec.get("ts"), (int, float))
+                and (now_s - float(cached_sec["ts"])) < 60.0
+                and cached_sec.get("ok") is True
+            ):
+                entry["version"] = cached_sec.get("version")
+                entry["ok"] = True
+            else:
+                t = threading.Thread(target=_probe_secondary, args=(idx, abs_path), daemon=True)
+                t.start()
+                secondary_threads.append((idx, t))
 
     if secondary_threads:
         deadline = time.monotonic() + 1.8
@@ -193,8 +215,25 @@ def _probe_python_fractalpus_versions() -> list[dict[str, Any]]:
             outcome = secondary_results.get(idx)
             if outcome is not None:
                 entries[idx].update(outcome)
+                if use_disk_cache and outcome.get("ok") is True:
+                    interp_abs = entries[idx]["interpreter"]
+                    try:
+                        canon_k = os.path.normcase(os.path.abspath(interp_abs))
+                        st = Path(interp_abs).stat()
+                        py_cache[canon_k] = {
+                            "ok": True,
+                            "version": outcome.get("version"),
+                            "sig": [st.st_mtime_ns, st.st_size],
+                            "ts": now_s,
+                        }
+                        py_cache_dirty = True
+                    except OSError:
+                        pass
             else:
                 entries[idx]["error"] = "TimeoutExpired"
+
+    if use_disk_cache and py_cache_dirty:
+        _save_disk_cache("python_versions_v1", py_cache)
 
     return entries
 
@@ -288,9 +327,12 @@ def audit_split_brain_parity(
         try:
             from fractalpus.mcp_server import tools as _mcp_tools  # type: ignore[import-not-found]
 
-            tool_list = _mcp_tools.list_tools() if hasattr(_mcp_tools, "list_tools") else None
-            if isinstance(tool_list, list):
-                mcp_info["local_registry_tool_count"] = len(tool_list)
+            # Count the same stage-filtered tools without importing every organ
+            # just to populate the description of the fractalpus_do schema.
+            _mcp_tools._ensure_default_tools_registered()
+            tools = [{"name": name} for name in _mcp_tools._TOOL_REGISTRY]
+            stage = _mcp_tools.get_active_do_stage(root)
+            mcp_info["local_registry_tool_count"] = len(_mcp_tools.filter_tools_for_stage(tools, stage))
         except Exception:
             pass
 

@@ -450,10 +450,122 @@ def test_release_workflow_wires_clean_room_gate_between_build_and_publish() -> N
     """release.yml invokes clean_room_acceptance.py --strict-release-gate after build and before publish."""
     import ast
     import re
+    import textwrap
 
-    import yaml
+    def _unquote(value: str) -> str:
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            return value[1:-1]
+        return value
 
-    def _parse_embedded_python(step: dict[str, object]) -> ast.Module:
+    def _parse_job_steps(workflow_text: str, job_name: str) -> list[dict[str, str]]:
+        lines = workflow_text.splitlines()
+        in_jobs = False
+        jobs_indent = -1
+        in_target_job = False
+        job_indent = -1
+        in_steps = False
+        steps_indent = -1
+        item_indent = -1
+        key_indent = -1
+        steps: list[dict[str, str]] = []
+        current: dict[str, str] | None = None
+        i = 0
+
+        while i < len(lines):
+            raw = lines[i]
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                i += 1
+                continue
+            indent = len(raw) - len(raw.lstrip(" "))
+
+            if not in_jobs:
+                if stripped == "jobs:":
+                    in_jobs = True
+                    jobs_indent = indent
+                i += 1
+                continue
+
+            if indent <= jobs_indent:
+                break
+
+            if not in_target_job:
+                if stripped == f"{job_name}:":
+                    in_target_job = True
+                    job_indent = indent
+                i += 1
+                continue
+
+            if indent <= job_indent:
+                break
+
+            if not in_steps:
+                if stripped == "steps:":
+                    in_steps = True
+                    steps_indent = indent
+                i += 1
+                continue
+
+            if indent <= steps_indent:
+                break
+
+            if stripped.startswith("- ") and (item_indent == -1 or indent == item_indent):
+                if current is not None:
+                    steps.append(current)
+                current = {}
+                item_indent = indent
+                item_content = stripped[2:].strip()
+                key_indent = indent + 2
+                if ":" in item_content:
+                    k, v = item_content.split(":", 1)
+                    k = k.strip()
+                    v = v.strip()
+                    if v in ("|", "|-", "|+", ">", ">-", ">+"):
+                        block_lines: list[str] = []
+                        i += 1
+                        while i < len(lines):
+                            braw = lines[i]
+                            bstripped = braw.strip()
+                            bindent = len(braw) - len(braw.lstrip(" "))
+                            if bstripped and bindent <= item_indent:
+                                break
+                            block_lines.append(braw)
+                            i += 1
+                        if k in ("name", "run"):
+                            current[k] = textwrap.dedent("\n".join(block_lines))
+                        continue
+                    if k in ("name", "run"):
+                        current[k] = _unquote(v)
+                i += 1
+                continue
+
+            if current is not None and indent == key_indent and ":" in stripped:
+                k, v = stripped.split(":", 1)
+                k = k.strip()
+                v = v.strip()
+                if v in ("|", "|-", "|+", ">", ">-", ">+"):
+                    block_lines = []
+                    i += 1
+                    while i < len(lines):
+                        braw = lines[i]
+                        bstripped = braw.strip()
+                        bindent = len(braw) - len(braw.lstrip(" "))
+                        if bstripped and bindent <= indent:
+                            break
+                        block_lines.append(braw)
+                        i += 1
+                    if k in ("name", "run"):
+                        current[k] = textwrap.dedent("\n".join(block_lines))
+                    continue
+                if k in ("name", "run"):
+                    current[k] = _unquote(v)
+            i += 1
+
+        if current is not None:
+            steps.append(current)
+        return steps
+
+    def _parse_embedded_python(step: dict[str, str]) -> ast.Module:
         script = str(step.get("run", ""))
         match = re.search(r"<<'PY'\n(.*?)\nPY\s*$", script, re.DOTALL)
         assert match is not None, f"Expected embedded Python heredoc in step {step.get('name')!r}"
@@ -462,8 +574,7 @@ def test_release_workflow_wires_clean_room_gate_between_build_and_publish() -> N
     workflow_path = (
         Path(__file__).resolve().parent.parent / ".github" / "workflows" / "release.yml"
     )
-    data = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
-    steps = data["jobs"]["release"]["steps"]
+    steps = _parse_job_steps(workflow_path.read_text(encoding="utf-8"), "release")
 
     names = [str(s.get("name", "")) for s in steps]
     build_idx = names.index("Build sdist and wheel")

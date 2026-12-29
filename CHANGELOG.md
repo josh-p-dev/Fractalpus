@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.4.5] - 2026-12-28
+
+Continuous micro-release **Fractalpus v5.4.5 — "16/16 Frontier Waves 1-3, Wave-4A Frontier (1-4), Wave-3/3B Core Complete, Wave-5 V1 3/3 & S0 Release Sanitizer"**.
+
+### Added, Changed & Fixed (Since v5.4.4)
+- **16/16 Frontier Waves 1-3 Complete (#4195, #4198):** `fractalpus frontier-reopen-wisdom` (R1: 840x speedup on `reopen-ideas scan` 17m -> 1.2s + Graveyard Wisdom Pipeline) and `fractalpus frontier-acd` (F9: ACD & Leakage-Free Alice/Bob Skill Forge).
+- **Frontier Wave-4A Organs 1-4 (#4205, #4212, #4215, #4223):** `fractalpus frontier-cognition` (Rev66 Cognition Mesh), `fractalpus frontier-faculty` (Autonomous Faculty Formation), `fractalpus frontier-consequential` (SS-31 Intervention-Aware Learning), and `fractalpus frontier-jevception` (Autonomic Jev 1.16 Pack Optimizer).
+- **Wave-3 & Wave-3B Core 100% Complete (#4158, #4196, #4206, #4218):** Track N `#4054` (`fractalpus studio` + `fractalpus replay` E-Graph/Merkle/CaMeL IFC), Wave-3B `#4084` FINAL 3/3 (Consent-First Day-0 & Standing Consent Airgap), Track Q 0.171ms stripped-PATH Blood locator polish, and Wave-4 `#4081/#4200` Native Parity Oracle.
+- **Wave-5 V1 3/3 Complete & V3 Velocity (#4214, #4216, #4221, #4222):** Downstream `blind-council --include-astra` fix, Proprioception live telemetry cure, 5-seam autonomic organ activation, and 20.25x faster `bus retire` (22.36s -> 1.10s).
+- **Permanent S0 Release-Notes & Changelog Sanitizer (#4202):** Fail-closed guard against bare handle mentions and ASCII control characters across `CHANGELOG.md` and release workflows.
+
 ## [5.4.4] - 2026-12-28
 
 Continuous micro-release **Fractalpus v5.4.4 — "All 5 Frontier Pillars F1-F5, Wave-2/3 Frontier F7/F8/F10/R3 & Track O 2/2 Complete"**.

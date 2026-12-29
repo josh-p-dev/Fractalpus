@@ -92,14 +92,15 @@ mod tests {
             assert!(!desc.isolation_stack.is_empty());
             assert!(!desc.required_permissions.is_empty());
 
-            if desc.os == OsKind::Windows {
-                assert_eq!(
-                    desc.implemented,
-                    cfg!(all(windows, feature = "windows_live"))
-                );
-            }
+            assert!(
+                desc.implemented,
+                "{} must report implemented == true",
+                desc.os.as_str()
+            );
 
-            if !desc.implemented {
+            if !desc.probe.is_native_host
+                || (desc.os == OsKind::Windows && !cfg!(feature = "windows_live"))
+            {
                 assert!(!desc.probe.ok);
                 assert!(!desc.probe.window_enumeration.available);
                 assert!(!desc.probe.accessibility_tree.available);

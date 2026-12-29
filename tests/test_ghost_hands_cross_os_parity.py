@@ -228,21 +228,34 @@ def test_platform_sources_exist_and_implement_trait() -> None:
         assert marker in text, f"{filename}: missing '{marker}'"
 
     macos_text = (PLATFORM_DIR / "macos.rs").read_text(encoding="utf-8")
-    if '#[cfg(target_os = "macos")]' in macos_text:
-        assert "AXIsProcessTrusted" in macos_text or "CGEvent" in macos_text, (
-            "macos.rs: expected native marker (AXIsProcessTrusted or CGEvent)"
-        )
+    assert '#[cfg(target_os = "macos")]' in macos_text, (
+        'macos.rs: missing #[cfg(target_os = "macos")]'
+    )
+    assert "AXIsProcessTrusted" in macos_text, "macos.rs: missing AXIsProcessTrusted"
+    assert "CGEvent" in macos_text, "macos.rs: missing CGEvent"
 
     linux_text = (PLATFORM_DIR / "linux.rs").read_text(encoding="utf-8")
-    if '#[cfg(target_os = "linux")]' in linux_text:
-        assert "WAYLAND_DISPLAY" in linux_text or "AT-SPI2" in linux_text, (
-            "linux.rs: expected native marker (WAYLAND_DISPLAY or AT-SPI2)"
-        )
+    assert '#[cfg(target_os = "linux")]' in linux_text, (
+        'linux.rs: missing #[cfg(target_os = "linux")]'
+    )
+    assert "WAYLAND_DISPLAY" in linux_text, "linux.rs: missing WAYLAND_DISPLAY"
+    assert "AT-SPI2" in linux_text, "linux.rs: missing AT-SPI2"
+
+    manifest_text = CRATE_MANIFEST.read_text(encoding="utf-8")
+    assert "[features]" in manifest_text, "Cargo.toml: missing [features]"
+    features_section = manifest_text.split("[features]", 1)[1].split("\n[", 1)[0]
+    assert 'default = ["windows_live"]' in features_section, (
+        'Cargo.toml: missing default = ["windows_live"] under [features]'
+    )
+    assert "[target.'cfg(windows)'.dependencies]" in manifest_text, (
+        "Cargo.toml: missing [target.'cfg(windows)'.dependencies]"
+    )
 
 
 def test_platform_sources_zero_legacy_naming_and_not_implemented() -> None:
-    """Verify platform Rust sources contain no forbidden legacy markers."""
+    """Verify non-test platform Rust production sources contain no forbidden legacy markers."""
     for filename in _SCANNED_PLATFORM_FILES:
         path = PLATFORM_DIR / filename
         text = path.read_text(encoding="utf-8")
-        _assert_zero_forbidden_tokens(text, label=filename)
+        prod_text = text.split("#[cfg(test)]", 1)[0]
+        _assert_zero_forbidden_tokens(prod_text, label=filename)

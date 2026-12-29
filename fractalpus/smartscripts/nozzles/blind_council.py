@@ -377,6 +377,47 @@ def _digest_memo(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _resolve_astra_script_path(repo_root: Path) -> Path | None:
+    """Resolve `invoke_astra_portable.py` for both repo-local and downstream runs.
+
+    Priority order:
+      1. `repo_root / "scripts" / "invoke_astra_portable.py"` (local override / checkout)
+      2. Installed `fractalpus` package / plugin scripts dir (`get_scripts_dir()`, `get_plugin_root()`)
+      3. Package-relative fallbacks (`_plugin_root/scripts/` and checkout `scripts/`)
+    """
+    candidates: list[Path] = [repo_root / "scripts" / "invoke_astra_portable.py"]
+    try:
+        import fractalpus
+
+        scripts_dir = fractalpus.get_scripts_dir()
+        if scripts_dir is not None:
+            candidates.append(Path(scripts_dir) / "invoke_astra_portable.py")
+        plugin_root = fractalpus.get_plugin_root()
+        if plugin_root is not None:
+            candidates.append(Path(plugin_root) / "scripts" / "invoke_astra_portable.py")
+    except Exception:
+        pass
+
+    here = Path(__file__).resolve()
+    if len(here.parents) > 2:
+        candidates.append(here.parents[2] / "_plugin_root" / "scripts" / "invoke_astra_portable.py")
+    if len(here.parents) > 3:
+        candidates.append(here.parents[3] / "scripts" / "invoke_astra_portable.py")
+
+    seen: set[Path] = set()
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            resolved = candidate
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def _invoke_astra_subprocess(
     script_path: Path,
     prompt: str,
@@ -418,6 +459,7 @@ def _invoke_astra_subprocess(
         ]
         proc = subprocess.run(
             cmd,
+            cwd=str(repo_root),
             capture_output=True,
             text=True,
             timeout=timeout_seconds,
@@ -469,7 +511,7 @@ def _run_single_lens(
         if not include_astra:
             fallback_reason = "astra_disabled_by_flag"
         else:
-            script_path = repo_root / "scripts" / "invoke_astra_portable.py"
+            script_path = _resolve_astra_script_path(repo_root)
             if astra_runner is not None:
                 try:
                     res = astra_runner(
@@ -504,7 +546,7 @@ def _run_single_lens(
                     if codex_available is not None
                     else bool(_find_codex_binary())
                 )
-                if not script_path.is_file():
+                if script_path is None or not script_path.is_file():
                     fallback_reason = "astra_script_missing"
                 elif not codex_ok:
                     fallback_reason = "codex_unavailable"

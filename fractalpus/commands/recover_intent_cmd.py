@@ -5,15 +5,17 @@ Subcommands:
     fractalpus recover-intent audit   [--repo-root PATH] [--mode auto|dyad|s2] [--json]   (alias: verify)
     fractalpus recover-intent plan    [--repo-root PATH] [--audit-json PATH] [--dry-run] [--json]
     fractalpus recover-intent run     [--repo-root PATH] [--execute] [--mint-issues] [--dry-run] [--json] (alias: execute)
+    fractalpus recover-intent status  [--repo-root PATH] [--organs-dir PATH] [--json] (aliases: mcp-parity, parity)
+    fractalpus recover-intent trigger [--repo-root PATH] [--mode sync_harvest|background] [--hook-mode] [--no-cache] [--budget-ms MS] [--debounce-seconds S] [--fail-open] [--json] (alias: session-trigger)
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import CommandSpec
@@ -33,6 +35,13 @@ from fractalpus.intent_archaeology.harvesters import (
     harvest_repo_prompts,
 )
 from fractalpus.intent_archaeology.plan_compiler import compile_intent_action_plan
+from fractalpus.recover_intent.mcp_parity import verify_wave4_mcp_parity
+from fractalpus.recover_intent.session_trigger import (
+    AUTO_TRIGGER_LOCK_REL_PATH,
+    DEFAULT_DEBOUNCE_SECONDS,
+    evaluate_and_trigger_recover_intent,
+    maybe_trigger_recover_intent_on_session_start,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 
@@ -55,6 +64,13 @@ def _emit(payload: dict[str, Any], *, as_json: bool) -> None:
         "lane_count",
         "action_plan_path",
         "manifest_path",
+        "mcp_parity_ok",
+        "auto_trigger_lock_path",
+        "triggered",
+        "reason",
+        "mode",
+        "unmined_sessions_detected",
+        "debounced",
         "error",
     ):
         if key in payload and payload[key] is not None:
@@ -357,6 +373,81 @@ def _run_orchestrated(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     return (0 if ok else 1), payload
 
 
+def _read_auto_trigger_lock(lock_path: Path) -> dict[str, Any] | None:
+    if not lock_path.is_file():
+        return None
+    try:
+        raw = json.loads(lock_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _run_status(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    repo_root = Path(str(getattr(args, "repo_root", ".") or ".")).resolve()
+    raw_organs_dir = getattr(args, "organs_dir", None)
+    organs_dir = Path(str(raw_organs_dir)).resolve() if raw_organs_dir else None
+
+    parity = verify_wave4_mcp_parity(organs_dir=organs_dir)
+    parity_ok = bool(parity.get("ok"))
+
+    lock_path = repo_root / AUTO_TRIGGER_LOCK_REL_PATH
+    lock_data = _read_auto_trigger_lock(lock_path)
+
+    payload: dict[str, Any] = {
+        "ok": parity_ok,
+        "subcommand": "status",
+        "mcp_parity_ok": parity_ok,
+        "mcp_parity": parity,
+        "auto_trigger_lock_path": lock_path.as_posix(),
+        "auto_trigger_lock_exists": lock_data is not None,
+        "auto_trigger_lock": lock_data,
+    }
+    return (0 if parity_ok else 1), payload
+
+
+def _run_trigger(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    repo_root = Path(str(getattr(args, "repo_root", ".") or ".")).resolve()
+    extra_roots = _build_extra_roots(args)
+    mode = str(getattr(args, "mode", "sync_harvest") or "sync_harvest")
+    hook_mode = bool(getattr(args, "hook_mode", False))
+    no_cache = bool(getattr(args, "no_cache", False))
+    raw_budget = getattr(args, "budget_ms", None)
+    budget_ms = (20.0 if hook_mode else 500.0) if raw_budget is None else float(raw_budget)
+    debounce_seconds = float(getattr(args, "debounce_seconds", DEFAULT_DEBOUNCE_SECONDS))
+    fail_open = bool(getattr(args, "fail_open", False))
+
+    if fail_open:
+        receipt = maybe_trigger_recover_intent_on_session_start(
+            repo_root,
+            hook_mode=hook_mode,
+            spawn_background=(mode == "background"),
+            debounce_seconds=debounce_seconds,
+            time_budget_ms=budget_ms,
+            use_cache=not no_cache,
+            write_cache=False,
+            extra_roots=extra_roots or None,
+        )
+    else:
+        receipt = evaluate_and_trigger_recover_intent(
+            repo_root,
+            mode=mode,
+            hook_mode=hook_mode,
+            use_cache=not no_cache,
+            write_cache=False,
+            time_budget_ms=budget_ms,
+            debounce_seconds=debounce_seconds,
+            extra_roots=extra_roots or None,
+        )
+
+    receipt_dict = receipt.to_dict()
+    payload: dict[str, Any] = {
+        "subcommand": "trigger",
+        **receipt_dict,
+    }
+    return (0 if receipt.ok else 1), payload
+
+
 def cmd_recover_intent(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
     subcmd = str(getattr(args, "recover_intent_cmd", "") or "").strip().lower()
@@ -371,12 +462,16 @@ def cmd_recover_intent(args: argparse.Namespace) -> int:
             rc, payload = _run_plan(args)
         elif subcmd in ("run", "execute"):
             rc, payload = _run_orchestrated(args)
+        elif subcmd in ("status", "mcp-parity", "parity"):
+            rc, payload = _run_status(args)
+        elif subcmd in ("trigger", "session-trigger"):
+            rc, payload = _run_trigger(args)
         else:
             payload = {
                 "ok": False,
                 "subcommand": subcmd or None,
                 "error": "MISSING_SUBCOMMAND",
-                "supported": ["detect", "harvest", "audit", "plan", "run"],
+                "supported": ["detect", "harvest", "audit", "plan", "run", "status", "trigger"],
             }
             _emit(payload, as_json=as_json)
             return 2
@@ -498,6 +593,57 @@ def register_parser(
     p_run.add_argument("--mint-issues", action="store_true", help="Mint sanitized public-safe GitHub issues via fractalpus board.")
     p_run.add_argument("--dry-run", action="store_true", help="Preview plan/launch commands without mutating or launching.")
     p_run.set_defaults(func=cmd_recover_intent)
+
+    p_status = ri_sub.add_parser(
+        "status",
+        aliases=["mcp-parity", "parity"],
+        help="Verify Wave-4C Gen-3 MCP organ parity and inspect autonomic trigger lock status.",
+    )
+    _add_common_repo_flags(p_status)
+    p_status.add_argument("--organs-dir", default=None, help="Optional override directory for Gen-3 MCP organs.")
+    p_status.set_defaults(func=cmd_recover_intent)
+
+    p_trigger = ri_sub.add_parser(
+        "trigger",
+        aliases=["session-trigger"],
+        help="Evaluate unmined repo intent and trigger read-only sync or background harvest.",
+    )
+    _add_common_repo_flags(p_trigger)
+    _add_harvest_flags(p_trigger)
+    p_trigger.add_argument(
+        "--mode",
+        choices=("sync_harvest", "background"),
+        default="sync_harvest",
+        help="Trigger execution mode (default: sync_harvest).",
+    )
+    p_trigger.add_argument(
+        "--hook-mode",
+        action="store_true",
+        help="SessionStart hook mode (uses 20ms default budget).",
+    )
+    p_trigger.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Bypass reading .ops/intent_archaeology/detect_cache.json.",
+    )
+    p_trigger.add_argument(
+        "--budget-ms",
+        type=float,
+        default=None,
+        help="Maximum probe time budget in ms (default: 500.0 for CLI, 20.0 with --hook-mode).",
+    )
+    p_trigger.add_argument(
+        "--debounce-seconds",
+        type=float,
+        default=DEFAULT_DEBOUNCE_SECONDS,
+        help="Cooldown window in seconds for auto_trigger_lock.json.",
+    )
+    p_trigger.add_argument(
+        "--fail-open",
+        action="store_true",
+        help="Use fail-open SessionStart adapter (maybe_trigger_recover_intent_on_session_start).",
+    )
+    p_trigger.set_defaults(func=cmd_recover_intent)
 
     p_ri.set_defaults(func=cmd_recover_intent)
     return p_ri

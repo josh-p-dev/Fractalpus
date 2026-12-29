@@ -214,7 +214,10 @@ def _handle_wave_compile(args: dict[str, Any], repo_root: Path) -> dict[str, Any
     if not isinstance(tasks, list) or not tasks:
         return invalid_plan("no_tasks_supplied")
     try:
-        from fractalpus.frontier.wave_planner import globs_intersect, normalize_repo_glob
+        from fractalpus.board_cells.glob_overlap import (
+            globs_may_overlap as globs_intersect,
+            normalize_owned_glob as normalize_repo_glob,
+        )
     except ImportError as exc:
         return {
             "ok": False,

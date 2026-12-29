@@ -7,16 +7,16 @@
 
 | Release | Codename / Focus | State | Highlights |
 | :--- | :--- | :--- | :--- |
-| **`v4.0.0`** | **"FOOM" (Full Octopus Online Moment)** | Shipped | Unified `19`-crate 3-OS `fractalpus-native` static binary with SHA-256 verification and fail-closed Python fallback, Living MCP workspace targeting (`roots/list`), 3-Layer Anti-Brick Shield (`python -I -S -B` hook isolation canary, atomic A/B rollback, watchdog), silent `CREATE_NO_WINDOW` Windows subprocesses, and Real-RSI closed-loop evaluator cure. |
+| **`v4.0.0`** | **"FOOM" (Full Octopus Online Moment)** | Shipped | Unified `18`-crate 3-OS `fractalpus-native` static binary with SHA-256 verification and fail-closed Python fallback, Living MCP workspace targeting (`roots/list`), 3-Layer Anti-Brick Shield (`python -I -S -B` hook isolation canary, atomic A/B rollback, watchdog), silent `CREATE_NO_WINDOW` Windows subprocesses, and Real-RSI closed-loop evaluator cure. |
 | **`v5.0.0`** | **"Sovereign Yin-Yang Native-First"** | Shipped | Pragmatic 3-Substrate architecture (Python orchestrator + native Blood hooks/kernel + Rust `crates/fractalpus-cul/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`). Per `docs/FOOM_RECEIPT.md`: `<5ms` native hook latency **PENDING / NOT YET MEASURED**; 24-cluster `#368` holdout **PENDING / NOT YET MEASURED** (12-cluster live holdout **FALSIFIED**, `e < 20`). |
-| **`v5.4.7`** | **Current Gen-2 Release Baseline** | **Shipped (Current)** | Active `v5.4.7` baseline (`179` CLI commands, `16` PCP roles, `28` skills, `19` native Blood crates; L0 `gemini-4-neon-xhigh`, L1 `gemini-helium-high`, L2 `gemini-helium-medium`, L3 `gemini-helium-medium`, Worker `gemini-helium-low`, `sniper_max_files: 20`). |
+| **`v5.4.7`** | **Current Gen-2 Release Baseline** | **Shipped (Current)** | Active `v5.4.7` baseline (`141` CLI commands, `16` PCP roles, `26` skills, `18` native Blood crates; L0 `gemini-4-neon-xhigh`, L1 `gemini-helium-high`, L2 `gemini-helium-medium`, L3 `gemini-helium-medium`, Worker `gemini-helium-low`, `sniper_max_files: 20`). |
 | **`v5.x / Future`** | **Downstream-Validated Unlocks & Consent-Gated Federation** | Planned | Hardware/Build Resource Leases (`gpu-render` / compiler locks), Non-Intrusive Child Milestones, Multimodal Visual/Audio QA Gates, Typed Cross-Lane Schema Contracts, and Consent-Gated Domain-Pack Federated Tablets / multi-repo federation. |
 
 ## Roadmap Graph
 
 ```mermaid
 flowchart LR
-    V4X["v4.x: FOOM - 19 Blood Crates, Anti-Brick Shield and Living MCP (josh-p-dev/Fractalpus)"]
+    V4X["v4.x: FOOM - 18 Blood Crates, Anti-Brick Shield and Living MCP (josh-p-dev/Fractalpus)"]
     V50["v5.0: Pragmatic 3-Substrate (Python + Blood + Rust CUL)"]
     VCUR["v5.4.7: Current Gen-2 Living Organism Baseline"]
     VFUT["v5.x / Future: Resource Leases, QA Gates and Consent-Gated Federation"]
@@ -28,7 +28,7 @@ flowchart LR
 
 ## Active Strategic Epics & Offline Provenance
 
-- **`v4.x` — "FOOM" (Shipped):** Unified `19`-crate 3-OS `fractalpus-native` static binary (`v0.0.23`, SHA-256 verified via `scripts/dual_mode_dispatch.py`, Pareto verdict gating via `fractalpus/native_cutover/dispatcher.py` + `oracle_gate.py`, fail-closed Python fallback), Living MCP Server (`roots/list`), silent `CREATE_NO_WINDOW` Windows subprocesses, 3-Layer Anti-Brick Shield, Sharded CoS Pool, and Real-RSI evaluator cure.
+- **`v4.x` — "FOOM" (Shipped):** Unified `18`-crate 3-OS `fractalpus-native` static binary (`v0.0.23`, SHA-256 verified via `scripts/dual_mode_dispatch.py`, Pareto verdict gating via `fractalpus/native_cutover/dispatcher.py` + `oracle_gate.py`, fail-closed Python fallback), Living MCP Server (`roots/list`), silent `CREATE_NO_WINDOW` Windows subprocesses, 3-Layer Anti-Brick Shield, Sharded CoS Pool, and Real-RSI evaluator cure.
 - **`v5.0` — "Sovereign Yin-Yang Native-First" (Shipped):** Pragmatic 3-Substrate architecture (Python orchestrator + native Blood hooks/kernel with subtractive parity cutover + Rust `crates/fractalpus-cul/` for Win32/DXGI; experimental Mojo losslessly archived at git tag `archive/experimental-mojo`). Honesty Ladder (`docs/FOOM_RECEIPT.md`): `<5ms` native hook latency **PENDING / NOT YET MEASURED**; 24-cluster `#368` holdout **PENDING / NOT YET MEASURED** (12-cluster live holdout **FALSIFIED**, `e < 20`).
 - **Unlimited Parallelism (`#unlimited` / `null` default):** Zero arbitrary slot caps across all orchestration tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`); bounded only by disjoint ownership and host resources, plus `topology.sniper_max_files: 20`.
 - **Hosted `jev-1.16.0` API vs `$0` Local Deterministic Tiers:** `jev-1.16.0` runs via the hosted HTTPS API (`https://api.typesafe.ai`, strictly optional with deterministic offline parity). Only local deterministic tiers (UIA, DXGI, DOM, SmartScripts) execute at `$0` local.

@@ -51,9 +51,7 @@ WIRED_ORGANS: tuple[str, ...] = (
     "wire_protocol",
     "wire_fleet_bridge",
     "bridges.gh_actions_bridge",
-    "arena",
     "arena_v2",
-    "frontier_arena_v2",
     "research_swarm",
     "polyglot_onboard",
     "downstream_transfer_gate",
@@ -380,7 +378,7 @@ def arena_eval(
     eval_spec: dict[str, Any],
     repo_root: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Run the integrated arena / arena_v2 / frontier_arena_v2 / research_swarm eval pipeline."""
+    """Run the integrated arena / arena_v2 / research_swarm eval pipeline."""
     return _to_json_safe(run_arena_eval(eval_spec, repo_root=_resolve_root(repo_root)))
 
 

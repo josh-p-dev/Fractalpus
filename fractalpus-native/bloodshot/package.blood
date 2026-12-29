@@ -1,7 +1,0 @@
-Package {
-    name: "fractalpus_bloodshot"
-    version: "0.1.0"
-    entry: "fractalpus_bloodshot.main"
-    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
-    test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
-}

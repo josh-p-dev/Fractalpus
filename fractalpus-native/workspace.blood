@@ -28,7 +28,6 @@ Workspace {
     "humanizer",
     "podcast",
     "intel",
-    "bloodshot",
   ],
   toolchain: "0.0.23",
 }

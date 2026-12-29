@@ -24,19 +24,118 @@ import sys
 import tempfile
 from typing import Any
 
-from fractalpus.arena.native_adapters import (
-    GateThresholds,
-    NativeSubsystemSpec,
-    NormalizedOutcome,
-    ParityVector,
-)
-from fractalpus.arena.native_pareto_oracle import (
-    EvalConfig,
-    NativeParetoOracle,
-    NativeParetoVerdict,
-    attest_native_pareto_verdict,
-    verify_native_pareto_verdict,
-)
+@dataclass(frozen=True)
+class GateThresholds:
+    """Performance, parity, and sequential-testing gate thresholds for a subsystem."""
+
+    max_median_ms: float | None = None
+    min_speedup_vs_baseline: float | None = None
+    max_peak_ram_mb: float | None = None
+    min_parity_rate: float = 1.0
+    warmup_runs: int = 1
+    measured_runs: int = 1
+    alpha: float = 0.05
+    e_value_threshold: float = 20.0
+
+
+@dataclass(frozen=True)
+class ParityVector:
+    """Single deterministic parity or contract test vector for a native subsystem."""
+
+    vector_id: str
+    category: str = "parity"
+    stdin_bytes: bytes = b""
+    args: tuple[str, ...] = ()
+    env_overrides: dict[str, str] = field(default_factory=dict)
+    fixture_spec: dict[str, Any] = field(default_factory=dict)
+    expected_exit_code: int | None = None
+    expected_decision: str | None = None
+    harness: str = "antigravity"
+    timeout_s: float = 15.0
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class NormalizedOutcome:
+    """Normalized execution result used to compare baseline vs candidate parity."""
+
+    exit_code: int
+    verdict: Any
+    ok: bool = True
+    error: str | None = None
+    raw_stdout_excerpt: str = ""
+    raw_stderr_excerpt: str = ""
+
+    def matches(self, other: NormalizedOutcome) -> bool:
+        """Return True iff both outcomes succeeded cleanly with identical exit code and verdict."""
+        return (
+            self.ok
+            and other.ok
+            and self.error is None
+            and other.error is None
+            and self.exit_code == other.exit_code
+            and self.verdict == other.verdict
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this outcome into a JSON-compatible dictionary."""
+        return {
+            "exit_code": self.exit_code,
+            "verdict": self.verdict,
+            "ok": self.ok,
+            "error": self.error,
+            "raw_stdout_excerpt": self.raw_stdout_excerpt,
+            "raw_stderr_excerpt": self.raw_stderr_excerpt,
+        }
+
+
+class NativeSubsystemSpec:
+    name: str = ""
+    thresholds: GateThresholds = GateThresholds()
+
+
+@dataclass
+class EvalConfig:
+    candidate_exe: Path | str = ""
+    repo_root: Path | str = "."
+    e_value_threshold: float = 20.0
+    min_trials: int = 1
+    iterations: int = 1
+    warmup: int = 0
+    timeout_s: float = 30.0
+    signing_key: bytes | str | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.__dict__.update(kwargs)
+
+
+@dataclass
+class NativeParetoVerdict:
+    approved: bool = False
+    reason: str = "fractalpus.arena.native_pareto_oracle was retired in v5.5.0"
+    e_value: float = 0.0
+    pareto_dominated: bool = False
+    payload: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"approved": self.approved, "reason": self.reason, "e_value": self.e_value, **self.payload}
+
+
+class NativeParetoOracle:
+    def evaluate(self, adapter: Any, config: Any) -> NativeParetoVerdict:
+        raise RuntimeError(
+            "fractalpus.arena.native_pareto_oracle was retired in v5.5.0 "
+            "(see archive/frontier-2026-12-28)."
+        )
+
+
+def attest_native_pareto_verdict(verdict: Any, signing_key: Any) -> Any:
+    raise RuntimeError("fractalpus.arena.native_pareto_oracle was retired in v5.5.0.")
+
+
+def verify_native_pareto_verdict(verdict: Any, signing_key: Any) -> Any:
+    raise RuntimeError("fractalpus.arena.native_pareto_oracle was retired in v5.5.0.")
 from fractalpus.native_cutover.manifest import build_domain_argv
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 

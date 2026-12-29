@@ -23,7 +23,6 @@ import time
 from typing import Any
 import uuid
 
-from fractalpus.pheromones import PheromoneEntry
 from fractalpus.research.bitemporal_pyramid import (
     BiTemporalHypergraph,
     BiTemporalRecord,
@@ -32,6 +31,37 @@ from fractalpus.research.bitemporal_pyramid import (
 )
 from fractalpus.stigmergic_board.pheromone import Pheromone
 from fractalpus.stigmergic_board.privacy import sanitize_public_text
+
+
+@dataclass
+class PheromoneEntry:
+    """Minimal decaying pheromone record for read-only cone injection."""
+
+    key: str
+    kind: str
+    strength: float
+    deposited_at: float
+    agent_id: str = "system"
+    reason: str = ""
+    ttl_s: float | None = None
+
+    def decayed_strength(self, now: float, decay_rate: float) -> float:
+        dt = max(0.0, float(now) - float(self.deposited_at))
+        if self.ttl_s is not None and dt >= self.ttl_s:
+            return 0.0
+        return float(self.strength) * math.exp(-float(decay_rate) * dt)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PheromoneEntry:
+        return cls(
+            key=str(data["key"]),
+            kind=str(data["kind"]),
+            strength=float(data["strength"]),
+            deposited_at=float(data["deposited_at"]),
+            agent_id=str(data.get("agent_id", "system")),
+            reason=str(data.get("reason", "")),
+            ttl_s=float(data["ttl_s"]) if data.get("ttl_s") is not None else None,
+        )
 
 try:
     from scripts.config_loader import MODEL_SLUG_JEV_1_16_0

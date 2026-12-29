@@ -1,7 +1,7 @@
 """Canonical secret detection, privacy guards, and public-text redaction.
 
 Single source of truth for all secret and local-path patterns used across
-``fractalpus.stigmergic_board``, ``fractalpus.pheromones``, and
+``fractalpus.stigmergic_board`` and related public artifact emitters.
 ``fractalpus.blackboard_g1``.
 """
 
@@ -344,7 +344,7 @@ def sanitize_public_text(
         _emit_stigmergy_decision_effect(
             organ_id=_PRIVACY_ORGAN_ID,
             action="sanitize_public_text",
-            consumer_id="fractalpus.pheromones",
+            consumer_id="fractalpus.stigmergic_board",
             activation_mechanism="fractalpus/stigmergic_board/privacy.py:sanitize_public_text",
             before="invalid_input",
             after=f"type_error:{type(text).__name__}",
@@ -362,7 +362,7 @@ def sanitize_public_text(
                 _emit_stigmergy_decision_effect(
                     organ_id=_PRIVACY_ORGAN_ID,
                     action="sanitize_public_text",
-                    consumer_id="fractalpus.pheromones",
+                    consumer_id="fractalpus.stigmergic_board",
                     activation_mechanism="fractalpus/stigmergic_board/privacy.py:sanitize_public_text",
                     before="raw_text",
                     after=f"blocked:{reason}",
@@ -388,7 +388,7 @@ def sanitize_public_text(
                 _emit_stigmergy_decision_effect(
                     organ_id=_PRIVACY_ORGAN_ID,
                     action="sanitize_public_text",
-                    consumer_id="fractalpus.pheromones",
+                    consumer_id="fractalpus.stigmergic_board",
                     activation_mechanism="fractalpus/stigmergic_board/privacy.py:sanitize_public_text",
                     before="raw_text",
                     after="blocked:private_term",
@@ -404,7 +404,7 @@ def sanitize_public_text(
         _emit_stigmergy_decision_effect(
             organ_id=_PRIVACY_ORGAN_ID,
             action="sanitize_public_text",
-            consumer_id="fractalpus.pheromones",
+            consumer_id="fractalpus.stigmergic_board",
             activation_mechanism="fractalpus/stigmergic_board/privacy.py:sanitize_public_text",
             before="raw_text",
             after=f"redacted:{len(redacted_reasons)}",

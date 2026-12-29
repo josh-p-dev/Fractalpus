@@ -70,23 +70,10 @@ except ImportError:
         cache_name="fractalpus.storage_io",
     )
 
-try:
-    from fractalpus.frontier import patch_tournament as _frontier_patch_tournament  # noqa: E402
-except ImportError:
-    _pt_dir = Path(__file__).resolve().parents[1] / "fractalpus" / "frontier"
-    if (_pt_dir / "patch_tournament.py").is_file():
-        _frontier_patch_tournament = _load_sibling_module(  # type: ignore[assignment]
-            "patch_tournament",
-            base_dir=_pt_dir,
-            cache_name="fractalpus.frontier.patch_tournament",
-        )
-    else:
-        _frontier_patch_tournament = None  # type: ignore[assignment]
-
-try:
-    from fractalpus.frontier import wave_planner as _frontier_wave_planner  # noqa: E402
-except ImportError:
-    _frontier_wave_planner = None  # type: ignore[assignment]
+# fractalpus.frontier.{patch_tournament, wave_planner} were retired in v5.5.0
+# (see archive/frontier-2026-12-28).
+_frontier_patch_tournament = None  # type: ignore[assignment]
+_frontier_wave_planner = None  # type: ignore[assignment]
 
 
 def _load_frontier_tournament_cli() -> Any:

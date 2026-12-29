@@ -259,13 +259,6 @@ def _dispatch_smartscripts(forwarded: list[str]) -> int:
     return invoke_prog(ss_mod, ss_mod.main, forwarded, prog_label="fractalpus smartscripts")
 
 
-def _dispatch_pheromones(forwarded: list[str]) -> int:
-    import_mod = _cli_attr("_import_fractalpus_module", _import_fractalpus_module)
-    dispatch_mod = _cli_attr("_dispatch_module_main", _dispatch_module_main)
-    ph_main = import_mod("pheromones").main
-    return dispatch_mod(ph_main, forwarded)
-
-
 def _dispatch_race(forwarded: list[str]) -> int:
     dispatch_script = _cli_attr("_dispatch_script_main", _dispatch_script_main)
     return dispatch_script("speculative_race", forwarded, prog_label="fractalpus race", pass_argv=True)
@@ -358,10 +351,8 @@ _PASSTHROUGH_DISPATCH = {
     "causal-replay": lambda argv: _delegate_cli_cmd("cmd_causal_replay", "causal_replay_args", argv),
     "proof-verify": lambda argv: _delegate_cli_cmd("cmd_proof_verify", "proof_verify_args", argv),
     "autocurriculum": lambda argv: _delegate_cli_cmd("cmd_autocurriculum", "autocurriculum_args", argv),
-    "stigmergy": lambda argv: _delegate_cli_cmd("cmd_stigmergy", "stigmergy_args", argv),
     "graveyard": _dispatch_graveyard,
     "smartscripts": _dispatch_smartscripts,
-    "pheromones": _dispatch_pheromones,
     "race": _dispatch_race,
 }
 
@@ -409,10 +400,6 @@ def cmd_smartscripts(args: argparse.Namespace) -> int:
     return _cli_attr("_dispatch_smartscripts", _dispatch_smartscripts)(list(getattr(args, "smartscripts_args", []) or []))
 
 
-def cmd_pheromones(args: argparse.Namespace) -> int:
-    return _cli_attr("_dispatch_pheromones", _dispatch_pheromones)(list(getattr(args, "pheromones_args", []) or []))
-
-
 def cmd_race(args: argparse.Namespace) -> int:
     return _cli_attr("_dispatch_race", _dispatch_race)(list(getattr(args, "race_args", []) or []))
 
@@ -437,7 +424,6 @@ def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None
         ("crosscheck", "crosscheck_args", cmd_crosscheck, "Forward commands verbatim to behavioral_crosscheck.", False),
         ("graveyard", "graveyard_args", cmd_graveyard, "Forward commands to scripts/graveyard_graph.py.", False),
         ("smartscripts", "smartscripts_args", cmd_smartscripts, "Forward commands to fractalpus.smartscripts.__main__.", True),
-        ("pheromones", "pheromones_args", cmd_pheromones, "Forward commands to fractalpus.pheromones.", False),
         ("race", "race_args", cmd_race, "Forward commands to scripts/speculative_race.py.", False),
     )
     for name, dest, fn, help_text, skippable in specs:
@@ -452,9 +438,9 @@ BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
     "_BUS_WATCH_PATH_FLAGS", "_dispatch_script_main", "_dispatch_module_main",
     "_invoke_module_main_with_prog", "_dispatch_board", "_normalize_bus_forwarded_args",
     "_dispatch_bus", "_dispatch_train", "_dispatch_graveyard", "_dispatch_smartscripts",
-    "_dispatch_pheromones", "_dispatch_race", "_dispatch_watch", "_dispatch_crosscheck",
+    "_dispatch_race", "_dispatch_watch", "_dispatch_crosscheck",
     "_dispatch_ci_local", "_dispatch_exorcise", "_dispatch_oss_shield",
     "_PASSTHROUGH_DISPATCH", "passthrough_dispatch", "cmd_bus", "cmd_board",
     "cmd_train", "cmd_watch", "cmd_ci_local", "cmd_oss_shield", "cmd_crosscheck",
-    "cmd_graveyard", "cmd_smartscripts", "cmd_pheromones", "cmd_race",
+    "cmd_graveyard", "cmd_smartscripts", "cmd_race",
 )

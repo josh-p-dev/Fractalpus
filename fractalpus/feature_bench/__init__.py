@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-from fractalpus.arena.frontier_tasks import (
-    FrontierAxisResult,
-    FrontierSuiteReceipt,
-)
 from fractalpus.feature_bench.multi_commit_harness import (
     ROTATION_CONSECUTIVE_RELEASES,
     ROTATION_PASS_RATE_THRESHOLD,
@@ -14,6 +10,8 @@ from fractalpus.feature_bench.multi_commit_harness import (
     CommitBisectReceipt,
     FeatureBenchRunResult,
     FeatureBenchSpec,
+    FrontierAxisResult,
+    FrontierSuiteReceipt,
     MetamorphicRotationDecision,
     MetamorphicTransform,
     ReleaseHistoryEntry,

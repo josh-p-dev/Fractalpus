@@ -35,8 +35,6 @@ CRITICAL_IMPORTS: tuple[str, ...] = (
     "fractalpus.cul",
     "fractalpus.rsi",
     "fractalpus.rsi.immutable_rails",
-    "fractalpus.arena.singularity_arena",
-    "fractalpus.frontier.wave_planner",
     "fractalpus.smartscripts.fleet_ops",
 )
 

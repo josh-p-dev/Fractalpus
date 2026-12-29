@@ -24,7 +24,7 @@ deterministic across repeated runs on the same commits and spec.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 import hashlib
 import io
 import json
@@ -38,11 +38,96 @@ import tempfile
 import time
 from typing import Any
 
-from fractalpus.arena.frontier_tasks import FrontierAxisResult, FrontierSuiteReceipt
-
 SCHEMA_VERSION: str = "1.0"
 ROTATION_PASS_RATE_THRESHOLD: float = 0.90
 ROTATION_CONSECUTIVE_RELEASES: int = 2
+
+
+def _clamp01(value: float) -> float:
+    return max(0.0, min(1.0, float(value)))
+
+
+def _sha256_canonical(payload: Any) -> str:
+    return canonical_sha256(payload)
+
+
+@dataclass
+class FrontierAxisResult:
+    """Result receipt for a single evaluation axis."""
+
+    axis_id: int
+    axis_name: str
+    passed: bool
+    score: float
+    latency_ms: float
+    cost_usd: float
+    critical_ok: bool
+    metrics: dict[str, Any] = field(default_factory=dict)
+    details: dict[str, Any] = field(default_factory=dict)
+    receipt_sha256: str = ""
+
+    def __post_init__(self) -> None:
+        self.score = round(_clamp01(self.score), 6)
+        self.latency_ms = round(max(0.0, float(self.latency_ms)), 3)
+        self.cost_usd = round(max(0.0, float(self.cost_usd)), 10)
+        if not self.receipt_sha256:
+            self.receipt_sha256 = _sha256_canonical(self._hash_payload())
+
+    def _hash_payload(self) -> dict[str, Any]:
+        return {
+            "axis_id": self.axis_id,
+            "axis_name": self.axis_name,
+            "passed": self.passed,
+            "score": self.score,
+            "latency_ms": self.latency_ms,
+            "cost_usd": self.cost_usd,
+            "critical_ok": self.critical_ok,
+            "metrics": self.metrics,
+            "details": self.details,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize axis result to a JSON-compatible dictionary."""
+        return asdict(self)
+
+
+@dataclass
+class FrontierSuiteReceipt:
+    """Aggregated suite receipt across evaluated axes."""
+
+    schema_version: str
+    target_root: str
+    evaluated_utc: str
+    axes: list[FrontierAxisResult]
+    composite_pareto_score: float
+    all_critical_ok: bool
+    total_latency_ms: float
+    total_cost_usd: float
+    receipt_sha256: str = ""
+    proof_capsule: dict[str, Any] = field(default_factory=dict)
+    evaluator_manifest: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.total_latency_ms = round(max(0.0, float(self.total_latency_ms)), 3)
+        self.total_cost_usd = round(max(0.0, float(self.total_cost_usd)), 10)
+        if not self.receipt_sha256:
+            self.receipt_sha256 = _sha256_canonical(self._hash_payload())
+
+    def _hash_payload(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "target_root": self.target_root,
+            "evaluated_utc": self.evaluated_utc,
+            "axes": [a.to_dict() for a in self.axes],
+            "composite_pareto_score": self.composite_pareto_score,
+            "all_critical_ok": self.all_critical_ok,
+            "total_latency_ms": self.total_latency_ms,
+            "total_cost_usd": self.total_cost_usd,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize suite receipt to a JSON-compatible dictionary."""
+        return asdict(self)
 
 _OUTPUT_TAIL_CHARS: int = 400
 _GIT_FIELD_SEP: str = "\x1f"

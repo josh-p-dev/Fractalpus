@@ -13,7 +13,26 @@ import re
 from typing import Any
 import uuid
 
-from fractalpus.arena.singularity_arena import EXIT_REGRESSION, compare_release_receipts
+EXIT_REGRESSION = 2
+
+
+@dataclass
+class _ReceiptComparison:
+    regressed: bool
+    exit_code: int
+    critical_regressions: list[str] = field(default_factory=list)
+
+
+def compare_release_receipts(baseline: Any, candidate: Any) -> _ReceiptComparison:
+    b_rate = float(getattr(baseline, "aggregate_pass_rate", baseline.get("aggregate_pass_rate", 0.0) if isinstance(baseline, Mapping) else 0.0))
+    c_rate = float(getattr(candidate, "aggregate_pass_rate", candidate.get("aggregate_pass_rate", 0.0) if isinstance(candidate, Mapping) else 0.0))
+    b_crit = bool(getattr(baseline, "critical_checks_ok", baseline.get("critical_checks_ok", True) if isinstance(baseline, Mapping) else True))
+    c_crit = bool(getattr(candidate, "critical_checks_ok", candidate.get("critical_checks_ok", True) if isinstance(candidate, Mapping) else True))
+    crits: list[str] = []
+    if b_crit and not c_crit:
+        crits.append("critical_checks_regressed")
+    regressed = bool(crits) or (c_rate < b_rate)
+    return _ReceiptComparison(regressed=regressed, exit_code=EXIT_REGRESSION if regressed else 0, critical_regressions=crits)
 from fractalpus.rsi.immutable_rails import (
     ENV_DISABLE_PATTERNS,
     IMMUTABLE_RAIL_EXIT_CODE,

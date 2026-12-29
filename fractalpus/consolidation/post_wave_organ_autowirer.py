@@ -27,12 +27,13 @@ from fractalpus.epistemic_calibration.verifier_brier_engine import (
     recalibrate_verifiers as _brier_recal,
     score_all_verifiers as _brier_score,
 )
-from fractalpus.evolution.shinka_novelty_ucb1 import (
-    DEFAULT_MUTATION_OPERATORS as _SHINKA_OPS,
-    ShinkaNoveltyFilter as _Novelty,
-    UCB1OperatorBandit as _Bandit,
-    extract_e_value_delta as _e_delta,
-)
+_SHINKA_OPS: tuple[str, ...] = ()
+_Novelty: Any = None
+_Bandit: Any = None
+
+
+def _e_delta(*args: Any, **kwargs: Any) -> float:
+    return 0.0
 from fractalpus.immune.negative_ledger_antibodies import (
     compile_antibodies as _ab_compile,
     load_antibodies as _ab_load,
@@ -41,12 +42,11 @@ from fractalpus.immune.negative_ledger_antibodies import (
 )
 from fractalpus.octopus_ledger.emitter import record_organ_activation
 from fractalpus.rsi.retire import audit_retirements as _audit_retirements
-from fractalpus.smartscripts.native_wal_motif_miner import (
-    build_decision_receipts as _wal_receipts,
-    build_roi_report as _wal_roi,
-    load_wal_events as _wal_load,
-    mine_wal_motifs as _wal_mine,
-)
+def _wal_retired(*args: Any, **kwargs: Any) -> Any:
+    raise RuntimeError("fractalpus.smartscripts.native_wal_motif_miner was retired in v5.5.0.")
+
+
+_wal_receipts = _wal_roi = _wal_load = _wal_mine = _wal_retired
 
 try:
     from fractalpus.rsi._io import suppress_rsi_telemetry as _suppress_rsi

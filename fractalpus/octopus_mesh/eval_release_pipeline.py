@@ -371,107 +371,13 @@ def run_arena_eval(
     research_swarm_result: dict[str, Any] = {}
 
     try:
-        # 1a. fractalpus.arena.{eval_core, pareto_archive, organ_discovery, singularity_arena}
-        try:
-            from fractalpus.arena.eval_core import (
-                canonical_sha256,
-                check_budget_parity,
-                sanitize_prompt_obj,
-                wilson_lower_bound,
-            )
-            from fractalpus.arena.organ_discovery import build_dynamic_organ_inventory
-            from fractalpus.arena.pareto_archive import (
-                ParetoArchive,
-                ParetoMetrics,
-                compute_pareto_ranks,
-            )
-            from fractalpus.arena.singularity_arena import (
-                build_arena_evaluator_manifest,
-                compare_release_receipts,
-            )
-
-            eval_core_info: dict[str, Any] = {}
-            if spec.get("sample_prompt"):
-                sample_prompt = sanitize_prompt_obj(spec["sample_prompt"])
-                eval_core_info.update(
-                    prompt_sha256=canonical_sha256(sample_prompt),
-                    witness_stripped="witness_solution" not in sample_prompt,
-                )
-            if "specialist_tokens" in spec or "generalist_tokens" in spec:
-                parity_ok, parity_ratio = check_budget_parity(
-                    int(spec["specialist_tokens"]), int(spec["generalist_tokens"])
-                )
-                eval_core_info.update(
-                    budget_parity_ok=parity_ok, budget_parity_ratio=round(parity_ratio, 6)
-                )
-            if "wins" in spec or "total_trials" in spec:
-                wilson_lb = wilson_lower_bound(int(spec["wins"]), int(spec["total_trials"]))
-                eval_core_info["wilson_lower_bound"] = round(wilson_lb, 6)
-
-            archive = ParetoArchive(work_dir / "pareto_archive")
-            candidates = spec.get("pareto_candidates") or []
-            for idx, cand in enumerate(candidates):
-                metrics = ParetoMetrics(
-                    holdout_pass_rate=float(cand["holdout_pass_rate"]),
-                    median_latency_ms=float(cand["median_latency_ms"]),
-                    est_cost_usd=float(cand["est_cost_usd"]),
-                    anti_fossilization_score=float(cand["anti_fossilization_score"]),
-                )
-                archive.add_node(
-                    candidate_id=str(cand.get("candidate_id", f"cand_{idx}")),
-                    parent_id=cand.get("parent_id"),
-                    artifact_kind=str(cand.get("artifact_kind", "prompt_cell")),
-                    metrics=metrics,
-                    patch_sha256=str(cand.get("patch_sha256", canonical_sha256(cand))),
-                    generation=int(cand.get("generation", idx)),
-                )
-            ranks = compute_pareto_ranks(archive.nodes())
-            integrity = archive.verify_archive_integrity()
-            pareto_info = {
-                "summary": archive.to_summary_dict(),
-                "ranks": ranks,
-                "frontier_count": len(archive.frontier()),
-                "integrity": integrity,
-            }
-
-            inventory = build_dynamic_organ_inventory()
-            manifest = build_arena_evaluator_manifest()
-            comparison_info: dict[str, Any] | None = None
-            baseline_receipt = spec.get("baseline_receipt")
-            candidate_receipt = spec.get("candidate_receipt")
-            if baseline_receipt is not None and candidate_receipt is not None:
-                comp = compare_release_receipts(baseline_receipt, candidate_receipt)
-                comparison_info = _to_json_safe(comp)
-
-            arena_result = {
-                "ok": (
-                    integrity[0] is True
-                    and eval_core_info.get("budget_parity_ok", True)
-                    and not (comparison_info and comparison_info["regressed"])
-                ),
-                "eval_core": eval_core_info,
-                "pareto_archive": _to_json_safe(pareto_info),
-                "organ_discovery": {
-                    "organ_count": inventory.get("organ_count", 0),
-                    "arena_submodule_count": inventory.get("arena_submodule_count", 0),
-                    "arena_submodules": inventory.get("arena_submodules", []),
-                },
-                "singularity_arena": {
-                    "evaluator_manifest": _to_json_safe(manifest),
-                    "comparison": comparison_info,
-                },
-            }
-            lbl = OutcomeLabel.SOUND if arena_result["ok"] else OutcomeLabel.UNSOUND
-            has_measurements = (
-                candidates or spec.get("sample_prompt") or spec.get("total_trials")
-                or spec.get("specialist_tokens") or spec.get("generalist_tokens")
-                or (comparison_info and comparison_info["domain_deltas"])
-            )
-            if arena_result["ok"] and not has_measurements:
-                lbl = OutcomeLabel.UNOBSERVED
-        except Exception as exc:
-            arena_result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-            lbl = OutcomeLabel.UNSOUND
+        # 1a. fractalpus.arena.* was retired in v5.5.0 (see archive/frontier-2026-12-28).
+        arena_result = {
+            "ok": False,
+            "retired": True,
+            "error": "fractalpus.arena was retired in v5.5.0",
+        }
+        lbl = OutcomeLabel.UNOBSERVED
 
         organs_invoked.append("arena")
         organ_labels.append(lbl)
@@ -481,12 +387,8 @@ def run_arena_eval(
                 pipeline_exec_id=execution_id,
                 capability_id="arena",
                 outcome_label=lbl,
-                effective=can_credit and lbl is OutcomeLabel.SOUND,
-                provenance={
-                    "candidates": len(candidates),
-                    "eval_core": eval_core_info,
-                    "compared": comparison_info is not None,
-                } if lbl is OutcomeLabel.SOUND else None,
+                effective=False,
+                provenance=None,
             )
         )
 
@@ -590,59 +492,13 @@ def run_arena_eval(
             )
         )
 
-        # 1c. fractalpus.frontier_arena_v2
-        try:
-            from fractalpus.frontier_arena_v2 import (
-                ArenaTask,
-                FrontierArenaV2,
-                TrialOutcome,
-            )
-
-            fa = FrontierArenaV2()
-            suite_id = str(spec.get("suite_id", "suite_smoke_v1"))
-            domain = str(spec.get("domain", "core_eval"))
-            raw_tasks = spec.get("frontier_tasks") or []
-            arena_tasks = [
-                ArenaTask(
-                    task_id=str(t["task_id"]),
-                    suite_id=suite_id,
-                    domain=domain,
-                    difficulty=float(t.get("difficulty", 0.5)),
-                    canary_hash=str(t.get("canary_hash", _sha256_text(f"{suite_id}:{t['task_id']}"))),
-                    prompt_or_ast=t.get("prompt_or_ast", {}),
-                    witness_solution=t.get("witness_solution"),
-                )
-                for t in raw_tasks
-            ]
-            if arena_tasks:
-                fa.register_suite(suite_id, domain, arena_tasks)
-            raw_outcomes = spec.get("frontier_outcomes") or []
-            for out in raw_outcomes:
-                fa.record_outcome(
-                    TrialOutcome(
-                        arm_id=str(out["arm_id"]),
-                        suite_id=suite_id,
-                        task_id=str(out["task_id"]),
-                        passed=out["passed"],
-                        cost_usd=float(out["cost_usd"]),
-                        latency_ms=float(out["latency_ms"]),
-                        model_family=str(out.get("model_family", "")),
-                        input_tokens=int(out.get("input_tokens", 0)),
-                        output_tokens=int(out.get("output_tokens", 0)),
-                    )
-                )
-            sat = fa.check_saturation(suite_id) if arena_tasks else None
-            lb_report = fa.compute_leaderboard(honesty_tag="unit_verified") if raw_outcomes else None
-            frontier_result = {
-                "ok": True,
-                "suite_id": suite_id,
-                "saturation": _to_json_safe(sat),
-                "leaderboard": _to_json_safe(lb_report),
-            }
-            lbl = OutcomeLabel.SOUND if raw_outcomes else OutcomeLabel.UNOBSERVED
-        except Exception as exc:
-            frontier_result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-            lbl = OutcomeLabel.UNSOUND
+        # 1c. fractalpus.frontier_arena_v2 was retired in v5.5.0 (see archive/frontier-2026-12-28).
+        frontier_result = {
+            "ok": False,
+            "retired": True,
+            "error": "fractalpus.frontier_arena_v2 was retired in v5.5.0",
+        }
+        lbl = OutcomeLabel.UNOBSERVED
 
         organs_invoked.append("frontier_arena_v2")
         organ_labels.append(lbl)
@@ -652,8 +508,8 @@ def run_arena_eval(
                 pipeline_exec_id=execution_id,
                 capability_id="frontier_arena_v2",
                 outcome_label=lbl,
-                effective=can_credit and lbl is OutcomeLabel.SOUND,
-                provenance={"outcome_count": len(raw_outcomes)} if lbl is OutcomeLabel.SOUND else None,
+                effective=False,
+                provenance=None,
             )
         )
 

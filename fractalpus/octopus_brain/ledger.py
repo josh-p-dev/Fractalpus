@@ -384,17 +384,7 @@ def _persisted_organ_benefit(
     """Confirm a successful archive update or strategy decision independently of savings."""
     ops = Path(repo_root) / ".ops"
     try:
-        if capability_id == "map_elites":
-            # update_archive_from_outcomes reports effective only after inserting
-            # and saving. Count the update once, never the cumulative archive size.
-            from fractalpus.map_elites.archive import MapElitesArchive
-
-            archive = MapElitesArchive.load(ops / "map_elites_archive.json")
-            changes = archive.displacements
-            latest = changes[-1] if changes else None
-            if latest and archive.get_entry(latest.new_candidate_id) is not None:
-                return {"archive_updates": 1}
-        elif capability_id == "evolution":
+        if capability_id == "evolution":
             receipt = json.loads((ops / "evolution_strategies.json").read_text(encoding="utf-8"))
             if (
                 isinstance(receipt, dict)

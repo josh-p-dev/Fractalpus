@@ -29,9 +29,10 @@ import threading
 import time
 import uuid
 
-from fractalpus.arena.singularity_arena import EXIT_REGRESSION
-from fractalpus.arena.singularity_arena import ReleaseRunReceipt
-from fractalpus.arena.singularity_arena import compare_release_receipts
+from fractalpus.consolidation.overlay_evolver import EXIT_REGRESSION
+from fractalpus.consolidation.overlay_evolver import compare_release_receipts
+
+ReleaseRunReceipt = dict[str, Any]
 from fractalpus.autophagy.entropy_reaper_bot import run_entropy_reaper_bot
 from fractalpus.consolidation.expensive_success import scan_expensive_successes
 from fractalpus.consolidation.overlay_evolver import OverlayEvolutionReport
@@ -53,10 +54,14 @@ from fractalpus.eval.consequential_perturbation import canonical_semantic_state_
 from fractalpus.eval.consequential_perturbation import evaluate_flattening_realm
 from fractalpus.eval.consequential_perturbation import score_intervention_outcome
 from fractalpus.eval.consequential_perturbation import should_trigger_intelligence
-from fractalpus.evolution.gepa_dgm_daemon import EvolutionDaemonConfig
-from fractalpus.evolution.gepa_dgm_daemon import run_evolution_daemon
+EvolutionDaemonConfig = dict[str, Any]
+
+
+def run_evolution_daemon(*args: Any, **kwargs: Any) -> Any:
+    raise RuntimeError("fractalpus.evolution.gepa_dgm_daemon was retired in v5.5.0 (see archive/frontier-2026-12-28).")
 from fractalpus.immune.immune_loop import run_immune_cycle
-from fractalpus.smartscripts.taste_sauce_compiler import scan_and_compile_taste_sauce
+def scan_and_compile_taste_sauce(*args: Any, **kwargs: Any) -> Any:
+    raise RuntimeError("fractalpus.smartscripts.taste_sauce_compiler was retired in v5.5.0.")
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.vitals.pareto_radar import compute_pareto_radar
 

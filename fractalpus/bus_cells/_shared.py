@@ -3,39 +3,25 @@ from __future__ import annotations
 
 import contextlib
 import json
-import math
 import os
 import pathlib
 import re
+import sys
 import threading
 import time
-import urllib.error
-import urllib.request
-from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from ._deps import *  # noqa: F401,F403
-from ._deps import (  # noqa: F401
-    _BridgeLeakageError,
-    _be_create_blind_excerpt,
-    _bus_atomic_write_json,
-    _bus_file_lock,
-    _disk_guard,
-    _has_active_background_task,
-    _is_budget_or_leakage_error,
-    _load_sibling_module,
-    _make_stigmergic_bridge,
-    _mr_append_episode,
-    _mr_compact_incremental,
-    _mr_recall_budgeted,
-    _rsi_enrich_launch_brief,
-    _rsi_on_retire_closeout,
-    config_loader,
-    gh_board,
-    graveyard_graph,
-    org_bus_supervisor,
-    pcp_engine,
-)
+from . import _deps
+
+_LAZY_CONFIG_LOCK = threading.RLock()
+
+
+def _shared_dep(name: str) -> Any:
+    """Resolve a dependency from ``_shared`` (if monkeypatched) or dynamically from ``_deps``."""
+    mod_globals = globals()
+    if name in mod_globals:
+        return mod_globals[name]
+    return getattr(_deps, name)
 
 _ORG_BUS_MOD: Any | None = None
 
@@ -78,8 +64,7 @@ def _safe_list(val: Any) -> list[Any]:
 def _norm_branch_ref(raw: Any) -> str:
     """Strip whitespace and normalize leading `refs/heads/` from a git branch ref."""
     branch = str(raw or "").strip()
-    if branch.startswith("refs/heads/"):
-        branch = branch[len("refs/heads/"):]
+    branch = branch.removeprefix("refs/heads/")
     return branch
 
 
@@ -89,7 +74,7 @@ def _is_shift_ended_title(title: Any) -> bool:
 
 
 def _atomic_write_json(path: pathlib.Path, obj: Any) -> None:
-    org_bus_supervisor._atomic_write_json(path, obj)
+    _shared_dep("org_bus_supervisor")._atomic_write_json(path, obj)
 
 
 def _get_manifest_thread_lock(lock_path: pathlib.Path) -> threading.Lock:
@@ -115,8 +100,7 @@ def _manifest_file_lock(
     lock_path = resolved.parent / f".{resolved.name}.lock"
     tlock = _get_manifest_thread_lock(lock_path)
     deadline = time.monotonic() + max(0.05, float(timeout))
-    with tlock:
-        fh = open(lock_path, "a+b")
+    with tlock, lock_path.open("a+b") as fh:
         locked = False
         try:
             fh.seek(0, os.SEEK_END)
@@ -157,10 +141,6 @@ def _manifest_file_lock(
                         fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
                 except OSError:
                     pass
-            try:
-                fh.close()
-            except OSError:
-                pass
 
 
 def _update_manifest_record_locked(
@@ -252,7 +232,7 @@ def normalize_bus_level(raw: str | None, default: str = "l0") -> str:
         return "l3"
     if val in ("worker", "swarm", "swarm_worker", "specialist"):
         return "worker"
-    return pcp_engine.normalize_level(raw, default=default)
+    return _shared_dep("pcp_engine").normalize_level(raw, default=default)
 
 
 def _format_level_display(norm_lvl: str) -> str:
@@ -260,7 +240,7 @@ def _format_level_display(norm_lvl: str) -> str:
 
 
 def _infer_level_and_role(slot: str = "", tags: list[str] | None = None, title: str = "") -> tuple[str, str]:
-    inferred_lvl, inferred_role = pcp_engine.infer_level_and_role(slot=slot, tags=tags, title=title)
+    inferred_lvl, inferred_role = _shared_dep("pcp_engine").infer_level_and_role(slot=slot, tags=tags, title=title)
     slot_l = str(slot or "").lower()
     tags_l = " ".join(str(t) for t in (tags or [])).lower()
     title_l = str(title or "").lower()
@@ -283,16 +263,17 @@ def _resolve_tier_model_safe(
     cwd: pathlib.Path | None = None,
 ) -> str:
     """Resolve model tier safely with Wave-6A-compatible defaults for l3 / l3_subagent."""
-    loaded = cfg if cfg is not None else config_loader.load_config(cwd)
+    cl = _shared_dep("config_loader")
+    loaded = cfg if cfg is not None else cl.load_config(cwd)
     key = str(tier or "").strip().lower()
     models = loaded.get("models") if isinstance(loaded.get("models"), dict) else {}
     if key == "l3":
         raw = str(models.get("l3") or _DEFAULT_L3_MODEL).strip()
-        return config_loader.resolve_model_alias(raw, loaded)
+        return cl.resolve_model_alias(raw, loaded)
     if key == "l3_subagent":
         raw = str(models.get("l3_subagent") or _DEFAULT_L3_SUBAGENT_MODEL).strip()
-        return config_loader.resolve_model_alias(raw, loaded)
-    return config_loader.resolve_model(key, cfg=loaded)
+        return cl.resolve_model_alias(raw, loaded)
+    return cl.resolve_model(key, cfg=loaded)
 
 
 def _resolve_default_model_for_import(tier: str, cfg: dict[str, Any]) -> str:
@@ -300,25 +281,48 @@ def _resolve_default_model_for_import(tier: str, cfg: dict[str, Any]) -> str:
     try:
         return _resolve_tier_model_safe(tier, cfg=cfg)
     except ValueError:
+        cl = _shared_dep("config_loader")
         models = cfg.get("models") if isinstance(cfg.get("models"), dict) else {}
         key = str(tier or "").strip().lower()
         raw = str(models.get(key) or "").strip()
-        return config_loader.resolve_model_alias(raw, cfg) if raw else ""
+        return cl.resolve_model_alias(raw, cfg) if raw else ""
 
 
-# Single-source defaults loaded from fractalpus.config.json (overridable per-user, per-repo, or via env).
-_DEFAULT_CFG = config_loader.load_config()
-DEFAULT_MODELS_BY_LEVEL: dict[str, str] = {
-    "l0": _resolve_default_model_for_import("l0", _DEFAULT_CFG),
-    "l1": _resolve_default_model_for_import("l1", _DEFAULT_CFG),
-    "l2": _resolve_default_model_for_import("l2", _DEFAULT_CFG),
-    "l3": _resolve_default_model_for_import("l3", _DEFAULT_CFG),
-    "worker": _resolve_default_model_for_import("worker", _DEFAULT_CFG),
-}
-ALLOWED_CHILD_MODELS = config_loader.resolve_allowed_models(allow_l0=False, cfg=_DEFAULT_CFG)
-ALLOWED_L0_MODELS = config_loader.resolve_allowed_models(allow_l0=True, cfg=_DEFAULT_CFG)
-BANNED_MODEL_SUBSTRINGS = config_loader.resolve_banned_substrings(allow_l0=False, cfg=_DEFAULT_CFG)
-UNIVERSAL_BANNED_SUBSTRINGS = config_loader.resolve_banned_substrings(allow_l0=True, cfg=_DEFAULT_CFG)
+# Single-source defaults loaded lazily from fractalpus.config.json via PEP 562 __getattr__.
+_LAZY_CONFIG_ATTRS: frozenset[str] = frozenset({
+    "_DEFAULT_CFG",
+    "DEFAULT_MODELS_BY_LEVEL",
+    "ALLOWED_CHILD_MODELS",
+    "ALLOWED_L0_MODELS",
+    "BANNED_MODEL_SUBSTRINGS",
+    "UNIVERSAL_BANNED_SUBSTRINGS",
+    "DEFAULT_SNIPER_MAX_FILES",
+    "MAX_SNIPER_FILES",
+})
+
+
+def _populate_lazy_config_defaults() -> None:
+    cl = _shared_dep("config_loader")
+    default_cfg = cl.load_config()
+    default_sniper_max = _canonical_sniper_max_files()
+    mod_globals = globals()
+    mod_globals.setdefault("_DEFAULT_CFG", default_cfg)
+    mod_globals.setdefault(
+        "DEFAULT_MODELS_BY_LEVEL",
+        {
+            "l0": _resolve_default_model_for_import("l0", default_cfg),
+            "l1": _resolve_default_model_for_import("l1", default_cfg),
+            "l2": _resolve_default_model_for_import("l2", default_cfg),
+            "l3": _resolve_default_model_for_import("l3", default_cfg),
+            "worker": _resolve_default_model_for_import("worker", default_cfg),
+        },
+    )
+    mod_globals.setdefault("ALLOWED_CHILD_MODELS", cl.resolve_allowed_models(allow_l0=False, cfg=default_cfg))
+    mod_globals.setdefault("ALLOWED_L0_MODELS", cl.resolve_allowed_models(allow_l0=True, cfg=default_cfg))
+    mod_globals.setdefault("BANNED_MODEL_SUBSTRINGS", cl.resolve_banned_substrings(allow_l0=False, cfg=default_cfg))
+    mod_globals.setdefault("UNIVERSAL_BANNED_SUBSTRINGS", cl.resolve_banned_substrings(allow_l0=True, cfg=default_cfg))
+    mod_globals.setdefault("DEFAULT_SNIPER_MAX_FILES", default_sniper_max)
+    mod_globals.setdefault("MAX_SNIPER_FILES", default_sniper_max)
 CANONICAL_TERMINAL_STATUSES = frozenset({
     "completed",
     "partial",
@@ -423,13 +427,14 @@ def _extract_sniper_max_files(cfg: Any) -> int | None:
 
 
 def _canonical_sniper_max_files() -> int:
+    cl = _shared_dep("config_loader")
     plugin_defaults: dict[str, Any] | None = None
-    if hasattr(config_loader, "resolve_plugin_root") and hasattr(config_loader, "_read_json_dict"):
-        plugin_cfg_path = config_loader.resolve_plugin_root() / "fractalpus.config.json"
-        loaded = config_loader._read_json_dict(plugin_cfg_path)
+    if hasattr(cl, "resolve_plugin_root") and hasattr(cl, "_read_json_dict"):
+        plugin_cfg_path = cl.resolve_plugin_root() / "fractalpus.config.json"
+        loaded = cl._read_json_dict(plugin_cfg_path)
         if isinstance(loaded, dict):
             plugin_defaults = loaded
-    for cfg in (plugin_defaults, getattr(config_loader, "_FALLBACK_DEFAULTS", None)):
+    for cfg in (plugin_defaults, getattr(cl, "_FALLBACK_DEFAULTS", None)):
         val = _extract_sniper_max_files(cfg)
         if val is not None:
             return val
@@ -449,16 +454,19 @@ def resolve_sniper_max_files_shared(
     `topology.sniper_max_files` default never shadows a higher layer's documented
     `adaptive_topology.sniper_max_files` override.
     """
+    default_sniper_max = sys.modules[__name__].DEFAULT_SNIPER_MAX_FILES
     if cfg is not None:
         if not isinstance(cfg, dict):
-            return DEFAULT_SNIPER_MAX_FILES
+            return default_sniper_max
         parsed = _extract_sniper_max_files(cfg)
-        return parsed if parsed is not None else DEFAULT_SNIPER_MAX_FILES
+        return parsed if parsed is not None else default_sniper_max
+
+    cl = _shared_dep("config_loader")
 
     def _read_layer_val(path: pathlib.Path) -> int | None:
-        if not hasattr(config_loader, "_read_json_dict"):
+        if not hasattr(cl, "_read_json_dict"):
             return None
-        return _extract_sniper_max_files(config_loader._read_json_dict(path))
+        return _extract_sniper_max_files(cl._read_json_dict(path))
 
     explicit_cfg = os.environ.get("FRACTALPUS_CONFIG", "").strip()
     if explicit_cfg:
@@ -470,19 +478,19 @@ def resolve_sniper_max_files_shared(
     repo_candidates: list[pathlib.Path] = []
     if repo_root_path is not None:
         repo_candidates.append(repo_root_path)
-    if hasattr(config_loader, "find_repo_root"):
-        detected = config_loader.find_repo_root(repo_root_path)
+    if hasattr(cl, "find_repo_root"):
+        detected = cl.find_repo_root(repo_root_path)
         if detected is not None and detected not in repo_candidates:
             repo_candidates.append(detected)
         if detected is not None:
             disable_inherit = (
-                config_loader._is_truthy_env("FRACTALPUS_DISABLE_WORKTREE_CONFIG_INHERIT")
-                if hasattr(config_loader, "_is_truthy_env")
+                cl._is_truthy_env("FRACTALPUS_DISABLE_WORKTREE_CONFIG_INHERIT")
+                if hasattr(cl, "_is_truthy_env")
                 else os.environ.get("FRACTALPUS_DISABLE_WORKTREE_CONFIG_INHERIT", "").strip().lower()
                 in {"1", "true", "yes", "on"}
             )
-            if not disable_inherit and hasattr(config_loader, "resolve_primary_repo_root"):
-                primary = config_loader.resolve_primary_repo_root(detected)
+            if not disable_inherit and hasattr(cl, "resolve_primary_repo_root"):
+                primary = cl.resolve_primary_repo_root(detected)
                 if primary is not None and primary not in repo_candidates:
                     repo_candidates.append(primary)
 
@@ -492,8 +500,8 @@ def resolve_sniper_max_files_shared(
             if val is not None:
                 return val
 
-    if hasattr(config_loader, "_default_user_config_paths"):
-        for ucfg_path in reversed(config_loader._default_user_config_paths()):
+    if hasattr(cl, "_default_user_config_paths"):
+        for ucfg_path in reversed(cl._default_user_config_paths()):
             val = _read_layer_val(ucfg_path)
             if val is not None:
                 return val
@@ -521,8 +529,6 @@ def resolve_sniper_max_files_shared(
     return _canonical_sniper_max_files()
 
 
-DEFAULT_SNIPER_MAX_FILES = _canonical_sniper_max_files()
-MAX_SNIPER_FILES = DEFAULT_SNIPER_MAX_FILES
 RESERVATION_TTL_SECONDS = 120
 
 _MINIMAL_MANIFEST_EXAMPLE: dict[str, Any] = {
@@ -543,7 +549,7 @@ _MINIMAL_MANIFEST_HINT = (
 
 
 def _find_org_config(start: pathlib.Path | None = None) -> dict[str, Any]:
-    return config_loader.load_config(start)
+    return _shared_dep("config_loader").load_config(start)
 
 
 def resolve_project_id(explicit: str = "", manifest: dict[str, Any] | None = None, cwd: pathlib.Path | None = None) -> str:
@@ -560,3 +566,21 @@ def resolve_project_id(explicit: str = "", manifest: dict[str, Any] | None = Non
         "Could not resolve Antigravity project_id. Pass `--project-id`, ensure `ANTIGRAVITY_PROJECT_ID` is set, "
         "or record `antigravity_project_id` in `<repo>/.ops/fractalpus.json` (or legacy `.ops/ORG_CONFIG.json`)."
     )
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_CONFIG_ATTRS:
+        with _LAZY_CONFIG_LOCK:
+            if name not in globals():
+                _populate_lazy_config_defaults()
+            return globals()[name]
+    try:
+        # Forward dynamically to _deps without caching in _shared.__dict__ so
+        # monkeypatch.setattr(_deps, ...) is always visible through _shared.
+        return getattr(_deps, name)
+    except AttributeError as exc:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from exc
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_CONFIG_ATTRS) | set(dir(_deps)))

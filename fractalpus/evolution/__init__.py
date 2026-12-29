@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+from fractalpus.evolution.dgm_lineage_tournament import (
+    DGMLineageArchive,
+    DGMNode,
+    DGMSelectionConfig,
+    LineageEdge,
+    ParentSelectionReceipt,
+    sigmoid,
+)
 from fractalpus.evolution.gepa_dgm_daemon import (
     DEFAULT_E_VALUE_THRESHOLD,
     SCHEMA_VERSION,
@@ -42,12 +50,17 @@ __all__: tuple[str, ...] = (
     "SCHEMA_VERSION",
     "VALID_VERDICTS",
     "BanditConfig",
+    "DGMLineageArchive",
+    "DGMNode",
+    "DGMSelectionConfig",
     "EvolutionDaemonConfig",
     "EvolutionDaemonReport",
     "EvolutionLedgerReceipt",
     "ImmutableRailsCheckSummary",
     "JevScoringReceipt",
+    "LineageEdge",
     "NoveltyDecision",
+    "ParentSelectionReceipt",
     "ShadowMutationResult",
     "ShadowWorktree",
     "ShadowWorktreeError",
@@ -62,6 +75,7 @@ __all__: tuple[str, ...] = (
     "run_evolution_daemon",
     "sanitize_shadow_id",
     "score_candidate_with_jev",
+    "sigmoid",
     "trigger_auto_revert",
     "verify_immutable_rails_gate",
 )

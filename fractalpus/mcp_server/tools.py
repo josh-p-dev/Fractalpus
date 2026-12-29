@@ -85,80 +85,22 @@ class MCPToolSpec:
 
 
 _TOOL_REGISTRY: dict[str, MCPToolSpec] = {}
-_COMMS_TOOLS_BOOTSTRAPPED: bool = False
-_FEDERATION_TOOLS_BOOTSTRAPPED: bool = False
-_OCTOPUS_UNIFIED_TOOLS_BOOTSTRAPPED: bool = False
-_SKILLS_MESH_TOOLS_BOOTSTRAPPED: bool = False
+_DEFAULT_TOOLS_BOOTSTRAPPED: bool = False
 _WORKSPACE_ROOT_ENV = "FRACTALPUS_WORKSPACE_ROOT"
 
 
-def _ensure_comms_tools_registered() -> None:
-    """Lazily, idempotently, and fail-open register Comms v2 MCP tools."""
-    global _COMMS_TOOLS_BOOTSTRAPPED
-    if _COMMS_TOOLS_BOOTSTRAPPED:
-        return
-    try:
-        from fractalpus.mcp_server.comms_tools import register_comms_tools
-
-        registered = register_comms_tools()
-        if registered:
-            _COMMS_TOOLS_BOOTSTRAPPED = True
-    except Exception:
-        pass
-
-
-def _ensure_federation_tools_registered() -> None:
-    """Lazily, idempotently, and fail-open register Federation MCP tools."""
-    global _FEDERATION_TOOLS_BOOTSTRAPPED
-    if _FEDERATION_TOOLS_BOOTSTRAPPED:
-        return
-    try:
-        from fractalpus.mcp_server.federation_tools import register_federation_tools
-
-        registered = register_federation_tools()
-        if registered:
-            _FEDERATION_TOOLS_BOOTSTRAPPED = True
-    except Exception:
-        pass
-
-
-def _ensure_octopus_unified_tools_registered() -> None:
-    """Lazily, idempotently, and fail-open register curated Octopus unified MCP tools."""
-    global _OCTOPUS_UNIFIED_TOOLS_BOOTSTRAPPED
-    if _OCTOPUS_UNIFIED_TOOLS_BOOTSTRAPPED:
-        return
-    try:
-        from fractalpus.mcp_server.octopus_unified_tools import (
-            register_octopus_unified_tools,
-        )
-
-        registered = register_octopus_unified_tools()
-        if registered:
-            _OCTOPUS_UNIFIED_TOOLS_BOOTSTRAPPED = True
-    except Exception:
-        pass
-
-
-def _ensure_skills_mesh_tools_registered() -> None:
-    """Lazily, idempotently, and fail-open register Skills Reflex Mesh MCP tools."""
-    global _SKILLS_MESH_TOOLS_BOOTSTRAPPED
-    if _SKILLS_MESH_TOOLS_BOOTSTRAPPED:
-        return
-    try:
-        from fractalpus.mcp_server.skills_mesh_tool import register_skills_mesh_tools
-
-        registered = register_skills_mesh_tools()
-        if registered:
-            _SKILLS_MESH_TOOLS_BOOTSTRAPPED = True
-    except Exception:
-        pass
-
-
 def _ensure_default_tools_registered() -> None:
-    _ensure_comms_tools_registered()
-    _ensure_federation_tools_registered()
-    _ensure_octopus_unified_tools_registered()
-    _ensure_skills_mesh_tools_registered()
+    """Lazily, idempotently, and fail-open discover and register opted-in MCP tool modules."""
+    global _DEFAULT_TOOLS_BOOTSTRAPPED
+    if _DEFAULT_TOOLS_BOOTSTRAPPED:
+        return
+    try:
+        from fractalpus.mcp_server.discovery import discover_tool_modules
+
+        discover_tool_modules()
+        _DEFAULT_TOOLS_BOOTSTRAPPED = True
+    except Exception:
+        pass
 
 
 def _is_plugin_install_dir(path: Path) -> bool:
@@ -817,6 +759,26 @@ def list_tools(
     """Return registered MCP tools sorted deterministically and filtered by active `do` stage."""
     _ensure_default_tools_registered()
     all_tools = [_schema_with_repo_root(_TOOL_REGISTRY[k]) for k in sorted(_TOOL_REGISTRY)]
+    try:
+        from fractalpus.mcp_server.discovery import discover_gen3_organs
+
+        organ_names = [o["name"] for o in discover_gen3_organs()]
+    except Exception:
+        organ_names = []
+    if organ_names:
+        for tool in all_tools:
+            if tool.get("name") == "fractalpus_do":
+                schema = dict(tool.get("inputSchema") or {})
+                props = dict(schema.get("properties") or {})
+                organ_prop = dict(props.get("organ") or {"type": ["string", "null"], "default": None})
+                organ_prop["description"] = (
+                    "Optional Gen-3 organ to dispatch to (or 'list' to enumerate). "
+                    f"Discovered organs: {', '.join(organ_names)}."
+                )
+                props["organ"] = organ_prop
+                schema["properties"] = props
+                tool["inputSchema"] = schema
+                break
     active_stage = get_active_do_stage(repo_root) if stage is None else _extract_stage_int(stage)
     if active_stage is None:
         active_stage = 0
@@ -1442,6 +1404,16 @@ def _tool_fractalpus_memory_query(args: dict[str, Any], repo_root: Path) -> dict
                 "default": None,
                 "description": "Optional audited reason when requesting an escape lease.",
             },
+            "organ": {
+                "type": ["string", "null"],
+                "default": None,
+                "description": "Optional Gen-3 organ to dispatch to (or 'list' to enumerate discovered organs).",
+            },
+            "organ_params": {
+                "type": ["object", "null"],
+                "default": None,
+                "description": "Optional organ-specific parameters passed to the selected Gen-3 organ cell.",
+            },
         },
         "required": ["intent"],
         "additionalProperties": False,
@@ -1450,7 +1422,7 @@ def _tool_fractalpus_memory_query(args: dict[str, Any], repo_root: Path) -> dict
     tags=("do", "smartscripts", "meta"),
 )
 def _tool_fractalpus_do(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
-    """Semantic door delegating to ``fractalpus.do_router.dispatch_do``."""
+    """Semantic singularity door dispatching to Gen-3 organs or ``fractalpus.do_router.dispatch_do``."""
     raw_intent = args.get("intent")
     if not isinstance(raw_intent, str) or not raw_intent.strip():
         raise MCPToolError("Argument 'intent' must be a non-empty string.")
@@ -1479,6 +1451,64 @@ def _tool_fractalpus_do(args: dict[str, Any], repo_root: Path) -> dict[str, Any]
     escape_valve_reason = args.get("escape_valve_reason")
     if escape_valve_reason is not None and not isinstance(escape_valve_reason, str):
         raise MCPToolError("Argument 'escape_valve_reason' must be a string or null.")
+
+    raw_organ = args.get("organ")
+    if raw_organ is not None and not isinstance(raw_organ, str):
+        raise MCPToolError("Argument 'organ' must be a string or null.")
+    organ_name = raw_organ.strip() if isinstance(raw_organ, str) and raw_organ.strip() else None
+
+    organ_params = args.get("organ_params")
+    if organ_params is not None and not isinstance(organ_params, dict):
+        raise MCPToolError("Argument 'organ_params' must be an object or null.")
+
+    if organ_name == "list":
+        from fractalpus.mcp_server.discovery import discover_gen3_organs
+
+        discovered = discover_gen3_organs()
+        return {
+            "ok": True,
+            "organs": [
+                {
+                    "name": o["name"],
+                    "description": o["description"],
+                    "priority": o["priority"],
+                    "tags": list(o["tags"]),
+                }
+                for o in discovered
+            ],
+            "count": len(discovered),
+            "repo_root": str(repo_root),
+        }
+
+    if organ_name is not None and organ_name != "do":
+        from fractalpus.mcp_server.discovery import discover_gen3_organs
+
+        discovered = discover_gen3_organs()
+        by_name = {o["name"]: o for o in discovered}
+        cell = by_name.get(organ_name)
+        if cell is None:
+            return {
+                "ok": False,
+                "available": False,
+                "effective": 0,
+                "status": "error",
+                "code": "UNKNOWN_ORGAN",
+                "error": f"Unknown Gen-3 organ: '{organ_name}'.",
+                "discovered_organs": [o["name"] for o in discovered],
+                "repo_root": str(repo_root),
+            }
+        organ_args: dict[str, Any] = {
+            "intent": intent,
+            "target_paths": validated_paths,
+            "dry_run": dry_run,
+            "allow_auto_compose": allow_auto_compose,
+            "escape_valve_reason": escape_valve_reason,
+            "organ_params": organ_params or {},
+        }
+        res = cell["handle"](organ_args, repo_root)
+        if isinstance(res, dict):
+            return res
+        return {"ok": True, "result": _json_safe(res)}
 
     try:
         from fractalpus import do_router

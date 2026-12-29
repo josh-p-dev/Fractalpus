@@ -1,4 +1,4 @@
-# Fractalpus (`5.4.0`)
+# Fractalpus (`5.4.2`)
 
 > **Multi-level agent organization OS** (*Octopus fractalis agenticus*). **Pragmatic 3-Substrate** stack: pure Python 3.10+ stdlib control plane (`schema_version: "1.0"`) + dual-mode native Blood (`fractalpus-native/`, SHA-256 3-OS binaries with fail-closed Python fallback) + Rust CUL (`crates/fractalpus-cul/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`). Strict 4-tier `L0 -> L1 -> L2 -> Mode A L3 -> Native /swarm` topology, `5x16` DRY PCP context recovery, 3-Layer Anti-Brick Shield, Living MCP Server, GitHub Epics/Sub-Issues memory, lossless shift handoffs, and living RSI telemetry. **Codex/Astra and Jev are strictly optional/opt-in and never block users without Codex installed.**
 > **Start here:** [`docs/AGENT-ONBOARDING-INTERVIEW.md`](docs/guide/AGENT-ONBOARDING-INTERVIEW.md) | [`docs/README.md`](docs/README.md) | [`README.md`](README.md) | [`CHANGELOG.md`](CHANGELOG.md) | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md)
@@ -6,7 +6,7 @@
 ## Quickstart & Release Wheel
 
 ```bash
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v5.4.0/fractalpus-5.4.0-py3-none-any.whl
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v5.4.2/fractalpus-5.4.2-py3-none-any.whl
 # Or latest release / git+https://github.com/josh-p-dev/Fractalpus.git: https://github.com/josh-p-dev/Fractalpus/releases/latest
 # Track main: pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
@@ -35,7 +35,7 @@ fractalpus upgrade --all-repos
 - **Dual-Mode Native Blood Core & 3-Layer Anti-Brick Shield:** `fractalpus-native/` (Blood crates with typed `needs`/`fails` effects; live crate count synced below) separates runtime SHA-256 binary dispatch (`scripts/dual_mode_dispatch.py` with fail-closed Python fallback) from cutover Pareto verdict gating (`fractalpus/native_cutover/dispatcher.py` + `oracle_gate.py` `NativeParetoOracle`). Hooks are protected by pure-stdlib Bucket-A rules, `python -I -S -B` isolation canaries (`fractalpus/hook_isolation_canary.py`), and atomic A/B rollback + watchdog (`fractalpus/autopilot/daemon_supervisor.py`).
 - **Shift Budgets & `gear_state`:** Shift limits are `150/175` turns and `900/1050` steps across live `fractalpus.config.json`, `pcp_rotation_compactions: 1`. `gear_state` defaults to `auto_transmission: true`, `default: "cruise"`, `min_gear: "eco"`, `max_gear: "overdrive"`, `fanout_cap: null` across all 4 gears.
 
-## 154 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
+## 158 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
 
 Unified Living CLI: `fractalpus --help` groups commands into 15 domain verbs (pass `--all` for legacy top-level command compatibility). Aliases: `fractalpus init-org` -> `fractalpus init`, `fractalpus worktrees` -> `fractalpus worktree`, `fractalpus stack-profile` -> `fractalpus init stack-profile`. `fractalpus/cli.py` also exposes `evolve` and `elegance`.
 
@@ -118,6 +118,12 @@ Unified Living CLI: `fractalpus --help` groups commands into 15 domain verbs (pa
 - `fractalpus autopilot-verify` (`rpc-health|workspace-parity|verify`) — sovereign autopilot RPC/CLI health bridge and workspace parity verifier.
 - `fractalpus daemon-watchdog` (`launch|watchdog|reap`) — native breakaway daemon launcher, 60s hook watchdog, and disk-pressure reaper.
 - `fractalpus smartscript-compile` (`compile|verify|stats`) — trace-to-hybrid-smartscript compiler for deterministic+S1 workflow graduation.
+- `fractalpus depot` (`status|catalog|probe|run`) — zero-shelfware Smartscript-Depot v0.2.x dynamic capability bridge CLI.
+- `fractalpus frontier-belief-swarm` (`status|verify|transfer`) — Bayesian Belief DAG, Swarm Thermodynamics, and cross-project transfer CLI.
+- `fractalpus nozzle` (`run|list|verify`) — cellular SmartScript nozzle runner (`board-batch`, `blind-council`, `verify/slice`).
+- `fractalpus projects` (`discover|bootstrap|launch|transfer`) — first-class multi-project Antigravity L0 orchestrator CLI.
+- `fractalpus rsi-cockpit` (`render|status`) — live RSI behavioral delta cockpit renderer (`HTML`/`Markdown`/`JSONL`).
+- `fractalpus speculative` (`status|race`) — cellular speculative execution race & telemetry CLI organ.
 - `fractalpus wire-mesh` (`route|budget|status`) — native Blood `#1396` market router and modality budget portal.
 - `fractalpus crucible-gen4-live` (`run|verify|report`) — live-LLM 2-stage `#368-v2` `Gen_4` FOOM runner and active `<=4KB` slim-membrane bus pipeline.
 - `fractalpus crystallize` (`run|verify|status`) — 4-rung Taste-the-Sauce autonomic crystallizer and Jev `1.16` semantic boundary portal compiler.
@@ -161,14 +167,14 @@ Evolved from v2.8.0's 5x8 (40-pair) PCP matrix to 5x16 (80-pair) with `mutation_
 - **Composition:** `Base + Level + Role + Project + Pins`. `models.role_overrides` defaults to `{}` (QualityMaxx defaults: `l0=gemini-4-neon-xhigh`, `l1=gemini-4-neon-high`, `l2=gemini-4-neon-medium`, `l3=gemini-helium-high`, `l3_subagent`/`worker`/`subagent=gemini-helium-medium`, `peer_sniper=gemini-4-neon-medium`; banned universal: `flash_lite, flash-lite, claude, anthropic, opus, sonnet, haiku, hydrogen`).
 
 <!-- FRACTALPUS:AUTOGEN:START -->
-## Live `v5.4.0` Capabilities & Parity Snapshot
+## Live `v5.4.2` Capabilities & Parity Snapshot
 
-- **Parity & Sync:** `v5.4.0` · `154` top-level CLI commands · `5` PCP levels × `16` core PCP roles · `30` bundled skills · `80` scripts · `19` native Blood crates (`fractalpus-native/`) · `10` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
+- **Parity & Sync:** `v5.4.2` · `158` top-level CLI commands · `5` PCP levels × `16` core PCP roles · `30` bundled skills · `81` scripts · `19` native Blood crates (`fractalpus-native/`) · `10` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
 - **Model Tier Defaults (`fractalpus.config.json`):** L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` (`gear_default=cruise`).
 - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus `topology.sniper_max_files: 20`.
 - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
 - **Capability Index (`fractalpus.capability_discovery`):** `smartscripts_count=0`, `enabled_capabilities_count=0` (verify live receipts via `fractalpus capabilities --verify-live`).
-- **`v5.4.0` Highlights (`CHANGELOG.md`):** **Fast 1-Job PR CI & Hygiene Parity (`#3836`, `#3864`, `#3894`, `#3896`, `#3899`):** Single-job PR CI, wheel smoke with bundled… · **Gen-3 Bus Fast-Spawn & Self-Cleaning Leases (`#3887`, `#3875`, `#3890`):** Added persistent local bus `fast-spawn` pool, self-cleaning… · **Gen-3 SmartScript Nozzles & `fractalpus_do` MCP (`#3866`, `#3881`, `#3886`, `#3882`, `#3867`):** Shipped `board-batch`, `blind-council`…
+- **`v5.4.2` Highlights (`CHANGELOG.md`):** **First-Class Multi-Project Antigravity L0 Orchestrator (#4004, Closes #3934):** Added · **Living MCP · **Live 50-Spawn Antigravity RPC Benchmark (#4001, Closes #3948):** Added scripts/bench_fast_spawn_live_rpc_50.py for honest 50-spawn…
 - **Release History:** Older release notes live in [`CHANGELOG.md`](CHANGELOG.md).
 <!-- FRACTALPUS:AUTOGEN:END -->
 
@@ -187,7 +193,7 @@ Deterministic 6-layer precedence (lowest to highest):
 6. `FRACTALPUS_*` env vars (`ANTIGRAVITY_PROJECT_ID`)
 
 - **Auto-detect & Assets:** `init --auto` populates `github.repo` via `origin` auto-detect. `assets/logo.svg` is bundled as `share/fractalpus/assets/logo.svg`.
-- **Live Scripts (`80` `scripts/*.py` modules):** Highlights include `rsi_metrics.py`, `pcp_engine.py`, `check_public_hygiene.py`, `check_release_parity.py`, `anti_theater_guard.py`, `borax_stub_audit.py`, `config_loader.py`, `fractalpus_cli.py`, `org_bus.py`, `org_bus_supervisor.py`, `org_vitals.py`, `gh_board.py`, `ci_router.py`, `merge_train.py`, `behavioral_crosscheck.py`, `repo_profiler.py`, `migrations.py`, `peer_reviewer.py`, `gear_shifting.py`, `jev_adapter.py`, `jev_gates.py`, `jev_tile_search.py`, `jev_watch.py`, `graveyard_graph.py`, `routing_bandit.py`, `rsi_propose.py`, `live_activation_verify.py`, `clean_room_acceptance.py`, and `invoke_astra_portable.py`.
+- **Live Scripts (`81` `scripts/*.py` modules):** Highlights include `rsi_metrics.py`, `pcp_engine.py`, `check_public_hygiene.py`, `check_release_parity.py`, `anti_theater_guard.py`, `borax_stub_audit.py`, `config_loader.py`, `fractalpus_cli.py`, `org_bus.py`, `org_bus_supervisor.py`, `org_vitals.py`, `gh_board.py`, `ci_router.py`, `merge_train.py`, `behavioral_crosscheck.py`, `repo_profiler.py`, `migrations.py`, `peer_reviewer.py`, `gear_shifting.py`, `jev_adapter.py`, `jev_gates.py`, `jev_tile_search.py`, `jev_watch.py`, `graveyard_graph.py`, `routing_bandit.py`, `rsi_propose.py`, `live_activation_verify.py`, `clean_room_acceptance.py`, and `invoke_astra_portable.py`.
 
 ## Docs Index
 

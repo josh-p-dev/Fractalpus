@@ -33,6 +33,7 @@ from fractalpus.autopilot.heartbeat_supervisor import (
 )
 from fractalpus.autopilot.merge_train_v2 import MergeTrainDaemonV2
 from fractalpus.autopilot.subsystems import discover_autopilot_subsystems
+from fractalpus.autopilot.ticks import run_autopilot_ticks
 from fractalpus.hook_isolation_canary import run_hook_isolation_canary
 from fractalpus.plugin_recovery import backup_path, is_link, plugin_lock, quarantine_and_restore
 from fractalpus.subprocess_utils import WIN32_DETACHED_PROCESS, windows_silent_subprocess_kwargs
@@ -369,6 +370,7 @@ class DaemonTickResult:
     last_errors: list[str] = field(default_factory=list)
     active_subsystems: list[str] = field(default_factory=list)
     shifts_dir: str = ""
+    tick_cells: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -503,6 +505,8 @@ class AutopilotDaemonSupervisor:
         self._tick_count: int = 0
         self._last_run_ts: dict[str, float] = {}
         self._last_receipts: dict[str, dict[str, Any]] = {}
+        self._tick_cells_last_run_ts: dict[str, float] = {}
+        self._last_tick_cells: dict[str, Any] = {}
         self._in_flight: dict[str, dict[str, Any]] = {}
         self._async_pending: dict[str, dict[str, Any]] = {}
         self._in_flight_lock = threading.Lock()
@@ -1849,6 +1853,18 @@ class AutopilotDaemonSupervisor:
             if not receipt.ok and receipt.error:
                 errors.append(f"{name}: {receipt.error}")
 
+        tick_cells_receipt = run_autopilot_ticks(
+            self.repo_dir,
+            context={"dry_run": dry_run, "tick_count": self._tick_count, "now_ts": now_ts},
+            cell_budget_sec=1.5,
+            pack_budget_sec=4.5,
+            last_run_ts=self._tick_cells_last_run_ts,
+            now_ts=now_ts,
+            force=force_all,
+        )
+        self._tick_cells_last_run_ts = dict(tick_cells_receipt.get("last_run_ts") or {})
+        self._last_tick_cells = dict(tick_cells_receipt)
+
         status_str = "degraded" if errors else "running"
         duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -1865,6 +1881,7 @@ class AutopilotDaemonSupervisor:
             last_errors=errors,
             active_subsystems=list(self.active_subsystems),
             shifts_dir=str(self.shifts_dir),
+            tick_cells=tick_cells_receipt,
         )
         payload = result.to_dict()
         self._write_status(payload)
@@ -2149,6 +2166,7 @@ class AutopilotDaemonSupervisor:
             "status_path": str(self.status_path),
             "active_subsystems": active_subsystems,
             "shifts_dir": shifts_dir,
+            "tick_cells": status_data.get("tick_cells") or dict(self._last_tick_cells),
         }
 
     def run_chaos_suite(

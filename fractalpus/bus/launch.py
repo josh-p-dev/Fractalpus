@@ -201,6 +201,102 @@ _WORKTREE_POOL_META_KEYS = (
 )
 _ROUTE_LOCK = threading.Lock()
 _DEFAULT_PRE_DISPATCH_TIMEOUT_S = 4.0
+_DEFAULT_HANDOFF_TIMEOUT_S = 15.0
+_DEFAULT_BATCH_LAUNCH_TIMEOUT_S = 120.0
+_DEFAULT_PREFLIGHT_CONES_TIMEOUT_S = 5.0
+_PREFLIGHT_CONE_EXCLUDED_DIRS = frozenset(
+    {
+        ".ops",
+        ".worktrees",
+        ".git",
+        "node_modules",
+        "__pycache__",
+        ".venv",
+        "venv",
+        ".pytest_cache",
+        "dist",
+        "build",
+    }
+)
+
+
+def _resolve_preflight_cones_timeout_s(override: float | None = None) -> float:
+    """Resolve the fail-open timeout budget for ``_run_preflight_architect_cones``."""
+    if override is not None:
+        return max(0.05, float(override))
+    raw = str(os.environ.get("FRACTALPUS_PREFLIGHT_CONES_TIMEOUT_S", "") or "").strip()
+    if raw:
+        try:
+            return max(0.05, float(raw))
+        except ValueError:
+            pass
+    return _DEFAULT_PREFLIGHT_CONES_TIMEOUT_S
+
+
+def _filter_preflight_cone_globs(
+    globs: list[str] | tuple[str, ...],
+) -> tuple[list[str], list[str]]:
+    """Filter out excluded noise dirs and bare/overbroad recursive ``/**`` globs.
+
+    Returns ``(kept, pruned)``.
+    """
+    kept: list[str] = []
+    pruned: list[str] = []
+    for raw in globs or ():
+        orig = str(raw or "").strip()
+        if not orig:
+            continue
+        norm = orig.replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        norm = norm.lstrip("/")
+        if not norm:
+            pruned.append(orig)
+            continue
+        parts = [p for p in norm.split("/") if p]
+        lower_parts = {p.lower() for p in parts}
+        if lower_parts & _PREFLIGHT_CONE_EXCLUDED_DIRS:
+            pruned.append(orig)
+            continue
+        is_bare_recursive = norm in ("**", "**/*", "*", "*/**") or all(
+            re.fullmatch(r"[*?]+", p) for p in parts
+        )
+        if is_bare_recursive:
+            pruned.append(orig)
+            continue
+        if norm.endswith("/**"):
+            prefix = norm[:-3].rstrip("/")
+            if not prefix or "*" in prefix or "?" in prefix:
+                pruned.append(orig)
+                continue
+        kept.append(orig)
+    return kept, pruned
+
+
+def _resolve_handoff_timeout_s(override: float | None = None) -> float:
+    """Resolve the bounded timeout budget for ``--handoff-from-cid`` synthesis."""
+    if override is not None:
+        return max(0.05, float(override))
+    raw = str(os.environ.get("FRACTALPUS_HANDOFF_TIMEOUT_S", "") or "").strip()
+    if raw:
+        try:
+            return max(0.05, float(raw))
+        except ValueError:
+            pass
+    return _DEFAULT_HANDOFF_TIMEOUT_S
+
+
+def _resolve_batch_launch_timeout_s(override: float | None = None) -> float:
+    """Resolve the bounded wall-clock timeout budget for ``cmd_launch`` worker RPCs."""
+    if override is not None:
+        return max(1.0, float(override))
+    raw = str(os.environ.get("FRACTALPUS_BATCH_LAUNCH_TIMEOUT_S", "") or "").strip()
+    if raw:
+        try:
+            return max(1.0, float(raw))
+        except ValueError:
+            pass
+    return _DEFAULT_BATCH_LAUNCH_TIMEOUT_S
 
 
 def _get_pre_dispatch_timeout_s(override: float | None = None) -> float:
@@ -476,7 +572,7 @@ def _write_cold_start_shift_card(
     shifts_dir: str = "",
     no_central_index: bool = False,
 ) -> list[pathlib.Path]:
-    """Write a minimal shift card to `.ops/shifts/<cid>.json` immediately after CreateConversation.
+    """Write a minimal shift card to `<shifts_dir>/active/<cid>.json` immediately after CreateConversation.
 
     Ensures Turn 0 hooks (`resolve_caller_level`) read the accurate level/role even
     before full PCP card minting, hash rendering, and routing receipts complete.
@@ -525,8 +621,16 @@ def _write_cold_start_shift_card(
             continue
         seen.add(key)
         try:
-            sd.mkdir(parents=True, exist_ok=True)
-            out_path = sd / f"{cid}.json"
+            if sd.name.lower() == "active":
+                out_path = sd / f"{cid}.json"
+            else:
+                try:
+                    from fractalpus.bus.self_cleaning_lease import active_shift_card_path
+
+                    out_path = active_shift_card_path(sd, cid)
+                except Exception:
+                    out_path = sd / "active" / f"{cid}.json"
+            out_path.parent.mkdir(parents=True, exist_ok=True)
             if callable(atomic_write):
                 atomic_write(out_path, card)
             else:
@@ -821,6 +925,57 @@ def _bind_pre_dispatch_context(
             return str(getattr(cone_res, "block", "") or "").strip()
         parallel_stages["memory_cone"] = _stage_memory_cone
 
+    if resolved_cwd is not None and resolved_cwd.exists() and owned_globs:
+        def _stage_cone_context() -> dict[str, Any] | None:
+            from fractalpus.context_membrane.cone_context import (
+                ContextNeedV1,
+                HostGrantV1,
+                build_cone_context,
+            )
+
+            norm_targets = tuple(
+                str(g).replace("\\", "/").lstrip("./").strip()
+                for g in owned_globs
+                if str(g).strip()
+            )
+            if not norm_targets:
+                return None
+            grant = HostGrantV1(
+                grant_id="bus_pre_dispatch",
+                allowed_scopes=("ast_cone", "scars", "doctrine", "plans"),
+                allowed_processing=("local_only",),
+                allowed_may_influence=("prompt_context",),
+                max_bytes=1024,
+                max_model_calls=0,
+            )
+            need = ContextNeedV1(
+                slot=str(slot or "repo_cone"),
+                mode="optional",
+                purpose="pre_dispatch_context",
+                decision=str(title or prompt_text[:200] or "").strip(),
+                repo_root=str(resolved_cwd),
+                target_paths=norm_targets,
+                scopes=("ast_cone", "scars", "doctrine", "plans"),
+                may_influence=("prompt_context",),
+                processing="local_only",
+                max_bytes=1024,
+                max_model_calls=0,
+            )
+            slice_obj = build_cone_context(need, grant=grant, enable_jev=False)
+            status = str(getattr(slice_obj, "status", "") or "").strip()
+            rendered = str(getattr(slice_obj, "rendered_text", "") or "").strip()
+            merkle_root = str(getattr(slice_obj, "merkle_root", "") or "").strip()
+            if not merkle_root:
+                merkle_obj = getattr(slice_obj, "merkle", None)
+                if merkle_obj is not None:
+                    merkle_root = str(getattr(merkle_obj, "merkle_root", "") or "").strip()
+            return {
+                "status": status,
+                "rendered_text": rendered,
+                "merkle_root": merkle_root,
+            }
+        parallel_stages["cone_context"] = _stage_cone_context
+
     stage_results, _stage_tel = _run_pre_dispatch_stages_parallel(parallel_stages)
 
     # 1. Resolved specialization overlay (fail-closed RoleBoundaryFirewall validation)
@@ -920,6 +1075,24 @@ def _bind_pre_dispatch_context(
             digest = hashlib.sha256(cone_block.encode("utf-8")).hexdigest()[:16]
             sections.append(f"{cone_block}\n(memory_cone_digest={digest})")
             meta["memory_cone_digest"] = digest
+
+    # 4b. Bounded Merkle-fresh cone context (<1 KB, S0 local_only, fail-open)
+    cc_res = stage_results.get("cone_context")
+    if isinstance(cc_res, dict):
+        cc_status = str(cc_res.get("status") or "").strip()
+        cc_text = str(cc_res.get("rendered_text") or "").strip()
+        cc_merkle = str(cc_res.get("merkle_root") or "").strip()
+        if cc_status in ("ready", "partial") and cc_text:
+            cc_bytes_raw = cc_text.encode("utf-8")
+            if len(cc_bytes_raw) > 1024:
+                cc_text = cc_bytes_raw[:1024].decode("utf-8", errors="ignore").rstrip()
+            cc_byte_len = len(cc_text.encode("utf-8"))
+            meta["cone_context_status"] = cc_status
+            meta["cone_context_bytes"] = cc_byte_len
+            if cc_merkle:
+                meta["cone_context_merkle_root"] = cc_merkle[:16]
+            if cc_text and cc_text not in prompt_text and "### Cone Context (Merkle-Fresh)" not in prompt_text:
+                sections.append(f"### Cone Context (Merkle-Fresh)\n{cc_text}")
 
     # 5. Stigmergic bus bridge pre-launch route & claim return value
     bridge_summary = _extract_bridge_route_summary(bridge_result)
@@ -1171,35 +1344,68 @@ def _run_preflight_architect_cones(
     prepared_lanes: list[dict[str, Any]],
     *,
     max_depth: int = 3,
+    timeout_s: float | None = None,
 ) -> dict[str, Any] | None:
-    """Run fail-open AST conflict cone validation across >=2 lanes with owned_globs."""
+    """Run fail-open, bounded-timeout AST conflict cone validation across >=2 lanes."""
     if not repo_root:
         return None
     root_path = pathlib.Path(repo_root)
     if not root_path.exists():
         return None
     lanes_spec: list[dict[str, Any]] = []
+    total_pruned = 0
     for lane in prepared_lanes or []:
         if not isinstance(lane, dict):
             continue
         entry = lane.get("entry") if isinstance(lane.get("entry"), dict) else lane
         slot = str(entry.get("slot") or lane.get("slot") or "").strip()
-        owned_globs = [str(g).strip() for g in (entry.get("owned_globs") or []) if str(g).strip()]
-        if slot and owned_globs:
-            lanes_spec.append({"lane": slot, "owned_globs": owned_globs})
+        raw_globs = [str(g).strip() for g in (entry.get("owned_globs") or []) if str(g).strip()]
+        filtered_globs, pruned_globs = _filter_preflight_cone_globs(raw_globs)
+        total_pruned += len(pruned_globs)
+        if slot and filtered_globs:
+            lanes_spec.append({"lane": slot, "owned_globs": filtered_globs})
+    if total_pruned:
+        print(
+            f"[architect-cones] note: pruned {total_pruned} excluded/overbroad glob(s) from preflight scan",
+            file=sys.stderr,
+            flush=True,
+        )
     if len(lanes_spec) < 2:
         return None
-    try:
-        from fractalpus.architect.ast_conflict_cones import analyze_conflict_cones
 
-        report = analyze_conflict_cones(
-            root_path,
-            lanes_spec,
-            exclude_tests=True,
-            max_depth=max_depth,
+    eff_timeout_s = _resolve_preflight_cones_timeout_s(timeout_s)
+    result_box: dict[str, Any] = {}
+
+    def _run_cones() -> None:
+        try:
+            from fractalpus.architect.ast_conflict_cones import analyze_conflict_cones
+
+            result_box["report"] = analyze_conflict_cones(
+                root_path,
+                lanes_spec,
+                exclude_tests=True,
+                max_depth=max_depth,
+            )
+        except Exception as exc:
+            result_box["error"] = exc
+
+    worker = threading.Thread(
+        target=_run_cones,
+        name="preflight-architect-cones",
+        daemon=True,
+    )
+    worker.start()
+    worker.join(timeout=eff_timeout_s)
+    if worker.is_alive():
+        print(
+            f"[architect-cones] warn: preflight timed out after {eff_timeout_s:.1f}s; failing open",
+            file=sys.stderr,
+            flush=True,
         )
-    except Exception:
         return None
+    if "error" in result_box:
+        return None
+    report = result_box.get("report")
     if not isinstance(report, dict):
         return None
     return {
@@ -2341,11 +2547,12 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
             lane["has_pre_resolved_overlay"] = True
             if pre_binding:
                 entry["pre_dispatch_binding"] = pre_binding
-            active_ledger, b_handle = ob.budget_reserve_launch(
-                entry["slot"],
-                ops_runtime_dir=budget_ops_dir,
-                ledger=budget_ledger,
-            )
+            with budget_lock:
+                active_ledger, b_handle = ob.budget_reserve_launch(
+                    entry["slot"],
+                    ops_runtime_dir=budget_ops_dir,
+                    ledger=budget_ledger,
+                )
             lane["budget_ledger"] = active_ledger
             lane["budget_handle"] = b_handle
             conv, used_model = _dispatch_lane(
@@ -2397,13 +2604,36 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     failures: list[tuple[str, str, BaseException]] = []
 
     budget_ledger = ob.get_budget_ledger(budget_ops_dir)
+    budget_lock = threading.Lock()
+    batch_timeout_s = _resolve_batch_launch_timeout_s()
+    batch_deadline = time.monotonic() + batch_timeout_s
+    pool_workers = max(1, min(len(prepared_lanes), max(1, (os.cpu_count() or 1) * 2)))
+    executor = concurrent.futures.ThreadPoolExecutor(
+        max_workers=pool_workers,
+        thread_name_prefix="bus-launch-rpc",
+    )
+    fut_to_lane: dict[concurrent.futures.Future[Any], dict[str, Any]] = {}
     try:
         # Reserve each lane's budget lease inside _run_lane_rpc immediately before dispatch
         # so queued lanes never expire before RPC execution (P1 #3).
-        pool_workers = max(1, min(len(prepared_lanes), max(1, (os.cpu_count() or 1) * 2)))
-        with concurrent.futures.ThreadPoolExecutor(max_workers=pool_workers) as executor:
-            futures = [executor.submit(_run_lane_rpc, lane) for lane in prepared_lanes]
-            for fut in concurrent.futures.as_completed(futures):
+        # Use non-blocking shutdown(wait=False, cancel_futures=True) + explicit deadline so
+        # a single hung RPC/subprocess NEVER wedges the entire batch at status="reserving".
+        for lane in prepared_lanes:
+            fut_to_lane[executor.submit(_run_lane_rpc, lane)] = lane
+
+        pending = set(fut_to_lane.keys())
+        while pending:
+            remaining = batch_deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            done, pending = concurrent.futures.wait(
+                pending,
+                timeout=remaining,
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            if not done:
+                continue
+            for fut in done:
                 lane, conv, used_model, exc = fut.result()
                 tok = lane["reservation_token"]
                 entry = lane["entry"]
@@ -2437,7 +2667,8 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                         else:
                             failures.append((entry["slot"], failed_cid, exc or RuntimeError(f"Launch failed for {entry['slot']}")))
                     else:
-                        ob.budget_finalize_launch(lane_ledger, b_handle, ok=False, reason=str(exc or "launch_failed"))
+                        with budget_lock:
+                            ob.budget_finalize_launch(lane_ledger, b_handle, ok=False, reason=str(exc or "launch_failed"))
                         ob._remove_reservation_by_token_locked(spec_path, tok)
                         failures.append((entry["slot"], "", exc or RuntimeError(f"Launch failed for {entry['slot']}")))
                     if lane_ledger is not None and lane_ledger is not budget_ledger:
@@ -2494,7 +2725,25 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                     continue
 
                 succeeded.append((lane, conv, used_model))
+
+        for hung_fut in pending:
+            hung_fut.cancel()
+            lane = fut_to_lane[hung_fut]
+            entry = lane["entry"]
+            slot_name = str(entry.get("slot") or "")
+            tok = str(lane.get("reservation_token") or "")
+            timeout_exc = TimeoutError(
+                f"Batch launch timed out for {slot_name} after {batch_timeout_s:.1f}s"
+            )
+            print(f"[launch] warn: {timeout_exc}; releasing reservation", file=sys.stderr, flush=True)
+            if tok:
+                try:
+                    ob._remove_reservation_by_token_locked(spec_path, tok)
+                except Exception:
+                    pass
+            failures.append((slot_name, "", timeout_exc))
     finally:
+        executor.shutdown(wait=False, cancel_futures=True)
         if budget_ledger is not None:
             try:
                 budget_ledger.close()
@@ -2811,38 +3060,18 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     return 0
 
 
-def synthesize_and_attach_handoff_from_cid(
-    outgoing_cid: str,
+def _synthesize_handoff_from_cid_inner(
+    cid: str,
+    target_dir: pathlib.Path,
+    md_path: pathlib.Path,
+    json_path: pathlib.Path,
     *,
-    out_dir: pathlib.Path,
     repo_root: pathlib.Path | None = None,
     shifts_dir: str = "",
     transcript_dir: pathlib.Path | str | None = None,
     live_s2: bool | None = None,
     live_s1: bool | None = None,
 ) -> dict[str, Any]:
-    """Synthesize a lossless shift handoff capsule from an outgoing conversation ID.
-
-    Tries ``fractalpus.consolidation.full_session_handoff_organ.synthesize_lossless_shift_handoff``
-    first, and falls back to ``fractalpus.consolidation.lossless_handoff_compressor.compress_handoff``
-    on the outgoing CID's transcript when the full organ is not yet installed.
-    Always preserves the full synthesized markdown with zero 60-line truncation cliff.
-    """
-    cid = str(outgoing_cid or "").strip()
-    target_dir = pathlib.Path(out_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
-    md_path = target_dir / "SHIFT_HANDOFF.md"
-    json_path = target_dir / "SHIFT_HANDOFF.json"
-
-    if not cid:
-        return {
-            "ok": False,
-            "source": "none",
-            "markdown": "",
-            "handoff_md_path": "",
-            "handoff_json_path": "",
-            "reason": "empty_outgoing_cid",
-        }
 
     # 1. Primary path: full_session_handoff_organ
     # Use importlib.import_module so sys.modules overrides/monkeypatches are honored
@@ -3005,12 +3234,197 @@ def synthesize_and_attach_handoff_from_cid(
     }
 
 
+def synthesize_and_attach_handoff_from_cid(
+    outgoing_cid: str,
+    *,
+    out_dir: pathlib.Path,
+    repo_root: pathlib.Path | None = None,
+    shifts_dir: str = "",
+    transcript_dir: pathlib.Path | str | None = None,
+    live_s2: bool | None = None,
+    live_s1: bool | None = None,
+    timeout_s: float | None = None,
+) -> dict[str, Any]:
+    """Synthesize a lossless shift handoff capsule from an outgoing conversation ID.
+
+    Tries ``fractalpus.consolidation.full_session_handoff_organ.synthesize_lossless_shift_handoff``
+    first, and falls back to ``fractalpus.consolidation.lossless_handoff_compressor.compress_handoff``
+    on the outgoing CID's transcript when the full organ is not yet installed.
+    Executes synthesis in a daemon thread with a strict bounded timeout (default 15.0s,
+    configurable via ``FRACTALPUS_HANDOFF_TIMEOUT_S`` or ``timeout_s``) so L0/L1 shift
+    rotations never hang waiting on a stalled subprocess or RPC.
+    """
+    cid = str(outgoing_cid or "").strip()
+    target_dir = pathlib.Path(out_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    md_path = target_dir / "SHIFT_HANDOFF.md"
+    json_path = target_dir / "SHIFT_HANDOFF.json"
+
+    if not cid:
+        return {
+            "ok": False,
+            "source": "none",
+            "markdown": "",
+            "handoff_md_path": "",
+            "handoff_json_path": "",
+            "reason": "empty_outgoing_cid",
+        }
+
+    eff_timeout_s = _resolve_handoff_timeout_s(timeout_s)
+    result_box: dict[str, Any] = {}
+
+    def _worker() -> None:
+        try:
+            result_box["result"] = _synthesize_handoff_from_cid_inner(
+                cid,
+                target_dir,
+                md_path,
+                json_path,
+                repo_root=repo_root,
+                shifts_dir=shifts_dir,
+                transcript_dir=transcript_dir,
+                live_s2=live_s2,
+                live_s1=live_s1,
+            )
+        except Exception as exc:
+            result_box["error"] = exc
+
+    worker = threading.Thread(
+        target=_worker,
+        name=f"handoff-synth-{cid[:8]}",
+        daemon=True,
+    )
+    worker.start()
+    worker.join(timeout=eff_timeout_s)
+
+    if worker.is_alive():
+        print(
+            f"[handoff] warn: synthesis for {cid} timed out after {eff_timeout_s:.1f}s; "
+            "using minimal local fallback summary",
+            file=sys.stderr,
+            flush=True,
+        )
+        fallback_md = (
+            f"# Minimal Shift Handoff (Timeout Fallback)\n\n"
+            f"- Outgoing CID: `{cid}`\n"
+            f"- Reason: handoff synthesis exceeded {eff_timeout_s:.1f}s timeout\n\n"
+            f"Resume from live workspace state, `.ops/CURRENT.md`, and `.ops/MISSION.json`.\n"
+        )
+        fallback_payload = {
+            "schema_version": "1.0",
+            "outgoing_cid": cid,
+            "source": "timeout_fallback",
+            "timed_out": True,
+            "timeout_s": eff_timeout_s,
+            "reason": f"timeout_after_{eff_timeout_s:.1f}s",
+        }
+        try:
+            md_path.write_text(fallback_md, encoding="utf-8")
+            json_path.write_text(json.dumps(fallback_payload, indent=2) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+        return {
+            "ok": True,
+            "source": "timeout_fallback",
+            "markdown": fallback_md,
+            "handoff_md_path": str(md_path) if md_path.is_file() else "",
+            "handoff_json_path": str(json_path) if json_path.is_file() else "",
+            "reason": f"timeout_after_{eff_timeout_s:.1f}s",
+            "timed_out": True,
+            "timeout_s": eff_timeout_s,
+        }
+
+    if "error" in result_box:
+        err = result_box["error"]
+        print(
+            f"[handoff] warn: synthesis for {cid} failed ({type(err).__name__}: {err}); "
+            "using minimal local fallback summary",
+            file=sys.stderr,
+            flush=True,
+        )
+        fallback_md = (
+            f"# Minimal Shift Handoff (Error Fallback)\n\n"
+            f"- Outgoing CID: `{cid}`\n"
+            f"- Reason: {type(err).__name__}: {err}\n\n"
+            f"Resume from live workspace state, `.ops/CURRENT.md`, and `.ops/MISSION.json`.\n"
+        )
+        fallback_payload = {
+            "schema_version": "1.0",
+            "outgoing_cid": cid,
+            "source": "error_fallback",
+            "error": f"{type(err).__name__}: {err}",
+            "reason": f"error:{type(err).__name__}",
+        }
+        try:
+            md_path.write_text(fallback_md, encoding="utf-8")
+            json_path.write_text(json.dumps(fallback_payload, indent=2) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+        return {
+            "ok": True,
+            "source": "error_fallback",
+            "markdown": fallback_md,
+            "handoff_md_path": str(md_path) if md_path.is_file() else "",
+            "handoff_json_path": str(json_path) if json_path.is_file() else "",
+            "reason": f"error:{type(err).__name__}",
+        }
+
+    return result_box["result"]
+
+
 def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     ob = resolve_org_bus(org_bus_mod)
-    if getattr(args, "fast_spawn", False) or os.environ.get("FRACTALPUS_FAST_SPAWN", "").strip() == "1":
-        from fractalpus.bus.fast_spawn import handle_launch_one_fast_spawn
+    raw_fast_spawn_env = str(os.environ.get("FRACTALPUS_FAST_SPAWN", "") or "").strip().lower()
+    env_disabled = raw_fast_spawn_env in ("0", "false", "no", "off")
+    no_fast_spawn = bool(getattr(args, "no_fast_spawn", False))
+    explicit_fast_spawn = (
+        bool(getattr(args, "fast_spawn", False))
+        or raw_fast_spawn_env in ("1", "true", "yes", "on")
+    ) and not no_fast_spawn and not env_disabled
+    if explicit_fast_spawn:
+        use_fast_spawn = True
+    else:
+        try:
+            from fractalpus.bus.fast_spawn import is_fast_spawn_enabled
 
-        return handle_launch_one_fast_spawn(args, ob=ob)
+            use_fast_spawn = bool(is_fast_spawn_enabled(args))
+        except Exception:
+            use_fast_spawn = not no_fast_spawn and not env_disabled
+    if use_fast_spawn:
+        can_use_fast_spawn = explicit_fast_spawn
+        if not can_use_fast_spawn:
+            # Default-ON fast-spawn applies only when no full-RPC-only flags are set
+            # and a live daemon is reachable; otherwise fail open to CreateConversation.
+            has_full_rpc_flags = bool(
+                str(getattr(args, "handoff_from_cid", "") or "").strip()
+                or str(getattr(args, "retire_old_cid", "") or "").strip()
+                or str(getattr(args, "registry_json", "") or "").strip()
+            )
+            if not has_full_rpc_flags:
+                try:
+                    from fractalpus.bus.daemon import is_daemon_alive
+
+                    repo_root_raw = str(getattr(args, "repo_root", "") or "").strip()
+                    state_path_raw = str(getattr(args, "daemon_state", "") or "").strip() or None
+                    can_use_fast_spawn = bool(
+                        is_daemon_alive(
+                            state_path=state_path_raw,
+                            repo_root=pathlib.Path(repo_root_raw) if repo_root_raw else None,
+                        )
+                    )
+                except Exception:
+                    can_use_fast_spawn = False
+        if can_use_fast_spawn:
+            try:
+                from fractalpus.bus.fast_spawn import handle_launch_one_fast_spawn
+
+                return handle_launch_one_fast_spawn(args, ob=ob)
+            except Exception as exc:
+                print(
+                    f"[fast-spawn] warn: fallback to standard launch ({type(exc).__name__}: {exc})",
+                    file=sys.stderr,
+                    flush=True,
+                )
     with _launch_io_memo_scope(ob):
         return _cmd_launch_one_impl(args, ob=ob)
 
@@ -3969,7 +4383,8 @@ def register_launch_commands(subparsers, org_bus_mod=None):
     p_one.add_argument("--disk-block-gb", type=float, default=None, help="Override disk guard block threshold in GB")
     p_one.add_argument("--ignore-disk-guard", action="store_true", default=False, help="Downgrade disk guard block to a warning and proceed")
     p_one.add_argument("--no-worktree-pool", action="store_true", default=False, help="Disable multi-drive disk-aware worktree and cache pool spillover")
-    p_one.add_argument("--fast-spawn", action="store_true", default=False, help="Use daemon/warm-pool fast-spawn path with async enrichment")
+    p_one.add_argument("--fast-spawn", action="store_true", default=False, help="Explicit opt-in alias for default-on daemon/warm-pool fast-spawn path")
+    p_one.add_argument("--no-fast-spawn", action="store_true", default=False, help="Disable default-on fast-spawn path and always use standard CreateConversation")
     p_one.set_defaults(func=_cmd_launch_one)
 
     p_sniper = subparsers.add_parser("launch-sniper", allow_abbrev=False, help="Launch a direct L2 sniper conversation for a semantically isolated, single-subsystem fix (delegates to launch-one)")

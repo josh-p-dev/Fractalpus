@@ -56,6 +56,23 @@ except ImportError:  # pragma: no cover - standalone fallback
 
     sign_receipt = None  # type: ignore[assignment]
 
+try:
+    from smartscript_depot.core.algebra import (
+        AlgebraicResult,
+        Comb,
+        ExecContext,
+        FanOut,
+        Pipe,
+    )
+    HAS_SMARTSCRIPT_DEPOT = True
+except ImportError:
+    HAS_SMARTSCRIPT_DEPOT = False
+    AlgebraicResult = None  # type: ignore[assignment,misc]
+    Comb = None  # type: ignore[assignment,misc]
+    ExecContext = None  # type: ignore[assignment,misc]
+    FanOut = None  # type: ignore[assignment,misc]
+    Pipe = None  # type: ignore[assignment,misc]
+
 GraphQLTransport = Callable[[str, dict[str, Any], dict[str, str]], dict[str, Any]]
 
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -565,6 +582,259 @@ def _build_receipt(
     return _sign_payload(receipt, secret_key=secret_key)
 
 
+def build_board_batch_pipeline(
+    *,
+    repo: str = DEFAULT_REPO,
+    epic: int | None = None,
+    dry_run: bool = False,
+    benchmark: bool = False,
+    refresh_cache: bool = False,
+    cache_ttl_seconds: float = DEFAULT_CACHE_TTL_SECONDS,
+    secret_key: str | None = None,
+    transport: GraphQLTransport | None = None,
+) -> Any:
+    """Build the 4-stage board-batch pipeline using smartscript_depot algebra or stdlib fallback."""
+
+    def _plan_or_resolve(normalized: list[dict[str, Any]], all_labels: list[str]) -> dict[str, Any]:
+        if benchmark:
+            try:
+                meta, rt, http_status = _resolve_metadata(
+                    repo,
+                    all_labels,
+                    epic,
+                    refresh_cache=True,
+                    cache_ttl_seconds=0.0,
+                    transport=transport,
+                )
+                return {
+                    "terminal": True,
+                    "receipt_kwargs": {
+                        "status": "ok",
+                        "repo": repo,
+                        "epic": epic,
+                        "dry_run": True,
+                        "created": [],
+                        "graphql_roundtrips": rt,
+                        "airlock_passed": True,
+                        "extra": {
+                            "benchmark": True,
+                            "http_status": http_status,
+                            "resolved": {
+                                "repo_id_found": bool(meta.get("repo_id")),
+                                "labels_resolved": len(meta.get("label_id_map") or {}),
+                                "epic_id_found": bool(meta.get("epic_id")),
+                            },
+                        },
+                    },
+                }
+            except (ValueError, GraphQLRequestError) as exc:
+                return {
+                    "terminal": True,
+                    "receipt_kwargs": {
+                        "status": "error",
+                        "repo": repo,
+                        "epic": epic,
+                        "dry_run": True,
+                        "created": [],
+                        "graphql_roundtrips": 1,
+                        "airlock_passed": True,
+                        "extra": {"benchmark": True, "error": str(exc)},
+                    },
+                }
+
+        if dry_run:
+            return {
+                "terminal": True,
+                "receipt_kwargs": {
+                    "status": "dry_run",
+                    "repo": repo,
+                    "epic": epic,
+                    "dry_run": True,
+                    "created": [],
+                    "graphql_roundtrips": 0,
+                    "airlock_passed": True,
+                    "extra": {"planned_count": len(normalized)},
+                },
+            }
+
+        if not normalized:
+            return {
+                "terminal": True,
+                "receipt_kwargs": {
+                    "status": "ok",
+                    "repo": repo,
+                    "epic": epic,
+                    "dry_run": False,
+                    "created": [],
+                    "graphql_roundtrips": 0,
+                    "airlock_passed": True,
+                },
+            }
+
+        try:
+            meta, resolve_rt, _ = _resolve_metadata(
+                repo,
+                all_labels,
+                epic,
+                refresh_cache=refresh_cache,
+                cache_ttl_seconds=cache_ttl_seconds,
+                transport=transport,
+            )
+            return {
+                "terminal": False,
+                "normalized": normalized,
+                "meta": meta,
+                "roundtrips": resolve_rt,
+            }
+        except (ValueError, GraphQLRequestError) as exc:
+            return {
+                "terminal": True,
+                "receipt_kwargs": {
+                    "status": "error",
+                    "repo": repo,
+                    "epic": epic,
+                    "dry_run": False,
+                    "created": [],
+                    "graphql_roundtrips": 0,
+                    "airlock_passed": True,
+                    "extra": {"error": str(exc)},
+                },
+            }
+
+    def _execute_plan(plan: dict[str, Any]) -> dict[str, Any]:
+        if plan.get("terminal"):
+            return dict(plan["receipt_kwargs"])
+
+        roundtrips = int(plan["roundtrips"])
+        meta = plan["meta"]
+        normalized = plan["normalized"]
+        try:
+            created_nodes, create_rt = _execute_create_adaptive(
+                meta["repo_id"],
+                normalized,
+                meta["label_id_map"],
+                transport=transport,
+            )
+            roundtrips += create_rt
+
+            created_ids = [str(node["id"]) for node in created_nodes if node.get("id")]
+            epic_id = meta.get("epic_id")
+            if epic is not None and epic_id and created_ids:
+                roundtrips += _execute_link_adaptive(epic_id, created_ids, transport=transport)
+
+            created_summary = [
+                {
+                    "number": node.get("number"),
+                    "url": node.get("url"),
+                    "epic": epic,
+                    "title": node.get("title"),
+                }
+                for node in created_nodes
+            ]
+            return {
+                "status": "ok",
+                "repo": repo,
+                "epic": epic,
+                "dry_run": False,
+                "created": created_summary,
+                "graphql_roundtrips": roundtrips,
+                "airlock_passed": True,
+            }
+        except (ValueError, GraphQLRequestError) as exc:
+            return {
+                "status": "error",
+                "repo": repo,
+                "epic": epic,
+                "dry_run": False,
+                "created": [],
+                "graphql_roundtrips": roundtrips,
+                "airlock_passed": True,
+                "extra": {"error": str(exc)},
+            }
+
+    if HAS_SMARTSCRIPT_DEPOT and Comb is not None and FanOut is not None and Pipe is not None and AlgebraicResult is not None:
+        def _normalize_step(raw_items: Any, _ctx: Any) -> Any:
+            return AlgebraicResult(value=_normalize_items(raw_items), provenance="s0_deterministic")
+
+        def _airlock_step(normalized: list[dict[str, Any]], ctx: Any) -> Any:
+            airlock_ok, violations = check_items_airlock(normalized)
+            if not airlock_ok:
+                ctx.bindings["airlock_violations"] = violations
+                return AlgebraicResult(
+                    value=violations,
+                    ok=False,
+                    provenance="s0_deterministic",
+                    verdict="VIOLATION",
+                    error="airlock_blocked",
+                )
+            return AlgebraicResult(value=[], ok=True, provenance="s0_deterministic", verdict="ALIGNED")
+
+        def _label_prep_step(normalized: list[dict[str, Any]], _ctx: Any) -> Any:
+            labels = [lbl for item in normalized for lbl in item.get("labels", ())]
+            return AlgebraicResult(value={"normalized": normalized, "labels": labels}, provenance="s0_deterministic")
+
+        def _query_step(pair: tuple[list[str], dict[str, Any]], _ctx: Any) -> Any:
+            _, prep = pair
+            return AlgebraicResult(
+                value=_plan_or_resolve(prep["normalized"], prep["labels"]),
+                provenance="s0_deterministic",
+            )
+
+        def _execute_step(plan: dict[str, Any], _ctx: Any) -> Any:
+            return AlgebraicResult(value=_execute_plan(plan), provenance="s0_deterministic")
+
+        def _audit_step(receipt_kwargs: dict[str, Any], ctx: Any) -> Any:
+            t0 = float(ctx.inputs.get("t0", time.perf_counter()))
+            receipt = _build_receipt(
+                **receipt_kwargs,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                secret_key=secret_key,
+            )
+            return AlgebraicResult(value=receipt, provenance="s0_deterministic")
+
+        normalize_stage = Comb(_normalize_step, op="board_batch:normalize")
+        airlock_stage = Comb(_airlock_step, op="board_batch:airlock")
+        label_prep_stage = Comb(_label_prep_step, op="board_batch:prepare_labels")
+        query_stage = Comb(_query_step, op="board_batch:query_plan")
+        execute_stage = Comb(_execute_step, op="board_batch:execute")
+        audit_stage = Comb(_audit_step, op="board_batch:audit_sign")
+
+        return (
+            normalize_stage
+            >> FanOut(airlock_stage, label_prep_stage)
+            >> query_stage
+            >> execute_stage
+            >> audit_stage
+        )
+
+    def _fallback_pipeline(raw_items: Any) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        normalized = _normalize_items(raw_items)
+        airlock_ok, violations = check_items_airlock(normalized)
+        if not airlock_ok:
+            return _build_receipt(
+                status="airlock_blocked",
+                repo=repo,
+                epic=epic,
+                dry_run=dry_run,
+                created=[],
+                graphql_roundtrips=0,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                airlock_passed=False,
+                secret_key=secret_key,
+                extra={"airlock_violations": violations},
+            )
+        labels = [lbl for item in normalized for lbl in item.get("labels", ())]
+        receipt_kwargs = _execute_plan(_plan_or_resolve(normalized, labels))
+        return _build_receipt(
+            **receipt_kwargs,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            secret_key=secret_key,
+        )
+
+    return _fallback_pipeline
+
+
 def run_board_batch(
     items: Sequence[Mapping[str, Any]] | None = None,
     *,
@@ -579,155 +849,34 @@ def run_board_batch(
 ) -> dict[str, Any]:
     """Batch-mint, label, and link GitHub sub-issues via aliased GraphQL with S0 airlock."""
     t0 = time.perf_counter()
-    normalized = _normalize_items(items)
-
-    airlock_ok, violations = check_items_airlock(normalized)
-    if not airlock_ok:
-        return _build_receipt(
-            status="airlock_blocked",
-            repo=repo,
-            epic=epic,
-            dry_run=dry_run,
-            created=[],
-            graphql_roundtrips=0,
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-            airlock_passed=False,
-            secret_key=secret_key,
-            extra={"airlock_violations": violations},
-        )
-
-    all_labels = [lbl for item in normalized for lbl in item.get("labels", ())]
-
-    if benchmark:
-        try:
-            meta, rt, http_status = _resolve_metadata(
-                repo,
-                all_labels,
-                epic,
-                refresh_cache=True,
-                cache_ttl_seconds=0.0,
-                transport=transport,
-            )
+    pipeline = build_board_batch_pipeline(
+        repo=repo,
+        epic=epic,
+        dry_run=dry_run,
+        benchmark=benchmark,
+        refresh_cache=refresh_cache,
+        cache_ttl_seconds=cache_ttl_seconds,
+        secret_key=secret_key,
+        transport=transport,
+    )
+    if HAS_SMARTSCRIPT_DEPOT and ExecContext is not None:
+        ctx = ExecContext(inputs={"t0": t0})
+        res = pipeline(items, ctx)
+        if not res.ok and res.verdict == "VIOLATION":
             return _build_receipt(
-                status="ok",
+                status="airlock_blocked",
                 repo=repo,
                 epic=epic,
-                dry_run=True,
+                dry_run=dry_run,
                 created=[],
-                graphql_roundtrips=rt,
+                graphql_roundtrips=0,
                 elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                airlock_passed=True,
+                airlock_passed=False,
                 secret_key=secret_key,
-                extra={
-                    "benchmark": True,
-                    "http_status": http_status,
-                    "resolved": {
-                        "repo_id_found": bool(meta.get("repo_id")),
-                        "labels_resolved": len(meta.get("label_id_map") or {}),
-                        "epic_id_found": bool(meta.get("epic_id")),
-                    },
-                },
+                extra={"airlock_violations": ctx.bindings.get("airlock_violations", [])},
             )
-        except (ValueError, GraphQLRequestError) as exc:
-            return _build_receipt(
-                status="error",
-                repo=repo,
-                epic=epic,
-                dry_run=True,
-                created=[],
-                graphql_roundtrips=1,
-                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                airlock_passed=True,
-                secret_key=secret_key,
-                extra={"benchmark": True, "error": str(exc)},
-            )
-
-    if dry_run:
-        return _build_receipt(
-            status="dry_run",
-            repo=repo,
-            epic=epic,
-            dry_run=True,
-            created=[],
-            graphql_roundtrips=0,
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-            airlock_passed=True,
-            secret_key=secret_key,
-            extra={"planned_count": len(normalized)},
-        )
-
-    if not normalized:
-        return _build_receipt(
-            status="ok",
-            repo=repo,
-            epic=epic,
-            dry_run=False,
-            created=[],
-            graphql_roundtrips=0,
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-            airlock_passed=True,
-            secret_key=secret_key,
-        )
-
-    roundtrips = 0
-    try:
-        meta, resolve_rt, _ = _resolve_metadata(
-            repo,
-            all_labels,
-            epic,
-            refresh_cache=refresh_cache,
-            cache_ttl_seconds=cache_ttl_seconds,
-            transport=transport,
-        )
-        roundtrips += resolve_rt
-
-        created_nodes, create_rt = _execute_create_adaptive(
-            meta["repo_id"],
-            normalized,
-            meta["label_id_map"],
-            transport=transport,
-        )
-        roundtrips += create_rt
-
-        created_ids = [str(node["id"]) for node in created_nodes if node.get("id")]
-        epic_id = meta.get("epic_id")
-        if epic is not None and epic_id and created_ids:
-            link_rt = _execute_link_adaptive(epic_id, created_ids, transport=transport)
-            roundtrips += link_rt
-
-        created_summary = [
-            {
-                "number": node.get("number"),
-                "url": node.get("url"),
-                "epic": epic,
-                "title": node.get("title"),
-            }
-            for node in created_nodes
-        ]
-        return _build_receipt(
-            status="ok",
-            repo=repo,
-            epic=epic,
-            dry_run=False,
-            created=created_summary,
-            graphql_roundtrips=roundtrips,
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-            airlock_passed=True,
-            secret_key=secret_key,
-        )
-    except (ValueError, GraphQLRequestError) as exc:
-        return _build_receipt(
-            status="error",
-            repo=repo,
-            epic=epic,
-            dry_run=False,
-            created=[],
-            graphql_roundtrips=roundtrips,
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-            airlock_passed=True,
-            secret_key=secret_key,
-            extra={"error": str(exc)},
-        )
+        return dict(res.value)
+    return dict(pipeline(items))
 
 
 def register_subparser(subparsers: Any) -> argparse.ArgumentParser:
@@ -799,11 +948,13 @@ def handle_cli(args: argparse.Namespace) -> int:
 __all__ = [
     "DEFAULT_CACHE_TTL_SECONDS",
     "DEFAULT_REPO",
+    "HAS_SMARTSCRIPT_DEPOT",
     "NOZZLE_CLI_NAME",
     "NOZZLE_ID",
     "NOZZLE_SUMMARY",
     "SCHEMA_VERSION",
     "GraphQLRequestError",
+    "build_board_batch_pipeline",
     "build_create_issues_mutation",
     "build_link_sub_issues_mutation",
     "build_resolve_query",

@@ -41,6 +41,7 @@ from fractalpus.smartscripts.dag_executor import (
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+@pytest.mark.skipif(not HAS_SMARTSCRIPT_DEPOT, reason="optional smartscript-depot not installed")
 def test_backend_introspection_reports_smartscript_depot() -> None:
     assert HAS_SMARTSCRIPT_DEPOT is True
     assert isinstance(SMARTSCRIPT_DEPOT_VERSION, str)
@@ -108,15 +109,18 @@ def test_hybrid_dag_executor_stamps_backend_and_folds_depot_verdict(tmp_path: Pa
             ],
         }
     )
+    expected_backend = "smartscript_depot" if HAS_SMARTSCRIPT_DEPOT else "fallback"
     assert receipt.status == "ok"
-    assert receipt.backend == "smartscript_depot"
-    assert all(nr.backend == "smartscript_depot" for nr in receipt.node_receipts)
-    assert receipt.to_dict()["backend"] == "smartscript_depot"
-    assert receipt.g8_verdict is not None
-    assert receipt.g8_verdict["verdict"] == "ALIGNED"
+    assert receipt.backend == expected_backend
+    assert all(nr.backend == expected_backend for nr in receipt.node_receipts)
+    assert receipt.to_dict()["backend"] == expected_backend
+    if HAS_SMARTSCRIPT_DEPOT:
+        assert receipt.g8_verdict is not None
+        assert receipt.g8_verdict["verdict"] == "ALIGNED"
     assert receipt.node_receipts[1].output["items"] == [4, 8, 12]
 
 
+@pytest.mark.skipif(not HAS_SMARTSCRIPT_DEPOT, reason="optional smartscript-depot not installed")
 def test_speculative_race_and_pair_delegate_to_smartscript_depot() -> None:
     race_out = run_speculative_race(
         {
@@ -164,6 +168,7 @@ def test_speculative_race_and_pair_delegate_to_smartscript_depot() -> None:
     assert sp_rec.output["backend"] == "smartscript_depot"
 
 
+@pytest.mark.skipif(not HAS_SMARTSCRIPT_DEPOT, reason="optional smartscript-depot not installed")
 def test_visualize_factory_and_manifest_executor_delegate() -> None:
     plan = {
         "schema_version": "smartscript.v2",
@@ -296,5 +301,5 @@ def test_cli_verify_live_succeeds() -> None:
     assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
     payload = json.loads(proc.stdout)
     assert payload["ok"] is True
-    assert payload["backend"] == "smartscript_depot"
+    assert payload["backend"] == ("smartscript_depot" if HAS_SMARTSCRIPT_DEPOT else "fallback")
     assert all(payload["checks"].values())

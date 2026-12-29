@@ -20,6 +20,13 @@ import time
 from typing import Any
 from uuid import uuid4
 
+from fractalpus.arena_v2.coevolving_shadow_ring import HOLDOUT_SEAL_SHA256
+from fractalpus.arena_v2.cross_family_pareto_arena import (
+    CandidateEvaluation,
+    CrossFamilyParetoArena,
+    FixedBudgetSpec,
+)
+from fractalpus.evolution.dgm_lineage_tournament import DGMLineageArchive
 from fractalpus.evolution.gepa_dgm_daemon import DEFAULT_E_VALUE_THRESHOLD
 from fractalpus.map_elites import DEFAULT_ARCHIVE_PATH, MapElitesArchive, initialize_archive
 from fractalpus.map_elites.runtime import (
@@ -430,6 +437,106 @@ def evolve_repo_strategies(
         credited = [item for item in changed if item["verdict"] == "promoted"]
         tokens_saved_est = sum(item["tokens_saved_est"] for item in credited)
         ms_saved = sum((item["ms_saved"] for item in credited), 0.0)
+
+        # Update DGM open-ended lineage archive with evaluated candidates.
+        dgm_archive_path = root / ".ops" / "dgm_lineage_archive.json"
+        if dgm_archive_path.is_file():
+            try:
+                dgm_archive = DGMLineageArchive.load(dgm_archive_path)
+            except (OSError, ValueError, TypeError):
+                dgm_archive = DGMLineageArchive(storage_path=dgm_archive_path)
+        else:
+            dgm_archive = DGMLineageArchive(storage_path=dgm_archive_path)
+
+        dgm_updated = False
+        for item in promoted_strategies + held_strategies + reverted_strategies:
+            cid = str(item.get("candidate_id") or "").strip()
+            if not cid or dgm_archive.has_node(cid):
+                continue
+            raw_parent = item.get("parent_id")
+            parent_id = (
+                str(raw_parent).strip()
+                if isinstance(raw_parent, str) and raw_parent.strip() and dgm_archive.has_node(raw_parent.strip())
+                else None
+            )
+            dgm_archive.add_node(
+                cid,
+                score=float(item["fitness"]),
+                artifact_kind="strategy",
+                parent_id=parent_id,
+                artifact_ref=str(item.get("target_path") or ""),
+                metadata={
+                    "source": item.get("source", ""),
+                    "verdict": item.get("verdict", ""),
+                    "reason": item.get("reason", ""),
+                },
+            )
+            dgm_updated = True
+
+        if dgm_updated:
+            dgm_archive.save(dgm_archive_path)
+
+        dgm_stats = dgm_archive.lineage_stats()
+        dgm_selected_parent: str | None = None
+        if dgm_stats["node_count"] > 0:
+            dgm_selected_parent = dgm_archive.select_parent(seed=0).selected_node_id
+
+        dgm_summary: dict[str, Any] = {
+            "archive_path": str(dgm_archive_path),
+            "node_count": dgm_stats["node_count"],
+            "edge_count": dgm_stats["edge_count"],
+            "updated": dgm_updated,
+            "selected_parent_id": dgm_selected_parent,
+        }
+
+        # Evaluate promoted/reverted candidates through Cross-Family Pareto Arena.
+        arena_budget = FixedBudgetSpec(
+            budget_id=f"evolution-runtime-{execution_id[:12]}",
+            task_ids=("fitness",),
+            max_tasks=1,
+        )
+        arena = CrossFamilyParetoArena(
+            arena_budget,
+            negative_ledger_path=root / ".ops" / "negative_ledger.jsonl",
+            repo_root=root,
+            holdout_seal_sha256=HOLDOUT_SEAL_SHA256,
+        )
+        arena_promoted = 0
+        arena_rejected = 0
+        for item in promoted_strategies + reverted_strategies:
+            cid = str(item.get("candidate_id") or "").strip()
+            if not cid:
+                continue
+            ev = CandidateEvaluation(
+                candidate_id=cid,
+                family=str(item.get("family") or "default_evolution"),
+                budget_id=arena_budget.budget_id,
+                per_task_objectives={
+                    "fitness": {
+                        "fitness": float(item["fitness"]),
+                        "tokens_saved_est": float(item["tokens_saved_est"]),
+                        "ms_saved": float(item["ms_saved"]),
+                    }
+                },
+                holdout_seal_sha256=HOLDOUT_SEAL_SHA256,
+                immutable_rails_clean=not bool(item.get("immutable_rail")),
+                target_path=str(item.get("target_path") or ""),
+            )
+            arena_receipt = arena.evaluate_and_admit(ev)
+            if arena_receipt.promoted:
+                arena_promoted += 1
+            else:
+                arena_rejected += 1
+
+        arena_frontier_size = len(arena.frontier)
+        pareto_summary: dict[str, Any] = {
+            "budget_id": arena_budget.budget_id,
+            "frontier_size": arena_frontier_size,
+            "promoted_count": arena_promoted,
+            "rejected_count": arena_rejected,
+            "frozen": arena.freeze_state.frozen,
+        }
+
         result: dict[str, Any] = {
             "organ": _CAPABILITY_ID,
             "evaluated": len(groups),
@@ -440,6 +547,8 @@ def evolve_repo_strategies(
             "tokens_saved_est": tokens_saved_est,
             "ms_saved": ms_saved,
             "effective": bool(changed),
+            "dgm_lineage": dgm_summary,
+            "pareto_arena": pareto_summary,
         }
         receipt = {
             "schema_version": _RECEIPT_SCHEMA_VERSION,
@@ -452,6 +561,50 @@ def evolve_repo_strategies(
         persisted = json.loads(ledger_path.read_text(encoding="utf-8"))
         if persisted != receipt:
             raise ValueError("Strategy receipt verification failed")
+
+    if emit_ledger:
+        try:
+            from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+            is_effective = bool(changed or dgm_updated or arena_frontier_size > 0)
+            claimed_state = "EFFECTIVE" if is_effective else "INVOKED"
+            for producer_id, delta_after in (
+                ("dgm_lineage_tournament", dgm_summary),
+                ("cross_family_pareto_arena", pareto_summary),
+            ):
+                record_organ_activation(
+                    producer_id,
+                    phase="evolution:runtime",
+                    provenance="live_execution",
+                    ops_dir=root / ".ops",
+                    execution_id=execution_id,
+                    detail={
+                        "identified_consumer": "evolution.runtime.evolve_repo_strategies",
+                        "surface": "strategy_selection",
+                    },
+                    decision_contract={
+                        "schema_version": "DecisionContractV1",
+                        "producer_id": producer_id,
+                        "identified_consumer": "evolution.runtime.evolve_repo_strategies",
+                        "activation_mechanism": "fractalpus/evolution/runtime.py:evolve_repo_strategies",
+                        "default_on": True,
+                    },
+                    decision_effect={
+                        "schema_version": "DecisionEffectV1",
+                        "producer_id": producer_id,
+                        "provenance": "live_execution",
+                        "claimed_state": claimed_state,
+                        "behavioral_delta": {
+                            "changed": is_effective,
+                            "before": len(before),
+                            "after": delta_after,
+                            "receipt_id": execution_id,
+                        },
+                    },
+                    effective=is_effective,
+                )
+        except Exception:
+            pass
 
     if changed:
         decision.verify_change(

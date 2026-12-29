@@ -7,6 +7,7 @@ import copy
 from dataclasses import dataclass, fields as dc_fields, is_dataclass
 import importlib
 import importlib.util
+import inspect
 import json
 import math
 from pathlib import Path
@@ -613,6 +614,7 @@ def run_pbt_suite(
     seed: int = 42,
     use_jev: bool = False,
     custom_generators: dict[str, Callable[[random.Random, int], Any]] | None = None,
+    ach_mutation_gate: bool = False,
 ) -> PBTReport:
     """Execute a suite of InvariantSpecs against a Python module with shrinking."""
     t0 = time.perf_counter()
@@ -675,6 +677,13 @@ def run_pbt_suite(
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     passed_count = sum(1 for r in results if r.passed)
     failed_count = len(results) - passed_count
+    if ach_mutation_gate and source_path is not None:
+        run_ach_verified_pbt_suite(
+            source_path,
+            module_name=getattr(mod, "__name__", "target_module"),
+            seed=seed,
+            trials=trials,
+        )
     return PBTReport(
         passed=passed_count,
         failed=failed_count,
@@ -686,6 +695,91 @@ def run_pbt_suite(
         elapsed_ms=elapsed_ms,
         extraction_mode=extraction_mode,
     )
+
+
+def run_ach_verified_pbt_suite(
+    module_or_path: types.ModuleType | str | Path,
+    *,
+    module_name: str = "target_module",
+    contract_description: str = "",
+    seed: int = 42,
+    trials: int = 25,
+    holdout_fraction: float = 0.3,
+    min_kill_score: float = 0.80,
+    record_telemetry: bool = True,
+) -> Any:
+    """Synthesize and verify an ACH mutation-guided PBT suite for a module or file."""
+    from fractalpus.neuro_pbt.ach_mutation_synthesizer import synthesize_ach_mutation_pbt
+
+    if isinstance(module_or_path, types.ModuleType):
+        try:
+            source = inspect.getsource(module_or_path)
+        except (OSError, TypeError):
+            mod_file = getattr(module_or_path, "__file__", None)
+            if mod_file and Path(mod_file).is_file():
+                source = Path(mod_file).read_text(encoding="utf-8")
+            else:
+                raise
+    else:
+        path = Path(module_or_path)
+        if path.is_file():
+            source = path.read_text(encoding="utf-8")
+        else:
+            mod, src_path = _load_module(module_or_path)
+            if src_path is not None and Path(src_path).is_file():
+                source = Path(src_path).read_text(encoding="utf-8")
+            else:
+                source = inspect.getsource(mod)
+
+    result = synthesize_ach_mutation_pbt(
+        source,
+        module_name=module_name,
+        contract_description=contract_description,
+        seed=seed,
+        trials=trials,
+        holdout_fraction=holdout_fraction,
+        min_kill_score=min_kill_score,
+    )
+
+    if record_telemetry:
+        from fractalpus.octopus_ledger import record_organ_activation
+
+        effective = bool(result.passed_all_gates)
+        record_organ_activation(
+            "neuro_pbt.runner.ach_verified_pbt_suite",
+            phase="pre_tool_use",
+            invoked=True,
+            effective=effective,
+            provenance="live_execution",
+            detail={
+                "surface": "pre_tool_use",
+                "event": "ach_verified_pbt_suite",
+                "module_name": module_name,
+                "mutation_kill_score": result.witness.mutation_kill_score,
+                "holdout_kill_score": result.witness.holdout_kill_score,
+                "passed_all_gates": effective,
+            },
+            decision_contract={
+                "schema_version": "DecisionContractV1",
+                "producer_id": "neuro_pbt.runner.ach_verified_pbt_suite",
+                "identified_consumer": "fractalpus.neuro_pbt.runner.run_ach_verified_pbt_suite",
+                "activation_mechanism": "ach_mutation_gate",
+                "default_on": True,
+            },
+            decision_effect={
+                "schema_version": "DecisionEffectV1",
+                "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+                "crashed": False,
+                "behavioral_delta": {
+                    "before": 0.0,
+                    "after": result.witness.mutation_kill_score,
+                    "holdout_kill_score": result.witness.holdout_kill_score,
+                    "passed_all_gates": result.passed_all_gates,
+                },
+            },
+        )
+
+    return result
 
 
 _FIREWALL_RUNNER_SRC = '''import argparse

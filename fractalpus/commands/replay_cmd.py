@@ -102,72 +102,42 @@ def _format_human(action: str, result: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _missing_bridge_result(action: str, exc: Exception) -> dict[str, Any]:
-    return {
-        "ok": False,
-        "installed": False,
-        "available": False,
-        "action": action,
-        "error": f"{type(exc).__name__}: {exc}",
-        "missing_hint": (
-            "Install smartscript_depot frontier optimizer/replay modules and ensure "
-            "fractalpus.bridges.ssdepot_v030_optimizer is available."
-        ),
-    }
-
-
 def cmd_replay(args: argparse.Namespace) -> int:
+    import importlib
+
+    optimizer = importlib.import_module("fractalpus.bridges.ssdepot_v030_optimizer")
     action = str(getattr(args, "replay_command", None) or "status")
     as_json = bool(getattr(args, "json", False))
 
-    try:
-        from fractalpus.bridges.ssdepot_v030_optimizer import (
-            diff_ledger_runs,
-            inspect_ledger,
-            optimize_and_verify_dag,
-            probe_optimizer_replay_capabilities,
-            run_counterfactual_blame,
+    if action == "status":
+        result = optimizer.probe_optimizer_replay_capabilities()
+    elif action == "optimize":
+        result = optimizer.optimize_and_verify_dag(
+            args.dag,
+            cost_profile=getattr(args, "cost_profile", "balanced"),
         )
-    except Exception as exc:
-        result = _missing_bridge_result(action, exc)
-        if as_json:
-            print(json.dumps(result, indent=2, sort_keys=True, default=str))
-        else:
-            print(_format_human(action, result))
-        return 0 if action == "status" else 1
-
-    try:
-        if action == "status":
-            result = probe_optimizer_replay_capabilities()
-        elif action == "optimize":
-            result = optimize_and_verify_dag(
-                args.dag,
-                cost_profile=getattr(args, "cost_profile", "balanced"),
-            )
-        elif action == "inspect":
-            result = inspect_ledger(
-                db_path=getattr(args, "db", DEFAULT_LEDGER_DB_PATH),
-                run_id=getattr(args, "run_id", None),
-                verify_proofs=not bool(getattr(args, "no_verify_proofs", False)),
-            )
-        elif action == "diff":
-            result = diff_ledger_runs(
-                db_path=getattr(args, "db", DEFAULT_LEDGER_DB_PATH),
-                run_a=args.run_a,
-                run_b=args.run_b,
-            )
-        elif action == "counterfactual":
-            result = run_counterfactual_blame(
-                db_path=getattr(args, "db", DEFAULT_LEDGER_DB_PATH),
-                run_id=getattr(args, "run_id", None),
-                observation_source=getattr(args, "observation", None),
-                exact_threshold=getattr(args, "exact_threshold", None),
-            )
-        else:
-            action = "status"
-            result = probe_optimizer_replay_capabilities()
-    except Exception as exc:
-        result = _missing_bridge_result(action, exc)
+    elif action == "inspect":
+        result = optimizer.inspect_ledger(
+            db_path=getattr(args, "db", DEFAULT_LEDGER_DB_PATH),
+            run_id=getattr(args, "run_id", None),
+            verify_proofs=not bool(getattr(args, "no_verify_proofs", False)),
+        )
+    elif action == "diff":
+        result = optimizer.diff_ledger_runs(
+            db_path=getattr(args, "db", DEFAULT_LEDGER_DB_PATH),
+            run_a=args.run_a,
+            run_b=args.run_b,
+        )
+    elif action == "counterfactual":
+        result = optimizer.run_counterfactual_blame(
+            db_path=getattr(args, "db", DEFAULT_LEDGER_DB_PATH),
+            run_id=getattr(args, "run_id", None),
+            observation_source=getattr(args, "observation", None),
+            exact_threshold=getattr(args, "exact_threshold", None),
+        )
+    else:
+        action = "status"
+        result = optimizer.probe_optimizer_replay_capabilities()
 
     if not isinstance(result, dict):
         result = {"ok": bool(result), "action": action, "value": result}

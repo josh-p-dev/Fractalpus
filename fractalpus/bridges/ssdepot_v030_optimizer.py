@@ -147,7 +147,7 @@ def _load_json_mapping(source: Path | str | Mapping[str, Any]) -> dict[str, Any]
     if isinstance(source, Mapping):
         return dict(source)
     if isinstance(source, Path):
-        parsed = json.loads(source.read_text(encoding="utf-8"))
+        parsed = json.loads(source.read_text(encoding="utf-8-sig"))
         if not isinstance(parsed, Mapping):
             raise ValueError(f"Expected JSON object in {source}")
         return dict(parsed)
@@ -159,7 +159,7 @@ def _load_json_mapping(source: Path | str | Mapping[str, Any]) -> dict[str, Any]
         return dict(parsed)
     candidate = Path(raw)
     if candidate.is_file():
-        parsed = json.loads(candidate.read_text(encoding="utf-8"))
+        parsed = json.loads(candidate.read_text(encoding="utf-8-sig"))
         if not isinstance(parsed, Mapping):
             raise ValueError(f"Expected JSON object in {candidate}")
         return dict(parsed)

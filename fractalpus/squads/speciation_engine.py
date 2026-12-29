@@ -583,7 +583,7 @@ def scan_repo_stack_telemetry(repo_root: str | Path) -> StackTelemetry:
                     if not bucket.startswith("."):
                         subsystem_buckets.setdefault(bucket, []).append(rel_path)
 
-                # Rust / Win32 / CUL signals
+                # Rust / Win32 / Ghost Hands desktop signals
                 if ext == ".rs" or fname == "Cargo.toml":
                     signals_set.add("rust")
                     domain_files_mut.setdefault("_rust", []).append(rel_path)
@@ -699,7 +699,17 @@ def _normalize_outcome_row(row: Mapping[str, Any]) -> dict[str, Any]:
     role_id = str(row.get("role_id") or row.get("squad_id") or "").strip()
     squad_id = str(row.get("squad_id") or "").strip()
     task_family = normalize_task_family(row.get("task_family"), default="general")
-    overlay_ids = _as_str_tuple(row.get("overlay_ids"))
+    raw_sem = row.get("semantic_task_family")
+    sem_family = (
+        normalize_task_family(raw_sem, default="general")
+        if raw_sem is not None and str(raw_sem).strip()
+        else ""
+    )
+    overlay_list = list(_as_str_tuple(row.get("overlay_ids")))
+    single_overlay = str(row.get("overlay_id") or "").strip()
+    if single_overlay and single_overlay not in overlay_list:
+        overlay_list.append(single_overlay)
+    overlay_ids = tuple(overlay_list)
     event_id = str(row.get("event_id") or "").strip()
     cost_usd = _as_float(
         row.get("token_cost_usd", row.get("cost_usd", 0.0)),
@@ -713,6 +723,8 @@ def _normalize_outcome_row(row: Mapping[str, Any]) -> dict[str, Any]:
     if squad_id:
         normalized["squad_id"] = squad_id
     normalized["task_family"] = task_family
+    if sem_family:
+        normalized["semantic_task_family"] = sem_family
     normalized["overlay_ids"] = list(overlay_ids)
     normalized["verified_pass"] = verified
     normalized["token_cost_usd"] = cost_usd
@@ -788,7 +800,7 @@ def cluster_domains_with_jev(
     *,
     repo_root: str | Path,
     model: str | None = None,
-    use_jev: bool = False,
+    use_jev: bool | str = "auto",
     receipts_path: str | Path | None = None,
 ) -> JevClusteringReceipt:
     """Optionally score/cluster discovered domains via hosted Jev with receipt verification."""
@@ -800,7 +812,15 @@ def cluster_domains_with_jev(
         else (root / ".ops" / "jev_receipts.jsonl")
     )
 
-    if not use_jev:
+    if isinstance(use_jev, str):
+        mode = use_jev.strip().lower()
+        want_jev = mode in {"auto", "true", "1", "yes", "on", "hosted"}
+        is_auto = mode == "auto"
+    else:
+        want_jev = bool(use_jev)
+        is_auto = False
+
+    if not want_jev:
         return JevClusteringReceipt(
             live_called=False,
             status="skipped_offline",
@@ -816,6 +836,32 @@ def cluster_domains_with_jev(
             cluster_scores={},
             error=None,
         )
+
+    if is_auto:
+        try:
+            from fractalpus.specialization.jev_scorer import resolve_jev_api_key
+
+            api_key, _key_source = resolve_jev_api_key(
+                root / ".ops" / "fractalpus.local.json"
+            )
+        except (ImportError, OSError, ValueError):
+            api_key = None
+        if not api_key:
+            return JevClusteringReceipt(
+                live_called=False,
+                status="unavailable",
+                model=effective_model,
+                call_id=None,
+                input_tokens=None,
+                output_tokens=None,
+                latency_ms=None,
+                estimated_cost_usd=None,
+                pricing_basis=HOSTED_JEV_PRICING_BASIS,
+                receipts_path=str(ledger),
+                receipt_verified=False,
+                cluster_scores={},
+                error="jev_unkeyed",
+            )
 
     try:
         from fractalpus.jev_adapter import ask_pack
@@ -996,25 +1042,74 @@ def _derive_disjoint_builder_globs(
     )
 
 
+_GENERIC_SLOT_SUFFIXES: frozenset[str] = frozenset({
+    "architect",
+    "builder",
+    "builder-core",
+    "coordinator",
+    "integrator",
+    "mutation_verifier",
+    "researcher",
+    "skeptic",
+    "verifier",
+})
+
+
+def _canon_token(value: str) -> str:
+    return str(value or "").strip().lower().replace("_", "-")
+
+
 def _outcome_matches_squad(outcome: Mapping[str, Any], squad: SquadBlueprintV1) -> bool:
-    """Return True if an outcome event belongs to ``squad``."""
+    """Return True if an outcome event belongs to ``squad``.
+
+    Matches by ``squad_id``, ``role_id``, ``overlay_ids`` / ``overlay_id``,
+    ``semantic_task_family``, ``task_family``, and non-generic ``slot_suffix``.
+    """
     sid = squad.squad_id.strip().lower()
+    sid_canon = _canon_token(sid)
     role_id = str(outcome.get("role_id") or "").strip().lower()
+    role_canon = _canon_token(role_id)
     out_squad_id = str(outcome.get("squad_id") or "").strip().lower()
-    if sid and (out_squad_id == sid or role_id == sid):
+    out_squad_canon = _canon_token(out_squad_id)
+    if sid and (
+        out_squad_id == sid
+        or out_squad_canon == sid_canon
+        or role_id == sid
+        or role_canon == sid_canon
+    ):
         return True
-    if sid and role_id.startswith(f"{sid}:"):
+    if sid and (role_id.startswith(f"{sid}:") or role_canon.startswith(f"{sid_canon}:")):
         return True
 
     squad_overlays = {m.overlay_id.strip().lower() for m in squad.members if m.overlay_id}
     out_overlays = {o.strip().lower() for o in _as_str_tuple(outcome.get("overlay_ids"))}
+    single_ov = str(outcome.get("overlay_id") or "").strip().lower()
+    if single_ov:
+        out_overlays.add(single_ov)
     if squad_overlays and out_overlays and (squad_overlays & out_overlays):
         return True
 
+    out_slot = str(outcome.get("slot_suffix") or outcome.get("slot") or "").strip().lower()
+    if out_slot:
+        out_slot_canon = _canon_token(out_slot)
+        for member in squad.members:
+            mslot = member.slot_suffix.strip().lower()
+            if not mslot:
+                continue
+            mslot_canon = _canon_token(mslot)
+            if out_slot_canon == f"{sid_canon}:{mslot_canon}" or (
+                mslot_canon not in _GENERIC_SLOT_SUFFIXES and out_slot_canon == mslot_canon
+            ):
+                return True
+
     squad_families = {f.strip().lower() for f in squad.task_families if f}
-    out_family = str(outcome.get("task_family") or "").strip().lower()
-    if out_family and out_family != "general" and out_family in squad_families:
-        return True
+    squad_families_canon = {_canon_token(f) for f in squad_families}
+    for fam_key in ("semantic_task_family", "task_family"):
+        out_family = str(outcome.get(fam_key) or "").strip().lower()
+        if not out_family or out_family == "general":
+            continue
+        if out_family in squad_families or _canon_token(out_family) in squad_families_canon:
+            return True
     return False
 
 
@@ -1249,7 +1344,7 @@ class SpeciationEngine:
             else:
                 solo_ci_low = eff_baseline
 
-        synergy_lift = pass_rate - eff_baseline
+        synergy_lift = (pass_rate - eff_baseline) if n_attempts > 0 else 0.0
         mean_cost = (
             sum(_as_float(r.get("token_cost_usd", 0.0), 0.0) for r in matched) / n_attempts
             if n_attempts > 0
@@ -1470,7 +1565,7 @@ class SpeciationEngine:
         self,
         repo_root: str | Path,
         *,
-        use_jev: bool = False,
+        use_jev: bool | str = "auto",
         persist: bool = True,
         min_evidence: int = 3,
         min_wilson_promote: float = 0.55,
@@ -1800,7 +1895,7 @@ class SpeciationEngine:
 def run_speciation_cycle(
     repo_root: str | Path,
     *,
-    use_jev: bool = False,
+    use_jev: bool | str = "auto",
     persist: bool = True,
     min_evidence: int = 3,
     min_wilson_promote: float = 0.55,

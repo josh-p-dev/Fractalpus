@@ -665,6 +665,47 @@ def _append_ledger(ledger_path: Path, record: dict[str, Any]) -> None:
         pass
 
 
+def _maybe_ingest_astra_scars(
+    output_text: str | None,
+    *,
+    chosen_provider: str,
+    repo_root: Path,
+) -> dict[str, Any] | None:
+    """Best-effort ingestion of Astra [P0]/[P1]/[P2] findings into the scar ledger."""
+    if not output_text or not isinstance(output_text, str):
+        return None
+    if chosen_provider != "codex" and not any(
+        tag in output_text for tag in ("[P0]", "[P1]", "[P2]")
+    ):
+        return None
+    try:
+        from fractalpus.quality.astra_scar_ingestor import (
+            extract_astra_findings_from_markdown,
+            ingest_astra_scars,
+        )
+
+        findings = extract_astra_findings_from_markdown(
+            output_text, source=chosen_provider
+        )
+        if not findings:
+            return None
+        scar_report = ingest_astra_scars(
+            findings, strict=False, repo_root=repo_root
+        )
+        return {
+            "accepted_count": len(scar_report.accepted),
+            "verified_count": scar_report.verified_count,
+            "unverified_count": scar_report.unverified_count,
+            "deduplicated_count": scar_report.deduplicated_count,
+            "rejected_count": len(scar_report.rejected),
+            "verified_scar_ids": [
+                r.scar_id for r in scar_report.accepted if r.receipt_verified
+            ],
+        }
+    except Exception:
+        return None
+
+
 def run_peer_review(
     cwd: Path,
     *,
@@ -965,8 +1006,14 @@ def run_peer_review(
             skipped_result["reason"] = dispatcher_reason
         return skipped_result
 
+    astra_scars: dict[str, Any] | None = None
     if exit_code == 0:
-        ledger_record = {
+        astra_scars = _maybe_ingest_astra_scars(
+            output_text,
+            chosen_provider=chosen_provider,
+            repo_root=eff_cwd,
+        )
+        ledger_record: dict[str, Any] = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "provider": chosen_provider,
             "model": eff_model,
@@ -980,9 +1027,13 @@ def run_peer_review(
             "status": "success",
             "elapsed_s": elapsed_s,
         }
+        if astra_scars and (
+            astra_scars["accepted_count"] > 0 or astra_scars["rejected_count"] > 0
+        ):
+            ledger_record["astra_scars"] = astra_scars
         _append_ledger(ledger_path, ledger_record)
 
-    return {
+    result_payload: dict[str, Any] = {
         "ok": exit_code == 0,
         "status": "success" if exit_code == 0 else "failed",
         "exit_code": exit_code,
@@ -999,6 +1050,9 @@ def run_peer_review(
         "files": files,
         "dry_run": False,
     }
+    if astra_scars is not None:
+        result_payload["astra_scars"] = astra_scars
+    return result_payload
 
 
 def main(argv_in: Sequence[str] | None = None) -> int:

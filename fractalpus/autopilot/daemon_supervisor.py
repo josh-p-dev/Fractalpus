@@ -33,7 +33,11 @@ from fractalpus.autopilot.heartbeat_supervisor import (
 )
 from fractalpus.autopilot.merge_train_v2 import MergeTrainDaemonV2
 from fractalpus.autopilot.subsystems import discover_autopilot_subsystems
+from fractalpus.autopilot.subsystems.constitution_evolve import run_constitution_evolve_tick
+from fractalpus.autopilot.subsystems.doctrine_capture import run_doctrine_capture_tick
+from fractalpus.autopilot.subsystems.rsi_living import run_rsi_living_tick
 from fractalpus.autopilot.ticks import run_autopilot_ticks
+from fractalpus.autopilot.ticks.speculative_tick import run_speculative_tick
 from fractalpus.hook_isolation_canary import run_hook_isolation_canary
 from fractalpus.plugin_recovery import backup_path, is_link, plugin_lock, quarantine_and_restore
 from fractalpus.subprocess_utils import WIN32_DETACHED_PROCESS, windows_silent_subprocess_kwargs
@@ -1467,6 +1471,15 @@ class AutopilotDaemonSupervisor:
             "immortality": self._run_immortality,
             "disk_worktree_watchdog": self._run_disk_worktree_watchdog,
             "restart_reviver": self._run_restart_reviver,
+            "constitution_evolve": self._wrap_discovered_subsystem(
+                "constitution_evolve", run_constitution_evolve_tick
+            ),
+            "doctrine_capture": self._wrap_discovered_subsystem(
+                "doctrine_capture", run_doctrine_capture_tick
+            ),
+            "rsi_living": self._wrap_discovered_subsystem(
+                "rsi_living", run_rsi_living_tick
+            ),
         }
         for name, spec in self._discovered_subsystems.items():
             if name not in handlers:
@@ -2134,6 +2147,22 @@ class AutopilotDaemonSupervisor:
             now_ts=now_ts,
             force=force_all,
         )
+        tick_cells_map = tick_cells_receipt.get("cells")
+        if not isinstance(tick_cells_map, dict):
+            tick_cells_map = {}
+            tick_cells_receipt["cells"] = tick_cells_map
+        if "speculative" not in tick_cells_map:
+            spec_summary = run_speculative_tick(
+                self.repo_dir,
+                {"dry_run": dry_run, "tick_count": self._tick_count, "now_ts": now_ts},
+            )
+            tick_cells_map["speculative"] = {
+                "cell": "speculative",
+                "status": "ok",
+                "elapsed_ms": 0.0,
+                "summary": spec_summary,
+                "error": None,
+            }
         self._tick_cells_last_run_ts = dict(tick_cells_receipt.get("last_run_ts") or {})
         self._last_tick_cells = dict(tick_cells_receipt)
 

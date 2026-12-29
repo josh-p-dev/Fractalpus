@@ -467,6 +467,7 @@ def route_model_for_role(
         _LAST_DISPATCH_POLICY.pop("auto_transmission", None)
         _LAST_DISPATCH_POLICY.pop("thompson_bandit", None)
         _LAST_DISPATCH_POLICY.pop("pareto_bandit", None)
+        _LAST_DISPATCH_POLICY.pop("routing_economy", None)
 
     gear_info: dict[str, Any] | None = None
     if _resolve_gear is not None and not is_explicit_pin:
@@ -527,30 +528,87 @@ def route_model_for_role(
         except Exception:
             gear_info = None
 
+    ctx_dict = task_context if isinstance(task_context, dict) else {}
+    routing_task: dict[str, Any] = {
+        **ctx_dict,
+        "title": title or str(ctx_dict.get("title") or ""),
+        "description": brief_text or str(ctx_dict.get("description") or ""),
+        "tier": norm_lvl,
+        "role": norm_role,
+        "retries": retry_count,
+    }
+    if owned_globs:
+        routing_task["owned_globs"] = list(owned_globs)
+        routing_task.setdefault("file_count", len(owned_globs))
+
     economy_model = ""
-    if (
-        _RoutingEconomy is not None
-        and not is_explicit_pin
-        and norm_role not in norm_overrides
-        and norm_lvl != "l0"
-        and routing_state_path is not None
-    ):
-        state_p = pathlib.Path(routing_state_path)
-        if state_p.is_file():
+    econ_telemetry: dict[str, Any] = {
+        "invoked": False,
+        "applied": False,
+        "mode": None,
+        "selected_arm": None,
+        "selected_model": None,
+        "fallback_reason": None,
+        "state_path": "",
+        "state_exists": False,
+    }
+    if _RoutingEconomy is None:
+        econ_telemetry["fallback_reason"] = "routing_economy_unavailable"
+    elif is_explicit_pin:
+        econ_telemetry["fallback_reason"] = "explicit_pin"
+    elif norm_lvl == "l0":
+        econ_telemetry["fallback_reason"] = "l0_tier_pin"
+    elif norm_role in norm_overrides:
+        econ_telemetry["fallback_reason"] = "role_override"
+    else:
+        state_p: pathlib.Path | None = None
+        if routing_state_path is not None:
+            state_p = pathlib.Path(routing_state_path)
+        elif emit_ledger:
+            state_p = (pathlib.Path(cwd) if cwd is not None else pathlib.Path.cwd()) / ".ops" / "routing_economy_state.json"
+
+        if state_p is not None:
+            econ_telemetry["state_path"] = str(state_p)
             try:
-                econ = _RoutingEconomy(state_path=state_p)
-                if getattr(econ, "mode", "active") == "active":
-                    decision = econ.select_arm(task_context or {}, is_child=not allow_l0)
-                    cand_model = str(getattr(decision, "model_or_tool", "") or "").strip()
-                    if cand_model and cand_model != "local_jev_rule":
-                        try:
-                            resolved_cand = config_loader.resolve_model_alias(cand_model, cfg)
-                            _validate_child(resolved_cand, allow_l0=allow_l0, cwd=cwd)
-                            economy_model = resolved_cand
-                        except Exception:
-                            economy_model = ""
-            except Exception:
-                economy_model = ""
+                econ_telemetry["state_exists"] = state_p.is_file()
+            except OSError:
+                econ_telemetry["state_exists"] = False
+
+        try:
+            try:
+                econ = (
+                    _RoutingEconomy(state_path=state_p, config=cfg)
+                    if state_p is not None
+                    else _RoutingEconomy(config=cfg)
+                )
+            except TypeError:
+                econ = _RoutingEconomy(state_path=state_p) if state_p is not None else _RoutingEconomy()
+            econ_mode = str(getattr(econ, "mode", "active") or "active").strip().lower()
+            econ_telemetry["invoked"] = True
+            econ_telemetry["mode"] = econ_mode
+            if econ_mode == "active":
+                decision = econ.select_arm(routing_task, is_child=not allow_l0)
+                sel_arm = str(getattr(decision, "arm_id", "") or "").strip()
+                cand_model = str(getattr(decision, "model_or_tool", "") or "").strip()
+                econ_telemetry["selected_arm"] = sel_arm or None
+                econ_telemetry["selected_model"] = cand_model or None
+                if not cand_model or cand_model == "local_jev_rule":
+                    econ_telemetry["fallback_reason"] = "non_model_arm"
+                else:
+                    try:
+                        resolved_cand = config_loader.resolve_model_alias(cand_model, cfg)
+                        _validate_child(resolved_cand, allow_l0=allow_l0, cwd=cwd)
+                        economy_model = resolved_cand
+                        econ_telemetry["selected_model"] = resolved_cand
+                        econ_telemetry["applied"] = True
+                    except Exception:
+                        economy_model = ""
+                        econ_telemetry["fallback_reason"] = "candidate_failed_policy_validation"
+            else:
+                econ_telemetry["fallback_reason"] = f"mode_{econ_mode}"
+        except Exception as exc:
+            economy_model = ""
+            econ_telemetry["fallback_reason"] = f"error:{type(exc).__name__}"
 
     auto_tx_model = ""
     tx_dict: dict[str, Any] = {}
@@ -672,18 +730,6 @@ def route_model_for_role(
 
     _validate_child(model, allow_l0=allow_l0, cwd=cwd)
 
-    ctx_dict = task_context if isinstance(task_context, dict) else {}
-    routing_task: dict[str, Any] = {
-        **ctx_dict,
-        "title": title or str(ctx_dict.get("title") or ""),
-        "description": brief_text or str(ctx_dict.get("description") or ""),
-        "tier": norm_lvl,
-        "role": norm_role,
-        "retries": retry_count,
-    }
-    if owned_globs:
-        routing_task["owned_globs"] = list(owned_globs)
-        routing_task.setdefault("file_count", len(owned_globs))
     rfv_dict: dict[str, Any] | None = None
     feature_hash = ""
     risk_high = False
@@ -821,6 +867,7 @@ def route_model_for_role(
         "topology": mesh_topology,
         "fallback_reason": mesh_fallback_reason,
         "binary_sha256": mesh_sha,
+        "routing_economy": dict(econ_telemetry),
         "created_utc": datetime.now(timezone.utc).isoformat(),
     }
     if not isinstance(_LAST_DISPATCH_POLICY, dict):
@@ -828,6 +875,7 @@ def route_model_for_role(
     _LAST_DISPATCH_POLICY = {
         **_LAST_DISPATCH_POLICY,
         "wire_mesh": mesh_res,
+        "routing_economy": dict(econ_telemetry),
         "routing_engine": selection_receipt["engine"],
         "propensity": selection_receipt["propensity"],
         "feature_hash": feature_hash,

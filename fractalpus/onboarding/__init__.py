@@ -15,14 +15,17 @@ from .consent_discovery import (
     USER_CONFIG_SECTION,
     ConsentDecision,
     ConsentPromptPayloadV1,
+    Day0ConsentReceiptV1,
     OrganDescriptor,
     OrganDiscoveryStatus,
     default_user_config_path,
     discover_organs,
     evaluate_session_start_consent,
+    is_non_interactive_env,
     load_consent_decisions,
     record_consent_decision,
     record_consent_decisions,
+    run_day0_consent_discovery,
 )
 
 __all__ = [
@@ -33,12 +36,15 @@ __all__ = [
     "USER_CONFIG_SECTION",
     "ConsentDecision",
     "ConsentPromptPayloadV1",
+    "Day0ConsentReceiptV1",
     "OrganDescriptor",
     "OrganDiscoveryStatus",
     "default_user_config_path",
     "discover_organs",
     "evaluate_session_start_consent",
+    "is_non_interactive_env",
     "load_consent_decisions",
     "record_consent_decision",
     "record_consent_decisions",
+    "run_day0_consent_discovery",
 ]

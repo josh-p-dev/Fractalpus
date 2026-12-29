@@ -20,17 +20,25 @@ Invariants:
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import time
 from typing import Any, Literal
+
+from fractalpus.federation_consent.consent_store import (
+    DEFAULT_STANDING_CONSENT_REL,
+    check_standing_consent,
+    ensure_consent_git_exclude,
+    standing_consent_status,
+)
 
 SCHEMA_VERSION: str = "1.0"
 USER_CONFIG_SECTION: str = "consent_onboarding"
@@ -233,10 +241,10 @@ def _has_nonempty_keyfile_ref(mapping: Mapping[str, Any] | None, key: str) -> bo
         return False
 
 
-def _has_repo_keyfile(repo_root: Path, filenames: tuple[str, ...]) -> bool:
-    ops_dir = repo_root / ".ops"
-    if not ops_dir.is_dir():
+def _has_repo_keyfile(repo_root: Path, filenames: tuple[str, ...], *, ops_exists: bool = True) -> bool:
+    if not ops_exists:
         return False
+    ops_dir = repo_root / ".ops"
     for name in filenames:
         candidate = ops_dir / name
         try:
@@ -247,9 +255,11 @@ def _has_repo_keyfile(repo_root: Path, filenames: tuple[str, ...]) -> bool:
     return False
 
 
-def _has_local_chat_logs(repo_root: Path) -> bool:
+def _has_local_chat_logs(repo_root: Path, *, ops_exists: bool = True) -> bool:
     """Return True if any known local repo chat-log directory contains entries."""
     for parts in _CHAT_LOG_REL_DIRS:
+        if not ops_exists and parts[0] == ".ops":
+            continue
         candidate = repo_root.joinpath(*parts)
         try:
             if candidate.is_dir():
@@ -477,6 +487,7 @@ def _check_organ_configured(
     organ_id: str,
     *,
     repo_root: Path,
+    ops_exists: bool,
     repo_cfg: Mapping[str, Any] | None,
     repo_cfg_corrupt: bool,
     user_cfg: Mapping[str, Any] | None,
@@ -491,7 +502,7 @@ def _check_organ_configured(
             or _has_nonempty_keyfile_ref(env, "OPENROUTER_API_KEY_FILE")
             or _has_nonempty_str(secrets_cfg, "openrouter_api_key")
             or _has_nonempty_keyfile_ref(secrets_cfg, "openrouter_key_file")
-            or _has_repo_keyfile(repo_root, _OPENROUTER_KEYFILES)
+            or _has_repo_keyfile(repo_root, _OPENROUTER_KEYFILES, ops_exists=ops_exists)
         ):
             return True, True, "api_key_detected"
         intel = user_cfg.get("intel") if isinstance(user_cfg, Mapping) else None
@@ -505,7 +516,7 @@ def _check_organ_configured(
             or _has_nonempty_keyfile_ref(env, "JEV_API_KEY_FILE")
             or _has_nonempty_str(secrets_cfg, "jev_api_key")
             or _has_nonempty_keyfile_ref(secrets_cfg, "jev_key_file")
-            or _has_repo_keyfile(repo_root, _JEV_KEYFILES)
+            or _has_repo_keyfile(repo_root, _JEV_KEYFILES, ops_exists=ops_exists)
         ):
             return True, True, "api_key_detected"
         jev_cfg = user_cfg.get("jev") if isinstance(user_cfg, Mapping) else None
@@ -541,13 +552,13 @@ def _check_organ_configured(
         return False, True, "disabled_or_unconfigured"
 
     if organ_id == "brownfield_intent_recovery":
-        if (repo_root / ".ops" / "exorcist_intent.json").is_file():
+        if ops_exists and (repo_root / ".ops" / "exorcist_intent.json").is_file():
             return True, True, "intent_already_recovered"
         if isinstance(user_cfg, Mapping):
             bir = user_cfg.get("brownfield_intent_recovery")
             if isinstance(bir, Mapping) and bir.get("enabled") is True:
                 return True, True, "enabled_in_user_config"
-        if not _has_local_chat_logs(repo_root):
+        if not _has_local_chat_logs(repo_root, ops_exists=ops_exists):
             return False, False, "no_local_chat_logs"
         return False, True, "local_chat_logs_detected"
 
@@ -583,13 +594,17 @@ def _discover_from_snapshot(
     repo_cfg_corrupt: bool,
     decisions: Mapping[str, ConsentDecision],
     env: Mapping[str, str],
+    ops_exists: bool | None = None,
+    standing_states: Mapping[str, ConsentState] | None = None,
 ) -> tuple[OrganDiscoveryStatus, ...]:
+    eff_ops_exists = (root / ".ops").is_dir() if ops_exists is None else ops_exists
     secrets_cfg = _load_secrets_dict(user_cfg_path)
     statuses: list[OrganDiscoveryStatus] = []
     for desc in _ORGAN_CATALOG:
         configured, eligible, reason = _check_organ_configured(
             desc.organ_id,
             repo_root=root,
+            ops_exists=eff_ops_exists,
             repo_cfg=repo_cfg,
             repo_cfg_corrupt=repo_cfg_corrupt,
             user_cfg=user_cfg,
@@ -597,8 +612,11 @@ def _discover_from_snapshot(
             secrets_cfg=secrets_cfg,
             env=env,
         )
-        decision = decisions.get(desc.organ_id)
-        consent_state: ConsentState = decision.state if decision is not None else "unasked"
+        if standing_states is not None and desc.organ_id in standing_states:
+            consent_state: ConsentState = standing_states[desc.organ_id]
+        else:
+            decision = decisions.get(desc.organ_id)
+            consent_state = decision.state if decision is not None else "unasked"
         statuses.append(
             OrganDiscoveryStatus(
                 organ_id=desc.organ_id,
@@ -613,6 +631,36 @@ def _discover_from_snapshot(
             )
         )
     return tuple(statuses)
+
+
+def _read_standing_organ_states(
+    root: Path,
+    *,
+    ops_exists: bool,
+    store_path: str | Path | None = None,
+    now_utc: datetime | None = None,
+) -> tuple[dict[str, ConsentState], bool]:
+    """Read standing consent states for known organs when a standing store exists.
+
+    Returns ``(organ_states, store_corrupt_or_mismatch)``. Zero-I/O fast path
+    when ``.ops/`` does not exist and no explicit ``store_path`` is provided.
+    """
+    if store_path is None and not ops_exists:
+        return {}, False
+    target = Path(store_path).expanduser() if store_path is not None else (root / DEFAULT_STANDING_CONSENT_REL)
+    if not target.is_file():
+        return {}, False
+    summary = standing_consent_status(root, store_path=target, now_utc=now_utc)
+    if summary.get("corrupt") or summary.get("schema_mismatch"):
+        return {}, True
+    states: dict[str, ConsentState] = {}
+    for cap in summary.get("active_capabilities", ()):
+        if cap in _ORGAN_BY_ID:
+            states[cap] = "granted"
+    for cap in (*summary.get("revoked_capabilities", ()), *summary.get("declined_capabilities", ())):
+        if cap in _ORGAN_BY_ID:
+            states[cap] = "declined"
+    return states, False
 
 
 def discover_organs(
@@ -811,7 +859,23 @@ def evaluate_session_start_consent(
             elapsed_ms=elapsed_ms,
         )
 
-    repo_cfg, repo_status = _read_json_dict(root / ".ops" / "fractalpus.json")
+    ops_exists = (root / ".ops").is_dir()
+    repo_cfg, repo_status = (
+        _read_json_dict(root / ".ops" / "fractalpus.json") if ops_exists else (None, "missing")
+    )
+    standing_states, standing_corrupt = _read_standing_organ_states(root, ops_exists=ops_exists)
+    if standing_corrupt:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        return ConsentPromptPayloadV1(
+            schema_version=SCHEMA_VERSION,
+            harness=norm_harness,
+            should_prompt=False,
+            pending_organs=(),
+            already_decided_organs=(),
+            prompt_text="",
+            user_config_path=str(cfg_path),
+            elapsed_ms=elapsed_ms,
+        )
     statuses = _discover_from_snapshot(
         root,
         user_cfg=user_cfg,
@@ -820,6 +884,8 @@ def evaluate_session_start_consent(
         repo_cfg_corrupt=(repo_status == "corrupt"),
         decisions=decisions,
         env=eff_env,
+        ops_exists=ops_exists,
+        standing_states=standing_states,
     )
     pending = tuple(
         s for s in statuses if s.eligible and not s.configured and s.consent_state == "unasked"
@@ -837,6 +903,294 @@ def evaluate_session_start_consent(
         pending_organs=pending,
         already_decided_organs=already_decided,
         prompt_text=prompt_text,
+        user_config_path=str(cfg_path),
+        elapsed_ms=elapsed_ms,
+    )
+
+
+def is_non_interactive_env(env: Mapping[str, str] | None = None) -> bool:
+    """Return ``True`` in CI, headless, or non-TTY stdin environments without blocking."""
+    eff_env: Mapping[str, str] = os.environ if env is None else env
+    for key in ("CI", "GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "JENKINS_URL", "FRACTALPUS_NON_INTERACTIVE"):
+        val = str(eff_env.get(key, "")).strip().lower()
+        if val in {"1", "true", "yes", "on"}:
+            return True
+    try:
+        return not sys.stdin.isatty()
+    except Exception:
+        return True
+
+
+@dataclass(frozen=True)
+class Day0ConsentReceiptV1:
+    """Structured Day-0 / SessionStart consent discovery & activation receipt."""
+
+    schema_version: str
+    harness: str
+    repo_root: str
+    non_interactive: bool
+    should_prompt: bool
+    activated_capabilities: tuple[str, ...]
+    denied_capabilities: tuple[str, ...]
+    pending_capabilities: tuple[str, ...]
+    expired_capabilities: tuple[str, ...]
+    revoked_capabilities: tuple[str, ...]
+    standing_grants: dict[str, dict[str, Any]]
+    prompt_text: str
+    fail_closed_reason: str | None
+    git_exclude_status: dict[str, Any] | None
+    user_config_path: str
+    elapsed_ms: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "harness": self.harness,
+            "repo_root": self.repo_root,
+            "non_interactive": self.non_interactive,
+            "should_prompt": self.should_prompt,
+            "activated_capabilities": list(self.activated_capabilities),
+            "denied_capabilities": list(self.denied_capabilities),
+            "pending_capabilities": list(self.pending_capabilities),
+            "expired_capabilities": list(self.expired_capabilities),
+            "revoked_capabilities": list(self.revoked_capabilities),
+            "standing_grants": dict(self.standing_grants),
+            "prompt_text": self.prompt_text,
+            "fail_closed_reason": self.fail_closed_reason,
+            "git_exclude_status": dict(self.git_exclude_status) if self.git_exclude_status is not None else None,
+            "user_config_path": self.user_config_path,
+            "elapsed_ms": self.elapsed_ms,
+        }
+
+
+def run_day0_consent_discovery(
+    repo_root: str | Path,
+    *,
+    harness: str = "antigravity",
+    user_config_path: str | Path | None = None,
+    store_path: str | Path | None = None,
+    global_consent_path: str | Path | None = None,
+    capabilities: Sequence[str] | None = None,
+    env: Mapping[str, str] | None = None,
+    non_interactive: bool | None = None,
+    ensure_git_exclude: bool = False,
+    now_utc: datetime | None = None,
+) -> Day0ConsentReceiptV1:
+    """Unified consent-first Day-0 organ discovery & activation gate.
+
+    Backed directly by ``fractalpus.federation_consent.consent_store``.
+    Enforces strict fail-closed semantics: no capability activates without an
+    explicit non-expired standing consent grant or user-level consent decision.
+    Never blocks on stdin in non-interactive / CI / headless environments.
+    """
+    t0 = time.perf_counter()
+    norm_harness = _normalize_harness(harness)
+    root = Path(repo_root).expanduser()
+    cfg_path = Path(user_config_path).expanduser() if user_config_path is not None else default_user_config_path()
+    eff_env: Mapping[str, str] = os.environ if env is None else env
+    is_non_interactive = is_non_interactive_env(eff_env) if non_interactive is None else bool(non_interactive)
+
+    git_exclude_res: dict[str, Any] | None = None
+    if ensure_git_exclude:
+        git_exclude_res = ensure_consent_git_exclude(root)
+
+    target_caps: tuple[str, ...] = (
+        tuple(str(c).strip() for c in capabilities if str(c).strip())
+        if capabilities is not None
+        else ORGAN_IDS
+    )
+
+    user_cfg, user_status = _read_json_dict(cfg_path)
+    if user_status == "corrupt":
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        return Day0ConsentReceiptV1(
+            schema_version=SCHEMA_VERSION,
+            harness=norm_harness,
+            repo_root=str(root),
+            non_interactive=is_non_interactive,
+            should_prompt=False,
+            activated_capabilities=(),
+            denied_capabilities=target_caps,
+            pending_capabilities=(),
+            expired_capabilities=(),
+            revoked_capabilities=(),
+            standing_grants={},
+            prompt_text="",
+            fail_closed_reason="corrupt_user_config",
+            git_exclude_status=git_exclude_res,
+            user_config_path=str(cfg_path),
+            elapsed_ms=elapsed_ms,
+        )
+
+    user_decisions, decisions_valid = _parse_decisions_from_config(user_cfg)
+    if not decisions_valid:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        return Day0ConsentReceiptV1(
+            schema_version=SCHEMA_VERSION,
+            harness=norm_harness,
+            repo_root=str(root),
+            non_interactive=is_non_interactive,
+            should_prompt=False,
+            activated_capabilities=(),
+            denied_capabilities=target_caps,
+            pending_capabilities=(),
+            expired_capabilities=(),
+            revoked_capabilities=(),
+            standing_grants={},
+            prompt_text="",
+            fail_closed_reason="malformed_user_consent_section",
+            git_exclude_status=git_exclude_res,
+            user_config_path=str(cfg_path),
+            elapsed_ms=elapsed_ms,
+        )
+
+    store_summary = standing_consent_status(root, store_path=store_path, now_utc=now_utc)
+    if store_summary["corrupt"]:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        return Day0ConsentReceiptV1(
+            schema_version=SCHEMA_VERSION,
+            harness=norm_harness,
+            repo_root=str(root),
+            non_interactive=is_non_interactive,
+            should_prompt=False,
+            activated_capabilities=(),
+            denied_capabilities=target_caps,
+            pending_capabilities=(),
+            expired_capabilities=(),
+            revoked_capabilities=(),
+            standing_grants={},
+            prompt_text="",
+            fail_closed_reason="corrupt_consent_store",
+            git_exclude_status=git_exclude_res,
+            user_config_path=str(cfg_path),
+            elapsed_ms=elapsed_ms,
+        )
+
+    if store_summary["schema_mismatch"]:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        return Day0ConsentReceiptV1(
+            schema_version=SCHEMA_VERSION,
+            harness=norm_harness,
+            repo_root=str(root),
+            non_interactive=is_non_interactive,
+            should_prompt=False,
+            activated_capabilities=(),
+            denied_capabilities=target_caps,
+            pending_capabilities=target_caps,
+            expired_capabilities=(),
+            revoked_capabilities=(),
+            standing_grants={},
+            prompt_text="",
+            fail_closed_reason="schema_version_mismatch",
+            git_exclude_status=git_exclude_res,
+            user_config_path=str(cfg_path),
+            elapsed_ms=elapsed_ms,
+        )
+
+    ops_exists = (root / ".ops").is_dir()
+    repo_cfg, repo_status = (
+        _read_json_dict(root / ".ops" / "fractalpus.json") if ops_exists else (None, "missing")
+    )
+    repo_cfg_corrupt = repo_status == "corrupt"
+    standing_organ_states, _ = _read_standing_organ_states(
+        root,
+        ops_exists=ops_exists,
+        store_path=store_path,
+        now_utc=now_utc,
+    )
+    statuses = _discover_from_snapshot(
+        root,
+        user_cfg=user_cfg,
+        user_cfg_path=cfg_path,
+        repo_cfg=repo_cfg if repo_status == "ok" else None,
+        repo_cfg_corrupt=repo_cfg_corrupt,
+        decisions=user_decisions,
+        env=eff_env,
+        ops_exists=ops_exists,
+        standing_states=standing_organ_states,
+    )
+    status_by_id = {s.organ_id: s for s in statuses}
+
+    activated: list[str] = []
+    denied: list[str] = []
+    pending: list[str] = []
+    expired: list[str] = []
+    revoked: list[str] = []
+    standing_grants: dict[str, dict[str, Any]] = {}
+    pending_organ_objs: list[OrganDiscoveryStatus] = []
+
+    for cap in target_caps:
+        check = check_standing_consent(
+            root,
+            cap,
+            store_path=store_path,
+            global_store_path=global_consent_path,
+            now_utc=now_utc,
+        )
+        if check.allowed and check.grant is not None:
+            activated.append(cap)
+            standing_grants[cap] = check.grant.to_dict()
+            continue
+
+        if check.expired:
+            expired.append(cap)
+            denied.append(cap)
+            pending.append(cap)
+            if cap in status_by_id:
+                pending_organ_objs.append(status_by_id[cap])
+            continue
+
+        if check.state in {"revoked", "declined"} or check.reason in {"airgap_blocked", "repo_config_corrupt"}:
+            if check.state == "revoked":
+                revoked.append(cap)
+            denied.append(cap)
+            continue
+
+        # No repo standing grant/revocation: fall back to explicit user-level consent decision.
+        user_dec = user_decisions.get(cap)
+        if user_dec is not None and user_dec.state == "granted":
+            activated.append(cap)
+            continue
+        if user_dec is not None and user_dec.state == "declined":
+            denied.append(cap)
+            continue
+
+        # Strictly unconsented -> fail closed!
+        denied.append(cap)
+        organ_status = status_by_id.get(cap)
+        if organ_status is None or organ_status.eligible:
+            pending.append(cap)
+            if organ_status is not None:
+                pending_organ_objs.append(organ_status)
+
+    if pending_organ_objs:
+        prompt_text = _format_prompt_text(tuple(pending_organ_objs), harness=norm_harness)
+    elif pending:
+        prompt_text = (
+            f"[FRACTALPUS_CONSENT_DISCOVERY v{SCHEMA_VERSION} harness={norm_harness}] "
+            f"{len(pending)} capability(ies) require explicit consent: {', '.join(pending)}. "
+            "Grant via: python -m fractalpus.federation_consent --grant-capability <capability>"
+        )
+    else:
+        prompt_text = ""
+
+    should_prompt = bool(pending) and not is_non_interactive
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    return Day0ConsentReceiptV1(
+        schema_version=SCHEMA_VERSION,
+        harness=norm_harness,
+        repo_root=str(root),
+        non_interactive=is_non_interactive,
+        should_prompt=should_prompt,
+        activated_capabilities=tuple(activated),
+        denied_capabilities=tuple(denied),
+        pending_capabilities=tuple(pending),
+        expired_capabilities=tuple(expired),
+        revoked_capabilities=tuple(revoked),
+        standing_grants=standing_grants,
+        prompt_text=prompt_text,
+        fail_closed_reason=None,
+        git_exclude_status=git_exclude_res,
         user_config_path=str(cfg_path),
         elapsed_ms=elapsed_ms,
     )

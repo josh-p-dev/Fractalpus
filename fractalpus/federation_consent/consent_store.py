@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -17,15 +17,25 @@ from typing import Any, Literal
 
 CONSENT_STATES: frozenset[str] = frozenset({"unasked", "granted", "declined"})
 CONSENT_SCOPES: frozenset[str] = frozenset({"none", "all_local_repos", "selected_peer_repos"})
+CONSENT_STORE_SCHEMA_VERSION: str = "1.0"
+STANDING_CONSENT_STATES: frozenset[str] = frozenset({"granted", "revoked", "declined"})
+STANDING_CONSENT_SCOPES: frozenset[str] = frozenset(
+    {"repo", "all_local_repos", "selected_peer_repos", "global"}
+)
 DEFAULT_GLOBAL_CONSENT_REL: Path = Path(".config/fractalpus/consent.json")
 DEFAULT_FEDERATION_DIR_REL: Path = Path(".config/fractalpus/federation")
+DEFAULT_STANDING_CONSENT_REL: Path = Path(".ops") / "consent_state.json"
 
 ConsentState = Literal["unasked", "granted", "declined"]
 ConsentScope = Literal["none", "all_local_repos", "selected_peer_repos"]
+StandingConsentState = Literal["granted", "revoked", "declined"]
+StandingConsentScope = Literal["repo", "all_local_repos", "selected_peer_repos", "global"]
 
 _DRIVE_LETTER_RE = re.compile(r"^[A-Za-z]:[/\\]")
 _REPO_CONFIG_REL = Path(".ops") / "fractalpus.json"
 _ONBOARDING_STATE_REL = Path(".ops") / "federation_onboarding_state.json"
+_GIT_EXCLUDE_COMMENT = "# Fractalpus local consent & runtime state (zero-pollution airgap)"
+_GIT_EXCLUDE_ENTRY = ".ops/"
 
 
 @dataclass(frozen=True)
@@ -586,6 +596,7 @@ def record_consent_decision(
 
     updated_cfg = dict(existing_cfg)
     updated_cfg["federation"] = fed_payload
+    ensure_consent_git_exclude(root)
     _atomic_write_json(repo_cfg_path, updated_cfg)
 
     if persist_global:
@@ -607,6 +618,7 @@ def mark_onboarding_prompted(
         "prompted_once": True,
         "onboarding_prompted_utc": _utc_now_iso(),
     }
+    ensure_consent_git_exclude(root)
     _atomic_write_json(state_path, payload)
     return load_consent_record(root, global_consent_path=global_consent_path)
 
@@ -623,3 +635,670 @@ def should_emit_onboarding_prompt(
         and not record.prompted_once
         and record.source not in {"airgap_override", "fail_closed_corrupt"}
     )
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text via same-directory temp file + fsync + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def resolve_git_common_dir(repo_root: str | Path) -> Path | None:
+    """Resolve the git common directory for standard repos and linked worktrees.
+
+    - Standard repo: ``<repo_root>/.git`` is a directory -> returns it.
+    - Linked worktree: ``<repo_root>/.git`` is a file containing ``gitdir: <path>``;
+      follows ``<gitdir>/commondir`` when present.
+    """
+    try:
+        root = Path(repo_root).expanduser().resolve()
+    except OSError:
+        return None
+    dot_git = root / ".git"
+    if dot_git.is_dir():
+        return dot_git.resolve()
+    if not dot_git.is_file():
+        return None
+
+    try:
+        raw = dot_git.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return None
+
+    gitdir_str = ""
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith("gitdir:"):
+            gitdir_str = stripped.split(":", 1)[1].strip()
+            break
+    if not gitdir_str:
+        return None
+
+    gitdir_path = Path(gitdir_str)
+    if not gitdir_path.is_absolute():
+        gitdir_path = (root / gitdir_path).resolve()
+    else:
+        gitdir_path = gitdir_path.resolve()
+    if not gitdir_path.is_dir():
+        return None
+
+    commondir_file = gitdir_path / "commondir"
+    if commondir_file.is_file():
+        try:
+            common_raw = commondir_file.read_text(encoding="utf-8-sig", errors="replace").strip()
+        except OSError:
+            common_raw = ""
+        if common_raw:
+            common_path = Path(common_raw)
+            if not common_path.is_absolute():
+                common_path = (gitdir_path / common_path).resolve()
+            else:
+                common_path = common_path.resolve()
+            if common_path.is_dir():
+                return common_path
+
+    return gitdir_path
+
+
+def ensure_consent_git_exclude(repo_root: str | Path) -> dict[str, Any]:
+    """Idempotently add ``.ops/`` to ``<git_common_dir>/info/exclude``.
+
+    Keeps downstream repositories 100% clean (``git status --porcelain`` stays empty)
+    across both standard ``.git`` directories and linked worktree ``.git`` files.
+    """
+    common_dir = resolve_git_common_dir(repo_root)
+    if common_dir is None:
+        return {
+            "ok": False,
+            "excluded": False,
+            "already_present": False,
+            "added": False,
+            "exclude_path": None,
+            "reason": "not_a_git_repo",
+        }
+
+    exclude_path = common_dir / "info" / "exclude"
+    try:
+        exclude_path.parent.mkdir(parents=True, exist_ok=True)
+        existing_text = (
+            exclude_path.read_text(encoding="utf-8-sig", errors="replace")
+            if exclude_path.is_file()
+            else ""
+        )
+        for line in existing_text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped in (".ops/", ".ops", "/.ops/", "/.ops"):
+                return {
+                    "ok": True,
+                    "excluded": True,
+                    "already_present": True,
+                    "added": False,
+                    "exclude_path": str(exclude_path),
+                    "reason": "already_excluded",
+                }
+
+        prefix = existing_text
+        if prefix and not prefix.endswith("\n"):
+            prefix += "\n"
+        addition = f"{_GIT_EXCLUDE_COMMENT}\n{_GIT_EXCLUDE_ENTRY}\n"
+        _atomic_write_text(exclude_path, prefix + addition)
+        return {
+            "ok": True,
+            "excluded": True,
+            "already_present": False,
+            "added": True,
+            "exclude_path": str(exclude_path),
+            "reason": "added_exclude_entry",
+        }
+    except OSError as exc:
+        return {
+            "ok": False,
+            "excluded": False,
+            "already_present": False,
+            "added": False,
+            "exclude_path": str(exclude_path),
+            "reason": f"os_error:{exc.__class__.__name__}",
+        }
+
+
+def parse_iso_utc(raw: str | None) -> datetime | None:
+    """Parse an ISO-8601 UTC timestamp string; returns ``None`` on invalid input."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+@dataclass(frozen=True)
+class StandingConsentGrant:
+    """Persisted per-capability standing consent record with audit and expiry metadata."""
+
+    capability: str
+    state: StandingConsentState
+    scope: StandingConsentScope = "repo"
+    repo_ref: str = ""
+    granted_utc: str | None = None
+    updated_utc: str | None = None
+    revoked_utc: str | None = None
+    expires_utc: str | None = None
+    actor: str = "human"
+    schema_version: str = CONSENT_STORE_SCHEMA_VERSION
+    reason: str = ""
+    source: str = "repo_store"
+
+    def is_expired(self, *, now_utc: datetime | None = None) -> bool:
+        """Return ``True`` when *expires_utc* is set and at/before *now_utc* (or unparseable)."""
+        if self.expires_utc is None:
+            return False
+        exp = parse_iso_utc(self.expires_utc)
+        if exp is None:
+            return True
+        now = (
+            now_utc.astimezone(timezone.utc)
+            if now_utc is not None
+            else datetime.now(timezone.utc)
+        )
+        return now >= exp
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "capability": self.capability,
+            "state": self.state,
+            "scope": self.scope,
+            "repo_ref": self.repo_ref,
+            "granted_utc": self.granted_utc,
+            "updated_utc": self.updated_utc,
+            "revoked_utc": self.revoked_utc,
+            "expires_utc": self.expires_utc,
+            "actor": self.actor,
+            "schema_version": self.schema_version,
+            "reason": self.reason,
+            "source": self.source,
+        }
+
+
+@dataclass(frozen=True)
+class StandingConsentCheck:
+    """Fail-closed evaluation result for a single capability standing consent check."""
+
+    allowed: bool
+    capability: str
+    state: str
+    reason: str
+    scope: str = "none"
+    expired: bool = False
+    corrupt: bool = False
+    grant: StandingConsentGrant | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "allowed": self.allowed,
+            "capability": self.capability,
+            "state": self.state,
+            "reason": self.reason,
+            "scope": self.scope,
+            "expired": self.expired,
+            "corrupt": self.corrupt,
+            "grant": self.grant.to_dict() if self.grant is not None else None,
+        }
+
+
+def _standing_store_path(repo_root: str | Path, store_path: str | Path | None) -> Path:
+    if store_path is not None:
+        return Path(store_path).expanduser()
+    return Path(repo_root).expanduser() / DEFAULT_STANDING_CONSENT_REL
+
+
+def _is_path_inside_repo(candidate: Path, repo_root: Path) -> bool:
+    try:
+        candidate.expanduser().resolve().relative_to(repo_root.expanduser().resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def _parse_standing_store(
+    path: Path,
+    *,
+    source: str,
+) -> tuple[dict[str, StandingConsentGrant], str]:
+    """Load and validate a standing consent store JSON file.
+
+    Returns ``(grants_by_capability, status)`` where *status* is one of:
+    ``"missing"``, ``"ok"``, ``"corrupt"``, ``"schema_mismatch"``.
+    """
+    if not path.is_file():
+        return {}, "missing"
+    data, ok = _read_json_dict(path)
+    if not ok or data is None:
+        return {}, "corrupt"
+    schema_ver = data.get("schema_version")
+    if not isinstance(schema_ver, str) or not schema_ver.strip():
+        return {}, "corrupt"
+    if schema_ver != CONSENT_STORE_SCHEMA_VERSION:
+        return {}, "schema_mismatch"
+
+    raw_grants = data.get("grants")
+    if not isinstance(raw_grants, dict):
+        return {}, "corrupt"
+
+    grants: dict[str, StandingConsentGrant] = {}
+    for cap_key, raw in raw_grants.items():
+        if not isinstance(cap_key, str) or not cap_key.strip() or not isinstance(raw, dict):
+            return {}, "corrupt"
+        state = raw.get("state")
+        if not isinstance(state, str) or state not in STANDING_CONSENT_STATES:
+            return {}, "corrupt"
+        scope = raw.get("scope", "repo")
+        if not isinstance(scope, str) or scope not in STANDING_CONSENT_SCOPES:
+            return {}, "corrupt"
+        entry_schema = raw.get("schema_version", schema_ver)
+        if entry_schema != CONSENT_STORE_SCHEMA_VERSION:
+            return {}, "schema_mismatch"
+
+        expires_raw = raw.get("expires_utc")
+        if expires_raw is not None:
+            if not isinstance(expires_raw, str) or parse_iso_utc(expires_raw) is None:
+                return {}, "corrupt"
+
+        granted_utc = raw.get("granted_utc")
+        updated_utc = raw.get("updated_utc")
+        revoked_utc = raw.get("revoked_utc")
+        actor_raw = raw.get("actor")
+        reason_raw = raw.get("reason")
+        repo_ref_raw = raw.get("repo_ref")
+        grants[cap_key] = StandingConsentGrant(
+            capability=cap_key,
+            state=state,  # type: ignore[arg-type]
+            scope=scope,  # type: ignore[arg-type]
+            repo_ref=repo_ref_raw if isinstance(repo_ref_raw, str) else "",
+            granted_utc=granted_utc if isinstance(granted_utc, str) and granted_utc.strip() else None,
+            updated_utc=updated_utc if isinstance(updated_utc, str) and updated_utc.strip() else None,
+            revoked_utc=revoked_utc if isinstance(revoked_utc, str) and revoked_utc.strip() else None,
+            expires_utc=expires_raw.strip() if isinstance(expires_raw, str) else None,
+            actor=actor_raw.strip() if isinstance(actor_raw, str) and actor_raw.strip() else "human",
+            schema_version=CONSENT_STORE_SCHEMA_VERSION,
+            reason=reason_raw if isinstance(reason_raw, str) else "",
+            source=source,
+        )
+    return grants, "ok"
+
+
+def _repo_airgap_status(repo_root: Path) -> tuple[bool, bool]:
+    """Return ``(airgap_enabled, repo_config_corrupt)`` for *repo_root*."""
+    repo_cfg_path = repo_root / _REPO_CONFIG_REL
+    if not repo_cfg_path.is_file():
+        return False, False
+    repo_data, ok = _read_json_dict(repo_cfg_path)
+    if not ok or repo_data is None:
+        return False, True
+    return _check_airgap(repo_data)
+
+
+def _persist_standing_store(
+    repo_root: Path,
+    store_file: Path,
+    grants: dict[str, StandingConsentGrant],
+    *,
+    ensure_git_exclude: bool,
+) -> None:
+    if ensure_git_exclude and _is_path_inside_repo(store_file, repo_root):
+        ensure_consent_git_exclude(repo_root)
+    payload: dict[str, Any] = {
+        "schema_version": CONSENT_STORE_SCHEMA_VERSION,
+        "repo_ref": canonicalize_repo_ref(repo_root),
+        "updated_utc": _utc_now_iso(),
+        "grants": {
+            cap: {
+                "capability": g.capability,
+                "state": g.state,
+                "scope": g.scope,
+                "repo_ref": g.repo_ref,
+                "granted_utc": g.granted_utc,
+                "updated_utc": g.updated_utc,
+                "revoked_utc": g.revoked_utc,
+                "expires_utc": g.expires_utc,
+                "actor": g.actor,
+                "schema_version": CONSENT_STORE_SCHEMA_VERSION,
+                "reason": g.reason,
+            }
+            for cap, g in sorted(grants.items())
+        },
+    }
+    _atomic_write_json(store_file, payload)
+
+
+def grant_standing_consent(
+    repo_root: str | Path,
+    capability: str,
+    *,
+    scope: str = "repo",
+    ttl_seconds: float | None = None,
+    expires_utc: str | None = None,
+    actor: str = "human",
+    reason: str = "",
+    store_path: str | Path | None = None,
+    ensure_git_exclude: bool = True,
+    reset_corrupt: bool = False,
+) -> StandingConsentGrant:
+    """Atomically grant and persist standing consent for *capability*."""
+    cap = str(capability).strip()
+    if not cap:
+        raise ValueError("capability must be a non-empty string")
+    if scope not in STANDING_CONSENT_SCOPES:
+        raise ValueError(
+            f"Invalid standing consent scope {scope!r}; expected one of {sorted(STANDING_CONSENT_SCOPES)}"
+        )
+
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    eff_expires: str | None = None
+    if expires_utc is not None:
+        parsed_exp = parse_iso_utc(expires_utc)
+        if parsed_exp is None:
+            raise ValueError(f"Invalid expires_utc ISO-8601 UTC timestamp: {expires_utc!r}")
+        eff_expires = parsed_exp.strftime("%Y-%m-%dT%H:%M:%SZ")
+    elif ttl_seconds is not None:
+        if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float)) or ttl_seconds <= 0:
+            raise ValueError(f"ttl_seconds must be a positive number, got {ttl_seconds!r}")
+        eff_expires = (now_dt + timedelta(seconds=float(ttl_seconds))).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    root = Path(repo_root).expanduser()
+    store_file = _standing_store_path(root, store_path)
+    existing, status = _parse_standing_store(store_file, source="repo_store")
+    if status in {"corrupt", "schema_mismatch"} and not reset_corrupt:
+        raise ValueError(f"Cannot update {status} standing consent store: {store_file}")
+
+    actor_clean = str(actor or "human").strip() or "human"
+    grant = StandingConsentGrant(
+        capability=cap,
+        state="granted",
+        scope=scope,  # type: ignore[arg-type]
+        repo_ref=canonicalize_repo_ref(root),
+        granted_utc=now_iso,
+        updated_utc=now_iso,
+        revoked_utc=None,
+        expires_utc=eff_expires,
+        actor=actor_clean,
+        schema_version=CONSENT_STORE_SCHEMA_VERSION,
+        reason=str(reason or ""),
+        source="repo_store",
+    )
+    updated = dict(existing)
+    updated[cap] = grant
+    _persist_standing_store(root, store_file, updated, ensure_git_exclude=ensure_git_exclude)
+    return grant
+
+
+def revoke_standing_consent(
+    repo_root: str | Path,
+    capability: str,
+    *,
+    actor: str = "human",
+    reason: str = "revoked",
+    store_path: str | Path | None = None,
+    ensure_git_exclude: bool = True,
+    reset_corrupt: bool = False,
+) -> StandingConsentGrant:
+    """Atomically revoke standing consent for *capability*."""
+    cap = str(capability).strip()
+    if not cap:
+        raise ValueError("capability must be a non-empty string")
+
+    now_iso = _utc_now_iso()
+    root = Path(repo_root).expanduser()
+    store_file = _standing_store_path(root, store_path)
+    existing, status = _parse_standing_store(store_file, source="repo_store")
+    if status in {"corrupt", "schema_mismatch"} and not reset_corrupt:
+        raise ValueError(f"Cannot update {status} standing consent store: {store_file}")
+
+    prev = existing.get(cap)
+    actor_clean = str(actor or "human").strip() or "human"
+    revoked = StandingConsentGrant(
+        capability=cap,
+        state="revoked",
+        scope=prev.scope if prev is not None else "repo",
+        repo_ref=canonicalize_repo_ref(root),
+        granted_utc=prev.granted_utc if prev is not None else None,
+        updated_utc=now_iso,
+        revoked_utc=now_iso,
+        expires_utc=prev.expires_utc if prev is not None else None,
+        actor=actor_clean,
+        schema_version=CONSENT_STORE_SCHEMA_VERSION,
+        reason=str(reason or "revoked"),
+        source="repo_store",
+    )
+    updated = dict(existing)
+    updated[cap] = revoked
+    _persist_standing_store(root, store_file, updated, ensure_git_exclude=ensure_git_exclude)
+    return revoked
+
+
+def check_standing_consent(
+    repo_root: str | Path,
+    capability: str,
+    *,
+    store_path: str | Path | None = None,
+    global_store_path: str | Path | None = None,
+    now_utc: datetime | None = None,
+) -> StandingConsentCheck:
+    """Evaluate standing consent for *capability* with strict fail-closed semantics."""
+    cap = str(capability).strip()
+    if not cap:
+        return StandingConsentCheck(
+            allowed=False,
+            capability="",
+            state="unasked",
+            reason="invalid_capability",
+        )
+
+    root = Path(repo_root).expanduser()
+    airgap, repo_cfg_corrupt = _repo_airgap_status(root)
+    if cap in {"cross_project_federation", "federation"} or cap.startswith("federation."):
+        if repo_cfg_corrupt:
+            return StandingConsentCheck(
+                allowed=False,
+                capability=cap,
+                state="declined",
+                reason="repo_config_corrupt",
+                corrupt=True,
+            )
+        if airgap:
+            return StandingConsentCheck(
+                allowed=False,
+                capability=cap,
+                state="declined",
+                reason="airgap_blocked",
+            )
+
+    store_file = _standing_store_path(root, store_path)
+    grants, status = _parse_standing_store(store_file, source="repo_store")
+    if status == "corrupt":
+        return StandingConsentCheck(
+            allowed=False,
+            capability=cap,
+            state="declined",
+            reason="corrupt_consent_store",
+            corrupt=True,
+        )
+    if status == "schema_mismatch":
+        return StandingConsentCheck(
+            allowed=False,
+            capability=cap,
+            state="unasked",
+            reason="schema_version_mismatch",
+            corrupt=False,
+        )
+
+    grant = grants.get(cap)
+    if grant is None and global_store_path is not None:
+        gpath = Path(global_store_path).expanduser()
+        g_grants, g_status = _parse_standing_store(gpath, source="global_store")
+        if g_status == "corrupt":
+            return StandingConsentCheck(
+                allowed=False,
+                capability=cap,
+                state="declined",
+                reason="corrupt_global_consent_store",
+                corrupt=True,
+            )
+        if g_status == "schema_mismatch":
+            return StandingConsentCheck(
+                allowed=False,
+                capability=cap,
+                state="unasked",
+                reason="schema_version_mismatch",
+            )
+        candidate = g_grants.get(cap)
+        if candidate is not None and candidate.scope in {"all_local_repos", "global"}:
+            grant = candidate
+
+    if grant is None:
+        return StandingConsentCheck(
+            allowed=False,
+            capability=cap,
+            state="unasked",
+            reason="unconsented",
+        )
+
+    if grant.state != "granted":
+        return StandingConsentCheck(
+            allowed=False,
+            capability=cap,
+            state=grant.state,
+            reason=f"consent_{grant.state}",
+            scope=grant.scope,
+            grant=grant,
+        )
+
+    if grant.is_expired(now_utc=now_utc):
+        return StandingConsentCheck(
+            allowed=False,
+            capability=cap,
+            state="expired",
+            reason="consent_expired",
+            scope=grant.scope,
+            expired=True,
+            grant=grant,
+        )
+
+    return StandingConsentCheck(
+        allowed=True,
+        capability=cap,
+        state="granted",
+        reason="standing_consent_granted",
+        scope=grant.scope,
+        grant=grant,
+    )
+
+
+def list_standing_consents(
+    repo_root: str | Path,
+    *,
+    store_path: str | Path | None = None,
+    include_inactive: bool = False,
+    now_utc: datetime | None = None,
+) -> tuple[StandingConsentGrant, ...]:
+    """List standing consent grants (fail-closed: returns empty tuple on corrupt store)."""
+    root = Path(repo_root).expanduser()
+    store_file = _standing_store_path(root, store_path)
+    grants, status = _parse_standing_store(store_file, source="repo_store")
+    if status != "ok":
+        return ()
+    results: list[StandingConsentGrant] = []
+    for cap in sorted(grants):
+        g = grants[cap]
+        is_active = g.state == "granted" and not g.is_expired(now_utc=now_utc)
+        if include_inactive or is_active:
+            results.append(g)
+    return tuple(results)
+
+
+def standing_consent_status(
+    repo_root: str | Path,
+    *,
+    store_path: str | Path | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Return a structured audit summary of standing consent state for *repo_root*."""
+    root = Path(repo_root).expanduser()
+    store_file = _standing_store_path(root, store_path)
+    grants, status = _parse_standing_store(store_file, source="repo_store")
+    airgap, repo_cfg_corrupt = _repo_airgap_status(root)
+
+    active: list[str] = []
+    expired: list[str] = []
+    revoked: list[str] = []
+    declined: list[str] = []
+
+    if status == "ok":
+        for cap, g in sorted(grants.items()):
+            if g.state == "granted":
+                if g.is_expired(now_utc=now_utc):
+                    expired.append(cap)
+                else:
+                    active.append(cap)
+            elif g.state == "revoked":
+                revoked.append(cap)
+            else:
+                declined.append(cap)
+
+    common_dir = resolve_git_common_dir(root)
+    git_excluded = False
+    if common_dir is not None:
+        exclude_path = common_dir / "info" / "exclude"
+        if exclude_path.is_file():
+            try:
+                for line in exclude_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+                    if line.strip() in (".ops/", ".ops", "/.ops/", "/.ops"):
+                        git_excluded = True
+                        break
+            except OSError:
+                git_excluded = False
+
+    return {
+        "schema_version": CONSENT_STORE_SCHEMA_VERSION,
+        "repo_ref": canonicalize_repo_ref(root),
+        "store_path": str(store_file),
+        "exists": store_file.is_file(),
+        "status": status,
+        "corrupt": status == "corrupt" or repo_cfg_corrupt,
+        "schema_mismatch": status == "schema_mismatch",
+        "airgap_mode": airgap,
+        "active_capabilities": active,
+        "expired_capabilities": expired,
+        "revoked_capabilities": revoked,
+        "declined_capabilities": declined,
+        "grants": {cap: g.to_dict() for cap, g in sorted(grants.items())},
+        "git_excluded": git_excluded,
+    }

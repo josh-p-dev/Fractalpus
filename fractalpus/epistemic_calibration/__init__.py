@@ -17,6 +17,13 @@ from fractalpus.epistemic_calibration.dual_blade_scope_scorer import (
     parse_brief_scope,
     score_scope_delivery,
 )
+from fractalpus.epistemic_calibration.online_conformal_crc import (
+    ConformalDecision,
+    GRAPAEProcess,
+    GRAPAStepReceipt,
+    OnlineConformalCRC,
+    RegimeChangeReceipt,
+)
 from fractalpus.epistemic_calibration.verifier_brier_engine import (
     DEFAULT_EPS,
     DEFAULT_PREDICTIONS_PATH,
@@ -62,10 +69,15 @@ __all__ = [
     "SCOPE_VALID_VERDICTS",
     "VALID_OUTCOME_TYPES",
     "VALID_VERDICTS",
+    "ConformalDecision",
     "DiffInspection",
     "DualBladeScopeReport",
+    "GRAPAEProcess",
+    "GRAPAStepReceipt",
     "IsotonicCalibrator",
+    "OnlineConformalCRC",
     "PlattCalibrator",
+    "RegimeChangeReceipt",
     "ReliabilityBin",
     "ScopeFinding",
     "ScopeSpec",

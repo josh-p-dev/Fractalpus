@@ -562,6 +562,7 @@ class AllocationDecision:
     jev_admission_decision: str | None = None
     jev_escalation_required: bool = False
     jev_delta_receipt: dict[str, Any] | None = None
+    selection_propensity: float = 1.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -587,6 +588,7 @@ class AllocationDecision:
             "jev_admission_decision": self.jev_admission_decision,
             "jev_escalation_required": self.jev_escalation_required,
             "jev_delta_receipt": self.jev_delta_receipt,
+            "selection_propensity": round(float(self.selection_propensity), 6),
         }
 
 
@@ -601,6 +603,7 @@ class ObservationResult:
     posterior_entropy_bits: float
     entropy_reduction_bits: float
     neighbor_updates: dict[str, float] = field(default_factory=dict)
+    selection_propensity: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -658,6 +661,7 @@ class VoILoopResult:
                     "neighbor_updates": {
                         k: round(v, 6) for k, v in o.neighbor_updates.items()
                     },
+                    "selection_propensity": round(float(o.selection_propensity), 6),
                 }
                 for o in self.observations
             ],
@@ -1101,6 +1105,7 @@ class VoIScoutAllocator:
         scout_specificity: float = 0.85,
         neighbor_coupling: float = 0.30,
         use_jev: bool = True,
+        conformal_crc: Any | None = None,
     ) -> None:
         self._targets: dict[str, ScoutTarget] = {t.target_id: t for t in targets}
         self.cost_per_1k_tokens = max(0.0, float(cost_per_1k_tokens))
@@ -1109,6 +1114,7 @@ class VoIScoutAllocator:
         self.scout_specificity = _clamp_prob(scout_specificity)
         self.neighbor_coupling = max(0.0, min(1.0, float(neighbor_coupling)))
         self.use_jev = bool(use_jev)
+        self.conformal_crc = conformal_crc
 
         self.spent_tokens: int = 0
         self.spent_seconds: float = 0.0
@@ -1719,6 +1725,76 @@ class VoIScoutAllocator:
             stopping_receipt=receipt,
             final_decision=final_decision,
         )
+
+    def design_verification_experiment(
+        self,
+        initial_risk_prob: float,
+        observe_fn: Callable[[Any], bool] | None = None,
+        *,
+        domain: str = "scout_allocation",
+        probes: Sequence[Any] | None = None,
+        record_activation: bool = False,
+        ops_dir: Path | str | None = None,
+    ) -> Any:
+        """Design (and optionally execute) a sequential VoI verification experiment."""
+        from fractalpus.voi_planner.active_experiment_designer import (
+            ActiveExperimentDesigner,
+        )
+
+        consumer_id = "voi_planner.allocator.VoIScoutAllocator"
+        designer = ActiveExperimentDesigner(
+            probes=probes,
+            conformal_crc=self.conformal_crc,
+        )
+        if observe_fn is None:
+            preview = designer.design_plan_preview(initial_risk_prob, domain=domain)
+            if record_activation:
+                _emit_voi_decision_effect(
+                    consumer_id=consumer_id,
+                    activation_mechanism="fractalpus.voi_planner.allocator:VoIScoutAllocator.design_verification_experiment",
+                    before=f"initial_risk_prob={float(initial_risk_prob):.6f}:domain={domain}",
+                    after=f"preview:domain={domain}",
+                    receipt_id=f"voi_experiment_preview:{domain}:{float(initial_risk_prob):.6f}",
+                    effective=True,
+                    crashed=False,
+                    provenance="live_execution",
+                    ops_dir=ops_dir,
+                    detail={
+                        "action": "design_verification_experiment",
+                        "mode": "preview",
+                        "domain": domain,
+                    },
+                )
+            return preview
+
+        receipt = designer.run_sequential_plan(
+            initial_risk_prob,
+            observe_fn,
+            domain=domain,
+            record_activation=False,
+            ops_dir=ops_dir,
+        )
+        dc = getattr(receipt, "decision_contract", None)
+        if isinstance(dc, dict):
+            dc["identified_consumer"] = consumer_id
+        if record_activation:
+            _emit_voi_decision_effect(
+                consumer_id=consumer_id,
+                activation_mechanism="fractalpus.voi_planner.allocator:VoIScoutAllocator.design_verification_experiment",
+                before=f"initial_risk_prob={float(initial_risk_prob):.6f}:domain={domain}",
+                after=f"sequential_plan:domain={domain}",
+                receipt_id=f"voi_experiment_run:{domain}:{float(initial_risk_prob):.6f}",
+                effective=True,
+                crashed=False,
+                provenance="live_execution",
+                ops_dir=ops_dir,
+                detail={
+                    "action": "design_verification_experiment",
+                    "mode": "sequential_plan",
+                    "domain": domain,
+                },
+            )
+        return receipt
 
     def format_markdown(self, decision: AllocationDecision) -> str:
         """Render a crisp /research-plan scout allocation schedule in Markdown."""

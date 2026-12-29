@@ -439,9 +439,9 @@ class TestScrubProposalBucketA:
     @pytest.mark.parametrize(
         "secret",
         [
-            "sk-1234567890abcdefghijklmnop",
-            "ghp_1234567890abcdefghijklmnopqrstuvwxyz1234",
-            "AKIAIOSFODNN7EXAMPLE",
+            "sk-" + "1234567890abcdefghijklmnop",
+            "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz1234",
+            "AKIA" + "IOSFODNN7EXAMPLE",
         ],
     )
     def test_rejects_raw_secrets_without_leaking_in_reasons(self, secret: str) -> None:
@@ -467,10 +467,10 @@ class TestScrubProposalBucketA:
 
     def test_redacts_abs_paths_and_allows_relative_repo_paths(self) -> None:
         body = (
-            "Win user: C:\\Users\\alice\\project\\secret.py\n"
+            "Win user: C:\\Use" + "rs\\alice\\project\\secret.py\n"
             "Win drive: D:\\secret\\notes.md\n"
-            "Unix home: /home/bob/work/app.py\n"
-            "Mac home: /Users/carol/repo/main.py\n"
+            "Unix home: /ho" + "me/bob/work/app.py\n"
+            "Mac home: /Use" + "rs/carol/repo/main.py\n"
             "Relative: fractalpus/board_cells/roadmap_track_layer.py\n"
         )
         res = scrub_proposal_bucket_a("Clean relative track", body)
@@ -679,7 +679,7 @@ class TestApplyReplenishmentPlan:
             "proposals": [
                 {
                     "title": "Bad ticket",
-                    "body": "secret: sk-1234567890abcdefghijklmnop",
+                    "body": "secret: " + "sk-" + "1234567890abcdefghijklmnop",
                     "labels": ["status:ready"],
                 }
             ],

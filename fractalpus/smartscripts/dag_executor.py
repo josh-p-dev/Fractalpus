@@ -1310,13 +1310,7 @@ class HybridDagExecutor:
     def _resolve_portal_verb_handler(self, verb_id: str) -> Callable[..., Any] | None:
         if verb_id in self.callables and callable(self.callables[verb_id]):
             return self.callables[verb_id]
-        try:
-            from fractalpus.smartscripts.auto_composer import get_portal_verb_handler
-
-            handler = get_portal_verb_handler(verb_id)
-            return handler if callable(handler) else None
-        except Exception:
-            return None
+        return None
 
     def execute(
         self,
@@ -2512,18 +2506,14 @@ def execute_step(runtime: Any, step: Any, resolved_params: dict[str, Any], conte
         else:
             jit_root = context.get("jit_root")
             if jit_root is not None:
-                from fractalpus.smartscripts.autonomic_jit_distiller import jit_argv_rejection_reason
+                from fractalpus.smartscripts.native_portal_bridge import check_bucket_a_step
 
-                if rejection := jit_argv_rejection_reason(argv, jit_root):
-                    ok, reason = False, rejection
+                try:
+                    check_bucket_a_step(argv=argv)
+                except ValueError as exc:
+                    ok, reason = False, str(exc)
             if ok and any("<USER_HOME>" in tok for tok in argv):
-                from fractalpus.smartscripts.autonomic_jit_distiller import resolve_user_home_in_argv
-
-                expanded, resolve_err = resolve_user_home_in_argv(argv, repo_root=jit_root)
-                if resolve_err:
-                    ok, reason = False, resolve_err
-                else:
-                    resolved_params = {**resolved_params, "argv": expanded}
+                ok, reason = False, "user_home_placeholder_unsupported"
             if ok and jit_root is not None:
                 resolved_params = {**resolved_params, "cwd": str(jit_root)}
     if not ok:

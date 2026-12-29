@@ -1996,14 +1996,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_cb_inspect.set_defaults(func=_cmd_cerebellum_inspect)
 
-    from .nozzles.blind_council import (
-        handle_cli as _blind_council_handle_cli,
-        register_subparser as _register_blind_council,
-    )
-
-    p_blind_council = _register_blind_council(subparsers)
-    p_blind_council.set_defaults(func=_blind_council_handle_cli)
-
     return parser
 
 

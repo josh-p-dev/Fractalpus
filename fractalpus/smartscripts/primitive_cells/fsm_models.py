@@ -8,7 +8,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
-from fractalpus.pheromones import LeakageError, sanitize_public_text
+from fractalpus.stigmergic_board.privacy import LeakageError, sanitize_public_text
 
 from .common import (
     CompilationGateError,

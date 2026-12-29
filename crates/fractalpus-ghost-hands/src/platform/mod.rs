@@ -1,9 +1,16 @@
+pub mod backend;
 pub mod dxgi;
 pub mod human_interrupt;
 pub mod input_boundary;
+pub mod linux;
+pub mod macos;
 pub mod topology;
 pub mod uia_channel;
 pub mod window_message;
+pub mod windows_backend;
+
+#[cfg(test)]
+mod parity_tests;
 
 #[cfg(all(windows, feature = "windows_live"))]
 pub mod dxgi_win;
@@ -19,7 +26,15 @@ pub mod virtual_desktop_win;
 use std::error::Error;
 use std::fmt;
 
+pub use backend::{
+    AccessibilityNode, ActuationAction, ActuationReceipt, CapabilityProbe, CapabilityStatus,
+    CapturedFrame, OsBackendDescriptor, OsKind, PermissionDiagnostic, PermissionState, PixelFormat,
+    PlatformBackend, PointerButton, WindowBounds, WindowInfo,
+};
 pub use dxgi::*;
+pub use linux::LinuxPlatformBackend;
+pub use macos::MacOsPlatformBackend;
+pub use windows_backend::WindowsPlatformBackend;
 pub use human_interrupt::{
     HumanInterruptSource, MockInterruptSource, RawInterruptSample, TakeoverCertainty,
 };
@@ -80,6 +95,12 @@ pub enum PlatformError {
     OutOfBounds,
     KillSwitchActive,
     HumanPreempted,
+    PermissionRequired {
+        permission: &'static str,
+        remediation: String,
+    },
+    DisplayUnavailable(String),
+    OsBackendError(String),
 }
 
 impl fmt::Display for PlatformError {
@@ -117,8 +138,33 @@ impl fmt::Display for PlatformError {
             PlatformError::OutOfBounds => write!(f, "input coordinates out of bounds"),
             PlatformError::KillSwitchActive => write!(f, "emergency kill switch active"),
             PlatformError::HumanPreempted => write!(f, "human preemption detected"),
+            PlatformError::PermissionRequired {
+                permission,
+                remediation,
+            } => write!(f, "permission required ({}): {}", permission, remediation),
+            PlatformError::DisplayUnavailable(msg) => write!(f, "display unavailable: {}", msg),
+            PlatformError::OsBackendError(msg) => write!(f, "os backend error: {}", msg),
         }
     }
 }
 
 impl Error for PlatformError {}
+
+pub fn backend_for_os(os: OsKind) -> Box<dyn PlatformBackend> {
+    match os {
+        OsKind::Windows => Box::new(WindowsPlatformBackend::new()),
+        OsKind::MacOs => Box::new(MacOsPlatformBackend::new()),
+        OsKind::Linux => Box::new(LinuxPlatformBackend::new()),
+    }
+}
+
+pub fn active_platform_backend() -> Box<dyn PlatformBackend> {
+    backend_for_os(OsKind::current())
+}
+
+pub fn all_os_capability_descriptors() -> Vec<OsBackendDescriptor> {
+    OsKind::all()
+        .iter()
+        .map(|os| backend_for_os(*os).descriptor())
+        .collect()
+}

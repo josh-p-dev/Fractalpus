@@ -324,9 +324,13 @@ def test_json_roundtrip_preserves_interventional_and_counterfactual() -> None:
     assert r_rt.distribution[1] == pytest.approx(
         truth_cf["p_cf_y1_do_x0_given_x1_y1"], abs=1e-6
     )
-    assert r_rt.abduced_exogenous_posteriors == pytest.approx(
-        r_orig.abduced_exogenous_posteriors, abs=1e-9
+    assert frozenset(r_rt.abduced_exogenous_posteriors) == frozenset(
+        r_orig.abduced_exogenous_posteriors
     )
+    for u_key, expected_vals in r_orig.abduced_exogenous_posteriors.items():
+        assert r_rt.abduced_exogenous_posteriors[u_key] == pytest.approx(
+            expected_vals, abs=1e-9
+        )
 
 
 # ---------------------------------------------------------------------------

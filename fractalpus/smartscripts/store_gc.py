@@ -1,0 +1,695 @@
+"""SmartScripts store garbage collector and manifest integrity repair.
+
+Pure Python 3.10+ stdlib, zero external dependencies.
+Uses atomic temp-file + ``os.replace`` writes for all mutations.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import tempfile
+import time
+from typing import Any, Mapping
+
+__all__ = ["is_noise_skill_id", "repair_manifest_integrity", "run_store_gc"]
+
+_VERSION_MANIFEST_RE = re.compile(r"^v(\d+)\.manifest\.json$")
+
+_NOISE_ID_FRAGMENTS: tuple[str, ...] = (
+    "set-location",
+    "write-host",
+    "write-hos",
+    "pop-location",
+    "pop-locat",
+    "push-location",
+    "push-locat",
+    "lastexitcode",
+    "env-pythonpath",
+    "get-childitem",
+    "select-object",
+    "out-null",
+)
+
+_SHELL_FRAGMENT_START_RE = re.compile(
+    r"^\s*(?:"
+    r"set-location\b|"
+    r"write-host\b|"
+    r"pop-location\b|"
+    r"push-location\b|"
+    r"\$lastexitcode\b|"
+    r"\$env:[a-z_][a-z0-9_]*\s*="
+    r")",
+    re.IGNORECASE,
+)
+
+_SHELL_FRAGMENT_ANY_RE = re.compile(
+    r"(?:"
+    r"\bset-location\b|"
+    r"\bwrite-host\b|"
+    r"\bpop-location\b|"
+    r"\bpush-location\b|"
+    r"\$lastexitcode\b|"
+    r"\$env:[a-z_][a-z0-9_]*\s*="
+    r")",
+    re.IGNORECASE,
+)
+
+_POWERSHELL_WRAPPER_RE = re.compile(
+    r"^\s*(?:powershell|pwsh)(?:\.exe)?\s+(?:-[a-z]+\s+)*-(?:command|c)\s+(?P<inner>.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+_SKIP_DIR_NAMES: frozenset[str] = frozenset({"history", "exports_s2"})
+
+_EPHEMERAL_PROVENANCES: frozenset[str] = frozenset(
+    {"ephemeral", "unverified", "jit", "auto_mined"}
+)
+
+_TIMESTAMP_KEYS: tuple[str, ...] = (
+    "compiled_at_utc",
+    "updated_at_utc",
+    "created_at_utc",
+    "timestamp_utc",
+)
+
+
+def _atomic_write_text(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def _safe_read_json_dict(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _extract_step_text(step: Any) -> str:
+    if isinstance(step, str):
+        return step.strip()
+    if not isinstance(step, Mapping):
+        return ""
+    parts: list[str] = []
+    action = step.get("action")
+    if isinstance(action, str) and action.strip():
+        parts.append(action.strip())
+    params = step.get("params")
+    if isinstance(params, Mapping):
+        for key in ("command", "cmd", "script"):
+            val = params.get(key)
+            if isinstance(val, str) and val.strip():
+                parts.append(val.strip())
+        argv = params.get("argv")
+        if isinstance(argv, list) and argv:
+            parts.append(" ".join(str(x) for x in argv).strip())
+    return " | ".join(parts)
+
+
+def _unwrap_powershell(text: str) -> str:
+    match = _POWERSHELL_WRAPPER_RE.match(text.strip())
+    if not match:
+        return text.strip()
+    inner = match.group("inner").strip()
+    if len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in {'"', "'"}:
+        return inner[1:-1].strip()
+    return inner
+
+
+def _step_is_shell_fragment(step: Any, *, is_jit: bool) -> str | None:
+    """Return matched fragment label if the step is a pure shell fragment."""
+    candidates: list[str] = []
+    if isinstance(step, str):
+        if step.strip():
+            candidates.append(step.strip())
+    elif isinstance(step, Mapping):
+        params = step.get("params")
+        if isinstance(params, Mapping):
+            argv = params.get("argv")
+            if isinstance(argv, list) and argv:
+                # Check command passed to powershell -Command/-c if present.
+                lowered_argv = [str(x).lower() for x in argv]
+                if lowered_argv[0].rsplit("/", 1)[-1].rsplit("\\", 1)[-1] in {
+                    "powershell",
+                    "powershell.exe",
+                    "pwsh",
+                    "pwsh.exe",
+                }:
+                    for flag in ("-command", "-c"):
+                        if flag in lowered_argv:
+                            idx = lowered_argv.index(flag)
+                            if idx + 1 < len(argv):
+                                candidates.append(str(argv[idx + 1]).strip())
+                else:
+                    candidates.append(" ".join(str(x) for x in argv).strip())
+            for key in ("command", "cmd", "script"):
+                val = params.get(key)
+                if isinstance(val, str) and val.strip():
+                    candidates.append(val.strip())
+        action = step.get("action")
+        if isinstance(action, str) and action.strip() and not candidates:
+            candidates.append(action.strip())
+
+    if not candidates:
+        return None
+
+    for raw in candidates:
+        text = _unwrap_powershell(raw)
+        if not text:
+            continue
+        start_match = _SHELL_FRAGMENT_START_RE.match(text)
+        if start_match:
+            return start_match.group(0).strip()
+        if is_jit:
+            any_match = _SHELL_FRAGMENT_ANY_RE.search(text)
+            if any_match:
+                return any_match.group(0).strip()
+    return None
+
+
+def is_noise_skill_id(
+    skill_id: str,
+    manifest_data: Mapping[str, Any] | None = None,
+) -> tuple[bool, str | None]:
+    """Return ``(is_noise, reason)`` for low-signal auto-mined shell fragments."""
+    normalized = str(skill_id or "").strip().lower()
+    is_jit = normalized.startswith("jit-")
+
+    if is_jit:
+        for frag in _NOISE_ID_FRAGMENTS:
+            if frag in normalized:
+                return True, f"jit_noise_fragment_id:{frag}"
+
+    if isinstance(manifest_data, Mapping):
+        steps = manifest_data.get("steps")
+        if isinstance(steps, list) and steps:
+            matched_fragments: list[str] = []
+            non_empty_steps = 0
+            for step in steps:
+                if not _extract_step_text(step):
+                    continue
+                non_empty_steps += 1
+                frag = _step_is_shell_fragment(step, is_jit=is_jit)
+                if frag is None:
+                    matched_fragments = []
+                    break
+                matched_fragments.append(frag)
+            if non_empty_steps > 0 and len(matched_fragments) == non_empty_steps:
+                uniq = sorted({f.lower() for f in matched_fragments})
+                return True, f"manifest_shell_fragment_steps:{','.join(uniq)}"
+
+    return False, None
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _find_manifest_files(skill_dir: Path) -> list[tuple[int | None, Path]]:
+    versioned: list[tuple[int, Path]] = []
+    try:
+        children = list(skill_dir.iterdir())
+    except OSError:
+        return []
+    for child in children:
+        if not child.is_file():
+            continue
+        match = _VERSION_MANIFEST_RE.match(child.name)
+        if match:
+            versioned.append((int(match.group(1)), child))
+    versioned.sort(key=lambda item: item[0])
+    results: list[tuple[int | None, Path]] = [(ver, path) for ver, path in versioned]
+    legacy = skill_dir / "manifest.json"
+    if legacy.is_file():
+        results.append((None, legacy))
+    return results
+
+
+def _load_primary_manifest_dict(skill_dir: Path) -> dict[str, Any] | None:
+    version_files: dict[int, Path] = {}
+    try:
+        children = list(skill_dir.iterdir())
+    except OSError:
+        return None
+    for child in children:
+        if not child.is_file():
+            continue
+        match = _VERSION_MANIFEST_RE.match(child.name)
+        if match:
+            version_files[int(match.group(1))] = child
+
+    active_data = _safe_read_json_dict(skill_dir / "active.json") or {}
+    raw_active_ver = active_data.get("active_version")
+    manifest_path: Path | None = None
+    if type(raw_active_ver) is int and raw_active_ver in version_files:
+        manifest_path = version_files[raw_active_ver]
+    elif version_files:
+        manifest_path = version_files[max(version_files)]
+    elif (skill_dir / "manifest.json").is_file():
+        manifest_path = skill_dir / "manifest.json"
+    if manifest_path is None:
+        return None
+    return _safe_read_json_dict(manifest_path)
+
+
+def _compute_dir_age_days(
+    skill_dir: Path,
+    manifest_data: Mapping[str, Any] | None,
+    now_utc: datetime,
+) -> float:
+    ts: datetime | None = None
+    if isinstance(manifest_data, Mapping):
+        for key in _TIMESTAMP_KEYS:
+            ts = _parse_iso_utc(manifest_data.get(key))
+            if ts is not None:
+                break
+    if ts is None:
+        try:
+            mtime = skill_dir.stat().st_mtime
+            ts = datetime.fromtimestamp(mtime, tz=timezone.utc)
+        except OSError:
+            return 0.0
+    delta_s = max(0.0, (now_utc - ts).total_seconds())
+    return delta_s / 86400.0
+
+
+def repair_manifest_integrity(
+    skill_dir: Path,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Repair missing/stale ``manifest_sha256`` seals without masking script tampering."""
+    from fractalpus.smartscripts.compiler import SmartScriptManifest, _sha256_hex
+
+    repaired: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    tampered: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+
+    target_dir = Path(skill_dir)
+    if not target_dir.is_dir():
+        return {
+            "repaired": repaired,
+            "skipped": skipped,
+            "tampered": tampered,
+            "errors": errors,
+        }
+
+    manifest_files = _find_manifest_files(target_dir)
+    for version_hint, manifest_path in manifest_files:
+        try:
+            raw_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError) as exc:
+            errors.append(
+                {
+                    "skill_id": target_dir.name,
+                    "version": version_hint,
+                    "path": str(manifest_path),
+                    "error": f"failed to parse manifest JSON: {exc}",
+                }
+            )
+            continue
+
+        if not isinstance(raw_data, dict):
+            skipped.append(
+                {
+                    "skill_id": target_dir.name,
+                    "version": version_hint,
+                    "path": str(manifest_path),
+                    "reason": "manifest_not_object",
+                }
+            )
+            continue
+
+        if manifest_path.name == "manifest.json" and not all(
+            k in raw_data for k in ("skill_id", "workflow_name", "version")
+        ):
+            skipped.append(
+                {
+                    "skill_id": target_dir.name,
+                    "version": version_hint,
+                    "path": str(manifest_path),
+                    "reason": "legacy_manifest_missing_required_fields",
+                }
+            )
+            continue
+
+        try:
+            manifest = SmartScriptManifest.from_dict(raw_data)
+        except Exception as exc:
+            if manifest_path.name == "manifest.json":
+                skipped.append(
+                    {
+                        "skill_id": target_dir.name,
+                        "version": version_hint,
+                        "path": str(manifest_path),
+                        "reason": f"legacy_manifest_incompatible: {exc}",
+                    }
+                )
+            else:
+                errors.append(
+                    {
+                        "skill_id": target_dir.name,
+                        "version": version_hint,
+                        "path": str(manifest_path),
+                        "error": f"failed to load manifest: {exc}",
+                    }
+                )
+            continue
+
+        script_hash_filled = False
+        if manifest.script_filename:
+            script_path = target_dir / manifest.script_filename
+            try:
+                resolved_target = target_dir.resolve()
+                resolved_script = script_path.resolve()
+            except (OSError, ValueError) as exc:
+                errors.append(
+                    {
+                        "skill_id": manifest.skill_id,
+                        "version": manifest.version,
+                        "path": str(manifest_path),
+                        "error": f"failed to resolve script_filename: {exc}",
+                    }
+                )
+                continue
+            if not resolved_script.is_relative_to(resolved_target):
+                errors.append(
+                    {
+                        "skill_id": manifest.skill_id,
+                        "version": manifest.version,
+                        "path": str(manifest_path),
+                        "error": f"script_filename escapes skill_dir: {manifest.script_filename!r}",
+                    }
+                )
+                continue
+            if script_path.is_file():
+                try:
+                    actual_script_sha = _sha256_hex(script_path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError) as exc:
+                    errors.append(
+                        {
+                            "skill_id": manifest.skill_id,
+                            "version": manifest.version,
+                            "path": str(script_path),
+                            "error": f"failed to read script for sha256: {exc}",
+                        }
+                    )
+                    continue
+
+                if manifest.script_sha256:
+                    if actual_script_sha != manifest.script_sha256:
+                        tampered.append(
+                            {
+                                "skill_id": manifest.skill_id,
+                                "version": manifest.version,
+                                "path": str(manifest_path),
+                                "script_path": str(script_path),
+                                "reason": "script_sha256 mismatch; refusing to repair",
+                            }
+                        )
+                        continue
+                else:
+                    manifest.script_sha256 = actual_script_sha
+                    script_hash_filled = True
+
+        expected_manifest_sha = manifest.compute_sha256()
+        needs_manifest_seal = (
+            not manifest.manifest_sha256
+            or manifest.manifest_sha256 != expected_manifest_sha
+        )
+
+        if script_hash_filled or needs_manifest_seal:
+            if script_hash_filled and not manifest.manifest_sha256:
+                reason = "missing_script_and_manifest_sha256"
+            elif script_hash_filled:
+                reason = "missing_script_sha256"
+            elif not manifest.manifest_sha256:
+                reason = "missing_manifest_sha256"
+            else:
+                reason = "manifest_sha256_mismatch"
+
+            manifest.manifest_sha256 = expected_manifest_sha
+            if not dry_run:
+                try:
+                    payload = json.dumps(manifest.to_dict(), indent=2, sort_keys=True) + "\n"
+                    _atomic_write_text(manifest_path, payload)
+                except OSError as exc:
+                    errors.append(
+                        {
+                            "skill_id": manifest.skill_id,
+                            "version": manifest.version,
+                            "path": str(manifest_path),
+                            "error": f"failed to write repaired manifest: {exc}",
+                        }
+                    )
+                    continue
+
+            repaired.append(
+                {
+                    "skill_id": manifest.skill_id,
+                    "version": manifest.version,
+                    "path": str(manifest_path),
+                    "reason": reason,
+                }
+            )
+        else:
+            skipped.append(
+                {
+                    "skill_id": manifest.skill_id,
+                    "version": manifest.version,
+                    "path": str(manifest_path),
+                    "reason": "already_valid",
+                }
+            )
+
+    return {
+        "repaired": repaired,
+        "skipped": skipped,
+        "tampered": tampered,
+        "errors": errors,
+    }
+
+
+def _is_ephemeral_unverified(
+    skill_id: str,
+    manifest_data: Mapping[str, Any] | None,
+) -> bool:
+    if skill_id.strip().lower().startswith("jit-"):
+        return True
+    if not isinstance(manifest_data, Mapping):
+        return False
+    if manifest_data.get("ephemeral") is True:
+        return True
+    try:
+        verified_runs = int(manifest_data.get("verified_run_count", 0) or 0)
+    except (TypeError, ValueError):
+        verified_runs = 0
+    provenance = str(manifest_data.get("provenance", "")).strip().lower()
+    if verified_runs == 0 and provenance in _EPHEMERAL_PROVENANCES:
+        return True
+    return False
+
+
+def run_store_gc(
+    store_dir: str | Path = ".ops/smartscripts",
+    *,
+    ttl_days: int = 14,
+    dry_run: bool = False,
+    repair_hashes: bool = True,
+    remove_noise: bool = True,
+    rebuild_index: bool = True,
+) -> dict[str, Any]:
+    """Garbage-collect noise/stale SmartScript dirs and repair missing manifest seals."""
+    t0 = time.perf_counter()
+    store_path = Path(store_dir)
+    now_utc = datetime.now(timezone.utc)
+
+    noise_removed: list[dict[str, Any]] = []
+    ttl_removed: list[dict[str, Any]] = []
+    hashes_repaired: list[dict[str, Any]] = []
+    tampered: list[dict[str, Any]] = []
+    skipped_non_skill: list[str] = []
+    errors: list[dict[str, Any]] = []
+    scanned_count = 0
+    index_rebuilt = False
+
+    if not store_path.exists():
+        return {
+            "ok": True,
+            "dry_run": bool(dry_run),
+            "store_dir": str(store_dir),
+            "scanned_count": 0,
+            "noise_removed": noise_removed,
+            "ttl_removed": ttl_removed,
+            "hashes_repaired": hashes_repaired,
+            "tampered": tampered,
+            "skipped_non_skill": skipped_non_skill,
+            "index_rebuilt": False,
+            "errors": errors,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    try:
+        entries = sorted(store_path.iterdir(), key=lambda p: p.name)
+    except OSError as exc:
+        errors.append({"store_dir": str(store_dir), "error": f"failed to list store_dir: {exc}"})
+        return {
+            "ok": False,
+            "dry_run": bool(dry_run),
+            "store_dir": str(store_dir),
+            "scanned_count": 0,
+            "noise_removed": noise_removed,
+            "ttl_removed": ttl_removed,
+            "hashes_repaired": hashes_repaired,
+            "tampered": tampered,
+            "skipped_non_skill": skipped_non_skill,
+            "index_rebuilt": False,
+            "errors": errors,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    for entry in entries:
+        if entry.is_symlink():
+            skipped_non_skill.append(entry.name)
+            continue
+        if not entry.is_dir():
+            continue
+        if entry.name in _SKIP_DIR_NAMES or entry.name.startswith("."):
+            skipped_non_skill.append(entry.name)
+            continue
+
+        scanned_count += 1
+        manifest_data = _load_primary_manifest_dict(entry)
+
+        if remove_noise:
+            is_noise, noise_reason = is_noise_skill_id(entry.name, manifest_data)
+            if is_noise:
+                if not dry_run:
+                    try:
+                        shutil.rmtree(entry)
+                    except OSError as exc:
+                        errors.append(
+                            {
+                                "skill_id": entry.name,
+                                "path": str(entry),
+                                "error": f"failed to remove noise dir: {exc}",
+                            }
+                        )
+                        continue
+                noise_removed.append(
+                    {
+                        "skill_id": entry.name,
+                        "reason": noise_reason or "noise_fragment",
+                    }
+                )
+                continue
+
+        if _is_ephemeral_unverified(entry.name, manifest_data):
+            age_days = _compute_dir_age_days(entry, manifest_data, now_utc)
+            if age_days > float(ttl_days):
+                if not dry_run:
+                    try:
+                        shutil.rmtree(entry)
+                    except OSError as exc:
+                        errors.append(
+                            {
+                                "skill_id": entry.name,
+                                "path": str(entry),
+                                "error": f"failed to remove expired dir: {exc}",
+                            }
+                        )
+                        continue
+                ttl_removed.append(
+                    {
+                        "skill_id": entry.name,
+                        "age_days": round(age_days, 2),
+                        "reason": f"ttl_expired>{ttl_days}d",
+                    }
+                )
+                continue
+
+        if repair_hashes:
+            repair_report = repair_manifest_integrity(entry, dry_run=dry_run)
+            for item in repair_report["repaired"]:
+                hashes_repaired.append(
+                    {
+                        "skill_id": item["skill_id"],
+                        "version": item["version"],
+                        "path": item["path"],
+                    }
+                )
+            tampered.extend(repair_report["tampered"])
+            errors.extend(repair_report["errors"])
+
+    changed = bool(noise_removed or ttl_removed or hashes_repaired)
+    index_path = store_path / "capability_index.json"
+    if rebuild_index and not dry_run and (changed or not index_path.is_file()):
+        try:
+            from fractalpus.smartscripts.compiler import refresh_capability_index
+
+            refresh_capability_index(store_path)
+            index_rebuilt = True
+        except Exception as exc:
+            errors.append(
+                {
+                    "store_dir": str(store_dir),
+                    "error": f"failed to rebuild capability_index.json: {exc}",
+                }
+            )
+
+    return {
+        "ok": len(errors) == 0,
+        "dry_run": bool(dry_run),
+        "store_dir": str(store_dir),
+        "scanned_count": scanned_count,
+        "noise_removed": noise_removed,
+        "ttl_removed": ttl_removed,
+        "hashes_repaired": hashes_repaired,
+        "tampered": tampered,
+        "skipped_non_skill": skipped_non_skill,
+        "index_rebuilt": index_rebuilt,
+        "errors": errors,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }

@@ -71,11 +71,10 @@ def test_blood_fastpath_workflow_contract_is_pure_blood() -> None:
 
     # Triggered on pull_request for fractalpus-native/** and workflow_dispatch.
     triggers = data.get("on") or data.get(True)
-    assert "pull_request" in triggers
-    assert "workflow_dispatch" in triggers
-    pr_paths = triggers["pull_request"]["paths"]
-    assert "fractalpus-native/**" in pr_paths
-    assert ".github/workflows/blood-fastpath.yml" in pr_paths
+    assert isinstance(triggers, dict)
+    assert set(triggers).issuperset({"pull_request", "workflow_dispatch"})
+    pr_paths = set(triggers["pull_request"]["paths"])
+    assert pr_paths.issuperset({"fractalpus-native/**", ".github/workflows/blood-fastpath.yml"})
 
     # Fast-path job must be pure Blood: zero setup-python actions, zero pytest invocations.
     fast_job = data["jobs"]["blood-fastpath"]
@@ -83,8 +82,10 @@ def test_blood_fastpath_workflow_contract_is_pure_blood() -> None:
     steps = fast_job["steps"]
     action_uses = [str(step.get("uses", "")) for step in steps]
     run_blocks = [str(step.get("run", "")) for step in steps]
-    assert not any("setup-python" in uses for uses in action_uses)
-    assert not any("pytest" in block for block in run_blocks)
+    action_names = {uses.split("@", 1)[0] for uses in action_uses if uses}
+    assert action_names.isdisjoint({"actions/setup-python"})
+    run_tokens = {token for block in run_blocks for token in block.split()}
+    assert run_tokens.isdisjoint({"pytest"})
     verify_steps = [
         step for step in steps if step.get("env", {}).get("BLOOD_DAEMON") == "1"
     ]

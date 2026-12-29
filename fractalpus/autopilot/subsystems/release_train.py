@@ -995,10 +995,28 @@ def run_release_train_tick(
                     check_main_ci_green(root, branch="main", head_sha=target_sha)
                 )
         else:
+            prev_ci = prev_state.get("ci_status")
+            prev_ci_dict = prev_ci if isinstance(prev_ci, Mapping) else {}
+            prev_sha = str(
+                prev_ci_dict.get("head_sha")
+                or prev_state.get("head_sha")
+                or prev_state.get("target_sha")
+                or ""
+            ).strip()
+            prev_conclusion = (
+                prev_ci_dict.get("conclusion")
+                if prev_ci_dict.get("conclusion") is not None
+                else prev_state.get("ci_conclusion")
+            )
+            carried_conclusion = (
+                prev_conclusion
+                if prev_sha and prev_sha.lower() == target_sha.lower() and prev_conclusion is not None
+                else None
+            )
             ci_status = {
                 "ok": not config["require_green_ci"],
                 "status": "skipped",
-                "conclusion": None,
+                "conclusion": carried_conclusion,
                 "head_sha": target_sha,
                 "reason": "ci_check_skipped",
             }
@@ -1134,6 +1152,8 @@ def run_release_train_tick(
             "next_version": next_version,
             "next_tag": next_tag,
             "ci_status": ci_status,
+            "ci_conclusion": ci_status.get("conclusion"),
+            "head_sha": ci_status.get("head_sha") or target_sha,
             "cooldown_remaining_seconds": cooldown_remaining,
             "action_taken": action_taken,
             "trigger_reason": trigger_reason,

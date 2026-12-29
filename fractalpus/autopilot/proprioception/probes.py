@@ -558,12 +558,33 @@ def _probe_board_truth_liveness(
             cache_dict.get("last_board_update_utc")
             or cache_dict.get("updated_at")
             or cache_dict.get("timestamp_utc")
+            or cache_dict.get("generated_at")
         )
+        if last_update is None:
+            gen_epoch = _as_float(cache_dict.get("generated_at_epoch"))
+            if gen_epoch is not None and gen_epoch > 0:
+                try:
+                    last_update = datetime.fromtimestamp(gen_epoch, tz=timezone.utc)
+                except (OSError, OverflowError, ValueError):
+                    last_update = None
         if last_update is not None:
-            hours_since_update = round((now - last_update).total_seconds() / 3600.0, 2)
+            hours_since_update = round(max(0.0, (now - last_update).total_seconds()) / 3600.0, 2)
 
-    active_board_issues = _as_int(cache_dict.get("active_board_issues"), 0)
-    recent_merged_prs = _as_int(cache_dict.get("recent_merged_prs"), 0)
+    if "active_board_issues" in cache_dict and cache_dict.get("active_board_issues") is not None:
+        active_board_issues = _as_int(cache_dict.get("active_board_issues"), 0)
+    else:
+        active_board_issues = _as_int(
+            cache_dict.get("open_issues")
+            or cache_dict.get("stale_in_progress")
+            or cache_dict.get("total_findings"),
+            0,
+        )
+    recent_merged_prs = _as_int(
+        cache_dict.get("recent_merged_prs")
+        if cache_dict.get("recent_merged_prs") is not None
+        else cache_dict.get("merged_prs"),
+        0,
+    )
 
     no_gh_issue_count = 0
     for rec in telemetry:
@@ -623,13 +644,28 @@ def _probe_tool_amnesia_friction(ops_dir: Path, telemetry: list[dict[str, Any]])
         if dur is not None and dur >= slow_threshold_ms:
             slow_cli_calls += 1
 
-    # Check consecutive degraded autopilot ticks.
+    # Check consecutive degraded autopilot ticks and live daemon status.
     consecutive_degraded = 0
-    status_obj = _read_json_safe(ops_dir / "autopilot_status.json")
     current_status = ""
-    if isinstance(status_obj, dict):
-        current_status = str(status_obj.get("status") or "").strip().lower()
-        consecutive_degraded = _as_int(status_obj.get("consecutive_degraded_ticks"), 0)
+    for status_filename in (
+        "autopilot_status.json",
+        "autopilot_daemon.json",
+        "autopilot_heartbeat.json",
+    ):
+        status_obj = _read_json_safe(ops_dir / status_filename)
+        if not isinstance(status_obj, dict):
+            continue
+        candidate_status = str(
+            status_obj.get("status") or status_obj.get("state") or ""
+        ).strip().lower()
+        if candidate_status and not current_status:
+            current_status = candidate_status
+        consecutive_degraded = max(
+            consecutive_degraded,
+            _as_int(status_obj.get("consecutive_degraded_ticks"), 0),
+        )
+        if current_status:
+            break
 
     history = _read_jsonl_tail(ops_dir / "autopilot_history.jsonl")
     if history:
@@ -697,21 +733,61 @@ def _classify_latency_op(rec: dict[str, Any]) -> str | None:
 
 def _probe_continuous_latency_telemetry(
     telemetry: list[dict[str, Any]],
+    ops_dir: Path | None = None,
 ) -> tuple[ProbeSignal, list[LatencyStats]]:
     buckets: dict[str, list[float]] = {op: [] for op in _LATENCY_OPS}
     time_bounds: dict[str, list[datetime]] = {op: [] for op in _LATENCY_OPS}
 
-    for rec in telemetry:
+    def _ingest_record(rec: dict[str, Any]) -> None:
         op = _classify_latency_op(rec)
         if op is None:
-            continue
+            return
         dur = _as_float(rec.get("duration_ms") or rec.get("elapsed_ms") or rec.get("latency_ms"))
         if dur is None or dur < 0:
-            continue
+            return
         buckets[op].append(dur)
-        ts = _parse_iso_dt(rec.get("timestamp_utc") or rec.get("timestamp") or rec.get("ts"))
+        ts = _parse_iso_dt(
+            rec.get("timestamp_utc")
+            or rec.get("timestamp")
+            or rec.get("ts")
+            or rec.get("last_tick_utc")
+            or rec.get("ran_utc")
+        )
         if ts is not None:
             time_bounds[op].append(ts)
+
+    for rec in telemetry:
+        _ingest_record(rec)
+
+    if ops_dir is not None:
+        daemon_obj = _read_json_safe(ops_dir / "autopilot_daemon.json")
+        if isinstance(daemon_obj, dict):
+            top_dur = _as_float(daemon_obj.get("duration_ms"))
+            if top_dur is not None and top_dur >= 0:
+                _ingest_record(
+                    {
+                        "operation": "autopilot",
+                        "duration_ms": top_dur,
+                        "timestamp_utc": daemon_obj.get("last_tick_utc"),
+                    }
+                )
+            subsystems = daemon_obj.get("subsystems")
+            if isinstance(subsystems, dict):
+                for sub_name, sub_data in subsystems.items():
+                    if not isinstance(sub_data, dict):
+                        continue
+                    sub_dur = _as_float(sub_data.get("duration_ms"))
+                    if sub_dur is not None and sub_dur > 0:
+                        _ingest_record(
+                            {
+                                "operation": f"autopilot:{sub_name}",
+                                "duration_ms": sub_dur,
+                                "timestamp_utc": sub_data.get("ran_utc"),
+                            }
+                        )
+        for extra_rel in ("rsi/events.jsonl", "hook_watchdog_events.jsonl"):
+            for rec in _read_jsonl_tail(ops_dir / extra_rel):
+                _ingest_record(rec)
 
     latencies: list[LatencyStats] = []
     evidence: list[str] = []
@@ -1028,7 +1104,7 @@ def collect_proprioception_snapshot(
     sig_org = _probe_org_shape_sidebar_hygiene(shifts)
     sig_board = _probe_board_truth_liveness(ops_dir, shifts, telemetry, now)
     sig_friction = _probe_tool_amnesia_friction(ops_dir, telemetry)
-    sig_latency, latencies = _probe_continuous_latency_telemetry(telemetry)
+    sig_latency, latencies = _probe_continuous_latency_telemetry(telemetry, ops_dir=ops_dir)
     sig_human, human_candidates, founder_interventions = _probe_human_correction_escaped_detection(
         ops_dir, shifts
     )

@@ -126,7 +126,10 @@ def probe_main_ci_red_release_stall(
     ci_status = ci_raw if isinstance(ci_raw, Mapping) else {}
 
     conclusion_raw = ci_status.get("conclusion")
-    conclusion = str(conclusion_raw).strip().lower() if conclusion_raw is not None else None
+    if conclusion_raw is None:
+        conclusion_raw = payload.get("ci_conclusion")
+    conclusion_str = str(conclusion_raw).strip().lower() if conclusion_raw is not None else ""
+    conclusion = conclusion_str or None
 
     head_sha_raw = (
         ci_status.get("head_sha")

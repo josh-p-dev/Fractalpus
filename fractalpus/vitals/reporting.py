@@ -498,11 +498,53 @@ def _parse_board_audit_payload(data: dict[str, Any]) -> dict[str, Any]:
             + mega_epic_unlinked_epic
         )
 
+    raw_active = data.get("active_board_issues")
+    if not (isinstance(raw_active, int) and not isinstance(raw_active, bool)):
+        for key in ("active_board_issues", "open_issues", "total_open_issues", "in_progress"):
+            cand = summary.get(key)
+            if isinstance(cand, int) and not isinstance(cand, bool):
+                raw_active = cand
+                break
+    if isinstance(raw_active, int) and not isinstance(raw_active, bool):
+        active_board_issues = max(0, raw_active)
+    elif findings:
+        distinct_issues = {
+            item.get("number") or item.get("issue") or item.get("issue_number")
+            for item in findings
+            if isinstance(item, Mapping)
+            and (item.get("number") or item.get("issue") or item.get("issue_number")) is not None
+        }
+        active_board_issues = len(distinct_issues) if distinct_issues else total_findings
+    else:
+        active_board_issues = total_findings
+
+    raw_merged = data.get("recent_merged_prs")
+    if not (isinstance(raw_merged, int) and not isinstance(raw_merged, bool)):
+        for key in ("recent_merged_prs", "merged_prs"):
+            cand = summary.get(key)
+            if isinstance(cand, int) and not isinstance(cand, bool):
+                raw_merged = cand
+                break
+    if isinstance(raw_merged, int) and not isinstance(raw_merged, bool):
+        recent_merged_prs = max(0, raw_merged)
+    else:
+        recent_merged_prs = _count_kind("merged_pr_unclosed_issue")
+
     now = time.time()
+    generated_at_iso = datetime.fromtimestamp(now, tz=timezone.utc).isoformat()
+    last_board_update_utc = (
+        str(data.get("last_board_update_utc")).strip()
+        if isinstance(data.get("last_board_update_utc"), str)
+        and str(data.get("last_board_update_utc")).strip()
+        else generated_at_iso.replace("+00:00", "Z")
+    )
     return {
         "schema": BOARD_AUDIT_CACHE_SCHEMA,
-        "generated_at": datetime.fromtimestamp(now, tz=timezone.utc).isoformat(),
+        "generated_at": generated_at_iso,
         "generated_at_epoch": now,
+        "last_board_update_utc": last_board_update_utc,
+        "active_board_issues": active_board_issues,
+        "recent_merged_prs": recent_merged_prs,
         "stale_in_progress": stale_in_progress,
         "starved_mega_epics": starved_mega_epics,
         "mega_epic_close_readiness": mega_epic_close_readiness,

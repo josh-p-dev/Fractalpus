@@ -136,6 +136,49 @@ _SMARTSCRIPT_TEMPLATES: dict[str, dict[str, Any]] = {
         "command": "npm test --if-present",
         "tags": ["typescript", "test", "day0"],
     },
+    # Node.js
+    "node-test": {
+        "workflow_name": "node-test",
+        "description": "Run Node.js test suite ($0 local verification).",
+        "stack": "node",
+        "cost_tier": "$0",
+        "command": "npm test --if-present",
+        "tags": ["node", "test", "day0"],
+    },
+    # Go
+    "go-test": {
+        "workflow_name": "go-test",
+        "description": "Run Go test suite across packages ($0 local verification).",
+        "stack": "go",
+        "cost_tier": "$0",
+        "command": "go test ./...",
+        "tags": ["go", "test", "day0"],
+    },
+    "go-vet": {
+        "workflow_name": "go-vet",
+        "description": "Run Go vet static analysis ($0 local verification).",
+        "stack": "go",
+        "cost_tier": "$0",
+        "command": "go vet ./...",
+        "tags": ["go", "lint", "day0"],
+    },
+    # Blood
+    "blood-check": {
+        "workflow_name": "blood-check",
+        "description": "Run Blood compiler check ($0 local verification).",
+        "stack": "blood",
+        "cost_tier": "$0",
+        "command": "blood check",
+        "tags": ["blood", "check", "day0"],
+    },
+    "blood-test": {
+        "workflow_name": "blood-test",
+        "description": "Run Blood test suite ($0 local verification).",
+        "stack": "blood",
+        "cost_tier": "$0",
+        "command": "blood test",
+        "tags": ["blood", "test", "day0"],
+    },
     # Godot
     "godot-headless-check": {
         "workflow_name": "godot-headless-check",
@@ -151,6 +194,9 @@ _STACK_TO_SCRIPTS: dict[str, tuple[str, ...]] = {
     "python": ("py-test", "py-lint"),
     "rust": ("rust-check", "rust-test"),
     "typescript": ("ts-typecheck", "ts-test"),
+    "node": ("node-test",),
+    "go": ("go-test", "go-vet"),
+    "blood": ("blood-check", "blood-test"),
     "godot": ("godot-headless-check",),
 }
 
@@ -204,10 +250,13 @@ def _utc_now_iso() -> str:
 
 
 _EXCLUDE_COMMENT = "# Fractalpus local runtime state (zero-touch)"
+MANAGED_EXCLUDE_START = "# >>> FRACTALPUS MANAGED EXCLUDES START >>>"
+MANAGED_EXCLUDE_END = "# <<< FRACTALPUS MANAGED EXCLUDES END <<<"
 _EXCLUDE_ENTRY = ".ops/"
 _OPS_EXCLUDE_ALIASES: frozenset[str] = frozenset({".ops/", ".ops", "/.ops/", "/.ops"})
 RUNTIME_GIT_EXCLUDE_ENTRIES: tuple[str, ...] = (
     ".ops/",
+    ".ops/captures/",
     "*.cul-capture.png",
     "*.cul-capture.mp4",
     "*.local.json",
@@ -268,13 +317,67 @@ def resolve_git_common_dir(repo_root: Path) -> Path | None:
     return gitdir_path
 
 
+def _split_managed_exclude_block(
+    existing_text: str,
+) -> tuple[list[str], list[str], bool]:
+    """Split *existing_text* into ``(user_lines, existing_block_patterns, had_block)``."""
+    raw_lines = existing_text.splitlines()
+    start_idx: int | None = None
+    end_idx: int | None = None
+    for idx, line in enumerate(raw_lines):
+        stripped = line.strip()
+        if stripped == MANAGED_EXCLUDE_START and start_idx is None:
+            start_idx = idx
+        elif stripped == MANAGED_EXCLUDE_END and start_idx is not None:
+            end_idx = idx
+            break
+
+    if start_idx is None or end_idx is None or end_idx < start_idx:
+        return raw_lines, [], False
+
+    user_lines = raw_lines[:start_idx] + raw_lines[end_idx + 1 :]
+    block_patterns = [
+        line.strip()
+        for line in raw_lines[start_idx + 1 : end_idx]
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    return user_lines, block_patterns, True
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 LF text to *path* via temp file + ``os.replace``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def ensure_ops_git_excluded(
     repo_root: Path,
     *,
     extra_patterns: tuple[str, ...] = (),
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Idempotently register ``.ops/`` and local runtime artifacts in ``<git_common_dir>/info/exclude``."""
+    """Idempotently register ``.ops/`` and local runtime artifacts in ``<git_common_dir>/info/exclude``.
+
+    Uses a clearly delimited managed block (``MANAGED_EXCLUDE_START`` ..
+    ``MANAGED_EXCLUDE_END``), preserves all pre-existing user exclude rules
+    verbatim, never duplicates entries already present outside the block, and
+    never mutates tracked ``.gitignore`` files.
+    """
     common_dir = resolve_git_common_dir(repo_root)
     if common_dir is None:
         return {
@@ -284,6 +387,7 @@ def ensure_ops_git_excluded(
             "added": False,
             "exclude_path": None,
             "patterns_added": [],
+            "managed_block": False,
             "dry_run": bool(dry_run),
             "reason": "not_a_git_repo",
         }
@@ -295,12 +399,16 @@ def ensure_ops_git_excluded(
             if exclude_path.is_file()
             else ""
         )
-        existing_lines = {
+        user_lines, block_patterns, had_block = _split_managed_exclude_block(existing_text)
+
+        user_rules = {
             line.strip()
-            for line in existing_text.splitlines()
+            for line in user_lines
             if line.strip() and not line.strip().startswith("#")
         }
-        has_ops_alias = bool(existing_lines & _OPS_EXCLUDE_ALIASES)
+        all_existing_rules = user_rules | set(block_patterns)
+        user_has_ops_alias = bool(user_rules & _OPS_EXCLUDE_ALIASES)
+        any_has_ops_alias = bool(all_existing_rules & _OPS_EXCLUDE_ALIASES)
 
         desired: list[str] = []
         for pattern in (*RUNTIME_GIT_EXCLUDE_ENTRIES, *extra_patterns):
@@ -310,9 +418,9 @@ def ensure_ops_git_excluded(
 
         patterns_added: list[str] = []
         for pattern in desired:
-            if pattern in _OPS_EXCLUDE_ALIASES and has_ops_alias:
+            if pattern in _OPS_EXCLUDE_ALIASES and any_has_ops_alias:
                 continue
-            if pattern in existing_lines:
+            if pattern in all_existing_rules:
                 continue
             patterns_added.append(pattern)
 
@@ -324,6 +432,7 @@ def ensure_ops_git_excluded(
                 "added": False,
                 "exclude_path": str(exclude_path),
                 "patterns_added": [],
+                "managed_block": had_block,
                 "dry_run": bool(dry_run),
                 "reason": "already_excluded",
             }
@@ -336,22 +445,31 @@ def ensure_ops_git_excluded(
                 "added": False,
                 "exclude_path": str(exclude_path),
                 "patterns_added": patterns_added,
+                "managed_block": had_block,
                 "dry_run": True,
                 "reason": "dry_run",
             }
 
-        exclude_path.parent.mkdir(parents=True, exist_ok=True)
-        prefix = ""
-        if existing_text and not existing_text.endswith("\n"):
-            prefix = "\n"
-        lines_to_write: list[str] = []
-        if _EXCLUDE_COMMENT not in existing_text:
-            lines_to_write.append(_EXCLUDE_COMMENT)
-        lines_to_write.extend(patterns_added)
-        addition = f"{prefix}" + "\n".join(lines_to_write) + "\n"
-        with exclude_path.open("a", encoding="utf-8", newline="\n") as fh:
-            fh.write(addition)
-            fh.flush()
+        # Build the updated managed block without duplicating user rules.
+        merged_block: list[str] = []
+        for pattern in (*block_patterns, *patterns_added):
+            if pattern in _OPS_EXCLUDE_ALIASES and user_has_ops_alias:
+                continue
+            if pattern in user_rules:
+                continue
+            if pattern not in merged_block:
+                merged_block.append(pattern)
+
+        out_lines = list(user_lines)
+        if out_lines and out_lines[-1].strip() != "":
+            out_lines.append("")
+        out_lines.append(MANAGED_EXCLUDE_START)
+        out_lines.append(_EXCLUDE_COMMENT)
+        out_lines.extend(merged_block)
+        out_lines.append(MANAGED_EXCLUDE_END)
+        new_text = "\n".join(out_lines) + "\n"
+
+        _atomic_write_text(exclude_path, new_text)
         return {
             "ok": True,
             "excluded": True,
@@ -359,6 +477,7 @@ def ensure_ops_git_excluded(
             "added": True,
             "exclude_path": str(exclude_path),
             "patterns_added": patterns_added,
+            "managed_block": True,
             "dry_run": False,
             "reason": "added",
         }
@@ -370,6 +489,7 @@ def ensure_ops_git_excluded(
             "added": False,
             "exclude_path": str(exclude_path),
             "patterns_added": [],
+            "managed_block": False,
             "dry_run": bool(dry_run),
             "reason": f"os_error:{exc}",
         }
@@ -595,34 +715,66 @@ def _supplemental_stack_detections(
 
 
 def _detect_stacks(root: Path) -> tuple[list[dict[str, Any]], int, list[str]]:
-    """Run ``fractalpus.stack_profiler.profile_repo`` plus supplemental Godot/Blood detection."""
+    """Run dynamic polyglot onboarding cells, ``stack_profiler``, and supplemental Godot detection."""
     detected: list[dict[str, Any]] = []
     existing_ids: set[str] = set()
-    total_files = 0
     rel_files, ext_counts = _quick_repo_walk(root)
     total_files = len(rel_files)
 
+    # 1. Dynamic self-registering polyglot onboarding adapter cells
     try:
-        from fractalpus.stack_profiler import profile_repo
+        from fractalpus.onboarding_cells.adapters import (
+            RepoFileIndex,
+            detect_polyglot_stacks,
+        )
 
-        report = profile_repo(root, skip_dirs=DEFAULT_SKIP_DIRS)
-        if report.total_files_scanned > total_files:
-            total_files = int(report.total_files_scanned)
-        for det in report.stacks:
+        by_name_lists: dict[str, list[str]] = {}
+        for rel in rel_files:
+            base = rel.rsplit("/", 1)[-1].lower()
+            by_name_lists.setdefault(base, []).append(rel)
+        index = RepoFileIndex(
+            repo_root=root,
+            rel_files=tuple(rel_files),
+            ext_counts=dict(ext_counts),
+            _by_basename={k: tuple(v) for k, v in by_name_lists.items()},
+        )
+        for det in detect_polyglot_stacks(root, index=index):
             sid = str(det.stack_id).lower()
+            if sid in existing_ids:
+                continue
             existing_ids.add(sid)
-            detected.append(
-                {
-                    "stack_id": sid,
-                    "display_name": str(det.display_name),
-                    "confidence": float(det.confidence),
-                    "evidence_files": list(det.evidence_files[:5]),
-                    "source": "stack_profiler",
-                }
-            )
+            detected.append(det.to_dict())
     except Exception:
-        # Graceful fallback to supplemental detector only
         pass
+
+    # 2. Supplemental stack_profiler fallback when polyglot cells found no stacks
+    if not detected:
+        try:
+            from fractalpus.stack_profiler import profile_repo
+
+            report = profile_repo(root, skip_dirs=DEFAULT_SKIP_DIRS)
+            if report.total_files_scanned > total_files:
+                total_files = int(report.total_files_scanned)
+            for det in report.stacks:
+                sid = str(det.stack_id).lower()
+                if sid in existing_ids:
+                    continue
+                existing_ids.add(sid)
+                detected.append(
+                    {
+                        "stack_id": sid,
+                        "display_name": str(det.display_name),
+                        "confidence": float(det.confidence),
+                        "evidence_files": list(det.evidence_files[:5]),
+                        "marker_evidence": list(det.evidence_files[:5]),
+                        "test_commands": list(getattr(det, "test_commands", [])),
+                        "lint_commands": list(getattr(det, "lint_commands", [])),
+                        "build_commands": list(getattr(det, "build_commands", [])),
+                        "source": "stack_profiler",
+                    }
+                )
+        except Exception:
+            pass
 
     detected.extend(_supplemental_stack_detections(rel_files, ext_counts, existing_ids))
     return detected, total_files, rel_files
@@ -736,7 +888,7 @@ def _run_architect_scan(
 def _select_smartscripts_for_stacks(detected_stacks: list[dict[str, Any]]) -> list[str]:
     selected: list[str] = list(_UNIVERSAL_SCRIPTS)
     stack_ids = {str(s.get("stack_id", "")).lower() for s in detected_stacks}
-    for sid in ("python", "rust", "typescript", "godot"):
+    for sid in ("python", "rust", "typescript", "node", "go", "blood", "godot"):
         if sid in stack_ids:
             for script_id in _STACK_TO_SCRIPTS.get(sid, ()):
                 if script_id not in selected:

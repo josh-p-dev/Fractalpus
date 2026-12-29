@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.scale_ops.provider_backoff import ProviderBackoffManager
+
 SUPPORTED_HARNESSES: tuple[str, ...] = (
     "antigravity",
     "codex",
@@ -261,6 +263,7 @@ def bridge_dispatch(
     runner_fn: Callable[..., Any] | None = None,
     which_fn: Callable[[str], str | None] | None = None,
     env: Mapping[str, str] | None = None,
+    backoff_manager: ProviderBackoffManager | None = None,
 ) -> dict[str, Any]:
     """Dispatch a prompt through the selected harness adapter and write ``DONE.json``."""
     if not isinstance(task_prompt, str) or not task_prompt.strip():
@@ -286,7 +289,13 @@ def bridge_dispatch(
     else:
         runner = runner_fn or subprocess.run
         try:
-            result = runner(cmd, capture_output=True, text=True, check=False)
+            if backoff_manager is not None:
+                result, _backoff_receipt = backoff_manager.execute_with_backoff(
+                    adapter.name,
+                    lambda: runner(cmd, capture_output=True, text=True, check=False),
+                )
+            else:
+                result = runner(cmd, capture_output=True, text=True, check=False)
             if isinstance(result, dict):
                 exit_code = int(result.get("returncode", result.get("exit_code", 0)))
                 stdout = str(result.get("stdout", "") or "")

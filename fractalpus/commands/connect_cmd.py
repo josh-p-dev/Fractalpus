@@ -115,6 +115,36 @@ def _handle_bridge(args: argparse.Namespace) -> int:
     return 0 if status in ("dry_run", "completed") else 1
 
 
+def _handle_heal(args: argparse.Namespace) -> int:
+    from fractalpus.scale_ops import heal_git_locks, resolve_mechanical_conflicts
+
+    repo_path = Path(args.repo) if args.repo else Path.cwd()
+    lock_report = heal_git_locks(
+        repo_path,
+        stale_after_seconds=float(args.stale_after),
+        dry_run=bool(args.dry_run),
+    )
+    payload: dict[str, Any] = {
+        "repo_path": str(repo_path),
+        "dry_run": bool(args.dry_run),
+        "lock_heal": lock_report.to_dict(),
+    }
+    lines = [
+        f"Lock heal: removed={lock_report.removed_count} skipped={lock_report.skipped_count} errors={lock_report.error_count}",
+    ]
+    if args.autorebase:
+        rebase_receipt = resolve_mechanical_conflicts(
+            repo_path,
+            dry_run=bool(args.dry_run),
+        )
+        payload["autorebase"] = rebase_receipt.to_dict()
+        lines.append(
+            f"Autorebase: resolved={rebase_receipt.resolved_count} skipped={rebase_receipt.skipped_count} unchanged={rebase_receipt.unchanged_count}",
+        )
+    _emit(payload, as_json=bool(args.json), lines=lines)
+    return 0 if lock_report.error_count == 0 else 1
+
+
 def cmd_connect(args: argparse.Namespace) -> int:
     action = getattr(args, "connect_action", None)
     if action == "detect":
@@ -123,7 +153,9 @@ def cmd_connect(args: argparse.Namespace) -> int:
         return _handle_status(args)
     if action == "bridge":
         return _handle_bridge(args)
-    print("Usage: fractalpus connect {detect,status,bridge}", file=sys.stderr)
+    if action == "heal":
+        return _handle_heal(args)
+    print("Usage: fractalpus connect {detect,status,bridge,heal}", file=sys.stderr)
     return 2
 
 
@@ -164,6 +196,15 @@ def register_connect_parser(
     p_bridge.add_argument("--dry-run", action="store_true", help="Preview command without executing.")
     p_bridge.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_bridge.set_defaults(func=cmd_connect)
+
+    # heal
+    p_heal = sub.add_parser("heal", help="Heal stale Git locks and optionally autorebase mechanical conflicts.")
+    p_heal.add_argument("--repo", default=None, help="Repository or worktree path (defaults to cwd).")
+    p_heal.add_argument("--stale-after", type=float, default=120.0, help="Stale lock age threshold in seconds.")
+    p_heal.add_argument("--autorebase", action="store_true", help="Also resolve mechanical lockfile/managed-doc conflicts.")
+    p_heal.add_argument("--dry-run", action="store_true", help="Report actions without modifying files.")
+    p_heal.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_heal.set_defaults(func=cmd_connect)
 
     return p_connect
 

@@ -693,3 +693,67 @@ class TestConnectBridgeAndCli:
         assert bridge_data["harness"] == "codex"
         assert bridge_data["status"] == "dry_run"
         assert (bridge_dir / "DONE.json").is_file()
+
+    def test_bridge_dispatch_uses_backoff_manager(self, tmp_path: Path) -> None:
+        now = 0.0
+        sleeps: list[float] = []
+
+        def _sleep(seconds: float) -> None:
+            nonlocal now
+            sleeps.append(seconds)
+            now += seconds
+
+        mgr = ProviderBackoffManager(
+            base_delay_seconds=1.0,
+            jitter_ratio=0.0,
+            clock=lambda: now,
+            sleep_fn=_sleep,
+        )
+        attempts = 0
+
+        def _flaky_runner(*_args: Any, **_kwargs: Any) -> Any:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise _FakeRateLimitError(headers={"Retry-After": "0.25"})
+            return SimpleNamespace(returncode=0, stdout="recovered\n", stderr="")
+
+        receipt = bridge_dispatch(
+            "codex",
+            "retry me",
+            output_dir=tmp_path / "backoff",
+            runner_fn=_flaky_runner,
+            which_fn=lambda name: f"/fake/{name}",
+            env={},
+            backoff_manager=mgr,
+        )
+        assert attempts == 2
+        assert sleeps == [0.25]
+        assert receipt["status"] == "completed"
+        assert receipt["stdout"] == "recovered\n"
+
+    def test_cli_connect_heal_dry_run_json(self, tmp_path: Path) -> None:
+        repo = tmp_path / "heal-repo"
+        _init_git_repo(repo)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "fractalpus",
+                "connect",
+                "heal",
+                "--repo",
+                str(repo),
+                "--autorebase",
+                "--dry-run",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        data = json.loads(proc.stdout)
+        assert data["dry_run"] is True
+        assert data["lock_heal"]["error_count"] == 0
+        assert "autorebase" in data

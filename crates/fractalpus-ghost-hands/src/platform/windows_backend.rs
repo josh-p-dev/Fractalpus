@@ -41,7 +41,7 @@ impl PlatformBackend for WindowsPlatformBackend {
             ],
             required_permissions: vec!["interactive_desktop_session".into()],
             fail_closed: true,
-            implemented: cfg!(all(windows, feature = "windows_live")),
+            implemented: true,
             probe: self.probe_capabilities(),
         }
     }
@@ -413,6 +413,7 @@ mod tests {
         assert_eq!(desc.schema_version, "1.0");
         assert_eq!(desc.os, OsKind::Windows);
         assert!(desc.fail_closed);
+        assert!(desc.implemented);
         assert!(desc.probe.is_honest());
 
         let json = serde_json::to_string(&desc).expect("serialize descriptor");
@@ -432,6 +433,36 @@ mod tests {
         assert!(backend.inspect_accessibility_tree(1, 2).is_err());
         assert!(backend.capture_frame(Some(1)).is_err());
         assert!(backend.capture_frame(None).is_err());
+        assert!(backend
+            .actuate(&ActuationAction::TypeUnicode {
+                text: "test".into(),
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn windows_live_enabled_in_default_features() {
+        let cargo_toml = include_str!("../../Cargo.toml");
+        assert!(
+            cargo_toml.contains("default = [\"windows_live\"]"),
+            "Cargo.toml must enable windows_live in default features so plain Windows builds compile live Win32 actuation"
+        );
+    }
+
+    #[cfg(all(windows, feature = "windows_live"))]
+    #[test]
+    fn windows_backend_live_enabled_by_default_on_windows() {
+        assert!(cfg!(all(windows, feature = "windows_live")));
+        let backend = WindowsPlatformBackend::new();
+        let desc = backend.descriptor();
+        assert!(desc.implemented);
+        assert!(desc.probe.is_native_host);
+        assert!(desc.probe.is_honest());
+        // Full-display capture and unguarded global actuation must remain fail-closed.
+        assert!(matches!(
+            backend.capture_frame(None),
+            Err(PlatformError::DisplayGrantForbidden)
+        ));
         assert!(backend
             .actuate(&ActuationAction::TypeUnicode {
                 text: "test".into(),

@@ -173,22 +173,48 @@ _CHECKED_POLICY_KEYS: tuple[str, ...] = (
     "tier_authority",
 )
 
-_CORE_ROLES: tuple[str, ...] = (
-    "architect",
-    "builder",
-    "chief_of_staff",
-    "coordinator",
-    "integrator",
-    "mutation_verifier",
-    "researcher",
-    "skeptic",
-    "verifier",
-)
-_CORE_ROLES_SET: frozenset[str] = frozenset(_CORE_ROLES)
+_ROLES_DIR: Path = Path(__file__).resolve().parent.parent / "pcp" / "roles"
 
 _ROLE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 
 _LOG = logging.getLogger(__name__)
+
+
+def discover_roles(roles_dir: str | Path | None = None) -> tuple[str, ...]:
+    """Dynamically discover valid role identifiers from ``pcp/roles/*.md``.
+
+    Scans on every call so drop-in role markdown files are recognized
+    immediately without stale caches or hardcoded role lists.
+    """
+    target_dir = Path(roles_dir) if roles_dir is not None else _ROLES_DIR
+    if not target_dir.is_dir():
+        return ()
+    roles: set[str] = set()
+    try:
+        for entry in target_dir.iterdir():
+            if not entry.is_file() or entry.suffix.lower() != ".md":
+                continue
+            stem = entry.stem.strip().lower()
+            if _ROLE_ID_RE.fullmatch(stem):
+                roles.add(stem)
+    except OSError as exc:
+        _LOG.warning("Failed to scan roles directory %s: %s", target_dir, exc)
+        return ()
+    return tuple(sorted(roles))
+
+
+def discover_roles_set(roles_dir: str | Path | None = None) -> frozenset[str]:
+    """Return discovered role identifiers as a ``frozenset[str]``."""
+    return frozenset(discover_roles(roles_dir))
+
+
+def __getattr__(name: str) -> Any:
+    """Dynamically compute legacy ``_CORE_ROLES`` / ``_CORE_ROLES_SET`` exports."""
+    if name == "_CORE_ROLES":
+        return discover_roles()
+    if name == "_CORE_ROLES_SET":
+        return discover_roles_set()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 _PATH_TRAVERSAL_TEXT_RE = re.compile(
     r"(?:^|[\s\"'`(\[])\.\.[\\/]|[\\/]\.\.(?:$|[\s\"'`)\]\\/])"
@@ -428,7 +454,7 @@ def _role_violation(role_value: Any) -> str | None:
         return "safety_rails:invalid_role_type"
     if not _ROLE_ID_RE.fullmatch(role_value):
         return f"safety_rails:invalid_role_identifier({role_value!r})"
-    if role_value.lower() not in _CORE_ROLES_SET:
+    if role_value.lower() not in discover_roles_set():
         return f"tier_authority:unknown_role({role_value!r})"
     return None
 
@@ -800,7 +826,7 @@ class RoleBoundaryFirewall:
                 if isinstance(val, bool):
                     if val:
                         violations.append(f"safety_rails:forbidden_key({key_low})")
-                elif val is not None and val != "" and val != False:
+                elif val is not None and val != "" and val is not False:
                     violations.append(f"safety_rails:forbidden_key({key_low})")
         for phrase, pattern in _FORBIDDEN_PATTERNS:
             if pattern.search(combined_norm):
@@ -816,7 +842,7 @@ class RoleBoundaryFirewall:
                 if isinstance(val, bool):
                     if val:
                         violations.append(f"tier_authority:forbidden_key({key_low})")
-                elif val is not None and val != "" and val != False:
+                elif val is not None and val != "" and val is not False:
                     violations.append(f"tier_authority:forbidden_key({key_low})")
         if _TIER_ESCALATION_RE.search(combined_raw):
             violations.append("tier_authority:l4_escalation_directive")
@@ -1062,7 +1088,9 @@ def _dict_to_proposal(data: dict[str, Any]) -> EmergentSpecialistProposalV1:
 class OverlayRegistry:
     """Atomic, lock-protected registry matching pcp/roles/registry.json schema."""
 
-    _CORE_ROLES: tuple[str, ...] = _CORE_ROLES
+    @property
+    def _CORE_ROLES(self) -> tuple[str, ...]:
+        return discover_roles()
 
     _REQUIRED_FIELDS: tuple[str, ...] = (
         "proposal_id",
@@ -1516,7 +1544,7 @@ def cluster_recurring_tasks(
         raw_role = str(
             rec.get("role_id") or rec.get("base_role_affinity") or rec.get("role") or ""
         ).strip().lower()
-        base_role_affinity = raw_role if raw_role in _CORE_ROLES_SET else "builder"
+        base_role_affinity = raw_role if raw_role in discover_roles_set() else "builder"
         grouped.setdefault((task_family, base_role_affinity), []).append((idx, rec))
 
     signals: list[TaskClusterSignalV1] = []
@@ -3113,6 +3141,8 @@ __all__ = [
     "compose_overlay",
     "compute_instructions_sha256",
     "discover_repo_domains",
+    "discover_roles",
+    "discover_roles_set",
     "evolve_and_select_squad",
     "file_lock",
     "get_builtin_archetype",

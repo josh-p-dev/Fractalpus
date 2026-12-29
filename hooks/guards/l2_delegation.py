@@ -443,6 +443,53 @@ def check_invoke_subagent_allowlist(ctx: GuardContext) -> dict[str, Any] | None:
     return None
 
 
+def _resolve_canonical_within_worktree(raw_path: str, ws_root: Path | None) -> Path | None:
+    """Resolve ``raw_path`` canonically and return it iff it lies strictly inside ``ws_root``."""
+    if ws_root is None:
+        return None
+    cleaned = _strip_extended_length_prefix(raw_path).strip()
+    if not cleaned:
+        return None
+    try:
+        canon_ws = ws_root.resolve(strict=False)
+    except (OSError, ValueError):
+        return None
+    resolved = _resolve_target_path(cleaned, canon_ws)
+    if resolved is None:
+        return None
+    if not _path_is_within(resolved, canon_ws):
+        return None
+    if _norm_path_key(resolved) == _norm_path_key(canon_ws):
+        return None
+    return resolved
+
+
+def _is_target_in_declared_sniper_files(
+    raw_target: str,
+    sniper_files: list[str],
+    ws_root: Path | None,
+) -> bool:
+    """Return True iff ``raw_target`` resolves canonically inside ``ws_root`` and matches a declared sniper file."""
+    if ws_root is None or not sniper_files:
+        return False
+    resolved_target = _resolve_canonical_within_worktree(raw_target, ws_root)
+    if resolved_target is None:
+        return False
+    target_key = _norm_path_key(resolved_target)
+    for entry in sniper_files:
+        if not isinstance(entry, str):
+            continue
+        cleaned_entry = _strip_extended_length_prefix(entry).strip()
+        if not cleaned_entry:
+            continue
+        resolved_entry = _resolve_canonical_within_worktree(cleaned_entry, ws_root)
+        if resolved_entry is None:
+            continue
+        if _norm_path_key(resolved_entry) == target_key:
+            return True
+    return False
+
+
 @register_guard(priority=70, phases=("PreToolUse",))
 def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | None:
     tool_name = ctx.tool_name or ""
@@ -521,6 +568,54 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                             f"HARD BLOCK: Legacy sniper L1 edit denied on critical governance/hook file '{norm_target}'.",
                             harness,
                         )
+        if level == "L2":
+            l2_is_sniper, l2_sniper_files = _resolve_sniper_context(payload, ws_root)
+            if l2_is_sniper:
+                l2_product_target_pairs: list[tuple[str, str]] = []
+                for target in extracted_targets:
+                    if is_allowed_coordinator_path(target, allowed_globs, ws_root):
+                        continue
+                    if _is_allowed_coordinator_runtime_artifact(
+                        target, ws_root, allowed_dirs, level=level
+                    ):
+                        continue
+                    cands = _candidate_paths(target, ws_root)
+                    norm_target = cands[0] if cands else _strip_extended_length_prefix(target).strip()
+                    if norm_target:
+                        l2_product_target_pairs.append((target, norm_target))
+                if not l2_product_target_pairs:
+                    return _allow_response(harness)
+                if not l2_sniper_files:
+                    return _deny_response(
+                        f"HARD BLOCK: Sniper L2 edit '{l2_product_target_pairs[0][1]}' denied "
+                        "(missing/empty declared sniper_files).",
+                        harness,
+                    )
+                for raw_target, norm_target in l2_product_target_pairs:
+                    if not _is_target_in_declared_sniper_files(raw_target, l2_sniper_files, ws_root):
+                        return _deny_response(
+                            f"HARD BLOCK: Sniper L2 edit '{norm_target}' is not in declared sniper_files.",
+                            harness,
+                        )
+                l2_product_targets = [norm for _, norm in l2_product_target_pairs]
+
+                def _track_l2_forbid_sniper_edit(st: dict[str, Any]) -> tuple[bool, str | None]:
+                    edited_files = list(st.get("edited_files") or [])
+                    for norm_target in l2_product_targets:
+                        if norm_target not in edited_files:
+                            edited_files.append(norm_target)
+                    if len(edited_files) > sniper_max_files:
+                        return False, (
+                            f"HARD BLOCK: Sniper L2 edit cap exceeded ({len(edited_files)} > {sniper_max_files} files). "
+                            "Delegate via `fractalpus bus launch-one --level L3`."
+                        )
+                    st["edited_files"] = edited_files
+                    return True, None
+
+                _, l2_forbid_sniper_deny = _modify_l2_state(payload, _track_l2_forbid_sniper_edit)
+                if l2_forbid_sniper_deny is not None:
+                    return _deny_response(l2_forbid_sniper_deny, harness)
+                return _allow_response(harness)
 
         if ctx.velocity_tier == "S":
             card = _resolve_shift_card_dict(payload, ws_root)
@@ -636,7 +731,7 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
             allowed_globs = list(topo.get("allowed_coordinator_edit_globs") or [])
             allowed_dirs = _resolve_trusted_coordinator_dirs(payload, ws_root)
             soft_limit = int(topo.get("l2_direct_edit_soft_limit", 2))
-            product_targets = []
+            product_target_pairs: list[tuple[str, str]] = []
             for target in extracted_targets:
                 if is_allowed_coordinator_path(target, allowed_globs, ws_root):
                     continue
@@ -647,27 +742,26 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                 cands = _candidate_paths(target, ws_root)
                 norm_target = cands[0] if cands else _strip_extended_length_prefix(target).strip()
                 if norm_target:
-                    product_targets.append(norm_target)
+                    product_target_pairs.append((target, norm_target))
+            product_targets = [norm for _, norm in product_target_pairs]
             if product_targets:
                 if _is_adaptive_sprint_allowed(payload, ws_root, topo, product_targets):
                     return _allow_response(harness)
                 is_sniper, sniper_files = _resolve_sniper_context(payload, ws_root)
                 if is_sniper:
-                    if sniper_files:
-                        for norm_target in product_targets:
-                            if not _matches_any_glob(norm_target, sniper_files, ws_root):
-                                return _deny_response(
-                                    f"HARD BLOCK: Sniper L2 edit '{norm_target}' is not in declared sniper_files.",
-                                    harness,
-                                )
-                    else:
-                        for norm_target in product_targets:
-                            if _is_critical_governance_path(norm_target, ws_root):
-                                return _deny_response(
-                                    f"HARD BLOCK: Legacy sniper L2 edit denied on critical governance/hook file '{norm_target}'.",
-                                    harness,
-                                )
-                    effective_cap = sniper_max_files if sniper_files else min(3, sniper_max_files)
+                    if not sniper_files:
+                        return _deny_response(
+                            f"HARD BLOCK: Sniper L2 edit '{product_targets[0]}' denied "
+                            "(missing/empty declared sniper_files).",
+                            harness,
+                        )
+                    for raw_target, norm_target in product_target_pairs:
+                        if not _is_target_in_declared_sniper_files(raw_target, sniper_files, ws_root):
+                            return _deny_response(
+                                f"HARD BLOCK: Sniper L2 edit '{norm_target}' is not in declared sniper_files.",
+                                harness,
+                            )
+                    effective_cap = sniper_max_files
 
                     def _track_sniper_edit(st: dict[str, Any]) -> tuple[bool, str | None]:
                         edited_files = list(st.get("edited_files") or [])

@@ -25,7 +25,7 @@ def _run_holdout_arena_runtime_smoke() -> tuple[bool, str, dict[str, Any]]:
             check_holdout_contamination,
             sanitize_tasks_for_candidate,
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return False, f"Failed to import holdout_gate: {exc}", {"error": str(exc)}
 
     try:
@@ -55,7 +55,7 @@ def _run_holdout_arena_runtime_smoke() -> tuple[bool, str, dict[str, Any]]:
                 "dirty_hits": len(dirty_hits),
             },
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return False, f"holdout_gate runtime smoke error: {exc}", {"error": str(exc)}
 
 # Shift budget ceilings aligned to Founder mandate (L0-L3=150/175 turns, 900/1050 steps)
@@ -116,7 +116,7 @@ def dogfood_holdout_arena_shift_budgets(
     package_root: Path,
     active_cfg: dict[str, Any],
 ) -> dict[str, Any]:
-    """Run real zero-mock holdout_gate + singularity_arena dogfood check."""
+    """Run real zero-mock holdout_gate dogfood check (singularity_arena retired v5.5.0)."""
     t0 = time.perf_counter()
     smoke_ok, smoke_msg, smoke_ev = _run_holdout_arena_runtime_smoke()
     measured_ms = float(smoke_ev.get("elapsed_ms", 0.0) or 0.0)
@@ -168,21 +168,16 @@ def audit_holdout_arena_shift_budgets(ctx: OrganProbeContext) -> dict[str, Any]:
         )
 
     gate_path = _find_repo_file(repo_root, package_root, "fractalpus/holdout_gate.py")
-    arena_path = _find_repo_file(repo_root, package_root, "fractalpus/arena/singularity_arena.py")
-    missing = [
-        name
-        for name, p in (
-            ("fractalpus/holdout_gate.py", gate_path),
-            ("fractalpus/arena/singularity_arena.py", arena_path),
-        )
-        if p is None
-    ]
-    if missing:
+    if gate_path is None:
         l2_v: str | None = "HALF_WIRED"
-        l2 = _make_level("fail", f"Missing holdout/arena file(s): {', '.join(missing)}.", {"missing": missing})
+        l2 = _make_level(
+            "fail",
+            "Missing holdout_gate file: fractalpus/holdout_gate.py.",
+            {"missing": ["fractalpus/holdout_gate.py"]},
+        )
     else:
         smoke_ok, smoke_msg, smoke_ev = _run_holdout_arena_runtime_smoke()
-        smoke_ev["files"] = [str(gate_path), str(arena_path)]
+        smoke_ev["files"] = [str(gate_path)]
         if not smoke_ok:
             l2_v = "HALF_WIRED"
             l2 = _make_level("fail", smoke_msg, smoke_ev)

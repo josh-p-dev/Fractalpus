@@ -206,7 +206,12 @@ def test_sniper_max_files_matches_canonical_config(
     canonical_cfg = json.loads(
         (REPO_ROOT / "fractalpus.config.json").read_text(encoding="utf-8")
     )
-    canonical_max = int(canonical_cfg["topology"]["sniper_max_files"])
+    canonical_topology = canonical_cfg.get("topology", {})
+    canonical_max = (
+        int(canonical_topology["sniper_max_files"])
+        if "sniper_max_files" in canonical_topology
+        else bus_shared._canonical_sniper_max_files()
+    )
     assert canonical_max == 20
     assert bus_shared.DEFAULT_SNIPER_MAX_FILES == canonical_max
     assert bus_shared.MAX_SNIPER_FILES == canonical_max

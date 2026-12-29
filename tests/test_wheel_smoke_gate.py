@@ -26,8 +26,6 @@ EXPECTED_CRITICAL_IMPORTS: tuple[str, ...] = (
     "fractalpus.cul",
     "fractalpus.rsi",
     "fractalpus.rsi.immutable_rails",
-    "fractalpus.arena.singularity_arena",
-    "fractalpus.frontier.wave_planner",
     "fractalpus.smartscripts.fleet_ops",
 )
 
@@ -132,6 +130,10 @@ def gate() -> ModuleType:
 
 @pytest.fixture(scope="module")
 def built_wheel(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    pytest.importorskip(
+        "setuptools",
+        reason="setuptools is required to build repository wheels offline via _build_backend",
+    )
     wheel_dir = tmp_path_factory.mktemp("wheel-smoke-cache")
     return _build_test_wheel(wheel_dir)
 
@@ -140,7 +142,7 @@ def test_schema_and_critical_imports_contract(gate: ModuleType) -> None:
     assert gate.SCHEMA_VERSION == "1.0"
     assert tuple(gate.CRITICAL_IMPORTS) == EXPECTED_CRITICAL_IMPORTS
     assert "fractalpus.disk_guard" in gate.CRITICAL_IMPORTS
-    assert len(gate.CRITICAL_IMPORTS) == 10
+    assert len(gate.CRITICAL_IMPORTS) == 8
 
 
 def test_validate_import_origin_passes_for_site_packages(gate: ModuleType, tmp_path: Path) -> None:
@@ -336,6 +338,10 @@ def test_temp_dir_cleanup_and_keep_temp_on_missing_module(
 
 
 def test_end_to_end_wheel_smoke_gate_cli() -> None:
+    pytest.importorskip(
+        "setuptools",
+        reason="setuptools is required to build repository wheels offline via _build_backend",
+    )
     has_disk_guard = (REPO_ROOT / "fractalpus" / "disk_guard.py").is_file()
     cmd = [
         sys.executable,

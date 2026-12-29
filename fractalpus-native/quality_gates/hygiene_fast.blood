@@ -1,0 +1,471 @@
+namespace fractalpus_quality_gates
+
+// ---------------------------------------------------------------------------
+// Public Types (Pure S0 Diff-Hygiene Kernel — Zero unsafe FFI, Zero unaudited crypto)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct HygieneFinding {
+    pub path: str,
+    pub line: u64,
+    pub code: str,
+    pub detail: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HygieneReport {
+    pub ok: bool,
+    pub files_checked: u64,
+    pub findings: Vec<HygieneFinding>,
+    pub elapsed_ms: f64,
+}
+
+@derive(std.Json)
+priv struct HygieneFileInput {
+    path: str,
+    content: str,
+}
+
+@derive(std.Json)
+priv struct HygieneBatchInput {
+    files: Vec<HygieneFileInput>,
+}
+
+// ---------------------------------------------------------------------------
+// Linear-Time ASCII / Byte Helpers (Zero Regex Backtracking)
+// ---------------------------------------------------------------------------
+
+priv fn hf_is_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn hf_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn hf_is_alnum(b: u8) -> bool {
+    hf_is_alpha(b) || hf_is_digit(b)
+}
+
+priv fn hf_is_word(b: u8) -> bool {
+    hf_is_alnum(b) || b == '_'
+}
+
+priv fn hf_is_token_char(b: u8) -> bool {
+    hf_is_alnum(b) || b == '_' || b == '-'
+}
+
+priv fn hf_is_user_char(b: u8) -> bool {
+    hf_is_alnum(b) || b == '.' || b == '_' || b == '-' || b == '<' || b == '>'
+}
+
+priv fn hf_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn hf_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        out.push_byte(hf_lower_byte(s.byte(i)))
+        continue(i + 1)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn hf_normalize_slashes(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == '\\' {
+            out.push_byte('/')
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn hf_basename(norm_path: str) -> str {
+    let n = norm_path.len()
+    let last_slash: u64 = 0
+    let found = false
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if norm_path.byte(i) == '/' {
+            last_slash = i
+            found = true
+        }
+        continue(i + 1)
+    }
+    if found {
+        let tail: view str = norm_path[(last_slash + 1)..]
+        tail.to_owned()
+    } else {
+        norm_path.clone()
+    }
+}
+
+priv fn hf_cat2(a: str, b: str) -> str {
+    let out: str = a.clone()
+    out.push(b)
+    out
+}
+
+priv fn hf_cat3(a: str, b: str, c: str) -> str {
+    let out: str = a.clone()
+    out.push(b)
+    out.push(c)
+    out
+}
+
+priv fn hf_match_at(hay: str, pos: u64, needle: str) -> bool {
+    let hlen = hay.len()
+    let nlen = needle.len()
+    if pos + nlen > hlen {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= nlen { break true }
+        if hay.byte(pos + i) != needle.byte(i) {
+            return false
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn hf_push_finding(
+    mut findings: Vec<HygieneFinding>,
+    path: str,
+    line: u64,
+    code: str,
+    detail: str,
+) {
+    findings.push(HygieneFinding {
+        path: path.clone(),
+        line: line,
+        code: code.clone(),
+        detail: detail.clone(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Check 1: FORBIDDEN_STAGED_PATH
+// ---------------------------------------------------------------------------
+
+priv fn hf_check_forbidden_path(path: str, mut findings: Vec<HygieneFinding>) {
+    let norm = hf_normalize_slashes(path)
+    let low = hf_ascii_lower(norm)
+    let base = hf_basename(norm)
+    let base_low = hf_ascii_lower(base)
+
+    let captures_seg = hf_cat3(".ops", "/", "captures/")
+    let cap_png = hf_cat2(".cul-capture", ".png")
+    let cap_mp4 = hf_cat2(".cul-capture", ".mp4")
+    if low.contains(captures_seg) || low.ends_with(cap_png) || low.ends_with(cap_mp4) {
+        hf_push_finding(
+            mut findings,
+            path,
+            0,
+            "FORBIDDEN_STAGED_PATH",
+            "Private capture artifact path must never be staged or committed.",
+        )
+        return
+    }
+
+    let env_name = hf_cat2(".", "env")
+    let env_prefix = hf_cat2(env_name, ".")
+    let env_example = hf_cat2(env_prefix, "example")
+    if base_low == env_name || (base_low.starts_with(env_prefix) && base_low != env_example) {
+        hf_push_finding(
+            mut findings,
+            path,
+            0,
+            "FORBIDDEN_STAGED_PATH",
+            "Environment secret file path must never be staged or committed.",
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Check 2: CONFLICT_MARKER
+// ---------------------------------------------------------------------------
+
+priv fn hf_is_conflict_marker(line: str) -> bool {
+    let n = line.len()
+    if n < 7 {
+        return false
+    }
+    let first = line.byte(0)
+    if first != '<' && first != '=' && first != '>' {
+        return false
+    }
+    loop (i: u64 = 1) {
+        if i >= 7 { break }
+        if line.byte(i) != first {
+            return false
+        }
+        continue(i + 1)
+    }
+    if first == '=' {
+        return n == 7 || line.byte(7) == ' ' || line.byte(7) == '\r' || line.byte(7) == '\t'
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Check 3: SECRET_TOKEN
+// ---------------------------------------------------------------------------
+
+priv fn hf_has_prefixed_token(line: str, prefix: str, min_tail: u64, exact_alnum: bool) -> bool {
+    let hlen = line.len()
+    let plen = prefix.len()
+    if plen == 0 || hlen < plen + min_tail {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i + plen + min_tail > hlen {
+            break false
+        }
+        if hf_match_at(line, i, prefix) {
+            let left_ok = if i == 0 { true } else { !hf_is_word(line.byte(i - 1)) }
+            if left_ok {
+                let start = i + plen
+                let count = loop (j: u64 = start, c: u64 = 0) {
+                    if j >= hlen { break c }
+                    let b = line.byte(j)
+                    let ok = if exact_alnum { hf_is_alnum(b) } else { hf_is_token_char(b) }
+                    if !ok { break c }
+                    continue(j + 1, c + 1)
+                }
+                if exact_alnum {
+                    let end = start + count
+                    let right_ok = if end >= hlen { true } else { !hf_is_word(line.byte(end)) }
+                    if count == min_tail && right_ok {
+                        return true
+                    }
+                } else if count >= min_tail {
+                    return true
+                }
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn hf_has_secret_token(line: str) -> bool {
+    let ghp_prefix = hf_cat2("ghp", "_")
+    if hf_has_prefixed_token(line, ghp_prefix, 16, false) {
+        return true
+    }
+    let pat_prefix = hf_cat2("github_pat", "_")
+    if hf_has_prefixed_token(line, pat_prefix, 16, false) {
+        return true
+    }
+    let or_prefix = hf_cat3("sk-", "or-", "v1-")
+    if hf_has_prefixed_token(line, or_prefix, 16, false) {
+        return true
+    }
+    let akia_prefix = hf_cat2("AK", "IA")
+    if hf_has_prefixed_token(line, akia_prefix, 16, true) {
+        return true
+    }
+    let pem_begin = hf_cat2("-----", "BEGIN ")
+    let pem_priv = hf_cat2("PRIVATE ", "KEY-----")
+    if line.contains(pem_begin) && line.contains(pem_priv) {
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Check 4: LOCAL_USER_PATH
+// ---------------------------------------------------------------------------
+
+priv fn hf_is_safe_placeholder_user(raw_user: str) -> bool {
+    let u = raw_user.trim()
+    if u.len() > 2 && u.byte(0) == '<' && u.byte(u.len() - 1) == '>' {
+        return true
+    }
+    let low = hf_ascii_lower(u)
+    low == "example"
+        || low == "runner"
+        || low == "ubuntu"
+        || low == "runneradmin"
+        || low == "user"
+}
+
+priv fn hf_has_segment_with_real_user(text: str, low: str, seg: str) -> bool {
+    let n = text.len()
+    let slen = seg.len()
+    if slen == 0 || n <= slen {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i + slen >= n { break false }
+        if hf_match_at(low, i, seg) {
+            let left_ok = if i == 0 {
+                true
+            } else {
+                let prev = text.byte(i - 1)
+                !(hf_is_word(prev) || prev == '.' || prev == '-' || prev == ':')
+            }
+            if left_ok {
+                let u_start = i + slen
+                let u_end = loop (j: u64 = u_start) {
+                    if j >= n || !hf_is_user_char(text.byte(j)) { break j }
+                    continue(j + 1)
+                }
+                if u_end > u_start {
+                    let user_view: view str = text[u_start..u_end]
+                    if !hf_is_safe_placeholder_user(user_view.to_owned()) {
+                        return true
+                    }
+                }
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn hf_has_local_user_path(line: str) -> bool {
+    let n = line.len()
+    let low = hf_ascii_lower(line)
+
+    // Windows-style <drive>:\Users\<name> or <drive>:/Users/<name>
+    loop (i: u64 = 0) {
+        if i + 10 > n { break }
+        let c0 = line.byte(i)
+        let c1 = line.byte(i + 1)
+        let c2 = line.byte(i + 2)
+        if hf_is_alpha(c0) && c1 == ':' && (c2 == '\\' || c2 == '/') {
+            let after_slash = i + 3
+            if after_slash + 6 <= n
+                && hf_match_at(low, after_slash, "users")
+                && (line.byte(after_slash + 5) == '\\' || line.byte(after_slash + 5) == '/')
+            {
+                let u_start = after_slash + 6
+                let u_end = loop (j: u64 = u_start) {
+                    if j >= n || !hf_is_user_char(line.byte(j)) { break j }
+                    continue(j + 1)
+                }
+                if u_end > u_start {
+                    let user_view: view str = line[u_start..u_end]
+                    if !hf_is_safe_placeholder_user(user_view.to_owned()) {
+                        return true
+                    }
+                }
+            }
+        }
+        continue(i + 1)
+    }
+
+    // macOS /Users/<name> and Linux /home/<name>
+    let users_seg = hf_cat3("/", "users", "/")
+    if hf_has_segment_with_real_user(line, low, users_seg) {
+        return true
+    }
+    let home_seg = hf_cat3("/", "home", "/")
+    hf_has_segment_with_real_user(line, low, home_seg)
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+pub fn scan_diff_content(path: str, content: str) -> Vec<HygieneFinding> {
+    let findings: Vec<HygieneFinding> = []
+    hf_check_forbidden_path(path, mut findings)
+
+    let n = content.len()
+    let line_num: u64 = 1
+    let line_start: u64 = 0
+    loop (i: u64 = 0) {
+        let at_end = i >= n
+        if at_end || content.byte(i) == '\n' {
+            let line_end = if i > line_start && content.byte(i - 1) == '\r' { i - 1 } else { i }
+            if line_end > line_start {
+                let line_view: view str = content[line_start..line_end]
+                let line_str = line_view.to_owned()
+                if hf_is_conflict_marker(line_str) {
+                    hf_push_finding(
+                        mut findings,
+                        path,
+                        line_num,
+                        "CONFLICT_MARKER",
+                        "Unresolved merge conflict marker detected.",
+                    )
+                }
+                if hf_has_secret_token(line_str) {
+                    hf_push_finding(
+                        mut findings,
+                        path,
+                        line_num,
+                        "SECRET_TOKEN",
+                        "Potential secret or private key material detected.",
+                    )
+                }
+                if hf_has_local_user_path(line_str) {
+                    hf_push_finding(
+                        mut findings,
+                        path,
+                        line_num,
+                        "LOCAL_USER_PATH",
+                        "Hardcoded machine-local home path detected.",
+                    )
+                }
+            }
+            if at_end {
+                break
+            }
+            line_start = i + 1
+            line_num += 1
+        }
+        continue(i + 1)
+    }
+    findings
+}
+
+pub fn scan_diff_batch_json(payload_json: str) -> str {
+    let cleaned = payload_json.trim()
+    let batch = std.json.decode<HygieneBatchInput>(cleaned) catch {
+        std.json.Bad { .. } => {
+            let err_report = HygieneReport {
+                ok: false,
+                files_checked: 0,
+                findings: [HygieneFinding {
+                    path: "<payload>",
+                    line: 0,
+                    code: "MALFORMED_JSON",
+                    detail: "Failed to decode diff hygiene batch JSON payload.",
+                }],
+                elapsed_ms: 0.0,
+            }
+            return std.json.encode<HygieneReport>(err_report)
+        },
+    }
+
+    let all_findings: Vec<HygieneFinding> = []
+    let count = batch.files.len()
+    loop (i: u64 = 0) {
+        if i >= count { break }
+        let entry = batch.files[i]
+        let file_findings = scan_diff_content(entry.path, entry.content)
+        for f in file_findings {
+            all_findings.push(f.clone())
+        }
+        continue(i + 1)
+    }
+
+    let report = HygieneReport {
+        ok: all_findings.is_empty(),
+        files_checked: count,
+        findings: all_findings,
+        elapsed_ms: 0.0,
+    }
+    std.json.encode<HygieneReport>(report)
+}

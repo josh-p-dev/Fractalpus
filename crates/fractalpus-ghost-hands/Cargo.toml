@@ -38,6 +38,8 @@ windows = { version = "0.58", optional = true, features = [
 default = []
 win_fixture = []
 windows_live = ["dep:windows", "win_fixture"]
+macos_live = []
+linux_live = []
 
 [[bin]]
 name = "ghost-hands-cli"

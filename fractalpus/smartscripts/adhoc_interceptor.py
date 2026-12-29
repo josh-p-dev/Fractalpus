@@ -24,6 +24,13 @@ import re
 import shlex
 import time
 import uuid
+
+if os.name == "nt":
+    import msvcrt as _msvcrt
+    _fcntl: Any = None
+else:
+    _msvcrt: Any = None
+    import fcntl as _fcntl
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -152,23 +159,19 @@ def _atomic_append_jsonl(path: Path, payload: dict[str, Any]) -> bool:
             path.parent.mkdir(parents=True, exist_ok=True)
             fd = os.open(path, flags | os.O_CREAT, 0o600)
         try:
-            if os.name == "nt":
-                import msvcrt
-
+            if _msvcrt is not None:
                 os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)
             else:
-                import fcntl
-
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
             try:
                 return os.write(fd, line_bytes) == len(line_bytes)
             finally:
-                if os.name == "nt":
+                if _msvcrt is not None:
                     os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
                 else:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    _fcntl.flock(fd, _fcntl.LOCK_UN)
         finally:
             os.close(fd)
     except OSError:
@@ -346,11 +349,11 @@ class SmartScriptHealthCache:
     def clear(self) -> None:
         self._json_cache.clear()
 
-    def _read_json_cached(self, path: Path) -> tuple[bool, Any]:
+    def _read_json_cached(self, path: str | Path) -> tuple[bool, Any]:
         """Return ``(exists_and_valid, parsed_data)`` keyed by ``(mtime_ns, size)``."""
-        key = str(path)
+        key = path if isinstance(path, str) else str(path)
         try:
-            st = os.stat(path)
+            st = os.stat(key)
         except OSError:
             self._json_cache.pop(key, None)
             return False, None
@@ -359,7 +362,8 @@ class SmartScriptHealthCache:
         if cached is not None and cached[0] == sig:
             return cached[1] is not None, cached[1]
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            with open(key, encoding="utf-8") as fh:
+                data = json.load(fh)
         except (OSError, ValueError):
             self._json_cache[key] = (sig, None)
             return False, None
@@ -368,7 +372,8 @@ class SmartScriptHealthCache:
 
     def get_mode_from_config(self, ops_dir: Path | str) -> str | None:
         """Read ``smartscripts.adhoc_interceptor.mode`` from ``<ops_dir>/fractalpus.json``."""
-        ok, data = self._read_json_cached(Path(ops_dir) / "fractalpus.json")
+        ops_s = ops_dir if isinstance(ops_dir, str) else str(ops_dir)
+        ok, data = self._read_json_cached(f"{ops_s}{os.sep}fractalpus.json")
         mode = (
             data.get("smartscripts", {}).get("adhoc_interceptor", {}).get("mode")
             if ok and isinstance(data, dict)
@@ -382,8 +387,10 @@ class SmartScriptHealthCache:
 
     def get_health(self, skill_id: str, ops_dir: Path | str) -> SmartScriptHealth:
         """Verify SmartScript health against capability_index.json, active.json, and manifest."""
-        sm_dir = Path(ops_dir) / "smartscripts"
-        ok_idx, idx_data = self._read_json_cached(sm_dir / "capability_index.json")
+        sep = os.sep
+        ops_s = ops_dir if isinstance(ops_dir, str) else str(ops_dir)
+        sm_s = f"{ops_s}{sep}smartscripts"
+        ok_idx, idx_data = self._read_json_cached(f"{sm_s}{sep}capability_index.json")
         if not ok_idx or not isinstance(idx_data, dict):
             return _unhealthy(skill_id, "missing", "capability_index.json missing or invalid")
         skills = idx_data.get("skills")
@@ -397,8 +404,8 @@ class SmartScriptHealthCache:
         idx_health = str(idx_entry.get("health_state") or idx_entry.get("health") or "unknown").strip().lower()
         idx_version = _parse_version_num(idx_entry.get("active_version"))
 
-        skill_dir = sm_dir / skill_id
-        ok_active, active_data = self._read_json_cached(skill_dir / "active.json")
+        skill_s = f"{sm_s}{sep}{skill_id}"
+        ok_active, active_data = self._read_json_cached(f"{skill_s}{sep}active.json")
         if not ok_active or not isinstance(active_data, dict):
             return _unhealthy(skill_id, "missing_active", "active.json missing or invalid", active_version=idx_version)
         active_ver = _parse_version_num(active_data.get("active_version", active_data.get("version")))
@@ -410,7 +417,7 @@ class SmartScriptHealthCache:
                 active_version=active_ver,
             )
 
-        ok_manifest, manifest = self._read_json_cached(skill_dir / f"v{active_ver}.manifest.json")
+        ok_manifest, manifest = self._read_json_cached(f"{skill_s}{sep}v{active_ver}.manifest.json")
         if not ok_manifest or not isinstance(manifest, dict):
             return _unhealthy(
                 skill_id, "missing_manifest", f"v{active_ver}.manifest.json missing or invalid", active_version=active_ver

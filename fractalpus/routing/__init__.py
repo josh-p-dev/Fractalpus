@@ -2,6 +2,16 @@
 
 from typing import TYPE_CHECKING, Any
 
+from fractalpus.routing.canonical_router import (
+    CanonicalRouter,
+    CanonicalRouteRequest,
+    CanonicalRouteResult,
+    DefaultS0SubstrateLayer,
+    S0SubstrateLayer,
+    S1SemanticAdvisorLayer,
+    S2BanditCreditLayer,
+    build_default_router,
+)
 from fractalpus.routing.subscription_arbitrage import (
     DEFAULT_STATE_RELATIVE_PATH,
     OPENROUTER_FLOOR_INPUT_USD_PER_1M,
@@ -65,11 +75,19 @@ __all__ = [
     "BanditContextKey",
     "BanditObservation",
     "BanditSelection",
+    "CanonicalRouteRequest",
+    "CanonicalRouteResult",
+    "CanonicalRouter",
     "ContextualThompsonBandit",
+    "DefaultS0SubstrateLayer",
     "GearPosterior",
+    "S0SubstrateLayer",
+    "S1SemanticAdvisorLayer",
+    "S2BanditCreditLayer",
     "SemanticRouteAdvisor",
     "SubscriptionArbitrageRouter",
     "SubstrateCapacitySignal",
+    "build_default_router",
     "estimate_hosted_jev_cost_usd",
     "infer_repo_stack",
     "normalize_complexity_bucket",

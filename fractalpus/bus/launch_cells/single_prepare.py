@@ -1,0 +1,353 @@
+"""Input preparation, preflight validation, and registry reservation for ``cmd_launch_one``."""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import pathlib
+import sys
+from typing import Any
+
+from fractalpus.bus.launch_cells import launch_facade as _lf
+
+
+def prepare_launch_one_context(
+    args: argparse.Namespace,
+    *,
+    ob: Any,
+) -> dict[str, Any]:
+    """Resolve defaults, disk guard, brief/handoff, level/role, GH binding, and model routing.
+
+    Returns a context dict, or ``{"exit_code": int}`` on early exit (e.g. disk guard block).
+    """
+    lf = _lf()
+    resolved_cwd = pathlib.Path(args.repo_root) if args.repo_root else None
+    raw_slot_in = str(getattr(args, "slot", "") or "").strip()
+    raw_title_in = str(getattr(args, "title", "") or "").strip()
+    tags_preview = [t.strip() for t in str(getattr(args, "tags", "") or "").split(",") if t.strip()]
+    is_sniper_preview = bool(getattr(args, "sniper", False))
+    inferred_lvl_preview, _ = ob._infer_level_and_role(
+        slot=raw_slot_in,
+        tags=tags_preview,
+        title=raw_title_in,
+    )
+    raw_lvl_preview = str(getattr(args, "level", "") or "").strip() or (
+        "L2" if is_sniper_preview else inferred_lvl_preview
+    )
+    norm_lvl_preview = ob.normalize_bus_level(raw_lvl_preview)
+    if norm_lvl_preview == "l0":
+        if not raw_slot_in:
+            args.slot = "l0"
+        if not raw_title_in:
+            args.title = lf._default_l0_title(getattr(args, "goal", None))
+    else:
+        if not raw_slot_in:
+            raise ValueError("--slot is required for launch-one (unless --level L0).")
+        if not raw_title_in:
+            raise ValueError("--title is required for launch-one (unless --level L0).")
+
+    pool_disabled = lf._is_worktree_pool_disabled(args)
+    lane_pool_plan = lf._resolve_lane_worktree_pool(
+        resolved_cwd or pathlib.Path.cwd(),
+        slot=str(getattr(args, "slot", "") or "default"),
+        execution_id=str(getattr(args, "wave_id", "") or "") or str(getattr(args, "slot", "") or ""),
+        disabled=pool_disabled,
+    )
+    worktree_pool_meta = lf._extract_worktree_pool_metadata(lane_pool_plan)
+    dg_ok, _ = lf._enforce_prelaunch_disk_guard(
+        [resolved_cwd, getattr(args, "output_dir", "") or None, pathlib.Path.cwd()],
+        warn_gb=getattr(args, "disk_warn_gb", None),
+        block_gb=getattr(args, "disk_block_gb", None),
+        ignore_disk_guard=bool(getattr(args, "ignore_disk_guard", False)),
+        worktree_pool_plan=lane_pool_plan,
+        disable_worktree_pool=pool_disabled,
+        repo_root=resolved_cwd,
+        org_bus_mod=ob,
+    )
+    if not dg_ok:
+        lf._emit_bus_decision_effect(
+            action="cmd_launch_one",
+            consumer_id="org_bus.single_launch_consumer",
+            activation_mechanism="fractalpus.bus.launch:cmd_launch_one",
+            before=f"slot:{args.slot}:pending",
+            after="blocked:disk_guard",
+            receipt_id=f"launch_one:{args.slot}:disk_guard",
+            effective=False,
+            ops_dir=(resolved_cwd / ".ops") if resolved_cwd else None,
+            detail={"slot": str(args.slot), "reason": "disk_guard_block"},
+        )
+        return {"exit_code": 2}
+    if isinstance(lane_pool_plan, dict) and lane_pool_plan.get("spilled_over") is True:
+        lf._emit_worktree_pool_spillover_notice(
+            lane_pool_plan,
+            repo_root=resolved_cwd or pathlib.Path.cwd(),
+        )
+
+    cli_parent_cid = str(getattr(args, "parent_cid", "") or "").strip()
+    allow_unverified_parent = bool(getattr(args, "allow_unverified_parent", False))
+    if cli_parent_cid and cli_parent_cid.lower() != "human":
+        repo_root_str = str(getattr(args, "repo_root", "") or "").strip()
+        val_shifts_dir = ob.pcp_engine.resolve_shifts_dir(
+            ws_root=pathlib.Path(repo_root_str) if repo_root_str else None,
+            explicit_shifts_dir=str(getattr(args, "shifts_dir", "") or "") or None,
+        )
+        ok_p, err_p = ob._validate_explicit_parent_cid(
+            cli_parent_cid,
+            shifts_dir=val_shifts_dir,
+            allow_unverified=allow_unverified_parent,
+        )
+        if not ok_p:
+            print(err_p, file=sys.stderr, flush=True)
+            return {"exit_code": 2}
+
+    proj_id = ob.resolve_project_id(args.project_id, cwd=resolved_cwd)
+    out_dir, _done_sentinel_str = ob._validate_and_resolve_output_dir(
+        str(getattr(args, "output_dir", "") or ""),
+        slot=args.slot,
+        repo_root=resolved_cwd,
+        shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    brief_file_str = str(getattr(args, "brief_file", "") or "").strip()
+    handoff_from_cid = str(getattr(args, "handoff_from_cid", "") or "").strip()
+    if not brief_file_str and not handoff_from_cid:
+        if norm_lvl_preview == "l0":
+            brief_text = lf._synthesize_l0_bootstrap_brief(
+                goal=getattr(args, "goal", None),
+                parent_cid=cli_parent_cid or ob._resolve_env_parent_cid(),
+            )
+        else:
+            raise ValueError("Either --brief-file or --handoff-from-cid is required for launch-one.")
+    else:
+        brief_text = pathlib.Path(brief_file_str).read_text(encoding="utf-8") if brief_file_str else ""
+
+    handoff_synthesis_summary: dict[str, Any] = {}
+    if handoff_from_cid:
+        syn = lf.synthesize_and_attach_handoff_from_cid(
+            handoff_from_cid,
+            out_dir=out_dir,
+            repo_root=resolved_cwd,
+            shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
+        )
+        handoff_synthesis_summary = {
+            "ok": bool(syn.get("ok")),
+            "source": str(syn.get("source") or ""),
+            "handoff_md_path": str(syn.get("handoff_md_path") or ""),
+            "handoff_json_path": str(syn.get("handoff_json_path") or ""),
+            "reason": str(syn.get("reason") or ""),
+        }
+        if syn.get("handoff_md_path") and not str(getattr(args, "handoff_file", "") or "").strip():
+            args.handoff_file = str(syn["handoff_md_path"])
+        syn_md = str(syn.get("markdown") or "")
+        if syn_md:
+            prev_brief = brief_text
+            section = f"## Incoming Lossless Shift Handoff\n\n{syn_md}\n"
+            brief_text = f"{prev_brief.rstrip()}\n\n{section}" if prev_brief.strip() else section
+            brief_text = lf.preserve_leading_slash_command_across(prev_brief, brief_text)
+    explicit_handoff_file = str(getattr(args, "handoff_file", "") or "").strip()
+    if explicit_handoff_file and not handoff_from_cid:
+        hf_path = pathlib.Path(explicit_handoff_file)
+        is_same_as_brief = bool(brief_file_str) and (
+            os.path.normcase(os.path.abspath(str(hf_path)))
+            == os.path.normcase(os.path.abspath(brief_file_str))
+        )
+        if not is_same_as_brief and hf_path.is_file() and hf_path.suffix.lower() in (".md", ".txt"):
+            hf_md = hf_path.read_text(encoding="utf-8", errors="replace")
+            if hf_md:
+                prev_brief = brief_text
+                section = f"## Incoming Lossless Shift Handoff\n\n{hf_md}\n"
+                brief_text = f"{prev_brief.rstrip()}\n\n{section}" if prev_brief.strip() else section
+                brief_text = lf.preserve_leading_slash_command_across(prev_brief, brief_text)
+
+    tags = [t.strip() for t in args.tags.split(",") if t.strip()]
+    inferred_lvl, inferred_role = ob._infer_level_and_role(slot=args.slot, tags=tags, title=args.title)
+    is_sniper = bool(getattr(args, "sniper", False))
+    sniper_files: list[str] = []
+    raw_owned_globs = [str(g) for g in (getattr(args, "owned_glob", None) or []) if str(g).strip()]
+    try:
+        owned_globs = [ob.normalize_owned_glob(g) for g in raw_owned_globs]
+    except ValueError as exc:
+        raise ob.BusUserError(
+            str(exc),
+            hint="Use repo-relative POSIX globs (no absolute paths or '..').",
+        ) from exc
+
+    if is_sniper:
+        sniper_files = ob.validate_sniper_scope(list(getattr(args, "sniper_file", None) or []))
+        for sf in sniper_files:
+            if sf.lower() not in {g.lower() for g in owned_globs}:
+                owned_globs.append(sf)
+
+    raw_pcp_level = args.level or ("L2" if is_sniper else inferred_lvl)
+    norm_bus_lvl = ob.normalize_bus_level(raw_pcp_level)
+    pcp_level = ob._format_level_display(norm_bus_lvl)
+    pcp_role = ob.normalize_composable_role(args.role or ("builder" if is_sniper else inferred_role))
+    pcp_engine_role = ob._map_role_for_pcp_engine(pcp_role)
+    valid_pcp_roles = set(getattr(ob.pcp_engine, "VALID_ROLES", ("coordinator", "researcher", "builder", "skeptic")))
+    if pcp_role not in valid_pcp_roles and pcp_role not in {ob.normalize_composable_role(t) for t in tags}:
+        tags.append(pcp_role)
+
+    retire_old_cid = str(getattr(args, "retire_old_cid", "") or "").strip()
+    if retire_old_cid and norm_bus_lvl != "l0":
+        print(
+            json.dumps({"error": "--retire-old-cid is strictly restricted to L0 shift rotations (--level L0)."}),
+            file=sys.stderr,
+            flush=True,
+        )
+        return {"exit_code": 2}
+    if args.allow_l0_model and norm_bus_lvl != "l0":
+        raise ValueError("--allow-l0-model is strictly restricted to L0 shift rotations (--level L0).")
+    raw_goal_arg = getattr(args, "goal", None)
+    if raw_goal_arg is not None and raw_goal_arg is not False and norm_bus_lvl != "l0":
+        raise ValueError("--goal is strictly restricted to L0 conversations (--level L0).")
+
+    if bool(getattr(args, "auto_role_layer", False)):
+        brief_text = ob.build_dry_role_prompt(brief_text, level=pcp_level, role=pcp_role)
+    cap_header = ob._format_capability_hints_header(resolved_cwd, task_context=brief_text[:500])
+    if cap_header:
+        brief_text = lf.prepend_preserving_leading_slash_command(cap_header, brief_text)
+    is_coord_one = lf._is_coordinator_lane(norm_bus_lvl, pcp_role)
+    if not is_coord_one:
+        scar_block = ob.format_scars_for_launch(
+            resolved_cwd or pathlib.Path.cwd(),
+            owned_globs=owned_globs,
+            tags=tags,
+        )
+        if scar_block:
+            brief_text = f"{brief_text}\n\n{scar_block}\n"
+    if is_sniper:
+        brief_text = (
+            f"{brief_text}\n\n"
+            "IMPORTANT (sniper closeout): Record your exact `conversation_id` in `DONE.json`.\n"
+        )
+    rsi_root = resolved_cwd or pathlib.Path.cwd()
+    capsule_inj = ob._load_verified_capsule_injection(
+        ops_dir=rsi_root / ".ops",
+        repo_root=rsi_root,
+        scope_id=str(getattr(args, "slot", "") or ""),
+    )
+    if capsule_inj:
+        brief_text = lf.prepend_preserving_leading_slash_command(capsule_inj, brief_text)
+    pre_rsi_brief = brief_text
+    brief_text = ob._enrich_brief_with_rsi(
+        repo_root=rsi_root,
+        ops_dir=rsi_root / ".ops",
+        slot=args.slot,
+        level=pcp_level,
+        role=pcp_role,
+        owned_globs=owned_globs,
+        tags=tags,
+        brief_text=brief_text,
+        wave_id=str(getattr(args, "wave_id", "") or "") or None,
+    )
+    brief_text = lf.preserve_leading_slash_command_across(pre_rsi_brief, brief_text)
+    one_parent_cid = str(args.parent_cid or ob._resolve_env_parent_cid()).strip()
+    if isinstance(lane_pool_plan, dict) and lane_pool_plan:
+        pool_brief = lf._format_lane_pool_brief_section(lane_pool_plan) + "\n" + lf._worker_setup(lane_pool_plan)
+        if pool_brief:
+            brief_text = f"{brief_text.rstrip()}\n\n{pool_brief}\n"
+    brief_text = lf._append_push_closeout_mandate(brief_text, parent_cid=one_parent_cid)
+
+    parent_issue_val = str(getattr(args, "parent_issue", "") or "").strip()
+    standalone_issue = str(getattr(args, "standalone_issue", "") or "").strip()
+    raw_epic = str(args.epic or "").strip()
+    raw_issue = str(args.issue or "").strip()
+    if standalone_issue and not raw_issue:
+        raw_issue = standalone_issue
+    epic_val = raw_epic or parent_issue_val or standalone_issue
+    is_l3 = norm_bus_lvl == "l3"
+    is_no_gh = bool(args.no_gh_issue or ((not is_l3) and parent_issue_val and not raw_issue))
+
+    explicit_one_model = str(args.model or "").strip()
+    route_exec = concurrent.futures.ThreadPoolExecutor(thread_name_prefix="bus-route-model")
+    route_future = route_exec.submit(
+        lf._route_launch_model,
+        ob,
+        pcp_level,
+        pcp_role,
+        explicit=explicit_one_model,
+        tags=tags,
+        cwd=resolved_cwd,
+        title=str(getattr(args, "title", "") or ""),
+        brief_text=brief_text,
+        owned_globs=list(getattr(args, "owned_glob", None) or []),
+        slot=args.slot,
+        epic=epic_val,
+    )
+    try:
+        ob._enforce_gh_issue_binding(
+            slot=args.slot,
+            level=pcp_level,
+            epic_issue=epic_val,
+            ticket_issue=raw_issue,
+            parent_issue=parent_issue_val,
+            no_gh_issue=is_no_gh,
+            cwd=resolved_cwd,
+        )
+        ob._enforce_peer_swarm_fairness(
+            slot=args.slot,
+            level=pcp_level,
+            ticket_issue=raw_issue,
+            no_gh_issue=is_no_gh,
+            allow_peer_takeover=bool(args.allow_peer_takeover),
+            cwd=resolved_cwd,
+        )
+    except BaseException:
+        route_future.cancel()
+        route_exec.shutdown(wait=False, cancel_futures=True)
+        raise
+
+    try:
+        resolved_model, launch_dispatch_policy = route_future.result()
+    finally:
+        route_exec.shutdown(wait=False, cancel_futures=True)
+
+    l0_goal_meta: dict[str, Any] | None = None
+    if norm_bus_lvl == "l0":
+        brief_text, l0_goal_meta = lf.apply_l0_goal_prompt(
+            brief_text,
+            level=pcp_level,
+            allow_l0=True,
+            cwd=resolved_cwd,
+            explicit_goal=raw_goal_arg if raw_goal_arg is not False else None,
+            title=str(getattr(args, "title", "") or ""),
+            configured_l0_model=resolved_model,
+        )
+    at_info = (launch_dispatch_policy or {}).get("auto_transmission")
+    if isinstance(at_info, dict):
+        print(
+            f"[auto-transmission] gear={at_info.get('gear')} model={at_info.get('selected_model')} via {at_info.get('source')}",
+            file=sys.stderr,
+        )
+
+    return {
+        "resolved_cwd": resolved_cwd,
+        "lane_pool_plan": lane_pool_plan,
+        "worktree_pool_meta": worktree_pool_meta,
+        "proj_id": proj_id,
+        "out_dir": out_dir,
+        "brief_text": brief_text,
+        "handoff_from_cid": handoff_from_cid,
+        "handoff_synthesis_summary": handoff_synthesis_summary,
+        "tags": tags,
+        "is_sniper": is_sniper,
+        "sniper_files": sniper_files,
+        "raw_owned_globs": raw_owned_globs,
+        "owned_globs": owned_globs,
+        "norm_bus_lvl": norm_bus_lvl,
+        "pcp_level": pcp_level,
+        "pcp_role": pcp_role,
+        "pcp_engine_role": pcp_engine_role,
+        "retire_old_cid": retire_old_cid,
+        "raw_goal_arg": raw_goal_arg,
+        "is_coord_one": is_coord_one,
+        "parent_issue_val": parent_issue_val,
+        "epic_val": epic_val,
+        "raw_issue": raw_issue,
+        "is_no_gh": is_no_gh,
+        "resolved_model": resolved_model,
+        "launch_dispatch_policy": launch_dispatch_policy,
+        "l0_goal_meta": l0_goal_meta,
+        "pcp_parent": str(args.parent_cid or ob._resolve_env_parent_cid()).strip(),
+    }

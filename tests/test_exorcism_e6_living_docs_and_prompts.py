@@ -57,7 +57,7 @@ def test_ghost_hands_cul_no_hype_and_bucket_a_preserved() -> None:
     assert "40,000x" not in text
     assert "CAPTCHA" in text
     assert "[UNTRUSTED_WEB_CONTENT]" in text
-    assert ".ops/cul_kill_switch" in text
+    assert ".ops/ghost_hands_kill_switch" in text
     assert "127.0.0.1" in text or "loopback" in text.lower()
     assert "Hard Privacy Rail" in text
 
@@ -81,7 +81,7 @@ def test_bucket_a_protected_sections_preserved() -> None:
     assert "BLOCKED_ROBOTS" in cul_skill
     assert "BLOCKED_BY_CAPTCHA" in cul_skill
     assert "[UNTRUSTED_WEB_CONTENT]" in cul_skill
-    assert ".ops/cul_kill_switch" in cul_skill
+    assert ".ops/ghost_hands_kill_switch" in cul_skill
     assert "SendInput" in cul_skill
 
     exorcise_skill = _read_text("skills/exorcise/SKILL.md")

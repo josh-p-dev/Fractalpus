@@ -1,4 +1,4 @@
-# Project Ghost Hands (4) — Universal Full-Computer & Parallel Swarm Actuation
+# Project Ghost Hands (v4) — Universal Full-Computer & Parallel Swarm Actuation
 
 ![Project Ghost Hands — Ghost in the Shell cybernetic swarm hands inspiration](../assets/ghost-in-the-shell-swarm-hands.jpg)
 

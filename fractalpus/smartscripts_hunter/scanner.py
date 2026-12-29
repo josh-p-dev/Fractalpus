@@ -129,6 +129,10 @@ DEFAULT_BUDGET_MS: int = 3000
 _SKIP_DIR_NAMES: frozenset[str] = frozenset(
     {
         ".worktrees",
+        "worktrees",
+        "captures",
+        "runs",
+        "founder_horcrux",
         ".git",
         "node_modules",
         "__pycache__",
@@ -151,6 +155,9 @@ _SUBSTRING_PREFILTER_TOKENS: tuple[str, ...] = (
     '"command"',
     '"cmd"',
     '"tool"',
+    '"tool_calls"',
+    '"commandline"',
+    "run_command",
     '"action"',
     "pytest",
     "ruff",
@@ -274,6 +281,48 @@ def _read_tail_lines(
     return [line.decode("utf-8", errors="replace") for line in raw_lines], truncated
 
 
+def _scandir_flat_files(
+    directory: Path,
+    *,
+    deadline: float | None,
+    seen: set[Path],
+    out: list[tuple[float, Path]],
+    max_entries: int = 200,
+) -> bool:
+    """Non-recursively collect candidate files in a single directory."""
+    if not directory.is_dir():
+        return False
+    count = 0
+    try:
+        with os.scandir(directory) as it:
+            for entry in it:
+                count += 1
+                if (count & 31) == 0 and deadline is not None and time.monotonic() >= deadline:
+                    return True
+                if count > max_entries:
+                    break
+                name = entry.name
+                if name in _SKIP_FILENAME_EXACT:
+                    continue
+                suffix = os.path.splitext(name)[1].lower()
+                if suffix not in _ALLOWED_EXTENSIONS:
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    resolved = Path(entry.path).resolve()
+                    if resolved in seen:
+                        continue
+                    mtime = entry.stat(follow_symlinks=False).st_mtime
+                except OSError:
+                    continue
+                seen.add(resolved)
+                out.append((mtime, resolved))
+    except OSError:
+        return False
+    return False
+
+
 def _scandir_files(
     root: Path,
     *,
@@ -287,6 +336,7 @@ def _scandir_files(
     Returns ``True`` if budget deadline was reached during discovery.
     """
     stack: list[tuple[Path, int]] = [(root, 0)]
+    scanned_entries = 0
     while stack:
         if deadline is not None and time.monotonic() >= deadline:
             return True
@@ -294,6 +344,9 @@ def _scandir_files(
         try:
             with os.scandir(current_dir) as it:
                 for entry in it:
+                    scanned_entries += 1
+                    if (scanned_entries & 63) == 0 and deadline is not None and time.monotonic() >= deadline:
+                        return True
                     name = entry.name
                     try:
                         is_dir = entry.is_dir(follow_symlinks=False)
@@ -331,7 +384,7 @@ def _collect_antigravity_transcripts(
     deadline: float | None,
     seen: set[Path],
     out: list[tuple[float, Path]],
-    max_entries_to_stat: int = 200,
+    max_entries_to_stat: int = 80,
 ) -> bool:
     brain_dir = Path.home() / ".gemini" / "antigravity" / "brain"
     if not brain_dir.is_dir():
@@ -383,16 +436,23 @@ def _discover_candidate_files(
     external: list[tuple[float, Path]] = []
     budget_hit = False
 
+    # Hard discovery budget: reserve at most 30% of remaining wall-clock budget
+    # for discovery, leaving >= 70% for tail-buffered file reading & motif mining.
+    discovery_deadline: float | None = deadline
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return [], True
+        discovery_deadline = time.monotonic() + (remaining * 0.30)
+
     def _add_root(
         candidate: Path,
         target_list: list[tuple[float, Path]],
-        max_depth: int = 5,
+        max_depth: int = 3,
         local_deadline: float | None = None,
     ) -> None:
-        nonlocal budget_hit
-        effective_dl = local_deadline if local_deadline is not None else deadline
+        effective_dl = local_deadline if local_deadline is not None else discovery_deadline
         if effective_dl is not None and time.monotonic() >= effective_dl:
-            budget_hit = True
             return
         if candidate.is_file():
             try:
@@ -403,55 +463,74 @@ def _discover_candidate_files(
             except OSError:
                 pass
         elif candidate.is_dir():
-            if _scandir_files(
+            _scandir_files(
                 candidate,
                 deadline=effective_dl,
                 seen=seen,
                 out=target_list,
                 max_depth=max_depth,
-            ):
-                budget_hit = True
+            )
 
     # Caller-provided explicit roots always allowed under an active scope.
     if extra_roots:
         for raw_root in extra_roots:
-            _add_root(Path(raw_root), repo_local, max_depth=4)
+            _add_root(Path(raw_root), repo_local, max_depth=3)
 
-    # ops_wal_only: repo-local .ops/
+    # ops_wal_only: flat non-recursive scan of .ops/ and targeted direct subdirs
+    # (NEVER recursively crawl .ops/worktrees, .ops/captures, .ops/runs, etc.)
     ops_dir = repo_root / ".ops"
     if ops_dir.is_dir():
-        _add_root(ops_dir, repo_local, max_depth=4)
+        _scandir_flat_files(ops_dir, deadline=discovery_deadline, seen=seen, out=repo_local)
+        for sub_name in ("rsi", "telemetry", "smartscripts"):
+            sub_dir = ops_dir / sub_name
+            if sub_dir.is_dir():
+                _scandir_flat_files(sub_dir, deadline=discovery_deadline, seen=seen, out=repo_local)
+        # Bounded 1-level scan of newest .ops/shifts/ dirs only if discovery budget remains.
+        shifts_dir = ops_dir / "shifts"
+        if shifts_dir.is_dir() and (discovery_deadline is None or time.monotonic() < discovery_deadline):
+            shift_dirs: list[tuple[float, Path]] = []
+            try:
+                with os.scandir(shifts_dir) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                shift_dirs.append((entry.stat(follow_symlinks=False).st_mtime, Path(entry.path)))
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+            shift_dirs.sort(key=lambda item: -item[0])
+            for _, sdir in shift_dirs[:15]:
+                if discovery_deadline is not None and time.monotonic() >= discovery_deadline:
+                    break
+                _scandir_flat_files(sdir, deadline=discovery_deadline, seen=seen, out=repo_local, max_entries=30)
 
     # repo_scoped_transcripts: add repo .claude/ and .codex/ FIRST before any home scans.
     if scope in {"repo_scoped_transcripts", "full_antigravity_local", "multi_harness_all"}:
         for rel in (".claude", ".codex"):
             sub = repo_root / rel
             if sub.is_dir():
-                _add_root(sub, repo_local, max_depth=4)
+                _add_root(sub, repo_local, max_depth=2)
 
-    # Reserve at least half of the remaining budget for reading/mining files.
-    ext_deadline: float | None = deadline
-    if deadline is not None:
-        remaining = deadline - time.monotonic()
-        if remaining > 0:
-            ext_deadline = time.monotonic() + min(remaining * 0.4, 1.0)
-        else:
-            budget_hit = True
-
-    if scope in {"repo_scoped_transcripts", "full_antigravity_local", "multi_harness_all"} and not budget_hit:
-        if ext_deadline is None or time.monotonic() < ext_deadline:
+    if scope in {"repo_scoped_transcripts", "full_antigravity_local", "multi_harness_all"}:
+        if discovery_deadline is None or time.monotonic() < discovery_deadline:
             _collect_antigravity_transcripts(
-                deadline=ext_deadline,
+                deadline=discovery_deadline,
                 seen=seen,
                 out=external,
             )
 
-    # multi_harness_all: add user-home ~/.claude/ and ~/.codex/
-    if scope == "multi_harness_all" and not budget_hit:
+    # multi_harness_all: add user-home ~/.claude/ and ~/.codex/ with bounded depth
+    if scope == "multi_harness_all":
         for home_rel in (".claude", ".codex"):
+            if discovery_deadline is not None and time.monotonic() >= discovery_deadline:
+                break
             home_sub = Path.home() / home_rel
             if home_sub.is_dir():
-                _add_root(home_sub, external, max_depth=4, local_deadline=ext_deadline)
+                _add_root(home_sub, external, max_depth=2, local_deadline=discovery_deadline)
+
+    if deadline is not None and time.monotonic() >= deadline:
+        budget_hit = True
 
     repo_local.sort(key=lambda item: (-item[0], str(item[1])))
     external.sort(key=lambda item: (-item[0], str(item[1])))
@@ -557,7 +636,10 @@ def scan_repo(
         effective_budget_ms = max(0, int(float(max_scan_seconds) * 1000.0))
     else:
         effective_budget_ms = DEFAULT_BUDGET_MS
-    deadline = started_at + (effective_budget_ms / 1000.0)
+    # Leave a small safety margin when budget >= 500ms so finalization/sorting
+    # finishes strictly under effective_budget_ms.
+    margin_s = 0.15 if effective_budget_ms >= 500 else 0.0
+    deadline = started_at + max(0.0, (effective_budget_ms / 1000.0) - margin_s)
 
     root = Path(repo_root).resolve()
     root_norm = str(root).replace("\\", "/").lower().rstrip("/")
@@ -699,6 +781,51 @@ def scan_repo(
                                 cmd_candidates.extend(matches)
                             elif key in {"command", "cmd"}:
                                 cmd_candidates.append(val.strip())
+                    # Extract real Antigravity PLANNER_RESPONSE.tool_calls entries
+                    tool_calls = obj.get("tool_calls")
+                    if not isinstance(tool_calls, list):
+                        planner_resp = obj.get("planner_response")
+                        if isinstance(planner_resp, dict):
+                            tool_calls = planner_resp.get("tool_calls")
+                    if isinstance(tool_calls, list):
+                        for tc in tool_calls:
+                            if not isinstance(tc, dict):
+                                continue
+                            fn_obj = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                            tc_name = str(
+                                tc.get("name")
+                                or tc.get("tool_name")
+                                or fn_obj.get("name")
+                                or ""
+                            ).strip()
+                            raw_args = (
+                                tc.get("arguments")
+                                or tc.get("args")
+                                or fn_obj.get("arguments")
+                            )
+                            args_dict: dict[str, Any] = {}
+                            if isinstance(raw_args, dict):
+                                args_dict = raw_args
+                            elif isinstance(raw_args, str) and raw_args.strip().startswith("{"):
+                                try:
+                                    parsed_args = json.loads(raw_args)
+                                    if isinstance(parsed_args, dict):
+                                        args_dict = parsed_args
+                                except json.JSONDecodeError:
+                                    pass
+                            cmd_val = (
+                                args_dict.get("CommandLine")
+                                or args_dict.get("command")
+                                or args_dict.get("cmd")
+                            )
+                            if isinstance(cmd_val, str) and cmd_val.strip():
+                                matches = _CMD_RE.findall(cmd_val)
+                                if matches:
+                                    cmd_candidates.extend(matches)
+                                else:
+                                    cmd_candidates.append(cmd_val.strip())
+                            elif tc_name:
+                                cmd_candidates.append(tc_name)
                 else:
                     cmd_candidates.extend(_CMD_RE.findall(stripped))
             else:

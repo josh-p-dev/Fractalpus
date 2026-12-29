@@ -457,3 +457,94 @@ print("CI_PARITY_OK")
         f"CI parity subprocess failed (rc={proc.returncode})\n"
         f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
+
+
+def test_scanner_extracts_antigravity_tool_calls_and_skips_heavy_ops_trees(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    ops = repo / ".ops"
+    ops.mkdir(parents=True)
+
+    # Heavy nested dirs under .ops/ that must NEVER be crawled
+    heavy = ops / "worktrees" / "wt1" / "deep"
+    heavy.mkdir(parents=True)
+    (heavy / "ignored.jsonl").write_text(
+        json.dumps({"command": "pytest -q ignored_worktree_test.py"}) + "\n",
+        encoding="utf-8",
+    )
+
+    # Real Antigravity PLANNER_RESPONSE.tool_calls transcript format
+    transcript = ops / "antigravity_sample.jsonl"
+    transcript.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [
+                            {
+                                "name": "run_command",
+                                "arguments": {"CommandLine": "pytest -q tests/test_core.py"},
+                            },
+                            {
+                                "name": "run_command",
+                                "arguments": {"CommandLine": "ruff check fractalpus/"},
+                            },
+                        ],
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [
+                            {
+                                "name": "run_command",
+                                "arguments": {"CommandLine": "pytest -q tests/test_api.py"},
+                            },
+                            {
+                                "name": "run_command",
+                                "arguments": {"CommandLine": "ruff check tests/"},
+                            },
+                        ],
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    report = scan_repo(repo, scope="ops_wal_only", budget_ms=3000, write_report=False)
+    assert report.elapsed_ms < 3000.0
+    assert report.files_scanned >= 1
+    assert report.events_extracted >= 2
+    keys = {c.pattern_key for c in report.clusters}
+    assert any(k.startswith("pytest") for k in keys)
+    assert any(k.startswith("ruff-check") for k in keys)
+    assert not any("ignored" in cmd for c in report.clusters for cmd in c.sample_commands)
+
+
+def test_graduation_supports_native_tuner_perturbation_cases(tmp_path: Path) -> None:
+    from fractalpus.jev_cells.tuner import default_perturbation_cases
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    jev_artifact = compile_cluster_to_dag(
+        {
+            "cluster_id": "jev-native-tuner",
+            "name": "Jev Native Tuner",
+            "steps": [
+                {"id": "judge", "kind": "jev_s1", "action": "score_change"},
+            ],
+        },
+        repo_root=repo,
+    )
+
+    passed = graduate_smartscript(
+        jev_artifact,
+        repo_root=repo,
+        jev_perturbation_cases=default_perturbation_cases(),
+        perturbation_evaluator=lambda _node, state: {"decision": "allow" if state.get("verdict") == "PASS" else "block"},
+    )
+    assert passed["ok"] is True
+    assert passed["status"] == "graduated"

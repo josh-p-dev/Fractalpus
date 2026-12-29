@@ -9,6 +9,7 @@ Dispatches Gen-3 autonomic SmartScript subcommands (``hunt``, ``consent``,
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 from pathlib import Path
 import sys
@@ -45,9 +46,7 @@ Pack runtime commands (forwarded to fractalpus.smartscripts.__main__):
 
 
 def _load_hunter() -> Any:
-    import fractalpus.smartscripts_hunter as hunter
-
-    return hunter
+    return importlib.import_module("fractalpus.smartscripts_hunter")
 
 
 def _emit(payload: Any, *, as_json: bool, summary: str = "") -> None:

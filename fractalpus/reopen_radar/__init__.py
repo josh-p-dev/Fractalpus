@@ -2,7 +2,8 @@
 
 Exports the exact MCP entrypoints expected by ``fractalpus.mcp_server.octopus_unified_tools``
 (``run_mcp_action``, ``run_report``, ``analyze``, ``status``) as well as programmatic
-helpers for ``list``, ``challenges``, ``evaluate``, ``register``, and ``reopen``.
+helpers for ``list``, ``challenges``, ``evaluate``, ``register``, ``reopen``,
+telemetry predicate grounding, and the Graveyard Wisdom Pipeline.
 """
 
 from __future__ import annotations
@@ -10,6 +11,21 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from fractalpus.reopen_radar.graveyard_wisdom_pipeline import (
+    DEFAULT_GRAVEYARD_REL,
+    DEFAULT_WISDOM_RECEIPTS_REL,
+    FAST_IGNORED_DIRS,
+    DecisionContractV1,
+    DecisionEffectV1,
+    GraveyardWisdomPipeline,
+    GraveyardWisdomSyncReport,
+    fast_iter_repo_files,
+    sign_trigger_receipt,
+    sync_graveyard_wisdom,
+    verify_decision_contract,
+    verify_decision_effect,
+    verify_reopen_wisdom_invariants,
+)
 from fractalpus.reopen_radar.models import (
     DEFAULT_STORE_REL,
     VALID_MATCH_MODES,
@@ -23,7 +39,19 @@ from fractalpus.reopen_radar.models import (
     utc_now_iso,
 )
 from fractalpus.reopen_radar.registry import ReopenRadarRegistry
-from fractalpus.reopen_radar.telemetry import collect_telemetry_snapshot
+from fractalpus.reopen_radar.telemetry import (
+    DEFAULT_TELEMETRY_REGISTRY,
+    TelemetryMetricSpec,
+    TelemetryRegistry,
+    UngroundedPredicateError,
+    assert_predicates_grounded,
+    bind_s2_predicates,
+    collect_telemetry_snapshot,
+    list_registered_telemetry_keys,
+    register_telemetry_metric,
+    suggest_telemetry_keys,
+    validate_predicate_grounding,
+)
 from fractalpus.reopen_radar.trigger_evaluator import (
     ReopenUnlockReceipt,
     TriggerEvaluator,
@@ -292,32 +320,55 @@ def analyze(repo_root: Path, **params: Any) -> dict[str, Any]:
 
 
 __all__ = [
+    "DEFAULT_GRAVEYARD_REL",
     "DEFAULT_STORE_REL",
+    "DEFAULT_TELEMETRY_REGISTRY",
+    "DEFAULT_WISDOM_RECEIPTS_REL",
+    "FAST_IGNORED_DIRS",
     "VALID_MATCH_MODES",
     "VALID_OPERATORS",
     "VALID_STATUSES",
+    "DecisionContractV1",
+    "DecisionEffectV1",
     "EvaluationReport",
+    "GraveyardWisdomPipeline",
+    "GraveyardWisdomSyncReport",
     "RadarHypothesis",
     "ReopenRadarRegistry",
     "ReopenTriggerRegistry",
     "ReopenUnlockReceipt",
+    "TelemetryMetricSpec",
+    "TelemetryRegistry",
     "TriggerCondition",
     "TriggerEvaluator",
     "TriggerReceipt",
+    "UngroundedPredicateError",
     "WavePlanningAlert",
     "WaveTelemetryEvaluation",
     "analyze",
+    "assert_predicates_grounded",
+    "bind_s2_predicates",
     "challenges",
     "collect_telemetry_snapshot",
     "collect_wave_telemetry",
     "evaluate",
     "evaluate_wave_telemetry",
+    "fast_iter_repo_files",
     "list_hypotheses",
+    "list_registered_telemetry_keys",
     "normalize_wave_telemetry",
     "register",
+    "register_telemetry_metric",
     "reopen",
     "run_mcp_action",
     "run_report",
+    "sign_trigger_receipt",
     "status",
+    "suggest_telemetry_keys",
+    "sync_graveyard_wisdom",
     "utc_now_iso",
+    "validate_predicate_grounding",
+    "verify_decision_contract",
+    "verify_decision_effect",
+    "verify_reopen_wisdom_invariants",
 ]

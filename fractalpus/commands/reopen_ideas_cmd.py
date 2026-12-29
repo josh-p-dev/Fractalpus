@@ -3,12 +3,53 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 import json
 from pathlib import Path
+import re
 import sys
+import threading
+import time
 from typing import Any
 
 from fractalpus.commands import CommandSpec
+
+_TODO_BLOCKED_PREFILTER_RE = re.compile(r"todo\(\s*blocked", re.IGNORECASE)
+
+FAST_IGNORED_DIRS: frozenset[str] = frozenset(
+    {
+        ".worktrees",
+        ".ops",
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+        ".venv",
+        "venv",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+        "__pycache__",
+        ".git",
+        ".hg",
+        ".svn",
+        ".blood",
+        ".next",
+        ".turbo",
+        ".tox",
+        ".nox",
+        "htmlcov",
+        ".cache",
+        "tests",
+        "test",
+        "__tests__",
+        "fixtures",
+        "testdata",
+    }
+)
+
+_SCAN_LOCK = threading.RLock()
 
 _UNIFIED_HELP = """\
 usage: fractalpus reopen-ideas <subcommand> [options]
@@ -23,6 +64,70 @@ Run `fractalpus reopen-ideas <subcommand> --help` for subcommand options.
 """
 
 _COMMAND_HELP = "Mine deferred ADRs, blocked TODOs, and graveyard notes into Reopen Radar."
+
+
+@contextmanager
+def _scoped_fast_ignored_dirs(
+    extra_ignored: Iterable[str] = (),
+) -> Iterator[frozenset[str]]:
+    """Temporarily union ``intake_engine._IGNORED_DIRS`` with ``FAST_IGNORED_DIRS``
+    and enable zero-syscall relative path + TODO(blocked prefilter fast paths."""
+    from fractalpus.pilots.reopen_ideas import intake_engine
+
+    extras = frozenset(str(d).strip() for d in extra_ignored if str(d).strip())
+    with _SCAN_LOCK:
+        original_ignored = intake_engine._IGNORED_DIRS
+        original_rel_posix = intake_engine._rel_posix
+        original_extract_comments = intake_engine._extract_python_comment_lines
+        effective = frozenset(original_ignored) | FAST_IGNORED_DIRS | extras
+
+        def _fast_rel_posix(path: Path, repo_root: Path) -> str:
+            try:
+                return str(path.relative_to(repo_root)).replace("\\", "/")
+            except ValueError:
+                return original_rel_posix(path, repo_root)
+
+        def _fast_extract_python_comment_lines(text: str) -> list[tuple[int, str]]:
+            if not _TODO_BLOCKED_PREFILTER_RE.search(text):
+                return []
+            return original_extract_comments(text)
+
+        intake_engine._IGNORED_DIRS = effective
+        intake_engine._rel_posix = _fast_rel_posix
+        intake_engine._extract_python_comment_lines = _fast_extract_python_comment_lines
+        try:
+            yield effective
+        finally:
+            intake_engine._IGNORED_DIRS = original_ignored
+            intake_engine._rel_posix = original_rel_posix
+            intake_engine._extract_python_comment_lines = original_extract_comments
+
+
+def scan_reopen_ideas_fast(
+    repo_root: Path,
+    *,
+    store_path: str | Path | None = None,
+    use_s2: bool = False,
+    dry_run: bool = False,
+    extra_ignored_dirs: Iterable[str] = (),
+) -> dict[str, Any]:
+    """Run ``scan_and_ingest`` with ``.worktrees`` and build-cache pruning enforced."""
+    from fractalpus.pilots.reopen_ideas import scan_and_ingest
+
+    t0 = time.perf_counter()
+    with _scoped_fast_ignored_dirs(extra_ignored_dirs) as effective_ignored:
+        report = scan_and_ingest(
+            Path(repo_root),
+            store_path=store_path,
+            use_s2=use_s2,
+            dry_run=dry_run,
+        )
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    payload = report.to_dict()
+    payload["elapsed_ms"] = elapsed_ms
+    payload["ignored_dirs"] = sorted(effective_ignored)
+    payload["worktrees_pruned"] = ".worktrees" in effective_ignored
+    return payload
 
 
 class _ReopenIdeasParser(argparse.ArgumentParser):
@@ -53,8 +158,6 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _handle_scan(argv: list[str]) -> int:
-    from fractalpus.pilots.reopen_ideas import scan_and_ingest
-
     parser = _ReopenIdeasParser(prog="fractalpus reopen-ideas scan")
     _add_common_args(parser)
     parser.add_argument(
@@ -68,25 +171,25 @@ def _handle_scan(argv: list[str]) -> int:
         help="Scan and report without writing to the store.",
     )
     args = parser.parse_args(argv)
-    report = scan_and_ingest(
+    payload = scan_reopen_ideas_fast(
         Path(args.repo_root),
         store_path=args.store,
         use_s2=not args.no_s2,
         dry_run=args.dry_run,
     )
-    payload = report.to_dict()
     if args.json:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
     else:
         print(
-            f"reopen-ideas scan: mined={report.mined_count} "
-            f"ingested={report.ingested_count} "
-            f"skipped={report.skipped_existing_count} "
-            f"s2_enabled={report.s2_enabled} "
-            f"dry_run={report.dry_run}"
+            f"reopen-ideas scan: mined={payload.get('mined_count', 0)} "
+            f"ingested={payload.get('ingested_count', 0)} "
+            f"skipped={payload.get('skipped_existing_count', 0)} "
+            f"s2_enabled={payload.get('s2_enabled', False)} "
+            f"dry_run={payload.get('dry_run', False)} "
+            f"elapsed_ms={payload.get('elapsed_ms', 0.0)}"
         )
-        print(f"  store={report.store_path}")
-        print(f"  sources={report.source_counts}")
+        print(f"  store={payload.get('store_path')}")
+        print(f"  sources={payload.get('source_counts')}")
     return 0
 
 
@@ -169,4 +272,11 @@ COMMAND_SPEC = CommandSpec(
     group="intelligence",
 )
 
-__all__ = ["COMMAND_SPEC", "cmd_reopen_ideas", "register_parser"]
+__all__ = [
+    "COMMAND_SPEC",
+    "FAST_IGNORED_DIRS",
+    "_scoped_fast_ignored_dirs",
+    "cmd_reopen_ideas",
+    "register_parser",
+    "scan_reopen_ideas_fast",
+]

@@ -387,7 +387,12 @@ def _check_ssrf_url(
         )
         allowed = _parse_field(res, "allowed", None)
         blocked = _parse_field(res, "blocked", None)
-        reason = str(_parse_field(res, "reason", None) or _parse_field(res, "violation", None) or "")
+        reason = str(
+            _parse_field(res, "violation_code", None)
+            or _parse_field(res, "violation", None)
+            or _parse_field(res, "reason", None)
+            or ""
+        )
         if blocked is True or allowed is False:
             return False, reason or "blocked_by_ssrf_guard"
         if allowed is True:
@@ -659,6 +664,15 @@ def _get_tab_state_str(tab_controller: Any, tab_id: str) -> str:
     if hasattr(tab_controller, "get_tab_state") and callable(tab_controller.get_tab_state):
         try:
             return str(tab_controller.get_tab_state(tab_id) or "")
+        except Exception:
+            pass
+    if hasattr(tab_controller, "get_tab") and callable(tab_controller.get_tab):
+        try:
+            rec = tab_controller.get_tab(tab_id)
+            if rec is not None:
+                state = rec.get("state") if isinstance(rec, Mapping) else getattr(rec, "state", None)
+                if state is not None:
+                    return str(getattr(state, "value", state))
         except Exception:
             pass
     tabs = getattr(tab_controller, "tabs", None)

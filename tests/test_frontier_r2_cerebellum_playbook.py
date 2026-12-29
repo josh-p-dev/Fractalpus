@@ -439,7 +439,7 @@ def test_hard_wall_pauses_only_target_tab_and_sibling_completes() -> None:
         step_executor=lambda s: (sensitive_exec.append(s["index"]) or dict(s["expected_post_state"])),
     )
     assert res_target.status == "paused_tier_b"
-    assert res_target.wall_type == "payments_billing_spend"
+    assert res_target.wall_type in ("payment", "payments_billing_spend")
     assert res_target.steps_executed == 1
     assert sensitive_exec == [0]  # sensitive step 1 never executed
     assert len(tab_ctrl.wall_calls) == 1

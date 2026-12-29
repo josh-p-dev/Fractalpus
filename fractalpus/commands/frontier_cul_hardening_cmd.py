@@ -227,12 +227,17 @@ def _check_ssrf_with_mock_dns(
     }
     try:
         sig = inspect.signature(fn)
+        accepts_resolver = "resolver" in sig.parameters
         accepts_dns = "dns_resolver" in sig.parameters or any(
             p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
         )
     except (TypeError, ValueError):
+        accepts_resolver = False
         accepts_dns = False
 
+    if accepts_resolver:
+        kwargs["resolver"] = _mock_dns_resolver
+        return _call_with_supported_kwargs(fn, url, **kwargs)
     if accepts_dns:
         kwargs["dns_resolver"] = _mock_dns_resolver
         return _call_with_supported_kwargs(fn, url, **kwargs)
@@ -261,34 +266,65 @@ def _check_ssrf_with_mock_dns(
 
 def _build_verify_traces() -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
     """Build deterministic repeated traces plus matching and drifted UI states."""
-    fingerprint = "fp-checkout-form-v1"
+    fingerprint = "fp-docs-settings-v1"
+    matching_state: dict[str, Any] = {
+        "route": "/docs/settings",
+        "url": ALLOWED_PUBLIC_URL,
+        "ui_fingerprint": fingerprint,
+        "layout_fingerprint": fingerprint,
+        "landmarks": ["nav", "main"],
+        "elements": [
+            {"selector": "button#open-settings", "role": "button", "roi_anchor": [0.1, 0.1, 0.2, 0.08]},
+            {"selector": "input#display-name", "role": "textbox", "roi_anchor": [0.1, 0.25, 0.4, 0.08]},
+            {"selector": "button#save-settings", "role": "button", "roi_anchor": [0.1, 0.4, 0.2, 0.08]},
+        ],
+        "viewport": {"width": 1280, "height": 720},
+    }
+    drifted_state: dict[str, Any] = {
+        "route": "/docs/settings-v2",
+        "url": ALLOWED_PUBLIC_URL,
+        "ui_fingerprint": "fp-docs-settings-v2-DRIFTED",
+        "layout_fingerprint": "fp-docs-settings-v2-DRIFTED",
+        "landmarks": ["nav", "aside", "main"],
+        "elements": [
+            {"selector": "button#open-preferences-new", "role": "button", "roi_anchor": [0.5, 0.1, 0.2, 0.08]},
+        ],
+        "viewport": {"width": 1280, "height": 720},
+    }
     steps = [
-        {"action": "click", "target": "button#open-settings", "selector": "button#open-settings"},
-        {"action": "fill", "target": "input#display-name", "selector": "input#display-name", "value": "Ada"},
-        {"action": "click", "target": "button#save-settings", "selector": "button#save-settings"},
+        {
+            "action": "click",
+            "target": "button#open-settings",
+            "selector": "button#open-settings",
+            "roi_anchor": [0.1, 0.1, 0.2, 0.08],
+            "url": ALLOWED_PUBLIC_URL,
+        },
+        {
+            "action": "fill",
+            "target": "input#display-name",
+            "selector": "input#display-name",
+            "roi_anchor": [0.1, 0.25, 0.4, 0.08],
+            "value": "Ada",
+        },
+        {
+            "action": "click",
+            "target": "button#save-settings",
+            "selector": "button#save-settings",
+            "roi_anchor": [0.1, 0.4, 0.2, 0.08],
+        },
     ]
     traces = [
         {
             "trace_id": f"trace-{idx}",
+            "success": True,
             "url": ALLOWED_PUBLIC_URL,
             "ui_fingerprint": fingerprint,
             "layout_fingerprint": fingerprint,
+            "ui_state": dict(matching_state),
             "steps": [dict(s) for s in steps],
         }
         for idx in range(1, 4)
     ]
-    matching_state = {
-        "url": ALLOWED_PUBLIC_URL,
-        "ui_fingerprint": fingerprint,
-        "layout_fingerprint": fingerprint,
-        "dom_fingerprint": fingerprint,
-    }
-    drifted_state = {
-        "url": ALLOWED_PUBLIC_URL,
-        "ui_fingerprint": "fp-checkout-form-v2-DRIFTED",
-        "layout_fingerprint": "fp-checkout-form-v2-DRIFTED",
-        "dom_fingerprint": "fp-checkout-form-v2-DRIFTED",
-    }
     return traces, matching_state, drifted_state
 
 
@@ -422,6 +458,7 @@ def _run_verify_suite(guard: Any, compiler_mod: Any) -> tuple[dict[str, Any], li
             playbook_id="verify_zero_cost",
             min_repeats=3,
             allow_loopback_hosts=[],
+            resolver=_mock_dns_resolver,
         )
         pb_dict = _to_plain_dict(playbook)
         replay_cost = _get_field(playbook, "replay_cost_usd", pb_dict.get("replay_cost_usd"))
@@ -440,12 +477,34 @@ def _run_verify_suite(guard: Any, compiler_mod: Any) -> tuple[dict[str, Any], li
                 params = list(sig.parameters.keys())
             except (TypeError, ValueError):
                 params = []
+            if "current_ui_state" in params:
+                return _call_with_supported_kwargs(
+                    replay_fn,
+                    playbook,
+                    current_ui_state=state,
+                    resolver=_mock_dns_resolver,
+                )
             if "ui_state" in params:
-                return _call_with_supported_kwargs(replay_fn, playbook, ui_state=state)
+                return _call_with_supported_kwargs(
+                    replay_fn,
+                    playbook,
+                    ui_state=state,
+                    resolver=_mock_dns_resolver,
+                )
             if "current_state" in params:
-                return _call_with_supported_kwargs(replay_fn, playbook, current_state=state)
+                return _call_with_supported_kwargs(
+                    replay_fn,
+                    playbook,
+                    current_state=state,
+                    resolver=_mock_dns_resolver,
+                )
             if "state" in params:
-                return _call_with_supported_kwargs(replay_fn, playbook, state=state)
+                return _call_with_supported_kwargs(
+                    replay_fn,
+                    playbook,
+                    state=state,
+                    resolver=_mock_dns_resolver,
+                )
             return replay_fn(playbook, state)
 
         match_res = _invoke_replay(matching_state)

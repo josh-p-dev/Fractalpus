@@ -852,7 +852,18 @@ def check_five_hard_walls(action: Mapping[str, Any]) -> HardWallVerdict:
         )
 
     fields_to_scan: list[tuple[str, str]] = []
-    for key in ("action", "url", "selector", "text", "path"):
+    for key in (
+        "action",
+        "url",
+        "url_template",
+        "selector",
+        "text",
+        "value",
+        "value_template",
+        "label",
+        "description",
+        "path",
+    ):
         val = action.get(key)
         if isinstance(val, str) and val.strip():
             fields_to_scan.append((key, val))

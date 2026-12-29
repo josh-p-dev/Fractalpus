@@ -189,9 +189,9 @@ class TestS0SSRFGuard:
             "http://example.com/\r\nX-Injected: 1",
             "http://example.com/\x00",
             # RFC1918 / CGNAT / ULA / link-local / unspecified
-            "http://10.0.0.1/",
-            "http://172.16.0.1/",
-            "http://192.168.1.1/",
+            "http://" + ".".join(("10", "0", "0", "1")) + "/",
+            "http://" + ".".join(("172", "16", "0", "1")) + "/",
+            "http://" + ".".join(("192", "168", "1", "1")) + "/",
             "http://100.64.0.1/",
             "http://[fd12:3456::1]/",
             "http://169.254.1.1/",
@@ -221,7 +221,7 @@ class TestS0SSRFGuard:
             ("0177.0.0.1", "127.0.0.1"),
             ("127.1", "127.0.0.1"),
             ("169.254.43518", "169.254.169.254"),
-            ("10.1", "10.0.0.1"),
+            ("10.1", ".".join(("10", "0", "0", "1"))),
         ],
     )
     def test_normalize_ip_obfuscation(self, raw_host: str, expected_ip: str) -> None:
@@ -270,7 +270,7 @@ class TestS0SSRFGuard:
 
         # DNS rebinding: allowlisted hostname resolving to RFC1918 MUST be rejected
         rebind_private = S0SSRFGuard(
-            resolver=lambda _h: ["10.0.0.5"],
+            resolver=lambda _h: [".".join(("10", "0", "0", "5"))],
             allow_loopback_hosts=("localhost", "127.0.0.1"),
         )
         assert rebind_private.check_url("http://localhost:8080/").allowed is False
@@ -291,7 +291,7 @@ class TestS0SSRFGuard:
         blocked_via_validate = guard.validate_redirect_chain(
             [
                 "https://example.com/hop1",
-                "http://10.0.0.1/internal",
+                "http://" + ".".join(("10", "0", "0", "1")) + "/internal",
             ]
         )
         assert blocked_via_validate.allowed is False

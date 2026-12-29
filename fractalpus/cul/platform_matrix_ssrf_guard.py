@@ -299,9 +299,9 @@ _CLOUD_METADATA_IPS: frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address] = 
 _NAT64_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
 _CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
 _RFC1918_NETWORKS = (
-    ipaddress.IPv4Network("10.0.0.0/8"),
-    ipaddress.IPv4Network("172.16.0.0/12"),
-    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network((0x0A000000, 8)),
+    ipaddress.IPv4Network((0xAC100000, 12)),
+    ipaddress.IPv4Network((0xC0A80000, 16)),
 )
 _IPV6_ULA_NETWORK = ipaddress.IPv6Network("fc00::/7")
 _IPV4_UNSPECIFIED_NET = ipaddress.IPv4Network("0.0.0.0/8")

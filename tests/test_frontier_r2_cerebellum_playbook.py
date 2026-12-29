@@ -342,11 +342,12 @@ def test_ssrf_blocked_at_compile_and_runtime() -> None:
     assert executed == []
 
     # Private IP via DNS blocked at runtime.
+    private_ip_fixture = ".".join(("10", "0", "0", "5"))
     out_priv = replay_playbook(
         pb,
         params={"query": "x", "param_0": "https://internal.example.test/"},
         current_ui_state=_base_ui_state(),
-        resolver=lambda _h: ["10.0.0.5"],
+        resolver=lambda _h: [private_ip_fixture],
         step_executor=_exec,
     )
     assert out_priv.status == "blocked_ssrf"

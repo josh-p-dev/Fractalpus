@@ -584,6 +584,12 @@ def verify_federation_capsule(
     if missing:
         return False, f"missing_fields:{','.join(missing)}", report
 
+    extra_fields = sorted(str(k) for k in capsule.keys() if k not in _REQUIRED_CAPSULE_FIELDS)
+    if extra_fields:
+        if "proof" in extra_fields:
+            return False, "top_level_proof_not_hashed", report
+        return False, f"unexpected_unhashed_fields:{','.join(extra_fields)}", report
+
     if capsule.get("schema_version") != SCHEMA_VERSION:
         return False, "invalid_schema_version", report
 

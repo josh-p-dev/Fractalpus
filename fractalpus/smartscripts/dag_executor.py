@@ -464,6 +464,9 @@ class SmartScriptDagReceipt:
     tier3_escalations: int = 0
     error: str | None = None
     backend: str = _ACTIVE_BACKEND
+    frontier_verification: dict[str, Any] | None = None
+    merkle_ledger: dict[str, Any] | None = None
+    causal_blame: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -486,6 +489,9 @@ class SmartScriptDagReceipt:
             "tier3_escalations": int(self.tier3_escalations),
             "error": self.error,
             "backend": self.backend,
+            "frontier_verification": self.frontier_verification,
+            "merkle_ledger": self.merkle_ledger,
+            "causal_blame": self.causal_blame,
         }
 
     def to_jsonl_line(self) -> str:
@@ -868,6 +874,13 @@ class HybridDagExecutor:
         cerebellum_dir: str | Path | None = None,
         dry_run: bool = False,
         record_trajectories: bool = True,
+        enable_frontier_verification: bool = True,
+        enforce_ifc: bool = False,
+        frontier_cost_profile: str = "balanced",
+        frontier_policy: Mapping[str, Any] | None = None,
+        ops_dir: str | Path | None = None,
+        merkle_ledger_path: str | Path | None = None,
+        enable_causal_blame: bool = True,
     ) -> None:
         self.callables = dict(callables or {})
         self.subplaybook_executor = subplaybook_executor
@@ -915,6 +928,235 @@ class HybridDagExecutor:
         self.cerebellum_dir = Path(cerebellum_dir) if cerebellum_dir is not None else None
         self.dry_run = bool(dry_run)
         self.record_trajectories = bool(record_trajectories)
+        self.enable_frontier_verification = bool(enable_frontier_verification)
+        self.enforce_ifc = bool(enforce_ifc)
+        self.frontier_cost_profile = str(frontier_cost_profile)
+        self.frontier_policy = dict(frontier_policy) if frontier_policy is not None else None
+        self.ops_dir = Path(ops_dir) if ops_dir is not None else None
+        self.merkle_ledger_path = Path(merkle_ledger_path) if merkle_ledger_path is not None else None
+        self.enable_causal_blame = bool(enable_causal_blame)
+
+    def _plan_to_frontier_manifest(self, plan: DagPlan) -> dict[str, Any]:
+        steps: list[dict[str, Any]] = []
+        for node in plan.nodes:
+            step: dict[str, Any] = {
+                "id": node.id,
+                "kind": node.kind,
+                "ref": str(
+                    node.spec.get("ref")
+                    or node.spec.get("target_id")
+                    or node.spec.get("callable")
+                    or node.id
+                ),
+                "depends_on": list(node.depends_on),
+            }
+            for extra_key in (
+                "op",
+                "effects",
+                "effect_row",
+                "taint",
+                "taint_sources",
+                "taint_sinks",
+                "inputs",
+                "outputs",
+                "params",
+                "metadata",
+            ):
+                if extra_key in node.spec:
+                    step[extra_key] = node.spec[extra_key]
+            steps.append(step)
+        return {
+            "schema_version": str(getattr(plan, "schema_version", "smartscript.v2")),
+            "id": str(plan.plan_id),
+            "name": str(plan.plan_id),
+            "steps": steps,
+        }
+
+    def _run_frontier_pre_execution_gate(self, plan: DagPlan) -> dict[str, Any] | None:
+        if not self.enable_frontier_verification:
+            return None
+        try:
+            bridge = importlib.import_module("fractalpus.bridges.ssdepot_v030_optimizer")
+            optimize_fn = getattr(bridge, "optimize_and_verify_dag", None)
+            if not callable(optimize_fn):
+                return None
+            manifest = self._plan_to_frontier_manifest(plan)
+            result = optimize_fn(
+                manifest,
+                cost_profile=self.frontier_cost_profile,
+                policy=self.frontier_policy,
+            )
+            return dict(result) if isinstance(result, Mapping) else None
+        except Exception as exc:
+            logger.debug("Frontier pre-execution verification skipped (fail-open): %s", exc)
+            return {
+                "installed": False,
+                "available": False,
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+
+    def _resolve_merkle_ledger_db_path(self) -> Path | None:
+        if self.merkle_ledger_path is not None:
+            return self.merkle_ledger_path
+        if self.ops_dir is not None:
+            return self.ops_dir / "ledger" / "merkle_ledger.db"
+        return None
+
+    def _record_frontier_merkle_ledger(
+        self,
+        *,
+        plan: DagPlan,
+        node_receipts: list[NodeExecutionReceipt],
+        run_id: str,
+        status: str,
+    ) -> dict[str, Any] | None:
+        db_path = self._resolve_merkle_ledger_db_path()
+        if db_path is None or not node_receipts:
+            return None
+        store: Any = None
+        try:
+            ledger_mod = importlib.import_module("smartscript_depot.ledger")
+            store_cls = getattr(ledger_mod, "MerkleLedgerStore", None)
+            engine_cls = getattr(ledger_mod, "TimeTravelReplayEngine", None)
+            spec_cls = getattr(ledger_mod, "ReplayStepSpec", None)
+            if not (callable(store_cls) and callable(engine_cls) and callable(spec_cls)):
+                return {
+                    "recorded": False,
+                    "available": False,
+                    "db_path": str(db_path),
+                    "run_id": run_id,
+                }
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            node_deps = {n.id: tuple(n.depends_on) for n in plan.nodes}
+            specs = []
+            for rec in node_receipts:
+                payload = {
+                    "node_id": rec.node_id,
+                    "status": rec.status,
+                    "ok": rec.status not in {"error", "blocked"},
+                    "error": rec.error,
+                    "output": rec.output
+                    if isinstance(rec.output, (dict, list, str, int, float, bool, type(None)))
+                    else str(rec.output),
+                }
+                specs.append(
+                    spec_cls(
+                        step_id=rec.node_id,
+                        fn=lambda _x, _p=payload: _p,
+                        op_id=rec.node_kind,
+                        depends_on=node_deps.get(rec.node_id, ()),
+                        cost_usd=float(rec.estimated_cost_usd),
+                    )
+                )
+            store = store_cls(db_path)
+            engine = engine_cls(store)
+            recorded = engine.record_run(
+                specs,
+                {"plan_id": plan.plan_id, "status": status},
+                script_id=str(plan.plan_id),
+                run_id=run_id,
+                metadata={"plan_id": plan.plan_id, "status": status},
+            )
+            merkle_root = getattr(recorded, "merkle_root", None) or getattr(recorded, "root_hash", None)
+            return {
+                "recorded": True,
+                "available": True,
+                "db_path": str(db_path),
+                "run_id": str(getattr(recorded, "run_id", run_id)),
+                "merkle_root": str(merkle_root) if merkle_root else None,
+                "leaf_count": len(specs),
+            }
+        except Exception as exc:
+            logger.debug("Frontier Merkle ledger recording skipped (fail-open): %s", exc)
+            return {
+                "recorded": False,
+                "available": False,
+                "db_path": str(db_path),
+                "run_id": run_id,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        finally:
+            if store is not None:
+                close_fn = getattr(store, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+
+    def _compute_frontier_causal_blame(
+        self,
+        *,
+        plan: DagPlan,
+        node_receipts: list[NodeExecutionReceipt],
+        run_id: str,
+    ) -> dict[str, Any] | None:
+        if not self.enable_causal_blame or not any(r.status == "error" for r in node_receipts):
+            return None
+        try:
+            bridge = importlib.import_module("fractalpus.bridges.ssdepot_v030_optimizer")
+            blame_fn = getattr(bridge, "run_counterfactual_blame", None)
+            if not callable(blame_fn):
+                return None
+            node_deps = {n.id: list(n.depends_on) for n in plan.nodes}
+            obs = {
+                "dag_id": str(plan.plan_id),
+                "run_id": run_id,
+                "steps": [
+                    {
+                        "id": rec.node_id,
+                        "depends_on": node_deps.get(rec.node_id, []),
+                        "ok": rec.status not in {"error", "blocked"},
+                        "value": rec.output
+                        if isinstance(rec.output, (dict, list, str, int, float, bool, type(None)))
+                        else str(rec.output),
+                        "error": rec.error,
+                        "cost_usd": float(rec.estimated_cost_usd),
+                        "latency_ms": float(rec.latency_ms),
+                        "kind": rec.node_kind,
+                    }
+                    for rec in node_receipts
+                ],
+            }
+            result = blame_fn(observation_source=obs, run_id=run_id)
+            if not isinstance(result, Mapping):
+                return None
+            causal_receipt = result.get("causal_receipt")
+            blame_scores: dict[str, float] = {}
+            minimal_failing_steps: list[str] = []
+            if isinstance(causal_receipt, Mapping):
+                ranked = causal_receipt.get("ranked_attributions") or []
+                if isinstance(ranked, Sequence):
+                    for item in ranked:
+                        if isinstance(item, Mapping):
+                            sid = item.get("node_id") or item.get("step_id") or item.get("id")
+                            score = item.get("shapley_value", item.get("blame_score", item.get("score")))
+                            if sid is not None and score is not None:
+                                blame_scores[str(sid)] = float(score)
+                raw_min = causal_receipt.get("minimal_failing_subset") or []
+                if isinstance(raw_min, Sequence) and not isinstance(raw_min, (str, bytes)):
+                    minimal_failing_steps = [str(s) for s in raw_min]
+            return {
+                "installed": bool(result.get("installed", False)),
+                "available": bool(result.get("available", False)),
+                "ok": bool(result.get("ok", False)),
+                "blame_scores": blame_scores,
+                "minimal_failing_steps": minimal_failing_steps,
+                "causal_receipt": causal_receipt,
+                "error": result.get("error"),
+            }
+        except Exception as exc:
+            logger.debug("Frontier causal blame skipped (fail-open): %s", exc)
+            return {
+                "installed": False,
+                "available": False,
+                "ok": False,
+                "blame_scores": {},
+                "minimal_failing_steps": [],
+                "causal_receipt": None,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
 
     def _run_preflight_breakers(self) -> list[BreakerResult]:
         results = [
@@ -1001,6 +1243,9 @@ class HybridDagExecutor:
         breaker_results: list[dict[str, Any]],
         g8_verdict: dict[str, Any] | None = None,
         error: str | None = None,
+        frontier_verification: dict[str, Any] | None = None,
+        merkle_ledger: dict[str, Any] | None = None,
+        causal_blame: dict[str, Any] | None = None,
     ) -> SmartScriptDagReceipt:
         total_latency_ms = (time.perf_counter() - t0) * 1000.0
         total_tokens = sum(r.tokens_used for r in node_receipts)
@@ -1031,6 +1276,9 @@ class HybridDagExecutor:
             tier3_escalations=tier3_escalations,
             error=error,
             backend=_ACTIVE_BACKEND,
+            frontier_verification=frontier_verification,
+            merkle_ledger=merkle_ledger,
+            causal_blame=causal_blame,
         )
         if self.receipt_path is not None:
             receipt.write_jsonl(self.receipt_path)
@@ -1096,6 +1344,32 @@ class HybridDagExecutor:
                     breaker_results=all_breaker_dicts, error=br.reason,
                 )
 
+        frontier_verification = self._run_frontier_pre_execution_gate(dag_plan)
+        if (
+            self.enforce_ifc
+            and isinstance(frontier_verification, Mapping)
+            and frontier_verification.get("available") is True
+            and frontier_verification.get("ok") is False
+        ):
+            ifc_err = str(
+                frontier_verification.get("error")
+                or "Static CaMeL IFC policy rejected DAG execution"
+            )
+            if self.raise_on_block:
+                raise DagExecutionError(f"Static CaMeL IFC blocked plan {dag_plan.plan_id!r}: {ifc_err}")
+            return self._finalize_receipt(
+                plan=dag_plan,
+                status="blocked",
+                started_at_utc=started_at_utc,
+                t0=t0,
+                adaptive_concurrency=adaptive_concurrency,
+                wave_count=0,
+                node_receipts=[],
+                breaker_results=all_breaker_dicts,
+                error=ifc_err,
+                frontier_verification=dict(frontier_verification),
+            )
+
         waves = compute_execution_waves(dag_plan)
         node_receipts: list[NodeExecutionReceipt] = []
         outputs: dict[str, Any] = {}
@@ -1140,10 +1414,30 @@ class HybridDagExecutor:
         statuses = {r.status for r in node_receipts}
         overall = "error" if "error" in statuses else ("blocked" if "blocked" in statuses else ("escalated" if "escalated" in statuses else "ok"))
 
+        run_id = f"{dag_plan.plan_id}-{uuid.uuid4().hex[:12]}"
+        merkle_ledger = self._record_frontier_merkle_ledger(
+            plan=dag_plan,
+            node_receipts=node_receipts,
+            run_id=run_id,
+            status=overall,
+        )
+        causal_blame = (
+            self._compute_frontier_causal_blame(
+                plan=dag_plan,
+                node_receipts=node_receipts,
+                run_id=run_id,
+            )
+            if overall == "error"
+            else None
+        )
+
         return self._finalize_receipt(
             plan=dag_plan, status=overall, started_at_utc=started_at_utc, t0=t0,
             adaptive_concurrency=adaptive_concurrency, wave_count=len(waves),
             node_receipts=node_receipts, breaker_results=all_breaker_dicts, g8_verdict=g8_summary,
+            frontier_verification=frontier_verification,
+            merkle_ledger=merkle_ledger,
+            causal_blame=causal_blame,
         )
 
     def _execute_node(

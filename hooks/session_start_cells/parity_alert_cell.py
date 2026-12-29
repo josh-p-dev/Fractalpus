@@ -4,7 +4,6 @@ Pure Python 3.10+ stdlib only. Zero top-level ``fractalpus.*`` imports.
 """
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import importlib.metadata
 import importlib.util
@@ -14,10 +13,7 @@ import re
 import shutil
 import sys
 import tempfile
-import threading
 import time
-import types
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -174,7 +170,7 @@ def read_cached_update_banner(ws_root: Path, *, plugin_root: Path | None = None)
         if not lock_path.is_file():
             return ""
         data = json.loads(lock_path.read_text(encoding="utf-8-sig"))
-    except Exception:
+    except Exception:  # noqa: BLE001
         return ""
     if not isinstance(data, dict):
         return ""
@@ -194,7 +190,7 @@ def read_cached_update_banner(ws_root: Path, *, plugin_root: Path | None = None)
                 return ""
             p_data = json.loads(plugin_json.read_text(encoding="utf-8-sig"))
             installed_raw = p_data.get("version") if isinstance(p_data, dict) else None
-        except Exception:
+        except Exception:  # noqa: BLE001
             return ""
     else:
         return ""
@@ -368,7 +364,7 @@ def _compute_tree_manifest(root: Path) -> tuple[str, dict[str, str]]:
                 continue
     tree_hasher = hashlib.sha256()
     for rel in sorted(files):
-        tree_hasher.update(f"{rel}\0{files[rel]}\n".encode("utf-8"))
+        tree_hasher.update(f"{rel}\0{files[rel]}\n".encode())
     return tree_hasher.hexdigest(), files
 
 
@@ -494,13 +490,13 @@ def auto_sync_plugin_if_needed(
     else:
         resolved_wheel_version = ""
         try:
-            import fractalpus as _fp  # noqa: E402
+            import fractalpus as _fp
 
             fractalpus_mod = _fp
             candidate = getattr(_fp, "__version__", None)
             if isinstance(candidate, str) and candidate.strip():
                 resolved_wheel_version = candidate
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001, S110
             pass
         if not resolved_wheel_version:
             try:
@@ -531,7 +527,7 @@ def auto_sync_plugin_if_needed(
     else:
         try:
             if fractalpus_mod is None:
-                import fractalpus as _fp  # noqa: E402
+                import fractalpus as _fp
 
                 fractalpus_mod = _fp
             mod_file = getattr(fractalpus_mod, "__file__", None)
@@ -568,17 +564,16 @@ def auto_sync_plugin_if_needed(
     # BS-07: Compute source tree manifest; fast no-op when SemVer & installed manifest hash match.
     src_tree_sha, src_files = _compute_tree_manifest(resolved_wheel_root)
     installed_manifest = _read_installed_manifest(resolved_plugin)
-    if semver_cmp == 0:
-        if isinstance(installed_manifest, dict):
-            inst_ver_parsed = _parse_semver(installed_manifest.get("version"))
-            inst_tree_sha = installed_manifest.get("tree_sha256")
-            if (
-                inst_ver_parsed is not None
-                and _compare_semver(inst_ver_parsed, wheel_parsed) == 0
-                and isinstance(inst_tree_sha, str)
-                and inst_tree_sha == src_tree_sha
-            ):
-                return ""
+    if semver_cmp == 0 and isinstance(installed_manifest, dict):
+        inst_ver_parsed = _parse_semver(installed_manifest.get("version"))
+        inst_tree_sha = installed_manifest.get("tree_sha256")
+        if (
+            inst_ver_parsed is not None
+            and _compare_semver(inst_ver_parsed, wheel_parsed) == 0
+            and isinstance(inst_tree_sha, str)
+            and inst_tree_sha == src_tree_sha
+        ):
+            return ""
 
     # Yield cleanly if an active plugin_recovery upgrade lock is fresh (<= 180s).
     upgrade_lock = resolved_plugin.parent / ".fractalpus-state" / f"{resolved_plugin.name}.lock"
@@ -781,7 +776,7 @@ def auto_sync_plugin_if_needed(
         }
         try:
             _hook_envelope.atomic_write_json(resolved_plugin / _INSTALLED_FILES_MANIFEST, manifest_payload)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001, S110
             pass
 
         if semver_cmp > 0:

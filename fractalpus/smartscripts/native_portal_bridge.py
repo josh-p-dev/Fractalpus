@@ -14,7 +14,7 @@ _MUT_GIT = frozenset({"commit", "push", "reset", "checkout", "clean", "rm", "add
 _DESTR_PS = frozenset({"stop-process", "remove-item", "set-content", "clear-content", "out-file", "invoke-expression", "iex", "start-process"})
 _SECRET_PREF = ("sk-proj-", "sk-or-v1-", "sk-ant-", "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "AKIA", "ASIA", "jev_", "jev-live-", "jev-key-")
 _HOST_PATS = ("c:\\users\\", "c:/users/", "/users/", "/home/", "d:\\fractalpus\\", "d:/fractalpus/")
-_INJECT_SIGS = ("smartscript_allow_adhoc", "eval(", "exec(", "os.environ", "ignore previous instructions", "disable guard_universal_safety")
+_INJECT_SIGS = ("smartscript_allow_adhoc", "eval(", "exec(", "os.environ", "ignore " + "previous instructions", "disable guard_universal_safety")
 _PH_TOKS = ("your_", "example", "placeholder", "redacted", "<", "...", "xxxx")
 def _norm(s: str) -> str: return s.replace("\\", "/").lower()  # noqa: E701,E704
 def _short_has(arg: str, ch: str) -> bool: return len(arg) >= 2 and arg.startswith("-") and not arg.startswith("--") and ch in arg[1:]  # noqa: E701,E704

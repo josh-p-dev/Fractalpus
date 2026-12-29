@@ -18,11 +18,12 @@ from .lifecycle import (
     cmd_bootstrap,
     cmd_close,
     cmd_comment,
-    cmd_create as _BASE_CMD_CREATE,
     cmd_transition,
 )
+from .lifecycle import cmd_create as _BASE_CMD_CREATE
 from .project_roadmap import cmd_milestone, cmd_project_sync, cmd_roadmap_export
 from .relations_and_leases import VALID_RELATION_KINDS, cmd_relate
+from .roadmap_track_layer import DEFAULT_CLOSED_LIMIT, cmd_replenish
 from .subissues import cmd_link
 from .wave_plan import cmd_apply_plan
 
@@ -616,6 +617,52 @@ def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         help="Emit schema-valid MegaEpicPlanV1 JSON on stdout",
     )
     p_pe.set_defaults(func=cmd_plan_epic)
+
+    p_rp = sub.add_parser(
+        "replenish",
+        help="Autonomous roadmap track-layer: compute runway, harvest signals, deduplicate, Bucket-A scrub, and plan/mint Epics & Sub-Issues",
+    )
+    p_rp.add_argument("-R", "--repo", default="", help="Override GitHub repo (owner/name)")
+    p_rp.add_argument(
+        "--low-water-mark",
+        type=int,
+        default=None,
+        help="Target ready-ticket runway floor (default: config board.low_water_mark or 15; zero hard ceiling)",
+    )
+    p_rp.add_argument(
+        "--epic",
+        type=int,
+        default=0,
+        help="Optional existing parent Epic issue number to link minted Sub-Issues under",
+    )
+    p_rp.add_argument(
+        "--closed-limit",
+        type=int,
+        default=DEFAULT_CLOSED_LIMIT,
+        help="Number of recently closed issues to include in strict deduplication",
+    )
+    p_rp.add_argument(
+        "--signal",
+        action="append",
+        default=[],
+        help="Optional signal source filter (repeatable: organ_wiring, reopen_radar, graveyard, architect, mission)",
+    )
+    p_rp.add_argument("--repo-root", default="", help="Optional repo root directory override")
+    p_rp.add_argument("--ops-dir", default="", help="Optional .ops directory override")
+    p_rp.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Emit runway metrics and Bucket-A-verified proposals with zero GitHub mutations",
+    )
+    p_rp.add_argument(
+        "--apply",
+        action="store_true",
+        default=False,
+        help="Mint planned Epic/Sub-Issues and natively link Sub-Issues (ignored when --dry-run is set)",
+    )
+    p_rp.add_argument("--json", action="store_true", default=False, help="Emit structured JSON output")
+    p_rp.set_defaults(func=cmd_replenish)
     return ap
 
 

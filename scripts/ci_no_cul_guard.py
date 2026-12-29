@@ -26,6 +26,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 CUL_PATTERN = re.compile(r"\bcul\b", re.IGNORECASE)
+IMMUTABLE_ARCHIVE_PATH_RE = re.compile(r"archive/research/cul/", re.IGNORECASE)
 
 SKILLS_EXTS = {".md", ".json", ".yaml", ".yml", ".txt"}
 DOCS_EXTS = {".md", ".json", ".yaml", ".yml", ".txt", ".html", ".mjs", ".js", ".ts"}
@@ -63,7 +64,7 @@ def _record_match(
     text: str,
     source: str,
 ) -> None:
-    if not CUL_PATTERN.search(text):
+    if not CUL_PATTERN.search(IMMUTABLE_ARCHIVE_PATH_RE.sub("", text)):
         return
     snippet = " ".join(text.strip().splitlines())
     if len(snippet) > 120:

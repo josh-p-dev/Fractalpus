@@ -1,0 +1,143 @@
+namespace fractalpus_quality_gates
+
+priv fn hf_test_cat2(a: str, b: str) -> str {
+    let s: str = a.clone()
+    s.push(b)
+    s
+}
+
+priv fn hf_test_cat3(a: str, b: str, c: str) -> str {
+    let s: str = a.clone()
+    s.push(b)
+    s.push(c)
+    s
+}
+
+priv fn hf_test_has_code(findings: Vec<HygieneFinding>, code: str) -> bool {
+    for f in findings {
+        if f.code == code {
+            return true
+        }
+    }
+    false
+}
+
+test "hygiene_fast allows clean source file" {
+    let findings = scan_diff_content("src/main.py", "def hello():\n    return 42\n")
+    assert findings.is_empty()
+}
+
+test "hygiene_fast detects conflict markers" {
+    let m1 = hf_test_cat2("<<<<", "<<< HEAD")
+    let m2 = hf_test_cat2("====", "===")
+    let m3 = hf_test_cat2(">>>>", ">>> branch")
+    let body = hf_test_cat3(m1, "\n", m2)
+    let full = hf_test_cat3(body, "\n", m3)
+    let findings = scan_diff_content("src/conflict.py", full)
+    assert findings.len() == 3
+    assert hf_test_has_code(findings, "CONFLICT_MARKER")
+    assert findings[0].line == 1
+    assert findings[1].line == 2
+    assert findings[2].line == 3
+}
+
+test "hygiene_fast detects secret tokens dynamically" {
+    let tok_ghp = hf_test_cat2("ghp", "_ABCDEFGHIJKLMN1234567890")
+    let f1 = scan_diff_content("a.py", hf_test_cat2("TOKEN = ", tok_ghp))
+    assert hf_test_has_code(f1, "SECRET_TOKEN")
+
+    let tok_pat = hf_test_cat2("github_pat", "_1234567890abcdefghijkl")
+    let f2 = scan_diff_content("b.py", tok_pat)
+    assert hf_test_has_code(f2, "SECRET_TOKEN")
+
+    let tok_or = hf_test_cat3("sk-", "or-", "v1-1234567890abcdefghijkl")
+    let f3 = scan_diff_content("c.py", tok_or)
+    assert hf_test_has_code(f3, "SECRET_TOKEN")
+
+    let tok_aws = hf_test_cat2("AKIA", "0123456789ABCDEF")
+    let f4 = scan_diff_content("d.py", hf_test_cat2("KEY=", tok_aws))
+    assert hf_test_has_code(f4, "SECRET_TOKEN")
+
+    let pem = hf_test_cat3("-----", "BEGIN RSA ", "PRIVATE KEY-----")
+    let f5 = scan_diff_content("e.pem", pem)
+    assert hf_test_has_code(f5, "SECRET_TOKEN")
+}
+
+test "hygiene_fast detects local user paths and allows placeholders" {
+    let win_bad = hf_test_cat3("C:\\", "Users\\", "alice\\work\\app.py")
+    assert hf_test_has_code(scan_diff_content("x.py", win_bad), "LOCAL_USER_PATH")
+
+    let win_fwd_bad = hf_test_cat3("C:/", "Users/", "bob/work/app.py")
+    assert hf_test_has_code(scan_diff_content("x.py", win_fwd_bad), "LOCAL_USER_PATH")
+
+    let mac_bad = hf_test_cat3("/", "Users/", "carol/work/app.py")
+    assert hf_test_has_code(scan_diff_content("x.py", mac_bad), "LOCAL_USER_PATH")
+
+    let lin_bad = hf_test_cat3("/", "home/", "dave/work/app.py")
+    assert hf_test_has_code(scan_diff_content("x.py", lin_bad), "LOCAL_USER_PATH")
+
+    let safe1 = hf_test_cat3("C:/", "Users/", "<user>/work/app.py")
+    let safe2 = hf_test_cat3("/", "home/", "runner/work/app.py")
+    let safe3 = hf_test_cat3("/", "home/", "ubuntu/work/app.py")
+    let safe4 = hf_test_cat3("C:\\", "Users\\", "runneradmin\\work\\app.py")
+    let safe5 = hf_test_cat3("/", "Users/", "example/work/app.py")
+    assert scan_diff_content("ok.py", safe1).is_empty()
+    assert scan_diff_content("ok.py", safe2).is_empty()
+    assert scan_diff_content("ok.py", safe3).is_empty()
+    assert scan_diff_content("ok.py", safe4).is_empty()
+    assert scan_diff_content("ok.py", safe5).is_empty()
+}
+
+test "hygiene_fast detects forbidden staged paths" {
+    assert hf_test_has_code(scan_diff_content(".ops/captures/shot.png", "bin"), "FORBIDDEN_STAGED_PATH")
+    assert hf_test_has_code(scan_diff_content("shots/demo.cul-capture.png", "bin"), "FORBIDDEN_STAGED_PATH")
+    assert hf_test_has_code(scan_diff_content("shots/demo.cul-capture.mp4", "bin"), "FORBIDDEN_STAGED_PATH")
+    assert hf_test_has_code(scan_diff_content(".env", "A=1"), "FORBIDDEN_STAGED_PATH")
+    assert hf_test_has_code(scan_diff_content("sub/.env.local", "A=1"), "FORBIDDEN_STAGED_PATH")
+    assert scan_diff_content(".env.example", "A=example").is_empty()
+}
+
+test "hygiene_fast batch json roundtrip and fail-closed malformed json" {
+    let payload = "{\"files\":[{\"path\":\"src/a.py\",\"content\":\"x = 1\\n\"},{\"path\":\".env\",\"content\":\"K=V\"}]}"
+    let raw = scan_diff_batch_json(payload)
+    let decoded = std.json.decode<HygieneReport>(raw) catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        },
+    }
+    assert !decoded.ok
+    assert decoded.files_checked == 2
+    assert hf_test_has_code(decoded.findings, "FORBIDDEN_STAGED_PATH")
+
+    let bad_raw = scan_diff_batch_json("{not valid json")
+    let bad_decoded = std.json.decode<HygieneReport>(bad_raw) catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        },
+    }
+    assert !bad_decoded.ok
+    assert bad_decoded.files_checked == 0
+    assert hf_test_has_code(bad_decoded.findings, "MALFORMED_JSON")
+}
+
+test "hygiene_fast batch latency under 10ms" {
+    let payload = "{\"files\":[{\"path\":\"src/a.py\",\"content\":\"def a():\\n    return 1\\n\"},{\"path\":\"src/b.py\",\"content\":\"def b():\\n    return 2\\n\"},{\"path\":\"src/c.py\",\"content\":\"def c():\\n    return 3\\n\"}]}"
+    provide { std.sys.Clock.Fixed } {
+        let t0_ns: i64 = std.sys.Clock.wall().ns
+        let raw = scan_diff_batch_json(payload)
+        let t1_ns: i64 = std.sys.Clock.wall().ns
+        let elapsed_ns: i64 = if t1_ns >= t0_ns { t1_ns - t0_ns } else { 0 }
+        let elapsed_ms = elapsed_ns.to_f64() / 1000000.0
+        assert elapsed_ms < 10.0
+        let decoded = std.json.decode<HygieneReport>(raw) catch {
+            std.json.Bad { .. } => {
+                assert false
+                return
+            },
+        }
+        assert decoded.ok
+        assert decoded.files_checked == 3
+    }
+}

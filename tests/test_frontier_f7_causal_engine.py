@@ -249,14 +249,14 @@ def test_cycle_detection_self_loop_2_cycle_3_cycle() -> None:
 
 def test_do_graph_surgery_is_pure_and_severs_only_incoming() -> None:
     dag, _ = build_simpsons_paradox_dag()
-    orig_edges = set(dag.edges.keys())
+    orig_edges = frozenset(dag.edges)
     orig_x_parents = dag.nodes["X"].parents
     orig_x_cpt = dict(dag.nodes["X"].cpt)
 
     mutilated = dag.do({"X": 1})
 
     # Original DAG is completely untouched
-    assert set(dag.edges.keys()) == orig_edges
+    assert frozenset(dag.edges) == orig_edges
     assert dag.nodes["X"].parents == orig_x_parents
     assert dag.nodes["X"].cpt == orig_x_cpt
     assert dag.mutilated_edges == ()

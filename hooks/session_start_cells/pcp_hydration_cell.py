@@ -359,18 +359,79 @@ def _load_autonomic_bootstrap() -> Any:
         return None
 
 
+def _format_ghost_hands_probe_badge(
+    data: dict[str, Any],
+    *,
+    max_age_s: float = 30.0,
+) -> str:
+    """Format a compact Ghost Hands status badge from a cached probe dict (pure stdlib)."""
+    if data.get("schema_version") == "ghost_hands_probe.v1":
+        authority = data.get("authority") or {}
+        if isinstance(authority, dict) and authority.get("kill_switch_engaged") is True:
+            return "[GHOST HANDS PAUSED] Kill-switch engaged (.ops/ghost_hands_kill_switch)"
+        if data.get("ready") is False:
+            return ""
+        epoch: float | None = None
+        raw_epoch = data.get("probed_epoch")
+        if isinstance(raw_epoch, (int, float)) and not isinstance(raw_epoch, bool):
+            epoch = float(raw_epoch)
+        else:
+            raw_utc = data.get("probed_utc")
+            if isinstance(raw_utc, str) and raw_utc.strip():
+                text = raw_utc.strip()
+                if text.endswith("Z"):
+                    text = text[:-1] + "+00:00"
+                try:
+                    dt = datetime.fromisoformat(text)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    epoch = dt.timestamp()
+                except ValueError:
+                    return ""
+        if epoch is not None:
+            age = time.time() - epoch
+            if age < -5.0 or age > max_age_s:
+                return ""
+        desktop = data.get("desktop") if isinstance(data.get("desktop"), dict) else {}
+        browser = data.get("browser") if isinstance(data.get("browser"), dict) else {}
+        raw_tiers = desktop.get("tiers")
+        tiers = set(raw_tiers) if isinstance(raw_tiers, (list, tuple, set)) else set()
+        platform = str(desktop.get("platform") or "")
+        desktop_live = bool(
+            desktop.get("native_backend_available")
+            or desktop.get("cul_cli_available")
+            or desktop.get("culd_available")
+        )
+        caps: list[str] = []
+        if desktop_live:
+            if "isolated_hdesk" in tiers and platform == "win32":
+                caps.append("Desktop(HDESK+UIA)")
+            else:
+                caps.append("Desktop")
+            if "watchable_os_desktop" in tiers:
+                caps.append("Watchable PiP")
+        if browser.get("browser_available") or browser.get("cdp_live"):
+            caps.append("Browser(CDP)" if browser.get("cdp_live") else "Browser")
+        if not caps:
+            return ""
+        return f"[GHOST HANDS LIVE: {' + '.join(caps)}]"[:220]
+
+    if data.get("ready") is False:
+        return ""
+    return str(data.get("hint") or data.get("banner") or "").strip()[:220]
+
+
 def build_ghost_hands_readiness_hint(ws_root: Path | None, *, cache_only: bool = False) -> str:
     """Return compact Ghost Hands readiness hint (<15ms, cached, no socket probe) or empty string."""
     if ws_root is None:
         return ""
     if cache_only and "fractalpus.ghost_hands.autonomic_bootstrap" not in sys.modules:
         ops_dir = Path(ws_root) / ".ops"
-        for rel in ("ghost_hands_readiness.json", "cache/ghost_hands.json"):
-            data = _read_json_stdlib(ops_dir / rel)
-            if isinstance(data, dict):
-                hint = str(data.get("hint") or data.get("banner") or "").strip()
-                if hint:
-                    return hint[:220]
+        if (ops_dir / "ghost_hands_kill_switch").exists():
+            return "[GHOST HANDS PAUSED] Kill-switch engaged (.ops/ghost_hands_kill_switch)"
+        data = _read_json_stdlib(ops_dir / "ghost_hands_probe.json")
+        if isinstance(data, dict):
+            return _format_ghost_hands_probe_badge(data)
         return ""
     mod = _load_autonomic_bootstrap()
     if mod is None:

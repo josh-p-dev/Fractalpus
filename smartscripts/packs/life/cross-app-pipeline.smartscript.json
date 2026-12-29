@@ -1,0 +1,162 @@
+{
+  "id": "life/cross-app-pipeline",
+  "schema_version": "smartscript.v2",
+  "category": "life",
+  "entrypoint": "fractalpus.smartscripts.creative_packs.life:run_cross_app_pipeline",
+  "cost_tier": "s0_deterministic",
+  "description": "Three-stage composite pipeline that normalizes and profiles CSV, JSON, markdown, or upstream port data into a NormalizedDataset, then renders a visual HTML summary and an Obsidian-ready MarkdownBrief.",
+  "tags": [
+    "life",
+    "pipeline",
+    "composite",
+    "data",
+    "obsidian",
+    "summary"
+  ],
+  "consumes": [
+    "MarkdownBrief",
+    "DecisionList"
+  ],
+  "consumes_optional": [
+    "MarkdownBrief",
+    "DecisionList"
+  ],
+  "produces": [
+    "HtmlArtifact",
+    "MarkdownBrief"
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Path to the target repository root for resolving relative input and output paths."
+      },
+      "input_path": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional path to a CSV, JSON, or markdown input file."
+      },
+      "raw_data": {
+        "type": [
+          "string",
+          "array",
+          "object",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional inline data payload in string, array, or object form."
+      },
+      "input_format": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "enum": [
+          "csv",
+          "json",
+          "markdown",
+          null
+        ],
+        "default": null,
+        "description": "Optional explicit format override for raw_data or input_path."
+      },
+      "note_title": {
+        "type": "string",
+        "default": "Cross-App Summary",
+        "description": "Title used in the rendered Obsidian markdown note and HTML summary."
+      },
+      "output_dir": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional directory where generated HTML and markdown artifacts are written."
+      },
+      "upstream_ports": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional precomputed port payloads keyed by port name."
+      }
+    },
+    "required": []
+  },
+  "composes": [
+    {
+      "id": "life/cross-app-pipeline#normalize",
+      "stage": "normalize_and_profile",
+      "consumes": [
+        "MarkdownBrief",
+        "DecisionList"
+      ],
+      "consumes_optional": [
+        "MarkdownBrief",
+        "DecisionList"
+      ],
+      "produces": [
+        "NormalizedDataset"
+      ]
+    },
+    {
+      "id": "life/cross-app-pipeline#visual-summary",
+      "stage": "render_visual_summary",
+      "consumes": [
+        "NormalizedDataset"
+      ],
+      "produces": [
+        "HtmlArtifact"
+      ]
+    },
+    {
+      "id": "life/cross-app-pipeline#obsidian-note",
+      "stage": "render_obsidian_note",
+      "consumes": [
+        "NormalizedDataset"
+      ],
+      "produces": [
+        "MarkdownBrief"
+      ]
+    }
+  ],
+  "stages": [
+    {
+      "id": "normalize_and_profile",
+      "description": "Parse CSV, JSON, markdown, or optional upstream MarkdownBrief and DecisionList ports into a profiled NormalizedDataset.",
+      "consumes": [
+        "MarkdownBrief",
+        "DecisionList"
+      ],
+      "produces": [
+        "NormalizedDataset"
+      ]
+    },
+    {
+      "id": "render_visual_summary",
+      "description": "Render the NormalizedDataset as a self-contained visual summary HTML artifact.",
+      "consumes": [
+        "NormalizedDataset"
+      ],
+      "produces": [
+        "HtmlArtifact"
+      ]
+    },
+    {
+      "id": "render_obsidian_note",
+      "description": "Render the NormalizedDataset as an Obsidian-compatible MarkdownBrief note.",
+      "consumes": [
+        "NormalizedDataset"
+      ],
+      "produces": [
+        "MarkdownBrief"
+      ]
+    }
+  ]
+}

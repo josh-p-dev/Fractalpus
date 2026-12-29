@@ -27,12 +27,12 @@ import struct
 import sys
 import time
 import zlib
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any
 from urllib.parse import urlsplit
 
-from fractalpus.ghost_hands.errors import BudgetExhaustedError, KillSwitchError
 from fractalpus.budget.ledger import (
     HOSTED_JEV_ENDPOINT,
     HOSTED_JEV_MODEL_ID,
@@ -40,6 +40,7 @@ from fractalpus.budget.ledger import (
     TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
     estimate_hosted_jev_cost_usd,
 )
+from fractalpus.ghost_hands.errors import BudgetExhaustedError, KillSwitchError
 
 MAX_BODY_BYTES: int = 32 * 1024 * 1024
 DEFAULT_INPUT_USD_PER_MTOK: float = TYPESAFE_STD_2027_INPUT_USD_PER_1M
@@ -55,7 +56,7 @@ _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 
 try:
     from PIL import Image as _PILImage  # type: ignore[import-not-found]
-except Exception:  # pragma: no cover - optional fast-path
+except ImportError:  # pragma: no cover - optional fast-path
     _PILImage = None
 
 
@@ -87,6 +88,53 @@ class VisualMatch:
     severity: str | None = None
     label: str | None = None
 
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize preserving full ``bbox_px``, ``x1/y1/x2/y2``, and ``center_px``."""
+        return visual_match_to_dict(self)
+
+
+def visual_match_to_dict(match: VisualMatch) -> dict[str, Any]:
+    """Serialize a :class:`VisualMatch` with full ``bbox_px``, ``x1/y1/x2/y2``, and ``center_px``."""
+    x, y, w, h = (
+        int(match.bbox_px[0]),
+        int(match.bbox_px[1]),
+        int(match.bbox_px[2]),
+        int(match.bbox_px[3]),
+    )
+    x1, y1, x2, y2 = x, y, x + w, y + h
+    cx, cy = x + w // 2, y + h // 2
+    return {
+        "query": match.query,
+        "bbox_px": (x, y, w, h),
+        "x1": x1,
+        "y1": y1,
+        "x2": x2,
+        "y2": y2,
+        "center_px": (cx, cy),
+        "bbox_norm": tuple(float(v) for v in match.bbox_norm),
+        "confidence": float(match.confidence),
+        "noul": float(match.noul),
+        "tile_id": match.tile_id,
+        "severity": match.severity,
+        "label": match.label,
+    }
+
+
+@dataclass(frozen=True)
+class GroundedClickTarget:
+    """Full-precision grounded click target translated to physical screen coordinates."""
+
+    query: str
+    bbox_px: tuple[int, int, int, int]
+    bbox_xyxy: tuple[int, int, int, int]
+    window_rel_px: tuple[int, int]
+    screen_phys_px: tuple[int, int]
+    dpi_scale: float
+    confidence: float
+    source: str
+    cost_usd: float
+    execution_kind: str
+
 
 @dataclass(frozen=True)
 class VisualPyramidResult:
@@ -109,6 +157,28 @@ class VisualPyramidResult:
     input_tokens: int = 0
     output_tokens: int = 0
     cost_usd_est: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize result while preserving every match's full ``bbox_px`` and ``x1/y1/x2/y2``."""
+        return {
+            "matches": [visual_match_to_dict(m) for m in self.matches],
+            "abstained": self.abstained,
+            "abstain_reason": self.abstain_reason,
+            "tiles_total": self.tiles_total,
+            "tiles_pruned": self.tiles_pruned,
+            "prune_ratio": self.prune_ratio,
+            "requests_made": self.requests_made,
+            "latency_ms": self.latency_ms,
+            "estimated_cost_usd": self.estimated_cost_usd,
+            "answered_model": self.answered_model,
+            "cache_written": self.cache_written,
+            "vision_receipts": list(self.vision_receipts),
+            "image_digests": list(self.image_digests),
+            "call_id": self.call_id,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "cost_usd_est": self.cost_usd_est,
+        }
 
 
 @dataclass(frozen=True)
@@ -407,14 +477,14 @@ def _resample_gray_9x8_stdlib(width: int, height: int, rgb: bytes) -> list[list[
     for r in range(target_h):
         y0 = r * scale_y
         y1 = (r + 1) * scale_y
-        iy0 = int(math.floor(y0))
-        iy1 = min(height, int(math.ceil(y1)))
+        iy0 = math.floor(y0)
+        iy1 = min(height, math.ceil(y1))
         row_vals: list[float] = []
         for c in range(target_w):
             x0 = c * scale_x
             x1 = (c + 1) * scale_x
-            ix0 = int(math.floor(x0))
-            ix1 = min(width, int(math.ceil(x1)))
+            ix0 = math.floor(x0)
+            ix1 = min(width, math.ceil(x1))
             total = 0.0
             weight_sum = 0.0
             for sy in range(iy0, iy1):
@@ -560,11 +630,11 @@ def generate_overlapping_tiles(
 
     tiles: list[tuple[str, int, int, int, int]] = []
     for r in range(rows):
-        y0 = max(0, int(math.floor(r * base_h - pad_h)))
-        y1 = min(height, int(math.ceil((r + 1) * base_h + pad_h)))
+        y0 = max(0, math.floor(r * base_h - pad_h))
+        y1 = min(height, math.ceil((r + 1) * base_h + pad_h))
         for c in range(cols):
-            x0 = max(0, int(math.floor(c * base_w - pad_w)))
-            x1 = min(width, int(math.ceil((c + 1) * base_w + pad_w)))
+            x0 = max(0, math.floor(c * base_w - pad_w))
+            x1 = min(width, math.ceil((c + 1) * base_w + pad_w))
             tw = max(1, x1 - x0)
             th = max(1, y1 - y0)
             tile_id = f"r{r}c{c}"
@@ -620,10 +690,10 @@ def project_bbox_to_full_frame(
     max_x = min(fw, tx + tw) if padded_size is not None else fw
     max_y = min(fh, ty + th) if padded_size is not None else fh
 
-    x0 = max(min_x, min(max_x - 1, int(round(tx + lft * scale_w))))
-    y0 = max(min_y, min(max_y - 1, int(round(ty + t * scale_h))))
-    x1 = max(x0 + 1, min(max_x, int(round(tx + r * scale_w))))
-    y1 = max(y0 + 1, min(max_y, int(round(ty + b * scale_h))))
+    x0 = max(min_x, min(max_x - 1, round(tx + lft * scale_w)))
+    y0 = max(min_y, min(max_y - 1, round(ty + t * scale_h)))
+    x1 = max(x0 + 1, min(max_x, round(tx + r * scale_w)))
+    y1 = max(y0 + 1, min(max_y, round(ty + b * scale_h)))
 
     bbox_px = (x0, y0, x1 - x0, y1 - y0)
     bbox_norm = (
@@ -673,6 +743,267 @@ def nms_matches(
         if all(compute_iou(candidate.bbox_px, existing.bbox_px) < iou_threshold for existing in kept):
             kept.append(candidate)
     return kept
+
+
+# ---------------------------------------------------------------------------
+# Per-monitor DPI scaling & Vision-to-Click coordinate translation
+# ---------------------------------------------------------------------------
+
+_DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+_INPUT_MOUSE = 0
+_MOUSEEVENTF_LEFTDOWN = 0x0002
+_MOUSEEVENTF_LEFTUP = 0x0004
+
+
+def get_window_dpi_scale(hwnd: int | None = None) -> float:
+    """Return the per-monitor DPI scale factor (``dpi / 96.0``) for ``hwnd``.
+
+    On Windows, enables ``DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`` safely
+    (ignoring already-set errors) and queries ``GetDpiForWindow(hwnd)``, falling
+    back to ``GetDpiForSystem()`` and then ``96.0``. Returns ``1.0`` on
+    non-Windows platforms.
+    """
+    if sys.platform != "win32":
+        return 1.0
+    try:
+        import contextlib
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        with contextlib.suppress(OSError, AttributeError, ValueError, TypeError):
+            user32.SetProcessDpiAwarenessContext(
+                ctypes.c_void_p(_DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+            )
+
+        dpi = 0
+        if hwnd is not None:
+            try:
+                if int(hwnd) > 0:
+                    dpi = int(user32.GetDpiForWindow(ctypes.c_void_p(int(hwnd))))
+            except (OSError, AttributeError, ValueError, TypeError):
+                dpi = 0
+        if dpi <= 0:
+            try:
+                dpi = int(user32.GetDpiForSystem())
+            except (OSError, AttributeError, ValueError, TypeError):
+                dpi = 0
+        if dpi <= 0:
+            return 1.0
+        return float(dpi) / 96.0
+    except (ImportError, OSError, AttributeError, ValueError, TypeError):
+        return 1.0
+
+
+def project_match_to_screen(
+    match: VisualMatch,
+    *,
+    window_origin_px: tuple[int, int] = (0, 0),
+    dpi_scale: float | None = None,
+    hwnd: int | None = None,
+    image_is_physical_px: bool = True,
+    source: str = "jev_vision",
+    cost_usd: float = 0.0,
+    execution_kind: str = "hosted_api",
+) -> GroundedClickTarget:
+    """Translate a :class:`VisualMatch` ROI center into physical screen pixels."""
+    scale = (
+        float(dpi_scale)
+        if (dpi_scale is not None and float(dpi_scale) > 0.0)
+        else get_window_dpi_scale(hwnd)
+    )
+    x, y, w, h = (
+        int(match.bbox_px[0]),
+        int(match.bbox_px[1]),
+        int(match.bbox_px[2]),
+        int(match.bbox_px[3]),
+    )
+    bbox_xyxy = (x, y, x + w, y + h)
+    rel_x = x + w // 2
+    rel_y = y + h // 2
+    ox, oy = int(window_origin_px[0]), int(window_origin_px[1])
+    if image_is_physical_px:
+        screen_x = ox + rel_x
+        screen_y = oy + rel_y
+    else:
+        screen_x = round(ox + rel_x * scale)
+        screen_y = round(oy + rel_y * scale)
+    return GroundedClickTarget(
+        query=match.query,
+        bbox_px=(x, y, w, h),
+        bbox_xyxy=bbox_xyxy,
+        window_rel_px=(rel_x, rel_y),
+        screen_phys_px=(screen_x, screen_y),
+        dpi_scale=scale,
+        confidence=float(match.confidence),
+        source=source,
+        cost_usd=float(cost_usd),
+        execution_kind=execution_kind,
+    )
+
+
+def _default_win32_click(target: GroundedClickTarget) -> dict[str, Any]:
+    """Dispatch a real left click via ``SetCursorPos`` + ``SendInput`` on Windows."""
+    x, y = int(target.screen_phys_px[0]), int(target.screen_phys_px[1])
+    if sys.platform != "win32":
+        return {
+            "ok": False,
+            "backend": "unsupported_platform",
+            "x": x,
+            "y": y,
+            "error": f"default win32 click actuator unavailable on {sys.platform}",
+        }
+
+    import ctypes
+    from ctypes import wintypes
+
+    class _MOUSEINPUT(ctypes.Structure):
+        _fields_ = [
+            ("dx", wintypes.LONG),
+            ("dy", wintypes.LONG),
+            ("mouseData", wintypes.DWORD),
+            ("dwFlags", wintypes.DWORD),
+            ("time", wintypes.DWORD),
+            ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
+        ]
+
+    class _INPUT_UNION(ctypes.Union):
+        _fields_ = [("mi", _MOUSEINPUT)]
+
+    class _INPUT(ctypes.Structure):
+        _fields_ = [
+            ("type", wintypes.DWORD),
+            ("union", _INPUT_UNION),
+        ]
+
+    user32 = ctypes.windll.user32
+    moved = bool(user32.SetCursorPos(x, y))
+    inputs = (_INPUT * 2)()
+    inputs[0].type = _INPUT_MOUSE
+    inputs[0].union.mi = _MOUSEINPUT(0, 0, 0, _MOUSEEVENTF_LEFTDOWN, 0, None)
+    inputs[1].type = _INPUT_MOUSE
+    inputs[1].union.mi = _MOUSEINPUT(0, 0, 0, _MOUSEEVENTF_LEFTUP, 0, None)
+    sent = int(user32.SendInput(2, ctypes.byref(inputs), ctypes.sizeof(_INPUT)))
+    return {
+        "ok": sent == 2,
+        "backend": "win32_send_input",
+        "moved": moved,
+        "x": x,
+        "y": y,
+        "sent_inputs": sent,
+    }
+
+
+def _lookup_element_store_anchor(
+    element_store: Any,
+    app_origin: str,
+    route_pattern: str,
+    query: str,
+    element_key: str,
+) -> tuple[tuple[int, int, int, int], float] | None:
+    """Best-effort Tier-0 lookup on a duck-typed ``ElementStore``."""
+    entry: Any = None
+    for method_name, args in (
+        ("get", (app_origin, route_pattern, element_key)),
+        ("lookup", (app_origin, route_pattern, element_key)),
+        ("find_by_text", (app_origin, route_pattern, query)),
+    ):
+        fn = getattr(element_store, method_name, None)
+        if callable(fn):
+            try:
+                entry = fn(*args)
+            except (OSError, RuntimeError, TypeError, ValueError, KeyError, AttributeError):
+                entry = None
+            if entry is not None:
+                break
+    if entry is None:
+        return None
+
+    bbox_raw = entry.get("bbox") if isinstance(entry, dict) else getattr(entry, "bbox", None)
+    if bbox_raw is None and isinstance(entry, dict):
+        bbox_raw = entry.get("bbox_px")
+    if isinstance(bbox_raw, str):
+        try:
+            bbox_raw = json.loads(bbox_raw)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            bbox_raw = None
+    if not isinstance(bbox_raw, (list, tuple)) or len(bbox_raw) != 4:
+        return None
+    try:
+        x, y, w, h = int(bbox_raw[0]), int(bbox_raw[1]), int(bbox_raw[2]), int(bbox_raw[3])
+    except (TypeError, ValueError):
+        return None
+    if w <= 0 or h <= 0:
+        return None
+    conf_raw = (
+        entry.get("confidence", 0.99)
+        if isinstance(entry, dict)
+        else getattr(entry, "confidence", 0.99)
+    )
+    try:
+        conf = max(0.0, min(1.0, float(conf_raw)))
+    except (TypeError, ValueError):
+        conf = 0.99
+    return (x, y, w, h), conf
+
+
+def _write_element_store_anchor(
+    element_store: Any,
+    app_origin: str,
+    route_pattern: str,
+    query: str,
+    element_key: str,
+    match: VisualMatch,
+    *,
+    viewport_hash: str,
+    source: str,
+    model_name: str,
+) -> bool:
+    """Persist a grounded visual anchor into ``element_store`` for $0.00 reuse."""
+    attrs_payload = json.dumps(
+        {
+            "source": source,
+            "query": query,
+            "tile_id": match.tile_id,
+            "confidence": match.confidence,
+            "noul": match.noul,
+            "model": model_name,
+        },
+        sort_keys=True,
+    )
+    locator_payload = {
+        "source": source,
+        "bbox_px": list(match.bbox_px),
+        "bbox_norm": list(match.bbox_norm),
+        "tile_id": match.tile_id,
+    }
+    upsert_fn = getattr(element_store, "upsert", None)
+    if callable(upsert_fn):
+        upsert_fn(
+            app_origin,
+            route_pattern,
+            element_key,
+            role_tag="visual_target",
+            attrs=attrs_payload,
+            visible_text=query,
+            bbox=match.bbox_px,
+            viewport_hash=viewport_hash,
+            locator=locator_payload,
+        )
+        return True
+    record_fn = getattr(element_store, "record_anchor", None)
+    if callable(record_fn):
+        record_fn(
+            app_origin=app_origin,
+            route_pattern=route_pattern,
+            element_key=element_key,
+            query=query,
+            bbox_px=match.bbox_px,
+            bbox_norm=match.bbox_norm,
+            confidence=match.confidence,
+            source=source,
+        )
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -787,7 +1118,7 @@ def _lazy_default_ask_pack(*args: Any, **kwargs: Any) -> Any:
 
 
 def _derive_element_key(query: str, app_origin: str, route_pattern: str) -> str:
-    digest = hashlib.sha256(f"{app_origin}|{route_pattern}|{query}".encode("utf-8")).hexdigest()[:12]
+    digest = hashlib.sha256(f"{app_origin}|{route_pattern}|{query}".encode()).hexdigest()[:12]
     slug = "".join(ch if ch.isalnum() else "_" for ch in query.lower()).strip("_")[:24] or "target"
     return f"vis_{slug}_{digest}"
 
@@ -1005,7 +1336,7 @@ def _emit_organ_decision_effect(
 ) -> dict[str, Any] | None:
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
-    except Exception:
+    except ImportError:
         return None
     organ_id = "fractalpus.ghost_hands.jev_vision_pyramid"
     eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
@@ -1042,7 +1373,7 @@ def _emit_organ_decision_effect(
             detail={"action": action, **(detail or {})},
             ops_dir=eff_ops,
         )
-    except Exception:
+    except (OSError, RuntimeError, ValueError, TypeError):
         return None
 
 
@@ -1839,10 +2170,10 @@ class JevVisualPyramid:
                 top_n, bot_n = bot_n, top_n
             if right_n < left_n:
                 left_n, right_n = right_n, left_n
-            rx0 = int(round(t.x + left_n * padded_w))
-            ry0 = int(round(t.y + top_n * padded_h))
-            rx1 = int(round(t.x + right_n * padded_w))
-            ry1 = int(round(t.y + bot_n * padded_h))
+            rx0 = round(t.x + left_n * padded_w)
+            ry0 = round(t.y + top_n * padded_h)
+            rx1 = round(t.x + right_n * padded_w)
+            ry1 = round(t.y + bot_n * padded_h)
             tile_x0 = max(0, t.x)
             tile_y0 = max(0, t.y)
             tile_x1 = min(width, t.x + t.w)
@@ -2244,6 +2575,259 @@ class JevVisualPyramid:
             }
         )
 
+    def ground_and_act(
+        self,
+        image: bytes | str | Path,
+        query: str,
+        *,
+        hwnd: int | None = None,
+        window_origin_px: tuple[int, int] = (0, 0),
+        sensitive_regions: Sequence[Any] = (),
+        element_store: Any | None = None,
+        app_origin: str = "desktop",
+        route_pattern: str = "/",
+        viewport_hash: str = "",
+        element_key: str | None = None,
+        dpi_scale: float | None = None,
+        image_is_physical_px: bool = True,
+        use_som: bool = True,
+        actuator: Callable[[GroundedClickTarget], dict[str, Any]] | None = None,
+        dry_run: bool = False,
+        force_stdlib: bool = False,
+        budget: VisionSearchBudget | None = None,
+        capture_provenance: str | None = None,
+    ) -> dict[str, Any]:
+        """Ground ``query`` on ``image`` (privacy-redacted FIRST) and actuate live.
+
+        Escalation order:
+        1. Mandatory ``#000000`` redaction of ``sensitive_regions`` BEFORE any
+           SoM overlay or hosted ``jev-1.16.0`` call.
+        2. Tier-0 ``element_store`` cache lookup (``$0.00``, ``local_zero_cost``).
+        3. Optional SoM + iterative crop zoom via ``SomZoomGrounder`` (lazy import).
+        4. Hierarchical :meth:`find_target` pyramid fallback.
+        5. Anchor write-back to ``element_store`` and live click dispatch unless
+           ``dry_run=True``.
+        """
+        self._check_kill_switch()
+        key = element_key or _derive_element_key(query, app_origin, route_pattern)
+        active_provenance = (
+            capture_provenance if capture_provenance is not None else self.capture_provenance
+        )
+
+        # 1. Privacy redaction FIRST before any SoM or hosted jev-1.16.0 call.
+        raw_png = _read_png_bytes(image)
+        redact_rects: list[tuple[int, int, int, int]] = []
+        for item in sensitive_regions or ():
+            parsed = _extract_rect_xywh(item)
+            if parsed is not None:
+                redact_rects.append(parsed)
+        if redact_rects:
+            redacted_png, redacted_count = redact_png_regions(
+                raw_png, redact_rects, fill_rgb=(0, 0, 0), force_stdlib=force_stdlib
+            )
+        else:
+            redacted_png, redacted_count = raw_png, 0
+
+        match: VisualMatch | None = None
+        source = "jev_vision"
+        cost_usd = 0.0
+        execution_kind = "hosted_api"
+        model_name = self.model
+        cache_hit = False
+
+        # 2. Tier-0 cache lookup ($0.00 local_zero_cost).
+        if element_store is not None:
+            cached = _lookup_element_store_anchor(
+                element_store, app_origin, route_pattern, query, key
+            )
+            if cached is not None:
+                bbox_px, conf = cached
+                img_w, img_h, _ = load_png_rgb(redacted_png, force_stdlib=force_stdlib)
+                x, y, w, h = bbox_px
+                match = VisualMatch(
+                    query=query,
+                    bbox_px=bbox_px,
+                    bbox_norm=(
+                        max(0.0, min(1.0, y / max(1, img_h))),
+                        max(0.0, min(1.0, (y + h) / max(1, img_h))),
+                        max(0.0, min(1.0, x / max(1, img_w))),
+                        max(0.0, min(1.0, (x + w) / max(1, img_w))),
+                    ),
+                    confidence=conf,
+                    noul=1.0,
+                    tile_id="element_store",
+                )
+                source = "element_store"
+                cost_usd = 0.0
+                execution_kind = "local_zero_cost"
+                cache_hit = True
+
+        # 3. SoM + iterative crop zoom (lazy import to avoid circularity).
+        if match is None and use_som:
+            from fractalpus.ghost_hands.som_zoom_grounder import SomZoomGrounder
+
+            som_kwargs: dict[str, Any] = {
+                "budget": budget if budget is not None else self.default_budget,
+                "force_stdlib": force_stdlib,
+            }
+            if active_provenance is not None:
+                som_kwargs["capture_provenance"] = active_provenance
+            som_grounder = SomZoomGrounder(**som_kwargs)
+            som_res = som_grounder.ground(
+                redacted_png,
+                query,
+                sensitive_regions=None,  # already redacted above
+                capture_provenance=active_provenance,
+            )
+            if som_res.hit and som_res.bbox_px is not None:
+                img_w, img_h, _ = load_png_rgb(redacted_png, force_stdlib=force_stdlib)
+                sx, sy, sw, sh = som_res.bbox_px
+                match = VisualMatch(
+                    query=query,
+                    bbox_px=(sx, sy, sw, sh),
+                    bbox_norm=(
+                        max(0.0, min(1.0, sy / max(1, img_h))),
+                        max(0.0, min(1.0, (sy + sh) / max(1, img_h))),
+                        max(0.0, min(1.0, sx / max(1, img_w))),
+                        max(0.0, min(1.0, (sx + sw) / max(1, img_w))),
+                    ),
+                    confidence=float(som_res.confidence),
+                    noul=float(som_res.confidence),
+                    tile_id=f"som_{som_res.mark_id or '0'}",
+                )
+                source = "som_zoom"
+                cost_usd = float(som_res.estimated_cost_usd)
+                execution_kind = str(som_res.execution_kind)
+                if som_res.model_id:
+                    model_name = som_res.model_id
+
+        # 4. Pyramid escalation fallback.
+        if match is None:
+            pyr_res = self.find_target(
+                redacted_png,
+                query,
+                budget=budget,
+                force_stdlib=force_stdlib,
+                capture_provenance=active_provenance,
+            )
+            if pyr_res.matches:
+                match = pyr_res.matches[0]
+                source = "jev_vision"
+                cost_usd = float(pyr_res.estimated_cost_usd)
+                execution_kind = "hosted_api"
+                if pyr_res.answered_model:
+                    model_name = pyr_res.answered_model
+
+        if match is None:
+            return {
+                "ok": False,
+                "grounding_only": bool(dry_run),
+                "dispatched": False,
+                "target": None,
+                "actuation_receipt": None,
+                "cache_written": False,
+                "cache_hit": False,
+                "redacted_regions_count": redacted_count,
+                "reason": "target_not_found",
+            }
+
+        target = project_match_to_screen(
+            match,
+            window_origin_px=window_origin_px,
+            dpi_scale=dpi_scale,
+            hwnd=hwnd,
+            image_is_physical_px=image_is_physical_px,
+            source=source,
+            cost_usd=cost_usd,
+            execution_kind=execution_kind,
+        )
+
+        # 5. ElementStore write-back for $0.00 repeated interactions.
+        cache_written = False
+        if element_store is not None and not cache_hit:
+            cache_written = _write_element_store_anchor(
+                element_store,
+                app_origin,
+                route_pattern,
+                query,
+                key,
+                match,
+                viewport_hash=viewport_hash,
+                source=source,
+                model_name=model_name,
+            )
+
+        if dry_run:
+            return {
+                "ok": True,
+                "grounding_only": True,
+                "dispatched": False,
+                "target": asdict(target),
+                "actuation_receipt": None,
+                "cache_written": cache_written,
+                "cache_hit": cache_hit,
+                "redacted_regions_count": redacted_count,
+            }
+
+        receipt = actuator(target) if actuator is not None else _default_win32_click(target)
+        ok = bool(receipt.get("ok", True)) if isinstance(receipt, dict) else True
+        return {
+            "ok": ok,
+            "grounding_only": False,
+            "dispatched": True,
+            "target": asdict(target),
+            "actuation_receipt": receipt,
+            "cache_written": cache_written,
+            "cache_hit": cache_hit,
+            "redacted_regions_count": redacted_count,
+        }
+
+
+def ground_and_act_on_frame(
+    image: bytes | str | Path,
+    query: str,
+    *,
+    pyramid: JevVisualPyramid | None = None,
+    hwnd: int | None = None,
+    window_origin_px: tuple[int, int] = (0, 0),
+    sensitive_regions: Sequence[Any] = (),
+    element_store: Any | None = None,
+    app_origin: str = "desktop",
+    route_pattern: str = "/",
+    viewport_hash: str = "",
+    element_key: str | None = None,
+    dpi_scale: float | None = None,
+    image_is_physical_px: bool = True,
+    use_som: bool = True,
+    actuator: Callable[[GroundedClickTarget], dict[str, Any]] | None = None,
+    dry_run: bool = False,
+    force_stdlib: bool = False,
+    budget: VisionSearchBudget | None = None,
+    capture_provenance: str | None = None,
+) -> dict[str, Any]:
+    """Top-level helper to ground ``query`` on a frame and dispatch a live click."""
+    active_pyramid = pyramid if pyramid is not None else JevVisualPyramid()
+    return active_pyramid.ground_and_act(
+        image,
+        query,
+        hwnd=hwnd,
+        window_origin_px=window_origin_px,
+        sensitive_regions=sensitive_regions,
+        element_store=element_store,
+        app_origin=app_origin,
+        route_pattern=route_pattern,
+        viewport_hash=viewport_hash,
+        element_key=element_key,
+        dpi_scale=dpi_scale,
+        image_is_physical_px=image_is_physical_px,
+        use_som=use_som,
+        actuator=actuator,
+        dry_run=dry_run,
+        force_stdlib=force_stdlib,
+        budget=budget,
+        capture_provenance=capture_provenance,
+    )
+
 
 # ---------------------------------------------------------------------------
 # CulModalityRouter handler factory
@@ -2297,7 +2881,7 @@ def make_jev_vision_handler(
         )
         return {
             "ok": (not result.abstained) and bool(result.matches),
-            "matches": [asdict(m) for m in result.matches],
+            "matches": [visual_match_to_dict(m) for m in result.matches],
             "bbox": list(result.matches[0].bbox_px) if result.matches else None,
             "abstained": result.abstained,
             "abstain_reason": result.abstain_reason,
@@ -2399,7 +2983,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     store.close()
         else:
             result = pyramid.inspect_visual_defects(args.image, args.rubric)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         err_payload = {
             "ok": False,
             "verdict": "FAIL",
@@ -2409,35 +2993,40 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stdout.write(json.dumps(err_payload) + "\n")
         return 1
 
-    payload = asdict(result)
+    payload = result.to_dict()
     payload["dry_run"] = not args.live
     sys.stdout.write(json.dumps(payload, indent=2) + "\n")
     return 0
 
 
 __all__ = [
-    "MAX_BODY_BYTES",
+    "ALLOWED_CAPTURE_PROVENANCES",
     "DEFAULT_INPUT_USD_PER_MTOK",
     "DEFAULT_OUTPUT_USD_PER_MTOK",
-    "ALLOWED_CAPTURE_PROVENANCES",
     "DEFAULT_WIRE_JPEG_QUALITY",
+    "MAX_BODY_BYTES",
+    "GroundedClickTarget",
+    "JevVisualPyramid",
     "VisionSearchBudget",
     "VisualMatch",
     "VisualPyramidResult",
-    "JevVisualPyramid",
-    "make_jev_vision_handler",
     "compute_dhash_64",
-    "dhash_hamming_distance",
-    "should_short_circuit_frames",
     "compute_iou",
-    "nms_matches",
-    "load_png_rgb",
     "crop_png_bytes",
-    "pad_png_min_size",
+    "dhash_hamming_distance",
     "encode_png_rgb",
-    "redact_png_regions",
     "generate_overlapping_tiles",
+    "get_window_dpi_scale",
+    "ground_and_act_on_frame",
+    "load_png_rgb",
+    "make_jev_vision_handler",
+    "nms_matches",
+    "pad_png_min_size",
     "project_bbox_to_full_frame",
+    "project_match_to_screen",
+    "redact_png_regions",
+    "should_short_circuit_frames",
+    "visual_match_to_dict",
 ]
 
 if __name__ == "__main__":

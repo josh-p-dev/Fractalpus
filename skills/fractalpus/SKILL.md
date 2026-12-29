@@ -46,6 +46,10 @@ Use `/fractalpus` (or `/fractalpus <goal>`) from any normal chat to bootstrap a 
 - **If the user ran bare `/fractalpus` with no extra text:**
   - **Existing repository with code/history:** Instruct the spawned `[L0]` to run `/recover-intent` plus parallel read-only scouts to map real repo state vs. gaps, then interview the user via `/grill-me` to lock the exact vision before writing code.
   - **Empty / greenfield repository:** Instruct the spawned `[L0]` to run `/grill-me` to capture vision, architecture, and definition of done before writing code.
+- **Ghost Hands + Watchable Preview (Auto-Engaged by Default):**
+  - Whenever the goal involves a desktop application, creative app (DAW, 3D, design, video), or live web UI / visual QA surface, `/fractalpus` automatically engages **Ghost Hands** + **Watchable Preview** by default — no manual slash command required.
+  - **Tier-A autonomous execution** runs across isolated HDESKs and browser tab groups with per-lane lease isolation so parallel agents never collide on windows or tabs.
+  - **Tier-B human pause** automatically halts per-tab/action for explicit human confirmation on logins, MFA, CAPTCHAs, payments, or destructive mutations.
 
 ## 3. Spawn an Official Pinned `[L0]` Conversation
 

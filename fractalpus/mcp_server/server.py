@@ -16,6 +16,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
+from .curated_profiles import filter_tools_for_profile, resolve_profile
+from .resources_and_prompts import (
+    MCPPromptError,
+    MCPResourceError,
+    get_prompt,
+    list_prompts,
+    list_resources,
+    read_resource,
+)
 from .tools import (
     MCPToolError,
     _is_plugin_install_dir,
@@ -51,7 +60,9 @@ def _get_package_version() -> str:
     return "0.0.0"
 
 
-def _error_response(req_id: Any, code: int, message: str, data: Any = None) -> dict[str, Any]:
+def _error_response(
+    req_id: Any, code: int, message: str, data: Any = None
+) -> dict[str, Any]:
     err: dict[str, Any] = {"code": code, "message": message}
     if data is not None:
         err["data"] = data
@@ -71,10 +82,12 @@ class MCPServer:
         repo_root: str | Path | None = None,
         server_name: str = "fractalpus",
         protocol_version: str = MCP_PROTOCOL_VERSION,
+        profile: str | None = None,
     ) -> None:
         self._explicit_repo_root: Path | None = (
             Path(repo_root).expanduser().resolve() if repo_root is not None else None
         )
+        self.profile: str = resolve_profile(profile)
         self._client_roots: list[Path] = []
         self._client_supports_roots: bool = False
         self._roots_dirty: bool = False
@@ -142,11 +155,15 @@ class MCPServer:
             "observed_upgrade_epoch": self._observed_upgrade_epoch,
             "observed_upgrade_epoch_sha256": self._observed_epoch_sha256 or None,
             "reload_required": self._reload_required,
-            "updated_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "updated_utc": datetime.now(timezone.utc)
+            .isoformat()
+            .replace("+00:00", "Z"),
         }
         tmp_path = ops_dir / f".{MCP_LIVE_MANIFEST_NAME}.{pid}.tmp"
         try:
-            tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            tmp_path.write_text(
+                json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
             os.replace(tmp_path, manifest_path)
             self._last_manifest_sig = sig
             return manifest_path
@@ -253,7 +270,11 @@ class MCPServer:
                 elif isinstance(entry, (str, Path)):
                     raw_val = entry
                 resolved = parse_root_uri_or_path(raw_val)
-                if resolved is not None and not _is_plugin_install_dir(resolved) and resolved not in parsed:
+                if (
+                    resolved is not None
+                    and not _is_plugin_install_dir(resolved)
+                    and resolved not in parsed
+                ):
                     parsed.append(resolved)
         self._client_roots = parsed
         self._roots_failed = False
@@ -317,12 +338,17 @@ class MCPServer:
     def handle_message(self, payload: dict[str, Any]) -> dict[str, Any] | None:
         """Process a decoded JSON-RPC 2.0 message and return a response dict or None (for notifications)."""
         if not isinstance(payload, dict):
-            return _error_response(None, JSONRPC_INVALID_REQUEST, "Request must be a JSON object.")
+            return _error_response(
+                None, JSONRPC_INVALID_REQUEST, "Request must be a JSON object."
+            )
 
         # Handle client response to an outbound `roots/list` request.
         if "method" not in payload and "id" in payload:
             res = payload.get("result")
-            if self._pending_roots_req_id is not None and payload["id"] == self._pending_roots_req_id:
+            if (
+                self._pending_roots_req_id is not None
+                and payload["id"] == self._pending_roots_req_id
+            ):
                 # A failed refresh must not keep a previously advertised workspace.
                 roots = res.get("roots") if isinstance(res, dict) else None
                 if isinstance(roots, list):
@@ -340,7 +366,9 @@ class MCPServer:
         params = payload.get("params")
 
         if not isinstance(method, str) or not method:
-            return _error_response(req_id, JSONRPC_INVALID_REQUEST, "Missing or invalid 'method'.")
+            return _error_response(
+                req_id, JSONRPC_INVALID_REQUEST, "Missing or invalid 'method'."
+            )
 
         # Notifications have no 'id' key -> silent ack (no response).
         is_notification = "id" not in payload
@@ -370,7 +398,11 @@ class MCPServer:
                 req_id,
                 {
                     "protocolVersion": self.protocol_version,
-                    "capabilities": {"tools": {"listChanged": True}},
+                    "capabilities": {
+                        "tools": {"listChanged": True},
+                        "resources": {"subscribe": False, "listChanged": False},
+                        "prompts": {"listChanged": False},
+                    },
                     "serverInfo": {
                         "name": self.server_name,
                         "version": _get_package_version(),
@@ -382,7 +414,9 @@ class MCPServer:
             # Support both inspecting current resolved roots and clients pushing roots.
             if isinstance(params, dict) and isinstance(params.get("roots"), list):
                 self._update_client_roots(params["roots"])
-            roots_out = self._client_roots or ([self.repo_root] if self.repo_root else [])
+            roots_out = self._client_roots or (
+                [self.repo_root] if self.repo_root else []
+            )
             return _result_response(
                 req_id,
                 {"roots": [{"uri": p.as_uri(), "name": p.name} for p in roots_out]},
@@ -392,26 +426,103 @@ class MCPServer:
             return _result_response(req_id, {})
 
         if method == "tools/list":
-            tools_out = list_tools(repo_root=self.repo_root)
+            tools_out = filter_tools_for_profile(
+                list_tools(repo_root=self.repo_root),
+                self.profile,
+            )
             self.write_live_manifest(force=False)
             return _result_response(req_id, {"tools": tools_out})
 
+        if method == "resources/list":
+            return _result_response(req_id, {"resources": list_resources()})
+
+        if method == "resources/read":
+            if not isinstance(params, dict):
+                return _error_response(
+                    req_id,
+                    JSONRPC_INVALID_PARAMS,
+                    "resources/read requires object params.",
+                )
+            uri = params.get("uri")
+            if not isinstance(uri, str) or not uri.strip():
+                return _error_response(
+                    req_id,
+                    JSONRPC_INVALID_PARAMS,
+                    "resources/read requires string 'uri'.",
+                )
+            try:
+                self.repo_root = self._current_workspace()
+                return _result_response(
+                    req_id, read_resource(uri, repo_root=self.repo_root)
+                )
+            except MCPResourceError as exc:
+                return _error_response(req_id, JSONRPC_INVALID_PARAMS, str(exc))
+
+        if method == "prompts/list":
+            return _result_response(req_id, {"prompts": list_prompts()})
+
+        if method == "prompts/get":
+            if not isinstance(params, dict):
+                return _error_response(
+                    req_id,
+                    JSONRPC_INVALID_PARAMS,
+                    "prompts/get requires object params.",
+                )
+            prompt_name = params.get("name")
+            if not isinstance(prompt_name, str) or not prompt_name.strip():
+                return _error_response(
+                    req_id,
+                    JSONRPC_INVALID_PARAMS,
+                    "prompts/get requires string 'name'.",
+                )
+            prompt_args = params.get("arguments")
+            if prompt_args is not None and not isinstance(prompt_args, dict):
+                return _error_response(
+                    req_id,
+                    JSONRPC_INVALID_PARAMS,
+                    "prompts/get 'arguments' must be an object.",
+                )
+            try:
+                self.repo_root = self._current_workspace()
+                return _result_response(
+                    req_id,
+                    get_prompt(
+                        prompt_name, arguments=prompt_args, repo_root=self.repo_root
+                    ),
+                )
+            except MCPPromptError as exc:
+                return _error_response(req_id, JSONRPC_INVALID_PARAMS, str(exc))
+
         if method == "tools/call":
             if not isinstance(params, dict):
-                return _error_response(req_id, JSONRPC_INVALID_PARAMS, "tools/call requires object params.")
+                return _error_response(
+                    req_id, JSONRPC_INVALID_PARAMS, "tools/call requires object params."
+                )
             tool_name = params.get("name")
             if not isinstance(tool_name, str) or not tool_name:
-                return _error_response(req_id, JSONRPC_INVALID_PARAMS, "tools/call requires string 'name'.")
+                return _error_response(
+                    req_id, JSONRPC_INVALID_PARAMS, "tools/call requires string 'name'."
+                )
             tool_args = params.get("arguments")
             if tool_args is not None and not isinstance(tool_args, dict):
-                return _error_response(req_id, JSONRPC_INVALID_PARAMS, "tools/call 'arguments' must be an object.")
+                return _error_response(
+                    req_id,
+                    JSONRPC_INVALID_PARAMS,
+                    "tools/call 'arguments' must be an object.",
+                )
             try:
                 if self._roots_failed:
-                    raise MCPToolError("Workspace roots unavailable. Refresh client roots before retrying.")
+                    raise MCPToolError(
+                        "Workspace roots unavailable. Refresh client roots before retrying."
+                    )
                 if self._client_supports_roots and (
-                    not self.initialized or self._roots_dirty or self._pending_roots_req_id is not None
+                    not self.initialized
+                    or self._roots_dirty
+                    or self._pending_roots_req_id is not None
                 ):
-                    raise MCPToolError("Workspace roots pending. Retry after roots/list completes.")
+                    raise MCPToolError(
+                        "Workspace roots pending. Retry after roots/list completes."
+                    )
                 self.repo_root = self._current_workspace()
                 output = call_tool(
                     tool_name,
@@ -423,15 +534,20 @@ class MCPServer:
                 return _result_response(
                     req_id,
                     {
-                        "content": [{"type": "text", "text": json.dumps(output, sort_keys=True)}],
-                        "isError": isinstance(output, dict) and output.get("ok") is False,
+                        "content": [
+                            {"type": "text", "text": json.dumps(output, sort_keys=True)}
+                        ],
+                        "isError": isinstance(output, dict)
+                        and output.get("ok") is False,
                     },
                 )
             except MCPToolError as exc:
                 return _result_response(
                     req_id,
                     {
-                        "content": [{"type": "text", "text": json.dumps({"error": str(exc)})}],
+                        "content": [
+                            {"type": "text", "text": json.dumps({"error": str(exc)})}
+                        ],
                         "isError": True,
                     },
                 )
@@ -442,14 +558,18 @@ class MCPServer:
                         "content": [
                             {
                                 "type": "text",
-                                "text": json.dumps({"error": f"{type(exc).__name__}: {exc}"}),
+                                "text": json.dumps(
+                                    {"error": f"{type(exc).__name__}: {exc}"}
+                                ),
                             }
                         ],
                         "isError": True,
                     },
                 )
 
-        return _error_response(req_id, JSONRPC_METHOD_NOT_FOUND, f"Method not found: '{method}'.")
+        return _error_response(
+            req_id, JSONRPC_METHOD_NOT_FOUND, f"Method not found: '{method}'."
+        )
 
     def _read_next_message(self, in_stream: BinaryIO) -> tuple[str | None, str | None]:
         """Read one framed message from ``in_stream``.
@@ -480,8 +600,12 @@ class MCPServer:
 
             return line_bytes.decode("utf-8", errors="replace").strip(), "ndjson"
 
-    def _write_message(self, out_stream: BinaryIO, response: dict[str, Any], framing: str) -> None:
-        encoded = json.dumps(response, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    def _write_message(
+        self, out_stream: BinaryIO, response: dict[str, Any], framing: str
+    ) -> None:
+        encoded = json.dumps(response, separators=(",", ":"), sort_keys=True).encode(
+            "utf-8"
+        )
         if framing == "content_length":
             header = f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii")
             out_stream.write(header + encoded)
@@ -507,7 +631,9 @@ class MCPServer:
             except json.JSONDecodeError as exc:
                 self._write_message(
                     bin_out,
-                    _error_response(None, JSONRPC_PARSE_ERROR, f"Parse error: {exc.msg}"),
+                    _error_response(
+                        None, JSONRPC_PARSE_ERROR, f"Parse error: {exc.msg}"
+                    ),
                     framing,
                 )
                 continue
@@ -517,7 +643,11 @@ class MCPServer:
                 self._write_message(bin_out, response, framing)
             for notif in self.drain_notifications():
                 self._write_message(bin_out, notif, framing)
-            if self._roots_dirty and self._client_supports_roots and self._pending_roots_req_id is None:
+            if (
+                self._roots_dirty
+                and self._client_supports_roots
+                and self._pending_roots_req_id is None
+            ):
                 self._write_message(bin_out, self.build_roots_list_request(), framing)
 
         return 0
@@ -565,7 +695,8 @@ def serve_stdio(
     out_stream: BinaryIO | TextIO | None = None,
     *,
     repo_root: str | Path | None = None,
+    profile: str | None = None,
 ) -> int:
     """Convenience entrypoint to run ``MCPServer`` on stdio."""
-    server = MCPServer(repo_root=repo_root)
+    server = MCPServer(repo_root=repo_root, profile=profile)
     return server.serve_stdio(in_stream=in_stream, out_stream=out_stream)

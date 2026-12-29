@@ -1,0 +1,90 @@
+{
+  "id": "life/meeting-or-video-to-playbook",
+  "schema_version": "smartscript.v2",
+  "category": "life",
+  "entrypoint": "fractalpus.smartscripts.creative_packs.life:run_meeting_or_video_to_playbook",
+  "cost_tier": "s0_deterministic",
+  "description": "Parse meeting or video transcripts with timestamps, speakers, and code blocks into action items, decisions, open questions, commands, a runnable checklist, and a draft smartscript.v2 JSON inside a MarkdownBrief.",
+  "tags": [
+    "life",
+    "meeting",
+    "video",
+    "transcript",
+    "playbook",
+    "checklist"
+  ],
+  "consumes": [
+    "MarkdownBrief"
+  ],
+  "consumes_optional": [
+    "MarkdownBrief"
+  ],
+  "produces": [
+    "MarkdownBrief"
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Path to the target repository root for resolving relative transcript paths."
+      },
+      "transcript": {
+        "type": "string",
+        "default": "",
+        "description": "Raw meeting or video transcript text."
+      },
+      "transcript_path": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional path to a transcript file."
+      },
+      "playbook_name": {
+        "type": "string",
+        "default": "extracted-playbook",
+        "description": "Slug name used for the generated playbook and draft smartscript.v2 JSON."
+      },
+      "upstream_ports": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional precomputed port payloads keyed by port name."
+      }
+    },
+    "required": []
+  },
+  "stages": [
+    {
+      "id": "ingest_transcript",
+      "description": "Load transcript text from upstream MarkdownBrief, inline input, or transcript_path.",
+      "consumes": [
+        "MarkdownBrief"
+      ]
+    },
+    {
+      "id": "parse_structure",
+      "description": "Parse timestamps, speaker turns, and fenced code blocks from the transcript."
+    },
+    {
+      "id": "extract_items",
+      "description": "Extract action items, decisions, open questions, and runnable shell commands."
+    },
+    {
+      "id": "build_playbook_artifacts",
+      "description": "Build a runnable markdown checklist and a draft smartscript.v2 JSON definition."
+    },
+    {
+      "id": "render_brief",
+      "description": "Render the complete playbook as a structured MarkdownBrief.",
+      "produces": [
+        "MarkdownBrief"
+      ]
+    }
+  ]
+}

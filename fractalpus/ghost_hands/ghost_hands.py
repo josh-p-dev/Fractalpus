@@ -987,7 +987,15 @@ class GhostHands:
             else DynamicFarmGovernor()
         )
         self._tiered_browser_backend: BrowserFarmBackend | None = None
+        self._desktop_matrix: Any = None
         self._log_lock = threading.Lock()
+
+    def close(self) -> None:
+        """Close any cached desktop matrix daemon client cleanly."""
+        matrix = self._desktop_matrix
+        self._desktop_matrix = None
+        if matrix is not None and callable(getattr(matrix, "close", None)):
+            matrix.close()
 
     def _build_default_tiered_farm_backend(
         self,
@@ -2051,6 +2059,9 @@ class GhostHands:
                 backend, pos_args, kw_map, action_spec
             )
 
+        daemon_binary_path = context.get("daemon_binary_path") or context.get("binary_path")
+        desktop_name = context.get("desktop_name") or action_spec.get("desktop_name")
+
         desktop_mod = _load_sibling_module("fractalpus.ghost_hands.desktop_matrix")
         if desktop_mod is not None:
             for attr in ("execute_action", "run_action", "desktop_action"):
@@ -2064,16 +2075,24 @@ class GhostHands:
                 for method_name in ("execute_action", "run_action", "desktop_action"):
                     if callable(getattr(matrix_cls, method_name, None)):
                         try:
-                            matrix_inst = matrix_cls(repo_root=self.repo_root)
+                            matrix_inst = matrix_cls(
+                                repo_root=self.repo_root,
+                                kill_switch_path=self._kill_switch_path,
+                                daemon_binary_path=daemon_binary_path,
+                            )
                         except TypeError:
                             try:
-                                matrix_inst = matrix_cls()
+                                matrix_inst = matrix_cls(repo_root=self.repo_root)
                             except TypeError:
                                 break
-                        runner = getattr(matrix_inst, method_name)
-                        return "desktop_matrix", _invoke_with_signature(
-                            runner, pos_args, kw_map, action_spec
-                        )
+                        try:
+                            runner = getattr(matrix_inst, method_name)
+                            return "desktop_matrix", _invoke_with_signature(
+                                runner, pos_args, kw_map, action_spec
+                            )
+                        finally:
+                            if callable(getattr(matrix_inst, "close", None)):
+                                matrix_inst.close()
                 canonical_tier = normalize_desktop_tier(desktop_tier)
                 arm_values = (
                     context.get("arm_foreground_copilot"),
@@ -2087,40 +2106,150 @@ class GhostHands:
                     if inspect.isclass(tier_enum_cls)
                     else canonical_tier
                 )
-                try:
-                    matrix_inst = matrix_cls(repo_root=self.repo_root)
-                except TypeError:
+                is_ephemeral = daemon_binary_path is not None
+                matrix_inst = None
+                if not is_ephemeral and self._desktop_matrix is not None:
+                    matrix_inst = self._desktop_matrix
+                else:
                     try:
-                        matrix_inst = matrix_cls()
+                        matrix_inst = matrix_cls(
+                            repo_root=self.repo_root,
+                            kill_switch_path=self._kill_switch_path,
+                            daemon_binary_path=daemon_binary_path,
+                        )
                     except TypeError:
-                        matrix_inst = None
-                if matrix_inst is not None:
-                    action_lower = action_name.strip().lower()
-                    if action_lower in {"list_windows", "find_windows"} and callable(
-                        getattr(matrix_inst, action_lower, None)
-                    ):
-                        return "desktop_matrix", getattr(matrix_inst, action_lower)(
-                            tier=tier_arg
-                        )
-                    if action_lower in {"capture", "screenshot", "capture_desktop_window"} and callable(
-                        getattr(matrix_inst, "capture_desktop_window", None)
-                    ):
-                        return "desktop_matrix", matrix_inst.capture_desktop_window(
-                            app_or_hwnd, tier=tier_arg
-                        )
-                    input_spec_cls = getattr(desktop_mod, "InputActionSpec", None)
-                    dispatch_fn = getattr(matrix_inst, "dispatch_input", None)
-                    if callable(dispatch_fn) and inspect.isclass(input_spec_cls):
                         try:
-                            input_spec = input_spec_cls(action=action_name)
+                            matrix_inst = matrix_cls(repo_root=self.repo_root)
                         except TypeError:
-                            input_spec = action_spec
-                        return "desktop_matrix", dispatch_fn(
-                            app_or_hwnd,
-                            input_spec,
-                            tier=tier_arg,
-                            arm_foreground_copilot=armed,
+                            try:
+                                matrix_inst = matrix_cls()
+                            except TypeError:
+                                matrix_inst = None
+                    if not is_ephemeral and matrix_inst is not None:
+                        self._desktop_matrix = matrix_inst
+                if matrix_inst is not None:
+                    try:
+                        action_lower = action_name.strip().lower()
+                        if action_lower in {"list_windows", "find_windows"} and callable(
+                            getattr(matrix_inst, "find_windows", None)
+                        ):
+                            return "desktop_matrix", matrix_inst.find_windows(
+                                desktop_name=desktop_name,
+                                title_contains=context.get("title_contains"),
+                                pid=context.get("pid"),
+                            )
+                        if action_lower in {
+                            "capture",
+                            "screenshot",
+                            "capture_desktop_window",
+                        } and callable(
+                            getattr(matrix_inst, "capture_desktop_window", None)
+                        ):
+                            if not desktop_name:
+                                return "unexecuted", {
+                                    "ok": False,
+                                    "executed": False,
+                                    "dispatched": False,
+                                    "app_or_hwnd": app_or_hwnd,
+                                    "action": action_name,
+                                    "desktop_tier": desktop_tier,
+                                    "modality": modality,
+                                    "error": "desktop_name is required for capture_desktop_window",
+                                }
+                            hwnd = int(app_or_hwnd)
+                            output_png_path = context.get(
+                                "output_png_path"
+                            ) or action_spec.get("output_png_path")
+                            return (
+                                "desktop_matrix",
+                                matrix_inst.capture_desktop_window(
+                                    desktop_name,
+                                    hwnd,
+                                    output_png_path=output_png_path,
+                                ),
+                            )
+                        input_spec_cls = getattr(desktop_mod, "InputActionSpec", None)
+                        normalize_kind = getattr(
+                            desktop_mod, "normalize_input_action_kind", None
                         )
+                        dispatch_fn = getattr(matrix_inst, "dispatch_input", None)
+                        if (
+                            callable(dispatch_fn)
+                            and inspect.isclass(input_spec_cls)
+                            and callable(normalize_kind)
+                        ):
+                            resolved_hwnd = (
+                                int(app_or_hwnd)
+                                if not isinstance(app_or_hwnd, int)
+                                and str(app_or_hwnd).strip().isdigit()
+                                else app_or_hwnd
+                            )
+                            kind = normalize_kind(action_name)
+                            vk = action_spec.get("vk", context.get("vk"))
+                            raw_mods = action_spec.get(
+                                "modifiers", context.get("modifiers")
+                            )
+                            modifiers: tuple[str | int, ...] = (
+                                tuple(raw_mods)
+                                if isinstance(raw_mods, (list, tuple))
+                                else ()
+                            )
+                            raw_hotkey = action_spec.get(
+                                "hotkey",
+                                context.get(
+                                    "hotkey",
+                                    action_spec.get("keys", context.get("keys")),
+                                ),
+                            )
+                            if raw_hotkey is not None and vk is None:
+                                if isinstance(raw_hotkey, str):
+                                    parts = [
+                                        p.strip()
+                                        for p in raw_hotkey.split("+")
+                                        if p.strip()
+                                    ]
+                                elif isinstance(raw_hotkey, (list, tuple)):
+                                    parts = [
+                                        str(p).strip()
+                                        for p in raw_hotkey
+                                        if str(p).strip()
+                                    ]
+                                else:
+                                    parts = []
+                                if parts:
+                                    if len(parts) > 1:
+                                        modifiers = tuple(parts[:-1])
+                                    vk = parts[-1]
+                            input_spec = input_spec_cls(
+                                action=kind,
+                                hwnd=resolved_hwnd,
+                                tier=tier_arg,
+                                desktop_name=desktop_name,
+                                x=action_spec.get("x", context.get("x")),
+                                y=action_spec.get("y", context.get("y")),
+                                to_x=action_spec.get("to_x", context.get("to_x")),
+                                to_y=action_spec.get("to_y", context.get("to_y")),
+                                steps=action_spec.get("steps", context.get("steps")),
+                                delta_x=action_spec.get(
+                                    "delta_x", context.get("delta_x")
+                                ),
+                                delta_y=action_spec.get(
+                                    "delta_y", context.get("delta_y")
+                                ),
+                                vk=vk,
+                                modifiers=modifiers,
+                                text=action_spec.get("text", context.get("text")),
+                                button=action_spec.get("button", context.get("button")),
+                            )
+                            return "desktop_matrix", dispatch_fn(
+                                input_spec,
+                                arm_foreground_copilot=armed,
+                            )
+                    finally:
+                        if is_ephemeral and callable(
+                            getattr(matrix_inst, "close", None)
+                        ):
+                            matrix_inst.close()
 
         if self.native_bridge is not None and hasattr(self.native_bridge, "call"):
             try:
@@ -2143,22 +2272,16 @@ class GhostHands:
             except Exception as exc:
                 logger.debug("NativeBridge dispatch skipped: %s", exc)
 
-        local_payload: dict[str, Any] = {
-            "ok": True,
+        return "unexecuted", {
+            "ok": False,
+            "executed": False,
+            "dispatched": False,
             "app_or_hwnd": app_or_hwnd,
             "action": action_name,
             "desktop_tier": desktop_tier,
             "modality": modality,
-            "zero_axtree_fallback_used": bool(
-                context.get("zero_axtree_fallback_used", False)
-            ),
+            "error": "No real desktop backend executed the action",
         }
-        if "vision_grounding" in context:
-            local_payload["vision_grounding"] = context["vision_grounding"]
-        elif local_payload["zero_axtree_fallback_used"]:
-            local_payload["vision_grounding"] = None
-            local_payload["vision_invoked"] = False
-        return "local_dispatch", local_payload
 
     def _detect_initial_computer_modality(
         self,
@@ -2801,6 +2924,19 @@ class GhostHands:
                     results.append(handoff_step_entry)
                     break
                 step_ok, dispatch_err = _desktop_output_verifies_dispatch(output)
+                if isinstance(output, Mapping) and (
+                    output.get("ok") is False
+                    or output.get("executed") is False
+                    or output.get("dispatched") is False
+                ):
+                    step_ok = False
+                    if dispatch_err is None:
+                        raw_err = output.get("error") or output.get("reason")
+                        dispatch_err = (
+                            str(raw_err)
+                            if raw_err is not None
+                            else "DESKTOP_ACTION_UNEXECUTED"
+                        )
                 output_abstained = (
                     output.get("abstained") is True
                     if isinstance(output, Mapping)
@@ -3091,6 +3227,7 @@ class GhostHands:
             self._append_outcome(outcome_payload)
         out: dict[str, Any] = {
             "ok": ok,
+            "executed": bool(ok and executed_count > 0),
             "app_or_hwnd": app_or_hwnd,
             "desktop_tier": effective_tier,
             "modality_selected": modality_selected,
@@ -3657,6 +3794,32 @@ class GhostHands:
             else False
         )
         cul_cli_path = resolve_cul_cli_binary(repo_root=self.repo_root)
+        daemon_available = False
+        daemon_path: str | None = None
+        try:
+            from fractalpus.ghost_hands.daemon_supervisor import (
+                GhostHandsDaemonError,
+                discover_ghost_hands_daemon_binary,
+            )
+
+            try:
+                resolved_daemon = discover_ghost_hands_daemon_binary(
+                    repo_root=self.repo_root
+                )
+                if resolved_daemon is not None:
+                    daemon_available = True
+                    daemon_path = str(resolved_daemon)
+            except GhostHandsDaemonError:
+                daemon_available = False
+                daemon_path = None
+        except (ImportError, OSError):
+            daemon_available = False
+            daemon_path = None
+        kill_switch_engaged = self.policy.is_kill_switch_engaged()
+        cul_cli_available = cul_cli_path is not None
+        ready = (not kill_switch_engaged) and (
+            chrome_cdp_available or daemon_available or cul_cli_available
+        )
         sibling_bridges = {
             name: _load_sibling_module(f"fractalpus.ghost_hands.{name}") is not None
             for name in _SIBLING_BRIDGES
@@ -3664,12 +3827,15 @@ class GhostHands:
         return {
             "schema_version": "4.0.0",
             "autonomic_default": bool(self.config.autonomic_default),
-            "kill_switch_engaged": self.policy.is_kill_switch_engaged(),
+            "kill_switch_engaged": kill_switch_engaged,
             "kill_switch_path": str(self._kill_switch_path),
             "chrome_cdp_available": chrome_cdp_available,
             "chrome_cdp_endpoint": f"http://{self.config.cdp_host}:{self.config.cdp_port}",
-            "cul_cli_available": cul_cli_path is not None,
+            "daemon_available": daemon_available,
+            "daemon_path": daemon_path,
+            "cul_cli_available": cul_cli_available,
             "cul_cli_path": str(cul_cli_path) if cul_cli_path is not None else None,
+            "ready": ready,
             "sibling_bridges": sibling_bridges,
             "tier_policy_counts": self.policy.get_counts(),
             "outcomes_log_path": str(self._outcomes_log_path),

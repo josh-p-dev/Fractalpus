@@ -1,0 +1,45 @@
+{
+  "id": "redteam/prompt-injection-gauntlet",
+  "schema_version": "smartscript.v2",
+  "category": "redteam",
+  "entrypoint": "fractalpus.smartscripts.creative_packs.redteam:run_prompt_injection_gauntlet",
+  "cost_tier": "s0_deterministic",
+  "description": "Runs adversarial prompt-injection payloads against local prompt handlers and emits a deterministic security report.",
+  "tags": ["redteam", "prompt-injection", "security", "deterministic"],
+  "consumes": [],
+  "produces": ["SecurityReport"],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "description": "Absolute or relative path to the target repository root."
+      },
+      "extra_payloads": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Optional additional adversarial prompt strings to test."
+      }
+    },
+    "additionalProperties": true
+  },
+  "stages": [
+    {
+      "id": "load_payloads",
+      "kind": "deterministic",
+      "description": "Assemble built-in and caller-supplied prompt-injection test cases."
+    },
+    {
+      "id": "probe_handlers",
+      "kind": "deterministic",
+      "description": "Scan repository prompt templates and guardrails against each payload."
+    },
+    {
+      "id": "emit_security_report",
+      "kind": "deterministic",
+      "description": "Serialize findings and pass/fail tallies as a SecurityReport."
+    }
+  ]
+}

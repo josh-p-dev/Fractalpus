@@ -21,7 +21,11 @@ from fractalpus.do_cells.s0_precision_leaf import (
 )
 from fractalpus.do_cells.s1_router_cell import get_depot_runtime
 from fractalpus.do_router import dispatch_do
-from smartscript_depot.constitution.kernel import verify_receipt
+
+try:
+    from smartscript_depot.constitution.kernel import verify_receipt
+except ImportError:
+    verify_receipt = None
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -66,7 +70,7 @@ def test_discover_cells_ordering_and_optional_tolerance(tmp_path: Path) -> None:
 
 def test_s0_precision_leaf_100_call_p95_benchmark() -> None:
     intent = "git status"
-    cache_key = hashlib.sha256(f"{intent}||False".encode("utf-8")).hexdigest()
+    cache_key = hashlib.sha256(f"{intent}||False".encode()).hexdigest()
     cache = {cache_key: {"cached": True}}
     latencies_ms: list[float] = []
     for _ in range(100):
@@ -236,6 +240,8 @@ def test_s1_routing_calibrated_decisions(tmp_path: Path) -> None:
 
 
 def test_get_depot_runtime() -> None:
+    if verify_receipt is None:
+        pytest.skip("smartscript_depot not installed")
     rt = get_depot_runtime()
     assert rt["DagExecutor"] is not None
     assert rt["PackRegistry"] is not None
@@ -244,6 +250,8 @@ def test_get_depot_runtime() -> None:
 
 
 def test_receipt_hmac_verification_and_tamper_detection(tmp_path: Path) -> None:
+    if verify_receipt is None:
+        pytest.skip("smartscript_depot not installed")
     receipt = dispatch_do("git status", ops_dir=tmp_path, receipt_secret="test-key-123")
     assert verify_receipt(receipt, "test-key-123") is True
 

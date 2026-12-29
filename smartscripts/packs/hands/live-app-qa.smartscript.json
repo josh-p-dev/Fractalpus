@@ -1,0 +1,86 @@
+{
+  "id": "hands/live-app-qa",
+  "schema_version": "smartscript.v2",
+  "category": "hands",
+  "entrypoint": "fractalpus.smartscripts.creative_packs.hands:run_live_app_qa",
+  "cost_tier": "s0_deterministic",
+  "description": "Inspect a running app URL or HTML snapshot with Ghost Hands QA checks and emit a VisualDiff and ArtifactReceipt.",
+  "tags": [
+    "ghost-hands",
+    "qa",
+    "browser",
+    "visual-diff",
+    "verification",
+    "deterministic"
+  ],
+  "consumes": [
+    "HtmlArtifact"
+  ],
+  "produces": [
+    "VisualDiff",
+    "ArtifactReceipt"
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Repository root path used for resolving relative artifacts and receipts."
+      },
+      "app_url": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional live application URL to probe during QA inspection."
+      },
+      "html_snapshot": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional HTML snapshot content or path to inspect offline."
+      },
+      "checks": {
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "type": "string"
+        },
+        "default": null,
+        "description": "Optional list of named QA checks to run."
+      },
+      "upstream_ports": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional upstream port payloads supplied during composition."
+      }
+    },
+    "additionalProperties": false
+  },
+  "stages": [
+    {
+      "id": "resolve_target",
+      "kind": "ingest",
+      "description": "Resolve the target app URL, HTML snapshot, or upstream HtmlArtifact payload."
+    },
+    {
+      "id": "run_checks",
+      "kind": "verify",
+      "description": "Run deterministic Ghost Hands QA checks across layout, DOM integrity, and interactive states."
+    },
+    {
+      "id": "emit_receipt",
+      "kind": "emit",
+      "description": "Emit VisualDiff findings and a signed ArtifactReceipt for downstream consumers."
+    }
+  ]
+}

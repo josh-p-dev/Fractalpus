@@ -1,0 +1,84 @@
+{
+  "id": "hands/browser-research-swarm",
+  "schema_version": "smartscript.v2",
+  "category": "hands",
+  "entrypoint": "fractalpus.smartscripts.creative_packs.hands:run_browser_research_swarm",
+  "cost_tier": "s0_deterministic",
+  "description": "Coordinate multi-source Ghost Hands browser research against target criteria and emit a MarkdownBrief and HtmlArtifact.",
+  "tags": [
+    "ghost-hands",
+    "browser",
+    "research",
+    "synthesis",
+    "brief",
+    "deterministic"
+  ],
+  "consumes": [],
+  "produces": [
+    "MarkdownBrief",
+    "HtmlArtifact"
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Repository root path used for storing research outputs and artifacts."
+      },
+      "sources": {
+        "type": [
+          "array",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional list of source objects or URLs to examine."
+      },
+      "criteria": {
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "type": "string"
+        },
+        "default": null,
+        "description": "Optional list of evaluation criteria used to rank findings."
+      },
+      "output_path": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional destination path for the rendered HTML research report."
+      },
+      "upstream_ports": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional upstream port payloads supplied during composition."
+      }
+    },
+    "additionalProperties": false
+  },
+  "stages": [
+    {
+      "id": "collect_sources",
+      "kind": "ingest",
+      "description": "Gather and normalize source entries and evaluation criteria for the research run."
+    },
+    {
+      "id": "score_findings",
+      "kind": "analyze",
+      "description": "Evaluate each source against the criteria using deterministic Ghost Hands heuristics."
+    },
+    {
+      "id": "publish_brief",
+      "kind": "emit",
+      "description": "Emit a concise MarkdownBrief and companion HtmlArtifact summary report."
+    }
+  ]
+}

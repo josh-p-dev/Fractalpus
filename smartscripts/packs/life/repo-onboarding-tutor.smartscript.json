@@ -1,0 +1,130 @@
+{
+  "id": "life/repo-onboarding-tutor",
+  "schema_version": "smartscript.v2",
+  "category": "life",
+  "entrypoint": "fractalpus.smartscripts.creative_packs.life:run_repo_onboarding_tutor",
+  "cost_tier": "s0_deterministic",
+  "description": "Composite onboarding tutor that combines git history analysis, dependency graphing, and a visual story deck into an interactive HTML tour and markdown quickstart brief.",
+  "tags": [
+    "life",
+    "onboarding",
+    "tutor",
+    "composite",
+    "documentation",
+    "architecture"
+  ],
+  "consumes": [],
+  "produces": [
+    "HtmlArtifact",
+    "MarkdownBrief"
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Path to the target repository root."
+      },
+      "focus_path": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional subdirectory or file path to emphasize in the onboarding tour."
+      },
+      "output_dir": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional directory where generated HTML and markdown artifacts are written."
+      },
+      "upstream_ports": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional precomputed port payloads keyed by port name."
+      }
+    },
+    "required": []
+  },
+  "composes": [
+    {
+      "id": "detective/git-archaeologist",
+      "entrypoint": "fractalpus.smartscripts.creative_packs.detective:run_git_archaeologist",
+      "consumes": [],
+      "produces": [
+        "HistoricalContext"
+      ]
+    },
+    {
+      "id": "creative/diagram-architect",
+      "entrypoint": "fractalpus.smartscripts.creative_packs.creative:run_diagram_architect",
+      "consumes": [],
+      "produces": [
+        "RepoGraph"
+      ]
+    },
+    {
+      "id": "creative/visual-story-deck",
+      "entrypoint": "fractalpus.smartscripts.creative_packs.creative:run_visual_story_deck",
+      "consumes": [
+        "HistoricalContext",
+        "RepoGraph"
+      ],
+      "produces": [
+        "HtmlArtifact"
+      ]
+    }
+  ],
+  "stages": [
+    {
+      "id": "extract_history",
+      "pack": "detective/git-archaeologist",
+      "description": "Collect git commit history, key milestones, and active hotspots into HistoricalContext.",
+      "consumes": [],
+      "produces": [
+        "HistoricalContext"
+      ]
+    },
+    {
+      "id": "build_repo_graph",
+      "pack": "creative/diagram-architect",
+      "description": "Scan repository modules and import edges into a structured RepoGraph.",
+      "consumes": [],
+      "produces": [
+        "RepoGraph"
+      ]
+    },
+    {
+      "id": "render_story_deck",
+      "pack": "creative/visual-story-deck",
+      "description": "Combine HistoricalContext and RepoGraph into a self-contained visual story deck HTML artifact.",
+      "consumes": [
+        "HistoricalContext",
+        "RepoGraph"
+      ],
+      "produces": [
+        "HtmlArtifact"
+      ]
+    },
+    {
+      "id": "assemble_onboarding_brief",
+      "description": "Assemble the interactive HTML tour and a concise markdown quickstart brief with entry points and recommended reading order.",
+      "consumes": [
+        "HistoricalContext",
+        "RepoGraph",
+        "HtmlArtifact"
+      ],
+      "produces": [
+        "HtmlArtifact",
+        "MarkdownBrief"
+      ]
+    }
+  ]
+}

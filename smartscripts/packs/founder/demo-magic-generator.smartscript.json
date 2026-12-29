@@ -1,0 +1,79 @@
+{
+  "id": "founder/demo-magic-generator",
+  "schema_version": "smartscript.v2",
+  "category": "founder",
+  "entrypoint": "fractalpus.smartscripts.creative_packs.founder:run_demo_magic_generator",
+  "cost_tier": "s0_deterministic",
+  "description": "Scans repository entrypoints, scripts, and README commands to render a grounded, timed interactive demo script scaled to the target duration.",
+  "tags": [
+    "founder",
+    "s0",
+    "demo",
+    "script",
+    "onboarding",
+    "markdown"
+  ],
+  "consumes": [
+    {
+      "port": "RepoGraph",
+      "schema_type": "RepoGraph",
+      "required": false,
+      "description": "Optional upstream repository graph data to enrich demo coverage."
+    }
+  ],
+  "produces": [
+    "MarkdownBrief"
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Root directory of the repository to inspect for runnable demo surfaces."
+      },
+      "duration_seconds": {
+        "type": "integer",
+        "default": 60,
+        "minimum": 15,
+        "description": "Target runtime in seconds for the generated timed demo script."
+      },
+      "upstream_ports": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional map of upstream port payloads passed during composition."
+      }
+    },
+    "additionalProperties": false
+  },
+  "stages": [
+    {
+      "id": "repo_surface_scan",
+      "tier": "s0",
+      "kind": "deterministic",
+      "description": "Inspect pyproject.toml, package.json, README commands, Python entrypoints, and optional RepoGraph context.",
+      "depends_on": []
+    },
+    {
+      "id": "timed_beat_design",
+      "tier": "s0",
+      "kind": "deterministic",
+      "description": "Allocate grounded commands and presenter cues into timed beats scaled to duration_seconds.",
+      "depends_on": [
+        "repo_surface_scan"
+      ]
+    },
+    {
+      "id": "script_render",
+      "tier": "s0",
+      "kind": "deterministic",
+      "description": "Render the complete zero-setup interactive demo script as a MarkdownBrief.",
+      "depends_on": [
+        "timed_beat_design"
+      ]
+    }
+  ]
+}

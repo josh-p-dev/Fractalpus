@@ -176,8 +176,29 @@ def test_stamp_hooks_config_quotes_whitespace_python_path() -> None:
 # ---------------------------------------------------------------------------
 
 
+def _expected_registered_hook_count(raw_cfg: dict) -> int:
+    """Derive unique enabled (event, command) entrypoints dynamically from hooks.json."""
+    seen: set[tuple[str, str]] = set()
+    for section in raw_cfg.values():
+        if not isinstance(section, dict) or not section.get("enabled", True):
+            continue
+        for event_name, entries in section.items():
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                sub_hooks = entry.get("hooks") if isinstance(entry.get("hooks"), list) else [entry]
+                for hook in sub_hooks:
+                    if isinstance(hook, dict) and hook.get("command"):
+                        seen.add((event_name, str(hook["command"])))
+    return len(seen)
+
+
 def test_stripped_path_canary_passes_5_of_5_stamped_and_fails_unstamped(tmp_path: Path) -> None:
     raw_cfg = json.loads(REPO_HOOKS_JSON.read_text(encoding="utf-8"))
+    expected_count = _expected_registered_hook_count(raw_cfg)
+    assert expected_count >= 5
     generous_cfg = _set_all_hook_timeouts(raw_cfg, 60)
 
     unstamped_hooks = tmp_path / "hooks_unstamped.json"
@@ -190,8 +211,10 @@ def test_stripped_path_canary_passes_5_of_5_stamped_and_fails_unstamped(tmp_path
     assert stamp_res.commands_rewritten > 0
 
     pass_result = run_stripped_path_hook_canary(REPO_ROOT, hooks_json_path=stamped_hooks)
-    assert pass_result["ok"] is True, f"Expected 5/5 pass, got: {pass_result}"
-    assert pass_result["checked_count"] == 5
+    assert pass_result["ok"] is True, (
+        f"Expected {expected_count}/{expected_count} pass, got: {pass_result}"
+    )
+    assert pass_result["checked_count"] == expected_count
     assert pass_result["failed_count"] == 0
     assert {r["event"] for r in pass_result["results"]} == {
         "SessionStart",
@@ -223,6 +246,8 @@ def test_doctor_hooks_stripped_path_canary_reports_5_of_5_and_errors_unstamped(
     )
 
     raw_cfg = json.loads(REPO_HOOKS_JSON.read_text(encoding="utf-8"))
+    expected_count = _expected_registered_hook_count(raw_cfg)
+    assert expected_count >= 5
     generous_cfg = _set_all_hook_timeouts(raw_cfg, 60)
     installed_hooks = plugin_root / "hooks.json"
     installed_hooks.write_text(json.dumps(generous_cfg, indent=2) + "\n", encoding="utf-8")
@@ -231,14 +256,14 @@ def test_doctor_hooks_stripped_path_canary_reports_5_of_5_and_errors_unstamped(
     bad_check = _check_hooks_stripped_path_canary(REPO_ROOT, {"plugins_dir": str(plugins_dir)})
     assert bad_check["status"] == "error"
     assert bad_check["evidence"]["failed_count"] >= 1
-    assert bad_check["evidence"]["checked_count"] == 5
+    assert bad_check["evidence"]["checked_count"] == expected_count
 
-    # Stamped install must pass 5/5
+    # Stamped install must pass all registered entrypoints
     stamp_hooks_json_python_exe(installed_hooks, python_exe=sys.executable)
     ok_check = _check_hooks_stripped_path_canary(REPO_ROOT, {"plugins_dir": str(plugins_dir)})
     assert ok_check["status"] == "ok", f"Expected ok check, got: {ok_check}"
-    assert ok_check["evidence"]["passed_count"] == 5
-    assert ok_check["evidence"]["checked_count"] == 5
+    assert ok_check["evidence"]["passed_count"] == expected_count
+    assert ok_check["evidence"]["checked_count"] == expected_count
     assert ok_check["evidence"]["failed_count"] == 0
 
 
@@ -278,6 +303,8 @@ def test_doctor_hooks_stripped_path_canary_timeout_floor_non_mutating(tmp_path: 
     )
 
     raw_cfg = json.loads(REPO_HOOKS_JSON.read_text(encoding="utf-8"))
+    expected_count = _expected_registered_hook_count(raw_cfg)
+    assert expected_count >= 5
     low_timeout_cfg = _set_all_hook_timeouts(raw_cfg, 2)
     installed_hooks = plugin_root / "hooks.json"
     installed_hooks.write_text(json.dumps(low_timeout_cfg, indent=2) + "\n", encoding="utf-8")
@@ -288,9 +315,11 @@ def test_doctor_hooks_stripped_path_canary_timeout_floor_non_mutating(tmp_path: 
         REPO_ROOT,
         {"plugins_dir": str(plugins_dir), "hook_canary_timeout": 60.0},
     )
-    assert ok_check["status"] == "ok", f"Expected 5/5 ok with timeout floor, got: {ok_check}"
-    assert ok_check["evidence"]["passed_count"] == 5
-    assert ok_check["evidence"]["checked_count"] == 5
+    assert ok_check["status"] == "ok", (
+        f"Expected {expected_count}/{expected_count} ok with timeout floor, got: {ok_check}"
+    )
+    assert ok_check["evidence"]["passed_count"] == expected_count
+    assert ok_check["evidence"]["checked_count"] == expected_count
     assert ok_check["evidence"]["failed_count"] == 0
     assert installed_hooks.read_bytes() == original_bytes
 

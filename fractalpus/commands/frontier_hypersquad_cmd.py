@@ -16,26 +16,20 @@ from typing import Any
 
 from fractalpus.commands import CommandSpec
 
-_MOD_AIMD = "fractalpus.frontier.hypersquad.aimd_governor"
-_MOD_CRYSTALLIZER = "fractalpus.frontier.hypersquad.crystallizer_rung34"
-_MOD_JAIL = "fractalpus.frontier.hypersquad.repo_sandbox_jail"
-_MOD_LIAISONS = "fractalpus.frontier.hypersquad.specialist_liaisons"
-
-
 def _load_aimd() -> Any:
-    return importlib.import_module(_MOD_AIMD)
+    return importlib.import_module("fractalpus.frontier.hypersquad.aimd_governor")
 
 
 def _load_crystallizer() -> Any:
-    return importlib.import_module(_MOD_CRYSTALLIZER)
+    return importlib.import_module("fractalpus.frontier.hypersquad.crystallizer_rung34")
 
 
 def _load_jail() -> Any:
-    return importlib.import_module(_MOD_JAIL)
+    return importlib.import_module("fractalpus.frontier.hypersquad.repo_sandbox_jail")
 
 
 def _load_liaisons() -> Any:
-    return importlib.import_module(_MOD_LIAISONS)
+    return importlib.import_module("fractalpus.frontier.hypersquad.specialist_liaisons")
 
 
 def _load_json_input(raw: str | None) -> Any:

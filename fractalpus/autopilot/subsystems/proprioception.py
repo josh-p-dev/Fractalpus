@@ -19,6 +19,7 @@ import tempfile
 import time
 from typing import Any
 
+from fractalpus.autopilot.proprioception.critic import evaluate_snapshot
 from fractalpus.autopilot.proprioception.probes import collect_proprioception_snapshot
 from fractalpus.autopilot.proprioception.reflexes import apply_reflexes
 
@@ -111,6 +112,7 @@ def _resolve_dependencies() -> tuple[dict[str, Callable[..., Any]], list[str]]:
 
     static_defaults: dict[str, Callable[..., Any]] = {
         "fractalpus.autopilot.proprioception.probes": collect_proprioception_snapshot,
+        "fractalpus.autopilot.proprioception.critic": evaluate_snapshot,
         "fractalpus.autopilot.proprioception.reflexes": apply_reflexes,
     }
 

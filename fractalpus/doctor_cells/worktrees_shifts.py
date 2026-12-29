@@ -5,13 +5,17 @@ Pure Python 3.10+ stdlib only (``python -I`` safe, zero external dependencies).
 
 from __future__ import annotations
 
+import hashlib
+import os
 from pathlib import Path
 import subprocess
 from typing import Any
 
 from ._common import (
     DEFAULT_WORKTREE_ALERT_THRESHOLD,
+    _load_disk_cache,
     _make_check,
+    _save_disk_cache,
     _read_json,
     _resolve_attr,
     _resolve_ops_dir,
@@ -25,18 +29,39 @@ def _check_shifts_orphaned_cards(repo_root: Path, ctx: dict[str, Any]) -> dict[s
     if not shifts_dir.is_dir():
         return _make_check(cid, severity="WARN", status="ok", symptom="No .ops/shifts directory present.")
 
+    # DirEntry.stat uses the metadata returned by FindFirstFile on Windows.
+    # Retain only the classification, never card contents. Recheck additions,
+    # edits and replacements and discard entries for deleted cards.
+    cache_name = "shift_cards_" + hashlib.sha256(os.fsencode(shifts_dir)).hexdigest()
+    cached = _load_disk_cache(cache_name) if ctx.get("fast_default_run") else {}
+    current: dict[str, list[Any]] = {}
     orphaned: list[str] = []
-    for path in sorted(shifts_dir.glob("*.json")):
-        low = path.name.lower()
-        if path.name.startswith(".") or any(
-            bad in low for bad in (".staleness", ".lock", ".tmp", ".bak", ".backup", "~")
-        ):
-            continue
-        data, err = _read_json(path)
-        if err or not isinstance(data, dict):
-            continue
-        if data.get("status") == "active" and data.get("orphaned") is True:
-            orphaned.append(path.name)
+    with os.scandir(shifts_dir) as entries:
+        for entry in entries:
+            low = entry.name.lower()
+            if not low.endswith(".json") or low.startswith(".") or any(
+                bad in low for bad in (".staleness", ".lock", ".tmp", ".bak", ".backup", "~")
+            ):
+                continue
+            try:
+                stat = entry.stat()
+            except OSError:
+                continue
+            signature = [stat.st_mtime_ns, stat.st_size, stat.st_ctime_ns]
+            prev = cached.get(entry.name)
+            if isinstance(prev, list) and prev[:-1] == signature and isinstance(prev[-1], bool):
+                active_orphan = prev[-1]
+            else:
+                data, err = _read_json(Path(entry.path))
+                if err or not isinstance(data, dict):
+                    continue
+                active_orphan = data.get("status") == "active" and data.get("orphaned") is True
+            current[entry.name] = [*signature, active_orphan]
+            if active_orphan:
+                orphaned.append(entry.name)
+    if ctx.get("fast_default_run") and current != cached:
+        _save_disk_cache(cache_name, current)
+    orphaned.sort()
 
     if not orphaned:
         return _make_check(cid, severity="WARN", status="ok", symptom="No orphaned active shift cards found.")

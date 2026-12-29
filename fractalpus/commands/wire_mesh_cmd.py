@@ -125,7 +125,6 @@ def cmd_wire_mesh(args: argparse.Namespace) -> int:
                 allow_system2_fallback=bool(getattr(args, "allow_system2_fallback", False)),
                 shared_contracts=bool(getattr(args, "shared_contracts", False)),
                 risk_high=bool(getattr(args, "risk_high", False)),
-                sniper_max_files=getattr(args, "sniper_max_files", 0),
                 repo_root=repo_root,
             )
             body: dict[str, Any] = {
@@ -326,12 +325,6 @@ def register_parser(
         "--risk-high",
         action="store_true",
         help="Flag high-risk tasks requiring 4-tier governance.",
-    )
-    p_route.add_argument(
-        "--sniper-max-files",
-        type=int,
-        default=0,
-        help="Custom sniper max-file threshold (0 uses default 20).",
     )
     p_route.add_argument(
         "--market-tasks-json",

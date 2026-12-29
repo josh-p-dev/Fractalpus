@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
 from ._common import (
+    _CACHE_MISS,
     _atomic_write_json,
+    _cache_get,
+    _cache_set,
+    _load_disk_cache,
     _make_check,
     _read_json,
     _resolve_attr,
     _resolve_ops_dir,
+    _save_disk_cache,
     _sha256_file,
     _sha256_text_crlf,
     _sha256_text_lf,
@@ -32,15 +38,51 @@ _CURRENT_TEMPLATE = (
 
 
 def _inspect_smartscripts_summary(repo_root: Path) -> dict[str, Any]:
+    cache_key = f"smartscripts_summary:{repo_root}"
+    cached_summary = _cache_get(cache_key)
+    if cached_summary is not _CACHE_MISS:
+        return dict(cached_summary)
     resolve_ops_dir = _resolve_attr("_resolve_ops_dir", _resolve_ops_dir)
     ss_dir = resolve_ops_dir(repo_root) / "smartscripts"
     if not ss_dir.is_dir():
-        return {"present": False, "total": 0, "healthy": 0, "degraded": []}
+        summary = {"present": False, "total": 0, "healthy": 0, "degraded": []}
+        _cache_set(cache_key, summary)
+        return dict(summary)
+    disk_cache = _load_disk_cache("smartscripts_summary_v1")
+    disk_dirty = False
     total = 0
     degraded: list[str] = []
     for skill_dir in sorted(p for p in ss_dir.iterdir() if p.is_dir()):
-        active_data, active_err = _read_json(skill_dir / "active.json")
-        health_data, health_err = _read_json(skill_dir / "health.json")
+        active_path = skill_dir / "active.json"
+        health_path = skill_dir / "health.json"
+        try:
+            a_st = active_path.stat() if active_path.is_file() else None
+            h_st = health_path.stat() if health_path.is_file() else None
+        except OSError:
+            a_st = h_st = None
+        dir_key = os.path.normcase(os.path.abspath(str(skill_dir)))
+        prev = disk_cache.get(dir_key)
+        if isinstance(prev, dict) and prev.get("status") == "ok":
+            m_rel = prev.get("manifest_rel")
+            m_check = (skill_dir / m_rel) if isinstance(m_rel, str) and m_rel else None
+            try:
+                m_st = m_check.stat() if (m_check is not None and m_check.is_file()) else None
+            except OSError:
+                m_st = None
+            sig = [
+                a_st.st_mtime_ns if a_st else None,
+                a_st.st_size if a_st else None,
+                h_st.st_mtime_ns if h_st else None,
+                h_st.st_size if h_st else None,
+                m_st.st_mtime_ns if m_st else None,
+                m_st.st_size if m_st else None,
+            ]
+            if prev.get("sig") == sig:
+                total += 1
+                continue
+
+        active_data, active_err = _read_json(active_path) if a_st is not None else (None, "missing")
+        health_data, health_err = _read_json(health_path) if h_st is not None else (None, "missing")
         active_obj = active_data if (not active_err and isinstance(active_data, dict)) else {}
         health_obj = health_data if (not health_err and isinstance(health_data, dict)) else {}
         active_ver = active_obj.get("active_version")
@@ -65,7 +107,32 @@ def _inspect_smartscripts_summary(repo_root: Path) -> dict[str, Any]:
         )
         if is_bad:
             degraded.append(skill_dir.name)
-    return {"present": True, "total": total, "healthy": total - len(degraded), "degraded": degraded}
+            if dir_key in disk_cache:
+                disk_cache.pop(dir_key, None)
+                disk_dirty = True
+        else:
+            try:
+                m_st_ok = manifest_path.stat() if manifest_path.is_file() else None
+            except OSError:
+                m_st_ok = None
+            disk_cache[dir_key] = {
+                "status": "ok",
+                "manifest_rel": manifest_path.name if m_st_ok is not None else "",
+                "sig": [
+                    a_st.st_mtime_ns if a_st else None,
+                    a_st.st_size if a_st else None,
+                    h_st.st_mtime_ns if h_st else None,
+                    h_st.st_size if h_st else None,
+                    m_st_ok.st_mtime_ns if m_st_ok else None,
+                    m_st_ok.st_size if m_st_ok else None,
+                ],
+            }
+            disk_dirty = True
+    if disk_dirty:
+        _save_disk_cache("smartscripts_summary_v1", disk_cache)
+    summary = {"present": True, "total": total, "healthy": total - len(degraded), "degraded": degraded}
+    _cache_set(cache_key, summary)
+    return dict(summary)
 
 
 def _check_ops_state_files(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
@@ -131,19 +198,50 @@ def _check_smartscripts_integrity(repo_root: Path, ctx: dict[str, Any]) -> dict[
     drifted: list[str] = []
     degraded: list[str] = []
     checked = 0
+    cache_hits = 0
+    disk_cache = _load_disk_cache("smartscripts_integrity_v1")
+    disk_dirty = False
     for manifest in sorted(ss_dir.glob("*/v1.manifest.json")):
         checked += 1
+        script_path = manifest.parent / "v1_script.py"
+        try:
+            m_st = manifest.stat()
+            s_st = script_path.stat() if script_path.is_file() else None
+        except OSError:
+            m_st = s_st = None
+        m_key = os.path.normcase(os.path.abspath(str(manifest)))
+        sig = [
+            m_st.st_mtime_ns if m_st else None,
+            m_st.st_size if m_st else None,
+            s_st.st_mtime_ns if s_st else None,
+            s_st.st_size if s_st else None,
+        ]
+        prev = disk_cache.get(m_key)
+        if (
+            m_st is not None
+            and isinstance(prev, dict)
+            and prev.get("status") == "ok"
+            and prev.get("sig") == sig
+        ):
+            cache_hits += 1
+            continue
+
         data, err = _read_json(manifest)
         if err or not isinstance(data, dict):
             drifted.append(f"{manifest.parent.name}:invalid_manifest")
+            if m_key in disk_cache:
+                disk_cache.pop(m_key, None)
+                disk_dirty = True
             continue
+        bad = False
         if data.get("degraded") is True:
             degraded.append(manifest.parent.name)
+            bad = True
         expected = data.get("sha256") or data.get("script_sha256")
-        script_path = manifest.parent / "v1_script.py"
         if isinstance(expected, str) and expected.strip():
             if not script_path.is_file():
                 drifted.append(f"{manifest.parent.name}:missing_script")
+                bad = True
             else:
                 expected_low = expected.strip().lower()
                 if (
@@ -152,6 +250,17 @@ def _check_smartscripts_integrity(repo_root: Path, ctx: dict[str, Any]) -> dict[
                     and sha256_text_crlf(script_path).lower() != expected_low
                 ):
                     drifted.append(f"{manifest.parent.name}:sha256_mismatch")
+                    bad = True
+        if bad:
+            if m_key in disk_cache:
+                disk_cache.pop(m_key, None)
+                disk_dirty = True
+        elif m_st is not None:
+            disk_cache[m_key] = {"status": "ok", "sig": sig}
+            disk_dirty = True
+
+    if disk_dirty:
+        _save_disk_cache("smartscripts_integrity_v1", disk_cache)
 
     if drifted or degraded:
         return _make_check(
@@ -161,7 +270,7 @@ def _check_smartscripts_integrity(repo_root: Path, ctx: dict[str, Any]) -> dict[
             fixable=False,
             symptom=f"SmartScript integrity failure: drifted={drifted}, degraded={degraded}",
             root_cause="Manifest SHA-256 mismatch or degraded flag set.",
-            evidence={"checked": checked, "drifted": drifted, "degraded": degraded},
+            evidence={"checked": checked, "cache_hits": cache_hits, "drifted": drifted, "degraded": degraded},
             remediation="Regenerate or restore the affected SmartScript manifest and script.",
         )
 
@@ -170,7 +279,7 @@ def _check_smartscripts_integrity(repo_root: Path, ctx: dict[str, Any]) -> dict[
         severity="ERROR",
         status="ok",
         symptom=f"Verified {checked} SmartScript manifest(s).",
-        evidence={"checked": checked},
+        evidence={"checked": checked, "cache_hits": cache_hits},
     )
 
 

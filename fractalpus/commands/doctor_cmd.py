@@ -63,20 +63,63 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     repo_dir = Path(args.repo).expanduser().resolve() if getattr(args, "repo", None) else Path.cwd().resolve()
     plugins_dir = Path(args.plugins_dir).expanduser().resolve() if getattr(args, "plugins_dir", None) else None
     strict_mode = bool(getattr(args, "strict", False))
-    if bool(getattr(args, "dry_run", False)):
+    fix_mode = bool(getattr(args, "fix", False))
+    yes_mode = bool(getattr(args, "yes", False))
+    verify_live = bool(getattr(args, "verify_live", False))
+    verbose_mode = bool(getattr(args, "verbose", False))
+    raw_check = getattr(args, "check", None)
+    check_id: str | None = None if raw_check in (None, "__ALL__") else str(raw_check)
+
+    if check_id is not None:
+        resolved_plugins_dir = plugins_dir if plugins_dir is not None else _default_plugins_dir()
         report = doctor_mod.run_doctor(
             repo_dir,
-            fix=bool(getattr(args, "fix", False)),
-            dry_run=True,
+            fix=fix_mode,
+            dry_run=bool(getattr(args, "dry_run", False)),
+            yes=yes_mode,
             strict=strict_mode,
-            plugins_dir=plugins_dir,
+            check=check_id,
+            verify_live=verify_live,
+            plugins_dir=resolved_plugins_dir,
+            verbose=verbose_mode,
         )
         if "elapsed_ms" not in report:
             total_ms = round((time.perf_counter() - t_start) * 1000.0, 3)
             report["elapsed_ms"] = total_ms
             report.setdefault("duration_ms", total_ms)
         out_path = getattr(args, "out", "") or ""
-        text = json.dumps(report, indent=2) if getattr(args, "json", False) else doctor_mod.format_human(report)
+        text = (
+            json.dumps(report, indent=2)
+            if getattr(args, "json", False)
+            else doctor_mod.format_human(report, verbose=verbose_mode)
+        )
+        if out_path:
+            Path(out_path).write_text(text + "\n", encoding="utf-8", newline="\n")
+        else:
+            print(text, flush=True)
+        return int(report.get("exit_code", 0))
+
+    if bool(getattr(args, "dry_run", False)):
+        report = doctor_mod.run_doctor(
+            repo_dir,
+            fix=fix_mode,
+            dry_run=True,
+            yes=yes_mode,
+            strict=strict_mode,
+            verify_live=verify_live,
+            plugins_dir=plugins_dir,
+            verbose=verbose_mode,
+        )
+        if "elapsed_ms" not in report:
+            total_ms = round((time.perf_counter() - t_start) * 1000.0, 3)
+            report["elapsed_ms"] = total_ms
+            report.setdefault("duration_ms", total_ms)
+        out_path = getattr(args, "out", "") or ""
+        text = (
+            json.dumps(report, indent=2)
+            if getattr(args, "json", False)
+            else doctor_mod.format_human(report, verbose=verbose_mode)
+        )
         if out_path:
             Path(out_path).write_text(text + "\n", encoding="utf-8", newline="\n")
         else:
@@ -91,7 +134,6 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         from fractalpus.commands.cli_cells.doctor_checks_cell import _run_doctor_checks as _cell_run_doctor_checks
 
         run_legacy_checks = _cell_run_doctor_checks
-    fix_mode = bool(getattr(args, "fix", False))
     all_mode = bool(getattr(args, "all", False))
     if not fix_mode:
         import os
@@ -112,6 +154,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         if not had_check_timeout:
             os.environ["FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S"] = "60.0" if all_mode else "15.0"
 
+        had_extra_timeout = "FRACTALPUS_DOCTOR_EXTRA_TIMEOUT_S" in os.environ
+        prev_extra_timeout = os.environ.get("FRACTALPUS_DOCTOR_EXTRA_TIMEOUT_S")
+        if not had_extra_timeout:
+            # Avoid premature 1.2s guillotining of vitals/peer_reviewers/accelerators
+            # during cold module load while keeping a bounded ceiling.
+            os.environ["FRACTALPUS_DOCTOR_EXTRA_TIMEOUT_S"] = "30.0" if all_mode else "5.0"
+
         box: dict[str, Any] = {}
         errs: dict[str, BaseException] = {}
         timings: dict[str, float] = {}
@@ -123,8 +172,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                     repo_dir,
                     fix=False,
                     dry_run=False,
+                    yes=yes_mode,
                     strict=strict_mode,
+                    verify_live=verify_live,
                     plugins_dir=resolved_plugins_dir,
+                    verbose=verbose_mode,
                 )
             except BaseException as exc:  # noqa: BLE001
                 errs["v3"] = exc
@@ -134,10 +186,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         def _run_leg() -> None:
             t0 = time.perf_counter()
             try:
-                box["leg"] = run_legacy_checks(
-                    repo_dir=repo_dir,
-                    plugins_dir=resolved_plugins_dir,
-                )
+                from contextlib import nullcontext
+                from fractalpus.commands.cli_cells._doctor_checks_extra import _prefetch_checks
+
+                # The two independent probes can overlap Git and capability
+                # discovery. --all retains its serial execution contract.
+                prefetch = nullcontext({}) if all_mode else _prefetch_checks(repo_dir)
+                with prefetch as durations:
+                    legacy = run_legacy_checks(repo_dir=repo_dir, plugins_dir=resolved_plugins_dir)
+                    for row in legacy.get("checks", []):
+                        if row.get("name") in durations:
+                            row["duration_ms"] = durations[row["name"]]
+                    box["leg"] = legacy
             except BaseException as exc:  # noqa: BLE001
                 errs["leg"] = exc
             finally:
@@ -163,6 +223,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 os.environ.pop("FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S", None)
             elif prev_check_timeout is not None:
                 os.environ["FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S"] = prev_check_timeout
+            if not had_extra_timeout:
+                os.environ.pop("FRACTALPUS_DOCTOR_EXTRA_TIMEOUT_S", None)
+            elif prev_extra_timeout is not None:
+                os.environ["FRACTALPUS_DOCTOR_EXTRA_TIMEOUT_S"] = prev_extra_timeout
 
         if "v3" in errs:
             raise errs["v3"]
@@ -205,8 +269,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             repo_dir,
             fix=True,
             dry_run=False,
+            yes=yes_mode,
             strict=strict_mode,
+            verify_live=verify_live,
             plugins_dir=resolved_plugins_dir,
+            verbose=verbose_mode,
         )
         result = run_legacy_checks(repo_dir=repo_dir, plugins_dir=resolved_plugins_dir)
     checks = list(result.get("checks") or [])
@@ -236,7 +303,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             suppressed_v2.update(v2_ids)
     for v3c in v3_report.get("checks") or []:
         cid = str(v3c.get("id") or "")
-        if not cid or cid in existing_names or cid in suppressed_v2:
+        if not cid or cid in existing_names:
             continue
         raw_st = str(v3c.get("status") or "ok").lower()
         v3_ev = v3c.get("evidence")
@@ -245,6 +312,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             or bool(v3c.get("timed_out"))
             or (isinstance(v3_ev, dict) and bool(v3_ev.get("timed_out")))
         )
+        if cid in suppressed_v2 and not v3_timed_out and raw_st != "error":
+            continue
         if v3_timed_out:
             mapped_status = "FAIL"
         else:
@@ -293,6 +362,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             or bool(c.get("timed_out"))
         )
         if is_to:
+            c["timed_out"] = True
             c["status"] = "FAIL"
             has_timeout = True
         else:
@@ -333,7 +403,17 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
     p_doctor.add_argument("--plugins-dir", help="Plugins parent directory (defaults to ~/.gemini/config/plugins).")
     p_doctor.add_argument("--fix", action="store_true", help="Auto-fix lockfile version drift and orphaned staging dirs.")
     p_doctor.add_argument("--dry-run", action="store_true", help="Preview --fix actions without writing to disk.")
+    p_doctor.add_argument("--yes", action="store_true", help="Confirm destructive repairs.")
     p_doctor.add_argument("--strict", action="store_true", help="Treat warnings as non-zero exit (exit=1).")
+    p_doctor.add_argument(
+        "--check",
+        nargs="?",
+        const="__ALL__",
+        default=None,
+        help="Run read-only check mode, or a single v3 check ID when provided (e.g. --check organ.runtime_activation).",
+    )
+    p_doctor.add_argument("--verify-live", action="store_true", help="Run optional live probes.")
+    p_doctor.add_argument("--verbose", action="store_true", help="Include additional diagnostic details.")
     p_doctor.add_argument(
         "--all",
         action="store_true",

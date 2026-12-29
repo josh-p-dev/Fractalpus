@@ -102,7 +102,6 @@ def test_build_ci_triage_sniper_cmd_accepted_by_real_launch_parser(tmp_path: Pat
         repo_root=tmp_path,
         worktree=str(tmp_path),
         suspect_files=["fractalpus/autopilot/ci_triage_v2.py", "../escape.py", "/abs/path.py"],
-        sniper_max_files=20,
     )
 
     assert "--prompt" not in cmd

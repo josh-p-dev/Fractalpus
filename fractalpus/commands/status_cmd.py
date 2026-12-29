@@ -28,6 +28,34 @@ def cmd_status(args: argparse.Namespace) -> int:
         native_rc = try_native_cli_hotpath(forwarded)
         if native_rc is not None:
             return int(native_rc)
+
+    if any(
+        getattr(args, flag, False)
+        for flag in ("tree", "swarm", "verbose", "summary", "watch", "shifts_dir")
+    ):
+        from fractalpus import status_reader
+
+        sr_argv: list[str] = []
+        if getattr(args, "tree", False):
+            sr_argv.append("--tree")
+        elif getattr(args, "swarm", False):
+            sr_argv.append("--swarm")
+        elif getattr(args, "verbose", False):
+            sr_argv.append("--verbose")
+        elif getattr(args, "summary", False):
+            sr_argv.append("--summary")
+        elif getattr(args, "json", False):
+            sr_argv.append("--json")
+        if getattr(args, "watch", False):
+            sr_argv.append("--watch")
+        if getattr(args, "interval", None) is not None:
+            sr_argv.extend(["--interval", str(args.interval)])
+        if getattr(args, "repo", None):
+            sr_argv.extend(["--repo", str(args.repo)])
+        if getattr(args, "shifts_dir", None):
+            sr_argv.extend(["--shifts-dir", str(args.shifts_dir)])
+        return int(status_reader.main(sr_argv))
+
     cli = get_cli_module()
     return int(cli.cmd_status(args))
 
@@ -40,6 +68,13 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
     p_status.add_argument("--repo", help="Repository directory to inspect (defaults to cwd).")
     p_status.add_argument("--plugins-dir", help="Plugins parent directory (defaults to ~/.gemini/config/plugins).")
     p_status.add_argument("--json", action="store_true", help="Output JSON.")
+    p_status.add_argument("--tree", action="store_true", help="Show hierarchical mission and live lane tree.")
+    p_status.add_argument("--swarm", action="store_true", help="Show compact swarm summary.")
+    p_status.add_argument("--verbose", action="store_true", help="Show source health and schema warnings.")
+    p_status.add_argument("--summary", action="store_true", help="Show compact <=2047-byte summary.")
+    p_status.add_argument("--watch", action="store_true", help="Poll status until interrupted (TTY only).")
+    p_status.add_argument("--interval", type=float, default=None, help="Watch refresh interval in seconds.")
+    p_status.add_argument("--shifts-dir", default=None, help="Override shifts directory path.")
     p_status.add_argument("--native", action="store_true", help="Route through the native Blood CLI binary when available.")
     p_status.add_argument("--fast", action="store_true", help="Alias for --native fast-path status.")
     p_status.set_defaults(func=cmd_status)

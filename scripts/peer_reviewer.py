@@ -9,9 +9,7 @@ Guarantees:
   2. Graceful degradation: never crash or block if disabled or CLI is unavailable.
   3. Anti-slop hard cap: max_passes_per_pr = 1 enforced via .ops/peer_review_ledger.jsonl.
   4. Blast-radius / doc-only gating: doc-only diffs are skipped; high-blast-radius
-     diffs (core runtime, hooks, bus, workflows, scripts, security/safety paths)
-     always trigger review regardless of file count; low-blast-radius diffs under
-     skip_trivial_under_files are skipped.
+     and non-doc diffs run Pass-1 review regardless of file count.
   5. Clean config separation: configured in .ops/fractalpus.json (never touches banned_models).
 """
 from __future__ import annotations
@@ -37,7 +35,6 @@ _THIS_DIR = Path(__file__).resolve().parent
 # Fallback defaults if config_loader is unavailable
 _DEFAULT_CONFIG = {
     "max_passes_per_pr": 1,
-    "skip_trivial_under_files": 4,
     "auto_leverage_when_enabled": True,
     "codex": {
         "enabled": False,
@@ -394,7 +391,6 @@ def detect_peer_reviewers(cwd: Path | None = None) -> dict[str, Any]:
     Returns:
     {
       "max_passes_per_pr": int,
-      "skip_trivial_under_files": int,
       "auto_leverage_when_enabled": bool,
       "providers": {
         "codex": {
@@ -430,7 +426,6 @@ def detect_peer_reviewers(cwd: Path | None = None) -> dict[str, Any]:
             cfg = {}
 
     max_passes = int(cfg.get("max_passes_per_pr", _DEFAULT_CONFIG["max_passes_per_pr"]))
-    skip_trivial = int(cfg.get("skip_trivial_under_files", _DEFAULT_CONFIG["skip_trivial_under_files"]))
     auto_leverage = bool(cfg.get("auto_leverage_when_enabled", _DEFAULT_CONFIG["auto_leverage_when_enabled"]))
 
     codex_cfg = cfg.get("codex") if isinstance(cfg.get("codex"), dict) else {}
@@ -493,7 +488,6 @@ def detect_peer_reviewers(cwd: Path | None = None) -> dict[str, Any]:
 
     result = {
         "max_passes_per_pr": max_passes,
-        "skip_trivial_under_files": skip_trivial,
         "auto_leverage_when_enabled": auto_leverage,
         "providers": providers,
         "any_enabled": any_enabled,
@@ -693,10 +687,8 @@ def run_peer_review(
       - Graceful Degradation: If no enabled+available provider is found, returns
         status='unavailable_fallback_same_harness', exit_code=0, skipped=True.
       - Blast-Radius / Doc-Only Gating: If not force, doc-only diffs are skipped with
-        status='skipped_trivial_diff'; high-blast-radius diffs (core runtime, hooks, bus,
-        workflows, scripts, security/safety paths) are NEVER auto-skipped regardless of
-        file count; low-blast-radius diffs with < skip_trivial_under_files are skipped
-        with status='skipped_trivial_diff', exit_code=0, skipped=True.
+        status='skipped_trivial_diff'; high-blast-radius and non-doc diffs run Pass-1
+        review regardless of file count.
       - Anti-Slop Hard Cap: Enforces max_passes_per_pr = 1 via .ops/peer_review_ledger.jsonl.
       - Dispatches to invoke_claude_portable (for claude-code) or invoke_astra_portable (for codex).
       - Appends record to .ops/peer_review_ledger.jsonl on successful non-dry-run completion.
@@ -704,7 +696,6 @@ def run_peer_review(
     eff_cwd = Path(cwd).resolve()
     det = detect_peer_reviewers(eff_cwd)
     max_passes = int(det.get("max_passes_per_pr", 1))
-    skip_trivial_threshold = int(det.get("skip_trivial_under_files", 4))
 
     norm_provider = normalize_provider(provider)
     chosen_provider: str | None = None
@@ -789,19 +780,6 @@ def run_peer_review(
                 "skipped": True,
                 "exit_code": 0,
                 "reason": "Diff contains only documentation files (.md, .txt, .rst)",
-                "files": files,
-                "diff_hash": eff_diff_hash,
-                "blast_radius": blast_radius,
-                "provider": chosen_provider,
-                "dry_run": dry_run,
-            }
-        elif len(files) < skip_trivial_threshold:
-            return {
-                "ok": True,
-                "status": "skipped_trivial_diff",
-                "skipped": True,
-                "exit_code": 0,
-                "reason": f"Low-blast-radius diff has {len(files)} file(s) (< {skip_trivial_threshold})",
                 "files": files,
                 "diff_hash": eff_diff_hash,
                 "blast_radius": blast_radius,

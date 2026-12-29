@@ -204,10 +204,11 @@ def test_sync_living_docs_dynamic_discovery_and_idempotency(tmp_path: Path) -> N
     # Config defaults generation reads live fractalpus.config.json
     cfg = json.loads(_read_text("fractalpus.config.json"))
     cfg_defaults = sync_mod._read_config_defaults(REPO_ROOT)
-    expected_sniper = cfg.get("topology", {}).get("sniper_max_files", cfg_defaults["sniper_max_files"])
-    assert cfg_defaults["sniper_max_files"] == expected_sniper
+    expected_mode = cfg["topology"]["l2_enforce_mode"]
+    assert cfg_defaults["topology"]["l2_enforce_mode"] == expected_mode
     rendered = sync_mod._render_config_defaults(facts)
-    assert str(expected_sniper) in rendered
+    assert f"| `topology.l2_enforce_mode` | `{expected_mode}` |" in rendered
+    assert "sniper_max_files" not in rendered
 
     # Idempotency & fail-closed drift detection on an isolated fixture copy
     # (decoupled from untracked .ops/ runtime state and sibling feature-branch module counts)
@@ -308,10 +309,6 @@ def _make_minimal_fixture_repo(tmp_path: Path, doc_body: str) -> Path:
         json.dumps({"name": "fractalpus", "version": "3.8.2"}) + "\n",
         encoding="utf-8",
     )
-    (tmp_path / "fractalpus.config.json").write_text(
-        json.dumps({"topology": {"sniper_max_files": 20}}) + "\n",
-        encoding="utf-8",
-    )
     (tmp_path / "CHANGELOG.md").write_text(
         "# Changelog\n\n## [3.8.2] - 2026-04-01\n- Legacy gemini-2.5-pro note.\n",
         encoding="utf-8",
@@ -342,16 +339,7 @@ def test_release_parity_drift_guards_fail_closed_and_avoid_false_positives(
     assert res_cli["exit_code"] == 1
     assert any("cli_count" in m["label"] for m in res_cli["mismatches"])
 
-    # 2. Stale sniper_max_files: 10 fails closed
-    repo_sniper = _make_minimal_fixture_repo(
-        tmp_path / "sniper_drift",
-        "Set `topology.sniper_max_files: 10` for fast lane.",
-    )
-    res_sniper = parity_mod.check_release_parity(repo_sniper)
-    assert res_sniper["exit_code"] == 1
-    assert any("sniper_max_files" in m["label"] for m in res_sniper["mismatches"])
-
-    # 3. Outdated pre-Rev-40 default model recommendation outside autogen fails closed
+    # 2. Outdated pre-Rev-40 default model recommendation outside autogen fails closed
     repo_model = _make_minimal_fixture_repo(
         tmp_path / "model_drift",
         "Default L1 model recommendation: `gemini-2.5-pro`.",
@@ -360,7 +348,7 @@ def test_release_parity_drift_guards_fail_closed_and_avoid_false_positives(
     assert res_model["exit_code"] == 1
     assert any("stale_model" in m["label"] for m in res_model["mismatches"])
 
-    # 4. No false positives on banned_models lists or CHANGELOG.md
+    # 3. No false positives on banned_models lists or CHANGELOG.md
     repo_clean = _make_minimal_fixture_repo(
         tmp_path / "clean_repo",
         "Always enforce `banned_models` (never use `claude-sonnet-4` or `gemini-hydrogen`).",

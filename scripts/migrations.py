@@ -681,20 +681,6 @@ def _migrate_repo_config_impl(
             changes.append(f"added:shift_budgets.by_level.{lvl}")
             config_needs_write = True
 
-    # Upgrade legacy sniper_max_files default 10 -> 20 (idempotent; never downgrades higher user values).
-    for section_name in ("topology", "adaptive_topology"):
-        section_obj = working.get(section_name)
-        if isinstance(section_obj, dict):
-            raw_sniper_max = section_obj.get("sniper_max_files")
-            if (
-                isinstance(raw_sniper_max, int)
-                and not isinstance(raw_sniper_max, bool)
-                and raw_sniper_max == 10
-            ):
-                section_obj["sniper_max_files"] = 20
-                changes.append(f"updated:{section_name}.sniper_max_files:10->20")
-                config_needs_write = True
-
     # Double-check against original modern file text for exact idempotency.
     if modern_exists and config_needs_write:
         orig_raw, _ = _read_json_dict(modern_path)

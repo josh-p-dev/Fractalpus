@@ -110,7 +110,7 @@ _HARNESS_SPECS: dict[str, dict[str, Any]] = {
     "antigravity": {
         "binaries": ("antigravity", "ag"),
         "repo_markers": (".antigravity",),
-        "home_markers": (".antigravity",),
+        "home_markers": (".antigravity", ".gemini/antigravity"),
     },
     "codex": {
         "binaries": ("codex",),
@@ -917,6 +917,32 @@ def _fast_which_available(candidates: set[str]) -> set[str]:
     return found
 
 
+def _discover_harness_binary_extra(name: str) -> str | None:
+    """Discover harness binaries outside PATH using the same rules as peer_reviewer.
+
+    Never returns absolute paths or usernames — only the executable basename.
+    """
+    if name == "codex":
+        env_p = os.environ.get("CODEX_CLI_PATH", "").strip()
+        if env_p and Path(env_p).is_file():
+            return Path(env_p).stem if os.name == "nt" else Path(env_p).name
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            codex_bin_dir = Path(local_app_data) / "OpenAI" / "Codex" / "bin"
+            if codex_bin_dir.is_dir():
+                try:
+                    for p in codex_bin_dir.glob("*/codex.exe"):
+                        if p.is_file():
+                            return "codex"
+                except OSError:
+                    pass
+    elif name == "claude-code":
+        env_p = os.environ.get("CLAUDE_CLI_PATH", "").strip()
+        if env_p and Path(env_p).is_file():
+            return Path(env_p).stem if os.name == "nt" else Path(env_p).name
+    return None
+
+
 def probe_environment(
     repo_root: Path,
     *,
@@ -1013,6 +1039,8 @@ def probe_environment(
             if _probe_bin_cached(candidate):
                 found_bin = candidate
                 break
+        if found_bin is None and probe_bin is shutil.which:
+            found_bin = _discover_harness_binary_extra(name)
         repo_markers = [m for m in spec["repo_markers"] if (root / m).exists()]
         home_markers = [m for m in spec["home_markers"] if (home / m).exists()]
         detected = bool(found_bin or repo_markers or home_markers)

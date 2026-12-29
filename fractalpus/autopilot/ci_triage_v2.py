@@ -183,74 +183,6 @@ def _append_jsonl(path: Path, event: dict[str, Any]) -> None:
         fh.write(json.dumps(event, sort_keys=True) + "\n")
 
 
-def _coerce_positive_int(value: Any) -> int | None:
-    if isinstance(value, bool) or value is None:
-        return None
-    if isinstance(value, int):
-        return value if value >= 1 else None
-    if isinstance(value, str):
-        raw = value.strip()
-        if not raw:
-            return None
-        try:
-            parsed = int(raw)
-        except ValueError:
-            return None
-        return parsed if parsed >= 1 else None
-    return None
-
-
-def _read_sniper_max_files_from_json(path: Path) -> int | None:
-    data = _read_json(path, {})
-    if not isinstance(data, dict):
-        return None
-    topology = data.get("topology")
-    if not isinstance(topology, dict):
-        return None
-    return _coerce_positive_int(topology.get("sniper_max_files"))
-
-
-def resolve_sniper_max_files(
-    repo_root: Path | str | None = None,
-    default: int = 20,
-) -> int:
-    """Resolve ``topology.sniper_max_files`` dynamically from config, falling back to ``default``."""
-    fallback = _coerce_positive_int(default) or 20
-    root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
-
-    local_ops_cfg = root / ".ops" / "fractalpus.json"
-    repo_default_cfg = root / "fractalpus.config.json"
-
-    # Respect a repo-local fractalpus.config.json when .ops/fractalpus.json is absent
-    # (e.g. isolated test workspaces), otherwise prefer merged config_loader precedence.
-    if not local_ops_cfg.is_file() and repo_default_cfg.is_file():
-        local_val = _read_sniper_max_files_from_json(repo_default_cfg)
-        if local_val is not None:
-            return local_val
-
-    for module_name in ("fractalpus.config_loader", "scripts.config_loader"):
-        try:
-            mod = __import__(module_name, fromlist=["load_config"])
-            load_cfg = getattr(mod, "load_config", None)
-            if callable(load_cfg):
-                cfg = load_cfg(root)
-                if isinstance(cfg, dict):
-                    topology = cfg.get("topology")
-                    if isinstance(topology, dict):
-                        val = _coerce_positive_int(topology.get("sniper_max_files"))
-                        if val is not None:
-                            return val
-        except Exception:
-            continue
-
-    for candidate in (local_ops_cfg, repo_default_cfg):
-        val = _read_sniper_max_files_from_json(candidate)
-        if val is not None:
-            return val
-
-    return fallback
-
-
 def _normalize_suspect_path(raw: str) -> str:
     cleaned = raw.strip().strip("\"'").rstrip(":,);]")
     cleaned = cleaned.replace("\\", "/")
@@ -314,7 +246,7 @@ def extract_suspect_files(
     """Extract deduplicated suspect file paths from CI failure logs.
 
     Passes all valid deduplicated suspect files by default (no invented
-    ``sniper_max_files`` truncation); ``max_files`` is honored only if a caller
+    file-count truncation); ``max_files`` is honored only if a caller
     explicitly passes a non-negative integer bound.
     """
     text = log_text or ""
@@ -620,12 +552,10 @@ def build_ci_triage_sniper_cmd(
     repo_root: Path,
     worktree: str | None = None,
     suspect_files: Sequence[str] = (),
-    sniper_max_files: int | None = None,
     parent_cid: str = "",
     changed_files: Sequence[str] | None = None,
 ) -> list[str]:
     """Build a parser-valid ``fractalpus bus launch-sniper`` argv matching ``rescue.py``."""
-    _ = sniper_max_files
     safe_sha = re.sub(r"[^A-Za-z0-9_.-]+", "", str(head_sha)[:12]) or "unknown"
     safe_pr = re.sub(r"[^A-Za-z0-9_.-]+", "", str(pr_number)) or "0"
     slot = f"ci-triage-pr-{safe_pr}-{safe_sha}"[:48]
@@ -1119,7 +1049,7 @@ class CITriageSniperV2:
         suspect_lines = [f"- `{path_item}`" for path_item in suspect_files] or ["- *(none detected)*"]
         if truncated > 0:
             suspect_lines.append(
-                f"- *(+{truncated} additional suspect file(s) omitted; sniper_max_files={payload['sniper_max_files']})*"
+                f"- *(+{truncated} additional suspect file(s) omitted)*"
             )
         md_lines = [
             f"# CI Triage Sniper Brief — PR #{payload['pr_number']} (`{payload['head_sha'][:12]}`)",
@@ -1130,7 +1060,6 @@ class CITriageSniperV2:
             f"- **Deterministic Category:** `{payload['deterministic_category']}`",
             f"- **Worktree:** `{payload['worktree'] or 'unknown'}`",
             f"- **Created At:** `{payload['created_at']}`",
-            f"- **Sniper File Budget (`sniper_max_files`):** `{payload['sniper_max_files']}`",
             "",
             "## Directive",
             payload["directive"],
@@ -1157,7 +1086,6 @@ class CITriageSniperV2:
         deterministic_category: str,
         brief_path: str,
         suspect_files: list[str],
-        sniper_max_files: int,
         targets: Sequence[str] = _COMMS_ALERT_TARGETS,
         event_type: str = "CI_HEAL_SNIPER",
         message_override: str | None = None,
@@ -1188,7 +1116,6 @@ class CITriageSniperV2:
             "family": family,
             "brief_path": brief_path,
             "suspect_files": suspect_files,
-            "sniper_max_files": sniper_max_files,
         }
         message = message_override or (
             f"CI triage sniper dispatched for PR #{pr_number} ({branch} @ {head_sha[:12]}): "
@@ -1455,7 +1382,6 @@ class CITriageSniperV2:
                             deterministic_category="infra_billing_or_quota",
                             brief_path="",
                             suspect_files=[],
-                            sniper_max_files=0,
                             targets=_INFRA_BILLING_ALERT_TARGETS,
                             event_type="CI_INFRA_BILLING_OR_QUOTA",
                             message_override=alert_msg,
@@ -1541,7 +1467,6 @@ class CITriageSniperV2:
                 expected_head_sha=head_sha,
                 porcelain_output=worktree_porcelain_cache,
             )
-            sniper_max_files = resolve_sniper_max_files(self.repo_root)
             changed_files = self._extract_pr_changed_files(pr)
             suspect_files, truncated_count = extract_suspect_files(
                 log_snippet,
@@ -1559,7 +1484,6 @@ class CITriageSniperV2:
                 "family": classification["family"],
                 "deterministic_category": classification["deterministic_category"],
                 "directive": classification["directive"],
-                "sniper_max_files": sniper_max_files,
                 "suspect_files": suspect_files,
                 "truncated_suspect_files_count": truncated_count,
                 "worktree": worktree,
@@ -1575,7 +1499,6 @@ class CITriageSniperV2:
                 repo_root=self.repo_root,
                 worktree=worktree,
                 suspect_files=suspect_files,
-                sniper_max_files=sniper_max_files,
                 parent_cid=live_l0_cid,
                 changed_files=changed_files,
             )
@@ -1601,7 +1524,6 @@ class CITriageSniperV2:
                         deterministic_category=classification["deterministic_category"],
                         brief_path=str(brief_md_path),
                         suspect_files=suspect_files,
-                        sniper_max_files=sniper_max_files,
                     )
                     dispatched[dedupe_key] = {
                         "pr_number": pr_number,
@@ -1611,7 +1533,6 @@ class CITriageSniperV2:
                         "check_name": check_name,
                         "brief_path": str(brief_md_path),
                         "suspect_files": suspect_files,
-                        "sniper_max_files": sniper_max_files,
                         "dispatched_at": _utc_iso(now),
                         "returncode": rc,
                     }
@@ -1626,7 +1547,6 @@ class CITriageSniperV2:
                         "deterministic_category": classification["deterministic_category"],
                         "brief_path": str(brief_md_path),
                         "suspect_files": suspect_files,
-                        "sniper_max_files": sniper_max_files,
                         "used_jev": bool(classification["used_jev"]),
                         "returncode": rc,
                         "launch_accepted": launch_accepted,
@@ -1643,7 +1563,6 @@ class CITriageSniperV2:
                 "family": classification["family"],
                 "deterministic_category": classification["deterministic_category"],
                 "suspect_files": suspect_files,
-                "sniper_max_files": sniper_max_files,
                 "truncated_suspect_files_count": truncated_count,
                 "brief_path": str(brief_md_path),
                 "brief_json_path": str(brief_json_path),

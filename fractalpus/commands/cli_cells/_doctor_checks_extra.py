@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import os
+import threading
+import time
 import re
 import shutil
 from pathlib import Path
@@ -17,6 +21,7 @@ from fractalpus.commands.cli_cells._shared import (
     _load_script_module,
     _with_l3_model_defaults,
     get_plugin_version,
+    find_plugin_root,
 )
 
 AddCheckFn = Callable[[str, str, str], None]
@@ -250,22 +255,21 @@ def _check_accelerators(plugin_root: Path, add_check: AddCheckFn) -> dict[str, d
     """Advisory check for optional JEV and Astra accelerators (offline-safe)."""
     load_script = _cli_attr("_load_script_module", _load_script_module)
     jev_status, jev_detail = "degraded_offline_safe", "JEV_API_KEY not configured (offline-safe)"
-    jev_mod = load_script("jev_adapter", plugin_root=plugin_root)
-    jev_key_present = False
-    if jev_mod is not None and callable(getattr(jev_mod, "resolve_api_key", None)):
+    # The adapter gives a nonempty environment override strict precedence.
+    # Only import its transport stack for file, local-config or registry lookup.
+    raw_key = os.environ.get("JEV_API_KEY", "")
+    jev_key_present = bool(raw_key.replace("\ufeff", "").strip())
+    jev_mod = None if raw_key else load_script("jev_adapter", plugin_root=plugin_root)
+    if jev_key_present:
+        jev_detail = "configured via env"
+    elif jev_mod is not None and callable(getattr(jev_mod, "resolve_api_key", None)):
         try:
             _jev_key, jev_src = jev_mod.resolve_api_key()
             jev_key_present = bool(_jev_key)
             if jev_key_present:
                 jev_detail = f"configured via {jev_src}"
-        except Exception:
-            jev_key_present = bool(os.environ.get("JEV_API_KEY", "").strip())
-            if jev_key_present:
-                jev_detail = "configured via env"
-    else:
-        jev_key_present = bool(os.environ.get("JEV_API_KEY", "").strip())
-        if jev_key_present:
-            jev_detail = "configured via env"
+        except Exception as exc:
+            jev_status, jev_detail = "degraded", f"JEV configuration check failed ({type(exc).__name__})"
 
     if jev_key_present:
         try:
@@ -279,18 +283,23 @@ def _check_accelerators(plugin_root: Path, add_check: AddCheckFn) -> dict[str, d
             jev_status, jev_detail = "degraded", f"fractalpus.jev_features import failed: {exc}"
 
     astra_status, astra_detail = "degraded_offline_safe", "codex executable not found (offline-safe)"
-    astra_mod = load_script("invoke_astra_portable", plugin_root=plugin_root)
-    codex_found = False
-    if astra_mod is not None and callable(getattr(astra_mod, "discover_codex_exe", None)):
-        try:
-            if astra_mod.discover_codex_exe():
-                codex_found, astra_detail = True, "codex executable available"
-        except Exception:
-            codex_found = False
-    elif shutil.which("codex") is not None:
-        codex_found, astra_detail = True, "codex executable available on PATH"
+    # Resolve common installs without loading the dispatcher and its policy,
+    # scar-harvesting and PCP dependencies just to locate an executable.
+    from fractalpus.capability_discovery import _discover_harness_binary_extra
+
+    codex_found = bool(_discover_harness_binary_extra("codex") or shutil.which("codex"))
+    if not codex_found:
+        astra_mod = load_script("invoke_astra_portable", plugin_root=plugin_root)
+        discover = getattr(astra_mod, "discover_codex_exe", None)
+        if callable(discover):
+            try:
+                codex_found = bool(discover())
+            except FileNotFoundError:
+                pass
+            except Exception as exc:
+                astra_status, astra_detail = "degraded", f"Codex discovery failed: {exc}"
     if codex_found:
-        astra_status = "ready"
+        astra_status, astra_detail = "ready", "codex executable available"
 
     add_check(
         "accelerators",
@@ -357,46 +366,65 @@ def _check_wheel_plugin_parity(plugin_root: Path, plugins_dir: Path, add_check: 
 def _check_vitals_and_hygiene(repo_dir: Path, add_check: AddCheckFn) -> None:
     """Advisory Meta-RSI vitals and registry/worktree hygiene checks."""
     vitals_mod = None
+    v_report: dict[str, Any] | None = None
     try:
         vitals_mod = _cli_attr("_load_script_module", _load_script_module)("org_vitals")
-        run_vitals_fn = getattr(vitals_mod, "run_vitals", None) if vitals_mod is not None else None
+        run_fast_fn = getattr(vitals_mod, "run_fast_vitals", None) if vitals_mod is not None else None
+        run_vitals_fn = run_fast_fn if callable(run_fast_fn) else (getattr(vitals_mod, "run_vitals", None) if vitals_mod is not None else None)
         if not callable(run_vitals_fn):
             add_check("vitals", "WARN", "advisory: org_vitals module unavailable")
         else:
             v_report = run_vitals_fn(repo_root=repo_dir, fast_local_only=True)
             if not isinstance(v_report, dict):
                 add_check("vitals", "WARN", "advisory: org_vitals returned unexpected report type")
+                v_report = None
             else:
                 v_status = str(v_report.get("status", "")).strip().lower()
                 v_health = str(v_report.get("health_state", "unknown")).strip() or "unknown"
                 alarm_list = v_report.get("alarms") if isinstance(v_report.get("alarms"), list) else []
-                if v_status == "ok" and not alarm_list and v_health not in {"degraded", "telemetry_unknown"}:
-                    add_check("vitals", "PASS", f"health={v_health}, alarms=0 (advisory)")
+                borax_ck = (v_report.get("checks") or {}).get("borax_stub_audit") if isinstance(v_report.get("checks"), dict) else None
+                borax_note = ", borax_stub_audit=skipped(fast)" if isinstance(borax_ck, dict) and borax_ck.get("status") == "skipped" else ""
+                timed_out = [
+                    name for name, row in (v_report.get("checks") or {}).items()
+                    if isinstance(row, dict) and str(row.get("status")).upper() == "TIMED_OUT"
+                ]
+                if timed_out:
+                    add_check("vitals", "TIMED_OUT", f"vitals timed out: {', '.join(timed_out)}")
+                elif v_status == "ok" and not alarm_list and v_health not in {"degraded", "telemetry_unknown"}:
+                    add_check("vitals", "PASS", f"health={v_health}, alarms=0{borax_note} (advisory)")
                 else:
                     codes = [str(a.get("code", "")).strip() for a in alarm_list[:3] if isinstance(a, dict) and str(a.get("code", "")).strip()]
                     suffix = f" ({', '.join(codes)})" if codes else ""
-                    add_check("vitals", "WARN", f"advisory: health={v_health}, alarms={len(alarm_list)}{suffix}")
+                    add_check("vitals", "WARN", f"advisory: health={v_health}, alarms={len(alarm_list)}{suffix}{borax_note}")
     except Exception as exc:  # noqa: BLE001
         add_check("vitals", "WARN", f"advisory: vitals check error ({type(exc).__name__}: {exc})")
 
     try:
-        hygiene_fn = getattr(vitals_mod, "check_registry_worktree_hygiene", None) if vitals_mod is not None else None
-        if not callable(hygiene_fn):
-            add_check("registry_worktree_hygiene", "WARN", "advisory: org_vitals.check_registry_worktree_hygiene unavailable")
+        cached_hygiene = (
+            (v_report.get("checks") or {}).get("registry_worktree_hygiene")
+            if isinstance(v_report, dict) and isinstance(v_report.get("checks"), dict)
+            else None
+        )
+        if isinstance(cached_hygiene, dict) and cached_hygiene.get("status") not in (None, "TIMED_OUT"):
+            h_report: Any = cached_hygiene
         else:
+            hygiene_fn = getattr(vitals_mod, "check_registry_worktree_hygiene", None) if vitals_mod is not None else None
+            if not callable(hygiene_fn):
+                add_check("registry_worktree_hygiene", "WARN", "advisory: org_vitals.check_registry_worktree_hygiene unavailable")
+                return
             h_report = hygiene_fn(repo_root=repo_dir, fast_local_only=True)
-            if not isinstance(h_report, dict):
-                add_check("registry_worktree_hygiene", "WARN", "advisory: check_registry_worktree_hygiene returned unexpected report type")
+        if not isinstance(h_report, dict):
+            add_check("registry_worktree_hygiene", "WARN", "advisory: check_registry_worktree_hygiene returned unexpected report type")
+        else:
+            h_status = str(h_report.get("status", "")).strip().lower()
+            stale_cnt = int(h_report.get("stale_registry_count", 0) or 0)
+            corrupt_cnt = int(h_report.get("corrupt_registry_count", 0) or 0)
+            orphaned_cnt = int(h_report.get("orphaned_worktree_count", 0) or 0)
+            h_alarms = h_report.get("alarms") if isinstance(h_report.get("alarms"), list) else []
+            if h_status == "ok" and stale_cnt == 0 and corrupt_cnt == 0 and orphaned_cnt == 0 and not h_alarms:
+                add_check("registry_worktree_hygiene", "PASS", "stale=0, corrupt=0, orphaned=0 (advisory)")
             else:
-                h_status = str(h_report.get("status", "")).strip().lower()
-                stale_cnt = int(h_report.get("stale_registry_count", 0) or 0)
-                corrupt_cnt = int(h_report.get("corrupt_registry_count", 0) or 0)
-                orphaned_cnt = int(h_report.get("orphaned_worktree_count", 0) or 0)
-                h_alarms = h_report.get("alarms") if isinstance(h_report.get("alarms"), list) else []
-                if h_status == "ok" and stale_cnt == 0 and corrupt_cnt == 0 and orphaned_cnt == 0 and not h_alarms:
-                    add_check("registry_worktree_hygiene", "PASS", "stale=0, corrupt=0, orphaned=0 (advisory)")
-                else:
-                    add_check("registry_worktree_hygiene", "WARN", f"advisory: stale={stale_cnt}, corrupt={corrupt_cnt}, orphaned={orphaned_cnt}")
+                add_check("registry_worktree_hygiene", "WARN", f"advisory: stale={stale_cnt}, corrupt={corrupt_cnt}, orphaned={orphaned_cnt}")
     except Exception as exc:  # noqa: BLE001
         add_check("registry_worktree_hygiene", "WARN", f"advisory: hygiene check error ({type(exc).__name__}: {exc})")
 
@@ -408,20 +436,72 @@ def _check_peer_reviewers(repo_dir: Path, plugin_root: Path, add_check: AddCheck
         detect_fn = getattr(pr_mod, "detect_peer_reviewers", None) if pr_mod is not None else None
         if callable(detect_fn):
             pr_info = detect_fn(cwd=repo_dir)
-            if isinstance(pr_info, dict):
-                providers = pr_info.get("providers") or {}
+            if isinstance(pr_info, dict) and isinstance(pr_info.get("providers"), dict) and pr_info.get("ok", True):
+                providers = pr_info["providers"]
                 enabled_names = [n for n, d in providers.items() if isinstance(d, dict) and d.get("enabled")]
                 avail_names = [n for n, d in providers.items() if isinstance(d, dict) and d.get("available")]
                 if enabled_names:
-                    add_check("peer_reviewers", "PASS", f"enabled: {', '.join(enabled_names)} (available: {', '.join(avail_names) or 'none'})")
+                    status = "PASS" if set(enabled_names) <= set(avail_names) else "WARN"
+                    add_check("peer_reviewers", status, f"enabled: {', '.join(enabled_names)} (available: {', '.join(avail_names) or 'none'})")
                 else:
                     add_check("peer_reviewers", "PASS", f"optional peer reviewers disabled (available: {', '.join(avail_names) or 'none'})")
             else:
-                add_check("peer_reviewers", "PASS", "peer_reviewer available (status unknown)")
+                add_check("peer_reviewers", "WARN", "peer_reviewer returned an invalid report")
         else:
-            add_check("peer_reviewers", "PASS", "optional peer_reviewer module not present (disabled)")
+            add_check("peer_reviewers", "WARN", "optional peer_reviewer module unavailable")
     except Exception as exc:  # noqa: BLE001
-        add_check("peer_reviewers", "PASS", f"optional peer_reviewer check skipped ({type(exc).__name__}: {exc})")
+        add_check("peer_reviewers", "WARN", f"optional peer_reviewer check failed ({type(exc).__name__}: {exc})")
+
+
+class _ExtraCheck:
+    """A single invocation, with results published only after the worker finishes."""
+
+    def __init__(self, fn: Callable[..., Any], *args: Any):
+        self.rows: list[tuple[str, str, str]] = []
+        self.result: Any = None
+        self.error: Exception | None = None
+        self.started = time.monotonic()
+        self.finished = 0.0
+
+        def record(name: str, status: str, detail: str) -> None:
+            self.rows.append((name, status, detail))
+
+        def run() -> None:
+            try:
+                self.result = fn(*args, record)
+            except Exception as exc:
+                self.error = exc
+            finally:
+                self.finished = time.monotonic()
+
+        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread.start()
+
+
+# The legacy callback takes only (name, status, detail). Keep timing and
+# prefetch state local to this invocation, including concurrent CLI callers.
+_pending: ContextVar[dict[tuple[Any, ...], _ExtraCheck] | None] = ContextVar("doctor_pending", default=None)
+_durations: ContextVar[dict[str, float] | None] = ContextVar("doctor_durations", default=None)
+
+
+@contextmanager
+def _prefetch_checks(repo_dir: Path):
+    root = _cli_attr("find_plugin_root", find_plugin_root)()
+    jobs = {
+        (fn, *args): _ExtraCheck(fn, *args)
+        for fn, args in (
+            (_check_vitals_and_hygiene, (repo_dir,)),
+            (_check_peer_reviewers, (repo_dir, root)),
+        )
+    }
+    timings: dict[str, float] = {}
+    token = _pending.set(jobs)
+    timer_token = _durations.set(timings)
+    try:
+        yield timings
+    finally:
+        _durations.reset(timer_token)
+        _pending.reset(token)
 
 
 def _run_doctor_extra_checks(
@@ -432,60 +512,41 @@ def _run_doctor_extra_checks(
     add_check: AddCheckFn,
 ) -> tuple[dict[str, list[str]], dict[str, dict[str, str]]]:
     """Run second-half doctor checks concurrently with daemon-thread per-check timeouts."""
-    import threading
-    import time
-
-    timeout_s = float(os.environ.get("FRACTALPUS_DOCTOR_EXTRA_TIMEOUT_S", "1.2"))
-    buckets: dict[str, list[tuple[str, str, str]]] = {
-        "repo_toolchains": [],
-        "accelerators": [],
-        "wheel_plugin_parity": [],
-        "vitals_hygiene": [],
-        "peer_reviewers": [],
-    }
-
-    def _rec(key: str) -> AddCheckFn:
-        def _fn(name: str, status: str, detail: str) -> None:
-            buckets[key].append((name, status, detail))
-
-        return _fn
-
-    results: dict[str, Any] = {}
-    errors: dict[str, Exception] = {}
-
-    def _wrap(key: str, fn: Any, *args: Any) -> None:
-        try:
-            results[key] = fn(*args)
-        except Exception as exc:  # noqa: BLE001
-            errors[key] = exc
-
+    timeout_s = float(os.environ.get("FRACTALPUS_DOCTOR_EXTRA_TIMEOUT_S", "5.0"))
     specs = (
-        ("repo_toolchains", "repo_toolchains", _check_repo_toolchains, (repo_dir, eff_cfg_for_checks, _rec("repo_toolchains"))),
-        ("accelerators", "accelerators", _check_accelerators, (plugin_root, _rec("accelerators"))),
-        ("wheel_plugin_parity", "wheel_plugin_parity", _check_wheel_plugin_parity, (plugin_root, plugins_dir, _rec("wheel_plugin_parity"))),
-        ("vitals_hygiene", "vitals", _check_vitals_and_hygiene, (repo_dir, _rec("vitals_hygiene"))),
-        ("peer_reviewers", "peer_reviewers", _check_peer_reviewers, (repo_dir, plugin_root, _rec("peer_reviewers"))),
+        ("repo_toolchains", _check_repo_toolchains, (repo_dir, eff_cfg_for_checks)),
+        ("accelerators", _check_accelerators, (plugin_root,)),
+        ("wheel_plugin_parity", _check_wheel_plugin_parity, (plugin_root, plugins_dir)),
+        ("vitals", _check_vitals_and_hygiene, (repo_dir,)),
+        ("peer_reviewers", _check_peer_reviewers, (repo_dir, plugin_root)),
     )
-    threads: list[tuple[str, str, threading.Thread]] = []
-    for key, fallback_name, fn, fn_args in specs:
-        t = threading.Thread(target=_wrap, args=(key, fn, *fn_args), daemon=True)
-        t.start()
-        threads.append((key, fallback_name, t))
+    pending = _pending.get()
+    timings = _durations.get()
+    jobs = {}
+    for name, fn, args in specs:
+        job = pending.pop((fn, *args), None) if pending and name in ("vitals", "peer_reviewers") else None
+        jobs[name] = job or _ExtraCheck(fn, *args)
 
-    deadline = time.monotonic() + timeout_s
-    for key, fallback_name, t in threads:
-        rem = max(0.0, deadline - time.monotonic())
-        t.join(timeout=rem)
-        if t.is_alive():
-            if not buckets[key]:
-                buckets[key].append((fallback_name, "WARN", f"timed out after {timeout_s:.1f}s (advisory)"))
-        elif key in errors and not buckets[key]:
-            exc = errors[key]
-            buckets[key].append((fallback_name, "WARN", f"check error ({type(exc).__name__}: {exc})"))
+    completed: dict[str, Any] = {}
+    for name, job in jobs.items():
+        deadline = job.started + timeout_s
+        job.thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        if job.thread.is_alive() or job.finished > deadline:
+            rows = [(name, "TIMED_OUT", f"timed out after {timeout_s:.1f}s")]
+        elif job.error is not None:
+            rows = [(name, "WARN", f"check error ({type(job.error).__name__}: {job.error})")]
+        else:
+            rows = job.rows
+            completed[name] = job.result
+        for label, status, detail in rows:
+            if timings is not None:
+                timings[label] = round((min(job.finished or deadline, deadline) - job.started) * 1000, 3)
+            add_check(label, status, detail)
 
-    repo_toolchains = results.get("repo_toolchains") if isinstance(results.get("repo_toolchains"), dict) else {"detected": [], "found": [], "missing": []}
-    accelerators = results.get("accelerators") if isinstance(results.get("accelerators"), dict) else {}
-    for key in ("repo_toolchains", "accelerators", "wheel_plugin_parity", "vitals_hygiene", "peer_reviewers"):
-        for name, status, detail in buckets[key]:
-            add_check(name, status, detail)
+    repo_toolchains = completed.get("repo_toolchains")
+    if not isinstance(repo_toolchains, dict):
+        repo_toolchains = {"detected": [], "found": [], "missing": []}
+    accelerators = completed.get("accelerators")
+    if not isinstance(accelerators, dict):
+        accelerators = {}
     return repo_toolchains, accelerators

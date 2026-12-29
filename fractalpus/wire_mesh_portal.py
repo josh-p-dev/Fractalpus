@@ -27,7 +27,6 @@ from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 ORGAN_ID = "fractalpus.wire_mesh_portal"
 SCHEMA_VERSION = "WireMeshRouteV1"
 MARKET_SCHEMA_VERSION = "WireMeshMarketRouteV1"
-DEFAULT_SNIPER_MAX_FILES = 20
 U64_MAX = (1 << 64) - 1
 
 VALID_TIERS: tuple[str, ...] = ("L0", "L1", "L2", "L3", "L4")
@@ -473,14 +472,12 @@ def route_task_python(
     allow_system2_fallback: bool = False,
     shared_contracts: bool = False,
     risk_high: bool = False,
-    sniper_max_files: int = 0,
 ) -> dict[str, Any]:
     """Deterministic Python parity implementation of Blood ``wire_mesh.route_task``."""
     norm_tier = normalize_tier(tier)
     norm_gear = normalize_gear(gear)
     _require_non_neg_int(files, "files")
     subsystem_count = _require_non_neg_int(subsystems, "subsystems")
-    _require_non_neg_int(sniper_max_files, "sniper_max_files")
 
     if model is not None:
         selected_model = _validate_requested_model(model, norm_tier)
@@ -538,7 +535,6 @@ def _dispatch_native_route(
     allow_system2_fallback: bool = False,
     shared_contracts: bool = False,
     risk_high: bool = False,
-    sniper_cap: int = 0,
     timeout: float = 5.0,
 ) -> tuple[dict[str, Any] | None, str]:
     cmd = [
@@ -562,8 +558,6 @@ def _dispatch_native_route(
         cmd.append("--shared-contracts")
     if risk_high:
         cmd.append("--risk-high")
-    if sniper_cap != 0:
-        cmd.extend(["--sniper-max-files", str(sniper_cap)])
 
     try:
         proc = subprocess.run(
@@ -685,7 +679,6 @@ def route_task(
     allow_system2_fallback: bool = False,
     shared_contracts: bool = False,
     risk_high: bool = False,
-    sniper_max_files: int = 0,
     repo_root: str | Path | None = None,
     timeout_seconds: float = 5.0,
 ) -> dict[str, Any]:
@@ -694,7 +687,6 @@ def route_task(
     norm_gear = normalize_gear(gear)
     file_count = _require_non_neg_int(files, "files")
     subsystem_count = _require_non_neg_int(subsystems, "subsystems")
-    sniper_cap = _require_non_neg_int(sniper_max_files, "sniper_max_files")
     timeout = _require_finite_pos_float(timeout_seconds, "timeout_seconds")
 
     trimmed_model: str | None = None
@@ -722,7 +714,6 @@ def route_task(
             allow_system2_fallback=allow_system2_fallback,
             shared_contracts=shared_contracts,
             risk_high=risk_high,
-            sniper_cap=sniper_cap,
             timeout=timeout,
         )
         if payload is not None:
@@ -744,7 +735,6 @@ def route_task(
         allow_system2_fallback=allow_system2_fallback,
         shared_contracts=shared_contracts,
         risk_high=risk_high,
-        sniper_max_files=sniper_cap,
     )
     return {
         **result,
@@ -1051,7 +1041,6 @@ def _build_canonical_parity_vectors() -> tuple[list[dict[str, Any]], list[dict[s
                     "allow_system2_fallback": False,
                     "shared_contracts": False,
                     "risk_high": False,
-                    "sniper_max_files": 0,
                 }
             )
     for files in (1, 2, 3, 20, 21):
@@ -1065,7 +1054,6 @@ def _build_canonical_parity_vectors() -> tuple[list[dict[str, Any]], list[dict[s
                 "allow_system2_fallback": False,
                 "shared_contracts": False,
                 "risk_high": False,
-                "sniper_max_files": 0,
             }
         )
     positive_cases.extend(
@@ -1079,7 +1067,6 @@ def _build_canonical_parity_vectors() -> tuple[list[dict[str, Any]], list[dict[s
                 "allow_system2_fallback": False,
                 "shared_contracts": False,
                 "risk_high": False,
-                "sniper_max_files": 0,
             },
             {
                 "tier": "L2",
@@ -1090,7 +1077,6 @@ def _build_canonical_parity_vectors() -> tuple[list[dict[str, Any]], list[dict[s
                 "allow_system2_fallback": False,
                 "shared_contracts": True,
                 "risk_high": False,
-                "sniper_max_files": 0,
             },
             {
                 "tier": "L1",
@@ -1101,7 +1087,6 @@ def _build_canonical_parity_vectors() -> tuple[list[dict[str, Any]], list[dict[s
                 "allow_system2_fallback": False,
                 "shared_contracts": False,
                 "risk_high": True,
-                "sniper_max_files": 0,
             },
             {
                 "tier": "L3",
@@ -1112,7 +1097,6 @@ def _build_canonical_parity_vectors() -> tuple[list[dict[str, Any]], list[dict[s
                 "allow_system2_fallback": True,
                 "shared_contracts": False,
                 "risk_high": False,
-                "sniper_max_files": 0,
             },
             {
                 "tier": "L0",
@@ -1123,29 +1107,6 @@ def _build_canonical_parity_vectors() -> tuple[list[dict[str, Any]], list[dict[s
                 "allow_system2_fallback": False,
                 "shared_contracts": False,
                 "risk_high": False,
-                "sniper_max_files": 0,
-            },
-            {
-                "tier": "L3",
-                "gear": "cruise",
-                "files": 5,
-                "subsystems": 1,
-                "model": None,
-                "allow_system2_fallback": False,
-                "shared_contracts": False,
-                "risk_high": False,
-                "sniper_max_files": 5,
-            },
-            {
-                "tier": "L3",
-                "gear": "cruise",
-                "files": 6,
-                "subsystems": 1,
-                "model": None,
-                "allow_system2_fallback": False,
-                "shared_contracts": False,
-                "risk_high": False,
-                "sniper_max_files": 5,
             },
         ]
     )
@@ -1204,7 +1165,6 @@ def run_parity_check(repo_root: str | Path | None = None) -> dict[str, Any]:
                     allow_system2_fallback=bool(case.get("allow_system2_fallback", False)),
                     shared_contracts=bool(case.get("shared_contracts", False)),
                     risk_high=bool(case.get("risk_high", False)),
-                    sniper_cap=int(case.get("sniper_max_files", 0)),
                 )
             except WireMeshPortalError as exc:
                 mismatches.append(
@@ -1270,7 +1230,6 @@ def run_parity_check(repo_root: str | Path | None = None) -> dict[str, Any]:
                     allow_system2_fallback=bool(kwargs.get("allow_system2_fallback", False)),
                     shared_contracts=bool(kwargs.get("shared_contracts", False)),
                     risk_high=bool(kwargs.get("risk_high", False)),
-                    sniper_cap=int(kwargs.get("sniper_max_files", 0)),
                 )
             except WireMeshPortalError as exc:
                 nat_code = exc.reason_code
@@ -1421,7 +1380,6 @@ def emit_wire_mesh_telemetry(
 __all__ = [
     "BUCKET_A_UNSAFE_ACTIONS",
     "CHILD_ONLY_BANNED_SUBSTRINGS",
-    "DEFAULT_SNIPER_MAX_FILES",
     "MARKET_MODALITY_COSTS",
     "MARKET_MODALITY_LADDER",
     "MARKET_SCHEMA_VERSION",

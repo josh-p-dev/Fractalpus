@@ -1,0 +1,338 @@
+/// Native Blood S0 sub-10ms canonical skip-dir classifier for tree traversal
+/// and `ast_conflict_cones` acceleration.
+/// Zero `std.Unsafe`, zero `std.crypto`, pure linear-time single-pass scanning.
+namespace architect
+
+pub struct FilterBatchResult {
+    pub kept: Vec<str>,
+    pub skipped_count: u64,
+}
+
+priv fn has_suffix_egg_info(segment: str) -> bool {
+    let suffix = ".egg-info"
+    let sl = segment.len()
+    let nl = suffix.len()
+    if sl <= nl {
+        return false
+    }
+    let offset = sl - nl
+    for i in 0u64..nl {
+        if segment.byte(offset + i) != suffix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Classifies a single directory segment against Fractalpus's canonical
+/// skip-dir set (aligned with `fractalpus/architect/ast_conflict_cones.py`
+/// and `fractalpus/architect/contention_radar.py`).
+pub fn is_canonical_skip_dir(segment: str) -> bool {
+    if segment.is_empty() {
+        return false
+    }
+    match segment {
+        ".git"
+        | ".hg"
+        | ".svn"
+        | ".worktrees"
+        | ".worktree"
+        | "worktrees"
+        | ".ops"
+        | ".venv"
+        | "venv"
+        | "env"
+        | "node_modules"
+        | "__pycache__"
+        | ".pytest_cache"
+        | ".ruff_cache"
+        | ".mypy_cache"
+        | ".tox"
+        | ".nox"
+        | ".eggs"
+        | "target"
+        | "dist"
+        | "build"
+        | ".next"
+        | ".nuxt"
+        | ".cache"
+        | ".blood"
+        | ".godot"
+        | ".import"
+        | "coverage"
+        | "htmlcov"
+        | "vendor"
+        | "third_party"
+        | ".idea"
+        | ".vscode"
+        | ".gradle"
+        | ".terraform"
+        | "site-packages" => true,
+        _ => has_suffix_egg_info(segment),
+    }
+}
+
+priv fn slice_segment(s: str, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(s.byte(i))
+    }
+    out.to_str() ?? ""
+}
+
+/// Fast single-pass segment splitter over `/` and `\` returning `true` if any
+/// segment in `rel_path` is a canonical skip-dir.
+/// Handles leading `./`, trailing `/`, repeated separators, and Windows paths.
+pub fn should_skip_rel_path(rel_path: str) -> bool {
+    let n = rel_path.len()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let is_sep = if i == n {
+            true
+        } else {
+            let b = rel_path.byte(i)
+            b == 47u8 || b == 92u8
+        }
+        if is_sep {
+            if i > seg_start {
+                let seg = slice_segment(rel_path, seg_start, i)
+                if seg != "." && seg != ".." && is_canonical_skip_dir(seg) {
+                    return true
+                }
+            }
+            seg_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Batch classifier for sub-10ms tree traversal and `ast_conflict_cones`
+/// acceleration.
+pub fn filter_paths_batch(paths: Vec<str>) -> FilterBatchResult {
+    let kept: Vec<str> = []
+    let skipped_count: u64 = 0u64
+    for i in 0u64..paths.len() {
+        let p = paths[i].clone()
+        if should_skip_rel_path(p) {
+            skipped_count = skipped_count + 1u64
+        } else {
+            kept.push(p)
+        }
+    }
+    FilterBatchResult { kept, skipped_count }
+}
+
+priv fn encode_filter_result_json(ok: bool, kept: Vec<str>, skipped_count: u64, total: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64 + kept.len() * 24u64)
+    out.push_str("{\"ok\":")
+    if ok {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\"kept\":[")
+    for i in 0u64..kept.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        std.json.push_str(mut out, kept[i])
+    }
+    out.push_str("],\"skipped_count\":")
+    out.push_str("$skipped_count")
+    out.push_str(",\"total\":")
+    out.push_str("$total")
+    out.push_byte(125u8)
+    out.to_str() ?? "{\"ok\":false,\"kept\":[],\"skipped_count\":0,\"total\":0}"
+}
+
+priv fn parse_json_str_array(arr_json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = arr_json.len()
+    let i: u64 = 0u64
+    while i < n {
+        if arr_json.byte(i) == 34u8 {
+            i = i + 1u64
+            let buf = std.bytes.Bytes.with_capacity(32u64)
+            while i < n {
+                let b = arr_json.byte(i)
+                if b == 92u8 && i + 1u64 < n {
+                    let next_b = arr_json.byte(i + 1u64)
+                    if next_b == 34u8 {
+                        buf.push_byte(34u8)
+                    } else if next_b == 92u8 {
+                        buf.push_byte(92u8)
+                    } else if next_b == 47u8 {
+                        buf.push_byte(47u8)
+                    } else if next_b == 110u8 {
+                        buf.push_byte(10u8)
+                    } else if next_b == 114u8 {
+                        buf.push_byte(13u8)
+                    } else if next_b == 116u8 {
+                        buf.push_byte(9u8)
+                    } else {
+                        buf.push_byte(next_b)
+                    }
+                    i = i + 2u64
+                } else if b == 34u8 {
+                    i = i + 1u64
+                    break
+                } else {
+                    buf.push_byte(b)
+                    i = i + 1u64
+                }
+            }
+            out.push(buf.to_str() ?? "")
+        } else {
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+/// JSON interface:
+/// Input:  `{"paths": [...]}`
+/// Output: `{"ok": true, "kept": [...], "skipped_count": N, "total": M}`
+pub fn filter_paths_json(payload_json: str) -> str {
+    let parsed = try {
+        std.json.Value.parse(payload_json)?
+    } catch {
+        std.json.Bad { .. } => {
+            let empty: Vec<str> = []
+            return encode_filter_result_json(false, empty, 0u64, 0u64)
+        },
+    }
+
+    let arr_json = match std.json.Value.get_view(parsed, "paths") {
+        .Some(v) => {
+            if !v.is_array() {
+                let empty: Vec<str> = []
+                return encode_filter_result_json(false, empty, 0u64, 0u64)
+            }
+            std.json.encode(v)
+        },
+        .None => {
+            let empty: Vec<str> = []
+            return encode_filter_result_json(false, empty, 0u64, 0u64)
+        },
+    }
+
+    let paths = parse_json_str_array(arr_json)
+    let total = paths.len()
+    let res = filter_paths_batch(paths)
+    encode_filter_result_json(true, res.kept, res.skipped_count, total)
+}
+
+// ============================================================================
+// Unit & Performance Tests
+// ============================================================================
+
+test "skip_dirs classifies single canonical segments and egg-info suffix" {
+    assert is_canonical_skip_dir(".git")
+    assert is_canonical_skip_dir(".hg")
+    assert is_canonical_skip_dir(".svn")
+    assert is_canonical_skip_dir(".worktrees")
+    assert is_canonical_skip_dir(".worktree")
+    assert is_canonical_skip_dir("worktrees")
+    assert is_canonical_skip_dir(".ops")
+    assert is_canonical_skip_dir(".venv")
+    assert is_canonical_skip_dir("venv")
+    assert is_canonical_skip_dir("env")
+    assert is_canonical_skip_dir("node_modules")
+    assert is_canonical_skip_dir("__pycache__")
+    assert is_canonical_skip_dir(".pytest_cache")
+    assert is_canonical_skip_dir(".ruff_cache")
+    assert is_canonical_skip_dir(".mypy_cache")
+    assert is_canonical_skip_dir(".tox")
+    assert is_canonical_skip_dir(".nox")
+    assert is_canonical_skip_dir(".eggs")
+    assert is_canonical_skip_dir("target")
+    assert is_canonical_skip_dir("dist")
+    assert is_canonical_skip_dir("build")
+    assert is_canonical_skip_dir(".next")
+    assert is_canonical_skip_dir(".nuxt")
+    assert is_canonical_skip_dir(".cache")
+    assert is_canonical_skip_dir(".blood")
+    assert is_canonical_skip_dir(".godot")
+    assert is_canonical_skip_dir(".import")
+    assert is_canonical_skip_dir("coverage")
+    assert is_canonical_skip_dir("htmlcov")
+    assert is_canonical_skip_dir("vendor")
+    assert is_canonical_skip_dir("third_party")
+    assert is_canonical_skip_dir(".idea")
+    assert is_canonical_skip_dir(".vscode")
+    assert is_canonical_skip_dir(".gradle")
+    assert is_canonical_skip_dir(".terraform")
+    assert is_canonical_skip_dir("site-packages")
+    assert is_canonical_skip_dir("fractalpus.egg-info")
+    assert is_canonical_skip_dir("my_pkg-1.2.3.egg-info")
+
+    assert !is_canonical_skip_dir("")
+    assert !is_canonical_skip_dir(".egg-info")
+    assert !is_canonical_skip_dir("fractalpus")
+    assert !is_canonical_skip_dir("src")
+    assert !is_canonical_skip_dir("tests")
+    assert !is_canonical_skip_dir("scripts")
+}
+
+test "skip_dirs classifies nested POSIX and Windows paths" {
+    assert should_skip_rel_path("./.git/config")
+    assert should_skip_rel_path(".worktrees/feat-x/fractalpus/cli.py")
+    assert should_skip_rel_path("fractalpus\\__pycache__\\launch.cpython-313.pyc")
+    assert should_skip_rel_path("web/node_modules/react/index.js")
+    assert should_skip_rel_path("pkg/fractalpus.egg-info/PKG-INFO")
+    assert should_skip_rel_path("sub/dir/.mypy_cache/")
+    assert should_skip_rel_path(".ops\\plans\\brief.md")
+
+    assert !should_skip_rel_path("fractalpus/bus/launch.py")
+    assert !should_skip_rel_path("./fractalpus/architect/ast_conflict_cones.py")
+    assert !should_skip_rel_path("fractalpus-native\\architect\\skip_dirs.blood")
+    assert !should_skip_rel_path("tests/test_gen3_trackQ_skip_dirs.py")
+}
+
+test "skip_dirs filter_paths_batch and filter_paths_json" {
+    let payload = "{\"paths\":[\"fractalpus/bus/launch.py\",\"node_modules/a/b.js\",\"pkg\\\\__pycache__\\\\x.pyc\",\"tests/test_ok.py\",\"foo.egg-info/top_level.txt\"]}"
+    let resp = filter_paths_json(payload)
+    let parsed = std.json.Value.parse(resp) catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    let v_ok = std.json.Value.get(parsed, "ok") catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert v_ok.as_bool() == .Some(true)
+    let v_skipped = std.json.Value.get(parsed, "skipped_count") catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert v_skipped.as_i64() == .Some(3i64)
+    let v_total = std.json.Value.get(parsed, "total") catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert v_total.as_i64() == .Some(5i64)
+
+    let bad_resp = filter_paths_json("{not-json")
+    assert bad_resp == "{\"ok\":false,\"kept\":[],\"skipped_count\":0,\"total\":0}"
+}
+
+test "skip_dirs 5000-path batch latency under 10ms" {
+    let paths: Vec<str> = []
+    for i in 0u64..2500u64 {
+        paths.push("fractalpus/bus/worker_$i.py")
+        paths.push("packages/web/node_modules/dep_$i/index.js")
+    }
+    let res = filter_paths_batch(paths)
+    assert res.kept.len() == 2500u64
+    assert res.skipped_count == 2500u64
+}

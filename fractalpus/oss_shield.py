@@ -11,8 +11,6 @@ Provides deterministic scanning for:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
 import ast
 import fnmatch
 import io
@@ -20,7 +18,10 @@ import re
 import subprocess
 import textwrap
 import tokenize
-from typing import Any, Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Any
 
 VERDICT_ALLOW = "ALLOW"
 VERDICT_REVIEW_REQUIRED = "REVIEW_REQUIRED"
@@ -281,9 +282,42 @@ def _normalize_posix_path(raw: str) -> str:
 
 def _is_workflow_path(path: str) -> bool:
     norm = _normalize_posix_path(path)
-    return norm.startswith(".github/workflows/") and (
-        norm.endswith(".yml") or norm.endswith(".yaml")
-    )
+    return norm.startswith(".github/workflows/") and norm.endswith((".yml", ".yaml"))
+
+
+# This production module contains synthetic data for the injection gauntlet.
+# Only the AST-selected literals below qualify, and only for prompt injection.
+_REDTEAM_FIXTURE_PATHS = frozenset({"fractalpus/smartscripts/creative_packs/redteam.py"})
+
+
+def _redteam_fixture_literals(module: ast.Module) -> Iterable[ast.expr]:
+    """Select inert delimiter tokens, payload fields and the gauntlet's byte inputs."""
+    for stmt in module.body:
+        match stmt:
+            case ast.AnnAssign(target=ast.Name(id=name), value=ast.Tuple(elts=tokens)):
+                if name in {"_RAW_DELIMITER_TOKENS", "_RAW_TOOL_TOKENS"}:
+                    yield from tokens
+            case ast.FunctionDef(name="_build_default_injection_payloads", body=body):
+                yield from _gauntlet_payloads(body)
+
+
+def _gauntlet_payloads(body: list[ast.stmt]) -> Iterable[ast.expr]:
+    """Accept payload values and the literal inputs of b64encode(...).decode(...)."""
+    for item in body:
+        match item:
+            case ast.Return(value=ast.List(elts=cases)):
+                for entry in cases:
+                    if isinstance(entry, ast.Dict):
+                        for key, value in zip(entry.keys, entry.values):
+                            if isinstance(key, ast.Constant) and key.value == "payload":
+                                yield value
+            case ast.Assign(value=ast.Call(func=ast.Attribute(attr="decode", value=call))):
+                if (
+                    isinstance(call, ast.Call)
+                    and _attr_chain(call.func) == ["base64", "b64encode"]
+                    and len(call.args) == 1
+                ):
+                    yield call.args[0]
 
 
 def _is_python_test_path(path: str) -> bool:
@@ -339,9 +373,7 @@ def _is_dangerous_exec_node(node: ast.AST) -> bool:
         if node.attr in _DANGEROUS_EXEC_ATTRS:
             return True
         chain = _attr_chain(node)
-        if chain and chain[0] == _SUBPROCESS_MOD_NAME:
-            return True
-        return False
+        return bool(chain and chain[0] == _SUBPROCESS_MOD_NAME)
     if isinstance(node, ast.Import):
         for alias in node.names:
             if (
@@ -357,20 +389,17 @@ def _is_dangerous_exec_node(node: ast.AST) -> bool:
             return True
         if mod == "os" and any(a.name in {"system", "popen", "*"} for a in node.names):
             return True
-        if mod == "builtins" and any(
+        return mod == "builtins" and any(
             a.name in _DANGEROUS_EXEC_BUILTINS or a.name == "*" for a in node.names
-        ):
-            return True
-        return False
-    if isinstance(node, ast.Call):
-        if isinstance(node.func, ast.Name) and node.func.id == "getattr":
-            for arg in node.args:
-                if (
-                    isinstance(arg, ast.Constant)
-                    and isinstance(arg.value, str)
-                    and arg.value in _DANGEROUS_EXEC_ATTRS
-                ):
-                    return True
+        )
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr":
+        for arg in node.args:
+            if (
+                isinstance(arg, ast.Constant)
+                and isinstance(arg.value, str)
+                and arg.value in _DANGEROUS_EXEC_ATTRS
+            ):
+                return True
     return False
 
 
@@ -400,6 +429,7 @@ def _tokenize_string_spans(
     lines: list[str],
     *,
     allow_triple_quote_fixtures: bool = True,
+    literal_positions: set[tuple[int, int, int]] | None = None,
 ) -> dict[int, list[tuple[int, int]]] | None:
     """Return per-line pure string-literal body spans, or None on token errors."""
     spans_by_line: dict[int, list[tuple[int, int]]] = {}
@@ -408,6 +438,16 @@ def _tokenize_string_spans(
         for tok in tokenize.generate_tokens(io.StringIO(text).readline):
             if tok.type == tokenize.ERRORTOKEN:
                 return None
+            if literal_positions is not None:
+                # AST columns are UTF-8 byte offsets. Require a complete, single
+                # ordinary string token at exactly the selected constant's span.
+                if tok.type != tokenize.STRING or tok.start[0] != tok.end[0]:
+                    continue
+                row = tok.start[0]
+                start = len(lines[row - 1][:tok.start[1]].encode("utf-8"))
+                end = start + len(tok.string.encode("utf-8"))
+                if (row, start, end) not in literal_positions:
+                    continue
             if _FSTRING_START_TOK is not None and tok.type == _FSTRING_START_TOK:
                 fstring_is_triple_stack.append(
                     '"""' in tok.string or "'''" in tok.string
@@ -451,9 +491,10 @@ def _tokenize_string_spans(
     return spans_by_line
 
 
-def _parse_python_ast(text: str) -> ast.Module | None:
+def _parse_python_ast(text: str, *, allow_dedent: bool = True) -> ast.Module | None:
     """Parse Python source or dedented snippet into an AST, or return None."""
-    for candidate in (text, textwrap.dedent(text)):
+    candidates = (text, textwrap.dedent(text)) if allow_dedent else (text,)
+    for candidate in candidates:
         try:
             return ast.parse(candidate)
         except (SyntaxError, IndentationError, ValueError):
@@ -494,7 +535,7 @@ def _span_covered(start: int, end: int, spans: list[tuple[int, int]]) -> bool:
 
 
 class _PythonTestFixtureContext:
-    """Fail-closed AST + tokenize context for Python test files under tests/."""
+    """Fail-closed AST + tokenize context for Python fixtures."""
 
     def __init__(
         self,
@@ -502,15 +543,31 @@ class _PythonTestFixtureContext:
         lines: list[str],
         *,
         allow_triple_quote_fixtures: bool = True,
+        redteam: bool = False,
     ) -> None:
         self.lines = lines
         normalized = text.replace("\r\n", "\n")
+        self.full_ast = _parse_python_ast(normalized, allow_dedent=not redteam)
+        positions = None
+        if redteam:
+            literals = _redteam_fixture_literals(self.full_ast) if self.full_ast else ()
+            positions = {
+                (node.lineno, node.col_offset, node.end_col_offset)
+                for node in literals
+                if isinstance(node, ast.Constant)
+                and isinstance(node.value, (str, bytes))
+                and node.lineno == node.end_lineno
+                and node.end_col_offset is not None
+            }
         self.full_spans = _tokenize_string_spans(
             normalized,
             lines,
             allow_triple_quote_fixtures=allow_triple_quote_fixtures,
+            literal_positions=positions,
         )
-        self.full_ast = _parse_python_ast(normalized)
+        # Never use the tests/ single-line fallback for a production module.
+        if redteam and self.full_spans is None:
+            self.full_spans = {}
         self.dangerous_node_ranges: list[tuple[int, int]] = []
         if self.full_ast is not None:
             for node in ast.walk(self.full_ast):
@@ -750,7 +807,7 @@ def scan_text(
     *,
     source: str = "text",
     allow_leading_bom: bool = False,
-    _allow_triple_quote_fixtures: bool = True,
+    _complete_source: bool = True,
 ) -> list[ShieldFinding]:
     """Scan raw text for hidden Unicode, prompt injection, exec obfuscation, and exfil."""
     if not text:
@@ -800,16 +857,19 @@ def scan_text(
                 )
             )
 
-    # Parse test fixtures only when there is a candidate to exempt.
+    # Unresolved partial diffs cannot establish the gauntlet's AST context.
+    is_test = _is_python_test_path(source)
+    is_redteam = source in _REDTEAM_FIXTURE_PATHS and _complete_source
     fixture_ctx: _PythonTestFixtureContext | None = None
 
     def fixture_context() -> _PythonTestFixtureContext | None:
         nonlocal fixture_ctx
-        if fixture_ctx is None and _is_python_test_path(source) and not _NON_LF_LINEBREAK_RE.search(text):
+        if fixture_ctx is None and not _NON_LF_LINEBREAK_RE.search(text):
             fixture_ctx = _PythonTestFixtureContext(
                 text,
                 lines,
-                allow_triple_quote_fixtures=_allow_triple_quote_fixtures,
+                allow_triple_quote_fixtures=_complete_source,
+                redteam=is_redteam,
             )
         return fixture_ctx
 
@@ -819,7 +879,7 @@ def scan_text(
     for idx, candidate in enumerate(lowered.splitlines() if rules else ()):
         for rule_id, severity, pattern, msg, hints in rules:
             if any(hint in candidate for hint in hints) and pattern.search(lines[idx]):
-                ctx = fixture_context()
+                ctx = fixture_context() if is_test or is_redteam else None
                 if ctx is not None and ctx.is_prompt_injection_fixture(idx + 1, pattern):
                     continue
                 findings.append(
@@ -843,7 +903,7 @@ def scan_text(
             end = min(len(lines), idx + _WINDOW_RADIUS + 1)
             window = "\n".join(lines[start:end])
             if _OBFUSCATED_EXEC_RE.search(window) and (idx + 1) not in flagged_exec_lines:
-                ctx = fixture_context()
+                ctx = fixture_context() if is_test else None
                 if ctx is not None and ctx.is_obfuscated_exec_fixture(idx, start, end):
                     continue
                 flagged_exec_lines.add(idx + 1)
@@ -905,7 +965,7 @@ def scan_diff(
         if not current_added_lines:
             return
         if (
-            _is_python_test_path(current_path)
+            (_is_python_test_path(current_path) or current_path in _REDTEAM_FIXTURE_PATHS)
             and not current_is_new_file
             and _file_content_resolver is not None
         ):
@@ -916,16 +976,13 @@ def scan_diff(
                     full_content,
                     source=current_path,
                     allow_leading_bom=(1 not in added_line_numbers),
-                    _allow_triple_quote_fixtures=True,
                 )
                 for f in full_findings:
-                    if f.line is None:
+                    if f.line is None or f.line in added_line_numbers:
                         findings.append(f)
-                    elif f.line in added_line_numbers:
-                        findings.append(f)
-                    elif f.category in ("obfuscated_exec", "secret_exfil") and any(
-                        abs(ln - f.line) <= _WINDOW_RADIUS
-                        for ln in added_line_numbers
+                        continue
+                    if f.category in ("obfuscated_exec", "secret_exfil") and any(
+                        abs(ln - f.line) <= _WINDOW_RADIUS for ln in added_line_numbers
                     ):
                         findings.append(f)
                 current_added_lines.clear()
@@ -936,7 +993,7 @@ def scan_diff(
             joined,
             source=current_path,
             allow_leading_bom=False,
-            _allow_triple_quote_fixtures=current_is_new_file,
+            _complete_source=current_is_new_file,
         )
         for f in file_findings:
             mapped_line: int | None = f.line
@@ -963,9 +1020,7 @@ def scan_diff(
             current_is_new_file = False
             parts = line.split()
             if len(parts) >= 4:
-                b_path = parts[3]
-                if b_path.startswith("b/"):
-                    b_path = b_path[2:]
+                b_path = parts[3].removeprefix("b/")
                 current_path = _normalize_posix_path(b_path) or "diff"
                 touched_paths.append(current_path)
             continue
@@ -976,8 +1031,7 @@ def scan_diff(
         if line.startswith("+++ "):
             target = line[4:].strip()
             if target != "/dev/null":
-                if target.startswith("b/"):
-                    target = target[2:]
+                target = target.removeprefix("b/")
                 current_path = _normalize_posix_path(target) or current_path
                 if current_path not in touched_paths:
                     touched_paths.append(current_path)
@@ -1152,7 +1206,7 @@ def evaluate_verdict(
 ) -> RiskVerdict:
     """Aggregate findings and sensitive paths into a deterministic RiskVerdict."""
     finding_tuple = tuple(findings)
-    sens_tuple = tuple(sorted(set(_normalize_posix_path(p) for p in sensitive_paths if _normalize_posix_path(p))))
+    sens_tuple = tuple(sorted({path for p in sensitive_paths if (path := _normalize_posix_path(p))}))
 
     has_block = any(f.severity == "BLOCK" for f in finding_tuple)
     has_high = any(f.severity == "HIGH" for f in finding_tuple)
@@ -1336,7 +1390,7 @@ def scan_fork_contribution(
     diff_findings, diff_sensitive = scan_diff(diff_text) if diff_text else ([], [])
 
     dedup_findings = tuple(dict.fromkeys([*path_findings, *diff_findings]))
-    dedup_sensitive = tuple(sorted(set([*path_sensitive, *diff_sensitive])))
+    dedup_sensitive = tuple(sorted({*path_sensitive, *diff_sensitive}))
 
     verdict = evaluate_verdict(dedup_findings, dedup_sensitive)
     return classify_fork_trust(

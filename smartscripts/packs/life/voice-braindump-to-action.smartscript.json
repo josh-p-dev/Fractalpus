@@ -1,0 +1,79 @@
+{
+  "id": "life/voice-braindump-to-action",
+  "schema_version": "smartscript.v2",
+  "category": "life",
+  "entrypoint": "fractalpus.smartscripts.creative_packs.life:run_voice_braindump_to_action",
+  "cost_tier": "s0_deterministic",
+  "description": "Deterministic transcript processor that strips filler words, splits clauses into actionable tasks, assigns P0/P1/P2 priority, and groups disjoint workstreams into a DecisionList and MarkdownBrief.",
+  "tags": [
+    "life",
+    "voice",
+    "braindump",
+    "triage",
+    "planning",
+    "actions"
+  ],
+  "consumes": [],
+  "produces": [
+    "DecisionList",
+    "MarkdownBrief"
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Path to the target repository root for resolving relative transcript paths."
+      },
+      "transcript": {
+        "type": "string",
+        "default": "",
+        "description": "Raw voice braindump transcript text."
+      },
+      "transcript_path": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional path to a plain-text or markdown transcript file."
+      },
+      "upstream_ports": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional precomputed port payloads keyed by port name."
+      }
+    },
+    "required": []
+  },
+  "stages": [
+    {
+      "id": "ingest_text",
+      "description": "Load transcript content from inline text or transcript_path."
+    },
+    {
+      "id": "strip_fillers",
+      "description": "Remove spoken filler words, false starts, and repeated whitespace."
+    },
+    {
+      "id": "extract_tasks",
+      "description": "Split cleaned text into clauses and extract concrete actionable tasks."
+    },
+    {
+      "id": "prioritize_and_group",
+      "description": "Assign P0, P1, or P2 priority markers and group tasks into disjoint workstreams."
+    },
+    {
+      "id": "render_outputs",
+      "description": "Emit the structured DecisionList and a readable MarkdownBrief.",
+      "produces": [
+        "DecisionList",
+        "MarkdownBrief"
+      ]
+    }
+  ]
+}

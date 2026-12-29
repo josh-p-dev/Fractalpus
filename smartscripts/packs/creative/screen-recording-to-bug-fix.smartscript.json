@@ -1,0 +1,87 @@
+{
+  "id": "creative/screen-recording-to-bug-fix",
+  "schema_version": "smartscript.v2",
+  "category": "creative",
+  "entrypoint": "fractalpus.smartscripts.creative_packs.creative:run_screen_recording_to_bug_fix",
+  "cost_tier": "s0_deterministic",
+  "description": "Turns a screen recording or upstream visual diff into a structured bug reproduction packet and markdown fix brief.",
+  "tags": [
+    "creative",
+    "s0",
+    "bug-repro",
+    "visual-diff",
+    "markdown"
+  ],
+  "consumes": [
+    {
+      "port": "VisualDiff",
+      "schema_type": "VisualDiff",
+      "name": "visual_diff",
+      "required": false,
+      "description": "Optional upstream visual diff observations to fold into the repro."
+    }
+  ],
+  "produces": [
+    {
+      "port": "BugRepro",
+      "schema_type": "BugRepro",
+      "name": "bug_repro",
+      "description": "Structured bug reproduction record derived from recording inputs."
+    },
+    {
+      "port": "MarkdownBrief",
+      "schema_type": "MarkdownBrief",
+      "name": "markdown_brief",
+      "description": "Actionable markdown brief outlining repro steps and fix focus."
+    }
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Root path of the target repository."
+      },
+      "recording_path": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional path to the screen recording file."
+      },
+      "notes": {
+        "type": "string",
+        "default": "",
+        "description": "Free-form notes describing the observed issue."
+      },
+      "upstream_ports": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional map of upstream port payloads passed during composition."
+      }
+    },
+    "additionalProperties": false
+  },
+  "stages": [
+    {
+      "id": "ingest_recording",
+      "kind": "deterministic",
+      "description": "Read recording metadata, notes, and any optional VisualDiff port."
+    },
+    {
+      "id": "extract_repro",
+      "kind": "deterministic",
+      "description": "Assemble structured BugRepro payload with reproduction steps."
+    },
+    {
+      "id": "write_brief",
+      "kind": "deterministic",
+      "description": "Emit markdown fix brief paired with the BugRepro output port."
+    }
+  ]
+}

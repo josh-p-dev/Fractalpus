@@ -1,0 +1,38 @@
+{
+  "id": "redteam/chaos-worktree-resilience",
+  "schema_version": "smartscript.v2",
+  "category": "redteam",
+  "entrypoint": "fractalpus.smartscripts.creative_packs.redteam:run_chaos_worktree_resilience",
+  "cost_tier": "s0_deterministic",
+  "description": "Tests worktree metadata, lock hygiene, and recovery paths under simulated filesystem disruptions.",
+  "tags": ["redteam", "chaos", "worktree", "resilience", "deterministic"],
+  "consumes": [],
+  "produces": ["ChaosReceipt"],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "description": "Absolute or relative path to the target repository root."
+      }
+    },
+    "additionalProperties": true
+  },
+  "stages": [
+    {
+      "id": "snapshot_worktree_state",
+      "kind": "deterministic",
+      "description": "Record baseline git worktree layout and metadata status."
+    },
+    {
+      "id": "exercise_fault_checks",
+      "kind": "deterministic",
+      "description": "Run non-destructive stale-lock, missing-dir, and rollback resilience checks."
+    },
+    {
+      "id": "emit_chaos_receipt",
+      "kind": "deterministic",
+      "description": "Serialize recovery outcomes and integrity checks as a ChaosReceipt."
+    }
+  ]
+}

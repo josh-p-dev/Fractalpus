@@ -1,0 +1,91 @@
+{
+  "id": "founder/user-friction-miner",
+  "schema_version": "smartscript.v2",
+  "category": "founder",
+  "entrypoint": "fractalpus.smartscripts.creative_packs.founder:run_user_friction_miner",
+  "cost_tier": "s0_deterministic",
+  "description": "Mines user events, issues, historical context, and repo markers, clusters recurring pain points by normalized signature, and emits ready-to-mint epic specs.",
+  "tags": [
+    "founder",
+    "s0",
+    "friction",
+    "triage",
+    "clustering",
+    "epics",
+    "markdown"
+  ],
+  "consumes": [
+    {
+      "port": "HistoricalContext",
+      "schema_type": "HistoricalContext",
+      "required": false,
+      "description": "Optional upstream repository history context to enrich friction signals."
+    }
+  ],
+  "produces": [
+    "DecisionList",
+    "MarkdownBrief"
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Root directory of the repository to scan for friction markers."
+      },
+      "events": {
+        "type": [
+          "array",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional list of user or runtime friction event records."
+      },
+      "issues": {
+        "type": [
+          "array",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional list of issue tracker items to include in clustering."
+      },
+      "upstream_ports": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional map of upstream port payloads passed during composition."
+      }
+    },
+    "additionalProperties": false
+  },
+  "stages": [
+    {
+      "id": "signal_collection",
+      "tier": "s0",
+      "kind": "deterministic",
+      "description": "Gather friction signals from events, issues, HistoricalContext, local RSI logs, and repo marker comments.",
+      "depends_on": []
+    },
+    {
+      "id": "signature_clustering",
+      "tier": "s0",
+      "kind": "deterministic",
+      "description": "Normalize root-cause signatures and cluster recurring pain points by frequency.",
+      "depends_on": [
+        "signal_collection"
+      ]
+    },
+    {
+      "id": "epic_synthesis",
+      "tier": "s0",
+      "kind": "deterministic",
+      "description": "Rank top clusters and emit ready-to-mint DecisionList epic specs and a concise MarkdownBrief.",
+      "depends_on": [
+        "signature_clustering"
+      ]
+    }
+  ]
+}

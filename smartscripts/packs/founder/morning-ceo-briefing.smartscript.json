@@ -1,0 +1,120 @@
+{
+  "id": "founder/morning-ceo-briefing",
+  "schema_version": "smartscript.v2",
+  "category": "founder",
+  "entrypoint": "fractalpus.smartscripts.creative_packs.founder:run_morning_ceo_briefing",
+  "cost_tier": "s0_deterministic",
+  "description": "Generates a morning executive briefing combining git pulse history, open PRs, and decision inbox items into a markdown brief, spoken audio script, and standalone interactive HTML briefing.",
+  "tags": [
+    "founder",
+    "s0",
+    "briefing",
+    "executive",
+    "git",
+    "composite",
+    "html",
+    "markdown"
+  ],
+  "consumes": [
+    {
+      "port": "HistoricalContext",
+      "schema_type": "HistoricalContext",
+      "required": false,
+      "description": "Optional upstream git history context from detective/git-archaeologist."
+    },
+    {
+      "port": "DecisionList",
+      "schema_type": "DecisionList",
+      "required": false,
+      "description": "Optional upstream list of pending founder decisions or epic items."
+    }
+  ],
+  "produces": [
+    "MarkdownBrief",
+    "HtmlArtifact"
+  ],
+  "composes": [
+    {
+      "uses": "detective/git-archaeologist",
+      "produces_port": "HistoricalContext",
+      "as": "git_pulse"
+    }
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Root directory of the git repository to inspect."
+      },
+      "max_commits": {
+        "type": "integer",
+        "default": 15,
+        "minimum": 1,
+        "description": "Maximum number of recent commits to include in the git pulse."
+      },
+      "open_prs": {
+        "type": [
+          "array",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional list of open pull request records to summarize."
+      },
+      "decision_inbox": {
+        "type": [
+          "array",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional list of pending decision items for executive review."
+      },
+      "output_dir": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional directory where markdown, HTML, and audio script artifacts are written."
+      },
+      "upstream_ports": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional map of upstream port payloads passed during composition."
+      }
+    },
+    "additionalProperties": false
+  },
+  "stages": [
+    {
+      "id": "git_pulse",
+      "tier": "s0",
+      "kind": "deterministic",
+      "description": "Consume HistoricalContext from upstream_ports or detective/git-archaeologist, falling back to git log when unavailable.",
+      "depends_on": []
+    },
+    {
+      "id": "inbox_aggregation",
+      "tier": "s0",
+      "kind": "deterministic",
+      "description": "Aggregate open PRs and decision inbox items from arguments, upstream ports, or local .ops state files.",
+      "depends_on": [
+        "git_pulse"
+      ]
+    },
+    {
+      "id": "executive_artifacts",
+      "tier": "s0",
+      "kind": "deterministic",
+      "description": "Emit MarkdownBrief, 60-second spoken audio script, and standalone interactive HtmlArtifact.",
+      "depends_on": [
+        "git_pulse",
+        "inbox_aggregation"
+      ]
+    }
+  ]
+}

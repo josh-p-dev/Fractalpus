@@ -1,0 +1,91 @@
+{
+  "id": "creative/song-polish-pipeline",
+  "schema_version": "smartscript.v2",
+  "category": "creative",
+  "entrypoint": "fractalpus.smartscripts.creative_packs.creative:run_song_polish_pipeline",
+  "cost_tier": "s0_deterministic",
+  "description": "Runs deterministic audio inspection and polishing on a WAV track, producing an updated audio artifact and an HTML waveform report.",
+  "tags": [
+    "creative",
+    "s0",
+    "audio",
+    "wav",
+    "mastering",
+    "html"
+  ],
+  "consumes": [
+    {
+      "port": "AudioTrack",
+      "schema_type": "AudioTrack",
+      "name": "audio_track",
+      "required": false,
+      "description": "Optional upstream audio track payload to polish and report on."
+    }
+  ],
+  "produces": [
+    {
+      "port": "AudioTrack",
+      "schema_type": "AudioTrack",
+      "name": "audio_track",
+      "description": "Polished audio track metadata and output path."
+    },
+    {
+      "port": "HtmlArtifact",
+      "schema_type": "HtmlArtifact",
+      "name": "html_artifact",
+      "description": "Self-contained HTML report showing track stats and waveform preview."
+    }
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Root path of the target repository."
+      },
+      "wav_path": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional path to the source WAV audio file."
+      },
+      "output_dir": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional output directory for polished audio and HTML report."
+      },
+      "upstream_ports": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional map of upstream port payloads passed during composition."
+      }
+    },
+    "additionalProperties": false
+  },
+  "stages": [
+    {
+      "id": "load_audio",
+      "kind": "deterministic",
+      "description": "Resolve WAV input path or upstream AudioTrack metadata."
+    },
+    {
+      "id": "polish_track",
+      "kind": "deterministic",
+      "description": "Apply deterministic level checks and normalize track summary."
+    },
+    {
+      "id": "render_report",
+      "kind": "deterministic",
+      "description": "Generate HTML report artifact and emit AudioTrack and HtmlArtifact ports."
+    }
+  ]
+}

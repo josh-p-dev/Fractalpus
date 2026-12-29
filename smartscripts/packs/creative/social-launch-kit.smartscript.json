@@ -1,0 +1,113 @@
+{
+  "id": "creative/social-launch-kit",
+  "schema_version": "smartscript.v2",
+  "category": "creative",
+  "entrypoint": "fractalpus.smartscripts.creative_packs.creative:run_social_launch_kit",
+  "cost_tier": "s0_deterministic",
+  "description": "Assembles a deterministic release launch kit containing social post drafts, a markdown announcement brief, and an HTML preview page.",
+  "tags": [
+    "creative",
+    "s0",
+    "launch",
+    "release",
+    "social",
+    "markdown",
+    "html"
+  ],
+  "consumes": [
+    {
+      "port": "ReleaseBundle",
+      "schema_type": "ReleaseBundle",
+      "name": "release_bundle",
+      "required": false,
+      "description": "Optional upstream release bundle metadata to enrich launch copy."
+    },
+    {
+      "port": "GitDiff",
+      "schema_type": "GitDiff",
+      "name": "git_diff",
+      "required": false,
+      "description": "Optional upstream git diff summary highlighting key changes."
+    }
+  ],
+  "produces": [
+    {
+      "port": "MarkdownBrief",
+      "schema_type": "MarkdownBrief",
+      "name": "markdown_brief",
+      "description": "Markdown launch brief with drafted announcement copy."
+    },
+    {
+      "port": "HtmlArtifact",
+      "schema_type": "HtmlArtifact",
+      "name": "html_artifact",
+      "description": "Self-contained HTML preview of the social launch kit."
+    },
+    {
+      "port": "ReleaseBundle",
+      "schema_type": "ReleaseBundle",
+      "name": "release_bundle",
+      "description": "Updated release bundle linking generated launch artifacts."
+    }
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Root path of the target repository."
+      },
+      "tag": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional release tag label for the launch kit."
+      },
+      "release_notes": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional release notes text to turn into launch copy."
+      },
+      "output_dir": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional output directory for generated launch kit files."
+      },
+      "upstream_ports": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional map of upstream port payloads passed during composition."
+      }
+    },
+    "additionalProperties": false
+  },
+  "stages": [
+    {
+      "id": "gather_release_inputs",
+      "kind": "deterministic",
+      "description": "Combine tag, release notes, and optional upstream release or diff ports."
+    },
+    {
+      "id": "draft_launch_copy",
+      "kind": "deterministic",
+      "description": "Generate deterministic markdown launch brief and channel drafts."
+    },
+    {
+      "id": "render_preview",
+      "kind": "deterministic",
+      "description": "Write HTML preview artifact and emit enriched ReleaseBundle port."
+    }
+  ]
+}

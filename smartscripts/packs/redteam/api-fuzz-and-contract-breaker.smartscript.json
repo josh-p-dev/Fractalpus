@@ -1,0 +1,42 @@
+{
+  "id": "redteam/api-fuzz-and-contract-breaker",
+  "schema_version": "smartscript.v2",
+  "category": "redteam",
+  "entrypoint": "fractalpus.smartscripts.creative_packs.redteam:run_api_fuzz_and_contract_breaker",
+  "cost_tier": "s0_deterministic",
+  "description": "Generates boundary and malformed inputs from a JSON schema to surface contract breakage and emit bug repros.",
+  "tags": ["redteam", "fuzzing", "api", "contract", "deterministic"],
+  "consumes": [],
+  "produces": ["BugRepro"],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "description": "Absolute or relative path to the target repository root."
+      },
+      "schema": {
+        "type": "object",
+        "description": "Target JSON Schema object to fuzz for boundary and type violations."
+      }
+    },
+    "additionalProperties": true
+  },
+  "stages": [
+    {
+      "id": "synthesize_fuzz_cases",
+      "kind": "deterministic",
+      "description": "Build boundary, missing-field, and type-mismatch cases from the schema."
+    },
+    {
+      "id": "evaluate_contract_invariants",
+      "kind": "deterministic",
+      "description": "Test each fuzz case against schema expectations and record mismatches."
+    },
+    {
+      "id": "emit_bug_repro",
+      "kind": "deterministic",
+      "description": "Serialize minimal failing inputs and diagnostics as a BugRepro."
+    }
+  ]
+}

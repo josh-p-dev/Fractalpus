@@ -1,0 +1,76 @@
+{
+  "id": "hands/universal-app-macro",
+  "schema_version": "smartscript.v2",
+  "category": "hands",
+  "entrypoint": "fractalpus.smartscripts.creative_packs.hands:run_universal_app_macro",
+  "cost_tier": "s0_deterministic",
+  "description": "Plan or execute a declarative Ghost Hands app automation macro from a DecisionList and emit an ArtifactReceipt.",
+  "tags": [
+    "ghost-hands",
+    "macro",
+    "desktop",
+    "automation",
+    "dry-run",
+    "deterministic"
+  ],
+  "consumes": [
+    "DecisionList"
+  ],
+  "produces": [
+    "ArtifactReceipt"
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Repository root path used for resolving macro plans and receipt outputs."
+      },
+      "app_name": {
+        "type": "string",
+        "default": "generic-app",
+        "description": "Target application identifier for the automation macro."
+      },
+      "steps": {
+        "type": [
+          "array",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional explicit ordered list of macro step objects."
+      },
+      "dry_run": {
+        "type": "boolean",
+        "default": true,
+        "description": "When true, simulate macro steps without mutating live application state."
+      },
+      "upstream_ports": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional upstream port payloads supplied during composition."
+      }
+    },
+    "additionalProperties": false
+  },
+  "stages": [
+    {
+      "id": "load_plan",
+      "kind": "ingest",
+      "description": "Read macro steps from explicit input or an upstream DecisionList payload."
+    },
+    {
+      "id": "validate_steps",
+      "kind": "verify",
+      "description": "Validate step structure, target app name, and Ghost Hands safety policy."
+    },
+    {
+      "id": "run_macro",
+      "kind": "emit",
+      "description": "Simulate or apply the ordered Ghost Hands macro steps and emit an ArtifactReceipt."
+    }
+  ]
+}

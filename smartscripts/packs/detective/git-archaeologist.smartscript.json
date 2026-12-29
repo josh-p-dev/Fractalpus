@@ -1,0 +1,59 @@
+{
+  "id": "detective/git-archaeologist",
+  "schema_version": "smartscript.v2",
+  "category": "detective",
+  "entrypoint": "fractalpus.smartscripts.creative_packs.detective:run_git_archaeologist",
+  "cost_tier": "s0_deterministic",
+  "description": "Traces commit history, blame ranges, and co-changed files for a target path or symbol to reconstruct historical design context.",
+  "tags": ["detective", "s0", "git", "history", "blame", "archaeology"],
+  "consumes": [],
+  "produces": ["HistoricalContext", "MarkdownBrief"],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Root directory of the git repository to inspect."
+      },
+      "target_path": {
+        "type": ["string", "null"],
+        "default": null,
+        "description": "Optional relative file or directory path to focus commit archaeology on."
+      },
+      "symbol": {
+        "type": ["string", "null"],
+        "default": null,
+        "description": "Optional symbol name to trace via git pickaxe or line history."
+      },
+      "max_commits": {
+        "type": "integer",
+        "default": 25,
+        "minimum": 1,
+        "description": "Maximum number of commits to inspect."
+      },
+      "upstream_ports": {
+        "type": ["object", "null"],
+        "default": null,
+        "description": "Optional upstream port payloads from a prior SmartScript stage."
+      }
+    }
+  },
+  "stages": [
+    {
+      "id": "collect_history",
+      "kind": "deterministic",
+      "description": "Query git log and optional pickaxe history bounded by max_commits."
+    },
+    {
+      "id": "analyze_cochange",
+      "kind": "deterministic",
+      "description": "Identify frequently co-changed files, hotspots, and commit author timeline."
+    },
+    {
+      "id": "emit_context_brief",
+      "kind": "deterministic",
+      "description": "Emit structured HistoricalContext data and a concise MarkdownBrief summary."
+    }
+  ]
+}

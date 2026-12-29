@@ -318,6 +318,29 @@ class TestLiveEndToEndWithSiblingOrgans:
         assert clean_data["ok"] is True
         assert clean_data["quarantined"] is False
 
+        # Solver touching a sealed grader path must trigger SOLVER_BOUNDARY_VIOLATION.
+        rc_boundary, out_boundary, _ = _invoke_cli(
+            [
+                "verify-grader",
+                "--envelope",
+                str(envelope_path),
+                "--grader-dir",
+                str(grader_dir),
+                "--solver-touched",
+                str(target_file),
+                "--fail-on-quarantine",
+                "--json",
+            ],
+            capsys,
+        )
+        assert rc_boundary == 1
+        boundary_data = _parse_json_stdout(out_boundary)
+        assert boundary_data["quarantined"] is True
+        boundary_codes = [
+            v.get("code") for v in boundary_data.get("violations", []) if isinstance(v, dict)
+        ]
+        assert "SOLVER_BOUNDARY_VIOLATION" in boundary_codes
+
         # Flip 1 byte in the sealed grader directory to trigger tamper quarantine.
         target_file.write_text("SCORE = 101\n", encoding="utf-8")
         rc_tamper, out_tamper, _ = _invoke_cli(
@@ -362,6 +385,8 @@ class TestLiveEndToEndWithSiblingOrgans:
                 str(before_file),
                 "--after",
                 str(after_file),
+                "--file-label",
+                "tests/virtual_label.py",
                 "--fail-on-block",
                 "--json",
             ],
@@ -370,6 +395,11 @@ class TestLiveEndToEndWithSiblingOrgans:
         assert rc == 1
         data = _parse_json_stdout(out)
         assert data["blocked"] is True
+        findings = data.get("findings", [])
+        assert findings
+        assert any(
+            f.get("file_path") == "tests/virtual_label.py" for f in findings
+        )
 
     def test_diff_expectations_audit_path_blocks_mock_tautology(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]

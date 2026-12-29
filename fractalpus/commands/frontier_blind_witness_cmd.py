@@ -279,6 +279,13 @@ def _handle_seal_grader(args: argparse.Namespace, *, as_json: bool) -> int:
             default=None,
         )
         bundle_id = str(getattr(args, "bundle_id", "default-bundle"))
+        if rubric is None:
+            rubric = {
+                "rubric_id": f"{bundle_id}-default",
+                "thresholds": {},
+                "required_checks": [],
+                "environment_policy": {},
+            }
         grader_dir = Path(str(getattr(args, "grader_dir")))
         solver_workspace_raw = getattr(args, "solver_workspace", None)
         solver_workspace = Path(str(solver_workspace_raw)) if solver_workspace_raw else None
@@ -289,7 +296,7 @@ def _handle_seal_grader(args: argparse.Namespace, *, as_json: bool) -> int:
             candidate_kwargs={
                 "bundle_id": bundle_id,
                 "rubric": rubric,
-                "env": env,
+                "environment_policy": env,
                 "solver_workspace": solver_workspace,
             },
         )
@@ -397,10 +404,10 @@ def _handle_verify_grader(args: argparse.Namespace, *, as_json: bool) -> int:
             envelope,
             grader_dir,
             candidate_kwargs={
-                "rubric": rubric,
-                "env": env,
+                "current_rubric": rubric,
+                "current_env_policy": env,
                 "solver_workspace": solver_workspace,
-                "solver_touched": solver_touched if solver_touched else None,
+                "solver_touched_paths": solver_touched if solver_touched else None,
                 "rerun_digests": rerun_digests if rerun_digests else None,
             },
         )
@@ -503,7 +510,7 @@ def _handle_diff_expectations(args: argparse.Namespace, *, as_json: bool) -> int
                 mod.diff_test_source,
                 before_src,
                 after_src,
-                candidate_kwargs={"file_label": file_label},
+                candidate_kwargs={"file_path": file_label},
             )
         elif has_audit_mode:
             mode = "audit"
@@ -511,10 +518,17 @@ def _handle_diff_expectations(args: argparse.Namespace, *, as_json: bool) -> int
         else:
             mode = "git"
             repo_root = Path(str(repo_root_raw)) if repo_root_raw else None
+            git_range_str = str(git_range)
+            if ".." in git_range_str:
+                base_part, head_part = git_range_str.split("..", 1)
+                base_ref = base_part.strip() or "HEAD~1"
+                head_ref = head_part.strip() or "HEAD"
+            else:
+                base_ref, head_ref = "HEAD~1", "HEAD"
             report = _invoke_with_signature(
                 mod.diff_git_range,
-                str(git_range),
-                candidate_kwargs={"repo_root": repo_root},
+                repo_root or Path.cwd(),
+                candidate_kwargs={"base_ref": base_ref, "head_ref": head_ref},
             )
 
         report_dict = _to_dict(report)

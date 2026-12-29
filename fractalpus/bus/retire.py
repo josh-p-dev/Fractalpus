@@ -24,9 +24,64 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _read_shift_card_active_or_legacy(
+    shifts_dir: pathlib.Path | str | None,
+    cid: str,
+) -> dict[str, Any]:
+    """Read a shift card from shifts/active/<cid>.json, falling back to legacy shifts/<cid>.json."""
+    if not shifts_dir:
+        return {}
+    clean_cid = str(cid or "").strip()
+    if not clean_cid:
+        return {}
+    sdir = pathlib.Path(shifts_dir)
+    if not sdir.is_dir():
+        return {}
+    from fractalpus.bus.self_cleaning_lease import active_shift_card_path
+
+    try:
+        active_path = active_shift_card_path(sdir, clean_cid)
+    except ValueError:
+        return {}
+    if active_path.is_file():
+        return _read_json_dict_safe(active_path)
+    legacy_path = sdir / f"{clean_cid}.json"
+    if legacy_path.is_file():
+        return _read_json_dict_safe(legacy_path)
+    return {}
+
+
+def _merge_active_shift_cards_map(
+    shifts_dir: pathlib.Path | str | None,
+    base_cards_map: Mapping[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Overlay valid shift cards from shifts/active/ on top of legacy base_cards_map."""
+    merged: dict[str, dict[str, Any]] = {}
+    if isinstance(base_cards_map, Mapping):
+        for k, v in base_cards_map.items():
+            if isinstance(v, dict):
+                merged[str(k)] = v
+    if not shifts_dir:
+        return merged
+    sdir = pathlib.Path(shifts_dir)
+    if not sdir.is_dir():
+        return merged
+    from fractalpus.bus.self_cleaning_lease import list_active_shift_cards
+
+    for card in list_active_shift_cards(sdir):
+        card_cid = str(card.get("conversation_id") or card.get("cid") or "").strip()
+        if card_cid:
+            merged[card_cid] = card
+    return merged
+
+
 def _archive_retired_card_files(
     shifts_dir: pathlib.Path | str | None,
     cids: Sequence[str],
+    *,
+    ops_dir: pathlib.Path | str | None = None,
+    cascade: bool = True,
+    retired_fields: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """Archive retired shift cards (active/ or legacy root -> archive/) and release active leases."""
     if not shifts_dir or not cids:
@@ -36,8 +91,11 @@ def _archive_retired_card_files(
         return []
     from fractalpus.bus.self_cleaning_lease import LeaseManager, transition_shift_card_to_archive
 
-    ops_dir = sdir.parent if sdir.name == "shifts" else sdir
-    lease_mgr = LeaseManager(ops_dir, shifts_dir=sdir)
+    eff_ops_dir = pathlib.Path(ops_dir) if ops_dir is not None else (sdir.parent if sdir.name == "shifts" else sdir)
+    eff_retired_fields: dict[str, Any] = {"retired": True, "active": False}
+    if retired_fields:
+        eff_retired_fields.update(retired_fields)
+    lease_mgr = LeaseManager(eff_ops_dir, shifts_dir=sdir)
     moved: list[str] = []
     for raw_cid in cids:
         cid = str(raw_cid or "").strip()
@@ -45,15 +103,34 @@ def _archive_retired_card_files(
             continue
         try:
             if lease_mgr.get_lease(cid) is not None:
-                receipt = lease_mgr.release_lease(cid, cascade=True)
+                receipt = lease_mgr.release_lease(
+                    cid,
+                    cascade=cascade,
+                    retired_fields=eff_retired_fields,
+                )
                 for archived in receipt.get("archived_cards", []):
                     if archived not in moved:
                         moved.append(archived)
+                for err in receipt.get("errors") or ():
+                    if isinstance(err, Mapping):
+                        detail = f"{err.get('stage')}:{err.get('cid')}: {err.get('error')}"
+                    else:
+                        detail = str(err)
+                    _log_degraded_hook(
+                        "self_cleaning_lease_release",
+                        RuntimeError(detail),
+                        ops_dir=eff_ops_dir,
+                    )
                 continue
-            dst = transition_shift_card_to_archive(sdir, cid)
+            dst = transition_shift_card_to_archive(
+                sdir,
+                cid,
+                retired_fields=eff_retired_fields,
+            )
             if dst is not None and str(dst) not in moved:
                 moved.append(str(dst))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            _log_degraded_hook("self_cleaning_lease_archive", exc, ops_dir=eff_ops_dir)
             continue
     return moved
 
@@ -2318,6 +2395,8 @@ def _run_post_retire_hooks(
     try:
         for cid in cids:
             card = ob._resolve_retire_card_metadata(cid, shifts_dir=shifts_dir_hint, repo_root=repo_root)
+            if not isinstance(card, dict) or not card:
+                card = _read_shift_card_active_or_legacy(shifts_dir_hint or (target_ops / "shifts"), cid)
             cards_by_cid[cid] = card if isinstance(card, dict) else {}
             res_id = str(card.get("budget_reservation_id") or "").strip()
             if not res_id and len(cids) == 1 and explicit_res_id:
@@ -3264,12 +3343,15 @@ def cmd_retire(args: argparse.Namespace) -> int:
         ordered_batch_cids = list(batch_cids)
         if recursive_flag and len(ordered_batch_cids) > 1:
             try:
-                cards_for_order = ob._load_shift_cards_map(
+                cards_for_order = _merge_active_shift_cards_map(
                     resolved_shifts_dir,
-                    repo_root=resolved_repo,
+                    ob._load_shift_cards_map(
+                        resolved_shifts_dir,
+                        repo_root=resolved_repo,
+                    ),
                 )
             except Exception:
-                cards_for_order = {}
+                cards_for_order = _merge_active_shift_cards_map(resolved_shifts_dir)
             ordered_batch_cids = _order_batch_cids_bottom_up(
                 ordered_batch_cids,
                 cards_for_order,
@@ -3332,11 +3414,32 @@ def cmd_retire(args: argparse.Namespace) -> int:
             skip_auto_reap=skip_reap,
             skip_worktree_cleanup=skip_wt_cleanup,
         )
+        if not dry_run_flag and archive_flag:
+            batch_archive_cids: list[str] = []
+            for entry in payload.get("retired") or ():
+                if not isinstance(entry, dict):
+                    continue
+                entry_cid = str(entry.get("conversation_id") or "").strip()
+                for c in _extract_confirmed_retired_cids(entry_cid, entry.get("result")):
+                    if c not in batch_archive_cids:
+                        batch_archive_cids.append(c)
+            if batch_archive_cids:
+                archived_cards = _archive_retired_card_files(
+                    resolved_shifts_dir,
+                    batch_archive_cids,
+                    ops_dir=retire_ops_dir,
+                    cascade=False,
+                )
+                if isinstance(payload.get("post_retire"), dict) and archived_cards:
+                    payload["post_retire"]["archived_cards"] = archived_cards
         print(json.dumps(payload), flush=True)
         return rc
 
     if all_completed_flag and not cid_arg:
-        cards_map = ob._load_shift_cards_map(resolved_shifts_dir, repo_root=resolved_repo)
+        cards_map = _merge_active_shift_cards_map(
+            resolved_shifts_dir,
+            ob._load_shift_cards_map(resolved_shifts_dir, repo_root=resolved_repo),
+        )
         manifest_cids: set[str] | None = None
         if manifest_arg:
             m_path = pathlib.Path(manifest_arg).resolve()
@@ -3440,6 +3543,24 @@ def cmd_retire(args: argparse.Namespace) -> int:
             "errors": errors,
             "post_retire": post_retire,
         }
+        if not dry_run_flag and archive_flag and lanes:
+            ac_archive_cids: list[str] = []
+            for lane in lanes:
+                if not isinstance(lane, dict):
+                    continue
+                lane_cid = str(lane.get("conversation_id") or "").strip()
+                for c in _extract_confirmed_retired_cids(lane_cid, lane.get("result")):
+                    if c not in ac_archive_cids:
+                        ac_archive_cids.append(c)
+            if ac_archive_cids:
+                archived_cards = _archive_retired_card_files(
+                    resolved_shifts_dir,
+                    ac_archive_cids,
+                    ops_dir=retire_ops_dir,
+                    cascade=False,
+                )
+                if isinstance(post_retire, dict) and archived_cards:
+                    post_retire["archived_cards"] = archived_cards
         if not dry_run_flag and archive_flag and not _should_skip_auto_reap(args):
             try:
                 ob._best_effort_reap_orphans(
@@ -3453,7 +3574,10 @@ def cmd_retire(args: argparse.Namespace) -> int:
         return 1 if errors else 0
 
     if slot_arg and not cid_arg:
-        cards_map = ob._load_shift_cards_map(resolved_shifts_dir, repo_root=resolved_repo)
+        cards_map = _merge_active_shift_cards_map(
+            resolved_shifts_dir,
+            ob._load_shift_cards_map(resolved_shifts_dir, repo_root=resolved_repo),
+        )
         matching_cids: list[str] = []
         seen_cids: set[str] = set()
         for card_cid, card in cards_map.items():
@@ -3599,6 +3723,24 @@ def cmd_retire(args: argparse.Namespace) -> int:
             "errors": errors,
             "post_retire": post_retire,
         }
+        if not dry_run_flag and archive_flag and lanes:
+            m_archive_cids: list[str] = []
+            for lane in lanes:
+                if not isinstance(lane, dict):
+                    continue
+                lane_cid = str(lane.get("conversation_id") or "").strip()
+                for c in _extract_confirmed_retired_cids(lane_cid, lane.get("result")):
+                    if c not in m_archive_cids:
+                        m_archive_cids.append(c)
+            if m_archive_cids:
+                archived_cards = _archive_retired_card_files(
+                    resolved_shifts_dir,
+                    m_archive_cids,
+                    ops_dir=retire_ops_dir,
+                    cascade=False,
+                )
+                if isinstance(post_retire, dict) and archived_cards:
+                    post_retire["archived_cards"] = archived_cards
         if not dry_run_flag and archive_flag and not _should_skip_auto_reap(args):
             try:
                 ob._best_effort_reap_orphans(
@@ -3632,12 +3774,14 @@ def cmd_retire(args: argparse.Namespace) -> int:
     try:
         s_dir = ob._resolve_shifts_dir_for_manifest({}, shifts_dir=shifts_dir_arg, repo_root=repo_root_arg)
         if s_dir is not None:
-            cards = ob._load_shift_cards_map(s_dir)
+            cards = _merge_active_shift_cards_map(s_dir, ob._load_shift_cards_map(s_dir))
             retired_card = ob._safe_dict(cards.get(cid_arg))
+            if not retired_card:
+                retired_card = _read_shift_card_active_or_legacy(s_dir, cid_arg)
             if not res_id:
                 res_id = str(retired_card.get("budget_reservation_id") or "").strip()
     except Exception:
-        retired_card = {}
+        retired_card = _read_shift_card_active_or_legacy(resolved_shifts_dir, cid_arg)
     retire_ops_dir = (
         pathlib.Path(ops_dir_arg)
         if ops_dir_arg
@@ -3690,7 +3834,14 @@ def cmd_retire(args: argparse.Namespace) -> int:
     if isinstance(result, dict):
         result["post_retire"] = post_retire_res
     if not dry_run_flag and archive_flag is not False:
-        _archive_retired_card_files(resolved_shifts_dir, confirmed_cids)
+        archived_cards = _archive_retired_card_files(
+            resolved_shifts_dir,
+            confirmed_cids,
+            ops_dir=retire_ops_dir,
+            cascade=False,
+        )
+        if isinstance(post_retire_res, dict) and archived_cards:
+            post_retire_res["archived_cards"] = archived_cards
     if not dry_run_flag and archive_flag is not False and not _should_skip_auto_reap(args):
         try:
             ob._best_effort_reap_orphans(

@@ -357,7 +357,21 @@ __all__ = [
     "perturb_future_frames_with_noise",
     "run_crucible_suite",
     "run_falsification_gate",
+    # runtime coordinator
+    "GhostHandsRuntime",
+    "create_runtime",
+    "get_ghost_hands_runtime",
 ]
+
+
+def get_ghost_hands_runtime(
+    repo_root: object | None = None,
+    **kwargs: object,
+) -> object:
+    """Instantiate the unified :class:`GhostHandsRuntime` coordinator."""
+    from fractalpus.ghost_hands.runtime import GhostHandsRuntime
+
+    return GhostHandsRuntime(repo_root=repo_root, **kwargs)
 
 
 def __getattr__(name: str) -> object:
@@ -365,4 +379,12 @@ def __getattr__(name: str) -> object:
         from fractalpus.ghost_hands.axis_b_gauntlet import run_axis_b_gauntlet
 
         return run_axis_b_gauntlet
+    if name == "GhostHandsRuntime":
+        from fractalpus.ghost_hands.runtime import GhostHandsRuntime
+
+        return GhostHandsRuntime
+    if name == "create_runtime":
+        from fractalpus.ghost_hands.runtime import create_runtime
+
+        return create_runtime
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

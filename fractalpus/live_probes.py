@@ -1371,9 +1371,6 @@ def _probe_network_blood_toolchain(repo_root: Path, temp_dir: Path, env: dict[st
 
 def _probe_network_github_api(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
     headers = {"User-Agent": "fractalpus-live-probe/1.0"}
-    token = env.get("GITHUB_TOKEN", "").strip() or env.get("GH_TOKEN", "").strip()
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request("https://api.github.com/zen", method="GET", headers=headers)
     t_lim = max(0.2, min(1.8, timeout_s))
     try:

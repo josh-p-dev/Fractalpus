@@ -435,9 +435,12 @@ def _extract_imported_nodes(
 
     rel_parts: tuple[str, ...] = ()
     try:
-        rel_parts = py_file.resolve().relative_to(repo_root.resolve()).parts
+        rel_parts = py_file.relative_to(repo_root).parts
     except ValueError:
-        rel_parts = ()
+        try:
+            rel_parts = py_file.resolve().relative_to(repo_root.resolve()).parts
+        except ValueError:
+            rel_parts = ()
 
     # Determine the enclosing package parts for relative imports inside fractalpus/
     pkg_parts: list[str] = []
@@ -561,6 +564,40 @@ def _extract_imported_nodes(
         with _AST_IMPORT_LOCK:
             _AST_IMPORT_MEM_CACHE[cache_key] = frozenset(refs)
     return refs
+
+
+_TEST_SUBPKG_RE = re.compile(
+    r"""(?:from\s+fractalpus\.([A-Za-z_][A-Za-z0-9_]*)\b"""
+    r"""|import\s+fractalpus\.([A-Za-z_][A-Za-z0-9_]*)\b"""
+    r"""|from\s+fractalpus\s+import\s+([A-Za-z0-9_,\s]+)"""
+    r"""|['"]fractalpus\.([A-Za-z_][A-Za-z0-9_]*)\b)"""
+)
+
+
+def _extract_test_subpackages_fast(
+    py_file: Path,
+    discovered: frozenset[str],
+) -> set[str]:
+    """Fast regex scan for ``fractalpus.<subpkg>`` references in test files."""
+    try:
+        source = py_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return set()
+    if "fractalpus" not in source:
+        return set()
+    found: set[str] = set()
+    for m in _TEST_SUBPKG_RE.finditer(source):
+        g1, g2, g3, g4 = m.groups()
+        cand = g1 or g2 or g4
+        if cand:
+            if cand in discovered:
+                found.add(cand)
+        elif g3:
+            for part in g3.split(","):
+                tok = part.strip().split(" ", 1)[0].strip()
+                if tok in discovered:
+                    found.add(tok)
+    return found
 
 
 def _extract_imported_subpackages(
@@ -734,11 +771,11 @@ def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
                 if not cli_callers[subpkg]:
                     cli_callers[subpkg].add(_node_transitive_label(curr))
 
-    # 5. Scan tests
+    # 5. Scan tests (fast regex scan avoids full ast.parse on hundreds of test files)
     test_files = _collect_group_files(root, ("tests",))
     for py_file in test_files:
         rel = _rel_posix(py_file, root)
-        for target in _extract_imported_subpackages(py_file, root, discovered):
+        for target in _extract_test_subpackages_fast(py_file, discovered):
             test_callers[target].add(rel)
 
     # 6. Classify every discovered subpackage

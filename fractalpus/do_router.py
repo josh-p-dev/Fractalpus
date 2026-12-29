@@ -6,7 +6,6 @@ import hashlib
 import hmac
 import json
 import os
-import re
 import secrets
 import time
 from collections.abc import Mapping
@@ -16,17 +15,19 @@ from typing import Any
 from uuid import uuid4
 
 from fractalpus.do_cells import discover_cells
+from fractalpus.do_cells.ghost_hands_reflex_cell import (
+    build_ghost_hands_reflex_hint,
+    classify_ghost_hands_intent,
+)
 from fractalpus.do_cells.pin_rollback import PinRollbackManager
+
+__all__ = ["DoRouter", "build_ghost_hands_reflex_hint", "classify_ghost_hands_intent", "dispatch_do"]
 
 try:
     from smartscript_depot import __version__ as _DEPOT_VERSION
-except ImportError:
-    _DEPOT_VERSION = None  # type: ignore[assignment]
-try:
-    from smartscript_depot.constitution.kernel import sign_receipt as _depot_sign_receipt
-except ImportError:
-    _depot_sign_receipt = None
-try:
+    from smartscript_depot.constitution.kernel import (
+        sign_receipt as _depot_sign_receipt,
+    )
     from smartscript_depot.core.algebra import (
         AlgebraicResult,
         Comb,
@@ -35,22 +36,12 @@ try:
         Invoke,
         Pipe,
     )
-    _HAS_ALGEBRA = True
-except ImportError:
-    AlgebraicResult = Comb = ExecContext = FanOut = Invoke = Pipe = None  # type: ignore[assignment]
-    _HAS_ALGEBRA = False
-try:
     from smartscript_depot.core.factory import SmartScriptFactory
-    _HAS_FACTORY = True
-except ImportError:
-    SmartScriptFactory = None  # type: ignore[assignment]
-    _HAS_FACTORY = False
-try:
     from smartscript_depot.meta.do_router import DoRouter as DepotDoRouter
-    _HAS_META_DO_ROUTER = True
+    _HAS_ALGEBRA = _HAS_FACTORY = _HAS_META_DO_ROUTER = True
 except ImportError:
-    DepotDoRouter = None  # type: ignore[assignment]
-    _HAS_META_DO_ROUTER = False
+    _DEPOT_VERSION = _depot_sign_receipt = AlgebraicResult = Comb = ExecContext = FanOut = Invoke = Pipe = SmartScriptFactory = DepotDoRouter = None  # type: ignore[assignment]
+    _HAS_ALGEBRA = _HAS_FACTORY = _HAS_META_DO_ROUTER = False
 
 _DEPOT_ACTIVE: bool = bool(_HAS_ALGEBRA and _HAS_FACTORY and _depot_sign_receipt is not None)
 _ALGEBRA_PIPELINE: str = (
@@ -131,7 +122,7 @@ def _run_route_stage(ctx: dict[str, Any], pin_state: dict[str, Any]) -> dict[str
         for cell in discover_cells("post_route"):
             cell["handle"](ctx)
         return route_outcome
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         err_msg = f"{type(exc).__name__}: {exc}"
         fail_state = pin_mgr.record_failure(err_msg)
         return {
@@ -163,158 +154,6 @@ def _build_depot_pipeline() -> Any:
 
 
 _PIPELINE_CLS: Any = _build_depot_pipeline() if _DEPOT_ACTIVE else None
-
-_GH_DESKTOP_APP_RE = re.compile(
-    r"\b(?:"
-    r"audacity|ableton|fl\s*studio|logic\s+pro|reaper|pro\s*tools|garageband|cubase|obs\s+studio|daw|"
-    r"blender|maya|cinema\s*4d|houdini|unreal\s+engine|unity\s+editor|godot|"
-    r"autocad|solidworks|fusion\s*360|freecad|"
-    r"photoshop|illustrator|figma|sketch|gimp|inkscape|krita|"
-    r"premiere|after\s+effects|davinci\s+resolve|final\s+cut|canva|lightroom|"
-    r"excel|powerpoint|libreoffice|notepad|calculator|paint|"
-    r"file\s+explorer|finder|task\s+manager|control\s+panel|system\s+settings|"
-    r"desktop\s+apps?|native\s+apps?|gui\s+apps?|window\s+layout|virtual\s+desktop|hdesk|"
-    r"watchable\s+(?:pip|preview|desktop)|real\s+mouse|mouse\s+and\s+keyboard|"
-    r"uia\s+tree|accessibility\s+tree"
-    r")\b",
-    re.IGNORECASE,
-)
-
-_GH_DESKTOP_ACTION_RE = re.compile(
-    r"\b(?:open|launch|focus|click|double[-\s]?click|right[-\s]?click|drag|screenshot|capture|record|render)\b"
-    r"(?:\s+[a-z0-9_'\".:/-]+){0,4}\s+"
-    r"\b(?:window|dialog|modal|menu|toolbar|button|canvas|viewport|timeline|track|vocal|scene|mesh|angle|layer|slide|spreadsheet|app|desktop|screen)\b",
-    re.IGNORECASE,
-)
-
-_GH_BROWSER_RE = re.compile(
-    r"(?:https?://\S+|\b(?:"
-    r"localhost(?::\d+)?|127\.0\.0\.1(?::\d+)?|"
-    r"browser|chrome|chromium|edge|firefox|safari|"
-    r"web\s*app|webapp|website|webpage|frontend|landing\s+page|"
-    r"mobile\s+(?:view|viewport|layout)|on\s+mobile|tablet\s+(?:view|viewport|layout)|"
-    r"responsive\s+(?:layout|design|check)|viewport|devtools|console\s+errors|"
-    r"(?:checkout|signup|sign[-\s]?up|login|log[-\s]?in|onboarding|user|booking|payment|cart)\s+flow|"
-    r"test\s+the\s+(?:\w+\s+){0,3}flow|"
-    r"visual\s+(?:qa|regression)|"
-    r"(?:verify|check|inspect)\s+the\s+ui|"
-    r"smoke[-\s]?test\s+the\s+(?:app|site|ui|page)|"
-    r"(?:fill|submit)\s+(?:in\s+)?the\s+form|"
-    r"click\s+through|hover\s+over|take\s+a\s+screenshot"
-    r")\b)",
-    re.IGNORECASE,
-)
-
-_GH_VALID_SURFACES = frozenset({"desktop", "browser", "hybrid"})
-
-
-def _format_ghost_hands_hint(surface: str) -> str:
-    return (
-        f"[GHOST HANDS AUTO-ROUTE | surface={surface} | watchable_preview=on] "
-        "Engage Ghost Hands (desktop/act/browse) + Watchable Preview for this GUI/visual task."
-    )
-
-
-def classify_ghost_hands_intent(
-    text: str,
-    *,
-    use_s1: bool = False,
-    s1_ask_fn: Any = None,
-) -> dict[str, Any]:
-    """Classify GUI/desktop/creative/visual-QA intent via S0 regex and optional S1 hook."""
-    cleaned = text.strip() if isinstance(text, str) else ""
-    if cleaned:
-        desktop_reasons: list[str] = []
-        app_match = _GH_DESKTOP_APP_RE.search(cleaned)
-        if app_match:
-            desktop_reasons.append(f"desktop_term:{app_match.group(0).lower()}")
-        action_match = _GH_DESKTOP_ACTION_RE.search(cleaned)
-        if action_match:
-            desktop_reasons.append(f"desktop_action:{action_match.group(0).lower()}")
-
-        browser_match = _GH_BROWSER_RE.search(cleaned)
-        has_desktop = bool(desktop_reasons)
-        has_browser = browser_match is not None
-
-        if has_desktop or has_browser:
-            if has_desktop and has_browser:
-                surface = "hybrid"
-                confidence = 0.95
-                reason = ",".join([*desktop_reasons, f"browser_term:{browser_match.group(0).lower()}"])
-            elif has_desktop:
-                surface = "desktop"
-                confidence = 0.92
-                reason = ",".join(desktop_reasons)
-            else:
-                surface = "browser"
-                confidence = 0.92
-                reason = f"browser_term:{browser_match.group(0).lower()}"
-            return {
-                "matched": True,
-                "surface": surface,
-                "tier": "S0",
-                "confidence": confidence,
-                "reason": reason,
-                "preview_recommended": True,
-                "route": "GHOST_HANDS_AUTO",
-                "hint": _format_ghost_hands_hint(surface),
-            }
-
-        if use_s1 and callable(s1_ask_fn):
-            try:
-                s1_res = s1_ask_fn(cleaned)
-                if isinstance(s1_res, dict) and s1_res.get("matched"):
-                    raw_surface = str(s1_res.get("surface") or "hybrid").strip().lower()
-                    surface = raw_surface if raw_surface in _GH_VALID_SURFACES else "hybrid"
-                    reason = str(s1_res.get("reason") or "s1_classifier_match").strip() or "s1_classifier_match"
-                    try:
-                        confidence = float(s1_res.get("confidence", 0.78))
-                    except (TypeError, ValueError):
-                        confidence = 0.78
-                    return {
-                        "matched": True,
-                        "surface": surface,
-                        "tier": "S1",
-                        "confidence": confidence,
-                        "reason": reason,
-                        "preview_recommended": True,
-                        "route": "GHOST_HANDS_AUTO",
-                        "hint": _format_ghost_hands_hint(surface),
-                    }
-                if isinstance(s1_res, bool) and s1_res:
-                    return {
-                        "matched": True,
-                        "surface": "hybrid",
-                        "tier": "S1",
-                        "confidence": 0.75,
-                        "reason": "s1_classifier_match",
-                        "preview_recommended": True,
-                        "route": "GHOST_HANDS_AUTO",
-                        "hint": _format_ghost_hands_hint("hybrid"),
-                    }
-            except Exception:
-                pass
-
-    return {
-        "matched": False,
-        "surface": "none",
-        "tier": "S0",
-        "confidence": 0.0,
-        "reason": "no_gui_intent_detected",
-        "preview_recommended": False,
-        "route": "PASS_THROUGH",
-        "hint": "",
-    }
-
-
-def build_ghost_hands_reflex_hint(
-    text: str,
-    *,
-    use_s1: bool = False,
-    s1_ask_fn: Any = None,
-) -> str:
-    """Return the Ghost Hands auto-route hint string when intent matches, else empty."""
-    return str(classify_ghost_hands_intent(text, use_s1=use_s1, s1_ask_fn=s1_ask_fn)["hint"])
 
 
 def dispatch_do(

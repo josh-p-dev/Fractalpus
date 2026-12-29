@@ -109,8 +109,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
         had_check_timeout = "FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S" in os.environ
         prev_check_timeout = os.environ.get("FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S")
-        if all_mode and not had_check_timeout:
-            os.environ["FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S"] = "60.0"
+        if not had_check_timeout:
+            os.environ["FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S"] = "60.0" if all_mode else "15.0"
 
         box: dict[str, Any] = {}
         errs: dict[str, BaseException] = {}
@@ -144,15 +144,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 timings["leg"] = round((time.perf_counter() - t0) * 1000.0, 3)
 
         try:
-            t_v3 = threading.Thread(target=_run_v3, daemon=True)
-            t_leg = threading.Thread(target=_run_leg, daemon=True)
-            t_v3.start()
-            t_leg.start()
-            if total_timeout_s is None:
-                t_v3.join()
-                t_leg.join()
+            if all_mode:
+                # Run v3 and legacy sequentially on the main thread in --all mode to
+                # eliminate concurrent C-extension/SQLite/ctypes/importlib races and
+                # abandoned daemon threads at Windows interpreter teardown (0xC0000005).
+                _run_v3()
+                _run_leg()
             else:
-                deadline = time.monotonic() + total_timeout_s
+                t_v3 = threading.Thread(target=_run_v3, daemon=True)
+                t_leg = threading.Thread(target=_run_leg, daemon=True)
+                t_v3.start()
+                t_leg.start()
+                deadline = time.monotonic() + float(total_timeout_s or 30.0)
                 t_v3.join(timeout=max(0.0, deadline - time.monotonic()))
                 t_leg.join(timeout=max(0.0, deadline - time.monotonic()))
         finally:
@@ -317,7 +320,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if out_path:
         Path(out_path).write_text(text + "\n", encoding="utf-8", newline="\n")
     else:
-        print(text)
+        print(text, flush=True)
     return 0 if result["ok"] else 1
 
 

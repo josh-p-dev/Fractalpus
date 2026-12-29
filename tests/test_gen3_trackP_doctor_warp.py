@@ -271,6 +271,94 @@ class TestDoctorCmdConcurrencyAndTimings:
         assert "hooks.stripped_path_canary" in by_name
         assert "parity.release_semver" in by_name
 
+    def test_default_doctor_sets_realistic_15s_per_check_timeout_and_restores_env(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo = tmp_path / "repo"
+        plugins = tmp_path / "plugins"
+        repo.mkdir()
+        plugins.mkdir()
+        out = tmp_path / "doctor_default_budget.json"
+
+        monkeypatch.delenv("FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S", raising=False)
+        observed_check_timeout: list[str | None] = []
+
+        def v3_fn(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            observed_check_timeout.append(os.environ.get("FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S"))
+            return {
+                "checks": [{"id": "hooks.stripped_path_canary", "status": "ok", "symptom": "ok", "duration_ms": 10.0}],
+                "exit_code": 0,
+            }
+
+        def leg_fn(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "ok": True,
+                "checks": [{"name": "leg.ok", "status": "PASS", "detail": "ok", "elapsed_ms": 5.0}],
+            }
+
+        import fractalpus
+        import types
+        from fractalpus.commands.cli_cells import doctor_checks_cell
+
+        fake_doctor = types.ModuleType("fractalpus.doctor")
+        fake_doctor.run_doctor = v3_fn  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "fractalpus.doctor", fake_doctor)
+        monkeypatch.setattr(fractalpus, "doctor", fake_doctor, raising=False)
+
+        with (
+            patch.object(doctor_cmd, "_get_loaded_cli_module", return_value=None),
+            patch.object(doctor_checks_cell, "_run_doctor_checks", side_effect=leg_fn),
+        ):
+            rc = doctor_cmd.cmd_doctor(self._make_args(repo, plugins, out, run_all=False))
+
+        assert rc == 0
+        assert observed_check_timeout == ["15.0"]
+        assert "FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S" not in os.environ
+
+    def test_doctor_all_runs_v3_and_legacy_on_main_thread_without_concurrent_race(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo = tmp_path / "repo"
+        plugins = tmp_path / "plugins"
+        repo.mkdir()
+        plugins.mkdir()
+        out = tmp_path / "doctor_all_main_thread.json"
+
+        main_tid = threading.get_ident()
+        tids: dict[str, int] = {}
+
+        def v3_fn(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            tids["v3"] = threading.get_ident()
+            return {
+                "checks": [{"id": "v3.ok", "status": "ok", "symptom": "ok", "duration_ms": 1.0}],
+                "exit_code": 0,
+            }
+
+        def leg_fn(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            tids["leg"] = threading.get_ident()
+            return {
+                "ok": True,
+                "checks": [{"name": "leg.ok", "status": "PASS", "detail": "ok", "elapsed_ms": 1.0}],
+            }
+
+        import fractalpus
+        import types
+        from fractalpus.commands.cli_cells import doctor_checks_cell
+
+        fake_doctor = types.ModuleType("fractalpus.doctor")
+        fake_doctor.run_doctor = v3_fn  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "fractalpus.doctor", fake_doctor)
+        monkeypatch.setattr(fractalpus, "doctor", fake_doctor, raising=False)
+
+        with (
+            patch.object(doctor_cmd, "_get_loaded_cli_module", return_value=None),
+            patch.object(doctor_checks_cell, "_run_doctor_checks", side_effect=leg_fn),
+        ):
+            rc = doctor_cmd.cmd_doctor(self._make_args(repo, plugins, out, run_all=True))
+
+        assert rc == 0
+        assert tids == {"v3": main_tid, "leg": main_tid}
+
     def test_zero_non_timeout_real_checks_fails_closed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

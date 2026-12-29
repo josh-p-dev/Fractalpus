@@ -429,11 +429,60 @@ def _call_injected_callable(fn: Callable[..., Any], *args: Any, **kwargs: Any) -
     return fn(*args, **accepted_kw)
 
 
+DEFAULT_S1_BATCH_CHAR_BUDGET: int = 24_000
+
+
+def _chunk_prompts_for_s1(
+    prompts: Sequence[HarvestedPromptV1],
+    *,
+    batch_char_budget: int = DEFAULT_S1_BATCH_CHAR_BUDGET,
+) -> list[list[HarvestedPromptV1]]:
+    """Split prompts into token-safe batches without truncating any individual prompt."""
+    budget = max(1, int(batch_char_budget))
+    batches: list[list[HarvestedPromptV1]] = []
+    current: list[HarvestedPromptV1] = []
+    current_chars = 0
+    for prompt in prompts:
+        item_cost = len(prompt.text) + len(prompt.prompt_id) + 64
+        if current and (current_chars + item_cost) > budget:
+            batches.append(current)
+            current = []
+            current_chars = 0
+        current.append(prompt)
+        current_chars += item_cost
+    if current:
+        batches.append(current)
+    return batches
+
+
+def _candidate_dedupe_key(cand: Mapping[str, Any]) -> str:
+    doc_id = str(cand.get("doctrine_id") or "").strip().lower()
+    slug = str(cand.get("slug") or "").strip().lower()
+    if doc_id or slug:
+        return f"id:{doc_id}|slug:{slug}"
+    canonical = json.dumps(dict(cand), sort_keys=True, ensure_ascii=False, default=str)
+    return "sha:" + hashlib.sha256(canonical.encode("utf-8", errors="replace")).hexdigest()
+
+
+def _dedupe_candidates(candidates: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    deduped: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for cand in candidates:
+        key = _candidate_dedupe_key(cand)
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(dict(cand))
+    return deduped
+
+
 def _run_default_s1_triage(
     new_prompts: Sequence[HarvestedPromptV1],
     existing_principles: Sequence[Mapping[str, Any]],
+    *,
+    batch_char_budget: int = DEFAULT_S1_BATCH_CHAR_BUDGET,
 ) -> dict[str, Any]:
-    """Run hosted jev-1.16.0 semantic detection & deduplication over unseen prompts."""
+    """Run hosted jev-1.16.0 semantic detection & deduplication across token-safe batches."""
     from fractalpus import jev_adapter
 
     existing_summary = [
@@ -445,18 +494,6 @@ def _run_default_s1_triage(
         }
         for p in existing_principles
     ]
-    state = {
-        "task": "doctrine_capture_s1_triage",
-        "existing_doctrine": existing_summary,
-        "new_prompts": [
-            {
-                "prompt_id": p.prompt_id,
-                "timestamp_utc": p.timestamp_utc,
-                "text": p.text,
-            }
-            for p in new_prompts
-        ],
-    }
     questions = [
         {
             "id": "contains_doctrine_signal",
@@ -476,46 +513,182 @@ def _run_default_s1_triage(
             ),
         },
     ]
-    decision = jev_adapter.ask_pack(
-        state,
-        questions,
-        model=MODEL_SLUG_JEV_1_16_0,
-        caller_scope="fractalpus.doctrine.capture.s1",
-        emit_receipt=True,
-    )
-    status = getattr(decision, "status", "error")
-    answer = getattr(decision, "answer", None)
-    if status != "ok":
-        err = (
-            getattr(decision, "http_error_summary", None)
-            or getattr(decision, "fallback_reason", None)
-            or getattr(decision, "error_code", None)
-            or f"jev_status_{status}"
+
+    batches = _chunk_prompts_for_s1(new_prompts, batch_char_budget=batch_char_budget)
+    any_signal = False
+    all_duplicate = bool(batches)
+    any_new_doctrine = False
+    selected_ids: list[str] = []
+    seen_selected: set[str] = set()
+    merged_candidates: list[dict[str, Any]] = []
+
+    for batch_idx, batch in enumerate(batches):
+        state = {
+            "task": "doctrine_capture_s1_triage",
+            "batch_index": batch_idx,
+            "batch_count": len(batches),
+            "existing_doctrine": existing_summary,
+            "new_prompts": [
+                {
+                    "prompt_id": p.prompt_id,
+                    "timestamp_utc": p.timestamp_utc,
+                    "text": p.text,
+                }
+                for p in batch
+            ],
+        }
+        decision = jev_adapter.ask_pack(
+            state,
+            questions,
+            model=MODEL_SLUG_JEV_1_16_0,
+            caller_scope="fractalpus.doctrine.capture.s1",
+            emit_receipt=True,
         )
-        return {"ok": False, "status": status, "error": str(err), "has_new_doctrine": False}
+        status = str(getattr(decision, "status", "error") or "error")
+        answer = getattr(decision, "answer", None)
+        error_code = str(getattr(decision, "error_code", "") or "")
+        if status != "ok":
+            err = (
+                getattr(decision, "http_error_summary", None)
+                or getattr(decision, "fallback_reason", None)
+                or error_code
+                or f"jev_status_{status}"
+            )
+            err_str = str(err)
+            out_status = (
+                "max_tokens_exceeded"
+                if "max_tokens_exceeded" in err_str.lower()
+                or "max_tokens_exceeded" in error_code.lower()
+                or "max_tokens_exceeded" in status.lower()
+                else status
+            )
+            return {
+                "ok": False,
+                "status": out_status,
+                "error_code": error_code or out_status,
+                "error": err_str,
+                "has_new_doctrine": False,
+                "batch_index": batch_idx,
+                "batch_count": len(batches),
+                "candidates": [],
+            }
 
-    contains_signal = True
-    is_duplicate = False
-    if isinstance(answer, Mapping):
-        raw_sig = answer.get("contains_doctrine_signal")
-        raw_dup = answer.get("is_duplicate_of_existing")
-        if isinstance(raw_sig, Mapping) and "probability" in raw_sig:
-            contains_signal = float(raw_sig["probability"]) >= 0.5
-        elif isinstance(raw_sig, (bool, int, float)):
-            contains_signal = float(raw_sig) >= 0.5
-        if isinstance(raw_dup, Mapping) and "probability" in raw_dup:
-            is_duplicate = float(raw_dup["probability"]) >= 0.5
-        elif isinstance(raw_dup, (bool, int, float)):
-            is_duplicate = float(raw_dup) >= 0.5
+        contains_signal = True
+        is_duplicate = False
+        if isinstance(answer, Mapping):
+            raw_sig = answer.get("contains_doctrine_signal")
+            raw_dup = answer.get("is_duplicate_of_existing")
+            if isinstance(raw_sig, Mapping) and "probability" in raw_sig:
+                contains_signal = float(raw_sig["probability"]) >= 0.5
+            elif isinstance(raw_sig, (bool, int, float)):
+                contains_signal = float(raw_sig) >= 0.5
+            if isinstance(raw_dup, Mapping) and "probability" in raw_dup:
+                is_duplicate = float(raw_dup["probability"]) >= 0.5
+            elif isinstance(raw_dup, (bool, int, float)):
+                is_duplicate = float(raw_dup) >= 0.5
+            raw_cands = _extract_candidate_list(answer)
+            if raw_cands:
+                merged_candidates.extend(raw_cands)
 
-    return {
+        any_signal = any_signal or contains_signal
+        all_duplicate = all_duplicate and is_duplicate
+        if contains_signal and not is_duplicate:
+            any_new_doctrine = True
+            for p in batch:
+                if p.prompt_id not in seen_selected:
+                    seen_selected.add(p.prompt_id)
+                    selected_ids.append(p.prompt_id)
+
+    result: dict[str, Any] = {
         "ok": True,
         "status": "ok",
-        "has_new_doctrine": bool(contains_signal and not is_duplicate),
-        "contains_doctrine_signal": contains_signal,
-        "is_duplicate_of_existing": is_duplicate,
-        "selected_prompt_ids": [p.prompt_id for p in new_prompts],
+        "has_new_doctrine": any_new_doctrine,
+        "contains_doctrine_signal": any_signal,
+        "is_duplicate_of_existing": all_duplicate,
+        "selected_prompt_ids": selected_ids,
+        "batches_processed": len(batches),
     }
+    if merged_candidates:
+        result["candidates"] = _dedupe_candidates(merged_candidates)
+    return result
+
+
+def _merge_s1_batch_verdicts(
+    batch_results: Sequence[tuple[list[HarvestedPromptV1], Any]],
+) -> dict[str, Any]:
+    """Merge per-batch S1 client responses, failing loudly on any non-ok batch."""
+    any_new = False
+    selected_ids: list[str] = []
+    seen_selected: set[str] = set()
+    merged_candidates: list[dict[str, Any]] = []
+
+    for batch_idx, (batch_prompts, raw) in enumerate(batch_results):
+        if isinstance(raw, Mapping):
+            raw_status = str(raw.get("status") or "").strip()
+            raw_error_code = str(raw.get("error_code") or "").strip()
+            raw_err = str(raw.get("error") or raw.get("reason") or "").strip()
+            is_failed = (
+                raw.get("ok") is False
+                or (raw_status and raw_status.lower() not in ("ok", "success") and raw.get("ok") is not True)
+                or "max_tokens_exceeded" in raw_err.lower()
+                or "max_tokens_exceeded" in raw_error_code.lower()
+                or "max_tokens_exceeded" in raw_status.lower()
+            )
+            if is_failed:
+                combined_err = raw_err or raw_error_code or raw_status or "s1_failed"
+                out_status = (
+                    "max_tokens_exceeded"
+                    if "max_tokens_exceeded" in combined_err.lower()
+                    or "max_tokens_exceeded" in raw_error_code.lower()
+                    or "max_tokens_exceeded" in raw_status.lower()
+                    else (raw_status or "s1_error")
+                )
+                return {
+                    "ok": False,
+                    "status": out_status,
+                    "error": combined_err,
+                    "has_new_doctrine": False,
+                    "batch_index": batch_idx,
+                    "batch_count": len(batch_results),
+                    "candidates": [],
+                }
+            batch_cands = _extract_candidate_list(raw)
+            if batch_cands:
+                merged_candidates.extend(batch_cands)
+
+        has_new, batch_selected, batch_err = _normalize_s1_verdict(raw, batch_prompts)
+        if batch_err:
+            out_status = (
+                "max_tokens_exceeded"
+                if "max_tokens_exceeded" in batch_err.lower()
+                else "s1_error"
+            )
+            return {
+                "ok": False,
+                "status": out_status,
+                "error": batch_err,
+                "has_new_doctrine": False,
+                "batch_index": batch_idx,
+                "batch_count": len(batch_results),
+                "candidates": [],
+            }
+        if has_new:
+            any_new = True
+            for p in batch_selected:
+                if p.prompt_id not in seen_selected:
+                    seen_selected.add(p.prompt_id)
+                    selected_ids.append(p.prompt_id)
+
+    merged: dict[str, Any] = {
+        "ok": True,
+        "status": "ok",
+        "has_new_doctrine": any_new or bool(merged_candidates),
+        "selected_prompt_ids": selected_ids,
+        "batches_processed": len(batch_results),
+    }
+    if merged_candidates:
+        merged["candidates"] = _dedupe_candidates(merged_candidates)
+    return merged
 
 
 def _normalize_s1_verdict(
@@ -526,8 +699,17 @@ def _normalize_s1_verdict(
     if isinstance(raw, bool):
         return raw, (list(new_prompts) if raw else []), None
     if isinstance(raw, Mapping):
-        if raw.get("ok") is False:
-            return False, [], str(raw.get("error") or raw.get("reason") or "s1_failed")
+        raw_status = str(raw.get("status") or "").strip()
+        raw_error_code = str(raw.get("error_code") or "").strip()
+        raw_err = str(raw.get("error") or raw.get("reason") or "").strip()
+        if (
+            raw.get("ok") is False
+            or (raw_status and raw_status.lower() not in ("ok", "success") and raw.get("ok") is not True)
+            or "max_tokens_exceeded" in raw_err.lower()
+            or "max_tokens_exceeded" in raw_error_code.lower()
+            or "max_tokens_exceeded" in raw_status.lower()
+        ):
+            return False, [], raw_err or raw_error_code or raw_status or "s1_failed"
         has_new = raw.get("has_new_doctrine")
         if has_new is None:
             has_new = raw.get("should_synthesize")
@@ -536,8 +718,8 @@ def _normalize_s1_verdict(
             filtered = [p for p in new_prompts if p.prompt_id in selected]
             return bool(filtered), filtered, None
         if has_new is None:
-            # Treat explicit non-empty candidate_prompts as affirmative signal.
-            has_new = bool(raw.get("candidate_prompts"))
+            # Treat explicit non-empty candidate_prompts or candidates as affirmative signal.
+            has_new = bool(raw.get("candidate_prompts") or raw.get("candidates"))
         if not bool(has_new):
             return False, [], None
         selected_ids = raw.get("selected_prompt_ids")
@@ -733,6 +915,7 @@ def run_doctrine_capture(
     s2_client: Callable[..., Any] | None = None,
     harvester: Callable[..., Any] | None = None,
     max_context_files: int = 8,
+    s1_batch_char_budget: int = DEFAULT_S1_BATCH_CHAR_BUDGET,
 ) -> dict[str, Any]:
     """Run incremental 3-gear doctrine capture and return a structured receipt dict."""
     root = Path(repo_root).resolve()
@@ -828,29 +1011,56 @@ def run_doctrine_capture(
         )
         return _persist_receipt(root, res, dry_run=dry_run).to_dict()
 
-    # 3. Load existing doctrine registry & run System-1 semantic triage/dedup.
+    # 3. Load existing doctrine registry & run chunked System-1 semantic triage/dedup.
     existing_doctrine, existing_principles = _load_existing_doctrine(root)
     if s1_client is not None:
-        s1_raw = _call_injected_callable(
-            s1_client,
+        s1_batches = _chunk_prompts_for_s1(new_prompts, batch_char_budget=s1_batch_char_budget)
+        batch_results: list[tuple[list[HarvestedPromptV1], Any]] = []
+        for batch in s1_batches:
+            batch_raw = _call_injected_callable(
+                s1_client,
+                batch,
+                existing_principles,
+                model=MODEL_SLUG_JEV_1_16_0,
+                existing_doctrine=existing_doctrine,
+            )
+            batch_results.append((batch, batch_raw))
+            if isinstance(batch_raw, Mapping) and (
+                batch_raw.get("ok") is False
+                or (
+                    str(batch_raw.get("status") or "").strip().lower() not in ("", "ok", "success")
+                    and batch_raw.get("ok") is not True
+                )
+            ):
+                break
+        s1_raw = _merge_s1_batch_verdicts(batch_results)
+    else:
+        s1_raw = _run_default_s1_triage(
             new_prompts,
             existing_principles,
-            model=MODEL_SLUG_JEV_1_16_0,
-            existing_doctrine=existing_doctrine,
+            batch_char_budget=s1_batch_char_budget,
         )
-    else:
-        s1_raw = _run_default_s1_triage(new_prompts, existing_principles)
 
     has_new_doctrine, selected_prompts, s1_error = _normalize_s1_verdict(s1_raw, new_prompts)
     if s1_error:
+        s1_status = (
+            "max_tokens_exceeded"
+            if "max_tokens_exceeded" in s1_error.lower()
+            or (isinstance(s1_raw, Mapping) and str(s1_raw.get("status") or "").lower() == "max_tokens_exceeded")
+            else (
+                str(s1_raw.get("status") or "s1_error")
+                if isinstance(s1_raw, Mapping) and s1_raw.get("status") not in (None, "", "ok")
+                else "s1_error"
+            )
+        )
         res = DoctrineCaptureResult(
-            status="intelligence_unavailable",
-            ok=True,
+            status=s1_status,
+            ok=False,
             timestamp_utc=now_utc,
             coverage_receipt=coverage_receipt,
             new_prompts_count=len(new_prompts),
             candidates=(),
-            reason=f"System-1 triage unavailable: {s1_error}",
+            reason=f"System-1 triage failed: {s1_error}",
             dry_run=dry_run,
         )
         return _persist_receipt(root, res, dry_run=dry_run).to_dict()
@@ -927,7 +1137,7 @@ def run_doctrine_capture(
         )
         return _persist_receipt(root, res, dry_run=dry_run).to_dict()
 
-    valid_candidates, validation_errors = _validate_candidates(raw_candidates)
+    valid_candidates, validation_errors = _validate_candidates(_dedupe_candidates(raw_candidates))
 
     # 5. Fail-closed airgap gate BEFORE writing any candidates or advancing cursor.
     raw_prompt_texts = [p.text for p in new_prompts]

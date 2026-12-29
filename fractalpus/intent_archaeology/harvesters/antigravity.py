@@ -8,22 +8,40 @@ ownership, and extracts ONLY direct human user turns.
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import re
+import stat
+import subprocess
+import sys
+import tempfile
 import time
 from typing import Any
 
+from fractalpus.intent_archaeology.airgap import (
+    AIRGAP_REL_DIR,
+    AirgapViolationError,
+    ensure_airgap_exclude,
+)
 from fractalpus.intent_archaeology.harvesters import (
     HarvestedPromptV1,
     HarvesterScanResult,
     HarvesterSpec,
+    canonicalize_repo_path,
     is_automated_or_boilerplate_prompt,
     make_prompt_id,
     normalize_timestamp_utc,
     path_belongs_to_repo,
 )
+
+HARVEST_INDEX_FILENAME = "harvest_index.json"
+HARVEST_INDEX_SCHEMA_VERSION = "AntigravityHarvestIndexV1"
+_SIDECAR_NAMES: tuple[str, ...] = ("metadata.json", "session.json", "conversation.json")
+_PREFILTER_CHUNK_BYTES = 1 << 16
+_PROGRESS_INTERVAL = 2000
 
 _USER_REQUEST_RE = re.compile(
     r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>",
@@ -121,12 +139,9 @@ def _extract_workspace_paths_from_record(rec: Mapping[str, Any], *, allow_text_s
     return paths
 
 
-def _read_session_sidecar_paths(session_dir: Path) -> list[str]:
+def _read_session_sidecar_paths(sidecar_paths: Sequence[Path]) -> list[str]:
     paths: list[str] = []
-    for name in ("metadata.json", "session.json", "conversation.json"):
-        sidecar = session_dir / name
-        if not sidecar.is_file():
-            continue
+    for sidecar in sidecar_paths:
         try:
             data = json.loads(sidecar.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
@@ -134,6 +149,172 @@ def _read_session_sidecar_paths(session_dir: Path) -> list[str]:
         if isinstance(data, Mapping):
             paths.extend(_extract_workspace_paths_from_record(data))
     return paths
+
+
+def _chunk_has_foreign_authoritative_workspace(chunk: bytes, resolved_root: Path) -> bool:
+    """Return True if any complete JSONL line in ``chunk`` names a foreign authoritative workspace."""
+    nl = chunk.rfind(b"\n")
+    if nl <= 0:
+        return False
+    for raw_line in chunk[:nl].splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        low = stripped.lower()
+        if not any(tok.encode("ascii") in low for tok in _WORKSPACE_HINT_TOKENS):
+            continue
+        try:
+            obj = json.loads(stripped.decode("utf-8-sig", errors="replace"))
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if _is_authoritative_workspace_record(obj):
+            new_paths = _extract_workspace_paths_from_record(obj, allow_text_scan=True)
+            if new_paths and any(not path_belongs_to_repo(cand, resolved_root) for cand in new_paths):
+                return True
+    return False
+
+
+def _file_contains_needle_ci(
+    path: Path,
+    needle_lower: bytes,
+    *,
+    resolved_root: Path | None = None,
+) -> bool | None:
+    """Stream-check raw file bytes for case-insensitive ``needle_lower``.
+
+    On the first chunk, also checks complete JSONL lines for a foreign authoritative
+    workspace so large non-matching transcripts short-circuit after a single read.
+    Returns ``True`` if found, ``False`` if non-empty and guaranteed absent/foreign,
+    or ``None`` if the file is empty/unreadable (caller should fall back).
+    """
+    overlap = max(0, len(needle_lower) - 1)
+    saw_data = False
+    tail = b""
+    first_chunk = True
+    try:
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(_PREFILTER_CHUNK_BYTES)
+                if not chunk:
+                    break
+                if not saw_data and chunk.strip():
+                    saw_data = True
+                hay = (tail + chunk).lower()
+                if needle_lower in hay:
+                    return True
+                if first_chunk:
+                    first_chunk = False
+                    if resolved_root is not None and _chunk_has_foreign_authoritative_workspace(
+                        chunk, resolved_root
+                    ):
+                        return False
+                if overlap:
+                    tail = hay[-overlap:]
+    except OSError:
+        return None
+    if not saw_data:
+        return None
+    return False
+
+
+def _load_harvest_index(index_path: Path, resolved_root: Path) -> dict[str, dict[str, Any]]:
+    """Load incremental harvest cache scoped strictly to ``resolved_root`` (fail-open)."""
+    if not index_path.is_file():
+        return {}
+    try:
+        data = json.loads(index_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, Mapping):
+        return {}
+    if data.get("schema_version") != HARVEST_INDEX_SCHEMA_VERSION:
+        return {}
+    cached_root = str(data.get("repo_root") or "")
+    if not cached_root or canonicalize_repo_path(cached_root) != canonicalize_repo_path(resolved_root):
+        return {}
+    raw_entries = data.get("entries")
+    if not isinstance(raw_entries, Mapping):
+        return {}
+    clean_entries: dict[str, dict[str, Any]] = {}
+    for key, val in raw_entries.items():
+        if isinstance(key, str) and isinstance(val, Mapping) and isinstance(val.get("sig"), list):
+            clean_entries[key] = dict(val)
+    return clean_entries
+
+
+def _save_harvest_index(
+    resolved_root: Path,
+    index_path: Path,
+    entries: Mapping[str, Mapping[str, Any]],
+) -> bool:
+    """Atomically write incremental harvest cache under airgapped ``.ops/intent_archaeology/``."""
+    try:
+        ensure_airgap_exclude(resolved_root, probe_filename=HARVEST_INDEX_FILENAME, create_dir=True)
+    except (AirgapViolationError, OSError, subprocess.SubprocessError):
+        return False
+    payload = {
+        "schema_version": HARVEST_INDEX_SCHEMA_VERSION,
+        "repo_root": resolved_root.as_posix(),
+        "updated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "entry_count": len(entries),
+        "entries": dict(entries),
+    }
+    tmp_path: Path | None = None
+    try:
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".harvest_index.",
+            suffix=".tmp",
+            dir=str(index_path.parent),
+        )
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(payload, fh, separators=(",", ":"), ensure_ascii=False)
+            fh.write("\n")
+        os.replace(str(tmp_path), str(index_path))
+        tmp_path = None
+        return True
+    except OSError:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return False
+
+
+def _prompt_to_cache_dict(p: HarvestedPromptV1) -> dict[str, Any]:
+    return {
+        "prompt_id": p.prompt_id,
+        "source_harness": p.source_harness,
+        "session_id": p.session_id,
+        "timestamp_utc": p.timestamp_utc,
+        "text": p.text,
+        "char_len": p.char_len,
+        "redactions_applied": p.redactions_applied,
+        "repo_root": p.repo_root,
+        "source_file": p.source_file,
+    }
+
+
+def _prompt_from_cache_dict(data: Mapping[str, Any]) -> HarvestedPromptV1 | None:
+    try:
+        text = str(data.get("text") or "")
+        return HarvestedPromptV1(
+            prompt_id=str(data["prompt_id"]),
+            source_harness=str(data.get("source_harness") or "antigravity"),
+            session_id=str(data.get("session_id") or ""),
+            timestamp_utc=str(data.get("timestamp_utc") or ""),
+            text=text,
+            char_len=int(data.get("char_len") if data.get("char_len") is not None else len(text)),
+            redactions_applied=int(data.get("redactions_applied") or 0),
+            repo_root=str(data.get("repo_root") or ""),
+            source_file=str(data.get("source_file") or ""),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def _is_direct_human_turn(rec: Mapping[str, Any]) -> bool:
@@ -511,6 +692,338 @@ def _scan_transcript_file(
     return valid_json_records, human_turn_entries, workspace_candidates, foreign_workspace_found, mtime
 
 
+def _discover_session_dirs(
+    brain_root: Path,
+    *,
+    since_mtime: float | None = None,
+    newest_first: bool = False,
+) -> list[tuple[str, str]]:
+    """List candidate ``(session_id, session_dir_str)`` entries using ``os.scandir``."""
+    if not brain_root.is_dir():
+        return []
+    cutoff = (since_mtime - 60.0) if since_mtime is not None else None
+    candidates: list[tuple[str, str, float]] = []
+    try:
+        with os.scandir(brain_root) as it:
+            for entry in it:
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    st_mtime = entry.stat(follow_symlinks=False).st_mtime
+                except OSError:
+                    continue
+                if cutoff is not None and st_mtime < cutoff:
+                    continue
+                candidates.append((entry.name, entry.path, st_mtime))
+    except OSError:
+        return []
+
+    if newest_first:
+        candidates.sort(key=lambda item: (-item[2], item[0]))
+    else:
+        candidates.sort(key=lambda item: item[0])
+    return [(name, entry_path) for name, entry_path, _st_mtime in candidates]
+
+
+def _inspect_session_dir(
+    session_dir_str: str,
+) -> tuple[Path, Path, Path | None, list[list[Any]], list[Path]] | None:
+    """Resolve logs, stat signature, and existing sidecars using minimal syscalls."""
+    logs_str = os.path.join(session_dir_str, ".system_generated", "logs")
+    compact_str = os.path.join(logs_str, "transcript.jsonl")
+    full_str = os.path.join(logs_str, "transcript_full.jsonl")
+    compact_st: os.stat_result | None = None
+    full_st: os.stat_result | None = None
+    try:
+        compact_st = os.stat(compact_str)
+    except OSError:
+        pass
+    try:
+        full_st = os.stat(full_str)
+    except OSError:
+        pass
+
+    if compact_st is not None and not stat.S_ISDIR(compact_st.st_mode):
+        primary_path = Path(compact_str)
+        primary_sig = ["transcript.jsonl", int(compact_st.st_mtime_ns), int(compact_st.st_size)]
+        if full_st is not None and not stat.S_ISDIR(full_st.st_mode):
+            full_path: Path | None = Path(full_str)
+            full_sig: list[Any] | None = [
+                "transcript_full.jsonl",
+                int(full_st.st_mtime_ns),
+                int(full_st.st_size),
+            ]
+        else:
+            full_path = None
+            full_sig = None
+    elif full_st is not None and not stat.S_ISDIR(full_st.st_mode):
+        primary_path = Path(full_str)
+        full_path = None
+        primary_sig = ["transcript_full.jsonl", int(full_st.st_mtime_ns), int(full_st.st_size)]
+        full_sig = None
+    else:
+        if not os.path.isdir(logs_str):
+            return None
+        logs_dir = Path(logs_str)
+        extra = sorted(logs_dir.glob("transcript*.jsonl"))
+        if not extra:
+            return None
+        primary_path = extra[0]
+        full_path = None
+        try:
+            est = primary_path.stat()
+            primary_sig = [primary_path.name, int(est.st_mtime_ns), int(est.st_size)]
+        except OSError:
+            primary_sig = [primary_path.name, -1, -1]
+        full_sig = None
+
+    sig: list[list[Any]] = [primary_sig]
+    if full_sig is not None:
+        sig.append(full_sig)
+
+    existing_sidecars: list[Path] = []
+    try:
+        with os.scandir(session_dir_str) as it:
+            sidecar_stats: list[tuple[str, int, int, str]] = []
+            for entry in it:
+                if entry.name in _SIDECAR_NAMES:
+                    try:
+                        st = entry.stat(follow_symlinks=True)
+                    except OSError:
+                        continue
+                    if not stat.S_ISDIR(st.st_mode):
+                        sidecar_stats.append(
+                            (entry.name, int(st.st_mtime_ns), int(st.st_size), entry.path)
+                        )
+            for sname, mtime_ns, size, spath in sorted(sidecar_stats):
+                sig.append([sname, mtime_ns, size])
+                existing_sidecars.append(Path(spath))
+    except OSError:
+        pass
+
+    return (Path(session_dir_str), primary_path, full_path, sig, existing_sidecars)
+
+
+def _process_single_session(
+    root_key: str,
+    session_id: str,
+    session_dir_str: str,
+    *,
+    resolved_root: Path,
+    needle_lower: bytes | None,
+    cached_entries: Mapping[str, Mapping[str, Any]],
+    deadline: float | None,
+) -> tuple[str | None, bool, bool, bool, list[HarvestedPromptV1], dict[str, Any] | None]:
+    """Process one Antigravity session directory in a worker thread.
+
+    Returns ``(cache_key, scanned_file, matched, cache_hit, prompts, new_cache_entry)``.
+    """
+    if deadline is not None and time.monotonic() >= deadline:
+        return (None, False, False, False, [], None)
+
+    inspected = _inspect_session_dir(session_dir_str)
+    if inspected is None:
+        return (None, False, False, False, [], None)
+
+    _session_dir, transcript_path, full_path, sig, existing_sidecars = inspected
+    cache_key = f"{root_key}::{session_id}"
+
+    cached = cached_entries.get(cache_key)
+    if cached is not None and cached.get("sig") == sig:
+        if cached.get("matched") is False:
+            return (cache_key, True, False, True, [], dict(cached))
+        if cached.get("matched") is True and isinstance(cached.get("prompts"), list):
+            restored: list[HarvestedPromptV1] = []
+            all_valid = True
+            for item in cached["prompts"]:
+                if not isinstance(item, Mapping):
+                    all_valid = False
+                    break
+                p = _prompt_from_cache_dict(item)
+                if p is None:
+                    all_valid = False
+                    break
+                restored.append(p)
+            if all_valid:
+                return (cache_key, True, True, True, restored, dict(cached))
+
+    sidecar_candidates: list[str] = _read_session_sidecar_paths(existing_sidecars) if existing_sidecars else []
+    if any(not path_belongs_to_repo(cand, resolved_root) for cand in sidecar_candidates):
+        entry = {"sig": sig, "matched": False}
+        return (cache_key, True, False, False, [], entry)
+
+    sidecar_matched = any(path_belongs_to_repo(cand, resolved_root) for cand in sidecar_candidates)
+
+    # Fast raw-byte pre-filter BEFORE any JSON parsing or full-transcript line counting.
+    active_transcript_path = transcript_path
+    active_full_path = full_path
+    skip_compact_to_full = False
+    if needle_lower is not None and not sidecar_matched:
+        hit = _file_contains_needle_ci(transcript_path, needle_lower, resolved_root=resolved_root)
+        if hit is False:
+            entry = {"sig": sig, "matched": False}
+            return (cache_key, True, False, False, [], entry)
+        if hit is None:
+            if full_path is not None and full_path != transcript_path:
+                full_hit = _file_contains_needle_ci(full_path, needle_lower, resolved_root=resolved_root)
+                if full_hit is False or full_hit is None:
+                    entry = {"sig": sig, "matched": False}
+                    return (cache_key, True, False, False, [], entry)
+                skip_compact_to_full = True
+            else:
+                entry = {"sig": sig, "matched": False}
+                return (cache_key, True, False, False, [], entry)
+
+    if skip_compact_to_full and full_path is not None:
+        active_transcript_path = full_path
+        active_full_path = None
+
+    scan_result = _scan_transcript_file(
+        active_transcript_path,
+        full_path=active_full_path,
+        resolved_root=resolved_root,
+        initial_workspace_candidates=sidecar_candidates,
+    )
+    should_fallback = False
+    if scan_result is None:
+        if active_full_path is not None and active_full_path != active_transcript_path:
+            should_fallback = True
+        else:
+            return (cache_key, True, False, False, [], {"sig": sig, "matched": False})
+    else:
+        valid_json_records, human_turn_entries, workspace_candidates, foreign_workspace_found, mtime = scan_result
+        if (
+            (valid_json_records == 0 or len(human_turn_entries) == 0 or not workspace_candidates)
+            and not foreign_workspace_found
+            and active_full_path is not None
+            and active_full_path != active_transcript_path
+        ):
+            should_fallback = True
+
+    if should_fallback and active_full_path is not None:
+        active_transcript_path = active_full_path
+        active_full_path = None
+        fallback_result = _scan_transcript_file(
+            active_transcript_path,
+            full_path=None,
+            resolved_root=resolved_root,
+            initial_workspace_candidates=sidecar_candidates,
+        )
+        if fallback_result is None:
+            return (cache_key, True, False, False, [], {"sig": sig, "matched": False})
+        valid_json_records, human_turn_entries, workspace_candidates, foreign_workspace_found, mtime = fallback_result
+
+    # Authoritative session ownership: at least one workspace matches AND no conflicting foreign workspace
+    if (
+        foreign_workspace_found
+        or not workspace_candidates
+        or not any(path_belongs_to_repo(cand, resolved_root) for cand in workspace_candidates)
+        or any(not path_belongs_to_repo(cand, resolved_root) for cand in workspace_candidates)
+    ):
+        return (cache_key, True, False, False, [], {"sig": sig, "matched": False})
+
+    # ONLY check whether transcript_full.jsonl is newer/longer AFTER compact matched repo_root.
+    if (
+        active_full_path is not None
+        and active_full_path != active_transcript_path
+        and _should_prefer_full_over_compact(active_transcript_path, active_full_path)
+    ):
+        full_scan = _scan_transcript_file(
+            active_full_path,
+            full_path=None,
+            resolved_root=resolved_root,
+            initial_workspace_candidates=sidecar_candidates,
+        )
+        if full_scan is not None:
+            f_valid, f_turns, f_ws, f_foreign, f_mtime = full_scan
+            if (
+                f_foreign
+                or not f_ws
+                or not any(path_belongs_to_repo(cand, resolved_root) for cand in f_ws)
+                or any(not path_belongs_to_repo(cand, resolved_root) for cand in f_ws)
+            ):
+                return (cache_key, True, False, False, [], {"sig": sig, "matched": False})
+            active_transcript_path = active_full_path
+            active_full_path = None
+            valid_json_records, human_turn_entries, workspace_candidates, foreign_workspace_found, mtime = (
+                f_valid,
+                f_turns,
+                f_ws,
+                f_foreign,
+                f_mtime,
+            )
+
+    hydrated_by_idx: dict[int, dict[str, Any]] = {}
+    full_turn_foreign_indices: set[int] = set()
+    full_mtime: float | None = None
+    if active_full_path is not None and active_full_path != active_transcript_path:
+        try:
+            full_mtime = active_full_path.stat().st_mtime
+        except OSError:
+            return (cache_key, True, False, False, [], {"sig": sig, "matched": False})
+        needed_indices = {idx for idx, _rec, needs in human_turn_entries if needs}
+        all_human_indices = {idx for idx, _rec, _needs in human_turn_entries}
+        if all_human_indices:
+            hydrated_by_idx, full_turn_foreign_indices, full_foreign_found = _hydrate_lines_from_full(
+                active_full_path,
+                needed_indices,
+                resolved_root,
+                all_human_indices=all_human_indices,
+            )
+            if full_foreign_found:
+                return (cache_key, True, False, False, [], {"sig": sig, "matched": False})
+        elif _has_foreign_authoritative_workspace(active_full_path, resolved_root):
+            return (cache_key, True, False, False, [], {"sig": sig, "matched": False})
+
+    extracted: list[HarvestedPromptV1] = []
+    for line_idx, rec, _needs in human_turn_entries:
+        if line_idx in full_turn_foreign_indices:
+            continue
+        candidate_full = hydrated_by_idx.get(line_idx)
+        if candidate_full is not None and _can_hydrate_record(rec, candidate_full, resolved_root):
+            effective_rec = candidate_full
+            source_file = active_full_path.as_posix() if active_full_path is not None else active_transcript_path.as_posix()
+            effective_mtime = full_mtime if full_mtime is not None else mtime
+        else:
+            effective_rec = rec
+            source_file = active_transcript_path.as_posix()
+            effective_mtime = mtime
+        raw_payload = _extract_raw_payload(effective_rec)
+        raw_text = _extract_content_text(raw_payload)
+        cleaned = _clean_user_text(raw_text)
+        if not cleaned or is_automated_or_boilerplate_prompt(cleaned):
+            continue
+
+        ts = normalize_timestamp_utc(
+            effective_rec.get("timestamp")
+            or effective_rec.get("timestamp_utc")
+            or effective_rec.get("created_at")
+            or effective_rec.get("time"),
+            fallback_mtime=effective_mtime,
+        )
+        pid = make_prompt_id("antigravity", session_id, ts, cleaned)
+        extracted.append(
+            HarvestedPromptV1(
+                prompt_id=pid,
+                source_harness="antigravity",
+                session_id=session_id,
+                timestamp_utc=ts,
+                text=cleaned,
+                char_len=len(cleaned),
+                redactions_applied=0,
+                repo_root=resolved_root.as_posix(),
+                source_file=source_file,
+            )
+        )
+
+    cache_entry = {
+        "sig": sig,
+        "matched": True,
+        "prompts": [_prompt_to_cache_dict(p) for p in extracted],
+    }
+    return (cache_key, True, True, False, extracted, cache_entry)
+
+
 def harvest_antigravity(
     repo_root: str | Path,
     *,
@@ -528,149 +1041,96 @@ def harvest_antigravity(
         else None
     )
 
+    repo_name = resolved_root.name
+    needle_lower: bytes | None = (
+        repo_name.lower().encode("utf-8") if (repo_name and repo_name.isascii()) else None
+    )
+
+    index_path = resolved_root / AIRGAP_REL_DIR / HARVEST_INDEX_FILENAME
+    cached_entries = _load_harvest_index(index_path, resolved_root)
+    updated_entries: dict[str, dict[str, Any]] = dict(cached_entries)
+
+    work_items: list[tuple[str, str, str]] = []
+    for root_dir in scan_roots:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        root_key = canonicalize_repo_path(root_dir)
+        for session_id, session_dir_str in _discover_session_dirs(
+            root_dir,
+            since_mtime=since_mtime,
+            newest_first=newest_first,
+        ):
+            work_items.append((root_key, session_id, session_dir_str))
+
+    total_candidates = len(work_items)
     prompts: list[HarvestedPromptV1] = []
     files_scanned = 0
     matching_sessions = 0
     skipped_other_repo_sessions = 0
+    cache_hits = 0
+    cache_dirty = False
+    seen_keys: set[str] = set()
 
-    for root_dir in scan_roots:
-        if deadline is not None and time.monotonic() >= deadline:
-            break
-        for session_id, session_dir, transcript_path, full_path in _iter_transcript_entries(
-            root_dir,
-            since_mtime=since_mtime,
-            newest_first=newest_first,
-            deadline=deadline,
-        ):
-            if deadline is not None and time.monotonic() >= deadline:
-                break
-            files_scanned += 1
-            sidecar_candidates: list[str] = _read_session_sidecar_paths(session_dir)
-            if any(not path_belongs_to_repo(cand, resolved_root) for cand in sidecar_candidates):
-                skipped_other_repo_sessions += 1
-                continue
-
-            active_transcript_path = transcript_path
-            active_full_path = full_path
-            if (
-                full_path is not None
-                and full_path != transcript_path
-                and _should_prefer_full_over_compact(transcript_path, full_path)
-            ):
-                active_transcript_path = full_path
-                active_full_path = None
-            scan_result = _scan_transcript_file(
-                active_transcript_path,
-                full_path=active_full_path,
-                resolved_root=resolved_root,
-                initial_workspace_candidates=sidecar_candidates,
-            )
-            should_fallback = False
-            if scan_result is None:
-                if full_path is not None and full_path != transcript_path:
-                    should_fallback = True
-                else:
-                    continue
-            else:
-                valid_json_records, human_turn_entries, workspace_candidates, foreign_workspace_found, mtime = scan_result
-                if (
-                    (valid_json_records == 0 or len(human_turn_entries) == 0 or not workspace_candidates)
-                    and not foreign_workspace_found
-                    and full_path is not None
-                    and full_path != transcript_path
-                ):
-                    should_fallback = True
-
-            # Fall back to transcript_full.jsonl if compact transcript is unreadable or yielded 0 valid JSON records / 0 human turns
-            if should_fallback:
-                active_transcript_path = full_path
-                active_full_path = None
-                fallback_result = _scan_transcript_file(
-                    active_transcript_path,
-                    full_path=None,
+    if total_candidates > 0:
+        # Govern I/O thread concurrency purely from host CPU count (zero invented hard caps).
+        io_workers = max(1, min(total_candidates, os.cpu_count() or 4))
+        processed = 0
+        with ThreadPoolExecutor(max_workers=io_workers) as pool:
+            results_iter = pool.map(
+                lambda item: _process_single_session(
+                    item[0],
+                    item[1],
+                    item[2],
                     resolved_root=resolved_root,
-                    initial_workspace_candidates=sidecar_candidates,
-                )
-                if fallback_result is None:
-                    continue
-                valid_json_records, human_turn_entries, workspace_candidates, foreign_workspace_found, mtime = fallback_result
-
-            # Authoritative session ownership: at least one workspace matches AND no conflicting foreign workspace
-            if (
-                foreign_workspace_found
-                or not workspace_candidates
-                or not any(path_belongs_to_repo(cand, resolved_root) for cand in workspace_candidates)
-                or any(not path_belongs_to_repo(cand, resolved_root) for cand in workspace_candidates)
-            ):
-                skipped_other_repo_sessions += 1
-                continue
-
-            hydrated_by_idx: dict[int, dict[str, Any]] = {}
-            full_turn_foreign_indices: set[int] = set()
-            full_mtime: float | None = None
-            if active_full_path is not None and active_full_path != active_transcript_path:
-                try:
-                    full_mtime = active_full_path.stat().st_mtime
-                except OSError:
-                    skipped_other_repo_sessions += 1
-                    continue
-                needed_indices = {idx for idx, _rec, needs in human_turn_entries if needs}
-                all_human_indices = {idx for idx, _rec, _needs in human_turn_entries}
-                if all_human_indices:
-                    hydrated_by_idx, full_turn_foreign_indices, full_foreign_found = _hydrate_lines_from_full(
-                        active_full_path,
-                        needed_indices,
-                        resolved_root,
-                        all_human_indices=all_human_indices,
-                    )
-                    if full_foreign_found:
+                    needle_lower=needle_lower,
+                    cached_entries=cached_entries,
+                    deadline=deadline,
+                ),
+                work_items,
+            )
+            for cache_key, scanned_file, matched, cache_hit, session_prompts, new_entry in results_iter:
+                processed += 1
+                if cache_key is not None:
+                    seen_keys.add(cache_key)
+                if scanned_file:
+                    files_scanned += 1
+                    if cache_hit:
+                        cache_hits += 1
+                    if matched:
+                        matching_sessions += 1
+                        prompts.extend(session_prompts)
+                    else:
                         skipped_other_repo_sessions += 1
-                        continue
-                elif _has_foreign_authoritative_workspace(active_full_path, resolved_root):
-                    skipped_other_repo_sessions += 1
-                    continue
-
-            matching_sessions += 1
-
-            for line_idx, rec, _needs in human_turn_entries:
-                if line_idx in full_turn_foreign_indices:
-                    continue
-                candidate_full = hydrated_by_idx.get(line_idx)
-                if candidate_full is not None and _can_hydrate_record(rec, candidate_full, resolved_root):
-                    effective_rec = candidate_full
-                    source_file = active_full_path.as_posix() if active_full_path is not None else active_transcript_path.as_posix()
-                    effective_mtime = full_mtime if full_mtime is not None else mtime
-                else:
-                    effective_rec = rec
-                    source_file = active_transcript_path.as_posix()
-                    effective_mtime = mtime
-                raw_payload = _extract_raw_payload(effective_rec)
-                raw_text = _extract_content_text(raw_payload)
-                cleaned = _clean_user_text(raw_text)
-                if not cleaned or is_automated_or_boilerplate_prompt(cleaned):
-                    continue
-
-                ts = normalize_timestamp_utc(
-                    effective_rec.get("timestamp")
-                    or effective_rec.get("timestamp_utc")
-                    or effective_rec.get("created_at")
-                    or effective_rec.get("time"),
-                    fallback_mtime=effective_mtime,
-                )
-                pid = make_prompt_id("antigravity", session_id, ts, cleaned)
-                prompts.append(
-                    HarvestedPromptV1(
-                        prompt_id=pid,
-                        source_harness="antigravity",
-                        session_id=session_id,
-                        timestamp_utc=ts,
-                        text=cleaned,
-                        char_len=len(cleaned),
-                        redactions_applied=0,
-                        repo_root=resolved_root.as_posix(),
-                        source_file=source_file,
+                    if cache_key is not None and new_entry is not None:
+                        if not cache_hit or cached_entries.get(cache_key) != new_entry:
+                            updated_entries[cache_key] = new_entry
+                            cache_dirty = True
+                if total_candidates >= _PROGRESS_INTERVAL and processed % _PROGRESS_INTERVAL == 0:
+                    print(
+                        f"[recover-intent] scanned {processed}/{total_candidates} sessions "
+                        f"({matching_sessions} matched, {cache_hits} cached)...",
+                        file=sys.stderr,
                     )
-                )
+
+        print(
+            f"[recover-intent] scanned {total_candidates}/{total_candidates} sessions "
+            f"({matching_sessions} matched, {cache_hits} cached)",
+            file=sys.stderr,
+        )
+
+    # Prune deleted sessions only on a full unfiltered, non-timed-out scan.
+    if since_mtime is None and deadline is None and scan_roots:
+        active_root_keys = {f"{canonicalize_repo_path(r)}::" for r in scan_roots}
+        pruned_entries: dict[str, dict[str, Any]] = {}
+        for k, v in updated_entries.items():
+            if any(k.startswith(rk) for rk in active_root_keys) and k not in seen_keys:
+                cache_dirty = True
+                continue
+            pruned_entries[k] = v
+        updated_entries = pruned_entries
+
+    if cache_dirty or (not index_path.is_file() and files_scanned > 0):
+        _save_harvest_index(resolved_root, index_path, updated_entries)
 
     return HarvesterScanResult(
         harness="antigravity",

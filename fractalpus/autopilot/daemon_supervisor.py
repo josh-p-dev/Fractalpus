@@ -974,6 +974,25 @@ class AutopilotDaemonSupervisor:
                 "status": "skipped",
                 "reason": "not_a_git_repository",
             }
+        try:
+            from fractalpus.local_self_upgrade import check_active_shifts_for_upgrade
+
+            shift_state = check_active_shifts_for_upgrade(
+                self.repo_dir,
+                shifts_dirs=(self.shifts_dir,) if self.shifts_dir is not None else None,
+            )
+            active_count = int(shift_state.get("active_shifts") or 0)
+            if active_count > 0:
+                return {
+                    "ok": True,
+                    "deferred": True,
+                    "status": "deferred_active_shifts",
+                    "reason": "active_shifts_running",
+                    "active_shifts": active_count,
+                    "active_shift_ids": list(shift_state.get("active_shift_ids") or ()),
+                }
+        except Exception:
+            pass
         state = getattr(_CURRENT_IN_FLIGHT_STATE, "state", None)
         if isinstance(state, dict):
             code = (

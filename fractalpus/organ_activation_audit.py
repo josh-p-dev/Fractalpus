@@ -1220,6 +1220,28 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Limit audit to specific organ ID(s); may be repeated.",
     )
+    parser.add_argument(
+        "--changed-files",
+        dest="changed_files",
+        action="extend",
+        nargs="+",
+        default=None,
+        help=(
+            "Fast diff-scoped subpackage wiring check: inspect only fractalpus/<subpkg>/ "
+            "subpackages touched by the given file path(s)."
+        ),
+    )
+    parser.add_argument(
+        "--subpackage",
+        dest="subpackages",
+        action="extend",
+        nargs="+",
+        default=None,
+        help=(
+            "Fast subpackage wiring check: inspect only the named fractalpus/<subpkg>/ "
+            "subpackage(s)."
+        ),
+    )
     parser.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output.")
     return parser
 
@@ -1227,6 +1249,30 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
+    if args.changed_files or args.subpackages:
+        from .organ_probes.subpackage_wiring_coverage import audit_changed_files_wiring
+
+        target_root = _resolve_default_repo_root(args.repo)
+        result = audit_changed_files_wiring(
+            target_root,
+            changed_files=args.changed_files or (),
+            subpackages=args.subpackages or (),
+        )
+        if args.as_json:
+            print(json.dumps(result, indent=2))
+        else:
+            status = "OK" if result.get("ok") else "FAIL"
+            print(
+                f"Diff-Scoped Organ Wiring Audit: {status} "
+                f"(verdict={result.get('verdict')}, "
+                f"checked={len(result.get('checked_subpackages', []))}, "
+                f"unwired={len(result.get('unwired_subpackages', []))}, "
+                f"elapsed={result.get('elapsed_ms')}ms)"
+            )
+            for subpkg in result.get("checked_subpackages", []):
+                info = result.get("subpackages", {}).get(subpkg, {})
+                print(f"  [{info.get('classification', 'UNKNOWN'):<21}] fractalpus/{subpkg}/")
+        return int(result["exit_code"])
     if args.verify_dogfood_smoke and (
         args.strict or args.strict_live or args.strict_wiring
         or args.require_effective_work or args.verify_effective_dogfood

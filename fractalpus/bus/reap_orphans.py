@@ -1,4 +1,4 @@
-"""Cellular registration for the reap-orphans subcommand."""
+"""Cellular registration and lean anti-reap orphan sweeper for `reap-orphans`."""
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -10,170 +10,19 @@ import pathlib
 import shutil
 import stat
 import subprocess
-import tempfile
 import threading
 import time
 from typing import Any, NamedTuple
 from urllib.parse import unquote, urlparse
 
 from fractalpus.bus import register_bus_command, resolve_org_bus
+from fractalpus.bus.self_cleaning_lease import _atomic_write_json as _scl_atomic_write_json, _utc_now_iso
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _SKIP_PCP_SUBDIRS = frozenset({"archive", "archived", "active"})
-
-
-class _CachedShiftCard(NamedTuple):
-    mtime_ns: int
-    size: int
-    path: pathlib.Path
-    data: dict[str, Any]
-    cid: str
-
-
-_SHIFT_CARD_CACHE_LOCK = threading.Lock()
-_SHIFT_CARD_CACHE: dict[str, _CachedShiftCard] = {}
-
-
-def _shift_card_cache_key(path: pathlib.Path | str) -> str:
-    return os.path.normcase(os.path.abspath(str(path)))
-
-
-def clear_shift_card_cache() -> None:
-    """Clear the in-process shift card parse cache (used by tests)."""
-    with _SHIFT_CARD_CACHE_LOCK:
-        _SHIFT_CARD_CACHE.clear()
-
-
-def _evict_shift_card_cache(path: pathlib.Path | str) -> None:
-    key = _shift_card_cache_key(path)
-    with _SHIFT_CARD_CACHE_LOCK:
-        _SHIFT_CARD_CACHE.pop(key, None)
-
-
-def _read_cached_shift_card(raw_path: str, mtime_ns: int, size: int) -> _CachedShiftCard | None:
-    key = _shift_card_cache_key(raw_path)
-    with _SHIFT_CARD_CACHE_LOCK:
-        cached = _SHIFT_CARD_CACHE.get(key)
-        if cached is not None and cached.mtime_ns == mtime_ns and cached.size == size:
-            return cached
-    try:
-        with open(raw_path, "rb") as fh:
-            raw = fh.read()
-        if raw.startswith(b"\xef\xbb\xbf"):
-            raw = raw[3:]
-        data = json.loads(raw)
-    except Exception:
-        return None
-    if not isinstance(data, dict):
-        return None
-    entry = _CachedShiftCard(
-        mtime_ns=mtime_ns,
-        size=size,
-        path=pathlib.Path(raw_path),
-        data=data,
-        cid=_card_cid(data),
-    )
-    with _SHIFT_CARD_CACHE_LOCK:
-        _SHIFT_CARD_CACHE[key] = entry
-    return entry
-
-
-def _effective_scan_dirs(dirs: list[pathlib.Path]) -> list[pathlib.Path]:
-    effective: list[pathlib.Path] = []
-    for d in dirs:
-        active_dir = d / "active"
-        if active_dir.is_dir() and not _is_symlink_or_reparse(active_dir):
-            effective.append(active_dir)
-        else:
-            effective.append(d)
-    return effective
-
-
-def _iter_scandir_cards(
-    dirs: list[pathlib.Path],
-    *,
-    include_pcp_subdirs: bool = True,
-) -> list[_CachedShiftCard]:
-    cards: list[_CachedShiftCard] = []
-    seen_keys: set[str] = set()
-    for d in dirs:
-        try:
-            with os.scandir(d) as it:
-                entries = sorted(it, key=lambda e: e.name)
-        except OSError:
-            continue
-        pcp_candidates: list[str] = []
-        for entry in entries:
-            try:
-                if entry.is_file(follow_symlinks=False):
-                    name = entry.name
-                    if not name.endswith(".json") or _is_manifest_filename(name):
-                        continue
-                    raw_path = entry.path
-                    key = _shift_card_cache_key(raw_path)
-                    if key in seen_keys:
-                        continue
-                    seen_keys.add(key)
-                    st = entry.stat(follow_symlinks=False)
-                    cached = _read_cached_shift_card(raw_path, st.st_mtime_ns, st.st_size)
-                    if cached is not None:
-                        cards.append(cached)
-                elif include_pcp_subdirs and entry.is_dir(follow_symlinks=False):
-                    name = entry.name
-                    if name.startswith(".") or name.lower() in _SKIP_PCP_SUBDIRS:
-                        continue
-                    pcp_candidates.append(os.path.join(entry.path, "pcp_card.json"))
-            except OSError:
-                continue
-        for pcp_path in pcp_candidates:
-            try:
-                st = os.stat(pcp_path, follow_symlinks=False)
-                if not stat.S_ISREG(st.st_mode):
-                    continue
-            except OSError:
-                continue
-            key = _shift_card_cache_key(pcp_path)
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            cached = _read_cached_shift_card(pcp_path, st.st_mtime_ns, st.st_size)
-            if cached is not None:
-                cards.append(cached)
-    return cards
-
-
-def _scan_shift_cards(
-    dirs: list[pathlib.Path],
-    *,
-    conflicts: set[str] | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, pathlib.Path], dict[str, int | None]]:
-    cards: list[dict[str, Any]] = []
-    mapping: dict[str, pathlib.Path] = {}
-    card_mtimes: dict[str, int | None] = {}
-    by_cid_data: dict[str, dict[str, Any]] = {}
-    for entry in _iter_scandir_cards(dirs, include_pcp_subdirs=True):
-        cards.append(entry.data)
-        cid = entry.cid
-        if not cid:
-            continue
-        if cid in mapping:
-            if conflicts is not None and mapping[cid] != entry.path:
-                if entry.data != by_cid_data.get(cid):
-                    conflicts.add(cid)
-        else:
-            mapping[cid] = entry.path
-            card_mtimes[cid] = entry.mtime_ns
-            by_cid_data[cid] = entry.data
-    return cards, mapping, card_mtimes
-
 _TERMINAL_STATUSES = frozenset({"retired", "archived", "completed", "done"})
-# Mirror bus_cells._shared.VALID_DONE_STATUSES without loading the CLI/config stack.
-_DONE_STATUSES = frozenset({
-    "completed", "partial", "completed_partial", "blocked", "blocked_partial",
-    "failed", "cancelled", "done", "handoff_requested",
-})
+_DONE_STATUSES = frozenset({"completed", "partial", "completed_partial", "blocked", "blocked_partial", "failed", "cancelled", "done", "handoff_requested"})
 _PROTECTED_LEVELS = frozenset({"L0", "L1"})
-# Indeterminate RPC state ("UNKNOWN") is NEVER proof of death — fail-safe!
 _NON_RUNNING_CONFIRMED_STATES = frozenset({"IDLE", "ERROR", "ARCHIVED"})
 _DEFAULT_SHIFT_ROTATION_GRACE_SECONDS = 900.0
 _ROTATION_GRACE_SECONDS = _DEFAULT_SHIFT_ROTATION_GRACE_SECONDS
@@ -183,798 +32,52 @@ _PROTECTED_COS_ROLES = frozenset({"chief_of_staff", "cos"})
 _IDLE_COORD_SNIPER_GRACE_SECONDS = 7200.0
 _COORD_SNIPER_LEVELS = frozenset({"L0", "L1", "L2"})
 _COORD_SNIPER_ROLE_MARKERS = ("coord", "lead", "orchestrator", "sniper")
-_ROTATION_TS_FIELDS = (
-    "parent_rotated_epoch",
-    "parent_rotated_at",
-    "parent_rotated_utc",
-    "parent_rebound_epoch",
-    "parent_rebound_at_utc",
-    "rotated_epoch",
-    "rotated_at",
-    "rotated_utc",
-    "rebound_epoch",
-    "rebound_at_utc",
-)
-_WORKSPACE_ORPHAN_TITLE_MARKERS = (
-    "## Level Contract",
-    "[Sniper]",
-    "[SHIFT-ENDED]",
-)
-_TIMESTAMP_FIELDS = (
-    "retired_utc",
-    "archived_utc",
-    "completed_utc",
-    "updated_utc",
-    "launch_utc",
-    "created_utc",
-    "timestamp",
-)
-_ACTIVITY_TS_FIELDS = (
-    "last_activity_epoch",
-    "last_activity_utc",
-    "last_activity_at",
-    "lastActivityTime",
-    "updateTime",
-    "lastModifiedTime",
-    "updated_utc",
-    "timestamp",
-)
+_ROTATION_TS_FIELDS = ("parent_rotated_epoch", "parent_rotated_at", "parent_rotated_utc", "parent_rebound_epoch", "parent_rebound_at_utc", "rotated_epoch", "rotated_at", "rotated_utc", "rebound_epoch", "rebound_at_utc")
+_WORKSPACE_ORPHAN_TITLE_MARKERS = ("## Level Contract", "[Sniper]", "[SHIFT-ENDED]")
+_TIMESTAMP_FIELDS = ("retired_utc", "archived_utc", "completed_utc", "updated_utc", "launch_utc", "created_utc", "timestamp")
+_ACTIVITY_TS_FIELDS = ("last_activity_epoch", "last_activity_utc", "last_activity_at", "lastActivityTime", "updateTime", "lastModifiedTime", "updated_utc", "timestamp")
+_SHIFT_CARD_CACHE_LOCK = threading.Lock()
+_SHIFT_CARD_CACHE: dict[str, _CachedShiftCard] = {}
 
 
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+class _CachedShiftCard(NamedTuple):
+    mtime_ns: int; size: int; path: pathlib.Path; data: dict[str, Any]; cid: str  # noqa: E702
 
 
-def _emit_bus_decision_effect(
-    *,
-    action: str,
-    consumer_id: str,
-    activation_mechanism: str,
-    before: Any,
-    after: Any,
-    receipt_id: str,
-    effective: bool = True,
-    ops_dir: pathlib.Path | str | None = None,
-    detail: dict[str, Any] | None = None,
-) -> dict[str, Any] | None:
+class _LiveState(NamedTuple):
+    run_state: str = "UNKNOWN"; pinned: bool = False; activity: float = 0.0  # noqa: E702
+
+
+def _cache_key(path: pathlib.Path | str) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def clear_shift_card_cache() -> None:
+    """Clear the in-process shift card parse cache (used by tests)."""
+    with _SHIFT_CARD_CACHE_LOCK:
+        _SHIFT_CARD_CACHE.clear()
+
+
+def _read_json(path: pathlib.Path | str) -> dict[str, Any] | None:
     try:
-        from fractalpus.octopus_ledger.emitter import record_organ_activation
-    except Exception:
-        return None
-    organ_id = "fractalpus.bus.reap_orphans"
-    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
-    contract = {
-        "schema_version": "DecisionContractV1",
-        "producer_id": organ_id,
-        "identified_consumer": consumer_id,
-        "activation_mechanism": activation_mechanism,
-        "default_on": True,
-    }
-    effect = {
-        "schema_version": "DecisionEffectV1",
-        "producer_id": organ_id,
-        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
-        "provenance": "live_execution",
-        "crash_count": 0 if effective else 1,
-        "behavioral_delta": {
-            "changed": bool(effective),
-            "before": str(before),
-            "after": str(after),
-            "receipt_id": str(receipt_id),
-        },
-    }
-    try:
-        return record_organ_activation(
-            organ_id,
-            phase=f"bus:{action}",
-            invoked=True,
-            effective=bool(effective),
-            provenance="live_execution",
-            decision_contract=contract,
-            decision_effect=effect,
-            detail={"action": action, **(detail or {})},
-            ops_dir=eff_ops,
-        )
-    except Exception:
-        return None
-
-
-def _done_sentinel_exists(card: dict[str, Any]) -> bool:
-    """Reject incomplete writes and receipts for a previous occupant of the slot."""
-    raw = str(card.get("done_sentinel") or "").strip()
-    if not raw:
-        return False
-    try:
-        path = pathlib.Path(raw)
-        if not path.is_file() or _is_symlink_or_reparse(path):
-            return False
-        done = json.loads(path.read_text(encoding="utf-8-sig"))
+        raw = pathlib.Path(path).read_bytes()
+        return d if isinstance(d := json.loads(raw[3:] if raw.startswith(b"\xef\xbb\xbf") else raw), dict) else None
     except (OSError, ValueError):
-        return False
-    if not isinstance(done, dict) or not done:
-        return False
-    if str(done.get("status") or "").strip().lower() not in _DONE_STATUSES:
-        return False
-    if _card_cid(done) != _card_cid(card):
-        return False
-    return (done.get("slot") or "") == (card.get("slot") or "")
-
-
-def _atomic_write_json_file(path: pathlib.Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(data, indent=2, ensure_ascii=False)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-
-
-def _normalize_ws_path(raw: str) -> str:
-    text = str(raw or "").strip()
-    if not text:
-        return ""
-    if text.lower().startswith("file://"):
-        parsed = urlparse(text)
-        text = unquote(parsed.path or "")
-        if len(text) >= 3 and text[0] == "/" and text[2] == ":":
-            text = text[1:]
-    try:
-        norm = str(pathlib.Path(text).resolve())
-    except Exception:
-        norm = text
-    norm = norm.replace("\\", "/").rstrip("/")
-    if os.name == "nt":
-        norm = norm.lower()
-    return norm
-
-
-def _conv_matches_workspace(conv: dict[str, Any], target_ws_norm: str, target_project_name: str) -> bool:
-    """Return True iff conversation metadata explicitly belongs to target_ws_norm."""
-    if not target_ws_norm:
-        return False
-    candidates: list[str] = []
-    for key in ("workspaceRoot", "workspace_root", "workspace", "workspaceUri", "workspace_uri", "cwd", "repoRoot", "repo_root"):
-        val = conv.get(key)
-        if isinstance(val, str) and val.strip():
-            candidates.append(val)
-    for list_key in ("workspaces", "workspaceUris", "workspace_uris", "workspaceRoots"):
-        vals = conv.get(list_key)
-        if isinstance(vals, list):
-            for item in vals:
-                if isinstance(item, str) and item.strip():
-                    candidates.append(item)
-                elif isinstance(item, dict):
-                    for sub_k in ("uri", "path", "root", "workspaceRoot", "workspaceUri"):
-                        sv = item.get(sub_k)
-                        if isinstance(sv, str) and sv.strip():
-                            candidates.append(sv)
-    for container_key in ("metadata", "annotations", "state"):
-        sub = conv.get(container_key)
-        if not isinstance(sub, dict):
-            continue
-        for key in ("workspaceRoot", "workspace_root", "workspace", "workspaceUri", "workspace_uri", "cwd", "repo_root"):
-            val = sub.get(key)
-            if isinstance(val, str) and val.strip():
-                candidates.append(val)
-        for list_key in ("workspaces", "workspaceUris"):
-            vals = sub.get(list_key)
-            if isinstance(vals, list):
-                for item in vals:
-                    if isinstance(item, str) and item.strip():
-                        candidates.append(item)
-
-    if candidates:
-        for cand in candidates:
-            norm_cand = _normalize_ws_path(cand)
-            if norm_cand and norm_cand == target_ws_norm:
-                return True
-        return False
-
-    # Fallback ONLY when no workspace path is present and projectId matches workspace folder name.
-    if target_project_name:
-        for container in (conv, conv.get("metadata"), conv.get("annotations")):
-            if not isinstance(container, dict):
-                continue
-            pid = str(container.get("projectId") or container.get("project_id") or "").strip()
-            if pid and pid.lower() == target_project_name.lower():
-                return True
-    return False
-
-
-def _normalize_run_state(raw: Any) -> str:
-    """Normalize a ConversationService run state (uppercase, strip RUN_STATE_, whitespace)."""
-    if raw is None:
-        return ""
-    text = str(raw).strip()
-    if not text:
-        return ""
-    return text.upper().removeprefix("RUN_STATE_").strip()
-
-
-def _parse_epoch_value(raw: Any) -> float | None:
-    """Parse an ISO-8601 UTC timestamp string or numeric epoch value to float seconds."""
-    if raw is None or isinstance(raw, bool):
         return None
-    if isinstance(raw, (int, float)):
-        try:
-            val = float(raw)
-        except OverflowError:
-            return None
-        if not math.isfinite(val) or val <= 0.0:
-            return None
-        return val
-    if not isinstance(raw, str):
-        return None
-    text = raw.strip()
-    if not text:
-        return None
-    try:
-        num = float(text)
-    except ValueError:
-        num = None
-    if num is not None:
-        if math.isfinite(num) and num > 0.0:
-            return num
-        return None
-    if text.endswith(("Z", "z")):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    try:
-        ts = dt.timestamp()
-    except (OSError, OverflowError, ValueError):
-        return None
-    return ts if math.isfinite(ts) and ts > 0.0 else None
 
 
 def _is_symlink_or_reparse(path: pathlib.Path) -> bool:
-    """Return True if path is a symlink/reparse point or cannot be safely lstat'd."""
     try:
         if os.path.islink(path):
             return True
         st = os.lstat(path)
     except OSError:
         return True
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    file_attrs = getattr(st, "st_file_attributes", 0)
-    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
-    if file_attrs and (file_attrs & reparse_flag):
-        return True
-    return False
-
-
-def _record_rebound_epoch(mapping: dict[str, float], key: Any, ts: float) -> None:
-    clean = str(key or "").strip()
-    if not clean:
-        return
-    prev = mapping.get(clean)
-    if prev is None or ts > prev:
-        mapping[clean] = ts
-
-
-def _load_bus_directory_rebound_epochs(
-    dirs: list[pathlib.Path],
-    *,
-    repo_root: str = "",
-    strict: bool = False,
-) -> dict[str, float]:
-    """Load authoritative rebound_at_utc epochs from non-symlinked bus_directory.json files."""
-    candidates: list[pathlib.Path] = []
-    seen: set[str] = set()
-
-    def _add(p: pathlib.Path) -> None:
-        key = os.path.normcase(os.path.abspath(str(p)))
-        if key not in seen:
-            seen.add(key)
-            candidates.append(p)
-
-    for d in dirs:
-        if d.name == "shifts":
-            _add(d.parent / "bus_directory.json")
-        else:
-            _add(d.parent / ".ops" / "bus_directory.json")
-    if repo_root:
-        _add(pathlib.Path(repo_root) / ".ops" / "bus_directory.json")
-
-    epochs: dict[str, float] = {}
-    for cand in candidates:
-        try:
-            try:
-                cand.lstat()
-            except FileNotFoundError:
-                continue  # An installation without a directory has no recorded rebinds.
-            if _is_symlink_or_reparse(cand.parent) or _is_symlink_or_reparse(cand) or not cand.is_file():
-                raise ValueError(f"unsafe bus directory: {cand}")
-            raw_text = cand.read_text(encoding="utf-8-sig")
-            data = json.loads(raw_text)
-            if not isinstance(data, dict) or any(
-                key in data and not isinstance(data[key], dict) for key in ("entries", "roles")
-            ):
-                raise ValueError(f"invalid bus directory: {cand}")
-        except (OSError, ValueError, RecursionError):
-            if strict:
-                raise
-            continue
-
-        entry_pairs: list[tuple[str, dict[str, Any]]] = []
-        for container_key in ("entries", "roles"):
-            sub = data.get(container_key)
-            if isinstance(sub, dict):
-                for ek, ev in sub.items():
-                    if isinstance(ev, dict):
-                        entry_pairs.append((str(ek), ev))
-        # Also tolerate flat dict layouts where top-level keys map directly to entry dicts.
-        for ek, ev in data.items():
-            if ek in {"entries", "roles", "topics"}:
-                continue
-            if isinstance(ev, dict) and ("rebound_at_utc" in ev or "conversation_id" in ev or "cid" in ev):
-                entry_pairs.append((str(ek), ev))
-
-        for ek, entry in entry_pairs:
-            ts = _parse_epoch_value(entry.get("rebound_at_utc"))
-            if ts is None:
-                continue
-            _record_rebound_epoch(epochs, ek, ts)
-            _record_rebound_epoch(epochs, entry.get("role_key"), ts)
-            _record_rebound_epoch(epochs, entry.get("conversation_id") or entry.get("cid"), ts)
-            prev_cids = entry.get("previous_cids")
-            if isinstance(prev_cids, list):
-                for prev in prev_cids:
-                    _record_rebound_epoch(epochs, prev, ts)
-
-    return epochs
-
-
-def _is_coordinator_or_sniper(card: dict[str, Any]) -> bool:
-    """Return True if card represents a coordinator (L0/L1/L2 or coord/lead/orchestrator) or sniper."""
-    if _card_level(card) in _COORD_SNIPER_LEVELS or card.get("category") == "workspace_orphan":
-        return True
-    if (
-        card.get("sniper") is True
-        or card.get("is_sniper") is True
-        or str(card.get("delegation_mode") or "").strip().lower() == "direct_sniper"
-        or "[sniper]" in _card_title(card).lower()
-    ):
-        return True
-    role = str(card.get("role") or "").strip().lower()
-    if role and any(marker in role for marker in _COORD_SNIPER_ROLE_MARKERS):
-        return True
-    return False
-
-
-def _card_rotation_epoch(card: dict[str, Any], rebound_epochs: dict[str, float]) -> float | None:
-    """Return most recent rotation/rebind epoch from card metadata and bus_directory.json."""
-    latest: float | None = None
-    for field in _ROTATION_TS_FIELDS:
-        ts = _parse_epoch_value(card.get(field))
-        if ts is not None and (latest is None or ts > latest):
-            latest = ts
-    lookup_keys: list[str] = [
-        _card_cid(card),
-        _card_parent_cid(card),
-        str(card.get("role_key") or "").strip(),
-        str(card.get("role") or "").strip(),
-    ]
-    prev_cids = card.get("previous_cids")
-    if isinstance(prev_cids, list):
-        for prev in prev_cids:
-            p = str(prev or "").strip()
-            if p:
-                lookup_keys.append(p)
-    for key in lookup_keys:
-        if not key:
-            continue
-        ts = rebound_epochs.get(key)
-        if ts is not None and (latest is None or ts > latest):
-            latest = ts
-    return latest
-
-
-def _resolve_authoritative_activity_ts(
-    card: dict[str, Any],
-    *,
-    dirs: list[pathlib.Path] | None = None,
-    brain_dir: str | pathlib.Path | None = None,
-) -> float | None:
-    """Return the freshest authoritative activity epoch from card fields and transcript/WAL/state files."""
-    freshest: float | None = None
-
-    def _consider(ts: float | None) -> None:
-        nonlocal freshest
-        if ts is not None and math.isfinite(ts) and ts > 0.0 and (freshest is None or ts > freshest):
-            freshest = ts
-
-    for field in _ACTIVITY_TS_FIELDS:
-        _consider(_parse_epoch_value(card.get(field)))
-
-    candidates: list[pathlib.Path] = []
-    for key in ("transcript_path", "transcript", "wal_path", "state_path"):
-        raw = str(card.get(key) or "").strip()
-        if raw:
-            candidates.append(pathlib.Path(raw))
-
-    cid = _card_cid(card)
-    if cid:
-        for d in dirs or ():
-            candidates.append(d / cid / "transcript.jsonl")
-            candidates.append(d / cid / "wal.jsonl")
-            candidates.append(d / cid / "state.json")
-
-        bdir_raw = str(
-            brain_dir
-            or card.get("brain_dir")
-            or os.environ.get("FRACTALPUS_BRAIN_DIR")
-            or os.environ.get("ANTIGRAVITY_BRAIN_DIR")
-            or ""
-        ).strip()
-        bdir = pathlib.Path(bdir_raw) if bdir_raw else (pathlib.Path.home() / ".gemini" / "antigravity" / "brain")
-        candidates.append(bdir / cid / ".system_generated" / "logs" / "transcript.jsonl")
-        candidates.append(bdir / cid / "transcript.jsonl")
-        candidates.append(bdir / cid / "scratch" / ".fractalpus_shift_state.json")
-
-    for cand in candidates:
-        try:
-            if not _is_symlink_or_reparse(cand) and cand.is_file():
-                _consider(cand.stat().st_mtime)
-        except OSError:
-            continue
-
-    return freshest
-
-
-def _card_silence_age_sec(
-    card: dict[str, Any],
-    card_path: pathlib.Path | None,
-    now_ts: float,
-    *,
-    dirs: list[pathlib.Path] | None = None,
-    brain_dir: str | pathlib.Path | None = None,
-) -> float | None:
-    """Return smallest silence age across authoritative activity timestamps and explicit silence_age_sec."""
-    activity = _resolve_authoritative_activity_ts(card, dirs=dirs, brain_dir=brain_dir)
-    raw_silence = card.get("silence_age_sec")
-    explicit_silence: float | None = None
-    if raw_silence is not None and not isinstance(raw_silence, bool):
-        try:
-            val = float(raw_silence)
-            if math.isfinite(val):
-                explicit_silence = val
-        except (TypeError, ValueError, OverflowError):
-            pass
-    if activity is not None:
-        activity_silence = max(0.0, now_ts - activity)
-        if explicit_silence is not None:
-            return min(explicit_silence, activity_silence)
-        return activity_silence
-    if explicit_silence is not None:
-        return explicit_silence
-    card_ts = _card_effective_ts(card, card_path)
-    if card_ts is None:
-        return None
-    return max(0.0, now_ts - card_ts)
-
-
-def _evaluate_antireap_protection(
-    card: dict[str, Any],
-    *,
-    live_state: str,
-    has_done: bool,
-    card_path: pathlib.Path | None,
-    rebound_epochs: dict[str, float],
-    now_ts: float,
-    parent_card: dict[str, Any] | None = None,
-    dirs: list[pathlib.Path] | None = None,
-    brain_dir: str | pathlib.Path | None = None,
-    extra_activity_ts: float = 0.0,
-) -> str | None:
-    """Fail-closed anti-reap check shared between candidate scan and pre-archive re-check.
-
-    Returns guard reason ('running', 'unknown', 'rotation_grace', 'idle_grace') or None.
-    Stale canceled=True NEVER bypasses any of these guards.
-    """
-    norm_state = _normalize_run_state(live_state)
-    if norm_state == "RUNNING":
-        return "running"
-    if norm_state not in _NON_RUNNING_CONFIRMED_STATES:
-        return "unknown"
-
-    for source in (card, parent_card):
-        if source:
-            effective_rot_ts = _card_rotation_epoch(source, rebound_epochs)
-            if effective_rot_ts is not None and now_ts - effective_rot_ts < _ROTATION_GRACE_SECONDS:
-                return "rotation_grace"
-
-    if (
-        norm_state == "IDLE"
-        and _is_coordinator_or_sniper(card)
-        and not has_done
-        and card.get("retired") is not True
-        and not _card_title(card).startswith("[SHIFT-ENDED]")
-    ):
-        silence_age_sec = _card_silence_age_sec(card, card_path, now_ts, dirs=dirs, brain_dir=brain_dir)
-        if extra_activity_ts > 0.0:
-            extra_silence = max(0.0, now_ts - extra_activity_ts)
-            silence_age_sec = extra_silence if silence_age_sec is None else min(silence_age_sec, extra_silence)
-        if silence_age_sec is None or silence_age_sec < _IDLE_COORD_SNIPER_GRACE_SECONDS:
-            return "idle_grace"
-
-    return None
-
-
-class _LiveState(NamedTuple):
-    run_state: str = "UNKNOWN"
-    pinned: bool = False
-    activity: float = 0.0
-
-
-def _conversation_state(conv: dict[str, Any]) -> _LiveState:
-    annotations = conv.get("annotations") or {}
-    state = conv.get("state") or {}
-    if not isinstance(annotations, dict) or not isinstance(state, dict):
-        return _LiveState()
-    sources = (state, conv, conv.get("metadata") or {})
-    states = [
-        _normalize_run_state(src[key])
-        for src in sources if isinstance(src, dict)
-        for key in ("runState", "run_state") if src.get(key)
-    ]
-    states = [s for s in states if s]
-    run_state = "RUNNING" if "RUNNING" in states else (states[0] if states else "UNKNOWN")
-    if run_state != "RUNNING" and (annotations.get("archived") or conv.get("archived")):
-        run_state = "ARCHIVED"
-    activity = max(
-        (_parse_epoch_value(src.get(field)) or 0.0
-         for src in sources if isinstance(src, dict)
-         for field in ("lastActivityTime", "lastModifiedTime", "updateTime", "updatedAt", "updated_utc", "last_activity_epoch")),
-        default=0.0,
-    )
-    return _LiveState(run_state, bool(annotations.get("pinned") or conv.get("pinned")), activity)
-
-
-def _query_single_live_snapshot(org_bus: Any, cid: str) -> _LiveState:
-    """Query a single conversation's live state snapshot (run_state, pinned, activity)."""
-    get_state = getattr(org_bus, "get_conv_state", None)
-    call_cs = getattr(org_bus, "call_cs", None)
-    if not callable(get_state) and not callable(call_cs):
-        return _LiveState("")
-    try:
-        if callable(call_cs):
-            timeout = getattr(org_bus, "_status_cs_timeout_s", None)
-            kwargs = {"timeout": timeout()} if callable(timeout) else {}
-            d = call_cs("GetConversation", {"conversationId": cid}, **kwargs)
-            c = d.get("conversation", d) if isinstance(d, dict) else {}
-            if not isinstance(c, dict):
-                return _LiveState("UNKNOWN")
-            return _conversation_state(c)
-        return _conversation_state({"runState": get_state(cid)})
-    except Exception as exc:
-        return _LiveState(f"ERR({type(exc).__name__})")
-
-
-def _query_single_live_state(org_bus: Any, cid: str) -> str:
-    """Query a single conversation's normalized live state, or '' if CS is unavailable."""
-    return _query_single_live_snapshot(org_bus, cid).run_state
-
-
-def _fetch_live_states(org_bus: Any, cids: list[str]) -> dict[str, _LiveState]:
-    """Read pins and run state from the same RPC. State-only buses are a legacy fallback."""
-    unique_cids = list(dict.fromkeys(c for c in cids if c))
-    if not unique_cids:
-        return {}
-
-    get_state = getattr(org_bus, "get_conv_state", None)
-    call_cs = getattr(org_bus, "call_cs", None)
-    if not callable(get_state) and not callable(call_cs):
-        return {}
-
-    def _query_one(cid: str) -> _LiveState:
-        return _query_single_live_snapshot(org_bus, cid)
-
-    states: dict[str, _LiveState] = {}
-    parallel_fetch = getattr(org_bus, "parallel_fetch_status", None)
-    if callable(parallel_fetch) and len(unique_cids) > 1:
-        try:
-            results = parallel_fetch(unique_cids, _query_one)
-            for r in results:
-                cid_item = getattr(r, "item", None)
-                if not cid_item:
-                    continue
-                if getattr(r, "ok", False) and isinstance(getattr(r, "value", None), _LiveState):
-                    states[str(cid_item)] = r.value
-                else:
-                    states[str(cid_item)] = _LiveState()
-            if states:
-                return states
-        except Exception:
-            pass
-
-    for cid in unique_cids:
-        states[cid] = _query_one(cid)
-    return states
-
-
-def _stamp_card_archived_on_disk(
-    cid: str,
-    *,
-    dirs: list[pathlib.Path],
-    org_bus: Any,
-    shifts_dir: str = "",
-    repo_root: str = "",
-    now_iso: str = "",
-) -> list[str]:
-    """Stamp retired=True, archived=True, status='retired', archived_utc onto matching shift card(s)."""
-    ts = now_iso or _utc_now_iso()
-    stamped: list[str] = []
-    seen_paths: set[str] = set()
-
-    # First try org_bus._stamp_retired_shift_cards if available.
-    ob_stamper = getattr(org_bus, "_stamp_retired_shift_cards", None)
-    if callable(ob_stamper):
-        try:
-            updated = ob_stamper(
-                cid,
-                archived=True,
-                shifts_dir=shifts_dir,
-                repo_root=repo_root,
-                now_utc=ts,
-            )
-            if isinstance(updated, list):
-                for p_str in updated:
-                    p = pathlib.Path(p_str)
-                    key = str(p.resolve()) if p.exists() else str(p)
-                    if key not in seen_paths:
-                        seen_paths.add(key)
-                        stamped.append(str(p))
-        except Exception:
-            pass
-
-    # Also ensure matching card files in shifts dirs have archived_utc & retired/archived stamped.
-    for entry in _iter_scandir_cards(dirs, include_pcp_subdirs=True):
-        if entry.cid != cid:
-            continue
-        p = entry.path
-        data = entry.data
-        needs_write = (
-            not bool(data.get("retired"))
-            or not bool(data.get("archived"))
-            or data.get("active") is not False
-            or str(data.get("status") or "").strip().lower() != "retired"
-            or not str(data.get("archived_utc") or "").strip()
-        )
-        if needs_write:
-            updated_data = dict(data)
-            updated_data["retired"] = True
-            updated_data["archived"] = True
-            updated_data["active"] = False
-            updated_data["status"] = "retired"
-            updated_data.setdefault("retired_utc", ts)
-            updated_data["archived_utc"] = ts
-            updated_data["updated_utc"] = ts
-            try:
-                _atomic_write_json_file(p, updated_data)
-                _evict_shift_card_cache(p)
-            except Exception:
-                continue
-        key = _shift_card_cache_key(p)
-        if key not in seen_paths:
-            seen_paths.add(key)
-            stamped.append(str(p))
-    return stamped
-
-
-def _is_manifest_filename(name: str) -> bool:
-    lower = pathlib.Path(name).name.lower()
-    return lower == "manifest.json" or lower.endswith("_manifest.json")
-
-
-def _parse_card_timestamp(card: dict[str, Any]) -> float | None:
-    for field in _TIMESTAMP_FIELDS:
-        raw = card.get(field)
-        if not isinstance(raw, str):
-            continue
-        text = raw.strip()
-        if not text:
-            continue
-        if text.endswith(("Z", "z")):
-            text = text[:-1] + "+00:00"
-        try:
-            dt = datetime.fromisoformat(text)
-        except ValueError:
-            continue
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.timestamp()
-    return None
-
-
-def _card_age_hours(card: dict[str, Any], path: pathlib.Path, now_ts: float) -> float | None:
-    ts = _parse_card_timestamp(card)
-    if ts is None:
-        try:
-            ts = path.stat().st_mtime
-        except OSError:
-            return None
-    return (now_ts - ts) / 3600.0
-
-
-def _resolve_shifts_dirs_list(
-    org_bus: Any,
-    *,
-    shifts_dir: str = "",
-    repo_root: str = "",
-) -> list[pathlib.Path]:
-    resolver = getattr(org_bus, "_resolve_shifts_dirs", None)
-    if callable(resolver):
-        try:
-            resolved = resolver(shifts_dir=shifts_dir, repo_root=repo_root)
-            return [pathlib.Path(d) for d in (resolved or [])]
-        except Exception:
-            return []
-    if shifts_dir:
-        return [pathlib.Path(shifts_dir)]
-    if repo_root:
-        return [pathlib.Path(repo_root) / ".ops" / "shifts"]
-    return []
-
-
-def _load_cards(org_bus: Any, *, shifts_dir: str = "", repo_root: str = "") -> list[dict[str, Any]]:
-    loader = getattr(org_bus, "_load_shift_cards", None)
-    if callable(loader):
-        try:
-            cards = loader(shifts_dir=shifts_dir, repo_root=repo_root)
-            if isinstance(cards, list):
-                return [c for c in cards if isinstance(c, dict)]
-        except TypeError:
-            try:
-                cards = loader(repo_root=repo_root)
-                if isinstance(cards, list):
-                    return [c for c in cards if isinstance(c, dict)]
-            except Exception:
-                pass
-        except Exception:
-            pass
-
-    dirs = _effective_scan_dirs(_resolve_shifts_dirs_list(org_bus, shifts_dir=shifts_dir, repo_root=repo_root))
-    return [entry.data for entry in _iter_scandir_cards(dirs, include_pcp_subdirs=False)]
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
 
 
 def _card_cid(card: dict[str, Any]) -> str:
     return str(card.get("conversation_id") or card.get("cid") or "").strip()
-
-
-def card_worktree(card: Mapping[str, Any]) -> str:
-    """Resolve the PCP workspace first, then older card spellings."""
-    for key in ("workspace_root", "worktree", "worktree_path", "cwd"):
-        if value := str(card.get(key) or "").strip():
-            return value
-    return ""
-
-
-def card_issue(card: Mapping[str, Any]) -> int | None:
-    """PCP writes ticket_issue as a string, sometimes prefixed by #."""
-    for key in ("ticket_issue", "issue", "issue_number", "github_issue"):
-        value = str(card.get(key) or "").strip().removeprefix("#")
-        if value.isdecimal() and int(value) > 0:
-            return int(value)
-    return None
-
-
-def _card_parent_cid(card: dict[str, Any]) -> str:
-    return str(card.get("parent_conversation_id") or card.get("parent_cid") or "").strip()
 
 
 def _card_level(card: dict[str, Any]) -> str:
@@ -985,1180 +88,697 @@ def _card_title(card: dict[str, Any]) -> str:
     return str(card.get("title") or "").strip()
 
 
-def _is_terminal_card(card: dict[str, Any]) -> bool:
-    if bool(card.get("retired")) or bool(card.get("archived")):
-        return True
-    if card.get("active") is False:
-        return True
-    status = str(card.get("status") or "").strip().lower()
-    if status in _TERMINAL_STATUSES:
-        return True
-    if _card_title(card).startswith("[SHIFT-ENDED]"):
-        return True
-    return False
+def card_worktree(card: Mapping[str, Any]) -> str:
+    """Resolve the PCP workspace first, then older card spellings."""
+    return next((v for k in ("workspace_root", "worktree", "worktree_path", "cwd") if (v := str(card.get(k) or "").strip())), "")
 
 
-def _is_protected_live_card(card: dict[str, Any]) -> bool:
-    if card.get("protected") is True:
-        return True
-    return not _is_terminal_card(card)
+def card_issue(card: Mapping[str, Any]) -> int | None:
+    """PCP writes ticket_issue as a string, sometimes prefixed by #."""
+    for k in ("ticket_issue", "issue", "issue_number", "github_issue"):
+        if (v := str(card.get(k) or "").strip().removeprefix("#")).isdecimal() and int(v) > 0:
+            return int(v)
+    return None
 
 
-def _is_protected_coordinator_or_cos(card: dict[str, Any]) -> bool:
-    """Return True if a card is a chief_of_staff (@cos-*) or pinned L0/L1 coordinator."""
-    role = str(card.get("role") or "").strip().lower()
-    if role in _PROTECTED_COS_ROLES:
-        return True
-    for field in ("slot", "handle", "name", "title"):
-        val = str(card.get(field) or "").strip().lower()
-        if not val:
-            continue
-        if (
-            val.startswith("@cos")
-            or val.startswith("cos-")
-            or "@cos-" in val
-            or "chief_of_staff" in val
-        ):
-            return True
-    level = _card_level(card)
-    if level in _PROTECTED_LEVELS and (
-        card.get("pinned") is True or card.get("protected") is True
-    ):
-        return True
-    return False
-
-
-def _parse_iso_ts(raw: Any) -> float | None:
-    if not isinstance(raw, str):
+def _read_cached_card(raw_path: str, mtime_ns: int, size: int) -> _CachedShiftCard | None:
+    key = _cache_key(raw_path)
+    with _SHIFT_CARD_CACHE_LOCK:
+        if (cached := _SHIFT_CARD_CACHE.get(key)) is not None and cached.mtime_ns == mtime_ns and cached.size == size:
+            return cached
+    if (data := _read_json(raw_path)) is None:
         return None
-    text = raw.strip()
-    if not text:
-        return None
-    if text.endswith(("Z", "z")):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.timestamp()
+    entry = _CachedShiftCard(mtime_ns, size, pathlib.Path(raw_path), data, _card_cid(data))
+    with _SHIFT_CARD_CACHE_LOCK:
+        _SHIFT_CARD_CACHE[key] = entry
+    return entry
 
 
-def _is_parent_in_rotation_grace(
-    parent_card: dict[str, Any] | None,
-    *,
-    now_ts: float,
-    grace_seconds: float = _DEFAULT_SHIFT_ROTATION_GRACE_SECONDS,
-) -> bool:
-    """Return True if a parent card is in an active shift-rotation grace window.
-
-    Protects children from cascade-reaping whenever the parent has a
-    ``successor_cid`` (or ``successor_conversation_id``) OR was retired less
-    than ``grace_seconds`` (default 900s / 15 min) ago.
-    """
-    if not isinstance(parent_card, dict):
-        return False
-    successor = str(
-        parent_card.get("successor_cid")
-        or parent_card.get("successor_conversation_id")
-        or ""
-    ).strip()
-    if successor:
-        return True
-    for field in ("retired_utc", "retired_at", "archived_utc"):
-        ts = _parse_iso_ts(parent_card.get(field))
-        if ts is not None:
-            if (now_ts - ts) < max(0.0, float(grace_seconds)):
-                return True
-            return False
-    return False
-
-
-def _worktree_has_recent_unpushed_work(
-    card: Mapping[str, Any],
-    *,
-    now_ts: float,
-    recent_minutes: float = _DEFAULT_DIRTY_WORKTREE_GRACE_MINUTES,
-) -> bool:
-    """Protect recent work and any bound checkout that cannot be inspected."""
-    raw_wt = card_worktree(card)
-    if not raw_wt:
-        return False
-    wt_path = pathlib.Path(raw_wt)
-    cutoff_sec = max(0.0, float(recent_minutes)) * 60.0
-
-    # Avoid changing the index mtime used as a heartbeat during our own probe.
-    try:
-        if not wt_path.is_dir() or not (wt_path / ".git").exists():
-            return True
-        status_proc = subprocess.run(
-            ["git", "-C", str(wt_path), "--no-optional-locks", "status", "--porcelain"],
-            **windows_silent_subprocess_kwargs(),
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        if status_proc.returncode != 0:
-            return True
-        if status_proc.stdout.strip():
-            newest_mtime: float | None = None
-            for line in status_proc.stdout.splitlines():
-                if len(line) < 4:
-                    continue
-                rel = line[3:].strip()
-                if " -> " in rel:
-                    rel = rel.split(" -> ", 1)[1].strip()
-                rel = rel.strip('"')
-                fpath = wt_path / rel
-                try:
-                    st = fpath.stat()
-                    if newest_mtime is None or st.st_mtime > newest_mtime:
-                        newest_mtime = st.st_mtime
-                except OSError:
-                    return True
-            if newest_mtime is None or (now_ts - newest_mtime) < cutoff_sec:
-                return True
-        # Check only HEAD (not unrelated branches or pushed commits).
-        log_proc = subprocess.run(
-            ["git", "-C", str(wt_path), "log", "HEAD", "--not", "--remotes", "--format=%ct", "-n", "1"],
-            **windows_silent_subprocess_kwargs(),
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        if log_proc.returncode != 0:
-            return True
-        if log_proc.stdout.strip():
-            commit_ts = int(log_proc.stdout.strip())
-            if (now_ts - commit_ts) < cutoff_sec:
-                return True
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return True
-
-    return False
-
-
-def _prune_retired_shift_cards(
-    dirs: list[pathlib.Path],
-    *,
-    max_age_hours: float,
-    dry_run: bool,
-    archive_subdir: str = "archive",
-) -> dict[str, Any]:
-    now_ts = time.time()
-    seen_paths: set[str] = set()
-    skipped_manifests: list[str] = []
-    would_prune_cards: list[dict[str, Any]] = []
-    pruned_cards: list[dict[str, Any]] = []
-    errors: list[dict[str, str]] = []
-
+def _iter_scandir_cards(dirs: list[pathlib.Path], *, include_pcp_subdirs: bool = True) -> list[_CachedShiftCard]:
+    cards, seen = [], set()
     for d in dirs:
         try:
             with os.scandir(d) as it:
                 entries = sorted(it, key=lambda e: e.name)
         except OSError:
             continue
-        for entry in entries:
+        pcp_paths: list[str] = []
+        for e in entries:
             try:
-                if not entry.is_file(follow_symlinks=False):
-                    continue
-                name = entry.name
-                if not name.endswith(".json"):
-                    continue
-                raw_path = entry.path
-                key = _shift_card_cache_key(raw_path)
-                if key in seen_paths:
-                    continue
-                seen_paths.add(key)
-
-                if _is_manifest_filename(name):
-                    skipped_manifests.append(raw_path)
-                    continue
-                if name.lower() in {"done.json", "deliverable.md"}:
-                    continue
-
-                st = entry.stat(follow_symlinks=False)
-                cached = _read_cached_shift_card(raw_path, st.st_mtime_ns, st.st_size)
-                if cached is None:
-                    continue
-                p = cached.path
-                data = cached.data
+                if e.is_file(follow_symlinks=False):
+                    low = e.name.lower()
+                    if low.endswith(".json") and low != "manifest.json" and not low.endswith("_manifest.json") and (key := _cache_key(e.path)) not in seen:
+                        seen.add(key)
+                        st = e.stat(follow_symlinks=False)
+                        if c := _read_cached_card(e.path, st.st_mtime_ns, st.st_size):
+                            cards.append(c)
+                elif include_pcp_subdirs and e.is_dir(follow_symlinks=False) and not e.name.startswith(".") and e.name.lower() not in _SKIP_PCP_SUBDIRS:
+                    pcp_paths.append(os.path.join(e.path, "pcp_card.json"))
             except OSError:
                 continue
-
-            if isinstance(data.get("conversations"), list) and not data.get("conversation_id"):
-                skipped_manifests.append(str(p))
-                continue
-
-            if _is_protected_live_card(data) or not _is_terminal_card(data):
-                continue
-
-            age_h = _card_age_hours(data, p, now_ts)
-            if max_age_hours > 0 and (age_h is None or age_h < max_age_hours):
-                continue
-
-            dest = d / archive_subdir / p.name
-            record = {
-                "file": str(p),
-                "destination": str(dest),
-                "conversation_id": cached.cid,
-                "level": _card_level(data),
-                "status": str(data.get("status") or ""),
-                "age_hours": round(age_h, 2) if age_h is not None else 0.0,
-            }
-            if dry_run:
-                would_prune_cards.append(record)
-                continue
-
-            if dest.exists():
-                errors.append({"file": str(p), "error": f"destination already exists: {dest}"})
-                continue
+        for p in pcp_paths:
             try:
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(p), str(dest))
-                _evict_shift_card_cache(p)
-                pruned_cards.append(record)
-            except Exception as exc:
-                errors.append({"file": str(p), "error": str(exc)})
-
-    return {
-        "skipped_manifests": skipped_manifests,
-        "would_prune_cards": would_prune_cards,
-        "pruned_cards": pruned_cards,
-        "errors": errors,
-    }
+                st = os.stat(p, follow_symlinks=False)
+                if stat.S_ISREG(st.st_mode) and (key := _cache_key(p)) not in seen:
+                    seen.add(key)
+                    if c := _read_cached_card(p, st.st_mtime_ns, st.st_size):
+                        cards.append(c)
+            except OSError:
+                continue
+    return cards
 
 
-def _card_effective_ts(card: dict[str, Any], path: pathlib.Path | None) -> float | None:
-    ts = _parse_card_timestamp(card)
-    if ts is not None:
-        return ts
-    if path is not None:
-        try:
-            return path.stat().st_mtime
-        except OSError:
-            return None
-    return None
+def _scan_shift_cards(dirs: list[pathlib.Path], *, conflicts: set[str] | None = None) -> tuple[list[dict[str, Any]], dict[str, pathlib.Path], dict[str, int | None]]:
+    cards, mapping, mtimes, by_cid = [], {}, {}, {}
+    for e in _iter_scandir_cards(dirs, include_pcp_subdirs=True):
+        cards.append(e.data)
+        if not e.cid:
+            continue
+        if e.cid in mapping:
+            if conflicts is not None and mapping[e.cid] != e.path and e.data != by_cid.get(e.cid):
+                conflicts.add(e.cid)
+        else:
+            mapping[e.cid], mtimes[e.cid], by_cid[e.cid] = e.path, e.mtime_ns, e.data
+    return cards, mapping, mtimes
 
 
-def _mtime_ns(path: pathlib.Path) -> int | None:
+def _emit_bus_decision_effect(
+    *, action: str, consumer_id: str, activation_mechanism: str, before: Any, after: Any,
+    receipt_id: str, effective: bool = True, ops_dir: pathlib.Path | str | None = None, detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     try:
-        return path.stat().st_mtime_ns
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+        organ_id = "fractalpus.bus.reap_orphans"
+        return record_organ_activation(
+            organ_id, phase=f"bus:{action}", invoked=True, effective=bool(effective), provenance="live_execution",
+            decision_contract={"schema_version": "DecisionContractV1", "producer_id": organ_id, "identified_consumer": consumer_id, "activation_mechanism": activation_mechanism, "default_on": True},
+            decision_effect={"schema_version": "DecisionEffectV1", "producer_id": organ_id, "claimed_state": "EFFECTIVE" if effective else "INVOKED", "provenance": "live_execution", "crash_count": 0 if effective else 1, "behavioral_delta": {"changed": bool(effective), "before": str(before), "after": str(after), "receipt_id": str(receipt_id)}},
+            detail={"action": action, **(detail or {})}, ops_dir=None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir,
+        )
+    except Exception:
+        return None
+
+
+def _done_sentinel_exists(card: dict[str, Any]) -> bool:
+    """Reject incomplete writes and receipts for a previous occupant of the slot."""
+    if not (raw := str(card.get("done_sentinel") or "").strip()):
+        return False
+    p = pathlib.Path(raw)
+    if _is_symlink_or_reparse(p) or not p.is_file() or not (done := _read_json(p)):
+        return False
+    return str(done.get("status") or "").strip().lower() in _DONE_STATUSES and _card_cid(done) == _card_cid(card) and (done.get("slot") or "") == (card.get("slot") or "")
+
+
+def _normalize_ws_path(raw: str) -> str:
+    if not (text := str(raw or "").strip()):
+        return ""
+    if text.lower().startswith("file://"):
+        text = unquote(urlparse(text).path or "")
+        text = text[1:] if len(text) >= 3 and text[0] == "/" and text[2] == ":" else text
+    try:
+        norm = str(pathlib.Path(text).resolve())
+    except Exception:
+        norm = text
+    norm = norm.replace("\\", "/").rstrip("/")
+    return norm.lower() if os.name == "nt" else norm
+
+
+def _conv_matches_workspace(conv: dict[str, Any], target_ws_norm: str, target_project_name: str) -> bool:
+    if not target_ws_norm:
+        return False
+    containers = [c for c in (conv, conv.get("metadata"), conv.get("annotations"), conv.get("state")) if isinstance(c, dict)]
+    cands = [v for c in containers for k in ("workspaceRoot", "workspace_root", "workspace", "workspaceUri", "workspace_uri", "cwd", "repoRoot", "repo_root") if isinstance(v := c.get(k), str) and v.strip()]
+    for c in containers:
+        for lk in ("workspaces", "workspaceUris", "workspace_uris", "workspaceRoots"):
+            for item in (c.get(lk) if isinstance(c.get(lk), list) else ()):
+                if isinstance(item, str) and item.strip():
+                    cands.append(item)
+                elif isinstance(item, dict):
+                    cands.extend(v for sk in ("uri", "path", "root", "workspaceRoot", "workspaceUri") if isinstance(v := item.get(sk), str) and v.strip())
+    if cands:
+        return any(_normalize_ws_path(c) == target_ws_norm for c in cands)
+    return bool(target_project_name and any(str(c.get("projectId") or c.get("project_id") or "").strip().lower() == target_project_name.lower() for c in containers[:3]))
+
+
+def _parse_epoch_value(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        try:
+            v = float(raw)
+            return v if math.isfinite(v) and v > 0.0 else None
+        except OverflowError:
+            return None
+    if not isinstance(raw, str) or not (text := raw.strip()):
+        return None
+    try:
+        num = float(text)
+        return num if math.isfinite(num) and num > 0.0 else None
+    except ValueError:
+        pass
+    try:
+        dt = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text)
+        ts = (dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)).timestamp()
+        return ts if math.isfinite(ts) and ts > 0.0 else None
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def _card_ts(card: dict[str, Any], path: pathlib.Path | None) -> float | None:
+    for f in _TIMESTAMP_FIELDS:
+        if isinstance(card.get(f), str) and (ts := _parse_epoch_value(card[f])) is not None:
+            return ts
+    try:
+        return path.stat().st_mtime if path is not None else None
     except OSError:
         return None
 
 
-def _index_card_paths(
-    dirs: list[pathlib.Path], *, conflicts: set[str] | None = None,
-) -> dict[str, pathlib.Path]:
-    _, mapping, _ = _scan_shift_cards(dirs, conflicts=conflicts)
-    return mapping
+def _load_bus_directory_rebound_epochs(dirs: list[pathlib.Path], *, repo_root: str = "", strict: bool = False) -> dict[str, float]:
+    """Load authoritative rebound_at_utc epochs from non-symlinked bus_directory.json files."""
+    seen, cands, epochs = set(), [], {}
+    for p in [*(d.parent / "bus_directory.json" if d.name == "shifts" else d.parent / ".ops" / "bus_directory.json" for d in dirs), *([pathlib.Path(repo_root) / ".ops" / "bus_directory.json"] if repo_root else [])]:
+        if (k := _cache_key(p)) not in seen:
+            seen.add(k)
+            cands.append(p)
+    for cand in cands:
+        try:
+            try:
+                cand.lstat()
+            except FileNotFoundError:
+                continue
+            if _is_symlink_or_reparse(cand.parent) or _is_symlink_or_reparse(cand) or not cand.is_file():
+                raise ValueError(f"unsafe bus directory: {cand}")
+            data = json.loads(cand.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict) or any(k in data and not isinstance(data[k], dict) for k in ("entries", "roles")):
+                raise ValueError(f"invalid bus directory: {cand}")
+        except (OSError, ValueError, RecursionError):
+            if strict:
+                raise
+            continue
+        pairs = [(str(ek), ev) for ck in ("entries", "roles") if isinstance(data.get(ck), dict) for ek, ev in data[ck].items() if isinstance(ev, dict)]
+        pairs.extend((str(ek), ev) for ek, ev in data.items() if ek not in {"entries", "roles", "topics"} and isinstance(ev, dict) and any(k in ev for k in ("rebound_at_utc", "conversation_id", "cid")))
+        for ek, entry in pairs:
+            if (ts := _parse_epoch_value(entry.get("rebound_at_utc"))) is None:
+                continue
+            for raw_k in (ek, entry.get("role_key"), entry.get("conversation_id") or entry.get("cid"), *(entry.get("previous_cids") if isinstance(entry.get("previous_cids"), list) else ())):
+                if (ck := str(raw_k or "").strip()) and (ck not in epochs or ts > epochs[ck]):
+                    epochs[ck] = ts
+    return epochs
 
 
-def _list_conversations(org_bus: Any) -> dict[str, dict[str, Any]]:
-    """Reuse list annotations for card protection and workspace discovery."""
-    call_cs = getattr(org_bus, "call_cs", None)
-    if not callable(call_cs):
-        return {}
+def _card_silence_age_sec(card: dict[str, Any], card_path: pathlib.Path | None, now_ts: float, *, dirs: list[pathlib.Path] | None = None) -> float | None:
+    vals = [ts for f in _ACTIVITY_TS_FIELDS if (ts := _parse_epoch_value(card.get(f))) is not None]
+    paths = [pathlib.Path(str(card[k]).strip()) for k in ("transcript_path", "transcript", "wal_path", "state_path") if str(card.get(k) or "").strip()]
+    if cid := _card_cid(card):
+        for d in dirs or ():
+            paths.extend((d / cid / "transcript.jsonl", d / cid / "wal.jsonl", d / cid / "state.json"))
+        bdir_raw = str(card.get("brain_dir") or os.environ.get("FRACTALPUS_BRAIN_DIR") or os.environ.get("ANTIGRAVITY_BRAIN_DIR") or "").strip()
+        bdir = pathlib.Path(bdir_raw) if bdir_raw else (pathlib.Path.home() / ".gemini" / "antigravity" / "brain")
+        paths.extend((bdir / cid / ".system_generated" / "logs" / "transcript.jsonl", bdir / cid / "transcript.jsonl", bdir / cid / "scratch" / ".fractalpus_shift_state.json"))
+    for p in paths:
+        try:
+            if not _is_symlink_or_reparse(p) and p.is_file() and math.isfinite(mt := p.stat().st_mtime) and mt > 0.0:
+                vals.append(mt)
+        except OSError:
+            continue
+    explicit: float | None = None
+    if (raw_s := card.get("silence_age_sec")) is not None and not isinstance(raw_s, bool):
+        try:
+            explicit = v if math.isfinite(v := float(raw_s)) else None
+        except (TypeError, ValueError, OverflowError):
+            pass
+    if vals:
+        act_s = max(0.0, now_ts - max(vals))
+        return min(explicit, act_s) if explicit is not None else act_s
+    return explicit if explicit is not None else (max(0.0, now_ts - cts) if (cts := _card_ts(card, card_path)) is not None else None)
+
+
+def _evaluate_antireap(
+    card: dict[str, Any], *, live_state: str, has_done: bool, card_path: pathlib.Path | None,
+    rebound_epochs: dict[str, float], now_ts: float, parent_card: dict[str, Any] | None = None,
+    dirs: list[pathlib.Path] | None = None, extra_activity_ts: float = 0.0,
+) -> str | None:
+    ns = str(live_state or "").strip().upper().removeprefix("RUN_STATE_").strip()
+    if ns == "RUNNING":
+        return "running"
+    if ns not in _NON_RUNNING_CONFIRMED_STATES:
+        return "unknown"
+    for src in (card, parent_card):
+        if not src:
+            continue
+        keys = [_card_cid(src), str(src.get("parent_conversation_id") or src.get("parent_cid") or "").strip(), str(src.get("role_key") or "").strip(), str(src.get("role") or "").strip(), *(str(p or "").strip() for p in (src.get("previous_cids") if isinstance(src.get("previous_cids"), list) else ()))]
+        rot_ts = max((*(ts for f in _ROTATION_TS_FIELDS if (ts := _parse_epoch_value(src.get(f))) is not None), *(rebound_epochs[k] for k in keys if k and k in rebound_epochs)), default=None)
+        if rot_ts is not None and now_ts - rot_ts < _ROTATION_GRACE_SECONDS:
+            return "rotation_grace"
+    is_coord_sniper = _card_level(card) in _COORD_SNIPER_LEVELS or card.get("category") == "workspace_orphan" or card.get("sniper") is True or card.get("is_sniper") is True or str(card.get("delegation_mode") or "").strip().lower() == "direct_sniper" or "[sniper]" in _card_title(card).lower() or any(m in str(card.get("role") or "").strip().lower() for m in _COORD_SNIPER_ROLE_MARKERS)
+    if ns == "IDLE" and is_coord_sniper and not has_done and card.get("retired") is not True and not _card_title(card).startswith("[SHIFT-ENDED]"):
+        sil = _card_silence_age_sec(card, card_path, now_ts, dirs=dirs)
+        if extra_activity_ts > 0.0:
+            es = max(0.0, now_ts - extra_activity_ts)
+            sil = es if sil is None else min(sil, es)
+        if sil is None or sil < _IDLE_COORD_SNIPER_GRACE_SECONDS:
+            return "idle_grace"
+    return None
+
+
+def _conv_state(conv: dict[str, Any]) -> _LiveState:
+    ann, st = conv.get("annotations") or {}, conv.get("state") or {}
+    if not isinstance(ann, dict) or not isinstance(st, dict):
+        return _LiveState()
+    sources = [s for s in (st, conv, conv.get("metadata") or {}) if isinstance(s, dict)]
+    states = [ns for s in sources for k in ("runState", "run_state") if (ns := str(s.get(k) or "").strip().upper().removeprefix("RUN_STATE_").strip())]
+    rs = "RUNNING" if "RUNNING" in states else (states[0] if states else "UNKNOWN")
+    rs = "ARCHIVED" if rs != "RUNNING" and (ann.get("archived") or conv.get("archived")) else rs
+    act = max((_parse_epoch_value(s.get(f)) or 0.0 for s in sources for f in ("lastActivityTime", "lastModifiedTime", "updateTime", "updatedAt", "updated_utc", "last_activity_epoch")), default=0.0)
+    return _LiveState(rs, bool(ann.get("pinned") or conv.get("pinned")), act)
+
+
+def _query_live_snap(org_bus: Any, cid: str) -> _LiveState:
+    get_state, call_cs = getattr(org_bus, "get_conv_state", None), getattr(org_bus, "call_cs", None)
+    if not callable(get_state) and not callable(call_cs):
+        return _LiveState("")
     try:
-        resp = call_cs("ListConversations", {})
-    except Exception:
+        if callable(call_cs):
+            timeout = getattr(org_bus, "_status_cs_timeout_s", None)
+            d = call_cs("GetConversation", {"conversationId": cid}, **({"timeout": timeout()} if callable(timeout) else {}))
+            c = d.get("conversation", d) if isinstance(d, dict) else {}
+            return _conv_state(c) if isinstance(c, dict) else _LiveState("UNKNOWN")
+        return _conv_state({"runState": get_state(cid)})
+    except Exception as exc:
+        return _LiveState(f"ERR({type(exc).__name__})")
+
+
+def _fetch_live_states(org_bus: Any, cids: list[str]) -> dict[str, _LiveState]:
+    unique = list(dict.fromkeys(c for c in cids if c))
+    if not unique or (not callable(getattr(org_bus, "get_conv_state", None)) and not callable(getattr(org_bus, "call_cs", None))):
         return {}
-    if not isinstance(resp, dict):
-        return {}
-    raw_convs = resp.get("conversations") or resp.get("items") or []
-    if not isinstance(raw_convs, list):
-        return {}
-    by_cid = {}
-    for conv in raw_convs:
-        if not isinstance(conv, dict):
-            continue
-        cid = str(conv.get("conversationId") or conv.get("conversation_id") or conv.get("id") or "").strip()
-        if cid:
-            by_cid[cid] = conv
-    return by_cid
+    if callable(pf := getattr(org_bus, "parallel_fetch_status", None)) and len(unique) > 1:
+        try:
+            if out := {str(r.item): (r.value if getattr(r, "ok", False) and isinstance(getattr(r, "value", None), _LiveState) else _LiveState()) for r in pf(unique, lambda c: _query_live_snap(org_bus, c)) if getattr(r, "item", None)}:
+                return out
+        except Exception:
+            pass
+    return {cid: _query_live_snap(org_bus, cid) for cid in unique}
 
 
-def _discover_workspace_orphans(
-    conversations: dict[str, dict[str, Any]],
-    *,
-    repo_root: str,
-    known_cids: set[str],
-    skipped_running: list[str],
-    skipped_unknown: list[str] | None = None,
-) -> list[dict[str, Any]]:
-    """Workspace-scoped sweep for unarchived, unpinned orphans missing shift cards."""
-    target_ws_norm = _normalize_ws_path(repo_root)
-    if not target_ws_norm:
-        return []
-    target_project_name = pathlib.Path(repo_root).name
-    orphans: list[dict[str, Any]] = []
-    for cid, conv in conversations.items():
-        if cid in known_cids:
+def _stamp_card_archived_on_disk(cid: str, *, dirs: list[pathlib.Path], org_bus: Any, shifts_dir: str = "", repo_root: str = "", now_iso: str = "") -> list[str]:
+    ts, stamped, seen = now_iso or _utc_now_iso(), [], set()
+    if callable(stamper := getattr(org_bus, "_stamp_retired_shift_cards", None)):
+        try:
+            for p_str in stamper(cid, archived=True, shifts_dir=shifts_dir, repo_root=repo_root, now_utc=ts) or ():
+                if (k := _cache_key(p_str)) not in seen:
+                    seen.add(k)
+                    stamped.append(str(p_str))
+        except Exception:
+            pass
+    for e in _iter_scandir_cards(dirs, include_pcp_subdirs=True):
+        if e.cid != cid:
             continue
-        annotations = conv.get("annotations") if isinstance(conv.get("annotations"), dict) else {}
-        live = _conversation_state(conv)
-        if live.pinned:
-            continue
-        if not _conv_matches_workspace(conv, target_ws_norm, target_project_name):
-            continue
+        d = e.data
+        if not (bool(d.get("retired")) and bool(d.get("archived")) and d.get("active") is False and str(d.get("status") or "").strip().lower() == "retired" and str(d.get("archived_utc") or "").strip()):
+            try:
+                _scl_atomic_write_json(e.path, {**d, "retired": True, "archived": True, "active": False, "status": "retired", "retired_utc": d.get("retired_utc") or ts, "archived_utc": ts, "updated_utc": ts})
+                with _SHIFT_CARD_CACHE_LOCK:
+                    _SHIFT_CARD_CACHE.pop(_cache_key(e.path), None)
+            except Exception:
+                continue
+        if (k := _cache_key(e.path)) not in seen:
+            seen.add(k)
+            stamped.append(str(e.path))
+    return stamped
 
-        state_obj = conv.get("state") if isinstance(conv.get("state"), dict) else {}
-        title = str(
-            annotations.get("title")
-            or state_obj.get("summary")
-            or conv.get("title")
-            or conv.get("summary")
-            or ""
-        ).strip()
-        if not any(marker in title for marker in _WORKSPACE_ORPHAN_TITLE_MARKERS):
-            continue
 
-        run_state = live.run_state
-        if run_state == "RUNNING":
-            if cid not in skipped_running:
-                skipped_running.append(cid)
-            continue
-        if run_state == "UNKNOWN":
-            if skipped_unknown is not None and cid not in skipped_unknown:
-                skipped_unknown.append(cid)
-            continue
-        if run_state not in {"IDLE", "ERROR"}:
-            continue
+def _resolve_shifts_dirs_list(org_bus: Any, *, shifts_dir: str = "", repo_root: str = "") -> list[pathlib.Path]:
+    if callable(resolver := getattr(org_bus, "_resolve_shifts_dirs", None)):
+        try:
+            return [pathlib.Path(d) for d in (resolver(shifts_dir=shifts_dir, repo_root=repo_root) or [])]
+        except Exception:
+            return []
+    return [pathlib.Path(shifts_dir)] if shifts_dir else ([pathlib.Path(repo_root) / ".ops" / "shifts"] if repo_root else [])
 
-        # A missing shift card supplies no evidence of age. An active workspace
-        # conversation needs positive evidence of two hours of silence too.
-        last_activity = live.activity
-        orphans.append(
-            {
-                "conversation_id": cid,
-                "slot": "",
-                "level": "",
-                "parent_conversation_id": "",
-                "title": title[:120],
-                "run_state": run_state,
-                "category": "workspace_orphan",
-                "last_activity_epoch": last_activity,
-                "reason": "workspace_orphan_no_card",
-            }
-        )
-    return orphans
+
+def _load_cards(org_bus: Any, *, shifts_dir: str = "", repo_root: str = "") -> list[dict[str, Any]]:
+    if callable(loader := getattr(org_bus, "_load_shift_cards", None)):
+        for kw in ({"shifts_dir": shifts_dir, "repo_root": repo_root}, {"repo_root": repo_root}):
+            try:
+                if isinstance(cards := loader(**kw), list):
+                    return [c for c in cards if isinstance(c, dict)]
+            except TypeError:
+                continue
+            except Exception:
+                break
+    dirs = [d / "active" if (d / "active").is_dir() and not _is_symlink_or_reparse(d / "active") else d for d in _resolve_shifts_dirs_list(org_bus, shifts_dir=shifts_dir, repo_root=repo_root)]
+    return [e.data for e in _iter_scandir_cards(dirs, include_pcp_subdirs=False)]
+
+
+def _is_terminal(card: dict[str, Any]) -> bool:
+    return bool(card.get("retired") or card.get("archived") or card.get("active") is False or str(card.get("status") or "").strip().lower() in _TERMINAL_STATUSES or _card_title(card).startswith("[SHIFT-ENDED]"))
+
+
+def _is_protected_cos(card: dict[str, Any]) -> bool:
+    if str(card.get("role") or "").strip().lower() in _PROTECTED_COS_ROLES or any((v := str(card.get(f) or "").strip().lower()) and (v.startswith(("@cos", "cos-")) or "@cos-" in v or "chief_of_staff" in v) for f in ("slot", "handle", "name", "title")):
+        return True
+    return _card_level(card) in _PROTECTED_LEVELS and (card.get("pinned") is True or card.get("protected") is True)
+
+
+def _parent_in_rot_grace(pcard: dict[str, Any] | None, *, now_ts: float, grace_seconds: float) -> bool:
+    if not isinstance(pcard, dict):
+        return False
+    if str(pcard.get("successor_cid") or pcard.get("successor_conversation_id") or "").strip():
+        return True
+    return any((now_ts - ts) < max(0.0, float(grace_seconds)) for f in ("retired_utc", "retired_at", "archived_utc") if (ts := _parse_epoch_value(pcard.get(f))) is not None)
+
+
+def _worktree_has_recent_unpushed_work(card: Mapping[str, Any], *, now_ts: float, recent_minutes: float = _DEFAULT_DIRTY_WORKTREE_GRACE_MINUTES) -> bool:
+    """Protect recent work and any bound checkout that cannot be inspected."""
+    if not (raw_wt := card_worktree(card)):
+        return False
+    wt_path, cutoff = pathlib.Path(raw_wt), max(0.0, float(recent_minutes)) * 60.0
+    try:
+        if not wt_path.is_dir() or not (wt_path / ".git").exists():
+            return True
+        st_p = subprocess.run(["git", "-C", str(wt_path), "--no-optional-locks", "status", "--porcelain"], **windows_silent_subprocess_kwargs(), capture_output=True, text=True, timeout=15, check=False)
+        if st_p.returncode != 0:
+            return True
+        if st_p.stdout.strip():
+            mtimes = [(wt_path / line[3:].strip().split(" -> ", 1)[-1].strip().strip('"')).stat().st_mtime for line in st_p.stdout.splitlines() if len(line) >= 4]
+            if not mtimes or (now_ts - max(mtimes)) < cutoff:
+                return True
+        log_p = subprocess.run(["git", "-C", str(wt_path), "log", "HEAD", "--not", "--remotes", "--format=%ct", "-n", "1"], **windows_silent_subprocess_kwargs(), capture_output=True, text=True, timeout=15, check=False)
+        return log_p.returncode != 0 or (bool(log_p.stdout.strip()) and (now_ts - int(log_p.stdout.strip())) < cutoff)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return True
+
+
+def _prune_retired_shift_cards(dirs: list[pathlib.Path], *, max_age_hours: float, dry_run: bool, archive_subdir: str = "archive") -> dict[str, Any]:
+    now_ts, seen, skipped_manifests, would_prune, pruned, errors = time.time(), set(), [], [], [], []
+    for d in dirs:
+        try:
+            with os.scandir(d) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                if not e.is_file(follow_symlinks=False) or not e.name.endswith(".json") or (key := _cache_key(e.path)) in seen:
+                    continue
+                seen.add(key)
+                low = e.name.lower()
+                if low == "manifest.json" or low.endswith("_manifest.json"):
+                    skipped_manifests.append(e.path)
+                    continue
+                if low in {"done.json", "deliverable.md"} or (cached := _read_cached_card(e.path, (st := e.stat(follow_symlinks=False)).st_mtime_ns, st.st_size)) is None:
+                    continue
+            except OSError:
+                continue
+            p, data = cached.path, cached.data
+            if isinstance(data.get("conversations"), list) and not data.get("conversation_id"):
+                skipped_manifests.append(str(p))
+                continue
+            if data.get("protected") is True or not _is_terminal(data):
+                continue
+            age_h = (now_ts - ts) / 3600.0 if (ts := _card_ts(data, p)) is not None else None
+            if max_age_hours > 0 and (age_h is None or age_h < max_age_hours):
+                continue
+            dest = d / archive_subdir / p.name
+            rec = {"file": str(p), "destination": str(dest), "conversation_id": cached.cid, "level": _card_level(data), "status": str(data.get("status") or ""), "age_hours": round(age_h, 2) if age_h is not None else 0.0}
+            if dry_run:
+                would_prune.append(rec)
+            elif dest.exists():
+                errors.append({"file": str(p), "error": f"destination already exists: {dest}"})
+            else:
+                try:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(p), str(dest))
+                    with _SHIFT_CARD_CACHE_LOCK:
+                        _SHIFT_CARD_CACHE.pop(key, None)
+                    pruned.append(rec)
+                except Exception as exc:
+                    errors.append({"file": str(p), "error": str(exc)})
+    return {"skipped_manifests": skipped_manifests, "would_prune_cards": would_prune, "pruned_cards": pruned, "errors": errors}
+
+
+def _revalidate_superseded(cand: dict[str, Any], fresh_card: dict[str, Any], cpath: pathlib.Path | None, fresh_parent: dict[str, Any] | None, ppath: pathlib.Path | None, *, fresh_paths: dict[str, pathlib.Path], org_bus: Any) -> bool:
+    def _l0_sup(target_cid: str, target_ts: float, exclude: str = "") -> bool:
+        if _query_live_snap(org_bus, target_cid).run_state not in _NON_RUNNING_CONFIRMED_STATES:
+            return False
+        return any(ocid and ocid not in (target_cid, exclude) and (o := _read_json(opath)) and not o.get("archived") and _card_level(o) == "L0" and (_query_live_snap(org_bus, ocid).run_state == "RUNNING" or (not _is_terminal(o) and (_card_ts(o, opath) or 0.0) > target_ts)) for ocid, opath in fresh_paths.items())
+
+    reason, cid = str(cand.get("reason") or ""), _card_cid(fresh_card)
+    if reason == "superseded_l0_shift":
+        return _l0_sup(cid, _card_ts(fresh_card, cpath) or 0.0)
+    if reason == "superseded_l1_shift":
+        pcid = str(fresh_card.get("parent_conversation_id") or fresh_card.get("parent_cid") or "").strip()
+        if not pcid or fresh_parent is None:
+            return False
+        if _is_terminal(fresh_parent):
+            return True
+        if _query_live_snap(org_bus, pcid).run_state not in _NON_RUNNING_CONFIRMED_STATES:
+            return False
+        if _card_level(fresh_parent) == "L0":
+            return _l0_sup(pcid, _card_ts(fresh_parent, ppath) or 0.0, exclude=cid)
+        my_ts = _card_ts(fresh_card, cpath) or 0.0
+        return any(ocid and ocid not in (cid, pcid) and (o := _read_json(opath)) and not o.get("archived") and _card_level(o) == "L0" and _query_live_snap(org_bus, ocid).run_state == "RUNNING" and (_card_ts(o, opath) or 0.0) > my_ts for ocid, opath in fresh_paths.items())
+    return True
 
 
 def sweep_orphans(
-    *,
-    shifts_dir: str = "",
-    repo_root: str = "",
-    dry_run: bool = False,
-    max_age_hours: float = 24.0,
+    *, shifts_dir: str = "", repo_root: str = "", dry_run: bool = False, max_age_hours: float = 24.0,
     stale_zombie_minutes: float = _DEFAULT_STALE_ZOMBIE_MINUTES,
     shift_rotation_grace_seconds: float = _DEFAULT_SHIFT_ROTATION_GRACE_SECONDS,
     dirty_worktree_grace_minutes: float = _DEFAULT_DIRTY_WORKTREE_GRACE_MINUTES,
-    prune_retired_cards: bool = False,
-    include_workspace_sweep: bool = True,
-    org_bus_mod: Any = None,
+    prune_retired_cards: bool = False, include_workspace_sweep: bool = True, org_bus_mod: Any = None,
 ) -> dict[str, Any]:
     """Unpin and archive orphaned, superseded, zombie, and workspace-orphan conversations."""
-    t0 = time.perf_counter()
-    org_bus = resolve_org_bus(org_bus_mod)
+    t0, org_bus = time.perf_counter(), resolve_org_bus(org_bus_mod)
     dirs = _resolve_shifts_dirs_list(org_bus, shifts_dir=shifts_dir, repo_root=repo_root)
-    scan_dirs = _effective_scan_dirs(dirs)
+    scan_dirs = [d / "active" if (d / "active").is_dir() and not _is_symlink_or_reparse(d / "active") else d for d in dirs]
     if callable(getattr(org_bus, "_load_shift_cards", None)):
         cards = _load_cards(org_bus, shifts_dir=shifts_dir, repo_root=repo_root)
-        _, card_paths_by_cid, card_mtimes = _scan_shift_cards(scan_dirs)
+        _, card_paths, card_mtimes = _scan_shift_cards(scan_dirs)
     else:
-        cards, card_paths_by_cid, card_mtimes = _scan_shift_cards(scan_dirs)
-    # Workers can finish another turn during Git inspection and already be IDLE
-    # again by the time we query CS. Detect appended or newly created transcripts.
-    transcripts = {
-        _card_cid(card): pathlib.Path(card["transcript_path"])
-        for card in cards if not card.get("archived") and card.get("transcript_path")
-    }
-    transcript_mtimes = {cid: _mtime_ns(path) for cid, path in transcripts.items()}
-    now_ts = time.time()
-    now_iso = _utc_now_iso()
+        cards, card_paths, card_mtimes = _scan_shift_cards(scan_dirs)
 
-    known_cids: set[str] = set()
-    cards_by_cid: dict[str, dict[str, Any]] = {}
-    non_archived_cids: list[str] = []
-    retired_cids: set[str] = set()
-    for card in cards:
-        cid = _card_cid(card)
-        if not cid:
-            continue
-        known_cids.add(cid)
-        cards_by_cid[cid] = card
-        if _is_terminal_card(card):
-            retired_cids.add(cid)
-        if not bool(card.get("archived")):
-            non_archived_cids.append(cid)
+    def _mtime(p: pathlib.Path) -> int | None:
+        try:
+            return p.stat().st_mtime_ns
+        except OSError:
+            return None
 
+    transcripts = {_card_cid(c): pathlib.Path(c["transcript_path"]) for c in cards if not c.get("archived") and c.get("transcript_path")}
+    transcript_mtimes = {cid: _mtime(p) for cid, p in transcripts.items()}
+    now_ts, now_iso = time.time(), _utc_now_iso()
+    cards_by_cid = {cid: c for c in cards if (cid := _card_cid(c))}
+    known_cids, non_archived = set(cards_by_cid), [cid for cid, c in cards_by_cid.items() if not c.get("archived")]
     rebound_epochs = _load_bus_directory_rebound_epochs(dirs, repo_root=repo_root)
-    # List summaries can carry pins even when GetConversation omits annotations.
-    conversations = _list_conversations(org_bus) if non_archived_cids or include_workspace_sweep else {}
-    summaries = {cid: _conversation_state(conv) for cid, conv in conversations.items()}
-    parents = {_card_parent_cid(c) for c in cards if not c.get("archived")}
-    snapshots = _fetch_live_states(org_bus, non_archived_cids + list(parents & known_cids))
-    live_states = {cid: state.run_state for cid, state in snapshots.items()}
-    pinned = {cid for cid, state in summaries.items() if state.pinned}
-    pinned.update(cid for cid, state in snapshots.items() if state.pinned)
-    pinned.update(_card_cid(c) for c in cards if c.get("pinned") or c.get("protected"))
-    for cid, summary in summaries.items():
-        if summary.run_state == "RUNNING":
-            live_states[cid] = "RUNNING"
-    # A stale local retirement record cannot override a protected or resumed parent.
-    retired_cids = {
-        cid for cid in retired_cids
-        if cid not in pinned and live_states.get(cid) in _NON_RUNNING_CONFIRMED_STATES
-    }
-    skipped_dirty_worktree: list[str] = []
 
-    def protect_worktree(card: dict[str, Any]) -> bool:
-        if not _worktree_has_recent_unpushed_work(
-            card, now_ts=now_ts, recent_minutes=dirty_worktree_grace_minutes,
-        ):
-            return False
-        cid = _card_cid(card)
-        if cid not in skipped_dirty_worktree:
-            skipped_dirty_worktree.append(cid)
-        return True
+    conversations: dict[str, dict[str, Any]] = {}
+    if (non_archived or include_workspace_sweep) and callable(call_cs := getattr(org_bus, "call_cs", None)):
+        try:
+            resp = call_cs("ListConversations", {})
+            raw = (resp.get("conversations") or resp.get("items") or []) if isinstance(resp, dict) else []
+            conversations = {cid: c for c in raw if isinstance(c, dict) and (cid := str(c.get("conversationId") or c.get("conversation_id") or c.get("id") or "").strip())} if isinstance(raw, list) else {}
+        except Exception:
+            pass
+    summaries = {cid: _conv_state(conv) for cid, conv in conversations.items()}
+    parents = {str(c.get("parent_conversation_id") or c.get("parent_cid") or "").strip() for c in cards if not c.get("archived")}
+    snapshots = _fetch_live_states(org_bus, non_archived + list(parents & known_cids))
+    live_states = {cid: st.run_state for cid, st in snapshots.items()} | {cid: "RUNNING" for cid, s in summaries.items() if s.run_state == "RUNNING"}
+    pinned = {cid for cid, st in (*summaries.items(), *snapshots.items()) if st.pinned} | {cid for cid, c in cards_by_cid.items() if c.get("pinned") or c.get("protected")}
+    retired_cids = {cid for cid, c in cards_by_cid.items() if _is_terminal(c) and cid not in pinned and live_states.get(cid) in _NON_RUNNING_CONFIRMED_STATES}
+    skips: dict[str, list[str]] = {"running": [], "unknown": [], "rotation_grace": [], "idle_grace": [], "recheck": [], "dirty_wt": []}
 
-    # Determine active/latest L0 shift so dead superseded L0/L1 shifts can be cleaned up.
-    l0_entries: list[tuple[float, str, dict[str, Any]]] = []
-    for card in cards:
-        cid = _card_cid(card)
-        if not cid or bool(card.get("archived")):
-            continue
-        if _card_level(card) == "L0":
-            ts = _card_effective_ts(card, card_paths_by_cid.get(cid)) or 0.0
-            l0_entries.append((ts, cid, card))
-    l0_entries.sort(key=lambda item: item[0], reverse=True)
+    def _skip(k: str, cid: str) -> None:
+        if cid not in skips[k]:
+            skips[k].append(cid)
 
-    running_l0_cids: set[str] = {
-        cid for _, cid, _ in l0_entries if _normalize_run_state(live_states.get(cid, "")) == "RUNNING"
-    }
-    latest_active_l0_cid: str = ""
-    latest_active_l0_ts: float = 0.0
-    if running_l0_cids:
-        for ts, cid, _ in l0_entries:
-            if cid in running_l0_cids:
-                latest_active_l0_cid = cid
-                latest_active_l0_ts = ts
-                break
-    elif l0_entries:
+    def _protect_wt(card: dict[str, Any]) -> bool:
+        if _worktree_has_recent_unpushed_work(card, now_ts=now_ts, recent_minutes=dirty_worktree_grace_minutes):
+            _skip("dirty_wt", _card_cid(card))
+            return True
+        return False
+
+    l0_entries = sorted(((_card_ts(c, card_paths.get(cid)) or 0.0, cid, c) for cid, c in cards_by_cid.items() if not c.get("archived") and _card_level(c) == "L0"), key=lambda x: x[0], reverse=True)
+    running_l0 = {cid for _, cid, _ in l0_entries if str(live_states.get(cid, "")).strip().upper().removeprefix("RUN_STATE_").strip() == "RUNNING"}
+    latest_l0_cid, latest_l0_ts = next(((cid, ts) for ts, cid, c in l0_entries if (cid in running_l0 if running_l0 else not _is_terminal(c))), ("", 0.0))
+    superseded_l0, superseded_l1, newly_superseded, grace_sec = set(), set(), set(), max(0.0, float(shift_rotation_grace_seconds))
+    if latest_l0_cid and len(l0_entries) > 1:
         for ts, cid, card in l0_entries:
-            if not _is_terminal_card(card):
-                latest_active_l0_cid = cid
-                latest_active_l0_ts = ts
-                break
-
-    superseded_l0_cids: set[str] = set()
-    newly_superseded_cids: set[str] = set()
-    if latest_active_l0_cid and len(l0_entries) > 1:
-        for ts, cid, card in l0_entries:
-            if cid == latest_active_l0_cid or cid in running_l0_cids:
-                continue
-            # Apply coordinator protection BEFORE marking superseded or retired.
-            if cid in pinned or _is_protected_coordinator_or_cos(card):
-                continue
-            l_state = _normalize_run_state(live_states.get(cid, ""))
-            if l_state in _NON_RUNNING_CONFIRMED_STATES and (
-                cid not in running_l0_cids and (bool(running_l0_cids) or ts < latest_active_l0_ts)
-            ):
-                if protect_worktree(card):
-                    continue
-                superseded_l0_cids.add(cid)
-                if cid not in retired_cids:
-                    newly_superseded_cids.add(cid)
+            if cid != latest_l0_cid and cid not in running_l0 and cid not in pinned and not _is_protected_cos(card) and live_states.get(cid, "") in _NON_RUNNING_CONFIRMED_STATES and (bool(running_l0) or ts < latest_l0_ts) and not _protect_wt(card):
+                superseded_l0.add(cid)
+                newly_superseded.add(cid) if cid not in retired_cids else None
                 retired_cids.add(cid)
-
-    # Pre-pass: deterministically compute superseded L1 shifts BEFORE evaluating
-    # L2/L3 children so outcomes never depend on card iteration order and newly
-    # superseded parents start their rotation grace at selection time (now_ts).
-    superseded_l1_cids: set[str] = set()
-    grace_sec = max(0.0, float(shift_rotation_grace_seconds))
-    for card in cards:
-        cid = _card_cid(card)
-        if not cid or bool(card.get("archived")):
+    for cid, card in cards_by_cid.items():
+        if card.get("archived") or _card_level(card) != "L1" or live_states.get(cid, "") not in _NON_RUNNING_CONFIRMED_STATES or not latest_l0_cid or cid in pinned or _is_protected_cos(card):
             continue
-        if _card_level(card) != "L1":
-            continue
-        live_state = live_states.get(cid, "")
-        if live_state not in _NON_RUNNING_CONFIRMED_STATES or not latest_active_l0_cid:
-            continue
-        if cid in pinned or _is_protected_coordinator_or_cos(card):
-            continue
-        parent_cid = _card_parent_cid(card)
-        parent_card = cards_by_cid.get(parent_cid) if parent_cid else None
-        parent_newly_superseded = bool(parent_cid and parent_cid in newly_superseded_cids)
-        parent_in_grace = (
-            (parent_newly_superseded and grace_sec > 0.0)
-            or _is_parent_in_rotation_grace(
-                parent_card,
-                now_ts=now_ts,
-                grace_seconds=shift_rotation_grace_seconds,
-            )
-        )
-        if parent_in_grace:
-            continue
-        # A newer sibling shift says nothing about this child's own parent.
-        if parent_cid in retired_cids and not protect_worktree(card):
-            superseded_l1_cids.add(cid)
-            if cid not in retired_cids:
-                newly_superseded_cids.add(cid)
+        pcid = str(card.get("parent_conversation_id") or card.get("parent_cid") or "").strip()
+        if pcid in retired_cids and not ((pcid in newly_superseded and grace_sec > 0.0) or _parent_in_rot_grace(cards_by_cid.get(pcid), now_ts=now_ts, grace_seconds=grace_sec)) and not _protect_wt(card):
+            superseded_l1.add(cid)
+            newly_superseded.add(cid) if cid not in retired_cids else None
             retired_cids.add(cid)
 
-    candidates: list[dict[str, Any]] = []
-    seen_candidates: set[str] = set()
-    skipped_protected = 0
-    skipped_running: list[str] = []
-    skipped_unknown: list[str] = []
-    skipped_rotation_grace: list[str] = []
-    skipped_idle_grace: list[str] = []
-    skipped_recheck: list[str] = []
+    candidates, seen_cands, skipped_protected = [], set(), 0
 
-    def _record_guard_skip(guard: str, target_cid: str) -> None:
-        if guard == "running":
-            if target_cid not in skipped_running:
-                skipped_running.append(target_cid)
-        elif guard == "unknown":
-            if target_cid not in skipped_unknown:
-                skipped_unknown.append(target_cid)
-        elif guard == "rotation_grace":
-            if target_cid not in skipped_rotation_grace:
-                skipped_rotation_grace.append(target_cid)
-        elif guard == "idle_grace":
-            if target_cid not in skipped_idle_grace:
-                skipped_idle_grace.append(target_cid)
+    def _add_cand(card: dict[str, Any], cat: str, reason: str, **extra: Any) -> None:
+        seen_cands.add(cid := _card_cid(card))
+        candidates.append({"conversation_id": cid, "slot": str(card.get("slot") or ""), "level": _card_level(card), "parent_conversation_id": str(card.get("parent_conversation_id") or card.get("parent_cid") or "").strip(), "category": cat, "reason": reason, **extra})
 
     for card in cards:
         cid = _card_cid(card)
-        if not cid or cid in seen_candidates:
+        if not cid or cid in seen_cands or bool(card.get("archived")):
             continue
-        if bool(card.get("archived")):
+        level, pcid = _card_level(card), str(card.get("parent_conversation_id") or card.get("parent_cid") or "").strip()
+        pcard = cards_by_cid.get(pcid) if pcid else None
+        p_grace = (bool(pcid and pcid in newly_superseded) and grace_sec > 0.0) or _parent_in_rot_grace(pcard, now_ts=now_ts, grace_seconds=grace_sec)
+        ls, has_done = str(live_states.get(cid, "")).strip().upper().removeprefix("RUN_STATE_").strip(), _done_sentinel_exists(card)
+        if (g := None if (dry_run and not ls) else _evaluate_antireap(card, live_state=ls, has_done=has_done, card_path=card_paths.get(cid), rebound_epochs=rebound_epochs, now_ts=now_ts, parent_card=pcard, dirs=dirs)) is not None:
+            _skip("rotation_grace" if (g == "idle_grace" and p_grace and pcid in retired_cids and not _is_protected_cos(card)) else g, cid)
             continue
-
-        level = _card_level(card)
-        parent_cid = _card_parent_cid(card)
-        parent_card = cards_by_cid.get(parent_cid) if parent_cid else None
-        parent_newly_superseded = bool(parent_cid and parent_cid in newly_superseded_cids)
-        parent_in_rotation_grace = (
-            (parent_newly_superseded and grace_sec > 0.0)
-            or _is_parent_in_rotation_grace(
-                parent_card,
-                now_ts=now_ts,
-                grace_seconds=shift_rotation_grace_seconds,
-            )
-        )
-        live_state = _normalize_run_state(live_states.get(cid, ""))
-        has_done = _done_sentinel_exists(card)
-        # Offline dry runs can preview structural orphans. Applying always needs a live verdict.
-        guard = None if dry_run and not live_state else _evaluate_antireap_protection(
-            card,
-            live_state=live_state,
-            has_done=has_done,
-            card_path=card_paths_by_cid.get(cid),
-            rebound_epochs=rebound_epochs,
-            now_ts=now_ts,
-            parent_card=parent_card,
-            dirs=dirs,
-        )
-        # HARD INVARIANTS (P1 #19 + P2 #1): never reap RUNNING, UNKNOWN, recent rotation grace,
-        # or active IDLE coordinator/sniper without DONE.json and silence < 7200s.
-        if guard is not None:
-            if (
-                guard == "idle_grace"
-                and parent_in_rotation_grace
-                and parent_cid
-                and parent_cid in retired_cids
-                and not _is_protected_coordinator_or_cos(card)
-            ):
-                guard = "rotation_grace"
-            _record_guard_skip(guard, cid)
-            continue
-
-        # HARD INVARIANT: Require positively confirmed non-running live run_state
-        # before any candidate selection (blocks missing state, UNKNOWN, and ERR).
-        if live_state not in _NON_RUNNING_CONFIRMED_STATES:
-            if cid not in skipped_unknown:
-                skipped_unknown.append(cid)
+        if ls not in _NON_RUNNING_CONFIRMED_STATES:
+            _skip("unknown", cid)
             continue
         if cid in pinned:
             skipped_protected += 1
             continue
-
         if level in _PROTECTED_LEVELS:
-            if level == "L0":
-                if cid in superseded_l0_cids and not _is_protected_coordinator_or_cos(card):
-                    seen_candidates.add(cid)
-                    candidates.append(
-                        {
-                            "conversation_id": cid,
-                            "slot": str(card.get("slot") or ""),
-                            "level": level,
-                            "parent_conversation_id": parent_cid,
-                            "run_state": live_state,
-                            "category": "superseded_shift",
-                            "reason": "superseded_l0_shift",
-                        }
-                    )
-                    continue
+            if level == "L0" and cid in superseded_l0 and not _is_protected_cos(card):
+                _add_cand(card, "superseded_shift", "superseded_l0_shift", run_state=ls)
+            elif level == "L1" and cid in superseded_l1 and not _is_protected_cos(card):
+                _add_cand(card, "superseded_shift", "superseded_l1_shift", run_state=ls)
+            else:
+                if level == "L1" and p_grace and pcid in retired_cids and not _is_protected_cos(card):
+                    _skip("rotation_grace", cid)
                 skipped_protected += 1
-                continue
-            if level == "L1":
-                if _is_protected_coordinator_or_cos(card):
-                    skipped_protected += 1
-                    continue
-                if cid in superseded_l1_cids:
-                    seen_candidates.add(cid)
-                    candidates.append(
-                        {
-                            "conversation_id": cid,
-                            "slot": str(card.get("slot") or ""),
-                            "level": level,
-                            "parent_conversation_id": parent_cid,
-                            "run_state": live_state,
-                            "category": "superseded_shift",
-                            "reason": "superseded_l1_shift",
-                        }
-                    )
-                    continue
-                if parent_in_rotation_grace and parent_cid and parent_cid in retired_cids:
-                    if cid not in skipped_rotation_grace:
-                        skipped_rotation_grace.append(cid)
-                skipped_protected += 1
-                continue
-            skipped_protected += 1
             continue
-
-        self_terminal = (
-            bool(card.get("retired"))
-            or has_done
-            or _card_title(card).startswith("[SHIFT-ENDED]")
-        )
-        parent_retired = bool(parent_cid and parent_cid in retired_cids)
-        if parent_retired and not self_terminal:
-            if _is_protected_coordinator_or_cos(card):
+        self_term, parent_ret = bool(card.get("retired")) or has_done or _card_title(card).startswith("[SHIFT-ENDED]"), bool(pcid and pcid in retired_cids)
+        if parent_ret and not self_term:
+            if _is_protected_cos(card):
                 skipped_protected += 1
                 continue
-            if parent_in_rotation_grace:
-                if cid not in skipped_rotation_grace:
-                    skipped_rotation_grace.append(cid)
+            if p_grace:
+                _skip("rotation_grace", cid)
                 continue
-
-        if parent_retired or self_terminal:
-            if protect_worktree(card):
-                continue
-            seen_candidates.add(cid)
-            candidates.append(
-                {
-                    "conversation_id": cid,
-                    "slot": str(card.get("slot") or ""),
-                    "level": level,
-                    "parent_conversation_id": parent_cid,
-                    "category": "orphan",
-                    "reason": "parent_retired" if parent_retired else "terminal_card",
-                }
-            )
-            continue
-
-        # Detect post-reboot zombie snipers / L2 / L3 cards without DONE.json
-        # whose live run_state is CONFIRMED IDLE and older than grace window.
-        # NEVER reap chief_of_staff (@cos-*), pinned L0/L1 coordinators, or
-        # lanes with dirty/unpushed worktree edits < 60 min old.
-        if live_state == "IDLE":
-            if _is_protected_coordinator_or_cos(card):
+        if parent_ret or self_term:
+            if not _protect_wt(card):
+                _add_cand(card, "orphan", "parent_retired" if parent_ret else "terminal_card")
+        elif ls == "IDLE":
+            if _is_protected_cos(card):
                 skipped_protected += 1
                 continue
-            silence = _card_silence_age_sec(card, card_paths_by_cid.get(cid), now_ts, dirs=dirs)
-            cs_activity = max(
-                snapshots.get(cid, _LiveState()).activity,
-                summaries.get(cid, _LiveState()).activity,
-            )
-            if cs_activity > 0.0:
-                cs_silence = max(0.0, now_ts - cs_activity)
-                silence = cs_silence if silence is None else min(silence, cs_silence)
-            age_minutes = silence / 60.0 if silence is not None else None
-            if age_minutes is not None and age_minutes >= max(0.0, float(stale_zombie_minutes)):
-                if protect_worktree(card):
-                    continue
-                seen_candidates.add(cid)
-                candidates.append(
-                    {
-                        "conversation_id": cid,
-                        "slot": str(card.get("slot") or ""),
-                        "level": level,
-                        "parent_conversation_id": parent_cid,
-                        "run_state": live_state,
-                        "age_minutes": round(age_minutes, 2),
-                        "category": "zombie",
-                        "reason": "zombie_stale_idle",
-                    }
-                )
+            sil = _card_silence_age_sec(card, card_paths.get(cid), now_ts, dirs=dirs)
+            if (cs_act := max(snapshots.get(cid, _LiveState()).activity, summaries.get(cid, _LiveState()).activity)) > 0.0:
+                sil = max(0.0, now_ts - cs_act) if sil is None else min(sil, max(0.0, now_ts - cs_act))
+            if sil is not None and (sil / 60.0) >= max(0.0, float(stale_zombie_minutes)) and not _protect_wt(card):
+                _add_cand(card, "zombie", "zombie_stale_idle", run_state=ls, age_minutes=round(sil / 60.0, 2))
 
-    if include_workspace_sweep:
-        ws_orphans = _discover_workspace_orphans(
-            conversations,
-            repo_root=repo_root,
-            known_cids=known_cids,
-            skipped_running=skipped_running,
-            skipped_unknown=skipped_unknown,
-        )
-        for wo in ws_orphans:
-            w_cid = wo["conversation_id"]
-            if w_cid not in seen_candidates:
-                seen_candidates.add(w_cid)
-                candidates.append(wo)
+    if include_workspace_sweep and (target_ws := _normalize_ws_path(repo_root)):
+        proj = pathlib.Path(repo_root).name
+        for cid, conv in conversations.items():
+            if cid in known_cids or cid in seen_cands or (live := _conv_state(conv)).pinned or not _conv_matches_workspace(conv, target_ws, proj):
+                continue
+            ann, st = conv.get("annotations") if isinstance(conv.get("annotations"), dict) else {}, conv.get("state") if isinstance(conv.get("state"), dict) else {}
+            title = str(ann.get("title") or st.get("summary") or conv.get("title") or conv.get("summary") or "").strip()
+            if not any(m in title for m in _WORKSPACE_ORPHAN_TITLE_MARKERS):
+                continue
+            if live.run_state in ("RUNNING", "UNKNOWN"):
+                _skip(live.run_state.lower(), cid)
+            elif live.run_state in {"IDLE", "ERROR"}:
+                seen_cands.add(cid)
+                candidates.append({"conversation_id": cid, "slot": "", "level": "", "parent_conversation_id": "", "title": title[:120], "run_state": live.run_state, "category": "workspace_orphan", "last_activity_epoch": live.activity, "reason": "workspace_orphan_no_card"})
 
-    skipped_manifests: list[str] = []
-    would_prune_cards: list[dict[str, Any]] = []
-    pruned_cards: list[dict[str, Any]] = []
-    errors: list[dict[str, str]] = []
-
-    eff_ops_hint = (
-        (pathlib.Path(repo_root) / ".ops")
-        if repo_root
-        else (pathlib.Path(shifts_dir).parent if shifts_dir else None)
-    )
-
-    if dry_run:
-        if prune_retired_cards:
-            prune_res = _prune_retired_shift_cards(dirs, max_age_hours=max_age_hours, dry_run=True)
-            skipped_manifests = prune_res["skipped_manifests"]
-            would_prune_cards = prune_res["would_prune_cards"]
-            pruned_cards = prune_res["pruned_cards"]
-            errors.extend(prune_res["errors"])
-        _emit_bus_decision_effect(
-            action="sweep_orphans",
-            effective=False,
-            consumer_id="org_bus.reap_orphans_consumer",
-            activation_mechanism="fractalpus.bus.reap_orphans:sweep_orphans",
-            before=f"scanned:{len(cards)}",
-            after=f"dry_run_found:{len(candidates)}",
-            receipt_id=f"reap_orphans:dry_run:{len(candidates)}",
-            ops_dir=eff_ops_hint,
-            detail={
-                "dry_run": True,
-                "scanned": len(cards),
-                "orphans_found": len(candidates),
-                "elapsed_ms": max(0.01, round((time.perf_counter() - t0) * 1000.0, 3)),
-            },
-        )
-        return {
-            "ok": True,
-            "dry_run": True,
-            "scanned": len(cards),
-            "orphans_found": len(candidates),
-            "reaped": [],
-            "reaped_superseded_shifts": [],
-            "reaped_zombies": [],
-            "reaped_workspace_orphans": [],
-            "would_reap": candidates,
-            "skipped_protected": skipped_protected,
-            "skipped_running": skipped_running,
-            "skipped_unknown": skipped_unknown,
-            "skipped_rotation_grace": skipped_rotation_grace,
-            "skipped_idle_grace": skipped_idle_grace,
-            "skipped_recheck": skipped_recheck,
-            "skipped_dirty_worktree": skipped_dirty_worktree,
-            "cards_stamped": [],
-            "skipped_manifests": skipped_manifests,
-            "would_prune_cards": would_prune_cards,
-            "pruned_cards": pruned_cards,
-            "errors": errors,
-        }
-
-    reaped: list[dict[str, Any]] = []
-    reaped_superseded_shifts: list[dict[str, Any]] = []
-    reaped_zombies: list[dict[str, Any]] = []
-    reaped_workspace_orphans: list[dict[str, Any]] = []
-    cards_stamped: list[str] = []
+    reaped, reaped_sup, reaped_zomb, reaped_ws, cards_stamped, errors = [], [], [], [], [], []
     apply_pin = getattr(org_bus, "_apply_conversation_pin", None)
-
-    def still_inactive(cid: str) -> bool:
-        nonlocal skipped_protected
-        fresh = _fetch_live_states(org_bus, [cid]).get(cid, _LiveState())
-        before = snapshots.get(cid) or summaries.get(cid, _LiveState())
-        if fresh.run_state == "RUNNING":
-            skipped_running.append(cid)
-            return False
-        if fresh.run_state not in _NON_RUNNING_CONFIRMED_STATES:
-            skipped_unknown.append(cid)
-            return False
-        path = card_paths_by_cid.get(cid)
-        if (
-            fresh.pinned
-            or fresh.activity > before.activity
-            or (path and (card_mtimes[cid] is None or _mtime_ns(path) != card_mtimes[cid]))
-            or (cid in transcripts and _mtime_ns(transcripts[cid]) != transcript_mtimes[cid])
-        ):
-            skipped_protected += 1
-            return False
-        return True
-
-    for cand in candidates:
-        cid = cand["conversation_id"]
+    for cand in ([] if dry_run else candidates):
+        cid, cat = cand["conversation_id"], cand.get("category", "orphan")
         if not callable(apply_pin):
             errors.append({"conversation_id": cid, "error": "_apply_conversation_pin unavailable"})
             continue
-        cat = cand.get("category", "orphan")
-        # Git inspection and other retirements can take time. Revalidate both
-        # ends of a cascade, checking the target last, immediately before write.
         if cand["reason"] in {"parent_retired", "superseded_l1_shift"}:
-            if not still_inactive(cand["parent_conversation_id"]):
-                skipped_recheck.append(cid)
+            pc = cand["parent_conversation_id"]
+            pf, pb, pp = _fetch_live_states(org_bus, [pc]).get(pc, _LiveState()), snapshots.get(pc) or summaries.get(pc, _LiveState()), card_paths.get(pc)
+            if pf.run_state == "RUNNING" or pf.run_state not in _NON_RUNNING_CONFIRMED_STATES:
+                _skip("running" if pf.run_state == "RUNNING" else "unknown", pc)
+                skips["recheck"].append(cid)
                 continue
-        # A state RPC can block while the slot is rebound, a DONE is withdrawn,
-        # or a new card is published. Read the filesystem *after* it returns.
-        fresh_snap = _query_single_live_snapshot(org_bus, cid)
-        fresh_state = fresh_snap.run_state
-        before_snap = snapshots.get(cid) or summaries.get(cid, _LiveState())
-        if fresh_snap.pinned or fresh_snap.activity > before_snap.activity:
+            if pf.pinned or pf.activity > pb.activity or (pp and (card_mtimes[pc] is None or _mtime(pp) != card_mtimes[pc])) or (pc in transcripts and _mtime(transcripts[pc]) != transcript_mtimes[pc]):
+                skipped_protected += 1
+                skips["recheck"].append(cid)
+                continue
+        fs, bs = _query_live_snap(org_bus, cid), snapshots.get(cid) or summaries.get(cid, _LiveState())
+        if fs.pinned or fs.activity > bs.activity or (cid in transcripts and _mtime(transcripts[cid]) != transcript_mtimes[cid]):
             skipped_protected += 1
-            skipped_recheck.append(cid)
-            continue
-        card_path = card_paths_by_cid.get(cid)
-        if cid in transcripts and _mtime_ns(transcripts[cid]) != transcript_mtimes[cid]:
-            skipped_protected += 1
-            skipped_recheck.append(cid)
+            skips["recheck"].append(cid)
             continue
         conflicts: set[str] = set()
-        fresh_paths = _index_card_paths(scan_dirs, conflicts=conflicts)
-        if cid in conflicts or fresh_paths.get(cid) != card_path:
-            skipped_recheck.append(cid)
+        _, fresh_paths, _ = _scan_shift_cards(scan_dirs, conflicts=conflicts)
+        cpath = card_paths.get(cid)
+        if cid in conflicts or fresh_paths.get(cid) != cpath or (cat == "workspace_orphan" and cid in fresh_paths):
+            skips["recheck"].append(cid)
             continue
-        if cat == "workspace_orphan":
-            if cid in fresh_paths:
-                skipped_recheck.append(cid)
-                continue
-            fresh_card = cand
-        else:
-            try:
-                fresh_card = json.loads(card_path.read_text(encoding="utf-8-sig")) if card_path else None
-            except (OSError, ValueError):
-                fresh_card = None
-            if not isinstance(fresh_card, dict) or fresh_card != cards_by_cid.get(cid):
-                skipped_recheck.append(cid)
-                continue
-        parent_cid = _card_parent_cid(fresh_card)
-        parent_path = fresh_paths.get(parent_cid)
-        if parent_cid in conflicts or (parent_path is None and parent_cid in card_paths_by_cid):
-            skipped_recheck.append(cid)
+        fresh_card = cand if cat == "workspace_orphan" else (_read_json(cpath) if cpath else None)
+        if cat != "workspace_orphan" and fresh_card != cards_by_cid.get(cid):
+            skips["recheck"].append(cid)
             continue
-        fresh_parent = None
-        if parent_path:
-            try:
-                fresh_parent = json.loads(parent_path.read_text(encoding="utf-8-sig"))
-            except (OSError, ValueError):
-                fresh_parent = None
-            if not isinstance(fresh_parent, dict) or _card_cid(fresh_parent) != parent_cid:
-                skipped_recheck.append(cid)
-                continue
-            if cand["reason"] == "parent_retired" and not _is_terminal_card(fresh_parent):
-                skipped_recheck.append(cid)
-                continue
+        pcid = str(fresh_card.get("parent_conversation_id") or fresh_card.get("parent_cid") or "").strip()
+        ppath = fresh_paths.get(pcid)
+        fresh_parent = _read_json(ppath) if ppath else None
+        if pcid in conflicts or (ppath is None and pcid in card_paths) or (ppath and (not isinstance(fresh_parent, dict) or _card_cid(fresh_parent) != pcid or (cand["reason"] == "parent_retired" and not _is_terminal(fresh_parent)))):
+            skips["recheck"].append(cid)
+            continue
         try:
             fresh_epochs = _load_bus_directory_rebound_epochs(dirs, repo_root=repo_root, strict=True)
         except (OSError, ValueError, RecursionError) as exc:
-            skipped_recheck.append(cid)
+            skips["recheck"].append(cid)
             errors.append({"conversation_id": cid, "error": f"cannot verify rotation: {exc}"})
             continue
-        fresh_has_done = _done_sentinel_exists(fresh_card)
-        guard = _evaluate_antireap_protection(
-            fresh_card,
-            live_state=fresh_state,
-            has_done=fresh_has_done,
-            card_path=card_path,
-            rebound_epochs=fresh_epochs,
-            now_ts=time.time(),
-            parent_card=fresh_parent,
-            dirs=dirs,
-            extra_activity_ts=fresh_snap.activity,
-        )
-        if guard is not None:
-            skipped_recheck.append(cid)
-            _record_guard_skip(guard, cid)
+        fdone = _done_sentinel_exists(fresh_card)
+        if (g := _evaluate_antireap(fresh_card, live_state=fs.run_state, has_done=fdone, card_path=cpath, rebound_epochs=fresh_epochs, now_ts=time.time(), parent_card=fresh_parent, dirs=dirs, extra_activity_ts=fs.activity)) is not None:
+            skips["recheck"].append(cid)
+            _skip(g, cid)
             continue
-        if cand["reason"] in ("superseded_l0_shift", "superseded_l1_shift") and not _revalidate_superseded_shift(
-            cand,
-            fresh_card,
-            card_path,
-            fresh_parent,
-            parent_path,
-            fresh_paths=fresh_paths,
-            org_bus=org_bus,
-        ):
-            skipped_recheck.append(cid)
+        if (cand["reason"] in ("superseded_l0_shift", "superseded_l1_shift") and not _revalidate_superseded(cand, fresh_card, cpath, fresh_parent, ppath, fresh_paths=fresh_paths, org_bus=org_bus)) or (cand["reason"] == "terminal_card" and not (fdone or fresh_card.get("retired") or _card_title(fresh_card).startswith("[SHIFT-ENDED]"))) or (cat == "zombie" and (fs.run_state != "IDLE" or (sil := _card_silence_age_sec(fresh_card, cpath, time.time(), dirs=dirs)) is None or sil < max(0.0, float(stale_zombie_minutes)) * 60)):
+            skips["recheck"].append(cid)
             continue
-        if cand["reason"] == "terminal_card" and not (
-            fresh_has_done or fresh_card.get("retired") or _card_title(fresh_card).startswith("[SHIFT-ENDED]")
-        ):
-            skipped_recheck.append(cid)
-            continue
-        if cat == "zombie":
-            silence = _card_silence_age_sec(fresh_card, card_path, time.time(), dirs=dirs)
-            if fresh_state != "IDLE" or silence is None or silence < max(0.0, float(stale_zombie_minutes)) * 60:
-                skipped_recheck.append(cid)
-                continue
         try:
             apply_pin(cid, pinned=False, archived=True)
             reaped.append(cand)
-            if cat == "superseded_shift":
-                reaped_superseded_shifts.append(cand)
-            elif cat == "zombie":
-                reaped_zombies.append(cand)
-            elif cat == "workspace_orphan":
-                reaped_workspace_orphans.append(cand)
-
+            {"superseded_shift": reaped_sup, "zombie": reaped_zomb, "workspace_orphan": reaped_ws}.get(cat, []).append(cand)
             if cat != "workspace_orphan":
-                stamped = _stamp_card_archived_on_disk(
-                    cid,
-                    dirs=scan_dirs,
-                    org_bus=org_bus,
-                    shifts_dir=shifts_dir,
-                    repo_root=repo_root,
-                    now_iso=now_iso,
-                )
-                for sp in stamped:
-                    if sp not in cards_stamped:
-                        cards_stamped.append(sp)
-                # Our own retirement stamp isn't a resumed parent's heartbeat.
-                if stamped and cid in card_paths_by_cid:
-                    card_mtimes[cid] = _mtime_ns(card_paths_by_cid[cid])
+                stamped = _stamp_card_archived_on_disk(cid, dirs=scan_dirs, org_bus=org_bus, shifts_dir=shifts_dir, repo_root=repo_root, now_iso=now_iso)
+                cards_stamped.extend(sp for sp in stamped if sp not in cards_stamped)
+                if stamped and cid in card_paths:
+                    card_mtimes[cid] = _mtime(card_paths[cid])
         except Exception as exc:
             errors.append({"conversation_id": cid, "error": str(exc)})
 
-    if prune_retired_cards:
-        prune_res = _prune_retired_shift_cards(dirs, max_age_hours=max_age_hours, dry_run=False)
-        skipped_manifests = prune_res["skipped_manifests"]
-        would_prune_cards = prune_res["would_prune_cards"]
-        pruned_cards = prune_res["pruned_cards"]
-        errors.extend(prune_res["errors"])
-
-    changed = bool(reaped) or bool(pruned_cards) or bool(cards_stamped)
-    _emit_bus_decision_effect(
-        action="sweep_orphans",
-        effective=changed,
-        consumer_id="org_bus.reap_orphans_consumer",
-        activation_mechanism="fractalpus.bus.reap_orphans:sweep_orphans",
-        before=f"scanned:{len(cards)}",
-        after=f"reaped:{len(reaped)}:pruned:{len(pruned_cards)}:stamped:{len(cards_stamped)}",
-        receipt_id=f"reap_orphans:{len(reaped)}:{len(pruned_cards)}",
-        ops_dir=eff_ops_hint,
-        detail={
-            "dry_run": False,
-            "scanned": len(cards),
-            "orphans_found": len(candidates),
-            "reaped": len(reaped),
-            "pruned_cards": len(pruned_cards),
-            "cards_stamped": len(cards_stamped),
-            "elapsed_ms": max(0.01, round((time.perf_counter() - t0) * 1000.0, 3)),
-        },
-    )
-
-    return {
-        "ok": True,
-        "dry_run": False,
-        "scanned": len(cards),
-        "orphans_found": len(candidates),
-        "reaped": reaped,
-        "reaped_superseded_shifts": reaped_superseded_shifts,
-        "reaped_zombies": reaped_zombies,
-        "reaped_workspace_orphans": reaped_workspace_orphans,
-        "would_reap": [],
-        "skipped_protected": skipped_protected,
-        "skipped_running": skipped_running,
-        "skipped_unknown": skipped_unknown,
-        "skipped_rotation_grace": skipped_rotation_grace,
-        "skipped_idle_grace": skipped_idle_grace,
-        "skipped_recheck": skipped_recheck,
-        "skipped_dirty_worktree": skipped_dirty_worktree,
-        "cards_stamped": cards_stamped,
-        "skipped_manifests": skipped_manifests,
-        "would_prune_cards": would_prune_cards,
-        "pruned_cards": pruned_cards,
-        "errors": errors,
-    }
-
-
-def _is_l0_superseded_live(
-    target_l0_cid: str,
-    target_l0_ts: float,
-    *,
-    fresh_paths: dict[str, pathlib.Path],
-    org_bus: Any,
-    exclude_cid: str = "",
-) -> bool:
-    """Revalidate whether `target_l0_cid` is currently superseded by a newer or RUNNING L0."""
-    target_state = _query_single_live_state(org_bus, target_l0_cid)
-    if target_state not in _NON_RUNNING_CONFIRMED_STATES:
-        return False
-    for other_cid, other_path in fresh_paths.items():
-        if not other_cid or other_cid == target_l0_cid or other_cid == exclude_cid:
-            continue
-        try:
-            other_card = json.loads(other_path.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(other_card, dict) or bool(other_card.get("archived")):
-            continue
-        if _card_level(other_card) != "L0":
-            continue
-        other_state = _query_single_live_state(org_bus, other_cid)
-        if other_state == "RUNNING":
-            return True
-        if not _is_terminal_card(other_card):
-            other_ts = _card_effective_ts(other_card, other_path) or 0.0
-            if other_ts > target_l0_ts:
-                return True
-    return False
-
-
-def _revalidate_superseded_shift(
-    cand: dict[str, Any],
-    fresh_card: dict[str, Any],
-    card_path: pathlib.Path | None,
-    fresh_parent: dict[str, Any] | None,
-    parent_path: pathlib.Path | None,
-    *,
-    fresh_paths: dict[str, pathlib.Path],
-    org_bus: Any,
-) -> bool:
-    """Fail-closed revalidation of L0/L1 supersession predicate right before archive."""
-    reason = str(cand.get("reason") or "")
-    cid = _card_cid(fresh_card)
-    if reason == "superseded_l0_shift":
-        my_ts = _card_effective_ts(fresh_card, card_path) or 0.0
-        return _is_l0_superseded_live(cid, my_ts, fresh_paths=fresh_paths, org_bus=org_bus)
-    if reason == "superseded_l1_shift":
-        parent_cid = _card_parent_cid(fresh_card)
-        if not parent_cid or fresh_parent is None:
-            return False
-        if _is_terminal_card(fresh_parent):
-            return True
-        parent_state = _query_single_live_state(org_bus, parent_cid)
-        if parent_state not in _NON_RUNNING_CONFIRMED_STATES:
-            return False
-        parent_ts = _card_effective_ts(fresh_parent, parent_path) or 0.0
-        if _card_level(fresh_parent) == "L0":
-            return _is_l0_superseded_live(
-                parent_cid, parent_ts, fresh_paths=fresh_paths, org_bus=org_bus, exclude_cid=cid
-            )
-        # Non-L0 parent must still be superseded by a RUNNING L0 strictly newer than this L1.
-        my_ts = _card_effective_ts(fresh_card, card_path) or 0.0
-        for other_cid, other_path in fresh_paths.items():
-            if not other_cid or other_cid == cid or other_cid == parent_cid:
-                continue
-            try:
-                other_card = json.loads(other_path.read_text(encoding="utf-8-sig"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(other_card, dict) or bool(other_card.get("archived")):
-                continue
-            if _card_level(other_card) != "L0":
-                continue
-            other_state = _query_single_live_state(org_bus, other_cid)
-            if other_state == "RUNNING":
-                other_ts = _card_effective_ts(other_card, other_path) or 0.0
-                if other_ts > my_ts:
-                    return True
-        return False
-    return True
+    prune_res = _prune_retired_shift_cards(dirs, max_age_hours=max_age_hours, dry_run=dry_run) if prune_retired_cards else {"skipped_manifests": [], "would_prune_cards": [], "pruned_cards": [], "errors": []}
+    errors.extend(prune_res["errors"])
+    eff_ops = (pathlib.Path(repo_root) / ".ops") if repo_root else (pathlib.Path(shifts_dir).parent if shifts_dir else None)
+    _emit_bus_decision_effect(action="sweep_orphans", effective=(not dry_run) and bool(reaped or prune_res["pruned_cards"] or cards_stamped), consumer_id="org_bus.reap_orphans_consumer", activation_mechanism="fractalpus.bus.reap_orphans:sweep_orphans", before=f"scanned:{len(cards)}", after=f"dry_run_found:{len(candidates)}" if dry_run else f"reaped:{len(reaped)}:pruned:{len(prune_res['pruned_cards'])}:stamped:{len(cards_stamped)}", receipt_id=f"reap_orphans:dry_run:{len(candidates)}" if dry_run else f"reap_orphans:{len(reaped)}:{len(prune_res['pruned_cards'])}", ops_dir=eff_ops, detail={"dry_run": dry_run, "scanned": len(cards), "orphans_found": len(candidates), "reaped": len(reaped), "pruned_cards": len(prune_res["pruned_cards"]), "cards_stamped": len(cards_stamped), "elapsed_ms": max(0.01, round((time.perf_counter() - t0) * 1000.0, 3))})
+    return {"ok": True, "dry_run": dry_run, "scanned": len(cards), "orphans_found": len(candidates), "reaped": reaped, "reaped_superseded_shifts": reaped_sup, "reaped_zombies": reaped_zomb, "reaped_workspace_orphans": reaped_ws, "would_reap": candidates if dry_run else [], "skipped_protected": skipped_protected, "skipped_running": skips["running"], "skipped_unknown": skips["unknown"], "skipped_rotation_grace": skips["rotation_grace"], "skipped_idle_grace": skips["idle_grace"], "skipped_recheck": skips["recheck"], "skipped_dirty_worktree": skips["dirty_wt"], "cards_stamped": cards_stamped, "skipped_manifests": prune_res["skipped_manifests"], "would_prune_cards": prune_res["would_prune_cards"], "pruned_cards": prune_res["pruned_cards"], "errors": errors}
 
 
 def _cmd_reap_orphans(args: Any) -> int:
     t0 = time.perf_counter()
-    repo_root_arg = str(getattr(args, "repo_root", "") or "")
-    shifts_dir_arg = str(getattr(args, "shifts_dir", "") or "")
-    ops_hint = (
-        (pathlib.Path(repo_root_arg) / ".ops")
-        if repo_root_arg
-        else (pathlib.Path(shifts_dir_arg).parent if shifts_dir_arg else None)
-    )
-    result = sweep_orphans(
-        shifts_dir=getattr(args, "shifts_dir", ""),
-        repo_root=getattr(args, "repo_root", ""),
-        dry_run=bool(getattr(args, "dry_run", False)),
-        max_age_hours=float(getattr(args, "max_age_hours", 24.0)),
-        stale_zombie_minutes=float(
-            getattr(args, "stale_zombie_minutes", _DEFAULT_STALE_ZOMBIE_MINUTES)
-        ),
-        shift_rotation_grace_seconds=float(
-            getattr(args, "shift_rotation_grace_seconds", _DEFAULT_SHIFT_ROTATION_GRACE_SECONDS)
-        ),
-        prune_retired_cards=bool(getattr(args, "prune_retired_cards", False)),
-        include_workspace_sweep=bool(getattr(args, "include_workspace_sweep", True)),
-    )
-    _emit_bus_decision_effect(
-        action="cmd_reap_orphans",
-        effective=not bool(result.get("dry_run"))
-        and bool(result.get("reaped") or result.get("pruned_cards") or result.get("cards_stamped")),
-        consumer_id="org_bus.reap_orphans_cli_consumer",
-        activation_mechanism="fractalpus.bus.reap_orphans:_cmd_reap_orphans",
-        before=f"scanned:{result.get('scanned', 0)}",
-        after=f"reaped:{len(result.get('reaped') or [])}:pruned:{len(result.get('pruned_cards') or [])}",
-        receipt_id=f"cmd_reap_orphans:{'dry_run' if result.get('dry_run') else 'live'}:{result.get('orphans_found', 0)}",
-        ops_dir=ops_hint,
-        detail={
-            "dry_run": bool(result.get("dry_run")),
-            "orphans_found": int(result.get("orphans_found") or 0),
-            "elapsed_ms": max(0.01, round((time.perf_counter() - t0) * 1000.0, 3)),
-        },
-    )
+    repo_root, shifts_dir = str(getattr(args, "repo_root", "") or ""), str(getattr(args, "shifts_dir", "") or "")
+    ops_hint = (pathlib.Path(repo_root) / ".ops") if repo_root else (pathlib.Path(shifts_dir).parent if shifts_dir else None)
+    result = sweep_orphans(shifts_dir=shifts_dir, repo_root=repo_root, dry_run=bool(getattr(args, "dry_run", False)), max_age_hours=float(getattr(args, "max_age_hours", 24.0)), stale_zombie_minutes=float(getattr(args, "stale_zombie_minutes", _DEFAULT_STALE_ZOMBIE_MINUTES)), shift_rotation_grace_seconds=float(getattr(args, "shift_rotation_grace_seconds", _DEFAULT_SHIFT_ROTATION_GRACE_SECONDS)), prune_retired_cards=bool(getattr(args, "prune_retired_cards", False)), include_workspace_sweep=bool(getattr(args, "include_workspace_sweep", True)))
+    _emit_bus_decision_effect(action="cmd_reap_orphans", effective=not bool(result.get("dry_run")) and bool(result.get("reaped") or result.get("pruned_cards") or result.get("cards_stamped")), consumer_id="org_bus.reap_orphans_cli_consumer", activation_mechanism="fractalpus.bus.reap_orphans:_cmd_reap_orphans", before=f"scanned:{result.get('scanned', 0)}", after=f"reaped:{len(result.get('reaped') or [])}:pruned:{len(result.get('pruned_cards') or [])}", receipt_id=f"cmd_reap_orphans:{'dry_run' if result.get('dry_run') else 'live'}:{result.get('orphans_found', 0)}", ops_dir=ops_hint, detail={"dry_run": bool(result.get("dry_run")), "orphans_found": int(result.get("orphans_found") or 0), "elapsed_ms": max(0.01, round((time.perf_counter() - t0) * 1000.0, 3))})
     print(json.dumps(result, indent=2))
     return 0
 
 
-@register_bus_command(
-    ("reap-orphans",),
-    help="Unpin and archive orphaned L2/L3/sniper/trial chats",
-)
+@register_bus_command(("reap-orphans",), help="Unpin and archive orphaned L2/L3/sniper/trial chats")
 def register_reap_orphans_commands(subparsers: Any, org_bus_mod: Any = None) -> None:
     _ = org_bus_mod
-    p = subparsers.add_parser(
-        "reap-orphans",
-        allow_abbrev=False,
-        help="Unpin and archive orphaned L2/L3/sniper/trial chats",
-    )
-    p.add_argument("--dry-run", action="store_true")
-    p.add_argument("--shifts-dir", default="")
-    p.add_argument("--repo-root", default="")
-    p.add_argument(
-        "--max-age-hours",
-        type=float,
-        default=24.0,
-        help="Consider terminal/stale non-L0/L1 cards older than this many hours",
-    )
-    p.add_argument(
-        "--stale-zombie-minutes",
-        type=float,
-        default=_DEFAULT_STALE_ZOMBIE_MINUTES,
-        help="Grace window in minutes before confirmed IDLE non-L0/L1 cards without DONE.json or recent worktree edits are reaped as zombies (default: 120)",
-    )
-    p.add_argument(
-        "--shift-rotation-grace-seconds",
-        type=float,
-        default=_DEFAULT_SHIFT_ROTATION_GRACE_SECONDS,
-        help="Grace window in seconds after parent shift rotation before cascade-reaping children (default: 900)",
-    )
-    p.add_argument(
-        "--no-workspace-sweep",
-        dest="include_workspace_sweep",
-        action="store_false",
-        default=True,
-        help="Disable workspace-scoped ListConversations sweep for unarchived orphans missing shift cards",
-    )
-    p.add_argument(
-        "--prune-retired-cards",
-        action="store_true",
-        help="Archive stale retired/terminal shift-card JSON files older than --max-age-hours into <shifts_dir>/archived/ (skips manifests and live cards)",
-    )
-    p.add_argument(
-        "--json",
-        action="store_true",
-        help="No-op compat flag; stdout is always JSON",
-    )
+    p = subparsers.add_parser("reap-orphans", allow_abbrev=False, help="Unpin and archive orphaned L2/L3/sniper/trial chats")
+    for flag in ("--dry-run", "--prune-retired-cards", "--json"):
+        p.add_argument(flag, action="store_true")
+    for flag in ("--shifts-dir", "--repo-root"):
+        p.add_argument(flag, default="")
+    p.add_argument("--max-age-hours", type=float, default=24.0)
+    p.add_argument("--stale-zombie-minutes", type=float, default=_DEFAULT_STALE_ZOMBIE_MINUTES)
+    p.add_argument("--shift-rotation-grace-seconds", type=float, default=_DEFAULT_SHIFT_ROTATION_GRACE_SECONDS)
+    p.add_argument("--no-workspace-sweep", dest="include_workspace_sweep", action="store_false", default=True)
     p.set_defaults(func=_cmd_reap_orphans)

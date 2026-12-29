@@ -22,7 +22,7 @@ HEAD 79025b1d2a8667fad9381b50ac449c5b8640772c · First-parent baseline before cu
 | Python LOC | 953221 (Δ +583602) | Physical lines including tests, blanks and comments |
 | Blood minus Python LOC | -767190 | HEAD · all tracked regular files |
 | CI wall-time · before → after | PENDING / NOT YET MEASURED | ci_wall_time_seconds |
-| Hook latency · before → after | PENDING / NOT YET MEASURED | hook_latency_ms |
+| Hook latency · before → after | 3,524.65 ms p50 (Python fallback baseline) → **1.12 ms p50** (warm IPC `hook_daemon` `fast_eval`, n=100; 2,037.09 ms p50 direct `fractalpus-native.exe`, n=20; measured under heavy Windows host load) | [Hook Latency Receipt (#4344)](#hook-latency-receipt-issue-4344) · `hook_latency_ms` |
 | Blood bench | ok 20 of 20 · 20 crates | Whole benchmark run |
 | #368 · 24-cluster Holdout · 5-Arm verdict | PENDING / NOT YET MEASURED | Crucible · measured 24-cluster holdout runs only |
 | Axis-C consumer gate | PENDING / NOT YET MEASURED | Crucible · passed |
@@ -92,6 +92,30 @@ Model: deepseek/deepseek-v4.1-flash-1214 · LIVE · Holdout seal SHA-256: 7b86f5
 - Multi-pass Astra ping-pong → Rev 60 Law 1 (#2717) 1-Pass Shift-Left Astra cap & Hard Axis-C Crucible. scripts/axis_c_consumer_crucible.py fails closed. Commit daafa4bd (#2506) fixes findings. Reported v4.0.0 block before tag push: PENDING / NOT YET MEASURED
 
 - Offline no-socket #368 evaluator → Real Live-LLM 5-Arm Crucible (scripts/run_live_368_foom_crucible.py) preserving split_seal.py 12/12 Holdout firewall & #365 canary wipe. Live 24-cluster Holdout receipt: PENDING / NOT YET MEASURED
+
+## Hook Latency Receipt (Issue #4344)
+
+Measured on `win32` (Python 3.13, concurrent heavy host load) for `pre-tool-use` payload `{"toolCall":{"name":"run_command","args":{"CommandLine":"git status"}}}`:
+
+| Path | What Runs | n | min (ms) | p50 (ms) | p95 (ms) | max (ms) | Cold 1st (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Warm IPC daemon (`fast_eval`) | Loopback TCP (`127.0.0.1`, `TCP_NODELAY`) + `hmac.compare_digest` token auth + in-daemon Bucket-A safety + cached SHA-256 attestation (`used_native_subprocess=false`) | 100 | 0.926 | **1.124** | 8.266 | 53.892 | — |
+| Warm IPC daemon (`native_subprocess`) | Loopback TCP dispatching real `hooks.exe pre-tool-use` subprocess | 15 | 107.639 | 1040.899 | 2197.919 | 2232.900 | — |
+| Direct native (`hooks.exe`) | Standalone `hooks.exe pre-tool-use` subprocess | 20 | 1395.126 | 2832.165 | 4091.650 | 4840.326 | 393.011 |
+| Direct native (`fractalpus-native.exe`) | Unified v4.0.0 `fractalpus-native.exe hooks pre-tool-use` subprocess | 20 | 1334.247 | 2037.094 | 2738.179 | 2932.681 | 2453.856 |
+| Cold shim (live daemon) | `python -I -S -B hooks/native_hook_shim.py pre-tool-use` -> IPC daemon | 10 | 576.974 | 9023.733 | 13976.695 | 13976.695 | 9561.595 |
+| Cold shim (direct native verified) | `python -I -S -B hooks/native_hook_shim.py pre-tool-use` (`FRACTALPUS_DISABLE_HOOK_DAEMON=1`) | 8 | 3962.006 | 5034.706 | 6087.245 | 6087.245 | 2464.153 |
+| Python fallback baseline | `python -I -S -B hooks/native_hook_shim.py pre-tool-use` (`FRACTALPUS_DISABLE_NATIVE_BLOOD=1`, `FRACTALPUS_DISABLE_HOOK_DAEMON=1`) | 8 | 2491.031 | 3524.651 | 3856.454 | 3856.454 | 4399.820 |
+
+> **Honesty note:** Warm IPC `fast_eval` (`1.124 ms p50`, `0.926 ms min`, `8.266 ms p95`) avoids Windows `CreateProcess` overhead and runs fail-closed UTF-8/JSON + Bucket-A safety checks in-daemon with cached `(mtime_ns, size)` SHA-256 native-binary attestation; it explicitly reports `used_native_subprocess=false`. Subprocess paths (`hooks.exe`, `fractalpus-native.exe`, cold Python shim) were measured directly on the same loaded Windows host and include full OS process spawn overhead.
+
+Reproduce daemon lifecycle & dispatch:
+
+`python -m fractalpus.native_cutover.hook_daemon start`
+
+`python -m fractalpus.native_cutover.hook_daemon status`
+
+`python -m fractalpus.native_cutover.hook_daemon stop`
 
 ## Reproduce
 

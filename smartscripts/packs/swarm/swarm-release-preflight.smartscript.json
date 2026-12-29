@@ -1,0 +1,42 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "swarm-release-preflight",
+  "name": "Swarm Release Preflight",
+  "description": "Verifies version consistency across pyproject.toml, plugin.json, and CHANGELOG.md, confirms a clean git working tree, and ensures the target release tag does not already exist.",
+  "category": "swarm",
+  "entrypoint": "fractalpus.smartscripts.library.swarm_packs:run_swarm_release_preflight",
+  "cost_tier": "s0_deterministic",
+  "tags": ["swarm", "release", "preflight", "version", "tag"],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Path to the target git repository root."
+      },
+      "expected_version": {
+        "type": ["string", "null"],
+        "default": null,
+        "description": "Optional expected semantic version (e.g. 1.2.3) to assert against."
+      }
+    }
+  },
+  "stages": [
+    {
+      "id": "read_versions",
+      "name": "Read Versions from pyproject.toml, plugin.json, and CHANGELOG.md",
+      "kind": "deterministic"
+    },
+    {
+      "id": "verify_clean_tree",
+      "name": "Verify Clean Git Working Tree",
+      "kind": "deterministic"
+    },
+    {
+      "id": "check_tag_collision",
+      "name": "Check Git Tag Availability",
+      "kind": "deterministic"
+    }
+  ]
+}

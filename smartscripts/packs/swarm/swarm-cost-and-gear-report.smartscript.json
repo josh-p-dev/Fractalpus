@@ -1,0 +1,42 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "swarm-cost-and-gear-report",
+  "name": "Swarm Cost & Gear Report",
+  "description": "Aggregates .ops/routing_ledger.jsonl, .ops/jev_receipts.jsonl, and .ops/shifts/**/*.json to report S0/S1/S2 gear distribution and active vs retired shift counts.",
+  "category": "swarm",
+  "entrypoint": "fractalpus.smartscripts.library.swarm_packs:run_swarm_cost_and_gear_report",
+  "cost_tier": "s0_deterministic",
+  "tags": ["swarm", "cost", "telemetry", "gears", "shifts"],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Path to the target repository root."
+      },
+      "ops_dir": {
+        "type": ["string", "null"],
+        "default": null,
+        "description": "Optional path to the .ops telemetry directory."
+      }
+    }
+  },
+  "stages": [
+    {
+      "id": "read_ledgers",
+      "name": "Parse Routing Ledger & Jev Receipts JSONL",
+      "kind": "deterministic"
+    },
+    {
+      "id": "scan_shifts",
+      "name": "Scan Active and Retired Shift Records",
+      "kind": "deterministic"
+    },
+    {
+      "id": "render_report",
+      "name": "Render Cost & Gear Distribution Summary",
+      "kind": "deterministic"
+    }
+  ]
+}

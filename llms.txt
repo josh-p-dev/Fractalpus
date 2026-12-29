@@ -35,7 +35,7 @@ fractalpus upgrade --all-repos
 - **Dual-Mode Native Blood Core & 3-Layer Anti-Brick Shield:** `fractalpus-native/` (Blood crates with typed `needs`/`fails` effects; live crate count synced below) separates runtime SHA-256 binary dispatch (`scripts/dual_mode_dispatch.py` with fail-closed Python fallback) from cutover Pareto verdict gating (`fractalpus/native_cutover/dispatcher.py` + `oracle_gate.py` `NativeParetoOracle`). Hooks are protected by pure-stdlib Bucket-A rules, `python -I -S -B` isolation canaries (`fractalpus/hook_isolation_canary.py`), and atomic A/B rollback + watchdog (`fractalpus/autopilot/daemon_supervisor.py`).
 - **Shift Budgets & `gear_state`:** Shift limits are `150/175` turns and `900/1050` steps across live `fractalpus.config.json`, `pcp_rotation_compactions: 1`. `gear_state` defaults to `auto_transmission: true`, `default: "cruise"`, `min_gear: "eco"`, `max_gear: "overdrive"`, `fanout_cap: null` across all 4 gears.
 
-## 145 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
+## 146 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
 
 Unified Living CLI: `fractalpus --help` groups commands into 15 domain verbs (pass `--all` for legacy top-level command compatibility). Aliases: `fractalpus init-org` -> `fractalpus init`, `fractalpus worktrees` -> `fractalpus worktree`, `fractalpus stack-profile` -> `fractalpus init stack-profile`. `fractalpus/cli.py` also exposes `evolve` and `elegance`.
 
@@ -200,7 +200,7 @@ Evolved from v2.8.0's 5x8 (40-pair) PCP matrix to 5x16 (80-pair) with `mutation_
 <!-- FRACTALPUS:AUTOGEN:START -->
 ## Live `v5.6.2` Capabilities & Parity Snapshot
 
-- **Parity & Sync:** `v5.6.2` · `145` top-level CLI commands · `5` PCP levels × `16` core PCP roles · `29` bundled skills · `76` scripts · `18` native Blood crates (`fractalpus-native/`) · `10` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
+- **Parity & Sync:** `v5.6.2` · `146` top-level CLI commands · `5` PCP levels × `16` core PCP roles · `29` bundled skills · `76` scripts · `18` native Blood crates (`fractalpus-native/`) · `10` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
 - **Model Tier Defaults (`fractalpus.config.json`):** L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` (`gear_default=cruise`).
 - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus `topology.sniper_max_files: 20`.
 - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.

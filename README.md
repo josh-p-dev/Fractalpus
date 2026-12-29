@@ -181,11 +181,11 @@ Full details: [`docs/GHOST-HANDS-CUL.md`](docs/GHOST-HANDS-CUL.md) · [`docs/OSS
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
 | **Version** | `v5.6.2` | `pyproject.toml` |
-| **Top-Level CLI Commands** | `145` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
+| **Top-Level CLI Commands** | `146` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
 | **Bundled Skills** | `29` (`10` human `/` commands) | `skills/*/SKILL.md` |
 | **Roles & Levels** | `5` levels × `16` core roles | `pcp/levels/` × `pcp/roles/` |
 | **Live Scripts** | `76` | `scripts/*.py` |
-| **Core Python Modules** | `1123` | `fractalpus/**/*.py` |
+| **Core Python Modules** | `1125` | `fractalpus/**/*.py` |
 | **Native Blood Crates** | `18` | `fractalpus-native/*/package.blood` |
 | **Registered Organ Probes** | `10` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
 | **Model Defaults (`fractalpus.config.json`)** | L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` | `fractalpus.config.json` (`models`) |
@@ -205,7 +205,7 @@ Full details: [`docs/GHOST-HANDS-CUL.md`](docs/GHOST-HANDS-CUL.md) · [`docs/OSS
 
 </details>
 
-Full CLI inventory (145 commands): see [`llms.txt`](llms.txt) and [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md).
+Full CLI inventory (146 commands): see [`llms.txt`](llms.txt) and [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md).
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:END -->
 
 </details>

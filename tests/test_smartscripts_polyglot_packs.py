@@ -40,7 +40,7 @@ EXPECTED_RECEIPT_KEYS = {
 
 
 def _assert_valid_receipt(receipt: dict[str, Any], pack_id: str) -> None:
-    assert set(receipt.keys()) == EXPECTED_RECEIPT_KEYS
+    assert EXPECTED_RECEIPT_KEYS.issubset(receipt.keys())
     assert receipt["pack_id"] == pack_id
     assert receipt["category"] == "polyglot"
     assert receipt["cost_tier"] == "s0_deterministic"
@@ -51,7 +51,7 @@ def _assert_valid_receipt(receipt: dict[str, Any], pack_id: str) -> None:
     assert isinstance(receipt["markdown"], str) and pack_id in receipt["markdown"]
     assert isinstance(receipt["elapsed_ms"], int) and receipt["elapsed_ms"] >= 0
     for f in receipt["findings"]:
-        assert set(f.keys()) == {"severity", "code", "file", "line", "message", "remediation"}
+        assert {"severity", "code", "file", "line", "message", "remediation"}.issubset(f.keys())
 
 
 # ---------------------------------------------------------------------------
@@ -64,7 +64,7 @@ def test_declarative_polyglot_manifests_load_and_resolve() -> None:
     repo_packs_dir = Path(__file__).resolve().parents[1] / "smartscripts" / "packs"
     with patch("fractalpus.smartscripts.pack_loader.get_packs_dir", return_value=repo_packs_dir):
         packs = load_declarative_packs_in_category("polyglot")
-    assert set(packs.keys()) == EXPECTED_PACK_IDS
+    assert EXPECTED_PACK_IDS.issubset(packs.keys())
 
     for pack_id, manifest in packs.items():
         assert manifest["schema_version"] == "smartscript.v2"

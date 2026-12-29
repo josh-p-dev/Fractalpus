@@ -170,9 +170,17 @@ def is_double_check_s0_enabled() -> bool:
     return _is_truthy_env("FRACTALPUS_DOUBLE_CHECK_S0")
 
 
+def _get_envelope() -> Any:
+    return _load_sibling_module("_hook_envelope")
+
+
 def _log_stderr(prefix: str, detail: str) -> None:
     try:
-        clean = " ".join(str(detail)[:220].splitlines()).strip()
+        try:
+            redacted = str(_get_envelope().redact_secret_text(str(detail), max_len=220))
+        except Exception:
+            redacted = str(detail)[:220]
+        clean = " ".join(redacted.splitlines()).strip()
         sys.stderr.write(f"[native_cutover] {prefix}: {clean}\n")
         sys.stderr.flush()
     except Exception:
@@ -248,11 +256,14 @@ def _lookup_expected_sha256_from_sums(bin_path: Path) -> str | None:
 def _lookup_expected_sha256_from_manifest(bin_path: Path) -> str | None:
     manifest_path = bin_path.parent / "native_manifest.json"
     try:
-        if not manifest_path.is_file():
+        data = _get_envelope().read_json_file(manifest_path, default=None)
+    except Exception:
+        try:
+            if not manifest_path.is_file():
+                return None
+            data = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError, ValueError, UnicodeDecodeError):
             return None
-        data = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError, ValueError, UnicodeDecodeError):
-        return None
     if not isinstance(data, dict):
         return None
     direct = _validate_sha256_hex(data.get("sha256"))
@@ -679,6 +690,59 @@ def _run_python_fallback(phase: str, payload: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
+def _try_daemon_hook_phase(
+    phase: str,
+    payload: dict[str, Any],
+    *,
+    raw_json: bytes | None = None,
+    timeout_s: float = _NATIVE_HANDOFF_TIMEOUT_S,
+) -> NativeHookResult:
+    """Try the optional local loopback hook daemon when its state file exists."""
+    if _is_truthy_env("FRACTALPUS_DISABLE_NATIVE_HOOKS") or _is_truthy_env("FRACTALPUS_DISABLE_NATIVE_BLOOD"):
+        return NativeHookResult(ok=False, phase=phase, certified_s0=False, reason="daemon_disabled")
+    if phase not in ("pre-tool-use", "post-tool-use", "pre-invocation", "safety"):
+        return NativeHookResult(ok=False, phase=phase, certified_s0=False, reason="daemon_phase_unsupported")
+
+    ws_candidates = _extract_workspace_candidates(payload)
+    state_repo: Path | None = None
+    for cand in (*ws_candidates, str(_PLUGIN_ROOT)):
+        repo_path = Path(cand)
+        if (repo_path / ".ops" / "native_hook_daemon.json").is_file():
+            state_repo = repo_path
+            break
+    if state_repo is None:
+        return NativeHookResult(ok=False, phase=phase, certified_s0=False, reason="daemon_state_absent")
+
+    stdin_bytes = (
+        raw_json
+        if raw_json is not None
+        else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    )
+    try:
+        from fractalpus.native_cutover import hook_daemon as _hook_daemon
+
+        stdout_bytes, latency_ms = _hook_daemon.dispatch(
+            phase,
+            stdin_bytes,
+            repo_root=state_repo,
+            timeout_s=min(float(timeout_s), 1.0),
+            connect_timeout_s=0.05,
+        )
+        parsed = json.loads(stdout_bytes.decode("utf-8-sig").strip())
+        if isinstance(parsed, dict):
+            return NativeHookResult(
+                ok=True,
+                phase=phase,
+                response=parsed,
+                certified_s0=False,
+                reason="daemon_ok",
+                elapsed_ms=latency_ms,
+            )
+    except Exception as exc:
+        _log_stderr("hook daemon fallback", f"phase={phase} {type(exc).__name__}: {exc}")
+    return NativeHookResult(ok=False, phase=phase, certified_s0=False, reason="daemon_unavailable")
+
+
 def run_phase_with_fallback(
     phase: str,
     payload: dict[str, Any],
@@ -695,6 +759,9 @@ def run_phase_with_fallback(
         safety_deny = dispatcher._run_universal_safety_guard(payload)
         if safety_deny is not None:
             return safety_deny
+    daemon_res = _try_daemon_hook_phase(phase, payload, raw_json=raw_json, timeout_s=timeout_s)
+    if daemon_res.ok and daemon_res.response is not None:
+        return daemon_res.response
     native_res = try_native_hook_phase(phase, payload, raw_json=raw_json, timeout_s=timeout_s)
     if native_res.ok and native_res.response is not None:
         return native_res.response
@@ -839,8 +906,11 @@ def _emit_utf8_json(payload: dict[str, Any]) -> None:
         buf.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
         buf.flush()
     else:
-        sys.stdout.write(json.dumps(payload, ensure_ascii=True) + "\n")
-        sys.stdout.flush()
+        try:
+            _get_envelope().emit_response(payload)
+        except Exception:
+            sys.stdout.write(json.dumps(payload, ensure_ascii=True) + "\n")
+            sys.stdout.flush()
 
 
 def main(argv: list[str] | None = None) -> int:

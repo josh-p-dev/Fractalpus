@@ -13,16 +13,10 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import sys
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
-
-if __name__ == "__main__" and (__package__ is None or __package__ == ""):
-    _repo_root = str(Path(__file__).resolve().parent.parent)
-    if _repo_root not in sys.path:
-        sys.path.insert(0, _repo_root)
 
 from fractalpus.invention_synthesizer import (
     ASTNode,

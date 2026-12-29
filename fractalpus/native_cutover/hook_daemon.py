@@ -1199,14 +1199,18 @@ def main(argv: list[str] | None = None) -> int:
 
     if cmd == "dispatch":
         raw_stdin = sys.stdin.buffer.read()
-        stdout_bytes, _latency_ms = dispatch(
-            args.phase,
-            raw_stdin,
-            state_path=args.state_path,
-            repo_root=args.repo_root,
-            timeout_s=args.timeout,
-            connect_timeout_s=args.connect_timeout,
-        )
+        try:
+            stdout_bytes, _latency_ms = dispatch(
+                args.phase,
+                raw_stdin,
+                state_path=args.state_path,
+                repo_root=args.repo_root,
+                timeout_s=args.timeout,
+                connect_timeout_s=args.connect_timeout,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            sys.stderr.write(f"hook_daemon dispatch failed: {exc}\n")
+            return 1
         sys.stdout.buffer.write(stdout_bytes)
         sys.stdout.buffer.flush()
         return 0

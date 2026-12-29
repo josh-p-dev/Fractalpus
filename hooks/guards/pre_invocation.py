@@ -35,7 +35,7 @@ def _get_live_zone(payload: dict[str, Any]) -> tuple[str, str]:
         else:
             reason_str = str(reasons or "").strip()
         return norm_zone, reason_str
-    except Exception:
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError, AttributeError):
         return "UNKNOWN", ""
 
 

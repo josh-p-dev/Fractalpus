@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.4.3] - 2026-12-28
+
+Continuous micro-release **Fractalpus v5.4.3 — "Track K 4/4, Wave-2 Core 4/4, Sub-2s Doctor & Release-Parity Lock"**.
+
+### Added, Changed & Fixed (Since v5.4.2)
+- **Track K 4/4 Complete (#4008, #4023, #4025, Closes #3926):** Diff-scoped 4-check PR `Fast gate` + `<5s` `verify/slice`, external PR parity, 1-hop snipers, dynamic role discovery, Kill #5 stripped-PATH hook canary (`5/5` + `17/17` `hooks.registration`), and Kill #6 monotonic `@l0` fencing.
+- **Wave-2 Core 4/4 Complete (#3920, #3921, #3922, #3999):**
+  - **Track B-4 6/6 (#4003, #4010, #4014, #4037):** Strangler-Fig collapse of `adhoc_interceptor`, `dag_executor`, `base`/`mixins`/`constitution_kernel`, and `cone_context` onto `smartscript-depot` (`-2,890` net LOC).
+  - **Track C-1 (#4033):** O(1) `fast-retire` & `127.0.0.1` keep-alive RPC (Founder D5 PASS, `p95 = 2.48s < 3.0s`).
+  - **Track L-1 3/3 (#4035):** Blood S0 native production cutover (`do-route` & `merkle-fresh`, 100% green across Linux, macOS, and Windows).
+  - **Track S Live `<3s` Hunter (#4141):** Live `full_antigravity_local` scanner budget cured (`2932.94ms`).
+- **Wave-3 Core Velocity (#4143, #4144, #4148, #4151, #4152):** Sub-2s bounded concurrent `fractalpus doctor`, sub-1s `scandir`/overlapped I/O `fractalpus status`, Track O stuck-swarm rescue & zombie auto-archive, fleet-wide `127.0.0.1` keep-alive `cs_transport_cell.py` pool (`p50 = 1.35ms`), and push-first `send_message` PCP contracts.
+- **Sterile Wheel & Release Workflow Hardening (#4142, #4155):** Removed stale `_DELEGATED_HOOK_SCRIPTS` import in `fractalpus/doctor.py` (restoring sterile `wheel_smoke_gate` `fractalpus doctor --json`), scoped `doc_missing_cli_command` in `scripts/check_public_hygiene.py` to CLI-index docs (`llms.txt`, `docs/AGENT-SETUP.md`), and documented `fractalpus nozzle` in `docs/AGENT-SETUP.md`.
+
 ## [5.4.2] - 2026-12-28
 
 Continuous micro-release **Fractalpus v5.4.2 — "Multi-Project L0, Living MCP Singularity & Live 50-Spawn RPC Bench"**.

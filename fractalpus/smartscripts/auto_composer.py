@@ -1308,7 +1308,7 @@ def compose_goal(
                 receipt = exec_fn(
                     best_plan,
                     initial_inputs=initial_inputs,
-                    catalog=resolved_catalog,
+                    catalog=active_catalog,
                     pack_registry=pack_registry,
                     dry_run=dry_run,
                     repo_root=repo_root,

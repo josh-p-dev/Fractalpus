@@ -87,6 +87,7 @@ def rust_descriptors_payload() -> tuple[str, list[dict[str, Any]]]:
             "platform::parity_tests",
             "--",
             "--nocapture",
+            "--test-threads=1",
         ],
         timeout=300,
         cwd=str(REPO_ROOT),
@@ -102,8 +103,8 @@ def rust_descriptors_payload() -> tuple[str, list[dict[str, Any]]]:
 
     raw_json_str: str | None = None
     for line in proc.stdout.splitlines():
-        if line.startswith(_JSON_PREFIX):
-            raw_json_str = line[len(_JSON_PREFIX) :].strip()
+        if _JSON_PREFIX in line:
+            raw_json_str = line.split(_JSON_PREFIX, 1)[1].strip()
             break
 
     assert raw_json_str is not None, (

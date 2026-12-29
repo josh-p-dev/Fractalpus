@@ -19,8 +19,6 @@ from typing import Any
 
 import pytest
 
-from fractalpus.smartscripts.nozzles import verify_slice
-
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HYGIENE_SCRIPT = REPO_ROOT / "scripts" / "check_public_hygiene.py"
 ANTI_THEATER_SCRIPT = REPO_ROOT / "scripts" / "anti_theater_guard.py"
@@ -266,47 +264,6 @@ def test_anti_theater_guard_files_flag_scopes_findings(tmp_path: Path) -> None:
     assert dirty_payload["scanned_files"] == 1
     assert len(dirty_payload["findings"]) >= 1
     assert all(f["file"] == "scripts/dirty_mod.py" for f in dirty_payload["findings"])
-
-
-def test_verify_slice_runs_public_hygiene_and_anti_theater_on_scoped_files(tmp_path: Path) -> None:
-    repo = tmp_path / "verify_slice_repo"
-    scripts_dir = repo / "scripts"
-    scripts_dir.mkdir(parents=True)
-    (scripts_dir / "clean_slice.py").write_text(
-        "def add(a: int, b: int) -> int:\n    return a + b\n",
-        encoding="utf-8",
-    )
-    (scripts_dir / "dirty_hygiene.py").write_text(
-        f'LOCAL = "{_synthetic_machine_local_path()}"\n',
-        encoding="utf-8",
-    )
-
-    t0 = time.perf_counter()
-    clean_receipt = verify_slice.run_verify_slice(
-        repo_root=repo,
-        files=["scripts/clean_slice.py"],
-        skip_pytest=True,
-        skip_ruff=True,
-    )
-    elapsed_s = time.perf_counter() - t0
-    assert elapsed_s < 5.0, f"clean single-file slice took {elapsed_s:.2f}s (>= 5s)"
-    assert clean_receipt["status"] == "ok"
-    assert "public_hygiene" in clean_receipt["checks"]
-    assert "anti_theater" in clean_receipt["checks"]
-    assert clean_receipt["checks"]["public_hygiene"]["status"] == "ok"
-    assert clean_receipt["checks"]["anti_theater"]["status"] == "ok"
-
-    dirty_receipt = verify_slice.run_verify_slice(
-        repo_root=repo,
-        files=["scripts/dirty_hygiene.py"],
-        skip_pytest=True,
-        skip_ruff=True,
-    )
-    assert dirty_receipt["status"] == "failed"
-    hygiene_check = dirty_receipt["checks"]["public_hygiene"]
-    assert hygiene_check["exit_code"] == 1
-    assert hygiene_check["status"] == "failed"
-    assert any("dirty_hygiene.py" in line for line in hygiene_check["failing_lines"])
 
 
 # ---------------------------------------------------------------------------

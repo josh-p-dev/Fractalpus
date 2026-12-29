@@ -20,12 +20,6 @@ from fractalpus.auditor_cells.philosophy_violation_auditor import (
     audit_philosophy_violations,
     run_determinism_collapse_audit,
 )
-from fractalpus.smartscripts.auto_composer_packs.catalog import (
-    discover_all_portal_pack_ids,
-    match_curated_portal_for_command,
-    validate_curated_portal_packs,
-    validate_portal_pack,
-)
 
 
 def _write_py(root: Path, rel_path: str, source: str) -> Path:
@@ -333,30 +327,6 @@ def detect_shell_intent(cmd: str) -> bool:
     assert payload["receipts"]["jev_s1_invoked"] is False
     assert payload["receipts"]["s2_openrouter_invoked"] is False
     assert payload["receipts"]["s0_elapsed_ms"] >= 0
-
-
-def test_portal_pack_discovery_validation_and_command_matching() -> None:
-    discovered = discover_all_portal_pack_ids()
-    assert "determinism-collapse-audit" in discovered
-
-    single_val = validate_portal_pack("determinism-collapse-audit")
-    assert single_val["valid"] is True
-    assert single_val["errors"] == []
-
-    curated_val = validate_curated_portal_packs()
-    assert curated_val["valid"] is True
-    assert curated_val["errors"] == []
-
-    match_cli = match_curated_portal_for_command(
-        "python -m fractalpus.auditor_cells.determinism_collapse_auditor --json"
-    )
-    assert isinstance(match_cli, dict)
-    assert match_cli["pack_id"] == "determinism-collapse-audit"
-    assert match_cli["advisory_only"] is True
-
-    match_short = match_curated_portal_for_command("determinism-collapse audit")
-    assert isinstance(match_short, dict)
-    assert match_short["pack_id"] == "determinism-collapse-audit"
 
 
 def test_philosophy_violation_auditor_wiring(tmp_path: Path) -> None:

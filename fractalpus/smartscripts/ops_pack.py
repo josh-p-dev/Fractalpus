@@ -1329,21 +1329,11 @@ def run_podcast_compile(
     voices: Sequence[str] = ("af_heart", "am_michael"),
     max_chunk_chars: int = 420,
 ) -> dict[str, Any]:
-    """Compile a markdown script into a CueSheetV1 JSON artifact ($0)."""
-    from fractalpus.podcast.pipeline import compile_cues
-
-    body = text
-    if not body and input_path is not None:
-        body = Path(input_path).read_text(encoding="utf-8")
-    cues = compile_cues(
-        body,
-        min_minutes=min_minutes,
-        voices=voices,
-        max_chunk_chars=max_chunk_chars,
+    """Retired in v5.5.0 after ``fractalpus.podcast`` removal; fails closed."""
+    del text, input_path, output_path, min_minutes, voices, max_chunk_chars
+    raise RuntimeError(
+        "podcast-compile has been retired in v5.5.0 (fractalpus.podcast removed)."
     )
-    if output_path is not None:
-        Path(output_path).write_text(json.dumps(cues, indent=2, sort_keys=True), encoding="utf-8")
-    return cues
 
 
 def run_ops_pack_skill(skill_id: str, **kwargs: Any) -> dict[str, Any]:

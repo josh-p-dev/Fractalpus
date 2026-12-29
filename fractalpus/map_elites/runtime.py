@@ -32,6 +32,13 @@ from fractalpus.map_elites.archive import (
     MapElitesArchive,
     initialize_archive,
 )
+from fractalpus.map_elites.cvt_archive import (
+    CVTArchive,
+    CVTArchiveConfig,
+    DEFAULT_CVT_ARCHIVE_PATH,
+    create_admission_receipt,
+)
+from fractalpus.octopus_ledger.emitter import record_organ_activation
 from fractalpus.rsi._io import file_lock
 
 _FAILED_VERDICTS: frozenset[str] = frozenset(
@@ -251,6 +258,26 @@ def _extract_descriptor(record: Mapping[str, Any]) -> BehavioralDescriptor:
     )
 
 
+def _extract_cvt_descriptor(record: Mapping[str, Any], entry: EliteEntry) -> dict[str, float]:
+    raw_desc = record.get("descriptor") if isinstance(record.get("descriptor"), Mapping) else {}
+
+    def _dim(key: str, default: float) -> float:
+        val = _as_finite_float(raw_desc.get(key))
+        if val is None:
+            val = _as_finite_float(record.get(key))
+        return _clamp01(val if val is not None else default)
+
+    return {
+        "quality": _dim("quality", entry.fitness),
+        "latency": _dim("latency", entry.descriptor.speed),
+        "cost": _dim("cost", entry.descriptor.cost),
+        "simplicity": _dim("simplicity", entry.descriptor.simplicity),
+        "generality": _dim("generality", entry.descriptor.generality),
+        "novelty": _dim("novelty", 0.5),
+        "robustness": _dim("robustness", 0.5),
+    }
+
+
 def _extract_fitness(record: Mapping[str, Any]) -> float:
     for key in ("fitness", "score", "reward", "success_rate", "quality"):
         val = _as_finite_float(record.get(key))
@@ -384,8 +411,19 @@ def update_archive_from_outcomes(
 
     inserted = 0
     displaced = 0
+    cvt_inserted = 0
     total_tokens_saved = 0
     total_ms_saved = 0.0
+
+    cvt_archive_path = root / DEFAULT_CVT_ARCHIVE_PATH
+    cvt_journal_path = cvt_archive_path.with_name("cvt_map_elites_journal.jsonl")
+    if cvt_archive_path.is_file():
+        cvt_archive = CVTArchive.load(cvt_archive_path)
+    else:
+        cvt_archive = CVTArchive(
+            CVTArchiveConfig(archive_path=cvt_archive_path, journal_path=cvt_journal_path)
+        )
+    cvt_before = cvt_archive.cell_digest()
 
     # Serialize the complete read/modify/write, including concurrent first use.
     with file_lock(archive_path):
@@ -407,6 +445,31 @@ def update_archive_from_outcomes(
                 total_ms_saved += ms_saved
                 if res.displaced_id is not None:
                     displaced += 1
+            try:
+                cvt_desc = _extract_cvt_descriptor(record, entry)
+                fitness = entry.fitness
+                candidate_id = entry.candidate_id
+                receipt = create_admission_receipt(
+                    candidate_id=candidate_id,
+                    centroid_version=cvt_archive.centroid_version,
+                    descriptor_digest=cvt_archive.descriptor_digest(cvt_desc),
+                    fitness=fitness,
+                )
+                cvt_res = cvt_archive.insert_atomic(
+                    candidate_id=candidate_id,
+                    descriptor=cvt_desc,
+                    fitness=fitness,
+                    receipt=receipt,
+                    payload_ref=entry.payload_ref,
+                    parent_id=entry.parent_id,
+                    generation=entry.generation,
+                    mutation_operator=entry.mutation_operator,
+                    metadata=entry.metadata,
+                )
+                if cvt_res.accepted:
+                    cvt_inserted += 1
+            except (ValueError, KeyError, TypeError):
+                continue
 
         if inserted:
             archive.save(archive_path)
@@ -414,6 +477,10 @@ def update_archive_from_outcomes(
             if persisted.cell_digest() != archive.cell_digest():
                 raise ValueError("MAP-Elites archive verification failed")
             archive = persisted
+
+    if cvt_inserted and cvt_archive_path.is_file():
+        cvt_archive = CVTArchive.load(cvt_archive_path)
+    cvt_after = cvt_archive.cell_digest()
 
     tokens_saved_est = max(0, int(total_tokens_saved))
     ms_saved = max(0.0, float(total_ms_saved))
@@ -423,6 +490,47 @@ def update_archive_from_outcomes(
         decision.verify_change(
             before, after, archive_updates=inserted, displaced=displaced,
             tokens_saved_est=tokens_saved_est, ms_saved=ms_saved,
+            cvt_inserted=cvt_inserted, cvt_centroid_version=cvt_archive.centroid_version,
+        )
+
+    if emit_ledger and (cvt_inserted > 0 or cvt_before != cvt_after):
+        cvt_exec_id = (
+            decision.invocation["execution_id"]
+            if decision.invocation and decision.invocation.get("execution_id")
+            else (execution_id or uuid4().hex)
+        )
+        record_organ_activation(
+            "fractalpus.octopus_brain.cvt_map_elites",
+            phase="map_elites.cvt_archive_updated",
+            invoked=True,
+            effective=True,
+            provenance="live_execution",
+            ops_dir=root / ".ops",
+            execution_id=cvt_exec_id,
+            detail={
+                "surface": "cvt_archive_update",
+                "event": "map_elites.cvt_archive_updated",
+            },
+            decision_contract={
+                "schema_version": DECISION_CONTRACT_SCHEMA,
+                "producer_id": "fractalpus.octopus_brain.cvt_map_elites",
+                "identified_consumer": "map_elites.runtime.update_archive_from_outcomes",
+                "activation_mechanism": "update_archive_from_outcomes",
+                "default_on": True,
+            },
+            decision_effect={
+                "schema_version": DECISION_EFFECT_SCHEMA,
+                "producer_id": "fractalpus.octopus_brain.cvt_map_elites",
+                "claimed_state": "EFFECTIVE",
+                "provenance": "live_execution",
+                "crash_count": 0,
+                "behavioral_delta": {
+                    "changed": True,
+                    "before": cvt_before,
+                    "after": cvt_after,
+                    "receipt_id": f"cvt:{cvt_after[:16]}",
+                },
+            },
         )
 
     return {
@@ -435,6 +543,10 @@ def update_archive_from_outcomes(
         "tokens_saved_est": int(tokens_saved_est),
         "ms_saved": float(ms_saved),
         "effective": bool(effective),
+        "cvt_inserted": int(cvt_inserted),
+        "cvt_total_elites": len(cvt_archive),
+        "cvt_archive_path": str(cvt_archive_path),
+        "cvt_centroid_version": cvt_archive.centroid_version,
     }
 
 

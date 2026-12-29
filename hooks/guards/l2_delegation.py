@@ -54,6 +54,13 @@ _L2_RUNTIME_CLOSEOUT_BASENAMES: frozenset[str] = frozenset({
     "shift_handoff.md",
     "shift_handoff.json",
 })
+_SNIPER_CLOSEOUT_BASENAMES: frozenset[str] = frozenset({
+    "done.json",
+    "deliverable.md",
+    "pcp_card.json",
+    "shift_handoff.json",
+    "shift_handoff.md",
+})
 _L2_RUNTIME_BRIEF_SUFFIX = "_brief.md"
 _RUNTIME_DOC_EXTENSIONS: frozenset[str] = frozenset({".md", ".json", ".txt", ".yaml", ".yml"})
 _RUNTIME_RUN_EXTENSIONS: frozenset[str] = frozenset({".md", ".json", ".jsonl", ".txt", ".yaml", ".yml"})
@@ -566,6 +573,77 @@ def _resolve_canonical_within_worktree(raw_path: str, ws_root: Path | None) -> P
     return resolved
 
 
+def _is_sniper_closeout_artifact(
+    raw_target: str,
+    ws_root: Path | None,
+    payload: dict[str, Any] | None = None,
+) -> bool:
+    """Return True iff ``raw_target`` is a sniper closeout artifact in its own ``output_dir`` or ``.ops/``."""
+    cleaned_target = _strip_extended_length_prefix(raw_target).strip()
+    if not cleaned_target:
+        return False
+    basename_low = Path(cleaned_target.replace("\\", "/")).name.strip().lower()
+    if basename_low not in _SNIPER_CLOSEOUT_BASENAMES:
+        return False
+
+    active_root = _resolve_active_sniper_worktree_root(ws_root, payload) or ws_root
+    target_path = _resolve_target_path(cleaned_target, active_root)
+    if target_path is None:
+        return False
+
+    card = _resolve_shift_card_dict(payload, ws_root) if isinstance(payload, dict) else None
+    sources: list[dict[str, Any]] = []
+    if isinstance(card, dict):
+        sources.append(card)
+    if isinstance(payload, dict):
+        sources.append(payload)
+
+    for src in sources:
+        for dir_key in ("output_dir", "artifact_dir"):
+            raw_dir = src.get(dir_key)
+            if isinstance(raw_dir, str) and raw_dir.strip():
+                resolved_dir = _resolve_target_path(raw_dir.strip(), active_root)
+                if resolved_dir is not None and _path_is_within(target_path, resolved_dir):
+                    return True
+        raw_sentinel = src.get("done_sentinel")
+        if isinstance(raw_sentinel, str) and raw_sentinel.strip():
+            resolved_sentinel = _resolve_target_path(raw_sentinel.strip(), active_root)
+            if resolved_sentinel is not None and (
+                _norm_path_key(target_path) == _norm_path_key(resolved_sentinel)
+                or _path_is_within(target_path, resolved_sentinel.parent)
+            ):
+                return True
+
+    candidate_roots: list[Path] = []
+    for root_cand in (active_root, ws_root):
+        if root_cand is not None:
+            candidate_roots.append(root_cand)
+            primary = _resolve_validated_worktree_primary_repo(root_cand)
+            if primary is not None:
+                candidate_roots.append(primary)
+
+    for root in candidate_roots:
+        try:
+            canon_root = root.resolve(strict=False)
+        except (OSError, ValueError):
+            continue
+        ops_dir = canon_root / ".ops"
+        if ops_dir.is_symlink():
+            continue
+        try:
+            ops_resolved = ops_dir.resolve(strict=False)
+        except (OSError, ValueError):
+            continue
+        if os.path.normcase(os.path.normpath(str(ops_resolved))) != os.path.normcase(
+            os.path.normpath(str(ops_dir))
+        ):
+            continue
+        if _path_is_within(target_path, ops_resolved):
+            return True
+
+    return False
+
+
 def _is_target_in_declared_sniper_files(
     raw_target: str,
     sniper_files: list[str],
@@ -575,6 +653,8 @@ def _is_target_in_declared_sniper_files(
     allow_globs: bool = False,
 ) -> bool:
     """Return True iff ``raw_target`` resolves inside the active worktree and matches a declared sniper file."""
+    if _is_sniper_closeout_artifact(raw_target, ws_root, payload):
+        return True
     if ws_root is None or not sniper_files:
         return False
     cleaned_target = _strip_extended_length_prefix(raw_target).strip()
@@ -674,6 +754,8 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                         target, ws_root, allowed_dirs, level=level
                     ):
                         continue
+                    if _is_sniper_closeout_artifact(target, ws_root, payload):
+                        continue
                     cands = _candidate_paths(target, ws_root)
                     norm_target = cands[0] if cands else _strip_extended_length_prefix(target).strip()
                     if norm_target:
@@ -728,6 +810,8 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                     if _is_allowed_coordinator_runtime_artifact(
                         target, ws_root, allowed_dirs, level=level
                     ):
+                        continue
+                    if _is_sniper_closeout_artifact(target, ws_root, payload):
                         continue
                     cands = _candidate_paths(target, ws_root)
                     norm_target = cands[0] if cands else _strip_extended_length_prefix(target).strip()
@@ -901,13 +985,21 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                     return _allow_response(harness)
                 is_sniper, sniper_files = _resolve_sniper_context(payload, ws_root)
                 if is_sniper:
+                    sniper_product_pairs = [
+                        (raw_t, norm_t)
+                        for raw_t, norm_t in product_target_pairs
+                        if not _is_sniper_closeout_artifact(raw_t, ws_root, payload)
+                    ]
+                    if not sniper_product_pairs:
+                        return _allow_response(harness)
+                    sniper_product_targets = [norm for _, norm in sniper_product_pairs]
                     if not sniper_files:
                         return _deny_response(
-                            f"HARD BLOCK: Sniper L2 edit '{product_targets[0]}' denied "
+                            f"HARD BLOCK: Sniper L2 edit '{sniper_product_targets[0]}' denied "
                             "(missing/empty declared sniper_files).",
                             harness,
                         )
-                    for raw_target, norm_target in product_target_pairs:
+                    for raw_target, norm_target in sniper_product_pairs:
                         if not _is_target_in_declared_sniper_files(
                             raw_target, sniper_files, ws_root, payload=payload
                         ):
@@ -920,7 +1012,7 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                     def _track_sniper_edit(st: dict[str, Any]) -> tuple[bool, str | None]:
                         edited_files = list(st.get("edited_files") or [])
                         concern_buckets = list(st.get("concern_buckets") or [])
-                        for norm_target in product_targets:
+                        for norm_target in sniper_product_targets:
                             if norm_target not in edited_files:
                                 edited_files.append(norm_target)
                             bucket = _classify_concern_bucket(norm_target)

@@ -101,21 +101,28 @@ _ZERO_STEP_LOG_RE = re.compile(
 )
 _BILLING_QUOTA_TOKENS: tuple[str, ...] = (
     "recent account payments have failed",
+    "account payments",
     "spending limit needs to be increased",
     "spending limit",
     "billing limit",
+    "billing",
     "payment failed",
     "account payments have failed",
     "actions minutes",
     "minutes quota",
     "runner quota",
     "hosted runner quota",
+    "quota exceeded",
     "job was not started",
     "job was not acquired by runner",
     "no hosted runner",
     "actions is disabled",
     "your account is locked",
+    "account is locked",
     "job failed before starting",
+    "failed to start",
+    "could not be provisioned",
+    "runner could not be provisioned",
 )
 
 _RUN_JOB_RE = re.compile(r"/actions/runs/(\d+)/job/(\d+)")
@@ -660,16 +667,39 @@ def _is_zero_step_or_billing_failure(
     check: Mapping[str, Any] | None = None,
 ) -> bool:
     """Return True for zero-step job failures or GitHub Actions billing/spending/quota blockers."""
+    extra_parts: list[str] = []
     if isinstance(check, Mapping):
+        runner_id = check.get("runner_id")
         steps = check.get("steps")
+        if isinstance(runner_id, int) and not isinstance(runner_id, bool) and runner_id == 0:
+            return True
         if isinstance(steps, list) and len(steps) == 0:
             return True
-    haystack = f"{check_name}\n{log_text}".lower()
+        annotations = check.get("annotations")
+        if isinstance(annotations, list):
+            for ann in annotations:
+                if isinstance(ann, str) and ann.strip():
+                    extra_parts.append(ann)
+                elif isinstance(ann, Mapping):
+                    for key in ("message", "title", "raw_details"):
+                        val = ann.get(key)
+                        if isinstance(val, str) and val.strip():
+                            extra_parts.append(val)
+        for key in ("message", "summary"):
+            val = check.get(key)
+            if isinstance(val, str) and val.strip():
+                extra_parts.append(val)
+        output_node = check.get("output")
+        if isinstance(output_node, str) and output_node.strip():
+            extra_parts.append(output_node)
+        elif isinstance(output_node, Mapping):
+            for key in ("title", "summary", "text"):
+                val = output_node.get(key)
+                if isinstance(val, str) and val.strip():
+                    extra_parts.append(val)
+    extra_text = "\n".join(extra_parts)
+    haystack = f"{check_name}\n{log_text}\n{extra_text}".lower()
     if any(tok in haystack for tok in _BILLING_QUOTA_TOKENS):
-        return True
-    if "quota exceeded" in haystack and any(
-        ctx in haystack for ctx in ("actions", "billing", "runner", "minutes", "spending", "github")
-    ):
         return True
     if _ZERO_STEP_LOG_RE.search(haystack):
         return True
@@ -695,6 +725,8 @@ def classify_failure(
 
     if _is_zero_step_or_billing_failure(log_text, check_name=check_name, check=check):
         return {
+            "classification": "EXTERNAL_INFRA_BLOCK",
+            "spawn_sniper": False,
             "family": "infra_billing_or_quota",
             "deterministic_category": "infra_billing_or_quota",
             "directive": _FAMILY_DIRECTIVES["infra_billing_or_quota"],
@@ -849,6 +881,10 @@ def classify_failure(
             used_jev = False
 
     return {
+        "classification": (
+            "EXTERNAL_INFRA_BLOCK" if family == "infra_billing_or_quota" else family
+        ),
+        "spawn_sniper": family != "infra_billing_or_quota",
         "family": family,
         "deterministic_category": deterministic_category,
         "directive": directive,
@@ -1387,7 +1423,10 @@ class CITriageSniperV2:
 
             # External infra billing/spending-limit/runner-quota/zero-step blocker:
             # emit a rate-limited alert to @l0/@cos and NEVER spawn code-fix snipers.
-            if classification["family"] == "infra_billing_or_quota":
+            if (
+                classification.get("spawn_sniper") is False
+                or classification["family"] == "infra_billing_or_quota"
+            ):
                 alert_key = "infra_billing_or_quota"
                 prev_alert = infra_alerts.get(alert_key)
                 prev_ts = (
@@ -1437,6 +1476,8 @@ class CITriageSniperV2:
                         }
                     infra_event = {
                         "action": "alert_infra_billing_or_quota",
+                        "classification": "EXTERNAL_INFRA_BLOCK",
+                        "spawn_sniper": False,
                         "pr_number": pr_number,
                         "head_sha": head_sha,
                         "branch": branch,
@@ -1452,6 +1493,8 @@ class CITriageSniperV2:
                 else:
                     infra_event = {
                         "action": "skip_infra_billing_or_quota_rate_limited",
+                        "classification": "EXTERNAL_INFRA_BLOCK",
+                        "spawn_sniper": False,
                         "pr_number": pr_number,
                         "head_sha": head_sha,
                         "branch": branch,

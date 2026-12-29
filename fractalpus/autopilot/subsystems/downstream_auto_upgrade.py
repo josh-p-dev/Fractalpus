@@ -28,11 +28,14 @@ def run_downstream_auto_upgrade_tick(
     del kwargs
     resolved_repo: Path | str | None = repo_dir
     resolved_dry_run = False
+    shifts_dir: Path | str | None = None
 
     if isinstance(repo_root, Mapping):
         if resolved_repo is None:
             resolved_repo = repo_root.get("repo_dir") or repo_root.get("repo_root")
         resolved_dry_run = bool(repo_root.get("dry_run", False))
+        if repo_root.get("shifts_dir"):
+            shifts_dir = repo_root.get("shifts_dir")
     elif resolved_repo is None and repo_root is not None:
         resolved_repo = repo_root
 
@@ -40,6 +43,8 @@ def run_downstream_auto_upgrade_tick(
         if resolved_repo is None:
             resolved_repo = dry_run.get("repo_dir") or dry_run.get("repo_root")
         resolved_dry_run = bool(resolved_dry_run or dry_run.get("dry_run", False))
+        if shifts_dir is None and dry_run.get("shifts_dir"):
+            shifts_dir = dry_run.get("shifts_dir")
     else:
         resolved_dry_run = bool(resolved_dry_run or dry_run)
 
@@ -47,13 +52,18 @@ def run_downstream_auto_upgrade_tick(
         repo_root=resolved_repo,
         dry_run=resolved_dry_run,
         quiet=True,
+        shifts_dirs=[shifts_dir] if shifts_dir else None,
     )
     ok = result.get("status") != "error" and result.get("status") != "failed"
-    return {
+    payload: dict[str, Any] = {
         "ok": ok,
         "subsystem": "downstream_auto_upgrade",
         "result": result,
     }
+    for key in ("action", "active_shifts", "reason"):
+        if key in result:
+            payload[key] = result[key]
+    return payload
 
 
 SUBSYSTEM_SPEC: dict[str, Any] = {

@@ -14,6 +14,7 @@ automatic background upgrades (default ``enabled: false``) with:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
@@ -27,6 +28,7 @@ import time
 from typing import Any, Callable, Iterator
 import urllib.error
 import urllib.request
+import zipfile
 
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
@@ -697,6 +699,166 @@ def _base_receipt(
     }
 
 
+_INACTIVE_SHIFT_STATUSES: frozenset[str] = frozenset(
+    {"retired", "archived", "completed", "done", "closed", "failed"}
+)
+
+
+def count_active_shifts(
+    repo_root: Path | str | None = None,
+    *,
+    shifts_dirs: Sequence[Path | str] | None = None,
+) -> tuple[int, list[str]]:
+    """Count active bus shift cards across repo ``.ops/shifts`` and configured shift dirs."""
+    candidate_dirs: list[Path] = []
+    seen_dirs: set[str] = set()
+
+    def _add_dir(raw: Path | str | None) -> None:
+        if raw is None:
+            return
+        p = Path(raw).expanduser()
+        key = os.path.normcase(os.path.normpath(str(p)))
+        if key not in seen_dirs:
+            seen_dirs.add(key)
+            candidate_dirs.append(p)
+
+    if repo_root is not None:
+        root = Path(repo_root).expanduser()
+        _add_dir(root / ".ops" / "shifts")
+        repo_cfg = _read_json_dict(root / ".ops" / "fractalpus.json")
+        paths_cfg = repo_cfg.get("paths")
+        if isinstance(paths_cfg, dict) and isinstance(paths_cfg.get("shifts_dir"), str) and paths_cfg["shifts_dir"].strip():
+            _add_dir(paths_cfg["shifts_dir"].strip())
+        elif isinstance(repo_cfg.get("shifts_dir"), str) and repo_cfg["shifts_dir"].strip():
+            _add_dir(repo_cfg["shifts_dir"].strip())
+
+    if shifts_dirs is not None:
+        for sd in shifts_dirs:
+            _add_dir(sd)
+    elif repo_root is None:
+        _add_dir(default_user_state_dir() / "shifts")
+
+    active_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for sdir in candidate_dirs:
+        if not sdir.is_dir():
+            continue
+        try:
+            entries = sorted(sdir.glob("*.json"))
+        except OSError:
+            continue
+        for card_path in entries:
+            if card_path.name.lower().endswith(".staleness.json"):
+                continue
+            card = _read_json_dict(card_path)
+            if not card:
+                continue
+            status = str(card.get("status") or "").strip().lower()
+            if status in _INACTIVE_SHIFT_STATUSES:
+                continue
+            if (
+                bool(card.get("retired"))
+                or bool(card.get("archived"))
+                or bool(card.get("done"))
+                or card.get("active") is False
+            ):
+                continue
+            shift_id = str(
+                card.get("cid")
+                or card.get("conversation_id")
+                or card.get("slot")
+                or ""
+            ).strip()
+            if not shift_id:
+                if not any(k in card for k in ("level", "role", "status")):
+                    continue
+                shift_id = card_path.stem
+            if shift_id not in seen_ids:
+                seen_ids.add(shift_id)
+                active_ids.append(shift_id)
+    return len(active_ids), active_ids
+
+
+def verify_staged_wheel_canary(
+    stage_or_wheel: Path | str,
+    *,
+    python_executable: str | None = None,
+    timeout: float = 30.0,
+) -> dict[str, Any]:
+    """Run an isolated pre-swap canary import against a staged directory or ``.whl`` file."""
+    target = Path(stage_or_wheel).expanduser()
+    if not target.exists():
+        return {
+            "ok": False,
+            "canary_ok": False,
+            "version": "",
+            "error": f"staged_path_missing:{target}",
+        }
+    py = python_executable or sys.executable
+    canary_code = (
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        "import fractalpus, fractalpus._paths; "
+        "print(getattr(fractalpus, '__version__', ''))"
+    )
+    kwargs = windows_silent_subprocess_kwargs()
+
+    def _run_probe(stage_dir: Path) -> dict[str, Any]:
+        try:
+            proc = subprocess.run(
+                [py, "-I", "-B", "-c", canary_code, str(stage_dir)],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                shell=False,
+                check=False,
+                **kwargs,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "canary_ok": False,
+                "version": "",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or f"exit_{proc.returncode}").strip()[:500]
+            return {
+                "ok": False,
+                "canary_ok": False,
+                "version": "",
+                "error": err,
+            }
+        ver = (proc.stdout or "").strip().splitlines()[-1].strip() if (proc.stdout or "").strip() else ""
+        return {
+            "ok": True,
+            "canary_ok": True,
+            "version": ver,
+            "error": "",
+        }
+
+    if target.is_file() and target.suffix.lower() == ".whl":
+        try:
+            with tempfile.TemporaryDirectory(prefix="fractalpus_canary_") as tmp_dir:
+                with zipfile.ZipFile(target, "r") as zf:
+                    zf.extractall(tmp_dir)
+                return _run_probe(Path(tmp_dir))
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "canary_ok": False,
+                "version": "",
+                "error": f"wheel_extract_failed:{type(exc).__name__}: {exc}",
+            }
+    if target.is_dir():
+        return _run_probe(target)
+    return {
+        "ok": False,
+        "canary_ok": False,
+        "version": "",
+        "error": f"unsupported_stage_target:{target}",
+    }
+
+
 def run_downstream_auto_upgrade(
     repo_root: Path | str | None = None,
     *,
@@ -705,10 +867,13 @@ def run_downstream_auto_upgrade(
     quiet: bool = False,
     user_config_path: Path | None = None,
     state_dir: Path | None = None,
+    shifts_dirs: Sequence[Path | str] | None = None,
     github_repo: str = DEFAULT_GITHUB_REPO,
     installed_version: str | None = None,
     fetch_fn: Callable[..., dict[str, Any]] | None = None,
     upgrade_runner: Callable[..., dict[str, Any]] | None = None,
+    pre_swap_canary: Callable[[], dict[str, Any]] | None = None,
+    staged_wheel_path: Path | str | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Execute one fail-closed downstream opt-in auto-upgrade check/apply cycle."""
@@ -738,6 +903,18 @@ def run_downstream_auto_upgrade(
         receipt["status"] = "skipped"
         receipt["skipped_reason"] = "self_repo"
         return receipt
+
+    if not force:
+        active_count, active_ids = count_active_shifts(root, shifts_dirs=shifts_dirs)
+        if active_count > 0:
+            receipt["ok"] = True
+            receipt["action"] = "deferred_active_shifts"
+            receipt["status"] = "deferred_active_shifts"
+            receipt["skipped_reason"] = "active_shifts"
+            receipt["active_shifts"] = active_count
+            receipt["active_shift_ids"] = active_ids
+            receipt["reason"] = f"Deferred auto-upgrade while {active_count} bus shift(s) are active"
+            return receipt
 
     with acquire_lock(lock_path) as acquired:
         if not acquired:
@@ -807,6 +984,34 @@ def run_downstream_auto_upgrade(
             receipt["target_ref"] = target_ref
             return receipt
 
+        if pre_swap_canary is not None or (
+            cfg.get("verify_canary", True) and staged_wheel_path is not None
+        ):
+            try:
+                canary_res = (
+                    pre_swap_canary()
+                    if pre_swap_canary is not None
+                    else verify_staged_wheel_canary(staged_wheel_path)  # type: ignore[arg-type]
+                )
+            except Exception as exc:  # noqa: BLE001
+                canary_res = {
+                    "ok": False,
+                    "canary_ok": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            if not isinstance(canary_res, dict) or not canary_res.get("ok") or canary_res.get("canary_ok") is False:
+                err_detail = (
+                    str(canary_res.get("error") or "canary_failed")
+                    if isinstance(canary_res, dict)
+                    else "canary_failed"
+                )
+                receipt["status"] = "failed"
+                receipt["canary_ok"] = False
+                receipt["rolled_back"] = True
+                receipt["error"] = f"pre_swap_canary_failed: {err_detail}"
+                write_state(state_path, receipt)
+                return receipt
+
         runner = upgrade_runner or _default_upgrade_runner
         try:
             up_res = runner(target_ref, repo_root=root)
@@ -866,6 +1071,7 @@ __all__ = [
     "STATE_FILENAME",
     "acquire_lock",
     "compare_semver",
+    "count_active_shifts",
     "default_user_config_path",
     "default_user_state_dir",
     "fetch_latest_github_release",
@@ -883,5 +1089,6 @@ __all__ = [
     "resolve_state_path",
     "run_downstream_auto_upgrade",
     "save_auto_upgrade_config",
+    "verify_staged_wheel_canary",
     "write_state",
 ]

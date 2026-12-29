@@ -7,18 +7,18 @@ ownership, and extracts ONLY direct human user turns.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
 import json
 import os
-from pathlib import Path
 import re
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from fractalpus.intent_archaeology.airgap import (
@@ -34,11 +34,10 @@ from fractalpus.intent_archaeology.harvesters import (
     is_automated_or_boilerplate_prompt,
     make_prompt_id,
     normalize_timestamp_utc,
-    path_belongs_to_repo,
 )
 
 HARVEST_INDEX_FILENAME = "harvest_index.json"
-HARVEST_INDEX_SCHEMA_VERSION = "AntigravityHarvestIndexV1"
+HARVEST_INDEX_SCHEMA_VERSION = "AntigravityHarvestIndexV2"
 _SIDECAR_NAMES: tuple[str, ...] = ("metadata.json", "session.json", "conversation.json")
 _PREFILTER_CHUNK_BYTES = 1 << 16
 _PROGRESS_INTERVAL = 2000
@@ -47,9 +46,14 @@ _USER_REQUEST_RE = re.compile(
     r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>",
     re.DOTALL | re.IGNORECASE,
 )
+_SWARM_BRIEF_RE = re.compile(
+    r"^(?:/swarm(?:\s|$)|##\s+Pre-Dispatch Binding\b|\[FRACTAL-TOPOLOGY GUARD\])",
+    re.IGNORECASE | re.MULTILINE,
+)
 _SYS_MSG_TAG = "SYSTEM_MESSAGE"
+_ADDITIONAL_METADATA_RE = re.compile(r"<ADDITIONAL_METADATA>(.*?)</ADDITIONAL_METADATA>", re.DOTALL | re.IGNORECASE)
 _STRIP_ENVELOPE_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", re.DOTALL | re.IGNORECASE),
+    _ADDITIONAL_METADATA_RE,
     re.compile(f"<{_SYS_MSG_TAG}>.*?</{_SYS_MSG_TAG}>", re.DOTALL | re.IGNORECASE),
 )
 _ACTIVE_WORKSPACES_RE = re.compile(
@@ -57,7 +61,7 @@ _ACTIVE_WORKSPACES_RE = re.compile(
     re.IGNORECASE,
 )
 _CWD_LINE_RE = re.compile(
-    r"(?:Command Working Directory|workspace_root|repo_root)\s*:\s*([^\r\n]+)",
+    r"(?:Command Working Directory|workspace_root|repo_root|cwd)\s*:\s*([^\r\n<]+)",
     re.IGNORECASE,
 )
 
@@ -92,12 +96,88 @@ def _extract_content_text(content: Any) -> str:
     return ""
 
 
-def _is_authoritative_workspace_record(rec: Mapping[str, Any]) -> bool:
+def _session_workspace_status(rec: Mapping[str, Any], resolved_root: Path) -> bool | None:
+    """True for target, False for conflicting ownership, None for no evidence."""
     role = str(rec.get("role") or rec.get("sender") or rec.get("author") or "").strip().lower()
     rec_type = str(rec.get("type") or rec.get("kind") or rec.get("event") or "").strip().lower()
-    if role in ("user", "human", "assistant", "model", "tool"):
-        return False
-    return role in ("system", "developer", "") or rec_type in ("system", "metadata", "session_meta", "context")
+    source = str(rec.get("source") or "").strip().lower()
+    if rec_type == "planner_response":
+        return _workspace_status(_planner_paths(rec), resolved_root, tool_paths=True)
+    if rec_type == "user_input" and _is_direct_human_turn(rec):
+        # Only the harness envelope can assert ownership. Never scan the request itself.
+        text = _USER_REQUEST_RE.sub("", _extract_content_text(_extract_raw_payload(rec)))
+        metadata = "\n".join(_ADDITIONAL_METADATA_RE.findall(text))
+        paths = _extract_workspace_paths_from_record(rec)
+        paths.extend(_context_paths(metadata))
+        return _workspace_status(paths, resolved_root)
+    if role in ("user", "human", "assistant", "model", "agent", "tool") or source in (
+        "model", "agent", "tool", "user", "user_explicit", "human",
+    ):
+        return None
+    if role in ("system", "developer") or source in ("system", "system_sdk") or rec_type in (
+        "system", "system_message", "metadata", "session_meta", "context",
+    ):
+        paths = _extract_workspace_paths_from_record(rec)
+        paths.extend(_context_paths(_extract_content_text(_extract_raw_payload(rec))))
+        return _workspace_status(paths, resolved_root)
+    # Legacy role-less records may carry structured session metadata.
+    if not role and not _is_direct_human_turn(rec):
+        return _workspace_status(_extract_workspace_paths_from_record(rec), resolved_root)
+    return None
+
+
+def _planner_paths(rec: Mapping[str, Any]) -> Iterator[str]:
+    calls = rec.get("tool_calls")
+    if not isinstance(calls, list):
+        return
+    for call in calls:
+        if not isinstance(call, Mapping):
+            continue
+        args = call.get("args") or call.get("arguments")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                continue
+        if not isinstance(args, Mapping):
+            continue
+        for key, value in args.items():
+            if key.lower().replace("_", "") in {
+                "path", "filepath", "absolutepath", "targetfile", "searchpath", "directory",
+                "cwd", "workingdirectory", "workspace", "workspaceroot", "reporoot",
+            } and isinstance(value, str) and _is_absolute_workspace_path(value):
+                yield value
+
+
+def _workspace_status(
+    paths: Iterable[str], resolved_root: Path, *, tool_paths: bool = False,
+) -> bool | None:
+    """Explicit workspaces are binding. Incidental tool reads outside Git are neutral."""
+    matched = None
+    for raw in set(paths):
+        try:
+            path = Path(raw.strip().strip("\"'")).resolve()
+            if path.is_relative_to(Path.home() / ".gemini"):
+                continue
+            if path.is_relative_to(resolved_root):
+                # A nested checkout can belong to another repository.
+                for parent in (path, *path.parents):
+                    if parent == resolved_root:
+                        break
+                    marker = parent / ".git"
+                    if marker.exists():
+                        if not marker.is_file():
+                            return False
+                        gitdir = marker.read_text(encoding="utf-8").strip().removeprefix("gitdir: ")
+                        if not (parent / gitdir).resolve().is_relative_to(resolved_root / ".git" / "worktrees"):
+                            return False
+                        break
+                matched = True
+            elif not tool_paths or any((p / ".git").exists() for p in (path, *path.parents)):
+                return False
+        except (OSError, ValueError, RuntimeError):
+            return False
+    return matched
 
 
 def _is_absolute_workspace_path(raw: str) -> bool:
@@ -107,7 +187,7 @@ def _is_absolute_workspace_path(raw: str) -> bool:
     return Path(cleaned).is_absolute() or bool(re.match(r"^[A-Za-z]:[\\/]", cleaned))
 
 
-def _extract_workspace_paths_from_record(rec: Mapping[str, Any], *, allow_text_scan: bool = False) -> list[str]:
+def _extract_workspace_paths_from_record(rec: Mapping[str, Any]) -> list[str]:
     paths: list[str] = []
     for key in ("workspace", "workspace_root", "repo_root", "cwd", "project_root", "working_directory"):
         val = rec.get(key)
@@ -121,22 +201,20 @@ def _extract_workspace_paths_from_record(rec: Mapping[str, Any], *, allow_text_s
                     paths.append(item.strip())
     meta = rec.get("metadata")
     if isinstance(meta, Mapping):
-        paths.extend(_extract_workspace_paths_from_record(meta, allow_text_scan=False))
+        paths.extend(_extract_workspace_paths_from_record(meta))
 
-    # ONLY scan system/context text for Active Workspaces / CWD — NEVER user or assistant turns!
-    if allow_text_scan and _is_authoritative_workspace_record(rec):
-        raw_text = _extract_content_text(rec.get("content") or rec.get("text") or rec.get("message"))
-        if raw_text:
-            for block in _ACTIVE_WORKSPACES_RE.findall(raw_text):
-                for line in block.splitlines():
-                    cleaned = line.strip().lstrip("-").strip()
-                    if _is_absolute_workspace_path(cleaned):
-                        paths.append(cleaned)
-            for m in _CWD_LINE_RE.findall(raw_text):
-                cleaned = m.strip()
-                if _is_absolute_workspace_path(cleaned):
-                    paths.append(cleaned)
     return paths
+
+
+def _context_paths(text: str) -> Iterator[str]:
+    for block in _ACTIVE_WORKSPACES_RE.findall(text):
+        for line in block.splitlines():
+            cleaned = line.strip().lstrip("-").strip()
+            if _is_absolute_workspace_path(cleaned):
+                yield cleaned
+    for value in _CWD_LINE_RE.findall(text):
+        if _is_absolute_workspace_path(value):
+            yield value.strip()
 
 
 def _read_session_sidecar_paths(sidecar_paths: Sequence[Path]) -> list[str]:
@@ -169,10 +247,8 @@ def _chunk_has_foreign_authoritative_workspace(chunk: bytes, resolved_root: Path
             continue
         if not isinstance(obj, dict):
             continue
-        if _is_authoritative_workspace_record(obj):
-            new_paths = _extract_workspace_paths_from_record(obj, allow_text_scan=True)
-            if new_paths and any(not path_belongs_to_repo(cand, resolved_root) for cand in new_paths):
-                return True
+        if _session_workspace_status(obj, resolved_root) is False:
+            return True
     return False
 
 
@@ -186,11 +262,10 @@ def _file_contains_needle_ci(
 
     On the first chunk, also checks complete JSONL lines for a foreign authoritative
     workspace so large non-matching transcripts short-circuit after a single read.
-    Returns ``True`` if found, ``False`` if non-empty and guaranteed absent/foreign,
-    or ``None`` if the file is empty/unreadable (caller should fall back).
+    Returns ``True`` if found, ``False`` for a known foreign workspace,
+    or ``None`` for missing evidence (a companion transcript may contain it).
     """
     overlap = max(0, len(needle_lower) - 1)
-    saw_data = False
     tail = b""
     first_chunk = True
     try:
@@ -199,8 +274,6 @@ def _file_contains_needle_ci(
                 chunk = fh.read(_PREFILTER_CHUNK_BYTES)
                 if not chunk:
                     break
-                if not saw_data and chunk.strip():
-                    saw_data = True
                 hay = (tail + chunk).lower()
                 if needle_lower in hay:
                     return True
@@ -214,9 +287,7 @@ def _file_contains_needle_ci(
                     tail = hay[-overlap:]
     except OSError:
         return None
-    if not saw_data:
-        return None
-    return False
+    return None
 
 
 def _load_harvest_index(index_path: Path, resolved_root: Path) -> dict[str, dict[str, Any]]:
@@ -321,6 +392,9 @@ def _is_direct_human_turn(rec: Mapping[str, Any]) -> bool:
     role = str(rec.get("role") or rec.get("sender") or rec.get("author") or "").strip().lower()
     rec_type = str(rec.get("type") or rec.get("kind") or rec.get("event") or "").strip().lower()
 
+    source = str(rec.get("source") or "").strip().lower()
+    if source in ("system_sdk", "system", "model", "agent", "tool"):
+        return False
     if role in ("assistant", "model", "system", "tool", "developer", "agent"):
         return False
     if rec_type in (
@@ -333,6 +407,7 @@ def _is_direct_human_turn(rec: Mapping[str, Any]) -> bool:
         "function_call",
         "function_response",
         "system_message",
+        "planner_response",
         "metadata",
         "session_meta",
     ):
@@ -340,14 +415,14 @@ def _is_direct_human_turn(rec: Mapping[str, Any]) -> bool:
     if rec.get("is_system") or rec.get("isSystem") or rec.get("is_tool_result"):
         return False
 
+    if rec_type == "user_input":
+        return source in ("user_explicit", "user", "human", "")
     if role in ("user", "human"):
         return True
     if rec_type in ("user", "human", "user_message", "user_request", "user_turn"):
         return True
     msg = rec.get("message")
-    if isinstance(msg, Mapping) and str(msg.get("role") or "").strip().lower() in ("user", "human"):
-        return True
-    return False
+    return isinstance(msg, Mapping) and str(msg.get("role") or "").strip().lower() in ("user", "human")
 
 
 def _clean_user_text(raw: str) -> str:
@@ -368,6 +443,7 @@ _WORKSPACE_HINT_TOKENS: tuple[str, ...] = (
     "working_directory",
     "active workspaces",
     "command working directory",
+    "planner_response",
 )
 _NON_HUMAN_ROLE_HINTS: tuple[str, ...] = (
     '"role":"assistant"',
@@ -382,10 +458,12 @@ _NON_HUMAN_ROLE_HINTS: tuple[str, ...] = (
 def _should_parse_line(line: str) -> bool:
     """Conservatively skip lines that cannot be human turns or workspace records."""
     low = line.lower()
-    if any(tok in low for tok in _NON_HUMAN_ROLE_HINTS):
-        if "user" not in low and "human" not in low and not any(tok in low for tok in _WORKSPACE_HINT_TOKENS):
-            return False
-    return True
+    return (
+        "user" in low
+        or "human" in low
+        or not any(tok in low for tok in _NON_HUMAN_ROLE_HINTS)
+        or any(tok in low for tok in _WORKSPACE_HINT_TOKENS)
+    )
 
 
 def _extract_raw_payload(rec: Mapping[str, Any]) -> Any:
@@ -480,7 +558,7 @@ def _has_foreign_authoritative_workspace(full_path: Path, resolved_root: Path) -
     """Fast streaming check on ``full_path`` for any foreign authoritative workspace record.
 
     Uses a fast workspace-token pre-filter without skipping lines based on nested role
-    substrings, so top-level role is always evaluated via ``_is_authoritative_workspace_record``.
+    substrings, so the top-level source and role are always evaluated.
     Fails closed (returns True) on OSError.
     """
     try:
@@ -498,10 +576,8 @@ def _has_foreign_authoritative_workspace(full_path: Path, resolved_root: Path) -
                     continue
                 if not isinstance(obj, dict):
                     continue
-                if _is_authoritative_workspace_record(obj):
-                    new_paths = _extract_workspace_paths_from_record(obj, allow_text_scan=True)
-                    if new_paths and any(not path_belongs_to_repo(cand, resolved_root) for cand in new_paths):
-                        return True
+                if _session_workspace_status(obj, resolved_root) is False:
+                    return True
     except OSError:
         return True
     return False
@@ -526,9 +602,7 @@ def _should_prefer_full_over_compact(compact_path: Path, full_path: Path) -> boo
         return True
     compact_lines = _count_non_empty_lines(compact_path)
     full_lines = _count_non_empty_lines(full_path)
-    if compact_lines is not None and full_lines is not None and full_lines > compact_lines:
-        return True
-    return False
+    return compact_lines is not None and full_lines is not None and full_lines > compact_lines
 
 
 def _hydrate_lines_from_full(
@@ -565,13 +639,11 @@ def _hydrate_lines_from_full(
                     continue
                 if not isinstance(obj, dict):
                     continue
-                if _is_authoritative_workspace_record(obj):
-                    new_paths = _extract_workspace_paths_from_record(obj, allow_text_scan=True)
-                    if new_paths and any(not path_belongs_to_repo(cand, resolved_root) for cand in new_paths):
-                        return {}, set(), True
+                if _session_workspace_status(obj, resolved_root) is False:
+                    return {}, set(), True
                 if record_idx in check_indices:
-                    rec_paths = _extract_workspace_paths_from_record(obj, allow_text_scan=False)
-                    if rec_paths and any(not path_belongs_to_repo(p, resolved_root) for p in rec_paths):
+                    rec_paths = _extract_workspace_paths_from_record(obj)
+                    if _workspace_status(rec_paths, resolved_root) is False:
                         foreign_turn_indices.add(record_idx)
                 if record_idx in needed_indices:
                     hydrated[record_idx] = obj
@@ -613,8 +685,8 @@ def _can_hydrate_record(
                     return False
                 else:
                     matched_identity_count += 1
-    full_paths = _extract_workspace_paths_from_record(full_rec, allow_text_scan=False)
-    if any(not path_belongs_to_repo(p, resolved_root) for p in full_paths):
+    full_paths = _extract_workspace_paths_from_record(full_rec)
+    if _workspace_status(full_paths, resolved_root) is False:
         return False
     full_clean = _clean_user_text(_extract_content_text(_extract_raw_payload(full_rec)))
     if not full_clean:
@@ -638,15 +710,15 @@ def _scan_transcript_file(
     *,
     full_path: Path | None,
     resolved_root: Path,
-    initial_workspace_candidates: Sequence[str],
-) -> tuple[int, list[tuple[int, dict[str, Any], bool]], list[str], bool, float] | None:
+    sidecar_matched: bool,
+) -> tuple[int, list[tuple[int, dict[str, Any], bool]], bool, bool, float] | None:
     """Scan a single transcript JSONL file and return parsed metadata and human turns."""
     try:
         mtime = transcript_path.stat().st_mtime
     except OSError:
         return None
 
-    workspace_candidates = list(initial_workspace_candidates)
+    workspace_matched = sidecar_matched
     human_turn_entries: list[tuple[int, dict[str, Any], bool]] = []
     valid_json_records = 0
     foreign_workspace_found = False
@@ -667,19 +739,19 @@ def _scan_transcript_file(
                 if not isinstance(obj, dict):
                     continue
                 valid_json_records += 1
-                if _is_authoritative_workspace_record(obj):
-                    new_paths = _extract_workspace_paths_from_record(obj, allow_text_scan=True)
-                    if new_paths:
-                        workspace_candidates.extend(new_paths)
-                        if any(not path_belongs_to_repo(cand, resolved_root) for cand in new_paths):
-                            foreign_workspace_found = True
-                            break
+                status = _session_workspace_status(obj, resolved_root)
+                if status is False:
+                    foreign_workspace_found = True
+                    break
+                if status is True:
+                    workspace_matched = True
                 if _is_direct_human_turn(obj):
                     # Reject turn if per-record workspace metadata conflicts with target repo
-                    rec_paths = _extract_workspace_paths_from_record(obj, allow_text_scan=False)
-                    if rec_paths and any(not path_belongs_to_repo(p, resolved_root) for p in rec_paths):
+                    rec_paths = _extract_workspace_paths_from_record(obj)
+                    if _workspace_status(rec_paths, resolved_root) is False:
                         continue
-                    has_trunc = bool(obj.get("truncated_fields"))
+                    truncated = obj.get("truncated_fields")
+                    has_trunc = isinstance(truncated, list) and "content" in truncated
                     raw_payload = _extract_raw_payload(obj)
                     needs_hydration = bool(
                         full_path is not None
@@ -689,7 +761,7 @@ def _scan_transcript_file(
                     human_turn_entries.append((record_idx, obj, needs_hydration))
     except OSError:
         return None
-    return valid_json_records, human_turn_entries, workspace_candidates, foreign_workspace_found, mtime
+    return valid_json_records, human_turn_entries, workspace_matched, foreign_workspace_found, mtime
 
 
 def _discover_session_dirs(
@@ -848,41 +920,28 @@ def _process_single_session(
                 return (cache_key, True, True, True, restored, dict(cached))
 
     sidecar_candidates: list[str] = _read_session_sidecar_paths(existing_sidecars) if existing_sidecars else []
-    if any(not path_belongs_to_repo(cand, resolved_root) for cand in sidecar_candidates):
+    sidecar_status = _workspace_status(sidecar_candidates, resolved_root)
+    if sidecar_status is False:
         entry = {"sig": sig, "matched": False}
         return (cache_key, True, False, False, [], entry)
-
-    sidecar_matched = any(path_belongs_to_repo(cand, resolved_root) for cand in sidecar_candidates)
 
     # Fast raw-byte pre-filter BEFORE any JSON parsing or full-transcript line counting.
     active_transcript_path = transcript_path
     active_full_path = full_path
-    skip_compact_to_full = False
-    if needle_lower is not None and not sidecar_matched:
+    if needle_lower is not None and not sidecar_status:
         hit = _file_contains_needle_ci(transcript_path, needle_lower, resolved_root=resolved_root)
-        if hit is False:
-            entry = {"sig": sig, "matched": False}
-            return (cache_key, True, False, False, [], entry)
-        if hit is None:
-            if full_path is not None and full_path != transcript_path:
-                full_hit = _file_contains_needle_ci(full_path, needle_lower, resolved_root=resolved_root)
-                if full_hit is False or full_hit is None:
-                    entry = {"sig": sig, "matched": False}
-                    return (cache_key, True, False, False, [], entry)
-                skip_compact_to_full = True
-            else:
-                entry = {"sig": sig, "matched": False}
-                return (cache_key, True, False, False, [], entry)
-
-    if skip_compact_to_full and full_path is not None:
-        active_transcript_path = full_path
-        active_full_path = None
+        if hit is None and full_path is not None:
+            # Truncation can hide the only workspace marker. Still validate both
+            # transcripts if full matches, in case compact contains a conflict.
+            hit = _file_contains_needle_ci(full_path, needle_lower, resolved_root=resolved_root)
+        if not hit:
+            return (cache_key, True, False, False, [], {"sig": sig, "matched": False})
 
     scan_result = _scan_transcript_file(
         active_transcript_path,
         full_path=active_full_path,
         resolved_root=resolved_root,
-        initial_workspace_candidates=sidecar_candidates,
+        sidecar_matched=bool(sidecar_status),
     )
     should_fallback = False
     if scan_result is None:
@@ -891,9 +950,9 @@ def _process_single_session(
         else:
             return (cache_key, True, False, False, [], {"sig": sig, "matched": False})
     else:
-        valid_json_records, human_turn_entries, workspace_candidates, foreign_workspace_found, mtime = scan_result
+        valid_json_records, human_turn_entries, workspace_matched, foreign_workspace_found, mtime = scan_result
         if (
-            (valid_json_records == 0 or len(human_turn_entries) == 0 or not workspace_candidates)
+            (valid_json_records == 0 or len(human_turn_entries) == 0 or not workspace_matched)
             and not foreign_workspace_found
             and active_full_path is not None
             and active_full_path != active_transcript_path
@@ -907,19 +966,14 @@ def _process_single_session(
             active_transcript_path,
             full_path=None,
             resolved_root=resolved_root,
-            initial_workspace_candidates=sidecar_candidates,
+            sidecar_matched=bool(sidecar_status),
         )
         if fallback_result is None:
             return (cache_key, True, False, False, [], {"sig": sig, "matched": False})
-        valid_json_records, human_turn_entries, workspace_candidates, foreign_workspace_found, mtime = fallback_result
+        valid_json_records, human_turn_entries, workspace_matched, foreign_workspace_found, mtime = fallback_result
 
     # Authoritative session ownership: at least one workspace matches AND no conflicting foreign workspace
-    if (
-        foreign_workspace_found
-        or not workspace_candidates
-        or not any(path_belongs_to_repo(cand, resolved_root) for cand in workspace_candidates)
-        or any(not path_belongs_to_repo(cand, resolved_root) for cand in workspace_candidates)
-    ):
+    if foreign_workspace_found or not workspace_matched:
         return (cache_key, True, False, False, [], {"sig": sig, "matched": False})
 
     # ONLY check whether transcript_full.jsonl is newer/longer AFTER compact matched repo_root.
@@ -932,26 +986,15 @@ def _process_single_session(
             active_full_path,
             full_path=None,
             resolved_root=resolved_root,
-            initial_workspace_candidates=sidecar_candidates,
+            sidecar_matched=bool(sidecar_status),
         )
         if full_scan is not None:
-            f_valid, f_turns, f_ws, f_foreign, f_mtime = full_scan
-            if (
-                f_foreign
-                or not f_ws
-                or not any(path_belongs_to_repo(cand, resolved_root) for cand in f_ws)
-                or any(not path_belongs_to_repo(cand, resolved_root) for cand in f_ws)
-            ):
+            _, f_turns, f_ws, f_foreign, f_mtime = full_scan
+            if f_foreign or not f_ws:
                 return (cache_key, True, False, False, [], {"sig": sig, "matched": False})
             active_transcript_path = active_full_path
             active_full_path = None
-            valid_json_records, human_turn_entries, workspace_candidates, foreign_workspace_found, mtime = (
-                f_valid,
-                f_turns,
-                f_ws,
-                f_foreign,
-                f_mtime,
-            )
+            human_turn_entries, mtime = f_turns, f_mtime
 
     hydrated_by_idx: dict[int, dict[str, Any]] = {}
     full_turn_foreign_indices: set[int] = set()
@@ -991,7 +1034,7 @@ def _process_single_session(
         raw_payload = _extract_raw_payload(effective_rec)
         raw_text = _extract_content_text(raw_payload)
         cleaned = _clean_user_text(raw_text)
-        if not cleaned or is_automated_or_boilerplate_prompt(cleaned):
+        if is_automated_or_boilerplate_prompt(cleaned) or _SWARM_BRIEF_RE.search(cleaned):
             continue
 
         ts = normalize_timestamp_utc(
@@ -1101,10 +1144,11 @@ def harvest_antigravity(
                         prompts.extend(session_prompts)
                     else:
                         skipped_other_repo_sessions += 1
-                    if cache_key is not None and new_entry is not None:
-                        if not cache_hit or cached_entries.get(cache_key) != new_entry:
-                            updated_entries[cache_key] = new_entry
-                            cache_dirty = True
+                    if cache_key is not None and new_entry is not None and (
+                        not cache_hit or cached_entries.get(cache_key) != new_entry
+                    ):
+                        updated_entries[cache_key] = new_entry
+                        cache_dirty = True
                 if total_candidates >= _PROGRESS_INTERVAL and processed % _PROGRESS_INTERVAL == 0:
                     print(
                         f"[recover-intent] scanned {processed}/{total_candidates} sessions "

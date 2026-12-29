@@ -65,7 +65,7 @@ def _candidate_packs_entries() -> tuple[tuple[Path, str], ...]:
             "share/fractalpus/smartscripts/packs"
         )
         entries.append((Path(str(dist_path)), "wheel_data"))
-    except (importlib.metadata.PackageNotFoundError, OSError, ValueError) as exc:
+    except (importlib.metadata.PackageNotFoundError, OSError, ValueError, RuntimeError) as exc:
         logger.debug("Skipping importlib.metadata packs lookup: %s", exc)
 
     entries.extend(

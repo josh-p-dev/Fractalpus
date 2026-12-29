@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.5.2] - 2026-12-29
+
+UX & onboarding release **Fractalpus v5.5.2 — "Human-Native README Overhaul, Animated Obsidian Hero Assets & `/fractalpus` L0 Bootstrap"**.
+
+### Added, Changed & Fixed (Since v5.5.1)
+- **Animated Obsidian Banner & Fractal Octopus Hero Artwork (#4293, PR #4297):** Shipped the logo-free animated obsidian banner (`assets/fractalpus-banner.svg`) with the exact Founder tagline alongside museum-grade fractal octopus hero artwork (`assets/fractalpus-hero.jpg`).
+- **Human-Native + Agent-Native `README.md` & Onboarding UX Overhaul (#4294, PR #4299, #4296):** Rebuilt `README.md` with a two-column hero layout, 1-click Brownfield, Greenfield, Ultra-Aggro, Exorcism, and `/fractalpus` prompts, a ground-truth Autonomy Profiles table matching `fractalpus/commands/init_autonomy_picker.py`, coupling-based sniper fast-path docs, and deslopified living-docs renderers.
+- **First-Class `/fractalpus` L0 Bootstrap Slash Command (#4295, PR #4298):** Added `skills/fractalpus/SKILL.md`, deslopified `plugin.json` with `/fractalpus` as the #1 suggested prompt, and improved zero-boilerplate `fractalpus bus launch-one --level L0` ergonomics.
+
 ## [5.5.1] - 2026-12-28
 
 Polish & full-asset release **Fractalpus v5.5.1 — "Clean Human-Facing `/` Slash Commands, New `/status` Skill & 10/10 Strict-Wiring Release Gate"**.

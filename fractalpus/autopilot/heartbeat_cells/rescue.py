@@ -534,3 +534,241 @@ class _RescueMixin:
         if parent_push_escalation is not None:
             event["parent_push_escalation"] = parent_push_escalation
         return event
+
+    def _write_bus_inbox_entry(self, target_cid: str, record: dict[str, Any]) -> Path:
+        """Append a durable JSONL message record to ``.ops/bus_inbox/<safe_cid>.jsonl``."""
+        safe_cid = _f("_safe_inbox_cid", _safe_inbox_cid)(target_cid)
+        append_jsonl = _f("_append_jsonl", _append_jsonl)
+        inbox_path = self.repo_root / ".ops" / "bus_inbox" / f"{safe_cid}.jsonl"
+        append_jsonl(inbox_path, record)
+        return inbox_path
+
+    def _send_bus_message(self, target_cid: str, kind: str, payload: dict[str, Any]) -> int:
+        """Send a bus message via ``self.subprocess_runner``."""
+        cmd = [
+            "fractalpus",
+            "bus",
+            "send",
+            "--to",
+            target_cid,
+            "--kind",
+            kind,
+            "--message",
+            json.dumps(payload, sort_keys=True),
+        ]
+        proc = self.subprocess_runner(cmd)
+        return int(getattr(proc, "returncode", 0) or 0)
+
+    def _dispatch_child_auto_nudge(
+        self,
+        *,
+        cid: str,
+        idle_age_sec: float,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Auto-nudge a stalled child conversation via durable inbox write and bus send."""
+        utc_iso = _f("_utc_iso", _utc_iso)
+        record: dict[str, Any] = {
+            **payload,
+            "event": "child_auto_nudge",
+            "target_cid": cid,
+            "idle_age_sec": round(float(idle_age_sec), 1),
+            "ts": utc_iso(self.clock()),
+        }
+        inbox_path: str | None = None
+        transport = "dry_run"
+        returncode = 0
+        if not self.dry_run:
+            written = self._write_bus_inbox_entry(cid, record)
+            inbox_path = str(written)
+            returncode = self._send_bus_message(cid, "HEARTBEAT_NUDGE", record)
+            transport = "bus_send"
+            self._record_merkle(
+                {
+                    "action": "child_auto_nudge",
+                    "cid": cid,
+                    "idle_age_sec": record["idle_age_sec"],
+                    "transport": transport,
+                    "returncode": returncode,
+                }
+            )
+        return {
+            **record,
+            "dispatched": not self.dry_run,
+            "transport": transport,
+            "returncode": returncode,
+            "inbox_path": inbox_path,
+        }
+
+    def _dispatch_dual_stall_escalation(
+        self,
+        *,
+        cid: str,
+        recipients: list[str],
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Escalate a dual-stalled lane to deduplicated parent/L0 recipients."""
+        utc_iso = _f("_utc_iso", _utc_iso)
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for raw_rcpt in recipients:
+            rcpt = str(raw_rcpt or "").strip()
+            if rcpt and rcpt not in seen:
+                seen.add(rcpt)
+                deduped.append(rcpt)
+
+        results: list[dict[str, Any]] = []
+        overall_rc = 0
+        record_base: dict[str, Any] = {
+            **payload,
+            "event": "dual_stall_escalation",
+            "cid": cid,
+            "ts": utc_iso(self.clock()),
+        }
+        if not self.dry_run:
+            for rcpt in deduped:
+                record = {**record_base, "recipient_cid": rcpt}
+                inbox_path = str(self._write_bus_inbox_entry(rcpt, record))
+                if self.parent_push_dispatcher is not None:
+                    self.parent_push_dispatcher(rcpt, record)
+                    transport = "custom_dispatcher"
+                    rc = 0
+                else:
+                    rc = self._send_bus_message(rcpt, "HEARTBEAT_ALERT", record)
+                    transport = "bus_send"
+                if rc != 0 and overall_rc == 0:
+                    overall_rc = rc
+                results.append(
+                    {
+                        "recipient_cid": rcpt,
+                        "transport": transport,
+                        "returncode": rc,
+                        "inbox_path": inbox_path,
+                    }
+                )
+            self._record_merkle(
+                {
+                    "action": "dual_stall_escalation",
+                    "cid": cid,
+                    "recipients": deduped,
+                    "returncode": overall_rc,
+                }
+            )
+        return {
+            **record_base,
+            "recipients": deduped,
+            "dispatched": not self.dry_run,
+            "returncode": overall_rc,
+            "results": results,
+        }
+
+    def _dispatch_cos_failover_alert(
+        self,
+        *,
+        reason: str,
+        recipients: list[str],
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Dispatch a ``[COS_FAILOVER_ALERT]`` to deduplicated L0/failover recipients."""
+        utc_iso = _f("_utc_iso", _utc_iso)
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for raw_rcpt in recipients:
+            rcpt = str(raw_rcpt or "").strip()
+            if rcpt and rcpt not in seen:
+                seen.add(rcpt)
+                deduped.append(rcpt)
+
+        results: list[dict[str, Any]] = []
+        overall_rc = 0
+        record_base: dict[str, Any] = {
+            **payload,
+            "event": "cos_failover_alert",
+            "tag": "[COS_FAILOVER_ALERT]",
+            "reason": reason,
+            "ts": utc_iso(self.clock()),
+        }
+        if not self.dry_run:
+            for rcpt in deduped:
+                record = {**record_base, "recipient_cid": rcpt}
+                inbox_path = str(self._write_bus_inbox_entry(rcpt, record))
+                if self.parent_push_dispatcher is not None:
+                    self.parent_push_dispatcher(rcpt, record)
+                    transport = "custom_dispatcher"
+                    rc = 0
+                else:
+                    rc = self._send_bus_message(rcpt, "COS_FAILOVER_ALERT", record)
+                    transport = "bus_send"
+                if rc != 0 and overall_rc == 0:
+                    overall_rc = rc
+                results.append(
+                    {
+                        "recipient_cid": rcpt,
+                        "transport": transport,
+                        "returncode": rc,
+                        "inbox_path": inbox_path,
+                    }
+                )
+            self._record_merkle(
+                {
+                    "action": "cos_failover_alert",
+                    "tag": "[COS_FAILOVER_ALERT]",
+                    "reason": reason,
+                    "recipients": deduped,
+                    "returncode": overall_rc,
+                }
+            )
+        return {
+            **record_base,
+            "recipients": deduped,
+            "dispatched": not self.dry_run,
+            "returncode": overall_rc,
+            "results": results,
+        }
+
+    def _dispatch_zombie_archive_retire(
+        self,
+        *,
+        cid: str,
+        done_age_sec: float,
+    ) -> dict[str, Any]:
+        """Archive a completed unarchived zombie conversation via guarded retire command."""
+        sub = _f("subprocess", subprocess)
+        cmd = [
+            "fractalpus",
+            "bus",
+            "retire",
+            "--conversation-id",
+            cid,
+            "--archive",
+            "--no-recursive",
+            "--no-reap-orphans",
+            "--no-worktree-cleanup",
+        ]
+        returncode = 0
+        if not self.dry_run:
+            try:
+                proc = self.subprocess_runner(cmd)
+                returncode = int(getattr(proc, "returncode", 0) or 0)
+            except sub.TimeoutExpired:
+                returncode = 124
+            self._record_merkle(
+                {
+                    "action": "archive_zombie_sweep",
+                    "tag": "[ARCHIVE_ZOMBIE_SWEEP]",
+                    "cid": cid,
+                    "done_age_sec": round(float(done_age_sec), 1),
+                    "command": cmd,
+                    "returncode": returncode,
+                }
+            )
+        return {
+            "action": "archive_zombie_sweep",
+            "tag": "[ARCHIVE_ZOMBIE_SWEEP]",
+            "cid": cid,
+            "done_age_sec": round(float(done_age_sec), 1),
+            "command": cmd,
+            "dry_run": self.dry_run,
+            "dispatched": not self.dry_run,
+            "returncode": returncode,
+        }

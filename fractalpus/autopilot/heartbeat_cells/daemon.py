@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import time
@@ -51,6 +52,13 @@ class HeartbeatSupervisorDaemon(_SweepMixin, _RescueMixin, _RotationMixin):
     live_state_checker: Callable[[str], str] | None = None
     parent_push_dispatcher: Callable[[str, dict[str, Any]], Any] | None = None
     clock: Callable[[], float] = _now_ts
+    stuck_swarm_detector: Any | None = None
+    pr_backlog_checker: Callable[[], list[dict[str, Any]]] | None = None
+    cos_wedge_sec: float = 180.0
+    green_pr_backlog_count: int = 3
+    green_pr_backlog_age_sec: float = 300.0
+    zombie_archive_age_sec: float = 300.0
+    failover_l0_cids: list[str] | tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         resolve_shifts = _f("resolve_default_shifts_dir", resolve_default_shifts_dir)
@@ -75,6 +83,7 @@ class HeartbeatSupervisorDaemon(_SweepMixin, _RescueMixin, _RotationMixin):
         if self.governor is None:
             self.governor = gov_cls(repo_root=self.repo_root, clock=self.clock)
         custom_runner = self.subprocess_runner is not None
+        self._uses_custom_subprocess_runner = custom_runner
         if self.subprocess_runner is None:
             self.subprocess_runner = self._default_run_cmd
         if self.active_process_checker is None:
@@ -93,6 +102,8 @@ class HeartbeatSupervisorDaemon(_SweepMixin, _RescueMixin, _RotationMixin):
             return ""
 
     def _default_run_cmd(self, cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        from fractalpus.autopilot.stuck_swarm_detector import resolve_gh_timeout_seconds
+
         sub = _f("subprocess", subprocess)
         silent_kwargs = _f("windows_silent_subprocess_kwargs", windows_silent_subprocess_kwargs)
         return sub.run(
@@ -101,7 +112,7 @@ class HeartbeatSupervisorDaemon(_SweepMixin, _RescueMixin, _RotationMixin):
             cwd=str(self.repo_root),
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=resolve_gh_timeout_seconds(30.0),
             check=False,
         )
 
@@ -423,6 +434,103 @@ class HeartbeatSupervisorDaemon(_SweepMixin, _RescueMixin, _RotationMixin):
             ledger.record_action("custom", "autopilot.heartbeat_supervisor", payload)
         except Exception:
             pass
+
+    def run_once(self) -> dict[str, Any]:
+        """Run base heartbeat sweep followed by the stuck-swarm / CoS-failover detector sweep."""
+        result = super().run_once()
+        base_actions = result.get("actions", [])
+        protected_cids = {
+            str(a.get("cid"))
+            for a in base_actions
+            if a.get("cid")
+            and a.get("action")
+            in {
+                "skip_waiting_on_active_child",
+                "skip_post_child_done_grace",
+                "skip_active_subprocess",
+                "skip_live_running",
+                "rescue_and_retire",
+            }
+        }
+        already_nudged_cids = {
+            str(a.get("cid"))
+            for a in base_actions
+            if a.get("cid") and a.get("action") == "nudge"
+        }
+
+        detector = self.stuck_swarm_detector
+        if detector is None:
+            from fractalpus.autopilot.stuck_swarm_detector import StuckSwarmDetector
+
+            bus_sender: Callable[..., Any] | None = None
+            retire_runner: Callable[[list[str]], Any] | None = None
+            if self._uses_custom_subprocess_runner and self.subprocess_runner is not None:
+                runner = self.subprocess_runner
+
+                def _bus_sender(target_cid: str, kind: str, payload: dict[str, Any]) -> Any:
+                    if str(kind) == "stuck_swarm_nudge" and target_cid in already_nudged_cids:
+                        return None
+                    cmd = [
+                        "fractalpus",
+                        "bus",
+                        "send",
+                        "--to",
+                        target_cid,
+                        "--kind",
+                        str(kind),
+                        "--message",
+                        json.dumps(payload, sort_keys=True),
+                    ]
+                    return runner(cmd)
+
+                bus_sender = _bus_sender
+                retire_runner = runner
+
+            def _detector_live_state(cid: str) -> str:
+                if cid in protected_cids:
+                    return "RUNNING"
+                return self.live_state_checker(cid) if self.live_state_checker else ""
+
+            detector = StuckSwarmDetector(
+                repo_root=self.repo_root,
+                shifts_dir=self.shifts_dir,
+                state_path=self.repo_root / ".ops" / "autopilot" / "stuck_swarm_state.json",
+                clock=self.clock,
+                bus_sender=bus_sender,
+                pr_backlog_checker=self.pr_backlog_checker,
+                retire_runner=retire_runner,
+                active_process_checker=self.active_process_checker,
+                live_state_checker=_detector_live_state,
+                failover_l0_cids=self.failover_l0_cids,
+                nudge_threshold_sec=float(self.nudge_sec),
+                escalate_threshold_sec=float(self.rescue_sec),
+                cos_wedge_threshold_sec=float(self.cos_wedge_sec),
+                green_pr_backlog_count=int(self.green_pr_backlog_count),
+                green_pr_backlog_age_sec=float(self.green_pr_backlog_age_sec),
+                zombie_archive_age_sec=float(self.zombie_archive_age_sec),
+                dry_run=self.dry_run,
+            )
+
+        all_cards = self._load_all_shift_cards_by_cid()
+        if protected_cids:
+            detector_cards = {
+                cid: (
+                    {**card, "run_state": "RUN_STATE_RUNNING"}
+                    if cid in protected_cids
+                    else card
+                )
+                for cid, card in all_cards.items()
+            }
+        else:
+            detector_cards = all_cards
+        check_prs = (self.pr_backlog_checker is not None) or (
+            not self._uses_custom_subprocess_runner
+        )
+        stuck_events = detector.sweep(detector_cards, check_prs=check_prs)
+        for event in stuck_events:
+            self._emit(event)
+        result["stuck_swarm_events"] = stuck_events
+        return result
 
     def run_daemon(self, *, max_iterations: int | None = None) -> list[dict[str, Any]]:
         """Run continuous supervisor loop until interrupted or ``max_iterations`` reached."""

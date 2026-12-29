@@ -1871,6 +1871,171 @@ def _activate_staged_in_place_fallback(
             _rmtree_safe(temp_quarantine)
 
 
+_INACTIVE_SHIFT_STATUSES: frozenset[str] = frozenset(
+    {"retired", "archived", "completed", "done", "closed", "failed"}
+)
+DEFAULT_SHIFT_LOCK_STALE_SECONDS: float = 6 * 3600.0
+
+
+def _is_pid_alive_safe(pid: int) -> bool:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return ctypes.windll.kernel32.GetLastError() == 5
+        try:
+            exit_code = ctypes.c_ulong()
+            if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == 259
+            return True
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _shift_card_is_live(
+    card: dict[str, Any],
+    card_path: Path,
+    *,
+    now_ts: float,
+    stale_after_seconds: float,
+) -> bool:
+    status = str(card.get("status") or "").strip().lower()
+    if status in _INACTIVE_SHIFT_STATUSES:
+        return False
+    if (
+        bool(card.get("retired"))
+        or bool(card.get("archived"))
+        or bool(card.get("done"))
+        or card.get("active") is False
+    ):
+        return False
+    raw_pid = card.get("pid")
+    if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0:
+        return _is_pid_alive_safe(raw_pid)
+    lock_candidates = (
+        card_path.with_suffix(".lock"),
+        card_path.parent / f".{card_path.stem}.lock",
+    )
+    for lock_path in lock_candidates:
+        if lock_path.is_file():
+            try:
+                lock_age = now_ts - lock_path.stat().st_mtime
+                if lock_age <= stale_after_seconds:
+                    return True
+            except OSError:
+                continue
+    try:
+        card_age = now_ts - card_path.stat().st_mtime
+    except OSError:
+        return False
+    return card_age <= stale_after_seconds
+
+
+def check_active_shifts_for_upgrade(
+    repo_root: Path | str | None = None,
+    *,
+    shifts_dirs: Sequence[Path | str] | None = None,
+    exclude_cids: Sequence[str] = (),
+    stale_after_seconds: float = DEFAULT_SHIFT_LOCK_STALE_SECONDS,
+) -> dict[str, Any]:
+    """Check live shift cards and lock freshness across repo ``.ops/shifts`` and configured shift dirs."""
+    now_ts = time.time()
+    excluded = {str(c).strip() for c in exclude_cids if str(c).strip()}
+    candidate_dirs: list[Path] = []
+    seen_dirs: set[str] = set()
+
+    def _add_dir(raw: Path | str | None) -> None:
+        if raw is None:
+            return
+        p = Path(raw).expanduser()
+        key = os.path.normcase(os.path.normpath(str(p)))
+        if key not in seen_dirs:
+            seen_dirs.add(key)
+            candidate_dirs.append(p)
+
+    if repo_root is not None:
+        root = Path(repo_root).expanduser()
+        _add_dir(root / ".ops" / "shifts")
+        cfg_path = root / ".ops" / "fractalpus.json"
+        if cfg_path.is_file():
+            try:
+                repo_cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+                if isinstance(repo_cfg, dict):
+                    paths_cfg = repo_cfg.get("paths")
+                    if (
+                        isinstance(paths_cfg, dict)
+                        and isinstance(paths_cfg.get("shifts_dir"), str)
+                        and paths_cfg["shifts_dir"].strip()
+                    ):
+                        _add_dir(paths_cfg["shifts_dir"].strip())
+                    elif isinstance(repo_cfg.get("shifts_dir"), str) and repo_cfg["shifts_dir"].strip():
+                        _add_dir(repo_cfg["shifts_dir"].strip())
+            except (OSError, json.JSONDecodeError, ValueError):
+                pass
+
+    if shifts_dirs is not None:
+        for sd in shifts_dirs:
+            _add_dir(sd)
+
+    active_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for sdir in candidate_dirs:
+        if not sdir.is_dir():
+            continue
+        try:
+            entries = sorted(sdir.glob("*.json"))
+        except OSError:
+            continue
+        for card_path in entries:
+            if card_path.name.lower().endswith(".staleness.json"):
+                continue
+            try:
+                card = json.loads(card_path.read_text(encoding="utf-8-sig"))
+            except (OSError, json.JSONDecodeError, ValueError):
+                continue
+            if not isinstance(card, dict):
+                continue
+            if not _shift_card_is_live(
+                card,
+                card_path,
+                now_ts=now_ts,
+                stale_after_seconds=stale_after_seconds,
+            ):
+                continue
+            shift_id = str(
+                card.get("cid")
+                or card.get("conversation_id")
+                or card.get("slot")
+                or ""
+            ).strip()
+            if not shift_id:
+                if not any(k in card for k in ("level", "role", "status")):
+                    continue
+                shift_id = card_path.stem
+            if shift_id in excluded:
+                continue
+            if shift_id not in seen_ids:
+                seen_ids.add(shift_id)
+                active_ids.append(shift_id)
+
+    return {
+        "active_shifts": len(active_ids),
+        "active_shift_ids": active_ids,
+    }
+
+
 def run_local_self_upgrade(
     repo_root: Path | str,
     *,
@@ -1891,6 +2056,9 @@ def run_local_self_upgrade(
     receipt_path: Path | str | None = None,
     stage_mutator: Callable[[Path], None] | None = None,
     post_swap_verifier: Callable[[Path], bool] | None = None,
+    shifts_dirs: Sequence[Path | str] | None = None,
+    exclude_cids: Sequence[str] = (),
+    force: bool = False,
 ) -> dict[str, Any]:
     """Execute the full canary-shielded local self-upgrade transaction."""
     t0 = time.perf_counter()
@@ -1903,6 +2071,39 @@ def run_local_self_upgrade(
     merge_sha = meta["merge_commit_sha"]
     short_sha = meta["short_sha"]
     version = meta["version"]
+
+    if not force:
+        shift_state = check_active_shifts_for_upgrade(
+            root,
+            shifts_dirs=shifts_dirs,
+            exclude_cids=exclude_cids,
+        )
+        active_count = int(shift_state.get("active_shifts") or 0)
+        if active_count > 0:
+            active_ids = list(shift_state.get("active_shift_ids") or ())
+            return {
+                "schema_version": _SCHEMA_VERSION,
+                "ok": True,
+                "deferred": True,
+                "status": "deferred_active_shifts",
+                "reason": "active_shifts_running",
+                "skipped_reason": "active_shifts_running",
+                "active_shifts": active_count,
+                "active_shift_ids": active_ids,
+                "merge_commit_sha": merge_sha,
+                "version": version,
+                "dirty_checkout": bool(meta.get("dirty")),
+                "live_swap_utc": _utc_now_iso(),
+                "elapsed_s": round(time.perf_counter() - t0, 3),
+                "interpreters_verified": [],
+                "native_rebuilt": False,
+                "native_sha256": None,
+                "canary_5of5_ok": False,
+                "native_deny_parity_ok": False,
+                "rolled_back": False,
+                "mcp_recycled_pids": [],
+                "error": None,
+            }
 
     interpreters = discover_local_python_interpreters(
         repo_root=root,

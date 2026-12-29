@@ -95,7 +95,7 @@ def test_hygiene_fast_batch_and_wiring_probe() -> None:
         [
             {"path": "config/.env", "content": "FOO=bar\n"},
             {"path": "src/a.py", "content": "p = 'C:\\\\Users\\\\alice_real\\\\secret'\n"},
-            {"path": "src/b.py", "content": "tok = 'ghp_1234567890abcdefghij123456'\n"},
+            {"path": "src/b.py", "content": "tok = '" + "ghp_" + "1234567890abcdefghij123456'\n"},
         ],
         prefer_native=False,
     )

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.4.7] - 2026-12-28
+
+Stabilization release **Fractalpus v5.4.7 — "P0 Hook Safety, Bounded `code_graph.db`, Consumer Repo Hardening & Fast-Path CLI/Audit"**.
+
+### Added, Changed & Fixed (Since v5.4.6)
+- **P0 Hook Stability & Guard Hardening (#4273, #4269):** Added wall-clock and RSS memory watchdogs to `pre_tool_use_dispatcher.py`, stamped absolute Python paths into Antigravity `hooks.json` across both plugin and user-config schemas, normalized spillover `sniper_files`, expanded the `chief_of_staff` L1-EXEC allowlist, and eliminated `adhoc_interceptor` false positives.
+- **P0 Bounded `code_graph.db` & Disk Guard Reaper (#4272, #4270):** Bounded `code_graph.db` growth in `scripts/repo_graph.py`, honored `.gitignore` exclusions during indexing, and wired automatic stale graph reaping into `fractalpus/disk_guard.py`.
+- **P0 Autopilot Storm Guards, Standalone Repo Ergonomics & Windows Upgrade Hardening (#4274, #4271):** Added draft/billing/backpressure storm guards to `ci_triage_v2.py`, per-CID lock isolation in `heartbeat_cells/rotation.py`, cwd-first resolution in `comms/directory.py`, dynamic repo-root discovery in `perturbation_scoreboard_v2.py`, Windows `WinError 5` resilience in `upgrade_cell.py`, and dual-schema `hooks.json` stamping in `_install_helpers.py`.
+- **Fast-Path CLI, Diff-Scoped Wiring Gate, `DagExecutor` & Projects Mailbox (#4260, #4262, #4263, #4264, #4265):** Lazily wired `ssdepot_v030_optimizer` into live `DagExecutor`, added zero-eager direct fast-path dispatch in `cli.py` for `board`/`autopilot`/`do`/`projects`, deferred heavy `importlib.metadata` imports in `doctor_caps_cell.py`, added `<250ms` diff-scoped `--changed-files`/`--subpackage` `UNIT_ONLY_UNWIRED` audit checks, and shipped `fractalpus projects mailbox` CLI subcommands.
+
 ## [5.4.6] - 2026-12-28
 
 Continuous micro-release **Fractalpus v5.4.6 — "26/26 Frontier Waves 1-4 Complete, Wave-4 #4081 Native Hook Cutover 3/3, Wave-5 V3 & V4 3/3 Complete & 97/97 Strict-Wiring"**.

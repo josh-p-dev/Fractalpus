@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-6d28d9?style=flat-square&amp;labelColor=0f172a" /></a>
-  <img alt="Version: 5.4.6" src="https://img.shields.io/badge/version-5.4.6-7e22ce?style=flat-square&amp;labelColor=0f172a" />
+  <img alt="Version: 5.4.7" src="https://img.shields.io/badge/version-5.4.7-7e22ce?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Python 3.10+ and Native Blood" src="https://img.shields.io/badge/runtime-Python%203.10%2B%20%2B%20Blood-0e7490?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Dependencies: zero" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
   <a href="llms.txt"><img alt="Agent-Native: llms.txt" src="https://img.shields.io/badge/agent--native-llms.txt-6b21a8?style=flat-square&amp;labelColor=0f172a" /></a>
@@ -43,7 +43,7 @@ Single-thread AI chat feels fast for twenty minutes — then context rots, paral
 
 ```bash
 pip install \
-  https://github.com/josh-p-dev/Fractalpus/releases/download/v5.4.6/fractalpus-5.4.6-py3-none-any.whl
+  https://github.com/josh-p-dev/Fractalpus/releases/download/v5.4.7/fractalpus-5.4.7-py3-none-any.whl
 # Or track main: pip install git+https://github.com/josh-p-dev/Fractalpus.git
 # Releases: https://github.com/josh-p-dev/Fractalpus/releases/latest
 fractalpus install --mode copy
@@ -63,7 +63,7 @@ fractalpus capabilities --verify-live
 
 <a id="whats-live"></a>
 <!-- FRACTALPUS:AUTOGEN:README_HIGHLIGHTS:START -->
-## What's Live in v5.4.6
+## What's Live in v5.4.7
 
 | Pillar | Verified Runtime Capability |
 | :--- | :--- |
@@ -110,7 +110,7 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:START -->
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
-| **Version** | `v5.4.6` | `pyproject.toml` |
+| **Version** | `v5.4.7` | `pyproject.toml` |
 | **Top-Level CLI Commands** | `186` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
 | **Bundled Skills** | `28` | `skills/*/SKILL.md` |
 | **PCP Matrix** | `5 × 16` (`5` levels × `16` core roles) | `pcp/levels/` × `pcp/roles/` |

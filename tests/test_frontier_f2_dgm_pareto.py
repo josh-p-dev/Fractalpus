@@ -147,7 +147,8 @@ def test_pareto_tradeoff_candidates_coexist_on_frontier(tmp_path: Path) -> None:
     assert r_a.decision == "PROMOTED"
     assert r_b.promoted is True
     assert r_b.decision == "PROMOTED"
-    assert set(arena.frontier.keys()) == {"cand_a", "cand_b"}
+    assert {"cand_a", "cand_b"}.issubset(arena.frontier)
+    assert len(arena.frontier) == 2
 
     ok, violations = arena.verify_frontier_invariant()
     assert ok is True
@@ -404,7 +405,8 @@ def test_dgm_selection_formula_matches_exact_math() -> None:
     expected_probs = {nid: w / total for nid, w in expected_raw.items()}
 
     actual_probs = archive.selection_probabilities()
-    assert set(actual_probs.keys()) == set(expected_probs.keys())
+    assert set(expected_probs).issubset(actual_probs)
+    assert len(actual_probs) == len(expected_probs)
     for nid, exp_p in expected_probs.items():
         assert math.isclose(actual_probs[nid], exp_p, rel_tol=1e-12, abs_tol=1e-12)
 
@@ -464,7 +466,8 @@ def test_dgm_atomic_save_load_and_append_jsonl_roundtrip(tmp_path: Path) -> None
     loaded = DGMLineageArchive.load(archive_path)
 
     assert loaded.config == archive.config
-    assert set(loaded.nodes.keys()) == {"root", "leaf"}
+    assert {"root", "leaf"}.issubset(loaded.nodes)
+    assert len(loaded.nodes) == 2
     assert loaded.get_node("root").child_count == 1
     assert len(loaded.edges) == 1
     assert loaded.edges[0].mutation_label == "tune"

@@ -484,6 +484,8 @@ def terminate_process_tree(
             detail = stderr or stdout or f"taskkill_rc_{rc}"
 
         if runner_fn is None:
+            if not is_pid_alive(pid_int, platform=target_platform):
+                return True, None
             windll = getattr(ctypes, "windll", None)
             kernel32 = getattr(windll, "kernel32", None) if windll is not None else None
             if kernel32 is not None:
@@ -497,7 +499,7 @@ def terminate_process_tree(
                             kernel32.CloseHandle(handle)
                         except (OSError, ValueError, TypeError):
                             handle = 0
-                elif not is_pid_alive(pid_int, platform=target_platform):
+                if not is_pid_alive(pid_int, platform=target_platform):
                     return True, None
 
         return False, detail
@@ -938,8 +940,13 @@ def reclaim_expired_leases(
             merged.update(dict(lease_registry[name]))
             entry = merged
 
+        summary = entry.get("summary") if isinstance(entry.get("summary"), Mapping) else {}
         elapsed_val = _to_finite_float(entry.get("lease_elapsed_s"))
+        if elapsed_val is None:
+            elapsed_val = _to_finite_float(summary.get("lease_elapsed_s"))
         ttl_val = _to_finite_float(entry.get("lease_ttl_s"))
+        if ttl_val is None:
+            ttl_val = _to_finite_float(summary.get("lease_ttl_s"))
         if elapsed_val is None or ttl_val is None or ttl_val <= 0.0 or elapsed_val <= ttl_val:
             continue
 
@@ -948,7 +955,7 @@ def reclaim_expired_leases(
         if process_map and name in process_map:
             _collect_pids_from_value(process_map[name], map_pids, map_seen)
 
-        already_evicted = bool(entry.get("evicted", False))
+        already_evicted = bool(entry.get("evicted", False) or summary.get("evicted", False))
         if already_evicted and not map_pids:
             continue
 
@@ -959,8 +966,7 @@ def reclaim_expired_leases(
                 seen.add(pid)
                 pids.append(pid)
         _collect_pids_from_mapping(entry, pids, seen)
-        summary = entry.get("summary")
-        if isinstance(summary, Mapping):
+        if summary:
             _collect_pids_from_mapping(summary, pids, seen)
 
         terminated_pids: list[int] = []
@@ -997,6 +1003,12 @@ def reclaim_expired_leases(
         prev_count = updated_entry.get("evicted_count", 0)
         count_int = int(prev_count) if isinstance(prev_count, int) and not isinstance(prev_count, bool) else 0
         updated_entry["evicted_count"] = count_int + 1
+        if isinstance(updated_entry.get("summary"), dict):
+            updated_summary = dict(updated_entry["summary"])
+            updated_summary["evicted"] = True
+            updated_summary["evicted_utc"] = evicted_ts
+            updated_summary["terminated_pids"] = list(terminated_pids)
+            updated_entry["summary"] = updated_summary
         subsystems[name] = updated_entry
         mutated = True
 

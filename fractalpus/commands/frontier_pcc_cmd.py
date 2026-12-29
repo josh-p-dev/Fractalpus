@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import importlib
 import importlib.util
+import io
 import json
 import math
 from pathlib import Path
@@ -224,15 +226,34 @@ def _handle_ach_synth(args: argparse.Namespace, *, as_json: bool) -> int:
         _emit_error(err, as_json=as_json)
         return 1
 
-    result = ach_mod.synthesize_ach_mutation_pbt(
-        source,
-        module_name=target_path.stem,
-        contract_description=str(args.contract),
-        seed=seed,
-        trials=trials,
-        holdout_fraction=holdout_fraction,
-        min_kill_score=min_kill_score,
-    )
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = ach_mod.synthesize_ach_mutation_pbt(
+                source,
+                module_name=target_path.stem,
+                contract_description=str(args.contract),
+                seed=seed,
+                trials=trials,
+                holdout_fraction=holdout_fraction,
+                min_kill_score=min_kill_score,
+            )
+    except (ValueError, SyntaxError, TypeError) as exc:
+        recorded = _emit_cli_activation(
+            subcommand="ach-synth",
+            changed=False,
+            before=f"target={target_path.name},trials={trials}",
+            after="ach_synth_failed",
+            detail={"error_type": type(exc).__name__, "error": str(exc)},
+        )
+        err = {
+            "ok": False,
+            "command": "ach-synth",
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+            "activation_recorded": recorded,
+        }
+        _emit_error(err, as_json=as_json)
+        return 1
     passed = bool(result.passed_all_gates)
     witness = result.witness
     recorded = _emit_cli_activation(
@@ -324,34 +345,65 @@ def _handle_compile_pcc(args: argparse.Namespace, *, as_json: bool) -> int:
         _emit_error(err, as_json=as_json)
         return 1
 
-    ach_result = ach_mod.synthesize_ach_mutation_pbt(
-        source,
-        module_name=script_id,
-        contract_description=str(args.contract),
-        seed=seed,
-        trials=trials,
-    )
-    try:
-        envelope = pcc_mod.compile_proof_carrying_smartscript(
-            script_id,
-            source,
-            spec=spec_dict,
-            ach_witness=ach_result.witness,
-            lineage=str(args.lineage),
-            assumptions=assumptions,
-            effect_signature=effects,
-            mutation_parent=str(args.mutation_parent),
-            seed=seed,
-            trials=trials,
-            shrink_receipt=ach_result.witness.shrink_receipt,
-            include_blood_skeleton=not bool(args.no_blood_skeleton),
+    effect_audit = pcc_mod.audit_effect_signature(source, declared_effects=effects)
+    if not effect_audit.passed:
+        err_msg = (
+            f"Static S0 effect-escape audit failed for {script_id!r}: "
+            f"detected={list(effect_audit.detected_effects)}, "
+            f"declared={list(effect_audit.declared_effects)}, "
+            f"undeclared_escapes={len(effect_audit.undeclared_escapes)}"
         )
-    except ValueError as exc:
         recorded = _emit_cli_activation(
             subcommand="compile-pcc",
             changed=False,
             before=f"script_id={script_id},effects={list(effects)}",
             after="effect_audit_failed",
+            detail={
+                "error_type": "EffectEscapeError",
+                "error": err_msg,
+                "effect_audit": effect_audit.to_dict(),
+            },
+        )
+        err_payload = {
+            "ok": False,
+            "command": "compile-pcc",
+            "error_type": "EffectEscapeError",
+            "error": err_msg,
+            "effect_audit": effect_audit.to_dict(),
+            "activation_recorded": recorded,
+        }
+        _emit_error(err_payload, as_json=as_json)
+        return 1
+
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            ach_result = ach_mod.synthesize_ach_mutation_pbt(
+                source,
+                module_name=script_id,
+                contract_description=str(args.contract),
+                seed=seed,
+                trials=trials,
+            )
+            envelope = pcc_mod.compile_proof_carrying_smartscript(
+                script_id,
+                source,
+                spec=spec_dict,
+                ach_witness=ach_result.witness,
+                lineage=str(args.lineage),
+                assumptions=assumptions,
+                effect_signature=effects,
+                mutation_parent=str(args.mutation_parent),
+                seed=seed,
+                trials=trials,
+                shrink_receipt=ach_result.witness.shrink_receipt,
+                include_blood_skeleton=not bool(args.no_blood_skeleton),
+            )
+    except (ValueError, SyntaxError, TypeError) as exc:
+        recorded = _emit_cli_activation(
+            subcommand="compile-pcc",
+            changed=False,
+            before=f"script_id={script_id},effects={list(effects)}",
+            after="compile_pcc_failed",
             detail={"error_type": type(exc).__name__, "error": str(exc)},
         )
         err_payload = {
@@ -597,14 +649,34 @@ def _handle_verify(args: argparse.Namespace, *, as_json: bool) -> int:
         _emit_error(err, as_json=as_json)
         return 1
 
-    result = pcc_mod.verify_proof_envelope(
-        envelope_dict,
-        target_source=target_path,
-        no_cache=bool(args.no_cache),
-        strict_binding=bool(args.strict_binding),
-        replay_pbt=bool(args.replay_pbt),
-        replay_mutation_checks=bool(args.replay_mutations),
-    )
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = pcc_mod.verify_proof_envelope(
+                envelope_dict,
+                target_source=target_path,
+                no_cache=bool(args.no_cache),
+                strict_binding=bool(args.strict_binding),
+                replay_pbt=bool(args.replay_pbt),
+                replay_mutation_checks=bool(args.replay_mutations),
+            )
+    except (ValueError, SyntaxError, TypeError) as exc:
+        recorded = _emit_cli_activation(
+            subcommand="verify",
+            changed=False,
+            before=f"envelope={args.envelope}",
+            after="verify_failed",
+            detail={"error_type": type(exc).__name__, "error": str(exc)},
+        )
+        err = {
+            "ok": False,
+            "command": "verify",
+            "mode": "envelope_verify",
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+            "activation_recorded": recorded,
+        }
+        _emit_error(err, as_json=as_json)
+        return 1
     recorded = _emit_cli_activation(
         subcommand="verify",
         changed=bool(result.valid),

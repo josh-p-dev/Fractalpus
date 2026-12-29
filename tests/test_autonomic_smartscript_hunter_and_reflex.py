@@ -17,6 +17,7 @@ from fractalpus.smartscripts_hunter import (
     set_consent,
     synthesize_from_scan,
 )
+from fractalpus.smartscripts_hunter.compiler import HAS_SMARTSCRIPT_DEPOT
 
 
 def _init_git_repo(path: Path) -> None:
@@ -61,7 +62,10 @@ def test_compose_workflow_dag_and_backcompat_evaluate_window(tmp_path: Path) -> 
     )
     assert direct["ok"] is True
     assert direct["graduated"] is True
-    assert direct["dry_run_receipt"]["executor"] == "smartscript_depot.DagExecutor"
+    expected_executor = "smartscript_depot.DagExecutor" if HAS_SMARTSCRIPT_DEPOT else "fractalpus_v2_fallback"
+    expected_backend = "smartscript_depot" if HAS_SMARTSCRIPT_DEPOT else "fractalpus_v2_fallback"
+    assert direct["dry_run_receipt"]["executor"] == expected_executor
+    assert direct["dry_run_receipt"]["backend"] == expected_backend
 
 
 def test_hunter_airgap_repo_isolation_secret_scrub_and_tier2_airlock(

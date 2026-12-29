@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import subprocess
+import sys
 
 import pytest
 
@@ -29,6 +30,7 @@ from fractalpus.smartscripts_hunter import (
     set_consent,
     synthesize_from_scan,
 )
+from fractalpus.smartscripts_hunter.compiler import HAS_SMARTSCRIPT_DEPOT
 
 
 def _init_git_repo(path: Path) -> None:
@@ -129,7 +131,10 @@ def test_compiler_executes_real_smartscript_depot_dag_and_zero_phantom(tmp_path:
     assert receipt["ok"] is True
     assert receipt["exit_code"] == 0
     assert receipt["steps_executed"] == 2
-    assert receipt["executor"] == "smartscript_depot.DagExecutor"
+    expected_executor = "smartscript_depot.DagExecutor" if HAS_SMARTSCRIPT_DEPOT else "fractalpus_v2_fallback"
+    expected_backend = "smartscript_depot" if HAS_SMARTSCRIPT_DEPOT else "fractalpus_v2_fallback"
+    assert receipt["executor"] == expected_executor
+    assert receipt["backend"] == expected_backend
     assert receipt["signature_valid"] is True
 
     blood = check_blood_s0_leaf_eligibility(artifact)
@@ -343,3 +348,112 @@ def test_end_to_end_consented_hunt_cycle_and_positional_backcompat(tmp_path: Pat
     rep = scan_repo(repo, scope="ops_wal_only", write_report=False)
     legacy = synthesize_from_scan(repo, rep, min_count=2, auto_graduate=True)
     assert len(legacy) >= 1
+
+
+def test_ci_parity_without_smartscript_depot(tmp_path: Path) -> None:
+    repo = tmp_path / "ci_repo"
+    _init_git_repo(repo)
+    ops = repo / ".ops"
+    ops.mkdir(parents=True)
+    (ops / "wal.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"repo_root": str(repo), "command": "pytest -q tests/a.py"}),
+                json.dumps({"repo_root": str(repo), "command": "ruff check ."}),
+                json.dumps({"repo_root": str(repo), "command": "pytest -q tests/a.py"}),
+                json.dumps({"repo_root": str(repo), "command": "ruff check ."}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    script = """
+import json
+from pathlib import Path
+import sys
+
+class _BlockSmartscriptDepot:
+    def find_spec(self, fullname, path, target=None):
+        if fullname == "smartscript_depot" or fullname.startswith("smartscript_depot."):
+            raise ModuleNotFoundError("blocked smartscript_depot for CI parity test")
+        return None
+
+sys.meta_path.insert(0, _BlockSmartscriptDepot())
+
+import fractalpus.smartscripts_hunter as hunter
+import fractalpus.smartscripts_hunter.compiler as compiler
+import fractalpus.smartscripts_hunter.scanner as scanner
+
+assert compiler.HAS_SMARTSCRIPT_DEPOT is False
+assert scanner.HAS_SMARTSCRIPT_DEPOT is False
+
+repo = Path(sys.argv[1])
+hunter.set_consent("ops_wal_only", mode="standing", repo_root=repo)
+
+report = hunter.scan_repo(repo, scope="ops_wal_only", write_report=False)
+assert report.to_dict()["motif_backend"] == "fractalpus_v2_fallback"
+
+artifact = hunter.compile_cluster_to_dag(
+    {
+        "cluster_id": "ci-fallback-cluster",
+        "name": "CI Fallback Cluster",
+        "steps": [
+            {"id": "lint", "kind": "det", "action": "ruff_check"},
+            {"id": "test", "kind": "det", "action": "pytest_unit", "depends_on": ["lint"]},
+        ],
+        "occurrences": 2,
+        "session_ids": ["s1", "s2"],
+    },
+    repo_root=repo,
+)
+assert artifact.to_dict()["backend"] == "fractalpus_v2_fallback"
+
+composed = hunter.compose_workflow_dag(
+    "ci-fallback-demo",
+    [
+        {
+            "id": "s1",
+            "kind": "det",
+            "action": "echo_ok",
+            "params": {"command_argv": [sys.executable, "-c", "print('FALLBACK_OK')"]},
+        }
+    ],
+    repo_root=repo,
+    graduate=True,
+)
+assert composed["ok"] is True
+assert composed["graduated"] is True
+assert composed["dry_run_receipt"]["backend"] == "fractalpus_v2_fallback"
+assert composed["dry_run_receipt"]["executor"] == "fractalpus_v2_fallback"
+
+exec_receipt = hunter.execute_compiled_artifact(artifact, dry_run=False, repo_root=repo)
+assert exec_receipt["ok"] is True
+assert exec_receipt["exit_code"] == 0
+assert exec_receipt["backend"] == "fractalpus_v2_fallback"
+assert exec_receipt["executor"] == "fractalpus_v2_fallback"
+assert exec_receipt["signature_valid"] is True
+
+real_composed_receipt = hunter.execute_compiled_artifact(
+    composed["artifact"], dry_run=False, repo_root=repo
+)
+assert real_composed_receipt["ok"] is True
+assert real_composed_receipt["exit_code"] == 0
+assert real_composed_receipt["backend"] == "fractalpus_v2_fallback"
+assert real_composed_receipt["executor"] == "fractalpus_v2_fallback"
+assert "FALLBACK_OK" in json.dumps(real_composed_receipt)
+
+grad_receipt = hunter.graduate_smartscript(artifact, repo_root=repo)
+assert grad_receipt["ok"] is True
+print("CI_PARITY_OK")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script, str(repo)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, (
+        f"CI parity subprocess failed (rc={proc.returncode})\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )

@@ -12,6 +12,7 @@ from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -20,7 +21,14 @@ import subprocess
 import time
 from typing import Any
 
-from smartscript_depot import TraceEventV1, mine_repeated_motifs
+try:
+    from smartscript_depot import TraceEventV1, mine_repeated_motifs
+
+    HAS_SMARTSCRIPT_DEPOT = True
+except ImportError:
+    TraceEventV1 = None  # type: ignore[assignment,misc]
+    mine_repeated_motifs = None  # type: ignore[assignment]
+    HAS_SMARTSCRIPT_DEPOT = False
 
 from fractalpus.smartscripts_hunter.airgap import (
     ensure_git_info_exclude,
@@ -31,6 +39,88 @@ from fractalpus.smartscripts_hunter.consent import (
     VALID_SCOPES,
     get_consent_status,
 )
+
+MOTIF_BACKEND_NAME: str = "smartscript_depot" if HAS_SMARTSCRIPT_DEPOT else "fractalpus_v2_fallback"
+
+
+@dataclass(frozen=True)
+class _FallbackTraceEventV1:
+    """Pure-Python fallback trace event when ``smartscript_depot`` is absent."""
+
+    session_id: str
+    step_op: str
+    args_template: dict[str, Any] = field(default_factory=dict)
+    effect_row: tuple[str, ...] = ()
+    latency_ms: float = 0.0
+    cost_usd: float = 0.0
+    ok: bool = True
+    timestamp_utc: str = ""
+
+
+def _fallback_mine_repeated_motifs(
+    events: Sequence[Any],
+    *,
+    min_occurrences: int = 2,
+    min_sessions: int = 1,
+    min_ngram: int = 2,
+    max_ngram: int = 4,
+) -> list[dict[str, Any]]:
+    """Pure-Python contiguous n-gram motif miner fallback."""
+    if not events or min_ngram < 1 or max_ngram < min_ngram:
+        return []
+
+    by_session: dict[str, list[Any]] = defaultdict(list)
+    for ev in events:
+        by_session[str(ev.session_id)].append(ev)
+
+    counts: Counter[tuple[str, ...]] = Counter()
+    sessions_by_key: dict[tuple[str, ...], set[str]] = defaultdict(set)
+    sample_steps_by_key: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+    effects_by_key: dict[tuple[str, ...], set[str]] = defaultdict(set)
+
+    for session_id, session_events in by_session.items():
+        seq_len = len(session_events)
+        upper = min(max_ngram, seq_len)
+        for n in range(min_ngram, upper + 1):
+            for idx in range(seq_len - n + 1):
+                window = session_events[idx : idx + n]
+                key = tuple(str(e.step_op) for e in window)
+                counts[key] += 1
+                sessions_by_key[key].add(session_id)
+                if key not in sample_steps_by_key:
+                    sample_steps_by_key[key] = [
+                        {
+                            "step_op": str(e.step_op),
+                            "args_template": dict(e.args_template) if isinstance(e.args_template, dict) else {},
+                            "effect_row": list(e.effect_row),
+                        }
+                        for e in window
+                    ]
+                for e in window:
+                    effects_by_key[key].update(str(eff) for eff in e.effect_row)
+
+    motifs: list[tuple[tuple[int, int, tuple[str, ...]], dict[str, Any]]] = []
+    for key, occurrences in counts.items():
+        session_ids = sorted(sessions_by_key[key])
+        if occurrences < min_occurrences or len(session_ids) < min_sessions:
+            continue
+        motif_id = hashlib.sha256("->".join(key).encode("utf-8")).hexdigest()[:16]
+        motifs.append(
+            (
+                (-occurrences, -len(key), key),
+                {
+                    "motif_id": motif_id,
+                    "steps": sample_steps_by_key[key],
+                    "occurrences": int(occurrences),
+                    "session_ids": session_ids,
+                    "effect_row": sorted(effects_by_key[key]),
+                    "backend": "fractalpus_v2_fallback",
+                },
+            )
+        )
+
+    motifs.sort(key=lambda item: item[0])
+    return [payload for _, payload in motifs]
 
 DEFAULT_MAX_BYTES_PER_FILE: int = 131072
 DEFAULT_MAX_LINES_PER_FILE: int = 500
@@ -414,6 +504,7 @@ class HuntScanReport:
     consent_status: str
     harnesses_seen: list[str]
     scrubbed: bool = True
+    motif_backend: str = field(default_factory=lambda: MOTIF_BACKEND_NAME)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -435,6 +526,7 @@ class HuntScanReport:
             "consent_status": self.consent_status,
             "harnesses_seen": list(self.harnesses_seen),
             "scrubbed": bool(self.scrubbed),
+            "motif_backend": self.motif_backend,
         }
 
 
@@ -531,7 +623,7 @@ def scan_repo(
     pattern_harnesses: dict[str, set[str]] = defaultdict(set)
     pattern_samples: dict[str, list[str]] = defaultdict(list)
     harnesses_seen: set[str] = set()
-    trace_events: list[TraceEventV1] = []
+    trace_events: list[Any] = []
     events_extracted = 0
     records_skipped = 0
     secrets_redacted = 0
@@ -626,8 +718,9 @@ def scan_repo(
                 if len(pattern_samples[pat]) < 3 and cmd not in pattern_samples[pat]:
                     pattern_samples[pat].append(cmd[:120])
                 if len(trace_events) < 2000:
+                    event_cls = TraceEventV1 if HAS_SMARTSCRIPT_DEPOT and TraceEventV1 is not None else _FallbackTraceEventV1
                     trace_events.append(
-                        TraceEventV1(
+                        event_cls(
                             session_id=session_id,
                             step_op=pat,
                             args_template={"command": cmd[:120]},
@@ -676,14 +769,23 @@ def scan_repo(
     motifs: list[dict[str, Any]] = []
     if trace_events and time.monotonic() < deadline:
         try:
-            mined = mine_repeated_motifs(
-                trace_events,
-                min_occurrences=2,
-                min_sessions=1,
-                min_ngram=2,
-                max_ngram=4,
-            )
-            motifs = [m.to_dict() for m in mined]
+            if HAS_SMARTSCRIPT_DEPOT and mine_repeated_motifs is not None:
+                mined = mine_repeated_motifs(
+                    trace_events,
+                    min_occurrences=2,
+                    min_sessions=1,
+                    min_ngram=2,
+                    max_ngram=4,
+                )
+                motifs = [m.to_dict() for m in mined]
+            else:
+                motifs = _fallback_mine_repeated_motifs(
+                    trace_events,
+                    min_occurrences=2,
+                    min_sessions=1,
+                    min_ngram=2,
+                    max_ngram=4,
+                )
         except Exception:
             motifs = []
 
@@ -733,6 +835,8 @@ __all__ = [
     "DEFAULT_BUDGET_MS",
     "DEFAULT_MAX_BYTES_PER_FILE",
     "DEFAULT_MAX_LINES_PER_FILE",
+    "HAS_SMARTSCRIPT_DEPOT",
+    "MOTIF_BACKEND_NAME",
     "HuntScanReport",
     "WorkflowCluster",
     "_read_tail_lines",

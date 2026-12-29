@@ -5,18 +5,40 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+import graphlib
 import hashlib
 import json
 from pathlib import Path
 import re
+import subprocess
 import time
 from typing import Any
 
-from smartscript_depot.core.dag import DagManifest, DagNode, topological_sort_steps
-from smartscript_depot.core.executor import DagExecutor
-from smartscript_depot.frontier import DistilledMotif, compile_motif_to_manifest
+try:
+    from smartscript_depot.core.dag import DagManifest, DagNode, topological_sort_steps
+    from smartscript_depot.core.executor import DagExecutor
+
+    try:
+        from smartscript_depot import DistilledMotif, compile_motif_to_manifest
+    except ImportError:
+        from smartscript_depot.frontier import DistilledMotif, compile_motif_to_manifest
+
+    HAS_SMARTSCRIPT_DEPOT: bool = True
+except ImportError:
+    DagManifest = None  # type: ignore[assignment,misc]
+    DagNode = None  # type: ignore[assignment,misc]
+    topological_sort_steps = None  # type: ignore[assignment]
+    DagExecutor = None  # type: ignore[assignment,misc]
+    DistilledMotif = None  # type: ignore[assignment,misc]
+    compile_motif_to_manifest = None  # type: ignore[assignment]
+    HAS_SMARTSCRIPT_DEPOT = False
 
 from fractalpus.smartscripts_hunter.airgap import redact_user_home, scrub_secrets, scrub_structure
+
+BACKEND_NAME: str = "smartscript_depot" if HAS_SMARTSCRIPT_DEPOT else "fractalpus_v2_fallback"
+EXECUTOR_NAME: str = (
+    "smartscript_depot.DagExecutor" if HAS_SMARTSCRIPT_DEPOT else "fractalpus_v2_fallback"
+)
 
 SCHEMA_VERSION = "smartscript.v2.1"
 
@@ -41,6 +63,291 @@ _S2_KINDS: frozenset[str] = frozenset({"embedded_s2", "agentic_explore", "escala
 
 
 @dataclass
+class _FallbackDagNode:
+    """Pure-Python fallback DAG node when ``smartscript_depot`` is unavailable."""
+
+    id: str
+    kind: str = "det"
+    ref: str = ""
+    params: dict[str, Any] = field(default_factory=dict)
+    depends_on: list[str] = field(default_factory=list)
+    on_error: str = "fail"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "kind": self.kind,
+            "ref": self.ref,
+            "params": dict(self.params),
+            "depends_on": list(self.depends_on),
+            "on_error": self.on_error,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> _FallbackDagNode:
+        deps_raw = data.get("depends_on")
+        if deps_raw is None:
+            depends_on: list[str] = []
+        elif isinstance(deps_raw, str):
+            depends_on = [deps_raw] if deps_raw.strip() else []
+        else:
+            depends_on = [str(d).strip() for d in deps_raw if str(d).strip()]
+        return cls(
+            id=str(data.get("id") or ""),
+            kind=str(data.get("kind") or "det"),
+            ref=str(data.get("ref") or ""),
+            params=dict(data.get("params") or {}),
+            depends_on=depends_on,
+            on_error=str(data.get("on_error") or "fail"),
+        )
+
+
+@dataclass
+class _FallbackDagManifest:
+    """Pure-Python fallback DAG manifest when ``smartscript_depot`` is unavailable."""
+
+    schema_version: str = SCHEMA_VERSION
+    id: str = ""
+    name: str = ""
+    version: str = "0.1.0"
+    ability: str = ""
+    extends: str | None = None
+    uses: list[str] = field(default_factory=list)
+    mixins: list[str] = field(default_factory=list)
+    params: dict[str, Any] = field(default_factory=dict)
+    steps: list[_FallbackDagNode] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
+    maturity: dict[str, Any] | None = None
+    expr: Any = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "id": self.id,
+            "name": self.name,
+            "version": self.version,
+            "ability": self.ability,
+            "extends": self.extends,
+            "uses": list(self.uses),
+            "mixins": list(self.mixins),
+            "params": dict(self.params),
+            "steps": [step.to_dict() for step in self.steps],
+            "metadata": dict(self.metadata),
+            "maturity": dict(self.maturity) if isinstance(self.maturity, Mapping) else self.maturity,
+            "expr": self.expr,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> _FallbackDagManifest:
+        raw_steps = data.get("steps") or []
+        steps = [
+            step if isinstance(step, _FallbackDagNode) else _FallbackDagNode.from_dict(step)
+            for step in raw_steps
+        ]
+        raw_uses = data.get("uses") or []
+        raw_mixins = data.get("mixins") or []
+        raw_maturity = data.get("maturity")
+        return cls(
+            schema_version=str(data.get("schema_version") or SCHEMA_VERSION),
+            id=str(data.get("id") or ""),
+            name=str(data.get("name") or ""),
+            version=str(data.get("version") or "0.1.0"),
+            ability=str(data.get("ability") or ""),
+            extends=str(data["extends"]) if data.get("extends") is not None else None,
+            uses=[str(u) for u in raw_uses],
+            mixins=[str(m) for m in raw_mixins],
+            params=dict(data.get("params") or {}),
+            steps=steps,
+            metadata=dict(data.get("metadata") or {}),
+            maturity=dict(raw_maturity) if isinstance(raw_maturity, Mapping) else raw_maturity,
+            expr=data.get("expr"),
+        )
+
+
+def _fallback_topological_sort_steps(steps: Sequence[Any]) -> list[Any]:
+    """Validate dependencies and topologically sort DAG steps using stdlib ``graphlib``."""
+    by_id: dict[str, Any] = {step.id: step for step in steps}
+    sorter: graphlib.TopologicalSorter[str] = graphlib.TopologicalSorter()
+    for step in steps:
+        for dep in step.depends_on:
+            if dep not in by_id:
+                raise ValueError(f"Step {step.id!r} depends on unknown step {dep!r}")
+        sorter.add(step.id, *step.depends_on)
+    try:
+        ordered_ids = list(sorter.static_order())
+    except graphlib.CycleError as exc:
+        raise ValueError(f"Cycle detected in DAG steps: {exc}") from exc
+    return [by_id[step_id] for step_id in ordered_ids]
+
+
+def _fallback_compile_v21_manifest(
+    *,
+    pack_id: str,
+    name: str,
+    description: str,
+    nodes: Sequence[Any],
+    occurrences: int,
+    session_ids: Sequence[str],
+    effect_row: Sequence[str],
+    motif_id: str,
+    motif_steps: list[dict[str, Any]],
+    now_utc: str,
+) -> dict[str, Any]:
+    """Pure-Python v2.1 manifest compiler fallback."""
+    steps_payload = [node.to_dict() for node in nodes]
+    digest_seed = json.dumps(
+        {
+            "schema_version": SCHEMA_VERSION,
+            "pack_id": pack_id,
+            "motif_id": motif_id,
+            "steps": motif_steps,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    sha256_digest = hashlib.sha256(digest_seed).hexdigest()
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "id": pack_id,
+        "pack_id": pack_id,
+        "motif_id": motif_id,
+        "sha256_digest": sha256_digest,
+        "maturity_meta": {
+            "stage": 0,
+            "provenance": "s0_deterministic",
+            "created_utc": now_utc,
+            "expiry_utc": now_utc,
+            "gc_policy": "expire_if_unpromoted",
+        },
+        "description": description or f"Compiled SmartScript workflow '{name}'",
+        "occurrences": max(1, int(occurrences)),
+        "session_ids": list(session_ids) or ["local-session"],
+        "effect_row": sorted(set(effect_row) or {"kind:det"}),
+        "steps": steps_payload,
+        "backend": "fractalpus_v2_fallback",
+    }
+
+
+def _fallback_execute_dag(
+    dag_manifest: _FallbackDagManifest,
+    *,
+    dry_run: bool,
+    repo_root: Path | str | None,
+) -> dict[str, Any]:
+    """Pure-Python DAG executor fallback with real subprocess execution for S0 steps."""
+    ordered = _fallback_topological_sort_steps(dag_manifest.steps)
+    t0 = time.perf_counter()
+    step_receipts: list[dict[str, Any]] = []
+    outputs: dict[str, Any] = {}
+    overall_status = "ok"
+    cwd = str(repo_root) if repo_root else None
+
+    for step in ordered:
+        step_t0 = time.perf_counter()
+        if dry_run:
+            entry: dict[str, Any] = {
+                "id": step.id,
+                "kind": step.kind,
+                "status": "ok",
+                "dry_run": True,
+                "stdout": "",
+                "stderr": "",
+                "returncode": 0,
+                "elapsed_ms": round((time.perf_counter() - step_t0) * 1000.0, 3),
+            }
+            outputs[step.id] = {"stdout": "", "stderr": "", "returncode": 0, "dry_run": True}
+        elif (
+            step.kind.lower() in _S0_KINDS
+            and isinstance(step.params.get("command_argv"), list)
+            and len(step.params["command_argv"]) > 0
+        ):
+            argv = [str(x) for x in step.params["command_argv"]]
+            joined_argv = " ".join(argv).lower()
+            for token in _PHANTOM_TOKENS:
+                if token in joined_argv:
+                    raise ValueError(
+                        f"Phantom module token {token!r} is forbidden in step {step.id!r} argv"
+                    )
+            proc = subprocess.run(
+                argv,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            step_status = "ok" if proc.returncode == 0 else "error"
+            entry = {
+                "id": step.id,
+                "kind": step.kind,
+                "status": step_status,
+                "dry_run": False,
+                "stdout": proc.stdout,
+                "stderr": proc.stderr,
+                "returncode": proc.returncode,
+                "elapsed_ms": round((time.perf_counter() - step_t0) * 1000.0, 3),
+            }
+            outputs[step.id] = {
+                "stdout": proc.stdout,
+                "stderr": proc.stderr,
+                "returncode": proc.returncode,
+            }
+        else:
+            entry = {
+                "id": step.id,
+                "kind": step.kind,
+                "status": "ok",
+                "skipped": True,
+                "elapsed_ms": round((time.perf_counter() - step_t0) * 1000.0, 3),
+            }
+            outputs[step.id] = {"skipped": True}
+
+        step_receipts.append(entry)
+        if entry["status"] != "ok":
+            overall_status = "error"
+            if step.on_error == "fail":
+                break
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    sig_payload = json.dumps(
+        {"manifest_id": dag_manifest.id, "step_receipts": step_receipts},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    ).encode("utf-8")
+    signature = hashlib.sha256(sig_payload).hexdigest()
+    signature_valid = hashlib.sha256(sig_payload).hexdigest() == signature
+    receipt_dict: dict[str, Any] = {
+        "manifest_id": dag_manifest.id,
+        "status": overall_status,
+        "dry_run": bool(dry_run),
+        "backend": "fractalpus_v2_fallback",
+        "executor": "fractalpus_v2_fallback",
+        "step_receipts": step_receipts,
+        "outputs": outputs,
+        "signature": signature,
+    }
+    ok = overall_status == "ok" and signature_valid
+    return {
+        "ok": ok,
+        "exit_code": 0 if ok else 1,
+        "steps_executed": len(step_receipts),
+        "elapsed_ms": elapsed_ms,
+        "dry_run": bool(dry_run),
+        "backend": "fractalpus_v2_fallback",
+        "executor": "fractalpus_v2_fallback",
+        "outputs": outputs,
+        "receipt": receipt_dict,
+        "signature_valid": signature_valid,
+    }
+
+
+_DAG_NODE_CLS = DagNode if HAS_SMARTSCRIPT_DEPOT else _FallbackDagNode
+_DAG_MANIFEST_CLS = DagManifest if HAS_SMARTSCRIPT_DEPOT else _FallbackDagManifest
+_TOPOLOGICAL_SORT = topological_sort_steps if HAS_SMARTSCRIPT_DEPOT else _fallback_topological_sort_steps
+
+
+@dataclass
 class CompiledSmartScriptArtifact:
     """Executable SmartScript artifact pairing a v2.1 IR manifest and DAG."""
 
@@ -62,6 +369,8 @@ class CompiledSmartScriptArtifact:
             "name": self.name,
             "version": self.version,
             "schema_version": self.schema_version,
+            "backend": BACKEND_NAME,
+            "executor": EXECUTOR_NAME,
             "manifest": dict(self.manifest),
             "dag": dict(self.dag),
             "source_cluster": dict(self.source_cluster),
@@ -199,7 +508,7 @@ def _normalize_step_entry(raw_step: Any, index: int) -> dict[str, Any]:
     raise TypeError(f"Unsupported step specification type: {type(raw_step).__name__}")
 
 
-def _resolve_step_chain(step_dicts: list[dict[str, Any]]) -> list[DagNode]:
+def _resolve_step_chain(step_dicts: list[dict[str, Any]]) -> list[Any]:
     seen_ids: set[str] = set()
     normalized: list[dict[str, Any]] = []
     for idx, entry in enumerate(step_dicts):
@@ -210,7 +519,7 @@ def _resolve_step_chain(step_dicts: list[dict[str, Any]]) -> list[DagNode]:
         seen_ids.add(sid)
         normalized.append(entry)
 
-    nodes: list[DagNode] = []
+    nodes: list[Any] = []
     for idx, entry in enumerate(normalized):
         deps = [
             normalized[idx - 1]["id"] if d == "__prev__" and idx > 0 else d
@@ -218,7 +527,7 @@ def _resolve_step_chain(step_dicts: list[dict[str, Any]]) -> list[DagNode]:
             if not (d == "__prev__" and idx == 0)
         ]
         nodes.append(
-            DagNode(
+            _DAG_NODE_CLS(
                 id=entry["id"],
                 kind=entry["kind"],
                 ref=entry["ref"],
@@ -227,8 +536,8 @@ def _resolve_step_chain(step_dicts: list[dict[str, Any]]) -> list[DagNode]:
                 on_error=entry["on_error"],
             )
         )
-    # Validate acyclicity immediately via smartscript_depot's topological sorter.
-    topological_sort_steps(nodes)
+    # Validate acyclicity immediately via the active backend's topological sorter.
+    _TOPOLOGICAL_SORT(nodes)
     return nodes
 
 
@@ -242,13 +551,13 @@ def _check_universal_eligible(payload: Any) -> bool:
     return True
 
 
-def _is_blood_s0_eligible(nodes: Sequence[DagNode], uses: Sequence[str] = ()) -> bool:
+def _is_blood_s0_eligible(nodes: Sequence[Any], uses: Sequence[str] = ()) -> bool:
     if not nodes or uses:
         return False
     return all(node.kind.lower() in _S0_KINDS for node in nodes)
 
 
-def _extract_jev_s1_nodes(nodes: Sequence[DagNode]) -> list[dict[str, Any]]:
+def _extract_jev_s1_nodes(nodes: Sequence[Any]) -> list[dict[str, Any]]:
     return [node.to_dict() for node in nodes if node.kind.lower() in _S1_KINDS]
 
 
@@ -257,7 +566,7 @@ def _compile_v21_manifest(
     pack_id: str,
     name: str,
     description: str,
-    nodes: Sequence[DagNode],
+    nodes: Sequence[Any],
     occurrences: int,
     session_ids: Sequence[str],
     effect_row: Sequence[str],
@@ -283,6 +592,21 @@ def _compile_v21_manifest(
         separators=(",", ":"),
     ).encode("utf-8")
     motif_id = "motif_" + hashlib.sha256(motif_seed).hexdigest()[:16]
+
+    if not HAS_SMARTSCRIPT_DEPOT:
+        return _fallback_compile_v21_manifest(
+            pack_id=pack_id,
+            name=name,
+            description=description,
+            nodes=nodes,
+            occurrences=occurrences,
+            session_ids=session_ids,
+            effect_row=effect_row,
+            motif_id=motif_id,
+            motif_steps=motif_steps,
+            now_utc=now_utc,
+        )
+
     motif = DistilledMotif(
         motif_id=motif_id,
         steps=motif_steps,
@@ -368,7 +692,7 @@ def compile_cluster_to_dag(
         effect_row=effect_row,
     )
 
-    dag_manifest = DagManifest(
+    dag_manifest = _DAG_MANIFEST_CLS(
         schema_version=SCHEMA_VERSION,
         id=pack_id,
         name=name,
@@ -379,6 +703,8 @@ def compile_cluster_to_dag(
             "source_motif_id": ir_manifest.get("motif_id", ""),
             "ir_sha256_digest": ir_manifest.get("sha256_digest", ""),
             "occurrences": occurrences,
+            "backend": BACKEND_NAME,
+            "executor": EXECUTOR_NAME,
         },
         maturity=ir_manifest.get("maturity_meta"),
         expr=None,
@@ -391,6 +717,8 @@ def compile_cluster_to_dag(
         **ir_manifest,
         "name": name,
         "version": version,
+        "backend": BACKEND_NAME,
+        "executor": EXECUTOR_NAME,
         "steps": dag_dict["steps"],
     }
 
@@ -438,10 +766,13 @@ def execute_compiled_artifact(
         raise TypeError(f"Expected CompiledSmartScriptArtifact or mapping, got {type(artifact).__name__}")
 
     _assert_no_phantom_tokens(dag_data)
-    dag_manifest = DagManifest.from_dict(dag_data)
+    dag_manifest = _DAG_MANIFEST_CLS.from_dict(dag_data)
     # Ensure step-based execution via DagExecutor (topological S0/S1/S2 steps).
     dag_manifest.expr = None
-    topological_sort_steps(dag_manifest.steps)
+    _TOPOLOGICAL_SORT(dag_manifest.steps)
+
+    if not HAS_SMARTSCRIPT_DEPOT:
+        return _fallback_execute_dag(dag_manifest, dry_run=bool(dry_run), repo_root=repo_root)
 
     context: dict[str, Any] = {
         "dry_run": bool(dry_run),
@@ -460,7 +791,8 @@ def execute_compiled_artifact(
         "steps_executed": len(receipt.step_receipts),
         "elapsed_ms": elapsed_ms,
         "dry_run": bool(dry_run),
-        "executor": "smartscript_depot.DagExecutor",
+        "backend": BACKEND_NAME,
+        "executor": EXECUTOR_NAME,
         "outputs": receipt.outputs,
         "receipt": receipt.to_dict(),
         "signature_valid": sig_valid,

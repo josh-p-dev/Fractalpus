@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import graphlib
+import hashlib
 import importlib
 import json
 import os
@@ -43,6 +44,26 @@ from fractalpus.smartscripts.pack_loader import (
     load_declarative_pack,
 )
 
+try:
+    from smartscript_depot.core.algebra import compile_expr as _depot_compile_expr
+    from smartscript_depot.core.dag import DagManifest as _DepotDagManifest
+    from smartscript_depot.core.factory import (
+        SmartScriptFactory as _DepotSmartScriptFactory,
+    )
+    from smartscript_depot.frontier.distill import (
+        compile_motif_to_manifest as _depot_compile_motif_to_manifest,
+        mine_repeated_motifs as _depot_mine_repeated_motifs,
+    )
+
+    _HAS_SMARTSCRIPT_DEPOT_DISTILL = True
+except ImportError:  # pragma: no cover - optional dependency fallback
+    _depot_compile_expr = None  # type: ignore[assignment]
+    _DepotDagManifest = None  # type: ignore[assignment,misc]
+    _DepotSmartScriptFactory = None  # type: ignore[assignment,misc]
+    _depot_compile_motif_to_manifest = None  # type: ignore[assignment]
+    _depot_mine_repeated_motifs = None  # type: ignore[assignment]
+    _HAS_SMARTSCRIPT_DEPOT_DISTILL = False
+
 __all__ = [
     "CerebellumDistiller",
     "DEFAULT_OPENROUTER_MODEL",
@@ -50,7 +71,14 @@ __all__ = [
     "DistillationReceipt",
     "EPHEMERAL_TTL_DAYS",
     "PROMOTE_AFTER_USES",
+    "SMARTSCRIPT_V21_SCHEMA_VERSION",
+    "build_v21_expr",
+    "compile_pack_with_factory",
+    "is_depot_distill_available",
+    "pack_to_depot_v21_ir",
 ]
+
+SMARTSCRIPT_V21_SCHEMA_VERSION = "smartscript.v2.1"
 
 DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4.1-flash-1214:floor"
 DEDUP_SIMILARITY_THRESHOLD = 0.88
@@ -112,6 +140,153 @@ class DistillationReceipt:
     openrouter_usage: dict[str, Any] | None = None
     openrouter_latency_ms: float | None = None
     ledger_seq: int | None = None
+    depot_v21_ir: dict[str, Any] | None = None
+
+
+def is_depot_distill_available() -> bool:
+    """Return True when ``smartscript_depot`` v2.1 distillation APIs are importable."""
+    return _HAS_SMARTSCRIPT_DEPOT_DISTILL
+
+
+def _extract_node_deps_and_order(
+    nodes: Sequence[Mapping[str, Any]],
+    edges: Sequence[Any] | None = None,
+) -> tuple[list[str], dict[str, list[str]], dict[str, Mapping[str, Any]]]:
+    deps_map: dict[str, set[str]] = {}
+    node_by_id: dict[str, Mapping[str, Any]] = {}
+    for node in nodes:
+        if not isinstance(node, Mapping):
+            continue
+        nid = str(node.get("id", "")).strip()
+        if not nid:
+            continue
+        node_by_id[nid] = node
+        deps_map.setdefault(nid, set())
+        for dep_key in ("depends_on", "deps", "after"):
+            raw_deps = node.get(dep_key)
+            if isinstance(raw_deps, list):
+                for d in raw_deps:
+                    if isinstance(d, str) and d.strip():
+                        deps_map[nid].add(d.strip())
+            elif isinstance(raw_deps, str) and raw_deps.strip():
+                deps_map[nid].add(raw_deps.strip())
+
+    if edges:
+        for edge in edges:
+            src: str | None = None
+            dst: str | None = None
+            if isinstance(edge, Mapping):
+                s = edge.get("from") or edge.get("src") or edge.get("source")
+                t = edge.get("to") or edge.get("dst") or edge.get("target")
+                src = s.strip() if isinstance(s, str) and s.strip() else None
+                dst = t.strip() if isinstance(t, str) and t.strip() else None
+            elif isinstance(edge, (list, tuple)) and len(edge) == 2:
+                if isinstance(edge[0], str) and edge[0].strip():
+                    src = edge[0].strip()
+                if isinstance(edge[1], str) and edge[1].strip():
+                    dst = edge[1].strip()
+            if src and dst:
+                deps_map.setdefault(dst, set()).add(src)
+                deps_map.setdefault(src, set())
+
+    ordered = list(graphlib.TopologicalSorter(deps_map).static_order())
+    sorted_deps = {nid: sorted(deps_map.get(nid, set())) for nid in ordered}
+    return ordered, sorted_deps, node_by_id
+
+
+def build_v21_expr(
+    nodes: Sequence[Mapping[str, Any]],
+    *,
+    edges: Sequence[Any] | None = None,
+) -> dict[str, Any]:
+    """Build a ``smartscript.v2.1`` algebraic ``expr`` dict compatible with ``compile_expr``."""
+    ordered, _, _ = _extract_node_deps_and_order(nodes, edges=edges)
+    invoke_steps = [
+        {
+            "op": "invoke",
+            "kind": "local",
+            "target": nid,
+            "effect_row": "read_only",
+        }
+        for nid in ordered
+    ]
+    return {
+        "op": "pipe",
+        "steps": [
+            {"op": "fence", "variant": "airlock", "label": "distilled_pack"},
+            *invoke_steps,
+            {"op": "store", "store_op": "receipt", "key": "receipt"},
+        ],
+    }
+
+
+def pack_to_depot_v21_ir(pack: Mapping[str, Any]) -> dict[str, Any]:
+    """Convert a validated ``smartscript.v2`` pack into a ``smartscript.v2.1`` IR manifest."""
+    raw_nodes = pack.get("nodes")
+    nodes = raw_nodes if isinstance(raw_nodes, list) else []
+    raw_edges = pack.get("edges")
+    edges = raw_edges if isinstance(raw_edges, list) else None
+
+    ordered, sorted_deps, node_by_id = _extract_node_deps_and_order(nodes, edges=edges)
+    expr = build_v21_expr(nodes, edges=edges)
+
+    steps: list[dict[str, Any]] = []
+    for nid in ordered:
+        node = node_by_id.get(nid, {})
+        kind = str(node.get("kind") or "local")
+        ref = str(node.get("ref") or node.get("command") or node.get("cmd") or nid)
+        params = dict(node.get("params")) if isinstance(node.get("params"), Mapping) else {}
+        if "args" in node and "args" not in params:
+            params["args"] = node["args"]
+        steps.append(
+            {
+                "id": nid,
+                "kind": kind,
+                "ref": ref,
+                "params": params,
+                "depends_on": sorted_deps.get(nid, []),
+                "on_error": str(node.get("on_error") or "fail"),
+            }
+        )
+
+    pack_id = str(pack.get("id") or "distilled-pack")
+    ir: dict[str, Any] = {
+        "schema_version": SMARTSCRIPT_V21_SCHEMA_VERSION,
+        "id": pack_id,
+        "name": str(pack.get("name") or pack_id),
+        "version": str(pack.get("version") or "0.1.0"),
+        "description": str(pack.get("description") or ""),
+        "expr": expr,
+        "steps": steps,
+        "effect_row": str(pack.get("effect_row") or "read_only"),
+        "maturity": str(pack.get("maturity") or "ephemeral"),
+        "metadata": dict(pack.get("metadata")) if isinstance(pack.get("metadata"), Mapping) else {},
+    }
+    digest_payload = json.dumps(ir, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ir["sha256_digest"] = hashlib.sha256(digest_payload).hexdigest()
+    return ir
+
+
+def compile_pack_with_factory(
+    pack: Mapping[str, Any],
+    *,
+    name: str | None = None,
+) -> Any:
+    """Compile a pack into a ``SmartScriptFactory`` script using ``smartscript_depot``."""
+    if not _HAS_SMARTSCRIPT_DEPOT_DISTILL or _depot_compile_expr is None or _DepotSmartScriptFactory is None:
+        raise RuntimeError("smartscript_depot is not installed")
+    ir = (
+        dict(pack)
+        if pack.get("schema_version") == SMARTSCRIPT_V21_SCHEMA_VERSION and "expr" in pack
+        else pack_to_depot_v21_ir(pack)
+    )
+    graph = _depot_compile_expr(ir["expr"])
+    script_name = name or str(ir.get("name") or ir.get("id") or "distilled-pack")
+    return _DepotSmartScriptFactory.compose(
+        script_name,
+        graph,
+        version=str(ir.get("version", "0.1.0")),
+    )
 
 
 def _utc_now(now_utc: datetime | None = None) -> datetime:
@@ -762,6 +937,9 @@ class CerebellumDistiller:
             "usage_count": 0,
             "promote_after_uses": self.promote_after_uses,
         }
+        v21_ir = pack_to_depot_v21_ir(saved_pack)
+        saved_pack["expr"] = v21_ir["expr"]
+        saved_pack["steps"] = v21_ir["steps"]
 
         self.store_dir.mkdir(parents=True, exist_ok=True)
         pack_path = self._pack_file_path(pack_id)
@@ -801,6 +979,7 @@ class CerebellumDistiller:
             openrouter_usage=or_usage,
             openrouter_latency_ms=or_latency_ms,
             ledger_seq=entry.seq,
+            depot_v21_ir=v21_ir,
         )
 
     def record_usage(self, pack_id: str) -> dict[str, Any]:
@@ -902,3 +1081,43 @@ class CerebellumDistiller:
         miner = MotifMiner(log_paths=log_paths) if log_paths is not None else self.miner
         motifs = miner.mine()
         return [self.distill(motif) for motif in motifs]
+
+    def emit_v21_ir(self, pack: Mapping[str, Any]) -> dict[str, Any]:
+        """Convert a ``smartscript.v2`` pack into a ``smartscript.v2.1`` IR manifest."""
+        return pack_to_depot_v21_ir(pack)
+
+    def build_factory_script(
+        self,
+        pack: Mapping[str, Any],
+        *,
+        name: str | None = None,
+    ) -> Any:
+        """Compile a pack into a ``smartscript_depot`` ``SmartScriptFactory`` script."""
+        return compile_pack_with_factory(pack, name=name)
+
+    def distill_trace_events(
+        self,
+        events: Sequence[Mapping[str, Any]],
+        *,
+        pack_id: str,
+        existing_descriptions: Sequence[str] | None = None,
+        similarity_threshold: float = DEDUP_SIMILARITY_THRESHOLD,
+    ) -> list[dict[str, Any]]:
+        """Mine repeated motifs from trace events and compile via ``smartscript_depot``."""
+        if (
+            not _HAS_SMARTSCRIPT_DEPOT_DISTILL
+            or _depot_mine_repeated_motifs is None
+            or _depot_compile_motif_to_manifest is None
+        ):
+            raise RuntimeError("smartscript_depot is not installed")
+        motifs = _depot_mine_repeated_motifs(events)
+        results: list[dict[str, Any]] = []
+        for idx, motif in enumerate(motifs):
+            res = _depot_compile_motif_to_manifest(
+                motif,
+                pack_id=f"{_sanitize_pack_id(pack_id)}_{idx}",
+                existing_descriptions=list(existing_descriptions or ()),
+                similarity_threshold=similarity_threshold,
+            )
+            results.append(res.to_dict())
+        return results

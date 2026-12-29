@@ -813,15 +813,11 @@ def load_crystallized_composition(
 
 def _resolve_execute_composition_fn() -> Callable[..., Any] | None:
     """Lazily resolve ``composer_runtime.execute_composition`` if present."""
-    for mod_name in ("fractalpus.smartscripts.composer_runtime",):
-        try:
-            mod = __import__(mod_name, fromlist=["execute_composition"])
-            fn = getattr(mod, "execute_composition", None)
-            if callable(fn):
-                return fn
-        except Exception:
-            continue
-    return None
+    try:
+        from fractalpus.smartscripts.composer_runtime import execute_composition
+    except ImportError:
+        return None
+    return execute_composition if callable(execute_composition) else None
 
 
 def _run_plan_local(

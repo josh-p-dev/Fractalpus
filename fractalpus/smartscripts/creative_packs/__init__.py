@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Sequence
-from importlib import import_module
 from pathlib import Path
 from typing import Any
 
@@ -64,14 +63,43 @@ def build_port_compatibility_graph(
     return {"packs": packs, "port_edges": edges, "by_port": by_port}
 
 
+def _load_domain_module(domain: str) -> Any:
+    """Import one of the six built-in creative pack domain modules."""
+    if domain == "creative":
+        from . import creative as creative_mod
+
+        return creative_mod
+    if domain == "detective":
+        from . import detective as detective_mod
+
+        return detective_mod
+    if domain == "founder":
+        from . import founder as founder_mod
+
+        return founder_mod
+    if domain == "hands":
+        from . import hands as hands_mod
+
+        return hands_mod
+    if domain == "life":
+        from . import life as life_mod
+
+        return life_mod
+    if domain == "redteam":
+        from . import redteam as redteam_mod
+
+        return redteam_mod
+    raise ValueError(f"Unknown creative pack domain: {domain!r}")
+
+
 def resolve_entrypoint(entrypoint: str) -> Callable[..., dict[str, Any]]:
     """Resolve a module:runner reference within the creative pack domains."""
     module, _, name = entrypoint.partition(":")
-    if module not in {
-        f"{__name__}.{domain}" for domain in CREATIVE_PACK_DOMAINS
-    } or not name.startswith("run_"):
+    domain_prefix = f"{__name__}."
+    domain = module[len(domain_prefix) :] if module.startswith(domain_prefix) else ""
+    if domain not in CREATIVE_PACK_DOMAINS or not name.startswith("run_"):
         raise ValueError(f"Invalid creative pack entrypoint: {entrypoint!r}")
-    runner = getattr(import_module(module), name, None)
+    runner = getattr(_load_domain_module(domain), name, None)
     if not callable(runner):
         raise TypeError(f"Missing creative pack runner: {entrypoint!r}")
     return runner

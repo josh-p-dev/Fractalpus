@@ -20,7 +20,7 @@
       <p>Type <strong><code>/fractalpus</code></strong> in any Antigravity chat to spin up a dedicated project lead (<code>[L0]</code>), or paste a setup prompt below.</p>
       <p>
         <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-6d28d9?style=flat-square&amp;labelColor=0f172a" /></a>
-        <img alt="Version: 5.5.1" src="https://img.shields.io/badge/version-5.5.1-7e22ce?style=flat-square&amp;labelColor=0f172a" />
+        <img alt="Version: 5.5.2" src="https://img.shields.io/badge/version-5.5.2-7e22ce?style=flat-square&amp;labelColor=0f172a" />
         <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-0e7490?style=flat-square&amp;labelColor=0f172a" />
         <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
       </p>
@@ -88,19 +88,19 @@ Turn our plan into a strictly disjoint GitHub Epic + Sub-Issue roadmap and build
 
 ```bash
 pip install \
-  https://github.com/josh-p-dev/Fractalpus/releases/download/v5.5.1/fractalpus-5.5.1-py3-none-any.whl
+  https://github.com/josh-p-dev/Fractalpus/releases/download/v5.5.2/fractalpus-5.5.2-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus init --interactive       # pick autonomy: careful | balanced | high | ultra-aggro
 fractalpus doctor                   # verify hooks, rules, and environment health
 fractalpus status                   # live org state & active shifts
 ```
 
-| Profile | Gear | Parallelism | Autopilot | Auto-Upgrade | Ghost Hands |
-| :--- | :--- | :--- | :---: | :---: | :---: |
-| `careful` | `eco` | Conservative | Off | Off | Human-gated |
-| `balanced` | `cruise` | `#unlimited` disjoint | On | Prompt | Tier A/B |
-| `high` | `high` | `#unlimited` disjoint | On | On | Tier A/B |
-| `ultra-aggro` | `overdrive` | `#unlimited` disjoint | On | On | Tier A/B |
+| Profile | Gear | Parallelism | Autopilot | Auto-Upgrade | Release Train | Ghost Hands |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: |
+| `careful` | `cruise` | Conservative (`2` slots) | Off | Off | Off | Off |
+| `balanced` *(default)* | `high` | `#unlimited` disjoint | Off | Off | Off | On |
+| `high` | `high` | `#unlimited` disjoint | On | Off | Off | On |
+| `ultra-aggro` | `overdrive` | `#unlimited` disjoint | On | On | On | On |
 
 > **Upgrade anytime:** `fractalpus upgrade --from-github --ref main --auto-upgrade` (or `--latest` for the newest release wheel).
 
@@ -117,7 +117,7 @@ L0 Project Lead (strategy & ground-truth)
 ```
 
 1. **Disjoint Worktrees:** Each parallel worker owns a non-overlapping file set (`one writer per file`) in its own isolated git worktree, with `#unlimited` parallelism bounded only by file ownership and host resources.
-2. **Fast Path for Focused Fixes:** Scoped fixes up to `20` files (`sniper_max_files: 20`) route directly via `fractalpus bus launch-sniper` without multi-tier overhead.
+2. **Fast Path for Focused Fixes:** Focused fixes and isolated disjoint changes route directly via `fractalpus bus launch-sniper` without multi-tier overhead.
 3. **Smart Model Gearing & Optional Accelerators:** Frontier models plan and review while faster models execute. Optional OpenRouter `:floor`, hosted `jev-1.16.0` API, and Codex peer review are strictly opt-in and never block offline users.
 4. **Lossless Shift Handoffs:** Fresh sessions pick up cleanly from structured handoffs before context decays on long-horizon builds.
 5. **Safety & Honesty Rails:** Every change lands through feature branches, PRs, and green CI with zero committed secrets and real end-to-end verification.
@@ -173,7 +173,7 @@ Full details: [`docs/GHOST-HANDS-CUL.md`](docs/GHOST-HANDS-CUL.md) · [`docs/OSS
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:START -->
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
-| **Version** | `v5.5.1` | `pyproject.toml` |
+| **Version** | `v5.5.2` | `pyproject.toml` |
 | **Top-Level CLI Commands** | `141` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
 | **Bundled Skills** | `28` (`9` human `/` commands) | `skills/*/SKILL.md` |
 | **Roles & Levels** | `5` levels × `16` core roles | `pcp/levels/` × `pcp/roles/` |

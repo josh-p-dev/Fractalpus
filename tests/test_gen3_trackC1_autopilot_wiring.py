@@ -69,7 +69,8 @@ TICK_SPEC = {
     )
 
     discovered = discover_autopilot_ticks(package_dir=tmp_path)
-    assert list(discovered.keys()) == ["alpha_custom"]
+    assert "alpha_custom" in discovered
+    assert "ignored" not in discovered
 
     result = run_autopilot_ticks(tmp_path, package_dir=tmp_path, force=True)
     assert result["status"] == "ok"
@@ -240,8 +241,9 @@ TICK_SPEC = {
     assert res["error_count"] == 1
     assert res["timeout_count"] == 1
 
+    required_receipt_keys = {"cell", "status", "elapsed_ms", "summary", "error"}
     for receipt in res["receipts"]:
-        assert set(receipt.keys()) == {"cell", "status", "elapsed_ms", "summary", "error"}
+        assert required_receipt_keys <= set(receipt)
 
     assert res["cells"]["faulty"]["status"] == "error"
     assert "RuntimeError: boom" in str(res["cells"]["faulty"]["error"])

@@ -1,0 +1,519 @@
+"""Unified S0/S1/S2 cost arbitrage telemetry reader.
+
+Reads real telemetry and receipt logs under ``<repo_root>/.ops/`` across:
+- ``smartscripts`` (S0 local deterministic SmartScripts)
+- ``blood_s0`` (S0 native Blood invocations)
+- ``jev_s1`` (S1 hosted Jev receipts)
+- ``openrouter_s2`` (S2 OpenRouter ``:floor`` spend and cache savings)
+
+Honesty invariant: missing directories, missing files, or malformed lines are
+skipped safely, and ``observed`` is ``True`` strictly when at least one source
+has ``>= 1`` real event within the requested time window. No numbers are ever
+fabricated.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Iterable, Mapping
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERSION = "cost_arbitrage.v1"
+VALID_SINCE_WINDOWS: tuple[str, ...] = ("24h", "7d", "all")
+SOURCE_KEYS: tuple[str, ...] = ("smartscripts", "jev_s1", "openrouter_s2", "blood_s0")
+
+_WINDOW_DELTAS: dict[str, timedelta] = {
+    "24h": timedelta(hours=24),
+    "7d": timedelta(days=7),
+}
+
+_TIMESTAMP_KEYS: tuple[str, ...] = (
+    "ts_utc",
+    "timestamp_utc",
+    "timestamp",
+    "ts",
+    "completed_utc",
+    "completed_at",
+    "created_at",
+    "generated_at",
+    "time_utc",
+)
+
+_COST_KEYS: tuple[str, ...] = (
+    "cost_usd_est",
+    "realized_spend_usd",
+    "cost_usd",
+    "actual_usd",
+    "spend_usd",
+)
+
+_SAVINGS_KEYS: tuple[str, ...] = (
+    "cache_savings_usd",
+    "cache_saved_usd",
+    "savings_usd",
+    "saved_usd",
+)
+
+_INVOKED_STATES = frozenset({"invoked", "started", "start", "pending"})
+
+
+def _utc_now(now: datetime | None) -> datetime:
+    if now is None:
+        return datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=timezone.utc)
+    return now.astimezone(timezone.utc)
+
+
+def _format_iso_utc(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _parse_cutoff(since: str, ref_now: datetime) -> datetime | None:
+    if not isinstance(since, str) or since not in VALID_SINCE_WINDOWS:
+        raise ValueError(
+            f"Unsupported since window: {since!r}. Expected one of {VALID_SINCE_WINDOWS}."
+        )
+    if since == "all":
+        return None
+    return ref_now - _WINDOW_DELTAS[since]
+
+
+def _parse_timestamp(value: Any) -> datetime | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        if not math.isfinite(num) or num <= 0:
+            return None
+        if num >= 1e12:
+            num /= 1000.0
+        try:
+            return datetime.fromtimestamp(num, tz=timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    return None
+
+
+def _extract_timestamp(record: Mapping[str, Any]) -> datetime | None:
+    for key in _TIMESTAMP_KEYS:
+        if key in record:
+            ts = _parse_timestamp(record.get(key))
+            if ts is not None:
+                return ts
+    for nested_key in ("meta", "metadata", "detail", "details"):
+        nested = record.get(nested_key)
+        if isinstance(nested, Mapping):
+            for key in _TIMESTAMP_KEYS:
+                if key in nested:
+                    ts = _parse_timestamp(nested.get(key))
+                    if ts is not None:
+                        return ts
+    return None
+
+
+def _in_window(record: Mapping[str, Any], cutoff: datetime | None) -> bool:
+    if cutoff is None:
+        return True
+    ts = _extract_timestamp(record)
+    if ts is None:
+        return False
+    return ts >= cutoff
+
+
+def _safe_nonneg_float(value: Any) -> float:
+    if value is None or isinstance(value, bool):
+        return 0.0
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num if math.isfinite(num) and num >= 0.0 else 0.0
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return 0.0
+        try:
+            num = float(cleaned)
+        except ValueError:
+            return 0.0
+        return num if math.isfinite(num) and num >= 0.0 else 0.0
+    return 0.0
+
+
+def _extract_first_amount(record: Mapping[str, Any], keys: tuple[str, ...]) -> float:
+    for key in keys:
+        if key in record and record.get(key) is not None:
+            return _safe_nonneg_float(record.get(key))
+    for nested_key in ("usage", "cost", "billing", "detail", "details", "metadata"):
+        nested = record.get(nested_key)
+        if isinstance(nested, Mapping):
+            for key in keys:
+                if key in nested and nested.get(key) is not None:
+                    return _safe_nonneg_float(nested.get(key))
+    return 0.0
+
+
+def _rel_label(path: Path, root: Path) -> str:
+    try:
+        return path.resolve().relative_to(root).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def _iter_jsonl_records(path: Path) -> Iterable[dict[str, Any]]:
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, dict):
+                    yield obj
+    except OSError:
+        return
+
+
+def _iter_json_records(path: Path) -> Iterable[dict[str, Any]]:
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return
+    if not raw:
+        return
+    try:
+        obj = json.loads(raw)
+    except json.JSONDecodeError:
+        return
+    if isinstance(obj, dict):
+        yield obj
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, dict):
+                yield item
+
+
+def _iter_records_from_file(path: Path) -> Iterable[dict[str, Any]]:
+    if path.suffix.lower() == ".jsonl":
+        yield from _iter_jsonl_records(path)
+    elif path.suffix.lower() == ".json":
+        yield from _iter_json_records(path)
+
+
+def _discover_files(ops_dir: Path, direct_rels: tuple[str, ...], globs: tuple[str, ...]) -> list[Path]:
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for rel in direct_rels:
+        candidate = ops_dir / rel
+        if candidate.is_file():
+            resolved = candidate.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                found.append(candidate)
+    for pattern in globs:
+        try:
+            matches = sorted(ops_dir.glob(pattern))
+        except OSError:
+            continue
+        for candidate in matches:
+            if candidate.is_file():
+                resolved = candidate.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    found.append(candidate)
+    return found
+
+
+def _empty_bucket() -> dict[str, Any]:
+    return {
+        "observed": False,
+        "events": 0,
+        "spend_usd": 0.0,
+        "cache_savings_usd": 0.0,
+        "files_scanned": [],
+    }
+
+
+def _record_event(
+    bucket: dict[str, Any],
+    record: Mapping[str, Any],
+    *,
+    cost_keys: tuple[str, ...] = _COST_KEYS,
+    savings_keys: tuple[str, ...] = _SAVINGS_KEYS,
+) -> None:
+    bucket["events"] += 1
+    bucket["spend_usd"] += _extract_first_amount(record, cost_keys)
+    bucket["cache_savings_usd"] += _extract_first_amount(record, savings_keys)
+
+
+def _is_paired_invoked_event(record: Mapping[str, Any]) -> bool:
+    state = str(record.get("state") or record.get("stage") or "").strip().lower()
+    return state in _INVOKED_STATES
+
+
+def _classify_capability_ledger_row(record: Mapping[str, Any]) -> str | None:
+    kind = str(record.get("kind") or "").strip().lower()
+    cap_id = str(record.get("capability_id") or "").strip().lower()
+    if kind == "native_blood" or cap_id.startswith(("native_blood.", "blood.")):
+        return "blood_s0"
+    if kind in {"smartscript", "smartscripts"} or cap_id.startswith("smartscript"):
+        return "smartscripts"
+    return None
+
+
+def _is_openrouter_row(record: Mapping[str, Any], *, from_openrouter_file: bool) -> bool:
+    if from_openrouter_file:
+        return True
+    provider = str(record.get("provider") or "").strip().lower()
+    model = str(record.get("model") or record.get("answered_model") or record.get("requested_model") or "").strip().lower()
+    source = str(record.get("source") or record.get("caller_scope") or "").strip().lower()
+    endpoint = str(record.get("endpoint_url") or record.get("endpoint") or "").strip().lower()
+    event = str(record.get("event") or "").strip().lower()
+    if "openrouter" in provider or "openrouter" in endpoint or "openrouter" in source or "openrouter" in event:
+        return True
+    return bool(
+        model.startswith(("deepseek/", "openai/", "anthropic/", "google/", "meta-llama/", "qwen/"))
+        and any(k in record for k in (*_COST_KEYS, *_SAVINGS_KEYS, "cache_hit", "tokens_prompt", "input_tokens"))
+    )
+
+
+def _finalize_bucket(bucket: dict[str, Any]) -> dict[str, Any]:
+    events = int(bucket["events"])
+    return {
+        "observed": events > 0,
+        "events": events,
+        "spend_usd": round(float(bucket["spend_usd"]), 8),
+        "cache_savings_usd": round(float(bucket["cache_savings_usd"]), 8),
+        "files_scanned": list(bucket["files_scanned"]),
+    }
+
+
+def collect_cost_arbitrage(
+    repo_root: Path | str | None = None,
+    *,
+    since: str = "all",
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Collect real S0/S1/S2 cost arbitrage telemetry under ``<repo_root>/.ops/``."""
+    ref_now = _utc_now(now)
+    cutoff = _parse_cutoff(since, ref_now)
+    root = Path(repo_root).expanduser().resolve() if repo_root is not None else Path.cwd().resolve()
+    ops_dir = root / ".ops"
+
+    buckets: dict[str, dict[str, Any]] = {key: _empty_bucket() for key in SOURCE_KEYS}
+    scanned_sets: dict[str, set[str]] = {key: set() for key in SOURCE_KEYS}
+
+    def _mark_scanned(source_key: str, path: Path) -> None:
+        label = _rel_label(path, root)
+        if label not in scanned_sets[source_key]:
+            scanned_sets[source_key].add(label)
+            buckets[source_key]["files_scanned"].append(label)
+
+    if ops_dir.is_dir():
+        # 1. Hosted Jev S1 receipts
+        jev_files = _discover_files(
+            ops_dir,
+            direct_rels=("jev_receipts.jsonl",),
+            globs=("jev/*.jsonl", "jev/*.json", "telemetry/jev*.jsonl", "telemetry/jev*.json"),
+        )
+        for path in jev_files:
+            _mark_scanned("jev_s1", path)
+            for rec in _iter_records_from_file(path):
+                if not _in_window(rec, cutoff):
+                    continue
+                _record_event(buckets["jev_s1"], rec)
+
+        # 2. Shared capability ledger (Blood S0 & SmartScripts S0)
+        cap_ledger = ops_dir / "capability_ledger.jsonl"
+        if cap_ledger.is_file():
+            for rec in _iter_jsonl_records(cap_ledger):
+                target = _classify_capability_ledger_row(rec)
+                if target is None:
+                    continue
+                _mark_scanned(target, cap_ledger)
+                if _is_paired_invoked_event(rec):
+                    continue
+                if not _in_window(rec, cutoff):
+                    continue
+                _record_event(buckets[target], rec)
+
+        # 3. SmartScripts dedicated logs / receipts
+        ss_files = _discover_files(
+            ops_dir,
+            direct_rels=(
+                "smartscripts/exec_receipts.jsonl",
+                "smartscripts/trajectories.wal.jsonl",
+                "trajectories.wal.jsonl",
+            ),
+            globs=(
+                "smartscripts/receipts/*.json",
+                "smartscripts/receipts/*.jsonl",
+                "smartscripts/history/*.json",
+                "smartscripts/history/*.jsonl",
+                "telemetry/smartscripts*.jsonl",
+                "telemetry/smartscripts*.json",
+            ),
+        )
+        for path in ss_files:
+            _mark_scanned("smartscripts", path)
+            for rec in _iter_records_from_file(path):
+                if not _in_window(rec, cutoff):
+                    continue
+                _record_event(buckets["smartscripts"], rec)
+
+        # 4. Blood S0 dedicated logs / receipts
+        blood_files = _discover_files(
+            ops_dir,
+            direct_rels=(),
+            globs=(
+                "blood/*.jsonl",
+                "blood/*.json",
+                "telemetry/blood*.jsonl",
+                "telemetry/blood*.json",
+            ),
+        )
+        for path in blood_files:
+            _mark_scanned("blood_s0", path)
+            for rec in _iter_records_from_file(path):
+                if not _in_window(rec, cutoff):
+                    continue
+                _record_event(buckets["blood_s0"], rec)
+
+        # 5. OpenRouter S2 dedicated logs / receipts
+        openrouter_files = _discover_files(
+            ops_dir,
+            direct_rels=(),
+            globs=(
+                "openrouter/*.jsonl",
+                "openrouter/*.json",
+                "telemetry/openrouter*.jsonl",
+                "telemetry/openrouter*.json",
+            ),
+        )
+        for path in openrouter_files:
+            _mark_scanned("openrouter_s2", path)
+            for rec in _iter_records_from_file(path):
+                if not _in_window(rec, cutoff):
+                    continue
+                if _is_openrouter_row(rec, from_openrouter_file=True):
+                    _record_event(buckets["openrouter_s2"], rec)
+
+        # 6. Check routing_ledger.jsonl strictly for actual OpenRouter S2 cost/cache rows
+        routing_ledger = ops_dir / "routing_ledger.jsonl"
+        if routing_ledger.is_file():
+            for rec in _iter_jsonl_records(routing_ledger):
+                if not _is_openrouter_row(rec, from_openrouter_file=False):
+                    continue
+                _mark_scanned("openrouter_s2", routing_ledger)
+                if not _in_window(rec, cutoff):
+                    continue
+                _record_event(buckets["openrouter_s2"], rec)
+
+    sources = {key: _finalize_bucket(buckets[key]) for key in SOURCE_KEYS}
+    s0_events = int(sources["smartscripts"]["events"] + sources["blood_s0"]["events"])
+    s1_events = int(sources["jev_s1"]["events"])
+    s2_events = int(sources["openrouter_s2"]["events"])
+    total_events = s0_events + s1_events + s2_events
+    realized_spend_usd = round(sum(float(src["spend_usd"]) for src in sources.values()), 8)
+    cache_savings_usd = round(sum(float(src["cache_savings_usd"]) for src in sources.values()), 8)
+
+    if total_events > 0:
+        s0_ratio = round(s0_events / total_events, 6)
+        s1_ratio = round(s1_events / total_events, 6)
+        s2_ratio = round(s2_events / total_events, 6)
+    else:
+        s0_ratio = 0.0
+        s1_ratio = 0.0
+        s2_ratio = 0.0
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "since": since,
+        "generated_at": _format_iso_utc(ref_now),
+        "observed": total_events > 0,
+        "totals": {
+            "realized_spend_usd": realized_spend_usd,
+            "cache_savings_usd": cache_savings_usd,
+            "total_events": total_events,
+            "s0_events": s0_events,
+            "s1_events": s1_events,
+            "s2_events": s2_events,
+            "s0_offload_ratio": s0_ratio,
+            "s1_offload_ratio": s1_ratio,
+            "s2_offload_ratio": s2_ratio,
+        },
+        "sources": sources,
+    }
+
+
+def format_cost_summary(report: dict[str, Any]) -> str:
+    """Format a ``cost_arbitrage.v1`` report as a concise human-readable summary."""
+    since = report.get("since", "all")
+    observed = bool(report.get("observed", False))
+    totals = report.get("totals") or {}
+    sources = report.get("sources") or {}
+
+    lines = [
+        f"Fractalpus Cost Arbitrage (window: {since}, observed: {'yes' if observed else 'no'})",
+        f"Generated: {report.get('generated_at', '')}",
+    ]
+
+    if not observed:
+        lines.append("No telemetry events observed in this window (no fabricated figures).")
+    else:
+        total_events = int(totals.get("total_events", 0))
+        spend = float(totals.get("realized_spend_usd", 0.0))
+        savings = float(totals.get("cache_savings_usd", 0.0))
+        s0_pct = float(totals.get("s0_offload_ratio", 0.0)) * 100.0
+        s1_pct = float(totals.get("s1_offload_ratio", 0.0)) * 100.0
+        s2_pct = float(totals.get("s2_offload_ratio", 0.0)) * 100.0
+        lines.append(
+            f"Totals: events={total_events} | spend=${spend:.6f} | cache_savings=${savings:.6f}"
+        )
+        lines.append(
+            f"Tier split: S0={int(totals.get('s0_events', 0))} ({s0_pct:.1f}%) | "
+            f"S1={int(totals.get('s1_events', 0))} ({s1_pct:.1f}%) | "
+            f"S2={int(totals.get('s2_events', 0))} ({s2_pct:.1f}%)"
+        )
+
+    lines.append("Sources:")
+    for key in SOURCE_KEYS:
+        src = sources.get(key) or {}
+        src_obs = "yes" if src.get("observed") else "no"
+        src_events = int(src.get("events", 0))
+        src_spend = float(src.get("spend_usd", 0.0))
+        src_savings = float(src.get("cache_savings_usd", 0.0))
+        files = src.get("files_scanned") or []
+        lines.append(
+            f"  - {key:<13} observed={src_obs:<3} events={src_events:<6} "
+            f"spend=${src_spend:.6f} savings=${src_savings:.6f} files={len(files)}"
+        )
+
+    return "\n".join(lines)
+
+
+__all__ = [
+    "SCHEMA_VERSION",
+    "SOURCE_KEYS",
+    "VALID_SINCE_WINDOWS",
+    "collect_cost_arbitrage",
+    "format_cost_summary",
+]

@@ -157,6 +157,7 @@ _METAPHOR_PATTERNS: dict[str, re.Pattern[str]] = {
 }
 
 _LEAK_CHECKS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("secret_token", _SECRET_TOKEN_RE),
     ("url", _URL_RE),
     ("code_fence", _FENCE_RE),
     ("inline_backtick", _INLINE_BACKTICK_RE),

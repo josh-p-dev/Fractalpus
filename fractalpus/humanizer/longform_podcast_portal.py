@@ -1317,12 +1317,13 @@ def produce_longform_podcast(
     auditor = ProseSlopAuditor()
     retired_metaphors: set[str] = set()
     used_llm = False
+    live_s2_failures: list[str] = []
     chapter_sections: list[str] = []
 
     for ch in outline:
         ch_target_words = max(1, int(ch.get("target_words") or target_words_per_chapter))
         body = ""
-        if caller is not None:
+        if caller is not None and not deterministic:
             body = _generate_chapter_llm(
                 ch,
                 host_a,
@@ -1334,8 +1335,15 @@ def produce_longform_podcast(
             )
             if body:
                 used_llm = True
-        if not body:
+            else:
+                # Fail closed on live S2 failure: never silently substitute canned deterministic prose.
+                live_s2_failures.append(f"chapter_{ch['index']}_live_s2_failed")
+                continue
+        elif deterministic:
             body = _generate_chapter_deterministic(ch, host_a, host_b, ch_target_words)
+        else:
+            live_s2_failures.append(f"chapter_{ch['index']}_no_live_s2_caller")
+            continue
 
         detected = auditor.detect_metaphor_families(body)
         if detected:
@@ -1344,6 +1352,7 @@ def produce_longform_podcast(
         ch["word_count"] = _count_words(body)
         chapter_sections.append(f"## {ch['title']}\n\n{body}")
 
+    live_s2_failed = len(live_s2_failures) > 0
     engine = f"openrouter:{OPENROUTER_MODEL}" if used_llm else "offline_deterministic"
     script = "\n\n".join(chapter_sections).strip() + "\n"
 
@@ -1535,7 +1544,10 @@ def produce_longform_podcast(
     distinct_active_voices: int = len(distinct_configured_voices)
     error: str | None = None
 
-    if slop_failed:
+    if live_s2_failed:
+        ok = False
+        error = f"live_s2_generation_failed_closed: {', '.join(live_s2_failures)}"
+    elif slop_failed:
         ok = False
         reasons = ", ".join(str(r) for r in (slop_audit.get("reasons") or [])) or "slop_audit_failed"
         error = f"slop_audit_failed_closed: {reasons}"

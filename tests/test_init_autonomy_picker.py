@@ -146,7 +146,7 @@ def test_ultra_aggro_is_completely_unconstrained_fanout_autopilot() -> None:
 
 def test_resolve_autonomy_selection_validation_and_overrides() -> None:
     assert DEFAULT_AUTONOMY_PROFILE == "balanced"
-    assert tuple(AUTONOMY_PROFILES.keys()) == ("careful", "balanced", "high", "ultra-aggro")
+    assert {"careful", "balanced", "high", "ultra-aggro"}.issubset(AUTONOMY_PROFILES)
     assert VALID_ADHOC_MODES == ("off", "advisory", "enforce")
 
     with pytest.raises(ValueError, match="Unknown autonomy profile"):

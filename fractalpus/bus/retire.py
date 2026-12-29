@@ -20,6 +20,8 @@ from fractalpus.bus import register_bus_command, resolve_org_bus
 
 _SPECIATION_AMORTIZE_INTERVAL_S = 300.0
 _SPECIATION_AMORTIZE_EVERY_N = 5
+_RSI_AMORTIZE_INTERVAL_S = 300.0
+_RSI_AMORTIZE_EVERY_N = 5
 
 
 def _utc_now_iso() -> str:
@@ -2465,6 +2467,32 @@ def _run_amortized_speciation_and_evolve(
     if not target_ops.exists() or retired_count <= 0:
         return auto_evolve_ran, speciation_ran
 
+    stamp_path = target_ops / "specialization" / ".speciation_amortize.json"
+    stamp = _read_json_dict_safe(stamp_path)
+    now_epoch = time.time()
+    last_epoch = float(stamp.get("last_run_epoch") or 0.0)
+    pending_retires = int(stamp.get("retires_since_run") or 0) + retired_count
+    force_spec = bool(ctx.get("force_speciation", False))
+    should_run = (
+        force_spec
+        or last_epoch <= 0.0
+        or (now_epoch - last_epoch) >= _SPECIATION_AMORTIZE_INTERVAL_S
+        or pending_retires >= _SPECIATION_AMORTIZE_EVERY_N
+    )
+    if not should_run:
+        try:
+            _atomic_write_json_local(
+                stamp_path,
+                {
+                    "last_run_epoch": last_epoch,
+                    "last_run_utc": str(stamp.get("last_run_utc") or ""),
+                    "retires_since_run": pending_retires,
+                },
+            )
+        except Exception as exc:
+            _log_degraded_hook("speciation_amortize_stamp", exc, ops_dir=target_ops)
+        return auto_evolve_ran, speciation_ran
+
     try:
         from fractalpus.specialization import SpecializationStore
         from fractalpus.specialization.auto_evolver import maybe_auto_evolve_store
@@ -2487,38 +2515,16 @@ def _run_amortized_speciation_and_evolve(
     try:
         from fractalpus.squads.speciation_engine import run_speciation_cycle
 
-        stamp_path = target_ops / "specialization" / ".speciation_amortize.json"
-        stamp = _read_json_dict_safe(stamp_path)
-        now_epoch = time.time()
-        last_epoch = float(stamp.get("last_run_epoch") or 0.0)
-        pending_retires = int(stamp.get("retires_since_run") or 0) + retired_count
-        force_spec = bool(ctx.get("force_speciation", False))
-        should_run = (
-            force_spec
-            or last_epoch <= 0.0
-            or (now_epoch - last_epoch) >= _SPECIATION_AMORTIZE_INTERVAL_S
-            or pending_retires >= _SPECIATION_AMORTIZE_EVERY_N
+        run_speciation_cycle(repo_root, use_jev=False, persist=True)
+        speciation_ran = True
+        _atomic_write_json_local(
+            stamp_path,
+            {
+                "last_run_epoch": now_epoch,
+                "last_run_utc": _utc_now_iso(),
+                "retires_since_run": 0,
+            },
         )
-        if should_run:
-            run_speciation_cycle(repo_root, use_jev=False, persist=True)
-            speciation_ran = True
-            _atomic_write_json_local(
-                stamp_path,
-                {
-                    "last_run_epoch": now_epoch,
-                    "last_run_utc": _utc_now_iso(),
-                    "retires_since_run": 0,
-                },
-            )
-        else:
-            _atomic_write_json_local(
-                stamp_path,
-                {
-                    "last_run_epoch": last_epoch,
-                    "last_run_utc": str(stamp.get("last_run_utc") or ""),
-                    "retires_since_run": pending_retires,
-                },
-            )
     except Exception as exc:
         _log_degraded_hook("speciation_engine", exc, ops_dir=target_ops)
 
@@ -2668,16 +2674,53 @@ def _run_post_retire_hooks(
     }
 
     if target_ops.exists() and ob._rsi_on_retire_closeout is not None:
-        try:
-            result["rsi"] = ob._rsi_on_retire_closeout(
-                repo_root=repo_root,
-                ops_dir=target_ops,
-                wave_id=wave_id,
-            )
-        except Exception as exc:
-            result["ok"] = False
-            result["rsi_error"] = f"{type(exc).__name__}: {exc}"
-            _log_degraded_hook("rsi_closeout", exc, ops_dir=target_ops)
+        rsi_stamp_path = target_ops / ".rsi_retire_amortize.json"
+        rsi_stamp = _read_json_dict_safe(rsi_stamp_path)
+        rsi_now = time.time()
+        rsi_last = float(rsi_stamp.get("last_run_epoch") or 0.0)
+        rsi_pending = int(rsi_stamp.get("retires_since_run") or 0) + max(1, len(cids))
+        force_rsi = bool(ctx.get("force_rsi", False))
+        should_run_rsi = (
+            force_rsi
+            or rsi_last <= 0.0
+            or (rsi_now - rsi_last) >= _RSI_AMORTIZE_INTERVAL_S
+            or rsi_pending >= _RSI_AMORTIZE_EVERY_N
+        )
+        if should_run_rsi:
+            try:
+                result["rsi"] = ob._rsi_on_retire_closeout(
+                    repo_root=repo_root,
+                    ops_dir=target_ops,
+                    wave_id=wave_id,
+                )
+                try:
+                    _atomic_write_json_local(
+                        rsi_stamp_path,
+                        {
+                            "last_run_epoch": rsi_now,
+                            "last_run_utc": _utc_now_iso(),
+                            "retires_since_run": 0,
+                        },
+                    )
+                except Exception:
+                    pass
+            except Exception as exc:
+                result["ok"] = False
+                result["rsi_error"] = f"{type(exc).__name__}: {exc}"
+                _log_degraded_hook("rsi_closeout", exc, ops_dir=target_ops)
+        else:
+            result["rsi_amortized_skip"] = True
+            try:
+                _atomic_write_json_local(
+                    rsi_stamp_path,
+                    {
+                        "last_run_epoch": rsi_last,
+                        "last_run_utc": str(rsi_stamp.get("last_run_utc") or ""),
+                        "retires_since_run": rsi_pending,
+                    },
+                )
+            except Exception:
+                pass
 
     budget_ledger = None
     if target_ops.exists():
@@ -2704,10 +2747,14 @@ def _run_post_retire_hooks(
         except (OSError, UnicodeError) as exc:
             _log_degraded_hook("retire_cost_history", exc, ops_dir=target_ops)
     try:
+        preloaded_card = ctx.get("retired_card") if isinstance(ctx.get("retired_card"), dict) else None
         for cid in cids:
-            card = ob._resolve_retire_card_metadata(cid, shifts_dir=shifts_dir_hint, repo_root=repo_root)
-            if not isinstance(card, dict) or not card:
+            if len(cids) == 1 and preloaded_card:
+                card = preloaded_card
+            else:
                 card = _read_shift_card_active_or_legacy(shifts_dir_hint or (target_ops / "shifts"), cid)
+                if not card:
+                    card = ob._resolve_retire_card_metadata(cid, shifts_dir=shifts_dir_hint, repo_root=repo_root)
             cards_by_cid[cid] = card if isinstance(card, dict) else {}
             res_id = str(card.get("budget_reservation_id") or "").strip()
             if not res_id and len(cids) == 1 and explicit_res_id:
@@ -3024,21 +3071,22 @@ def _run_post_retire_hooks(
             result["brier_outcomes_emitted"] = blame_report["brier_outcomes_emitted"]
         except Exception as exc:
             _log_degraded_hook("causal_blame", exc, ops_dir=target_ops)
-        try:
-            result["thompson_updates"] = _update_thompson_bandit_on_retire(
-                target_ops=target_ops,
-                repo_root=repo_root,
-                shift_records=shift_records,
-            )
-        except Exception as exc:
-            _log_degraded_hook("thompson_bandit", exc, ops_dir=target_ops)
-        try:
-            result["pareto_bandit_updates"] = _update_pareto_bandit_on_retire(
-                target_ops=target_ops,
-                shift_records=shift_records,
-            )
-        except Exception as exc:
-            _log_degraded_hook("pareto_bandit", exc, ops_dir=target_ops)
+        if any(r.get("outcome_verified") for r in shift_records):
+            try:
+                result["thompson_updates"] = _update_thompson_bandit_on_retire(
+                    target_ops=target_ops,
+                    repo_root=repo_root,
+                    shift_records=shift_records,
+                )
+            except Exception as exc:
+                _log_degraded_hook("thompson_bandit", exc, ops_dir=target_ops)
+            try:
+                result["pareto_bandit_updates"] = _update_pareto_bandit_on_retire(
+                    target_ops=target_ops,
+                    shift_records=shift_records,
+                )
+            except Exception as exc:
+                _log_degraded_hook("pareto_bandit", exc, ops_dir=target_ops)
         auto_evolve_ran, speciation_ran = _run_amortized_speciation_and_evolve(
             repo_root=repo_root,
             target_ops=target_ops,
@@ -4085,10 +4133,10 @@ def cmd_retire(args: argparse.Namespace) -> int:
     try:
         s_dir = ob._resolve_shifts_dir_for_manifest({}, shifts_dir=shifts_dir_arg, repo_root=repo_root_arg)
         if s_dir is not None:
-            cards = _merge_active_shift_cards_map(s_dir, ob._load_shift_cards_map(s_dir))
-            retired_card = ob._safe_dict(cards.get(cid_arg))
+            retired_card = _read_shift_card_active_or_legacy(s_dir, cid_arg)
             if not retired_card:
-                retired_card = _read_shift_card_active_or_legacy(s_dir, cid_arg)
+                cards = _merge_active_shift_cards_map(s_dir, ob._load_shift_cards_map(s_dir))
+                retired_card = ob._safe_dict(cards.get(cid_arg))
             if not res_id:
                 res_id = str(retired_card.get("budget_reservation_id") or "").strip()
     except Exception:
@@ -4139,6 +4187,7 @@ def cmd_retire(args: argparse.Namespace) -> int:
             "rollback_budget": rollback_flag,
             "shifts_dir": shifts_dir_arg,
             "role": delegation_mode,
+            "retired_card": retired_card,
             "skip_worktree_cleanup": bool(getattr(args, "no_worktree_cleanup", False)),
         },
     )

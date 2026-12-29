@@ -1267,18 +1267,59 @@ def retire_conversation_tree(
         prefix=prefix,
         call_cs_fn=call_cs_fn,
     )
-    cards_updated = _stamp_retired_shift_cards(
-        root_cid,
-        archived=bool(root_rec["archived"]),
-        shifts_dir=effective_shifts_dir,
-        repo_root=effective_repo_root,
-        manifest_path=manifest_path,
-        now_utc=ts,
-        retired_by=retired_by,
-        retire_reason=retire_reason,
-        resolve_shifts_dir_fn=resolve_shifts_dir_fn,
-        atomic_write_json_fn=atomic_write_json_fn,
-    )
+    cards_updated: list[str] | None = None
+    if not manifest_path:
+        cand_sdir: pathlib.Path | None = resolved_explicit_sdir
+        if cand_sdir is None and effective_repo_root:
+            _default_sdir = pathlib.Path(effective_repo_root) / ".ops" / "shifts"
+            if _default_sdir.is_dir():
+                cand_sdir = _default_sdir
+        if cand_sdir is not None and cand_sdir.is_dir():
+            clean_root_cid = str(root_cid or "").strip()
+            direct_candidates = [
+                cand_sdir / "active" / f"{clean_root_cid}.json",
+                cand_sdir / f"{clean_root_cid}.json",
+            ]
+            direct_hits = [p for p in direct_candidates if p.is_file()]
+            if direct_hits:
+                write_json = atomic_write_json_fn or _atomic_write_json
+
+                def _stamp_direct(latest: dict[str, Any]) -> bool:
+                    latest["retired"] = True
+                    latest["active"] = False
+                    latest["archived"] = bool(root_rec["archived"])
+                    latest["retired_utc"] = ts
+                    latest["status"] = "retired"
+                    if str(retired_by or "").strip():
+                        latest["retired_by"] = retired_by
+                    if str(retire_reason or "").strip():
+                        latest["retire_reason"] = retire_reason
+                    return True
+
+                stamped: list[str] = []
+                for cp in direct_hits:
+                    if _update_card_locked(
+                        cp,
+                        expected_cid=clean_root_cid,
+                        mutate_fn=_stamp_direct,
+                        write_json_fn=write_json,
+                    ):
+                        stamped.append(str(cp))
+                if stamped:
+                    cards_updated = stamped
+    if cards_updated is None:
+        cards_updated = _stamp_retired_shift_cards(
+            root_cid,
+            archived=bool(root_rec["archived"]),
+            shifts_dir=effective_shifts_dir,
+            repo_root=effective_repo_root,
+            manifest_path=manifest_path,
+            now_utc=ts,
+            retired_by=retired_by,
+            retire_reason=retire_reason,
+            resolve_shifts_dir_fn=resolve_shifts_dir_fn,
+            atomic_write_json_fn=atomic_write_json_fn,
+        )
     result: dict[str, Any] = {
         "retired": root_cid,
         "new_title": root_rec["new_title"],

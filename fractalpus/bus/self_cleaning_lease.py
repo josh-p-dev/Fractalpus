@@ -477,6 +477,10 @@ class LeaseManager:
                     self._write_active_lease(parent_rec)
             return record
 
+    def has_active_lease(self, cid: str) -> bool:
+        """Check whether an active lease file exists in O(1) without acquiring `_ledger_lock`."""
+        return self._active_lease_path(_sanitize_cid(cid)).is_file()
+
     def get_lease(self, cid: str) -> LeaseRecord | None:
         clean_cid = _sanitize_cid(cid)
         with _ledger_lock(self.ops_dir):

@@ -453,19 +453,26 @@ def _run_live_rpc_benchmark(
     project_id_override: str = "",
     model_override: str = "",
 ) -> dict[str, Any]:
-    import org_bus
+    from fractalpus.bus.retire import (
+        fast_retire_conversation,
+        get_keepalive_cs_client,
+        normalize_loopback_address,
+    )
+    from fractalpus.bus_cells._cs_endpoint_store import resolve_cs_credentials
 
     cfg = _resolve_live_rpc_config(
         project_id_override=project_id_override,
         model_override=model_override,
     )
-    addr = cfg["address"]
-    has_csrf = cfg["has_csrf"] == "true"
+    raw_addr = cfg["address"]
+    addr, csrf = resolve_cs_credentials()
+    normalized_addr = normalize_loopback_address(addr or raw_addr)
+    has_csrf = bool(csrf)
     project_id = cfg["project_id"]
     wire_model = cfg["model"]
-    rpc_connect_ms = _probe_tcp_connect_ms(addr) if addr else None
+    rpc_connect_ms = _probe_tcp_connect_ms(normalized_addr) if normalized_addr else None
 
-    if not addr or not has_csrf:
+    if not normalized_addr or not has_csrf:
         missing = "ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN"
         return _build_receipt(
             samples=[],
@@ -501,12 +508,17 @@ def _run_live_rpc_benchmark(
             },
         )
 
+    spawned_meta: dict[str, tuple[str, list[str]]] = {}
+    meta_lock = threading.Lock()
+
     def _spawn(idx: int) -> str:
+        title = f"[BENCH-LIVE-RPC] #{idx:02d}"
+        tags = ["bench-live-rpc", "ephemeral-bench"]
         payload = {
             "projectId": project_id,
-            "title": f"[BENCH-LIVE-RPC] #{idx:02d}",
+            "title": title,
             "model": wire_model,
-            "tags": ["bench-live-rpc", "ephemeral-bench"],
+            "tags": tags,
             "prompt": [
                 {
                     "text": (
@@ -516,7 +528,8 @@ def _run_live_rpc_benchmark(
                 }
             ],
         }
-        resp = org_bus.call_cs("CreateConversation", payload, timeout=30.0)
+        client = get_keepalive_cs_client(normalized_addr, csrf, timeout=30.0)
+        resp = client.call("CreateConversation", payload)
         conv = (
             resp.get("conversation")
             if isinstance(resp, dict) and isinstance(resp.get("conversation"), dict)
@@ -525,14 +538,24 @@ def _run_live_rpc_benchmark(
         cid = str(conv.get("id") or "").strip() if isinstance(conv, dict) else ""
         if not cid:
             raise RuntimeError(f"CreateConversation returned no id: {resp!r}")
+        with meta_lock:
+            spawned_meta[cid] = (title, list(tags))
         return cid
 
     def _retire(cid: str, *, archive: bool = True, recursive: bool = False) -> Any:
-        return org_bus.retire_conversation_tree(
+        _ = recursive
+        with meta_lock:
+            meta = spawned_meta.get(cid)
+        title_arg = meta[0] if meta is not None else None
+        tags_arg = meta[1] if meta is not None else None
+        client = get_keepalive_cs_client(normalized_addr, csrf, timeout=30.0)
+        return fast_retire_conversation(
             cid,
             archive=archive,
-            recursive=recursive,
             prefix=DEFAULT_RETIRE_PREFIX,
+            title=title_arg,
+            tags=tags_arg,
+            call_cs_fn=client.call,
         )
 
     return run_benchmark_with_hooks(
@@ -547,7 +570,9 @@ def _run_live_rpc_benchmark(
         extra={
             "project_id": project_id,
             "model": wire_model,
-            "ls_address": addr,
+            "ls_address": normalized_addr,
+            "fast_retire": True,
+            "loopback_normalized": normalized_addr != addr,
         },
     )
 
@@ -594,14 +619,17 @@ def _run_fast_spawn_benchmark(
         )
         cid_to_worktree: dict[str, str] = {}
         wt_lock = threading.Lock()
+        warm_pool_target_size = max(1, count)
         try:
             daemon.start()
+            t_warm0 = time.perf_counter()
             daemon_mod.send_daemon_request(
                 "warm_pool",
-                {"count": max(1, count), "wait": True},
+                {"count": warm_pool_target_size, "wait": True},
                 state_path=state_path,
                 timeout_s=120.0,
             )
+            warm_pool_prewarm_ms = round((time.perf_counter() - t_warm0) * 1000.0, 3)
 
             def _spawn(idx: int) -> str:
                 r = fast_spawn_mod.fast_spawn(
@@ -636,6 +664,10 @@ def _run_fast_spawn_benchmark(
                 spawn_fn=_spawn,
                 retire_fn=_retire,
                 dry_run=False,
+                extra={
+                    "warm_pool_prewarm_ms": warm_pool_prewarm_ms,
+                    "warm_pool_target_size": warm_pool_target_size,
+                },
             )
         finally:
             daemon.stop()
@@ -733,6 +765,7 @@ def main(argv: list[str] | None = None) -> int:
     out_path = Path(args.output)
     _atomic_write_json(out_path, receipt)
 
+    bp = receipt.get("bottleneck_profile") if isinstance(receipt.get("bottleneck_profile"), dict) else {}
     summary = {
         "output": str(out_path),
         "mode": receipt["mode"],
@@ -745,7 +778,13 @@ def main(argv: list[str] | None = None) -> int:
         "p50_s": receipt["p50_s"],
         "p95_s": receipt["p95_s"],
         "p99_s": receipt["p99_s"],
+        "mean_s": receipt["mean_s"],
         "max_s": receipt["max_s"],
+        "spawn_p50_s": receipt["spawn_p50_s"],
+        "spawn_p95_s": receipt["spawn_p95_s"],
+        "retire_p50_s": receipt["retire_p50_s"],
+        "retire_p95_s": receipt["retire_p95_s"],
+        "dominant_phase": bp.get("dominant_phase", "none"),
         "gate_threshold_s": receipt["gate_threshold_s"],
         "gate_verdict": receipt["gate_verdict"],
     }

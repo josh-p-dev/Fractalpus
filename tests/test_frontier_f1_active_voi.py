@@ -151,7 +151,8 @@ def test_active_voi_dominates_uniform_and_random_baselines_on_holdout() -> None:
     n_scenarios = 50
     failure_loss_usd = 100.0
     latency_weight = 1e-5
-    tau = 0.35
+    tau = 0.65
+    risk_ceiling = 1.0 - tau
 
     active_scores: list[float] = []
     uniform_scores: list[float] = []
@@ -217,7 +218,7 @@ def test_active_voi_dominates_uniform_and_random_baselines_on_holdout() -> None:
             u_cost += p.cost_usd
             u_latency += p.latency_ms
             u_risk = _bayes_update(u_risk, p, outcome_map[p.probe_id])
-        u_decision = "hold" if u_risk >= tau else "act"
+        u_decision = "hold" if u_risk >= risk_ceiling else "act"
         uniform_scores.append(
             _realized_utility_per_dollar_ms(
                 has_defect=has_defect,
@@ -242,7 +243,7 @@ def test_active_voi_dominates_uniform_and_random_baselines_on_holdout() -> None:
             r_cost += p.cost_usd
             r_latency += p.latency_ms
             r_risk = _bayes_update(r_risk, p, outcome_map[p.probe_id])
-        r_decision = "hold" if r_risk >= tau else "act"
+        r_decision = "hold" if r_risk >= risk_ceiling else "act"
         random_scores.append(
             _realized_utility_per_dollar_ms(
                 has_defect=has_defect,
@@ -598,3 +599,64 @@ def test_standalone_default_backend_and_decision_envelope() -> None:
     }
     assert receipt.decision_contract.get("schema_version") == "DecisionContractV1"
     assert receipt.decision_effect.get("schema_version") == "DecisionEffectV1"
+
+
+def test_rising_conformal_tau_makes_designer_stricter_never_more_permissive() -> None:
+    """Red-team regression: rising conformal tau must tighten gating, never loosen it."""
+    from fractalpus.epistemic_calibration.online_conformal_crc import OnlineConformalCRC
+    from fractalpus.voi_planner.active_experiment_designer import (
+        _StandaloneConformalFallback,
+    )
+
+    crc = OnlineConformalCRC(alpha=0.1, delta=0.05, gamma=0.1, initial_tau=0.5)
+    domain = "tau_monotonicity_redteam"
+    designer = ActiveExperimentDesigner(probes=(), conformal_crc=crc)
+
+    # At initial tau=0.5 -> risk_ceiling=0.5: risk_prob=0.30 is below ceiling -> "act".
+    stop_init, reason_init, decision_init = designer.should_stop(0.30, domain=domain)
+    assert stop_init is True
+    assert reason_init == "probe_menu_exhausted"
+    assert decision_init == "act"
+
+    # Observe repeated defects; OnlineConformalCRC must drive tau monotonically upward toward 0.9+.
+    tau_history = [float(crc.get_stratum(domain)["tau"])]
+    for _ in range(8):
+        crc.update(domain, loss=1.0, propensity=1.0, observed=True)
+        tau_history.append(float(crc.get_stratum(domain)["tau"]))
+    assert tau_history[-1] >= 0.9
+    assert all(b >= a for a, b in zip(tau_history, tau_history[1:]))
+
+    # Now with tau >= 0.9 (risk_ceiling <= 0.1), the same risk_prob=0.30 MUST hold,
+    # and a 99% confirmed defect MUST NEVER recommend "act".
+    stop_strict, _, decision_mid = designer.should_stop(0.30, domain=domain)
+    assert stop_strict is True
+    assert decision_mid == "hold"
+
+    stop_defect, _, decision_defect = designer.should_stop(0.99, domain=domain)
+    assert stop_defect is True
+    assert decision_defect == "hold"
+
+    # Even without GRAPA alarm, at tau=1.0 (risk_ceiling=0.0), designer fails closed to "hold".
+    stub_max_tau = _StubConformalOracle(tau=1.0, alarm_triggered=False, safe_certified=True)
+    strict_designer = ActiveExperimentDesigner(probes=(), conformal_crc=stub_max_tau)
+    for probe_risk in (0.01, 0.50, 0.99):
+        stop_max, reason_max, decision_max = strict_designer.should_stop(
+            probe_risk, domain="max_tau_domain"
+        )
+        assert stop_max is True
+        assert reason_max != "grapa_certified_act"
+        assert decision_max == "hold"
+
+    # Safe certification respects risk_ceiling = 1 - tau (at tau=0.9, risk_prob=0.25 must NOT act).
+    stub_high_tau = _StubConformalOracle(tau=0.9, alarm_triggered=False, safe_certified=True)
+    high_tau_designer = ActiveExperimentDesigner(probes=(), conformal_crc=stub_high_tau)
+    _, reason_hi, decision_hi = high_tau_designer.should_stop(0.25, domain="hi_tau_domain")
+    assert reason_hi != "grapa_certified_act"
+    assert decision_hi == "hold"
+
+    # _StandaloneConformalFallback must also raise tau when loss > alpha.
+    fallback = _StandaloneConformalFallback(alpha=0.1, delta=0.05, initial_tau=0.5)
+    tau_before = float(fallback.get_stratum("fb")["tau"])
+    fallback.update("fb", loss=1.0, propensity=1.0, observed=True)
+    tau_after = float(fallback.get_stratum("fb")["tau"])
+    assert tau_after > tau_before

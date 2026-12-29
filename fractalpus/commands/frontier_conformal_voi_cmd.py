@@ -985,15 +985,8 @@ def _check_holdout_voi_dominance(
             hit_prob = sens if is_defect else (1.0 - spec)
             outcome_map[str(_get_field(probe, "probe_id", ""))] = rng.random() < hit_prob
 
-        # Fresh OnlineConformalCRC & ActiveExperimentDesigner per independent holdout scenario.
-        # Hold tau at a calibrated risk-decision threshold (0.35) during single-episode
-        # evaluation so IPW-weighted per-probe losses feed the GRAPA e-process without
-        # saturating tau to 1.0 mid-episode.
-        crc = (
-            online_crc_cls(alpha=0.1, delta=0.05, gamma=0.0, initial_tau=0.35)
-            if online_crc_cls is not None
-            else None
-        )
+        # Fresh default OnlineConformalCRC & ActiveExperimentDesigner per independent holdout scenario.
+        crc = online_crc_cls() if online_crc_cls is not None else None
         designer = designer_cls(
             probes=probes,
             conformal_crc=crc,
@@ -1004,6 +997,7 @@ def _check_holdout_voi_dominance(
         )
         scenario_domain = f"holdout_voi_{idx}"
         tau = float(_get_field(designer.conformal_crc.get_stratum(scenario_domain), "tau", 0.5))
+        risk_ceiling = max(0.0, min(1.0, 1.0 - tau))
 
         def observe_fn(probe: Any, m: dict[str, bool] = outcome_map) -> bool:
             return m[str(_get_field(probe, "probe_id", ""))]
@@ -1063,7 +1057,7 @@ def _check_holdout_voi_dominance(
             u_cost += float(_get_field(probe, "cost_usd", 0.0))
             u_latency += float(_get_field(probe, "latency_ms", 0.0))
             u_risk = _bayes_update_risk(u_risk, probe, outcome_map[str(_get_field(probe, "probe_id", ""))])
-        u_blocked = u_risk >= tau
+        u_blocked = u_risk >= risk_ceiling
         uniform_utility_sum += _realized_utility_per_dollar_ms(
             is_defect=is_defect,
             escalated_or_blocked=u_blocked,
@@ -1086,7 +1080,7 @@ def _check_holdout_voi_dominance(
             r_cost += float(_get_field(probe, "cost_usd", 0.0))
             r_latency += float(_get_field(probe, "latency_ms", 0.0))
             r_risk = _bayes_update_risk(r_risk, probe, outcome_map[str(_get_field(probe, "probe_id", ""))])
-        r_blocked = r_risk >= tau
+        r_blocked = r_risk >= risk_ceiling
         random_utility_sum += _realized_utility_per_dollar_ms(
             is_defect=is_defect,
             escalated_or_blocked=r_blocked,

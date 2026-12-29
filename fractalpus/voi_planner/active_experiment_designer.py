@@ -86,7 +86,7 @@ class _StandaloneConformalFallback:
         *,
         alpha: float = 0.10,
         delta: float = 0.05,
-        initial_tau: float = 0.25,
+        initial_tau: float = 0.50,
     ) -> None:
         self._alpha = float(alpha)
         self._delta = float(delta)
@@ -152,9 +152,9 @@ class _StandaloneConformalFallback:
         if stratum["safe_log_wealth"] >= threshold:
             stratum["safe_certified"] = True
 
-        # Gentle online tau adaptation and shrinking abstention width.
+        # Gentle online tau adaptation (tau rises when loss > alpha) and shrinking abstention width.
         lr = 0.05 / math.sqrt(step)
-        new_tau = float(stratum["tau"]) + lr * (self._alpha - eff_loss)
+        new_tau = float(stratum["tau"]) + lr * (eff_loss - self._alpha)
         stratum["tau"] = min(0.95, max(0.05, new_tau))
         stratum["abstention_width"] = max(0.0, 0.2 / math.sqrt(step))
         return dict(stratum)
@@ -569,11 +569,12 @@ class ActiveExperimentDesigner:
         alarm_triggered = bool(stratum.get("alarm_triggered", False))
         safe_certified = bool(stratum.get("safe_certified", False))
 
-        decision_from_risk_and_tau = "hold" if risk_prob >= tau else "act"
+        risk_ceiling = max(0.0, min(1.0, 1.0 - tau))
+        decision_from_risk_and_tau = "hold" if risk_prob >= risk_ceiling else "act"
 
         if alarm_triggered:
             return True, "grapa_certified_block", "hold"
-        if safe_certified and risk_prob < tau:
+        if safe_certified and risk_prob < risk_ceiling:
             return True, "grapa_certified_act", "act"
 
         valuations = self.evaluate_probes(
@@ -699,7 +700,8 @@ class ActiveExperimentDesigner:
                 stop_reason = "marginal_voi_exhausted"
                 stratum = self.conformal_crc.get_stratum(domain)
                 tau = float(stratum.get("tau", 0.5))
-                recommended_decision = "hold" if current_risk >= tau else "act"
+                risk_ceiling = max(0.0, min(1.0, 1.0 - tau))
+                recommended_decision = "hold" if current_risk >= risk_ceiling else "act"
                 break
 
             probe = probe_by_id[valuation.probe_id]

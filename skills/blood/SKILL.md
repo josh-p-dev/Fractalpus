@@ -1,6 +1,7 @@
 ---
 name: blood
 description: Write, test and ship Blood code, or work on the Blood compiler. Use when a task touches `.blood` files, a `package.blood` or `workspace.blood`, a Blood store directory, `@derive`, the compiler under `compiler/`, or a Blood diagnostic that needs decoding.
+disable-slash-command: true
 ---
 
 # `/blood` — Unified 20-Crate Native Blood S0 Substrate
@@ -25,7 +26,7 @@ Vendored from [`anomalyco/blood`](https://github.com/anomalyco/blood) **`v0.0.23
 ### Cross-Organism S0 / S1 / S2 Division of Labor (Zero Judgment Cosplay)
 - **Pure S0 Facts & Safety ONLY:** Blood S0 owns `<5ms` deterministic parsing, schema validation, SHA-256 integrity, Bucket-A safety guards, AST/file slicing, and receipt serialization. **NEVER** write keyword-regex judgment cosplay in `.blood` to simulate semantic reasoning!
 - **Hand Meaning to S1 & S2:** Route ambiguity, nuance, and calibrated decisions to hosted `jev-1.16.0` S1 (`https://api.typesafe.ai`, 3-outcome `act` / `escalate` / `hold`, `SS-09..SS-11` perturbation checks) and uncapped OpenRouter Embedded S2 (`deepseek/deepseek-v4.1-flash-1214:floor`, `provider.sort="price"`).
-- **Auto-Composer Crystallization (Rev 82 Autonomic Brain — Zero Babysitting):** `fractalpus-native` `<5ms` S0 dispatch auto-engages behind fail-closed SHA-256 verification and automatic Python fallback; `fractalpus compose` / Auto-Composer (`smartscript.v2` DAGs) autonomically crystallizes repeated `>= 2x` hot paths into pipeable Blood S0 (or Mojo) kernels (`$0` local execution) scoped by `fractalpus architect cones`, while the `BLOOD_CALLS` `4×` circuit breaker and teardown `blood cache prune` self-govern without manual babysitting.
+- **Auto-Composer Crystallization (Rev 82 Autonomic Brain — Zero Babysitting):** `fractalpus-native` `<5ms` S0 dispatch auto-engages behind fail-closed SHA-256 verification and automatic Python fallback; Auto-Composer (`smartscript.v2` DAGs) autonomically crystallizes repeated `>= 2x` hot paths into pipeable Blood S0 (or Mojo) kernels (`$0` local execution) scoped by `fractalpus architect cones`, while the `BLOOD_CALLS` `4×` circuit breaker and teardown `blood cache prune` self-govern without manual babysitting.
 - **Python/Blood Lockstep Parity (Anti-Hardcoding Law):** NEVER hardcode stale byte/node caps (such as legacy `799` caps in `ppr.blood`) or frozen role sets inside `.blood`. Derive limits, role matrices (`pcp/roles/*.md`), and policy patterns dynamically from shared config/manifests in lockstep with Python.
 - **Explicit Context & Receipt Integrity:** In `hooks/guards_extended.blood`, always verify PR heads against the explicit target SHA and explicit repository (never silently accept optional/stale receipts or share one checkout's receipt across multiple PR commands), and honor explicit command working directories rather than blindly assuming `event.cwd`.
 

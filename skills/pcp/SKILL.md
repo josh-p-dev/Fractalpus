@@ -1,6 +1,7 @@
 ---
 name: pcp
 description: Inspect, pin, or render the DRY Role + LevelN Post-Compaction Prompt (PCP) matrix (discovered dynamically from pcp/levels/*.md x pcp/roles/*.md) auto-injected on CHECKPOINT compactions.
+disable-slash-command: true
 ---
 
 # `/pcp` — Dynamic DRY PCP Engine (`pcp/levels/*.md` × `pcp/roles/*.md`)

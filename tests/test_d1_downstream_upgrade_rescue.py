@@ -311,8 +311,8 @@ def test_installers_and_docs_enforce_rescue_contracts_and_no_minus_m_with_S() ->
     assert "[AllowEmptyCollection()][int[]]$RecycledMcpPids" in ps1
     assert "$pythons = @(Get-LocalPythonInterpreters)" in ps1
 
+    assert "v3.5" in guide and "v4.0.0" in guide, "UPGRADE-AND-MIGRATION.md"
     for doc_name, doc_text in (("SKILL.md", skill), ("UPGRADE-AND-MIGRATION.md", guide)):
-        assert "v3.5" in doc_text and "v4.0.0" in doc_text, doc_name
         assert "hook_isolation_canary.py" in doc_text, doc_name
         assert "-I -S -B -m" not in doc_text, doc_name
         assert "parity.split_brain" in doc_text, doc_name

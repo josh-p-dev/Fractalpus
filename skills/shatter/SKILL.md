@@ -6,6 +6,7 @@ produces: ["ShatterSlicePlanV1"]
 consumes: ["IntentGapBundleV1", "UnhollowPlanV1"]
 triggers: ["shatter", "ast-disjoint", "wave-split", "parallel-plan"]
 cli_verb: "fractalpus bus shatter"
+disable-slash-command: true
 ---
 
 # Autonomic AST-Disjoint Wave Shattering (`shatter`)

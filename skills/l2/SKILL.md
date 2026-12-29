@@ -3,6 +3,7 @@ name: l2
 description: >-
   Focused Execution Lead (L2) in the strict 4-tier L0 -> L1 -> L2 -> Top-Level
   Mode A L3 -> Native /swarm Atomic Workers & Subagents org.
+disable-slash-command: true
 ---
 
 # `/l2` — Focused Execution / Deep Recon Lead

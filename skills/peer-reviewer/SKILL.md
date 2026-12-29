@@ -4,6 +4,7 @@ description: >-
   Run unified cross-harness peer reviews (fractalpus peer-review /
   scripts/peer_reviewer.py) using claude-code or codex with 1-pass-per-PR
   caps, automatic small/doc-only diff skips, and graceful degradation.
+disable-slash-command: true
 ---
 
 # `/peer-reviewer` — Cross-Family Verification, Rev-60 Cap & Auto-Scar Immunity

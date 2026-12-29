@@ -6,6 +6,7 @@ produces: ["SquadForgeManifestV1", "TrialBriefV1"]
 consumes: ["ShatterSlicePlanV1", "TruthCheckReceiptV1"]
 triggers: ["shift-handoff", "rotate-shift", "staleness-red", "handoff"]
 cli_verb: "fractalpus bus rotate-shift"
+disable-slash-command: true
 ---
 
 # `/shift-handoff` — Autonomic 4-Tier (`L0..L3`) Pre-Compaction Shift Rotation

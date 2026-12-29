@@ -1,6 +1,7 @@
 ---
 name: ops-delegate
 description: Razor-thin coordinator delegation offloading bulk/mechanical ops, board sync, dumps, briefs, and PR prep to chief_of_staff.
+disable-slash-command: true
 ---
 
 # `/ops-delegate` — Coordinator Delegation to Sharded CoS Pool

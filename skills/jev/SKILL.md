@@ -6,6 +6,7 @@ produces: ["TruthCheckReceiptV1"]
 consumes: ["IntentGapBundleV1", "TrialBriefV1"]
 triggers: ["jev", "system-one", "calibrated-gate", "decision-boundary"]
 cli_verb: "fractalpus jev"
+disable-slash-command: true
 ---
 
 # `/jev` — Agent-Native Jev 1.16.0 LTSafe System-One Mastery

@@ -9,6 +9,7 @@ produces: ["IntentGapBundleV1", "MicroMindBlueprintV1"]
 consumes: ["TruthCheckReceiptV1", "TrialBriefV1"]
 triggers: ["rsi-loop", "friction", "mast", "compounding-roi"]
 cli_verb: "fractalpus rsi"
+disable-slash-command: true
 ---
 
 # `/rsi-loop` — Closed-Loop Compounding Operational RSI
@@ -21,7 +22,7 @@ Quick health probes: `fractalpus status`, `fractalpus doctor --fix`, `fractalpus
 - **Rev 82 Autonomic Brain (Zero Babysitting):** RSI runs autonomously from live runtime/wave/tool signals (`bus retire`, wave closeout, `>=2x` cognitive-trace motif repetition, CI/hook friction spikes, `SS-09..SS-11` drift) via **Blood S0** trace/receipt harvesting + hosted **`jev-1.16.0` S1** 3-outcome gating + **`$0.02/1M` DeepSeek `:floor` S2** diagnosis — auto-crystallizing portals, evolving `ACTIVE` BAI traits, compiling scars, and running `<3m` `upgrade --local-main` assimilation without waiting for a human to invoke `/rsi-loop`.
 - **Real Harvested Outcomes Only (NEVER Empty-Record Dry Cycles!):** Never run empty-record RSI dry cycles or claim effectiveness on `attempted` alone. Every organ, patch, and evolution step is graded on the **5-State Effectiveness Contract**:
   `attempted -> executed -> delivered -> consumed -> outcome_verified`.
-- **Zero `SHADOW_EVAL` Purgatory:** Hardcoded `shadow_mode=True` and `SHADOW_EVAL` purgatory are abolished. Every `bus retire` drives **live `ACTIVE` BAI racing** and **Makino-Sakai `E+ A- C+ N- O+` specialist trait/squad evolution** (`fractalpus.specialization.auto_evolver.evolve_store_live`, `fractalpus.squads.personality_chemistry`, `fractalpus evo-daemon`), promoting winners via anytime-valid sequential e-values (`>= 20.0`) with automatic rollback on immutable-rail regressions.
+- **Zero `SHADOW_EVAL` Purgatory:** Hardcoded `shadow_mode=True` and `SHADOW_EVAL` purgatory are abolished. Every `bus retire` drives **live `ACTIVE` BAI racing** and **Makino-Sakai `E+ A- C+ N- O+` specialist trait/squad evolution** (`fractalpus.specialization.auto_evolver.evolve_store_live`, `fractalpus.squads.personality_chemistry`), promoting winners via anytime-valid sequential e-values (`>= 20.0`) with automatic rollback on immutable-rail regressions.
 - **Rev-62 Pillar-4 Law:** NEVER delete an organ with `invoked == 0` during RSI cleanup — diagnose `check_trigger`/`check_discovery`/`check_consumer` via `fractalpus octopus-census --live` and `fractalpus lifecycle-audit cli-only`, wire it live, and evaluate fairly first.
 
 ## 2. Closed Loop (`Observe -> Diagnose -> Patch -> Verify -> Assimilate`)
@@ -45,7 +46,7 @@ Programs (Blood S0 / Python hooks & auditors) own **exact structural facts, sche
 | Missing fact/schema/safety guard | `hooks/`, `fractalpus/`, or `fractalpus-native/` + test | **Program (S0)** — Gates Over Reminders |
 | Recurring bug class / Astra catch | `fractalpus verify-falsify --compile-graveyard` / `fractalpus rubric-antibodies` | **Auto-Scar Antibody** (`0%`-FP + expiry waves) |
 | Missing judgment/persona lens | `pcp/roles/<role>.md` + live BAI trait evolution | **Intelligence (S1/S2)** — zero timid char gags |
-| `>=2x` repeated workflow friction | `fractalpus crystallize` / `fractalpus compose portal --graduate` | **Auto-Composer `smartscript.v2` Portal** |
+| `>=2x` repeated workflow friction | `fractalpus smartscripts hunt` / `fractalpus smartscripts compose` | **SmartScript Workflow Pack** |
 | Reusable domain capability | `fractalpus genius-capsule pack` | **Signed `GeniusCapsuleV1` Transfer** |
 | Dead end / falsified hypothesis | Bi-temporal graveyard (`.ops/graveyard.jsonl`) | `boundary conditions`, `falsifying receipt`, `valid_from`, `superseded_by` |
 | One-off noise | Log & skip | Do not codify |
@@ -56,12 +57,12 @@ Rank RSI PRs by cross-shift toil eliminated per maintenance cost. Surface archit
 - Link every RSI PR to a `fractalpus board` issue; attach explicit **Reason + Expiry** to every new rule, guard, or antibody, and **delete superseded/expired rules in the same PR**. Keep hedges (`"maybe"`, `"?"`) open.
 - **Crystallize `>=2x` Friction Without Ossifying Intelligence:**
   ```bash
-  fractalpus crystallize --traces .ops/cognitive_traces.jsonl --min-occurrences 2 --promote --json
-  fractalpus compose portal --goal "<repeated workflow>" --graduate --json
+  fractalpus smartscripts hunt --repo-root . --scope ops_wal_only --json
+  fractalpus smartscripts compose --name "<repeated-workflow>" --steps-json ./steps.json --json
   ```
 - **Live Evolution & Rubric Self-Optimization:**
   ```bash
-  fractalpus evo-daemon --generations 3 --e-value-threshold 20.0 --json
+  fractalpus rsi --json
   fractalpus rubric-antibodies --help
   ```
 - **Compile Scars Into Immune Guards:**

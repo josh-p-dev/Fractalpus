@@ -1,128 +1,89 @@
 ---
 name: init-org
 description: >-
-  Bootstrap Fractalpus Layer-2 cartridge into any repo: lean AGENTS.md,
-  .ops/MISSION.json, .ops/CURRENT.md, .ops/fractalpus.json, .codex/ bridge,
-  interactive unlimited-default parallelism setup, and default-ON Ghost Hands privacy rails.
+  Set up Fractalpus in any repository with an interactive autonomy profile
+  (careful, balanced, high, ultra-aggro) and per-feature toggles.
 ---
 
-# `/init-org` — Zero-Touch Day-0 Awakening & Layer-2 Cartridge Bootstrap
+# `/init-org` — Interactive Repository Setup
 
-Awaken any writable repository in `<3s` with spotless `git status`, full 4-System Yin-Yang cross-wiring, lean `models.*` / `gears.*` routing, and default-ON Ghost Hands privacy rails — without duplicating plugin prose (`pcp/base.md`, `rules/AGENTS.md` stay canonical).
+Initialize Fractalpus in the current repository with a clean `git status`, a chosen autonomy profile, per-feature toggles, and safe local-only capture defaults.
 
-## Zero-Touch Day-0 Awakening (`<3s`, Spotless `git status` — Autonomic Brain)
-Day-0 Awakening wires Fractalpus's **Autonomic Brain** defaults (`adaptive_routing.mode: "active"`, `gear_state.auto_transmission: true`, `autopilot.enabled: true`, Push-First Comms v2, self-triggering `$0` SmartScripts, and proactive brownfield detection) so the user never has to babysit or manually pilot Fractalpus:
+## 1. Pick an Autonomy Profile & Feature Toggles (`v5.5+`)
+
+Run the interactive setup wizard — or pass flags directly in CI or scripts:
+
 ```bash
-fractalpus init --auto                                    # <3s stack-aware bootstrap via `fractalpus stack-profile`
-python -B -m fractalpus.octopus_bootstrap.day0 --repo . --json
-fractalpus playbook sync --json                           # generates/syncs `.ops/CAPABILITY_PLAYBOOK.md`
-fractalpus config                                         # inspect/update unified config
+# Interactive setup (autonomy profile + optional toggle overrides)
+fractalpus init --interactive
+
+# Fast non-interactive setup using the default "balanced" profile
+fractalpus init --yes
+
+# Explicit profile + per-feature toggles
+fractalpus init --autonomy balanced --autopilot --no-auto-upgrade --ghost-hands --adhoc-mode advisory
+```
+
+### Autonomy Profiles (`--autonomy`)
+
+| Profile | Gear | Parallelism | Autopilot | Auto-Upgrade | Release Train | Ghost Hands | Adhoc Mode |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `careful` | `cruise` | conservative (`2` slots) | OFF | OFF | OFF | OFF | `off` |
+| `balanced` *(default)* | `high` | `unlimited` | OFF | OFF | OFF | ON | `advisory` |
+| `high` | `high` | `unlimited` | ON | OFF | OFF | ON | `advisory` |
+| `ultra-aggro` | `overdrive` | `unlimited` | ON | ON | ON | ON | `off` |
+
+### Individual Toggle Flags
+
+- `--autopilot` / `--no-autopilot` — Background rescue, merge, and CI automation.
+- `--auto-upgrade` / `--no-auto-upgrade` — Background Fractalpus release upgrades (off by default on downstream repos; major versions stay blocked unless explicitly allowed).
+- `--release-train` / `--no-release-train` — Continuous micro-releases.
+- `--ghost-hands` / `--no-ghost-hands` — Browser and desktop automation (syncs `cul.enabled`).
+- `--adhoc-mode {off,advisory,enforce}` — Controls SmartScript adhoc interception.
+- `--airgap` — Configures airgap privacy mode and repo-isolated `.ops/` paths.
+- `--auto` — Profiles your project stack (Python, Rust, TypeScript, Godot, Blood) and tailors project defaults.
+- `--codex-hooks` — Also installs `.codex/hooks.json` and `.codex/run_hook.py`.
+
+## 2. What Setup Creates
+
+1. **Clean `git status`:** Excludes `.ops/` and local capture patterns via `.git/info/exclude` so downstream repos stay spotless even without touching `.gitignore`.
+2. **Project Overlay (`.ops/fractalpus.json`):** Stores only your repo overrides on top of `fractalpus.config.json` (`models.*`, `gears.*`, `topology.*`, `shift_budgets.*`, `banned_models`, `ghost_hands`, and `safety_rails`).
+3. **Minimal `AGENTS.md`:** Points agents to the shared plugin rules and `.ops/fractalpus.json` without duplicating rule text. Existing safety rules in `AGENTS.md` are never silently deleted.
+4. **Live Playbook & State:** Generates `.ops/CAPABILITY_PLAYBOOK.md` (`fractalpus playbook sync --json`), `.ops/MISSION.json`, and `.ops/CURRENT.md`.
+
+Inspect or update settings anytime:
+
+```bash
+fractalpus config
+fractalpus playbook sync --json
 fractalpus preset balanced
 fractalpus models set --l0 <model> --l1 <model> --l2 <model> --l3 <model> --l3-subagent <model> --worker <model>
 ```
-**Flagship Defaults (`fractalpus.config.json` SSOT):** Resolve active tiers from `models.*`, `gears.*`, `topology.*` (`#unlimited` `null` default across all tiers), and `banned_models`. `peer_sniper_enabled: false` (strictly opt-in with 1-pass cap).
 
-What Day-0 Awakening (`awaken_repo_day0`) automatically executes in `<3s`:
-1. **Clean `git status` BEFORE writing anything:** Calls `ensure_ops_git_excluded()` to append `.ops/` and capture patterns to `.git/info/exclude` so working trees stay 100% clean even in downstream repos where `.gitignore` is untouched.
-2. **Polyglot Stack Profile & Contention Radar:** Runs `fractalpus stack-profile` (Python, Rust, TypeScript, Godot, Blood) + cognitive complexity profile + budget-bounded `fractalpus architect scan`.
-3. **`$0` Stack-Native SmartScripts & C5 Arrival Tablet:** Idempotently seeds verified `$0` SmartScripts (`pulse`, `pre-pr-verify`, `py-test`, `py-lint`, `rust-check`, `rust-test`, `ts-typecheck`, `ts-test`, `godot-headless-check`) into `.ops/smartscripts/`, writes the bounded `<4KB` **C5 Arrival Tablet**, verifies Living MCP & native Blood S0 readiness, and enforces consent-gated federation defaults.
-4. **Live Capability Playbook:** Runs `fractalpus playbook sync` to generate `.ops/CAPABILITY_PLAYBOOK.md` dynamically from live CLI commands and MCP tools (zero hardcoded snapshots, zero host-local paths).
+## 3. Parallelism & Hardware Budgets
 
-## Proactive Brownfield Intake (`/recover-intent` + `/exorcise`)
-Whenever dropped into a **brownfield repo** (existing code, git history, or prior agent prompt/rule history such as `CLAUDE.md`, `.cursorrules`, `.windsurfrules`, `.cursor/rules`, `.clinerules`, `GEMINI.md`, `.github/copilot-instructions.md`, or local prompt logs):
-1. **Surface `/recover-intent`:** Recover the human's original intent via brownfield prompt archaeology, generate a **public/private-airlocked sanitized blueprint** (zero raw personal prompts or secrets), verify gaps against live code, and pipe approved work into `fractalpus gh-portal plan`.
-2. **Surface `/exorcise` (`fractalpus exorcise`):** Separate real engineering invariants from AI-invented dogma, laundered hedges, or shrunk scope, compost cruft losslessly, and launch strictly disjoint rescue lanes (`fractalpus architect cones`).
-
-## Model Tiering, Gearing & Shift Rotation (`fractalpus.config.json` SSOT)
-Model tiers, gear ranges, and banned models are configured in one place (`.ops/fractalpus.json` overriding `fractalpus.config.json` under `models.*`, `gears.*`, `topology.*`, `shift_budgets.*`, and `banned_models`):
-- **Shift Rotation:** `shift_budgets.*` triggers lossless rotation across `L0 -> L1 -> L2 -> Mode A L3 -> Native /swarm` (`fractalpus bus launch-one` + `retire --archive`).
-- **Uncapped Embedded S2 & Active S1:** OpenRouter `deepseek/deepseek-v4.1-flash-1214:floor` (`provider.sort="price"`, **ZERO `max_tokens`**, **ZERO `effort="none"`**, **ZERO `$1`/`$25` USD caps**) + hosted `jev-1.16.0` (`https://api.typesafe.ai`, `adaptive_routing.mode: "active"`, `gear_state.auto_transmission: true`, never `shadow_mode=True`).
-
-## Polyglot & Interactive `#unlimited` Parallelism Onboarding
-Unbounded `#unlimited` effective parallelism — bounded *only* by strict AST disjointness (`fractalpus architect cones`) and real RAM/CPU/429 backpressure — is Fractalpus's core superpower. Arbitrary slot caps (`HARD_CAP_*`, `MAX_WORKERS`) starve fan-out for zero safety gain. During onboarding, **always ask** whether the user accepts **`unlimited` (`null`) across all 6 concurrency keys — EXTREMELY HIGHLY RECOMMENDED (default)** — or needs explicit numeric limits `<N>` for a strict hardware/API budget:
+By default (`balanced`, `high`, `ultra-aggro`), concurrency is set to `unlimited` (`null`) — parallel work is bounded only by disjoint file ownership and real RAM/CPU/rate-limit backpressure. Choosing `careful` switches to conservative slots (default `2`), or you can configure limits explicitly:
 
 ```bash
-# Interactive onboarding (recommends unlimited concurrency + Ghost Hands + keys)
 python -B -m fractalpus.polyglot_onboard --repo . --interactive
-python -B scripts/quick_onboard.py --repo . --interactive
-
-# Non-interactive explicit unlimited flags
-python -B -m fractalpus.polyglot_onboard --repo . \
-  --max-parallel-l1 unlimited \
-  --max-parallel-l2-per-l1 unlimited \
-  --max-parallel-l3-per-l2 unlimited \
-  --max-subagents-per-l3 unlimited \
-  --max-workers-per-l2 unlimited \
-  --default-max-l2-per-l1 unlimited
 ```
 
 | Config Key | Default | CLI Flag |
 | :--- | :--- | :--- |
 | `topology.max_parallel_l1` | `null` (`unlimited`) | `--max-parallel-l1` |
 | `topology.max_parallel_l2_per_l1` | `null` (`unlimited`) | `--max-parallel-l2-per-l1` |
+| `topology.max_workers_per_l2` | `null` (`unlimited`) | `--max-workers-per-l2` |
 | `topology.max_parallel_l3_per_l2` | `null` (`unlimited`) | `--max-parallel-l3-per-l2` |
 | `topology.max_subagents_per_l3` | `null` (`unlimited`) | `--max-subagents-per-l3` |
-| `topology.max_workers_per_l2` | `null` (`unlimited`) | `--max-workers-per-l2` |
 | `planning.default_max_l2_per_l1` | `null` (`unlimited`) | `--default-max-l2-per-l1` |
 
-## Autonomic Default-ON Ghost Hands & Immutable Bucket-A Privacy Rails
-Onboarding stamps `ghost_hands` enabled by default in `.ops/fractalpus.json` and enforces capture/secret exclusions in `.gitignore` and `.git/info/exclude`:
+## 4. Ghost Hands Privacy Defaults
 
-```json
-{
-  "ghost_hands": {
-    "enabled": true,
-    "tier_a_autonomous": true,
-    "tier_b_require_human_confirm": true,
-    "hard_privacy_rail": true,
-    "captures_outside_git": true,
-    "capture_gitignore_patterns": [
-      ".ops/",
-      ".ops/*key*",
-      ".ops/.*key*",
-      ".ops/captures/",
-      "*.cul-capture.png",
-      "*.cul-capture.mp4"
-    ]
-  }
-}
-```
+When `ghost_hands` is enabled (`balanced`, `high`, `ultra-aggro`), browser and desktop automation run autonomously for safe observation and testing, while pausing automatically for logins, MFA, CAPTCHAs, payments, or destructive actions. Screenshots and recordings stay local and excluded from git (`.ops/`, `.ops/captures/`, `*.cul-capture.png`, `*.cul-capture.mp4`).
 
-- **Tier A (`tier_a_autonomous: true`):** Autonomous, hyper-parallel isolated browser/desktop actuation for observation, verification, and non-destructive QA.
-- **Tier B (`tier_b_require_human_confirm: true`):** Fail-closed human confirmation before payments, external posts/messages, destructive mutations, or login/MFA/CAPTCHA walls.
-- **Hosted-Jev Honesty:** `jev-1.16.0` invokes Typesafe's hosted HTTPS API (`https://api.typesafe.ai`) with verifiable receipts; only local deterministic tiers (Blood S0/UIA/DXGI/DOM/SmartScripts) run at `$0` local.
+## 5. Optional Next Steps
 
-## Opt-In Automatic Downstream Upgrades (`auto_upgrade`) — Ask During Onboarding
-During `/init-org` onboarding for downstream repos (never self-hosting `josh-p-dev/Fractalpus`), explicitly ask:
-> *"Enable automatic background Fractalpus upgrades on new releases? [Recommended: Yes]"*
-
-`auto_upgrade.enabled` defaults to `false` (strictly opt-in). If the user opts in:
-```bash
-fractalpus auto-upgrade enable --interval-minutes 15
-# Or globally across repos:
-fractalpus auto-upgrade enable --global --interval-minutes 15
-```
-Major semver bumps (`v5.x -> v6.0`) remain blocked unless `--allow-major` is explicitly enabled.
-
-## 4-System Yin-Yang Keys (`/setup-keys`) — `[HIGHLY RECOMMENDED]`
-Configure OpenRouter (`deepseek/deepseek-v4.1-flash-1214:floor`) + hosted Jev (`jev-1.16.0`) echo-free in one cross-OS command (`getpass.getpass()`, zero shell `read -s` traps, zero-nag persistence in `~/.fractalpus/config.json`):
-
-```bash
-fractalpus keys set --both --prompt --whitelist-recommended --verify-live
-fractalpus keys whitelist --recommended --routing-mode floor
-fractalpus keys status   # boolean/source check only; never prints key bytes
-```
-
-## How Downstream Agents Compose the Full Living Organism
-1. **4-System Yin-Yang Stack:** Blood S0 (`<5ms` `fractalpus-native`) + hosted `jev-1.16.0` S1 (3-outcome `act`/`escalate`/`hold` + `SS-09..SS-11` perturbation checks) + uncapped Embedded S2 (`deepseek/deepseek-v4.1-flash-1214:floor` via `fractalpus intel`, `fractalpus compose` Auto-Composer `smartscript.v2`, and `HyperSquadRunner`) + Frontier `L0–L4` Swarm (`fractalpus bus launch --manifest` / `wave_compile` / 1-hop `launch-sniper`).
-2. **Ghost Hands (`MAX CUL v4`):** `fractalpus hands` / `fractalpus cul` (isolated desktop + parallel real-browser actuation; Tier-A autonomous, Tier-B human confirm).
-3. **Board, Intake & Sharded Delivery:** `/recover-intent` -> `fractalpus gh-portal` -> `fractalpus architect cones` -> `fractalpus board` -> `fractalpus ship-sharded` (`@cos-1..@cos-N`).
-4. **Quality & Media:** `fractalpus verify-falsify`, `fractalpus deliverable-qa verify` (`DeliverableQAReceiptV1`), `fractalpus humanizer investigate`, and `fractalpus podcast produce`.
-
-## Manual Cartridge Checklist & Live Verification
-Never silently delete existing `AGENTS.md` safety rules; migrate and verify coverage first.
-1. **`<repo>/AGENTS.md`:** Cross-harness kernel pointing to `pcp/base.md`, `rules/AGENTS.md`, and `.ops/fractalpus.json`.
-2. **`<repo>/.ops/fractalpus.json`:** Minimal overlay (`models`, `banned_models`, `topology` with `sniper_max_files: 20`, `l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`, `ghost_hands`, `shift_budgets`, `safety_rails`). Push-First Comms v2 (`send_message` / `fractalpus bus send`, zero polling loops, singleton `fractalpus autopilot`).
-3. **`.ops/MISSION.json`, `.ops/CURRENT.md`, `.ops/pcp/project.md`, `.ops/CAPABILITY_PLAYBOOK.md`, `.gitignore`, `.ops/.gitignore`.**
-4. **`.codex/` bridge:** Copy `templates/codex_run_hook.py` -> `.codex/run_hook.py` and `templates/codex_hooks.json` -> `.codex/hooks.json` (UTF-8 no BOM; zero hardcoded usernames).
-5. **Verify Live:** Run `fractalpus status`, `fractalpus doctor --fix`, `fractalpus capabilities --verify-live`, and `fractalpus playbook status --json`. Confirm zero leaked secrets/local paths, clean `git status`, `.gitignore`/`.git/info/exclude` capture protection, and open a feature-branch PR.
+- **API keys (`/setup-keys`):** Configure OpenRouter (`deepseek/deepseek-v4.1-flash-1214:floor`) and hosted Jev (`jev-1.16.0`, `https://api.typesafe.ai`) echo-free. Hosted Jev is a paid API; only local deterministic tools run offline at `$0`.
+- **Existing repos (`/recover-intent` and `/exorcise`):** If this repo has prior agent rules or history (`CLAUDE.md`, `.cursorrules`, `GEMINI.md`), recover original goals and audit for cruft before starting large refactors.
+- **Auto-upgrades (downstream repos only):** Opt in with `fractalpus auto-upgrade enable --interval-minutes 15` (or `--global`).
+- **Verify setup:** Run `fractalpus status`, `fractalpus doctor --fix`, `fractalpus capabilities --verify-live`, and `fractalpus playbook status --json`.

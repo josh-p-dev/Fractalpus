@@ -11,6 +11,22 @@ Store API keys for **OpenRouter** (`deepseek/deepseek-v4.1-flash-1214:floor`) an
 
 Once saved, Fractalpus automatically uses them for fast triage, routing, verification, and synthesis — and falls back cleanly without crashing if you work offline or unkeyed.
 
+## 0. First-Run Mini-Onboarding & Durable Preferences
+
+1. Check saved preferences and parse any natural-language request:
+   ```bash
+   fractalpus skill-config get setup-keys --repo-root . --json
+   fractalpus skill-config parse-nl setup-keys --prompt "<user text>" --repo-root . --json
+   ```
+2. On first run (`onboarded == false`), when key choices aren't specified, or when the user asks to reconfigure, run **1–2 crisp rounds** of Antigravity's native **`ask_question`** multiple-choice UI (write-ins supported via Antigravity's built-in `"Other"` option):
+   - **Providers to configure (multi-select):** `(Recommended) OpenRouter (DeepSeek :floor synthesis)` | `Hosted Jev (jev-1.16.0 System-1 triage)` | `Offline / unkeyed (dismiss nudges)`
+   - **Storage scope:** `(Recommended) Global local store (~/.fractalpus/secrets.json)` | `Repo-local untracked keyfiles (.ops/)` | `Windows user environment (HKCU\Environment)`
+3. Persist choices durably (never storing raw secrets in `skill_prefs.json`!):
+   ```bash
+   fractalpus skill-config set setup-keys --scope repo --mark-onboarded --json-patch '<json>'
+   ```
+   *(On repeat runs, apply saved defaults seamlessly and honor one-off natural-language overrides without nagging.)*
+
 ## 1. Quick Setup
 
 Check whether keys are already detected (prints boolean/source status only — never key values):

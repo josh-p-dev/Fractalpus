@@ -12,6 +12,22 @@ cli_verb: "fractalpus exorcise"
 
 Audit any existing repository (Python, Blood, JS/TS, Rust, Go) to separate real engineering/safety invariants from stale AI-generated rules, dead caps, or unused scaffolding — always archiving originals safely before changing anything.
 
+## 0. First-Run Mini-Onboarding & Durable Preferences
+
+1. Check saved preferences and parse any natural-language request:
+   ```bash
+   fractalpus skill-config get exorcise --repo-root . --json
+   fractalpus skill-config parse-nl exorcise --prompt "<user text>" --repo-root . --json
+   ```
+2. On first run (`onboarded == false`), when key choices aren't specified, or when the user asks to reconfigure, run **1–2 crisp rounds** of Antigravity's native **`ask_question`** multiple-choice UI (write-ins supported via Antigravity's built-in `"Other"` option):
+   - **Audit intensity:** `(Recommended) Safe audit & Bucket A/B/C report (confirm every cleanup)` | `Hyper-aggressive de-sandbagging (flag all invented caps, mock-tautologies & dead scaffolding)` | `Non-destructive modularization plan only (--modularize --dry-run)`
+   - **Archive tag:** `(Recommended) Auto-timestamped archive under .ops/exorcism_archive/` | `Custom archive label (use Other write-in)`
+3. Persist choices durably:
+   ```bash
+   fractalpus skill-config set exorcise --scope repo --mark-onboarded --json-patch '<json>'
+   ```
+   *(On repeat runs, apply saved defaults seamlessly and honor one-off natural-language overrides without nagging.)*
+
 ## Core Safety Rules
 
 - **Bucket A (`KEEP_REAL_INVARIANT`) — Protected:** Real security, authentication, secret redaction, capture privacy (`.ops/captures/` outside git), banned-model policy, and data-integrity rules. Fails closed — never deleted automatically.

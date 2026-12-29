@@ -7,6 +7,21 @@ description: Check overall health, active work, open PRs, blockers, background d
 
 Run a fast, read-only check of Fractalpus and the current repository, then report a short, plain-English summary. Never modify files or stop running processes during `/status`.
 
+## 0. First-Run Mini-Onboarding & Durable Preferences
+
+1. Check saved preferences and parse any natural-language request:
+   ```bash
+   fractalpus skill-config get status --repo-root . --json
+   fractalpus skill-config parse-nl status --prompt "<user text>" --repo-root . --json
+   ```
+2. On first run (`onboarded == false`) or when the user asks to reconfigure, run **1 crisp round** of Antigravity's native **`ask_question`** multiple-choice UI (write-ins supported via Antigravity's built-in `"Other"` option):
+   - **Summary depth:** `(Recommended) Crisp dashboard (4 sections: Health, Active Work, Blockers, Hygiene)` | `Ultra-short one-liner (pass/fail + blockers only)` | `Detailed diagnostics (include full doctor & worktree details)`
+3. Persist choices durably:
+   ```bash
+   fractalpus skill-config set status --scope repo --mark-onboarded --json-patch '<json>'
+   ```
+   *(On repeat runs, apply saved defaults seamlessly and honor one-off natural-language overrides without nagging.)*
+
 ## Checks to Run
 
 Run these read-only checks together:

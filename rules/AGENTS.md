@@ -47,5 +47,5 @@ Resolve models via `scripts/config_loader.py` (no hardcoded IDs/`--effort xhigh`
 
 ## 5. Invocable Slash Commands
 <!-- FRACTALPUS:AUTOGEN:SLASH_COMMANDS:START -->
-`/cul` · `/exorcise` · `/fractalpus` · `/init-org` · `/recover-intent` · `/setup-keys` · `/smartscripts` · `/status` · `/upgrade`
+`/cul` · `/exorcise` · `/fractalpus` · `/init-org` · `/podcast` · `/recover-intent` · `/setup-keys` · `/smartscripts` · `/status` · `/upgrade`
 <!-- FRACTALPUS:AUTOGEN:SLASH_COMMANDS:END -->

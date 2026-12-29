@@ -10,6 +10,22 @@ description: >-
 
 Use `/fractalpus` (or `/fractalpus <goal>`) from any normal chat to bootstrap a dedicated, pinned `[L0]` Fractalpus project lead that owns the mission end-to-end and fans out parallel work.
 
+## 0. First-Run Mini-Onboarding & Durable Preferences
+
+1. Check saved preferences and parse any natural-language request:
+   ```bash
+   fractalpus skill-config get fractalpus --repo-root . --json
+   fractalpus skill-config parse-nl fractalpus --prompt "<user text>" --repo-root . --json
+   ```
+2. On first run (`onboarded == false`), when key choices aren't specified, or when the user asks to reconfigure, run **1–2 crisp rounds** of Antigravity's native **`ask_question`** multiple-choice UI (write-ins supported via Antigravity's built-in `"Other"` option):
+   - **Kickoff mode:** `(Recommended) Align first (recover intent & interview before editing)` | `Direct goal (start executing immediately on the given goal)`
+   - **Bootstrap chat cleanup:** `(Recommended) Auto-archive this bootstrap chat after [L0] handoff` | `Keep this bootstrap chat open`
+3. Persist choices durably:
+   ```bash
+   fractalpus skill-config set fractalpus --scope repo --mark-onboarded --json-patch '<json>'
+   ```
+   *(On repeat runs, apply saved defaults seamlessly and honor one-off natural-language overrides without nagging.)*
+
 ## 1. Check Repo Readiness (Zero-Friction Bootstrap)
 
 1. Check whether `.ops/fractalpus.json` exists in the current workspace.

@@ -1,80 +1,90 @@
 ---
 name: smartscripts
 description: >-
-  Create, inspect, promote, roll back, and run fast reusable workflows backed
-  by Smartscript-Depot v0.4+.
+  Record, compile, shadow-verify, inspect, and run fast reusable workflows
+  backed by SmartScripts v2 (smartscript.v2).
 autonomic_hooks: ["post_tool_use", "pattern_graduation", "post_wave", "pattern_miner"]
 triggers: ["smartscripts", "hunt-smartscripts", "compose-now", "auto-composer"]
 cli_verb: "fractalpus smartscripts"
 ---
 
-# `/smartscripts` — Reusable Workflows (`Smartscript-Depot v0.4+`)
+# `/smartscripts` — Reusable Workflows (`smartscript.v2`)
 
-Create, inspect, promote, roll back, and execute fast reusable workflows powered by lean **`Smartscript-Depot v0.4+`**. Workflows combine deterministic local steps (`$0`, fast), optional hosted **`jev-1.16.0`** decision gates (`https://api.typesafe.ai/v1/systemone`, paid API — never local or `$0`), and optional OpenRouter `:floor` synthesis (`deepseek/deepseek-v4.1-flash-1214:floor`, `provider.sort="price"`).
+Record, compile, shadow-verify, inspect, and run fast, SHA-256-sealed reusable workflows powered by **SmartScripts v2** (`fractalpus smartscripts`). Workflows combine deterministic local steps (`$0`, fast), optional hosted **`jev-1.16.0`** decision gates (`https://api.typesafe.ai/v1/systemone`, paid API — never local or `$0`), and optional OpenRouter `:floor` synthesis (`deepseek/deepseek-v4.1-flash-1214:floor`, `provider.sort="price"`).
 
-## 1. Consent-First Trace Hunting
+## 0. First-Run Mini-Onboarding & Durable Preferences
 
-`fractalpus smartscripts hunt` scans for repeated workflows within a `<3s` budget (`--budget-ms 3000`). Private transcripts are **never** scanned unless you explicitly opt in.
+1. Check saved preferences and parse any natural-language request:
+   ```bash
+   fractalpus skill-config get smartscripts --repo-root . --json
+   fractalpus skill-config parse-nl smartscripts --prompt "<user text>" --repo-root . --json
+   ```
+2. On first run (`onboarded == false`), when key choices aren't specified, or when the user asks to reconfigure, run **1–2 crisp rounds** of Antigravity's native **`ask_question`** multiple-choice UI (write-ins supported via Antigravity's built-in `"Other"` option):
+   - **Workflow action:** `(Recommended) List, inspect & run existing SmartScripts` | `Record & compile a new live SmartScript` | `Run store health check (doctor)`
+   - **Promotion tier default:** `(Recommended) Repo-local (.ops/smartscripts/)` | `Local cross-project (~/.smartscript-depot/packs/)` | `Preview graduation PR (dry-run)`
+3. Persist choices durably:
+   ```bash
+   fractalpus skill-config set smartscripts --scope repo --mark-onboarded --json-patch '<json>'
+   ```
+   *(On repeat runs, apply saved defaults seamlessly and honor one-off natural-language overrides without nagging.)*
 
-Supported consent scopes:
-- `unasked` *(default)* — refuses private transcript scans.
-- `ops_wal_only` — reads only local `.ops/` logs and tool receipts.
-- `repo_scoped_transcripts` — reads transcripts for the current repository only.
-- `full_antigravity_local` — reads local Antigravity traces.
-- `multi_harness_all` — reads supported local traces across harnesses.
+## 1. Live Recording & SHA-256-Sealed Compilation (`AG-RSI-1`)
 
-Secrets, tokens, and local home paths are redacted before analysis or storage.
+Record a real multi-step execution (`>= 2` steps required by `AG-RSI-1`), compile with `--require-live`, and activate via `shadow-verify --auto-activate`:
 
 ```bash
-# Inspect consent settings
-fractalpus smartscripts consent show --repo-root . --json
+# 1. Start a live recording session
+fractalpus smartscripts record-start --workflow my-check --json
 
-# Grant once or standing consent
-fractalpus smartscripts consent set --scope repo_scoped_transcripts --mode standing --repo-root . --json
-fractalpus smartscripts consent set --scope ops_wal_only --mode once --global --json
+# 2. Record >= 2 real steps (in Windows PowerShell 5.1, quote '--' when separating command args!)
+fractalpus smartscripts record-step --session <SESSION_ID> -- git status -sb
+fractalpus smartscripts record-step --session <SESSION_ID> -- python -B -m pytest -q tests/test_human_slash_commands.py
 
-# Revoke immediately
-fractalpus smartscripts consent revoke --repo-root . --json
-fractalpus smartscripts consent revoke --global --json
+# 3. Finish the recording session
+fractalpus smartscripts record-finish --session <SESSION_ID> --json
+
+# 4. Compile into a SHA-256-sealed SmartScript (requires live provenance)
+fractalpus smartscripts compile --workflow my-check --require-live --json
+
+# 5. Shadow-verify and auto-activate
+fractalpus smartscripts shadow-verify <SKILL_ID> --auto-activate --json
 ```
 
-## 2. Privacy & Promotion Tiers
+> **Windows PowerShell 5.1 note:** PowerShell consumes bare `--` as its own end-of-parameters token. Quote `'--'` (e.g. `fractalpus smartscripts record-step --session <ID> '--' git status -sb`) when invoking from PowerShell 5.1.
 
-Promote tested workflows explicitly with `fractalpus smartscripts promote <id> --tier 1|2|3`:
-
-| Tier | Location | Safety Rules |
-| :--- | :--- | :--- |
-| **Tier 1 (Repo-Local)** | `.ops/smartscripts/` | Excluded via `.git/info/exclude`; stays strictly inside this repo. |
-| **Tier 2 (Local Cross-Project)** | `~/.smartscript-depot/packs/` | Secret-scrubbed with no host-local absolute paths; reusable across repos on this machine. |
-| **Tier 3 (Public Upstream)** | `josh-p-dev/Smartscript-Depot` | Always requires explicit `--confirm-public-pr`; fails closed without it after secret/hygiene checks. |
-
-Promoted workflows can be rolled back to their previous known-good version anytime (`fractalpus smartscripts rollback <id>`).
-
-## 3. Common Commands
+## 2. Inspect, List, Run & Doctor
 
 ```bash
-# Hunt repeated workflows (fast <3s scan)
-fractalpus smartscripts hunt --repo-root . --budget-ms 3000 --json
-fractalpus smartscripts hunt --repo-root . --scope ops_wal_only --dry-run --json
+# List compiled SmartScripts in the store
+fractalpus smartscripts list --json
 
-# Compose a workflow from a JSON step definition
-fractalpus smartscripts compose --name verify-gate --steps-json ./steps.json --json
+# Inspect manifest & verify SHA-256 integrity
+fractalpus smartscripts inspect <SKILL_ID> --json
 
-# List available workflows
-fractalpus smartscripts list
+# Run an active SmartScript (supports --dry-run, --input K=V, --auto-heal)
+fractalpus smartscripts run <SKILL_ID> --json
 
-# Promote across tiers (Tier 3 strictly requires --confirm-public-pr)
-fractalpus smartscripts promote my-pack --tier 1 --repo-root . --json
-fractalpus smartscripts promote my-pack --tier 2 --repo-root . --json
-fractalpus smartscripts promote my-pack --tier 3 --confirm-public-pr --repo-root . --json
+# Run health and integrity diagnostics on the SmartScript store
+fractalpus smartscripts doctor --json
 
-# Roll back to the previous version
-fractalpus smartscripts rollback my-pack --repo-root . --json
+# Roll back to a previous known-good version
+fractalpus smartscripts rollback <SKILL_ID> --to-version <N> --json
 
-# Run a workflow
-fractalpus do "run verify-gate"
+# Preview or graduate a verified SmartScript
+fractalpus smartscripts graduate <SKILL_ID> --dry-run --json
+```
 
-# Check calibration and quality gates
+## 3. Flagship Showcase: `podcast-studio`
+
+See **`smartscripts/packs/podcast-studio.smartscript.json`** — our flagship 6-stage modular SmartScript powering `/podcast` (`stage_1_research_swarm` -> `stage_2_humanizer_showrunner` -> `stage_3_anti_slop_gate` -> `stage_4_cuesheet_compile` -> `stage_5_tts_render` -> `stage_6_master_and_qa`):
+
+```bash
+fractalpus podcast smartscript --show --json
+```
+
+## 4. Quality & Calibration Gates
+
+```bash
 fractalpus jev-craft lint --input pack.json --json
 fractalpus perturbation audit --repo . --json
 fractalpus deliverable-qa verify --kind <kind> --artifact <path> --out .ops/qa_receipt.json --json

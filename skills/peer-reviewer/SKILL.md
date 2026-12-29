@@ -39,8 +39,8 @@ External peer reviewers default to `enabled: false` in stock configs (zero silen
 ## 2. Verified CLI Usage (`fractalpus peer-review` / `scripts/peer_reviewer.py`)
 ```bash
 # Enable / inspect / disable configured peer-review harnesses
-fractalpus peer-review enable --harness codex
-fractalpus peer-review enable --harness claude-code
+fractalpus peer-review enable codex
+fractalpus peer-review enable claude-code
 fractalpus peer-review status
 fractalpus peer-review disable
 

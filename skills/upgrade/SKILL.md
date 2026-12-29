@@ -9,6 +9,22 @@ description: >-
 
 Keep Fractalpus up to date with automatic rollback protection, checksum verification, multi-Python sync, and post-upgrade health checks.
 
+## 0. First-Run Mini-Onboarding & Durable Preferences
+
+1. Check saved preferences and parse any natural-language request:
+   ```bash
+   fractalpus skill-config get upgrade --repo-root . --json
+   fractalpus skill-config parse-nl upgrade --prompt "<user text>" --repo-root . --json
+   ```
+2. On first run (`onboarded == false`), when key choices aren't specified, or when the user asks to reconfigure, run **1–2 crisp rounds** of Antigravity's native **`ask_question`** multiple-choice UI (write-ins supported via Antigravity's built-in `"Other"` option):
+   - **Upgrade channel:** `(Recommended) Latest GitHub release (stable tags)` | `Track main branch (--ref main)` | `Local main checkout (--local-main)`
+   - **Install mode & auto-upgrade:** `(Recommended) Copy mode (--mode copy), manual upgrades` | `Symlink mode, manual upgrades` | `Enable background auto-upgrade (downstream repos only)`
+3. Persist choices durably:
+   ```bash
+   fractalpus skill-config set upgrade --scope repo --mark-onboarded --json-patch '<json>'
+   ```
+   *(On repeat runs, apply saved defaults seamlessly and honor one-off natural-language overrides without nagging.)*
+
 ## 1. Check Current Version & Preview
 
 ```bash

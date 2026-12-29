@@ -9,6 +9,22 @@ description: >-
 
 Initialize Fractalpus in the current repository with a clean `git status`, a chosen autonomy profile, per-feature toggles, and safe local-only capture defaults.
 
+## 0. First-Run Mini-Onboarding & Durable Preferences
+
+1. Check saved preferences and parse any natural-language request:
+   ```bash
+   fractalpus skill-config get init-org --repo-root . --json
+   fractalpus skill-config parse-nl init-org --prompt "<user text>" --repo-root . --json
+   ```
+2. On first run (`onboarded == false`), when key choices aren't specified, or when the user asks to reconfigure, run **1–2 crisp rounds** of Antigravity's native **`ask_question`** multiple-choice UI (write-ins supported via Antigravity's built-in `"Other"` option):
+   - **Autonomy profile:** `(Recommended) balanced (unlimited parallelism, Ghost Hands ON, autopilot OFF)` | `careful (conservative 2 slots, all background automation OFF)` | `high (unlimited parallelism, autopilot ON, Ghost Hands ON)` | `ultra-aggro (overdrive, autopilot + auto-upgrade + release-train ON)`
+   - **Feature toggles (multi-select):** `(Recommended) Ghost Hands browser/desktop automation` | `Background autopilot rescue & merge` | `Background auto-upgrade (downstream repos)` | `Continuous release train` | `Airgap privacy mode`
+3. Persist choices durably:
+   ```bash
+   fractalpus skill-config set init-org --scope repo --mark-onboarded --json-patch '<json>'
+   ```
+   *(On repeat runs, apply saved defaults seamlessly and honor one-off natural-language overrides without nagging.)*
+
 ## 1. Pick an Autonomy Profile & Feature Toggles (`v5.5+`)
 
 Run the interactive setup wizard — or pass flags directly in CI or scripts:

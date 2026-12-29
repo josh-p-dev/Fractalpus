@@ -46,7 +46,7 @@ Programs (Blood S0 / Python hooks & auditors) own **exact structural facts, sche
 | Missing fact/schema/safety guard | `hooks/`, `fractalpus/`, or `fractalpus-native/` + test | **Program (S0)** — Gates Over Reminders |
 | Recurring bug class / Astra catch | `fractalpus verify-falsify --compile-graveyard` / `fractalpus rubric-antibodies` | **Auto-Scar Antibody** (`0%`-FP + expiry waves) |
 | Missing judgment/persona lens | `pcp/roles/<role>.md` + live BAI trait evolution | **Intelligence (S1/S2)** — zero timid char gags |
-| `>=2x` repeated workflow friction | `fractalpus smartscripts hunt` / `fractalpus smartscripts compose` | **SmartScript Workflow Pack** |
+| `>=2x` repeated workflow friction | `fractalpus smartscripts record-start` / `fractalpus smartscripts compile` | **SmartScript Workflow Pack** |
 | Reusable domain capability | `fractalpus genius-capsule pack` | **Signed `GeniusCapsuleV1` Transfer** |
 | Dead end / falsified hypothesis | Bi-temporal graveyard (`.ops/graveyard.jsonl`) | `boundary conditions`, `falsifying receipt`, `valid_from`, `superseded_by` |
 | One-off noise | Log & skip | Do not codify |
@@ -57,8 +57,8 @@ Rank RSI PRs by cross-shift toil eliminated per maintenance cost. Surface archit
 - Link every RSI PR to a `fractalpus board` issue; attach explicit **Reason + Expiry** to every new rule, guard, or antibody, and **delete superseded/expired rules in the same PR**. Keep hedges (`"maybe"`, `"?"`) open.
 - **Crystallize `>=2x` Friction Without Ossifying Intelligence:**
   ```bash
-  fractalpus smartscripts hunt --repo-root . --scope ops_wal_only --json
-  fractalpus smartscripts compose --name "<repeated-workflow>" --steps-json ./steps.json --json
+  fractalpus smartscripts mine --traces .ops/smartscripts/trajectories.wal.jsonl --json
+  fractalpus smartscripts compile --workflow "<repeated-workflow>" --require-live --json
   ```
 - **Live Evolution & Rubric Self-Optimization:**
   ```bash

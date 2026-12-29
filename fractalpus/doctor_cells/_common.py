@@ -16,6 +16,7 @@ from pathlib import Path
 import site
 import subprocess
 import sys
+import threading
 from typing import Any
 
 try:
@@ -96,6 +97,31 @@ CHECK_IDS: tuple[str, ...] = (
 _RUN_CACHE: ContextVar[dict[str, Any] | None] = ContextVar(
     "_fractalpus_doctor_run_cache", default=None
 )
+_RUN_CACHE_LOCK = threading.Lock()
+_CACHE_MISS = object()
+
+
+def _cache_get(key: str, default: Any = _CACHE_MISS) -> Any:
+    cache = _RUN_CACHE.get()
+    if cache is None:
+        return default
+    with _RUN_CACHE_LOCK:
+        return cache.get(key, default)
+
+
+def _cache_set(key: str, value: Any) -> Any:
+    cache = _RUN_CACHE.get()
+    if cache is not None:
+        with _RUN_CACHE_LOCK:
+            cache[key] = value
+    return value
+
+
+def _cache_delete(key: str) -> None:
+    cache = _RUN_CACHE.get()
+    if cache is not None:
+        with _RUN_CACHE_LOCK:
+            cache.pop(key, None)
 
 
 _RESOLVING_DOCTOR = False
@@ -169,19 +195,23 @@ def _is_pid_alive(pid: int) -> bool:
 
 
 def _sha256_file(path: Path) -> str:
+    key = f"sha256_file:{path}"
+    cached = _cache_get(key)
+    if cached is not _CACHE_MISS:
+        return cached
     h = hashlib.sha256()
     with path.open("rb") as fh:
         for chunk in iter(lambda: fh.read(65536), b""):
             h.update(chunk)
-    return h.hexdigest()
+    return _cache_set(key, h.hexdigest())
 
 
 def _resolve_ops_dir(repo_root: Path, *, filename: str | None = None) -> Path:
     """Resolve the effective ``.ops/`` directory (worktree-inheritance aware)."""
-    cache = _RUN_CACHE.get()
     key = f"ops_dir:{repo_root}:{filename or ''}"
-    if cache is not None and key in cache:
-        return cache[key]
+    cached = _cache_get(key)
+    if cached is not _CACHE_MISS:
+        return cached
     result = repo_root / ".ops"
     for loader in ("fractalpus", "scripts"):
         try:
@@ -196,17 +226,15 @@ def _resolve_ops_dir(repo_root: Path, *, filename: str | None = None) -> Path:
                     break
         except Exception:
             continue
-    if cache is not None:
-        cache[key] = result
-    return result
+    return _cache_set(key, result)
 
 
 def _resolve_primary_repo_root(repo_root: Path) -> Path | None:
     """Return the primary repo root when ``repo_root`` is a linked worktree."""
-    cache = _RUN_CACHE.get()
     key = f"primary_root:{repo_root}"
-    if cache is not None and key in cache:
-        return cache[key]
+    cached = _cache_get(key)
+    if cached is not _CACHE_MISS:
+        return cached
     result: Path | None = None
     for loader in ("fractalpus", "scripts"):
         try:
@@ -220,9 +248,7 @@ def _resolve_primary_repo_root(repo_root: Path) -> Path | None:
                 break
         except Exception:
             continue
-    if cache is not None:
-        cache[key] = result
-    return result
+    return _cache_set(key, result)
 
 
 def _sha256_text_lf(path: Path) -> str:
@@ -235,13 +261,35 @@ def _sha256_text_crlf(path: Path) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _read_json(path: Path) -> tuple[Any | None, str | None]:
+def _read_text_cached(path: Path, encoding: str = "utf-8") -> tuple[str | None, str | None]:
+    key = f"read_text:{encoding}:{path}"
+    cached = _cache_get(key)
+    if cached is not _CACHE_MISS:
+        return cached
     try:
-        return json.loads(path.read_text(encoding="utf-8-sig")), None
+        result: tuple[str | None, str | None] = (path.read_text(encoding=encoding), None)
     except FileNotFoundError:
-        return None, "missing"
+        result = (None, "missing")
+    except (OSError, UnicodeDecodeError) as exc:
+        result = (None, str(exc))
+    return _cache_set(key, result)
+
+
+def _read_json(path: Path) -> tuple[Any | None, str | None]:
+    key = f"read_json:{path}"
+    cached = _cache_get(key)
+    if cached is not _CACHE_MISS:
+        return cached
+    try:
+        result: tuple[Any | None, str | None] = (
+            json.loads(path.read_text(encoding="utf-8-sig")),
+            None,
+        )
+    except FileNotFoundError:
+        result = (None, "missing")
     except (OSError, ValueError) as exc:
-        return None, str(exc)
+        result = (None, str(exc))
+    return _cache_set(key, result)
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -249,6 +297,10 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8", newline="\n")
     os.replace(tmp, path)
+    _cache_delete(f"read_json:{path}")
+    _cache_delete(f"sha256_file:{path}")
+    _cache_delete(f"read_text:utf-8:{path}")
+    _cache_delete(f"read_text:utf-8-sig:{path}")
 
 
 def _make_check(
@@ -281,6 +333,10 @@ def _make_check(
 
 
 def _site_packages_dirs(plugins_dir: Path | None) -> list[Path]:
+    key = f"site_packages_dirs:{plugins_dir}"
+    cached = _cache_get(key)
+    if cached is not _CACHE_MISS:
+        return list(cached)
     dirs: list[Path] = []
     if plugins_dir is not None:
         dirs.append(plugins_dir)
@@ -297,8 +353,9 @@ def _site_packages_dirs(plugins_dir: Path | None) -> list[Path]:
     seen: set[str] = set()
     out: list[Path] = []
     for d in dirs:
-        key = str(d).lower() if sys.platform == "win32" else str(d)
-        if key not in seen:
-            seen.add(key)
+        key_str = str(d).lower() if sys.platform == "win32" else str(d)
+        if key_str not in seen:
+            seen.add(key_str)
             out.append(d)
+    _cache_set(key, tuple(out))
     return out

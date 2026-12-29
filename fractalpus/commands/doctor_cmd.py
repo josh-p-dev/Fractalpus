@@ -6,23 +6,30 @@ import argparse
 from typing import Any
 
 from fractalpus.commands import CommandSpec
-from fractalpus.commands.cli_cells._shared import get_cli_module as _get_loaded_cli_module
-from fractalpus.commands.cli_cells.doctor_checks_cell import (
-    _run_doctor_checks as _cell_run_doctor_checks,
-    _run_tool_version as _cell_run_tool_version,
-)
+
+
+def _get_loaded_cli_module() -> Any:
+    from fractalpus.commands.cli_cells._shared import get_cli_module
+
+    return get_cli_module()
 
 
 def _run_tool_version(*args: Any, **kwargs: Any) -> Any:
     cli = _get_loaded_cli_module()
-    fn = getattr(cli, "_run_tool_version", _cell_run_tool_version) if cli is not None else _cell_run_tool_version
-    return fn(*args, **kwargs)
+    if cli is not None and callable(getattr(cli, "_run_tool_version", None)):
+        return cli._run_tool_version(*args, **kwargs)
+    from fractalpus.commands.cli_cells.doctor_checks_cell import _run_tool_version as _cell_run_tool_version
+
+    return _cell_run_tool_version(*args, **kwargs)
 
 
 def _run_doctor_checks(*args: Any, **kwargs: Any) -> Any:
     cli = _get_loaded_cli_module()
-    fn = getattr(cli, "_run_doctor_checks", _cell_run_doctor_checks) if cli is not None else _cell_run_doctor_checks
-    return fn(*args, **kwargs)
+    if cli is not None and callable(getattr(cli, "_run_doctor_checks", None)):
+        return cli._run_doctor_checks(*args, **kwargs)
+    from fractalpus.commands.cli_cells.doctor_checks_cell import _run_doctor_checks as _cell_run_doctor_checks
+
+    return _cell_run_doctor_checks(*args, **kwargs)
 
 
 def _default_plugins_dir() -> Any:
@@ -46,7 +53,10 @@ _LEGACY_TO_V2_OVERLAP: dict[str, tuple[str, ...]] = {
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     import json
+    import time
     from pathlib import Path
+
+    t_start = time.perf_counter()
 
     from fractalpus import doctor as doctor_mod
 
@@ -61,6 +71,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             strict=strict_mode,
             plugins_dir=plugins_dir,
         )
+        if "elapsed_ms" not in report:
+            total_ms = round((time.perf_counter() - t_start) * 1000.0, 3)
+            report["elapsed_ms"] = total_ms
+            report.setdefault("duration_ms", total_ms)
         out_path = getattr(args, "out", "") or ""
         text = json.dumps(report, indent=2) if getattr(args, "json", False) else doctor_mod.format_human(report)
         if out_path:
@@ -71,22 +85,29 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     cli = _get_loaded_cli_module()
     resolved_plugins_dir = plugins_dir if plugins_dir is not None else _default_plugins_dir()
-    run_legacy_checks = (
-        cli._run_doctor_checks
-        if (cli is not None and callable(getattr(cli, "_run_doctor_checks", None)))
-        else _cell_run_doctor_checks
-    )
+    if cli is not None and callable(getattr(cli, "_run_doctor_checks", None)):
+        run_legacy_checks = cli._run_doctor_checks
+    else:
+        from fractalpus.commands.cli_cells.doctor_checks_cell import _run_doctor_checks as _cell_run_doctor_checks
+
+        run_legacy_checks = _cell_run_doctor_checks
     fix_mode = bool(getattr(args, "fix", False))
     if not fix_mode:
         import os
         import threading
-        import time
 
-        total_timeout_s = float(os.environ.get("FRACTALPUS_DOCTOR_TOTAL_TIMEOUT_S", "5.0"))
+        total_timeout_s = float(os.environ.get("FRACTALPUS_DOCTOR_TOTAL_TIMEOUT_S", "1.4"))
+        had_check_timeout = "FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S" in os.environ
+        prev_check_timeout = os.environ.get("FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S")
+        if not had_check_timeout:
+            os.environ["FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S"] = str(min(1.2, total_timeout_s))
+
         box: dict[str, Any] = {}
         errs: dict[str, BaseException] = {}
+        timings: dict[str, float] = {}
 
         def _run_v3() -> None:
+            t0 = time.perf_counter()
             try:
                 box["v3"] = doctor_mod.run_doctor(
                     repo_dir,
@@ -97,8 +118,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 )
             except BaseException as exc:  # noqa: BLE001
                 errs["v3"] = exc
+            finally:
+                timings["v3"] = round((time.perf_counter() - t0) * 1000.0, 3)
 
         def _run_leg() -> None:
+            t0 = time.perf_counter()
             try:
                 box["leg"] = run_legacy_checks(
                     repo_dir=repo_dir,
@@ -106,25 +130,37 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 )
             except BaseException as exc:  # noqa: BLE001
                 errs["leg"] = exc
+            finally:
+                timings["leg"] = round((time.perf_counter() - t0) * 1000.0, 3)
 
-        t_v3 = threading.Thread(target=_run_v3, daemon=True)
-        t_leg = threading.Thread(target=_run_leg, daemon=True)
-        t_v3.start()
-        t_leg.start()
-        deadline = time.monotonic() + total_timeout_s
-        t_v3.join(timeout=max(0.0, deadline - time.monotonic()))
-        t_leg.join(timeout=max(0.0, deadline - time.monotonic()))
+        try:
+            t_v3 = threading.Thread(target=_run_v3, daemon=True)
+            t_leg = threading.Thread(target=_run_leg, daemon=True)
+            t_v3.start()
+            t_leg.start()
+            deadline = time.monotonic() + total_timeout_s
+            t_v3.join(timeout=max(0.0, deadline - time.monotonic()))
+            t_leg.join(timeout=max(0.0, deadline - time.monotonic()))
+        finally:
+            if not had_check_timeout:
+                os.environ.pop("FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S", None)
+            elif prev_check_timeout is not None:
+                os.environ["FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S"] = prev_check_timeout
 
         if "v3" in errs:
             raise errs["v3"]
         if "leg" in errs:
             raise errs["leg"]
+        v3_elapsed_ms = timings.get("v3", round((time.perf_counter() - t_start) * 1000.0, 3))
+        leg_elapsed_ms = timings.get("leg", round((time.perf_counter() - t_start) * 1000.0, 3))
         v3_report = box.get("v3") or {
             "checks": [
                 {
                     "id": "doctor.v3_timeout",
                     "status": "warn",
                     "symptom": f"v3 doctor timed out after {total_timeout_s:.1f}s",
+                    "duration_ms": v3_elapsed_ms,
+                    "elapsed_ms": v3_elapsed_ms,
                 }
             ]
         }
@@ -135,6 +171,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                     "name": "doctor.legacy_timeout",
                     "status": "WARN",
                     "detail": f"legacy doctor checks timed out after {total_timeout_s:.1f}s",
+                    "duration_ms": leg_elapsed_ms,
+                    "elapsed_ms": leg_elapsed_ms,
                 }
             ],
         }
@@ -152,6 +190,25 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         )
         result = run_legacy_checks(repo_dir=repo_dir, plugins_dir=resolved_plugins_dir)
     checks = list(result.get("checks") or [])
+    for c in checks:
+        if not isinstance(c, dict):
+            continue
+        c_el = c.get("elapsed_ms")
+        c_dur = c.get("duration_ms")
+        if c_el is None and c_dur is None:
+            c["elapsed_ms"] = 0.0
+            c["duration_ms"] = 0.0
+        elif c_el is None:
+            val = float(c_dur)
+            c["duration_ms"] = val
+            c["elapsed_ms"] = val
+        elif c_dur is None:
+            val = float(c_el)
+            c["elapsed_ms"] = val
+            c["duration_ms"] = val
+        else:
+            c["elapsed_ms"] = float(c_el)
+            c["duration_ms"] = float(c_dur)
     existing_names = {c.get("name") for c in checks if isinstance(c, dict)}
     suppressed_v2: set[str] = set()
     for legacy_name, v2_ids in _LEGACY_TO_V2_OVERLAP.items():
@@ -169,14 +226,28 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "error": "FAIL",
             "confirm_required": "WARN",
         }.get(raw_st, "WARN")
+        raw_dur = v3c.get("duration_ms")
+        raw_el = v3c.get("elapsed_ms")
+        if raw_dur is None and raw_el is not None:
+            dur_val = float(raw_el)
+        elif raw_dur is not None:
+            dur_val = float(raw_dur)
+        else:
+            dur_val = 0.0
+        el_val = float(raw_el) if raw_el is not None else dur_val
         checks.append(
             {
                 "name": cid,
                 "status": mapped_status,
                 "detail": str(v3c.get("symptom") or v3c.get("message") or ""),
+                "duration_ms": dur_val,
+                "elapsed_ms": el_val,
             }
         )
     result["checks"] = checks
+    total_ms = round((time.perf_counter() - t_start) * 1000.0, 3)
+    result["elapsed_ms"] = total_ms
+    result["duration_ms"] = total_ms
     has_fail = any(str(c.get("status", "")).upper() == "FAIL" for c in checks if isinstance(c, dict))
     has_warn = any(str(c.get("status", "")).upper() == "WARN" for c in checks if isinstance(c, dict))
     result["ok"] = (not has_fail) and (not (strict_mode and has_warn))

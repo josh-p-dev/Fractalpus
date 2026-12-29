@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.5.0] - 2026-12-28
+
+Lean architecture release **Fractalpus v5.5.0 — "The Great Pruning: -195k LOC Shelfware Removal, Zero `[STIGMERGY]` Spam, Thin `Smartscript-Depot` Bridge & Interactive `init` Autonomy Picker"**.
+
+> **Full Pre-Pruning Archive:** Every pruned subsystem (`frontier/*`, `podcast/`, `bloodshot/`, `arena*`, `neuro_pbt/`, `evolution/`, `map_elites/`, `belief_dag/`, `context_membrane/`, `sovereign/`, `skills_mesh/`, `specialization/`, `graveyard_cells/`, `rsi_cockpit/`, pheromones/stigmergy, duplicated internal `smartscripts/`, and archived CLI commands) is preserved verbatim under git tag **`archive/frontier-2026-12-28`** (on `v5.4.7`).
+
+### Added, Changed & Removed (Since v5.4.7)
+- **Interactive Autonomy-Profile & Per-Feature Toggle Picker in `fractalpus init` (#4280, #4278):** Added `--autonomy {careful,balanced,high,ultra-aggro}` presets plus explicit per-feature CLI toggles (`--autopilot`/`--no-autopilot`, `--auto-upgrade`/`--no-auto-upgrade`, `--release-train`/`--no-release-train`, `--ghost-hands`/`--no-ghost-hands`, `--adhoc-mode {off,advisory,enforce}`) and interactive prompts with `-y`/`--yes` non-interactive defaults.
+- **Thin `Smartscript-Depot` Bridge (#4281, #4277):** Pruned duplicated internal `smartscripts/` implementations and orphaned tests (`-22,287 LOC`), keeping a clean thin bridge over the standalone `smartscript-depot` package.
+- **Zero `[STIGMERGY]` Hook Spam & Semi-Wired Shelfware Removal (#4282, #4277):** Completely removed `[STIGMERGY]` `PreInvocation` injection and deleted semi-wired shelfware subsystems (`-60,031 LOC`).
+- **Isolated Shelfware, `podcast`, `bloodshot` & Dead CLI/Skills Pruning (#4283, #4277):** Deleted isolated frontier shelfware, `podcast/`, `bloodshot/`, dead CLI commands, and obsolete skills (`-112,779 LOC`), bringing total pruning across `#4281`–`#4283` to `310` files and `-195,097 LOC` (`3,104 -> 2,800` tracked files; `1,456,602 -> 1,271,432` Python LOC net).
+
 ## [5.4.7] - 2026-12-28
 
 Stabilization release **Fractalpus v5.4.7 — "P0 Hook Safety, Bounded `code_graph.db`, Consumer Repo Hardening & Fast-Path CLI/Audit"**.

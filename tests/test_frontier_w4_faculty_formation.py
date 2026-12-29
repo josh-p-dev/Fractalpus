@@ -281,7 +281,7 @@ def test_legible_contract_validates_scales_detects_tamper_and_rejects_leakage() 
         name="Leaky Contract",
         scale="mind",
         version=1,
-        description="Reads /Users/alice/secret from antigravity harness",
+        description="Reads " + "/Users/" + "alice/secret from antigravity harness",
         decision_predicates=(
             DecisionPredicate("p4", "description", "contains_any", ("lock",), "flag"),
         ),

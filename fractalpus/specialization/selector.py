@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+import re
 from typing import Any, Callable, Mapping, Sequence
 import uuid
 
@@ -53,11 +54,47 @@ from .models import (
 from .policy import is_model_or_tier_banned
 
 __all__ = [
+    "MAX_ATTACHED_OVERLAYS",
     "_lookup_scorecard",
     "_resolve_jev_scorer",
     "resolve_squad_chemistry_overlay",
     "select_specialist",
 ]
+
+MAX_ATTACHED_OVERLAYS: int = 3
+
+_STALE_CUL_OVERLAY_RE = re.compile(r"(?:^|[-_:])cul(?:$|[-_:])", re.IGNORECASE)
+
+_GENERIC_OVERLAY_KEYWORDS: frozenset[str] = frozenset({
+    "general",
+    "default",
+    "core",
+    "squad",
+    "builder",
+    "verifier",
+    "architect",
+    "coordinator",
+    "researcher",
+    "skeptic",
+    "worker",
+    "task",
+    "tasks",
+    "file",
+    "files",
+    "code",
+    "test",
+    "tests",
+    "fix",
+    "add",
+    "update",
+    "build",
+    "run",
+    "check",
+    "repo",
+    "module",
+    "script",
+    "scripts",
+})
 
 _PLACEHOLDER_TASK_FAMILIES: frozenset[str] = frozenset({
     "",
@@ -121,6 +158,86 @@ def _is_overlay_active(overlay: Mapping[str, Any]) -> bool:
     return True
 
 
+def _is_stale_cul_overlay_id(overlay_id: str) -> bool:
+    """Return True for obsolete legacy ``cul-*`` overlay identifiers."""
+    return bool(_STALE_CUL_OVERLAY_RE.search(str(overlay_id or "").strip()))
+
+
+def _overlay_specificity_score(
+    overlay: Mapping[str, Any],
+    effective_task_family: str,
+    task_tokens: set[str],
+    task_tags_norm: set[str],
+) -> int:
+    """Score how specifically an overlay matches the task domain.
+
+    Returns ``0`` when the overlay should NOT be attached.
+    """
+    fam_norm = effective_task_family.strip().lower()
+    fam_is_real = bool(fam_norm and fam_norm not in _PLACEHOLDER_TASK_FAMILIES)
+    fam_canon = fam_norm.replace("-", "_")
+    fam_tokens = {
+        tok
+        for tok in _tokenize(fam_norm.replace("-", " ").replace("_", " "))
+        if tok not in _GENERIC_OVERLAY_KEYWORDS and len(tok) >= 2
+    } if fam_is_real else set()
+
+    ov_families = _extract_overlay_families(overlay)
+    ov_fams_real = [f for f in ov_families if f and f not in _PLACEHOLDER_TASK_FAMILIES]
+    raw_keywords = overlay.get("keywords") or ()
+    ov_keywords = {
+        str(k).strip().lower()
+        for k in _as_str_tuple(raw_keywords)
+        if str(k).strip() and str(k).strip().lower() not in _GENERIC_OVERLAY_KEYWORDS
+    }
+
+    score = 0
+    matched_family = False
+
+    if fam_is_real:
+        for ov_fam in ov_fams_real:
+            ov_canon = ov_fam.replace("-", "_")
+            if ov_fam == fam_norm or ov_canon == fam_canon:
+                score += 100
+                matched_family = True
+                break
+        if not matched_family:
+            for ov_fam in ov_fams_real:
+                ov_tokens = {
+                    tok
+                    for tok in _tokenize(ov_fam.replace("-", " ").replace("_", " "))
+                    if tok not in _GENERIC_OVERLAY_KEYWORDS and len(tok) >= 2
+                }
+                overlap = ov_tokens & fam_tokens
+                if overlap:
+                    score += 50 * len(overlap)
+                    matched_family = True
+                elif (
+                    len(fam_norm) >= 4
+                    and len(ov_fam) >= 4
+                    and (fam_norm in ov_fam or ov_fam in fam_norm)
+                ):
+                    score += 20
+                    matched_family = True
+
+    if ov_keywords:
+        tag_hits = ov_keywords & task_tags_norm
+        if tag_hits:
+            score += 40 * len(tag_hits)
+        if fam_tokens:
+            fam_kw_hits = ov_keywords & fam_tokens
+            if fam_kw_hits:
+                score += 25 * len(fam_kw_hits)
+        # Only fall back to free-text task_tokens when the overlay has no
+        # conflicting real domain family, or when the task family itself is a placeholder.
+        if not fam_is_real or not ov_fams_real or matched_family:
+            text_hits = ov_keywords & (task_tokens - _GENERIC_OVERLAY_KEYWORDS)
+            if text_hits:
+                score += 10 * len(text_hits)
+
+    return score
+
+
 def _overlay_matches_domain(
     overlay: Mapping[str, Any],
     effective_task_family: str,
@@ -128,32 +245,12 @@ def _overlay_matches_domain(
     task_tags_norm: set[str],
 ) -> bool:
     """Return True when an overlay matches the effective domain or task tokens."""
-    fam_norm = effective_task_family.strip().lower()
-    ov_families = _extract_overlay_families(overlay)
-
-    if fam_norm and fam_norm not in _PLACEHOLDER_TASK_FAMILIES:
-        for ov_fam in ov_families:
-            if ov_fam == fam_norm:
-                return True
-            if ov_fam and (fam_norm in ov_fam or ov_fam in fam_norm):
-                return True
-
-    raw_keywords = overlay.get("keywords") or ()
-    ov_keywords = {
-        str(k).strip().lower()
-        for k in _as_str_tuple(raw_keywords)
-        if str(k).strip()
-    }
-    if ov_keywords:
-        if ov_keywords & task_tags_norm:
-            return True
-        if ov_keywords & task_tokens:
-            return True
-        if fam_norm and fam_norm not in _PLACEHOLDER_TASK_FAMILIES:
-            fam_tokens = _tokenize(fam_norm)
-            if fam_tokens and (ov_keywords & fam_tokens):
-                return True
-    return False
+    return (
+        _overlay_specificity_score(
+            overlay, effective_task_family, task_tokens, task_tags_norm
+        )
+        > 0
+    )
 
 
 def _merge_candidate_families(cand: Mapping[str, Any]) -> tuple[str, ...]:
@@ -173,13 +270,18 @@ def _enrich_candidates_with_overlays(
     effective_task_family: str,
     task_text: str,
     task_tags: Sequence[str],
+    *,
+    max_overlays: int = MAX_ATTACHED_OVERLAYS,
 ) -> tuple[list[dict[str, Any]], list[bool]]:
-    """Enrich candidates lacking ``overlay_ids`` with matching ACTIVE overlays.
+    """Enrich candidates lacking ``overlay_ids`` with top-K domain-matched ACTIVE overlays.
 
+    Filters out stale/obsolete ``cul-*`` overlay IDs, ranks candidates by domain
+    specificity, and caps attached overlays at ``max_overlays`` (default 3).
     Returns ``(enriched_candidates, has_matching_active_overlay_flags)``.
     """
     task_tokens = _tokenize(" ".join([task_text, effective_task_family, " ".join(task_tags)]))
     task_tags_norm = {str(t).strip().lower() for t in task_tags if str(t).strip()}
+    cap = max(0, int(max_overlays))
 
     active_by_id: dict[str, Mapping[str, Any]] = {}
     for ov in active_overlays:
@@ -209,23 +311,34 @@ def _enrich_candidates_with_overlays(
                 ):
                     has_active_match = True
                     break
-        elif active_overlays:
+        elif active_overlays and cap > 0:
+            scored_matches: list[tuple[int, str, Mapping[str, Any]]] = []
+            seen_ids: set[str] = set()
+            for ov in active_overlays:
+                ov_id = _extract_overlay_id(ov)
+                if not ov_id or ov_id in seen_ids:
+                    continue
+                if _is_stale_cul_overlay_id(ov_id):
+                    continue
+                if _extract_overlay_role(ov) != cand_role:
+                    continue
+                spec_score = _overlay_specificity_score(
+                    ov, effective_task_family, task_tokens, task_tags_norm
+                )
+                if spec_score <= 0:
+                    continue
+                seen_ids.add(ov_id)
+                scored_matches.append((spec_score, ov_id, ov))
+
+            scored_matches.sort(key=lambda entry: (-entry[0], entry[1]))
+            top_matches = scored_matches[:cap]
+
             matched_ids: list[str] = []
             merged_kw: list[str] = list(_as_str_tuple(item.get("keywords")))
             merged_fams_list: list[str] = list(merged_fams)
             merged_bounds: list[str] = list(_as_str_tuple(item.get("non_applicability_bounds")))
-            for ov in active_overlays:
-                ov_id = _extract_overlay_id(ov)
-                if not ov_id:
-                    continue
-                if _extract_overlay_role(ov) != cand_role:
-                    continue
-                if not _overlay_matches_domain(
-                    ov, effective_task_family, task_tokens, task_tags_norm
-                ):
-                    continue
-                if ov_id not in matched_ids:
-                    matched_ids.append(ov_id)
+            for _score, ov_id, ov in top_matches:
+                matched_ids.append(ov_id)
                 for fam in _extract_overlay_families(ov):
                     if fam and fam not in merged_fams_list:
                         merged_fams_list.append(fam)
@@ -344,14 +457,43 @@ def _lookup_scorecard(
     return best
 
 
+def _resolve_local_config_path(
+    *,
+    ops_dir: Path | str | None = None,
+    store: Any | None = None,
+    repo_root: Path | str | None = None,
+) -> Path | None:
+    """Locate ``.ops/fractalpus.local.json`` relative to ops_dir, store, or repo_root."""
+    candidates: list[Path] = []
+    if ops_dir is not None:
+        candidates.append(Path(ops_dir) / "fractalpus.local.json")
+    if store is not None:
+        store_dir = getattr(store, "store_dir", None)
+        if store_dir is not None:
+            candidates.append(Path(store_dir).parent / "fractalpus.local.json")
+    if repo_root is not None:
+        candidates.append(Path(repo_root) / ".ops" / "fractalpus.local.json")
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
 def _resolve_jev_scorer(
     jev_scorer: Callable[[str, Mapping[str, Any]], float] | None,
     use_jev: bool | str,
+    *,
+    config: Mapping[str, Any] | None = None,
+    local_config_path: Path | str | None = None,
 ) -> tuple[Callable[[str, Mapping[str, Any]], float] | None, str, str]:
     """Resolve scorer backend honestly via ``jev_scorer``.
 
     ``use_jev="auto"`` (default) uses hosted ``jev-1.16.0`` when keyed and
     falls back honestly to local scoring with reason ``"jev_unkeyed"`` when unkeyed.
+    Honors ``config.get("jev", {}).get("enabled")`` when explicitly ``False``.
     """
     if jev_scorer is not None:
         return jev_scorer, "custom_callable", ""
@@ -360,8 +502,12 @@ def _resolve_jev_scorer(
         jev_enabled = mode in {"auto", "true", "1", "yes", "on", "hosted"}
     else:
         jev_enabled = bool(use_jev)
+    if jev_enabled and isinstance(config, Mapping):
+        jev_cfg = config.get("jev")
+        if isinstance(jev_cfg, Mapping) and jev_cfg.get("enabled") is False:
+            jev_enabled = False
     if jev_enabled:
-        api_key, _key_source = resolve_jev_api_key()
+        api_key, _key_source = resolve_jev_api_key(local_config_path)
         if api_key:
             return None, "jev_hosted", ""
         return None, "local_fallback", "jev_unkeyed"
@@ -477,6 +623,7 @@ def select_specialist(
     repo_root: Path | str | None = None,
     ops_dir: Path | str | None = None,
     squad_id: str = "",
+    max_overlays: int = MAX_ATTACHED_OVERLAYS,
 ) -> SelectionReceiptV1:
     """Select a specialist role from candidates with zero-leakage and OOS abstention."""
     if task_features is not None:
@@ -512,7 +659,7 @@ def select_specialist(
     else:
         effective_task_family = normalize_task_family(effective_task_family)
 
-    # 2. Enrich candidates lacking overlay_ids with matching ACTIVE overlays.
+    # 2. Enrich candidates lacking overlay_ids with top-K domain-matched ACTIVE overlays.
     active_overlays = _load_active_overlays(store=store, overlays=overlays)
     enriched_candidates, matched_overlay_flags = _enrich_candidates_with_overlays(
         candidates,
@@ -520,10 +667,26 @@ def select_specialist(
         effective_task_family,
         task_text,
         task_tags,
+        max_overlays=max_overlays,
     )
 
     # 3. Resolve fit scores via custom callable, hosted jev-1.16.0, or local fallback.
-    active_jev, scorer_backend, fallback_reason = _resolve_jev_scorer(jev_scorer, use_jev)
+    effective_ops_dir: Path | str | None = ops_dir
+    if effective_ops_dir is None and store is not None:
+        store_dir = getattr(store, "store_dir", None)
+        if store_dir is not None:
+            effective_ops_dir = Path(store_dir).parent
+    local_cfg_path = _resolve_local_config_path(
+        ops_dir=effective_ops_dir,
+        store=store,
+        repo_root=repo_root,
+    )
+    active_jev, scorer_backend, fallback_reason = _resolve_jev_scorer(
+        jev_scorer,
+        use_jev,
+        config=config,
+        local_config_path=local_cfg_path,
+    )
     use_jev_hosted = scorer_backend == "jev_hosted"
 
     jev_call_id: str | None = None
@@ -586,6 +749,7 @@ def select_specialist(
             task_text,
             jev_candidates,
             ops_dir=effective_ops_dir,
+            local_config_path=local_cfg_path,
         )
         if jev_result.backend == "jev_hosted" and jev_result.scores:
             scorer_backend = "jev_hosted"

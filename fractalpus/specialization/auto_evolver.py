@@ -394,11 +394,12 @@ def _synthesize_disjoint_squads(
         if not globs_ok:
             continue
 
-        # Aggregate outcome metrics for this domain.
+        # Aggregate outcome metrics for this domain (normalize hyphen vs underscore).
+        dom_canon = domain.replace("-", "_")
         total_n = 0
         total_pass = 0
-        for (c_role, c_dom), stat in cluster_stats.items():
-            if c_dom == domain:
+        for (_c_role, c_dom), stat in cluster_stats.items():
+            if c_dom == domain or c_dom.replace("-", "_") == dom_canon:
                 total_n += int(stat["n_attempts"])
                 total_pass += int(stat["n_verified"])
         pass_rate = (total_pass / total_n) if total_n > 0 else 0.0
@@ -853,6 +854,9 @@ def evolve_store_live(
     for row in raw_outcomes:
         role = normalize_core_role(str(row.get("role_id") or row.get("role") or "builder"))
         domain = _infer_row_domain(row, repo_signals)
+        sem_fam = str(row.get("semantic_task_family") or "").strip()
+        if domain == "general" and sem_fam and sem_fam.lower() != "general":
+            domain = _slug_id(sem_fam)
         verified = bool(row.get("verified_pass", False))
         cluster_key = (role, domain)
         seen_outcome_keys.add(cluster_key)

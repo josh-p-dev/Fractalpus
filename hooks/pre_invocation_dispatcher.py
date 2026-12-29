@@ -129,6 +129,55 @@ def _get_native_cutover() -> Any:
     return _load_sibling_module("native_cutover")
 
 
+def _extract_pre_invocation_prompt_text(payload: dict[str, Any]) -> str:
+    """Extract user prompt text from common PreInvocation payload fields."""
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("prompt", "userPrompt", "user_prompt", "message", "query", "input"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    messages = payload.get("messages")
+    if isinstance(messages, list):
+        for entry in reversed(messages):
+            if not isinstance(entry, dict):
+                continue
+            role = str(entry.get("role") or "").strip().lower()
+            if role != "user":
+                continue
+            content = entry.get("content")
+            if isinstance(content, str) and content.strip():
+                return content.strip()
+            if isinstance(content, list):
+                parts: list[str] = []
+                for block in content:
+                    if isinstance(block, str) and block.strip():
+                        parts.append(block.strip())
+                    elif isinstance(block, dict):
+                        txt = block.get("text")
+                        if isinstance(txt, str) and txt.strip():
+                            parts.append(txt.strip())
+                if parts:
+                    return "\n".join(parts)
+    return ""
+
+
+def detect_ghost_hands_pre_invocation_hint(payload: dict[str, Any]) -> str:
+    """Return a Ghost Hands auto-route hint for GUI/visual prompts (fail-open, zero I/O)."""
+    try:
+        text = _extract_pre_invocation_prompt_text(payload)
+        if not text:
+            return ""
+        from fractalpus.do_router import classify_ghost_hands_intent
+
+        reflex = classify_ghost_hands_intent(text, use_s1=False)
+        if isinstance(reflex, dict) and reflex.get("matched"):
+            return str(reflex.get("hint") or "").strip()
+    except Exception:
+        return ""
+    return ""
+
+
 def dispatch_pre_invocation(payload: dict[str, Any], *, allow_native: bool = True) -> dict[str, Any]:
     """Dispatch a parsed PreInvocation payload through native Blood fast-path or Python hooks."""
     env = _get_envelope()
@@ -253,6 +302,20 @@ def dispatch_pre_invocation(payload: dict[str, Any], *, allow_native: bool = Tru
                     inject_steps.append(step)
     except Exception as exc:
         _log_stderr("urgent_bus_inbox degraded", f"{type(exc).__name__}: {exc}")
+
+    # 5. Ghost Hands S0 intent reflex (pure local regex, zero network I/O, <1ms; fail-open).
+    try:
+        gh_hint = detect_ghost_hands_pre_invocation_hint(payload)
+        if gh_hint:
+            if is_codex_or_claude:
+                if gh_hint not in additional_contexts:
+                    additional_contexts.append(gh_hint)
+            else:
+                step = {"systemMessage": {"systemMessage": gh_hint}}
+                if step not in inject_steps:
+                    inject_steps.append(step)
+    except Exception as exc:
+        _log_stderr("ghost_hands_reflex degraded", f"{type(exc).__name__}: {exc}")
 
     if not inject_steps and not system_messages and not additional_contexts:
         return {}

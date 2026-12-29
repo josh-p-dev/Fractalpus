@@ -2156,6 +2156,10 @@ def _register_hands_subparser(
     _backends_add_common_args(b_test, _MULTI_PLATFORMS, "Target platform or 'all' (default: auto).")
     b_test.set_defaults(func=cmd_hands_backends, backends_subcommand="self-test")
 
+    from fractalpus.commands.hands_prove_cmd import register_prove_live_subparser
+
+    register_prove_live_subparser(hands_sub)
+
     # Mount extended Ghost Hands subcommands (visual-gate, review-ux, topology,
     # operator, probe, replay, auth, kill-switch, etc.) from register_cul_parser
     # without colliding with core subcommands already registered above.

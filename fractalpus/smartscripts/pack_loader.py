@@ -10,11 +10,14 @@ from __future__ import annotations
 import copy
 import importlib.metadata
 import json
+import logging
 import site
 import sys
 import sysconfig
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "PACK_MANIFEST_SUFFIX",
@@ -50,7 +53,7 @@ def _candidate_packs_entries() -> tuple[tuple[Path, str], ...]:
 
     try:
         data_path = sysconfig.get_path("data")
-    except Exception:
+    except (OSError, KeyError, ValueError, RuntimeError):
         data_path = None
     if data_path:
         entries.append(
@@ -62,8 +65,8 @@ def _candidate_packs_entries() -> tuple[tuple[Path, str], ...]:
             "share/fractalpus/smartscripts/packs"
         )
         entries.append((Path(str(dist_path)), "wheel_data"))
-    except Exception:
-        pass
+    except (importlib.metadata.PackageNotFoundError, OSError, ValueError) as exc:
+        logger.debug("Skipping importlib.metadata packs lookup: %s", exc)
 
     entries.extend(
         [
@@ -73,7 +76,7 @@ def _candidate_packs_entries() -> tuple[tuple[Path, str], ...]:
     )
     try:
         userbase = site.getuserbase()
-    except Exception:
+    except (OSError, RuntimeError, AttributeError):
         userbase = ""
     if userbase:
         entries.append(
@@ -117,7 +120,7 @@ def _read_json_cached(path: Path) -> dict[str, Any]:
         return cached
     data = json.loads(resolved.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
-        raise ValueError(f"Declarative SmartScript manifest must be a JSON object: {resolved}")
+        raise TypeError(f"Declarative SmartScript manifest must be a JSON object: {resolved}")
     _CACHE[resolved] = data
     return data
 

@@ -34,6 +34,7 @@ def _run_cli(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return subprocess.run(
         [sys.executable, "-m", "fractalpus", *args],
+        check=False,
         cwd=str(cwd or REPO_ROOT),
         capture_output=True,
         text=True,
@@ -505,3 +506,53 @@ def test_store_gc_dry_run_and_apply_on_realistic_store(tmp_path: Path) -> None:
     assert index_path.is_file()
     index_data = json.loads(index_path.read_text(encoding="utf-8"))
     assert isinstance(index_data, dict)
+
+
+def test_store_gc_repairs_legacy_day0_awakening_v1_manifest(tmp_path: Path) -> None:
+    from fractalpus.smartscripts.store_gc import run_store_gc
+
+    store_dir = tmp_path / ".ops" / "smartscripts"
+    skill_dir = store_dir / "ts-test"
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = skill_dir / "v1.manifest.json"
+    script_path = skill_dir / "v1_script.py"
+    raw_legacy = {
+        "cost_tier": "$0",
+        "degraded": False,
+        "description": "Run TypeScript/Node test suite ($0 local verification).",
+        "enabled": True,
+        "schema_version": "1.0",
+        "seeded_at_utc": "2026-12-27T04:15:27.758863Z",
+        "seeded_by": "day0_awakening",
+        "skill_id": "ts-test",
+        "stack": "typescript",
+        "status": "enabled",
+        "steps": [{"command": "npm test --if-present", "kind": "shell"}],
+        "tags": ["typescript", "test", "day0"],
+        "version": 1,
+        "workflow_name": "ts-test",
+    }
+    original_text = json.dumps(raw_legacy, indent=2) + "\n"
+    manifest_path.write_text(original_text, encoding="utf-8")
+
+    # Dry-run reports repair candidate without mutating disk
+    dry = run_store_gc(store_dir, ttl_days=14, dry_run=True)
+    assert dry["ok"] is True
+    assert dry["errors"] == []
+    assert any(item["skill_id"] == "ts-test" for item in dry["hashes_repaired"])
+    assert not script_path.exists()
+    assert manifest_path.read_text(encoding="utf-8") == original_text
+
+    # Real run generates v1_script.py, normalizes step fields, seals hashes, stays honest on provenance
+    real = run_store_gc(store_dir, ttl_days=14, dry_run=False)
+    assert real["ok"] is True
+    assert real["errors"] == []
+    assert script_path.is_file()
+
+    repaired = SmartScriptManifest.load(manifest_path)
+    ok, msg = repaired.verify_integrity(script_path)
+    assert ok is True, msg
+    assert repaired.provenance == "seeded_unverified"
+    assert repaired.verified_run_count == 0
+    assert repaired.steps[0].step_index == 0
+    assert repaired.steps[0].params.get("argv") == ["npm", "test", "--if-present"]

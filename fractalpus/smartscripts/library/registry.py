@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fractalpus.smartscripts.dag import DagNode, DagPlan, NODE_KIND_ALIASES, compile_dag
+from fractalpus.smartscripts.dag import NODE_KIND_ALIASES, DagNode, DagPlan, compile_dag
 from fractalpus.smartscripts.dag_executor import HybridDagExecutor
 from fractalpus.smartscripts.pack_loader import (
     PACK_MANIFEST_SUFFIX,
@@ -1069,7 +1069,7 @@ def run_library_pack(
             def _effective_ask_pack(state: Any, questions: Any, **kwargs: Any) -> Any:
                 try:
                     resp = ask_pack_fn(state, questions, **kwargs)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - isolate user-supplied S1 callback boundary
                     fb = {
                         "stage": "s1",
                         "node_id": s1_node_id,
@@ -1133,7 +1133,7 @@ def run_library_pack(
             def _effective_embedded_s2(**kwargs: Any) -> dict[str, Any]:
                 try:
                     resp = dict(embedded_s2_fn(**kwargs))
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - isolate user-supplied S2 callback boundary
                     fb = {
                         "stage": "s2",
                         "node_id": s2_node_id,

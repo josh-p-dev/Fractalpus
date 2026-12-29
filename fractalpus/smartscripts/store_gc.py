@@ -6,15 +6,17 @@ Uses atomic temp-file + ``os.replace`` writes for all mutations.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import json
 import os
-from pathlib import Path
 import re
+import shlex
 import shutil
 import tempfile
 import time
-from typing import Any, Mapping
+from collections.abc import Mapping
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 __all__ = ["is_noise_skill_id", "repair_manifest_integrity", "run_store_gc"]
 
@@ -314,13 +316,80 @@ def _compute_dir_age_days(
     return delta_s / 86400.0
 
 
+def _is_legacy_day0_manifest(raw_data: Mapping[str, Any]) -> bool:
+    """Return True for legacy ``day0_awakening`` v1.0 manifests lacking ``step_index``."""
+    if str(raw_data.get("seeded_by") or "").strip() != "day0_awakening":
+        return False
+    if str(raw_data.get("schema_version") or "").strip() != "1.0":
+        return False
+    steps = raw_data.get("steps")
+    if not isinstance(steps, list) or not steps:
+        return False
+    return any(isinstance(step, Mapping) and "step_index" not in step for step in steps)
+
+
+def _normalize_legacy_day0_manifest(
+    raw_data: Mapping[str, Any],
+    *,
+    skill_dir: Path,
+    version_hint: int | None,
+) -> dict[str, Any]:
+    """Normalize a legacy ``day0_awakening`` v1.0 manifest to ``SmartScriptManifest`` shape."""
+    normalized = dict(raw_data)
+    version = int(normalized.get("version") or version_hint or 1)
+    normalized["version"] = version
+    normalized.setdefault("skill_id", skill_dir.name)
+    normalized.setdefault("workflow_name", normalized["skill_id"])
+    # Preserve honest provenance — never fabricate live_execution during repair.
+    if not str(normalized.get("provenance") or "").strip():
+        normalized["provenance"] = "seeded_unverified"
+    if "verified_run_count" not in normalized:
+        normalized["verified_run_count"] = 0
+    if not str(normalized.get("script_filename") or "").strip():
+        normalized["script_filename"] = f"v{version}_script.py"
+
+    normalized_steps: list[dict[str, Any]] = []
+    for idx, step in enumerate(normalized.get("steps") or []):
+        if not isinstance(step, Mapping):
+            continue
+        if all(k in step for k in ("step_index", "step_kind", "modality", "action")):
+            normalized_steps.append(dict(step))
+            continue
+        raw_kind = str(step.get("kind") or step.get("step_kind") or "shell").strip() or "shell"
+        raw_cmd = str(step.get("command") or step.get("action") or "").strip()
+        params = dict(step.get("params")) if isinstance(step.get("params"), Mapping) else {}
+        if raw_cmd and "argv" not in params:
+            try:
+                params["argv"] = shlex.split(raw_cmd)
+            except ValueError:
+                params["argv"] = raw_cmd.split()
+        raw_exit = step.get("expected_exit_code", 0)
+        expected_exit = raw_exit if type(raw_exit) is int else 0
+        normalized_steps.append(
+            {
+                "step_index": int(step.get("step_index", idx)),
+                "step_kind": raw_kind,
+                "modality": str(step.get("modality") or ("cli" if raw_kind == "shell" else raw_kind)),
+                "action": str(step.get("action") or raw_cmd or raw_kind),
+                "params": params,
+                "expected_exit_code": expected_exit,
+            }
+        )
+    normalized["steps"] = normalized_steps
+    return normalized
+
+
 def repair_manifest_integrity(
     skill_dir: Path,
     *,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Repair missing/stale ``manifest_sha256`` seals without masking script tampering."""
-    from fractalpus.smartscripts.compiler import SmartScriptManifest, _sha256_hex
+    from fractalpus.smartscripts.compiler import (
+        SmartScriptManifest,
+        _sha256_hex,
+        generate_script_source,
+    )
 
     repaired: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
@@ -375,9 +444,19 @@ def repair_manifest_integrity(
             )
             continue
 
+        legacy_day0_normalized = False
+        parse_input = raw_data
+        if _is_legacy_day0_manifest(raw_data):
+            parse_input = _normalize_legacy_day0_manifest(
+                raw_data,
+                skill_dir=target_dir,
+                version_hint=version_hint,
+            )
+            legacy_day0_normalized = True
+
         try:
-            manifest = SmartScriptManifest.from_dict(raw_data)
-        except Exception as exc:
+            manifest = SmartScriptManifest.from_dict(parse_input)
+        except (KeyError, ValueError, TypeError) as exc:
             if manifest_path.name == "manifest.json":
                 skipped.append(
                     {
@@ -399,6 +478,7 @@ def repair_manifest_integrity(
             continue
 
         script_hash_filled = False
+        script_generated = False
         if manifest.script_filename:
             script_path = target_dir / manifest.script_filename
             try:
@@ -453,15 +533,52 @@ def repair_manifest_integrity(
                 else:
                     manifest.script_sha256 = actual_script_sha
                     script_hash_filled = True
+            elif legacy_day0_normalized and not manifest.script_sha256:
+                try:
+                    generated_source = generate_script_source(
+                        manifest,
+                        store_dir=resolved_target.parent,
+                    )
+                except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                    errors.append(
+                        {
+                            "skill_id": manifest.skill_id,
+                            "version": manifest.version,
+                            "path": str(manifest_path),
+                            "error": f"failed to generate legacy script: {exc}",
+                        }
+                    )
+                    continue
+                if not dry_run:
+                    try:
+                        _atomic_write_text(script_path, generated_source)
+                    except OSError as exc:
+                        errors.append(
+                            {
+                                "skill_id": manifest.skill_id,
+                                "version": manifest.version,
+                                "path": str(script_path),
+                                "error": f"failed to write generated script: {exc}",
+                            }
+                        )
+                        continue
+                manifest.script_sha256 = _sha256_hex(generated_source)
+                script_hash_filled = True
+                script_generated = True
 
         expected_manifest_sha = manifest.compute_sha256()
         needs_manifest_seal = (
-            not manifest.manifest_sha256
+            legacy_day0_normalized
+            or not manifest.manifest_sha256
             or manifest.manifest_sha256 != expected_manifest_sha
         )
 
         if script_hash_filled or needs_manifest_seal:
-            if script_hash_filled and not manifest.manifest_sha256:
+            if legacy_day0_normalized and script_generated:
+                reason = "legacy_day0_normalized_and_script_generated"
+            elif legacy_day0_normalized:
+                reason = "legacy_day0_normalized"
+            elif script_hash_filled and not manifest.manifest_sha256:
                 reason = "missing_script_and_manifest_sha256"
             elif script_hash_filled:
                 reason = "missing_script_sha256"
@@ -527,9 +644,7 @@ def _is_ephemeral_unverified(
     except (TypeError, ValueError):
         verified_runs = 0
     provenance = str(manifest_data.get("provenance", "")).strip().lower()
-    if verified_runs == 0 and provenance in _EPHEMERAL_PROVENANCES:
-        return True
-    return False
+    return bool(verified_runs == 0 and provenance in _EPHEMERAL_PROVENANCES)
 
 
 def run_store_gc(
@@ -671,7 +786,7 @@ def run_store_gc(
 
             refresh_capability_index(store_path)
             index_rebuilt = True
-        except Exception as exc:
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
             errors.append(
                 {
                     "store_dir": str(store_dir),

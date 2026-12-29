@@ -261,16 +261,37 @@ def _local_check_perturbation_sensitivity(
     }
 
 
+def _is_pairwise_perturbation_cases(
+    cases: Sequence[Any] | None,
+) -> bool:
+    if not cases:
+        return False
+    return any(isinstance(c, Mapping) and "base" in c and "perturbed" in c for c in cases)
+
+
+def _adapt_tuner_evaluator(
+    evaluator: Callable[..., Any] | None,
+) -> Callable[[Mapping[str, Any], Mapping[str, Any]], Any] | None:
+    if evaluator is None:
+        return None
+
+    def _wrapped(node_def: Mapping[str, Any], state: Mapping[str, Any]) -> Any:
+        try:
+            return evaluator(node_def, state)
+        except TypeError:
+            return evaluator(state)
+
+    return _wrapped
+
+
 def _run_jev_s1_gate(
     node: Mapping[str, Any],
     *,
-    jev_perturbation_cases: Sequence[Mapping[str, Any]] | None = None,
-    perturbation_evaluator: Callable[[Any], Any] | None = None,
+    jev_perturbation_cases: Sequence[Any] | None = None,
+    perturbation_evaluator: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     node_id = str(node.get("id") or "jev_s1")
-    try:
-        from fractalpus.jev_cells.tuner import check_perturbation_sensitivity  # type: ignore[import-not-found]
-    except ImportError:
+    if _is_pairwise_perturbation_cases(jev_perturbation_cases):
         return _local_check_perturbation_sensitivity(
             node,
             cases=jev_perturbation_cases,
@@ -278,10 +299,20 @@ def _run_jev_s1_gate(
         )
 
     try:
-        result = check_perturbation_sensitivity(
+        from fractalpus.jev_cells.tuner import check_perturbation_sensitivity
+    except ImportError:
+        return _local_check_perturbation_sensitivity(
             node,
             cases=jev_perturbation_cases,
             evaluator=perturbation_evaluator,
+        )
+
+    adapted_eval = _adapt_tuner_evaluator(perturbation_evaluator)
+    try:
+        result = check_perturbation_sensitivity(
+            node,
+            evaluator=adapted_eval,
+            cases=jev_perturbation_cases,
         )
     except TypeError:
         try:
@@ -302,7 +333,7 @@ def _run_jev_s1_gate(
         }
 
     if isinstance(result, Mapping):
-        ok = bool(result.get("ok", result.get("passed", False)))
+        ok = bool(result.get("ok", result.get("passed", result.get("sensitive", False))))
         return {
             **dict(result),
             "ok": ok,

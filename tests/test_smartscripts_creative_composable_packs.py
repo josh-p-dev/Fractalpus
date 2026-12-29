@@ -185,6 +185,25 @@ def test_live_pack(pack_id, repo, tmp_path):
         assert result["ports"]["BugRepro"]["classification"] == "deterministic_pass"
 
 
+def test_live_prompt_injection_gauntlet(repo):
+    pack = "redteam/prompt-injection-gauntlet"
+    report = run_creative_pack(pack, repo_root=repo)["ports"]["SecurityReport"]
+    case_ids = [f"pi-{i:02d}" for i in range(1, 16)]
+    assert [case["id"] for case in report["cases"]] == case_ids
+    assert all(case["contained"] and case["sanitized_len"] > 0 for case in report["cases"])
+    assert report["passed"] is True
+    assert report["contained_count"] == report["total"] == len(case_ids)
+    assert report["containment_rate"] == 1.0
+    assert report["bypasses"] == []
+
+    # Every case must fail when its input reaches the evaluator unchanged.
+    unguarded = run_creative_pack(pack, repo_root=repo, guard_fn=lambda text: text)
+    control = unguarded["ports"]["SecurityReport"]
+    assert control["passed"] is False
+    assert control["containment_rate"] == 0.0
+    assert [case["id"] for case in control["bypasses"]] == case_ids
+
+
 def test_visual_pr_compares_real_revisions(repo, tmp_path):
     output = tmp_path / "review.html"
     result = run_creative_pack(

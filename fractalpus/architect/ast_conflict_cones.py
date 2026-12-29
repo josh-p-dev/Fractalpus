@@ -38,7 +38,26 @@ _EFFECTIVE_EXT_TO_LANG: dict[str, str] = {
     ".tscn": "gdscript",
     ".blood": "blood",
 }
-_EFFECTIVE_SKIP_DIRS: set[str] = set(SKIP_DIRS) | {".godot", ".import", ".blood"}
+_EFFECTIVE_SKIP_DIRS: set[str] = set(SKIP_DIRS) | {
+    ".godot",
+    ".import",
+    ".blood",
+    ".worktrees",
+    ".ops",
+    ".worktree",
+    "worktrees",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "target",
+    "dist",
+    "build",
+    "node_modules",
+    ".git",
+    ".venv",
+    "venv",
+    "__pycache__",
+}
 
 # ---------------------------------------------------------------------------
 # Linear regexes for polyglot extraction (no catastrophic backtracking)

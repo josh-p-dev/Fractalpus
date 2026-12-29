@@ -31,6 +31,8 @@ from fractalpus.mcp_server.tools import (
     validate_safe_repo_path,
 )
 
+MCP_AUTO_REGISTER = True
+
 __all__ = [
     "OCTOPUS_UNIFIED_TOOL_SPECS",
     "list_octopus_unified_tools",

@@ -7,6 +7,19 @@ from contextlib import contextmanager
 from typing import Any
 
 from fractalpus.octopus_ledger import record_organ_activation
+from fractalpus.neuro_pbt.ach_mutation_synthesizer import (
+    ACHSynthesisResult,
+    ACHWitnessV1,
+    EquivalentMutantFilterReport,
+    MutantKillRecord,
+    SCHEMA_VERSION as ACH_SCHEMA_VERSION,
+    SemanticMutant,
+    ShrinkReceiptV1,
+    eliminate_equivalent_mutants,
+    generate_semantic_mutants,
+    synthesize_ach_mutation_pbt,
+    verify_ach_gauntlet,
+)
 from fractalpus.neuro_pbt.counterexample_shrinker import (
     PGSShrinkResult,
     ShrinkBudget,
@@ -21,6 +34,7 @@ from fractalpus.neuro_pbt.runner import (
     ShrinkResult,
     SpecRunResult,
     generate_value,
+    run_ach_verified_pbt_suite,
     run_firewalled_pbt_suite,
     run_pbt_suite,
     shrink_counterexample,
@@ -39,19 +53,27 @@ from fractalpus.neuro_pbt.theater_to_pbt_rewriter import (
     TheaterAuditReport,
     TheaterFinding,
     detect_tdd_theater,
+    rewrite_and_verify_with_ach,
     rewrite_test_source,
     rewrite_theater_test,
 )
 
 __all__ = [
+    "ACH_SCHEMA_VERSION",
+    "ACHSynthesisResult",
+    "ACHWitnessV1",
     "Counterexample",
+    "EquivalentMutantFilterReport",
     "FunctionProfile",
     "InvariantSpec",
+    "MutantKillRecord",
     "PBTReport",
     "PBTRewriteResult",
     "PGSShrinkResult",
+    "SemanticMutant",
     "ShrinkBudget",
     "ShrinkMetric",
+    "ShrinkReceiptV1",
     "ShrinkResult",
     "SpecRunResult",
     "SynthesisResult",
@@ -59,18 +81,24 @@ __all__ = [
     "TheaterFinding",
     "compute_shrink_metric",
     "detect_tdd_theater",
+    "eliminate_equivalent_mutants",
+    "generate_semantic_mutants",
     "generate_value",
     "parse_module_functions",
     "pgs_shrink",
     "pgs_shrink_python_ast",
     "render_pbt_harness",
+    "rewrite_and_verify_with_ach",
     "rewrite_test_source",
     "rewrite_theater_test",
+    "run_ach_verified_pbt_suite",
     "run_firewalled_pbt_suite",
     "run_pbt_suite",
     "shrink_counterexample",
     "shrink_value",
+    "synthesize_ach_mutation_pbt",
     "synthesize_invariants",
+    "verify_ach_gauntlet",
 ]
 
 

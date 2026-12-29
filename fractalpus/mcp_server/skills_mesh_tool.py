@@ -23,6 +23,8 @@ from fractalpus.mcp_server.tools import (
     validate_safe_repo_path,
 )
 
+MCP_AUTO_REGISTER = True
+
 SKILLS_MESH_ACTIONS: tuple[str, ...] = ("list", "route", "graph", "verify", "doctor")
 
 

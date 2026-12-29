@@ -7,15 +7,17 @@ target-project Pinned L0 begins next-wave disjoint work from the handoff capsule
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import json
 import os
-from pathlib import Path
 import tempfile
-from typing import Any, Callable
 import uuid
+from collections.abc import Callable
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 from .launcher import launch_project_l0
+from .mailbox import send_mailbox_capsule
 
 SCHEMA_VERSION = "CrossProjectTransferV1"
 DRAIN_POLICY = "source_children_drain_in_place"
@@ -129,6 +131,10 @@ def transfer_swarm(
     title: str | None = None,
     dry_run: bool = False,
     launcher: Callable[..., dict[str, Any]] | None = None,
+    signing_key: str | bytes | None = None,
+    signed_mailbox: bool = False,
+    from_project_id: str = "source-project",
+    source_repo_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Transfer swarm orchestration to a target project without cross-project RPCs.
 
@@ -208,6 +214,38 @@ def transfer_swarm(
     }
     _atomic_write_text(inbox_path, json.dumps(envelope, indent=2) + "\n")
 
+    use_signed_mailbox = bool(signed_mailbox or signing_key is not None)
+    mailbox_receipt: dict[str, Any] | None = None
+    if use_signed_mailbox:
+        if signing_key is None:
+            return {
+                "ok": False,
+                "error": "signing_key_required_for_signed_mailbox",
+                "transfer_id": transfer_id,
+                "from_l0_cid": norm_from_cid,
+                "to_project_id": norm_to_project,
+                "target_repo_path": str(resolved_repo),
+                "cross_project_send_message_used": False,
+            }
+        src_repo = Path(source_repo_path).resolve() if source_repo_path is not None else resolved_repo
+        mailbox_payload: dict[str, Any] = {
+            "transfer_id": transfer_id,
+            "drain_policy": DRAIN_POLICY,
+            "disjoint_file_fences": fences,
+            "source_children": children,
+            "summary": summary.strip() if isinstance(summary, str) else "",
+        }
+        mailbox_receipt = send_mailbox_capsule(
+            src_repo,
+            resolved_repo,
+            from_project_id=from_project_id,
+            to_project_id=norm_to_project,
+            from_l0_cid=norm_from_cid,
+            payload=mailbox_payload,
+            signing_key=signing_key,
+            topic="swarm_transfer",
+        )
+
     effective_brief: Path = Path(brief_file) if brief_file is not None else handoff_md_path
     launch_fn = launcher if launcher is not None else launch_project_l0
     launch_receipt = launch_fn(
@@ -219,7 +257,7 @@ def transfer_swarm(
         dry_run=dry_run,
     )
 
-    return {
+    result: dict[str, Any] = {
         "ok": bool(launch_receipt.get("ok")),
         "transfer_id": transfer_id,
         "from_l0_cid": norm_from_cid,
@@ -232,6 +270,10 @@ def transfer_swarm(
         "launch_receipt": launch_receipt,
         "cross_project_send_message_used": False,
     }
+    if mailbox_receipt is not None:
+        result["signed_mailbox"] = True
+        result["mailbox_receipt"] = mailbox_receipt
+    return result
 
 
 __all__ = ["DRAIN_POLICY", "SCHEMA_VERSION", "transfer_swarm"]

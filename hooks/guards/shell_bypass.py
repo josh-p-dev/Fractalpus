@@ -344,6 +344,8 @@ def _detect_shell_file_write_bypass(
     ws_root: Path | None,
     *,
     allowed_dirs: list[Path] | None = None,
+    sniper_files: list[str] | None = None,
+    payload: dict[str, Any] | None = None,
 ) -> str | None:
     """Return offending target path if `cmd_text` directly writes a non-allowed file via shell."""
     if not cmd_text:
@@ -357,6 +359,17 @@ def _detect_shell_file_write_bypass(
             return None
         if is_allowed_coordinator_path(cleaned, allowed_globs, ws_root, allowed_dirs=allowed_dirs):
             return None
+        if sniper_files:
+            from .l2_delegation import _is_target_in_declared_sniper_files
+
+            if _is_target_in_declared_sniper_files(
+                cleaned,
+                sniper_files,
+                ws_root,
+                payload=payload,
+                allow_globs=True,
+            ):
+                return None
         return cleaned
 
     def _is_allowed_temp_redirect(cmd_prefix: str, raw_target: str) -> bool:
@@ -445,6 +458,8 @@ def check_shell_file_write_bypass(ctx: GuardContext) -> dict[str, Any] | None:
             effective_shell_globs,
             ctx.ws_root,
             allowed_dirs=ctx.allowed_dirs,
+            sniper_files=ctx.sniper_files if ctx.is_declared_l1_sniper else None,
+            payload=ctx.payload,
         )
         if bad_write is not None:
             return _deny_with_lease_escalation(

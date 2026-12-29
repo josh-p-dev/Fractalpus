@@ -443,6 +443,108 @@ def check_invoke_subagent_allowlist(ctx: GuardContext) -> dict[str, Any] | None:
     return None
 
 
+def _is_spillover_worktree_for_repo(candidate: Path, repo_root: Path) -> bool:
+    """Return True if ``candidate`` is a verified linked worktree or ``<repo>-worktrees/<hash>`` sibling."""
+    primary = _resolve_validated_worktree_primary_repo(candidate)
+    if primary is not None and _norm_path_key(primary) == _norm_path_key(repo_root):
+        return True
+    try:
+        c = candidate.resolve(strict=False)
+        r = repo_root.resolve(strict=False)
+        wt_container = c.parent
+        expected_name = f"{r.name}-worktrees"
+        if (
+            wt_container != c
+            and os.path.normcase(wt_container.name) == os.path.normcase(expected_name)
+            and _norm_path_key(wt_container.parent) == _norm_path_key(r.parent)
+            and c.name not in ("", ".", "..")
+        ):
+            return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def _find_spillover_worktree_root_for_path(resolved: Path, ws_root: Path) -> Path | None:
+    """Return the spillover worktree root containing ``resolved`` when linked to ``ws_root``."""
+    try:
+        canon_ws = ws_root.resolve(strict=False)
+        canon_path = resolved.resolve(strict=False)
+    except (OSError, ValueError):
+        return None
+    if _path_is_within(canon_path, canon_ws):
+        return canon_ws
+    # If ws_root itself is already a spillover worktree, keep target edits confined to it.
+    if _resolve_validated_worktree_primary_repo(canon_ws) is not None:
+        return None
+    ws_parent = canon_ws.parent
+    expected_container = os.path.normcase(f"{canon_ws.name}-worktrees")
+    if (
+        ws_parent != canon_ws
+        and os.path.normcase(canon_ws.parent.name) == expected_container
+    ):
+        return None
+    for anc in canon_path.parents:
+        if anc == anc.parent:
+            break
+        if (anc / ".git").exists() or (anc / ".git").is_symlink():
+            if _is_spillover_worktree_for_repo(anc, canon_ws):
+                return anc
+            break
+        if (
+            anc.parent != anc
+            and os.path.normcase(anc.parent.name) == expected_container
+            and _norm_path_key(anc.parent.parent) == _norm_path_key(ws_parent)
+            and anc.name not in ("", ".", "..")
+        ):
+            return anc
+    return None
+
+
+def _resolve_active_sniper_worktree_root(
+    ws_root: Path | None,
+    payload: dict[str, Any] | None = None,
+) -> Path | None:
+    """Return the active spillover worktree root from ``payload['cwd']`` when linked to ``ws_root``."""
+    if ws_root is None:
+        return None
+    try:
+        canon_ws = ws_root.resolve(strict=False)
+    except (OSError, ValueError):
+        return None
+    if isinstance(payload, dict):
+        raw_cwd = payload.get("cwd")
+        if isinstance(raw_cwd, str) and raw_cwd.strip():
+            cwd_path = _resolve_target_path(raw_cwd, canon_ws)
+            if cwd_path is not None and not _path_is_within(cwd_path, canon_ws):
+                wt_root = _find_spillover_worktree_root_for_path(cwd_path, canon_ws)
+                if wt_root is not None:
+                    return wt_root
+    return canon_ws
+
+
+def _normalize_rel_path_within(raw_path: str, root: Path) -> str | None:
+    """Return forward-slash canonical relative path (normcase-safe) iff strictly inside ``root``."""
+    cleaned = _strip_extended_length_prefix(raw_path).strip()
+    if not cleaned:
+        return None
+    try:
+        canon_root = root.resolve(strict=False)
+    except (OSError, ValueError):
+        return None
+    resolved = _resolve_target_path(cleaned, canon_root)
+    if resolved is None:
+        return None
+    if not _path_is_within(resolved, canon_root):
+        return None
+    if _norm_path_key(resolved) == _norm_path_key(canon_root):
+        return None
+    parts = _relative_parts_within(resolved, canon_root)
+    if not parts:
+        return None
+    return "/".join(parts)
+
+
 def _resolve_canonical_within_worktree(raw_path: str, ws_root: Path | None) -> Path | None:
     """Resolve ``raw_path`` canonically and return it iff it lies strictly inside ``ws_root``."""
     if ws_root is None:
@@ -468,25 +570,66 @@ def _is_target_in_declared_sniper_files(
     raw_target: str,
     sniper_files: list[str],
     ws_root: Path | None,
+    *,
+    payload: dict[str, Any] | None = None,
+    allow_globs: bool = False,
 ) -> bool:
-    """Return True iff ``raw_target`` resolves canonically inside ``ws_root`` and matches a declared sniper file."""
+    """Return True iff ``raw_target`` resolves inside the active worktree and matches a declared sniper file."""
     if ws_root is None or not sniper_files:
         return False
-    resolved_target = _resolve_canonical_within_worktree(raw_target, ws_root)
-    if resolved_target is None:
+    cleaned_target = _strip_extended_length_prefix(raw_target).strip()
+    if not cleaned_target:
         return False
-    target_key = _norm_path_key(resolved_target)
+
+    active_root = _resolve_active_sniper_worktree_root(ws_root, payload) or ws_root
+    target_path = _resolve_target_path(cleaned_target, active_root)
+    if target_path is None:
+        return False
+
+    target_root: Path | None = None
+    if _path_is_within(target_path, active_root):
+        target_root = active_root
+    else:
+        wt_root = _find_spillover_worktree_root_for_path(target_path, ws_root)
+        if wt_root is not None:
+            target_root = wt_root
+    if target_root is None:
+        return False
+
+    target_rel = _normalize_rel_path_within(str(target_path), target_root)
+    if target_rel is None:
+        return False
+
+    entry_roots: list[Path] = [target_root]
+    try:
+        canon_ws = ws_root.resolve(strict=False)
+        if _norm_path_key(canon_ws) != _norm_path_key(target_root):
+            entry_roots.append(canon_ws)
+    except (OSError, ValueError):
+        pass
+    ws_primary = _resolve_validated_worktree_primary_repo(ws_root)
+    if ws_primary is not None and all(_norm_path_key(ws_primary) != _norm_path_key(r) for r in entry_roots):
+        entry_roots.append(ws_primary)
+    wt_primary = _resolve_validated_worktree_primary_repo(target_root)
+    if wt_primary is not None and all(_norm_path_key(wt_primary) != _norm_path_key(r) for r in entry_roots):
+        entry_roots.append(wt_primary)
+
+    glob_patterns: list[str] = []
     for entry in sniper_files:
         if not isinstance(entry, str):
             continue
         cleaned_entry = _strip_extended_length_prefix(entry).strip()
         if not cleaned_entry:
             continue
-        resolved_entry = _resolve_canonical_within_worktree(cleaned_entry, ws_root)
-        if resolved_entry is None:
+        if allow_globs and any(ch in cleaned_entry for ch in ("*", "?", "[")):
+            glob_patterns.append(cleaned_entry)
             continue
-        if _norm_path_key(resolved_entry) == target_key:
-            return True
+        for root in entry_roots:
+            entry_rel = _normalize_rel_path_within(cleaned_entry, root)
+            if entry_rel is not None and entry_rel == target_rel:
+                return True
+    if glob_patterns:
+        return _matches_any_glob(target_rel, glob_patterns, None)
     return False
 
 
@@ -523,7 +666,7 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
         if level == "L1":
             l1_is_sniper, l1_sniper_files = _resolve_sniper_context(payload, ws_root)
             if l1_is_sniper:
-                l1_product_targets: list[str] = []
+                l1_product_target_pairs: list[tuple[str, str]] = []
                 for target in extracted_targets:
                     if is_allowed_coordinator_path(target, allowed_globs, ws_root):
                         continue
@@ -534,12 +677,19 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                     cands = _candidate_paths(target, ws_root)
                     norm_target = cands[0] if cands else _strip_extended_length_prefix(target).strip()
                     if norm_target:
-                        l1_product_targets.append(norm_target)
+                        l1_product_target_pairs.append((target, norm_target))
+                l1_product_targets = [norm for _, norm in l1_product_target_pairs]
                 if not l1_product_targets:
                     return _allow_response(harness)
                 if l1_sniper_files:
-                    for norm_target in l1_product_targets:
-                        if not _matches_any_glob(norm_target, l1_sniper_files, ws_root):
+                    for raw_target, norm_target in l1_product_target_pairs:
+                        if not _is_target_in_declared_sniper_files(
+                            raw_target,
+                            l1_sniper_files,
+                            ws_root,
+                            payload=payload,
+                            allow_globs=True,
+                        ):
                             return _deny_response(
                                 f"HARD BLOCK: Sniper L1 edit '{norm_target}' is not in declared sniper_files.",
                                 harness,
@@ -592,7 +742,9 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                         harness,
                     )
                 for raw_target, norm_target in l2_product_target_pairs:
-                    if not _is_target_in_declared_sniper_files(raw_target, l2_sniper_files, ws_root):
+                    if not _is_target_in_declared_sniper_files(
+                        raw_target, l2_sniper_files, ws_root, payload=payload
+                    ):
                         return _deny_response(
                             f"HARD BLOCK: Sniper L2 edit '{norm_target}' is not in declared sniper_files.",
                             harness,
@@ -756,7 +908,9 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                             harness,
                         )
                     for raw_target, norm_target in product_target_pairs:
-                        if not _is_target_in_declared_sniper_files(raw_target, sniper_files, ws_root):
+                        if not _is_target_in_declared_sniper_files(
+                            raw_target, sniper_files, ws_root, payload=payload
+                        ):
                             return _deny_response(
                                 f"HARD BLOCK: Sniper L2 edit '{norm_target}' is not in declared sniper_files.",
                                 harness,

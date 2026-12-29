@@ -36,6 +36,9 @@ _SHA256SUM_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
 _NATIVE_HASH_CHUNK_SIZE: int = 65536
 _NATIVE_HANDOFF_TIMEOUT_S: float = 2.0
 _WIN32_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+_DEFAULT_WALL_TIMEOUT_S: float = 15.0
+_DEFAULT_MAX_RSS_MB: int = 1024
+_PROCESS_JOB_HANDLE: Any = None
 
 _URGENT_PRIORITIES: frozenset[str] = frozenset({"urgent", "high"})
 _URGENT_KINDS: frozenset[str] = frozenset({
@@ -1561,57 +1564,257 @@ def _emit_utf8_json(payload: dict[str, Any]) -> None:
         sys.stdout.flush()
 
 
-def main() -> int:
-    env = _get_envelope()
+def _parse_positive_float_env(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
     try:
-        raw = _read_stdin_raw()
-        cleaned = raw.strip()
-        if not cleaned:
-            _emit_utf8_json({})
-            return 0
-        try:
-            parsed = json.loads(cleaned)
-        except (json.JSONDecodeError, ValueError) as exc:
-            detail = _redact_single_line(f"{type(exc).__name__}: {exc}")
-            _log_stderr("invalid stdin JSON (fail-closed)", detail)
-            _emit_utf8_json(
-                env.format_hook_response(
-                    decision="deny",
-                    reason=f"[PRE-TOOL-USE DISPATCHER] FAIL-CLOSED: malformed JSON on stdin ({detail}).",
-                    harness=env.Harness.ANTIGRAVITY,
-                    event_type=env.EventType.PRE_TOOL_USE,
-                )
-            )
-            return 0
-        if not isinstance(parsed, dict):
-            detail = _redact_single_line(f"expected JSON object, got {type(parsed).__name__}")
-            _log_stderr("invalid stdin payload (fail-closed)", detail)
-            _emit_utf8_json(
-                env.format_hook_response(
-                    decision="deny",
-                    reason=f"[PRE-TOOL-USE DISPATCHER] FAIL-CLOSED: invalid stdin payload ({detail}).",
-                    harness=env.Harness.ANTIGRAVITY,
-                    event_type=env.EventType.PRE_TOOL_USE,
-                )
-            )
-            return 0
-        if not parsed:
-            _emit_utf8_json({})
-            return 0
-        _emit_utf8_json(dispatch_pre_tool_use(parsed))
-        return 0
-    except Exception as exc:
-        detail = _redact_single_line(f"{type(exc).__name__}: {exc}")
-        _log_stderr("unhandled dispatcher exception (fail-closed)", detail)
-        _emit_utf8_json(
-            env.format_hook_response(
-                decision="deny",
-                reason=f"[PRE-TOOL-USE DISPATCHER] FAIL-CLOSED: internal error ({detail}).",
-                harness=env.Harness.ANTIGRAVITY,
-                event_type=env.EventType.PRE_TOOL_USE,
-            )
+        import math
+
+        val = float(raw)
+    except ValueError:
+        return default
+    if not math.isfinite(val) or val <= 0.0:
+        return default
+    return val
+
+
+def _parse_positive_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        return default
+    return val if val > 0 else default
+
+
+def _install_memory_ceiling(max_rss_mb: int | None = None) -> bool:
+    """Apply an OS-level process memory ceiling (fail-open if unsupported or denied).
+
+    Uses Windows Job Object ``JOB_OBJECT_LIMIT_PROCESS_MEMORY`` via pure-stdlib ``ctypes``
+    or POSIX ``resource.RLIMIT_AS``. Never raises.
+    """
+    global _PROCESS_JOB_HANDLE
+    try:
+        limit_mb = (
+            int(max_rss_mb)
+            if (max_rss_mb is not None and int(max_rss_mb) > 0)
+            else _parse_positive_int_env("FRACTALPUS_HOOK_MAX_RSS_MB", _DEFAULT_MAX_RSS_MB)
         )
-        return 0
+        limit_bytes = int(limit_mb) * 1024 * 1024
+        if limit_bytes <= 0:
+            return False
+
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD),
+                ]
+
+            class _IO_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("ReadOperationCount", ctypes.c_uint64),
+                    ("WriteOperationCount", ctypes.c_uint64),
+                    ("OtherOperationCount", ctypes.c_uint64),
+                    ("ReadTransferCount", ctypes.c_uint64),
+                    ("WriteTransferCount", ctypes.c_uint64),
+                    ("OtherTransferCount", ctypes.c_uint64),
+                ]
+
+            class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                    ("IoInfo", _IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            job_object_extended_limit_info = 9
+            job_object_limit_process_memory = 0x00000100
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+            kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+            kernel32.SetInformationJobObject.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_int,
+                wintypes.LPVOID,
+                wintypes.DWORD,
+            ]
+            kernel32.SetInformationJobObject.restype = wintypes.BOOL
+            kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+            kernel32.GetCurrentProcess.argtypes = []
+            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            job_handle = kernel32.CreateJobObjectW(None, None)
+            if not job_handle:
+                return False
+
+            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = job_object_limit_process_memory
+            info.ProcessMemoryLimit = limit_bytes
+
+            ok = kernel32.SetInformationJobObject(
+                job_handle,
+                job_object_extended_limit_info,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+            )
+            if not ok:
+                kernel32.CloseHandle(job_handle)
+                return False
+
+            assigned = kernel32.AssignProcessToJobObject(
+                job_handle,
+                kernel32.GetCurrentProcess(),
+            )
+            if not assigned:
+                # Fail-open if already assigned to an incompatible parent Job Object.
+                kernel32.CloseHandle(job_handle)
+                return False
+
+            _PROCESS_JOB_HANDLE = job_handle
+            return True
+
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+        target_soft = limit_bytes
+        if hard != resource.RLIM_INFINITY and hard > 0:
+            target_soft = min(target_soft, hard)
+        if soft != resource.RLIM_INFINITY and soft > 0:
+            target_soft = min(target_soft, soft)
+        resource.setrlimit(resource.RLIMIT_AS, (target_soft, hard))
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _start_wall_watchdog(
+    timeout_s: float | None = None,
+    *,
+    response_started_ref: list[bool] | None = None,
+) -> Any:
+    """Start a daemon wall-clock watchdog that exits fail-open (0) on hook hang."""
+    try:
+        import math
+
+        eff_timeout = (
+            float(timeout_s)
+            if (timeout_s is not None and float(timeout_s) > 0.0)
+            else _parse_positive_float_env("FRACTALPUS_HOOK_WALL_TIMEOUT_S", _DEFAULT_WALL_TIMEOUT_S)
+        )
+        if not math.isfinite(eff_timeout) or eff_timeout <= 0.0:
+            eff_timeout = _DEFAULT_WALL_TIMEOUT_S
+        import threading
+
+        def _on_timeout() -> None:
+            msg = (
+                f"[pre_tool_use_dispatcher] WARN: wall-clock timeout ({eff_timeout:g}s) "
+                "exceeded; failing open with exit 0.\n"
+            ).encode("utf-8", errors="replace")
+            try:
+                os.write(2, msg)
+            except OSError:
+                pass
+            if not (response_started_ref and response_started_ref[0]):
+                try:
+                    os.write(1, b"{}\n")
+                except OSError:
+                    pass
+            os._exit(0)
+
+        timer = threading.Timer(eff_timeout, _on_timeout)
+        timer.daemon = True
+        timer.start()
+        return timer
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def main() -> int:
+    _install_memory_ceiling()
+    response_started = [False]
+    watchdog = _start_wall_watchdog(response_started_ref=response_started)
+    try:
+        env = _get_envelope()
+        try:
+            raw = _read_stdin_raw()
+            cleaned = raw.strip()
+            if not cleaned:
+                response_started[0] = True
+                _emit_utf8_json({})
+                return 0
+            try:
+                parsed = json.loads(cleaned)
+            except (json.JSONDecodeError, ValueError) as exc:
+                detail = _redact_single_line(f"{type(exc).__name__}: {exc}")
+                _log_stderr("invalid stdin JSON (fail-closed)", detail)
+                response_started[0] = True
+                _emit_utf8_json(
+                    env.format_hook_response(
+                        decision="deny",
+                        reason=f"[PRE-TOOL-USE DISPATCHER] FAIL-CLOSED: malformed JSON on stdin ({detail}).",
+                        harness=env.Harness.ANTIGRAVITY,
+                        event_type=env.EventType.PRE_TOOL_USE,
+                    )
+                )
+                return 0
+            if not isinstance(parsed, dict):
+                detail = _redact_single_line(f"expected JSON object, got {type(parsed).__name__}")
+                _log_stderr("invalid stdin payload (fail-closed)", detail)
+                response_started[0] = True
+                _emit_utf8_json(
+                    env.format_hook_response(
+                        decision="deny",
+                        reason=f"[PRE-TOOL-USE DISPATCHER] FAIL-CLOSED: invalid stdin payload ({detail}).",
+                        harness=env.Harness.ANTIGRAVITY,
+                        event_type=env.EventType.PRE_TOOL_USE,
+                    )
+                )
+                return 0
+            if not parsed:
+                response_started[0] = True
+                _emit_utf8_json({})
+                return 0
+            resp = dispatch_pre_tool_use(parsed)
+            response_started[0] = True
+            _emit_utf8_json(resp)
+            return 0
+        except Exception as exc:
+            detail = _redact_single_line(f"{type(exc).__name__}: {exc}")
+            _log_stderr("unhandled dispatcher exception (fail-closed)", detail)
+            response_started[0] = True
+            _emit_utf8_json(
+                env.format_hook_response(
+                    decision="deny",
+                    reason=f"[PRE-TOOL-USE DISPATCHER] FAIL-CLOSED: internal error ({detail}).",
+                    harness=env.Harness.ANTIGRAVITY,
+                    event_type=env.EventType.PRE_TOOL_USE,
+                )
+            )
+            return 0
+    finally:
+        if watchdog is not None:
+            watchdog.cancel()
 
 
 if __name__ == "__main__":

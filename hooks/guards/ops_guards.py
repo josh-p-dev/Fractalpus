@@ -11,7 +11,7 @@ from . import GuardContext, register_guard
 from ._context import _extract_caller_id, _hook_envelope
 from ._cos_ps_lexer import _GIT_GLOBAL_OPTS, _GIT_PUSH_RE, _strip_quoted_msg_args
 from ._responses import _advisory_response, _target_level_for
-from ._roles import _resolve_is_chief_of_staff, _resolve_shift_card_dict
+from ._roles import _is_cos_role_value, _resolve_is_chief_of_staff, _resolve_shift_card_dict
 from ._shell import _count_launch_one_calls, _expand_command_candidates
 from ._state import _modify_l2_state
 from ._topology import _DEFAULT_TOPOLOGY, _resolve_non_central_shift_card
@@ -219,8 +219,11 @@ def l1_execution_guard_decision(
     *,
     session_id: str | None = None,
     state_path: Path | None = None,
+    role: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate stateful whisper -> yell -> block L1 execution guard for a shell command."""
+    if role is not None and _is_cos_role_value(role) and _is_exempt_cos_ops_cmd(cmd_text):
+        return {"level": "allow", "signature": "", "count": 0, "message": "", "block": False}
     matched_reason = _match_l1_execution_surface(cmd_text)
     if not matched_reason:
         return {"level": "allow", "signature": "", "count": 0, "message": "", "block": False}
@@ -300,9 +303,12 @@ def check_command_ops_guards(ctx: GuardContext) -> dict[str, Any] | None:
             if (level == "L2" and ctx.l2_mode != "off")
             else (False, False)
         )
+        is_cos_role = _resolve_is_chief_of_staff(payload, ws_root) or (
+            "chief_of_staff" in caller_roles
+        )
         is_cos_ops = (
             ((level == "L1" and bool(topo.get("direct_l1_cos_ops", True))) or level == "L2")
-            and _resolve_is_chief_of_staff(payload, ws_root)
+            and is_cos_role
             and _is_exempt_cos_ops_cmd(cmd_text)
         )
         ctx.is_cos_ops = is_cos_ops

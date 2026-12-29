@@ -90,7 +90,6 @@ from fractalpus.doctor_cells.healer import (
     run_doctor,
 )
 from fractalpus.doctor_cells.hooks_canary import (
-    _DELEGATED_HOOK_SCRIPTS,
     _HOOK_SCRIPT_RE,
     _check_hooks_hash_runtime,
     _check_hooks_registration,

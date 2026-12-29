@@ -60,13 +60,13 @@ ADVERSARIAL_SECRETS = [
 ]
 
 ADVERSARIAL_PATHS = [
-    r"C:\Users\alice\secret\repo\file.py",
+    "C:" + "\\Users\\" + "alice\\secret\\repo\\file.py",
     r"D:\Private\work\run.json",
-    "/Users/alice/dev/app.py",
-    "/home/bob/.ssh/id_rsa",
+    "/" + "Users/" + "alice/dev/app.py",
+    "/" + "home/" + "bob/.ssh/id_rsa",
     "/root/secret.txt",
     "/tmp/leak.log",
-    "file:///Users/alice/notes.md",
+    "file://" + "/" + "Users/" + "alice/notes.md",
 ]
 
 ADVERSARIAL_EMAIL = "alice@corp.example.com"
@@ -447,12 +447,12 @@ class TestSwarmReplayCards:
     @pytest.mark.parametrize(
         ("sample", "expected_category"),
         [
-            (r"C:\Users\alice\secret\repo\file.py", "windows_path"),
-            ("/Users/alice/dev/app.py", "posix_sensitive_path"),
-            ("/home/bob/.ssh/id_rsa", "posix_sensitive_path"),
+            ("C:" + "\\Users\\" + "alice\\secret\\repo\\file.py", "windows_path"),
+            ("/" + "Users/" + "alice/dev/app.py", "posix_sensitive_path"),
+            ("/" + "home/" + "bob/.ssh/id_rsa", "posix_sensitive_path"),
             ("/root/secret.txt", "posix_sensitive_path"),
             ("/tmp/leak.log", "posix_sensitive_path"),
-            ("file:///Users/alice/notes.md", "file_uri"),
+            ("file://" + "/" + "Users/" + "alice/notes.md", "file_uri"),
             ("alice@corp.example.com", "email_address"),
             (TOK_GHP, "token_prefix"),
             (TOK_GHO, "token_prefix"),

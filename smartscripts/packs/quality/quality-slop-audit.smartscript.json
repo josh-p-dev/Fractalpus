@@ -1,0 +1,45 @@
+{
+  "id": "quality-slop-audit",
+  "schema_version": "smartscript.v2",
+  "category": "quality",
+  "entrypoint": "fractalpus.smartscripts.library.quality_packs:run_quality_slop_audit",
+  "cost_tier": "s0_deterministic",
+  "description": "Audit Markdown docs, READMEs, and skills for AI contrast crutches, sycophantic openers, jargon overload, and broken formatting.",
+  "tags": ["quality", "anti-slop", "prose", "markdown", "docs", "s0"],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "description": "Repository root directory to scan."
+      },
+      "targets": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Optional relative Markdown file or directory paths to audit."
+      },
+      "max_jargon_per_line": {
+        "type": "integer",
+        "default": 3,
+        "description": "Maximum buzzword/jargon tokens permitted on a single prose line."
+      }
+    }
+  },
+  "stages": [
+    {
+      "id": "scan",
+      "kind": "deterministic",
+      "description": "Collect README, docs, and skill Markdown files across the target repository."
+    },
+    {
+      "id": "analyze",
+      "kind": "deterministic",
+      "description": "Run ProseSlopAuditor plus deterministic jargon-overload and Markdown formatting checks."
+    },
+    {
+      "id": "report",
+      "kind": "deterministic",
+      "description": "Emit structured findings and Markdown summary table with exact file:line citations."
+    }
+  ]
+}

@@ -1,0 +1,50 @@
+{
+  "id": "quality-godfile-radar",
+  "schema_version": "smartscript.v2",
+  "category": "quality",
+  "entrypoint": "fractalpus.smartscripts.library.quality_packs:run_quality_godfile_radar",
+  "cost_tier": "s0_deterministic",
+  "description": "Rank oversized Python god-files by LOC and top-level symbol count and propose Strangler-Fig cellular split plans.",
+  "tags": ["quality", "architecture", "godfile", "strangler-fig", "ast", "s0"],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "description": "Repository root directory to scan."
+      },
+      "targets": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Optional relative Python files or directories to scan."
+      },
+      "threshold_loc": {
+        "type": "integer",
+        "default": 600,
+        "description": "Minimum line count to flag a Python file as an oversized god-file."
+      },
+      "top_n": {
+        "type": "integer",
+        "default": 15,
+        "description": "Maximum number of ranked god-files to include in findings."
+      }
+    }
+  },
+  "stages": [
+    {
+      "id": "scan",
+      "kind": "deterministic",
+      "description": "Discover Python source files and measure LOC and top-level AST symbols."
+    },
+    {
+      "id": "analyze",
+      "kind": "deterministic",
+      "description": "Rank files above threshold_loc, cluster symbols by cohesive prefix/import affinity, and build Strangler-Fig split plans."
+    },
+    {
+      "id": "report",
+      "kind": "deterministic",
+      "description": "Emit ranked god-file findings with proposed_splits and a Markdown report."
+    }
+  ]
+}

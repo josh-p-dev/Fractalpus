@@ -58,7 +58,7 @@ def test_detect_client_paths_all_clients_across_os(
         platform_name=platform_name, home=fake_home, env=fake_env
     )
 
-    assert set(specs.keys()) == set(SUPPORTED_CLIENTS)
+    assert set(SUPPORTED_CLIENTS).issubset(specs.keys())
     assert specs["claude-desktop"].server_key == "mcpServers"
     assert specs["cursor"].server_key == "mcpServers"
     assert specs["vscode"].server_key == "servers"

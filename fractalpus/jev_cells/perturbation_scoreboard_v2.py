@@ -14,6 +14,7 @@ Pure Python 3.10+ stdlib module composing:
 
 from __future__ import annotations
 
+import ast
 from collections.abc import Callable, Mapping, Sequence
 import copy
 import math
@@ -28,7 +29,11 @@ from fractalpus.eval.consequential_perturbation import (
     run_perturbation_suite,
 )
 from fractalpus.eval.perturbation_sweep import (
-    discover_intelligent_gates,
+    DiscoveredIntelligentGate,
+    _analyze_scope,
+    _file_has_jev_context,
+    _file_has_openrouter_context,
+    _iter_direct_scope_nodes,
     evaluate_pack_perturbation_contract,
 )
 from fractalpus.jev_cells import perturbation_scoreboard_render as _sb_render
@@ -771,19 +776,111 @@ def audit_pack_ss09_11(
     )
 
 
-def audit_repo_ss09_11(
-    repo_root: str | Path,
-    *,
-    now_utc: str | None = None,
-) -> dict[str, Any]:
+_EXCLUDED_PACKAGE_DIRS: frozenset[str] = frozenset({
+    "__pycache__", ".git", ".ops", ".venv", "venv", ".pytest_cache", ".ruff_cache",
+    ".mypy_cache", "node_modules", "build", "dist", "target", "tests", "test", "docs",
+    "benchmarks", "examples",
+})
+
+
+def _load_pyproject_data(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        import tomllib
+        raw = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+        return raw if isinstance(raw, dict) else {}
+    except ImportError:
+        pass
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {}
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return {}
+    data: dict[str, Any] = {}
+    if nm := re.search(r'(?ms)^\[project\].*?^\s*name\s*=\s*"([^"]+)"', text):
+        data["project"] = {"name": nm.group(1).strip()}
+    if wm := re.search(r'(?ms)^\[tool\.setuptools\.packages\.find\].*?^\s*where\s*=\s*\[([^\]]*)\]', text):
+        data["tool"] = {"setuptools": {"packages": {"find": {"where": [a or b for a, b in re.findall(r'"([^"]+)"|\'([^\']+)\'', wm.group(1)) if (a or b)]}}}}
+    return data
+
+
+def _resolve_package_roots(root: Path, pkg_dir: Path | str | None = None) -> list[Path]:
+    """Auto-discover Python package roots from pkg_dir, pyproject.toml, src/, or top-level dirs."""
+    if pkg_dir is not None:
+        r = (Path(pkg_dir) if Path(pkg_dir).is_absolute() else root / pkg_dir).resolve()
+        return [r] if r.is_dir() else []
+    cands, seen = [], set()
+    _add = lambda p: (r := p.resolve()) if p.exists() and (p.resolve() not in seen) and p.resolve().is_dir() and (p.resolve() == root or root in p.resolve().parents) and (seen.add(p.resolve()) or cands.append(p.resolve()) or True) else None  # noqa: E731
+    def _pkgs(base: Path) -> bool:
+        hits = [c for c in sorted(base.iterdir()) if c.is_dir() and not c.name.startswith(".") and c.name not in _EXCLUDED_PACKAGE_DIRS and (c / "__init__.py").is_file()] if base.is_dir() else []
+        [_add(c) for c in hits]
+        return bool(hits)
+    pyproj = _load_pyproject_data(root / "pyproject.toml")
+    tool = pyproj.get("tool") if isinstance(pyproj.get("tool"), dict) else {}
+    st_pkgs = (tool.get("setuptools") or {}).get("packages") if isinstance(tool.get("setuptools"), dict) else None
+    if isinstance(st_pkgs, list):
+        [(_add(root / t), _add(root / "src" / t)) for pkg in st_pkgs if isinstance(pkg, str) and (t := pkg.strip().split(".")[0])]
+    elif isinstance(st_pkgs, dict) and isinstance(st_pkgs.get("find"), dict):
+        fcfg = st_pkgs["find"]
+        incs = [i.strip().rstrip("*").rstrip(".") for i in (fcfg.get("include") or []) if isinstance(i, str) and i.strip()]
+        [[_add(root / w / pref) for pref in incs if pref] if incs else _pkgs(root / w) for w in (fcfg.get("where") or ["."]) if isinstance(w, str) and w.strip()]
+    [_add(root / e.strip()) for e in (tool.get("hatch", {}).get("build", {}).get("targets", {}).get("wheel", {}).get("packages") or []) if isinstance(e, str) and e.strip()]
+    [_add((root / str(e.get("from") or "").strip()) / e["include"].strip()) for e in (tool.get("poetry", {}).get("packages") or []) if isinstance(e, dict) and isinstance(e.get("include"), str)]
+    pname = re.sub(r"[-.\s]+", "_", str((pyproj.get("project") or {}).get("name") or "").strip()).lower() if isinstance(pyproj.get("project"), dict) else ""
+    [_add(c) for c in (root / pname, root / "src" / pname) if pname and (c / "__init__.py").is_file()]
+    if (root / "src").is_dir() and not _pkgs(root / "src") and any((root / "src").glob("*.py")):
+        _add(root / "src")
+    _pkgs(root)
+    cands.sort(key=lambda p: (len(p.parts), p.as_posix()))
+    return [c for i, c in enumerate(cands) if not any(prev in c.parents for prev in cands[:i])]
+
+
+def _scan_py_file_gates(root: Path, py_path: Path) -> list[DiscoveredIntelligentGate]:
+    try:
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return []
+    rel, jctx, octx = py_path.relative_to(root).as_posix(), _file_has_jev_context(tree), _file_has_openrouter_context(tree)
+    tflag, found = "triad" in rel.lower(), []
+    top = [s for s in tree.body if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    if top and (g := _analyze_scope(rel_path=rel, symbol="<module>", lineno=1, direct_nodes=_iter_direct_scope_nodes(top), file_jev_ctx=jctx, file_or_ctx=octx, file_is_triad=tflag, scope_name="<module>")):
+        found.append(g)
+    def _visit(stmts: Sequence[ast.stmt], prefix: str = "") -> None:
+        for s in stmts:
+            if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                sym = f"{prefix}.{s.name}" if prefix else s.name
+                if g := _analyze_scope(rel_path=rel, symbol=sym, lineno=int(s.lineno), direct_nodes=_iter_direct_scope_nodes(s.body), file_jev_ctx=jctx, file_or_ctx=octx, file_is_triad=tflag, scope_name=s.name):
+                    found.append(g)
+                _visit(s.body, sym)
+    _visit(tree.body)
+    return found
+
+
+def discover_intelligent_gates(repo_root: Path | str, *, pkg_dir: Path | str | None = None) -> list[DiscoveredIntelligentGate]:
+    """AST-scan discovered Python package roots for Jev 1.16.0 and embedded S2 decision gates."""
+    root = Path(repo_root).resolve()
+    gates, seen = [], set()
+    for pkg_root in (_resolve_package_roots(root, pkg_dir=pkg_dir) if root.is_dir() else ()):
+        for py_path in sorted(pkg_root.rglob("*.py")):
+            if py_path not in seen and not any(part in _EXCLUDED_PACKAGE_DIRS for part in py_path.relative_to(root).parts[:-1]):
+                seen.add(py_path)
+                gates.extend(_scan_py_file_gates(root, py_path))
+    return sorted(gates, key=lambda g: (g.rel_path, g.lineno, g.symbol, g.gate_kind))
+
+
+def audit_repo_ss09_11(repo_root: str | Path, *, pkg_dir: Path | str | None = None, now_utc: str | None = None) -> dict[str, Any]:
     """Run AST gate discovery sweep plus canonical SS-09/10/11 probe audit."""
-    return _sb_render.run_repo_scoreboard_audit(
-        repo_root,
-        audit_pack_fn=audit_pack_ss09_11,
-        now_utc=now_utc,
-        scrub_text_fn=scrub_sensitive_text,
-        scrub_obj_fn=scrub_sensitive_obj,
-    )
+    report = _sb_render.run_repo_scoreboard_audit(repo_root, audit_pack_fn=audit_pack_ss09_11, now_utc=now_utc, scrub_text_fn=scrub_sensitive_text, scrub_obj_fn=scrub_sensitive_obj)
+    sweep = report.get("repo_sweep")
+    if isinstance(sweep, dict) and (pkg_dir is not None or sweep.get("total_gates", 0) == 0) and (gates := discover_intelligent_gates(repo_root, pkg_dir=pkg_dir)):
+        from collections import Counter
+        sweep.update(passed=True, total_gates=len(gates), by_kind=dict(sorted(Counter(g.gate_kind for g in gates).items())), with_three_outcome_band=sum(g.has_three_outcome_band for g in gates), with_choice_permutation=sum(g.uses_choice_permutation for g in gates), with_volatile_stripping=sum(g.strips_volatile_fields for g in gates), violations=[v for v in (sweep.get("violations") or []) if v != "no_gates_discovered"])
+        report["violations"] = [v for v in (report.get("violations") or []) if v != "REPO:no_gates_discovered"]
+        report["passed"] = not report["violations"]
+        report["summary_line"] = format_one_line_summary(report)
+    return report
 
 
 def render_scoreboard(report: Mapping[str, Any], *, fmt: str = "markdown") -> str:

@@ -6,10 +6,13 @@ import json
 import os
 import re
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
 from fractalpus.bus.reap_orphans import card_worktree
+from fractalpus.bus_io import file_lock
 
 from ._common import (
     RED_ROTATION_ALERT_COOLDOWN_SEC,
@@ -25,6 +28,31 @@ YELLOW_ROTATION_ALERT_COOLDOWN_SEC: float = 300.0
 RED_AUTO_ROTATION_GRACE_SEC: float = 60.0
 AUTO_ROTATION_RETRY_COOLDOWN_SEC: float = 120.0
 _SLOT_SHIFT_NUM_RE = re.compile(r"^(.*?)(_s|_shift)(\d+)$", re.IGNORECASE)
+
+
+def _write_claim_atomic(claim_path: Path, payload: dict[str, Any]) -> None:
+    """Write a per-from_cid rotation claim atomically with unique tmp + WinError 5/32 retry."""
+    claim_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = claim_path.with_name(f"{claim_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    data = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    try:
+        tmp_path.write_bytes(data)
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, claim_path)
+                return
+            except OSError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32, 33) and not isinstance(exc, PermissionError):
+                    raise
+                if attempt >= 4:
+                    raise
+                time.sleep(0.02 * (2**attempt))
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _extract_launched_cid(stdout_text: str) -> str:
@@ -1049,7 +1077,123 @@ class _RotationMixin:
         if os.environ.get("PYTEST_CURRENT_TEST") and is_default_runner and not allow_pytest_live:
             return None
 
+        # Honor RAM/CPU/429 spawn backpressure before claiming lock or spawning replacement.
+        gov_obj = getattr(self, "governor", None)
+        if gov_obj is not None and callable(getattr(gov_obj, "evaluate", None)):
+            try:
+                gov_snap = gov_obj.evaluate()
+            except Exception:
+                gov_snap = None
+            if isinstance(gov_snap, dict) and not bool(gov_snap.get("can_spawn", True)):
+                role_d = str(
+                    card.get("role")
+                    or card.get("pcp_role")
+                    or ("coordinator" if lvl == "L0" else "builder")
+                ).strip()
+                defer_event: dict[str, Any] = {
+                    "action": "defer_autonomic_red_shift_rotation_governor",
+                    "cid": cid,
+                    "level": lvl,
+                    "role": role_d,
+                    "reason": str(gov_snap.get("reason") or "ram_below_headroom"),
+                    "governor": dict(gov_snap),
+                    "dry_run": self.dry_run,
+                }
+                self._emit(defer_event)
+                return defer_event
+
         # Mark attempt timestamp atomically before spawning so concurrent ticks never double-spawn.
+        safe_cid_fn = _f("_safe_inbox_cid", _safe_inbox_cid)
+        claim_dir = ops_dir / "autopilot" / "rotation_locks"
+        claim_dir.mkdir(parents=True, exist_ok=True)
+        claim_path = claim_dir / f"{safe_cid_fn(cid)}.claim.json"
+        lock_path = claim_dir / f"{safe_cid_fn(cid)}.lock"
+        claim_acquired = False
+        with file_lock(lock_path, timeout_s=5.0):
+            existing_claim = read_json(claim_path, None) if claim_path.is_file() else None
+            if isinstance(existing_claim, dict):
+                c_status = str(existing_claim.get("status") or "").strip().lower()
+                c_started = existing_claim.get("started_at")
+                c_age = (
+                    max(0.0, now - float(c_started))
+                    if isinstance(c_started, (int, float))
+                    else 0.0
+                )
+                c_new_cid = str(existing_claim.get("new_cid") or "").strip()
+                if c_status == "completed" and c_new_cid:
+                    skip_ev: dict[str, Any] = {
+                        "action": "skip_autonomic_red_shift_rotation",
+                        "reason": "rotation_claim_completed",
+                        "cid": cid,
+                        "existing_successor_cid": c_new_cid,
+                        "level": lvl,
+                        "role": role,
+                        "dry_run": self.dry_run,
+                    }
+                    self._emit(skip_ev)
+                    return skip_ev
+                if c_status in ("in_progress", "dispatched") and c_age < max(retry_cooldown, 300.0):
+                    skip_ev = {
+                        "action": "skip_autonomic_red_shift_rotation",
+                        "reason": "rotation_lock_held",
+                        "cid": cid,
+                        "level": lvl,
+                        "role": role,
+                        "claim_status": c_status,
+                        "dry_run": self.dry_run,
+                    }
+                    self._emit(skip_ev)
+                    return skip_ev
+                if c_status == "failed" and c_age < retry_cooldown:
+                    skip_ev = {
+                        "action": "skip_autonomic_red_shift_rotation",
+                        "reason": "rotation_retry_cooldown",
+                        "cid": cid,
+                        "level": lvl,
+                        "role": role,
+                        "dry_run": self.dry_run,
+                    }
+                    self._emit(skip_ev)
+                    return skip_ev
+                # Stale failed/abandoned claim eligible for reclaim.
+                try:
+                    claim_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            try:
+                claim_fd = os.open(str(claim_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                skip_ev = {
+                    "action": "skip_autonomic_red_shift_rotation",
+                    "reason": "rotation_lock_held",
+                    "cid": cid,
+                    "level": lvl,
+                    "role": role,
+                    "dry_run": self.dry_run,
+                }
+                self._emit(skip_ev)
+                return skip_ev
+            with os.fdopen(claim_fd, "w", encoding="utf-8") as cf:
+                json.dump(
+                    {
+                        "from_cid": cid,
+                        "pid": os.getpid(),
+                        "status": "in_progress",
+                        "started_at": now,
+                        "level": lvl,
+                        "role": role,
+                        "next_slot": next_slot,
+                    },
+                    cf,
+                )
+            claim_acquired = True
+
+        def _update_claim(payload: dict[str, Any]) -> None:
+            if not claim_acquired:
+                return
+            with file_lock(lock_path, timeout_s=5.0):
+                _write_claim_atomic(claim_path, payload)
+
         lane_state["last_auto_rotation_attempt_at"] = now
         write_atomic(self.state_path, state)
 
@@ -1122,6 +1266,17 @@ class _RotationMixin:
                     stderr=_sub.DEVNULL,
                     **windows_silent_subprocess_kwargs(),
                 )
+                _update_claim(
+                    {
+                        "from_cid": cid,
+                        "pid": proc.pid,
+                        "status": "dispatched",
+                        "started_at": now,
+                        "level": lvl,
+                        "role": role,
+                        "next_slot": next_slot,
+                    }
+                )
                 detached_event: dict[str, Any] = {
                     "action": "autonomic_red_shift_rotation_dispatched",
                     "cid": cid,
@@ -1141,6 +1296,15 @@ class _RotationMixin:
             except Exception as exc:
                 lane_state["last_auto_rotation_error"] = f"{type(exc).__name__}: {exc}"
                 write_atomic(self.state_path, state)
+                _update_claim(
+                    {
+                        "from_cid": cid,
+                        "pid": os.getpid(),
+                        "status": "failed",
+                        "started_at": now,
+                        "error": lane_state["last_auto_rotation_error"],
+                    }
+                )
                 fail_event: dict[str, Any] = {
                     "action": "autonomic_red_shift_rotation_failed",
                     "cid": cid,
@@ -1172,6 +1336,15 @@ class _RotationMixin:
                 launch_stderr.strip()[:240] or f"launch_rc={launch_rc},new_cid={new_cid!r}"
             )
             write_atomic(self.state_path, state)
+            _update_claim(
+                {
+                    "from_cid": cid,
+                    "pid": os.getpid(),
+                    "status": "failed",
+                    "started_at": now,
+                    "error": lane_state["last_auto_rotation_error"],
+                }
+            )
             fail_event: dict[str, Any] = {
                 "action": "autonomic_red_shift_rotation_failed",
                 "cid": cid,
@@ -1192,6 +1365,19 @@ class _RotationMixin:
         lane_state["auto_rotated_at"] = now
         lane_state.pop("last_auto_rotation_error", None)
         write_atomic(self.state_path, state)
+        _update_claim(
+            {
+                "from_cid": cid,
+                "pid": os.getpid(),
+                "status": "completed",
+                "started_at": now,
+                "completed_at": now,
+                "new_cid": new_cid,
+                "level": lvl,
+                "role": role,
+                "next_slot": next_slot,
+            }
+        )
         self._patch_old_card_successor(card, new_cid, now)
 
         # Rebind active children for coordinator tiers (L0, L1, L2).

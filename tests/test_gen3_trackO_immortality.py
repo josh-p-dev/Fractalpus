@@ -6,6 +6,7 @@ import argparse
 import ast
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -101,6 +102,7 @@ def test_tick13_dead_daemon_evicts_real_sleeper_and_logs_postmortem(tmp_path: Pa
         [sys.executable, "-c", "import time; time.sleep(60)"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        start_new_session=(os.name != "nt"),
     )
     try:
         assert sleeper.poll() is None
@@ -419,6 +421,37 @@ def test_terminate_process_tree_rejects_invalid_pids(bad_pid: Any) -> None:
     assert ok is False
     assert err
     assert called is False
+
+
+def test_terminate_process_tree_posix_same_pgid_uses_single_pid_kill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target_pid = os.getpid() + 10000
+    shared_pgid = 4242
+    kill_calls: list[tuple[int, int]] = []
+
+    monkeypatch.setattr(os, "getpgid", lambda pid: shared_pgid, raising=False)
+    monkeypatch.setattr(os, "getpgrp", lambda: shared_pgid, raising=False)
+    monkeypatch.setattr(
+        os,
+        "killpg",
+        lambda pgid, sig: (_ for _ in ()).throw(
+            AssertionError(f"os.killpg must not be called on caller's pgid ({pgid}, {sig})")
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(os, "kill", lambda pid, sig: kill_calls.append((pid, sig)))
+    monkeypatch.setattr(immortality, "is_pid_alive", lambda pid, platform=None: False)
+
+    ok, err = immortality.terminate_process_tree(target_pid, platform="linux", timeout=0.2)
+    assert ok is True
+    assert err is None
+    assert kill_calls == [(target_pid, signal.SIGTERM)]
+
+    # Self-PID must always be refused before touching OS kill APIs
+    self_ok, self_err = immortality.terminate_process_tree(os.getpid(), platform="linux")
+    assert self_ok is False
+    assert self_err == "refused_self_pid"
 
 
 def test_watchdog_cli_lazy_imports_and_end_to_end(

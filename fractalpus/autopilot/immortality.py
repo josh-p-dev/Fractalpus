@@ -439,6 +439,28 @@ def is_pid_alive(pid: Any, *, platform: str | None = None) -> bool:
         return True
     except OSError:
         return False
+    waitpid = getattr(os, "waitpid", None)
+    wnohang = getattr(os, "WNOHANG", None)
+    if waitpid is not None and wnohang is not None:
+        try:
+            reaped_pid, _ = waitpid(pid_int, wnohang)
+            if reaped_pid == pid_int:
+                return False
+        except ChildProcessError:
+            pass
+        except OSError:
+            pass
+    proc_stat = Path(f"/proc/{pid_int}/stat")
+    try:
+        if proc_stat.is_file():
+            stat_text = proc_stat.read_text(encoding="utf-8", errors="ignore")
+            rparen = stat_text.rfind(")")
+            if rparen != -1:
+                fields = stat_text[rparen + 1 :].split()
+                if fields and fields[0] == "Z":
+                    return False
+    except OSError:
+        pass
     return True
 
 
@@ -456,6 +478,8 @@ def terminate_process_tree(
     pid_int = _parse_positive_int_pid(pid)
     if pid_int is None:
         return False, f"invalid_pid:{pid!r}"
+    if pid_int == os.getpid():
+        return False, "refused_self_pid"
 
     target_platform = platform if platform is not None else sys.platform
     if target_platform == "win32":
@@ -512,7 +536,17 @@ def terminate_process_tree(
         return False, str(exc)
 
     try:
-        os.killpg(pgid, signal.SIGTERM)
+        own_pgid = os.getpgrp()
+    except OSError:
+        own_pgid = -1
+
+    use_pgid = pgid != own_pgid
+
+    try:
+        if use_pgid:
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            os.kill(pid_int, signal.SIGTERM)
     except ProcessLookupError:
         return True, None
     except OSError as exc:
@@ -526,7 +560,10 @@ def terminate_process_tree(
 
     try:
         sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
-        os.killpg(pgid, sigkill)
+        if use_pgid:
+            os.killpg(pgid, sigkill)
+        else:
+            os.kill(pid_int, sigkill)
     except ProcessLookupError:
         return True, None
     except OSError as exc:

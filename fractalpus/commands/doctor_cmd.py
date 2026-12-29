@@ -92,15 +92,25 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
         run_legacy_checks = _cell_run_doctor_checks
     fix_mode = bool(getattr(args, "fix", False))
+    all_mode = bool(getattr(args, "all", False))
     if not fix_mode:
         import os
         import threading
 
-        total_timeout_s = float(os.environ.get("FRACTALPUS_DOCTOR_TOTAL_TIMEOUT_S", "1.4"))
+        env_total_timeout = os.environ.get("FRACTALPUS_DOCTOR_TOTAL_TIMEOUT_S")
+        if all_mode:
+            total_timeout_s: float | None = None
+        elif env_total_timeout is not None and env_total_timeout.strip():
+            total_timeout_s = float(env_total_timeout)
+        else:
+            # Generous safety ceiling so real v3/legacy checks never get guillotined
+            # behind a 1.4s cliff; v3 already enforces per-check isolation.
+            total_timeout_s = 30.0
+
         had_check_timeout = "FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S" in os.environ
         prev_check_timeout = os.environ.get("FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S")
-        if not had_check_timeout:
-            os.environ["FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S"] = str(min(1.2, total_timeout_s))
+        if all_mode and not had_check_timeout:
+            os.environ["FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S"] = "60.0"
 
         box: dict[str, Any] = {}
         errs: dict[str, BaseException] = {}
@@ -138,9 +148,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             t_leg = threading.Thread(target=_run_leg, daemon=True)
             t_v3.start()
             t_leg.start()
-            deadline = time.monotonic() + total_timeout_s
-            t_v3.join(timeout=max(0.0, deadline - time.monotonic()))
-            t_leg.join(timeout=max(0.0, deadline - time.monotonic()))
+            if total_timeout_s is None:
+                t_v3.join()
+                t_leg.join()
+            else:
+                deadline = time.monotonic() + total_timeout_s
+                t_v3.join(timeout=max(0.0, deadline - time.monotonic()))
+                t_leg.join(timeout=max(0.0, deadline - time.monotonic()))
         finally:
             if not had_check_timeout:
                 os.environ.pop("FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S", None)
@@ -153,24 +167,27 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             raise errs["leg"]
         v3_elapsed_ms = timings.get("v3", round((time.perf_counter() - t_start) * 1000.0, 3))
         leg_elapsed_ms = timings.get("leg", round((time.perf_counter() - t_start) * 1000.0, 3))
+        timeout_label = f"{total_timeout_s:.1f}s" if total_timeout_s is not None else "unknown"
         v3_report = box.get("v3") or {
             "checks": [
                 {
                     "id": "doctor.v3_timeout",
-                    "status": "warn",
-                    "symptom": f"v3 doctor timed out after {total_timeout_s:.1f}s",
+                    "status": "error",
+                    "symptom": f"v3 doctor timed out after {timeout_label}",
+                    "evidence": {"timed_out": True},
                     "duration_ms": v3_elapsed_ms,
                     "elapsed_ms": v3_elapsed_ms,
                 }
             ]
         }
         result = box.get("leg") or {
-            "ok": True,
+            "ok": False,
             "checks": [
                 {
                     "name": "doctor.legacy_timeout",
-                    "status": "WARN",
-                    "detail": f"legacy doctor checks timed out after {total_timeout_s:.1f}s",
+                    "status": "FAIL",
+                    "detail": f"legacy doctor checks timed out after {timeout_label}",
+                    "timed_out": True,
                     "duration_ms": leg_elapsed_ms,
                     "elapsed_ms": leg_elapsed_ms,
                 }
@@ -219,13 +236,22 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         if not cid or cid in existing_names or cid in suppressed_v2:
             continue
         raw_st = str(v3c.get("status") or "ok").lower()
-        mapped_status = {
-            "ok": "PASS",
-            "fixed": "PASS",
-            "warn": "WARN",
-            "error": "FAIL",
-            "confirm_required": "WARN",
-        }.get(raw_st, "WARN")
+        v3_ev = v3c.get("evidence")
+        v3_timed_out = (
+            raw_st in ("timed_out", "timeout")
+            or bool(v3c.get("timed_out"))
+            or (isinstance(v3_ev, dict) and bool(v3_ev.get("timed_out")))
+        )
+        if v3_timed_out:
+            mapped_status = "FAIL"
+        else:
+            mapped_status = {
+                "ok": "PASS",
+                "fixed": "PASS",
+                "warn": "WARN",
+                "error": "FAIL",
+                "confirm_required": "WARN",
+            }.get(raw_st, "WARN")
         raw_dur = v3c.get("duration_ms")
         raw_el = v3c.get("elapsed_ms")
         if raw_dur is None and raw_el is not None:
@@ -235,22 +261,48 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         else:
             dur_val = 0.0
         el_val = float(raw_el) if raw_el is not None else dur_val
-        checks.append(
-            {
-                "name": cid,
-                "status": mapped_status,
-                "detail": str(v3c.get("symptom") or v3c.get("message") or ""),
-                "duration_ms": dur_val,
-                "elapsed_ms": el_val,
-            }
-        )
+        entry: dict[str, Any] = {
+            "name": cid,
+            "status": mapped_status,
+            "detail": str(v3c.get("symptom") or v3c.get("message") or ""),
+            "duration_ms": dur_val,
+            "elapsed_ms": el_val,
+        }
+        if v3_timed_out:
+            entry["timed_out"] = True
+        checks.append(entry)
     result["checks"] = checks
     total_ms = round((time.perf_counter() - t_start) * 1000.0, 3)
     result["elapsed_ms"] = total_ms
     result["duration_ms"] = total_ms
+
+    _timeout_names = {"doctor.v3_timeout", "doctor.legacy_timeout"}
+    has_timeout = False
+    non_timeout_real_checks = 0
+    for c in checks:
+        if not isinstance(c, dict):
+            continue
+        cname = str(c.get("name", ""))
+        cstatus = str(c.get("status", "")).upper()
+        is_to = (
+            cname in _timeout_names
+            or cstatus in ("TIMED_OUT", "TIMEOUT")
+            or bool(c.get("timed_out"))
+        )
+        if is_to:
+            c["status"] = "FAIL"
+            has_timeout = True
+        else:
+            non_timeout_real_checks += 1
+
     has_fail = any(str(c.get("status", "")).upper() == "FAIL" for c in checks if isinstance(c, dict))
     has_warn = any(str(c.get("status", "")).upper() == "WARN" for c in checks if isinstance(c, dict))
-    result["ok"] = (not has_fail) and (not (strict_mode and has_warn))
+    result["ok"] = (
+        (not has_fail)
+        and (not has_timeout)
+        and (non_timeout_real_checks > 0)
+        and (not (strict_mode and has_warn))
+    )
     out_path = getattr(args, "out", "") or ""
     if getattr(args, "json", False):
         text = json.dumps(result, indent=2)
@@ -279,6 +331,11 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
     p_doctor.add_argument("--fix", action="store_true", help="Auto-fix lockfile version drift and orphaned staging dirs.")
     p_doctor.add_argument("--dry-run", action="store_true", help="Preview --fix actions without writing to disk.")
     p_doctor.add_argument("--strict", action="store_true", help="Treat warnings as non-zero exit (exit=1).")
+    p_doctor.add_argument(
+        "--all",
+        action="store_true",
+        help="Run all diagnostic checks to completion without outer suite timeout truncation.",
+    )
     p_doctor.add_argument("--json", action="store_true", help="Output JSON.")
     p_doctor.add_argument("--out", default="", help="Optional output file path (written as UTF-8 without BOM).")
     p_doctor.set_defaults(func=cmd_doctor)

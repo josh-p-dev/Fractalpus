@@ -57,18 +57,21 @@ class TestDoctorCmdLazyImports:
 class TestDoctorCmdConcurrencyAndTimings:
     """Concurrent execution, bounded deadline, and real float timings."""
 
-    def _make_args(self, repo: Path, plugins_dir: Path, out: Path) -> argparse.Namespace:
+    def _make_args(
+        self, repo: Path, plugins_dir: Path, out: Path, *, run_all: bool = False
+    ) -> argparse.Namespace:
         return argparse.Namespace(
             repo=str(repo),
             plugins_dir=str(plugins_dir),
             fix=False,
             dry_run=False,
             strict=False,
+            all=run_all,
             json=True,
             out=str(out),
         )
 
-    def test_v3_hang_times_out_under_2s_with_warn_and_restores_env(
+    def test_v3_hang_times_out_fail_closed_and_restores_env(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         repo = tmp_path / "repo"
@@ -115,20 +118,21 @@ class TestDoctorCmdConcurrencyAndTimings:
         finally:
             release.set()
 
-        assert rc == 0
+        assert rc == 1
         assert wall_s < 2.0, f"cmd_doctor took {wall_s:.3f}s (expected < 2.0s)"
         assert "FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S" not in os.environ
 
         payload = json.loads(out.read_text(encoding="utf-8"))
+        assert payload["ok"] is False
         by_name = {c["name"]: c for c in payload["checks"]}
         assert "doctor.v3_timeout" in by_name
-        assert by_name["doctor.v3_timeout"]["status"] == "WARN"
+        assert by_name["doctor.v3_timeout"]["status"] == "FAIL"
         assert isinstance(by_name["doctor.v3_timeout"]["elapsed_ms"], float)
         assert by_name["doctor.v3_timeout"]["elapsed_ms"] > 0.0
         assert isinstance(payload["elapsed_ms"], float) and payload["elapsed_ms"] > 0.0
         assert isinstance(payload["duration_ms"], float) and payload["duration_ms"] > 0.0
 
-    def test_legacy_hang_times_out_under_2s_with_warn(
+    def test_legacy_hang_times_out_fail_closed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         repo = tmp_path / "repo"
@@ -180,19 +184,172 @@ class TestDoctorCmdConcurrencyAndTimings:
         finally:
             release.set()
 
-        assert rc == 0
+        assert rc == 1
         assert wall_s < 2.0, f"cmd_doctor took {wall_s:.3f}s (expected < 2.0s)"
         assert "FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S" not in os.environ
 
         payload = json.loads(out.read_text(encoding="utf-8"))
+        assert payload["ok"] is False
         by_name = {c["name"]: c for c in payload["checks"]}
         assert "doctor.legacy_timeout" in by_name
-        assert by_name["doctor.legacy_timeout"]["status"] == "WARN"
+        assert by_name["doctor.legacy_timeout"]["status"] == "FAIL"
         assert isinstance(by_name["doctor.legacy_timeout"]["elapsed_ms"], float)
         assert by_name["doctor.legacy_timeout"]["elapsed_ms"] > 0.0
         assert "v3.fast" in by_name
         assert by_name["v3.fast"]["duration_ms"] == 15.25
         assert by_name["v3.fast"]["elapsed_ms"] == 15.25
+
+    def test_doctor_all_runs_slow_checks_to_completion_without_truncation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo = tmp_path / "repo"
+        plugins = tmp_path / "plugins"
+        repo.mkdir()
+        plugins.mkdir()
+        out = tmp_path / "doctor_all.json"
+
+        # Even if a tight outer timeout is set in env, --all MUST NOT truncate.
+        monkeypatch.setenv("FRACTALPUS_DOCTOR_TOTAL_TIMEOUT_S", "0.1")
+        monkeypatch.delenv("FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S", raising=False)
+
+        observed_check_timeout: list[str | None] = []
+
+        def slow_real_v3(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            observed_check_timeout.append(os.environ.get("FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S"))
+            time.sleep(0.25)
+            return {
+                "checks": [
+                    {
+                        "id": "hooks.registration",
+                        "status": "ok",
+                        "symptom": "all hooks registered",
+                        "duration_ms": 250.0,
+                    },
+                    {
+                        "id": "hooks.stripped_path_canary",
+                        "status": "ok",
+                        "symptom": "canary ok",
+                        "duration_ms": 12.0,
+                    },
+                ],
+                "exit_code": 0,
+            }
+
+        def slow_real_legacy(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            time.sleep(0.25)
+            return {
+                "ok": True,
+                "checks": [
+                    {"name": "parity.release_semver", "status": "PASS", "detail": "ok", "elapsed_ms": 250.0}
+                ],
+            }
+
+        import fractalpus
+        import types
+        from fractalpus.commands.cli_cells import doctor_checks_cell
+
+        fake_doctor = types.ModuleType("fractalpus.doctor")
+        fake_doctor.run_doctor = slow_real_v3  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "fractalpus.doctor", fake_doctor)
+        monkeypatch.setattr(fractalpus, "doctor", fake_doctor, raising=False)
+
+        with (
+            patch.object(doctor_cmd, "_get_loaded_cli_module", return_value=None),
+            patch.object(doctor_checks_cell, "_run_doctor_checks", side_effect=slow_real_legacy),
+        ):
+            rc = doctor_cmd.cmd_doctor(self._make_args(repo, plugins, out, run_all=True))
+
+        assert rc == 0
+        assert "FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S" not in os.environ
+        assert observed_check_timeout == ["60.0"]
+        payload = json.loads(out.read_text(encoding="utf-8"))
+        assert payload["ok"] is True
+        by_name = {c["name"]: c for c in payload["checks"]}
+        assert "doctor.v3_timeout" not in by_name
+        assert "doctor.legacy_timeout" not in by_name
+        assert "hooks.registration" in by_name
+        assert "hooks.stripped_path_canary" in by_name
+        assert "parity.release_semver" in by_name
+
+    def test_zero_non_timeout_real_checks_fails_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo = tmp_path / "repo"
+        plugins = tmp_path / "plugins"
+        repo.mkdir()
+        plugins.mkdir()
+        out = tmp_path / "doctor_empty.json"
+
+        import fractalpus
+        import types
+        from fractalpus.commands.cli_cells import doctor_checks_cell
+
+        fake_doctor = types.ModuleType("fractalpus.doctor")
+        fake_doctor.run_doctor = lambda *a, **kw: {"checks": [], "exit_code": 0}  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "fractalpus.doctor", fake_doctor)
+        monkeypatch.setattr(fractalpus, "doctor", fake_doctor, raising=False)
+
+        with (
+            patch.object(doctor_cmd, "_get_loaded_cli_module", return_value=None),
+            patch.object(
+                doctor_checks_cell,
+                "_run_doctor_checks",
+                return_value={"ok": True, "checks": []},
+            ),
+        ):
+            rc = doctor_cmd.cmd_doctor(self._make_args(repo, plugins, out))
+
+        assert rc == 1
+        payload = json.loads(out.read_text(encoding="utf-8"))
+        assert payload["ok"] is False
+
+    def test_v3_per_check_timeout_fails_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo = tmp_path / "repo"
+        plugins = tmp_path / "plugins"
+        repo.mkdir()
+        plugins.mkdir()
+        out = tmp_path / "doctor_check_to.json"
+
+        import fractalpus
+        import types
+        from fractalpus.commands.cli_cells import doctor_checks_cell
+
+        fake_doctor = types.ModuleType("fractalpus.doctor")
+        fake_doctor.run_doctor = lambda *a, **kw: {  # type: ignore[attr-defined]
+            "checks": [
+                {
+                    "id": "hooks.stripped_path_canary",
+                    "status": "warn",
+                    "symptom": "Check hooks.stripped_path_canary timed out after 2.0s.",
+                    "evidence": {"timeout_s": 2.0, "timed_out": True},
+                    "duration_ms": 2000.0,
+                }
+            ],
+            "exit_code": 0,
+        }
+        monkeypatch.setitem(sys.modules, "fractalpus.doctor", fake_doctor)
+        monkeypatch.setattr(fractalpus, "doctor", fake_doctor, raising=False)
+
+        with (
+            patch.object(doctor_cmd, "_get_loaded_cli_module", return_value=None),
+            patch.object(
+                doctor_checks_cell,
+                "_run_doctor_checks",
+                return_value={
+                    "ok": True,
+                    "checks": [{"name": "leg.ok", "status": "PASS", "detail": "ok", "elapsed_ms": 5.0}],
+                },
+            ),
+        ):
+            rc = doctor_cmd.cmd_doctor(self._make_args(repo, plugins, out))
+
+        assert rc == 1
+        payload = json.loads(out.read_text(encoding="utf-8"))
+        assert payload["ok"] is False
+        by_name = {c["name"]: c for c in payload["checks"]}
+        assert by_name["hooks.stripped_path_canary"]["status"] == "FAIL"
 
     def test_json_output_preserves_positive_float_timings(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

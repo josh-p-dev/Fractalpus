@@ -8,14 +8,14 @@ using TF-IDF cosine similarity + concept/synonym equivalence expansion.
 
 from __future__ import annotations
 
-from collections import Counter
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 import hashlib
 import json
 import math
-from pathlib import Path
 import re
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from fractalpus.consolidation.invariant_extractor import (
@@ -128,9 +128,8 @@ def _load_extra_concept_clusters() -> tuple[tuple[str, frozenset[str]], ...]:
         clusters = getattr(contradiction_detector, "_CONCEPT_CLUSTERS", ())
         if isinstance(clusters, Sequence):
             return tuple((str(name), frozenset(terms)) for name, terms in clusters)
-    except Exception:
-        pass
-    return ()
+    except (ImportError, AttributeError, TypeError, ValueError):
+        return ()
 
 
 def _build_synonym_index() -> dict[str, set[str]]:
@@ -281,7 +280,7 @@ class MultiSurfaceBeliefIndexer:
             if not concepts:
                 continue
             expanded = tuple(sorted(expand_concepts(concepts, stripped)))
-            entry_id = hashlib.sha256(f"{surface_type}:{rel_str}:{line_no}:{stripped}".encode("utf-8")).hexdigest()[:16]
+            entry_id = hashlib.sha256(f"{surface_type}:{rel_str}:{line_no}:{stripped}".encode()).hexdigest()[:16]
             results.append(
                 SurfaceEntry(
                     entry_id=entry_id,

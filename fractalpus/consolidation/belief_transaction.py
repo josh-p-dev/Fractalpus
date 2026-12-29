@@ -9,14 +9,14 @@ immediate 100% atomic rollback restoring every touched file byte-for-byte.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import hashlib
-import json
 from pathlib import Path
 from typing import Any
-import uuid
 
 from fractalpus.consolidation.supersession_graph import format_utc_iso
 
@@ -287,7 +287,7 @@ class BeliefTransactionCoordinator:
                         detail=f"propagated {op.claim_id}",
                     )
                 )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - any propagator fault must trigger atomic rollback
             failed_surface = op.surface_type if "op" in locals() else "unknown"
             error_msg = f"{type(exc).__name__}: {exc}"
             restored_digests = self._rollback(manifest)

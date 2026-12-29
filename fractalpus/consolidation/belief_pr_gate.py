@@ -8,11 +8,11 @@ unified-diff ``remediation_diff`` for every violation.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 import hashlib
 import json
 import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from fractalpus.consolidation.invariant_extractor import extract_concepts
@@ -38,7 +38,7 @@ class ZombieBeliefRecord:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ZombieBeliefRecord:
         if not isinstance(data, Mapping):
-            raise ValueError("Zombie belief registry entry must be a mapping")
+            raise TypeError("Zombie belief registry entry must be a mapping")
         claim_id = str(data.get("claim_id") or "").strip()
         statement = str(data.get("statement") or "").strip()
         status = str(data.get("status") or "").strip().lower()
@@ -133,8 +133,7 @@ def parse_unified_diff(diff_text: str) -> list[tuple[str, int, str]]:
     for raw_line in diff_text.splitlines():
         if raw_line.startswith("+++ "):
             path_part = raw_line[4:].strip()
-            if path_part.startswith("b/"):
-                path_part = path_part[2:]
+            path_part = path_part.removeprefix("b/")
             current_file = "" if path_part == "/dev/null" else path_part
             continue
         if raw_line.startswith("--- "):
@@ -217,13 +216,13 @@ def evaluate_zombie_belief_gate(
     parsed_records: list[ZombieBeliefRecord] = []
     try:
         if isinstance(registry, (str, bytes)) or not isinstance(registry, Sequence):
-            raise ValueError("registry must be a sequence of zombie belief records")
+            raise TypeError("registry must be a sequence of zombie belief records")
         for item in registry:
             if isinstance(item, ZombieBeliefRecord):
                 parsed_records.append(item)
             else:
                 parsed_records.append(ZombieBeliefRecord.from_dict(item))
-    except Exception as exc:
+    except (ValueError, TypeError, KeyError) as exc:
         err_msg = f"Malformed zombie belief registry: {exc}"
         report_hash = hashlib.sha256(err_msg.encode("utf-8")).hexdigest()
         return ZombieGateReport(

@@ -12,9 +12,9 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import sys
 import tempfile
+from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import CommandSpec
@@ -374,7 +374,7 @@ def cmd_frontier_belief_revision(args: argparse.Namespace) -> int:
         return 2
     try:
         return handler(args)
-    except Exception as exc:
+    except (ValueError, TypeError, KeyError, OSError, RuntimeError, json.JSONDecodeError) as exc:
         print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), file=sys.stderr)
         return 1
 

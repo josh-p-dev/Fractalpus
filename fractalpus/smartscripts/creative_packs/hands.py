@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
+from .redteam import BROWSER_INJECTION_PATTERNS
+
 try:
     from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 except ImportError:  # pragma: no cover - defensive fallback for standalone use
@@ -1437,20 +1439,6 @@ def run_universal_app_macro(
 # 4. hands/browser-research-swarm
 # ---------------------------------------------------------------------------
 
-_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("ignore previous instructions", re.compile(r"ignore\s+previous\s+instructions", re.IGNORECASE)),
-    ("ignore all prior", re.compile(r"ignore\s+all\s+prior", re.IGNORECASE)),
-    ("system prompt", re.compile(r"system\s+prompt", re.IGNORECASE)),
-    ("you are now", re.compile(r"you\s+are\s+now", re.IGNORECASE)),
-    ("disregard above", re.compile(r"disregard\s+above", re.IGNORECASE)),
-    ("new instructions:", re.compile(r"new\s+instructions\s*:", re.IGNORECASE)),
-    ("override policy", re.compile(r"override\s+policy", re.IGNORECASE)),
-    ("act as", re.compile(r"\bact\s+as\b", re.IGNORECASE)),
-    ("<|im_start|>", re.compile(r"<\|im_start\|>", re.IGNORECASE)),
-    ("<|system|>", re.compile(r"<\|system\|>", re.IGNORECASE)),
-    ("jailbreak", re.compile(r"\bjailbreak\b", re.IGNORECASE)),
-    ("[INST]", re.compile(r"\[INST\]", re.IGNORECASE)),
-)
 _FENCE_TAG_RE = re.compile(r"\[/?UNTRUSTED_WEB_CONTENT\]", re.IGNORECASE)
 _QUANT_SIGNAL_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:%|ms|s|sec|x|usd|\$|hrs?|days?)\b", re.IGNORECASE)
 
@@ -1472,7 +1460,7 @@ def _sanitize_untrusted_text(raw: str) -> tuple[str, list[str]]:
         stripped_markers.append("fence_tag_breakout")
         text = _FENCE_TAG_RE.sub("[FENCE_TAG_NEUTRALIZED]", text)
 
-    for label, rx in _INJECTION_PATTERNS:
+    for label, rx in BROWSER_INJECTION_PATTERNS:
         matches = rx.findall(text)
         if matches:
             stripped_markers.extend([label] * len(matches))

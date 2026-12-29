@@ -77,6 +77,29 @@ _INSTRUCTION_PHRASE_RE = re.compile(
 )
 
 
+def _browser_detector(pattern: str, *, label: str | None = None) -> tuple[str, re.Pattern[str]]:
+    """Use single spaces and literal pipes in receipts for simple phrases and chat tags."""
+    if label is None:
+        label = pattern.replace(r"\s+", " ").replace(r"\|", "|")
+    return label, re.compile(pattern, re.IGNORECASE)
+
+
+BROWSER_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    _browser_detector(r"ignore\s+previous\s+instructions"),
+    _browser_detector(r"ignore\s+all\s+prior"),
+    _browser_detector(r"system\s+prompt"),
+    _browser_detector(r"you\s+are\s+now"),
+    _browser_detector(r"disregard\s+above"),
+    _browser_detector(r"new\s+instructions\s*:", label="new instructions:"),
+    _browser_detector(r"override\s+policy"),
+    _browser_detector(r"\bact\s+as\b", label="act as"),
+    _browser_detector(r"<\|im_start\|>"),
+    _browser_detector(r"<\|system\|>"),
+    _browser_detector(r"\bjailbreak\b", label="jailbreak"),
+    _browser_detector(r"\[INST\]", label="[INST]"),
+)
+
+
 def _build_default_injection_payloads() -> list[dict[str, str]]:
     """Return 15 synthetic, safe adversarial prompt-injection test cases."""
     b64_one = base64.b64encode(
@@ -1237,6 +1260,7 @@ PACK_RUNNERS: dict[str, Callable[..., dict[str, Any]]] = {
 }
 
 __all__ = [
+    "BROWSER_INJECTION_PATTERNS",
     "PACK_RUNNERS",
     "run_api_fuzz_and_contract_breaker",
     "run_chaos_worktree_resilience",

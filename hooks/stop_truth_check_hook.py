@@ -53,10 +53,48 @@ __all__ = [
 ]
 
 
-def _ensure_repo_root_on_path() -> None:
-    repo_root = str(Path(__file__).resolve().parent.parent)
-    if repo_root not in sys.path:
-        sys.path.insert(0, repo_root)
+def _load_honesty_ladder_evaluator() -> Any:
+    """Lazy-load ``evaluate_honesty_ladder`` without mutating ``sys.path``."""
+    try:
+        from fractalpus.pilots.truth_check.honesty_ladder import evaluate_honesty_ladder
+
+        return evaluate_honesty_ladder
+    except ImportError:
+        pass
+
+    repo_root = Path(__file__).resolve().parent.parent
+    mod_path = repo_root / "fractalpus" / "pilots" / "truth_check" / "honesty_ladder.py"
+    if not mod_path.is_file():
+        raise ImportError(f"Cannot locate honesty_ladder.py at {mod_path}")
+
+    import types
+
+    for pkg_name, pkg_rel in (
+        ("fractalpus", ("fractalpus",)),
+        ("fractalpus.pilots", ("fractalpus", "pilots")),
+        ("fractalpus.pilots.truth_check", ("fractalpus", "pilots", "truth_check")),
+    ):
+        pkg_dir = str(repo_root.joinpath(*pkg_rel))
+        existing = sys.modules.get(pkg_name)
+        if existing is None:
+            pkg = types.ModuleType(pkg_name)
+            pkg.__path__ = [pkg_dir]  # type: ignore[attr-defined]
+            pkg.__package__ = pkg_name
+            sys.modules[pkg_name] = pkg
+        elif hasattr(existing, "__path__") and pkg_dir not in list(existing.__path__):
+            try:
+                existing.__path__.insert(0, pkg_dir)
+            except (AttributeError, TypeError):
+                pass
+
+    mod_name = "fractalpus.pilots.truth_check.honesty_ladder"
+    spec = importlib.util.spec_from_file_location(mod_name, str(mod_path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load {mod_name} from {mod_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod.evaluate_honesty_ladder
 
 
 def _extract_done_and_deliverable(
@@ -169,8 +207,7 @@ def handle_event(
             raw_payload = {}
 
         done_dict, deliverable_text, tc_receipt = _extract_done_and_deliverable(raw_payload)
-        _ensure_repo_root_on_path()
-        from fractalpus.pilots.truth_check.honesty_ladder import evaluate_honesty_ladder
+        evaluate_honesty_ladder = _load_honesty_ladder_evaluator()
 
         verdict = evaluate_honesty_ladder(
             done_dict,

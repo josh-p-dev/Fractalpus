@@ -214,11 +214,6 @@
             "type": "command",
             "command": "python ./hooks/post_tool_use_dispatcher.py",
             "timeout": 10
-          },
-          {
-            "type": "command",
-            "command": "python ./hooks/composition_reflex_hook.py",
-            "timeout": 5
           }
         ]
       }
@@ -230,11 +225,6 @@
       {
         "type": "command",
         "command": "python ./hooks/session_end_octopus_hook.py",
-        "timeout": 5
-      },
-      {
-        "type": "command",
-        "command": "python ./hooks/stop_truth_check_hook.py",
         "timeout": 5
       }
     ]

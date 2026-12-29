@@ -1343,6 +1343,26 @@ def run_stop_hook(payload: dict[str, Any] | None = None, *, budget_ms: float | N
     }
 
 
+def _load_stop_truth_check_hook() -> Any | None:
+    """Lazy-load sibling `hooks/stop_truth_check_hook.py` without mutating `sys.path`."""
+    existing = sys.modules.get("hooks.stop_truth_check_hook")
+    if existing is not None:
+        return existing
+    hook_path = Path(__file__).resolve().parent / "stop_truth_check_hook.py"
+    if not hook_path.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("hooks.stop_truth_check_hook", str(hook_path))
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules.setdefault("hooks.stop_truth_check_hook", mod)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def main() -> int:
     try:
         payload = _read_stdin_json()
@@ -1350,7 +1370,16 @@ def main() -> int:
             with suppress(Exception):
                 _load_octopus_brain()
         resp = run_stop_hook(payload)
-        _emit_response(resp if isinstance(resp, dict) else {})
+        out = resp if isinstance(resp, dict) else {}
+        if isinstance(payload, dict) and payload and out:
+            with suppress(Exception):
+                truth_mod = _load_stop_truth_check_hook()
+                handler = getattr(truth_mod, "handle_event", None) if truth_mod is not None else None
+                if callable(handler):
+                    verdict = handler(payload)
+                    if isinstance(verdict, dict):
+                        out["honestyLadder"] = verdict
+        _emit_response(out)
     except Exception:  # noqa: BLE001
         try:
             _emit_response({})

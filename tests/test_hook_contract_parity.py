@@ -44,8 +44,10 @@ DISPATCHER_HOOKS: frozenset[str] = frozenset(
 REQUIRED_HOOKS_JSON_SCRIPTS: frozenset[str] = frozenset({"session_start.py"}) | DISPATCHER_HOOKS
 DELEGATED_HOOKS: frozenset[str] = frozenset(
     {
+        "composition_reflex_hook.py",
         "native_cutover.py",
         "native_hook_shim.py",
+        "stop_truth_check_hook.py",
         "tool_output_spooled_filter.py",
     }
 )

@@ -1085,6 +1085,20 @@ def dispatch_post_tool_use(payload: dict[str, Any], *, allow_native: bool = True
         except Exception as exc:
             _warn_degraded("autonomic_jit_distiller", exc)
 
+    # 6b. In-the-moment Composition Reflex hook (shell tools only; <5ms S0, fail-open)
+    if tool_lower in _JIT_DISTILLER_TOOLS:
+        try:
+            comp_mod = _load_sibling_module("composition_reflex_hook")
+            comp_handler = getattr(comp_mod, "handle_event", None)
+            if callable(comp_handler):
+                comp_res = comp_handler(payload)
+                if isinstance(comp_res, dict):
+                    _collect_post_output(
+                        comp_res, additional_contexts, system_messages, inject_steps, extras
+                    )
+        except Exception as exc:
+            _warn_degraded("composition_reflex_hook", exc)
+
     # 7. Default-ON stigmergic pheromone decay/reinforcement (pure-stdlib safe, fail-open)
     if tool_lower in _TELEMETRY_TOOLS:
         try:

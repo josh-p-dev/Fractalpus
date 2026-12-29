@@ -523,16 +523,28 @@ def probe_python_interpreter(
         return None
 
 
+def _normalize_preferred_accelerator(value: str | None) -> str | None:
+    """Normalize an accelerator preference; ``None``/``""``/``"none"``/``"auto"`` mean auto."""
+    if value is None:
+        return None
+    norm = str(value).strip().lower()
+    if norm in ("", "none", "auto"):
+        return None
+    return norm
+
+
 def rank_backend_candidate(
     info: Mapping[str, Any],
     *,
     deep_import: bool,
+    preferred_accelerator: str | None = None,
 ) -> tuple[int, str, str | None, str | None] | None:
     """Return ``(rank, backend, device, gpu_name)`` for the strongest verified backend.
 
     Deep-import ranking order:
     ``cuda`` (5) > ``mlx`` (4) > ``mps`` (3) > ``kokoro_onnx`` (2) > ``cpu`` (1).
     """
+    pref = _normalize_preferred_accelerator(preferred_accelerator)
     kokoro_ready = bool(info.get("kokoro") and info.get("soundfile") and info.get("torch"))
     mlx_ready = bool(info.get("mlx_audio"))
     onnx_ready = bool(info.get("kokoro_onnx"))
@@ -548,9 +560,14 @@ def rank_backend_candidate(
     options: list[tuple[int, str, str | None, str | None]] = []
     if kokoro_ready:
         raw_device_count = info.get("device_count")
-        cuda_count_ok = raw_device_count is None or int(raw_device_count) > 0
-        if info.get("cuda_available") is True and cuda_count_ok:
-            options.append((BACKEND_RANK_CUDA, "kokoro", "cuda", info.get("gpu_name")))
+        cuda_verified_flag = info.get("cuda_verified")
+        cuda_count_ok = raw_device_count is not None and int(raw_device_count) > 0
+        cuda_verified_ok = (cuda_verified_flag is True) if "cuda_verified" in info else (
+            info.get("cuda_available") is True and cuda_count_ok
+        )
+        if info.get("cuda_available") is True and cuda_verified_ok and cuda_count_ok:
+            gpu_name_raw = info.get("gpu_name")
+            options.append((BACKEND_RANK_CUDA, "kokoro", "cuda", gpu_name_raw))
         elif info.get("mps_available") is True:
             options.append(
                 (
@@ -576,7 +593,24 @@ def rank_backend_candidate(
             options.append((BACKEND_RANK_CPU, "mlx_audio", "cpu", None))
     if onnx_ready:
         options.append((BACKEND_RANK_ONNX, "kokoro_onnx", "onnx", None))
-    return max(options, key=lambda item: item[0]) if options else None
+
+    if not options:
+        return None
+
+    if pref == "cpu":
+        cpu_priority = {"kokoro": 3, "mlx_audio": 2, "kokoro_onnx": 1}
+        best_cpu_backend = max(
+            (opt[1] for opt in options),
+            key=lambda b: cpu_priority.get(b, 0),
+        )
+        return (BACKEND_RANK_CPU, best_cpu_backend, "cpu", None)
+
+    if pref in ("cuda", "mlx", "mps", "onnx"):
+        matching = [opt for opt in options if opt[2] == pref]
+        if matching:
+            return max(matching, key=lambda item: item[0])
+
+    return max(options, key=lambda item: item[0])
 
 
 def discover_accelerator_runtime(
@@ -587,10 +621,17 @@ def discover_accelerator_runtime(
     platform: str | None = None,
     probe_fn: Callable[..., dict[str, Any] | None] | None = None,
     env: Mapping[str, str] | None = None,
+    preferred_accelerator: str | None = None,
 ) -> dict[str, Any]:
     """Discover the strongest verified Kokoro accelerator runtime and media toolchain."""
     plat = sys.platform if platform is None else platform
     eff_env = os.environ if env is None else env
+    raw_pref = (
+        preferred_accelerator
+        if preferred_accelerator is not None
+        else eff_env.get("FRACTALPUS_KOKORO_ACCELERATOR")
+    )
+    pref = _normalize_preferred_accelerator(raw_pref)
     ffmpeg_path = which_tool("ffmpeg", platform=plat)
     ffprobe_path = which_tool("ffprobe", platform=plat)
     espeak_ng_path = discover_espeak_ng_path(base_env=eff_env, platform=plat)
@@ -610,6 +651,8 @@ def discover_accelerator_runtime(
     best_backend: str | None = None
     best_device: str | None = None
     best_gpu_name: str | None = None
+    best_matches_pref = False
+    _cpu_backend_priority = {"kokoro": 3, "mlx_audio": 2, "kokoro_onnx": 1}
 
     candidate_paths = (
         candidate_interpreters(platform=plat)
@@ -631,7 +674,11 @@ def discover_accelerator_runtime(
             )
             continue
 
-        fast_choice = rank_backend_candidate(fast_info, deep_import=False)
+        fast_choice = rank_backend_candidate(
+            fast_info,
+            deep_import=False,
+            preferred_accelerator=pref,
+        )
         if fast_choice is None:
             probed.append(fast_info)
             rejected_candidates.append(
@@ -661,7 +708,11 @@ def discover_accelerator_runtime(
             continue
 
         probed.append(deep_info)
-        choice = rank_backend_candidate(deep_info, deep_import=True)
+        choice = rank_backend_candidate(
+            deep_info,
+            deep_import=True,
+            preferred_accelerator=pref,
+        )
         if choice is None:
             rejected_candidates.append(
                 {
@@ -673,10 +724,32 @@ def discover_accelerator_runtime(
             )
             continue
 
-        if choice[0] > best_rank:
+        cand_matches_pref = bool(pref is not None and choice[2] == pref)
+        should_take = False
+        if best is None:
+            should_take = True
+        elif pref == "cpu":
+            cur_pri = _cpu_backend_priority.get(str(choice[1]), 0)
+            best_pri = _cpu_backend_priority.get(str(best_backend), 0)
+            if cur_pri > best_pri:
+                should_take = True
+        elif pref is not None:
+            if (cand_matches_pref and not best_matches_pref) or (
+                cand_matches_pref == best_matches_pref and choice[0] > best_rank
+            ):
+                should_take = True
+        elif choice[0] > best_rank:
+            should_take = True
+
+        if should_take:
             best = deep_info
             best_rank, best_backend, best_device, best_gpu_name = choice
-            if best_rank >= early_stop_rank:
+            best_matches_pref = cand_matches_pref
+            if pref is None and best_rank >= early_stop_rank:
+                break
+            if pref in ("cuda", "mlx", "mps", "onnx") and best_matches_pref:
+                break
+            if pref == "cpu" and best_backend == "kokoro":
                 break
 
     if not deep_import:
@@ -684,6 +757,7 @@ def discover_accelerator_runtime(
         mps_available: bool | None = None
         mlx_available: bool | None = None
         accelerator_available: bool | None = None
+        hardware_gpu_available: bool | None = None
         gpu_available: bool | None = None
         cuda_verified = False
         device_count = 0
@@ -693,6 +767,7 @@ def discover_accelerator_runtime(
         mps_available = False
         mlx_available = False
         accelerator_available = False
+        hardware_gpu_available = False
         gpu_available = False
         cuda_verified = False
         device_count = 0
@@ -700,14 +775,24 @@ def discover_accelerator_runtime(
     else:
         raw_cuda = best.get("cuda_available")
         raw_count = best.get("device_count")
-        parsed_count = int(raw_count) if raw_count is not None else (1 if raw_cuda is True else 0)
-        cuda_verified = bool(best.get("cuda_verified", raw_cuda is not None))
-        cuda_available = bool(raw_cuda is True and parsed_count > 0)
+        has_cuda_verified_key = "cuda_verified" in best
+        cuda_verified = (
+            bool(best.get("cuda_verified") is True)
+            if has_cuda_verified_key
+            else bool(raw_cuda is not None)
+        )
+        parsed_count = int(raw_count) if raw_count is not None else 0
+        cuda_available = bool(raw_cuda is True and cuda_verified and parsed_count > 0)
         device_count = parsed_count if cuda_available else 0
         mps_available = bool(best.get("mps_available") is True)
         mlx_available = bool(best.get("mlx_available") is True)
-        accelerator_available = bool(cuda_available or mps_available or mlx_available)
-        gpu_available = accelerator_available
+        hardware_gpu_available = bool(cuda_available or mps_available or mlx_available)
+        if best_device == "cpu":
+            accelerator_available = False
+            gpu_available = False
+        else:
+            accelerator_available = hardware_gpu_available
+            gpu_available = hardware_gpu_available
         deep_import_verified = True
 
     if best_device in BACKEND_RANKS:
@@ -715,9 +800,19 @@ def discover_accelerator_runtime(
     else:
         accelerator = None
 
-    # Never report stale gpu_name when verified accelerator probe failed.
-    if deep_import and not accelerator_available:
+    # Never report stale gpu_name when running on CPU or when verified accelerator probe failed.
+    if best_device == "cpu" or (deep_import and not accelerator_available):
         best_gpu_name = None
+
+    if pref is None:
+        preference_honored = True
+        fallback_reason: str | None = None
+    elif best is not None and best_device == pref:
+        preference_honored = True
+        fallback_reason = None
+    else:
+        preference_honored = False
+        fallback_reason = f"preferred_accelerator_unavailable:{pref}"
 
     return {
         "available": best is not None,
@@ -728,6 +823,7 @@ def discover_accelerator_runtime(
         "accelerator": accelerator,
         "gpu_name": best_gpu_name,
         "gpu_available": gpu_available,
+        "hardware_gpu_available": hardware_gpu_available,
         "device_count": device_count,
         "cuda_available": cuda_available,
         "cuda_verified": cuda_verified,
@@ -735,6 +831,9 @@ def discover_accelerator_runtime(
         "mlx_available": mlx_available,
         "accelerator_available": accelerator_available,
         "deep_import_verified": deep_import_verified,
+        "preferred_accelerator": pref,
+        "preference_honored": preference_honored,
+        "fallback_reason": fallback_reason,
         "probe_mode": (
             str(best.get("probe_mode"))
             if best and best.get("probe_mode")

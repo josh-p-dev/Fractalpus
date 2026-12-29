@@ -51,8 +51,8 @@ from fractalpus.quality.deliverable_qa_gate import (
 
 __all__ = ["produce_longform_podcast"]
 
-_DEFAULT_HOSTS: tuple[str, str] = ("Maya", "Leo")
-_DEFAULT_VOICES: tuple[str, str] = ("af_heart", "am_michael")
+_DEFAULT_HOSTS: tuple[str, ...] = ("Maya", "Leo", "Nova", "Kai")
+_DEFAULT_VOICES: tuple[str, ...] = ("af_heart", "am_michael", "af_bella", "am_fenrir")
 _MAX_CONTINUATIONS = 3
 _MAX_REPAIR_PASSES = 3
 
@@ -156,18 +156,118 @@ _DETERMINISTIC_HOST_B_ANGLES: tuple[str, ...] = (
 )
 
 
-def _normalize_hosts(hosts: Sequence[str]) -> tuple[str, str]:
+_DETERMINISTIC_HOST_C_ANGLES: tuple[str, ...] = (
+    "From an operations standpoint on {topic}, the decisive question is what happens when {beat} degrades mid-run at peak load.",
+    "During an incident touching {topic}, teams want one unambiguous receipt tied to {claim_phrase} rather than three dashboards that disagree.",
+    "Recovery speed around {topic} depends on whether rollback leaves {beat} clean without manual database surgery.",
+    "Look at the operational blast radius of {question} Isolating state transitions keeps partial failures contained to a single lane.",
+    "When {beat} runs unattended overnight, deterministic retry rules matter far more than optimistic peak throughput benchmarks.",
+    "Alert noise hides real regressions in {topic}. Tying pages strictly to violated invariants around {claim_phrase} keeps on-call sharp.",
+    "Stale caches and orphaned locks are where {topic} usually breaks in production, not in clean single-threaded tests.",
+    "Before trusting automation around {beat}, verify what the shutdown path leaves behind when a worker exits mid-step.",
+    "Predictable latency budgets give operators room to act. Hidden background retries inside {topic} erase that margin quickly.",
+    "Every manual runbook step attached to {beat} is a future outage waiting for the busiest hour of the week.",
+)
+
+_DETERMINISTIC_HOST_D_ANGLES: tuple[str, ...] = (
+    "Zooming out to developer experience on {topic}, {beat} only sticks if the fast path matches the safe path by default.",
+    "Users rarely care about internal abstractions behind {topic}. They notice whether {question} resolves cleanly on the first try.",
+    "When {claim_phrase} drives a product workflow, clear error messages save more engineering hours than clever micro-optimizations.",
+    "Adoption breaks down when {beat} forces contributors to memorize tribal lore. Self-describing schemas keep onboarding fast.",
+    "Stepping back from implementation details, the biggest win in {topic} is removing steps developers used to run by hand.",
+    "If we ask teams to adopt tighter gates on {topic}, the feedback loop around {beat} has to stay quick enough for daily iteration.",
+    "Readable outputs build trust faster than dense logs. Showing {claim_phrase} right next to the decision makes reviews effortless.",
+    "Complexity that never reaches the user still slows shipping. Trimming unnecessary knobs around {topic} helps everyone move faster.",
+    "A strong contract for {beat} lets downstream builders experiment safely without waiting on central approval queues.",
+    "Closing the loop on {question}, the simplest design that preserves exact receipts usually wins both reliability and adoption.",
+)
+
+_PANEL_ROLE_SPECS: tuple[tuple[str, str], ...] = (
+    ("Lead Architect", "frames system structure, invariants, and exact boundaries"),
+    ("Skeptical Reviewer", "challenges assumptions, edge cases, and failure modes"),
+    ("Operations Pragmatist", "focuses on reliability, incident triage, rollback, and receipts"),
+    ("Product and DX Strategist", "weighs developer experience, adoption, and user-facing clarity"),
+)
+
+
+def _normalize_host_list(
+    hosts: Sequence[str],
+    *,
+    host_count: int | None = None,
+) -> list[str]:
+    """Normalize, deduplicate, and optionally size-pad/truncate a host list for 1..N hosts."""
     cleaned: list[str] = []
     for h in hosts:
         name = re.sub(r"[^A-Za-z0-9 _-]", "", str(h or "")).strip()
         if name and name not in cleaned:
             cleaned.append(name)
-    if len(cleaned) >= 2:
-        return cleaned[0], cleaned[1]
-    if len(cleaned) == 1:
-        fallback = _DEFAULT_HOSTS[1] if cleaned[0] != _DEFAULT_HOSTS[1] else _DEFAULT_HOSTS[0]
-        return cleaned[0], fallback
-    return _DEFAULT_HOSTS
+
+    if host_count is None:
+        return cleaned if cleaned else list(_DEFAULT_HOSTS[:2])
+
+    target = max(1, int(host_count))
+    if len(cleaned) > target:
+        return cleaned[:target]
+
+    result = list(cleaned)
+    for default_name in _DEFAULT_HOSTS:
+        if len(result) >= target:
+            break
+        if default_name not in result:
+            result.append(default_name)
+
+    idx = len(_DEFAULT_HOSTS) + 1
+    while len(result) < target:
+        candidate = f"Host{idx}"
+        if candidate not in result:
+            result.append(candidate)
+        idx += 1
+    return result
+
+
+def _normalize_voices_for_hosts(voices: Sequence[str], host_count: int) -> list[str]:
+    """Normalize voice list for ``host_count`` hosts.
+
+    - For 1-host solo memos: only 1 voice is required.
+    - When caller passes the default 2-tuple (or 2 distinct voices) for a 3+/N-host show,
+      expand cleanly from ``_DEFAULT_VOICES`` (cycling beyond 4) so multi-host episodes
+      receive distinct voices automatically.
+    - When caller explicitly passes duplicate voices for a multi-host show (e.g. two
+      identical voices for a 2-host episode), preserve them so fail-closed prechecks fire.
+    """
+    cleaned = [str(v).strip() for v in voices if str(v).strip()]
+    target = max(1, int(host_count))
+    if not cleaned:
+        cleaned = list(_DEFAULT_VOICES[: max(1, min(target, len(_DEFAULT_VOICES)))])
+
+    if target == 1:
+        return [cleaned[0]]
+
+    distinct_cleaned = list(dict.fromkeys(cleaned))
+    # Preserve intentional duplicate-voice collapse (e.g. ("af_heart", "af_heart") for 2-host)
+    if len(cleaned) >= 2 and len(distinct_cleaned) < len(cleaned) and len(distinct_cleaned) < target:
+        return cleaned
+
+    if len(cleaned) >= target:
+        return cleaned[:target]
+
+    # Expand from default voice pool when fewer voices than hosts were provided
+    expanded = list(cleaned)
+    for dv in _DEFAULT_VOICES:
+        if len(expanded) >= target:
+            break
+        if dv not in expanded:
+            expanded.append(dv)
+    cycle_idx = 0
+    while len(expanded) < target:
+        expanded.append(_DEFAULT_VOICES[cycle_idx % len(_DEFAULT_VOICES)])
+        cycle_idx += 1
+    return expanded
+
+
+def _normalize_hosts(hosts: Sequence[str]) -> tuple[str, str]:
+    pair = _normalize_host_list(hosts, host_count=2)
+    return pair[0], pair[1]
 
 
 def _sanitize_for_speech(text: str) -> str:
@@ -508,20 +608,21 @@ def _build_outline(
 
 def _build_chapter_system_prompt(
     host_a: str,
-    host_b: str,
-    retired_metaphors: set[str],
+    host_b: str = "",
+    retired_metaphors: set[str] | None = None,
     *,
+    hosts: Sequence[str] | None = None,
     has_source_briefing: bool = False,
     host_personas: Mapping[str, Any] | None = None,
 ) -> str:
-    retired_text = ", ".join(sorted(retired_metaphors)) if retired_metaphors else "none yet"
-    personas = dict(host_personas) if isinstance(host_personas, Mapping) else compile_host_personas(host_a, host_b)
-    persona_block = (
-        f"Positional Host Personas (ACTIVE — {personas.get('turn_rule', 'a_1 -> a_2 -> a_1 -> a_2')}):\n"
-        f"- {host_a} (a_1, {personas.get('a1_pole_code', '++-++')}): {personas.get('a1_prompt', '')}\n"
-        f"- {host_b} (a_2, {personas.get('a2_pole_code', '+-+-+')}): {personas.get('a2_prompt', '')}\n"
-        f"- Close every chapter/act on {host_b} (a_2) with a decisive synthesis beat.\n"
-    )
+    retired_set = retired_metaphors if retired_metaphors is not None else set()
+    retired_text = ", ".join(sorted(retired_set)) if retired_set else "none yet"
+    if hosts is not None:
+        host_list = _normalize_host_list(hosts)
+    else:
+        raw_pair = [h for h in (host_a, host_b) if str(h or "").strip()]
+        host_list = _normalize_host_list(raw_pair) if raw_pair else list(_DEFAULT_HOSTS[:2])
+
     grounding_rule = (
         "- CLOSED-WORLD SOURCE GROUNDING (MANDATORY): Discuss ONLY facts, figures, timelines, "
         "hardware, architectures, and events explicitly present in the Source Briefing and "
@@ -535,23 +636,79 @@ def _build_chapter_system_prompt(
         else "- Stay strictly grounded in the provided facts and numbers; NEVER invent fake timelines, "
         "hardware anecdotes, or distort currency amounts into item counts.\n"
     )
+
+    if len(host_list) == 1:
+        solo = host_list[0]
+        return (
+            f"You are writing a sharp, candid solo technical voice memo narrated by {solo}.\n"
+            f"Format every spoken paragraph strictly as `**{solo}:** ...`.\n"
+            f"Showrunner Law (Helicopter-Over-the-Forest / Anti-Tree-Simulator):\n"
+            f"Convey big-picture strategic arcs, vivid mental models, candid self-critique, and "
+            f"memorable takeaways while remaining 100% grounded in the real source facts.\n"
+            f"Rules:\n"
+            f"{grounding_rule}"
+            f"- NEVER recite raw PR/issue numbers, CLI flags, environment variable names, or package-manager paths.\n"
+            f"- NEVER use TED-talk contrast clichés such as 'not X, it is Y', 'isn't just a', or 'less about X and more about Y'.\n"
+            f"- NEVER open a turn with sycophant filler like 'Right,', 'Exactly,', 'Spot on,', 'Great question,', or 'I love that,'.\n"
+            f"- NEVER include markdown code blocks, backticks, URLs, hex SHAs, or raw file paths.\n"
+            f"- Do NOT reuse any retired metaphor families: {retired_text}.\n"
+            f"- Output spoken monologue lines only, with no chapter heading."
+        )
+
+    if len(host_list) == 2:
+        h_a, h_b = host_list[0], host_list[1]
+        personas = dict(host_personas) if isinstance(host_personas, Mapping) else compile_host_personas(h_a, h_b)
+        persona_block = (
+            f"Positional Host Personas (ACTIVE — {personas.get('turn_rule', 'a_1 -> a_2 -> a_1 -> a_2')}):\n"
+            f"- {h_a} (a_1, {personas.get('a1_pole_code', '++-++')}): {personas.get('a1_prompt', '')}\n"
+            f"- {h_b} (a_2, {personas.get('a2_pole_code', '+-+-+')}): {personas.get('a2_prompt', '')}\n"
+            f"- Close every chapter/act on {h_b} (a_2) with a decisive synthesis beat.\n"
+        )
+        return (
+            f"You are writing a sharp, natural, dry-witted technical podcast dialogue between "
+            f"{h_a} and {h_b} in the style of Dwarkesh, Acquired, and oxide and friends.\n"
+            f"{persona_block}"
+            f"Showrunner Law (Helicopter-Over-the-Forest / Anti-Tree-Simulator):\n"
+            f"A Humanizer podcast is a helicopter ride over the forest with two witty, candid friends "
+            f"representing the swarm — NEVER a tree simulator or spoken changelog. Convey big-picture "
+            f"strategic arcs, vivid mental models, candid self-critique, and memorable takeaways that "
+            f"the listener's brain retains and enjoys, while remaining 100% grounded in the real source "
+            f"facts (zero invented backstories/timelines).\n"
+            f"Rules:\n"
+            f"{grounding_rule}"
+            f"- NEVER recite raw PR/issue numbers (e.g. 'PR #3045', 'issue 3035'), CLI flags ('--flag'), "
+            f"environment variable names ('PATH', 'PYTHONPATH'), or package-manager path lists; "
+            f"translate technical receipts into macro strategic cause-and-effect.\n"
+            f"- Format every spoken turn strictly as `**{h_a}:** ...` or `**{h_b}:** ...`.\n"
+            f"- Alternate turns with roughly balanced 50/50 speaking time.\n"
+            f"- Hosts disagree constructively, ask blunt skeptical engineering questions, and cite concrete numbers.\n"
+            f"- NEVER use TED-talk contrast clichés such as 'not X, it is Y', 'isn't just a', or 'less about X and more about Y'.\n"
+            f"- NEVER open a turn with sycophant filler like 'Right,', 'Exactly,', 'Spot on,', 'Great question,', or 'I love that,'.\n"
+            f"- NEVER include markdown code blocks, backticks, URLs, hex SHAs, or raw file paths.\n"
+            f"- Do NOT reuse any retired metaphor families: {retired_text}.\n"
+            f"- Output spoken dialogue lines only, with no chapter heading."
+        )
+
+    # 3+ host panel / roundtable
+    host_names_joined = ", ".join(host_list[:-1]) + f", and {host_list[-1]}"
+    role_lines = "\n".join(
+        f"- {name} ({_PANEL_ROLE_SPECS[idx % len(_PANEL_ROLE_SPECS)][0]}): "
+        f"{_PANEL_ROLE_SPECS[idx % len(_PANEL_ROLE_SPECS)][1]}."
+        for idx, name in enumerate(host_list)
+    )
+    prefix_list = ", ".join(f"`**{name}:** ...`" for name in host_list)
     return (
-        f"You are writing a sharp, natural, dry-witted technical podcast dialogue between "
-        f"{host_a} and {host_b} in the style of Dwarkesh, Acquired, and oxide and friends.\n"
-        f"{persona_block}"
+        f"You are writing a sharp, natural, dry-witted technical roundtable podcast between "
+        f"{host_names_joined} in the style of Dwarkesh, Acquired, and oxide and friends.\n"
+        f"Panel Host Roles:\n{role_lines}\n"
         f"Showrunner Law (Helicopter-Over-the-Forest / Anti-Tree-Simulator):\n"
-        f"A Humanizer podcast is a helicopter ride over the forest with two witty, candid friends "
-        f"representing the swarm — NEVER a tree simulator or spoken changelog. Convey big-picture "
-        f"strategic arcs, vivid mental models, candid self-critique, and memorable takeaways that "
-        f"the listener's brain retains and enjoys, while remaining 100% grounded in the real source "
-        f"facts (zero invented backstories/timelines).\n"
+        f"Convey big-picture strategic arcs, vivid mental models, candid self-critique, and "
+        f"memorable takeaways while remaining 100% grounded in the real source facts.\n"
         f"Rules:\n"
         f"{grounding_rule}"
-        f"- NEVER recite raw PR/issue numbers (e.g. 'PR #3045', 'issue 3035'), CLI flags ('--flag'), "
-        f"environment variable names ('PATH', 'PYTHONPATH'), or package-manager path lists; "
-        f"translate technical receipts into macro strategic cause-and-effect.\n"
-        f"- Format every spoken turn strictly as `**{host_a}:** ...` or `**{host_b}:** ...`.\n"
-        f"- Alternate turns with roughly balanced 50/50 speaking time.\n"
+        f"- NEVER recite raw PR/issue numbers, CLI flags, environment variable names, or package-manager paths.\n"
+        f"- Format every spoken turn strictly as one of: {prefix_list}.\n"
+        f"- Give EVERY host balanced speaking turns across the chapter.\n"
         f"- Hosts disagree constructively, ask blunt skeptical engineering questions, and cite concrete numbers.\n"
         f"- NEVER use TED-talk contrast clichés such as 'not X, it is Y', 'isn't just a', or 'less about X and more about Y'.\n"
         f"- NEVER open a turn with sycophant filler like 'Right,', 'Exactly,', 'Spot on,', 'Great question,', or 'I love that,'.\n"
@@ -564,9 +721,18 @@ def _build_chapter_system_prompt(
 def _generate_chapter_deterministic(
     chapter: Mapping[str, Any],
     host_a: str,
-    host_b: str,
-    target_words: int,
+    host_b: str = "",
+    target_words: int = 150,
+    *,
+    host_list: Sequence[str] | None = None,
 ) -> str:
+    if host_list is not None:
+        eff_hosts = _normalize_host_list(host_list)
+    else:
+        raw_pair = [h for h in (host_a, host_b) if str(h or "").strip()]
+        eff_hosts = _normalize_host_list(raw_pair) if raw_pair else list(_DEFAULT_HOSTS[:2])
+
+    n_hosts = len(eff_hosts)
     idx = int(chapter.get("index") or 1)
     safe_topic = _sanitize_for_speech(str(chapter.get("topic") or "this system"))
     safe_title = _sanitize_for_speech(str(chapter.get("title") or safe_topic))
@@ -595,21 +761,36 @@ def _generate_chapter_deterministic(
     min_words = max(1, target_words)
 
     if source_points:
-        host_a_frames = (
-            "Looking directly at {title}: {point}.",
-            "The verified briefing for {title} notes that {point}.",
-            "One concrete detail in {title} stands out: {point}.",
-            "On the evidence side for {title}, {point}.",
+        source_frame_pools: tuple[tuple[str, ...], ...] = (
+            (
+                "Looking directly at {title}: {point}.",
+                "The verified briefing for {title} notes that {point}.",
+                "One concrete detail in {title} stands out: {point}.",
+                "On the evidence side for {title}, {point}.",
+            ),
+            (
+                "That matters for {title} because {point}.",
+                "Pushing on that detail in {title}: {point}.",
+                "Keeping the numbers exact for {title}, {point}.",
+                "The practical takeaway in {title} is clear: {point}.",
+            ),
+            (
+                "Operationally, {title} highlights a clear checkpoint: {point}.",
+                "From a reliability view on {title}, {point}.",
+                "When auditing {title} after a run, {point}.",
+                "The runtime receipt for {title} confirms that {point}.",
+            ),
+            (
+                "For teams adopting {title}, the plain takeaway is simple: {point}.",
+                "On developer clarity in {title}, {point}.",
+                "Stepping back from the internals of {title}, {point}.",
+                "The user-facing impact of {title} comes down to one fact: {point}.",
+            ),
         )
-        host_b_frames = (
-            "That matters for {title} because {point}.",
-            "Pushing on that detail in {title}: {point}.",
-            "Keeping the numbers exact for {title}, {point}.",
-            "The practical takeaway in {title} is clear: {point}.",
-        )
-        while words < min_words:
-            speaker = host_a if turn % 2 == 0 else host_b
-            frames = host_a_frames if turn % 2 == 0 else host_b_frames
+        while words < min_words or turn < n_hosts:
+            slot = turn % n_hosts
+            speaker = eff_hosts[slot]
+            frames = source_frame_pools[0 if n_hosts == 1 else slot % len(source_frame_pools)]
             pt1 = source_points[turn % len(source_points)]
             pt2 = source_points[(turn + 1) % len(source_points)]
             s1 = frames[turn % len(frames)].format(title=safe_title, point=pt1)
@@ -626,9 +807,16 @@ def _generate_chapter_deterministic(
                 break
         return "\n\n".join(lines)
 
-    while words < min_words:
-        speaker = host_a if turn % 2 == 0 else host_b
-        templates = _DETERMINISTIC_HOST_A_ANGLES if turn % 2 == 0 else _DETERMINISTIC_HOST_B_ANGLES
+    angle_pools: tuple[tuple[str, ...], ...] = (
+        _DETERMINISTIC_HOST_A_ANGLES,
+        _DETERMINISTIC_HOST_B_ANGLES,
+        _DETERMINISTIC_HOST_C_ANGLES,
+        _DETERMINISTIC_HOST_D_ANGLES,
+    )
+    while words < min_words or turn < n_hosts:
+        slot = turn % n_hosts
+        speaker = eff_hosts[slot]
+        templates = angle_pools[0 if n_hosts == 1 else slot % len(angle_pools)]
         tmpl_idx = (idx * 3 + turn) % len(templates)
         current_claim = claims[turn % len(claims)] if claims else claim_phrase
         sentence = templates[tmpl_idx].format(
@@ -637,7 +825,6 @@ def _generate_chapter_deterministic(
             question=question,
             claim_phrase=current_claim,
         )
-        # Add a second concrete sentence on alternating turns for natural pacing.
         next_idx = (tmpl_idx + 1) % len(templates)
         follow = templates[next_idx].format(
             topic=safe_topic,
@@ -664,17 +851,24 @@ def _generate_chapter_llm(
     retired_metaphors: set[str],
     caller: Callable[[dict[str, Any]], dict[str, Any]],
     *,
+    hosts: Sequence[str] | None = None,
     host_personas: Mapping[str, Any] | None = None,
 ) -> str:
+    if hosts is not None:
+        eff_hosts = _normalize_host_list(hosts)
+    else:
+        raw_pair = [h for h in (host_a, host_b) if str(h or "").strip()]
+        eff_hosts = _normalize_host_list(raw_pair) if raw_pair else list(_DEFAULT_HOSTS[:2])
     source_section = str(chapter.get("source_section") or "").strip()
     source_briefing = str(chapter.get("source_briefing") or "").strip()
     has_source_briefing = bool(source_section or source_briefing)
     sys_prompt = _build_chapter_system_prompt(
-        host_a,
-        host_b,
+        eff_hosts[0],
+        eff_hosts[1] if len(eff_hosts) >= 2 else "",
         retired_metaphors,
+        hosts=eff_hosts,
         has_source_briefing=has_source_briefing,
-        host_personas=host_personas,
+        host_personas=host_personas if len(eff_hosts) == 2 else None,
     )
     claims_text = "; ".join(str(c) for c in (chapter.get("anchored_claims") or [])) or "none"
     prompt_parts = [
@@ -692,9 +886,18 @@ def _generate_chapter_llm(
         prompt_parts.append(
             f"\n=== FULL EPISODE SOURCE BRIEFING (CONTEXT ONLY — DO NOT INVENT FACTS OUTSIDE THIS) ===\n{source_briefing}"
         )
+    if len(eff_hosts) == 1:
+        start_hint = f"Start immediately with **{eff_hosts[0]}:**."
+        continue_hint = f"using **{eff_hosts[0]}:** turns"
+    elif len(eff_hosts) == 2:
+        start_hint = f"Start immediately with **{eff_hosts[0]}:** or **{eff_hosts[1]}:**."
+        continue_hint = f"using **{eff_hosts[0]}:** and **{eff_hosts[1]}:** turns"
+    else:
+        labels = ", ".join(f"**{h}:**" for h in eff_hosts)
+        start_hint = f"Start immediately with one of {labels}."
+        continue_hint = f"cycling across {labels} turns"
     prompt_parts.append(
-        f"\nTarget length: approximately {target_words} words.\n"
-        f"Start immediately with **{host_a}:** or **{host_b}:**."
+        f"\nTarget length: approximately {target_words} words.\n{start_hint}"
     )
     user_prompt = "\n".join(prompt_parts)
 
@@ -731,7 +934,7 @@ def _generate_chapter_llm(
                 "role": "user",
                 "content": (
                     f"Continue this exact conversation naturally for about {remaining} more words "
-                    f"using **{host_a}:** and **{host_b}:** turns. Stay strictly closed-world "
+                    f"{continue_hint}. Stay strictly closed-world "
                     f"grounded in the Source Briefing with zero invented timelines, hardware, "
                     f"or currency-to-count distortions. Do not repeat earlier points, "
                     f"contrast clichés, sycophant openers, code, URLs, paths, or retired metaphors."
@@ -802,19 +1005,29 @@ def _evaluate_script_completeness(
             speaker = m.group(1).strip()
             speaker_turns[speaker] = speaker_turns.get(speaker, 0) + 1
 
+    eff_hosts = list(hosts)
     total_turns = sum(speaker_turns.values())
     reasons: list[str] = []
-    if len(hosts) >= 2:
-        if len(speaker_turns) < 2:
+    if len(eff_hosts) == 1:
+        if len(speaker_turns) < 1:
+            reasons.append("empty_script: distinct_hosts=0 < 1")
+    elif len(eff_hosts) >= 2:
+        expected = len(eff_hosts)
+        if len(speaker_turns) < expected:
             reasons.append(
-                f"single_host_script: distinct_hosts={len(speaker_turns)} < 2"
+                f"single_host_script: distinct_hosts={len(speaker_turns)} < {expected}"
+                if len(speaker_turns) < 2
+                else f"missing_panel_hosts: distinct_hosts={len(speaker_turns)} < {expected}"
             )
         elif total_turns > 0:
+            min_share = 0.20 if expected == 2 else max(0.08, 0.5 / float(expected))
             for speaker, count in speaker_turns.items():
                 share = float(count) / float(total_turns)
-                if share < 0.20:
+                if share < min_share:
                     reasons.append(
-                        f"single_host_script: host '{speaker}' share={share:.2f} < 0.20"
+                        f"single_host_script: host '{speaker}' share={share:.2f} < {min_share:.2f}"
+                        if expected == 2
+                        else f"unbalanced_panel_host: host '{speaker}' share={share:.2f} < {min_share:.2f}"
                     )
                     break
 
@@ -838,8 +1051,16 @@ def _attempt_llm_line_repair(
     findings: Sequence[Mapping[str, Any]],
     caller: Callable[[dict[str, Any]], dict[str, Any]],
     host_a: str,
-    host_b: str,
+    host_b: str = "",
+    *,
+    hosts: Sequence[str] | None = None,
 ) -> str:
+    if hosts is not None:
+        eff_hosts = _normalize_host_list(hosts)
+    else:
+        raw_pair = [h for h in (host_a, host_b) if str(h or "").strip()]
+        eff_hosts = _normalize_host_list(raw_pair) if raw_pair else list(_DEFAULT_HOSTS[:2])
+    prefix_desc = " or ".join(f"**{h}:**" for h in eff_hosts)
     lines = script.splitlines()
     target_indices: list[int] = []
     seen: set[int] = set()
@@ -869,7 +1090,7 @@ def _attempt_llm_line_repair(
                         "role": "system",
                         "content": (
                             f"Rewrite only the numbered podcast dialogue lines to fix every flagged slop issue. "
-                            f"Keep speaker prefixes (**{host_a}:** or **{host_b}:**). Remove contrast clichés, "
+                            f"Keep speaker prefixes ({prefix_desc}). Remove contrast clichés, "
                             f"sycophant openers, repeated metaphors, URLs, backticks, hex SHAs, and file paths. "
                             f"Return ONLY lines formatted as `<line_number>: <rewritten_line>`."
                         ),
@@ -1247,12 +1468,19 @@ def produce_longform_podcast(
     jev_fn: Callable[..., Any] | None = None,
     render_fn: Callable[..., Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Produce a long-form two-host technical podcast with zero-slop verification."""
+    """Produce a long-form 1..N-host technical podcast with zero-slop verification."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    host_a, host_b = _normalize_hosts(hosts)
-    voice_list = [str(v).strip() for v in voices if str(v).strip()] or list(_DEFAULT_VOICES)
-    host_personas = compile_host_personas(host_a, host_b)
+    eff_host_count = max(1, int(host_count)) if host_count is not None else max(1, len(list(hosts)))
+    host_list = _normalize_host_list(hosts, host_count=eff_host_count)
+    host_a = host_list[0]
+    host_b = host_list[1] if len(host_list) >= 2 else host_list[0]
+    voice_list = _normalize_voices_for_hosts(voices, eff_host_count)
+    host_personas = compile_host_personas(host_a, host_b) if eff_host_count == 2 else {
+        "mode": "SOLO" if eff_host_count == 1 else "PANEL",
+        "hosts": list(host_list),
+        "host_count": eff_host_count,
+    }
 
     # Stage 1 — Repo Investigation
     anchors = anchor_factual_claims(source_text)
@@ -1276,7 +1504,6 @@ def produce_longform_podcast(
         effective_chapters = max(1, int(chapters))
 
     # Stage 2 — Showrunner Multi-Chapter Outline
-    eff_host_count = int(host_count) if host_count is not None else max(1, len(list(hosts)))
     plan = plan_episode(
         min_minutes=min_minutes,
         max_minutes=max_minutes,
@@ -1284,7 +1511,7 @@ def produce_longform_podcast(
         chapters=effective_chapters,
         buffer_minutes=5,
         host_count=eff_host_count,
-        hosts=hosts,
+        hosts=host_list,
         tone=tone,
         technical_level=technical_level,
         scope=scope,
@@ -1349,7 +1576,8 @@ def produce_longform_podcast(
                 ch_target_words,
                 retired_metaphors,
                 caller,
-                host_personas=host_personas,
+                hosts=host_list,
+                host_personas=host_personas if eff_host_count == 2 else None,
             )
             if body:
                 used_llm = True
@@ -1358,7 +1586,13 @@ def produce_longform_podcast(
                 live_s2_failures.append(f"chapter_{ch['index']}_live_s2_failed")
                 continue
         elif deterministic:
-            body = _generate_chapter_deterministic(ch, host_a, host_b, ch_target_words)
+            body = _generate_chapter_deterministic(
+                ch,
+                host_a,
+                host_b,
+                ch_target_words,
+                host_list=host_list,
+            )
         else:
             live_s2_failures.append(f"chapter_{ch['index']}_no_live_s2_caller")
             continue
@@ -1394,6 +1628,7 @@ def produce_longform_podcast(
                 caller,
                 host_a,
                 host_b,
+                hosts=host_list,
             )
             if repaired_llm != script:
                 script = _scrub_egress_for_repair(repaired_llm)
@@ -1430,7 +1665,7 @@ def produce_longform_podcast(
     )
     completeness_gate = _evaluate_script_completeness(
         script,
-        hosts=hosts,
+        hosts=host_list,
         min_minutes=min_minutes,
         wpm=wpm,
     )
@@ -1492,17 +1727,20 @@ def produce_longform_podcast(
     if source_text.strip():
         (out / "source_briefing.md").write_text(source_text, encoding="utf-8")
 
-    # Enforce dyadic act closure metadata from script turns
+    # Enforce dyadic act closure metadata from script turns (2-host mode only)
     parsed_turns_for_closure: list[dict[str, str]] = []
     for raw_ln in script.splitlines():
         m_sp = _SPEAKER_LINE_RE.match(raw_ln.strip())
         if m_sp:
             parsed_turns_for_closure.append({"speaker": m_sp.group(1).strip(), "text": m_sp.group(2).strip()})
-    _, dyadic_turn_sequence = enforce_dyadic_act_closure(
-        parsed_turns_for_closure,
-        host_a=host_a,
-        host_b=host_b,
-    )
+    if eff_host_count == 2:
+        _, dyadic_turn_sequence = enforce_dyadic_act_closure(
+            parsed_turns_for_closure,
+            host_a=host_a,
+            host_b=host_b,
+        )
+    else:
+        dyadic_turn_sequence = []
 
     episode_plan_payload = {
         "plan": plan,
@@ -1550,12 +1788,11 @@ def produce_longform_podcast(
     # REV-79 #2: Multi-voice host separation pre-render check (prevents single-voice 'af_heart' leak)
     distinct_configured_voices = list(dict.fromkeys(voice_list))
     speaker_voice_map: dict[str, str] = {
-        host_a: distinct_configured_voices[0] if len(distinct_configured_voices) >= 1 else _DEFAULT_VOICES[0],
-        host_b: distinct_configured_voices[1] if len(distinct_configured_voices) >= 2 else (
-            distinct_configured_voices[0] if distinct_configured_voices else _DEFAULT_VOICES[1]
-        ),
+        h: voice_list[i % len(voice_list)]
+        for i, h in enumerate(host_list)
     }
-    multivoice_precheck_failed = len(distinct_configured_voices) < 2
+    required_distinct_voices = 1 if eff_host_count == 1 else min(2, eff_host_count)
+    multivoice_precheck_failed = len(distinct_configured_voices) < required_distinct_voices
 
     render_receipt: dict[str, Any] | None = None
     voice_counts: dict[str, int] = {}
@@ -1637,7 +1874,7 @@ def produce_longform_podcast(
                 speaker_voice_map = {str(k): str(v) for k, v in raw_svm.items()}
 
             ok = bool(render_receipt.get("ok"))
-            if voice_counts and len(voice_counts) < 2:
+            if eff_host_count >= 2 and voice_counts and len(voice_counts) < 2:
                 ok = False
                 error = (
                     f"multivoice_collapse_detected: single_voice_counts={voice_counts} "
@@ -1689,24 +1926,29 @@ def produce_longform_podcast(
             final_qa_receipt_path_str = None
             error = f"deliverable_qa_final_failed_closed: {', '.join(final_errs or ['MISSING_FINAL_QA_RECEIPT'])}"
 
+    showrunner_mode = "SOLO" if eff_host_count == 1 else ("ACTIVE" if eff_host_count == 2 else "PANEL")
     podcast_receipt_payload: dict[str, Any] = {
         "schema_version": "PodcastReceiptV1",
         "ok": ok,
         "topic": topic,
-        "hosts": [host_a, host_b],
+        "hosts": host_list,
+        "host_count": eff_host_count,
+        "expected_hosts": eff_host_count,
+        "solo_mode": eff_host_count == 1,
         "voices": voice_list,
         "speaker_voice_map": speaker_voice_map,
         "voice_counts": voice_counts,
         "distinct_active_voices": distinct_active_voices,
         "multivoice_verified": distinct_active_voices >= 2,
+        "distinct_hosts_verified": distinct_active_voices >= eff_host_count,
         "dyadic_showrunner": {
-            "mode": "ACTIVE",
+            "mode": showrunner_mode,
             "a1_host": host_a,
-            "a2_host": host_b,
+            "a2_host": host_b if eff_host_count >= 2 else None,
             "a1_pole_code": host_personas.get("a1_pole_code"),
             "a2_pole_code": host_personas.get("a2_pole_code"),
-            "final_responder": dyadic_turn_sequence[-1] if dyadic_turn_sequence else "a_2",
-            "turn_count": len(dyadic_turn_sequence),
+            "final_responder": dyadic_turn_sequence[-1] if dyadic_turn_sequence else ("a_1" if eff_host_count == 1 else "a_2"),
+            "turn_count": len(dyadic_turn_sequence) if eff_host_count == 2 else len(parsed_turns_for_closure),
         },
         "deliverable_qa_pre_render_receipt_path": str(deliverable_qa_pre_render_receipt_path),
         "deliverable_qa_receipt_path": final_qa_receipt_path_str,
@@ -1743,7 +1985,9 @@ def produce_longform_podcast(
         "max_minutes": plan.get("max_minutes"),
         "wpm": int(wpm),
         "host_count": eff_host_count,
-        "hosts": [host_a, host_b],
+        "hosts": host_list,
+        "solo_mode": eff_host_count == 1,
+        "distinct_hosts_verified": distinct_active_voices >= eff_host_count,
         "tone": tone,
         "technical_level": technical_level,
         "scope": scope,

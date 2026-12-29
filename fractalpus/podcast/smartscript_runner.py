@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -13,6 +14,7 @@ from fractalpus.podcast.tts_providers.router import select_tts_provider
 from fractalpus.smartscripts.pack_loader import load_declarative_pack
 
 __all__ = [
+    "DEFAULT_PODCAST_VOICE_POOL",
     "STUDIO_STAGE_IDS",
     "load_podcast_user_prefs",
     "resolve_stage_plan",
@@ -28,21 +30,75 @@ STUDIO_STAGE_IDS: tuple[str, ...] = (
     "stage_6_master_and_qa",
 )
 
+_SCRIPT_STAGE_IDS: tuple[str, ...] = (
+    "stage_1_research_swarm",
+    "stage_2_humanizer_showrunner",
+    "stage_3_anti_slop_gate",
+)
 
-def load_podcast_user_prefs() -> dict[str, Any]:
-    """Lazily load durable user podcast preferences from ``fractalpus.skill_prefs`` if present."""
+DEFAULT_PODCAST_VOICE_POOL: tuple[str, ...] = (
+    "af_heart",
+    "am_michael",
+    "af_bella",
+    "am_fenrir",
+)
+
+_SOURCE_RANK: dict[str, int] = {
+    "default": 0,
+    "global": 1,
+    "repo": 2,
+    "explicit": 3,
+}
+
+
+def _sha256_file(path: Path) -> str | None:
+    """Return the hex SHA-256 digest of ``path``, or ``None`` if unavailable."""
+    if not path.is_file():
+        return None
     try:
-        import importlib
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
 
-        mod = importlib.import_module("fractalpus.skill_prefs")
-        getter = getattr(mod, "get_skill_prefs", None) or getattr(mod, "load_skill_prefs", None)
-        if callable(getter):
-            data = getter("podcast")
-            if isinstance(data, Mapping):
-                return dict(data)
+
+def _resolve_podcast_prefs_with_sources(
+    repo_root: Path | str | None = None,
+    *,
+    global_path: Path | str | None = None,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Resolve effective podcast preferences and their precedence sources."""
+    try:
+        from fractalpus.skill_prefs import resolve_skill_config
+
+        resolved = resolve_skill_config(
+            "podcast",
+            repo_root=repo_root,
+            global_path=global_path,
+        )
+        effective = resolved.get("effective_config")
+        sources = resolved.get("sources")
+        eff_dict = dict(effective) if isinstance(effective, Mapping) else {}
+        src_dict = {str(k): str(v) for k, v in sources.items()} if isinstance(sources, Mapping) else {}
+        return eff_dict, src_dict
     except Exception:  # noqa: BLE001
-        return {}
-    return {}
+        return {}, {}
+
+
+def load_podcast_user_prefs(
+    repo_root: Path | str | None = None,
+    *,
+    global_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Load effective durable user podcast preferences from ``fractalpus.skill_prefs``."""
+    effective, _sources = _resolve_podcast_prefs_with_sources(
+        repo_root=repo_root,
+        global_path=global_path,
+    )
+    return effective
 
 
 def _load_studio_pack() -> dict[str, Any]:
@@ -102,6 +158,39 @@ def resolve_stage_plan(
     return resolved
 
 
+def _read_json_if_file(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        return dict(parsed) if isinstance(parsed, Mapping) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _persist_stage_artifacts(
+    out: Path,
+    stage_statuses: Mapping[str, Mapping[str, Any]],
+) -> str:
+    """Persist ``stage_artifacts.json`` recording per-stage artifact paths and SHA-256 hashes."""
+    artifacts_doc: dict[str, Any] = {
+        "schema_version": "PodcastStageArtifactsV1",
+        "stages": {},
+    }
+    for sid, info in stage_statuses.items():
+        artifact_raw = info.get("artifact_path") or info.get("reused_artifact")
+        artifact_path = Path(str(artifact_raw)) if artifact_raw else None
+        sha = _sha256_file(artifact_path) if artifact_path is not None else None
+        artifacts_doc["stages"][sid] = {
+            "status": str(info.get("status") or ""),
+            "artifact_path": str(artifact_path) if artifact_path is not None else None,
+            "sha256": sha,
+        }
+    target = out / "stage_artifacts.json"
+    target.write_text(json.dumps(artifacts_doc, indent=2, sort_keys=True), encoding="utf-8")
+    return str(target)
+
+
 def run_podcast_studio(
     *,
     topic: str,
@@ -130,32 +219,95 @@ def run_podcast_studio(
     tts_providers: Mapping[str, Any] | None = None,
     client_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     jev_fn: Callable[..., Any] | None = None,
+    global_prefs_path: Path | str | None = None,
+    glossary_overrides: Mapping[str, str] | None = None,
+    preferred_accelerator: str | None = None,
 ) -> dict[str, Any]:
     """Execute or dry-run the modular 6-stage ``podcast-studio`` SmartScript."""
     t0 = time.perf_counter()
-    prefs = load_podcast_user_prefs()
+    prefs, sources = _resolve_podcast_prefs_with_sources(
+        repo_root=repo_root,
+        global_path=global_prefs_path,
+    )
 
-    eff_host_count = int(host_count if host_count is not None else prefs.get("host_count", 2))
-    eff_hosts = list(hosts) if hosts else (list(prefs["hosts"]) if isinstance(prefs.get("hosts"), list) else None)
-    if eff_hosts and host_count is None:
-        eff_host_count = len(eff_hosts)
+    if host_count is not None:
+        eff_host_count = int(host_count)
+        host_count_rank = _SOURCE_RANK["explicit"]
+    else:
+        eff_host_count = int(prefs.get("host_count", 2))
+        host_count_rank = _SOURCE_RANK.get(sources.get("host_count", "default"), 0)
+
+    if hosts:
+        eff_hosts: list[str] = [str(h).strip() for h in hosts if str(h).strip()]
+        if host_count is None:
+            eff_host_count = len(eff_hosts)
+    else:
+        prefs_hosts = prefs.get("hosts")
+        hosts_src = sources.get("hosts", "default")
+        hosts_rank = _SOURCE_RANK.get(hosts_src, 0)
+        if (
+            isinstance(prefs_hosts, list)
+            and prefs_hosts
+            and hosts_src != "default"
+            and (hosts_rank >= host_count_rank or len(prefs_hosts) == eff_host_count)
+        ):
+            eff_hosts = [str(h).strip() for h in prefs_hosts if str(h).strip()]
+            if host_count is None and hosts_rank > host_count_rank:
+                eff_host_count = len(eff_hosts)
+        else:
+            from fractalpus.skill_prefs.schemas import default_hosts_for_count
+
+            eff_hosts = default_hosts_for_count(eff_host_count)
+
     eff_min_minutes = int(min_minutes if min_minutes is not None else prefs.get("min_minutes", 10))
     eff_max_minutes = (
         int(max_minutes)
         if max_minutes is not None
         else (int(prefs["max_minutes"]) if prefs.get("max_minutes") is not None else None)
     )
-    eff_chapters = int(chapters) if chapters is not None else (int(prefs["chapters"]) if prefs.get("chapters") is not None else None)
+    eff_chapters = (
+        int(chapters)
+        if chapters is not None
+        else (int(prefs["chapters"]) if prefs.get("chapters") is not None else None)
+    )
     eff_tone = str(tone or prefs.get("tone") or "analytical")
     eff_tech = str(technical_level or prefs.get("technical_level") or "senior")
     eff_scope = str(scope or prefs.get("scope") or "deep_dive")
     eff_metaphor = str(metaphor or prefs.get("metaphor") or "default")
-    eff_tts = str(tts_provider or prefs.get("tts_provider") or ("script_only" if not render else "auto"))
-    eff_voices = (
+    eff_tts = str(
+        tts_provider or prefs.get("tts_provider") or ("script_only" if not render else "auto")
+    )
+
+    raw_voices = (
         [str(v).strip() for v in voices if str(v).strip()]
         if voices
-        else (list(prefs["voices"]) if isinstance(prefs.get("voices"), list) else ["af_heart", "am_michael"])
+        else (
+            [str(v).strip() for v in prefs["voices"] if str(v).strip()]
+            if isinstance(prefs.get("voices"), list)
+            else []
+        )
     )
+    eff_voices: list[str] = list(raw_voices)
+    if len(eff_voices) < eff_host_count:
+        for candidate in DEFAULT_PODCAST_VOICE_POOL:
+            if candidate not in eff_voices:
+                eff_voices.append(candidate)
+            if len(eff_voices) >= eff_host_count:
+                break
+        while len(eff_voices) < eff_host_count:
+            eff_voices.append(
+                DEFAULT_PODCAST_VOICE_POOL[len(eff_voices) % len(DEFAULT_PODCAST_VOICE_POOL)]
+            )
+    if not eff_voices:
+        eff_voices = list(DEFAULT_PODCAST_VOICE_POOL[: max(1, eff_host_count)])
+
+    eff_accelerator: str | None
+    if preferred_accelerator is not None and str(preferred_accelerator).strip():
+        eff_accelerator = str(preferred_accelerator).strip().lower()
+    elif prefs.get("accelerator") is not None and str(prefs.get("accelerator")).strip():
+        eff_accelerator = str(prefs.get("accelerator")).strip().lower()
+    else:
+        eff_accelerator = None
 
     plan = plan_episode(
         min_minutes=eff_min_minutes,
@@ -191,6 +343,7 @@ def run_podcast_studio(
         "scope": eff_scope,
         "metaphor": eff_metaphor,
         "tts_provider": eff_tts,
+        "accelerator": eff_accelerator,
         "voices": eff_voices,
         "speed": speed,
         "render": bool(render and eff_tts != "script_only"),
@@ -213,41 +366,112 @@ def run_podcast_studio(
     out.mkdir(parents=True, exist_ok=True)
     active_ids = {s["id"] for s in stages if s["active"]}
     stage_timings: dict[str, float] = {}
+    stage_statuses: dict[str, dict[str, Any]] = {}
+    executed_stages: list[str] = []
+    skipped_cached_stages: list[str] = []
 
-    from fractalpus.humanizer.longform_podcast_portal import produce_longform_podcast
-
-    st_t0 = time.perf_counter()
+    script_path = out / "script.md"
+    cuesheet_path = out / "cuesheet.json"
+    stages_1_to_3_active = any(sid in active_ids for sid in _SCRIPT_STAGE_IDS)
     want_render = bool(
         render
         and eff_tts != "script_only"
         and "stage_5_tts_render" in active_ids
         and "stage_6_master_and_qa" in active_ids
     )
-    portal_receipt = produce_longform_podcast(
-        topic=topic,
-        out_dir=out,
-        source_text=source_text,
-        repo_root=repo_root,
-        min_minutes=eff_min_minutes,
-        max_minutes=eff_max_minutes,
-        chapters=eff_chapters,
-        wpm=wpm,
-        hosts=plan["hosts"],
-        host_count=plan["host_count"],
-        voices=eff_voices,
-        speed=speed,
-        tone=eff_tone,
-        technical_level=eff_tech,
-        scope=eff_scope,
-        tts_provider=eff_tts,
-        render=False,  # studio runner drives stage 4-6 explicitly for modular control
-        deterministic=deterministic,
-        client_fn=client_fn,
-        jev_fn=jev_fn,
-    )
-    stage_timings["stages_1_to_3_script"] = round(time.perf_counter() - st_t0, 3)
 
-    script_path = Path(portal_receipt["script_path"])
+    portal_receipt: dict[str, Any] = {}
+    if stages_1_to_3_active:
+        from fractalpus.humanizer.longform_podcast_portal import (
+            produce_longform_podcast,
+        )
+
+        st_t0 = time.perf_counter()
+        portal_receipt = produce_longform_podcast(
+            topic=topic,
+            out_dir=out,
+            source_text=source_text,
+            repo_root=repo_root,
+            min_minutes=eff_min_minutes,
+            max_minutes=eff_max_minutes,
+            chapters=eff_chapters,
+            wpm=wpm,
+            hosts=plan["hosts"],
+            host_count=plan["host_count"],
+            voices=eff_voices,
+            speed=speed,
+            tone=eff_tone,
+            technical_level=eff_tech,
+            scope=eff_scope,
+            tts_provider=eff_tts,
+            render=False,  # studio runner drives stage 4-6 explicitly for modular control
+            deterministic=deterministic,
+            client_fn=client_fn,
+            jev_fn=jev_fn,
+        )
+        stage_timings["stages_1_to_3_script"] = round(time.perf_counter() - st_t0, 3)
+        script_path = Path(portal_receipt["script_path"])
+        for sid in _SCRIPT_STAGE_IDS:
+            if sid in active_ids:
+                stage_statuses[sid] = {
+                    "status": "executed",
+                    "artifact_path": str(script_path) if script_path.is_file() else None,
+                }
+                executed_stages.append(sid)
+            else:
+                stage_statuses[sid] = {"status": "skipped_not_active"}
+    else:
+        if not script_path.is_file():
+            err = f"missing_cached_artifact_for_resume: {script_path}"
+            for sid in _SCRIPT_STAGE_IDS:
+                stage_statuses[sid] = {"status": "missing_cached_artifact", "expected_artifact": str(script_path)}
+            studio_receipt: dict[str, Any] = {
+                "schema_version": "PodcastStudioReceiptV1",
+                "ok": False,
+                "error": err,
+                "dry_run": False,
+                "smartscript_id": "podcast-studio",
+                "effective_config": effective_config,
+                "plan": plan,
+                "stages": stages,
+                "resumed_from_stage": from_stage,
+                "executed_stages": executed_stages,
+                "skipped_cached_stages": skipped_cached_stages,
+                "stage_statuses": stage_statuses,
+                "stage_timings_seconds": stage_timings,
+                "tts_routing_receipt": routing,
+                "script_path": str(script_path),
+                "cuesheet_path": str(cuesheet_path) if cuesheet_path.is_file() else None,
+                "player_path": None,
+                "portal_receipt": None,
+                "render_receipt": None,
+                "elapsed_seconds": round(time.perf_counter() - t0, 3),
+            }
+            _persist_stage_artifacts(out, stage_statuses)
+            (out / "studio_receipt.json").write_text(
+                json.dumps(studio_receipt, indent=2, sort_keys=True),
+                encoding="utf-8",
+            )
+            return studio_receipt
+
+        cached_prod = _read_json_if_file(out / "production_receipt.json")
+        cached_plan = _read_json_if_file(out / "episode_plan.json")
+        cached_pre_qa = _read_json_if_file(out / "deliverable_qa_pre_render_receipt.json")
+        portal_receipt = dict(cached_prod) if cached_prod is not None else {}
+        portal_receipt.setdefault("ok", True)
+        portal_receipt["script_path"] = str(script_path)
+        portal_receipt["resumed_from_cache"] = True
+        if cached_plan is not None:
+            portal_receipt.setdefault("episode_plan", cached_plan)
+        if cached_pre_qa is not None:
+            portal_receipt.setdefault("deliverable_qa_pre_render_receipt", cached_pre_qa)
+        for sid in _SCRIPT_STAGE_IDS:
+            stage_statuses[sid] = {
+                "status": "skipped_cached",
+                "reused_artifact": str(script_path),
+            }
+            skipped_cached_stages.append(sid)
+
     cuesheet: dict[str, Any] | None = None
     if "stage_4_cuesheet_compile" in active_ids and script_path.is_file():
         st4_t0 = time.perf_counter()
@@ -258,8 +482,71 @@ def run_podcast_studio(
             wpm=wpm,
             prefer_native=False,
         )
-        (out / "cuesheet.json").write_text(json.dumps(cuesheet, indent=2, sort_keys=True), encoding="utf-8")
+        try:
+            from fractalpus.podcast.glossary import apply_glossary_to_cuesheet
+        except ImportError:
+            if glossary_overrides is not None:
+                raise
+        else:
+            cuesheet = apply_glossary_to_cuesheet(cuesheet, overrides=glossary_overrides)
+        cuesheet_path.write_text(
+            json.dumps(cuesheet, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
         stage_timings["stage_4_cuesheet_compile"] = round(time.perf_counter() - st4_t0, 3)
+        stage_statuses["stage_4_cuesheet_compile"] = {
+            "status": "executed",
+            "artifact_path": str(cuesheet_path),
+        }
+        executed_stages.append("stage_4_cuesheet_compile")
+    else:
+        need_cuesheet_for_resume = (
+            "stage_5_tts_render" in active_ids or "stage_6_master_and_qa" in active_ids
+        )
+        if need_cuesheet_for_resume and not cuesheet_path.is_file():
+            err = f"missing_cached_artifact_for_resume: {cuesheet_path}"
+            stage_statuses["stage_4_cuesheet_compile"] = {
+                "status": "missing_cached_artifact",
+                "expected_artifact": str(cuesheet_path),
+            }
+            studio_receipt = {
+                "schema_version": "PodcastStudioReceiptV1",
+                "ok": False,
+                "error": err,
+                "dry_run": False,
+                "smartscript_id": "podcast-studio",
+                "effective_config": effective_config,
+                "plan": plan,
+                "stages": stages,
+                "resumed_from_stage": from_stage,
+                "executed_stages": executed_stages,
+                "skipped_cached_stages": skipped_cached_stages,
+                "stage_statuses": stage_statuses,
+                "stage_timings_seconds": stage_timings,
+                "tts_routing_receipt": routing,
+                "script_path": str(script_path),
+                "cuesheet_path": None,
+                "player_path": None,
+                "portal_receipt": portal_receipt,
+                "render_receipt": None,
+                "elapsed_seconds": round(time.perf_counter() - t0, 3),
+            }
+            _persist_stage_artifacts(out, stage_statuses)
+            (out / "studio_receipt.json").write_text(
+                json.dumps(studio_receipt, indent=2, sort_keys=True),
+                encoding="utf-8",
+            )
+            return studio_receipt
+
+        if cuesheet_path.is_file():
+            cuesheet = _read_json_if_file(cuesheet_path)
+            stage_statuses["stage_4_cuesheet_compile"] = {
+                "status": "skipped_cached",
+                "reused_artifact": str(cuesheet_path),
+            }
+            skipped_cached_stages.append("stage_4_cuesheet_compile")
+        else:
+            stage_statuses["stage_4_cuesheet_compile"] = {"status": "skipped_not_active"}
 
     render_receipt: dict[str, Any] | None = None
     if want_render and portal_receipt.get("ok"):
@@ -279,9 +566,61 @@ def run_podcast_studio(
             deterministic_qa=True,
         )
         stage_timings["stages_5_to_6_render_and_qa"] = round(time.perf_counter() - st5_t0, 3)
+        audio_artifact = (
+            str(out / "podcast.mp3")
+            if (out / "podcast.mp3").is_file()
+            else (str(out / "podcast.wav") if (out / "podcast.wav").is_file() else None)
+        )
+        for sid in ("stage_5_tts_render", "stage_6_master_and_qa"):
+            stage_statuses[sid] = {
+                "status": "executed",
+                "artifact_path": audio_artifact,
+            }
+            executed_stages.append(sid)
+    else:
+        for sid in ("stage_5_tts_render", "stage_6_master_and_qa"):
+            stage_statuses.setdefault(sid, {"status": "skipped_not_active"})
 
-    ok = bool(portal_receipt.get("ok")) and (True if not want_render else bool((render_receipt or {}).get("ok")))
-    studio_receipt: dict[str, Any] = {
+    player_path: str | None = None
+    if script_path.is_file() or cuesheet is not None:
+        audio_candidate: Path | None = None
+        for candidate_name in ("podcast.mp3", "podcast.wav"):
+            cand = out / candidate_name
+            if cand.is_file():
+                audio_candidate = cand
+                break
+        try:
+            from fractalpus.podcast.episode_player import generate_episode_player
+        except ImportError:
+            generate_episode_player = None
+        if generate_episode_player is not None:
+            player_out = generate_episode_player(
+                out,
+                title=topic,
+                audio_path=audio_candidate,
+                script_path=script_path if script_path.is_file() else None,
+                cuesheet=cuesheet,
+                show_notes_path=(
+                    (out / "show_notes.md") if (out / "show_notes.md").is_file() else None
+                ),
+                metadata={
+                    "hosts": plan["hosts"],
+                    "host_count": plan["host_count"],
+                    "tone": eff_tone,
+                    "technical_level": eff_tech,
+                    "scope": eff_scope,
+                    "tts_provider": eff_tts,
+                    "resumed_from_stage": from_stage,
+                },
+            )
+            player_path = str(player_out)
+
+    _persist_stage_artifacts(out, stage_statuses)
+
+    ok = bool(portal_receipt.get("ok")) and (
+        True if not want_render else bool((render_receipt or {}).get("ok"))
+    )
+    studio_receipt = {
         "schema_version": "PodcastStudioReceiptV1",
         "ok": ok,
         "dry_run": False,
@@ -289,10 +628,15 @@ def run_podcast_studio(
         "effective_config": effective_config,
         "plan": plan,
         "stages": stages,
+        "resumed_from_stage": from_stage,
+        "executed_stages": executed_stages,
+        "skipped_cached_stages": skipped_cached_stages,
+        "stage_statuses": stage_statuses,
         "stage_timings_seconds": stage_timings,
         "tts_routing_receipt": (render_receipt or {}).get("tts_routing_receipt") or routing,
         "script_path": str(script_path),
-        "cuesheet_path": str(out / "cuesheet.json") if (out / "cuesheet.json").is_file() else None,
+        "cuesheet_path": str(cuesheet_path) if cuesheet_path.is_file() else None,
+        "player_path": player_path,
         "portal_receipt": portal_receipt,
         "render_receipt": render_receipt,
         "elapsed_seconds": round(time.perf_counter() - t0, 3),

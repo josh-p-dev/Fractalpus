@@ -1,0 +1,49 @@
+{
+  "id": "dev-worktree-sweep",
+  "schema_version": "smartscript.v2",
+  "category": "dev",
+  "entrypoint": "fractalpus.smartscripts.library.dev_packs:run_dev_worktree_sweep",
+  "cost_tier": "s0_deterministic",
+  "description": "Inspects git worktrees and merged branches; safely reports in dry-run mode by default and only removes clean, merged, non-primary linked worktrees via git worktree remove when apply=true.",
+  "tags": ["dev", "daily-driver", "git", "worktrees", "hygiene"],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Path to the git repository root."
+      },
+      "dry_run": {
+        "type": "boolean",
+        "default": true,
+        "description": "When true (and apply is false), only report sweep candidates without modifying worktrees."
+      },
+      "apply": {
+        "type": "boolean",
+        "default": false,
+        "description": "When true, remove clean, merged, non-primary linked worktrees via git worktree remove."
+      },
+      "base_branch": {
+        "type": "string",
+        "default": null,
+        "description": "Optional base branch to check merge status against (auto-detects main/master/HEAD when omitted)."
+      }
+    },
+    "required": []
+  },
+  "stages": [
+    {
+      "id": "list_worktrees_and_merged",
+      "description": "Inspect git worktree list --porcelain and merged local branches against base_branch."
+    },
+    {
+      "id": "classify_candidates",
+      "description": "Identify clean, merged, non-primary linked worktrees while protecting primary, dirty, and unmerged worktrees."
+    },
+    {
+      "id": "optional_apply_and_render",
+      "description": "If apply=true, run git worktree remove on eligible candidates and render structured Markdown report."
+    }
+  ]
+}

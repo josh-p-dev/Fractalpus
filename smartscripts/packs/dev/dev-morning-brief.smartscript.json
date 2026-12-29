@@ -1,0 +1,39 @@
+{
+  "id": "dev-morning-brief",
+  "schema_version": "smartscript.v2",
+  "category": "dev",
+  "entrypoint": "fractalpus.smartscripts.library.dev_packs:run_dev_morning_brief",
+  "cost_tier": "s0_deterministic",
+  "description": "Collects recent commits, current branch and dirty files, linked worktrees, and stale TODO/FIXME markers in recently changed files into crisp Markdown.",
+  "tags": ["dev", "daily-driver", "git", "status", "briefing"],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Path to the git repository root."
+      },
+      "since_hours": {
+        "type": "integer",
+        "default": 24,
+        "description": "Lookback window in hours for recent commits and changed-file TODO/FIXME scanning."
+      }
+    },
+    "required": []
+  },
+  "stages": [
+    {
+      "id": "collect_git_state",
+      "description": "Read current branch, git status --porcelain, recent commits within since_hours, and linked worktrees."
+    },
+    {
+      "id": "scan_recent_todos",
+      "description": "Scan recently changed files for TODO and FIXME markers."
+    },
+    {
+      "id": "render_brief",
+      "description": "Render structured findings, metrics, and crisp Markdown briefing."
+    }
+  ]
+}

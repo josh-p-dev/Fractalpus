@@ -1,0 +1,39 @@
+{
+  "id": "dev-dead-code-sweep",
+  "schema_version": "smartscript.v2",
+  "category": "dev",
+  "entrypoint": "fractalpus.smartscripts.library.dev_packs:run_dev_dead_code_sweep",
+  "cost_tier": "s0_deterministic",
+  "description": "Pure-Python AST scanner that reports unused imports (respecting __all__, __future__, and # noqa) and unreferenced private module-level functions.",
+  "tags": ["dev", "daily-driver", "ast", "dead-code", "lint", "read-only"],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Path to the repository root."
+      },
+      "target_dir": {
+        "type": "string",
+        "default": ".",
+        "description": "Subdirectory inside repo_root to scan for Python files."
+      }
+    },
+    "required": []
+  },
+  "stages": [
+    {
+      "id": "discover_python_files",
+      "description": "Walk target_dir skipping .git, .ops, venv, .venv, node_modules, __pycache__, build, and dist."
+    },
+    {
+      "id": "ast_reference_scan",
+      "description": "Parse each module AST to detect unused imports and unreferenced private module-level functions."
+    },
+    {
+      "id": "render_report",
+      "description": "Render exact file:line findings, metrics, and Markdown report."
+    }
+  ]
+}

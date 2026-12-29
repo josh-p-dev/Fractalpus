@@ -1,0 +1,34 @@
+{
+  "id": "dev-dependency-audit",
+  "schema_version": "smartscript.v2",
+  "category": "dev",
+  "entrypoint": "fractalpus.smartscripts.library.dev_packs:run_dev_dependency_audit",
+  "cost_tier": "s0_deterministic",
+  "description": "Polyglot manifest inspector for pyproject.toml, requirements*.txt, package.json, Cargo.toml, and go.mod reporting counts, unpinned specs, lockfiles, and licenses.",
+  "tags": ["dev", "daily-driver", "dependencies", "audit", "polyglot"],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Path to the repository root."
+      }
+    },
+    "required": []
+  },
+  "stages": [
+    {
+      "id": "discover_manifests",
+      "description": "Inspect Python, Node.js, Rust, and Go dependency manifests and lockfiles."
+    },
+    {
+      "id": "analyze_specs_and_licenses",
+      "description": "Count dependencies, flag unpinned or wildcard specs, verify lockfile presence, and extract license metadata."
+    },
+    {
+      "id": "render_audit",
+      "description": "Render per-ecosystem findings, metrics, and Markdown audit report."
+    }
+  ]
+}

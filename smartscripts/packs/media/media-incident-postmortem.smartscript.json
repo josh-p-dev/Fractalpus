@@ -1,0 +1,64 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "media-incident-postmortem",
+  "name": "Blameless Incident Postmortem",
+  "description": "Assembles a blameless, Honesty-Ladder-compliant incident postmortem from log excerpts and recent commits, strictly separating confirmed facts from hypotheses and scrubbing secrets.",
+  "category": "media",
+  "entrypoint": "fractalpus.smartscripts.library.media_packs:run_media_incident_postmortem",
+  "cost_tier": "s0_deterministic",
+  "tags": [
+    "media",
+    "humanizer",
+    "incident",
+    "postmortem",
+    "honesty-ladder",
+    "blameless"
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Path to the target git repository root."
+      },
+      "log_text": {
+        "type": "string",
+        "default": "",
+        "description": "Raw incident log text to scrub and analyze."
+      },
+      "incident_title": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional human-readable incident title."
+      },
+      "commit_limit": {
+        "type": "integer",
+        "default": 8,
+        "minimum": 1,
+        "description": "Maximum number of recent commits to include as timeline context."
+      }
+    },
+    "required": []
+  },
+  "stages": [
+    {
+      "id": "scrub_logs",
+      "kind": "s0_sanitize",
+      "description": "Scrub secrets, tokens, and local user paths from incident log text."
+    },
+    {
+      "id": "separate_facts_and_hypotheses",
+      "kind": "s0_analyze",
+      "description": "Extract verified log/git facts and separate them from hypotheses under Honesty-Ladder rules."
+    },
+    {
+      "id": "render_postmortem",
+      "kind": "s0_render",
+      "description": "Render blameless postmortem with timeline, facts vs hypotheses, root cause, blast radius, and prevention gates."
+    }
+  ]
+}

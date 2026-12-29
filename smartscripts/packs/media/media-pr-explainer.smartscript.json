@@ -1,0 +1,62 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "media-pr-explainer",
+  "name": "Plain-English PR Explainer",
+  "description": "Analyzes a git diff or explicit diff text to produce a structured plain-English walkthrough covering what changed, affected subsystems, risk and blast radius, and verification checklist.",
+  "category": "media",
+  "entrypoint": "fractalpus.smartscripts.library.media_packs:run_media_pr_explainer",
+  "cost_tier": "s0_deterministic",
+  "tags": [
+    "media",
+    "humanizer",
+    "pr-explainer",
+    "code-review",
+    "diff-analysis"
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Path to the target git repository root."
+      },
+      "base_ref": {
+        "type": "string",
+        "default": "origin/main",
+        "description": "Base git ref for diff comparison."
+      },
+      "head_ref": {
+        "type": "string",
+        "default": "HEAD",
+        "description": "Head git ref for diff comparison."
+      },
+      "diff_text": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional raw unified diff text to analyze instead of running git diff."
+      }
+    },
+    "required": []
+  },
+  "stages": [
+    {
+      "id": "collect_diff",
+      "kind": "s0_git_scan",
+      "description": "Load diff from explicit diff_text or git diff base_ref..head_ref with graceful fallback."
+    },
+    {
+      "id": "classify_subsystems_and_risk",
+      "kind": "s0_analyze",
+      "description": "Compute changed files, insertions, deletions, affected subsystems, and blast-radius risk level."
+    },
+    {
+      "id": "render_walkthrough",
+      "kind": "s0_render",
+      "description": "Render plain-English PR explainer with egress scrubbing."
+    }
+  ]
+}

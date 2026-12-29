@@ -1,0 +1,60 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "media-release-announcement",
+  "name": "Zero-Slop Release Announcement",
+  "description": "Reads CHANGELOG.md and pyproject.toml version (or explicit version/notes) to produce crisp release notes and social/thread announcement bullets with zero leaked secrets or internal jargon.",
+  "category": "media",
+  "entrypoint": "fractalpus.smartscripts.library.media_packs:run_media_release_announcement",
+  "cost_tier": "s0_deterministic",
+  "tags": [
+    "media",
+    "humanizer",
+    "release-notes",
+    "announcement",
+    "social-thread"
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Path to the target repository root."
+      },
+      "version": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional explicit release version override."
+      },
+      "notes": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional explicit release notes text."
+      }
+    },
+    "required": []
+  },
+  "stages": [
+    {
+      "id": "read_release_metadata",
+      "kind": "s0_fs_scan",
+      "description": "Read version from pyproject.toml and highlights from CHANGELOG.md or explicit inputs."
+    },
+    {
+      "id": "scrub_and_humanize",
+      "kind": "s0_sanitize",
+      "description": "Scrub secrets/paths and remove internal jargon or filler."
+    },
+    {
+      "id": "render_announcement",
+      "kind": "s0_render",
+      "description": "Render crisp release notes and short social/thread announcement bullets."
+    }
+  ]
+}

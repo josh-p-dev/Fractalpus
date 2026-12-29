@@ -1,0 +1,50 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "media-architecture-tour",
+  "name": "Codebase Architecture Onboarding Tour",
+  "description": "Inspects directory layout, package entrypoints, CLI commands, and key configuration files to produce a readable plain-English architecture tour for humans and agents.",
+  "category": "media",
+  "entrypoint": "fractalpus.smartscripts.library.media_packs:run_media_architecture_tour",
+  "cost_tier": "s0_deterministic",
+  "tags": [
+    "media",
+    "humanizer",
+    "architecture",
+    "onboarding",
+    "codebase-tour"
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Path to the target repository root."
+      },
+      "max_depth": {
+        "type": "integer",
+        "default": 2,
+        "minimum": 1,
+        "description": "Maximum directory traversal depth for layout mapping."
+      }
+    },
+    "required": []
+  },
+  "stages": [
+    {
+      "id": "inspect_layout",
+      "kind": "s0_fs_scan",
+      "description": "Map top-level directories, config files, and command modules within max_depth."
+    },
+    {
+      "id": "extract_entrypoints",
+      "kind": "s0_parse",
+      "description": "Parse pyproject.toml scripts and package.json scripts/bin entrypoints."
+    },
+    {
+      "id": "render_tour",
+      "kind": "s0_render",
+      "description": "Produce a readable plain-English onboarding tour with egress scrubbing."
+    }
+  ]
+}

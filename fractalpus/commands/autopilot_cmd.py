@@ -73,7 +73,8 @@ def cmd_autopilot_stop(args: argparse.Namespace) -> int:
 
 def cmd_autopilot_status(args: argparse.Namespace) -> int:
     repo_dir = _resolve_repo(args.repo)
-    supervisor = AutopilotDaemonSupervisor(repo_dir=repo_dir)
+    shifts_dir = getattr(args, "shifts_dir", None)
+    supervisor = AutopilotDaemonSupervisor(repo_dir=repo_dir, shifts_dir=shifts_dir)
     result = supervisor.status()
     if args.json:
         print(json.dumps(result, indent=2))
@@ -246,6 +247,11 @@ def register_parser(
     )
     p_status.add_argument("--repo", default=None, help="Target repository directory.")
     p_status.add_argument("--json", action="store_true", default=False, help="Emit JSON output.")
+    p_status.add_argument(
+        "--shifts-dir",
+        default=None,
+        help="Override shifts directory path for heartbeat/orphan subsystems.",
+    )
     p_status.set_defaults(autopilot_func=cmd_autopilot_status)
 
     p_tick = auto_sub.add_parser(

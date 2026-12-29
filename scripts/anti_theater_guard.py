@@ -83,6 +83,21 @@ _REPO_PATH_LITERAL_RE = re.compile(
 )
 
 
+def windows_silent_subprocess_kwargs() -> dict[str, Any]:
+    """Return pure-stdlib subprocess kwargs that prevent console popups on Windows."""
+    if sys.platform != "win32":
+        return {}
+    kwargs: dict[str, Any] = {
+        "creationflags": int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)),
+    }
+    if hasattr(subprocess, "STARTUPINFO"):
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= int(getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001))
+        si.wShowWindow = int(getattr(subprocess, "SW_HIDE", 0))
+        kwargs["startupinfo"] = si
+    return kwargs
+
+
 def _is_test_path(path: Path) -> bool:
     name = path.name.lower()
     if name.startswith("test_") or name.endswith("_test.py"):
@@ -631,6 +646,7 @@ def scan_diff(repo_root: Path, diff_base: str) -> dict[str, Any]:
             encoding="utf-8",
             errors="replace",
             timeout=10,
+            **windows_silent_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return {
@@ -845,6 +861,7 @@ def _resolve_wiring_diff_base(repo_root: Path, requested_diff_base: str | None) 
                 text=True,
                 timeout=5,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             return req if proc.returncode == 0 else None
         except (OSError, subprocess.SubprocessError):
@@ -863,6 +880,7 @@ def _resolve_wiring_diff_base(repo_root: Path, requested_diff_base: str | None) 
                 text=True,
                 timeout=5,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             if proc.returncode == 0:
                 return ref
@@ -876,6 +894,7 @@ def _resolve_wiring_diff_base(repo_root: Path, requested_diff_base: str | None) 
             text=True,
             timeout=5,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if count_proc.returncode == 0 and count_proc.stdout.strip() == "1":
             return "HEAD"

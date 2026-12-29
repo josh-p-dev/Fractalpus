@@ -1,0 +1,52 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "polyglot-web-bundle-audit",
+  "name": "Polyglot Web Bundle & Frontend Audit",
+  "description": "Pure-Python frontend auditor checking oversized static images, missing TypeScript strict mode in tsconfig.json, secret-looking NEXT_PUBLIC_/VITE_ env exposures, and duplicate JS package lockfiles.",
+  "category": "polyglot",
+  "entrypoint": "fractalpus.smartscripts.library.polyglot_packs:run_polyglot_web_bundle_audit",
+  "cost_tier": "s0_deterministic",
+  "tags": [
+    "polyglot",
+    "web",
+    "frontend",
+    "typescript",
+    "bundle",
+    "security",
+    "audit",
+    "s0"
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "description": "Absolute or relative path to the target repository root."
+      },
+      "max_image_bytes": {
+        "type": "integer",
+        "minimum": 1,
+        "default": 1048576,
+        "description": "Maximum allowed static image size in bytes before emitting an oversized_static_image warning."
+      }
+    },
+    "required": [
+      "repo_root"
+    ],
+    "additionalProperties": false
+  },
+  "stages": [
+    {
+      "id": "scan_web_assets",
+      "name": "Scan Static Assets & Lockfiles",
+      "kind": "scan",
+      "description": "Inspect static/public/assets directories for oversized images and project directories for duplicate lockfiles."
+    },
+    {
+      "id": "audit_tsconfig_and_env",
+      "name": "Audit tsconfig.json & Public Env Vars",
+      "kind": "audit",
+      "description": "Verify compilerOptions.strict is enabled in tsconfig.json (JSONC-aware) and flag secret-looking NEXT_PUBLIC_/VITE_ env references."
+    }
+  ]
+}

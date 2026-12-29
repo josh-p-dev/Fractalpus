@@ -1,0 +1,45 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "polyglot-sql-migration-check",
+  "name": "Polyglot SQL Migration Safety Check",
+  "description": "Pure-Python static safety auditor for SQL and migration files detecting unguarded DROP/TRUNCATE statements, DELETE/UPDATE without WHERE, ALTER TABLE DROP COLUMN, and missing transaction wrappers.",
+  "category": "polyglot",
+  "entrypoint": "fractalpus.smartscripts.library.polyglot_packs:run_polyglot_sql_migration_check",
+  "cost_tier": "s0_deterministic",
+  "tags": [
+    "polyglot",
+    "sql",
+    "migrations",
+    "database",
+    "safety",
+    "audit",
+    "s0"
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "description": "Absolute or relative path to the target repository root."
+      }
+    },
+    "required": [
+      "repo_root"
+    ],
+    "additionalProperties": false
+  },
+  "stages": [
+    {
+      "id": "discover_sql_files",
+      "name": "Discover SQL Files",
+      "kind": "scan",
+      "description": "Find all .sql files including migrations directories while skipping VCS and dependency folders."
+    },
+    {
+      "id": "strip_comments_and_audit",
+      "name": "Audit SQL Statements & Transactions",
+      "kind": "audit",
+      "description": "Strip SQL comments and check for destructive DDL/DML, missing WHERE clauses, DROP COLUMN warnings, and missing transaction wrappers."
+    }
+  ]
+}

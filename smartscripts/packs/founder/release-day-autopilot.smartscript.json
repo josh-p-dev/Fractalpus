@@ -1,0 +1,108 @@
+{
+  "id": "founder/release-day-autopilot",
+  "schema_version": "smartscript.v2",
+  "category": "founder",
+  "entrypoint": "fractalpus.smartscripts.creative_packs.founder:run_release_day_autopilot",
+  "cost_tier": "s0_deterministic",
+  "description": "Runs pre-release hygiene checks, builds a conventional-commit ReleaseBundle changelog, and composes a launch-kit HTML artifact for release day.",
+  "tags": [
+    "founder",
+    "s0",
+    "release",
+    "changelog",
+    "hygiene",
+    "composite",
+    "html",
+    "launch"
+  ],
+  "consumes": [
+    {
+      "port": "GitDiff",
+      "schema_type": "GitDiff",
+      "required": false,
+      "description": "Optional upstream git diff summary highlighting release changes."
+    }
+  ],
+  "produces": [
+    "ReleaseBundle",
+    "HtmlArtifact"
+  ],
+  "composes": [
+    {
+      "uses": "creative/social-launch-kit",
+      "consumes_port": "ReleaseBundle",
+      "produces_port": "HtmlArtifact",
+      "as": "launch_kit"
+    }
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Root directory of the git repository to prepare for release."
+      },
+      "tag": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional target release tag overriding detected version metadata."
+      },
+      "since_ref": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional git ref or tag marking the start of the release commit range."
+      },
+      "output_dir": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional directory where release bundle, changelog draft, and HTML launch kit are written."
+      },
+      "upstream_ports": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional map of upstream port payloads passed during composition."
+      }
+    },
+    "additionalProperties": false
+  },
+  "stages": [
+    {
+      "id": "pre_release_hygiene",
+      "tier": "s0",
+      "kind": "deterministic",
+      "description": "Inspect working tree status, scan tracked text files for secret patterns, and detect release version metadata.",
+      "depends_on": []
+    },
+    {
+      "id": "changelog_bundle",
+      "tier": "s0",
+      "kind": "deterministic",
+      "description": "Group commits by conventional prefix and assemble the structured ReleaseBundle changelog payload.",
+      "depends_on": [
+        "pre_release_hygiene"
+      ]
+    },
+    {
+      "id": "launch_kit",
+      "tier": "s0",
+      "kind": "deterministic",
+      "description": "Compose creative/social-launch-kit using ReleaseBundle to produce the standalone HTML launch kit artifact.",
+      "depends_on": [
+        "changelog_bundle"
+      ]
+    }
+  ]
+}

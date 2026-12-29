@@ -1,0 +1,105 @@
+{
+  "id": "hands/before-after-visual-pr",
+  "schema_version": "smartscript.v2",
+  "category": "hands",
+  "entrypoint": "fractalpus.smartscripts.creative_packs.hands:run_before_after_visual_pr",
+  "cost_tier": "s0_deterministic",
+  "description": "Compare before and after snapshots across a git ref pair using Ghost Hands QA and emit a VisualDiff and reviewable HtmlArtifact report.",
+  "tags": [
+    "ghost-hands",
+    "visual-diff",
+    "pull-request",
+    "composite",
+    "qa",
+    "deterministic"
+  ],
+  "consumes": [
+    "GitDiff"
+  ],
+  "produces": [
+    "VisualDiff",
+    "HtmlArtifact"
+  ],
+  "composes": [
+    {
+      "uses": "hands/live-app-qa",
+      "produces_port": "VisualDiff",
+      "as": "before_qa"
+    },
+    {
+      "uses": "hands/live-app-qa",
+      "produces_port": "VisualDiff",
+      "as": "after_qa"
+    }
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Repository root path used for reading git refs and writing visual reports."
+      },
+      "base_ref": {
+        "type": "string",
+        "default": "HEAD~1",
+        "description": "Git reference for the baseline state before the change."
+      },
+      "head_ref": {
+        "type": "string",
+        "default": "HEAD",
+        "description": "Git reference for the updated state after the change."
+      },
+      "before_html": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional baseline HTML snapshot overriding ref extraction."
+      },
+      "after_html": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional updated HTML snapshot overriding ref extraction."
+      },
+      "output_path": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional destination path for the generated HTML comparison report."
+      },
+      "upstream_ports": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional upstream port payloads supplied during composition."
+      }
+    },
+    "additionalProperties": false
+  },
+  "stages": [
+    {
+      "id": "capture_pair",
+      "kind": "ingest",
+      "description": "Load baseline and updated HTML snapshots for the requested git ref pair."
+    },
+    {
+      "id": "compose_qa",
+      "kind": "compose",
+      "description": "Run hands/live-app-qa on both states to produce before_qa and after_qa VisualDiff ports."
+    },
+    {
+      "id": "render_report",
+      "kind": "emit",
+      "description": "Build the combined VisualDiff summary and standalone HtmlArtifact comparison view."
+    }
+  ]
+}

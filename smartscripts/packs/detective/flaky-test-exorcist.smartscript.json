@@ -1,0 +1,62 @@
+{
+  "id": "detective/flaky-test-exorcist",
+  "schema_version": "smartscript.v2",
+  "category": "detective",
+  "entrypoint": "fractalpus.smartscripts.creative_packs.detective:run_flaky_test_exorcist",
+  "cost_tier": "s0_deterministic",
+  "description": "Re-runs a target test across repeated iterations and optional random seeds to isolate nondeterministic failures and produce a minimal BugRepro.",
+  "tags": ["detective", "s0", "testing", "flaky", "repro", "determinism"],
+  "consumes": ["BugRepro"],
+  "produces": ["BugRepro"],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Root directory of the repository containing the test suite."
+      },
+      "test_target": {
+        "type": ["string", "null"],
+        "default": null,
+        "description": "Optional test node id, path, or selector to execute repeatedly."
+      },
+      "runs": {
+        "type": "integer",
+        "default": 3,
+        "minimum": 1,
+        "description": "Number of repeated executions to perform."
+      },
+      "seeds": {
+        "type": ["array", "null"],
+        "items": {
+          "type": "integer"
+        },
+        "default": null,
+        "description": "Optional list of integer seeds to pass across repeated runs."
+      },
+      "upstream_ports": {
+        "type": ["object", "null"],
+        "default": null,
+        "description": "Optional upstream port payloads providing an initial BugRepro."
+      }
+    }
+  },
+  "stages": [
+    {
+      "id": "resolve_target",
+      "kind": "deterministic",
+      "description": "Resolve test_target from inputs or upstream BugRepro port payload."
+    },
+    {
+      "id": "execute_matrix",
+      "kind": "deterministic",
+      "description": "Run the target test across the configured run count and optional seed list."
+    },
+    {
+      "id": "emit_repro",
+      "kind": "deterministic",
+      "description": "Aggregate pass/fail variance, failing seeds, and emit a deterministic BugRepro."
+    }
+  ]
+}

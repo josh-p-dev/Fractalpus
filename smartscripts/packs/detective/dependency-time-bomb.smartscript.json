@@ -1,0 +1,43 @@
+{
+  "id": "detective/dependency-time-bomb",
+  "schema_version": "smartscript.v2",
+  "category": "detective",
+  "entrypoint": "fractalpus.smartscripts.creative_packs.detective:run_dependency_time_bomb",
+  "cost_tier": "s0_deterministic",
+  "description": "Audits dependency manifests and lockfiles for unpinned versions, wildcard ranges, and aging pins, emitting a structured SecurityReport.",
+  "tags": ["detective", "s0", "security", "dependencies", "supply-chain", "audit"],
+  "consumes": [],
+  "produces": ["SecurityReport"],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Root directory of the repository containing dependency manifests."
+      },
+      "upstream_ports": {
+        "type": ["object", "null"],
+        "default": null,
+        "description": "Optional upstream port payloads from a prior SmartScript stage."
+      }
+    }
+  },
+  "stages": [
+    {
+      "id": "discover_manifests",
+      "kind": "deterministic",
+      "description": "Locate package manifests and lockfiles under repo_root."
+    },
+    {
+      "id": "scan_version_risks",
+      "kind": "deterministic",
+      "description": "Detect unpinned specifiers, wildcard ranges, and risky dependency constraints."
+    },
+    {
+      "id": "emit_security_report",
+      "kind": "deterministic",
+      "description": "Compile prioritized findings and remediation notes into a SecurityReport."
+    }
+  ]
+}

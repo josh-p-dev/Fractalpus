@@ -1,0 +1,59 @@
+{
+  "id": "detective/perf-flamegraph-hunter",
+  "schema_version": "smartscript.v2",
+  "category": "detective",
+  "entrypoint": "fractalpus.smartscripts.creative_packs.detective:run_perf_flamegraph_hunter",
+  "cost_tier": "s0_deterministic",
+  "description": "Profiles a target module or Python snippet with deterministic cProfile sampling and ranks the top hotspot functions in a PerfReport.",
+  "tags": ["detective", "s0", "performance", "profiling", "cprofile", "hotspots"],
+  "consumes": [],
+  "produces": ["PerfReport"],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Root directory of the repository to profile against."
+      },
+      "target_module": {
+        "type": ["string", "null"],
+        "default": null,
+        "description": "Optional module path to import or profile."
+      },
+      "snippet": {
+        "type": ["string", "null"],
+        "default": null,
+        "description": "Optional inline Python snippet to execute under the profiler."
+      },
+      "top_n": {
+        "type": "integer",
+        "default": 15,
+        "minimum": 1,
+        "description": "Maximum number of hotspot frames to include in the report."
+      },
+      "upstream_ports": {
+        "type": ["object", "null"],
+        "default": null,
+        "description": "Optional upstream port payloads from a prior SmartScript stage."
+      }
+    }
+  },
+  "stages": [
+    {
+      "id": "prepare_profile_target",
+      "kind": "deterministic",
+      "description": "Validate target_module or snippet inputs and establish profiling scope."
+    },
+    {
+      "id": "capture_profile_stats",
+      "kind": "deterministic",
+      "description": "Collect cumulative and self-time call statistics for the selected target."
+    },
+    {
+      "id": "rank_hotspots",
+      "kind": "deterministic",
+      "description": "Sort and truncate hotspot entries to top_n and emit a PerfReport."
+    }
+  ]
+}

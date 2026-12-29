@@ -1,0 +1,55 @@
+{
+  "id": "detective/dead-code-and-bloat-reaper",
+  "schema_version": "smartscript.v2",
+  "category": "detective",
+  "entrypoint": "fractalpus.smartscripts.creative_packs.detective:run_dead_code_and_bloat_reaper",
+  "cost_tier": "s0_deterministic",
+  "description": "Scans the repository graph to flag unreferenced modules, oversized god files, and bloat candidates as an actionable RefactorPlan.",
+  "tags": ["detective", "s0", "dead-code", "bloat", "refactor", "static-analysis"],
+  "consumes": ["RepoGraph"],
+  "produces": ["RefactorPlan"],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Root directory of the repository to scan."
+      },
+      "max_files": {
+        "type": "integer",
+        "default": 200,
+        "minimum": 1,
+        "description": "Maximum number of source files to analyze."
+      },
+      "god_file_lines": {
+        "type": "integer",
+        "default": 500,
+        "minimum": 1,
+        "description": "Line-count threshold above which a file is flagged as a god file."
+      },
+      "upstream_ports": {
+        "type": ["object", "null"],
+        "default": null,
+        "description": "Optional upstream port payloads providing a RepoGraph."
+      }
+    }
+  },
+  "stages": [
+    {
+      "id": "inventory_files",
+      "kind": "deterministic",
+      "description": "Collect source files and line counts up to max_files using RepoGraph or filesystem scan."
+    },
+    {
+      "id": "detect_bloat_and_orphans",
+      "kind": "deterministic",
+      "description": "Flag god files exceeding god_file_lines and unreferenced candidate modules."
+    },
+    {
+      "id": "build_refactor_plan",
+      "kind": "deterministic",
+      "description": "Prioritize pruning and decomposition steps into a structured RefactorPlan."
+    }
+  ]
+}

@@ -1,0 +1,110 @@
+{
+  "id": "creative/visual-story-deck",
+  "schema_version": "smartscript.v2",
+  "category": "creative",
+  "entrypoint": "fractalpus.smartscripts.creative_packs.creative:run_visual_story_deck",
+  "cost_tier": "s0_deterministic",
+  "description": "Generates a self-contained HTML slide deck and markdown narrative brief from git history, repository graph, and historical context.",
+  "tags": [
+    "creative",
+    "s0",
+    "slides",
+    "storytelling",
+    "html",
+    "markdown"
+  ],
+  "consumes": [
+    {
+      "port": "GitDiff",
+      "schema_type": "GitDiff",
+      "name": "git_diff",
+      "required": false,
+      "description": "Optional upstream git diff summary to weave into deck slides."
+    },
+    {
+      "port": "RepoGraph",
+      "schema_type": "RepoGraph",
+      "name": "repo_graph",
+      "required": false,
+      "description": "Optional upstream repository dependency graph for architecture slides."
+    },
+    {
+      "port": "HistoricalContext",
+      "schema_type": "HistoricalContext",
+      "name": "historical_context",
+      "required": false,
+      "description": "Optional upstream historical context notes for timeline framing."
+    }
+  ],
+  "produces": [
+    {
+      "port": "HtmlArtifact",
+      "schema_type": "HtmlArtifact",
+      "name": "html_artifact",
+      "description": "Self-contained HTML slide deck artifact."
+    },
+    {
+      "port": "MarkdownBrief",
+      "schema_type": "MarkdownBrief",
+      "name": "markdown_brief",
+      "description": "Companion markdown narrative brief summarizing the deck."
+    }
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Root path of the target repository."
+      },
+      "git_range": {
+        "type": "string",
+        "default": "HEAD~5..HEAD",
+        "description": "Git revision range to summarize into the story deck."
+      },
+      "title": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional custom title for the generated deck."
+      },
+      "output_path": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional output file path for the HTML slide deck."
+      },
+      "upstream_ports": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "default": null,
+        "description": "Optional map of upstream port payloads passed during composition."
+      }
+    },
+    "additionalProperties": false
+  },
+  "stages": [
+    {
+      "id": "collect_context",
+      "kind": "deterministic",
+      "description": "Gather git log changes and merge any optional upstream ports."
+    },
+    {
+      "id": "compose_slides",
+      "kind": "deterministic",
+      "description": "Build structured slide sections and companion markdown narrative."
+    },
+    {
+      "id": "render_deck",
+      "kind": "deterministic",
+      "description": "Render self-contained HTML artifact and emit output ports."
+    }
+  ]
+}

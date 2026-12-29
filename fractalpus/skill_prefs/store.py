@@ -1,0 +1,361 @@
+"""Durable layered skill preferences store (repo .ops + global user config)."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from fractalpus.skill_prefs.schemas import (
+    SKILL_SCHEMAS,
+    SUPPORTED_SKILLS,
+    get_schema_question_keys,
+    get_skill_defaults,
+)
+
+SCHEMA_VERSION = "1.0"
+GLOBAL_ENV_VAR = "FRACTALPUS_SKILL_PREFS_GLOBAL"
+
+_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("sk-", re.compile(r"\bsk-[A-Za-z0-9_-]{8,}")),
+    ("ghp_", re.compile(r"\bghp_[A-Za-z0-9]{10,}")),
+    ("github_pat_", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{10,}")),
+    ("AIza", re.compile(r"\bAIza[0-9A-Za-z_-]{10,}")),
+    ("Bearer", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]{8,}", re.IGNORECASE)),
+    ("xoxb-", re.compile(r"\bxoxb-[A-Za-z0-9-]{8,}")),
+    ("xoxp-", re.compile(r"\bxoxp-[A-Za-z0-9-]{8,}")),
+    ("AKIA", re.compile(r"\bAKIA[0-9A-Z]{12,}")),
+    ("PRIVATE KEY", re.compile(r"-----BEGIN\s+[^\r\n]*PRIVATE\s+KEY-----")),
+)
+
+
+class SecretValueError(ValueError):
+    """Raised when a caller attempts to persist a secret-like value in skill_prefs.json."""
+
+
+def validate_no_secrets(value: Any, *, path: str = "config") -> None:
+    """Recursively reject strings matching known API key or private key patterns."""
+    if isinstance(value, str):
+        for label, pattern in _SECRET_PATTERNS:
+            if pattern.search(value):
+                raise SecretValueError(
+                    f"Refusing to store secret-like value ({label}) at '{path}'. "
+                    "Use /setup-keys or environment variables instead."
+                )
+        return
+    if isinstance(value, dict):
+        for k, v in value.items():
+            validate_no_secrets(k, path=f"{path}.<key>")
+            validate_no_secrets(v, path=f"{path}.{k}")
+        return
+    if isinstance(value, (list, tuple, set)):
+        for idx, item in enumerate(value):
+            validate_no_secrets(item, path=f"{path}[{idx}]")
+
+
+def resolve_global_prefs_path(global_path: str | Path | None = None) -> Path:
+    """Resolve the global user-scoped skill_prefs.json path."""
+    if global_path is not None:
+        return Path(global_path).expanduser()
+    env_override = os.environ.get(GLOBAL_ENV_VAR, "").strip()
+    if env_override:
+        return Path(env_override).expanduser()
+    return Path.home() / ".config" / "fractalpus" / "skill_prefs.json"
+
+
+def resolve_repo_prefs_path(repo_root: str | Path | None) -> Path | None:
+    """Resolve the repo-scoped .ops/skill_prefs.json path, or None if no repo_root."""
+    if repo_root is None:
+        return None
+    return Path(repo_root) / ".ops" / "skill_prefs.json"
+
+
+def _resolve_git_dir(repo_root: Path) -> Path | None:
+    """Resolve the .git directory for both normal repos and git worktrees."""
+    dot_git = repo_root / ".git"
+    if dot_git.is_dir():
+        return dot_git
+    if dot_git.is_file():
+        try:
+            raw = dot_git.read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        for line in raw.splitlines():
+            stripped = line.strip()
+            if stripped.lower().startswith("gitdir:"):
+                target = stripped.split(":", 1)[1].strip()
+                git_path = Path(target)
+                if not git_path.is_absolute():
+                    git_path = (repo_root / git_path).resolve()
+                return git_path if git_path.exists() else None
+    return None
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 LF text to path using a same-directory temp file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=path.parent,
+            prefix=f".{path.name}.tmp.",
+            delete=False,
+        ) as fh:
+            fh.write(text)
+            tmp_path = Path(fh.name)
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically write pretty-printed UTF-8 LF JSON."""
+    serialized = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    _atomic_write_text(path, serialized)
+
+
+def ensure_ops_git_exclude(repo_root: str | Path | None) -> bool:
+    """Ensure `.ops/` is excluded in `.git/info/exclude` without dirtying tracked `.gitignore`."""
+    if repo_root is None:
+        return False
+    git_dir = _resolve_git_dir(Path(repo_root))
+    if git_dir is None:
+        return False
+    exclude_path = git_dir / "info" / "exclude"
+    existing_text = ""
+    if exclude_path.exists():
+        try:
+            existing_text = exclude_path.read_text(encoding="utf-8")
+        except OSError:
+            return False
+    lines = [line.strip() for line in existing_text.splitlines()]
+    if ".ops/" in lines or ".ops" in lines:
+        return True
+    prefix = existing_text
+    if prefix and not prefix.endswith("\n"):
+        prefix += "\n"
+    updated = f"{prefix}.ops/\n"
+    _atomic_write_text(exclude_path, updated)
+    return True
+
+
+def load_prefs_file(path: str | Path | None) -> dict[str, Any]:
+    """Load a skill_prefs.json file, returning an empty v1.0 structure if missing."""
+    empty: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "skills": {}}
+    if path is None:
+        return empty
+    p = Path(path)
+    if not p.exists():
+        return empty
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        return empty
+    skills = raw.get("skills")
+    if not isinstance(skills, dict):
+        skills = {}
+    return {
+        "schema_version": str(raw.get("schema_version") or SCHEMA_VERSION),
+        "skills": copy.deepcopy(skills),
+    }
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def save_skill_config(
+    skill: str,
+    config_patch: dict[str, Any],
+    *,
+    scope: str = "repo",
+    repo_root: str | Path | None = None,
+    global_path: str | Path | None = None,
+    mark_onboarded: bool = False,
+    replace: bool = False,
+) -> dict[str, Any]:
+    """Persist skill preferences to repo `.ops/skill_prefs.json` or global config."""
+    skill_key = skill.strip().lower()
+    if scope not in ("repo", "global"):
+        raise ValueError(f"Invalid scope '{scope}'. Expected 'repo' or 'global'.")
+    if not isinstance(config_patch, dict):
+        raise TypeError("config_patch must be a dict.")
+
+    validate_no_secrets(config_patch, path=f"skills.{skill_key}.config")
+
+    if scope == "repo":
+        if repo_root is None:
+            raise ValueError("repo_root is required when scope='repo'.")
+        ensure_ops_git_exclude(repo_root)
+        target_path = resolve_repo_prefs_path(repo_root)
+        assert target_path is not None
+    else:
+        target_path = resolve_global_prefs_path(global_path)
+
+    doc = load_prefs_file(target_path)
+    existing_entry = doc["skills"].get(skill_key)
+    if not isinstance(existing_entry, dict):
+        existing_entry = {}
+
+    if replace:
+        merged_config = copy.deepcopy(config_patch)
+    else:
+        base_cfg = existing_entry.get("config")
+        merged_config = copy.deepcopy(base_cfg) if isinstance(base_cfg, dict) else {}
+        merged_config.update(copy.deepcopy(config_patch))
+
+    onboarded = True if mark_onboarded else bool(existing_entry.get("onboarded", False))
+    updated_utc = _utc_now_iso()
+
+    doc["schema_version"] = SCHEMA_VERSION
+    doc["skills"][skill_key] = {
+        "onboarded": onboarded,
+        "updated_utc": updated_utc,
+        "config": merged_config,
+    }
+    _atomic_write_json(target_path, doc)
+
+    return {
+        "skill": skill_key,
+        "scope": scope,
+        "path": str(target_path),
+        "onboarded": onboarded,
+        "updated_utc": updated_utc,
+        "config": merged_config,
+    }
+
+
+def reset_skill_config(
+    skill: str,
+    *,
+    scope: str = "repo",
+    repo_root: str | Path | None = None,
+    global_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Reset persisted preferences for a skill in repo, global, or both scopes."""
+    skill_key = skill.strip().lower()
+    if scope not in ("repo", "global", "all"):
+        raise ValueError(f"Invalid scope '{scope}'. Expected 'repo', 'global', or 'all'.")
+
+    removed_from: list[str] = []
+
+    targets: list[tuple[str, Path | None]] = []
+    if scope in ("repo", "all"):
+        targets.append(("repo", resolve_repo_prefs_path(repo_root)))
+    if scope in ("global", "all"):
+        targets.append(("global", resolve_global_prefs_path(global_path)))
+
+    for scope_name, target_path in targets:
+        if target_path is None or not target_path.exists():
+            continue
+        doc = load_prefs_file(target_path)
+        if skill_key in doc["skills"]:
+            del doc["skills"][skill_key]
+            _atomic_write_json(target_path, doc)
+            removed_from.append(scope_name)
+
+    return {
+        "skill": skill_key,
+        "scope": scope,
+        "removed_from": removed_from,
+    }
+
+
+def resolve_skill_config(
+    skill: str,
+    *,
+    repo_root: str | Path | None = None,
+    explicit_overrides: dict[str, Any] | None = None,
+    global_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Resolve effective skill config: explicit > repo > global > schema defaults."""
+    skill_key = skill.strip().lower()
+    defaults = get_skill_defaults(skill_key) if skill_key in SKILL_SCHEMAS else {}
+
+    g_path = resolve_global_prefs_path(global_path)
+    r_path = resolve_repo_prefs_path(repo_root)
+
+    global_doc = load_prefs_file(g_path)
+    repo_doc = load_prefs_file(r_path)
+
+    global_entry = global_doc["skills"].get(skill_key, {})
+    repo_entry = repo_doc["skills"].get(skill_key, {})
+
+    global_cfg = global_entry.get("config", {}) if isinstance(global_entry, dict) else {}
+    repo_cfg = repo_entry.get("config", {}) if isinstance(repo_entry, dict) else {}
+    explicit_cfg = explicit_overrides or {}
+
+    effective: dict[str, Any] = {}
+    sources: dict[str, str] = {}
+
+    for k, v in defaults.items():
+        effective[k] = copy.deepcopy(v)
+        sources[k] = "default"
+
+    for k, v in global_cfg.items():
+        effective[k] = copy.deepcopy(v)
+        sources[k] = "global"
+
+    for k, v in repo_cfg.items():
+        effective[k] = copy.deepcopy(v)
+        sources[k] = "repo"
+
+    for k, v in explicit_cfg.items():
+        if v is None:
+            continue
+        effective[k] = copy.deepcopy(v)
+        sources[k] = "explicit"
+
+    onboarded = bool(
+        (isinstance(repo_entry, dict) and repo_entry.get("onboarded"))
+        or (isinstance(global_entry, dict) and global_entry.get("onboarded"))
+    )
+
+    missing_onboarding_keys: list[str] = []
+    if skill_key in SKILL_SCHEMAS and not onboarded:
+        for q_key in get_schema_question_keys(skill_key):
+            if q_key not in repo_cfg and q_key not in global_cfg and q_key not in explicit_cfg:
+                missing_onboarding_keys.append(q_key)
+
+    return {
+        "skill": skill_key,
+        "onboarded": onboarded,
+        "effective_config": effective,
+        "sources": sources,
+        "repo_path": str(r_path) if r_path is not None else None,
+        "global_path": str(g_path),
+        "missing_onboarding_keys": missing_onboarding_keys,
+    }
+
+
+def list_all_skill_configs(
+    *,
+    repo_root: str | Path | None = None,
+    global_path: str | Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Resolve effective configurations for all supported and persisted skills."""
+    g_path = resolve_global_prefs_path(global_path)
+    r_path = resolve_repo_prefs_path(repo_root)
+
+    skill_names: list[str] = list(SUPPORTED_SKILLS)
+    for doc in (load_prefs_file(g_path), load_prefs_file(r_path)):
+        for name in doc["skills"]:
+            if name not in skill_names:
+                skill_names.append(name)
+
+    return {
+        name: resolve_skill_config(name, repo_root=repo_root, global_path=g_path)
+        for name in skill_names
+    }

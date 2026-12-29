@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.7.0] - 2026-12-29
+
+Major feature release **Fractalpus v5.7.0 — "Ghost Hands Awakened, Sub-200ms CLI & Warm Hook Daemon, SmartScripts & `/podcast` Studio v2, Universal MCP & Gen-3 Scale"**.
+
+### Added, Changed & Fixed (Since v5.6.2)
+- **Ghost Hands Awakened (Epic `#4331`):** Full Ghost Hands rename (`/ghost-hands`, `fractalpus hands` / `ghost-hands`, CI legacy-name guard), live Python->Rust wire & `ghost-handsd` Job Object supervisor (banning fake `ok:True`), universal closed-loop `observe -> ground -> act -> verify` engine (`MenuHotkeyDiscovery`, `DeltaVerifier`, Jev Vision box-to-click), zero-focus-steal Watchable PiP live preview + Tier-B Take-Control/Resume, 5-seam autonomic activation + 6 MCP tools + zero-mock `fractalpus hands prove-live` (`LIVE_VERIFIED`), Trajectory Recorder & `$0` SmartScript Distiller (`#4340`), and `#unlimited` Multi-HDESK Watchable Mosaic + AIMD backpressure (`#4336`).
+- **Speed, Ops & Diagnostics (Epic `#4332`):** Sub-200ms lazy CLI (`27.5ms` `bus --help`) + warm IPC hook daemon (`p50 1.12ms`), fast parallel `/recover-intent` with live Antigravity `USER_INPUT` schema, fail-closed `organ_activation_audit` + 5-key starter config, cross-OS hook parity + `fractalpus start` 60s wizard, and permanent empty-orphan `Untitled Conversation` reaper (`#4377`).
+- **SmartScripts & `/podcast` Studio v2 (Epic `#4333`):** Typed port graph + declarative `uses`/`pipe`/`fanout` auto-composer, 26 creative composable SmartScripts across 6 domains (`creative`, `hands`, `detective`, `founder`, `redteam`, `life` — all packaged in the wheel) + 5 flagship composites, NL `smartscripts create`, hybrid S0+S1+S2 `DagExecutor`, `/podcast` Studio v2 (1..4 hosts, HTML5 `episode_player.html`, local RSS 2.0 `serve-feed`, `/btw` Decision Inbox).
+- **Universal MCP & Gen-3 Scale (Epics `#4334` partial & `#4335`):** Universal Living MCP multi-IDE installer + Resources/Prompts + `core8` profile (`#4351`), Self-Healing 50-100 Agent Scale Ops + `fractalpus connect` (`#4342`), Multi-Repo `fractalpus fleet` + Resource Leases + `@fractalpus` PR Bot (`#4347`), Honest 24-Cluster FOOM Crucible + Two-Way Commute Voice Copilot (`#4350`).
+
 ## [5.6.2] - 2026-12-29
 
 Forward-only release tag **Fractalpus v5.6.2** — regenerates living documentation (`llms.txt` and `docs/AGENT-SETUP.md`) with worktree `PYTHONPATH` so all 145 CLI commands (including `fractalpus catalog`, `fractalpus demo`, `fractalpus podcast`, and `fractalpus skill-config`) are in full parity with the packaged wheel (`#4307`).

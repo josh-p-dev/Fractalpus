@@ -5,7 +5,7 @@ backend-path = ["fractalpus"]
 
 [project]
 name = "fractalpus"
-version = "5.6.2"
+version = "5.7.0"
 description = "Portable multi-level agent organization (4-tier L0/L1/L2/L3 /swarm + atomic subagents, DRY 5x16 /pcp post-compaction recovery, shift handoffs, depth/verifier RSI telemetry, and single-file model-tier configuration) for any repository."
 readme = "README.md"
 license = "LicenseRef-MITNC-1.0"
@@ -95,12 +95,18 @@ exclude = ["benchmarks*", "tests*"]
 "share/fractalpus/examples" = ["examples/*.json"]
 "share/fractalpus/smartscripts/constitution" = ["smartscripts/constitution/*.smartscript.json"]
 "share/fractalpus/smartscripts/packs" = ["smartscripts/packs/*.smartscript.json"]
+"share/fractalpus/smartscripts/packs/creative" = ["smartscripts/packs/creative/*.smartscript.json"]
+"share/fractalpus/smartscripts/packs/detective" = ["smartscripts/packs/detective/*.smartscript.json"]
 "share/fractalpus/smartscripts/packs/dev" = ["smartscripts/packs/dev/*.smartscript.json"]
 "share/fractalpus/smartscripts/packs/fleet" = ["smartscripts/packs/fleet/*.smartscript.json"]
+"share/fractalpus/smartscripts/packs/founder" = ["smartscripts/packs/founder/*.smartscript.json"]
+"share/fractalpus/smartscripts/packs/hands" = ["smartscripts/packs/hands/*.smartscript.json"]
+"share/fractalpus/smartscripts/packs/life" = ["smartscripts/packs/life/*.smartscript.json"]
 "share/fractalpus/smartscripts/packs/media" = ["smartscripts/packs/media/*.smartscript.json"]
 "share/fractalpus/smartscripts/packs/ops" = ["smartscripts/packs/ops/*.smartscript.json"]
 "share/fractalpus/smartscripts/packs/polyglot" = ["smartscripts/packs/polyglot/*.smartscript.json"]
 "share/fractalpus/smartscripts/packs/quality" = ["smartscripts/packs/quality/*.smartscript.json"]
+"share/fractalpus/smartscripts/packs/redteam" = ["smartscripts/packs/redteam/*.smartscript.json"]
 "share/fractalpus/smartscripts/packs/stack" = ["smartscripts/packs/stack/*.smartscript.json"]
 "share/fractalpus/smartscripts/packs/swarm" = ["smartscripts/packs/swarm/*.smartscript.json"]
 

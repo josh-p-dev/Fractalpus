@@ -16,6 +16,7 @@ from typing import Any
 
 from fractalpus.commands import CommandSpec
 
+
 def _load_aimd() -> Any:
     return importlib.import_module("fractalpus.frontier.hypersquad.aimd_governor")
 

@@ -12,7 +12,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
+
+try:
+    import yaml
+except ImportError:
+    yaml = None  # type: ignore[assignment]
 
 from fractalpus.replay_cards import (
     PrivacyLeakError,
@@ -70,6 +74,144 @@ ADVERSARIAL_PATHS = [
 ]
 
 ADVERSARIAL_EMAIL = "alice@corp.example.com"
+
+
+def _strip_yaml_quotes(value: str) -> Any:
+    val = value.strip()
+    if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+        return val[1:-1].replace("''", "'")
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        return val[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    if val == "true":
+        return True
+    if val == "false":
+        return False
+    return val
+
+
+def _parse_simple_yaml_stdlib(text: str) -> dict[str, Any]:
+    """Minimal stdlib-only parser for GitHub Action YAML files when PyYAML is absent."""
+    lines = text.splitlines()
+    n = len(lines)
+
+    def _skip_empty(idx: int) -> int:
+        while idx < n:
+            stripped = lines[idx].strip()
+            if stripped and not stripped.startswith("#"):
+                break
+            idx += 1
+        return idx
+
+    def _indent(line: str) -> int:
+        return len(line) - len(line.lstrip(" "))
+
+    def _parse_block_scalar(idx: int, min_indent: int) -> tuple[str, int]:
+        block_lines: list[str] = []
+        base_indent: int | None = None
+        while idx < n:
+            raw = lines[idx]
+            if not raw.strip():
+                block_lines.append("")
+                idx += 1
+                continue
+            ind = _indent(raw)
+            if ind < min_indent:
+                break
+            if base_indent is None:
+                base_indent = ind
+            block_lines.append(raw[base_indent:])
+            idx += 1
+        while block_lines and block_lines[-1] == "":
+            block_lines.pop()
+        return ("\n".join(block_lines) + "\n") if block_lines else "", idx
+
+    def _parse_mapping(idx: int, min_indent: int) -> tuple[dict[str, Any], int]:
+        result: dict[str, Any] = {}
+        while idx < n:
+            idx = _skip_empty(idx)
+            if idx >= n:
+                break
+            raw = lines[idx]
+            ind = _indent(raw)
+            if ind < min_indent:
+                break
+            content = raw[ind:]
+            if content.startswith("- ") or ":" not in content:
+                break
+            key, rest = content.split(":", 1)
+            key = key.strip()
+            val_str = rest.strip()
+            idx += 1
+            if val_str == "|":
+                val, idx = _parse_block_scalar(idx, ind + 1)
+                result[key] = val
+            elif val_str == "":
+                next_idx = _skip_empty(idx)
+                if next_idx < n and _indent(lines[next_idx]) > ind:
+                    next_ind = _indent(lines[next_idx])
+                    if lines[next_idx][next_ind:].startswith("- "):
+                        val, idx = _parse_list(next_idx, next_ind)
+                    else:
+                        val, idx = _parse_mapping(next_idx, next_ind)
+                    result[key] = val
+                else:
+                    result[key] = None
+            else:
+                result[key] = _strip_yaml_quotes(val_str)
+        return result, idx
+
+    def _parse_list(idx: int, list_indent: int) -> tuple[list[Any], int]:
+        items: list[Any] = []
+        while idx < n:
+            idx = _skip_empty(idx)
+            if idx >= n:
+                break
+            raw = lines[idx]
+            ind = _indent(raw)
+            if ind < list_indent:
+                break
+            content = raw[ind:]
+            if ind != list_indent or not content.startswith("- "):
+                break
+            item_rest = content[2:].strip()
+            item_key_indent = ind + 2
+            idx += 1
+            if ":" in item_rest:
+                key, rest = item_rest.split(":", 1)
+                item: dict[str, Any] = {}
+                key = key.strip()
+                val_str = rest.strip()
+                if val_str == "|":
+                    item[key], idx = _parse_block_scalar(idx, item_key_indent + 1)
+                elif val_str == "":
+                    next_idx = _skip_empty(idx)
+                    if next_idx < n and _indent(lines[next_idx]) > ind:
+                        item[key], idx = _parse_mapping(next_idx, _indent(lines[next_idx]))
+                    else:
+                        item[key] = None
+                else:
+                    item[key] = _strip_yaml_quotes(val_str)
+                next_idx = _skip_empty(idx)
+                if next_idx < n and _indent(lines[next_idx]) >= item_key_indent:
+                    extra, idx = _parse_mapping(next_idx, item_key_indent)
+                    item.update(extra)
+                items.append(item)
+            else:
+                items.append(_strip_yaml_quotes(item_rest))
+        return items, idx
+
+    parsed, _ = _parse_mapping(0, 0)
+    return parsed
+
+
+def _load_action_yaml(path: Path) -> dict[str, Any]:
+    text = path.read_text(encoding="utf-8")
+    if yaml is not None:
+        data = yaml.safe_load(text)
+    else:
+        data = _parse_simple_yaml_stdlib(text)
+    assert isinstance(data, dict)
+    return data
 
 
 def _load_run_gates_module():
@@ -161,7 +303,7 @@ def _assert_no_adversarial_material(text: str) -> None:
 
 class TestCompositeGitHubAction:
     def test_action_yaml_structure_inputs_and_outputs(self) -> None:
-        data = yaml.safe_load(ACTION_YML.read_text(encoding="utf-8"))
+        data = _load_action_yaml(ACTION_YML)
         assert isinstance(data, dict)
         assert data["runs"]["using"] == "composite"
 
@@ -177,7 +319,7 @@ class TestCompositeGitHubAction:
             assert outputs[key].get("value")
 
     def test_no_expression_interpolation_in_run_steps(self) -> None:
-        data = yaml.safe_load(ACTION_YML.read_text(encoding="utf-8"))
+        data = _load_action_yaml(ACTION_YML)
         for step in data["runs"]["steps"]:
             if "run" in step:
                 assert "${{" not in step["run"], (

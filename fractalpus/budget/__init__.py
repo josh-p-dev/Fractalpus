@@ -3,6 +3,7 @@ from __future__ import annotations
 from .ledger import (
     BudgetLedger,
     BudgetLedgerError,
+    BudgetReconciliationReceipt,
     BudgetSnapshot,
     CommitReceipt,
     InsufficientBudgetError,
@@ -10,6 +11,7 @@ from .ledger import (
     ReservationHandle,
     ReservationNotFoundError,
     ReservationStateError,
+    reconcile_budget_ledger,
     settle_expired,
     settle_reservation,
 )
@@ -17,6 +19,7 @@ from .ledger import (
 __all__ = [
     "BudgetLedger",
     "BudgetLedgerError",
+    "BudgetReconciliationReceipt",
     "BudgetSnapshot",
     "CommitReceipt",
     "InsufficientBudgetError",
@@ -24,6 +27,7 @@ __all__ = [
     "ReservationHandle",
     "ReservationNotFoundError",
     "ReservationStateError",
+    "reconcile_budget_ledger",
     "settle_expired",
     "settle_reservation",
 ]

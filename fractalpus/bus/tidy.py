@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import re
+import time
 from typing import Any
 
 from fractalpus import config_loader
@@ -15,6 +16,7 @@ from fractalpus.bus.reap_orphans import (
     _card_title,
     _load_cards,
     _normalize_ws_path,
+    _parse_epoch_value,
     _resolve_shifts_dirs_list,
     _stamp_card_archived_on_disk,
     _utc_now_iso,
@@ -238,6 +240,270 @@ def _is_completed_bus_conversation(card: dict[str, Any] | None, fields: dict[str
     return False
 
 
+def _resolve_brain_root(brain_dir: str | pathlib.Path | None = None) -> pathlib.Path:
+    if brain_dir is not None and str(brain_dir).strip():
+        return pathlib.Path(brain_dir).expanduser()
+    env_dir = str(
+        os.environ.get("FRACTALPUS_BRAIN_DIR")
+        or os.environ.get("ANTIGRAVITY_BRAIN_DIR")
+        or ""
+    ).strip()
+    if env_dir:
+        return pathlib.Path(env_dir).expanduser()
+    return pathlib.Path.home() / ".gemini" / "antigravity" / "brain"
+
+
+def _inspect_brain_for_untitled_orphan(cid: str, brain_root: pathlib.Path) -> str | None:
+    """Return a skip reason if local brain dir has transcript lines or any user files, else None."""
+    cid_dir = brain_root / cid
+    try:
+        if not cid_dir.exists():
+            return None
+        if not cid_dir.is_dir():
+            return "brain_not_dir"
+    except OSError:
+        return "brain_unreadable"
+
+    # 1. Check transcript.jsonl (both canonical .system_generated/logs/ and root)
+    for tpath in (
+        cid_dir / ".system_generated" / "logs" / "transcript.jsonl",
+        cid_dir / "transcript.jsonl",
+    ):
+        try:
+            if tpath.is_file():
+                with tpath.open("r", encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        if line.strip():
+                            return "transcript_non_empty"
+        except OSError:
+            return "transcript_unreadable"
+
+    # 2. Walk outside .system_generated/ — any single regular file blocks reaping;
+    # empty auto-created scratch/ or .user_uploaded/ directories do NOT block reaping.
+    try:
+        for root, dirs, files in os.walk(cid_dir, followlinks=False):
+            rel = pathlib.Path(root).relative_to(cid_dir)
+            if rel.parts and rel.parts[0] == ".system_generated":
+                dirs[:] = []
+                continue
+            dirs[:] = [d for d in dirs if not (rel == pathlib.Path(".") and d == ".system_generated")]
+            if files:
+                return "user_files_present"
+    except OSError:
+        return "brain_walk_error"
+
+    return None
+
+
+def _is_delete_unsupported_error(exc: BaseException) -> bool:
+    code = getattr(exc, "status_code", None)
+    if code is None:
+        code = getattr(exc, "code", None)
+    if code in (404, 405, 501):
+        return True
+    msg = str(exc or "").lower()
+    return any(tok in msg for tok in ("http 404", "http 405", "http 501", "not_found", "unimplemented"))
+
+
+def _classify_untitled_orphan(
+    conv: dict[str, Any],
+    *,
+    current_cid: str,
+    now_ts: float,
+    min_age_seconds: float,
+    brain_root: pathlib.Path,
+) -> tuple[bool, str]:
+    """Fail-closed classifier for empty untitled timeout-zombie conversations."""
+    cid = _extract_conv_id(conv)
+    if not cid:
+        return False, "missing_cid"
+    if current_cid and cid == current_cid:
+        return False, "self_conversation"
+
+    ann = conv.get("annotations") if isinstance(conv.get("annotations"), dict) else {}
+    state = conv.get("state") if isinstance(conv.get("state"), dict) else {}
+    meta = conv.get("metadata") if isinstance(conv.get("metadata"), dict) else {}
+
+    title = str(ann.get("title") or conv.get("title") or "").strip()
+    summary = str(state.get("summary") or conv.get("summary") or "").strip()
+    if title or summary:
+        return False, "has_title_or_summary"
+
+    if bool(ann.get("pinned") or conv.get("pinned")):
+        return False, "pinned"
+    if bool(ann.get("starred") or conv.get("starred")):
+        return False, "starred"
+    if bool(ann.get("archived") or conv.get("archived")):
+        return False, "already_archived"
+
+    raw_run_state = str(state.get("runState") or "").strip()
+    if raw_run_state != "RUN_STATE_IDLE":
+        return False, f"run_state:{raw_run_state or 'missing'}"
+
+    update_time = state.get("updateTime")
+    if update_time is not None and str(update_time).strip() != "":
+        return False, "has_update_time"
+
+    create_raw = meta.get("createTime")
+    create_ts = _parse_epoch_value(create_raw)
+    if create_ts is None:
+        return False, "missing_or_unparseable_create_time"
+    if (now_ts - create_ts) < max(0.0, float(min_age_seconds)):
+        return False, "too_young"
+
+    brain_skip = _inspect_brain_for_untitled_orphan(cid, brain_root)
+    if brain_skip is not None:
+        return False, brain_skip
+
+    return True, "empty_untitled_orphan"
+
+
+def reap_empty_untitled_orphans(
+    *,
+    repo_root: str = "",
+    project_id: str = "",
+    dry_run: bool = False,
+    min_age_seconds: float = 120.0,
+    current_conversation_id: str = "",
+    brain_dir: str | pathlib.Path | None = None,
+    now_ts: float | None = None,
+    org_bus_mod: Any = None,
+) -> dict[str, Any]:
+    """Fail-closed reaper for empty untitled timeout-zombie conversations."""
+    org_bus = resolve_org_bus(org_bus_mod)
+    effective_repo_path = (
+        pathlib.Path(repo_root).resolve()
+        if str(repo_root or "").strip()
+        else pathlib.Path.cwd().resolve()
+    )
+    effective_repo = str(effective_repo_path)
+    target_ws_norm = _normalize_ws_path(effective_repo)
+    eff_project_id = str(project_id or "").strip()
+    if not eff_project_id:
+        cfg = config_loader.load_config(effective_repo_path)
+        eff_project_id = (
+            str(cfg.get("antigravity_project_id") or cfg.get("project_id") or "").strip()
+            or effective_repo_path.name
+        )
+    project_id = eff_project_id
+    eff_current_cid = str(
+        current_conversation_id
+        or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        or os.environ.get("FRACTALPUS_CONVERSATION_ID")
+        or ""
+    ).strip()
+    eff_now = float(now_ts) if now_ts is not None else time.time()
+    brain_root = _resolve_brain_root(brain_dir)
+
+    call_cs = getattr(org_bus, "call_cs", None)
+    candidates: list[dict[str, Any]] = []
+    reaped: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+    errors: list[dict[str, str]] = []
+
+    if not callable(call_cs):
+        return {
+            "ok": False,
+            "dry_run": bool(dry_run),
+            "candidates": candidates,
+            "reaped": reaped,
+            "skipped": skipped,
+            "errors": [{"conversation_id": "", "error": "call_cs unavailable"}],
+        }
+
+    list_payload: dict[str, Any] = {"includeArchived": False}
+    if project_id:
+        list_payload["projectId"] = project_id
+
+    raw_convs: list[Any] = []
+    try:
+        resp = call_cs("ListConversations", list_payload)
+        raw_convs = (resp.get("conversations") or resp.get("items") or []) if isinstance(resp, dict) else []
+    except Exception as exc:
+        errors.append({"conversation_id": "", "error": f"ListConversations failed: {exc}"})
+        return {
+            "ok": False,
+            "dry_run": bool(dry_run),
+            "candidates": candidates,
+            "reaped": reaped,
+            "skipped": skipped,
+            "errors": errors,
+        }
+
+    for conv in raw_convs:
+        if not isinstance(conv, dict):
+            continue
+        cid = _extract_conv_id(conv)
+        if not cid:
+            continue
+
+        # Respect project boundary if any project/workspace metadata is present on the conv.
+        has_scope_meta = any(
+            isinstance(src, dict)
+            and any(
+                src.get(k)
+                for k in (
+                    "projectId", "project_id",
+                    "workspaceRoot", "workspace_root", "workspace", "workspaceUri", "workspace_uri",
+                    "repoRoot", "repo_root", "cwd",
+                    "workspaces", "workspaceUris", "workspace_uris", "workspaceRoots", "workspace_roots",
+                )
+            )
+            for src in (conv, conv.get("metadata"), conv.get("annotations"), conv.get("state"))
+        )
+        if has_scope_meta and not _matches_project(conv, target_ws_norm, project_id, has_card=False):
+            skipped.append({"conversation_id": cid, "reason": "foreign_project"})
+            continue
+
+        is_orphan, reason = _classify_untitled_orphan(
+            conv,
+            current_cid=eff_current_cid,
+            now_ts=eff_now,
+            min_age_seconds=min_age_seconds,
+            brain_root=brain_root,
+        )
+        if not is_orphan:
+            skipped.append({"conversation_id": cid, "reason": reason})
+            continue
+
+        meta = conv.get("metadata") if isinstance(conv.get("metadata"), dict) else {}
+        rec = {
+            "conversation_id": cid,
+            "create_time": str(meta.get("createTime") or ""),
+            "reason": reason,
+        }
+        candidates.append(rec)
+        if dry_run:
+            continue
+
+        try:
+            call_cs("DeleteConversation", {"conversationId": cid})
+            reaped.append({**rec, "action": "deleted"})
+        except Exception as del_exc:
+            if _is_delete_unsupported_error(del_exc):
+                try:
+                    call_cs(
+                        "UpdateConversation",
+                        {"conversationId": cid, "annotations": {"pinned": False, "archived": True}},
+                    )
+                    reaped.append({**rec, "action": "archived_fallback"})
+                except Exception as arch_exc:
+                    errors.append({"conversation_id": cid, "error": str(arch_exc)})
+            else:
+                errors.append({"conversation_id": cid, "error": str(del_exc)})
+
+    return {
+        "ok": not errors,
+        "dry_run": bool(dry_run),
+        "project_id": project_id,
+        "min_age_seconds": float(min_age_seconds),
+        "candidates": candidates,
+        "reaped": reaped,
+        "skipped": skipped,
+        "errors": errors,
+    }
+
+
 def tidy_bus_sidebar(
     *,
     repo_root: str = "",
@@ -246,6 +512,8 @@ def tidy_bus_sidebar(
     unpin_non_l0: bool = True,
     archive_done: bool = True,
     include_running_unpin: bool = False,
+    reap_untitled: bool = True,
+    min_untitled_age_seconds: float = 120.0,
     org_bus_mod: Any = None,
 ) -> dict[str, Any]:
     """Unpin non-L0 bus chats and archive completed bus chats strictly within this project."""
@@ -398,7 +666,24 @@ def tidy_bus_sidebar(
             except Exception as exc:
                 errors.append({"conversation_id": cid, "error": str(exc)})
 
-    changed = bool(not dry_run and not errors and (unpinned or archived or cards_stamped))
+    untitled_reaped: list[dict[str, Any]] = []
+    untitled_candidates: list[dict[str, Any]] = []
+    untitled_skipped: list[dict[str, str]] = []
+    if reap_untitled:
+        untitled_res = reap_empty_untitled_orphans(
+            repo_root=effective_repo,
+            dry_run=dry_run,
+            min_age_seconds=min_untitled_age_seconds,
+            org_bus_mod=org_bus,
+        )
+        untitled_reaped = list(untitled_res.get("reaped") or [])
+        untitled_candidates = list(untitled_res.get("candidates") or [])
+        untitled_skipped = list(untitled_res.get("skipped") or [])
+        for uerr in untitled_res.get("errors") or []:
+            if isinstance(uerr, dict):
+                errors.append(uerr)
+
+    changed = bool(not dry_run and not errors and (unpinned or archived or cards_stamped or untitled_reaped))
     _emit_bus_decision_effect(
         organ_id="fractalpus.bus.tidy",
         action="tidy_bus_sidebar",
@@ -407,6 +692,7 @@ def tidy_bus_sidebar(
         before=f"convs={len(convs_by_cid)},cards={len(cards_by_cid)},dry_run={bool(dry_run)}",
         after=(
             f"unpinned={len(unpinned)},archived={len(archived)},"
+            f"untitled_reaped={len(untitled_reaped)},"
             f"cards_stamped={len(cards_stamped)},errors={len(errors)}"
         ),
         receipt_id=f"tidy_sidebar:{project_id}:{now_iso}",
@@ -418,6 +704,8 @@ def tidy_bus_sidebar(
             "archived_count": len(archived),
             "would_unpin_count": len(would_unpin),
             "would_archive_count": len(would_archive),
+            "untitled_orphans_reaped_count": len(untitled_reaped),
+            "untitled_orphans_candidates_count": len(untitled_candidates),
             "cards_stamped_count": len(cards_stamped),
             "error_count": len(errors),
         },
@@ -430,10 +718,14 @@ def tidy_bus_sidebar(
         "auto_pin_levels": list(auto_pin_levels),
         "unpin_non_l0": bool(unpin_non_l0),
         "archive_done": bool(archive_done),
+        "reap_untitled": bool(reap_untitled),
         "unpinned": unpinned,
         "archived": archived,
         "would_unpin": would_unpin,
         "would_archive": would_archive,
+        "untitled_orphans_reaped": untitled_reaped,
+        "untitled_orphans_candidates": untitled_candidates,
+        "untitled_orphans_skipped": untitled_skipped,
         "skipped_running": skipped_running,
         "skipped_protected": skipped_protected,
         "skipped_other_project": skipped_other_project,
@@ -457,6 +749,7 @@ def _cmd_tidy(args: Any) -> int:
         unpin_non_l0=flag_unpin,
         include_running_unpin=bool(getattr(args, "include_running_unpin", False)),
         archive_done=flag_archive,
+        reap_untitled=not bool(getattr(args, "no_reap_untitled", False)),
     )
     print(json.dumps(result, indent=2))
     repo_root_resolved = result.get("repo_root") or raw_repo_root
@@ -517,6 +810,11 @@ def register_tidy_commands(subparsers: Any, org_bus_mod: Any = None) -> None:
         "--archive-done",
         action="store_true",
         help="Archive verified completed bus conversations in this project (never archives RUNNING)",
+    )
+    p.add_argument(
+        "--no-reap-untitled",
+        action="store_true",
+        help="Skip reaping empty untitled timeout-zombie conversations",
     )
     p.add_argument("--repo-root", default="", help="Repository root for workspace-scoped tidy")
     p.add_argument("--shifts-dir", default="", help="Optional explicit shifts directory")

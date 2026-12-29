@@ -15,6 +15,23 @@ Automate real desktop applications and parallel Chrome/Edge browser tabs through
 
 Full architecture reference: `docs/GHOST-HANDS-CUL.md`.
 
+## 0. First-Run Mini-Onboarding & Durable Preferences
+
+1. Check saved preferences and parse any natural-language request:
+   ```bash
+   fractalpus skill-config get cul --repo-root . --json
+   fractalpus skill-config parse-nl cul --prompt "<user text>" --repo-root . --json
+   ```
+2. On first run (`onboarded == false`), when key choices aren't specified, or when the user asks to reconfigure, run **1–2 crisp rounds** of Antigravity's native **`ask_question`** multiple-choice UI (write-ins supported via Antigravity's built-in `"Other"` option):
+   - **Desktop isolation tier:** `(Recommended) isolated_hdesk (silent background desktop, zero focus theft)` | `watchable_vd (watchable virtual desktop via Win+Ctrl+Right)` | `foreground_copilot (main desktop with instant physical preemption)`
+   - **Browser mode:** `(Recommended) auto_dual (attach to Chrome/Edge CDP or fall back to persistent swarm)` | `attach_user (attach to open Chrome/Edge on 127.0.0.1:9222)` | `persistent_swarm (separate headed Chrome profile)`
+   - **Visual grounding:** `(Recommended) Auto (UIA/DOM first -> pixel diff -> hosted jev-1.16.0 if keyed)` | `Local-only (UIA/DOM + pixel diff, no cloud vision)`
+3. Persist choices durably:
+   ```bash
+   fractalpus skill-config set cul --scope repo --mark-onboarded --json-patch '<json>'
+   ```
+   *(On repeat runs, apply saved defaults seamlessly and honor one-off natural-language overrides without nagging.)*
+
 ## 1. Python Quickstart
 
 ```python

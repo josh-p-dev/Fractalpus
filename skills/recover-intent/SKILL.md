@@ -12,6 +12,22 @@ cli_verb: "fractalpus recover-intent"
 
 Mine repo-scoped prompt history from local coding tools (Antigravity, Claude Code, Codex CLI) and check it against live wired code to find dropped goals, stubbed features, and recurring friction — while keeping raw prompts strictly private and local.
 
+## 0. First-Run Mini-Onboarding & Durable Preferences
+
+1. Check saved preferences and parse any natural-language request:
+   ```bash
+   fractalpus skill-config get recover-intent --repo-root . --json
+   fractalpus skill-config parse-nl recover-intent --prompt "<user text>" --repo-root . --json
+   ```
+2. On first run (`onboarded == false`), when key choices aren't specified, or when the user asks to reconfigure, run **1–2 crisp rounds** of Antigravity's native **`ask_question`** multiple-choice UI (write-ins supported via Antigravity's built-in `"Other"` option):
+   - **Prompt history scope:** `(Recommended) Auto-detect all local coding tools for this repo (--sources auto)` | `Antigravity local history only` | `Docs & git history only (skip prompt corpus)`
+   - **Audit depth:** `(Recommended) Full audit + gap report (detect -> harvest -> audit)` | `Quick detect only (check if unmined history exists)` | `Full audit + ready-to-run execution plan`
+3. Persist choices durably:
+   ```bash
+   fractalpus skill-config set recover-intent --scope repo --mark-onboarded --json-patch '<json>'
+   ```
+   *(On repeat runs, apply saved defaults seamlessly and honor one-off natural-language overrides without nagging.)*
+
 ## Safety & Privacy Rules
 
 1. **Local Private Storage Only:** Raw prompt history lives exclusively in `.ops/intent_archaeology/`, excluded via `.git/info/exclude` (never dirtying tracked `.gitignore`). `git check-ignore -q .ops/intent_archaeology/prompts_corpus.jsonl` must pass before any raw write.
@@ -74,9 +90,9 @@ fractalpus recover-intent plan --repo-root . --audit-json .ops/intent_archaeolog
 
 Planning runs the public airgap gate before writing `.ops/intent_archaeology/ACTION_PLAN.json` and `.ops/intent_archaeology/MANIFEST_EXECUTION_WAVE.json`. Once confirmed:
 
-- **Turn repeated friction into reusable workflows:**
+- **Inspect reusable workflows for repeated friction:**
   ```bash
-  fractalpus smartscripts hunt --repo-root . --scope ops_wal_only --dry-run --json
+  fractalpus smartscripts list --json
   ```
 - **Execute disjoint lanes:**
   ```bash

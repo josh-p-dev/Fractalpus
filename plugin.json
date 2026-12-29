@@ -6,6 +6,7 @@
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "/fractalpus Start a dedicated pinned [L0] project lead to plan, fan out parallel work, and ship the full thing",
+    "/podcast Turn this repo, git history, or topic into a multi-host podcast or voice memo (local or cloud TTS)",
     "/init-org Set up Fractalpus in this repository with an autonomy profile and feature toggles",
     "/status Check overall health, active work, open PRs, blockers, and disk or worktree hygiene",
     "/upgrade Check your Fractalpus version, upgrade cleanly, and verify doctor passes",

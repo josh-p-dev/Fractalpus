@@ -56,6 +56,9 @@ SUBSYSTEM_NAMES: tuple[str, ...] = (
     "blind_witness",
     "faculty_formation",
     "smartscripts_hunter",
+    "immortality",
+    "disk_worktree_watchdog",
+    "restart_reviver",
 )
 
 DEFAULT_SUBSYSTEM_CADENCES: dict[str, float] = {
@@ -71,6 +74,9 @@ DEFAULT_SUBSYSTEM_CADENCES: dict[str, float] = {
     "blind_witness": 600.0,
     "faculty_formation": 900.0,
     "smartscripts_hunter": 600.0,
+    "immortality": 120.0,
+    "disk_worktree_watchdog": 300.0,
+    "restart_reviver": 180.0,
 }
 
 DEFAULT_SUBSYSTEM_TIMEOUT_SECONDS: float = 30.0
@@ -1275,6 +1281,123 @@ class AutopilotDaemonSupervisor:
             return payload
         return {"status": "ok", "organ": "smartscripts_hunter", "result": res}
 
+    def _run_immortality(self, *, dry_run: bool) -> dict[str, Any]:
+        try:
+            from fractalpus.autopilot.immortality import AutopilotWatchdog
+        except ImportError as exc:
+            return {
+                "schema_version": "DecisionEffectV1",
+                "organ": "immortality",
+                "invoked": 0,
+                "status": "unavailable",
+                "reason": f"import_error:{exc}",
+                "dry_run": dry_run,
+            }
+        try:
+            watchdog = AutopilotWatchdog(self.repo_dir)
+            health = watchdog.check()
+            evicted = watchdog.reclaim_leases(persist=not dry_run)
+            return {
+                "schema_version": "DecisionEffectV1",
+                "organ": "immortality",
+                "invoked": 1,
+                "dry_run": dry_run,
+                "status": "ok",
+                "healthy": health.healthy,
+                "health_status": health.status,
+                "health": health.to_dict(),
+                "evicted_leases_count": len(evicted),
+                "evicted_leases": [item.to_dict() for item in evicted],
+            }
+        except Exception as exc:
+            return {
+                "schema_version": "DecisionEffectV1",
+                "organ": "immortality",
+                "invoked": 1,
+                "dry_run": dry_run,
+                "status": "degraded",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+
+    def _run_disk_worktree_watchdog(self, *, dry_run: bool) -> dict[str, Any]:
+        try:
+            from fractalpus.autopilot.disk_worktree_watchdog import DiskWorktreeWatchdog
+        except ImportError as exc:
+            return {
+                "schema_version": "DecisionEffectV1",
+                "organ": "disk_worktree_watchdog",
+                "invoked": 0,
+                "status": "unavailable",
+                "reason": f"import_error:{exc}",
+                "dry_run": dry_run,
+            }
+        try:
+            watchdog = DiskWorktreeWatchdog(
+                self.repo_dir,
+                active_worktree_paths=(self.repo_dir,),
+            )
+            sweep_receipt = watchdog.sweep(dry_run=dry_run)
+            return {
+                "schema_version": "DecisionEffectV1",
+                "organ": "disk_worktree_watchdog",
+                "invoked": 1,
+                "dry_run": dry_run,
+                "status": "ok" if not sweep_receipt.errors else "degraded",
+                "disk_status": sweep_receipt.disk.status,
+                "free_gb": sweep_receipt.disk.free_gb,
+                "reclaimed_count": sweep_receipt.reclaimed_count,
+                "receipt": sweep_receipt.to_dict(),
+            }
+        except Exception as exc:
+            return {
+                "schema_version": "DecisionEffectV1",
+                "organ": "disk_worktree_watchdog",
+                "invoked": 1,
+                "dry_run": dry_run,
+                "status": "degraded",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+
+    def _run_restart_reviver(self, *, dry_run: bool) -> dict[str, Any]:
+        try:
+            from fractalpus.autopilot.restart_reviver import RestartReviver
+        except ImportError as exc:
+            return {
+                "schema_version": "DecisionEffectV1",
+                "organ": "restart_reviver",
+                "invoked": 0,
+                "status": "unavailable",
+                "reason": f"import_error:{exc}",
+                "dry_run": dry_run,
+            }
+        try:
+            reviver = RestartReviver(self.repo_dir / ".ops")
+            revival_receipt = reviver.revive(
+                shifts_dir=self.shifts_dir,
+                dry_run=dry_run,
+            )
+            return {
+                "schema_version": "DecisionEffectV1",
+                "organ": "restart_reviver",
+                "invoked": 1,
+                "dry_run": dry_run,
+                "status": "ok" if not revival_receipt.errors else "degraded",
+                "scanned_shifts": revival_receipt.scanned_shifts,
+                "revived_count": len(revival_receipt.revived_slots),
+                "retired_count": len(revival_receipt.retired_slots),
+                "pending_inbox": revival_receipt.inbox_delivery.pending_remaining,
+                "receipt": revival_receipt.to_dict(),
+            }
+        except Exception as exc:
+            return {
+                "schema_version": "DecisionEffectV1",
+                "organ": "restart_reviver",
+                "invoked": 1,
+                "dry_run": dry_run,
+                "status": "degraded",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+
     def _wrap_discovered_subsystem(
         self,
         name: str,
@@ -1331,6 +1454,9 @@ class AutopilotDaemonSupervisor:
             "blind_witness": self._run_blind_witness,
             "faculty_formation": self._run_faculty_formation,
             "smartscripts_hunter": self._run_smartscripts_hunter,
+            "immortality": self._run_immortality,
+            "disk_worktree_watchdog": self._run_disk_worktree_watchdog,
+            "restart_reviver": self._run_restart_reviver,
         }
         for name, spec in self._discovered_subsystems.items():
             if name not in handlers:

@@ -925,6 +925,29 @@ def _build_session_injection_with_pending(
         except Exception as exc:  # noqa: BLE001
             _record_degraded_organ("skills_mesh_dispatcher", exc, context="session_start", ops_dir=ops_dir)
 
+        # Autonomic recover-intent SessionStart trigger (pure-stdlib safe, <10ms budget, fail-open)
+        try:
+            _ri_hint, _ri_detail = _dispatch_recover_intent_session_trigger(
+                ws_root,
+                ops_dir=ops_dir,
+                budget_ms=10.0,
+            )
+            if _ri_hint:
+                header_bits.append(_ri_hint)
+            if isinstance(_ri_detail, dict):
+                ledger_batch.extend(
+                    _make_session_ledger_records(
+                        "recover_intent_session_trigger",
+                        effective=bool(_ri_detail.get("triggered")),
+                        execution_id=ss_exec_id,
+                        now_iso=ss_now_iso,
+                        kind="organ",
+                        detail=_ri_detail,
+                    )
+                )
+        except Exception as exc:  # noqa: BLE001
+            _record_degraded_organ("recover_intent_session_trigger", exc, context="session_start", ops_dir=ops_dir)
+
         # Codex registers hooks/session_start_consent_and_memory.py directly in .codex/hooks.json;
         # avoid double-dispatching recall, context, and ledger receipts on Codex.
         # On cold SessionStart, keep latency <200ms (pure-stdlib read_autonomic_hydration_digest
@@ -1131,6 +1154,64 @@ def _dispatch_skills_mesh_session_start(
     except Exception:  # noqa: BLE001
         return ""
     return _format_skills_mesh_receipt("SessionStart", receipt)
+
+
+def _dispatch_recover_intent_session_trigger(
+    ws_root: Path,
+    *,
+    ops_dir: Path,
+    budget_ms: float = 10.0,
+) -> tuple[str, dict[str, Any] | None]:
+    """Fail-open, <10ms bounded SessionStart wiring for ``recover_intent.session_trigger``.
+
+    Keeps ``hooks/session_start.py`` 100% pure-stdlib at top-level so the
+    ``python -I -S -B hooks/session_start.py`` isolation canary stays green.
+    """
+    _ = ops_dir
+    try:
+        from fractalpus.recover_intent.session_trigger import (  # noqa: PLC0415
+            evaluate_and_trigger_recover_intent,
+        )
+    except Exception:  # noqa: BLE001
+        return "", None
+
+    try:
+        receipt = evaluate_and_trigger_recover_intent(
+            ws_root,
+            mode="background",
+            hook_mode=True,
+            use_cache=True,
+            write_cache=False,
+            time_budget_ms=budget_ms,
+        )
+    except Exception:  # noqa: BLE001
+        return "", None
+
+    receipt_dict = receipt.to_dict() if hasattr(receipt, "to_dict") else {}
+    detail: dict[str, Any] = {
+        "schema_version": "DecisionEffectV1",
+        "organ": "recover_intent_session_trigger",
+        "invoked": 1,
+        "triggered": bool(getattr(receipt, "triggered", False)),
+        "reason": str(getattr(receipt, "reason", "") or ""),
+        "mode": str(getattr(receipt, "mode", "") or ""),
+        "unmined_sessions_detected": int(getattr(receipt, "unmined_sessions_detected", 0) or 0),
+        "debounced": bool(getattr(receipt, "debounced", False)),
+        "elapsed_ms": float(getattr(receipt, "elapsed_ms", 0.0) or 0.0),
+        "receipt": receipt_dict,
+    }
+
+    hint = ""
+    if detail["triggered"] or detail["unmined_sessions_detected"] > 0:
+        harnesses = tuple(getattr(receipt, "harnesses_detected", ()) or ())
+        h_str = ",".join(str(h) for h in harnesses) if harnesses else "none"
+        hint = (
+            f"[RECOVER-INTENT] triggered={detail['triggered']} "
+            f"mode={detail['mode']} "
+            f"unmined_sessions={detail['unmined_sessions_detected']} "
+            f"harnesses={h_str}"
+        )
+    return hint, detail
 
 
 def _lazy_optional_organ_refs() -> tuple[Any, Any]:

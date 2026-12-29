@@ -1496,6 +1496,7 @@ def rewrite_theater_test(
     trials: int = 40,
     seed: int = 42,
     record_telemetry: bool = True,
+    verify_with_ach: bool = False,
 ) -> PBTRewriteResult:
     """Rewrite a single flagged ``TheaterFinding`` into an executable PBT test."""
     audit = detect_tdd_theater(source, filename=finding.filename)
@@ -1592,6 +1593,53 @@ def rewrite_theater_test(
     if record_telemetry:
         _record_rewrite_telemetry(audit, rewritten_tests, invariant_kinds, syntax_valid)
 
+    if verify_with_ach and target_module_source is not None:
+        from fractalpus.neuro_pbt.ach_mutation_synthesizer import synthesize_ach_mutation_pbt
+
+        ach_result = synthesize_ach_mutation_pbt(
+            target_module_source,
+            module_name=target_module_name or "target_module",
+            trials=trials,
+            seed=seed,
+        )
+        if record_telemetry:
+            from fractalpus.octopus_ledger import record_organ_activation
+
+            effective = bool(ach_result.passed_all_gates and syntax_valid)
+            record_organ_activation(
+                "neuro_pbt.theater_to_pbt_rewriter.ach_verify",
+                phase="pre_tool_use",
+                invoked=True,
+                effective=effective,
+                provenance="live_execution",
+                detail={
+                    "surface": "pre_tool_use",
+                    "event": "rewrite_theater_test_ach_verify",
+                    "rewritten_tests": list(rewritten_tests),
+                    "mutation_kill_score": ach_result.witness.mutation_kill_score,
+                    "holdout_kill_score": ach_result.witness.holdout_kill_score,
+                    "passed_all_gates": ach_result.passed_all_gates,
+                },
+                decision_contract={
+                    "schema_version": "DecisionContractV1",
+                    "producer_id": "neuro_pbt.theater_to_pbt_rewriter.ach_verify",
+                    "identified_consumer": "fractalpus.neuro_pbt.theater_to_pbt_rewriter.rewrite_theater_test",
+                    "activation_mechanism": "ach_mutation_gate",
+                    "default_on": True,
+                },
+                decision_effect={
+                    "schema_version": "DecisionEffectV1",
+                    "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+                    "crashed": False,
+                    "behavioral_delta": {
+                        "before": 0.0,
+                        "after": ach_result.witness.mutation_kill_score,
+                        "holdout_kill_score": ach_result.witness.holdout_kill_score,
+                        "passed_all_gates": ach_result.passed_all_gates,
+                    },
+                },
+            )
+
     return PBTRewriteResult(
         rewritten_source=rewritten_source,
         audit=audit,
@@ -1672,11 +1720,107 @@ def rewrite_test_source(
     )
 
 
+def rewrite_and_verify_with_ach(
+    source: str,
+    *,
+    filename: str = "<test>",
+    target_module_source: str | None = None,
+    target_module_name: str | None = None,
+    contract_description: str = "",
+    trials: int = 25,
+    seed: int = 42,
+    holdout_fraction: float = 0.3,
+    min_kill_score: float = 0.80,
+    record_telemetry: bool = True,
+) -> dict[str, Any]:
+    """Rewrite TDD_THEATER tests and verify semantic mutant killing via ACH."""
+    rewrite_result = rewrite_test_source(
+        source,
+        filename=filename,
+        target_module_source=target_module_source,
+        target_module_name=target_module_name,
+        trials=trials,
+        seed=seed,
+        record_telemetry=record_telemetry,
+    )
+
+    ach_result: Any = None
+    ach_witness: dict[str, Any] | None = None
+    mutation_kill_score = 0.0
+    holdout_kill_score = 0.0
+    verified_non_theater = False
+
+    if target_module_source is not None:
+        from fractalpus.neuro_pbt.ach_mutation_synthesizer import synthesize_ach_mutation_pbt
+
+        ach_result = synthesize_ach_mutation_pbt(
+            target_module_source,
+            module_name=target_module_name or "target_module",
+            contract_description=contract_description,
+            seed=seed,
+            trials=trials,
+            holdout_fraction=holdout_fraction,
+            min_kill_score=min_kill_score,
+        )
+        ach_witness = ach_result.witness.to_dict()
+        mutation_kill_score = float(ach_result.witness.mutation_kill_score)
+        holdout_kill_score = float(ach_result.witness.holdout_kill_score)
+        verified_non_theater = bool(ach_result.passed_all_gates and rewrite_result.syntax_valid)
+
+    if record_telemetry:
+        from fractalpus.octopus_ledger import record_organ_activation
+
+        record_organ_activation(
+            "neuro_pbt.theater_to_pbt_rewriter.ach_verify",
+            phase="pre_tool_use",
+            invoked=True,
+            effective=verified_non_theater,
+            provenance="live_execution",
+            detail={
+                "surface": "pre_tool_use",
+                "event": "rewrite_and_verify_with_ach",
+                "filename": filename,
+                "rewritten_count": rewrite_result.rewritten_count,
+                "verified_non_theater": verified_non_theater,
+                "mutation_kill_score": mutation_kill_score,
+                "holdout_kill_score": holdout_kill_score,
+            },
+            decision_contract={
+                "schema_version": "DecisionContractV1",
+                "producer_id": "neuro_pbt.theater_to_pbt_rewriter.ach_verify",
+                "identified_consumer": "fractalpus.neuro_pbt.theater_to_pbt_rewriter.rewrite_and_verify_with_ach",
+                "activation_mechanism": "ach_mutation_gate",
+                "default_on": True,
+            },
+            decision_effect={
+                "schema_version": "DecisionEffectV1",
+                "claimed_state": "EFFECTIVE" if verified_non_theater else "INVOKED",
+                "crashed": False,
+                "behavioral_delta": {
+                    "before": 0.0,
+                    "after": mutation_kill_score,
+                    "holdout_kill_score": holdout_kill_score,
+                    "verified_non_theater": verified_non_theater,
+                },
+            },
+        )
+
+    return {
+        "rewrite_result": rewrite_result,
+        "ach_result": ach_result,
+        "ach_witness": ach_witness,
+        "verified_non_theater": verified_non_theater,
+        "mutation_kill_score": mutation_kill_score,
+        "holdout_kill_score": holdout_kill_score,
+    }
+
+
 __all__ = [
     "PBTRewriteResult",
     "TheaterAuditReport",
     "TheaterFinding",
     "detect_tdd_theater",
+    "rewrite_and_verify_with_ach",
     "rewrite_test_source",
     "rewrite_theater_test",
 ]

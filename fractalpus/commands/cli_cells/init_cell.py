@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.commands.cli_cells._config_defaults import _FALLBACK_DEFAULT_CONFIG
-from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
 from fractalpus.commands.cli_cells._install_helpers import _prompt_with_default
 from fractalpus.commands.cli_cells._plugin_detect import (
     _check_unborn_head,
@@ -36,6 +35,16 @@ from fractalpus.commands.cli_cells._shared import (
     _try_load_profiler_module,
     find_plugin_root,
 )
+from fractalpus.commands.init_autonomy_picker import (
+    AUTONOMY_PROFILES,
+    DEFAULT_AUTONOMY_PROFILE,
+    VALID_ADHOC_MODES,
+    apply_autonomy_selection,
+    format_autonomy_summary,
+    resolve_autonomy_selection,
+    run_interactive_autonomy_picker,
+)
+from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
 from fractalpus.stack_profiler import profile_repo as _profile_stack_repo
 
 PRIORITY = 20
@@ -262,7 +271,8 @@ def cmd_init(args: argparse.Namespace) -> int:
     worktree_root = (args.worktree_root or "").strip()
     ops_runtime_dir = (args.ops_runtime_dir or "").strip()
 
-    if args.interactive:
+    is_interactive = bool(getattr(args, "interactive", False)) and not bool(getattr(args, "yes", False))
+    if is_interactive:
         print(f"Fractalpus interactive setup for {repo_dir}")
         project_name = _prompt_with_default("Project name", project_name)
         mission_default = args.mission or f"Ship reliable, tested progress in {project_name} with Fractalpus."
@@ -284,6 +294,15 @@ def cmd_init(args: argparse.Namespace) -> int:
         )
         preset_answer = _prompt_with_default(preset_label, preset_name)
         preset_name = preset_answer
+
+    autonomy_selection = resolve_autonomy_selection(
+        profile=getattr(args, "autonomy", None) or DEFAULT_AUTONOMY_PROFILE,
+        autopilot=getattr(args, "autopilot", None),
+        auto_upgrade=getattr(args, "auto_upgrade", None),
+        release_train=getattr(args, "release_train", None),
+        ghost_hands=getattr(args, "ghost_hands", None),
+        adhoc_mode=getattr(args, "adhoc_mode", None),
+    )
 
     # 0. Universal <3s stack auto-profiling (default-ON; skip only with --no-profile)
     stack_report: Any | None = None
@@ -466,6 +485,14 @@ def cmd_init(args: argparse.Namespace) -> int:
             if "require_sub_issues_per_wave" not in preset_gh and "require_sub_issues_per_wave" not in existing_gh:
                 gh_section["require_sub_issues_per_wave"] = False
         cfg["github"] = gh_section
+
+        if is_interactive:
+            autonomy_selection = run_interactive_autonomy_picker(
+                initial=autonomy_selection,
+                prompt_fn=_prompt_with_default,
+            )
+        cfg = apply_autonomy_selection(cfg, autonomy_selection)
+        print(format_autonomy_summary(autonomy_selection))
 
         if getattr(args, "airgap", False):
             cfg["privacy"] = _deep_merge(
@@ -709,6 +736,48 @@ def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None
     p_init.add_argument("--worktree-root", dest="worktree_root", help="Write machine-local paths.worktree_root into .ops/fractalpus.local.json.")
     p_init.add_argument("--ops-runtime-dir", dest="ops_runtime_dir", help="Write machine-local paths.ops_runtime_dir into .ops/fractalpus.local.json.")
     p_init.add_argument("--interactive", action="store_true", help="Run interactive setup prompts (EOF falls back to defaults).")
+    p_init.add_argument("-y", "--yes", action="store_true", default=False, help="Non-interactive mode: accept autonomy and toggle defaults without prompting.")
+    p_init.add_argument(
+        "--autonomy",
+        choices=tuple(AUTONOMY_PROFILES.keys()),
+        default=None,
+        help="Autonomy profile preset (careful, balanced, high, ultra-aggro). Defaults to balanced.",
+    )
+    p_init.add_argument(
+        "--autopilot",
+        dest="autopilot",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable background autopilot (rescue/merge/CI automation).",
+    )
+    p_init.add_argument(
+        "--auto-upgrade",
+        dest="auto_upgrade",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable background Fractalpus auto-upgrades.",
+    )
+    p_init.add_argument(
+        "--release-train",
+        dest="release_train",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable continuous release-train micro-releases.",
+    )
+    p_init.add_argument(
+        "--ghost-hands",
+        dest="ghost_hands",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable Ghost Hands browser & desktop automation (syncs cul.enabled).",
+    )
+    p_init.add_argument(
+        "--adhoc-mode",
+        dest="adhoc_mode",
+        choices=VALID_ADHOC_MODES,
+        default=None,
+        help="Set adhoc_interceptor mode (off, advisory, enforce).",
+    )
     p_init.add_argument("--auto", action="store_true", help="Auto-profile the repo and tailor .ops/pcp/project.md, AGENTS.md rules, and .ops/fractalpus.json.")
     p_init.add_argument("--no-profile", dest="no_profile", action="store_true", help="Skip default universal <3s stack auto-profiling during init.")
     p_init.add_argument("--preset", help="Optional preset name from examples/ to apply to .ops/fractalpus.json.")

@@ -28,11 +28,19 @@ from fractalpus.commands.cli_cells._shared import (
     find_plugin_root,
     get_plugin_version,
 )
+from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
 
 
 def _run_tool_version(cmd: list[str]) -> tuple[bool, str]:
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            **headless_subprocess_kwargs(),
+        )
         if proc.returncode == 0:
             line = (proc.stdout or proc.stderr).strip().splitlines()[0]
             return True, line

@@ -20,6 +20,7 @@ from fractalpus.commands.cli_cells._shared import (
     _read_json,
     find_plugin_root,
 )
+from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
 
 
 def _try_load_config_module(
@@ -252,6 +253,7 @@ def _detect_github_repo(repo_dir: Path) -> str:
         proc = subprocess.run(
             ["git", "-C", str(repo_dir), "remote", "get-url", "origin"],
             capture_output=True, text=True, timeout=5, check=False,
+            **headless_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -291,6 +293,7 @@ def _detect_repo_slug(repo_dir: Path) -> str:
         proc = subprocess.run(
             ["git", "-C", str(repo_dir), "remote", "get-url", "origin"],
             capture_output=True, text=True, timeout=5, check=False,
+            **headless_subprocess_kwargs(),
         )
         url = proc.stdout.strip()
         if url:

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import CommandSpec
+from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
 from fractalpus.epistemic_calibration import (
     DEFAULT_PREDICTIONS_PATH,
     DEFAULT_PRIOR_STRENGTH,
@@ -196,6 +197,7 @@ def _run_git_diff(base_ref: str) -> str:
         encoding="utf-8",
         errors="replace",
         check=False,
+        **headless_subprocess_kwargs(),
     )
     if proc.returncode != 0:
         detail = proc.stderr.strip() or f"exit code {proc.returncode}"

@@ -22,7 +22,8 @@ from fractalpus.commands.cli_cells._shared import (
     _read_plugin_meta,
     get_plugin_version,
 )
-from fractalpus.plugin_recovery import evict_shadow_plugin_dirs, is_shadow_plugin_entry
+from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
+from fractalpus.plugin_recovery import is_shadow_plugin_entry
 
 
 def _cleanup_stale_staging_dirs(
@@ -281,6 +282,7 @@ def _check_unborn_head(repo_dir: Path) -> tuple[bool, str]:
             encoding="utf-8",
             errors="replace",
             timeout=5,
+            **headless_subprocess_kwargs(),
         )
         if wt.returncode != 0 or wt.stdout.strip().lower() != "true":
             return False, "not a git work tree"
@@ -291,6 +293,7 @@ def _check_unborn_head(repo_dir: Path) -> tuple[bool, str]:
             encoding="utf-8",
             errors="replace",
             timeout=5,
+            **headless_subprocess_kwargs(),
         )
         if head.returncode != 0:
             return True, "unborn HEAD (0 commits)"

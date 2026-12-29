@@ -13,6 +13,7 @@ import time
 from typing import Any, Sequence
 
 from fractalpus.commands import CommandSpec
+from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
 
 _WIN32_RESERVED_RE = re.compile(
     r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$",
@@ -78,6 +79,7 @@ def _discover_files(
             capture_output=True,
             text=True,
             check=False,
+            **headless_subprocess_kwargs(),
         )
 
     proc = _run_git_diff(diff_base)

@@ -17,6 +17,7 @@ import tempfile
 from typing import Any, Mapping, Sequence
 
 from fractalpus.commands import CommandSpec
+from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
 
 SHATTER_PLAN_SCHEMA = "ShatterSlicePlanV1"
 SHATTER_HANDOFF_SCHEMA = "ShatterHandoffV1"
@@ -368,6 +369,7 @@ def run_dispatch(
             capture_output=True,
             text=True,
             check=False,
+            **headless_subprocess_kwargs(),
         )
         launch_returncode = proc.returncode
         launch_stdout = proc.stdout.strip()

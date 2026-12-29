@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.commands.cli_cells._shared import _cli_attr, _read_plugin_meta
+from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
 
 
 def _default_plugins_parent_dir() -> Path:
@@ -215,6 +216,7 @@ def _create_junction(src: Path, dst: Path) -> None:
         capture_output=True,
         text=True,
         check=False,
+        **headless_subprocess_kwargs(),
     )
     if proc.returncode != 0 or not _is_junction(dst):
         detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"

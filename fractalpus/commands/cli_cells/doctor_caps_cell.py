@@ -26,6 +26,7 @@ from fractalpus.commands.cli_cells._shared import (
     find_plugin_root,
     get_plugin_version,
 )
+from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
 
 
 def _check_unborn_head(repo_dir: Path) -> tuple[bool, str]:
@@ -38,6 +39,7 @@ def _check_unborn_head(repo_dir: Path) -> tuple[bool, str]:
             encoding="utf-8",
             errors="replace",
             timeout=5,
+            **headless_subprocess_kwargs(),
         )
         if wt.returncode != 0 or wt.stdout.strip().lower() != "true":
             return False, "not a git work tree"
@@ -48,6 +50,7 @@ def _check_unborn_head(repo_dir: Path) -> tuple[bool, str]:
             encoding="utf-8",
             errors="replace",
             timeout=5,
+            **headless_subprocess_kwargs(),
         )
         if head.returncode != 0:
             return True, "unborn HEAD (0 commits)"

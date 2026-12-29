@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import CommandSpec
+from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
 
 _VALID_CANDIDATES: frozenset[int] = frozenset({1, 2, 3})
 
@@ -38,6 +39,7 @@ def _is_git_repo(repo_root: Path) -> bool:
             capture_output=True,
             text=True,
             check=False,
+            **headless_subprocess_kwargs(),
         )
         return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
     except OSError:
@@ -418,6 +420,7 @@ def _handle_race(args: argparse.Namespace) -> int:
             capture_output=True,
             text=True,
             check=False,
+            **headless_subprocess_kwargs(),
         )
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()

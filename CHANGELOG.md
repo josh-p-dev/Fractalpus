@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.4.6] - 2026-12-28
+
+Continuous micro-release **Fractalpus v5.4.6 — "26/26 Frontier Waves 1-4 Complete, Wave-4 #4081 Native Hook Cutover 3/3, Wave-5 V3 & V4 3/3 Complete & 97/97 Strict-Wiring"**.
+
+### Added, Changed & Fixed (Since v5.4.5)
+- **26/26 Frontier Waves 1-4 100% Complete (#4224, #4225, #4234, #4246, #4250, #4249):**
+  - **Wave-4A 5/5 Complete (#4224):** `fractalpus frontier-specialize` (`/unhollow` + `/specialize` forge, synergy wave injector, and Astra scar ingestor).
+  - **Wave-4B 5/5 Complete (#4225, #4234, #4246, #4250, #4249):** `fractalpus frontier-belief-revision` (semantic belief revision, TTL auto-retraction, atomic rollback, and zombie-belief PR gate), `fractalpus frontier-bitemporal` (bi-temporal causal memory 8192-char PPR, joint-sufficiency packer, and airgapped local private council seats), `fractalpus frontier-compute-abi` (SovereignKernelABI benchmark-gated dual-native compute substrate), `fractalpus frontier-hypersquad` (HyperSquad AIMD, 4-rung crystallizer, SpecialistLiaisons, and RepoSandboxJail), and `fractalpus frontier-work-market` (Anti-Fractalpus #1396 flat work-market and typed-effect replay parity).
+- **Wave-4 `#4081` 3/3 Complete, 97/97 Strict-Wiring & P0 Hooks Auto-Sync Fix (#4213, #4228, #4245, #4259):** Pure `blood test` CI fast-path, atomic PATH installer wired into `fractalpus upgrade` (`97/97` `organ_activation_audit --strict-wiring`), final 3/3 direct `<5ms` `fractalpus-native` hook cutover across `hooks.json` and `.codex/hooks.json`, and pure-stdlib `hooks.json` absolute-Python stamping + upgrade-lock yield in `SessionStart` auto-sync.
+- **Wave-5 V3 3/3 Complete (#4219, #4236):** Wired Track Q Blood S0 `skip_dirs` & `hygiene_fast` into Python hot paths (`47.11x` `build_symbol_graph` speedup) and migrated all 28 remaining subprocess calls in `fractalpus/commands` & `fractalpus/doctor_cells` to headless Windows `CREATE_NO_WINDOW`.
+- **Wave-5 V4 3/3 Complete (#4232, #4233, #4235, #4248):** Bounded 20s wall-clock deadline + parallel log fetch in `ci_triage_v2.py`, PEP 562 lazy imports in `bus_cells/_deps.py` & `_shared.py` (`~100x` faster cold import with full re-export parity), and bidirectional signed Cross-Project Sovereign Mailbox on `GeniusCapsuleV1`.
+
 ## [5.4.5] - 2026-12-28
 
 Continuous micro-release **Fractalpus v5.4.5 — "16/16 Frontier Waves 1-3, Wave-4A Frontier (1-4), Wave-3/3B Core Complete, Wave-5 V1 3/3 & S0 Release Sanitizer"**.

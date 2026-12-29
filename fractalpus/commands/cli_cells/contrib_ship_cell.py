@@ -34,8 +34,19 @@ def cmd_contribute(args: argparse.Namespace) -> int:
         )
         return 2
 
-    _ce = _cli_attr("_import_fractalpus_module", _import_fractalpus_module)("contributor_economy")
     as_json = bool(getattr(args, "json", False))
+    try:
+        _ce = _cli_attr("_import_fractalpus_module", _import_fractalpus_module)("contributor_economy")
+    except ImportError:
+        msg = (
+            "contributor_economy module is not available in this build; "
+            "use `fractalpus ship` or `gh pr create` for contributions."
+        )
+        if as_json:
+            print(json.dumps({"ok": False, "command": f"contribute {subcmd}", "error": msg}, indent=2))
+        else:
+            print(f"ERROR: {msg}", file=sys.stderr)
+        return 1
 
     def _emit(payload: dict[str, Any], text_line: str) -> None:
         if as_json:

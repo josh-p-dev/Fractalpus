@@ -43,7 +43,7 @@ except ImportError:
         load_sibling_module = _loader_mod.load_sibling_module
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
-_scout = load_sibling_module("cul_research_scout", base_dir=_SCRIPTS_DIR)
+_scout = load_sibling_module("ghost_hands_research_scout", base_dir=_SCRIPTS_DIR)
 _jev = load_sibling_module("cul_jev_parser", base_dir=_SCRIPTS_DIR)
 
 def _resolve_jev_model_id() -> str:

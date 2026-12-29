@@ -840,7 +840,7 @@ def _resolve_dynamic_concurrency(
         }
 
     try:
-        scout = _load_sibling_module("cul_research_scout")
+        scout = _load_sibling_module("ghost_hands_research_scout")
         resolver = getattr(scout, "resolve_effective_concurrency", None)
         if callable(resolver):
             resolved = resolver(

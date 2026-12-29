@@ -267,7 +267,7 @@ def _cul_probe_culd(host: str, port: int, *, timeout: float = 0.5) -> dict[str, 
     """Probe ``culd`` via persistent loopback client (``PING`` + ``STATUS``)."""
     cli = get_cli_module()
     try:
-        mod = cli._import_fractalpus_module("cul.culd_client")
+        mod = cli._import_fractalpus_module("ghost_hands.culd_client")
         client_cls = getattr(mod, "CuldClient")
     except (ImportError, AttributeError):
         from fractalpus.ghost_hands.culd_client import CuldClient as client_cls  # type: ignore[no-redef]
@@ -1017,9 +1017,9 @@ def cmd_cul_web_rag(args: argparse.Namespace) -> int:
 def cmd_cul_scout(args: argparse.Namespace) -> int:
     cli = get_cli_module()
     return cli._dispatch_script_main(
-        "cul_research_scout",
+        "ghost_hands_research_scout",
         list(getattr(args, "cul_extra_args", []) or []),
-        prog_label="fractalpus cul scout",
+        prog_label="fractalpus hands scout",
         pass_argv=True,
     )
 
@@ -1029,14 +1029,14 @@ def cmd_cul_multitab(args: argparse.Namespace) -> int:
     return cli._dispatch_script_main(
         "cul_multitab_cli",
         list(getattr(args, "cul_extra_args", []) or []),
-        prog_label="fractalpus cul multitab",
+        prog_label="fractalpus hands multitab",
         pass_argv=True,
     )
 
 
 def cmd_cul_defect(args: argparse.Namespace) -> int:
     cli = get_cli_module()
-    dt_mod = cli._import_fractalpus_module("cul.defect_ticket")
+    dt_mod = cli._import_fractalpus_module("ghost_hands.defect_ticket")
     payload = {
         "ok": True,
         "ticket": dt_mod.DefectTicket.__name__,
@@ -1275,7 +1275,11 @@ def dispatch_cul_passthrough(argv: list[str]) -> int | None:
     return None
 
 
-def register_cul_parser(sub: argparse._SubParsersAction[Any]) -> argparse.ArgumentParser:
+def register_extended_hands_parser(
+    sub: argparse._SubParsersAction[Any],
+    *,
+    command_name: str = "hands",
+) -> argparse.ArgumentParser:
     def _add_cul_common_args(
         target: argparse.ArgumentParser,
         *,
@@ -1293,7 +1297,7 @@ def register_cul_parser(sub: argparse._SubParsersAction[Any]) -> argparse.Argume
         target.add_argument("--outcomes-log", dest="cul_outcomes_log", default=dflt, help="Override Ghost Hands outcomes JSONL log path.")
         target.add_argument("--culd-addr", dest="cul_culd_addr", default=dflt, help="Optional culd daemon loopback address (host:port) for keep-alive probing (env: FRACTALPUS_CULD_ADDR).")
 
-    p_cul = sub.add_parser("cul", help="Desktop/window Ghost Hands operator, capture, probe, topology, replay, auth, and kill-switch.")
+    p_cul = sub.add_parser(command_name, help="Desktop/window Ghost Hands operator, capture, probe, topology, replay, auth, and kill-switch.")
     _add_cul_common_args(p_cul, suppress_defaults=False)
     cul_sub = p_cul.add_subparsers(dest="cul_command", required=True)
 
@@ -1538,7 +1542,7 @@ def register_cul_parser(sub: argparse._SubParsersAction[Any]) -> argparse.Argume
     p_cul_webrag.add_argument("cul_extra_args", nargs=argparse.REMAINDER)
     p_cul_webrag.set_defaults(func=cmd_cul_web_rag)
 
-    p_cul_scout = cul_sub.add_parser("scout", add_help=False, help="Forward commands to scripts/cul_research_scout.py.")
+    p_cul_scout = cul_sub.add_parser("scout", add_help=False, help="Forward commands to scripts/ghost_hands_research_scout.py.")
     p_cul_scout.add_argument("cul_extra_args", nargs=argparse.REMAINDER)
     p_cul_scout.set_defaults(func=cmd_cul_scout)
 
@@ -2172,11 +2176,11 @@ def _register_hands_subparser(
     register_prove_live_subparser(hands_sub)
 
     # Mount extended Ghost Hands subcommands (visual-gate, review-ux, topology,
-    # operator, probe, replay, auth, kill-switch, etc.) from register_cul_parser
+    # operator, probe, replay, auth, kill-switch, etc.) from register_extended_hands_parser
     # without colliding with core subcommands already registered above.
     _tmp_root = argparse.ArgumentParser(add_help=False)
     _tmp_sub = _tmp_root.add_subparsers(dest="_tmp_cmd")
-    _tmp_cul = register_cul_parser(_tmp_sub)
+    _tmp_cul = register_extended_hands_parser(_tmp_sub, command_name=command_name)
     _ext_action = next(
         (act for act in _tmp_cul._actions if isinstance(act, argparse._SubParsersAction)),
         None,

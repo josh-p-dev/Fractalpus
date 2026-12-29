@@ -62,11 +62,11 @@
       "name": "Observe rendered page via Ghost Hands",
       "kind": "call",
       "uses": "fractalpus/ghost-hands-observe@1.0.0",
-      "description": "Observes the rendered page using Ghost Hands / fractalpus cul while keeping captures strictly private under .ops/captures/.",
+      "description": "Observes the rendered page using Ghost Hands (fractalpus hands) while keeping captures strictly private under .ops/captures/.",
       "depends_on": [
         "localhost_health"
       ],
-      "command": "fractalpus cul observe --url \"${{ inputs.target_url }}\" --capture-dir \"${{ inputs.capture_dir }}\" --private",
+      "command": "fractalpus hands observe --url \"${{ inputs.target_url }}\" --capture-dir \"${{ inputs.capture_dir }}\" --private",
       "inputs": {
         "target_url": "${{ inputs.target_url }}",
         "capture_dir": "${{ inputs.capture_dir }}",

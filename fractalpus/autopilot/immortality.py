@@ -609,7 +609,6 @@ def _spawn_via_schtasks_broker(cmd: list[str], cwd: str | None) -> int | None:
     task_cmd = subprocess.list2cmdline(cmd)
     if cwd:
         task_cmd = f'cmd.exe /c "cd /d {cwd} && {task_cmd}"'
-    kwargs = windows_silent_subprocess_kwargs(platform="win32")
     created = False
     try:
         create_res = subprocess.run(
@@ -618,7 +617,7 @@ def _spawn_via_schtasks_broker(cmd: list[str], cwd: str | None) -> int | None:
             text=True,
             timeout=15.0,
             check=False,
-            **kwargs,
+            **windows_silent_subprocess_kwargs(platform="win32"),
         )
         if create_res.returncode != 0:
             raise RuntimeError(
@@ -631,7 +630,7 @@ def _spawn_via_schtasks_broker(cmd: list[str], cwd: str | None) -> int | None:
             text=True,
             timeout=15.0,
             check=False,
-            **kwargs,
+            **windows_silent_subprocess_kwargs(platform="win32"),
         )
         if run_res.returncode != 0:
             raise RuntimeError(
@@ -650,7 +649,7 @@ def _spawn_via_schtasks_broker(cmd: list[str], cwd: str | None) -> int | None:
                 text=True,
                 timeout=15.0,
                 check=False,
-                **kwargs,
+                **windows_silent_subprocess_kwargs(platform="win32"),
             )
 
 

@@ -927,6 +927,21 @@ def load_local_team_config(repo_root: str | Path) -> dict[str, Any]:
     return norm
 
 
+def windows_silent_subprocess_kwargs() -> dict[str, Any]:
+    """Return pure-stdlib subprocess kwargs that prevent console popups on Windows."""
+    if sys.platform != "win32":
+        return {}
+    kwargs: dict[str, Any] = {
+        "creationflags": int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)),
+    }
+    if hasattr(subprocess, "STARTUPINFO"):
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= int(getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001))
+        si.wShowWindow = int(getattr(subprocess, "SW_HIDE", 0))
+        kwargs["startupinfo"] = si
+    return kwargs
+
+
 def is_local_config_gitignored(repo_root: str | Path) -> tuple[bool, str]:
     """Verify `.ops/fractalpus.local.json` is untracked and gitignored (fail-closed)."""
     rel = f".ops/{LOCAL_CONFIG_FILENAME}"
@@ -938,6 +953,7 @@ def is_local_config_gitignored(repo_root: str | Path) -> tuple[bool, str]:
             text=True,
             timeout=5,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if inside.returncode != 0 or inside.stdout.strip().lower() != "true":
             return False, "not a git repository"
@@ -948,6 +964,7 @@ def is_local_config_gitignored(repo_root: str | Path) -> tuple[bool, str]:
             text=True,
             timeout=5,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if tracked.returncode == 0:
             return False, f"{rel} is tracked by git"
@@ -958,6 +975,7 @@ def is_local_config_gitignored(repo_root: str | Path) -> tuple[bool, str]:
             text=True,
             timeout=5,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if ignored.returncode != 0:
             return False, f"{rel} is not gitignored"

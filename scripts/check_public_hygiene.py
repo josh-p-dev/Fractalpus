@@ -23,6 +23,21 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+def windows_silent_subprocess_kwargs() -> dict[str, Any]:
+    """Return pure-stdlib subprocess kwargs that prevent console popups on Windows."""
+    if sys.platform != "win32":
+        return {}
+    kwargs: dict[str, Any] = {
+        "creationflags": int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)),
+    }
+    if hasattr(subprocess, "STARTUPINFO"):
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= int(getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001))
+        si.wShowWindow = int(getattr(subprocess, "SW_HIDE", 0))
+        kwargs["startupinfo"] = si
+    return kwargs
+
+
 def _load_sibling_loader() -> Any:
     """Load `scripts/_sibling_loader.py` without mutating `sys.path`."""
     try:
@@ -331,6 +346,7 @@ def _scan_staged_diff_for_denylist(
         encoding="utf-8",
         errors="replace",
         check=False,
+        **windows_silent_subprocess_kwargs(),
     )
     if proc.returncode != 0 or not proc.stdout:
         return []
@@ -486,6 +502,7 @@ def _discover_repo_files(repo_root: Path) -> list[str]:
                 ],
                 stderr=subprocess.DEVNULL,
                 timeout=15,
+                **windows_silent_subprocess_kwargs(),
             )
             paths = [
                 entry.decode("utf-8", errors="surrogateescape").replace("\\", "/")
@@ -2019,6 +2036,7 @@ def _resolve_git_diff_files(root: Path, git_diff: str) -> tuple[list[str], dict[
             errors="replace",
             check=False,
             timeout=30,
+            **windows_silent_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return [], {

@@ -18,6 +18,11 @@ from typing import Any, Callable
 # sync_living_docs (scripts/ on sys.path), or python -B scripts/sync_living_docs.py from any cwd.
 _repo_root_path = Path(__file__).resolve().parents[1]
 if (_repo_root_path / "fractalpus" / "docs_sync").is_dir():
+    _repo_root_str = str(_repo_root_path)
+    if sys.path[:1] != [_repo_root_str]:
+        if _repo_root_str in sys.path:
+            sys.path.remove(_repo_root_str)
+        sys.path.insert(0, _repo_root_str)
     _existing_pkg = sys.modules.get("fractalpus")
     _local_pkg_dir = str(_repo_root_path / "fractalpus")
     if _existing_pkg is not None and hasattr(_existing_pkg, "__path__"):

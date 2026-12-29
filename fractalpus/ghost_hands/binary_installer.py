@@ -1,16 +1,15 @@
-"""Fail-closed installer and manifest verifier for Ghost Hands Windows binaries.
+"""Fail-closed installer and manifest verifier for Ghost Hands prebuilt binaries.
 
 Pure Python 3.10+ standard library module. Downloads prebuilt release binaries
-from allowlisted GitHub HTTPS endpoints only, verifies SHA-256 checksums before
-opening archives, rejects unsafe archive entries and zip bombs, and commits
-installations atomically via sibling temp files and ``os.replace``.
+from allowlisted GitHub HTTPS endpoints only (zero ``cargo`` or Rust toolchain
+required), verifies SHA-256 checksums before opening archives, rejects unsafe
+archive entries and zip bombs, and commits installations atomically via sibling
+temp files, executable ``chmod 0o755`` on POSIX, and ``os.replace``.
 """
 
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, timezone
 import gzip
 import hashlib
 import hmac
@@ -18,31 +17,66 @@ import io
 import ipaddress
 import json
 import os
-from pathlib import Path, PurePosixPath
 import platform
 import re
 import ssl
 import sys
 import tempfile
-from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
 import zlib
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
+from typing import Any
 
 SCHEMA_VERSION = "1.0"
 DEFAULT_GITHUB_REPO = "josh-p-dev/Fractalpus"
-WINDOWS_BUNDLE_ASSET = "fractalpus-cul-windows-x86_64.zip"
+WINDOWS_BUNDLE_ASSET = "fractalpus-ghost-hands-windows-x86_64.zip"
+LEGACY_WINDOWS_BUNDLE_ASSET = "fractalpus-cul-windows-x86_64.zip"
+LINUX_BUNDLE_ASSET = "fractalpus-ghost-hands-linux-x86_64.zip"
+MACOS_ARM64_BUNDLE_ASSET = "fractalpus-ghost-hands-macos-arm64.zip"
+MACOS_X86_64_BUNDLE_ASSET = "fractalpus-ghost-hands-macos-x86_64.zip"
 WINDOWS_STANDALONE_ASSETS: tuple[str, ...] = (
+    "ghost-hands-cli-windows-x86_64.exe",
+    "ghost-handsd-windows-x86_64.exe",
+)
+LEGACY_WINDOWS_STANDALONE_ASSETS: tuple[str, ...] = (
     "cul_cli-windows-x86_64.exe",
     "culd-windows-x86_64.exe",
 )
 CHECKSUMS_ASSET = "SHA256SUMS.txt"
-EXPECTED_WINDOWS_BINARIES: tuple[str, ...] = ("cul_cli.exe", "culd.exe")
+EXPECTED_WINDOWS_BINARIES: tuple[str, ...] = ("ghost-hands-cli.exe", "ghost-handsd.exe")
+EXPECTED_POSIX_BINARIES: tuple[str, ...] = ("ghost-hands-cli", "ghost-handsd")
 BINARY_CHECKSUM_ALIASES: dict[str, tuple[str, ...]] = {
-    "cul_cli.exe": ("cul_cli.exe", "cul_cli-windows-x86_64.exe"),
-    "culd.exe": ("culd.exe", "culd-windows-x86_64.exe"),
+    "ghost-hands-cli.exe": (
+        "ghost-hands-cli.exe",
+        "ghost-hands-cli-windows-x86_64.exe",
+        "cul_cli.exe",
+        "cul_cli-windows-x86_64.exe",
+    ),
+    "ghost-handsd.exe": (
+        "ghost-handsd.exe",
+        "ghost-handsd-windows-x86_64.exe",
+        "culd.exe",
+        "culd-windows-x86_64.exe",
+    ),
+    "ghost-hands-cli": (
+        "ghost-hands-cli",
+        "ghost-hands-cli-linux-x86_64",
+        "ghost-hands-cli-macos-arm64",
+        "ghost-hands-cli-macos-x86_64",
+        "cul_cli",
+    ),
+    "ghost-handsd": (
+        "ghost-handsd",
+        "ghost-handsd-linux-x86_64",
+        "ghost-handsd-macos-arm64",
+        "ghost-handsd-macos-x86_64",
+        "culd",
+    ),
 }
 ALLOWED_DOWNLOAD_HOSTS: frozenset[str] = frozenset(
     {
@@ -183,7 +217,7 @@ class _AllowlistedRedirectHandler(urllib.request.HTTPRedirectHandler):
         safe_url = self._validate_redirect(req, headers, newurl)
         new_req = super().redirect_request(req, fp, code, msg, headers, safe_url)
         if new_req is not None:
-            setattr(new_req, "_fractalpus_redirect_count", count)
+            new_req._fractalpus_redirect_count = count
         return new_req
 
 
@@ -324,6 +358,39 @@ def resolve_platform_support(
             "reason": None,
         }
 
+    if plat.startswith("linux") and arch in {"amd64", "x86_64", "x64"}:
+        return {
+            "supported": True,
+            "status": "supported",
+            "platform": plat,
+            "machine": arch,
+            "asset_name": LINUX_BUNDLE_ASSET,
+            "binaries": list(EXPECTED_POSIX_BINARIES),
+            "reason": None,
+        }
+
+    if plat == "darwin" and arch in {"arm64", "aarch64"}:
+        return {
+            "supported": True,
+            "status": "supported",
+            "platform": plat,
+            "machine": arch,
+            "asset_name": MACOS_ARM64_BUNDLE_ASSET,
+            "binaries": list(EXPECTED_POSIX_BINARIES),
+            "reason": None,
+        }
+
+    if plat == "darwin" and arch in {"amd64", "x86_64", "x64"}:
+        return {
+            "supported": True,
+            "status": "supported",
+            "platform": plat,
+            "machine": arch,
+            "asset_name": MACOS_X86_64_BUNDLE_ASSET,
+            "binaries": list(EXPECTED_POSIX_BINARIES),
+            "reason": None,
+        }
+
     return {
         "supported": False,
         "status": "unsupported_platform",
@@ -332,12 +399,13 @@ def resolve_platform_support(
         "asset_name": None,
         "binaries": [],
         "reason": (
-            f"Prebuilt Ghost Hands binaries are currently published for "
-            f"Windows x86_64 only (detected {plat}/{arch})."
+            f"No prebuilt Ghost Hands release archive is available for "
+            f"{plat}/{arch}."
         ),
         "fallback_hint": (
-            "Run on Windows x86_64 to install prebuilt binaries, or build "
-            "crates/fractalpus-cul from source on supported targets."
+            "Install on a supported prebuilt release target "
+            "(windows/x86_64, linux/x86_64, darwin/arm64, or darwin/x86_64) "
+            "or attach a SHA-256-verified release archive for this platform."
         ),
     }
 
@@ -348,7 +416,7 @@ def normalize_release_tag(version: str) -> str:
         raise ValueError("Release version must be a non-empty string.")
     if _has_control_or_whitespace(version):
         raise ValueError(f"Release version must not contain whitespace: {version!r}")
-    clean = version[1:] if version.startswith("v") else version
+    clean = version.removeprefix("v")
     if _SEMVER_RE.fullmatch(clean) is None:
         raise ValueError(
             f"Release version must be strict SemVer (X.Y.Z or vX.Y.Z), got {version!r}."
@@ -450,7 +518,7 @@ def _validate_archive_members(
             raise UnsafeArchiveError(f"Archive member contains NUL byte: {name!r}")
         if info.is_dir():
             raise UnsafeArchiveError(f"Archive must not contain directories: {name!r}")
-        if name.startswith("/") or name.startswith("\\"):
+        if name.startswith(("/", "\\")):
             raise UnsafeArchiveError(f"Archive member uses an absolute path: {name!r}")
         if ":" in name:
             raise UnsafeArchiveError(f"Archive member contains a drive/colon prefix: {name!r}")
@@ -729,7 +797,7 @@ def _emit_decision_effect(
 ) -> dict[str, Any] | None:
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
-    except Exception:
+    except ImportError:
         return None
     organ_id = "fractalpus.ghost_hands.binary_installer"
     eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
@@ -756,7 +824,7 @@ def _emit_decision_effect(
     try:
         return record_organ_activation(
             organ_id,
-            phase=f"cul:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=bool(effective),
             provenance=provenance,
@@ -765,22 +833,29 @@ def _emit_decision_effect(
             detail={"action": action, **(detail or {})},
             ops_dir=eff_ops,
         )
-    except Exception:
+    except (OSError, RuntimeError, TypeError, ValueError):
         return None
 
 
 def verify_installed_binaries(
     target_dir: Path | str | None = None,
     *,
-    expected_names: Sequence[str] = EXPECTED_WINDOWS_BINARIES,
+    expected_names: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Inspect installed binaries and cross-check ``install_receipt.json``."""
     dest = Path(target_dir).resolve() if target_dir is not None else default_install_dir()
+    if expected_names is None:
+        support = resolve_platform_support()
+        effective_expected: tuple[str, ...] = tuple(
+            support["binaries"] if support["supported"] else EXPECTED_WINDOWS_BINARIES
+        )
+    else:
+        effective_expected = tuple(expected_names)
     present: list[str] = []
     missing: list[str] = []
     hashes: dict[str, str] = {}
 
-    for name in expected_names:
+    for name in effective_expected:
         candidate = dest / name
         if candidate.is_file():
             present.append(name)
@@ -801,7 +876,7 @@ def verify_installed_binaries(
     ok = len(missing) == 0
     if ok and receipt is not None and isinstance(receipt.get("binaries"), dict):
         recorded_binaries = receipt["binaries"]
-        for name in expected_names:
+        for name in effective_expected:
             recorded_hash = recorded_binaries.get(name)
             if not isinstance(recorded_hash, str) or _HEX64_RE.fullmatch(recorded_hash.strip()) is None:
                 ok = False
@@ -812,7 +887,7 @@ def verify_installed_binaries(
 
     _emit_decision_effect(
         action="verify_installed_binaries",
-        consumer_id="cul.binary_verify_consumer",
+        consumer_id="ghost_hands.binary_verify_consumer",
         activation_mechanism="fractalpus/ghost_hands/binary_installer.py:verify_installed_binaries",
         before="unverified",
         after=f"ok={ok}:present={len(present)}:missing={len(missing)}",
@@ -848,7 +923,7 @@ def install_ghost_hands_binaries(
     if not support["supported"]:
         _emit_decision_effect(
             action="install_ghost_hands_binaries",
-            consumer_id="cul.binary_install_consumer",
+            consumer_id="ghost_hands.binary_install_consumer",
             activation_mechanism="fractalpus/ghost_hands/binary_installer.py:install_ghost_hands_binaries",
             before="uninstalled",
             after="unsupported_platform",
@@ -858,7 +933,7 @@ def install_ghost_hands_binaries(
         )
         return {
             "schema_version": SCHEMA_VERSION,
-            "ok": True,
+            "ok": False,
             "supported": False,
             "status": "unsupported_platform",
             "platform": support["platform"],
@@ -867,12 +942,14 @@ def install_ghost_hands_binaries(
             "fallback_hint": support["fallback_hint"],
         }
 
+    expected_binaries = tuple(support["binaries"])
+    asset_name = str(support["asset_name"])
     dest = Path(target_dir).resolve() if target_dir is not None else default_install_dir()
     validated_checksums_asset = _validate_asset_name(checksums_asset)
     resolved = resolve_release_asset_urls(
         version=version,
         repo=repo,
-        asset_name=WINDOWS_BUNDLE_ASSET,
+        asset_name=asset_name,
         checksums_asset=validated_checksums_asset,
         fetcher=fetcher,
         timeout=timeout,
@@ -881,7 +958,7 @@ def install_ghost_hands_binaries(
     if dry_run:
         _emit_decision_effect(
             action="install_ghost_hands_binaries",
-            consumer_id="cul.binary_install_consumer",
+            consumer_id="ghost_hands.binary_install_consumer",
             activation_mechanism="fractalpus/ghost_hands/binary_installer.py:install_ghost_hands_binaries",
             before="uninstalled",
             after=f"dry_run:{resolved['tag']}",
@@ -902,11 +979,11 @@ def install_ghost_hands_binaries(
             "asset_url": resolved["asset_url"],
             "checksums_url": resolved["checksums_url"],
             "install_dir": str(dest),
-            "expected_binaries": list(EXPECTED_WINDOWS_BINARIES),
+            "expected_binaries": list(expected_binaries),
         }
 
     if not force:
-        existing = verify_installed_binaries(dest, expected_names=EXPECTED_WINDOWS_BINARIES)
+        existing = verify_installed_binaries(dest, expected_names=expected_binaries)
         receipt = existing.get("receipt")
         if (
             existing["ok"]
@@ -927,12 +1004,12 @@ def install_ghost_hands_binaries(
                 "sha256": receipt.get("asset_sha256"),
                 "verified_sha256": True,
                 "install_dir": str(dest),
-                "installed_files": [str(dest / name) for name in EXPECTED_WINDOWS_BINARIES],
+                "installed_files": [str(dest / name) for name in expected_binaries],
                 "receipt_path": str(dest / RECEIPT_FILENAME),
             }
             _emit_decision_effect(
                 action="install_ghost_hands_binaries",
-                consumer_id="cul.binary_install_consumer",
+                consumer_id="ghost_hands.binary_install_consumer",
                 activation_mechanism="fractalpus/ghost_hands/binary_installer.py:install_ghost_hands_binaries",
                 before="present",
                 after=f"already_installed:{resolved['tag']}",
@@ -971,13 +1048,14 @@ def install_ghost_hands_binaries(
 
     expected_binary_hashes = _resolve_expected_binary_hashes(
         sums,
-        EXPECTED_WINDOWS_BINARIES,
+        expected_binaries,
     )
     installed_paths = safe_extract_binaries(
         zip_bytes,
         dest,
-        expected_names=EXPECTED_WINDOWS_BINARIES,
+        expected_names=expected_binaries,
         expected_hashes=expected_binary_hashes,
+        chmod_executable=True,
     )
     binary_hashes = {path.name: _sha256_file(path) for path in installed_paths}
     for name, expected_bin_hex in expected_binary_hashes.items():
@@ -1002,7 +1080,7 @@ def install_ghost_hands_binaries(
 
     _emit_decision_effect(
         action="install_ghost_hands_binaries",
-        consumer_id="cul.binary_install_consumer",
+        consumer_id="ghost_hands.binary_install_consumer",
         activation_mechanism="fractalpus/ghost_hands/binary_installer.py:install_ghost_hands_binaries",
         before="uninstalled",
         after=f"installed:{resolved['tag']}",
@@ -1036,11 +1114,13 @@ def verify_release_binary_manifest(
 ) -> dict[str, Any]:
     """Inspect a release directory for Ghost Hands binary assets and verify checksums."""
     directory = Path(dist_dir)
-    expected_assets = (WINDOWS_BUNDLE_ASSET, *WINDOWS_STANDALONE_ASSETS)
+    preferred_assets = (WINDOWS_BUNDLE_ASSET, *WINDOWS_STANDALONE_ASSETS)
+    legacy_assets = (LEGACY_WINDOWS_BUNDLE_ASSET, *LEGACY_WINDOWS_STANDALONE_ASSETS)
+    candidate_assets = (*preferred_assets, *legacy_assets)
     assets: list[dict[str, Any]] = []
     errors: list[str] = []
 
-    for asset_name in expected_assets:
+    for asset_name in candidate_assets:
         candidate = directory / asset_name
         if candidate.is_file():
             assets.append(
@@ -1051,7 +1131,10 @@ def verify_release_binary_manifest(
                 }
             )
 
-    if required and not (directory / WINDOWS_BUNDLE_ASSET).is_file():
+    if required and not (
+        (directory / WINDOWS_BUNDLE_ASSET).is_file()
+        or (directory / LEGACY_WINDOWS_BUNDLE_ASSET).is_file()
+    ):
         errors.append(f"Required release binary bundle missing: {WINDOWS_BUNDLE_ASSET}")
 
     verified_in_sha256sums = False
@@ -1079,7 +1162,7 @@ def verify_release_binary_manifest(
 
     _emit_decision_effect(
         action="verify_release_binary_manifest",
-        consumer_id="cul.binary_manifest_consumer",
+        consumer_id="ghost_hands.binary_manifest_consumer",
         activation_mechanism="fractalpus/ghost_hands/binary_installer.py:verify_release_binary_manifest",
         before="unverified_manifest",
         after=f"ok={len(errors) == 0}:assets={len(assets)}:verified={verified_in_sha256sums}",
@@ -1099,13 +1182,16 @@ def verify_release_binary_manifest(
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m fractalpus.ghost_hands.binary_installer",
-        description="Install or inspect prebuilt Ghost Hands Windows binaries.",
+        description=(
+            "Install or inspect SHA-256-verified prebuilt Ghost Hands release "
+            "binaries (ghost-hands-cli and ghost-handsd) with zero cargo required."
+        ),
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument(
         "--install",
         action="store_true",
-        help="Download, verify, and install prebuilt Ghost Hands binaries.",
+        help="Download, SHA-256-verify, and install prebuilt Ghost Hands release binaries.",
     )
     mode.add_argument(
         "--status",

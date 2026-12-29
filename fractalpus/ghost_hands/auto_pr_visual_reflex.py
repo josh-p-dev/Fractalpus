@@ -69,6 +69,9 @@ __all__ = [
 UI_VISUAL_EXTENSIONS: frozenset[str] = frozenset(
     {".svg", ".html", ".htm", ".css", ".tsx", ".jsx", ".vue", ".svelte"}
 )
+_COMPONENT_SOURCE_EXTENSIONS: frozenset[str] = frozenset(
+    {".tsx", ".jsx", ".vue", ".svelte"}
+)
 UI_VISUAL_BASENAMES: frozenset[str] = frozenset({"README.md"})
 DEFAULT_JEV_MODEL: str = MODEL_SLUG_JEV_1_16_0
 
@@ -482,9 +485,21 @@ def _build_readme_preview_html(
 
 
 def _build_source_preview_html(rel_posix: str, source_text: str, *, theme: str) -> str:
+    """Build a preview HTML document for non-component source files such as ``.css``.
+
+    Refuses UI component source files (``.tsx``, ``.jsx``, ``.vue``, ``.svelte``) so raw
+    source text is never rendered inside ``<pre><code>`` as a substitute for a real
+    browser render or dev-server preview URL.
+    """
+    ext = Path(rel_posix).suffix.lower()
+    if ext in _COMPONENT_SOURCE_EXTENSIONS:
+        raise RuntimeError(
+            f"unrendered_component_source:{ext}: refusing to render raw source text inside <pre><code>; "
+            "provide a real rendered browser target, dev-server URL, or HTML preview."
+        )
     bg, fg, card_bg, border = _theme_palette(theme)
     swatches_html = ""
-    if Path(rel_posix).suffix.lower() == ".css":
+    if ext == ".css":
         seen: list[str] = []
         for match in _HEX_COLOR_RE.findall(source_text):
             low = match.lower()
@@ -987,6 +1002,8 @@ def _build_report(
     timestamp_utc: str,
     render_failed: bool | None = None,
     renderer_fallback_reason: str | None = None,
+    ok: bool | None = None,
+    executed: bool | None = None,
 ) -> dict[str, Any]:
     report: dict[str, Any] = {
         "schema_version": "1.0", "activated": activated, "verdict": verdict, "reason": reason,
@@ -998,6 +1015,10 @@ def _build_report(
         "outcomes_path": str(outcomes_path) if outcomes_path is not None else None,
         "receipts_path": str(receipts_path) if receipts_path is not None else None,
     }
+    if ok is not None:
+        report["ok"] = ok
+    if executed is not None:
+        report["executed"] = executed
     if render_failed is not None:
         report["render_failed"] = render_failed
         report["renderer_fallback_reason"] = renderer_fallback_reason
@@ -1081,6 +1102,7 @@ def run_auto_pr_visual_reflex(
     total_cost_usd = 0.0
     any_jev_live = False
     any_render_failed = False
+    any_rendered_ok = False
     all_live_verified = True if (effective_live and not offline) else False
     renderers_used: set[str] = set()
 
@@ -1092,6 +1114,7 @@ def run_auto_pr_visual_reflex(
             is_svg = ext == ".svg"
             is_html = ext in {".html", ".htm"}
             is_readme = Path(rel_posix).name in UI_VISUAL_BASENAMES
+            is_component_source = ext in _COMPONENT_SOURCE_EXTENSIONS
 
             file_blocking: list[str] = []
             file_warnings: list[str] = []
@@ -1156,6 +1179,45 @@ def run_auto_pr_visual_reflex(
                     if hf in _BLOCKING_HTML_FINDINGS:
                         file_blocking.append(hf)
 
+            # Fail closed for UI component source files instead of rendering raw source text
+            if is_component_source:
+                err_msg = (
+                    f"unrendered_component_source:{ext}: cannot verify {rel_posix} by rendering raw source text "
+                    "inside <pre><code>; a real rendered browser target or dev-server preview URL is required."
+                )
+                file_blocking.append(err_msg)
+                file_elapsed_ms = round((time.perf_counter() - f_start) * 1000)
+                any_render_failed = True
+                all_live_verified = False
+                renderers_used.add("none")
+                jev_result = _make_jev_result(
+                    evidence_class="render_failed",
+                    status="render_failed",
+                    fallback_reason="unrendered_component_source",
+                )
+                if eff_outcomes_path is not None:
+                    for theme_name in ("dark", "light"):
+                        append_cul_outcome({
+                            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                            "command": "auto_pr_visual_reflex", "backend": "none",
+                            "task_success": False, "action_latency_ms": file_elapsed_ms,
+                            "dirty_rect_hit": False, "preempted": False, "abstained": False,
+                            "budget_exhausted": False, "tier": 0,
+                            "assertion_id": f"auto_pr_visual_reflex:{theme_name}", "target": rel_posix,
+                            "zero_dollar_local": True, "verdict": "BLOCK",
+                            "theme": theme_name, "file": rel_posix, "jev_call_id": None,
+                        }, outcomes_path=eff_outcomes_path)
+                file_reports.append({
+                    "file": rel_posix, "ok": False, "executed": False, "verdict": "BLOCK",
+                    "error": err_msg, "blocking_findings": file_blocking, "warnings": file_warnings,
+                    "tier0_findings": tier0_findings, "renderer": "none", "render_failed": True,
+                    "screenshots": {}, "dom": {}, "light_canvas_luminance": None,
+                    "light_mode_dark_slab_detected": False, "has_prefers_color_scheme_light": False,
+                    "visual_pr_gate": vpg_summary, "jev": jev_result, "elapsed_ms": file_elapsed_ms,
+                })
+                all_blocking.extend(f"{rel_posix}:{b}" for b in file_blocking)
+                continue
+
             # Dual-theme HTML generation & viewport sizing
             if is_svg:
                 vp_w, vp_h = _extract_svg_viewport(candidate_text)
@@ -1207,6 +1269,8 @@ def run_auto_pr_visual_reflex(
             )
             if file_render_failed:
                 any_render_failed = True
+            else:
+                any_rendered_ok = True
 
             # Persist screenshots if requested
             shot_paths: dict[str, str] = {}
@@ -1362,6 +1426,8 @@ def run_auto_pr_visual_reflex(
         outcomes_path=eff_outcomes_path, receipts_path=eff_receipts_path,
         timestamp_utc=ts_utc, render_failed=any_render_failed,
         renderer_fallback_reason=renderer.fallback_reason,
+        ok=overall_verdict != "BLOCK",
+        executed=not (any_render_failed and not any_rendered_ok),
     )
     _emit_organ_decision_effect(
         action="run_auto_pr_visual_reflex",

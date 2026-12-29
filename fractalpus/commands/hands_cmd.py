@@ -1914,6 +1914,13 @@ def _format_hands_human(subcmd: str, payload: dict[str, Any]) -> str:
 
 def cmd_hands(args: argparse.Namespace) -> int:
     subcmd = str(getattr(args, "hands_command", "") or "")
+    from fractalpus.commands.hands_watch_cmd import (
+        WATCH_SUBCOMMANDS,
+        dispatch_hands_watch,
+    )
+
+    if subcmd in WATCH_SUBCOMMANDS:
+        return dispatch_hands_watch(args)
     ab = _load_autonomic_bootstrap()
     if ab is None:
         err = {
@@ -2138,6 +2145,10 @@ def _register_hands_subparser(
     p_hands_policy.add_argument("--repo", default=".")
     p_hands_policy.add_argument("--json", action="store_true")
     p_hands_policy.set_defaults(func=cmd_hands)
+
+    from fractalpus.commands.hands_watch_cmd import register_hands_watch_subcommands
+
+    register_hands_watch_subcommands(hands_sub, cmd_handler=cmd_hands)
 
     p_hands_backends = hands_sub.add_parser(
         "backends",

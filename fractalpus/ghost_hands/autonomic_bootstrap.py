@@ -146,6 +146,11 @@ GHOST_HANDS_KILL_SWITCH_HINT = (
     "[GHOST HANDS PAUSED] Kill-switch engaged (.ops/ghost_hands_kill_switch) — "
     "remove file to resume fractalpus hands (desktop|act|browse|status)"
 )
+GHOST_HANDS_NOT_READY_HINT = (
+    "[GHOST HANDS NOT READY] Neither native desktop backend (ghost-hands-cli/ghost-handsd) "
+    "nor a live CDP browser endpoint is reachable. Install prebuilt ghost-hands-cli/ghost-handsd "
+    "or launch a CDP browser to run fractalpus hands (desktop|act|browse|status)."
+)
 
 _CUL_MODULE_NAMES = (
     "desktop_matrix", "ghost_hands", "tier_policy", "real_browser_bridge",
@@ -812,9 +817,14 @@ def probe_ghost_hands_readiness(
             payload["browser"] = browser_info
             payload["authority"] = authority_info
             payload["from_cache"] = True
-            payload["ready"] = not kill_switch_engaged
+            native_ready = bool(desktop_info.get("native_backend_available"))
+            cdp_live = bool(browser_info.get("cdp_live"))
+            ready = (not kill_switch_engaged) and (native_ready or cdp_live)
+            payload["ready"] = ready
             payload["hint"] = (
-                GHOST_HANDS_KILL_SWITCH_HINT if kill_switch_engaged else GHOST_HANDS_READY_HINT
+                GHOST_HANDS_KILL_SWITCH_HINT
+                if kill_switch_engaged
+                else (GHOST_HANDS_READY_HINT if ready else GHOST_HANDS_NOT_READY_HINT)
             )
             if cdp_refreshed and write_cache:
                 _write_probe_cache(root, payload)
@@ -842,21 +852,28 @@ def probe_ghost_hands_readiness(
 
     from datetime import datetime, timezone
 
+    native_ready = (cul_cli_path is not None) or (culd_path is not None)
+    ready = (not kill_switch_engaged) and (native_ready or bool(cdp_live))
+
     payload = {
         "schema_version": PROBE_SCHEMA_VERSION,
         "probed_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "probed_epoch": now_epoch,
         "probe_ms": round((time.perf_counter() - t0) * 1000.0, 3),
         "from_cache": False,
-        "ready": not kill_switch_engaged,
+        "ready": ready,
         "universal_surface_order": ["desktop", "browser"],
-        "hint": GHOST_HANDS_KILL_SWITCH_HINT if kill_switch_engaged else GHOST_HANDS_READY_HINT,
+        "hint": (
+            GHOST_HANDS_KILL_SWITCH_HINT
+            if kill_switch_engaged
+            else (GHOST_HANDS_READY_HINT if ready else GHOST_HANDS_NOT_READY_HINT)
+        ),
         "desktop": {
             "cul_cli_path": masked_cul_cli,
             "culd_path": masked_culd,
             "cul_cli_available": cul_cli_path is not None,
             "culd_available": culd_path is not None,
-            "native_backend_available": (cul_cli_path is not None) or (culd_path is not None),
+            "native_backend_available": native_ready,
             "tiers": list(VALID_DESKTOP_TIERS),
             "platform": sys.platform,
         },
@@ -1550,6 +1567,7 @@ def _discover_desktop_windows_impl(
             "guidance": policy.get("handoff_hint") or policy.get("reason", ""),
         }
 
+    errors: list[str] = []
     for mod_name in ("fractalpus.ghost_hands.desktop_matrix", "fractalpus.ghost_hands.native_bridge"):
         mod = _try_import_optional(mod_name)
         if mod is None:
@@ -1565,7 +1583,7 @@ def _discover_desktop_windows_impl(
                     filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
                     found = fn(**filtered)
                     if isinstance(found, dict):
-                        found.setdefault("ok", True)
+                        found.setdefault("ok", bool(found.get("executed", True)))
                         found.setdefault("surface", "desktop")
                         found.setdefault("desktop_tier", desktop_tier)
                         found.setdefault("backend", mod_name)
@@ -1585,7 +1603,8 @@ def _discover_desktop_windows_impl(
                             "policy": policy,
                             "guidance": f"Enumerated {len(found)} window(s) via {mod_name}.{fn_name}.",
                         }
-                except Exception:
+                except Exception as exc:
+                    errors.append(f"{mod_name}.{fn_name}: {type(exc).__name__}: {exc}")
                     continue
 
         matrix_cls = getattr(mod, "DesktopMatrix", None)
@@ -1623,11 +1642,19 @@ def _discover_desktop_windows_impl(
                             "policy": policy,
                             "guidance": f"Enumerated {len(windows)} window(s) via DesktopMatrix.{method_name}.",
                         }
-            except Exception:
+            except Exception as exc:
+                errors.append(f"{mod_name}.DesktopMatrix: {type(exc).__name__}: {exc}")
                 continue
 
+    guidance = (
+        "Native Ghost Hands binary detected; use fractalpus.ghost_hands.desktop_matrix for live window handles."
+        if cul_cli_available
+        else "Install prebuilt ghost-hands-cli or ghost-handsd and enable fractalpus.ghost_hands.desktop_matrix for live window discovery."
+    )
+    error_msg = f"{guidance} Backend errors: {'; '.join(errors)}" if errors else guidance
     return {
-        "ok": True,
+        "ok": False,
+        "executed": False,
         "surface": "desktop",
         "desktop_tier": desktop_tier,
         "backend": "autonomic_bootstrap",
@@ -1635,11 +1662,9 @@ def _discover_desktop_windows_impl(
         "query": query,
         "cul_cli_available": cul_cli_available,
         "policy": policy,
-        "guidance": (
-            "Native CUL binary detected; use fractalpus.ghost_hands.desktop_matrix for live window handles."
-            if cul_cli_available
-            else "Install or build cul_cli and enable fractalpus.ghost_hands.desktop_matrix for live window discovery."
-        ),
+        "error": error_msg,
+        "errors": errors,
+        "guidance": guidance,
     }
 
 
@@ -1747,6 +1772,7 @@ def _capture_desktop_surface_impl(
             "guidance": policy.get("handoff_hint") or policy.get("reason", ""),
         }
 
+    errors: list[str] = []
     for mod_name in (
         "fractalpus.ghost_hands.desktop_matrix",
         "fractalpus.ghost_hands.ghost_hands",
@@ -1782,13 +1808,21 @@ def _capture_desktop_surface_impl(
                         res.setdefault("backend", mod_name)
                         res.setdefault("policy", policy)
                         return res
-                except Exception:
+                except Exception as exc:
+                    errors.append(f"{mod_name}.{fn_name}: {type(exc).__name__}: {exc}")
                     continue
 
     probe = probe_ghost_hands_readiness(root, probe_cdp_socket=False)
-    cul_ready = bool(probe["desktop"]["native_backend_available"])
+    native_ready = bool(probe["desktop"]["native_backend_available"])
+    guidance = (
+        "Native Ghost Hands backend detected; enable desktop_matrix or ghost_hands for frame capture."
+        if native_ready
+        else "Install prebuilt ghost-hands-cli or ghost-handsd and enable desktop_matrix for native frame capture."
+    )
+    error_msg = f"{guidance} Backend errors: {'; '.join(errors)}" if errors else guidance
     return {
-        "ok": True,
+        "ok": False,
+        "executed": False,
         "surface": "desktop",
         "desktop_tier": desktop_tier,
         "app": app,
@@ -1797,11 +1831,9 @@ def _capture_desktop_surface_impl(
         "captured": False,
         "backend": "autonomic_bootstrap",
         "policy": policy,
-        "guidance": (
-            "Native CUL backend detected; enable desktop_matrix or ghost_hands for frame capture."
-            if cul_ready
-            else "Build/install cul_cli or culd and enable desktop_matrix for native frame capture."
-        ),
+        "error": error_msg,
+        "errors": errors,
+        "guidance": guidance,
     }
 
 
@@ -1926,6 +1958,7 @@ def _dispatch_hands_desktop_impl(
             ),
         }
 
+    errors: list[str] = []
     gh_mod = _try_import_optional("fractalpus.ghost_hands.ghost_hands")
     if gh_mod is not None:
         try:
@@ -1952,7 +1985,7 @@ def _dispatch_hands_desktop_impl(
                     filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
                     res = desktop_do(**filtered)
                 if isinstance(res, dict):
-                    res.setdefault("ok", True)
+                    res.setdefault("ok", bool(res.get("executed", True)))
                     res.setdefault("surface", "desktop")
                     res.setdefault("desktop_tier", desktop_tier)
                     res.setdefault("app", app)
@@ -1961,8 +1994,8 @@ def _dispatch_hands_desktop_impl(
                     res.setdefault("handoffs", [])
                     res.setdefault("backend", "fractalpus.ghost_hands.ghost_hands")
                     return res
-        except Exception:
-            pass
+        except Exception as exc:
+            errors.append(f"ghost_hands.desktop_do: {type(exc).__name__}: {exc}")
 
     dm_mod = _try_import_optional("fractalpus.ghost_hands.desktop_matrix")
     dm_cls = getattr(dm_mod, "DesktopMatrix", None) if dm_mod is not None else None
@@ -1979,7 +2012,7 @@ def _dispatch_hands_desktop_impl(
                     filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
                     res = method(**filtered)
                     if isinstance(res, dict):
-                        res.setdefault("ok", True)
+                        res.setdefault("ok", bool(res.get("executed", True)))
                         res.setdefault("surface", "desktop")
                         res.setdefault("desktop_tier", desktop_tier)
                         res.setdefault("app", app)
@@ -1988,8 +2021,8 @@ def _dispatch_hands_desktop_impl(
                         res.setdefault("handoffs", [])
                         res.setdefault("backend", f"fractalpus.ghost_hands.desktop_matrix.{method_name}")
                         return res
-        except Exception:
-            pass
+        except Exception as exc:
+            errors.append(f"desktop_matrix: {type(exc).__name__}: {exc}")
 
     nb_mod = _try_import_optional("fractalpus.ghost_hands.native_bridge")
     nb_cls = getattr(nb_mod, "NativeBridge", None) if nb_mod is not None else None
@@ -2001,7 +2034,7 @@ def _dispatch_hands_desktop_impl(
                     method = getattr(bridge, method_name)
                     res = method(app=app, actions=action_list, desktop_tier=desktop_tier)
                     if isinstance(res, dict):
-                        res.setdefault("ok", True)
+                        res.setdefault("ok", bool(res.get("executed", True)))
                         res.setdefault("surface", "desktop")
                         res.setdefault("desktop_tier", desktop_tier)
                         res.setdefault("app", app)
@@ -2010,12 +2043,18 @@ def _dispatch_hands_desktop_impl(
                         res.setdefault("handoffs", [])
                         res.setdefault("backend", f"fractalpus.ghost_hands.native_bridge.{method_name}")
                         return res
-                except Exception:
-                    pass
+                except Exception as exc:
+                    errors.append(f"native_bridge.{method_name}: {type(exc).__name__}: {exc}")
 
     native_ready = bool(probe["desktop"]["native_backend_available"])
+    guidance = (
+        f"Native Ghost Hands backend is available for '{app}', awaiting ghost_hands/desktop_matrix runtime."
+        if native_ready
+        else "Install prebuilt ghost-hands-cli or ghost-handsd (or enable fractalpus.ghost_hands.ghost_hands) to execute live desktop actions."
+    )
+    error_msg = f"{guidance} Backend errors: {'; '.join(errors)}" if errors else guidance
     return {
-        "ok": True,
+        "ok": False,
         "executed": False,
         "surface": "desktop",
         "desktop_tier": desktop_tier,
@@ -2029,11 +2068,9 @@ def _dispatch_hands_desktop_impl(
         "handoffs": [],
         "desktop": probe["desktop"],
         "backend": "autonomic_bootstrap",
-        "guidance": (
-            f"Native CUL backend is available for '{app}', awaiting ghost_hands/desktop_matrix runtime."
-            if native_ready
-            else "Build/install cul_cli or culd (or merge fractalpus.ghost_hands.ghost_hands) to execute live desktop actions."
-        ),
+        "error": error_msg,
+        "errors": errors,
+        "guidance": guidance,
     }
 
 
@@ -2213,6 +2250,7 @@ def _dispatch_hands_browse_impl(
             "guidance": first_handoff.get("handoff_hint") or first_handoff.get("reason", ""),
         }
 
+    errors: list[str] = []
     gh_mod = _try_import_optional("fractalpus.ghost_hands.ghost_hands")
     if gh_mod is not None:
         try:
@@ -2239,7 +2277,7 @@ def _dispatch_hands_browse_impl(
                     filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
                     res = browse_swarm(**filtered)
                 if isinstance(res, dict):
-                    res.setdefault("ok", True)
+                    res.setdefault("ok", bool(res.get("executed", True)))
                     res.setdefault("surface", "browser")
                     res.setdefault("mode", mode)
                     res.setdefault("max_tabs", validated_max_tabs)
@@ -2253,8 +2291,8 @@ def _dispatch_hands_browse_impl(
                     res.setdefault("attach_launch_hint", browser_info["attach_launch_hint"])
                     res.setdefault("backend", "fractalpus.ghost_hands.ghost_hands")
                     return res
-        except Exception:
-            pass
+        except Exception as exc:
+            errors.append(f"ghost_hands.browse_swarm: {type(exc).__name__}: {exc}")
 
     ws_mod = _try_import_optional("fractalpus.ghost_hands.web_swarm")
     ws_cls = getattr(ws_mod, "WebSwarmOrchestrator", None) if ws_mod is not None else None
@@ -2294,7 +2332,7 @@ def _dispatch_hands_browse_impl(
                         filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
                         res = method(**filtered)
                     if isinstance(res, dict):
-                        res.setdefault("ok", True)
+                        res.setdefault("ok", bool(res.get("executed", True)))
                         res.setdefault("surface", "browser")
                         res.setdefault("mode", mode)
                         res.setdefault("max_tabs", validated_max_tabs)
@@ -2308,13 +2346,19 @@ def _dispatch_hands_browse_impl(
                         res.setdefault("attach_launch_hint", browser_info["attach_launch_hint"])
                         res.setdefault("backend", f"fractalpus.ghost_hands.web_swarm.{method_name}")
                         return res
-        except Exception:
-            pass
+        except Exception as exc:
+            errors.append(f"web_swarm: {type(exc).__name__}: {exc}")
 
     rbb_mod = _try_import_optional("fractalpus.ghost_hands.real_browser_bridge")
     rbb_available = rbb_mod is not None
+    guidance = (
+        f"Live CDP detected at {browser_info['cdp_endpoint']}; enable ghost_hands/web_swarm for parallel tab dispatch."
+        if browser_info["cdp_live"]
+        else f"No live CDP browser on {browser_info['cdp_endpoint']}. Launch with: {browser_info['attach_launch_hint']}"
+    )
+    error_msg = f"{guidance} Backend errors: {'; '.join(errors)}" if errors else guidance
     return {
-        "ok": True,
+        "ok": False,
         "executed": False,
         "surface": "browser",
         "mode": mode,
@@ -2332,11 +2376,9 @@ def _dispatch_hands_browse_impl(
         "real_browser_bridge_available": rbb_available,
         "attach_launch_hint": browser_info["attach_launch_hint"],
         "backend": "autonomic_bootstrap",
-        "guidance": (
-            f"Live CDP detected at {browser_info['cdp_endpoint']}; merge ghost_hands/web_swarm for parallel tab dispatch."
-            if browser_info["cdp_live"]
-            else f"No live CDP browser on {browser_info['cdp_endpoint']}. Launch with: {browser_info['attach_launch_hint']}"
-        ),
+        "error": error_msg,
+        "errors": errors,
+        "guidance": guidance,
     }
 
 
@@ -2490,6 +2532,7 @@ def _dispatch_hands_act_impl(
             "guidance": policy.get("handoff_hint") or policy.get("reason", ""),
         }
 
+    errors: list[str] = []
     if not dry_run:
         gh_mod = _try_import_optional("fractalpus.ghost_hands.ghost_hands")
         if gh_mod is not None:
@@ -2531,15 +2574,15 @@ def _dispatch_hands_act_impl(
                         filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
                         res = act_fn(**filtered)
                     if isinstance(res, dict):
-                        res.setdefault("ok", True)
+                        res.setdefault("ok", bool(res.get("executed", True)))
                         res.setdefault("goal", goal)
                         res.setdefault("resolved_surface", resolved_surface)
                         res.setdefault("modality_cascade", modality_cascade)
                         res.setdefault("policy", policy)
                         res.setdefault("backend", "fractalpus.ghost_hands.ghost_hands")
                         return res
-            except Exception:
-                pass
+            except Exception as exc:
+                errors.append(f"ghost_hands.act_universal: {type(exc).__name__}: {exc}")
 
     if resolved_surface == "desktop":
         verb = _extract_tier_a_goal_verb(goal, "desktop") or "inspect"
@@ -2566,6 +2609,14 @@ def _dispatch_hands_act_impl(
     result["resolved_surface"] = resolved_surface
     result["modality_cascade"] = modality_cascade
     result.setdefault("policy", policy)
+    if errors:
+        existing_errors = list(result.get("errors") or [])
+        combined_errors = errors + existing_errors
+        result["errors"] = combined_errors
+        if result.get("error"):
+            result["error"] = f"{'; '.join(errors)}; {result['error']}"
+        elif not result.get("ok"):
+            result["error"] = "; ".join(combined_errors)
     return result
 
 

@@ -84,7 +84,7 @@
         "oss_shield",
         "secrets_scan"
       ],
-      "command": "git -C \"${{ inputs.repo_path }}\" ls-files | grep -E \"(^\\.ops/|\\.cul-capture\\.(png|mp4)$|horcrux|id_rsa|\\.env$)\" || true",
+      "command": "git -C \"${{ inputs.repo_path }}\" ls-files | grep -E \"(^\\.ops/|\\.ghost-hands-capture\\.(png|mp4)$|horcrux|id_rsa|\\.env$)\" || true",
       "inputs": {
         "repo_path": "${{ inputs.repo_path }}",
         "strict": "${{ inputs.strict }}",

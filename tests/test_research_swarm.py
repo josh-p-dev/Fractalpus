@@ -689,7 +689,7 @@ def test_cul_research_scout_cli_accepts_refresh_pyramid_flags(tmp_path: Path) ->
     import os
 
     scout_script = (
-        Path(__file__).resolve().parent.parent / "scripts" / "cul_research_scout.py"
+        Path(__file__).resolve().parent.parent / "scripts" / "ghost_hands_research_scout.py"
     )
     pyramid_path = tmp_path / "scout_pyramid.jsonl"
     env = {**os.environ, "PYTHONPATH": str(scout_script.parent.parent)}
@@ -745,7 +745,7 @@ def test_w1_05_cul_scripts_default_to_auto_and_drop_clamp_hyper_parallel_concurr
         spec.loader.exec_module(mod)
         return mod
 
-    scout = _load("cul_research_scout")
+    scout = _load("ghost_hands_research_scout")
     assert not hasattr(scout, "clamp_hyper_parallel_concurrency")
     assert inspect.signature(scout.scout_urls).parameters["mode"].default == "auto"
     assert inspect.signature(scout.scout_sources_hyper_parallel).parameters["mode"].default == "auto"

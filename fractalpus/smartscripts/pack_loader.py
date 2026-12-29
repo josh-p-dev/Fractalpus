@@ -10,17 +10,21 @@ from __future__ import annotations
 import copy
 import importlib.metadata
 import json
+import logging
 import site
 import sys
 import sysconfig
 from pathlib import Path
 from typing import Any
 
+logger = logging.getLogger(__name__)
+
 __all__ = [
     "PACK_MANIFEST_SUFFIX",
     "clear_pack_cache",
     "discover_declarative_packs",
     "get_packs_dir",
+    "get_packs_provenance",
     "load_declarative_pack",
     "load_declarative_packs_in_category",
 ]
@@ -30,61 +34,83 @@ PACK_MANIFEST_SUFFIX = ".smartscript.json"
 _CACHE: dict[Path, dict[str, Any]] = {}
 
 
-def _candidate_packs_dirs() -> tuple[Path, ...]:
-    candidates: list[Path] = []
+def _candidate_packs_entries() -> tuple[tuple[Path, str], ...]:
+    """Return ``(candidate_path, source_tag)`` tuples in precedence order.
+
+    Precedence:
+    1. ``repo_checkout``: ``<repo>/smartscripts/packs`` (prevents stale editable/global wheel shadowing).
+    2. ``plugin_root``: bundled ``fractalpus/_plugin_root/smartscripts/packs``.
+    3. ``wheel_data``: ``sysconfig`` data dir, distribution metadata, ``sys.prefix``,
+       ``sys.base_prefix``, and ``site.getuserbase()``.
+    """
+    entries: list[tuple[Path, str]] = [
+        (Path(__file__).resolve().parents[2] / "smartscripts" / "packs", "repo_checkout"),
+        (
+            Path(__file__).resolve().parents[1] / "_plugin_root" / "smartscripts" / "packs",
+            "plugin_root",
+        ),
+    ]
 
     try:
         data_path = sysconfig.get_path("data")
-    except Exception:
+    except (OSError, KeyError, ValueError, RuntimeError):
         data_path = None
     if data_path:
-        candidates.append(Path(data_path) / "share" / "fractalpus" / "smartscripts" / "packs")
+        entries.append(
+            (Path(data_path) / "share" / "fractalpus" / "smartscripts" / "packs", "wheel_data")
+        )
 
     try:
         dist_path = importlib.metadata.distribution("fractalpus").locate_file(
             "share/fractalpus/smartscripts/packs"
         )
-        candidates.append(Path(str(dist_path)))
-    except Exception:
-        pass
+        entries.append((Path(str(dist_path)), "wheel_data"))
+    except (importlib.metadata.PackageNotFoundError, OSError, ValueError, RuntimeError) as exc:
+        logger.debug("Skipping importlib.metadata packs lookup: %s", exc)
 
-    # Bundled wheel fallback inside fractalpus/_plugin_root/smartscripts/packs.
-    candidates.append(Path(__file__).resolve().parents[1] / "_plugin_root" / "smartscripts" / "packs")
-
-    # Repo checkout and Python prefix fallbacks.
-    candidates.extend(
+    entries.extend(
         [
-            Path(__file__).resolve().parents[2] / "smartscripts" / "packs",
-            Path(sys.prefix) / "share" / "fractalpus" / "smartscripts" / "packs",
-            Path(sys.base_prefix) / "share" / "fractalpus" / "smartscripts" / "packs",
+            (Path(sys.prefix) / "share" / "fractalpus" / "smartscripts" / "packs", "wheel_data"),
+            (Path(sys.base_prefix) / "share" / "fractalpus" / "smartscripts" / "packs", "wheel_data"),
         ]
     )
     try:
         userbase = site.getuserbase()
-    except Exception:
+    except (OSError, RuntimeError, AttributeError):
         userbase = ""
     if userbase:
-        candidates.append(Path(userbase) / "share" / "fractalpus" / "smartscripts" / "packs")
+        entries.append(
+            (Path(userbase) / "share" / "fractalpus" / "smartscripts" / "packs", "wheel_data")
+        )
 
-    deduped: list[Path] = []
+    deduped: list[tuple[Path, str]] = []
     seen: set[Path] = set()
-    for candidate in candidates:
+    for candidate, source in entries:
         if candidate not in seen:
             seen.add(candidate)
-            deduped.append(candidate)
+            deduped.append((candidate, source))
     return tuple(deduped)
+
+
+def _candidate_packs_dirs() -> tuple[Path, ...]:
+    return tuple(path for path, _source in _candidate_packs_entries())
+
+
+def get_packs_provenance() -> dict[str, Any]:
+    """Return the active ``smartscripts/packs`` directory and its source provenance."""
+    entries = _candidate_packs_entries()
+    for candidate, source in entries:
+        if candidate.is_dir():
+            return {"packs_dir": str(candidate), "source": source}
+    raise FileNotFoundError(
+        "Could not locate smartscripts/packs directory in any candidate path: "
+        + ", ".join(str(p) for p, _src in entries)
+    )
 
 
 def get_packs_dir() -> Path:
     """Return the first existing declarative ``smartscripts/packs`` directory."""
-    candidates = _candidate_packs_dirs()
-    for candidate in candidates:
-        if candidate.is_dir():
-            return candidate
-    raise FileNotFoundError(
-        "Could not locate smartscripts/packs directory in any candidate path: "
-        + ", ".join(str(p) for p in candidates)
-    )
+    return Path(get_packs_provenance()["packs_dir"])
 
 
 def _read_json_cached(path: Path) -> dict[str, Any]:
@@ -94,7 +120,7 @@ def _read_json_cached(path: Path) -> dict[str, Any]:
         return cached
     data = json.loads(resolved.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
-        raise ValueError(f"Declarative SmartScript manifest must be a JSON object: {resolved}")
+        raise TypeError(f"Declarative SmartScript manifest must be a JSON object: {resolved}")
     _CACHE[resolved] = data
     return data
 

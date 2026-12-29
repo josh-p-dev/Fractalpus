@@ -1,47 +1,56 @@
 """Cellular CLI command: ``fractalpus smartscripts``.
 
-Dispatches Gen-3 autonomic SmartScript subcommands (``hunt``, ``consent``,
-``compose``, ``promote``, ``rollback``) directly to lazily imported
-``fractalpus.smartscripts_hunter`` APIs, and forwards all other subcommands
-(``list``, ``run``, ``info``, etc.) to ``fractalpus.smartscripts.__main__``.
+Provides ``gc`` store hygiene/integrity repair via ``fractalpus.smartscripts.store_gc``,
+forwards live runtime subcommands (``list``, ``inspect``, ``run``, ``rollback``,
+``doctor``, ``record-start``, ``record-step``, ``record-finish``, ``compile``,
+``shadow-verify``, ``graduate``, ...) to ``fractalpus.smartscripts.__main__``,
+and emits guidance for archived Gen-3 subcommands (``hunt``, ``consent``,
+``compose``, ``promote``).
 """
 
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import CommandSpec
 from fractalpus.commands._shared import get_cli_module
 
-_GEN3_SUBCOMMANDS = frozenset({"hunt", "consent", "compose", "promote", "rollback"})
+_DEFAULT_STORE_DIR = ".ops/smartscripts"
 
 _HELP_TEXT = """\
 usage: fractalpus smartscripts <command> [options]
 
-Gen-3 autonomic SmartScript commands:
-  hunt [--repo-root PATH] [--scope SCOPE] [--budget-ms 3000] [--dry-run] [--no-graduate] [--promote-tier2] [--json]
-      Run a bounded trace-mining & SmartScript hunt cycle.
-  consent show [--repo-root PATH] [--json]
-      Show active local/global SmartScript trace consent status.
-  consent set --scope <scope> [--mode standing|once] [--global] [--repo-root PATH] [--json]
-      Record consent scope and mode for trace mining.
-  consent revoke [--global] [--repo-root PATH] [--json]
-      Revoke local or global SmartScript trace consent.
-  compose --name <name> --steps-json <json_or_file> [--no-graduate] [--repo-root PATH] [--json]
-      Compose a workflow DAG SmartScript from inline JSON or a JSON file.
-  promote <pack_id> --tier <1|2|3> [--confirm-public-pr] [--repo-root PATH] [--json]
-      Promote a SmartScript pack across airlock tiers (Tier 3 requires --confirm-public-pr).
-  rollback <pack_id> [--repo-root PATH] [--json]
-      Roll back a SmartScript pack to its previous N-1 snapshot.
+Store hygiene & integrity commands:
+  gc [--store-dir PATH] [--sandbox PATH] [--ttl-days 14] [--dry-run] [--no-repair-hashes] [--no-remove-noise] [--no-rebuild-index] [--json]
+      Remove noise/stale SmartScript dirs, repair missing manifest hashes, and rebuild capability_index.json.
 
-Pack runtime commands (forwarded to fractalpus.smartscripts.__main__):
-  list, run, info, ...
-      Pass any other subcommand directly to the SmartScripts pack runtime.
+Runtime commands (forwarded to fractalpus.smartscripts.__main__):
+  doctor [--store-dir PATH] [--sandbox PATH] [--json]
+      Run health and integrity diagnostics on the SmartScript store.
+  list [--state STATE] [--store-dir PATH] [--sandbox PATH] [--json]
+      List compiled SmartScripts in the store.
+  inspect <skill_id> [--version N] [--store-dir PATH] [--sandbox PATH] [--json]
+      Inspect a SmartScript manifest and verify integrity.
+  run <skill_id> [--input K=V] [--dry-run] [--auto-heal] [--json]
+      Execute a compiled SmartScript.
+  rollback <skill_id> --to-version <N> [--reason TEXT] [--store-dir PATH] [--sandbox PATH] [--json]
+      Roll back a SmartScript to a previous version.
+  record-start --workflow <name> [--wal PATH] [--session-dir PATH] [--input K=V] [--json]
+      Start a multi-step recording session.
+  record-step --session <id> [--session-dir PATH] -- <command>
+      Append and execute a shell step in an active session.
+  record-finish --session <id> [--session-dir PATH] [--json]
+      Finish a recording session and commit to the WAL.
+  compile [--workflow <name> | --motif-id <id>] [--require-live] [--json]
+      Compile recorded trajectories or a motif into a SmartScript.
+  shadow-verify <skill_id> [--auto-activate] [--json]
+      Shadow-verify a compiled SmartScript before activation.
+  graduate <skill_id> [--dry-run] [--open-pr] [--json]
+      Graduate a verified SmartScript.
 """
 
 
@@ -210,17 +219,83 @@ def _cmd_consent(argv: list[str]) -> int:
     return _exit_code_for(result)
 
 
-def _cmd_rollback(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="fractalpus smartscripts rollback")
-    parser.add_argument("pack_id", help="SmartScript pack ID to roll back.")
-    parser.add_argument("--repo-root", default=None, help="Target repository root.")
+def _cmd_gc(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="fractalpus smartscripts gc")
+    parser.add_argument(
+        "--store-dir",
+        default=None,
+        help="SmartScript store directory (default: .ops/smartscripts).",
+    )
+    parser.add_argument(
+        "--sandbox",
+        default=None,
+        help="Optional sandbox repo root (uses <sandbox>/.ops/smartscripts when --store-dir is omitted).",
+    )
+    parser.add_argument(
+        "--ttl-days",
+        type=int,
+        default=14,
+        help="TTL in days for stale jit-*/ephemeral unverified directories (default: 14, must be >= 0).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report planned removals/repairs without modifying disk.",
+    )
+    parser.add_argument(
+        "--no-repair-hashes",
+        action="store_true",
+        help="Skip repairing missing/stale manifest_sha256 seals.",
+    )
+    parser.add_argument(
+        "--no-remove-noise",
+        action="store_true",
+        help="Skip removing noise shell-fragment directories.",
+    )
+    parser.add_argument(
+        "--no-rebuild-index",
+        action="store_true",
+        help="Skip rebuilding capability_index.json.",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = parser.parse_args(argv)
 
-    hunter = _load_hunter()
-    result = hunter.rollback_smartscript(str(args.pack_id), repo_root=_resolve_repo_root(args.repo_root))
-    ok = result.get("ok") if isinstance(result, dict) else True
-    _emit(result, as_json=bool(args.json), summary=f"smartscripts rollback: pack={args.pack_id} ok={ok}")
+    ttl_days = int(args.ttl_days)
+    if ttl_days < 0:
+        err_msg = f"--ttl-days must be >= 0, got {ttl_days}"
+        if args.json:
+            print(json.dumps({"ok": False, "error": err_msg}, indent=2, sort_keys=True))
+        else:
+            print(f"error: {err_msg}", file=sys.stderr)
+        return 2
+
+    if args.store_dir is not None:
+        store_dir = str(args.store_dir)
+    elif args.sandbox is not None:
+        store_dir = str(Path(args.sandbox) / ".ops" / "smartscripts")
+    else:
+        store_dir = _DEFAULT_STORE_DIR
+
+    from fractalpus.smartscripts.store_gc import run_store_gc
+
+    result = run_store_gc(
+        store_dir,
+        ttl_days=ttl_days,
+        dry_run=bool(args.dry_run),
+        repair_hashes=not bool(args.no_repair_hashes),
+        remove_noise=not bool(args.no_remove_noise),
+        rebuild_index=not bool(args.no_rebuild_index),
+    )
+    summary = (
+        f"smartscripts gc: ok={result.get('ok')} dry_run={result.get('dry_run')} "
+        f"scanned={result.get('scanned_count')} "
+        f"noise_removed={len(result.get('noise_removed') or [])} "
+        f"ttl_removed={len(result.get('ttl_removed') or [])} "
+        f"hashes_repaired={len(result.get('hashes_repaired') or [])} "
+        f"tampered={len(result.get('tampered') or [])} "
+        f"index_rebuilt={result.get('index_rebuilt')}"
+    )
+    _emit(result, as_json=bool(args.json), summary=summary)
     return _exit_code_for(result)
 
 
@@ -253,7 +328,10 @@ def _cmd_promote(argv: list[str]) -> int:
         )
         return 1
 
-    hunter = _load_hunter()
+    try:
+        hunter = _load_hunter()
+    except RuntimeError:
+        return _emit_archived_hunter_guidance("promote", as_json=bool(args.json))
     result = hunter.promote_smartscript(
         str(args.pack_id),
         target_tier=target_tier,
@@ -318,12 +396,12 @@ def _dispatch_smartscripts_cli(forwarded: list[str]) -> int:
 
     subcmd = args[0]
     rest = args[1:]
+    if subcmd == "gc":
+        return _cmd_gc(rest)
     if subcmd == "hunt":
         return _cmd_hunt(rest)
     if subcmd == "consent":
         return _cmd_consent(rest)
-    if subcmd == "rollback":
-        return _cmd_rollback(rest)
     if subcmd == "promote":
         return _cmd_promote(rest)
     if subcmd == "compose":
@@ -339,7 +417,7 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
     p_smartscripts = subparsers.add_parser(
         "smartscripts",
         add_help=False,
-        help="Gen-3 SmartScripts lifecycle (hunt, consent, compose, promote, rollback) & pack runtime.",
+        help="SmartScripts store GC, diagnostics, recording, compilation, and runtime CLI.",
     )
     p_smartscripts.add_argument("smartscripts_args", nargs=argparse.REMAINDER)
     p_smartscripts.set_defaults(func=cmd_smartscripts)
@@ -348,7 +426,7 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
 
 COMMAND_SPEC = CommandSpec(
     name="smartscripts",
-    help="Gen-3 SmartScripts lifecycle (hunt, consent, compose, promote, rollback) & pack runtime.",
+    help="SmartScripts store GC, diagnostics, recording, compilation, and runtime CLI.",
     register_parser=register_parser,
     handler=cmd_smartscripts,
     passthrough=True,

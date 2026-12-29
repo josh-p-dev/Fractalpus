@@ -14,6 +14,7 @@ import re
 import subprocess
 import time
 from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -154,7 +155,7 @@ def is_spoken_clean(text: str) -> bool:
     return True
 
 
-def _run_git(repo_root: Path, args: list[str], *, timeout: int = 15) -> tuple[bool, str]:
+def _run_git(repo_root: Path, args: list[str], *, timeout: int = 60) -> tuple[bool, str]:
     """Run a git command safely without spawning a Windows console window."""
     try:
         proc = subprocess.run(
@@ -223,6 +224,155 @@ def _build_envelope(
     }
 
 
+_MERGED_PR_RE = re.compile(r"#(\d{1,7})\b")
+
+
+def _utc_compact_stamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _synthesize_audio_clip(
+    *,
+    chapter_id: str,
+    title: str,
+    spoken_script: str,
+    out_dir: Path,
+    tts_provider: str = "auto",
+    speed: float = 1.0,
+) -> dict[str, Any]:
+    """Synthesize a single spoken clip via the TTS provider router (fail-closed)."""
+    receipt: dict[str, Any] = {
+        "audio_requested": True,
+        "audio_ok": False,
+        "audio_path": None,
+        "audio_bytes": 0,
+        "audio_duration_seconds": 0.0,
+        "audio_provider_id": None,
+        "audio_routing_receipt": None,
+        "audio_error": None,
+    }
+    if not str(spoken_script or "").strip():
+        receipt["audio_error"] = "empty_spoken_script"
+        return receipt
+
+    try:
+        from fractalpus.podcast.tts_providers.router import synthesize_with_router
+    except ImportError as exc:
+        receipt["audio_error"] = f"tts_router_unavailable:{type(exc).__name__}"
+        return receipt
+
+    cues: dict[str, Any] = {
+        "chapters": [
+            {
+                "id": chapter_id,
+                "title": title,
+                "segments": [{"speaker": "Narrator", "text": spoken_script}],
+            }
+        ]
+    }
+    try:
+        manifest, routing = synthesize_with_router(
+            cues,
+            out_dir,
+            voice_map={"Narrator": "default"},
+            preference=tts_provider,
+            speed=speed,
+        )
+    except Exception as exc:  # noqa: BLE001
+        receipt["audio_error"] = f"synthesis_error:{type(exc).__name__}:{exc}"
+        return receipt
+
+    routing_summary = {
+        "preference": routing.get("preference"),
+        "selected_provider": routing.get("selected_provider"),
+        "selected_kind": routing.get("selected_kind"),
+        "cost_tier": routing.get("cost_tier"),
+        "reason": routing.get("reason"),
+    }
+    receipt["audio_routing_receipt"] = routing_summary
+    receipt["audio_provider_id"] = manifest.get("provider_id") or routing.get("selected_provider")
+    receipt["audio_duration_seconds"] = float(manifest.get("actual_duration_seconds") or 0.0)
+
+    wav_file: Path | None = None
+    chapters = manifest.get("chapters")
+    if isinstance(chapters, list):
+        for ch in chapters:
+            if not isinstance(ch, dict):
+                continue
+            raw_path = ch.get("wav_path")
+            if not raw_path:
+                continue
+            cand = Path(str(raw_path))
+            if cand.is_file() and cand.stat().st_size > 44:
+                wav_file = cand
+                break
+
+    if bool(manifest.get("ok")) and wav_file is not None:
+        receipt["audio_ok"] = True
+        receipt["audio_path"] = scrub_text(str(wav_file))
+        receipt["audio_bytes"] = int(wav_file.stat().st_size)
+    else:
+        receipt["audio_error"] = str(manifest.get("error") or "audio_artifact_missing_or_empty")
+    return receipt
+
+
+def _disabled_audio_receipt() -> dict[str, Any]:
+    return {
+        "audio_requested": False,
+        "audio_ok": False,
+        "audio_path": None,
+        "audio_bytes": 0,
+        "audio_duration_seconds": 0.0,
+        "audio_provider_id": None,
+        "audio_routing_receipt": None,
+        "audio_error": None,
+    }
+
+
+def _extract_merged_pr_numbers(commits: list[dict[str, str]]) -> list[str]:
+    seen: set[str] = set()
+    prs: list[str] = []
+    for commit in commits:
+        for match in _MERGED_PR_RE.findall(str(commit.get("subject") or "")):
+            ref = f"#{match}"
+            if ref not in seen:
+                seen.add(ref)
+                prs.append(ref)
+    return prs
+
+
+def _read_pending_blockers(repo_root: Path) -> list[str]:
+    inbox_path = repo_root / ".ops" / "btw_inbox.jsonl"
+    if not inbox_path.is_file():
+        return []
+    items: list[str] = []
+    try:
+        raw_lines = inbox_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    for line in raw_lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            row = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        status = str(row.get("status") or "").strip().lower()
+        priority = str(row.get("priority") or "").strip().lower()
+        needs_reply = bool(row.get("needs_reply"))
+        is_pending = status in {"", "pending", "open", "needs_reply"}
+        is_blocker = needs_reply or priority in {"high", "urgent", "blocker"}
+        if not (is_pending and is_blocker):
+            continue
+        text = str(row.get("note") or row.get("summary") or row.get("text") or row.get("message") or "").strip()
+        if text:
+            items.append(scrub_text(text))
+    return items
+
+
 # ---------------------------------------------------------------------------
 # 1. media-voice-memo
 # ---------------------------------------------------------------------------
@@ -234,8 +384,12 @@ def run_media_voice_memo(
     topic: str | None = None,
     commit_limit: int = 12,
     target_wpm: int = 150,
+    synthesize_audio: bool = False,
+    audio_out_dir: str | Path | None = None,
+    tts_provider: str = "auto",
+    speed: float = 1.0,
 ) -> dict[str, Any]:
-    """Generate a crisp 3-5 minute solo spoken voice-memo script grounded in git history."""
+    """Generate a crisp 45-90 second executive voice-memo script grounded in git history."""
     start_ts = time.perf_counter()
     root = Path(repo_root)
     wpm = max(80, int(target_wpm))
@@ -244,77 +398,66 @@ def run_media_voice_memo(
     if not clean_topic:
         clean_topic = "recent engineering progress"
 
-    cleaned_subjects: list[str] = []
+    cleaned_entries: list[tuple[str, str]] = []
     for c in commits:
         subj = sanitize_spoken_text(c["subject"])
+        date = str(c.get("date") or "").strip()
         if subj:
-            cleaned_subjects.append(subj)
+            cleaned_entries.append((date, subj))
+
+    shown_entries = cleaned_entries[:8]
+    cleaned_subjects = [subj for _, subj in shown_entries]
 
     paragraphs: list[str] = [
         (
-            f"Hello and welcome to today's engineering voice memo focused on {clean_topic}. "
-            "This briefing translates recent repository activity into plain spoken language "
-            "so you can catch up quickly without staring at a terminal or reading raw commit logs."
+            f"Here is your executive voice memo on {clean_topic}. "
+            "This short briefing covers the actual changes recorded in the repository, "
+            "what landed, and what needs attention next, in plain spoken language with no raw log noise."
         ),
     ]
 
-    if cleaned_subjects:
-        paragraphs.append(
-            f"Over the latest {len(cleaned_subjects)} recorded updates, the team focused on concrete, "
-            "verifiable improvements. Let's walk through what actually landed and why it matters."
-        )
-        for idx, subj in enumerate(cleaned_subjects[:8], start=1):
+    if shown_entries:
+        total_n = len(cleaned_entries)
+        plural = "commit" if total_n == 1 else "commits"
+        intro = f"There {'is' if total_n == 1 else 'are'} {total_n} recent {plural} in this snapshot."
+        if total_n > len(shown_entries):
+            intro += f" Here are the {len(shown_entries)} most recent updates with dates."
+        else:
+            intro += " Here is what landed, with dates."
+        commit_lines = [
+            f"On {date}, update {idx}: {subj}." if date else f"Update {idx}: {subj}."
+            for idx, (date, subj) in enumerate(shown_entries, start=1)
+        ]
+        paragraphs.append(intro + " " + " ".join(commit_lines))
+
+        dates = sorted({d for d, _ in cleaned_entries if d})
+        if dates:
+            span = (
+                f"from {dates[0]} through {dates[-1]}"
+                if dates[0] != dates[-1]
+                else f"on {dates[0]}"
+            )
+            day_plural = "day" if len(dates) == 1 else "days"
             paragraphs.append(
-                f"Update number {idx}: {subj}. "
-                "In practical terms, this change strengthens day-to-day reliability and keeps the workflow predictable "
-                "for everyone depending on the system."
+                f"Across that window, activity runs {span}, covering {total_n} recorded {plural} "
+                f"across {len(dates)} active {day_plural}. "
+                "Keeping updates tied to concrete dates and outcomes makes it straightforward "
+                "to verify what changed without digging back through diffs or terminal history."
             )
     else:
         paragraphs.append(
             f"There are no recent git commits visible in this snapshot, so this briefing centers directly on {clean_topic}. "
-            "Before shipping the next milestone, confirm the baseline state, align on the highest-leverage risk, "
-            "and keep every change small, testable, and easy to roll back."
+            "Verify the current baseline state, align on the single highest-leverage deliverable, "
+            "and confirm the next testable increment before making broader changes."
         )
 
     paragraphs.append(
-        "Stepping back to look at the broader picture, the main theme across this cycle is disciplined execution. "
-        "Rather than bundling unrelated ideas into risky megapatches, each increment targets a single clear outcome "
-        "with measurable verification. That keeps review cycles short and reduces surprises when changes reach production."
+        f"For the next working session, focus on verifying that each of these recent changes behaves cleanly "
+        f"under real inputs and that related checks stay green. "
+        f"Close open follow-ups tied to {clean_topic} while context is fresh, "
+        f"and flag any blocker before starting the next batch of changes. "
+        f"That completes this voice memo on {clean_topic}."
     )
-    paragraphs.append(
-        "Looking ahead to the next working session, focus on three priorities. "
-        "First, verify that every recently merged capability behaves cleanly under realistic inputs. "
-        "Second, close any remaining documentation or onboarding gaps while the context is still fresh. "
-        "Third, capture any recurring friction as an automated check so the team never pays the same tax twice."
-    )
-    paragraphs.append(
-        f"That wraps up this voice memo on {clean_topic}. "
-        "Take a breath, pick the single highest-impact next step, and keep shipping with clarity."
-    )
-
-    # Ensure comfortable 3-5 minute spoken pacing (~450-750 words at 150 wpm).
-    min_words = int(wpm * 3.0)
-    filler_reflections = [
-        (
-            "One practical habit worth reinforcing this week is separating confirmed observations from early hypotheses. "
-            "When everyone on the team knows which facts are directly verified and which ideas still need testing, "
-            "decisions move faster and post-release surprises drop sharply."
-        ),
-        (
-            "Another area that pays compounding dividends is keeping interfaces small and self-explanatory. "
-            "Clear defaults and plain-English summaries let both new teammates and automated helpers orient themselves "
-            "in seconds instead of hunting through tribal knowledge."
-        ),
-        (
-            "Finally, remember that clean communication is part of engineering quality. "
-            "When a change is easy to explain out loud in plain sentences, it is almost always easier to maintain, "
-            "debug, and extend months later."
-        ),
-    ]
-    idx_ref = 0
-    while len(" ".join(paragraphs).split()) < min_words and idx_ref < len(filler_reflections):
-        paragraphs.insert(-1, filler_reflections[idx_ref])
-        idx_ref += 1
 
     spoken_script = sanitize_spoken_text("\n\n".join(paragraphs))
     word_count = len(spoken_script.split())
@@ -323,15 +466,34 @@ def run_media_voice_memo(
     spoken_ok = is_spoken_clean(spoken_script)
     podcast_available = _probe_podcast_available()
 
+    if synthesize_audio:
+        target_dir = (
+            Path(audio_out_dir)
+            if audio_out_dir is not None
+            else root / ".ops" / "podcasts" / f"memo-{_utc_compact_stamp()}"
+        )
+        audio_receipt = _synthesize_audio_clip(
+            chapter_id="memo",
+            title=clean_topic,
+            spoken_script=spoken_script,
+            out_dir=target_dir,
+            tts_provider=tts_provider,
+            speed=speed,
+        )
+    else:
+        audio_receipt = _disabled_audio_receipt()
+
+    ok = True if not synthesize_audio else bool(audio_receipt["audio_ok"])
+
     findings = [
         {
             "kind": "voice_memo_script",
             "topic": clean_topic,
-            "commit_highlights": cleaned_subjects[:8],
+            "commit_highlights": cleaned_subjects,
             "spoken_clean_verified": spoken_ok,
         }
     ]
-    metrics = {
+    metrics: dict[str, Any] = {
         "word_count": word_count,
         "estimated_duration_seconds": est_seconds,
         "estimated_duration_minutes": est_minutes,
@@ -339,26 +501,235 @@ def run_media_voice_memo(
         "commit_count": len(commits),
         "spoken_clean_verified": spoken_ok,
         "podcast_available": podcast_available,
+        **audio_receipt,
     }
+    audio_line = (
+        f"- **Audio Artifact:** {audio_receipt['audio_path']} ({audio_receipt['audio_bytes']} bytes, "
+        f"{audio_receipt['audio_duration_seconds']}s via {audio_receipt['audio_provider_id']})\n"
+        if audio_receipt["audio_ok"]
+        else (
+            f"- **Audio Error:** {audio_receipt['audio_error']}\n"
+            if synthesize_audio
+            else ""
+        )
+    )
     markdown = (
         f"# Voice Memo Briefing: {clean_topic}\n\n"
         f"- **Estimated Duration:** {est_minutes} min ({est_seconds}s at {wpm} WPM)\n"
         f"- **Commits Grounded:** {len(commits)}\n"
-        f"- **Spoken Clean:** {spoken_ok}\n\n"
+        f"- **Spoken Clean:** {spoken_ok}\n"
+        f"{audio_line}\n"
         f"## Spoken Script\n\n{spoken_script}\n"
     )
     summary = (
-        f"Generated a {est_minutes}-minute spoken-clean voice memo ({word_count} words) "
+        f"Generated a {est_seconds}s spoken-clean voice memo ({word_count} words) "
         f"covering {len(commits)} commits on '{clean_topic}'."
     )
     return _build_envelope(
-        ok=True,
+        ok=ok,
         pack_id="media-voice-memo",
         repo_root=root,
         summary=summary,
         findings=findings,
         metrics=metrics,
         markdown=markdown,
+        start_ts=start_ts,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1b. Commute digest & briefing helpers
+# ---------------------------------------------------------------------------
+
+
+def build_commute_digest(
+    repo_root: str | Path = ".",
+    *,
+    topic: str | None = None,
+    commit_limit: int = 10,
+    days: int = 2,
+    target_wpm: int = 150,
+    blockers: list[str] | None = None,
+    merged_prs: list[str] | None = None,
+) -> dict[str, Any]:
+    """Build a crisp spoken-clean commute digest from real git commits, PR refs, and blockers."""
+    start_ts = time.perf_counter()
+    root = Path(repo_root)
+    window_days = max(1, int(days))
+    wpm = max(80, int(target_wpm))
+    commits = _recent_commits(root, limit=max(1, int(commit_limit)), since_days=window_days)
+    clean_topic = sanitize_spoken_text(topic) if topic else "commute engineering digest"
+    if not clean_topic:
+        clean_topic = "commute engineering digest"
+
+    resolved_prs = (
+        [scrub_text(str(p)).strip() for p in merged_prs if str(p).strip()]
+        if merged_prs is not None
+        else _extract_merged_pr_numbers(commits)
+    )
+    resolved_blockers = (
+        [scrub_text(str(b)).strip() for b in blockers if str(b).strip()]
+        if blockers is not None
+        else _read_pending_blockers(root)
+    )
+
+    commit_highlights: list[str] = []
+    commit_sentences: list[str] = []
+    for c in commits[:8]:
+        subj = sanitize_spoken_text(c["subject"])
+        date = str(c.get("date") or "").strip()
+        if subj:
+            commit_highlights.append(subj)
+            commit_sentences.append(f"On {date}, {subj}." if date else f"{subj}.")
+
+    paragraphs: list[str] = [
+        (
+            f"Here is your {clean_topic} covering the last {window_days} "
+            f"{'day' if window_days == 1 else 'days'}."
+        )
+    ]
+
+    if commit_sentences:
+        paragraphs.append(
+            f"There {'is' if len(commits) == 1 else 'are'} {len(commits)} recorded "
+            f"{'commit' if len(commits) == 1 else 'commits'}. "
+            + " ".join(commit_sentences)
+        )
+    else:
+        paragraphs.append(
+            f"No new git commits were recorded in the last {window_days} "
+            f"{'day' if window_days == 1 else 'days'}."
+        )
+
+    if resolved_prs:
+        spoken_prs = ", ".join(sanitize_spoken_text(p) for p in resolved_prs[:8] if sanitize_spoken_text(p))
+        paragraphs.append(
+            f"Referenced pull requests in this window: {len(resolved_prs)}, including {spoken_prs}."
+        )
+    else:
+        paragraphs.append("No pull request numbers were referenced in recent commit subjects.")
+
+    if resolved_blockers:
+        blocker_lines = " ".join(
+            sanitize_spoken_text(b) for b in resolved_blockers[:5] if sanitize_spoken_text(b)
+        )
+        paragraphs.append(
+            f"There {'is' if len(resolved_blockers) == 1 else 'are'} {len(resolved_blockers)} "
+            f"open {'blocker' if len(resolved_blockers) == 1 else 'blockers'} waiting for attention. "
+            f"{blocker_lines}"
+        )
+    else:
+        paragraphs.append("No open blockers were reported in this snapshot.")
+
+    spoken_script = sanitize_spoken_text("\n\n".join(paragraphs))
+    word_count = len(spoken_script.split())
+    est_seconds = round((word_count / wpm) * 60.0, 1)
+    spoken_ok = is_spoken_clean(spoken_script)
+
+    findings = [
+        {
+            "kind": "commute_digest",
+            "topic": clean_topic,
+            "commit_highlights": commit_highlights,
+            "merged_prs": resolved_prs,
+            "blockers": resolved_blockers,
+            "spoken_clean_verified": spoken_ok,
+        }
+    ]
+    metrics = {
+        "word_count": word_count,
+        "estimated_duration_seconds": est_seconds,
+        "target_wpm": wpm,
+        "days": window_days,
+        "commit_count": len(commits),
+        "merged_pr_count": len(resolved_prs),
+        "blocker_count": len(resolved_blockers),
+        "spoken_clean_verified": spoken_ok,
+    }
+    markdown = (
+        f"# Commute Digest: {clean_topic}\n\n"
+        f"- **Window:** Last {window_days} day(s)\n"
+        f"- **Commits:** {len(commits)} | **PR Refs:** {len(resolved_prs)} | **Blockers:** {len(resolved_blockers)}\n"
+        f"- **Estimated Duration:** {est_seconds}s ({word_count} words at {wpm} WPM)\n"
+        f"- **Spoken Clean:** {spoken_ok}\n\n"
+        f"## Spoken Script\n\n{spoken_script}\n"
+    )
+    summary = (
+        f"Built commute digest ({est_seconds}s, {word_count} words): "
+        f"{len(commits)} commit(s), {len(resolved_prs)} PR ref(s), {len(resolved_blockers)} blocker(s)."
+    )
+    return _build_envelope(
+        ok=True,
+        pack_id="media-commute-digest",
+        repo_root=root,
+        summary=summary,
+        findings=findings,
+        metrics=metrics,
+        markdown=markdown,
+        start_ts=start_ts,
+    )
+
+
+def run_commute_briefing(
+    repo_root: str | Path = ".",
+    *,
+    topic: str | None = None,
+    commit_limit: int = 10,
+    days: int = 2,
+    target_wpm: int = 150,
+    synthesize_audio: bool = True,
+    audio_out_dir: str | Path | None = None,
+    tts_provider: str = "auto",
+    speed: float = 1.0,
+) -> dict[str, Any]:
+    """Build a commute digest and optionally synthesize real audio via the TTS router."""
+    start_ts = time.perf_counter()
+    root = Path(repo_root)
+    digest = build_commute_digest(
+        root,
+        topic=topic,
+        commit_limit=commit_limit,
+        days=days,
+        target_wpm=target_wpm,
+    )
+    spoken_script = (
+        digest["markdown"].split("## Spoken Script", 1)[1].strip()
+        if "## Spoken Script" in digest["markdown"]
+        else digest["summary"]
+    )
+    clean_topic = (
+        str(digest["findings"][0].get("topic") or "commute engineering digest")
+        if digest["findings"]
+        else "commute engineering digest"
+    )
+
+    if synthesize_audio:
+        target_dir = (
+            Path(audio_out_dir)
+            if audio_out_dir is not None
+            else root / ".ops" / "podcasts" / f"commute-{_utc_compact_stamp()}"
+        )
+        audio_receipt = _synthesize_audio_clip(
+            chapter_id="commute",
+            title=clean_topic,
+            spoken_script=spoken_script,
+            out_dir=target_dir,
+            tts_provider=tts_provider,
+            speed=speed,
+        )
+    else:
+        audio_receipt = _disabled_audio_receipt()
+
+    ok = True if not synthesize_audio else bool(audio_receipt["audio_ok"])
+    metrics = {**digest["metrics"], **audio_receipt}
+    return _build_envelope(
+        ok=ok,
+        pack_id="media-commute-briefing",
+        repo_root=root,
+        summary=digest["summary"],
+        findings=digest["findings"],
+        metrics=metrics,
+        markdown=digest["markdown"],
         start_ts=start_ts,
     )
 
@@ -965,6 +1336,13 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--topic", default=None, help="Topic for media-voice-memo.")
     parser.add_argument("--commit-limit", type=int, default=12, help="Commit limit.")
     parser.add_argument("--target-wpm", type=int, default=150, help="Target WPM for voice memo.")
+    parser.add_argument(
+        "--synthesize-audio",
+        action="store_true",
+        help="Synthesize real WAV audio via the TTS provider router.",
+    )
+    parser.add_argument("--audio-out-dir", default=None, help="Output directory for synthesized audio.")
+    parser.add_argument("--tts-provider", default="auto", help="TTS provider preference (auto, os_native, etc.).")
     parser.add_argument("--days", type=int, default=7, help="Lookback days for media-weekly-digest.")
     parser.add_argument("--base-ref", default="origin/main", help="Base ref for media-pr-explainer.")
     parser.add_argument("--head-ref", default="HEAD", help="Head ref for media-pr-explainer.")
@@ -1004,7 +1382,16 @@ def main(argv: list[str] | None = None) -> int:
 
     kwargs: dict[str, Any] = {"repo_root": args.repo_root}
     if pack_id == "media-voice-memo":
-        kwargs.update({"topic": args.topic, "commit_limit": args.commit_limit, "target_wpm": args.target_wpm})
+        kwargs.update(
+            {
+                "topic": args.topic,
+                "commit_limit": args.commit_limit,
+                "target_wpm": args.target_wpm,
+                "synthesize_audio": args.synthesize_audio,
+                "audio_out_dir": args.audio_out_dir,
+                "tts_provider": args.tts_provider,
+            }
+        )
     elif pack_id == "media-weekly-digest":
         kwargs.update({"days": args.days})
     elif pack_id == "media-pr-explainer":
@@ -1034,8 +1421,10 @@ __all__ = [
     "CATEGORY",
     "COST_TIER",
     "PACK_HANDLERS",
+    "build_commute_digest",
     "is_spoken_clean",
     "main",
+    "run_commute_briefing",
     "run_media_architecture_tour",
     "run_media_incident_postmortem",
     "run_media_pr_explainer",

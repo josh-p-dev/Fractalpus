@@ -1,8 +1,8 @@
-"""Cellular domain-verb router for the unified ~15-verb living Fractalpus CLI.
+"""Cellular domain-verb router for the unified 10-verb living Fractalpus CLI.
 
-Consolidates ~85+ flat top-level commands behind 15 clean, grouped primary
+Consolidates ~85+ flat top-level commands behind 10 clean, grouped primary
 domain verbs while preserving 100% backward compatibility via hidden legacy
-aliases and dynamic command/cell discovery.
+aliases and zero-import lazy command/cell metadata discovery.
 
 Public Metadata API (consumed by ``scripts/sync_living_docs.py`` & tests):
     - ``get_primary_cli_domains() -> list[dict[str, Any]]``
@@ -24,7 +24,7 @@ DEPRECATION_HINTS_ENV = "FRACTALPUS_CLI_DEPRECATION_HINTS"
 _GROUP_ORDER: tuple[str, ...] = (
     "Core Workflow",
     "Actuation, Memory & Autonomy",
-    "Configuration, Evaluation & Surgery",
+    "Operations & Lab",
 )
 
 LAB_GROUP_ORDER: tuple[str, ...] = (
@@ -247,7 +247,7 @@ PRIMARY_DOMAINS: tuple[DomainSpec, ...] = (
     DomainSpec(
         name="doctor",
         group="Core Workflow",
-        summary="Health diagnostics, vitals, capabilities, live probes & security shield",
+        summary="Health diagnostics, vitals, capabilities & security shield",
         nested_routes=(
             ("v3-doctor", "v3-doctor"),
             ("vitals", "vitals"),
@@ -259,30 +259,9 @@ PRIMARY_DOMAINS: tuple[DomainSpec, ...] = (
         ),
     ),
     DomainSpec(
-        name="bus",
-        group="Core Workflow",
-        summary="Multi-level conversation bus, auction scheduler & VoI scout planner",
-        nested_routes=(
-            ("auction", "auction"),
-            ("voi-plan", "voi-plan"),
-            ("race", "race"),
-            ("wire", "wire"),
-            ("quorum", "quorum"),
-        ),
-    ),
-    DomainSpec(
-        name="board",
-        group="Core Workflow",
-        summary="GitHub Epics/Sub-Issues & multi-human co-swarm",
-        nested_routes=(
-            ("team", "team"),
-            ("contribute", "contribute"),
-        ),
-    ),
-    DomainSpec(
         name="ship",
         group="Core Workflow",
-        summary="Ship PRs, merge train, local CI, triage, crosscheck, peer-review & worktrees",
+        summary="Ship PRs, merge train, CI, crosscheck, peer-review & worktrees",
         nested_routes=(
             ("train", "train"),
             ("ci", "ci"),
@@ -298,7 +277,7 @@ PRIMARY_DOMAINS: tuple[DomainSpec, ...] = (
     DomainSpec(
         name="hands",
         group="Actuation, Memory & Autonomy",
-        summary="Universal Ghost Hands desktop + parallel browser actuation & visual grounding",
+        summary="Ghost Hands desktop & parallel browser actuation",
         native_subcommands=(
             "status",
             "desktop",
@@ -326,7 +305,7 @@ PRIMARY_DOMAINS: tuple[DomainSpec, ...] = (
     DomainSpec(
         name="memory",
         group="Actuation, Memory & Autonomy",
-        summary="Bi-temporal provenance memory, graveyard, scars, blackboard, stigmergy, tablets, capsules & Merkle ledger",
+        summary="Provenance memory, graveyard, scars, blackboard & capsules",
         native_subcommands=("query",),
         nested_routes=(
             ("graveyard", "graveyard"),
@@ -345,7 +324,7 @@ PRIMARY_DOMAINS: tuple[DomainSpec, ...] = (
     DomainSpec(
         name="evolve",
         group="Actuation, Memory & Autonomy",
-        summary="Governed self-evolution, RSI, autophagy, SmartScripts, cartridges, elegance & portals",
+        summary="Self-evolution, RSI, SmartScripts, cartridges & portals",
         native_subcommands=("propose", "shadow-run", "prune", "status"),
         nested_routes=(
             ("rsi", "rsi"),
@@ -363,22 +342,9 @@ PRIMARY_DOMAINS: tuple[DomainSpec, ...] = (
         ),
     ),
     DomainSpec(
-        name="autopilot",
-        group="Actuation, Memory & Autonomy",
-        summary="Background merge-train, heartbeat supervisor, watch & MCP server",
-        native_subcommands=("release-cut",),
-        nested_routes=(
-            ("supervisor-daemon", "supervisor-daemon"),
-            ("merge-train", "train"),
-            ("watch", "watch"),
-            ("mcp", "mcp"),
-        ),
-    ),
-    # --- Configuration, Evaluation & Surgery ---
-    DomainSpec(
         name="config",
-        group="Configuration, Evaluation & Surgery",
-        summary="Model tiers, transmission gears, presets, routing, topology & Jev calibration",
+        group="Actuation, Memory & Autonomy",
+        summary="Model tiers, gears, presets, routing & topology",
         nested_routes=(
             ("models", "models"),
             ("gear", "gear"),
@@ -388,11 +354,37 @@ PRIMARY_DOMAINS: tuple[DomainSpec, ...] = (
             ("jev", "jev"),
         ),
     ),
+    # --- Operations & Lab ---
     DomainSpec(
-        name="eval",
-        group="Configuration, Evaluation & Surgery",
-        summary="Frontier Arena, benchmarks, experiment scientist, leaderboard, BoN-MAV & autocurriculum",
+        name="ops",
+        group="Operations & Lab",
+        summary="Agent bus, GitHub board, autopilot, architect, exorcise & upgrade",
         nested_routes=(
+            ("bus", "bus"),
+            ("board", "board"),
+            ("autopilot", "autopilot"),
+            ("architect", "architect"),
+            ("exorcise", "exorcise"),
+            ("upgrade", "upgrade"),
+            ("team", "team"),
+            ("contribute", "contribute"),
+            ("auction", "auction"),
+            ("voi-plan", "voi-plan"),
+            ("race", "race"),
+            ("wire", "wire"),
+            ("quorum", "quorum"),
+            ("supervisor-daemon", "supervisor-daemon"),
+            ("merge-train", "train"),
+            ("watch", "watch"),
+            ("mcp", "mcp"),
+        ),
+    ),
+    DomainSpec(
+        name="lab",
+        group="Operations & Lab",
+        summary="Benchmarks, evals, diagnostics & experimental commands",
+        nested_routes=(
+            ("eval", "eval"),
             ("benchmark", "benchmark"),
             ("experiment-scientist", "experiment-scientist"),
             ("leaderboard", "leaderboard"),
@@ -400,22 +392,28 @@ PRIMARY_DOMAINS: tuple[DomainSpec, ...] = (
             ("autocurriculum", "autocurriculum"),
         ),
     ),
-    DomainSpec(
-        name="architect",
-        group="Configuration, Evaluation & Surgery",
-        summary="Polyglot contention radar, AST conflict cones & strangler refactoring",
-    ),
-    DomainSpec(
-        name="exorcise",
-        group="Configuration, Evaluation & Surgery",
-        summary="AI-native brownfield repo exorcism engine",
-    ),
-    DomainSpec(
-        name="upgrade",
-        group="Configuration, Evaluation & Surgery",
-        summary="Upgrade installed wheel/plugin & migrate .ops/ + AGENTS.md",
-    ),
 )
+
+# Epilog routes preserved for legacy top-level domain parsers when invoked directly
+_LEGACY_DOMAIN_EPILOGS: dict[str, tuple[tuple[str, str], ...]] = {
+    "bus": (
+        ("auction", "auction"),
+        ("voi-plan", "voi-plan"),
+        ("race", "race"),
+        ("wire", "wire"),
+        ("quorum", "quorum"),
+    ),
+    "board": (
+        ("team", "team"),
+        ("contribute", "contribute"),
+    ),
+    "autopilot": (
+        ("supervisor-daemon", "supervisor-daemon"),
+        ("merge-train", "train"),
+        ("watch", "watch"),
+        ("mcp", "mcp"),
+    ),
+}
 
 PRIMARY_DOMAIN_MAP: dict[str, DomainSpec] = {d.name: d for d in PRIMARY_DOMAINS}
 PRIMARY_DOMAIN_NAMES: frozenset[str] = frozenset(PRIMARY_DOMAIN_MAP.keys())
@@ -600,12 +598,12 @@ COMMAND_SPEC = CommandSpec(
 
 
 def _discover_live_command_specs() -> dict[str, CommandSpec]:
-    """Safely return the live CommandSpec registry indexed by name and alias."""
+    """Safely return command metadata via zero-import AST scan indexed by name and alias."""
     by_name: dict[str, CommandSpec] = {}
     try:
-        from fractalpus.commands import get_command_registry
+        from fractalpus.commands import scan_command_metadata
 
-        for name, spec in get_command_registry().items():
+        for name, spec in scan_command_metadata().items():
             by_name[name] = spec
             for alias in spec.aliases:
                 by_name.setdefault(alias, spec)
@@ -646,14 +644,14 @@ def _is_known_lab_command(name: str) -> bool:
 
 
 def _discover_live_parser_help() -> dict[str, str]:
-    """Dynamically collect command help strings from live discovered commands & cells."""
+    """Collect command help strings via zero-import metadata (never calls build_parser())."""
     help_by_cmd: dict[str, str] = {}
 
-    # 1. CommandSpec registry (fractalpus/commands/*.py)
+    # 1. Zero-import AST scan of fractalpus/commands/*.py
     try:
-        from fractalpus.commands import get_command_registry
+        from fractalpus.commands import scan_command_metadata
 
-        for name, spec in get_command_registry().items():
+        for name, spec in scan_command_metadata().items():
             if spec.help:
                 help_by_cmd[name] = spec.help
             for alias in spec.aliases:
@@ -661,34 +659,33 @@ def _discover_live_parser_help() -> dict[str, str]:
     except Exception:
         pass
 
-    # 2. Live parser actions from scripts/fractalpus_cli.py + fractalpus/cli.py
+    # 2. Declarative lazy descriptors for fractalpus/commands/cli_cells/*.py (ZERO imports)
     try:
-        import fractalpus.cli as fcli
+        from fractalpus.commands.cli_cells import get_builtin_cell_command_help
 
-        parser = fcli.build_parser()
-        for action in parser._actions:
-            if isinstance(action, argparse._SubParsersAction):
-                for choice_action in getattr(action, "_choices_actions", []):
-                    dest = getattr(choice_action, "dest", "")
-                    h = getattr(choice_action, "help", "")
-                    if dest and isinstance(h, str) and h and h != argparse.SUPPRESS:
-                        help_by_cmd.setdefault(dest, h)
-                for choice_name, sub_p in (action.choices or {}).items():
-                    if choice_name not in help_by_cmd:
-                        desc = getattr(sub_p, "description", "") or ""
-                        help_by_cmd[choice_name] = desc.strip().splitlines()[0] if desc.strip() else ""
+        for cmd_name, desc in get_builtin_cell_command_help().items():
+            if desc:
+                help_by_cmd.setdefault(cmd_name, desc)
     except Exception:
         pass
 
-    # 3. Built-in fast-path verbs in fractalpus/cli.py
+    # 3. Built-in fast-path & config subcommand summaries
+    for cmd_name, desc in _CONFIG_SUBCOMMAND_HELP.items():
+        help_by_cmd.setdefault(cmd_name, desc)
     help_by_cmd.setdefault("evolve", PRIMARY_DOMAIN_MAP["evolve"].summary)
     help_by_cmd.setdefault("hands", PRIMARY_DOMAIN_MAP["hands"].summary)
+    help_by_cmd.setdefault("ops", PRIMARY_DOMAIN_MAP["ops"].summary)
+    help_by_cmd.setdefault("lab", PRIMARY_DOMAIN_MAP["lab"].summary)
     help_by_cmd.setdefault("portals", "Think With Portals: live organ graph, dormancy detector & combo synthesizer.")
     help_by_cmd.setdefault("research-swarm", "Run a parallel Ghost Hands browser research swarm.")
     help_by_cmd.setdefault("elegance", "Run AST elegance gate checks.")
     help_by_cmd.setdefault("capsules", "List shift capsules in the local capsule archive.")
     help_by_cmd.setdefault("stack-profile", "Profile repository languages, frameworks, and test/build commands.")
     help_by_cmd.setdefault("init-org", "Legacy alias for 'fractalpus init'.")
+    help_by_cmd.setdefault("architect", "Polyglot contention radar, AST conflict cones & strangler refactoring.")
+    help_by_cmd.setdefault("exorcise", "AI-native brownfield repo exorcism engine.")
+    help_by_cmd.setdefault("autopilot", "Background merge-train, heartbeat supervisor, watch & MCP server.")
+    help_by_cmd.setdefault("upgrade", "Upgrade installed wheel/plugin & migrate .ops/ + AGENTS.md.")
 
     return help_by_cmd
 
@@ -996,7 +993,7 @@ def enrich_domain_subparsers(parser: argparse.ArgumentParser) -> None:
                 help="Run all diagnostic checks including extended health probes.",
             )
 
-    # Add discoverable nested-subcommand epilogs to primary domain parsers
+    # Add discoverable nested-subcommand epilogs to primary & legacy domain parsers
     for domain in PRIMARY_DOMAINS:
         if domain.name == "config":
             continue
@@ -1010,6 +1007,21 @@ def enrich_domain_subparsers(parser: argparse.ArgumentParser) -> None:
             sub_p.epilog = epilog
             sub_p.formatter_class = argparse.RawDescriptionHelpFormatter
         elif f"nested '{domain.name}' subcommands:" not in sub_p.epilog:
+            sub_p.epilog = f"{sub_p.epilog}\n\n{epilog}"
+            sub_p.formatter_class = argparse.RawDescriptionHelpFormatter
+
+    for legacy_name, legacy_routes in _LEGACY_DOMAIN_EPILOGS.items():
+        sub_p = choices.get(legacy_name)
+        if not isinstance(sub_p, argparse.ArgumentParser):
+            continue
+        stub = DomainSpec(name=legacy_name, group="", summary="", nested_routes=legacy_routes)
+        epilog = _build_domain_epilog(stub)
+        if not epilog:
+            continue
+        if not sub_p.epilog:
+            sub_p.epilog = epilog
+            sub_p.formatter_class = argparse.RawDescriptionHelpFormatter
+        elif f"nested '{legacy_name}' subcommands:" not in sub_p.epilog:
             sub_p.epilog = f"{sub_p.epilog}\n\n{epilog}"
             sub_p.formatter_class = argparse.RawDescriptionHelpFormatter
 

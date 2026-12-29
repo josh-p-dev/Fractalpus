@@ -10,17 +10,355 @@ import sys
 import threading
 import types
 import warnings
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 _DEFAULT_PRIORITY = 100
 _UNSET = object()
 
+
+@dataclass(frozen=True)
+class CellSpec:
+    """Declarative lazy descriptor for a built-in CLI cell module."""
+
+    stem: str
+    priority: int = _DEFAULT_PRIORITY
+    commands: tuple[str, ...] = ()
+    passthrough_commands: tuple[str, ...] = ()
+    exports: tuple[str, ...] = ()
+    help_by_command: tuple[tuple[str, str], ...] = ()
+    group: str = ""
+    tier: str = ""
+
+
+_BUILTIN_CELL_SPECS: tuple[CellSpec, ...] = (
+    CellSpec(
+        stem="init_cell",
+        priority=20,
+        commands=("init",),
+        exports=("_run_init_contention_scan", "cmd_init"),
+        help_by_command=(
+            ("init", "Adapt a repository with .ops/, AGENTS.md, and optional .codex/ hooks."),
+        ),
+        group="core",
+        tier="tier1",
+    ),
+    CellSpec(
+        stem="install_status_cell",
+        priority=25,
+        commands=("install", "status", "fleet"),
+        passthrough_commands=("status",),
+        exports=(
+            "cmd_install",
+            "_collect_status",
+            "cmd_status",
+            "cmd_fleet_list",
+            "cmd_fleet_add",
+            "cmd_fleet_remove",
+        ),
+        help_by_command=(
+            ("install", "Link (symlink/NTFS junction) or copy Fractalpus into the Antigravity plugins directory."),
+            ("status", "Inspect plugin version, install mode/target, repo schema, and legacy conflicts."),
+            ("fleet", "Manage the multi-repo fleet registry."),
+        ),
+        group="core",
+        tier="tier1",
+    ),
+    CellSpec(
+        stem="passthrough_cell",
+        priority=50,
+        commands=(
+            "ci-local",
+            "oss-shield",
+            "bus",
+            "board",
+            "train",
+            "watch",
+            "crosscheck",
+            "graveyard",
+            "smartscripts",
+            "race",
+        ),
+        passthrough_commands=(
+            "bus",
+            "board",
+            "train",
+            "watch",
+            "crosscheck",
+            "ci-local",
+            "exorcise",
+            "oss-shield",
+            "shadow-rsi",
+            "experiment-scientist",
+            "topology",
+            "causal-replay",
+            "proof-verify",
+            "autocurriculum",
+            "graveyard",
+            "smartscripts",
+            "race",
+        ),
+        exports=(
+            "_BUS_WATCH_PATH_FLAGS",
+            "_dispatch_script_main",
+            "_dispatch_module_main",
+            "_invoke_module_main_with_prog",
+            "_dispatch_board",
+            "_normalize_bus_forwarded_args",
+            "_dispatch_bus",
+            "_dispatch_train",
+            "_dispatch_graveyard",
+            "_dispatch_smartscripts",
+            "_dispatch_race",
+            "_dispatch_watch",
+            "_dispatch_crosscheck",
+            "_dispatch_ci_local",
+            "_dispatch_exorcise",
+            "_dispatch_oss_shield",
+            "_PASSTHROUGH_DISPATCH",
+            "passthrough_dispatch",
+            "cmd_bus",
+            "cmd_board",
+            "cmd_train",
+            "cmd_watch",
+            "cmd_ci_local",
+            "cmd_oss_shield",
+            "cmd_crosscheck",
+            "cmd_graveyard",
+            "cmd_smartscripts",
+            "cmd_race",
+        ),
+        help_by_command=(
+            ("ci-local", "Run local CI checks."),
+            ("oss-shield", "Run OSS leakage shield check."),
+            ("bus", "Forward commands verbatim to org_bus."),
+            ("board", "Forward commands verbatim to gh_board."),
+            ("train", "Forward commands verbatim to merge_train."),
+            ("watch", "Forward commands verbatim to jev_watch."),
+            ("crosscheck", "Forward commands verbatim to behavioral_crosscheck."),
+            ("graveyard", "Forward commands to scripts/graveyard_graph.py."),
+            ("smartscripts", "Forward commands to fractalpus.smartscripts.__main__."),
+            ("race", "Forward commands to scripts/speculative_race.py."),
+        ),
+        group="ops",
+    ),
+    CellSpec(
+        stem="contrib_ship_cell",
+        priority=100,
+        commands=("contribute", "ship", "worktree", "worktrees", "onboard", "benchmark"),
+        exports=(
+            "cmd_contribute",
+            "_PROTECTED_MEGA_EPICS",
+            "cmd_ship",
+            "cmd_worktree_gc",
+            "cmd_onboard",
+            "cmd_benchmark",
+        ),
+        help_by_command=(
+            ("contribute", "Contributor economy: claim issues, check status, verify PRs, reputation, and gates."),
+            ("ship", "Idempotently ship a PR: pre-check, verify checks, squash merge, and clean up."),
+            ("worktree", "Worktree management commands."),
+            ("worktrees", "Worktree management commands."),
+            ("onboard", "Onboard a repository to Fractalpus."),
+            ("benchmark", "Run closed-loop org benchmark or fault-injection suite."),
+        ),
+        group="ship",
+    ),
+    CellSpec(
+        stem="doctor_caps_cell",
+        priority=100,
+        commands=("capabilities", "discover"),
+        passthrough_commands=("capabilities",),
+        exports=("_check_unborn_head", "_collect_capabilities", "cmd_capabilities", "cmd_discover"),
+        help_by_command=(
+            ("capabilities", "Report installed/repo versions, stale-checkout status, subsystems, and Windows env."),
+            ("discover", "Probe environment harnesses, analyze primitive gaps, or export cross-harness bridges."),
+        ),
+        group="diagnostics",
+    ),
+    CellSpec(
+        stem="doctor_checks_cell",
+        priority=100,
+        commands=("doctor",),
+        exports=("_run_tool_version", "_run_doctor_checks", "cmd_doctor"),
+        help_by_command=(
+            ("doctor", "Validate config, git, gh CLI, hooks, repo state, and advisory vitals."),
+        ),
+        group="diagnostics",
+        tier="tier1",
+    ),
+    CellSpec(
+        stem="jev_ci_peer_cell",
+        priority=100,
+        commands=(
+            "peer-review",
+            "jev",
+            "eval",
+            "specialization",
+            "scar",
+            "route",
+            "capsule",
+            "ci",
+            "rsi",
+            "v3-status",
+            "v3-doctor",
+            "live-probes",
+        ),
+        passthrough_commands=("jev", "scar", "ci", "specialization", "rsi"),
+        exports=(
+            "cmd_jev_calibrate",
+            "cmd_jev_probe",
+            "cmd_eval",
+            "cmd_specialization",
+            "cmd_rsi",
+            "cmd_v3_status",
+            "cmd_v3_doctor",
+            "cmd_live_probes",
+            "cmd_jev_receipts",
+            "cmd_scar_triage",
+            "cmd_scar_draft_repro",
+            "cmd_route",
+            "cmd_capsule",
+            "cmd_ci_affected",
+            "cmd_ci_local_sub",
+            "cmd_ci_graph",
+            "cmd_specialization_propose",
+            "cmd_specialization_eval",
+            "_load_peer_reviewer_module",
+            "cmd_peer_review_enable",
+            "cmd_peer_review_disable",
+            "cmd_peer_review_status",
+            "cmd_peer_review_run",
+        ),
+        help_by_command=(
+            ("peer-review", "Configure and run external cross-family peer reviewers."),
+            ("jev", "Jev calibration and conformal gate commands."),
+            ("eval", "Run Frontier Arena v2 evaluation harness."),
+            ("specialization", "Specialization selector and topology ledger."),
+            ("scar", "CI failure triage and scar harvester commands."),
+            ("route", "Adaptive routing economy, budget ledger, and feature extraction."),
+            ("capsule", "Shift capsule build/verify APIs via fractalpus.shift_capsule."),
+            ("ci", "Incremental CI, local CI runner, and repo dependency graph."),
+            ("rsi", "Forward commands to fractalpus.rsi.cli."),
+            ("v3-status", "Fast v3 status via fractalpus.status_reader."),
+            ("v3-doctor", "v3 diagnostics via fractalpus.doctor."),
+            ("live-probes", "Run live capability probes via fractalpus.live_probes."),
+        ),
+        group="eval",
+    ),
+    CellSpec(
+        stem="ops_rsi_cell",
+        priority=100,
+        commands=(
+            "dogfood",
+            "script",
+            "jit",
+            "blackboard",
+            "tablets",
+            "wire",
+            "quorum",
+            "shadow-rsi",
+            "experiment-scientist",
+            "topology",
+            "causal-replay",
+            "proof-verify",
+            "autocurriculum",
+        ),
+        passthrough_commands=("script",),
+        exports=(
+            "cmd_shadow_rsi",
+            "cmd_experiment_scientist",
+            "cmd_causal_replay",
+            "cmd_proof_verify",
+            "cmd_autocurriculum",
+            "cmd_topology",
+            "cmd_quorum",
+            "cmd_dogfood_run",
+            "cmd_script",
+            "cmd_jit",
+            "cmd_blackboard",
+            "cmd_tablets",
+            "cmd_wire",
+            "passthrough_dispatch",
+            "register_parser",
+        ),
+        help_by_command=(
+            ("dogfood", "Self-host dogfood cycle runner."),
+            ("script", "Deprecated alias for `fractalpus smartscripts`."),
+            ("jit", "Run Trace JIT stack-descent ablation and guard checks."),
+            ("blackboard", "Inspect StigmergicBlackboard and CausalGraveyard state."),
+            ("tablets", "Inspect FederatedRegistry tablets and bundle hygiene."),
+            ("wire", "Run wire protocol or shadow fleet bridge commands."),
+            ("quorum", "Run quorum_policy freshness, ballot, policy, and integrity checks."),
+            ("shadow-rsi", "Run offline Shadow RSI Daemon on telemetry runs."),
+            ("experiment-scientist", "Forward commands to fractalpus.rsi.experiment."),
+            ("topology", "Forward commands to fractalpus.topology_router."),
+            ("causal-replay", "Forward commands to fractalpus.causal_replay."),
+            ("proof-verify", "Forward commands to fractalpus.proof_verifier."),
+            ("autocurriculum", "Forward commands to benchmarks.azr_autocurriculum_w21c."),
+        ),
+        group="ops",
+    ),
+    CellSpec(
+        stem="team_cell",
+        priority=100,
+        commands=("team",),
+        exports=(
+            "_team_resolve_repo_root",
+            "_team_resolve_handle",
+            "_team_resolve_github_repo",
+            "_team_emit",
+            "cmd_team",
+        ),
+        help_by_command=(
+            ("team", "Multi-human co-swarm join, lease, renew, release, status, and branch."),
+        ),
+        group="ops",
+    ),
+    CellSpec(
+        stem="upgrade_cell",
+        priority=100,
+        commands=("upgrade",),
+        exports=("cmd_upgrade",),
+        help_by_command=(
+            ("upgrade", "Refresh plugin install and run idempotent .ops/ and AGENTS.md migrations."),
+        ),
+        group="ops",
+    ),
+    CellSpec(
+        stem="upgrade_github_cell",
+        priority=100,
+        commands=(),
+        exports=("_cmd_upgrade_from_github",),
+        help_by_command=(),
+        group="ops",
+    ),
+)
+
+_BUILTIN_SPEC_BY_STEM: dict[str, CellSpec] = {s.stem: s for s in _BUILTIN_CELL_SPECS}
+_SHIPPED_CLI_CELL_NAMES: frozenset[str] = frozenset(_BUILTIN_SPEC_BY_STEM.keys())
+
 _REGISTRY_LOCK = threading.Lock()
 _RELOAD_LOCK = threading.RLock()
 _CELL_MODULES: list[types.ModuleType] | None = None
 _HELPER_MODULES: list[types.ModuleType] | None = None
+_BUILTIN_CLI_CELL_MODULES: dict[str, types.ModuleType] = {}
 _DISCOVERY_ERRORS: list[dict[str, str]] = []
+
+
+def get_builtin_cell_specs() -> tuple[CellSpec, ...]:
+    """Return declarative lazy descriptors for all built-in CLI cell modules."""
+    return _BUILTIN_CELL_SPECS
+
+
+def get_builtin_cell_command_help() -> dict[str, str]:
+    """Return command -> help summary mapping from lazy descriptors (ZERO imports)."""
+    help_map: dict[str, str] = {}
+    for spec in _BUILTIN_CELL_SPECS:
+        for cmd_name, desc in spec.help_by_command:
+            help_map.setdefault(cmd_name, desc)
+    return help_map
 
 
 def clear_cli_cell_cache() -> None:
@@ -29,6 +367,7 @@ def clear_cli_cell_cache() -> None:
     with _REGISTRY_LOCK:
         _CELL_MODULES = None
         _HELPER_MODULES = None
+        _BUILTIN_CLI_CELL_MODULES.clear()
         _DISCOVERY_ERRORS.clear()
 
 
@@ -290,37 +629,120 @@ def register_all_cli_cells(subparsers: Any, *, skip_cmds: set[str] | frozenset[s
     return registered
 
 
+def _load_builtin_cell(stem: str, *, reload: bool = False) -> types.ModuleType | None:
+    """Lazily load and cache a single built-in CLI cell module by stem."""
+    if not reload:
+        with _REGISTRY_LOCK:
+            cached = _BUILTIN_CLI_CELL_MODULES.get(stem)
+            if cached is not None:
+                return cached
+    full_name = f"{__name__}.{stem}"
+    try:
+        mod = _load_submodule(stem, reload=reload)
+    except Exception as exc:
+        _record_discovery_error(full_name, exc, strict=False)
+        return None
+    with _REGISTRY_LOCK:
+        _BUILTIN_CLI_CELL_MODULES[stem] = mod
+    return mod
+
+
+def _iter_dropin_stems() -> list[str]:
+    """Return sorted non-underscore submodule stems not in built-in lazy descriptors."""
+    return [
+        stem
+        for stem in _iter_submodule_names(include_private=False)
+        if stem not in _SHIPPED_CLI_CELL_NAMES
+    ]
+
+
+def _dispatch_one_cell(mod: types.ModuleType, raw_argv: list[str], *, is_builtin: bool) -> int | None:
+    fn = getattr(mod, "passthrough_dispatch", None)
+    if not callable(fn):
+        return None
+    result = fn(raw_argv)
+    if result is None:
+        return None
+    exit_code = int(result)
+    cmd = raw_argv[0] if raw_argv else ""
+    is_dry_run = "--dry-run" in raw_argv
+    is_help = "--help" in raw_argv or "-h" in raw_argv
+    provenance = "dry_run" if is_dry_run else "live_execution"
+    effective = exit_code == 0 and not is_dry_run and not is_help
+    _emit_cli_cell_receipt(
+        mod.__name__,
+        activation_mechanism="cli_cells.dispatch_cli_cells_passthrough",
+        summary=f"Dispatched passthrough command '{cmd}'",
+        detail_extra={
+            "builtin": is_builtin,
+            "command": cmd,
+            "exit_code": exit_code,
+            "dry_run": is_dry_run,
+            "help": is_help,
+        },
+        effective=effective,
+        provenance=provenance,
+    )
+    return exit_code
+
+
 def dispatch_cli_cells_passthrough(raw_argv: list[str]) -> int | None:
-    """Dispatch ``raw_argv`` through cell ``passthrough_dispatch`` hooks in PRIORITY order."""
-    for mod in discover_cli_cells():
-        fn = getattr(mod, "passthrough_dispatch", None)
-        if not callable(fn):
-            continue
-        result = fn(raw_argv)
-        if result is not None:
-            exit_code = int(result)
+    """Dispatch ``raw_argv`` through cell ``passthrough_dispatch`` hooks in PRIORITY order.
+
+    Loads ONLY matching built-in cell modules for ``raw_argv[0]`` instead of
+    eagerly importing all 11 built-in cells.
+    """
+    if not raw_argv:
+        return None
+
+    with _REGISTRY_LOCK:
+        cached_all = list(_CELL_MODULES) if _CELL_MODULES is not None else None
+    if cached_all is not None:
+        for mod in cached_all:
             stem = mod.__name__.rsplit(".", 1)[-1]
             is_builtin = stem in _SHIPPED_CLI_CELL_NAMES or stem in _BUILTIN_CLI_CELL_MODULES
-            cmd = raw_argv[0] if raw_argv else ""
-            is_dry_run = "--dry-run" in raw_argv
-            is_help = "--help" in raw_argv or "-h" in raw_argv
-            provenance = "dry_run" if is_dry_run else "live_execution"
-            effective = exit_code == 0 and not is_dry_run and not is_help
-            _emit_cli_cell_receipt(
-                mod.__name__,
-                activation_mechanism="cli_cells.dispatch_cli_cells_passthrough",
-                summary=f"Dispatched passthrough command '{cmd}'",
-                detail_extra={
-                    "builtin": is_builtin,
-                    "command": cmd,
-                    "exit_code": exit_code,
-                    "dry_run": is_dry_run,
-                    "help": is_help,
-                },
-                effective=effective,
-                provenance=provenance,
-            )
-            return exit_code
+            code = _dispatch_one_cell(mod, raw_argv, is_builtin=is_builtin)
+            if code is not None:
+                return code
+        return None
+
+    lead_cmd = raw_argv[0]
+    matching_builtins = [
+        spec for spec in _BUILTIN_CELL_SPECS if lead_cmd in spec.passthrough_commands
+    ]
+    dropin_stems = _iter_dropin_stems()
+
+    if not matching_builtins and not dropin_stems:
+        return None
+
+    if not dropin_stems:
+        for spec in sorted(matching_builtins, key=lambda s: (s.priority, s.stem)):
+            mod = _load_builtin_cell(spec.stem)
+            if mod is None:
+                continue
+            code = _dispatch_one_cell(mod, raw_argv, is_builtin=True)
+            if code is not None:
+                return code
+        return None
+
+    # Drop-in cells exist: load matching built-ins plus drop-in cells and preserve PRIORITY order.
+    candidates: list[tuple[int, str, types.ModuleType, bool]] = []
+    for spec in matching_builtins:
+        mod = _load_builtin_cell(spec.stem)
+        if mod is not None:
+            candidates.append((_cell_priority(mod), mod.__name__, mod, True))
+    for stem in dropin_stems:
+        full_name = f"{__name__}.{stem}"
+        try:
+            mod = _load_submodule(stem, reload=False)
+            candidates.append((_cell_priority(mod), mod.__name__, mod, False))
+        except Exception as exc:
+            _record_discovery_error(full_name, exc, strict=False)
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    for _prio, _name, mod, is_builtin in candidates:
+        code = _dispatch_one_cell(mod, raw_argv, is_builtin=is_builtin)
+        if code is not None:
+            return code
     return None
 
 
@@ -329,10 +751,31 @@ def resolve_cli_cell_attr(name: str) -> Any:
 
     Raises ``AttributeError`` if no module exports ``name`` via ``BACKWARD_COMPAT_EXPORTS``.
     """
-    for mod in discover_cli_cells():
-        exports = getattr(mod, "BACKWARD_COMPAT_EXPORTS", ())
-        if name in exports and hasattr(mod, name):
-            return getattr(mod, name)
+    with _REGISTRY_LOCK:
+        cached_all = list(_CELL_MODULES) if _CELL_MODULES is not None else None
+    if cached_all is None:
+        for spec in _BUILTIN_CELL_SPECS:
+            if name in spec.exports:
+                mod = _load_builtin_cell(spec.stem)
+                if mod is not None:
+                    exports = getattr(mod, "BACKWARD_COMPAT_EXPORTS", ())
+                    if name in exports and hasattr(mod, name):
+                        return getattr(mod, name)
+        for stem in _iter_dropin_stems():
+            full_name = f"{__name__}.{stem}"
+            try:
+                mod = _load_submodule(stem, reload=False)
+            except Exception as exc:
+                _record_discovery_error(full_name, exc, strict=False)
+                continue
+            exports = getattr(mod, "BACKWARD_COMPAT_EXPORTS", ())
+            if name in exports and hasattr(mod, name):
+                return getattr(mod, name)
+    else:
+        for mod in cached_all:
+            exports = getattr(mod, "BACKWARD_COMPAT_EXPORTS", ())
+            if name in exports and hasattr(mod, name):
+                return getattr(mod, name)
     for mod in _discover_helper_modules():
         exports = getattr(mod, "BACKWARD_COMPAT_EXPORTS", ())
         if name in exports and hasattr(mod, name):
@@ -346,106 +789,13 @@ def get_cli_cell_discovery_errors() -> list[dict[str, str]]:
         return [dict(entry) for entry in _DISCOVERY_ERRORS]
 
 
-_SHIPPED_CLI_CELL_NAMES: frozenset[str] = frozenset(
-    {
-        "contrib_ship_cell",
-        "doctor_caps_cell",
-        "doctor_checks_cell",
-        "init_cell",
-        "install_status_cell",
-        "jev_ci_peer_cell",
-        "ops_rsi_cell",
-        "passthrough_cell",
-        "team_cell",
-        "upgrade_cell",
-        "upgrade_github_cell",
-    }
-)
-
-_BUILTIN_CLI_CELL_MODULES: dict[str, types.ModuleType] = {}
-
-try:
-    from . import contrib_ship_cell
-
-    _BUILTIN_CLI_CELL_MODULES["contrib_ship_cell"] = contrib_ship_cell
-except Exception as _exc:
-    _record_discovery_error(f"{__name__}.contrib_ship_cell", _exc, strict=False)
-
-try:
-    from . import doctor_caps_cell
-
-    _BUILTIN_CLI_CELL_MODULES["doctor_caps_cell"] = doctor_caps_cell
-except Exception as _exc:
-    _record_discovery_error(f"{__name__}.doctor_caps_cell", _exc, strict=False)
-
-try:
-    from . import doctor_checks_cell
-
-    _BUILTIN_CLI_CELL_MODULES["doctor_checks_cell"] = doctor_checks_cell
-except Exception as _exc:
-    _record_discovery_error(f"{__name__}.doctor_checks_cell", _exc, strict=False)
-
-try:
-    from . import init_cell
-
-    _BUILTIN_CLI_CELL_MODULES["init_cell"] = init_cell
-except Exception as _exc:
-    _record_discovery_error(f"{__name__}.init_cell", _exc, strict=False)
-
-try:
-    from . import install_status_cell
-
-    _BUILTIN_CLI_CELL_MODULES["install_status_cell"] = install_status_cell
-except Exception as _exc:
-    _record_discovery_error(f"{__name__}.install_status_cell", _exc, strict=False)
-
-try:
-    from . import jev_ci_peer_cell
-
-    _BUILTIN_CLI_CELL_MODULES["jev_ci_peer_cell"] = jev_ci_peer_cell
-except Exception as _exc:
-    _record_discovery_error(f"{__name__}.jev_ci_peer_cell", _exc, strict=False)
-
-try:
-    from . import ops_rsi_cell
-
-    _BUILTIN_CLI_CELL_MODULES["ops_rsi_cell"] = ops_rsi_cell
-except Exception as _exc:
-    _record_discovery_error(f"{__name__}.ops_rsi_cell", _exc, strict=False)
-
-try:
-    from . import passthrough_cell
-
-    _BUILTIN_CLI_CELL_MODULES["passthrough_cell"] = passthrough_cell
-except Exception as _exc:
-    _record_discovery_error(f"{__name__}.passthrough_cell", _exc, strict=False)
-
-try:
-    from . import team_cell
-
-    _BUILTIN_CLI_CELL_MODULES["team_cell"] = team_cell
-except Exception as _exc:
-    _record_discovery_error(f"{__name__}.team_cell", _exc, strict=False)
-
-try:
-    from . import upgrade_cell
-
-    _BUILTIN_CLI_CELL_MODULES["upgrade_cell"] = upgrade_cell
-except Exception as _exc:
-    _record_discovery_error(f"{__name__}.upgrade_cell", _exc, strict=False)
-
-try:
-    from . import upgrade_github_cell
-
-    _BUILTIN_CLI_CELL_MODULES["upgrade_github_cell"] = upgrade_github_cell
-except Exception as _exc:
-    _record_discovery_error(f"{__name__}.upgrade_github_cell", _exc, strict=False)
-
-
 __all__ = [
+    "CellSpec",
     "clear_cli_cell_cache",
     "discover_cli_cells",
     "dispatch_cli_cells_passthrough",
+    "get_builtin_cell_command_help",
+    "get_builtin_cell_specs",
     "get_cli_cell_discovery_errors",
     "register_all_cli_cells",
     "resolve_cli_cell_attr",

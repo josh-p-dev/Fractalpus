@@ -43,6 +43,7 @@ records broken cell load errors without silently swallowing them.
 
 from __future__ import annotations
 
+import ast
 import importlib
 import importlib.util
 import sys
@@ -465,6 +466,246 @@ def get_discovery_errors() -> list[dict[str, str]]:
         return [dict(entry) for entry in _DISCOVERY_ERRORS]
 
 
+def _ast_const_str(node: ast.AST | None) -> str:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return ""
+
+
+def _ast_const_str_tuple(node: ast.AST | None) -> tuple[str, ...]:
+    if not isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return ()
+    out: list[str] = []
+    for elt in node.elts:
+        val = _ast_const_str(elt)
+        if val:
+            out.append(val)
+    return tuple(out)
+
+
+def _extract_spec_from_call(call: ast.Call, *, default_name: str = "") -> CommandSpec | None:
+    kwargs: dict[str, ast.AST] = {kw.arg: kw.value for kw in call.keywords if kw.arg}
+    name = _ast_const_str(kwargs.get("name"))
+    if not name and call.args:
+        name = _ast_const_str(call.args[0])
+    if not name:
+        name = default_name
+    if not name or name.startswith("_"):
+        return None
+    help_text = _ast_const_str(kwargs.get("help"))
+    aliases = _ast_const_str_tuple(kwargs.get("aliases"))
+    group = _ast_const_str(kwargs.get("group"))
+    tier = _ast_const_str(kwargs.get("tier"))
+    passthrough = False
+    pt_node = kwargs.get("passthrough")
+    if isinstance(pt_node, ast.Constant) and isinstance(pt_node.value, bool):
+        passthrough = pt_node.value
+    priority = 100
+    pr_node = kwargs.get("priority")
+    if isinstance(pr_node, ast.Constant) and isinstance(pr_node.value, int) and not isinstance(pr_node.value, bool):
+        priority = pr_node.value
+    return CommandSpec(
+        name=name,
+        help=help_text,
+        aliases=aliases,
+        group=group,
+        passthrough=passthrough,
+        priority=priority,
+        tier=tier,
+    )
+
+
+_METADATA_CACHE: dict[str, tuple[int, dict[str, CommandSpec]]] = {}
+
+
+def _extract_balanced_call_snippet(source: str, open_paren_idx: int) -> str | None:
+    """Return ``source[open_paren_idx : close_paren_idx + 1]`` for a balanced ``(...)`` block."""
+    if open_paren_idx < 0 or open_paren_idx >= len(source) or source[open_paren_idx] != "(":
+        return None
+    depth = 0
+    i = open_paren_idx
+    n = len(source)
+    in_quote: str | None = None
+    while i < n:
+        ch = source[i]
+        if in_quote is not None:
+            if ch == "\\":
+                i += 2
+                continue
+            if source.startswith(in_quote, i):
+                i += len(in_quote)
+                in_quote = None
+                continue
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            if source.startswith(ch * 3, i):
+                in_quote = ch * 3
+                i += 3
+                continue
+            in_quote = ch
+            i += 1
+            continue
+        if ch == "#":
+            nl = source.find("\n", i)
+            if nl == -1:
+                break
+            i = nl + 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return source[open_paren_idx : i + 1]
+        i += 1
+    return None
+
+
+def _parse_snippet_call(prefix: str, args_snippet: str) -> ast.Call | None:
+    try:
+        node = ast.parse(f"{prefix}{args_snippet}", mode="eval")
+    except SyntaxError:
+        return None
+    return node.body if isinstance(node.body, ast.Call) else None
+
+
+def _scan_file_metadata_fast(source: str, py_file: Path) -> list[CommandSpec]:
+    """Extract ``CommandSpec`` metadata from a single file, avoiding full-file ``ast.parse``."""
+    found: list[CommandSpec] = []
+    # Fast path: extract CommandSpec(...) / dict / @register_command(...) snippets only.
+    marker_idx = source.find("\nCOMMAND_SPEC")
+    if marker_idx == -1 and source.startswith("COMMAND_SPEC"):
+        marker_idx = 0
+    elif marker_idx != -1:
+        marker_idx += 1
+
+    if marker_idx != -1:
+        eq_idx = source.find("=", marker_idx)
+        nl_idx = source.find("\n", marker_idx)
+        if eq_idx != -1 and (nl_idx == -1 or eq_idx < nl_idx):
+            rest = source[eq_idx + 1 :].lstrip()
+            if rest.startswith("CommandSpec("):
+                open_idx = source.find("(", eq_idx + 1)
+                args_snip = _extract_balanced_call_snippet(source, open_idx)
+                call = _parse_snippet_call("CommandSpec", args_snip) if args_snip else None
+                if call is not None:
+                    spec = _extract_spec_from_call(call)
+                    if spec is not None:
+                        found.append(spec)
+                        return found
+
+    if "@register_command(" in source and not found:
+        search_from = 0
+        while True:
+            dec_idx = source.find("@register_command(", search_from)
+            if dec_idx == -1:
+                break
+            open_idx = source.find("(", dec_idx)
+            args_snip = _extract_balanced_call_snippet(source, open_idx)
+            call = _parse_snippet_call("register_command", args_snip) if args_snip else None
+            if call is not None:
+                default_name = ""
+                if args_snip is not None:
+                    after = source[open_idx + len(args_snip) :].lstrip()
+                    if after.startswith("def "):
+                        fn_end = after.find("(", 4)
+                        if fn_end != -1:
+                            default_name = after[4:fn_end].strip().removeprefix("cmd_").removeprefix("_dispatch_")
+                spec = _extract_spec_from_call(call, default_name=default_name)
+                if spec is not None:
+                    found.append(spec)
+            search_from = open_idx + (len(args_snip) if args_snip else 1)
+        if found:
+            return found
+
+    # Fallback: full AST parse for unusual forms (dict literals, annotated assignments, etc.)
+    try:
+        tree = ast.parse(source, filename=str(py_file))
+    except (OSError, UnicodeDecodeError, SyntaxError):
+        return []
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id == "COMMAND_SPEC" for t in stmt.targets):
+                if isinstance(stmt.value, ast.Call):
+                    spec = _extract_spec_from_call(stmt.value)
+                    if spec is not None:
+                        found.append(spec)
+                elif isinstance(stmt.value, ast.Dict):
+                    kv: dict[str, ast.AST] = {}
+                    for k_node, v_node in zip(stmt.value.keys, stmt.value.values):
+                        k_str = _ast_const_str(k_node)
+                        if k_str:
+                            kv[k_str] = v_node
+                    name = _ast_const_str(kv.get("name"))
+                    if name and not name.startswith("_"):
+                        found.append(
+                            CommandSpec(
+                                name=name,
+                                help=_ast_const_str(kv.get("help")),
+                                aliases=_ast_const_str_tuple(kv.get("aliases")),
+                                group=_ast_const_str(kv.get("group")),
+                                tier=_ast_const_str(kv.get("tier")),
+                            )
+                        )
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == "COMMAND_SPEC":
+            if isinstance(stmt.value, ast.Call):
+                spec = _extract_spec_from_call(stmt.value)
+                if spec is not None:
+                    found.append(spec)
+        elif isinstance(stmt, ast.FunctionDef) and stmt.decorator_list:
+            fallback = stmt.name.removeprefix("cmd_").removeprefix("_dispatch_")
+            for dec in stmt.decorator_list:
+                if isinstance(dec, ast.Call):
+                    func = dec.func
+                    fn_name = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else "")
+                    if fn_name == "register_command":
+                        spec = _extract_spec_from_call(dec, default_name=fallback)
+                        if spec is not None:
+                            found.append(spec)
+    return found
+
+
+def scan_command_metadata(
+    package_dir: str | Path | None = None,
+    *,
+    reload: bool = False,
+) -> dict[str, CommandSpec]:
+    """Scan CLI command cells via targeted snippet/AST parsing without importing any module."""
+    scan_dir = Path(__file__).resolve().parent if package_dir is None else Path(package_dir).resolve()
+    if not scan_dir.is_dir():
+        return {}
+    cache_key = str(scan_dir)
+    try:
+        dir_mtime_ns = scan_dir.stat().st_mtime_ns
+    except OSError:
+        dir_mtime_ns = -1
+
+    if not reload and dir_mtime_ns >= 0:
+        with _REGISTRY_LOCK:
+            cached = _METADATA_CACHE.get(cache_key)
+            if cached is not None and cached[0] == dir_mtime_ns:
+                return dict(cached[1])
+
+    specs: dict[str, CommandSpec] = {}
+    for py_file in sorted(scan_dir.iterdir()):
+        if not py_file.is_file() or py_file.suffix != ".py" or py_file.name.startswith("_"):
+            continue
+        try:
+            source = py_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if "COMMAND_SPEC" not in source and "register_command" not in source:
+            continue
+        for spec in _scan_file_metadata_fast(source, py_file):
+            specs.setdefault(spec.name, spec)
+
+    if dir_mtime_ns >= 0:
+        with _REGISTRY_LOCK:
+            _METADATA_CACHE[cache_key] = (dir_mtime_ns, dict(specs))
+    return specs
+
+
 def get_primary_cli_domains() -> list[dict[str, Any]]:
     """Return structured metadata for the primary top-level CLI domain verbs."""
     from fractalpus.commands.domain_router import get_primary_cli_domains as _get_primary
@@ -498,4 +739,5 @@ __all__ = [
     "get_primary_cli_domains",
     "register_all_commands",
     "register_command",
+    "scan_command_metadata",
 ]

@@ -174,6 +174,36 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
         "process_allowlist": [],
         "outcomes_log_path": ".ops/cul_outcomes.jsonl",
     },
+    "ghost_hands": {
+        "enabled": True,
+    },
+    "autopilot": {
+        "enabled": False,
+        "merge_train_v2": True,
+        "heartbeat_supervisor": True,
+        "ci_triage_v2": True,
+        "cerebellum_daemon": True,
+    },
+    "auto_upgrade": {
+        "enabled": False,
+        "channel": "latest",
+        "check_interval_minutes": 15,
+        "allow_major": False,
+        "verify_canary": True,
+        "rollback_on_failure": True,
+        "notify_on_upgrade": True,
+    },
+    "release_train": {
+        "enabled": False,
+        "auto_merge_disjoint_green": True,
+        "require_ci_green": True,
+        "max_batch_size": 6,
+    },
+    "smartscripts": {
+        "adhoc_interceptor": {
+            "mode": "advisory",
+        },
+    },
     "gear_state": {
         "auto_transmission": True,
         "default": "cruise",

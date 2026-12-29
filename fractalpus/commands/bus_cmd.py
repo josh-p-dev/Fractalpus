@@ -5,11 +5,17 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
 from fractalpus.commands import CommandSpec
 from fractalpus.commands._shared import get_cli_module
+
+_ADD_PARSER_RE = re.compile(
+    r"""\.add_parser\(\s*["']([a-zA-Z0-9][a-zA-Z0-9_\-]*)["'](?:[^)]*?\bhelp\s*=\s*["']([^"']*)["'])?""",
+    re.DOTALL,
+)
 
 _BUS_WATCH_PATH_FLAGS: frozenset[str] = frozenset({
     "--manifest",
@@ -212,7 +218,77 @@ def _dispatch_launch_astra(astra_args: list[str]) -> int:
     return 0 if isinstance(report, dict) and report.get("ok") else 1
 
 
+def _discover_bus_subcommands_fast() -> list[tuple[str, str]]:
+    """Discover ``bus`` subcommands via zero-import regex scan of ``bus`` & ``bus_cells``."""
+    pkg_dir = Path(__file__).resolve().parents[1]
+    seen: dict[str, str] = {}
+    for subdir in ("bus", "bus_cells"):
+        target_dir = pkg_dir / subdir
+        if not target_dir.is_dir():
+            continue
+        for py_file in sorted(target_dir.glob("*.py")):
+            if py_file.name.startswith("_"):
+                continue
+            try:
+                text = py_file.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if "add_parser(" not in text:
+                continue
+            for match in _ADD_PARSER_RE.finditer(text):
+                name = match.group(1).strip()
+                help_txt = " ".join((match.group(2) or "").split())
+                if not name or name.startswith("_"):
+                    continue
+                if name not in seen or (help_txt and not seen[name]):
+                    seen[name] = help_txt
+    if not seen:
+        return []
+    seen.setdefault("shatter", "AST-disjoint wave shattering over fractalpus.bus.shatter.")
+    return sorted(seen.items(), key=lambda kv: kv[0])
+
+
+def _format_bus_root_help() -> str | None:
+    """Render concise ``fractalpus bus --help`` output without importing ``org_bus``."""
+    subcmds = _discover_bus_subcommands_fast()
+    if not subcmds:
+        return None
+    lines = [
+        "usage: fractalpus bus [-h] [--self-test] <command> ...",
+        "",
+        "Portable Fractalpus Multi-Level Full-Conversation Bus.",
+        "",
+        "commands:",
+    ]
+    for name, help_txt in subcmds:
+        if help_txt:
+            lines.append(f"  {name:24s}{help_txt}")
+        else:
+            lines.append(f"  {name}")
+    lines.extend(
+        [
+            "",
+            "options:",
+            "  -h, --help              show this help message and exit",
+            "  --self-test             run org_bus self-test",
+            "",
+            "Run 'fractalpus bus <command> --help' for command-specific options.",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
 def _dispatch_bus(forwarded: list[str]) -> int:
+    if len(forwarded) == 1 and forwarded[0] in ("-h", "--help"):
+        fast_help = _format_bus_root_help()
+        if fast_help is not None:
+            try:
+                sys.stdout.write(fast_help)
+                sys.stdout.flush()
+            except BrokenPipeError:
+                return 0
+            return 0
+
     end_before_sep = forwarded.index("--") if "--" in forwarded else len(forwarded)
     before_sep = forwarded[:end_before_sep]
     after_sep = forwarded[end_before_sep:]

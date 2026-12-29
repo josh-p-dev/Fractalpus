@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import importlib.util
+import ipaddress
 import json
 import math
 import os
@@ -22,6 +23,8 @@ from pathlib import Path
 import random
 import re
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -50,6 +53,9 @@ _PHASE_TO_PY_SCRIPT: dict[str, str] = {
 
 _TRUTHY_ENV: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _NATIVE_TIMEOUT_S = 4.5
+_DAEMON_CONNECT_TIMEOUT_S = 0.015
+_DAEMON_READ_TIMEOUT_S = 1.0
+_DAEMON_MAX_FRAME_BYTES = 16 * 1024 * 1024
 _DEFAULT_COOLDOWN_SECONDS = 300
 _MAX_CONSECUTIVE_FAILURES = 3
 _PYTHON_BASELINE_MS = 120.0
@@ -1335,6 +1341,152 @@ def _fallback_and_emit(
     return 0
 
 
+def _is_loopback_host(host: Any) -> bool:
+    if not isinstance(host, str):
+        return False
+    cleaned = host.strip().lower()
+    if not cleaned:
+        return False
+    if cleaned == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return False
+    return addr in (ipaddress.IPv4Address("127.0.0.1"), ipaddress.IPv6Address("::1"))
+
+
+def _recv_exact(sock: socket.socket, size: int) -> bytes | None:
+    chunks: list[bytes] = []
+    remaining = size
+    while remaining > 0:
+        chunk = sock.recv(remaining)
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _try_hook_daemon_dispatch(
+    state_path: Path,
+    *,
+    phase: str,
+    stdin_text: str,
+) -> tuple[dict[str, Any], str | None, str, dict[str, Any]] | None:
+    """Attempt fast-path local IPC dispatch via the persistent hook daemon.
+
+    Returns ``(response_dict, raw_stdout_or_none, outcome_stage, ledger_details)``
+    on a valid ``ok: true`` response, or ``None`` to silently fall through to
+    direct native binary verification and invocation.
+    """
+    state = _read_json_dict(state_path)
+    if state is None:
+        return None
+    host = state.get("host")
+    port = state.get("port")
+    token = state.get("token")
+    if not _is_loopback_host(host):
+        return None
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        return None
+    if not isinstance(token, str) or not token.strip():
+        return None
+
+    req_obj = {
+        "token": token,
+        "op": "dispatch",
+        "phase": phase,
+        "stdin_utf8": stdin_text,
+    }
+    try:
+        req_bytes = json.dumps(req_obj, ensure_ascii=False).encode("utf-8")
+    except (TypeError, ValueError, UnicodeEncodeError):
+        return None
+    if not req_bytes or len(req_bytes) > _DAEMON_MAX_FRAME_BYTES:
+        return None
+
+    t0 = time.perf_counter()
+    try:
+        with socket.create_connection((host.strip(), port), timeout=_DAEMON_CONNECT_TIMEOUT_S) as sock:
+            sock.settimeout(_DAEMON_READ_TIMEOUT_S)
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            sock.sendall(struct.pack("!I", len(req_bytes)) + req_bytes)
+            header = _recv_exact(sock, 4)
+            if header is None:
+                return None
+            (resp_len,) = struct.unpack("!I", header)
+            if resp_len == 0 or resp_len > _DAEMON_MAX_FRAME_BYTES:
+                return None
+            body = _recv_exact(sock, resp_len)
+            if body is None:
+                return None
+    except (OSError, struct.error, ValueError):
+        return None
+    daemon_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+
+    try:
+        data = json.loads(body.decode("utf-8", errors="strict"), parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        return None
+
+    response_dict: dict[str, Any] | None = None
+    emit_text: str | None = None
+    raw_resp = data.get("response")
+    raw_stdout = data.get("stdout")
+    if isinstance(raw_resp, dict):
+        response_dict = raw_resp
+    elif isinstance(raw_stdout, str) and raw_stdout.strip():
+        try:
+            parsed_stdout = json.loads(raw_stdout, parse_constant=_reject_json_constant)
+        except (json.JSONDecodeError, ValueError):
+            return None
+        if isinstance(parsed_stdout, dict):
+            response_dict = parsed_stdout
+            emit_text = raw_stdout
+    if response_dict is None:
+        return None
+
+    raw_mode = data.get("mode")
+    daemon_mode = raw_mode if isinstance(raw_mode, str) and raw_mode.strip() else "unknown"
+    used_native_sub = bool(data.get("used_native_subprocess", False))
+    native_verified = bool(data.get("native_bin_verified", False))
+    raw_native_ms = data.get("native_ms")
+    native_ms = (
+        round(float(raw_native_ms), 3)
+        if _is_valid_finite_number(raw_native_ms) and float(raw_native_ms) >= 0.0
+        else None
+    )
+    raw_sha = data.get("sha256")
+    binary_sha256 = raw_sha if isinstance(raw_sha, str) and raw_sha.strip() else None
+    raw_pid = data.get("pid")
+    daemon_pid = raw_pid if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) else None
+
+    ledger_details: dict[str, Any] = {
+        "daemon_used": True,
+        "daemon_mode": daemon_mode,
+        "daemon_ms": daemon_ms,
+        "used_native_subprocess": used_native_sub,
+        "native_bin_verified": native_verified,
+        "python_baseline_ms": _PYTHON_BASELINE_MS,
+        "saved_ms": round(_PYTHON_BASELINE_MS - daemon_ms, 3),
+    }
+    if native_ms is not None:
+        ledger_details["native_ms"] = native_ms
+    if binary_sha256 is not None:
+        ledger_details["binary_sha256"] = binary_sha256
+    if daemon_pid is not None:
+        ledger_details["daemon_pid"] = daemon_pid
+
+    outcome_stage = "effective" if (used_native_sub or native_verified) else "degraded"
+    return response_dict, emit_text, outcome_stage, ledger_details
+
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="native_hook_shim.py",
@@ -1348,6 +1500,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--breaker-path", dest="breaker_path", default=None)
     parser.add_argument("--ledger-path", dest="ledger_path", default=None)
     parser.add_argument("--hooks-json", dest="hooks_json", default=None)
+    parser.add_argument("--daemon-state", dest="daemon_state", default=None)
     return parser.parse_args(argv)
 
 
@@ -1444,6 +1597,43 @@ def main(argv: list[str] | None = None) -> int:
                 fallback_reason="opt_out_env",
                 is_codex_or_claude=is_codex_or_claude,
             )
+
+        # 4b. Optional fast-path local IPC hook daemon dispatch.
+        daemon_opt_out = os.environ.get("FRACTALPUS_DISABLE_HOOK_DAEMON", "").strip().lower()
+        if (
+            daemon_opt_out not in _TRUTHY_ENV
+            and args.native_bin is None
+            and args.expected_sha256 is None
+            and args.sha256sums is None
+        ):
+            daemon_state_raw = (
+                args.daemon_state
+                if args.daemon_state is not None and str(args.daemon_state).strip()
+                else os.environ.get("FRACTALPUS_HOOK_DAEMON_STATE", "").strip()
+            )
+            daemon_state_path = (
+                Path(daemon_state_raw).expanduser()
+                if daemon_state_raw
+                else repo_root / ".ops" / "native_hook_daemon.json"
+            )
+            daemon_hit = _try_hook_daemon_dispatch(
+                daemon_state_path,
+                phase=phase,
+                stdin_text=stdin_text,
+            )
+            if daemon_hit is not None:
+                resp_dict, emit_text, outcome_stage, daemon_details = daemon_hit
+                if emit_text is not None:
+                    _emit_json_str(emit_text)
+                else:
+                    _emit_json_obj(resp_dict)
+                _append_ledger_events(
+                    ledger_path,
+                    phase=phase,
+                    outcome_stage=outcome_stage,
+                    details=daemon_details,
+                )
+                return 0
 
         # 5. Circuit breaker check (fail-closed + atomic HALF_OPEN probe acquire).
         allowed_native, breaker_deny_reason, acquired_probe, _prev_state = _acquire_breaker_slot(

@@ -201,3 +201,63 @@ def test_doc_missing_cli_command_warning_vs_strict(tmp_path: Path, monkeypatch: 
         ],
     }
     assert "doc_missing_cli_command" in check_public_hygiene._format_only_violations_report(err_report)
+
+
+def test_doc_missing_cli_command_scoped_to_cli_index_docs(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """doc_missing_cli_command is enforced on llms.txt and docs/AGENT-SETUP.md, not README.md."""
+    (tmp_path / "pcp" / "roles").mkdir(parents=True)
+    (tmp_path / "pcp" / "roles" / "builder.md").write_text("# builder\n", encoding="utf-8")
+    (tmp_path / "pcp" / "levels").mkdir(parents=True)
+    (tmp_path / "pcp" / "levels" / "L0.md").write_text("# L0\n", encoding="utf-8")
+    (tmp_path / "skills" / "demo-skill").mkdir(parents=True)
+    (tmp_path / "skills" / "demo-skill" / "SKILL.md").write_text("# demo-skill\n", encoding="utf-8")
+    (tmp_path / "docs").mkdir(parents=True)
+
+    # README.md intentionally omits 'fractalpus nozzle' (curated landing page),
+    # while keeping version, role, and skill parity.
+    (tmp_path / "README.md").write_text(
+        "v5.4.3\nbuilder\ndemo-skill\nfractalpus status\n",
+        encoding="utf-8",
+    )
+    # llms.txt and docs/AGENT-SETUP.md are CLI-index docs and omit 'fractalpus nozzle'.
+    (tmp_path / "llms.txt").write_text(
+        "v5.4.3\nbuilder\ndemo-skill\nfractalpus status\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "docs" / "AGENT-SETUP.md").write_text(
+        "v5.4.3\nbuilder\ndemo-skill\nfractalpus status\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "CHANGELOG.md").write_text("## [5.4.3]\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        check_public_hygiene,
+        "_discover_cli_subcommands",
+        lambda _root: (["status", "nozzle"], None),
+    )
+
+    _summary, findings = check_public_hygiene._evaluate_doc_sync(
+        tmp_path,
+        version="5.4.3",
+        strict_doc_parity=True,
+    )
+
+    cli_missing = [f for f in findings if f["rule"] == "doc_missing_cli_command"]
+    flagged_paths = {f["path"] for f in cli_missing}
+    assert flagged_paths == {"llms.txt", "docs/AGENT-SETUP.md"}
+    assert "README.md" not in flagged_paths
+    assert all(f.get("severity", "error") == "error" for f in cli_missing)
+
+    # Verify version/role/skill parity on README.md is still enforced.
+    (tmp_path / "README.md").write_text("curated landing page\n", encoding="utf-8")
+    _summary2, findings2 = check_public_hygiene._evaluate_doc_sync(
+        tmp_path,
+        version="5.4.3",
+        strict_doc_parity=True,
+    )
+    readme_rules = {f["rule"] for f in findings2 if f["path"] == "README.md"}
+    assert "doc_missing_cli_command" not in readme_rules
+    assert {"doc_missing_version", "doc_missing_pcp_role", "doc_missing_skill"} <= readme_rules
+

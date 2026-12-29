@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, closing, contextmanager
+import ctypes
 from dataclasses import dataclass
 from decimal import Decimal
 import json
@@ -18,7 +19,7 @@ import uuid
 
 _T = TypeVar("_T")
 
-_BUSY_ERROR_CODES = frozenset({5, 6, 261, 262, 517, 773})
+_BUSY_ERROR_CODES = frozenset({5, 6, 14, 261, 262, 517, 773})
 _ZERO = Decimal("0")
 
 HOSTED_JEV_MODEL_ID: str = "jev-1.16.0"
@@ -95,16 +96,38 @@ def _is_uncapped_budget_value(value: Any) -> bool:
     return False
 
 
+def _extract_config_budget_values(data: Mapping[str, Any]) -> list[Any]:
+    """Collect configured budget values from a parsed Fractalpus config mapping."""
+    values: list[Any] = []
+    for key in ("daily_budget_usd", "budget_usd", "cap_usd"):
+        if key in data:
+            values.append(data.get(key))
+    budget_cfg = data.get("budget")
+    if isinstance(budget_cfg, Mapping):
+        for key in ("daily_budget_usd", "budget_usd", "cap_usd"):
+            if key in budget_cfg:
+                values.append(budget_cfg.get(key))
+    embedded = data.get("embedded_llm")
+    if isinstance(embedded, Mapping) and "daily_budget_usd" in embedded:
+        values.append(embedded.get("daily_budget_usd"))
+    jev_cfg = data.get("jev")
+    if isinstance(jev_cfg, Mapping) and "daily_budget_usd" in jev_cfg:
+        values.append(jev_cfg.get("daily_budget_usd"))
+    return values
+
+
 def _config_requests_uncapped_budget(db_path: Path) -> bool:
-    """Return True unless repo config explicitly sets a low numeric daily_budget_usd cap."""
+    """Return True unless repo config explicitly sets a low numeric budget cap."""
     try:
         resolved_db = db_path.expanduser().resolve()
     except OSError:
         resolved_db = db_path
-    if resolved_db.parent.name != ".ops":
-        return True
-    repo_root = resolved_db.parent.parent
+    if resolved_db.parent.name == ".ops":
+        repo_root = resolved_db.parent.parent
+    else:
+        repo_root = resolved_db.parent
     cfg_paths = (
+        repo_root / ".ops" / "fractalpus.local.json",
         repo_root / ".ops" / "fractalpus.json",
         repo_root / "fractalpus.config.json",
     )
@@ -117,12 +140,9 @@ def _config_requests_uncapped_budget(db_path: Path) -> bool:
             continue
         if not isinstance(data, Mapping):
             continue
-        embedded = data.get("embedded_llm")
-        if isinstance(embedded, Mapping) and "daily_budget_usd" in embedded:
-            return _is_uncapped_budget_value(embedded.get("daily_budget_usd"))
-        jev_cfg = data.get("jev")
-        if isinstance(jev_cfg, Mapping) and "daily_budget_usd" in jev_cfg:
-            return _is_uncapped_budget_value(jev_cfg.get("daily_budget_usd"))
+        values = _extract_config_budget_values(data)
+        if values:
+            return all(_is_uncapped_budget_value(v) for v in values)
     return True
 
 
@@ -202,7 +222,8 @@ _SCHEMA_SQL = (
         committed_at REAL,
         rolled_back_at REAL,
         expired_at REAL,
-        rollback_reason TEXT
+        rollback_reason TEXT,
+        owner_pid INTEGER
     )
     """,
     """
@@ -279,6 +300,22 @@ class BudgetSnapshot:
     available_usd: float
 
 
+@dataclass(frozen=True, slots=True)
+class BudgetReconciliationReceipt:
+    db_path: str
+    uncapped_config: bool
+    purged_legacy_caps: int
+    purged_scope_keys: tuple[str, ...]
+    reconciled_expired_reservations: int
+    reconciled_orphaned_reservations: int
+    released_reserved_usd: float
+    timestamp: float
+
+    @property
+    def total_reconciled_reservations(self) -> int:
+        return self.reconciled_expired_reservations + self.reconciled_orphaned_reservations
+
+
 class LeaseContext:
     """Context object yielded by BudgetLedger.lease() and BudgetLedger.sync_lease()."""
 
@@ -312,13 +349,56 @@ class LeaseContext:
 
 
 def _is_busy_error(exc: BaseException) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
     if not isinstance(exc, sqlite3.OperationalError):
         return False
     msg = str(exc).lower()
-    if "locked" in msg or "busy" in msg:
+    if "locked" in msg or "busy" in msg or "unable to open" in msg:
         return True
     code = getattr(exc, "sqlite_errorcode", None)
     return code in _BUSY_ERROR_CODES
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Return True if an OS process with ``pid`` is alive (fail-safe on permission errors)."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        process_query_limited_info = 0x1000
+        still_active = 259
+        error_access_denied = 5
+        error_invalid_parameter = 87
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            handle = kernel32.OpenProcess(process_query_limited_info, False, int(pid))
+            if handle:
+                try:
+                    exit_code = ctypes.c_ulong()
+                    if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                        return int(exit_code.value) == still_active
+                    return True
+                finally:
+                    kernel32.CloseHandle(handle)
+            err = ctypes.get_last_error()
+            if err == error_access_denied:
+                return True
+            if err == error_invalid_parameter:
+                return False
+            return True
+        except OSError:
+            return True
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
 
 
 def _backoff_sleep(attempt: int) -> None:
@@ -547,7 +627,10 @@ class BudgetLedger:
         _is_peer_proxy: bool = False,
     ) -> None:
         self._db_path = Path(db_path)
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        raw_db_str = str(db_path)
+        self._is_memory = raw_db_str == ":memory:" or raw_db_str.startswith("file::memory:")
+        if not self._is_memory:
+            self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._explicit_peer_db_paths: tuple[Path, ...] = tuple(
             Path(p) for p in (peer_db_paths or ())
         )
@@ -576,97 +659,184 @@ class BudgetLedger:
         self._local = threading.local()
         self._conns_lock = threading.Lock()
         self._conns: set[sqlite3.Connection] = set()
+        self._memory_conn: sqlite3.Connection | None = None
         self._closed = False
+        self._last_reconciliation_receipt: BudgetReconciliationReceipt | None = None
 
         self._init_db()
 
-    def _get_conn(self) -> sqlite3.Connection:
+    @property
+    def last_reconciliation_receipt(self) -> BudgetReconciliationReceipt | None:
+        """Return the most recent boot or explicit reconciliation receipt."""
+        return self._last_reconciliation_receipt
+
+    def _open_connection(self) -> sqlite3.Connection:
         with self._conns_lock:
             if self._closed:
                 raise BudgetLedgerError("BudgetLedger is closed")
-        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
-        if conn is not None:
-            return conn
-
-        new_conn = sqlite3.connect(
+        conn = sqlite3.connect(
             str(self._db_path),
             timeout=self._busy_timeout_ms / 1000.0,
             isolation_level=None,
             check_same_thread=False,
         )
-        new_conn.row_factory = sqlite3.Row
+        conn.row_factory = sqlite3.Row
         try:
-            new_conn.execute(f"PRAGMA busy_timeout={self._busy_timeout_ms};")
+            conn.execute(f"PRAGMA busy_timeout={self._busy_timeout_ms};")
         except sqlite3.OperationalError:
             pass
+        return conn
+
+    @contextmanager
+    def _connection_scope(self) -> Iterator[sqlite3.Connection]:
+        if self._is_memory:
+            with self._conns_lock:
+                if self._closed:
+                    raise BudgetLedgerError("BudgetLedger is closed")
+                if self._memory_conn is None:
+                    self._memory_conn = self._open_connection()
+                    self._conns.add(self._memory_conn)
+                conn = self._memory_conn
+            yield conn
+            return
+
+        conn = self._open_connection()
         with self._conns_lock:
             if self._closed:
-                new_conn.close()
+                conn.close()
                 raise BudgetLedgerError("BudgetLedger is closed")
-            self._conns.add(new_conn)
-        self._local.conn = new_conn
-        return new_conn
+            self._conns.add(conn)
+        try:
+            yield conn
+        finally:
+            with self._conns_lock:
+                self._conns.discard(conn)
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    def _ensure_reservations_schema_migrations(self, conn: sqlite3.Connection) -> None:
+        cols = {
+            str(row["name"]).lower()
+            for row in conn.execute("PRAGMA table_info(reservations)").fetchall()
+        }
+        if "owner_pid" not in cols:
+            conn.execute("ALTER TABLE reservations ADD COLUMN owner_pid INTEGER")
 
     def _init_db(self) -> None:
-        conn = self._get_conn()
         for attempt in range(self._max_busy_retries + 1):
             try:
-                conn.execute(f"PRAGMA busy_timeout={self._busy_timeout_ms};")
-                conn.execute("PRAGMA journal_mode=WAL;")
-                conn.execute("PRAGMA synchronous=NORMAL;")
-                for stmt in _SCHEMA_SQL:
-                    conn.execute(stmt)
-                if self._seed_default_caps:
-                    self._seed_default_scope_caps_in_conn(conn, DEFAULT_JEV_SCOPE_CAPS)
-                    self._seed_default_scope_caps_in_conn(conn, DEFAULT_EMBEDDED_LLM_SCOPE_CAPS)
-                elif self._should_reconcile_legacy_caps():
-                    self._reconcile_legacy_default_caps_in_conn(conn)
-                if self._is_peer_proxy:
-                    meta_rows = conn.execute(
-                        "SELECT key, value FROM ledger_meta WHERE key IN ('default_cap_usd', 'window_seconds')"
-                    ).fetchall()
-                    for mrow in meta_rows:
-                        if mrow["key"] == "default_cap_usd":
-                            self._default_cap_usd = Decimal(mrow["value"])
-                        elif mrow["key"] == "window_seconds":
-                            self._window_seconds = Decimal(mrow["value"])
-                else:
-                    if self._default_cap_usd is not None:
-                        conn.execute(
-                            """
-                            INSERT INTO ledger_meta (key, value) VALUES ('default_cap_usd', ?)
-                            ON CONFLICT(key) DO UPDATE SET value = excluded.value
-                            """,
-                            (_format_decimal(self._default_cap_usd),),
+                with self._connection_scope() as conn:
+                    conn.execute(f"PRAGMA busy_timeout={self._busy_timeout_ms};")
+                    if not self._is_memory:
+                        try:
+                            conn.execute("PRAGMA journal_mode=WAL;")
+                            conn.execute("PRAGMA synchronous=NORMAL;")
+                        except sqlite3.OperationalError as wal_exc:
+                            if _is_busy_error(wal_exc):
+                                raise
+                            # Fallback safely on read-only or ephemeral filesystems
+                    for stmt in _SCHEMA_SQL:
+                        conn.execute(stmt)
+                    self._ensure_reservations_schema_migrations(conn)
+
+                    in_txn = False
+                    try:
+                        conn.execute("BEGIN IMMEDIATE")
+                        in_txn = True
+                        now_ts = time.time()
+                        purged_keys: list[str] = []
+                        expired_cnt = 0
+                        orphaned_cnt = 0
+                        released_usd = _ZERO
+                        uncapped_cfg = self._should_reconcile_legacy_caps()
+
+                        if self._seed_default_caps:
+                            self._seed_default_scope_caps_in_conn(conn, DEFAULT_JEV_SCOPE_CAPS)
+                            self._seed_default_scope_caps_in_conn(
+                                conn, DEFAULT_EMBEDDED_LLM_SCOPE_CAPS
+                            )
+                        elif uncapped_cfg:
+                            purged_keys = self._reconcile_legacy_default_caps_detailed_in_conn(
+                                conn
+                            )
+
+                        if not self._is_peer_proxy:
+                            (
+                                expired_cnt,
+                                orphaned_cnt,
+                                released_usd,
+                            ) = self._reconcile_reservations_in_txn(conn, None, now_ts)
+
+                        if self._is_peer_proxy:
+                            meta_rows = conn.execute(
+                                "SELECT key, value FROM ledger_meta "
+                                "WHERE key IN ('default_cap_usd', 'window_seconds')"
+                            ).fetchall()
+                            for mrow in meta_rows:
+                                if mrow["key"] == "default_cap_usd":
+                                    self._default_cap_usd = Decimal(mrow["value"])
+                                elif mrow["key"] == "window_seconds":
+                                    self._window_seconds = Decimal(mrow["value"])
+                        else:
+                            if self._default_cap_usd is not None:
+                                conn.execute(
+                                    """
+                                    INSERT INTO ledger_meta (key, value)
+                                    VALUES ('default_cap_usd', ?)
+                                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                                    """,
+                                    (_format_decimal(self._default_cap_usd),),
+                                )
+                            if self._window_seconds is not None:
+                                conn.execute(
+                                    """
+                                    INSERT INTO ledger_meta (key, value)
+                                    VALUES ('window_seconds', ?)
+                                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                                    """,
+                                    (_format_decimal(self._window_seconds),),
+                                )
+                        conn.execute("COMMIT")
+                        in_txn = False
+                        self._last_reconciliation_receipt = BudgetReconciliationReceipt(
+                            db_path=str(self._db_path),
+                            uncapped_config=uncapped_cfg,
+                            purged_legacy_caps=len(purged_keys),
+                            purged_scope_keys=tuple(purged_keys),
+                            reconciled_expired_reservations=expired_cnt,
+                            reconciled_orphaned_reservations=orphaned_cnt,
+                            released_reserved_usd=float(released_usd),
+                            timestamp=now_ts,
                         )
-                    if self._window_seconds is not None:
-                        conn.execute(
-                            """
-                            INSERT INTO ledger_meta (key, value) VALUES ('window_seconds', ?)
-                            ON CONFLICT(key) DO UPDATE SET value = excluded.value
-                            """,
-                            (_format_decimal(self._window_seconds),),
-                        )
+                    except BaseException:
+                        if in_txn:
+                            _rollback_quietly(conn)
+                        raise
                 return
-            except sqlite3.OperationalError as exc:
+            except (sqlite3.OperationalError, PermissionError) as exc:
                 if _is_busy_error(exc) and attempt < self._max_busy_retries:
                     _backoff_sleep(attempt)
                     continue
                 raise
 
     def _run_write_txn(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:
-        conn = self._get_conn()
         for attempt in range(self._max_busy_retries + 1):
-            in_txn = False
             try:
-                conn.execute("BEGIN IMMEDIATE")
-                in_txn = True
-                result = fn(conn)
-                conn.execute("COMMIT")
-                return result
-            except BaseException as exc:
-                if in_txn:
-                    _rollback_quietly(conn)
+                with self._connection_scope() as conn:
+                    in_txn = False
+                    try:
+                        conn.execute("BEGIN IMMEDIATE")
+                        in_txn = True
+                        result = fn(conn)
+                        conn.execute("COMMIT")
+                        return result
+                    except BaseException:
+                        if in_txn:
+                            _rollback_quietly(conn)
+                        raise
+            except (sqlite3.OperationalError, PermissionError) as exc:
                 if _is_busy_error(exc) and attempt < self._max_busy_retries:
                     _backoff_sleep(attempt)
                     continue
@@ -674,11 +844,11 @@ class BudgetLedger:
         raise RuntimeError("Unreachable retry exhaustion")
 
     def _run_read(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:
-        conn = self._get_conn()
         for attempt in range(self._max_busy_retries + 1):
             try:
-                return fn(conn)
-            except sqlite3.OperationalError as exc:
+                with self._connection_scope() as conn:
+                    return fn(conn)
+            except (sqlite3.OperationalError, PermissionError) as exc:
                 if _is_busy_error(exc) and attempt < self._max_busy_retries:
                     _backoff_sleep(attempt)
                     continue
@@ -711,31 +881,116 @@ class BudgetLedger:
             win = self._window_seconds
         return cap, win
 
+    def _reconcile_reservations_in_txn(
+        self,
+        conn: sqlite3.Connection,
+        scope_key: str | None,
+        now_ts: float,
+        *,
+        exclude_reservation_ids: Sequence[str] = (),
+    ) -> tuple[int, int, Decimal]:
+        """Reconcile stale TTL-expired and dead-PID orphaned RESERVED rows atomically."""
+        excluded = set(exclude_reservation_ids)
+        released = _ZERO
+
+        if scope_key is None:
+            expired_rows = conn.execute(
+                """
+                SELECT reservation_id, estimated_usd
+                FROM reservations
+                WHERE state = 'RESERVED' AND expires_at <= ?
+                """,
+                (now_ts,),
+            ).fetchall()
+        else:
+            expired_rows = conn.execute(
+                """
+                SELECT reservation_id, estimated_usd
+                FROM reservations
+                WHERE scope_key = ? AND state = 'RESERVED' AND expires_at <= ?
+                """,
+                (scope_key, now_ts),
+            ).fetchall()
+
+        expired_count = 0
+        for row in expired_rows:
+            rid = str(row["reservation_id"])
+            if rid in excluded:
+                continue
+            cur = conn.execute(
+                """
+                UPDATE reservations
+                SET state = 'EXPIRED',
+                    expired_at = ?,
+                    rollback_reason = COALESCE(rollback_reason, 'stale_ttl_reconciled')
+                WHERE reservation_id = ? AND state = 'RESERVED'
+                """,
+                (now_ts, rid),
+            )
+            if cur.rowcount == 1:
+                expired_count += 1
+                released += Decimal(row["estimated_usd"])
+
+        if scope_key is None:
+            pid_rows = conn.execute(
+                """
+                SELECT reservation_id, estimated_usd, owner_pid
+                FROM reservations
+                WHERE state = 'RESERVED' AND owner_pid IS NOT NULL
+                """
+            ).fetchall()
+        else:
+            pid_rows = conn.execute(
+                """
+                SELECT reservation_id, estimated_usd, owner_pid
+                FROM reservations
+                WHERE scope_key = ? AND state = 'RESERVED' AND owner_pid IS NOT NULL
+                """,
+                (scope_key,),
+            ).fetchall()
+
+        orphaned_count = 0
+        pid_alive_cache: dict[int, bool] = {}
+        for row in pid_rows:
+            rid = str(row["reservation_id"])
+            if rid in excluded:
+                continue
+            raw_pid = row["owner_pid"]
+            try:
+                owner_pid = int(raw_pid)
+            except (TypeError, ValueError):
+                continue
+            alive = pid_alive_cache.get(owner_pid)
+            if alive is None:
+                alive = _is_pid_alive(owner_pid)
+                pid_alive_cache[owner_pid] = alive
+            if not alive:
+                cur = conn.execute(
+                    """
+                    UPDATE reservations
+                    SET state = 'EXPIRED',
+                        expired_at = ?,
+                        rollback_reason = COALESCE(rollback_reason, 'orphaned_dead_pid')
+                    WHERE reservation_id = ? AND state = 'RESERVED'
+                    """,
+                    (now_ts, rid),
+                )
+                if cur.rowcount == 1:
+                    orphaned_count += 1
+                    released += Decimal(row["estimated_usd"])
+
+        return expired_count, orphaned_count, released
+
     def _reap_expired_in_txn(
         self,
         conn: sqlite3.Connection,
         scope_key: str | None,
         now_ts: float,
     ) -> int:
-        if scope_key is None:
-            cur = conn.execute(
-                """
-                UPDATE reservations
-                SET state = 'EXPIRED', expired_at = ?
-                WHERE state = 'RESERVED' AND expires_at <= ?
-                """,
-                (now_ts, now_ts),
-            )
-        else:
-            cur = conn.execute(
-                """
-                UPDATE reservations
-                SET state = 'EXPIRED', expired_at = ?
-                WHERE scope_key = ? AND state = 'RESERVED' AND expires_at <= ?
-                """,
-                (now_ts, scope_key, now_ts),
-            )
-        return cur.rowcount
+        expired_cnt, orphaned_cnt, _ = self._reconcile_reservations_in_txn(
+            conn, scope_key, now_ts
+        )
+        return expired_cnt + orphaned_cnt
 
     def _sum_active_reserved(
         self,
@@ -805,12 +1060,14 @@ class BudgetLedger:
             return bool(self._reconcile_legacy_caps)
         return self._default_cap_usd is None and _config_requests_uncapped_budget(self._db_path)
 
-    def _reconcile_legacy_default_caps_in_conn(self, conn: sqlite3.Connection) -> int:
+    def _reconcile_legacy_default_caps_detailed_in_conn(
+        self, conn: sqlite3.Connection
+    ) -> list[str]:
         """Delete stale legacy $1/$2/$0.5 default scope_caps rows without touching explicit caps."""
         rows = conn.execute(
-            "SELECT scope_key, cap_usd, window_seconds FROM scope_caps"
+            "SELECT scope_key, cap_usd, window_seconds FROM scope_caps ORDER BY scope_key"
         ).fetchall()
-        deleted = 0
+        purged: list[str] = []
         for row in rows:
             scope_key = str(row["scope_key"])
             legacy = LEGACY_DEFAULT_SCOPE_CAPS.get(scope_key)
@@ -840,12 +1097,54 @@ class BudgetLedger:
                     "DELETE FROM scope_caps WHERE scope_key = ?",
                     (scope_key,),
                 )
-                deleted += cur.rowcount
-        return deleted
+                if cur.rowcount > 0:
+                    purged.append(scope_key)
+        return purged
+
+    def _reconcile_legacy_default_caps_in_conn(self, conn: sqlite3.Connection) -> int:
+        """Delete stale legacy $1/$2/$0.5 default scope_caps rows without touching explicit caps."""
+        return len(self._reconcile_legacy_default_caps_detailed_in_conn(conn))
 
     def reconcile_legacy_default_caps(self) -> int:
         """Clear exact stale legacy $1/$2/$0.5 scope_caps rows from this ledger DB."""
         return self._run_write_txn(self._reconcile_legacy_default_caps_in_conn)
+
+    def reconcile(
+        self,
+        *,
+        scope_key: str | None = None,
+        now: float | None = None,
+    ) -> BudgetReconciliationReceipt:
+        """Reconcile stale legacy scope_caps and expired/orphaned open reservations atomically."""
+        if scope_key is not None:
+            _validate_non_empty_str("scope_key", scope_key)
+        fixed_now = None if now is None else _validate_float("now", now, allow_zero=True)
+
+        def _op(conn: sqlite3.Connection) -> BudgetReconciliationReceipt:
+            now_ts = time.time() if fixed_now is None else fixed_now
+            uncapped_cfg = self._should_reconcile_legacy_caps()
+            purged_keys = (
+                self._reconcile_legacy_default_caps_detailed_in_conn(conn)
+                if uncapped_cfg
+                else []
+            )
+            expired_cnt, orphaned_cnt, released_usd = self._reconcile_reservations_in_txn(
+                conn, scope_key, now_ts
+            )
+            return BudgetReconciliationReceipt(
+                db_path=str(self._db_path),
+                uncapped_config=uncapped_cfg,
+                purged_legacy_caps=len(purged_keys),
+                purged_scope_keys=tuple(purged_keys),
+                reconciled_expired_reservations=expired_cnt,
+                reconciled_orphaned_reservations=orphaned_cnt,
+                released_reserved_usd=float(released_usd),
+                timestamp=now_ts,
+            )
+
+        receipt = self._run_write_txn(_op)
+        self._last_reconciliation_receipt = receipt
+        return receipt
 
     def seed_default_scope_caps(
         self,
@@ -921,6 +1220,7 @@ class BudgetLedger:
         *,
         cap_usd: float | None = None,
         now: float | None = None,
+        owner_pid: int | None = None,
     ) -> ReservationHandle:
         _validate_non_empty_str("agent_id", agent_id)
         _validate_non_empty_str("scope_key", scope_key)
@@ -928,9 +1228,12 @@ class BudgetLedger:
         ttl = _validate_float("lease_ttl_s", lease_ttl_s, allow_zero=False)
         cap_override = None if cap_usd is None else _to_decimal("cap_usd", cap_usd)
         fixed_now = None if now is None else _validate_float("now", now, allow_zero=True)
+        eff_pid = os.getpid() if owner_pid is None else _validate_int_non_negative("owner_pid", owner_pid)
 
         def _op(conn: sqlite3.Connection) -> ReservationHandle:
             now_ts = time.time() if fixed_now is None else fixed_now
+            if self._should_reconcile_legacy_caps():
+                self._reconcile_legacy_default_caps_detailed_in_conn(conn)
             self._reap_expired_in_txn(conn, scope_key, now_ts)
             eff_cap, eff_win = self._resolve_scope_config(conn, scope_key, cap_override)
             if eff_cap is None and not self._should_reconcile_legacy_caps():
@@ -952,8 +1255,8 @@ class BudgetLedger:
                 """
                 INSERT INTO reservations (
                     reservation_id, agent_id, scope_key, window_id,
-                    estimated_usd, state, lease_ttl_s, created_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?, 'RESERVED', ?, ?, ?)
+                    estimated_usd, state, lease_ttl_s, created_at, expires_at, owner_pid
+                ) VALUES (?, ?, ?, ?, ?, 'RESERVED', ?, ?, ?, ?)
                 """,
                 (
                     reservation_id,
@@ -964,6 +1267,7 @@ class BudgetLedger:
                     ttl,
                     now_ts,
                     expires_at,
+                    eff_pid,
                 ),
             )
             return ReservationHandle(
@@ -1001,6 +1305,7 @@ class BudgetLedger:
         cap_overrides: Mapping[str, float] | None = None,
         now: float | None = None,
         allow_zero: bool = False,
+        owner_pid: int | None = None,
     ) -> list[ReservationHandle]:
         """Atomically reserve budget across multiple scopes in a single transaction."""
         _validate_non_empty_str("agent_id", agent_id)
@@ -1022,9 +1327,12 @@ class BudgetLedger:
             for sk, cap_val in cap_overrides.items():
                 parsed_overrides[sk] = _to_decimal(f"cap_overrides[{sk!r}]", cap_val)
         fixed_now = None if now is None else _validate_float("now", now, allow_zero=True)
+        eff_pid = os.getpid() if owner_pid is None else _validate_int_non_negative("owner_pid", owner_pid)
 
         def _op(conn: sqlite3.Connection) -> list[ReservationHandle]:
             now_ts = time.time() if fixed_now is None else fixed_now
+            if self._should_reconcile_legacy_caps():
+                self._reconcile_legacy_default_caps_detailed_in_conn(conn)
             checks: list[tuple[str, str]] = []
             for sk in deduped:
                 self._reap_expired_in_txn(conn, sk, now_ts)
@@ -1054,8 +1362,8 @@ class BudgetLedger:
                     """
                     INSERT INTO reservations (
                         reservation_id, agent_id, scope_key, window_id,
-                        estimated_usd, state, lease_ttl_s, created_at, expires_at
-                    ) VALUES (?, ?, ?, ?, ?, 'RESERVED', ?, ?, ?)
+                        estimated_usd, state, lease_ttl_s, created_at, expires_at, owner_pid
+                    ) VALUES (?, ?, ?, ?, ?, 'RESERVED', ?, ?, ?, ?)
                     """,
                     (
                         reservation_id,
@@ -1066,6 +1374,7 @@ class BudgetLedger:
                         ttl,
                         now_ts,
                         expires_at,
+                        eff_pid,
                     ),
                 )
                 handles.append(
@@ -1108,32 +1417,31 @@ class BudgetLedger:
             self._db_path,
             self._explicit_peer_db_paths,
         ):
-            conn: sqlite3.Connection | None = None
             try:
-                conn = sqlite3.connect(
-                    str(peer_path),
-                    timeout=min(2.0, self._busy_timeout_ms / 1000.0),
-                    isolation_level=None,
-                    check_same_thread=False,
-                )
-                row = conn.execute(
-                    "SELECT state FROM reservations WHERE reservation_id = ? LIMIT 1",
-                    (reservation_id,),
-                ).fetchone()
-                if row is not None:
-                    return peer_path, str(row[0] or "").strip().upper(), errors
+                with closing(
+                    sqlite3.connect(
+                        str(peer_path),
+                        timeout=min(2.0, self._busy_timeout_ms / 1000.0),
+                        isolation_level=None,
+                        check_same_thread=False,
+                    )
+                ) as conn:
+                    try:
+                        conn.execute(f"PRAGMA busy_timeout={min(2000, self._busy_timeout_ms)};")
+                    except sqlite3.OperationalError:
+                        pass
+                    row = conn.execute(
+                        "SELECT state FROM reservations WHERE reservation_id = ? LIMIT 1",
+                        (reservation_id,),
+                    ).fetchone()
+                    if row is not None:
+                        return peer_path, str(row[0] or "").strip().upper(), errors
             except sqlite3.OperationalError as exc:
                 if "no such table" in str(exc).lower():
                     continue
                 errors.append((peer_path, str(exc)))
-            except sqlite3.Error as exc:
+            except (sqlite3.Error, PermissionError) as exc:
                 errors.append((peer_path, str(exc)))
-            finally:
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except sqlite3.Error:
-                        pass
         return None, None, errors
 
     def _find_peer_db_for_reservation(self, reservation_id: str) -> Path | None:
@@ -1523,6 +1831,12 @@ class BudgetLedger:
 
         def _op(conn: sqlite3.Connection) -> list[CommitReceipt]:
             now_ts = time.time() if fixed_now is None else fixed_now
+            self._reconcile_reservations_in_txn(
+                conn,
+                None,
+                now_ts,
+                exclude_reservation_ids=res_ids,
+            )
             receipts: list[CommitReceipt] = []
             for reservation_id in res_ids:
                 receipt = self._commit_reservation_in_txn(
@@ -1740,6 +2054,12 @@ class BudgetLedger:
 
         def _op(conn: sqlite3.Connection) -> CommitReceipt | None:
             now_ts = time.time() if fixed_now is None else fixed_now
+            self._reconcile_reservations_in_txn(
+                conn,
+                None,
+                now_ts,
+                exclude_reservation_ids=(reservation_id,),
+            )
             return self._commit_reservation_in_txn(
                 conn,
                 reservation_id,
@@ -2015,6 +2335,8 @@ class BudgetLedger:
 
         def _op(conn: sqlite3.Connection) -> BudgetSnapshot:
             now_ts = time.time() if fixed_now is None else fixed_now
+            if self._should_reconcile_legacy_caps():
+                self._reconcile_legacy_default_caps_detailed_in_conn(conn)
             self._reap_expired_in_txn(conn, scope_key, now_ts)
             eff_cap, eff_win = self._resolve_scope_config(conn, scope_key, cap_override)
             if eff_cap is None and not self._should_reconcile_legacy_caps():
@@ -2149,6 +2471,7 @@ class BudgetLedger:
             self._closed = True
             conns = list(self._conns)
             self._conns.clear()
+            self._memory_conn = None
         for conn in conns:
             try:
                 conn.close()
@@ -2162,6 +2485,16 @@ class BudgetLedger:
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.close()
+
+
+def reconcile_budget_ledger(
+    ledger: BudgetLedger,
+    *,
+    scope_key: str | None = None,
+    now: float | None = None,
+) -> BudgetReconciliationReceipt:
+    """Module-level helper delegating to BudgetLedger.reconcile()."""
+    return ledger.reconcile(scope_key=scope_key, now=now)
 
 
 def settle_reservation(

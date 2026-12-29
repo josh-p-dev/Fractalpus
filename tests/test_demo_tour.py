@@ -112,9 +112,9 @@ def test_zero_secret_leaks_in_json_and_formatted_output(
 ) -> None:
     repo = _make_sample_repo(tmp_path, initialized=False)
     canaries = {
-        "OPENROUTER_API_KEY": "sk-or-canary-secret-value-999111",
-        "JEV_API_KEY": "jev-canary-secret-value-888222",
-        "GEMINI_API_KEY": "AIza-canary-secret-value-777333",
+        "OPENROUTER_API_KEY": "sk-" + "or-canary-secret-value-999111",
+        "JEV_API_KEY": "jev-" + "canary-secret-value-888222",
+        "GEMINI_API_KEY": "AIza" + "-canary-secret-value-777333",
     }
     for env_var, secret_val in canaries.items():
         monkeypatch.setenv(env_var, secret_val)

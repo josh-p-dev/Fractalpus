@@ -7,7 +7,10 @@ import json
 from pathlib import Path
 from typing import Any
 
-import jsonschema
+try:
+    import jsonschema
+except ImportError:  # pragma: no cover - optional dependency on minimal CI runners
+    jsonschema = None  # type: ignore[assignment]
 import pytest
 
 from fractalpus.commands.cli_cells import init_cell
@@ -39,17 +42,42 @@ def _load_schema() -> dict[str, Any]:
     return json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
 
 
+def _matches_json_type(value: Any, json_type: str) -> bool:
+    checks = {
+        "null": value is None,
+        "boolean": isinstance(value, bool),
+        "integer": isinstance(value, int) and not isinstance(value, bool),
+        "number": isinstance(value, (int, float)) and not isinstance(value, bool),
+        "string": isinstance(value, str),
+        "array": isinstance(value, list),
+        "object": isinstance(value, dict),
+    }
+    return checks.get(json_type, False)
+
+
 def _validate_cfg_against_schema(cfg: dict[str, Any]) -> None:
     schema = _load_schema()
-    jsonschema.validate(instance=cfg, schema=schema)
+    if jsonschema is not None:
+        jsonschema.validate(instance=cfg, schema=schema)
     props = schema["properties"]
     for section in STRICT_SECTIONS:
         if section not in cfg:
             continue
         assert isinstance(cfg[section], dict), f"{section} must be a dict"
-        allowed = set(props[section]["properties"].keys())
+        section_schema = props[section]["properties"]
+        allowed = set(section_schema.keys())
         extra = set(cfg[section].keys()) - allowed
         assert not extra, f"Unexpected keys in strict section {section}: {sorted(extra)}"
+        for key, value in cfg[section].items():
+            field_schema = section_schema[key]
+            expected_type = field_schema.get("type")
+            if expected_type is not None:
+                types = expected_type if isinstance(expected_type, list) else [expected_type]
+                assert any(_matches_json_type(value, t) for t in types), (
+                    f"{section}.{key} value {value!r} does not match schema type {expected_type!r}"
+                )
+            if "enum" in field_schema:
+                assert value in field_schema["enum"], f"{section}.{key} value {value!r} not in {field_schema['enum']}"
 
 
 def _build_init_parser() -> argparse.ArgumentParser:

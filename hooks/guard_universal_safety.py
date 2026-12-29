@@ -1964,13 +1964,17 @@ def _check_pre_pr_receipt_guard(
 
         require_create_receipt = _resolve_require_create_receipt(active_cfg, str(repo_root))
         try:
-            explicit_repo_raw = _gh_pr_repo(rem[1:]) or inline_gh_repo or segment_gh_repo
+            explicit_flag_repo_raw = _gh_pr_repo(rem[1:])
         except ValueError as exc:
             return f"Blocked (fail-closed): unable to parse PR `--repo` ({exc})."
+        explicit_repo_raw = explicit_flag_repo_raw or inline_gh_repo or segment_gh_repo
         if explicit_repo_raw:
             target_repo = _normalize_gh_repo(explicit_repo_raw)
             checkout_repo = _resolve_checkout_gh_repo(resolved_cwd, active_cfg)
-            if not target_repo or not checkout_repo or target_repo != checkout_repo:
+            if not target_repo or (
+                not explicit_flag_repo_raw
+                and (not checkout_repo or target_repo != checkout_repo)
+            ):
                 require_create_receipt = True
 
         if (require_create_receipt or has_receipt_file) and not _has_valid_pre_pr_receipt(candidates, head_sha):

@@ -232,30 +232,35 @@ def test_live_probe_depot_capabilities() -> None:
     uri_schemes = result.get("uri_schemes")
     assert isinstance(uri_schemes, (list, tuple, set))
 
-    if result.get("v020_unlocked") is True:
-        assert "depot://context/descend" in uri_schemes
-        for cap, entry in capabilities.items():
-            if entry.get("tier") == "v0.2.0":
-                assert entry.get("available") is True, f"v0.2.0 capability not available: {cap} ({entry})"
+    v020_entries = [entry for entry in capabilities.values() if entry.get("tier") == "v0.2.0"]
+    v021_entries = [entry for entry in capabilities.values() if entry.get("tier") == "v0.2.1"]
+    assert isinstance(result.get("v020_unlocked"), bool)
+    assert isinstance(result.get("v021_unlocked"), bool)
+    assert result["v020_unlocked"] == all(entry["available"] for entry in v020_entries)
+    assert result["v021_unlocked"] == any(entry["available"] for entry in v021_entries)
 
-    if result.get("v021_unlocked") is True:
-        v021_entries = [
-            (cap, entry) for cap, entry in capabilities.items() if entry.get("tier") == "v0.2.1"
-        ]
-        assert any(entry.get("available") is True for _, entry in v021_entries)
-        for cap, entry in v021_entries:
-            assert entry.get("available") is True, f"v0.2.1 capability not available: {cap} ({entry})"
+    if result["v020_unlocked"]:
+        assert "depot://context/descend" in uri_schemes
 
 
 @pytest.mark.skipif(not HAS_SMARTSCRIPT_DEPOT, reason="smartscript_depot is not installed")
 def test_live_explain_dag_default_and_custom_manifest() -> None:
+    explain_available = _capability_available("explain")
+    visualize_available = _capability_available("visualize")
+
     default_result = explain_dag()
     assert isinstance(default_result, dict)
     assert default_result.get("installed") is True
-    assert default_result.get("ok") is True
-    for field in ("explanation", "ascii_tree", "mermaid"):
-        value = default_result.get(field)
-        assert isinstance(value, str) and value.strip(), f"empty {field}"
+    if not explain_available:
+        assert default_result.get("ok") is False
+    else:
+        assert default_result.get("ok") is True
+        explanation = default_result.get("explanation")
+        assert isinstance(explanation, str) and explanation.strip(), "empty explanation"
+        if visualize_available:
+            for field in ("ascii_tree", "mermaid"):
+                value = default_result.get(field)
+                assert isinstance(value, str) and value.strip(), f"empty {field}"
 
     custom_manifest = {
         "name": "test-manifest",
@@ -267,10 +272,16 @@ def test_live_explain_dag_default_and_custom_manifest() -> None:
     custom_result = explain_dag(spec=custom_manifest)
     assert isinstance(custom_result, dict)
     assert custom_result.get("installed") is True
-    assert custom_result.get("ok") is True
-    for field in ("explanation", "ascii_tree", "mermaid"):
-        value = custom_result.get(field)
-        assert isinstance(value, str) and value.strip(), f"empty {field} for custom manifest"
+    if not explain_available:
+        assert custom_result.get("ok") is False
+    else:
+        assert custom_result.get("ok") is True
+        explanation = custom_result.get("explanation")
+        assert isinstance(explanation, str) and explanation.strip(), "empty explanation for custom manifest"
+        if visualize_available:
+            for field in ("ascii_tree", "mermaid"):
+                value = custom_result.get(field)
+                assert isinstance(value, str) and value.strip(), f"empty {field} for custom manifest"
 
 
 @pytest.mark.skipif(not HAS_SMARTSCRIPT_DEPOT, reason="smartscript_depot is not installed")

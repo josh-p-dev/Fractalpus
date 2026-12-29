@@ -1,4 +1,4 @@
-# Fractalpus Roadmap (`v5.7.0`) — `josh-p-dev/Fractalpus`
+# Fractalpus Roadmap (`v5.7.1`) — `josh-p-dev/Fractalpus`
 
 > Living roadmap synchronized deterministically from repository state via `python -B scripts/sync_living_docs.py --write` (zero network calls in CI).
 
@@ -9,7 +9,7 @@
 | :--- | :--- | :--- | :--- |
 | **`v4.0.0`** | **"FOOM" (Full Octopus Online Moment)** | Shipped | Unified `18`-crate 3-OS `fractalpus-native` static binary with SHA-256 verification and fail-closed Python fallback, Living MCP workspace targeting (`roots/list`), 3-Layer Anti-Brick Shield (`python -I -S -B` hook isolation canary, atomic A/B rollback, watchdog), silent `CREATE_NO_WINDOW` Windows subprocesses, and Real-RSI closed-loop evaluator cure. |
 | **`v5.0.0`** | **"Sovereign Yin-Yang Native-First"** | Shipped | Pragmatic 3-Substrate architecture (Python orchestrator + native Blood hooks/kernel + Rust `crates/fractalpus-ghost-hands/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`). Per `docs/FOOM_RECEIPT.md`: `<5ms` native hook latency **PENDING / NOT YET MEASURED**; 24-cluster `#368` holdout **PENDING / NOT YET MEASURED** (12-cluster live holdout **FALSIFIED**, `e < 20`). |
-| **`v5.7.0`** | **Current Gen-2 Release Baseline** | **Shipped (Current)** | Active `v5.7.0` baseline (`157` CLI commands, `16` PCP roles, `29` skills, `18` native Blood crates; L0 `gemini-4-neon-xhigh`, L1 `gemini-helium-high`, L2 `gemini-helium-medium`, L3 `gemini-helium-medium`, Worker `gemini-helium-low`, coupling-based 1-hop sniper fast path). |
+| **`v5.7.1`** | **Current Gen-2 Release Baseline** | **Shipped (Current)** | Active `v5.7.1` baseline (`157` CLI commands, `16` PCP roles, `29` skills, `18` native Blood crates; L0 `gemini-4-neon-xhigh`, L1 `gemini-helium-high`, L2 `gemini-helium-medium`, L3 `gemini-helium-medium`, Worker `gemini-helium-low`, coupling-based 1-hop sniper fast path). |
 | **`v5.x / Future`** | **Downstream-Validated Unlocks & Consent-Gated Federation** | Planned | Hardware/Build Resource Leases (`gpu-render` / compiler locks), Non-Intrusive Child Milestones, Multimodal Visual/Audio QA Gates, Typed Cross-Lane Schema Contracts, and Consent-Gated Domain-Pack Federated Tablets / multi-repo federation. |
 
 ## Roadmap Graph
@@ -18,7 +18,7 @@
 flowchart LR
     V4X["v4.x: FOOM - 18 Blood Crates, Anti-Brick Shield and Living MCP (josh-p-dev/Fractalpus)"]
     V50["v5.0: Pragmatic 3-Substrate (Python + Blood + Rust Ghost Hands)"]
-    VCUR["v5.7.0: Current Gen-2 Living Organism Baseline"]
+    VCUR["v5.7.1: Current Gen-2 Living Organism Baseline"]
     VFUT["v5.x / Future: Resource Leases, QA Gates and Consent-Gated Federation"]
 
     V4X --> V50

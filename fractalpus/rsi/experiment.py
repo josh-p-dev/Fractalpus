@@ -27,7 +27,6 @@ from fractalpus.rsi.telemetry_miner import SanitizedTraceRecord, TelemetryMiner,
 
 if TYPE_CHECKING:
     from fractalpus.causal_replay import LoggedTrace
-    from fractalpus.frontier_arena_v2 import FrontierArenaV2
     from fractalpus.holdout_gate import HoldoutGateReceipt
     from fractalpus.rsi.lineage import (
         MutationProposal,
@@ -1100,7 +1099,7 @@ class ExperimentScientist:
 
     def check_arena_non_ceiling(
         self,
-        arena: FrontierArenaV2,
+        arena: Any,
         suite_id: str | None = None,
     ) -> dict[str, Any]:
         """Check FrontierArenaV2 non-ceiling gate for a suite or all active suites."""
@@ -1116,7 +1115,7 @@ class ExperimentScientist:
         blind_assignments: bool = True,
         notes: str = "",
         evaluated_utc: str | None = None,
-        arena: FrontierArenaV2 | None = None,
+        arena: Any | None = None,
         suite_id: str | None = None,
     ) -> ExperimentReceipt:
         """Run deterministic paired randomized blind evaluation and return an ExperimentReceipt."""

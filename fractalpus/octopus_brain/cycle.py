@@ -159,10 +159,8 @@ def run_self_tooling_cycle(
     """Run one complete 6-organ Octopus Brain self-tooling cycle."""
     from fractalpus.autophagy import score_organ_roi_from_ledger
     from fractalpus.cognitive_profiler import profile_repo_cognitive_state
-    from fractalpus.evolution import evolve_repo_strategies
     from fractalpus.invention_synthesizer import synthesize_repo_inventions
     from fractalpus.library_compressor import compress_repo_trajectories
-    from fractalpus.map_elites import update_archive_from_outcomes
 
     repo_path = Path(repo_root).resolve()
     exec_id = (execution_id or "").strip() or f"cycle-{uuid.uuid4().hex[:12]}"
@@ -263,19 +261,7 @@ def run_self_tooling_cycle(
             rejected.append(receipt)
             toasts.append(f"[Octopus Rejected] {cid}")
 
-    # MAP and evolution inspect the same receipts. Credit promoted outcomes once.
-    run_organ(
-        "map_elites",
-        update_archive_from_outcomes,
-        outcomes=loaded_outcomes,
-        credit_savings=False,
-    )
-    run_organ(
-        "evolution",
-        evolve_repo_strategies,
-        outcomes=loaded_outcomes,
-        credit_archive=False,
-    )
+    # map_elites and evolution were retired in v5.5.0 (archive/frontier-2026-12-28).
     # Re-reading historical totals or our own no-op invocations creates no savings.
     roi = run_organ(
         "autophagy",

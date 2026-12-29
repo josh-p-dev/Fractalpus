@@ -24,19 +24,89 @@ import sys
 import tempfile
 from typing import Any
 
-from fractalpus.arena.native_adapters import (
-    GateThresholds,
-    NativeSubsystemSpec,
-    NormalizedOutcome,
-    ParityVector,
-)
-from fractalpus.arena.native_pareto_oracle import (
-    EvalConfig,
-    NativeParetoOracle,
-    NativeParetoVerdict,
-    attest_native_pareto_verdict,
-    verify_native_pareto_verdict,
-)
+@dataclass(frozen=True)
+class GateThresholds:
+    min_pass_rate: float = 1.0
+    max_regressions: int = 0
+    min_e_value: float = 20.0
+    max_latency_ratio: float = 1.0
+    min_vectors: int = 1
+    require_zero_crashes: bool = True
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ParityVector:
+    vector_id: str
+    payload: dict[str, Any] = field(default_factory=dict)
+    description: str = ""
+    category: str = "general"
+    tags: tuple[str, ...] = ()
+    expected_decision: str | None = None
+    expected_exit_code: int | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class NormalizedOutcome:
+    exit_code: int
+    decision: str
+    payload: dict[str, Any] = field(default_factory=dict)
+    error: str = ""
+    stdout: str = ""
+    stderr: str = ""
+    crashed: bool = False
+    timed_out: bool = False
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+class NativeSubsystemSpec:
+    name: str = ""
+    thresholds: GateThresholds = GateThresholds()
+
+
+@dataclass
+class EvalConfig:
+    candidate_exe: Path | str = ""
+    repo_root: Path | str = "."
+    e_value_threshold: float = 20.0
+    min_trials: int = 1
+    iterations: int = 1
+    warmup: int = 0
+    timeout_s: float = 30.0
+    signing_key: bytes | str | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.__dict__.update(kwargs)
+
+
+@dataclass
+class NativeParetoVerdict:
+    approved: bool = False
+    reason: str = "fractalpus.arena.native_pareto_oracle was retired in v5.5.0"
+    e_value: float = 0.0
+    pareto_dominated: bool = False
+    payload: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"approved": self.approved, "reason": self.reason, "e_value": self.e_value, **self.payload}
+
+
+class NativeParetoOracle:
+    def evaluate(self, adapter: Any, config: Any) -> NativeParetoVerdict:
+        raise RuntimeError(
+            "fractalpus.arena.native_pareto_oracle was retired in v5.5.0 "
+            "(see archive/frontier-2026-12-28)."
+        )
+
+
+def attest_native_pareto_verdict(verdict: Any, signing_key: Any) -> Any:
+    raise RuntimeError("fractalpus.arena.native_pareto_oracle was retired in v5.5.0.")
+
+
+def verify_native_pareto_verdict(verdict: Any, signing_key: Any) -> Any:
+    raise RuntimeError("fractalpus.arena.native_pareto_oracle was retired in v5.5.0.")
 from fractalpus.native_cutover.manifest import build_domain_argv
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 

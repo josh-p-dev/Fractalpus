@@ -41,7 +41,12 @@ from fractalpus.humanizer.investigative_engine import (
     run_readonly_investigation,
     scrub_egress_text,
 )
-from fractalpus.podcast.pipeline import plan_episode, render_episode
+def plan_episode(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    raise RuntimeError("fractalpus.podcast.pipeline was retired in v5.5.0 (see archive/frontier-2026-12-28).")
+
+
+def render_episode(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    raise RuntimeError("fractalpus.podcast.pipeline was retired in v5.5.0 (see archive/frontier-2026-12-28).")
 from fractalpus.quality.deliverable_qa_gate import (
     validate_deliverable_qa_receipt,
     verify_deliverable_qa,

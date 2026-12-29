@@ -26,7 +26,10 @@ from types import ModuleType
 from typing import Any, Mapping, Sequence
 
 from fractalpus._paths import load_plugin_script
-from fractalpus.frontier.wave_planner import globs_intersect, normalize_repo_glob
+from fractalpus.board_cells.glob_overlap import (
+    globs_may_overlap as globs_intersect,
+    normalize_owned_glob as normalize_repo_glob,
+)
 from fractalpus.smartscripts import recorder
 from fractalpus.smartscripts.dag import resolve_adaptive_concurrency
 

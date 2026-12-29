@@ -791,24 +791,20 @@ def replenish_arena_suite(
     *,
     verifier_votes: Sequence[Any] | None = None,
 ) -> Any:
-    """Bridge ZPD hard-task generation to replenish a retired saturated FrontierArenaV2 suite."""
-    from fractalpus.frontier_arena_v2 import FrontierArenaV2
-
-    target_arena = arena if arena is not None else FrontierArenaV2()
-    return target_arena.replenish_suite(retired_suite_id, verifier_votes=verifier_votes)
+    """Retired v5.5.0 bridge (fractalpus.frontier_arena_v2 moved to archive/frontier-2026-12-28)."""
+    raise RuntimeError(
+        "fractalpus.frontier_arena_v2 was retired in v5.5.0 "
+        "(see archive/frontier-2026-12-28)."
+    )
 
 
 def run_frontier_arena_self_test() -> dict[str, Any]:
-    """Run FrontierArenaV2 deterministic self-test via live runtime bridge."""
-    from fractalpus.frontier_arena_v2 import FrontierArenaV2
-
-    result = FrontierArenaV2().run_self_test()
-    if "ok" not in result:
-        result["ok"] = bool(
-            result.get("leaderboard")
-            and result.get("step1", {}).get("replenished_suites")
-        )
-    return result
+    """Retired v5.5.0 FrontierArenaV2 self-test."""
+    return {
+        "ok": False,
+        "retired": True,
+        "reason": "fractalpus.frontier_arena_v2 was retired in v5.5.0",
+    }
 
 
 def run_self_test() -> dict[str, Any]:

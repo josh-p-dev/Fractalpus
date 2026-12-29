@@ -67,7 +67,7 @@ fractalpus capabilities --verify-live
 
 | Pillar | Verified Runtime Capability |
 | :--- | :--- |
-| **4-System Architecture** | **System-0** Unified `19`-Crate Native Blood Core (`<5ms` target, dual-mode parity with fail-closed Python fallback) · **System-1** Hosted `jev-1.16.0` (optional) · **System-2** Embedded OpenRouter `:floor` · **System-2** Agentic Swarm + optional Cross-Family Codex/Astra (explicitly opt-in — never blocks users without Codex). |
+| **4-System Architecture** | **System-0** Unified `18`-Crate Native Blood Core (`<5ms` target, dual-mode parity with fail-closed Python fallback) · **System-1** Hosted `jev-1.16.0` (optional) · **System-2** Embedded OpenRouter `:floor` · **System-2** Agentic Swarm + optional Cross-Family Codex/Astra (explicitly opt-in — never blocks users without Codex). |
 | **Autonomic Living Organs** | `plan-council`, `shatter`, `hunt-smartscripts`, `reopen-ideas`, `deliverable-qa`, `release-train`, `auto-upgrade`, and Standing Self-Ops Authority. |
 | **Pragmatic 3-Substrate & Anti-Brick Shield** | Python orchestrator + native Blood hooks/kernel + Rust `crates/fractalpus-cul/` for Win32/DXGI (experimental Mojo archived at tag `archive/experimental-mojo`); pure-stdlib Bucket-A hooks, `python -I -S -B` isolation canary, atomic A/B rollback, and out-of-band watchdog. |
 | **Honest `LIVE_VERIFIED` Receipts** | Synced with `docs/FOOM_RECEIPT.md`: `<5ms` native hook latency **PENDING / NOT YET MEASURED**; 24-cluster `#368` holdout **PENDING / NOT YET MEASURED**; 12-cluster live holdout **FALSIFIED** (`e < 20`). |
@@ -111,12 +111,12 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
 | **Version** | `v5.4.7` | `pyproject.toml` |
-| **Top-Level CLI Commands** | `186` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
-| **Bundled Skills** | `28` | `skills/*/SKILL.md` |
+| **Top-Level CLI Commands** | `148` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
+| **Bundled Skills** | `26` | `skills/*/SKILL.md` |
 | **PCP Matrix** | `5 × 16` (`5` levels × `16` core roles) | `pcp/levels/` × `pcp/roles/` |
-| **Live Scripts** | `81` | `scripts/*.py` |
-| **Core Python Modules** | `1251` | `fractalpus/**/*.py` |
-| **Native Blood Crates** | `19` | `fractalpus-native/*/package.blood` |
+| **Live Scripts** | `76` | `scripts/*.py` |
+| **Core Python Modules** | `1157` | `fractalpus/**/*.py` |
+| **Native Blood Crates** | `18` | `fractalpus-native/*/package.blood` |
 | **Registered Organ Probes** | `10` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
 | **Model Defaults (`fractalpus.config.json`)** | L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` | `fractalpus.config.json` (`models`) |
 | **Shift Budgets (Turns)** | L0 `150/175` · L1–L3 `150/175` | `fractalpus.config.json` (`shift_budgets`) |
@@ -126,18 +126,18 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
 | **`#368` Holdout Status** | 24-cluster: `PENDING / NOT YET MEASURED` · 12-cluster live: `FALSIFIED` (`e < 20`) | `docs/FOOM_RECEIPT.md` |
 
 <details>
-<summary>Compact Inventory (16 PCP roles · 28 skills · 19 Blood crates)</summary>
+<summary>Compact Inventory (16 PCP roles · 26 skills · 18 Blood crates)</summary>
 
-- **Native Blood Crates (19):** `architect` · `autopilot` · `bloodshot` · `bus_comms` · `cli` · `hooks` · `humanizer` · `intel` · `kernel` · `lifecycle` · `mcp` · `memory` · `octopus_brain` · `oracle_rsi` · `podcast`
-  `quality_gates` · `smartscripts` · `sys_ffi` · `wire_mesh`
+- **Native Blood Crates (18):** `architect` · `autopilot` · `bus_comms` · `cli` · `hooks` · `humanizer` · `intel` · `kernel` · `lifecycle` · `mcp` · `memory` · `octopus_brain` · `oracle_rsi` · `podcast` · `quality_gates`
+  `smartscripts` · `sys_ffi` · `wire_mesh`
 - **PCP Roles (16):** `architect` · `blood_worker` · `bounty_hunter` · `builder` · `chief_of_staff` · `coordinator` · `formal_prover` · `ghost_hands_operator` · `integrator` · `mutation_verifier` · `oss_diplomat`
   `researcher` · `showrunner` · `skeptic` · `taste_critic` · `verifier`
-- **Skills (28):** `/astra-sniper` · `/blood` · `/bloodshot` · `/borax-party` · `/chief-of-staff` · `/cul` · `/exorcise` · `/gh-board` · `/gh-portal` · `/humanizer` · `/init-org` · `/jev` · `/l0` · `/l1` · `/l2` · `/l3`
-  `/ops-delegate` · `/pcp` · `/peer-reviewer` · `/podcast` · `/recover-intent` · `/research-plan` · `/rsi-loop` · `/setup-keys` · `/shatter` · `/shift-handoff` · `/smartscripts` · `/upgrade`
+- **Skills (26):** `/astra-sniper` · `/blood` · `/borax-party` · `/chief-of-staff` · `/cul` · `/exorcise` · `/gh-board` · `/gh-portal` · `/humanizer` · `/init-org` · `/jev` · `/l0` · `/l1` · `/l2` · `/l3`
+  `/ops-delegate` · `/pcp` · `/peer-reviewer` · `/recover-intent` · `/research-plan` · `/rsi-loop` · `/setup-keys` · `/shatter` · `/shift-handoff` · `/smartscripts` · `/upgrade`
 
 </details>
 
-Full CLI inventory (186 commands): see [`llms.txt`](llms.txt) and [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md).
+Full CLI inventory (148 commands): see [`llms.txt`](llms.txt) and [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md).
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:END -->
 
 Release history lives in [`CHANGELOG.md`](CHANGELOG.md). Benchmark receipts, negative results, and historical wave logs live in [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md).

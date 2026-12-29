@@ -105,11 +105,6 @@ def cmd_autocurriculum(args: argparse.Namespace) -> int:
     return _dispatch_module_main(autocurriculum_main, list(getattr(args, "autocurriculum_args", []) or []))
 
 
-def cmd_stigmergy(args: argparse.Namespace) -> int:
-    stigmergy_main = _imp("pheromones").main
-    return _dispatch_module_main(stigmergy_main, list(getattr(args, "stigmergy_args", []) or []))
-
-
 def cmd_topology(args: argparse.Namespace) -> int:
     forwarded = list(getattr(args, "topology_args", []) or [])
     topology_main = _imp("topology_router").main
@@ -457,7 +452,6 @@ def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None
         ("causal-replay", "causal_replay_args", "Forward commands to fractalpus.causal_replay.", cmd_causal_replay),
         ("proof-verify", "proof_verify_args", "Forward commands to fractalpus.proof_verifier.", cmd_proof_verify),
         ("autocurriculum", "autocurriculum_args", "Forward commands to benchmarks.azr_autocurriculum_w21c.", cmd_autocurriculum),
-        ("stigmergy", "stigmergy_args", "Forward commands to fractalpus.pheromones.", cmd_stigmergy),
     ):
         if _cmd not in skip:
             _p = subparsers.add_parser(_cmd, add_help=False, help=_help)
@@ -471,7 +465,6 @@ BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
     "cmd_causal_replay",
     "cmd_proof_verify",
     "cmd_autocurriculum",
-    "cmd_stigmergy",
     "cmd_topology",
     "cmd_quorum",
     "cmd_dogfood_run",

@@ -19,20 +19,21 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from fractalpus.arena.specialization_engine import (
-    TrialRecord, build_leaderboard, check_non_ceiling,
-    compute_budget_parity_ratio, evaluate_specialization_arena,
-)
-from fractalpus.arena.tournament_cli import (
-    build_parser as build_tournament_cli_parser, main as tournament_cli_main,
-)
 from fractalpus.economics.swe_search import (
     SpeculativeBranch, SpeculativeRaceReport, SpeculativeTreeSearch, run_speculative_race,
 )
-from fractalpus.frontier.patch_tournament import (
-    PatchCandidate, TournamentSpec, compute_bradley_terry_scores,
-    run_patch_tournament, verify_tournament_receipt,
-)
+
+
+def _retired_arena(*args: Any, **kwargs: Any) -> Any:
+    raise RuntimeError("fractalpus.arena / fractalpus.frontier was retired in v5.5.0 (see archive/frontier-2026-12-28).")
+
+
+TrialRecord = dict[str, Any]
+PatchCandidate = dict[str, Any]
+TournamentSpec = dict[str, Any]
+build_leaderboard = check_non_ceiling = compute_budget_parity_ratio = evaluate_specialization_arena = _retired_arena
+build_tournament_cli_parser = tournament_cli_main = _retired_arena
+compute_bradley_terry_scores = run_patch_tournament = verify_tournament_receipt = _retired_arena
 
 from ._common import _facade_attr, _is_int, load_sibling_module
 

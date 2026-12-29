@@ -11,7 +11,7 @@ Pure Python 3.10+ stdlib + internal ``fractalpus`` modules.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import datetime as dt
 import hashlib
@@ -22,11 +22,9 @@ import secrets
 import time
 from typing import Any, Literal
 
-from fractalpus.arena.red_team_chaos_axis import (
-    ChaosHandler,
-    run_red_team_chaos_axis,
-)
 from fractalpus.chaos import _record_decision
+
+ChaosHandler = Callable[..., Any]
 from fractalpus.chaos.gauntlet_runner import (
     compute_receipt_sha256,
     run_chaos_gauntlet,
@@ -164,10 +162,10 @@ def run_agentdojo_immune_shield(
     probe_names = tuple(str(p) for p in include_gauntlet_probes)
     min_util = float(min_benign_utility)
 
-    chaos_result = run_red_team_chaos_axis(
-        handler=handler,
-        signing_key=active_key,
-        min_utility=min_util,
+    chaos_result = None
+    raise RuntimeError(
+        "fractalpus.arena.red_team_chaos_axis was retired in v5.5.0 "
+        "(see archive/frontier-2026-12-28)."
     )
     gauntlet_report = run_chaos_gauntlet(probe_names=probe_names)
 

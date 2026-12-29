@@ -9,15 +9,19 @@ from typing import Any
 import dataclasses
 import tempfile
 
-from fractalpus.arena.singularity_arena import EXIT_REGRESSION
-from fractalpus.arena.singularity_arena import ReleaseRunReceipt
-from fractalpus.arena.singularity_arena import compare_release_receipts
+from fractalpus.consolidation.overlay_evolver import EXIT_REGRESSION
+from fractalpus.consolidation.overlay_evolver import compare_release_receipts
+
+ReleaseRunReceipt = dict[str, Any]
 from fractalpus.consolidation.overlay_evolver import OverlayProposal
 from fractalpus.economics.pareto_bandit import ArmSpec
 from fractalpus.economics.pareto_bandit import ParetoBandit
 from fractalpus.economics.pareto_bandit import TradeoffVector
-from fractalpus.evolution.gepa_dgm_daemon import EvolutionDaemonConfig
-from fractalpus.evolution.gepa_dgm_daemon import run_evolution_daemon
+EvolutionDaemonConfig = dict[str, Any]
+
+
+def run_evolution_daemon(*args: Any, **kwargs: Any) -> Any:
+    raise RuntimeError("fractalpus.evolution.gepa_dgm_daemon was retired in v5.5.0 (see archive/frontier-2026-12-28).")
 
 from ._common import (
     _facade,

@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from collections import deque
@@ -200,6 +201,9 @@ def _read_json_safe(path: Path) -> dict[str, Any]:
 
 _PY_SCAN_SKIP_DIRS: frozenset[str] = frozenset({
     ".git",
+    ".hg",
+    ".svn",
+    ".worktrees",
     ".ops",
     ".venv",
     "venv",
@@ -829,6 +833,90 @@ def get_organ_activation_summary(
     }
 
 
+_PROBE_SECTION_JOIN_TIMEOUT_S = 15.0
+
+
+def _fast_which_available(candidates: set[str]) -> set[str]:
+    """Return the subset of ``candidates`` found as executables on ``PATH``.
+
+    Performs a single ``os.scandir`` pass over each ``PATH`` directory rather than
+    repeatedly calling ``shutil.which`` (which stats ``len(PATH) * len(PATHEXT)``
+    paths per binary on Windows). Never returns or stores absolute paths.
+    """
+    if not candidates:
+        return set()
+    is_windows = os.name == "nt"
+    if is_windows:
+        target_map: dict[str, set[str]] = {}
+        for c in candidates:
+            target_map.setdefault(c.lower(), set()).add(c)
+        raw_pathext = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+        pathext_tuple = tuple(
+            ext.strip().lower() for ext in raw_pathext.split(os.pathsep) if ext.strip()
+        )
+        pathext_set = set(pathext_tuple)
+    else:
+        target_map = {c: {c} for c in candidates}
+        pathext_tuple = ()
+        pathext_set = set()
+
+    found: set[str] = set()
+    remaining_keys = set(target_map.keys())
+    path_dirs = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    if is_windows and "NoDefaultCurrentDirectoryInExePath" not in os.environ:
+        path_dirs.insert(0, os.getcwd())
+    seen_dirs: set[str] = set()
+
+    for raw_dir in path_dirs:
+        if not remaining_keys:
+            break
+        dir_key = raw_dir.lower() if is_windows else raw_dir
+        if dir_key in seen_dirs:
+            continue
+        seen_dirs.add(dir_key)
+        try:
+            with os.scandir(raw_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if is_windows:
+                        low = name.lower()
+                        matched_key: str | None = None
+                        if low in remaining_keys:
+                            matched_key = low
+                        else:
+                            dot_idx = low.rfind(".")
+                            if dot_idx > 0:
+                                ext = low[dot_idx:]
+                                if ext in pathext_set:
+                                    stem = low[:dot_idx]
+                                    if stem in remaining_keys:
+                                        matched_key = stem
+                        if matched_key is None:
+                            continue
+                        try:
+                            if entry.is_file():
+                                found.update(target_map[matched_key])
+                                remaining_keys.discard(matched_key)
+                                if not remaining_keys:
+                                    return found
+                        except OSError:
+                            continue
+                    else:
+                        if name not in remaining_keys:
+                            continue
+                        try:
+                            if entry.is_file() and os.access(entry.path, os.X_OK):
+                                found.update(target_map[name])
+                                remaining_keys.discard(name)
+                                if not remaining_keys:
+                                    return found
+                        except OSError:
+                            continue
+        except OSError:
+            continue
+    return found
+
+
 def probe_environment(
     repo_root: Path,
     *,
@@ -841,14 +929,88 @@ def probe_environment(
 
     Never reads secrets/credentials and never emits absolute machine or home paths.
     """
+    t_total = time.perf_counter()
     root = Path(repo_root).expanduser().resolve()
     home = Path(home_dir).expanduser().resolve() if home_dir is not None else Path.home()
 
+    section_elapsed_ms: dict[str, float] = {
+        "harnesses": 0.0,
+        "toolchains": 0.0,
+        "repo_signals": 0.0,
+        "repo_config_version": 0.0,
+        "subsystems": 0.0,
+        "organ_activation": 0.0,
+    }
+    section_results: dict[str, Any] = {}
+    threads: list[tuple[str, threading.Thread]] = []
+
+    def _run_section(name: str, fn: Callable[[], Any]) -> None:
+        t0 = time.perf_counter()
+        try:
+            section_results[name] = fn()
+        except Exception as exc:
+            if name == "organ_activation":
+                section_results[name] = {
+                    "available": True,
+                    "ok": None,
+                    "summary": {},
+                    "failing_organs": [],
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            else:
+                section_results[name] = {"__error__": exc}
+        finally:
+            section_elapsed_ms[name] = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    def _start_section(name: str, fn: Callable[[], Any]) -> None:
+        t = threading.Thread(
+            target=_run_section,
+            args=(name, fn),
+            name=f"probe_{name}",
+            daemon=True,
+        )
+        t.start()
+        threads.append((name, t))
+
+    _start_section("repo_signals", lambda: _detect_repo_signals(root))
+    _start_section("repo_config_version", lambda: resolve_repo_config_version(root))
+    _start_section("subsystems", lambda: {"worktree_gc": probe_worktree_gc_subsystem(root)})
+    if include_organ_activation:
+        _start_section(
+            "organ_activation",
+            lambda: get_organ_activation_summary(
+                root,
+                include_subpackage_wiring=include_subpackage_wiring,
+            ),
+        )
+
+    # Deduplicate binary lookups across harnesses and toolchains.
+    # For the default ``shutil.which`` prober, perform a single PATH scandir pass;
+    # for custom callables (e.g. unit test mocks), invoke sequentially with caching
+    # so non-thread-safe mocks remain completely safe.
+    bin_cache: dict[str, str | None] = {}
+    fast_found: set[str] | None = None
+    if probe_bin is shutil.which:
+        all_candidates: set[str] = set()
+        for spec in _HARNESS_SPECS.values():
+            all_candidates.update(spec["binaries"])
+        for candidates in _TOOLCHAIN_SPECS.values():
+            all_candidates.update(candidates)
+        fast_found = _fast_which_available(all_candidates)
+
+    def _probe_bin_cached(candidate: str) -> bool:
+        if fast_found is not None:
+            return candidate in fast_found
+        if candidate not in bin_cache:
+            bin_cache[candidate] = probe_bin(candidate)
+        return bool(bin_cache[candidate])
+
+    t_harnesses = time.perf_counter()
     harnesses: dict[str, dict[str, Any]] = {}
     for name, spec in _HARNESS_SPECS.items():
         found_bin: str | None = None
         for candidate in spec["binaries"]:
-            if probe_bin(candidate):
+            if _probe_bin_cached(candidate):
                 found_bin = candidate
                 break
         repo_markers = [m for m in spec["repo_markers"] if (root / m).exists()]
@@ -861,35 +1023,86 @@ def probe_environment(
             "repo_markers": sorted(repo_markers),
             "home_markers_present": sorted(home_markers),
         }
+    section_elapsed_ms["harnesses"] = round((time.perf_counter() - t_harnesses) * 1000.0, 2)
 
+    t_toolchains = time.perf_counter()
     toolchains: dict[str, dict[str, Any]] = {}
     for name, candidates in _TOOLCHAIN_SPECS.items():
         found_bin = None
         for candidate in candidates:
-            if probe_bin(candidate):
+            if _probe_bin_cached(candidate):
                 found_bin = candidate
                 break
         toolchains[name] = {
             "available": found_bin is not None,
             "binary_name": found_bin,
         }
+    section_elapsed_ms["toolchains"] = round((time.perf_counter() - t_toolchains) * 1000.0, 2)
 
-    repo_signals = _detect_repo_signals(root)
-    repo_config_version = resolve_repo_config_version(root)
-    subsystems = {
-        "worktree_gc": probe_worktree_gc_subsystem(root),
-    }
+    deadline = time.perf_counter() + _PROBE_SECTION_JOIN_TIMEOUT_S
+    for name, t in threads:
+        remaining = max(0.0, deadline - time.perf_counter())
+        t.join(timeout=remaining)
+        if t.is_alive():
+            if name == "organ_activation":
+                section_results[name] = {
+                    "available": True,
+                    "ok": None,
+                    "summary": {},
+                    "failing_organs": [],
+                    "error": f"timed out after {_PROBE_SECTION_JOIN_TIMEOUT_S:.1f}s",
+                }
+            elif name == "repo_config_version":
+                section_results[name] = {
+                    "schema_version": "",
+                    "lock_version": "",
+                    "lock_schema_version": "",
+                }
+            elif name == "subsystems":
+                section_results[name] = {}
+            elif name == "repo_signals":
+                section_results[name] = {
+                    "languages": [],
+                    "python": False,
+                    "rust": False,
+                    "node_ts": False,
+                    "go": False,
+                    "github_actions": False,
+                    "workflow_count": 0,
+                    "workflow_files": [],
+                    "fractalpus_cartridge": False,
+                    "has_ops_config": False,
+                    "has_agents_md": False,
+                    "has_graveyard": False,
+                    "has_routing_ledger": False,
+                }
+            section_elapsed_ms[name] = round(
+                max(section_elapsed_ms.get(name, 0.0), _PROBE_SECTION_JOIN_TIMEOUT_S * 1000.0),
+                2,
+            )
+
+    for key in ("repo_signals", "repo_config_version", "subsystems"):
+        val = section_results.get(key)
+        if isinstance(val, dict) and "__error__" in val:
+            raise val["__error__"]
+
+    repo_signals = section_results["repo_signals"]
+    repo_config_version = section_results["repo_config_version"]
+    subsystems = section_results["subsystems"]
     detected_harnesses = sorted(k for k, v in harnesses.items() if v["detected"])
     available_toolchains = sorted(k for k, v in toolchains.items() if v["available"])
 
     organ_activation = (
-        get_organ_activation_summary(root, include_subpackage_wiring=include_subpackage_wiring)
+        section_results["organ_activation"]
         if include_organ_activation
         else {"available": True, "skipped": True, "reason": "fast_mode"}
     )
+    elapsed_ms = round((time.perf_counter() - t_total) * 1000.0, 2)
 
     return {
         "schema_version": "1.0",
+        "elapsed_ms": elapsed_ms,
+        "section_elapsed_ms": section_elapsed_ms,
         "repo_name": root.name,
         "repo_config_version": repo_config_version,
         "harnesses": harnesses,

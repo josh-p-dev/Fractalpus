@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import tempfile
 import threading
 import time
 from typing import Any
@@ -43,7 +44,15 @@ from fractalpus.infra.resilience import (
     _extract_status_code,
     classify_error,
 )
-from fractalpus.intel.provider_router import normalize_budget_policy, select_provider_route
+from fractalpus.intel.provider_router import (
+    QUALITY_FAILURE,
+    TRANSPORT_402,
+    TRANSPORT_429,
+    ProviderHealthTracker,
+    classify_transport_outcome,
+    normalize_budget_policy,
+    select_provider_route,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -240,9 +249,14 @@ class IntelResult:
     output_tokens: int = 0
     estimated_cost_usd: float = 0.0
     cache_hit: bool = False
+    coalesced: bool = False
     latency_ms: float = 0.0
     fallback_used: bool = False
     error: str | None = None
+    error_category: str | None = None
+    status_code: int | None = None
+    retry_after_s: float | None = None
+    affects_quality_score: bool = False
     tool_trace: tuple[dict[str, Any], ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
@@ -255,20 +269,277 @@ class IntelResult:
             "output_tokens": self.output_tokens,
             "estimated_cost_usd": self.estimated_cost_usd,
             "cache_hit": self.cache_hit,
+            "coalesced": self.coalesced,
             "latency_ms": round(self.latency_ms, 3),
             "fallback_used": self.fallback_used,
             "error": self.error,
+            "error_category": self.error_category,
+            "status_code": self.status_code,
+            "retry_after_s": self.retry_after_s,
+            "affects_quality_score": self.affects_quality_score,
             "tool_trace": list(self.tool_trace),
         }
 
 
+_EPHEMERAL_CACHE_KEYS = frozenset({
+    "timestamp",
+    "created_at",
+    "updated_at",
+    "request_id",
+    "trace_id",
+    "nonce",
+    "api_key",
+    "authorization",
+    "headers",
+    "x-request-id",
+})
+
+
+def _canonicalize_cache_value(value: Any) -> Any:
+    """Normalize nested request payloads for deterministic, secret-free SHA-256 hashing."""
+    if isinstance(value, str):
+        return redact_egress_text(value)
+    if isinstance(value, Mapping):
+        cleaned: dict[str, Any] = {}
+        for k in sorted(value.keys(), key=lambda x: str(x)):
+            k_str = str(k)
+            if k_str.strip().lower() in _EPHEMERAL_CACHE_KEYS:
+                continue
+            v = value[k]
+            if v is None:
+                continue
+            cleaned[k_str] = _canonicalize_cache_value(v)
+        return cleaned
+    if isinstance(value, (list, tuple)):
+        return [_canonicalize_cache_value(item) for item in value]
+    return value
+
+
+def compute_cache_key(payload: Mapping[str, Any]) -> str:
+    """Compute a deterministic SHA-256 key over canonical normalized request inputs.
+
+    Excludes ephemeral timestamps/request IDs and redacts secrets (Bucket-A hygiene).
+    """
+    normalized = _canonicalize_cache_value(payload)
+    canonical = json.dumps(normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _atomic_replace_with_retry(
+    src: Path,
+    dst: Path,
+    *,
+    max_attempts: int = 20,
+    base_delay_s: float = 0.005,
+) -> None:
+    """Atomically replace ``dst`` with ``src``, retrying transient Windows sharing violations."""
+    last_exc: OSError | None = None
+    for attempt in range(max_attempts):
+        try:
+            os.replace(str(src), str(dst))
+            return
+        except (PermissionError, OSError) as exc:
+            winerr = getattr(exc, "winerror", None)
+            if isinstance(exc, PermissionError) or winerr in (5, 32, 33):
+                last_exc = exc
+                time.sleep(min(0.1, base_delay_s * (attempt + 1)))
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+
+
+def _atomic_write_json(path: Path, data: Mapping[str, Any]) -> None:
+    """Write JSON atomically via same-directory temp file + Windows-safe os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = json.dumps(data, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.stem[:12]}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(encoded)
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+        _atomic_replace_with_retry(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _read_json_with_retry(
+    path: Path,
+    *,
+    max_attempts: int = 5,
+    base_delay_s: float = 0.005,
+) -> dict[str, Any] | None:
+    """Read a JSON cache file safely, retrying transient Windows sharing locks."""
+    if not path.is_file():
+        return None
+    for attempt in range(max_attempts):
+        try:
+            raw = path.read_text(encoding="utf-8")
+            decoded = json.loads(raw)
+            return decoded if isinstance(decoded, dict) else None
+        except FileNotFoundError:
+            return None
+        except (PermissionError, OSError) as exc:
+            winerr = getattr(exc, "winerror", None)
+            if isinstance(exc, PermissionError) or winerr in (5, 32, 33):
+                time.sleep(base_delay_s * (attempt + 1))
+                continue
+            return None
+        except (json.JSONDecodeError, ValueError):
+            return None
+    return None
+
+
+class _InFlightCall:
+    __slots__ = ("error", "event", "result", "waiters")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.result: Any = None
+        self.error: BaseException | None = None
+        self.waiters: int = 0
+
+
+class SingleflightGroup:
+    """Thread-safe in-process singleflight coalescer.
+
+    When N threads concurrently invoke ``do(key, fn)`` for the same key, only
+    one leader executes ``fn()`` while all waiters block on its event and
+    receive the leader's result (or exception) without deadlocking or stranding.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._inflight: dict[str, _InFlightCall] = {}
+
+    def do(self, key: str, fn: Callable[[], Any]) -> tuple[Any, bool]:
+        """Execute ``fn`` as leader or coalesce onto an active leader for ``key``.
+
+        Returns ``(result, coalesced)`` where ``coalesced`` is ``False`` for the
+        leader and ``True`` for coalesced waiters.
+        """
+        with self._lock:
+            existing = self._inflight.get(key)
+            if existing is not None:
+                existing.waiters += 1
+                is_leader = False
+                call = existing
+            else:
+                call = _InFlightCall()
+                self._inflight[key] = call
+                is_leader = True
+
+        if not is_leader:
+            call.event.wait()
+            if call.error is not None:
+                raise call.error
+            return call.result, True
+
+        try:
+            res = fn()
+            call.result = res
+            return res, False
+        except BaseException as exc:
+            call.error = exc
+            raise
+        finally:
+            with self._lock:
+                self._inflight.pop(key, None)
+            call.event.set()
+
+
+_SHARED_SINGLEFLIGHT_LOCK = threading.Lock()
+_SHARED_SINGLEFLIGHT_GROUPS: dict[str, SingleflightGroup] = {}
+
+
+def _get_shared_singleflight(namespace: str) -> SingleflightGroup:
+    with _SHARED_SINGLEFLIGHT_LOCK:
+        grp = _SHARED_SINGLEFLIGHT_GROUPS.get(namespace)
+        if grp is None:
+            grp = SingleflightGroup()
+            _SHARED_SINGLEFLIGHT_GROUPS[namespace] = grp
+        return grp
+
+
 class IntelCache:
-    """SHA-256 content-addressed SQLite cache for embedded LLM responses."""
+    """SHA-256 content-addressed atomic disk + SQLite cache for embedded LLM responses."""
 
     def __init__(self, db_path: Path | str) -> None:
         self._db_path = Path(db_path)
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._init_db()
+        self._use_sqlite = self._db_path.suffix.lower() in {".sqlite", ".sqlite3", ".db"}
+        if self._use_sqlite:
+            self._db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._disk_dir = self._db_path.parent / f"{self._db_path.stem}_sha256"
+            self._disk_dir.mkdir(parents=True, exist_ok=True)
+            self._init_db()
+        else:
+            self._disk_dir = self._db_path
+            self._disk_dir.mkdir(parents=True, exist_ok=True)
+        self._locks_dir = self._disk_dir / ".locks"
+        self._locks_dir.mkdir(parents=True, exist_ok=True)
+        self._io_lock = threading.RLock()
+
+    @property
+    def disk_dir(self) -> Path:
+        return self._disk_dir
+
+    def _entry_path(self, cache_key: str) -> Path:
+        return self._disk_dir / f"{cache_key}.json"
+
+    def _lock_path(self, cache_key: str) -> Path:
+        return self._locks_dir / f"{cache_key}.lock"
+
+    def try_acquire_lock(self, cache_key: str, *, stale_after_s: float = 60.0) -> Path | None:
+        """Atomically acquire a cross-process lock file for ``cache_key`` (O_CREAT|O_EXCL)."""
+        lock_file = self._lock_path(cache_key)
+        self._locks_dir.mkdir(parents=True, exist_ok=True)
+        for _ in range(2):
+            try:
+                fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                try:
+                    meta = json.dumps({"pid": os.getpid(), "ts": time.time()}).encode("utf-8")
+                    os.write(fd, meta)
+                finally:
+                    os.close(fd)
+                return lock_file
+            except FileExistsError:
+                try:
+                    age_s = time.time() - lock_file.stat().st_mtime
+                    if age_s > max(5.0, float(stale_after_s)):
+                        lock_file.unlink(missing_ok=True)
+                        continue
+                except OSError:
+                    continue
+                return None
+            except OSError:
+                return None
+        return None
+
+    def release_lock(self, lock_file: Path | None) -> None:
+        """Release a previously acquired cross-process lock file."""
+        if lock_file is None:
+            return
+        try:
+            lock_file.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self._db_path), timeout=10.0)
@@ -278,6 +549,7 @@ class IntelCache:
     def _init_db(self) -> None:
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA busy_timeout=10000;")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS intel_cache (
@@ -294,27 +566,52 @@ class IntelCache:
 
     @staticmethod
     def make_key(payload: Mapping[str, Any]) -> str:
-        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        return compute_cache_key(payload)
 
     def get(self, cache_key: str) -> dict[str, Any] | None:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT model, response_text, input_tokens, output_tokens FROM intel_cache WHERE cache_key = ?",
-                (cache_key,),
-            ).fetchone()
-            if row is None:
-                return None
-            conn.execute(
-                "UPDATE intel_cache SET hit_count = hit_count + 1 WHERE cache_key = ?",
-                (cache_key,),
-            )
+        # 1. Fast atomic SHA-256 disk entry read (serialized in-process for Windows safety)
+        with self._io_lock:
+            disk_entry = _read_json_with_retry(self._entry_path(cache_key))
+        if disk_entry is not None and isinstance(disk_entry.get("response_text"), str):
+            if self._use_sqlite:
+                try:
+                    with self._connect() as conn:
+                        conn.execute(
+                            "UPDATE intel_cache SET hit_count = hit_count + 1 WHERE cache_key = ?",
+                            (cache_key,),
+                        )
+                except sqlite3.Error:
+                    pass
             return {
-                "model": str(row["model"]),
-                "response_text": str(row["response_text"]),
-                "input_tokens": int(row["input_tokens"]),
-                "output_tokens": int(row["output_tokens"]),
+                "model": str(disk_entry.get("model") or ""),
+                "response_text": str(disk_entry["response_text"]),
+                "input_tokens": int(disk_entry.get("input_tokens") or 0),
+                "output_tokens": int(disk_entry.get("output_tokens") or 0),
             }
+
+        # 2. Fallback to SQLite index if present
+        if not self._use_sqlite:
+            return None
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT model, response_text, input_tokens, output_tokens FROM intel_cache WHERE cache_key = ?",
+                    (cache_key,),
+                ).fetchone()
+                if row is None:
+                    return None
+                conn.execute(
+                    "UPDATE intel_cache SET hit_count = hit_count + 1 WHERE cache_key = ?",
+                    (cache_key,),
+                )
+                return {
+                    "model": str(row["model"]),
+                    "response_text": str(row["response_text"]),
+                    "input_tokens": int(row["input_tokens"]),
+                    "output_tokens": int(row["output_tokens"]),
+                }
+        except sqlite3.Error:
+            return None
 
     def put(
         self,
@@ -325,30 +622,63 @@ class IntelCache:
         input_tokens: int,
         output_tokens: int,
     ) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO intel_cache (
-                    cache_key, model, response_text, input_tokens, output_tokens, created_at, hit_count
-                ) VALUES (?, ?, ?, ?, ?, ?, 0)
-                ON CONFLICT(cache_key) DO UPDATE SET
-                    model = excluded.model,
-                    response_text = excluded.response_text,
-                    input_tokens = excluded.input_tokens,
-                    output_tokens = excluded.output_tokens,
-                    created_at = excluded.created_at
-                """,
-                (cache_key, model, response_text, int(input_tokens), int(output_tokens), time.time()),
-            )
+        safe_text = redact_egress_text(response_text)
+        entry_payload = {
+            "cache_key": cache_key,
+            "model": str(model),
+            "response_text": safe_text,
+            "input_tokens": int(input_tokens),
+            "output_tokens": int(output_tokens),
+            "created_at": time.time(),
+        }
+        with self._io_lock:
+            _atomic_write_json(self._entry_path(cache_key), entry_payload)
+
+        if not self._use_sqlite:
+            return
+        for attempt in range(4):
+            try:
+                with self._connect() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO intel_cache (
+                            cache_key, model, response_text, input_tokens, output_tokens, created_at, hit_count
+                        ) VALUES (?, ?, ?, ?, ?, ?, 0)
+                        ON CONFLICT(cache_key) DO UPDATE SET
+                            model = excluded.model,
+                            response_text = excluded.response_text,
+                            input_tokens = excluded.input_tokens,
+                            output_tokens = excluded.output_tokens,
+                            created_at = excluded.created_at
+                        """,
+                        (cache_key, model, safe_text, int(input_tokens), int(output_tokens), time.time()),
+                    )
+                return
+            except sqlite3.OperationalError:
+                if attempt < 3:
+                    time.sleep(0.01 * (attempt + 1))
+                    continue
+                return
 
     def stats(self) -> dict[str, Any]:
+        disk_entries = sum(1 for p in self._disk_dir.glob("*.json") if p.is_file())
+        if not self._use_sqlite:
+            return {
+                "db_path": str(self._db_path),
+                "disk_dir": str(self._disk_dir),
+                "entries": disk_entries,
+                "disk_entries": disk_entries,
+                "total_hits": 0,
+            }
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT COUNT(*) AS entries, COALESCE(SUM(hit_count), 0) AS total_hits FROM intel_cache"
             ).fetchone()
         return {
             "db_path": str(self._db_path),
-            "entries": int(row["entries"]) if row is not None else 0,
+            "disk_dir": str(self._disk_dir),
+            "entries": max(disk_entries, int(row["entries"]) if row is not None else 0),
+            "disk_entries": disk_entries,
             "total_hits": int(row["total_hits"]) if row is not None else 0,
         }
 
@@ -410,6 +740,8 @@ class OpenRouterClient:
         retry_backoff_s: float = 0.25,
         telemetry_callback: Callable[[str, dict[str, Any]], None] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        singleflight_enabled: bool = True,
+        provider_health: ProviderHealthTracker | None = None,
     ) -> None:
         self._explicit_api_key = api_key
         self._secrets_path = secrets_path
@@ -445,6 +777,11 @@ class OpenRouterClient:
         self.retry_backoff_s = max(0.0, float(retry_backoff_s))
         self._telemetry_callback = telemetry_callback
         self._sleep_fn: Callable[[float], None] = sleep_fn
+        self.singleflight_enabled = bool(singleflight_enabled)
+        self._external_provider_health = provider_health is not None
+        self.provider_health: ProviderHealthTracker = (
+            provider_health if provider_health is not None else ProviderHealthTracker()
+        )
         self._accounting_lock = threading.Lock()
         self._reserved_usd: float = 0.0
         self.total_input_tokens: int = 0
@@ -452,9 +789,18 @@ class OpenRouterClient:
         self.total_spent_usd: float = 0.0
         self.total_requests: int = 0
         self.cache_hits: int = 0
+        self.singleflight_coalesced: int = 0
         self._cache: IntelCache | None = (
             IntelCache(cache_path) if (self.cache_enabled and cache_path is not None) else None
         )
+        if self._cache is not None:
+            self._singleflight = _get_shared_singleflight(str(self._cache.disk_dir.resolve()))
+        else:
+            self._singleflight = SingleflightGroup()
+
+    def provider_health_snapshot(self, provider: str | None = None) -> dict[str, Any]:
+        """Return SS-10 isolated provider health / 402 / 429 telemetry snapshot."""
+        return self.provider_health.snapshot(provider)
 
     def _get_api_key(self) -> str | None:
         if self._explicit_api_key is not None:
@@ -486,6 +832,7 @@ class OpenRouterClient:
                 "total_spent_usd": self.total_spent_usd,
                 "total_requests": self.total_requests,
                 "cache_hits": self.cache_hits,
+                "singleflight_coalesced": self.singleflight_coalesced,
             }
 
     def _resolve_model(self, *, model: str | None, fast: bool, batch: bool) -> str:
@@ -669,6 +1016,7 @@ class OpenRouterClient:
         model: str,
         temperature: float = 0.2,
         max_tokens: int | None = None,
+        seed: int | None = None,
         response_format: Mapping[str, Any] | None = None,
         tools: Sequence[Mapping[str, Any]] | None = None,
         provider: Mapping[str, Any] | None = None,
@@ -684,6 +1032,8 @@ class OpenRouterClient:
         }
         if max_tokens is not None:
             payload["max_tokens"] = int(max_tokens)
+        if seed is not None:
+            payload["seed"] = int(seed)
         if response_format is not None:
             payload["response_format"] = dict(response_format)
         if tools is not None:
@@ -693,6 +1043,7 @@ class OpenRouterClient:
                 daily_budget_usd=self.daily_budget_usd,
                 auto_provider_routing=True,
                 require_parameters=bool(tools or response_format or reasoning),
+                health_tracker=self.provider_health if self._external_provider_health else None,
             )["provider"]
         if provider is not None:
             payload["provider"] = dict(provider)
@@ -700,9 +1051,8 @@ class OpenRouterClient:
             payload["reasoning"] = dict(reasoning)
 
         cache_active = self.cache_enabled if use_cache is None else bool(use_cache)
-        cache_key: str | None = None
-        if cache_active and self._cache is not None and not tools:
-            cache_key = self._cache.make_key(payload)
+        cache_key: str | None = compute_cache_key(payload) if not tools else None
+        if cache_active and self._cache is not None and cache_key is not None:
             cached = self._cache.get(cache_key)
             if cached is not None:
                 with self._accounting_lock:
@@ -723,6 +1073,157 @@ class OpenRouterClient:
                     None,
                 )
 
+        if self.singleflight_enabled and cache_key is not None:
+            sf_key = f"{self.endpoint}|{cache_key}"
+
+            def _run_leader() -> tuple[IntelResult, dict[str, Any] | None]:
+                return self._execute_with_cross_process_lock(
+                    payload=payload,
+                    outbound_messages=outbound_messages,
+                    model=model,
+                    cache_active=cache_active,
+                    cache_key=cache_key,
+                    t0=t0,
+                )
+
+            (leader_res, leader_raw), coalesced = self._singleflight.do(sf_key, _run_leader)
+            if coalesced:
+                with self._accounting_lock:
+                    self.total_requests += 1
+                    self.singleflight_coalesced += 1
+                    if leader_res.ok:
+                        self.cache_hits += 1
+                latency_ms = (time.perf_counter() - t0) * 1000.0
+                return (
+                    IntelResult(
+                        ok=leader_res.ok,
+                        text=leader_res.text,
+                        parsed_json=leader_res.parsed_json,
+                        model=leader_res.model,
+                        input_tokens=leader_res.input_tokens,
+                        output_tokens=leader_res.output_tokens,
+                        estimated_cost_usd=0.0,
+                        cache_hit=leader_res.ok,
+                        coalesced=True,
+                        latency_ms=latency_ms,
+                        fallback_used=leader_res.fallback_used,
+                        error=leader_res.error,
+                        error_category=leader_res.error_category,
+                        status_code=leader_res.status_code,
+                        retry_after_s=leader_res.retry_after_s,
+                        affects_quality_score=leader_res.affects_quality_score,
+                        tool_trace=leader_res.tool_trace,
+                    ),
+                    leader_raw,
+                )
+            return leader_res, leader_raw
+
+        return self._execute_upstream_completion(
+            payload=payload,
+            outbound_messages=outbound_messages,
+            model=model,
+            cache_active=cache_active,
+            cache_key=cache_key,
+            t0=t0,
+        )
+
+    def _execute_with_cross_process_lock(
+        self,
+        *,
+        payload: dict[str, Any],
+        outbound_messages: Sequence[Mapping[str, Any]],
+        model: str,
+        cache_active: bool,
+        cache_key: str,
+        t0: float,
+    ) -> tuple[IntelResult, dict[str, Any] | None]:
+        """Coordinate singleflight across OS processes via atomic lock files on cache_dir."""
+        if not (cache_active and self._cache is not None):
+            return self._execute_upstream_completion(
+                payload=payload,
+                outbound_messages=outbound_messages,
+                model=model,
+                cache_active=cache_active,
+                cache_key=cache_key,
+                t0=t0,
+            )
+
+        stale_after_s = max(30.0, self.timeout_seconds + 15.0)
+        wait_deadline = time.monotonic() + min(self.timeout_seconds, 30.0)
+        lock_file: Path | None = None
+
+        while True:
+            cached = self._cache.get(cache_key)
+            if cached is not None:
+                with self._accounting_lock:
+                    self.total_requests += 1
+                    self.cache_hits += 1
+                latency_ms = (time.perf_counter() - t0) * 1000.0
+                return (
+                    IntelResult(
+                        ok=True,
+                        text=cached["response_text"],
+                        model=cached["model"],
+                        input_tokens=cached["input_tokens"],
+                        output_tokens=cached["output_tokens"],
+                        estimated_cost_usd=0.0,
+                        cache_hit=True,
+                        coalesced=True,
+                        latency_ms=latency_ms,
+                    ),
+                    None,
+                )
+
+            lock_file = self._cache.try_acquire_lock(cache_key, stale_after_s=stale_after_s)
+            if lock_file is not None:
+                break
+            if time.monotonic() >= wait_deadline:
+                break
+            time.sleep(0.025)
+
+        try:
+            # Re-check cache after acquiring lock in case previous process just populated it.
+            cached_after = self._cache.get(cache_key)
+            if cached_after is not None:
+                with self._accounting_lock:
+                    self.total_requests += 1
+                    self.cache_hits += 1
+                latency_ms = (time.perf_counter() - t0) * 1000.0
+                return (
+                    IntelResult(
+                        ok=True,
+                        text=cached_after["response_text"],
+                        model=cached_after["model"],
+                        input_tokens=cached_after["input_tokens"],
+                        output_tokens=cached_after["output_tokens"],
+                        estimated_cost_usd=0.0,
+                        cache_hit=True,
+                        coalesced=True,
+                        latency_ms=latency_ms,
+                    ),
+                    None,
+                )
+            return self._execute_upstream_completion(
+                payload=payload,
+                outbound_messages=outbound_messages,
+                model=model,
+                cache_active=cache_active,
+                cache_key=cache_key,
+                t0=t0,
+            )
+        finally:
+            self._cache.release_lock(lock_file)
+
+    def _execute_upstream_completion(
+        self,
+        *,
+        payload: dict[str, Any],
+        outbound_messages: Sequence[Mapping[str, Any]],
+        model: str,
+        cache_active: bool,
+        cache_key: str | None,
+        t0: float,
+    ) -> tuple[IntelResult, dict[str, Any] | None]:
         api_key = self._get_api_key()
         if not api_key:
             latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -734,12 +1235,14 @@ class OpenRouterClient:
                         latency_ms=latency_ms,
                         fallback_used=True,
                         error="openrouter_key_missing",
+                        error_category="transport_auth",
                     ),
                     None,
                 )
             raise RuntimeError("openrouter_key_missing")
 
         fp = key_fingerprint(api_key)
+        provider_key = str(self.circuit_name or "openrouter")
         raw_resp: dict[str, Any] | None = None
         reserved_daily = 0.0
         reservation_id: str | None = None
@@ -769,6 +1272,9 @@ class OpenRouterClient:
                             latency_ms=latency_ms,
                             fallback_used=True,
                             error=f"llm_circuit_open: {exc}",
+                            error_category=TRANSPORT_402 if exc.permanently_failed else TRANSPORT_429,
+                            retry_after_s=exc.retry_after_s or None,
+                            affects_quality_score=False,
                         ),
                         None,
                     )
@@ -792,6 +1298,7 @@ class OpenRouterClient:
                             "key_fingerprint": fp,
                             "attempt": attempt,
                             "error_category": "budget_exceeded",
+                            "affects_quality_score": False,
                             "error": redact_egress_text(err_text),
                         },
                     )
@@ -804,6 +1311,8 @@ class OpenRouterClient:
                                 latency_ms=latency_ms,
                                 fallback_used=True,
                                 error=err_text,
+                                error_category="budget_exceeded",
+                                affects_quality_score=False,
                             ),
                             None,
                         )
@@ -812,14 +1321,134 @@ class OpenRouterClient:
             try:
                 raw_resp = self._post_chat_completions(payload, api_key=api_key)
                 self._circuit_breaker.record_success(key=fp, permit=permit)
+                self.provider_health.record_success(provider_key)
                 break
             except (urllib_error.URLError, urllib_error.HTTPError, TimeoutError, ValueError, OSError) as exc:
                 self._rollback_budget(reserved_daily, reservation_id, reason="http_error")
                 reserved_daily = 0.0
                 reservation_id = None
                 error_class = classify_error(exc)
-                retry_after_s = _extract_retry_after(exc)
-                status_code = _extract_status_code(exc)
+                transport = classify_transport_outcome(exc)
+                retry_after_s = transport.retry_after_s if transport.retry_after_s is not None else _extract_retry_after(exc)
+                status_code = transport.status_code if transport.status_code is not None else _extract_status_code(exc)
+                redacted_err = redact_egress_text(str(exc))
+
+                if transport.category == TRANSPORT_402:
+                    # HTTP 402: Fail-fast credit/billing isolation — zero retries, zero SS-10 quality penalty.
+                    self.provider_health.record_transport_402(provider_key, reason=transport.reason)
+                    self._circuit_breaker.record_failure(
+                        ErrorClass.PERMANENT,
+                        key=fp,
+                        permit=permit,
+                    )
+                    self._emit_telemetry(
+                        "llm_error",
+                        {
+                            "model": model,
+                            "key_fingerprint": fp,
+                            "attempt": attempt,
+                            "error_class": ErrorClass.PERMANENT.value,
+                            "error_category": TRANSPORT_402,
+                            "transport_status": "credit_exhausted",
+                            "billing_402": True,
+                            "status_code": status_code or 402,
+                            "retry_after_s": None,
+                            "affects_quality_score": False,
+                            "error": redacted_err,
+                        },
+                    )
+                    latency_ms = (time.perf_counter() - t0) * 1000.0
+                    if self.fail_open:
+                        return (
+                            IntelResult(
+                                ok=False,
+                                model=model,
+                                latency_ms=latency_ms,
+                                fallback_used=True,
+                                error=f"openrouter_credit_exhausted_402: {exc}",
+                                error_category=TRANSPORT_402,
+                                status_code=status_code or 402,
+                                retry_after_s=None,
+                                affects_quality_score=False,
+                            ),
+                            None,
+                        )
+                    raise
+
+                if transport.category == TRANSPORT_429:
+                    # HTTP 429: AIMD + Retry-After bounded backoff — zero SS-10 quality penalty.
+                    rl_snap = self.provider_health.record_transport_429(
+                        provider_key,
+                        retry_after_s=retry_after_s,
+                    )
+                    is_retryable = attempt < self.max_retries
+                    if is_retryable:
+                        self._circuit_breaker.release_without_outcome(permit)
+                        delay_s = (
+                            float(retry_after_s)
+                            if (retry_after_s is not None and retry_after_s > 0.0)
+                            else self.retry_backoff_s * (2**attempt)
+                        )
+                        self._emit_telemetry(
+                            "llm_retry",
+                            {
+                                "model": model,
+                                "key_fingerprint": fp,
+                                "attempt": attempt + 1,
+                                "max_retries": self.max_retries,
+                                "error_class": ErrorClass.RATE_LIMIT.value,
+                                "error_category": TRANSPORT_429,
+                                "status_code": status_code or 429,
+                                "retry_after_s": retry_after_s,
+                                "delay_s": delay_s,
+                                "aimd_factor": rl_snap.get("aimd_factor"),
+                                "affects_quality_score": False,
+                                "error": redacted_err,
+                            },
+                        )
+                        if delay_s > 0.0:
+                            self._sleep_fn(delay_s)
+                        continue
+
+                    self._circuit_breaker.record_failure(
+                        ErrorClass.RATE_LIMIT,
+                        key=fp,
+                        retry_after_s=retry_after_s,
+                        permit=permit,
+                    )
+                    self._emit_telemetry(
+                        "llm_error",
+                        {
+                            "model": model,
+                            "key_fingerprint": fp,
+                            "attempt": attempt,
+                            "error_class": ErrorClass.RATE_LIMIT.value,
+                            "error_category": TRANSPORT_429,
+                            "status_code": status_code or 429,
+                            "retry_after_s": retry_after_s,
+                            "aimd_factor": rl_snap.get("aimd_factor"),
+                            "affects_quality_score": False,
+                            "error": redacted_err,
+                        },
+                    )
+                    latency_ms = (time.perf_counter() - t0) * 1000.0
+                    if self.fail_open:
+                        return (
+                            IntelResult(
+                                ok=False,
+                                model=model,
+                                latency_ms=latency_ms,
+                                fallback_used=True,
+                                error=f"openrouter_rate_limited_429: {exc}",
+                                error_category=TRANSPORT_429,
+                                status_code=status_code or 429,
+                                retry_after_s=retry_after_s,
+                                affects_quality_score=False,
+                            ),
+                            None,
+                        )
+                    raise
+
                 self._circuit_breaker.record_failure(
                     error_class,
                     key=fp,
@@ -830,7 +1459,6 @@ class OpenRouterClient:
                     error_class in (ErrorClass.TRANSIENT, ErrorClass.RATE_LIMIT)
                     and attempt < self.max_retries
                 )
-                redacted_err = redact_egress_text(str(exc))
                 if is_retryable:
                     delay_s = (
                         float(retry_after_s)
@@ -845,9 +1473,11 @@ class OpenRouterClient:
                             "attempt": attempt + 1,
                             "max_retries": self.max_retries,
                             "error_class": error_class.value,
+                            "error_category": transport.category,
                             "status_code": status_code,
                             "retry_after_s": retry_after_s,
                             "delay_s": delay_s,
+                            "affects_quality_score": False,
                             "error": redacted_err,
                         },
                     )
@@ -862,8 +1492,10 @@ class OpenRouterClient:
                         "key_fingerprint": fp,
                         "attempt": attempt,
                         "error_class": error_class.value,
+                        "error_category": transport.category,
                         "status_code": status_code,
                         "retry_after_s": retry_after_s,
+                        "affects_quality_score": False,
                         "error": redacted_err,
                     },
                 )
@@ -876,6 +1508,10 @@ class OpenRouterClient:
                             latency_ms=latency_ms,
                             fallback_used=True,
                             error=f"openrouter_request_failed: {exc}",
+                            error_category=transport.category,
+                            status_code=status_code,
+                            retry_after_s=retry_after_s,
+                            affects_quality_score=False,
                         ),
                         None,
                     )
@@ -894,6 +1530,8 @@ class OpenRouterClient:
                     latency_ms=latency_ms,
                     fallback_used=True,
                     error="openrouter_request_failed: empty_response",
+                    error_category="transport_transient",
+                    affects_quality_score=False,
                 ),
                 None,
             )
@@ -918,12 +1556,15 @@ class OpenRouterClient:
         )
 
         actual_model = str(raw_resp.get("model") or "").strip()
+        req_base = str(model or "").strip().lower().split(":", 1)[0]
+        actual_base = actual_model.lower().split(":", 1)[0]
         if (
-            cache_key is not None
+            cache_active
+            and cache_key is not None
             and self._cache is not None
             and text
             and actual_model
-            and actual_model.lower() == str(model or "").strip().lower()
+            and actual_base == req_base
         ):
             self._cache.put(
                 cache_key,
@@ -958,6 +1599,7 @@ class OpenRouterClient:
         batch: bool = False,
         temperature: float = 0.2,
         max_tokens: int | None = None,
+        seed: int | None = None,
         reasoning: Mapping[str, Any] | None = None,
         use_cache: bool | None = None,
     ) -> IntelResult:
@@ -972,6 +1614,7 @@ class OpenRouterClient:
             model=resolved_model,
             temperature=temperature,
             max_tokens=max_tokens,
+            seed=seed,
             provider=None,
             reasoning=reasoning,
             use_cache=use_cache,
@@ -987,6 +1630,7 @@ class OpenRouterClient:
         fast: bool = False,
         temperature: float = 0.0,
         max_tokens: int | None = None,
+        seed: int | None = None,
         reasoning: Mapping[str, Any] | None = None,
         use_cache: bool | None = None,
     ) -> IntelResult:
@@ -1001,6 +1645,7 @@ class OpenRouterClient:
             model=resolved_model,
             temperature=temperature,
             max_tokens=max_tokens,
+            seed=seed,
             response_format={"type": "json_object"},
             provider=None,
             reasoning=reasoning,
@@ -1011,6 +1656,17 @@ class OpenRouterClient:
         try:
             parsed = _parse_json_response(res.text)
         except json.JSONDecodeError as exc:
+            provider_key = str(self.circuit_name or "openrouter")
+            self.provider_health.record_quality_failure(provider_key)
+            self._emit_telemetry(
+                "llm_quality_error",
+                {
+                    "model": res.model or resolved_model,
+                    "error_category": QUALITY_FAILURE,
+                    "affects_quality_score": True,
+                    "error": redact_egress_text(str(exc)),
+                },
+            )
             if self.fail_open:
                 return IntelResult(
                     ok=False,
@@ -1020,9 +1676,13 @@ class OpenRouterClient:
                     output_tokens=res.output_tokens,
                     estimated_cost_usd=res.estimated_cost_usd,
                     cache_hit=res.cache_hit,
+                    coalesced=res.coalesced,
                     latency_ms=res.latency_ms,
                     fallback_used=True,
                     error=f"invalid_json_response: {exc}",
+                    error_category=QUALITY_FAILURE,
+                    status_code=200,
+                    affects_quality_score=True,
                 )
             raise
         return IntelResult(
@@ -1034,6 +1694,7 @@ class OpenRouterClient:
             output_tokens=res.output_tokens,
             estimated_cost_usd=res.estimated_cost_usd,
             cache_hit=res.cache_hit,
+            coalesced=res.coalesced,
             latency_ms=res.latency_ms,
         )
 

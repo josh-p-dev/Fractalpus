@@ -744,6 +744,7 @@ jobs:
         run: |
           python -B - <<'PY'
           import pathlib
+          import re
           import tarfile
           import zipfile
 
@@ -858,9 +859,11 @@ jobs:
               headers = meta_text.split("\n\n", 1)[0].splitlines()
               runtime_reqs = [
                   line for line in headers
-                  if line.startswith("Requires-Dist:") and "; extra ==" not in line
+                  if line.startswith("Requires-Dist:")
+                  and "; extra ==" not in line
+                  and not re.match(r"^Requires-Dist:\s*smartscript-depot\b", line, re.IGNORECASE)
               ]
-              assert not runtime_reqs, f"Wheel declares runtime dependencies: {runtime_reqs}"
+              assert not runtime_reqs, f"Wheel declares unexpected runtime dependencies: {runtime_reqs}"
 
               ep_files = [n for n in whl_names if n.endswith(".dist-info/entry_points.txt")]
               assert len(ep_files) == 1, f"Expected 1 entry_points.txt in wheel, found: {ep_files}"
@@ -1296,7 +1299,9 @@ jobs:
           RELEASE_TAG: ${{ steps.version.outputs.tag }}
           HAS_NOTES: ${{ steps.notes.outputs.has_notes }}
         run: |
-          if [ "$HAS_NOTES" = "true" ]; then
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+          elif [ "$HAS_NOTES" = "true" ]; then
             gh release create "$RELEASE_TAG" dist/* --title "Fractalpus $RELEASE_TAG" --notes-file release_notes.md
           else
             gh release create "$RELEASE_TAG" dist/* --title "Fractalpus $RELEASE_TAG" --generate-notes

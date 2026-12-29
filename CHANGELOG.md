@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.4.4] - 2026-12-28
+
+Continuous micro-release **Fractalpus v5.4.4 — "All 5 Frontier Pillars F1-F5, Wave-2/3 Frontier F7/F8/F10/R3 & Track O 2/2 Complete"**.
+
+### Added, Changed & Fixed (Since v5.4.3)
+- **Frontier Pillars F1, F2, F3 Complete (#4039, #4051, #4026, #4041):**
+  - **F1 (`fractalpus frontier-conformal-voi`):** Online Conformal Risk Control (ACI + GRAPA E-Process) and Active-Inference VOI Designer.
+  - **F2 (`fractalpus frontier-evolution`):** CVT-MAP-Elites (CMA-ME/MAE), DGM Stepping-Stone Lineage, and Cross-Family Pareto Arena.
+  - **F3 (`fractalpus frontier-pcc`):** Proof-Carrying SmartScript Compiler, Zero-TOCTOU Verifier, and `patch_tournament` wiring.
+- **Wave-2 & Wave-3 Frontier Organs (#4140, #4146, #4149, #4153):**
+  - **F7 (`fractalpus frontier-causal-credit`):** Pearl do-calculus causal intervention engine and counterfactual Shapley credit attribution.
+  - **F8 (`fractalpus frontier-bai`):** Anytime-Valid E-Value Best-Arm Identification (BAI) router.
+  - **F10 (`fractalpus frontier-quorum`):** Correlated conformal quorum fusion and budgeted multi-horizon VOI planner.
+  - **R3 (`fractalpus frontier-blind-witness`):** Cryptographic blind-witness quarantine, AST expectation diff, and anti-mock-tautology gate.
+- **Core Track O 2/2, Track P-2 P0 Cure & Track C-2 Velocity (#4147, #4150, #4154, #4156):**
+  - **Track O 2/2 (#4147, `fractalpus autopilot-watchdog`):** Autopilot immortality, Win32 Job-Escape cascade, and expired-lease eviction.
+  - **Track P-2 P0 Cure (#4156):** Fail-closed `doctor_cmd.py` timeout handling running all 43 real checks live.
+  - **Track C-2 (#4150, #4154):** O(1) `supervisor/cards.py` (4.19ms across 2,100 cards, 0 globs) and fail-closed `--fast-spawn` guard with `127.0.0.1` `CreateConversation` fallback.
+
 ## [5.4.3] - 2026-12-28
 
 Continuous micro-release **Fractalpus v5.4.3 — "Track K 4/4, Wave-2 Core 4/4, Sub-2s Doctor & Release-Parity Lock"**.

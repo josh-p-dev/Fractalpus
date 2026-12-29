@@ -211,12 +211,42 @@ def _introspect_mcp_tools() -> list[dict[str, str]]:
     return tools
 
 
+def _introspect_detected_stacks(repo_root: Path | None) -> list[dict[str, Any]]:
+    """Deterministically detect repository stacks via dynamic onboarding adapter cells."""
+    if repo_root is None or not repo_root.is_dir():
+        return []
+    try:
+        from fractalpus.onboarding_cells.adapters import detect_polyglot_stacks
+
+        detections = detect_polyglot_stacks(repo_root)
+    except Exception:
+        return []
+
+    sanitized: list[dict[str, Any]] = []
+    for det in detections:
+        sanitized.append(
+            {
+                "stack_id": _sanitize_inline(det.stack_id),
+                "display_name": _sanitize_inline(det.display_name),
+                "confidence": round(float(det.confidence), 3),
+                "detected_tools": [_sanitize_inline(t) for t in det.detected_tools if str(t).strip()],
+                "test_commands": [_sanitize_inline(c) for c in det.test_commands if str(c).strip()],
+                "lint_commands": [_sanitize_inline(c) for c in det.lint_commands if str(c).strip()],
+                "build_commands": [_sanitize_inline(c) for c in det.build_commands if str(c).strip()],
+                "marker_evidence": [_sanitize_inline(m) for m in det.marker_evidence if str(m).strip()],
+                "source": _sanitize_inline(det.source),
+            }
+        )
+    return sanitized
+
+
 def collect_live_capability_metadata(repo_root: Path | str | None = None) -> dict[str, Any]:
     """Collect live, deterministic, host-path-free Fractalpus capability metadata."""
     resolved_root = Path(repo_root).resolve() if repo_root is not None else None
     version = _detect_version(resolved_root)
     primary_domains, commands = _introspect_cli_metadata()
     mcp_tools = _introspect_mcp_tools()
+    detected_stacks = _introspect_detected_stacks(resolved_root)
 
     return {
         "version": version,
@@ -227,6 +257,8 @@ def collect_live_capability_metadata(repo_root: Path | str | None = None) -> dic
         "command_count": len(commands),
         "mcp_tools": mcp_tools,
         "mcp_tool_count": len(mcp_tools),
+        "detected_stacks": detected_stacks,
+        "detected_stack_count": len(detected_stacks),
     }
 
 
@@ -245,10 +277,12 @@ def render_capability_playbook(
     primary_domains = list(meta.get("primary_domains", []))
     commands = list(meta.get("commands", []))
     mcp_tools = list(meta.get("mcp_tools", []))
+    detected_stacks = list(meta.get("detected_stacks", []))
 
     mcp_count = len(mcp_tools) if mcp_tools else 23
     cmd_count = len(commands)
     domain_count = len(primary_domains)
+    stack_count = len(detected_stacks)
 
     lines: list[str] = [
         "# Fractalpus Capability Playbook",
@@ -259,6 +293,7 @@ def render_capability_playbook(
         f"- **Primary CLI Domains:** `{domain_count}`",
         f"- **Discovered CLI Commands:** `{cmd_count}`",
         f"- **Living MCP Tools:** `{mcp_count}`",
+        f"- **Detected Repository Stacks:** `{stack_count}`",
         "- **Format:** UTF-8 (no BOM), LF (`\\n`), deterministic, zero host-local paths, zero secrets.",
         "",
         "---",
@@ -425,6 +460,32 @@ def render_capability_playbook(
         c_summary = _escape_md_cell(cmd["summary"] or "")
         lines.append(f"| `{c_name}` | `{c_pref}` | {c_group} | {c_summary} |")
     lines.append("")
+
+    if detected_stacks:
+        lines.extend(
+            [
+                "---",
+                "",
+                f"## 5. Detected Repository Stacks ({len(detected_stacks)})",
+                "",
+                "Detected dynamically via self-registering polyglot onboarding adapter cells.",
+                "",
+                "| Stack | Confidence | Tools | Test | Lint | Build | Evidence |",
+                "| --- | --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for stack in detected_stacks:
+            s_label = _escape_md_cell(
+                f"{stack.get('display_name') or stack.get('stack_id', '')} (`{stack.get('stack_id', '')}`)"
+            )
+            s_conf = f"{float(stack.get('confidence', 0.0)):.2f}"
+            s_tools = _escape_md_cell(", ".join(f"`{t}`" for t in (stack.get("detected_tools") or [])) or "-")
+            s_test = _escape_md_cell(", ".join(f"`{c}`" for c in (stack.get("test_commands") or [])) or "-")
+            s_lint = _escape_md_cell(", ".join(f"`{c}`" for c in (stack.get("lint_commands") or [])) or "-")
+            s_build = _escape_md_cell(", ".join(f"`{c}`" for c in (stack.get("build_commands") or [])) or "-")
+            s_ev = _escape_md_cell(", ".join(f"`{m}`" for m in (stack.get("marker_evidence") or [])[:3]) or "-")
+            lines.append(f"| {s_label} | {s_conf} | {s_tools} | {s_test} | {s_lint} | {s_build} | {s_ev} |")
+        lines.append("")
 
     content = "\n".join(lines)
     if not content.endswith("\n"):

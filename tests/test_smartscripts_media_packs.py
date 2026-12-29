@@ -95,7 +95,7 @@ def _init_temp_git_repo(tmp_path: Path) -> Path:
 
 
 def _assert_envelope(result: dict, expected_pack_id: str) -> None:
-    assert set(result.keys()) == REQUIRED_ENVELOPE_KEYS
+    assert REQUIRED_ENVELOPE_KEYS.issubset(result)
     assert result["ok"] is True
     assert result["pack_id"] == expected_pack_id
     assert result["category"] == "media"

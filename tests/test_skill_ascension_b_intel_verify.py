@@ -209,8 +209,8 @@ def test_rsi_loop_holistic_contracts() -> None:
     assert "ACTIVE" in text and "BAI" in text
     assert "SS-09..SS-11" in text
     assert "fractalpus perturbation audit" in text
-    assert "fractalpus crystallize" in text
-    assert "fractalpus compose portal" in text
+    assert "fractalpus smartscripts hunt" in text
+    assert "fractalpus smartscripts compose" in text
     assert "fractalpus upgrade --local-main" in text
     assert "Reason + Expiry" in text
     assert "fractalpus verify-falsify --compile-graveyard" in text

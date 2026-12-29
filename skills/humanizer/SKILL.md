@@ -44,7 +44,7 @@ fractalpus humanizer metaphor --metaphor pit_crew --json
 
 ## Cross-Organism Composable Flywheel (Rev 82 Autonomic Brain — Zero Babysitting)
 - **Self-Triggering Zero-Slop Loop:** `fractalpus humanizer investigate` autonomically chains all 5 stages (S0 claim anchoring -> parallel `:floor` repo investigation -> hosted `jev-1.16.0` audience/metaphor triage -> `Maya -> Leo` synthesis -> `audit-slop --strict-zero` + targeted repair) so users never babysit manual drafts or synonym passes.
-- **Into Podcast Pipeline:** Pipe `fractalpus humanizer dialogue` directly into `fractalpus podcast compile-cues --input -`, or run the unified long-form pipeline via `fractalpus podcast produce --topic "<t>" --source briefing.md --out-dir out/ep01 --json`.
+- **Dialogue Output:** Pipe `fractalpus humanizer dialogue` directly into downstream audio/narration scripts or static briefing artifacts.
 - **Into Fail-Closed Deliverable QA:** Pair with `pcp/roles/taste_critic.md` (`E+ A- C+ N- O+` Vesper) and `fractalpus deliverable-qa verify` (`DeliverableQAReceiptV1`) before delivering to a human.
 - **Honest Offline Fallback:** Passing `--deterministic` runs Blood S0 / stdlib claim anchoring and scrubbing only (`engine="standalone_offline_deterministic_s0"`). NEVER misrepresent `--deterministic` S0 output as live S2 investigative synthesis or ship template stubs as human-ready prose.
 

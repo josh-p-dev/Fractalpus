@@ -301,7 +301,7 @@ def test_canonical_two_stage_beats_myopic_greedy() -> None:
     assert r2.expected_plan_cost == pytest.approx(11.50, abs=1e-9)
 
     root = r2.policy_tree
-    assert set(root.branches.keys()) == {"clear", "flag"}
+    assert set(root.branches) == {"clear", "flag"}
 
     clear_node = root.branches["clear"]
     assert clear_node.node_type == "terminal"
@@ -625,7 +625,7 @@ def test_zero_probability_outcomes_skipped_without_division_by_zero() -> None:
     rec = planner.plan(prior=prior, actions=actions, probes=probes, budget=20.0)
     assert rec.root_action == "perfect_on_real"
     assert "ghost" not in rec.policy_tree.branches
-    assert set(rec.policy_tree.branches.keys()) == {"obs_a", "obs_b"}
+    assert set(rec.policy_tree.branches) == {"obs_a", "obs_b"}
     assert rec.expected_net_value == pytest.approx(95.0, abs=1e-9)
     _assert_tree_budget_and_costs(
         rec.policy_tree,

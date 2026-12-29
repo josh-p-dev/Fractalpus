@@ -800,6 +800,7 @@ class CITriageSniperV2:
     dry_run: bool = False
     use_jev: bool = True
     log_tail_chars: int = 3500
+    deadline_sec: float = 20.0
     subprocess_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None
     comms_emitter: Callable[..., dict[str, Any]] | None = None
     clock: Callable[[], float] = _now_ts
@@ -817,22 +818,42 @@ class CITriageSniperV2:
         if self.subprocess_runner is None:
             self.subprocess_runner = self._default_run_cmd
 
-    def _default_run_cmd(self, cmd: list[str]) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            cmd,
-            **windows_silent_subprocess_kwargs(),
-            cwd=str(self.repo_root),
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
+    def _default_run_cmd(
+        self,
+        cmd: list[str],
+        *,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        effective_timeout = max(1.0, min(8.0, float(timeout))) if timeout is not None else 8.0
+        try:
+            return subprocess.run(
+                cmd,
+                **windows_silent_subprocess_kwargs(),
+                cwd=str(self.repo_root),
+                capture_output=True,
+                text=True,
+                timeout=effective_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(cmd, 124, stdout="", stderr="timeout")
 
     def _is_default_runner(self) -> bool:
         return (
             getattr(self.subprocess_runner, "__func__", None)
             is getattr(type(self), "_default_run_cmd", None)
         )
+
+    def _run_subprocess(
+        self,
+        cmd: list[str],
+        *,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        if self._is_default_runner():
+            return self._default_run_cmd(cmd, timeout=timeout)
+        assert self.subprocess_runner is not None
+        return self.subprocess_runner(cmd)
 
     def _launch_sniper_cmd(self, cmd: list[str]) -> int:
         """Dispatch sniper command; detached/non-blocking for default runner, sync for test runners."""
@@ -852,10 +873,10 @@ class CITriageSniperV2:
         assert self.subprocess_runner is not None
         return self.subprocess_runner(cmd).returncode
 
-    def _list_worktree_porcelain(self) -> str:
-        assert self.subprocess_runner is not None
-        proc = self.subprocess_runner(
-            ["git", "-C", str(self.repo_root), "worktree", "list", "--porcelain"]
+    def _list_worktree_porcelain(self, *, timeout: float | None = None) -> str:
+        proc = self._run_subprocess(
+            ["git", "-C", str(self.repo_root), "worktree", "list", "--porcelain"],
+            timeout=timeout,
         )
         return proc.stdout if proc.returncode == 0 else ""
 
@@ -889,9 +910,8 @@ class CITriageSniperV2:
                 return current_wt
         return None
 
-    def _fetch_open_prs(self) -> list[dict[str, Any]]:
-        assert self.subprocess_runner is not None
-        proc = self.subprocess_runner(
+    def _fetch_open_prs(self, *, timeout: float | None = None) -> list[dict[str, Any]]:
+        proc = self._run_subprocess(
             [
                 "gh",
                 "pr",
@@ -900,7 +920,8 @@ class CITriageSniperV2:
                 "open",
                 "--json",
                 "number,headRefName,headRefOid,statusCheckRollup,url,title,files",
-            ]
+            ],
+            timeout=timeout,
         )
         if proc.returncode != 0 or not proc.stdout.strip():
             return []
@@ -923,15 +944,20 @@ class CITriageSniperV2:
                     paths.append(p)
         return paths or None
 
-    def _fetch_failed_log(self, run_id: str | None, job_id: str | None) -> str:
-        assert self.subprocess_runner is not None
+    def _fetch_failed_log(
+        self,
+        run_id: str | None,
+        job_id: str | None,
+        *,
+        timeout: float | None = None,
+    ) -> str:
         if not run_id:
             return ""
         cmd = ["gh", "run", "view", run_id]
         if job_id:
             cmd.extend(["--job", job_id])
         cmd.append("--log-failed")
-        proc = self.subprocess_runner(cmd)
+        proc = self._run_subprocess(cmd, timeout=timeout)
         text = proc.stdout or proc.stderr or ""
         return text[-self.log_tail_chars :]
 
@@ -1061,7 +1087,7 @@ class CITriageSniperV2:
             receipts.append(receipt)
         return receipts
 
-    def run_once(self) -> dict[str, Any]:
+    def run_once(self, *, deadline_sec: float | None = None) -> dict[str, Any]:
         """Scan open PRs once, dispatch <=1 sniper per (pr_number, head_sha), and update MTTG."""
         assert self.state_path is not None
         assert self.subprocess_runner is not None
@@ -1072,11 +1098,24 @@ class CITriageSniperV2:
             else file_lock(self.state_path, timeout_s=30.0)
         )
         with lock_ctx:
-            return self._run_once_locked()
+            return self._run_once_locked(deadline_sec=deadline_sec)
 
-    def _run_once_locked(self) -> dict[str, Any]:
+    def _run_once_locked(self, *, deadline_sec: float | None = None) -> dict[str, Any]:
         assert self.state_path is not None
         assert self.subprocess_runner is not None
+
+        t0 = time.monotonic()
+        effective_deadline = max(
+            0.05, float(self.deadline_sec if deadline_sec is None else deadline_sec)
+        )
+        deadline_mono = t0 + effective_deadline
+        reserve = min(1.5, effective_deadline * 0.25)
+
+        def _remaining() -> float:
+            return max(0.0, deadline_mono - time.monotonic())
+
+        def _per_cmd_timeout() -> float:
+            return max(1.0, min(8.0, _remaining()))
 
         now = self.clock()
         effect_ops_dir: Path | None = None if self.dry_run else (self.repo_root / ".ops")
@@ -1087,8 +1126,11 @@ class CITriageSniperV2:
         dispatched: dict[str, Any] = state.setdefault("dispatched", {})
         open_incidents: dict[str, Any] = state.setdefault("open_incidents", {})
         mttg_history: list[dict[str, Any]] = state.setdefault("mttg_history", [])
-        prs = self._fetch_open_prs()
+        prs = self._fetch_open_prs(timeout=_per_cmd_timeout())
         actions: list[dict[str, Any]] = []
+        processed_prs: list[Any] = []
+        deferred_prs: list[Any] = []
+        budget_exhausted = False
         open_pr_map: dict[str, dict[str, Any]] = {}
         live_l0_cid = resolve_live_l0_cid(self.repo_root)
         worktree_porcelain_cache: str | None = None
@@ -1135,32 +1177,67 @@ class CITriageSniperV2:
                     log_keys_to_fetch[(run_id, job_id)] = None
 
         fetched_logs: dict[tuple[str | None, str | None], str] = {}
-        if len(log_keys_to_fetch) == 1:
-            key = next(iter(log_keys_to_fetch))
-            fetched_logs[key] = self._fetch_failed_log(key[0], key[1])
-        elif len(log_keys_to_fetch) > 1:
-            with concurrent.futures.ThreadPoolExecutor(
-                max_workers=len(log_keys_to_fetch)
-            ) as pool:
+        deferred_log_keys: set[tuple[str | None, str | None]] = set()
+        if log_keys_to_fetch:
+            fetch_wait = max(0.0, (deadline_mono - reserve) - time.monotonic())
+            if fetch_wait <= 0.0:
+                budget_exhausted = True
+                deferred_log_keys.update(log_keys_to_fetch.keys())
+            else:
+                pool = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=max(1, len(log_keys_to_fetch))
+                )
+                per_call_timeout = _per_cmd_timeout()
                 fut_map = {
-                    pool.submit(self._fetch_failed_log, k[0], k[1]): k
+                    pool.submit(
+                        self._fetch_failed_log,
+                        k[0],
+                        k[1],
+                        timeout=per_call_timeout,
+                    ): k
                     for k in log_keys_to_fetch
                 }
-                for fut, key in fut_map.items():
+                done, not_done = concurrent.futures.wait(
+                    fut_map.keys(),
+                    timeout=fetch_wait,
+                )
+                for fut in done:
+                    key = fut_map[fut]
                     try:
                         fetched_logs[key] = fut.result()
                     except Exception:
                         fetched_logs[key] = ""
+                if not_done:
+                    budget_exhausted = True
+                    for fut in not_done:
+                        fut.cancel()
+                        deferred_log_keys.add(fut_map[fut])
+                    pool.shutdown(wait=False, cancel_futures=True)
+                else:
+                    pool.shutdown(wait=True)
 
         for pr, first_fail, pr_key, head_sha, branch, already_dispatched in failing_candidates:
             pr_number = pr.get("number")
             check_name = str(first_fail.get("name") or first_fail.get("context") or "ci-check")
             dedupe_key = f"{pr_number}:{head_sha}"
+            details_url = str(first_fail.get("detailsUrl") or first_fail.get("targetUrl") or "")
+            run_id, job_id = extract_run_and_job_ids(details_url)
+            log_key = (run_id, job_id) if run_id else None
+
+            if log_key is not None and log_key in deferred_log_keys:
+                budget_exhausted = True
+                deferred_prs.append(pr_number)
+                continue
+
+            if _remaining() <= 0.0 or (
+                _remaining() <= reserve and (log_key is None or log_key not in fetched_logs)
+            ):
+                budget_exhausted = True
+                deferred_prs.append(pr_number)
+                continue
 
             if already_dispatched:
                 if pr_key not in open_incidents:
-                    details_url = str(first_fail.get("detailsUrl") or first_fail.get("targetUrl") or "")
-                    run_id, job_id = extract_run_and_job_ids(details_url)
                     log_snippet = fetched_logs.get((run_id, job_id), "") if run_id else ""
                     classification = classify_failure(
                         log_snippet,
@@ -1176,10 +1253,9 @@ class CITriageSniperV2:
                         "family": classification["family"],
                         "check_name": check_name,
                     }
+                processed_prs.append(pr_number)
                 continue
 
-            details_url = str(first_fail.get("detailsUrl") or first_fail.get("targetUrl") or "")
-            run_id, job_id = extract_run_and_job_ids(details_url)
             log_snippet = fetched_logs.get((run_id, job_id), "") if run_id else ""
             classification = classify_failure(
                 log_snippet,
@@ -1198,7 +1274,9 @@ class CITriageSniperV2:
                 }
 
             if worktree_porcelain_cache is None:
-                worktree_porcelain_cache = self._list_worktree_porcelain()
+                worktree_porcelain_cache = self._list_worktree_porcelain(
+                    timeout=_per_cmd_timeout()
+                )
             worktree = self._find_worktree_for_branch(
                 branch,
                 expected_head_sha=head_sha,
@@ -1319,6 +1397,7 @@ class CITriageSniperV2:
             }
             self._emit(event)
             actions.append(event)
+            processed_prs.append(pr_number)
 
         # Resolve tracked open incidents when PRs merge/close or become fully green.
         for pr_key, incident in list(open_incidents.items()):
@@ -1366,12 +1445,17 @@ class CITriageSniperV2:
             state["updated_at"] = _utc_iso(now)
             _write_json_atomic(self.state_path, state)
 
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
         return {
             "ok": True,
             "scanned_prs": len(prs),
             "actions": actions,
             "dry_run": self.dry_run,
             "mttg_metrics": mttg_metrics,
+            "processed_prs": processed_prs,
+            "deferred_prs": deferred_prs,
+            "budget_exhausted": budget_exhausted,
+            "elapsed_ms": elapsed_ms,
         }
 
     def run_daemon(self, *, max_iterations: int | None = None) -> list[dict[str, Any]]:

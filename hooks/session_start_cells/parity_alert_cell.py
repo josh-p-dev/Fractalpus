@@ -46,6 +46,67 @@ _SEMVER_RE = re.compile(
     r"(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?"
     r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
 )
+_BARE_PYTHON_CMD_RE = re.compile(
+    r"^(\s*)(?:python(?:\d+(?:\.\d+)*)?|py)(?:\.exe)?(?=\s+|$)",
+    re.IGNORECASE,
+)
+_UPGRADE_LOCK_FRESH_SEC = 180.0
+
+
+def _stamp_command_list_stdlib(items: Any, quoted_exe: str) -> bool:
+    """Recursively rewrite bare leading python tokens in a hooks.json item list."""
+    if not isinstance(items, list):
+        return False
+    changed = False
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        cmd = item.get("command")
+        if isinstance(cmd, str):
+            new_cmd = _BARE_PYTHON_CMD_RE.sub(
+                lambda m: f"{m.group(1)}{quoted_exe}",
+                cmd,
+                count=1,
+            )
+            if new_cmd != cmd:
+                item["command"] = new_cmd
+                changed = True
+        nested = item.get("hooks")
+        if isinstance(nested, list) and _stamp_command_list_stdlib(nested, quoted_exe):
+            changed = True
+    return changed
+
+
+def _stamp_hooks_json_python_stdlib(
+    hooks_json_path: Path,
+    python_exe: str | None = None,
+) -> bool:
+    """Pure-stdlib idempotent stamper: rewrite bare leading python -> quoted sys.executable."""
+    exe = str(python_exe or sys.executable or "").strip()
+    if not exe or not hooks_json_path.is_file():
+        return False
+    try:
+        payload = json.loads(hooks_json_path.read_text(encoding="utf-8-sig"))
+    except Exception:  # noqa: BLE001
+        return False
+    if not isinstance(payload, dict):
+        return False
+    hooks_map = payload.get("hooks")
+    if not isinstance(hooks_map, dict):
+        return False
+
+    quoted_exe = f'"{exe}"'
+    changed = False
+    for entries in hooks_map.values():
+        if _stamp_command_list_stdlib(entries, quoted_exe):
+            changed = True
+    if not changed:
+        return False
+    try:
+        _hook_envelope.atomic_write_json(hooks_json_path, payload)
+    except OSError:
+        return False
+    return True
 
 def _parse_semver(raw: Any) -> tuple[int, int, int, tuple[str, ...]] | None:
     """Parse strict SemVer 2.0.0 `MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]`; ignore build metadata."""
@@ -519,6 +580,16 @@ def auto_sync_plugin_if_needed(
             ):
                 return ""
 
+    # Yield cleanly if an active plugin_recovery upgrade lock is fresh (<= 180s).
+    upgrade_lock = resolved_plugin.parent / ".fractalpus-state" / f"{resolved_plugin.name}.lock"
+    try:
+        if upgrade_lock.is_file():
+            age_sec = time.time() - upgrade_lock.stat().st_mtime
+            if age_sec <= _UPGRADE_LOCK_FRESH_SEC:
+                return ""
+    except OSError:
+        pass
+
     # Serialize concurrent auto-syncs via `<resolved_plugin>/.auto_sync.lock`.
     lock_path = resolved_plugin / ".auto_sync.lock"
     lock_fd: int | None = None
@@ -620,6 +691,10 @@ def auto_sync_plugin_if_needed(
 
         if failed_count > 0:
             return ""
+
+        hooks_json_dst = resolved_plugin / "hooks.json"
+        if hooks_json_dst.is_file():
+            _stamp_hooks_json_python_stdlib(hooks_json_dst)
 
         # BS-08: Delete orphan files from previous manifest or safe managed payload dirs present in source.
         prev_files_map = installed_manifest.get("files") if isinstance(installed_manifest, dict) else None

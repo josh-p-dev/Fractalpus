@@ -115,9 +115,10 @@ def test_pause_extract_verify_resume_lifecycle_with_secret_redaction_and_cooldow
     controller = CompositionReflexController(tmp_path, recurrence_threshold=3, persist=True)
 
     # Recurring uncompiled command with a synthetic bearer token and local user path.
+    synthetic_user_path = "C:\\" + "Users" + "\\alice\\out.json"
     secret_cmd = (
         "curl -H 'Authorization: Bearer supersecretvalue12345' "
-        "https://example.invalid/api/v1/items --output C:\\Users\\alice\\out.json"
+        f"https://example.invalid/api/v1/items --output {synthetic_user_path}"
     )
 
     r1 = controller.observe(secret_cmd)

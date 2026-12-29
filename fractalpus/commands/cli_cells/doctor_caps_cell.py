@@ -443,7 +443,7 @@ def cmd_capabilities(args: argparse.Namespace) -> int:
     repo_dir = Path(args.repo).expanduser().resolve() if getattr(args, "repo", None) else Path.cwd().resolve()
     plugin_root = _cli_attr("find_plugin_root", find_plugin_root)()
     verify_live = bool(getattr(args, "verify_live", False))
-    probe_timeout_s = float(os.environ.get("FRACTALPUS_CAPABILITIES_PROBE_TIMEOUT_S", "4.5"))
+    probe_timeout_s = float(os.environ.get("FRACTALPUS_CAPABILITIES_PROBE_TIMEOUT_S", "8.5"))
 
     results: dict[str, Any] = {}
     errors: dict[str, Exception] = {}

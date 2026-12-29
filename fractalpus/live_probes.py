@@ -36,7 +36,7 @@ HONESTY_LEVELS: tuple[str, ...] = (
 _HONESTY_SET: frozenset[str] = frozenset(HONESTY_LEVELS)
 
 DEFAULT_GLOBAL_BUDGET_MS: int = 1950
-DEFAULT_MAX_WORKERS: int = max(1, os.cpu_count() or 4)
+DEFAULT_MAX_WORKERS: int = max(6, os.cpu_count() or 6)
 _SUBPROCESS_CREATIONFLAGS: int = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 COMMAND_NAME: str = "fractalpus capabilities --verify-live"
 SCHEMA_VERSION: str = "1.0"
@@ -1620,7 +1620,11 @@ def run_live_probes(
     wall_start = time.monotonic()
     effective_global_budget_ms = int(global_budget_ms)
     kill_headroom_s = 0.12 if effective_global_budget_ms >= 300 else 0.0
-    deadline_mono = wall_start + max(0.05, (max(1, effective_global_budget_ms) / 1000.0) - kill_headroom_s)
+    if effective_global_budget_ms >= DEFAULT_GLOBAL_BUDGET_MS:
+        execution_ceiling_s = max(effective_global_budget_ms / 1000.0, 8.0)
+    else:
+        execution_ceiling_s = max(1, effective_global_budget_ms) / 1000.0
+    deadline_mono = wall_start + max(0.05, execution_ceiling_s - kill_headroom_s)
     net_deadline_mono = max(deadline_mono, wall_start + 1.9) if include_network else deadline_mono
     results_by_id: dict[str, dict[str, Any]] = {}
 
@@ -1749,7 +1753,7 @@ def run_live_probes(
         threads.append(t)
         t.start()
 
-    hard_timeout_s = max(0.5, (max(1, effective_global_budget_ms) / 1000.0) + 1.0)
+    hard_timeout_s = max(0.5, execution_ceiling_s + 1.0)
     hard_deadline = wall_start + hard_timeout_s
     expected_count = len(selected)
     timed_out_any = False

@@ -1,5 +1,6 @@
 """Thin adapter binding Fractalpus onto ``smartscript_depot`` Constitutional Engine v0.2.2."""
 from __future__ import annotations
+
 import argparse
 import hashlib
 import json
@@ -10,9 +11,15 @@ import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
+
 from fractalpus.smartscripts.base import SmartScript
+
 try:
-    from fractalpus.smartscripts.substrate_manifest import DEFAULT_MANIFEST_REL, build_substrate_manifest, to_depot_substrate_manifest
+    from fractalpus.smartscripts.substrate_manifest import (
+        DEFAULT_MANIFEST_REL,
+        build_substrate_manifest,
+        to_depot_substrate_manifest,
+    )
 except ImportError:
     DEFAULT_MANIFEST_REL = ".ops/substrate_manifest.json"
     def _missing_substrate(*_a: Any, **_kw: Any) -> Any:
@@ -20,12 +27,60 @@ except ImportError:
     build_substrate_manifest = to_depot_substrate_manifest = _missing_substrate
 
 try:
-    from smartscript_depot.constitution.kernel import (DEFAULT_PIN_FILENAME, MAX_AUDIT_DEPTH, MAX_WAIVER_TTL_HOURS, STACK_ENV_VAR, AirlockViolationError, ConstitutionError, ConstitutionKernel, CycleDetectedError, NMinus1ViolationError, ReceiptVerificationError, WaiverUnauthorizedError, assert_valid_receipt, check_airlock, check_intelligence_availability, compute_cache_key, detect_prompt_injection, evaluate_candidate_amendment as _depot_evaluate_candidate_amendment, evaluate_waiver as _depot_evaluate_waiver, fence_untrusted_content, scan_artifact_findings as _depot_scan_artifact_findings, sign_receipt, verify_receipt)
-    from smartscript_depot.constitution.substrate import SubstrateDiffResult, SubstrateManifestV1, capture_substrate_manifest, dedup_fingerprint, diff_substrate_manifests
-    from smartscript_depot.constitution.temporal import MAX_BINDING_TTL_DAYS, ConstitutionalAxiomV2, MechanismBindingV2, TemporalConstitutionError, TemporalConstitutionV2
+    from smartscript_depot.constitution.kernel import (
+        DEFAULT_PIN_FILENAME,
+        MAX_AUDIT_DEPTH,
+        MAX_WAIVER_TTL_HOURS,
+        STACK_ENV_VAR,
+        AirlockViolationError,
+        ConstitutionError,
+        ConstitutionKernel,
+        CycleDetectedError,
+        NMinus1ViolationError,
+        ReceiptVerificationError,
+        WaiverUnauthorizedError,
+        assert_valid_receipt,
+        check_airlock,
+        check_intelligence_availability,
+        compute_cache_key,
+        detect_prompt_injection,
+        fence_untrusted_content,
+        sign_receipt,
+        verify_receipt,
+    )
+    from smartscript_depot.constitution.kernel import (
+        evaluate_candidate_amendment as _depot_evaluate_candidate_amendment,
+    )
+    from smartscript_depot.constitution.kernel import (
+        evaluate_waiver as _depot_evaluate_waiver,
+    )
+    from smartscript_depot.constitution.kernel import (
+        scan_artifact_findings as _depot_scan_artifact_findings,
+    )
+    from smartscript_depot.constitution.substrate import (
+        SubstrateDiffResult,
+        SubstrateManifestV1,
+        capture_substrate_manifest,
+        dedup_fingerprint,
+        diff_substrate_manifests,
+    )
+    from smartscript_depot.constitution.temporal import (
+        MAX_BINDING_TTL_DAYS,
+        ConstitutionalAxiomV2,
+        MechanismBindingV2,
+        TemporalConstitutionError,
+        TemporalConstitutionV2,
+    )
     from smartscript_depot.core.base import SmartScript as DepotSmartScript
     from smartscript_depot.core.mixins import ConstitutionalMixin
-    from smartscript_depot.core.verdicts import ALIGNMENT_VERDICTS, AlignmentVerdict, ConstitutionalVerdictV1, canonical_json_dumps, compute_hmac_signature, verify_hmac_signature
+    from smartscript_depot.core.verdicts import (
+        ALIGNMENT_VERDICTS,
+        AlignmentVerdict,
+        ConstitutionalVerdictV1,
+        canonical_json_dumps,
+        compute_hmac_signature,
+        verify_hmac_signature,
+    )
     DEPOT_AVAILABLE = True
 except ImportError:
     DEPOT_AVAILABLE = False
@@ -78,6 +133,8 @@ def load_doctrine_text(repo_root: Path | str = ".") -> tuple[str, str]:
 class FractalpusConstitutionKernel(ConstitutionKernel, ConstitutionalMixin):
     """Fractalpus adapter over upstream ``ConstitutionKernel`` and ``ConstitutionalMixin``."""
     def __init__(self, repo_root: Path | str = ".", *, pin_path: Path | str | None = None, max_depth: int = MAX_AUDIT_DEPTH) -> None:
+        if not DEPOT_AVAILABLE:
+            raise ImportError("smartscript-depot is required")
         self.repo_root = Path(repo_root)
         super().__init__(pin_path=Path(pin_path) if pin_path is not None else self.repo_root / DEFAULT_PIN_REL, max_depth=max_depth)
         self.constitution_text, self.doctrine_sha256 = load_doctrine_text(self.repo_root)
@@ -103,6 +160,8 @@ def run_constitution_amend(*, repo_root: Path | str = ".", pin_path: Path | str 
     return FractalpusConstitutionKernel(repo_root=repo_root, pin_path=pin_path).evaluate_candidate_amendment(auditor_sha=auditor_sha, candidate_sha=candidate_sha, baseline_killed=baseline_killed, candidate_killed=candidate_killed, secret_key=secret_key)
 
 def run_constitution_evolve(repo_root: Path | str = ".", *, prev_manifest: SubstrateManifestV1 | None = None, curr_manifest: SubstrateManifestV1 | None = None, history_calls: int = 0, sustained_hours: float = 0.0, cooldown_ledger: Mapping[str, str] | None = None, binding_id: str = "global", secret_key: str | None = None) -> dict[str, Any]:
+    if not DEPOT_AVAILABLE:
+        raise ImportError("smartscript-depot is required")
     t0, root = time.perf_counter(), Path(repo_root)
     mp = root / DEFAULT_MANIFEST_REL
     prev = prev_manifest or to_depot_substrate_manifest(json.loads(mp.read_text(encoding="utf-8")) if mp.is_file() else build_substrate_manifest(root))
@@ -131,15 +190,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     for flag, kw in (("--repo-root", {"default": "."}), ("--secret-key", {"default": None})):
         p_evo.add_argument(flag, **kw)
     args = parser.parse_args(argv)
-    if args.command == "review":
-        content = Path(args.file_path).read_text(encoding="utf-8") if args.file_path else (args.text if args.text is not None else sys.stdin.read())
-        label = str(Path(args.file_path)) if (args.file_path and args.label == "<inline>") else args.label
-        print(json.dumps(run_constitution_review(content, repo_root=args.repo_root, file_label=label, require_intelligence=bool(args.require_intelligence), enforce_airlock=not bool(args.no_airlock), secret_key=args.secret_key), sort_keys=True))
+    try:
+        if args.command == "review":
+            content = Path(args.file_path).read_text(encoding="utf-8") if args.file_path else (args.text if args.text is not None else sys.stdin.read())
+            label = str(Path(args.file_path)) if (args.file_path and args.label == "<inline>") else args.label
+            print(json.dumps(run_constitution_review(content, repo_root=args.repo_root, file_label=label, require_intelligence=bool(args.require_intelligence), enforce_airlock=not bool(args.no_airlock), secret_key=args.secret_key), sort_keys=True))
+            return 0
+        print(json.dumps(run_constitution_evolve(args.repo_root, secret_key=args.secret_key), sort_keys=True))
         return 0
-    print(json.dumps(run_constitution_evolve(args.repo_root, secret_key=args.secret_key), sort_keys=True))
-    return 0
+    except ImportError as exc:
+        print(json.dumps({"ok": False, "depot_available": False, "error": str(exc)}, sort_keys=True))
+        return 1
 
 if __name__ == "__main__":
     raise SystemExit(main())
 
-__all__ = ["ALIGNMENT_VERDICTS", "AirlockViolationError", "AlignmentVerdict", "ConstitutionError", "ConstitutionKernel", "ConstitutionReviewSmartScript", "ConstitutionalAxiomV2", "ConstitutionalMixin", "ConstitutionalVerdictV1", "CycleDetectedError", "DEPOT_AVAILABLE", "DEFAULT_DOCTRINE_REL", "DEFAULT_HMAC_ENV_VAR", "DEFAULT_PIN_FILENAME", "DEFAULT_PIN_REL", "DepotSmartScript", "FractalpusConstitutionKernel", "MAX_AUDIT_DEPTH", "MAX_BINDING_TTL_DAYS", "MAX_WAIVER_TTL_HOURS", "MechanismBindingV2", "NMinus1ViolationError", "PORTAL_URIS", "ReceiptVerificationError", "STACK_ENV_VAR", "SubstrateDiffResult", "SubstrateManifestV1", "TemporalConstitutionError", "TemporalConstitutionV2", "WaiverUnauthorizedError", "assert_valid_receipt", "canonical_json_dumps", "capture_substrate_manifest", "check_airlock", "check_intelligence_availability", "compute_cache_key", "compute_hmac_signature", "dedup_fingerprint", "detect_prompt_injection", "diff_substrate_manifests", "evaluate_waiver", "fence_untrusted_content", "load_doctrine_text", "main", "run_constitution_amend", "run_constitution_drift", "run_constitution_evolve", "run_constitution_review", "scan_artifact_findings", "sign_receipt", "verify_hmac_signature", "verify_receipt"]
+__all__ = ["ALIGNMENT_VERDICTS", "DEFAULT_DOCTRINE_REL", "DEFAULT_HMAC_ENV_VAR", "DEFAULT_PIN_FILENAME", "DEFAULT_PIN_REL", "DEPOT_AVAILABLE", "MAX_AUDIT_DEPTH", "MAX_BINDING_TTL_DAYS", "MAX_WAIVER_TTL_HOURS", "PORTAL_URIS", "STACK_ENV_VAR", "AirlockViolationError", "AlignmentVerdict", "ConstitutionError", "ConstitutionKernel", "ConstitutionReviewSmartScript", "ConstitutionalAxiomV2", "ConstitutionalMixin", "ConstitutionalVerdictV1", "CycleDetectedError", "DepotSmartScript", "FractalpusConstitutionKernel", "MechanismBindingV2", "NMinus1ViolationError", "ReceiptVerificationError", "SubstrateDiffResult", "SubstrateManifestV1", "TemporalConstitutionError", "TemporalConstitutionV2", "WaiverUnauthorizedError", "assert_valid_receipt", "canonical_json_dumps", "capture_substrate_manifest", "check_airlock", "check_intelligence_availability", "compute_cache_key", "compute_hmac_signature", "dedup_fingerprint", "detect_prompt_injection", "diff_substrate_manifests", "evaluate_waiver", "fence_untrusted_content", "load_doctrine_text", "main", "run_constitution_amend", "run_constitution_drift", "run_constitution_evolve", "run_constitution_review", "scan_artifact_findings", "sign_receipt", "verify_hmac_signature", "verify_receipt"]

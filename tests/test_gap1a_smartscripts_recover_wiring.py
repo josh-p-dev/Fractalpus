@@ -324,41 +324,60 @@ def test_agentic_cli_executes_engine_honestly_without_key(
 
 def test_constitution_review_and_evolve_emit_signed_receipts(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    rc_rev, rev = _run_cli(
-        capsys,
-        [
-            "constitution",
-            "review",
-            "--repo-root",
-            str(tmp_path),
-            "--text",
-            "def add(a: int, b: int) -> int:\n    return a + b\n",
-            "--secret-key",
-            "gap1a-test-key",
-            "--label",
-            "add.py",
-        ],
-    )
-    assert rc_rev == 0
-    assert rev["portal"] == "depot://constitution/review"
-    assert "verdict" in rev
+    from fractalpus.smartscripts import constitution_kernel
 
-    rc_evo, evo = _run_cli(
-        capsys,
-        [
-            "constitution",
-            "evolve",
-            "--repo-root",
-            str(tmp_path),
-            "--secret-key",
-            "gap1a-test-key",
-        ],
-    )
-    assert rc_evo == 0
-    assert evo["portal"] == "depot://constitution/evolve"
-    assert evo["status"] == "ok"
+    rev_argv = [
+        "constitution",
+        "review",
+        "--repo-root",
+        str(tmp_path),
+        "--text",
+        "def add(a: int, b: int) -> int:\n    return a + b\n",
+        "--secret-key",
+        "gap1a-test-key",
+        "--label",
+        "add.py",
+    ]
+    evo_argv = [
+        "constitution",
+        "evolve",
+        "--repo-root",
+        str(tmp_path),
+        "--secret-key",
+        "gap1a-test-key",
+    ]
+
+    rc_rev, rev = _run_cli(capsys, rev_argv)
+    rc_evo, evo = _run_cli(capsys, evo_argv)
+    if constitution_kernel.DEPOT_AVAILABLE:
+        assert rc_rev == 0
+        assert rev["portal"] == "depot://constitution/review"
+        assert "verdict" in rev
+        assert rc_evo == 0
+        assert evo["portal"] == "depot://constitution/evolve"
+        assert evo["status"] == "ok"
+    else:
+        assert rc_rev == 1
+        assert rev["ok"] is False
+        assert rev["depot_available"] is False
+        assert rc_evo == 1
+        assert evo["ok"] is False
+        assert evo["depot_available"] is False
+
+    # Always verify the DEPOT_AVAILABLE=False fail-closed path locally.
+    monkeypatch.setattr(constitution_kernel, "DEPOT_AVAILABLE", False)
+    rc_rev_off, rev_off = _run_cli(capsys, rev_argv)
+    assert rc_rev_off == 1
+    assert rev_off["ok"] is False
+    assert rev_off["depot_available"] is False
+
+    rc_evo_off, evo_off = _run_cli(capsys, evo_argv)
+    assert rc_evo_off == 1
+    assert evo_off["ok"] is False
+    assert evo_off["depot_available"] is False
 
 
 def test_ablation_cli_returns_passing_report(

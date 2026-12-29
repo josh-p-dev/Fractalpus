@@ -525,8 +525,8 @@ mod native {
     type AXError = i32;
 
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-    const K_CF_NUMBER_SINT32_TYPE: i32 = 3;
-    const K_CF_NUMBER_SINT64_TYPE: i32 = 4;
+    const K_CF_NUMBER_SINT32_TYPE: CFIndex = 3;
+    const K_CF_NUMBER_SINT64_TYPE: CFIndex = 4;
 
     const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: CGWindowListOption = 1 << 0;
     const K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW: CGWindowListOption = 1 << 3;
@@ -619,7 +619,7 @@ mod native {
         fn CFArrayGetCount(the_array: CFTypeRef) -> CFIndex;
         fn CFArrayGetValueAtIndex(the_array: CFTypeRef, idx: CFIndex) -> CFTypeRef;
         fn CFDictionaryGetValue(the_dict: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
-        fn CFNumberGetValue(number: CFTypeRef, the_type: i32, value_ptr: *mut c_void) -> bool;
+        fn CFNumberGetValue(number: CFTypeRef, the_type: CFIndex, value_ptr: *mut c_void) -> bool;
         fn CFBooleanGetValue(boolean: CFTypeRef) -> bool;
         fn CFStringCreateWithCString(
             alloc: CFTypeRef,
@@ -650,7 +650,6 @@ mod native {
         fn CGDisplayModeGetPixelWidth(mode: CFTypeRef) -> usize;
         fn CGDisplayModeGetWidth(mode: CFTypeRef) -> usize;
         fn CGDisplayModeRelease(mode: CFTypeRef);
-        fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
         fn CGWindowListCopyWindowInfo(
             option: CGWindowListOption,
             relative_to_window: CGWindowID,
@@ -678,12 +677,13 @@ mod native {
             string_length: usize,
             unicode_string: *const u16,
         );
-        fn CGEventCreateScrollWheelEvent(
+        fn CGEventCreateScrollWheelEvent2(
             source: CGEventSourceRef,
             units: CGScrollEventUnit,
             wheel_count: u32,
             wheel1: i32,
-            ...
+            wheel2: i32,
+            wheel3: i32,
         ) -> CGEventRef;
         fn CGEventSetFlags(event: CGEventRef, flags: u64);
         fn CGEventSetIntegerValueField(event: CGEventRef, field: CGEventField, value: i64);
@@ -858,12 +858,7 @@ mod native {
                 }
             }
         }
-        let fallback_px = unsafe { CGDisplayPixelsWide(display_id) };
-        if fallback_px == 0 {
-            1.0
-        } else {
-            1.0
-        }
+        1.0
     }
 
     fn require_accessibility() -> Result<(), PlatformError> {
@@ -1310,17 +1305,18 @@ mod native {
                     None,
                 )?;
                 let ev = CfRef::new(unsafe {
-                    CGEventCreateScrollWheelEvent(
+                    CGEventCreateScrollWheelEvent2(
                         ptr::null(),
                         K_CG_SCROLL_EVENT_UNIT_PIXEL,
                         2,
                         *delta_y,
                         *delta_x,
+                        0,
                     )
                 })
                 .ok_or_else(|| {
                     PlatformError::OsBackendError(
-                        "CGEventCreateScrollWheelEvent returned null".to_string(),
+                        "CGEventCreateScrollWheelEvent2 returned null".to_string(),
                     )
                 })?;
                 unsafe { CGEventPost(K_CG_HID_EVENT_TAP, ev.as_ptr()) };

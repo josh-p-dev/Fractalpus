@@ -17,9 +17,13 @@ def _import_main():
 
         return blood_path_main
     except ImportError:
+        module_name = "_fractalpus_blood_path"
+        existing = sys.modules.get(module_name)
+        if existing is not None:
+            return existing.main
         repo_root = Path(__file__).resolve().parent.parent.parent
         blood_path_file = repo_root / "fractalpus" / "native_cutover" / "blood_path.py"
-        spec = importlib.util.spec_from_file_location("_fractalpus_blood_path", blood_path_file)
+        spec = importlib.util.spec_from_file_location(module_name, blood_path_file)
         if spec is None or spec.loader is None:
             raise ImportError(f"Unable to load blood_path from {blood_path_file}") from None
         mod = importlib.util.module_from_spec(spec)

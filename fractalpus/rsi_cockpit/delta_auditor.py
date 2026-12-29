@@ -6,7 +6,10 @@ import os
 import re
 import statistics
 import subprocess
+import threading
+import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -14,6 +17,11 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 CommandRunner = Callable[[list[str], Path], tuple[int, str, str]]
+
+DEFAULT_SUBPROCESS_TIMEOUT_S = 8.0
+_TAG_HANDOFF_TTL_S = 10.0
+_TAG_HANDOFF_LOCK = threading.Lock()
+_TAG_HANDOFF_CACHE: dict[Path, tuple[float, CommandRunner, bool, list[dict[str, Any]]]] = {}
 
 _SHORTSTAT_FILES_RE = re.compile(r"(\d+)\s+files?\s+changed")
 _SHORTSTAT_INS_RE = re.compile(r"(\d+)\s+insertions?\(\+\)")
@@ -95,19 +103,63 @@ class WaveTelemetrySnapshot:
         )
 
 
-def _default_run_cmd(cmd: list[str], cwd: Path) -> tuple[int, str, str]:
+def _default_run_cmd(
+    cmd: list[str],
+    cwd: Path,
+    *,
+    timeout: float = DEFAULT_SUBPROCESS_TIMEOUT_S,
+) -> tuple[int, str, str]:
     try:
         proc = subprocess.run(
             cmd,
             cwd=str(cwd),
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=timeout,
             check=False,
         )
         return proc.returncode, proc.stdout, proc.stderr
     except (OSError, subprocess.TimeoutExpired) as exc:
         return 127, "", str(exc)
+
+
+def _safe_runner(run_cmd: CommandRunner) -> CommandRunner:
+    def _wrapped(cmd: list[str], cwd: Path) -> tuple[int, str, str]:
+        try:
+            return run_cmd(cmd, cwd)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return 127, "", str(exc)
+
+    return _wrapped
+
+
+def _store_tag_handoff(
+    root: Path,
+    runner: CommandRunner,
+    git_tags_ok: bool,
+    git_tags: list[dict[str, Any]],
+) -> None:
+    now = time.monotonic()
+    with _TAG_HANDOFF_LOCK:
+        stale = [k for k, (ts, _, _, _) in _TAG_HANDOFF_CACHE.items() if now - ts > _TAG_HANDOFF_TTL_S]
+        for key in stale:
+            _TAG_HANDOFF_CACHE.pop(key, None)
+        _TAG_HANDOFF_CACHE[root] = (now, runner, git_tags_ok, list(git_tags))
+
+
+def _pop_tag_handoff(
+    root: Path,
+    runner: CommandRunner,
+) -> tuple[bool, list[dict[str, Any]]] | None:
+    now = time.monotonic()
+    with _TAG_HANDOFF_LOCK:
+        entry = _TAG_HANDOFF_CACHE.pop(root, None)
+    if entry is None:
+        return None
+    ts, cached_runner, git_tags_ok, git_tags = entry
+    if now - ts > _TAG_HANDOFF_TTL_S or cached_runner is not runner:
+        return None
+    return git_tags_ok, list(git_tags)
 
 
 def _utc_now_iso() -> str:
@@ -1041,42 +1093,105 @@ def _collect_open_issue_count(
     )
 
 
+def _resolve_wave_labels(
+    root: Path,
+    runner: CommandRunner,
+    git_tags: list[dict[str, Any]],
+) -> tuple[str, str | None]:
+    if git_tags:
+        return git_tags[0]["tag"], (git_tags[1]["tag"] if len(git_tags) >= 2 else None)
+    rc, out, _ = runner(["git", "rev-parse", "--short", "HEAD"], root)
+    wave_label = out.strip() if rc == 0 and out.strip() else "untagged"
+    return wave_label, None
+
+
 def collect_live_snapshot(
     repo_root: Path | str | None = None,
     *,
     shifts_dir: Path | str | None = None,
     run_cmd: CommandRunner | None = None,
     allow_network: bool = True,
+    git_tags: list[dict[str, Any]] | None = None,
+    git_tags_ok: bool | None = None,
 ) -> WaveTelemetrySnapshot:
     root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
     runner = run_cmd if run_cmd is not None else _default_run_cmd
+    safe_run = _safe_runner(runner)
     raw_sources: dict[str, str] = {}
 
-    repo_name = _derive_repo_name(root, runner)
-    git_tags_ok, git_tags = _list_git_tags(root, runner)
-    raw_sources["git_tags"] = "live" if git_tags_ok else "error"
+    pr_ci_raw: dict[str, str] = {}
+    open_issues_raw: dict[str, str] = {}
+    cadence_raw: dict[str, str] = {}
+    net_loc_raw: dict[str, str] = {}
 
-    if git_tags:
-        wave_label = git_tags[0]["tag"]
-        previous_wave_label: str | None = git_tags[1]["tag"] if len(git_tags) >= 2 else None
-    else:
-        rc, out, _ = runner(["git", "rev-parse", "--short", "HEAD"], root)
-        wave_label = out.strip() if rc == 0 and out.strip() else "untagged"
-        previous_wave_label = None
+    need_tags_fetch = git_tags is None
+    # Bound worker count strictly by the number of independent tasks (no invented cap).
+    planned_tasks = 1 + (1 if need_tags_fetch else 0) + (2 if allow_network else 0) + 3
+    with ThreadPoolExecutor(max_workers=max(1, planned_tasks)) as executor:
+        repo_name_fut = executor.submit(_derive_repo_name, root, safe_run)
+        tags_fut = executor.submit(_list_git_tags, root, safe_run) if need_tags_fetch else None
+        pr_ci_fut = (
+            executor.submit(_collect_pr_ci_metrics, root, safe_run, allow_network, pr_ci_raw)
+            if allow_network
+            else None
+        )
+        open_issues_fut = (
+            executor.submit(_collect_open_issue_count, root, safe_run, allow_network, open_issues_raw)
+            if allow_network
+            else None
+        )
 
-    autopilot_state, autopilot_data = _read_autopilot_json(root)
+        # Overlap local filesystem reads with in-flight subprocesses.
+        autopilot_state, autopilot_data = _read_autopilot_json(root)
+        shifts_count = _collect_shifts_root_file_count(root, shifts_dir, autopilot_data, raw_sources)
+        autopilot_status, autopilot_duration = _collect_autopilot_metrics(
+            autopilot_state, autopilot_data, raw_sources
+        )
+        do_escape_count, do_escape_rate, do_coverage_ratio = _collect_do_metrics(root, raw_sources)
 
-    release_cadence = _collect_release_cadence(
-        root, runner, allow_network, git_tags_ok, git_tags, raw_sources
-    )
-    pr_ci_p50, pr_ci_p95 = _collect_pr_ci_metrics(root, runner, allow_network, raw_sources)
-    net_loc_delta = _collect_net_loc_delta(root, runner, git_tags, raw_sources)
-    shifts_count = _collect_shifts_root_file_count(root, shifts_dir, autopilot_data, raw_sources)
-    autopilot_status, autopilot_duration = _collect_autopilot_metrics(
-        autopilot_state, autopilot_data, raw_sources
-    )
-    do_escape_count, do_escape_rate, do_coverage_ratio = _collect_do_metrics(root, raw_sources)
-    open_issues = _collect_open_issue_count(root, runner, allow_network, raw_sources)
+        if tags_fut is not None:
+            resolved_tags_ok, resolved_tags = tags_fut.result()
+            if resolved_tags_ok:
+                _store_tag_handoff(root, runner, resolved_tags_ok, resolved_tags)
+        else:
+            resolved_tags = list(git_tags or [])
+            resolved_tags_ok = True if git_tags_ok is None else bool(git_tags_ok)
+
+        # Phase 2 starts as soon as local git tags return (without waiting for gh calls).
+        labels_fut = executor.submit(_resolve_wave_labels, root, safe_run, resolved_tags)
+        cadence_fut = executor.submit(
+            _collect_release_cadence,
+            root,
+            safe_run,
+            allow_network,
+            resolved_tags_ok,
+            resolved_tags,
+            cadence_raw,
+        )
+        net_loc_fut = executor.submit(
+            _collect_net_loc_delta, root, safe_run, resolved_tags, net_loc_raw
+        )
+
+        repo_name = repo_name_fut.result()
+        wave_label, previous_wave_label = labels_fut.result()
+        release_cadence = cadence_fut.result()
+        net_loc_delta = net_loc_fut.result()
+        if pr_ci_fut is not None:
+            pr_ci_p50, pr_ci_p95 = pr_ci_fut.result()
+        else:
+            pr_ci_p50, pr_ci_p95 = _collect_pr_ci_metrics(
+                root, safe_run, False, pr_ci_raw
+            )
+        if open_issues_fut is not None:
+            open_issues = open_issues_fut.result()
+        else:
+            open_issues = _collect_open_issue_count(
+                root, safe_run, False, open_issues_raw
+            )
+
+    raw_sources["git_tags"] = "live" if resolved_tags_ok else "error"
+    for partial in (cadence_raw, pr_ci_raw, net_loc_raw, open_issues_raw):
+        raw_sources.update(partial)
 
     metrics: dict[str, MetricReading] = {
         "release_cadence_minutes": release_cadence,
@@ -1108,25 +1223,55 @@ def collect_wave_history(
     *,
     limit: int = 10,
     run_cmd: CommandRunner | None = None,
+    git_tags: list[dict[str, Any]] | None = None,
+    git_tags_ok: bool | None = None,
 ) -> list[dict[str, Any]]:
     if limit <= 0:
         return []
     root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
     runner = run_cmd if run_cmd is not None else _default_run_cmd
-    git_tags_ok, git_tags = _list_git_tags(root, runner)
-    if not git_tags_ok or len(git_tags) < 2:
+    safe_run = _safe_runner(runner)
+
+    if git_tags is not None:
+        resolved_tags_ok = True if git_tags_ok is None else bool(git_tags_ok)
+        resolved_tags = list(git_tags)
+    else:
+        handoff = _pop_tag_handoff(root, runner)
+        if handoff is not None:
+            resolved_tags_ok, resolved_tags = handoff
+        else:
+            resolved_tags_ok, resolved_tags = _list_git_tags(root, safe_run)
+
+    if not resolved_tags_ok or len(resolved_tags) < 2:
         return []
 
-    history: list[dict[str, Any]] = []
-    max_intervals = min(limit, len(git_tags) - 1)
+    max_intervals = min(limit, len(resolved_tags) - 1)
+    intervals: list[tuple[dict[str, Any], dict[str, Any], str, float]] = []
     for idx in range(max_intervals):
-        curr = git_tags[idx]
-        prev = git_tags[idx + 1]
+        curr = resolved_tags[idx]
+        prev = resolved_tags[idx + 1]
         rev_range = f"{prev['tag']}..{curr['tag']}"
         gap_s = (curr["timestamp"] - prev["timestamp"]).total_seconds()
         gap_minutes = round(max(0.0, gap_s / 60.0), 2)
+        intervals.append((curr, prev, rev_range, gap_minutes))
 
-        rc_diff, out_diff, _ = runner(["git", "diff", "--shortstat", rev_range], root)
+    # Run all shortstat diffs and commit counts concurrently (no invented cap).
+    with ThreadPoolExecutor(max_workers=max(1, len(intervals) * 2)) as executor:
+        diff_futs = [
+            executor.submit(safe_run, ["git", "diff", "--shortstat", rev_range], root)
+            for _, _, rev_range, _ in intervals
+        ]
+        count_futs = [
+            executor.submit(_commit_count, root, safe_run, rev_range)
+            for _, _, rev_range, _ in intervals
+        ]
+        diff_results = [fut.result() for fut in diff_futs]
+        count_results = [fut.result() for fut in count_futs]
+
+    history: list[dict[str, Any]] = []
+    for (curr, prev, _, gap_minutes), (rc_diff, out_diff, _), commit_count in zip(
+        intervals, diff_results, count_results
+    ):
         if rc_diff == 0:
             files_changed, insertions, deletions = _parse_shortstat(out_diff)
             net_loc: int | None = insertions - deletions
@@ -1134,7 +1279,6 @@ def collect_wave_history(
             files_changed, insertions, deletions = 0, 0, 0
             net_loc = None
 
-        commit_count = _commit_count(root, runner, rev_range)
         history.append(
             {
                 "wave": curr["tag"],

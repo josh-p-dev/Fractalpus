@@ -485,8 +485,10 @@ def _install_plugin_target(
             return (
                 False,
                 "error",
-                f"refusing to remove unmanaged target (not a symlink/junction, missing valid "
-                f"plugin.json with name='fractalpus', and missing {_INSTALL_MARKER_FILE}): {dst_abs}",
+                (
+                    f"refusing to remove unmanaged target (not a symlink/junction, missing valid "
+                    f"plugin.json with name='fractalpus', and missing {_INSTALL_MARKER_FILE}): {dst_abs}"
+                ),
             )
 
     dst_abs.parent.mkdir(parents=True, exist_ok=True)
@@ -494,6 +496,24 @@ def _install_plugin_target(
         from fractalpus.plugin_recovery import evict_shadow_plugin_dirs
 
         evict_shadow_plugin_dirs(dst_abs.parent)
+
+    def _stamp_hooks_if_present(target_root: Path) -> tuple[bool, str]:
+        target_hooks_json = target_root / "hooks.json"
+        target_codex_hooks_json = target_root / ".codex" / "hooks.json"
+        need_antigravity = (src_resolved / "hooks.json").is_file() or target_hooks_json.is_file()
+        if not (need_antigravity or target_codex_hooks_json.is_file()):
+            return True, ""
+        stamp_summary = stamp_hooks_manifests_in_root(
+            target_root,
+            python_exe=sys.executable,
+            require_antigravity_hooks=need_antigravity,
+        )
+        if not stamp_summary.get("ok"):
+            return (
+                False,
+                str(stamp_summary.get("error") or "failed to stamp hooks manifests"),
+            )
+        return True, ""
 
     chosen = mode
     if chosen in ("link", "symlink"):
@@ -503,11 +523,17 @@ def _install_plugin_target(
             dst_is_link = False
         try:
             os.symlink(str(src_resolved), str(dst_abs), target_is_directory=True)
+            stamp_ok, stamp_err = _stamp_hooks_if_present(dst_abs)
+            if not stamp_ok:
+                return False, "error", stamp_err
             return True, "symlink", f"symlinked {dst_abs} -> {src_resolved}"
         except OSError as exc:
             if os.name == "nt":
                 try:
                     _create_junction(src_resolved, dst_abs)
+                    stamp_ok, stamp_err = _stamp_hooks_if_present(dst_abs)
+                    if not stamp_ok:
+                        return False, "error", stamp_err
                     return True, "junction", f"junctioned {dst_abs} -> {src_resolved}"
                 except OSError as j_exc:
                     print(
@@ -525,11 +551,17 @@ def _install_plugin_target(
         if os.name == "nt":
             try:
                 _create_junction(src_resolved, dst_abs)
+                stamp_ok, stamp_err = _stamp_hooks_if_present(dst_abs)
+                if not stamp_ok:
+                    return False, "error", stamp_err
                 return True, "junction", f"junctioned {dst_abs} -> {src_resolved}"
             except OSError as exc:
                 return False, "error", f"failed to create NTFS junction ({exc})"
         try:
             os.symlink(str(src_resolved), str(dst_abs), target_is_directory=True)
+            stamp_ok, stamp_err = _stamp_hooks_if_present(dst_abs)
+            if not stamp_ok:
+                return False, "error", stamp_err
             return True, "symlink", f"symlinked {dst_abs} -> {src_resolved} (POSIX fallback for --mode junction)"
         except OSError as exc:
             return False, "error", f"failed to create symlink fallback for junction ({exc})"
@@ -556,21 +588,9 @@ def _install_plugin_target(
         manifest_ok, manifest_err = _validate_staged_plugin_manifest(staged_dir, src_resolved)
         if not manifest_ok:
             return False, "error", manifest_err
-        staged_hooks_json = staged_dir / "hooks.json"
-        staged_codex_hooks_json = staged_dir / ".codex" / "hooks.json"
-        need_antigravity_hooks = (src_resolved / "hooks.json").is_file() or staged_hooks_json.is_file()
-        if need_antigravity_hooks or staged_codex_hooks_json.is_file():
-            stamp_summary = stamp_hooks_manifests_in_root(
-                staged_dir,
-                python_exe=sys.executable,
-                require_antigravity_hooks=need_antigravity_hooks,
-            )
-            if not stamp_summary.get("ok"):
-                return (
-                    False,
-                    "error",
-                    str(stamp_summary.get("error") or "failed to stamp hooks manifests"),
-                )
+        stamp_ok, stamp_err = _stamp_hooks_if_present(staged_dir)
+        if not stamp_ok:
+            return False, "error", stamp_err
         _fsync_dir_best_effort(staged_dir)
 
         if not dst_exists:

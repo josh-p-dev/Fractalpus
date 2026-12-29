@@ -19,10 +19,14 @@ import os
 from pathlib import Path
 import re
 import tempfile
-import urllib.error
-import urllib.request
 import uuid
 from typing import Any
+
+from fractalpus.infra.resilience import CircuitRegistry
+from fractalpus.intel.openrouter_client import (
+    OpenRouterClient,
+    resolve_openrouter_key,
+)
 
 DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 DEFAULT_OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -35,6 +39,7 @@ ENGINE_S0_COMPACT = "s0_compact"
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _SUMMARY_MEM_CACHE: dict[str, dict[str, Any]] = {}
+_CIRCUIT_REGISTRY = CircuitRegistry()
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
@@ -53,7 +58,7 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 _HOME_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"[A-Za-z]:\\Users\\[^\\\s\"'<>|]+", re.IGNORECASE),
+    re.compile(r"[A-Za-z]:\\{1,2}Users\\{1,2}[^\\\s\"'<>|]+", re.IGNORECASE),
     re.compile(r"[A-Za-z]:/Users/[^/\s\"'<>|]+", re.IGNORECASE),
     re.compile(r"/Users/[^/\s\"'<>|]+"),
     re.compile(r"/home/[^/\s\"'<>|]+"),
@@ -199,33 +204,26 @@ def _read_key_from_json(json_path: Path) -> str:
     return ""
 
 
-def _read_key_from_hkcu_env() -> str:
-    """Windows HKCU\\Environment fallback (hermetically skipped inside pytest)."""
+def _allow_hkcu_registry_fallback() -> bool:
+    """Return True when Windows HKCU\\Environment fallback is permitted (hermetic in pytest)."""
     if os.name != "nt":
-        return ""
+        return False
     if (
         os.environ.get("PYTEST_CURRENT_TEST")
         and os.environ.get("FRACTALPUS_ALLOW_REGISTRY_IN_PYTEST", "").strip() != "1"
     ):
-        return ""
-    try:
-        import winreg
+        return False
+    return True
 
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as reg_key:
-            for val_name in ("OPENROUTER_API_KEY", "OPENROUTER_API_KEY_FILE"):
-                try:
-                    raw_val, _ = winreg.QueryValueEx(reg_key, val_name)
-                except OSError:
-                    continue
-                if not isinstance(raw_val, str) or not raw_val.strip():
-                    continue
-                if val_name == "OPENROUTER_API_KEY":
-                    return raw_val.strip()
-                file_val = _read_key_file(raw_val)
-                if file_val:
-                    return file_val
-    except Exception:
-        pass
+
+def _extract_key_token(raw_value: str | None) -> str:
+    """Return the first non-empty, non-comment line from a key string or key file."""
+    if not isinstance(raw_value, str):
+        return ""
+    for line in raw_value.splitlines():
+        tok = line.strip()
+        if tok and not tok.startswith("#"):
+            return tok
     return ""
 
 
@@ -340,7 +338,7 @@ def _meter_embedded_openrouter_call(
 
 
 def resolve_openrouter_api_key(api_key: str | None = None) -> str:
-    """Resolve OpenRouter API key across explicit arg, env, local/user JSON, and HKCU."""
+    """Resolve OpenRouter API key via canonical ``resolve_openrouter_key`` with pytest HKCU guard."""
     if isinstance(api_key, str) and api_key.strip():
         return api_key.strip()
     env_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
@@ -351,19 +349,34 @@ def resolve_openrouter_api_key(api_key: str | None = None) -> str:
         file_val = _read_key_file(env_key_file)
         if file_val:
             return file_val
+
+    local_cfg: Path | None = None
     try:
-        local_val = _read_key_from_json(Path.cwd() / ".ops" / "fractalpus.local.json")
-        if local_val:
-            return local_val
+        local_cfg = Path.cwd() / ".ops" / "fractalpus.local.json"
     except Exception:
-        pass
+        local_cfg = None
+
+    secrets_cfg: Path | None = None
     try:
-        user_val = _read_key_from_json(Path.home() / ".fractalpus" / "secrets.json")
-        if user_val:
-            return user_val
+        secrets_cfg = Path.home() / ".fractalpus" / "secrets.json"
     except Exception:
-        pass
-    return _read_key_from_hkcu_env()
+        secrets_cfg = None
+
+    resolved = resolve_openrouter_key(
+        secrets_path=secrets_cfg,
+        local_config_path=local_cfg,
+        allow_registry_fallback=_allow_hkcu_registry_fallback(),
+    )
+    token = _extract_key_token(resolved)
+    if token:
+        return token
+
+    for cfg_path in (local_cfg, secrets_cfg):
+        if cfg_path is not None:
+            legacy_val = _read_key_from_json(cfg_path)
+            if legacy_val:
+                return legacy_val
+    return ""
 
 
 def redact_for_egress(text: str) -> str:
@@ -422,22 +435,6 @@ def _resolve_default_cache_dir(ops_dir: str | Path | None = None) -> Path | None
     return Path(tempfile.gettempdir()) / "fractalpus_hook_acc_cache"
 
 
-def _default_floor_provider() -> dict[str, Any]:
-    """Return universal price-sorted OpenRouter provider routing config."""
-    try:
-        from fractalpus.intel.provider_router import select_provider_route
-
-        provider = select_provider_route(
-            task_kind="interactive_hook",
-            auto_provider_routing=True,
-        ).get("provider")
-        if isinstance(provider, Mapping):
-            return dict(provider)
-    except Exception:
-        pass
-    return {"sort": "price", "allow_fallbacks": True}
-
-
 def _call_embedded_openrouter(
     prompt: str,
     *,
@@ -446,85 +443,82 @@ def _call_embedded_openrouter(
     base_url: str | None = None,
     model: str = DEFAULT_OPENROUTER_MODEL,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
-    max_tokens: int | None = None,
     ops_dir: str | Path | None = None,
     action: str = "hook_accelerator",
 ) -> str | None:
-    """Invoke embedded OpenRouter with universal price-sorted provider routing (zero caps)."""
+    """Invoke embedded OpenRouter via canonical ``OpenRouterClient`` (price-sorted, zero caps)."""
     if not api_key or is_embedded_llm_disabled():
         return None
 
     resolved_ops = _resolve_existing_ops_dir(ops_dir)
     base_url_custom = bool(base_url)
+    endpoint = (
+        base_url or os.environ.get("FRACTALPUS_OPENROUTER_URL") or DEFAULT_OPENROUTER_URL
+    ).strip()
 
-    url = (base_url or os.environ.get("FRACTALPUS_OPENROUTER_URL") or DEFAULT_OPENROUTER_URL).strip()
-    payload: dict[str, Any] = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": prompt},
-        ],
-        "temperature": 0.1,
-        "provider": _default_floor_provider(),
-    }
-    if max_tokens is not None:
-        payload["max_tokens"] = max_tokens
-    body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=body,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "https://github.com/josh-p-dev/Fractalpus",
-            "X-Title": "Fractalpus Hook Accelerators",
-        },
-        method="POST",
+    # Enforce Bucket-A pre-egress redaction before anything reaches OpenRouterClient.
+    redacted_prompt = redact_for_egress(prompt)
+    redacted_system = redact_for_egress(system_prompt)
+
+    resolved_cache_dir = _resolve_default_cache_dir(ops_dir)
+    cache_path: Path | None = (
+        resolved_cache_dir.parent / "intel_cache.sqlite"
+        if resolved_cache_dir is not None
+        else None
     )
     try:
-        with urllib.request.urlopen(req, timeout=max(0.2, float(timeout_seconds))) as resp:
-            raw_resp = resp.read().decode("utf-8", errors="replace")
-        parsed = json.loads(raw_resp)
-        if not isinstance(parsed, Mapping):
-            return None
-        choices = parsed.get("choices")
-        if isinstance(choices, list) and choices:
-            first = choices[0]
-            if isinstance(first, Mapping):
-                msg = first.get("message")
-                if isinstance(msg, Mapping):
-                    content = msg.get("content")
-                    if isinstance(content, str) and content.strip():
-                        txt_out = content.strip()
-                        if resolved_ops is not None:
-                            usage = parsed.get("usage")
-                            in_tok = None
-                            out_tok = None
-                            if isinstance(usage, Mapping):
-                                raw_in = usage.get("prompt_tokens")
-                                if raw_in is None:
-                                    raw_in = usage.get("input_tokens")
-                                raw_out = usage.get("completion_tokens")
-                                if raw_out is None:
-                                    raw_out = usage.get("output_tokens")
-                                if isinstance(raw_in, int) and raw_in >= 0:
-                                    in_tok = raw_in
-                                if isinstance(raw_out, int) and raw_out >= 0:
-                                    out_tok = raw_out
-                            _meter_embedded_openrouter_call(
-                                resolved_ops,
-                                action=action,
-                                model=model,
-                                input_tokens=in_tok if in_tok is not None else max(1, len(prompt) // 4),
-                                output_tokens=out_tok if out_tok is not None else max(1, len(txt_out) // 4),
-                                base_url_custom=base_url_custom,
-                            )
-                        return txt_out
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError):
-        return None
+        client = OpenRouterClient(
+            api_key=api_key,
+            allow_registry_fallback=_allow_hkcu_registry_fallback(),
+            endpoint=endpoint,
+            default_model=model,
+            cache_path=cache_path,
+            cache_enabled=cache_path is not None,
+            redact_egress=True,
+            fail_open=True,
+            timeout_seconds=max(0.2, float(timeout_seconds)),
+            daily_budget_usd=None,
+            auto_provider_routing=True,
+            circuit_registry=_CIRCUIT_REGISTRY,
+            circuit_name="openrouter_hook_accelerators",
+            max_retries=1,
+            retry_backoff_s=0.1,
+        )
+        result = client.ask_text(
+            redacted_prompt,
+            system=redacted_system,
+            model=model,
+            temperature=0.1,
+            max_tokens=None,
+            reasoning=None,
+        )
     except Exception:
         return None
-    return None
+
+    if not result.ok or not isinstance(result.text, str) or not result.text.strip():
+        return None
+
+    txt_out = result.text.strip()
+    if resolved_ops is not None:
+        in_tok = (
+            int(result.input_tokens)
+            if isinstance(result.input_tokens, int) and result.input_tokens > 0
+            else max(1, len(redacted_prompt) // 4)
+        )
+        out_tok = (
+            int(result.output_tokens)
+            if isinstance(result.output_tokens, int) and result.output_tokens > 0
+            else max(1, len(txt_out) // 4)
+        )
+        _meter_embedded_openrouter_call(
+            resolved_ops,
+            action=action,
+            model=model,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            base_url_custom=base_url_custom,
+        )
+    return txt_out
 
 
 def _extract_s0_log_signals(raw_text: str) -> dict[str, Any]:
@@ -663,7 +657,6 @@ def summarize_spooled_output(
             base_url=base_url,
             model=model,
             timeout_seconds=timeout_seconds,
-            max_tokens=None,
             ops_dir=ops_dir,
             action="summarize_spooled_output",
         )
@@ -764,7 +757,6 @@ def synthesize_lane_briefing(
             base_url=base_url,
             model=model,
             timeout_seconds=timeout_seconds,
-            max_tokens=None,
             ops_dir=ops_dir,
             action="synthesize_lane_briefing",
         )
@@ -827,7 +819,6 @@ def distill_trace_candidates(
             base_url=base_url,
             model=model,
             timeout_seconds=timeout_seconds,
-            max_tokens=None,
             ops_dir=ops_dir,
             action="distill_trace_candidates",
         )

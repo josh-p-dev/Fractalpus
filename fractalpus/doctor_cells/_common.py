@@ -124,6 +124,7 @@ def _cache_delete(key: str) -> None:
             cache.pop(key, None)
 
 
+_RESOLVING_DOCTOR_LOCK = threading.RLock()
 _RESOLVING_DOCTOR = False
 
 
@@ -131,14 +132,17 @@ def _resolve_attr(name: str, default: Any) -> Any:
     """Resolve ``name`` from ``fractalpus.doctor`` when loaded (monkeypatch-safe)."""
     global _RESOLVING_DOCTOR
     mod = sys.modules.get("fractalpus.doctor")
-    if mod is None and not _RESOLVING_DOCTOR:
-        _RESOLVING_DOCTOR = True
-        try:
-            mod = importlib.import_module("fractalpus.doctor")
-        except Exception:
-            mod = None
-        finally:
-            _RESOLVING_DOCTOR = False
+    if mod is None:
+        with _RESOLVING_DOCTOR_LOCK:
+            mod = sys.modules.get("fractalpus.doctor")
+            if mod is None and not _RESOLVING_DOCTOR:
+                _RESOLVING_DOCTOR = True
+                try:
+                    mod = importlib.import_module("fractalpus.doctor")
+                except Exception:
+                    mod = None
+                finally:
+                    _RESOLVING_DOCTOR = False
     if mod is not None:
         return getattr(mod, name, default)
     return default
@@ -169,13 +173,21 @@ def _is_pid_alive(pid: int) -> bool:
     if os.name == "nt":
         try:
             import ctypes
+            from ctypes import wintypes
 
-            kernel32 = ctypes.windll.kernel32
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
             handle = kernel32.OpenProcess(0x1000, False, int(pid))
             if not handle:
                 return False
             try:
-                exit_code = ctypes.c_ulong()
+                exit_code = wintypes.DWORD()
                 if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
                     return exit_code.value == 259
                 return True

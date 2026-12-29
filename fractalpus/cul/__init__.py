@@ -7,6 +7,29 @@ and fail-closed :class:`TierPolicy`).
 
 from __future__ import annotations
 
+from fractalpus.cul.bloodshot_ux_crucible import (
+    ActionGatewayAdapter,
+    CrucibleReport,
+    FIVE_REQUIRED_HARD_WALLS,
+    InvariantCheckResult,
+    SpatialMemoryAdapter,
+    SyntheticUIScene,
+    SyntheticVideoSequence,
+    SyntheticWidget,
+    UXJudgeAdapter,
+    VALID_PERTURBATIONS,
+    VALID_SUITES,
+    VALID_TEMPORAL_MODES,
+    apply_adversarial_perturbation,
+    compute_ece,
+    compute_iou_milli,
+    encode_png_rgb,
+    generate_synthetic_scene,
+    generate_temporal_sequence,
+    perturb_future_frames_with_noise,
+    run_crucible_suite,
+    run_falsification_gate,
+)
 from fractalpus.cul.choreographer import (
     ChoreographyLaneSpec,
     ChoreographyPlan,
@@ -94,6 +117,19 @@ from fractalpus.cul.native_bridge import (
     normalize_origin,
 )
 from fractalpus.cul.pool_scheduler import PoolScheduler, TierLease
+from fractalpus.cul.spatial_ui_memory import (
+    ALLOWED_VISION_PROVENANCES,
+    ActionAnchorBinding,
+    ActionGateway,
+    ActionGatewayDecision,
+    AnchorQueryResult,
+    FIVE_IMMUTABLE_HARD_WALLS,
+    OcclusionLayer,
+    SpatialElementAnchor,
+    SpatialObservationEvent,
+    SpatialUIMemoryGraph,
+    VALID_MODALITIES,
+)
 from fractalpus.cul.defect_board_filer import (
     labels_for_severity,
     triage_and_file_defect,
@@ -287,6 +323,40 @@ __all__ = [
     "validate_private_output_dir",
     "validate_private_capture_path",
     "run_axis_b_gauntlet",
+    # spatial_ui_memory
+    "ALLOWED_VISION_PROVENANCES",
+    "VALID_MODALITIES",
+    "FIVE_IMMUTABLE_HARD_WALLS",
+    "SpatialElementAnchor",
+    "SpatialObservationEvent",
+    "OcclusionLayer",
+    "ActionAnchorBinding",
+    "AnchorQueryResult",
+    "ActionGatewayDecision",
+    "SpatialUIMemoryGraph",
+    "ActionGateway",
+    # bloodshot_ux_crucible
+    "ActionGatewayAdapter",
+    "CrucibleReport",
+    "FIVE_REQUIRED_HARD_WALLS",
+    "InvariantCheckResult",
+    "SpatialMemoryAdapter",
+    "SyntheticUIScene",
+    "SyntheticVideoSequence",
+    "SyntheticWidget",
+    "UXJudgeAdapter",
+    "VALID_PERTURBATIONS",
+    "VALID_SUITES",
+    "VALID_TEMPORAL_MODES",
+    "apply_adversarial_perturbation",
+    "compute_ece",
+    "compute_iou_milli",
+    "encode_png_rgb",
+    "generate_synthetic_scene",
+    "generate_temporal_sequence",
+    "perturb_future_frames_with_noise",
+    "run_crucible_suite",
+    "run_falsification_gate",
 ]
 
 

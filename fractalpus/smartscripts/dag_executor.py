@@ -1,19 +1,16 @@
-"""Hybrid ``smartscript.v2`` DAG Executor.
+"""Hybrid ``smartscript.v2`` DAG Executor (Strangler-Fig over ``smartscript-depot``).
 
-Pure-stdlib + in-package SSOT imports implementing:
-- Dependency-resolved parallel wave scheduling (``compute_execution_waves``)
-  using OS-RAM-adaptive concurrency (``resolve_adaptive_concurrency``) with
-  zero invented hard caps.
-- Fail-closed G1–G6 circuit breakers and Tier-B action blocking.
-- Tier-0 deterministic execution (callables, argv-list subprocesses without
-  shell invocation, ref lookup).
-- Tier-1 local control flow (``seq``, ``parallel``, ``branch``, ``map``,
-  ``try_fallback``).
-- Tier-2 hosted System-1 Jev calls (``ask_s1_pack`` with budget ledger
-  accounting and conformal tri-state gating).
-- Tier-3 System-2 escalation via dynamic ``resolve_escalate_s2_route``.
-- G8 safe-direction verdict reduction and atomic JSONL receipt emission.
-- CLI self-probe: ``python -B -m fractalpus.smartscripts.dag_executor --verify-live``.
+Delegates core DAG topological validation/ordering, ``Pipe >>`` / ``FanOut |``
+algebra, speculative ``Race``/``Speculate``, verdict folding, SmartScript factory
+composition, and ASCII/Mermaid visualization to ``smartscript_depot`` when
+installed, with a clean stdlib fallback for isolated wheel environments.
+
+Fractalpus-specific domain adapters remain thin and local:
+- Fail-closed G1–G6 circuit breakers and Tier-B action blocking
+- OpenRouter ``:floor`` embedded S2 transport with secret redaction & budget accounting
+- Hosted System-1 Jev calls (``ask_s1_pack``) & conformal tri-state gating
+- Native portal S0 bridge, Sub-Playbook composer, & legacy SmartScriptRuntime helpers
+- CLI self-probe: ``python -B -m fractalpus.smartscripts.dag_executor --verify-live``
 """
 
 from __future__ import annotations
@@ -25,6 +22,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field, is_dataclass
 from functools import partial
 import hmac
+import importlib
 import inspect
 import json
 import logging
@@ -71,8 +69,6 @@ from fractalpus.smartscripts.breakers import (
     check_g4_author_loop,
     check_g5_worktree_hygiene,
     check_g6_payload_merge_gate,
-    fingerprint_cause,
-    fingerprint_diff,
 )
 from fractalpus.smartscripts.dag import (
     DEFAULT_EMBEDDED_S2_MODEL,
@@ -80,8 +76,6 @@ from fractalpus.smartscripts.dag import (
     DagPlan,
     DagValidationError,
     canonical_hash,
-    canonical_json_dumps,
-    compile_dag,
     lift_plan,
     reduce_g8_verdicts,
     resolve_adaptive_concurrency,
@@ -90,9 +84,7 @@ from fractalpus.smartscripts.dag import (
 )
 from fractalpus.smartscripts.jev_s1_adapter import (
     ConformalGate,
-    JevS1Decision,
     ask_s1_pack,
-    decide_tri_state,
 )
 from fractalpus.smartscripts.native_portal_bridge import (
     ParityReceipt,
@@ -110,9 +102,90 @@ from fractalpus.smartscripts.trajectory_cerebellum import (
 )
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
+# ---------------------------------------------------------------------------
+# Guarded smartscript-depot imports (graceful fallback for isolated wheels)
+# ---------------------------------------------------------------------------
+
+try:
+    import smartscript_depot as _depot_pkg
+    from smartscript_depot.core.algebra import (
+        AlgebraicResult as _DepotAlgebraicResult,
+        Branch as _DepotBranch,
+        Comb as _DepotComb,
+        ExecContext as _DepotExecContext,
+        FanOut as _DepotFanOut,
+        Invoke as _DepotInvoke,
+        Map as _DepotMap,
+        Pipe as _DepotPipe,
+    )
+    from smartscript_depot.core.base import SmartScript as _DepotSmartScript
+    from smartscript_depot.core.dag import (
+        DagManifest as _DepotDagManifest,
+        DagNode as _DepotDagNode,
+        DagValidationError as _DepotDagValidationError,
+        topological_sort_steps as _depot_topo_sort,
+    )
+    from smartscript_depot.core.executor import DagExecutor as _DepotDagExecutor
+    from smartscript_depot.core.factory import SmartScriptFactory as _DepotSmartScriptFactory
+    from smartscript_depot.core.verdicts import (
+        AlignmentVerdict as _DepotAlignmentVerdict,
+        ConstitutionalVerdictV1 as _DepotConstitutionalVerdictV1,
+        SmartScriptRunReceipt as _DepotRunReceipt,
+        canonical_json_dumps as _depot_canonical_json_dumps,
+    )
+    from smartscript_depot.frontier.speculative import (
+        ArmOutcome as _DepotArmOutcome,
+        Race as _DepotRace,
+        Speculate as _DepotSpeculate,
+        TournamentReceiptV1 as _DepotTournamentReceipt,
+        verdict_rank as _depot_verdict_rank,
+    )
+    from smartscript_depot.frontier.visualize import (
+        render_ascii_tree as _depot_render_ascii_tree,
+        render_mermaid as _depot_render_mermaid,
+    )
+
+    HAS_SMARTSCRIPT_DEPOT: bool = True
+    SMARTSCRIPT_DEPOT_VERSION: str | None = str(getattr(_depot_pkg, "__version__", "unknown"))
+except ImportError:
+    _depot_pkg = None  # type: ignore[assignment]
+    _DepotAlgebraicResult = None  # type: ignore[assignment,misc]
+    _DepotBranch = None  # type: ignore[assignment,misc]
+    _DepotComb = None  # type: ignore[assignment,misc]
+    _DepotExecContext = None  # type: ignore[assignment,misc]
+    _DepotFanOut = None  # type: ignore[assignment,misc]
+    _DepotInvoke = None  # type: ignore[assignment,misc]
+    _DepotMap = None  # type: ignore[assignment,misc]
+    _DepotPipe = None  # type: ignore[assignment,misc]
+    _DepotSmartScript = None  # type: ignore[assignment,misc]
+    _DepotDagManifest = None  # type: ignore[assignment,misc]
+    _DepotDagNode = None  # type: ignore[assignment,misc]
+    _DepotDagValidationError = ValueError  # type: ignore[assignment,misc]
+    _depot_topo_sort = None  # type: ignore[assignment]
+    _DepotDagExecutor = None  # type: ignore[assignment,misc]
+    _DepotSmartScriptFactory = None  # type: ignore[assignment,misc]
+    _DepotAlignmentVerdict = None  # type: ignore[assignment,misc]
+    _DepotConstitutionalVerdictV1 = None  # type: ignore[assignment,misc]
+    _DepotRunReceipt = None  # type: ignore[assignment,misc]
+    _depot_canonical_json_dumps = None  # type: ignore[assignment]
+    _DepotArmOutcome = None  # type: ignore[assignment,misc]
+    _DepotRace = None  # type: ignore[assignment,misc]
+    _DepotSpeculate = None  # type: ignore[assignment,misc]
+    _DepotTournamentReceipt = None  # type: ignore[assignment,misc]
+    _depot_verdict_rank = None  # type: ignore[assignment]
+    _depot_render_ascii_tree = None  # type: ignore[assignment]
+    _depot_render_mermaid = None  # type: ignore[assignment]
+
+    HAS_SMARTSCRIPT_DEPOT = False
+    SMARTSCRIPT_DEPOT_VERSION = None
+
+_ACTIVE_BACKEND: str = "smartscript_depot" if HAS_SMARTSCRIPT_DEPOT else "fallback"
+
 logger = logging.getLogger("fractalpus.smartscripts.runtime")
 
 __all__ = [
+    "HAS_SMARTSCRIPT_DEPOT",
+    "SMARTSCRIPT_DEPOT_VERSION",
     "EMBEDDED_S2_INPUT_USD_PER_1M",
     "EMBEDDED_S2_OUTPUT_USD_PER_1M",
     "OPENROUTER_CHAT_COMPLETIONS_URL",
@@ -123,6 +196,12 @@ __all__ = [
     "NodeExecutionReceipt",
     "SmartScriptDagReceipt",
     "compute_execution_waves",
+    "compose_dag_smartscript",
+    "execute_depot_manifest",
+    "render_dag_ascii",
+    "render_dag_mermaid",
+    "run_speculative_pair",
+    "run_speculative_race",
     "HybridDagExecutor",
     "SubPlaybookCache",
     "SubPlaybookComposer",
@@ -175,20 +254,18 @@ def estimate_embedded_s2_cost_usd(
     """Estimate embedded S2 (OpenRouter DeepSeek V4.1/1214) cost in USD."""
     if cache_hit:
         return 0.0
-    in_tok = max(0, int(input_tokens))
-    out_tok = max(0, int(output_tokens))
-    cost = (
-        (in_tok * EMBEDDED_S2_INPUT_USD_PER_1M / 1_000_000.0)
-        + (out_tok * EMBEDDED_S2_OUTPUT_USD_PER_1M / 1_000_000.0)
+    in_tok, out_tok = max(0, int(input_tokens)), max(0, int(output_tokens))
+    return round(
+        (in_tok * EMBEDDED_S2_INPUT_USD_PER_1M + out_tok * EMBEDDED_S2_OUTPUT_USD_PER_1M)
+        / 1_000_000.0,
+        10,
     )
-    return round(cost, 10)
 
 
 def _redact_embedded_s2_text(text: str) -> str:
-    result = text
     for pat, repl in _EMBEDDED_S2_SECRET_PATTERNS:
-        result = pat.sub(repl, result)
-    return result
+        text = pat.sub(repl, text)
+    return text
 
 
 def _load_openrouter_api_key() -> str | None:
@@ -224,11 +301,8 @@ def _invoke_openrouter_embedded_s2(
     redacted_prompt = _redact_embedded_s2_text(prompt)
     redacted_system = _redact_embedded_s2_text(system_prompt) if system_prompt else None
 
-    # 1. Dynamic delegation to fractalpus.intel.openrouter_client when installed (Y-1 lane)
     if base_url is None and not os.environ.get("OPENROUTER_BASE_URL"):
         try:
-            import importlib
-
             or_mod = importlib.import_module("fractalpus.intel.openrouter_client")
             chat_fn = getattr(or_mod, "chat_completion", None) or getattr(or_mod, "complete", None)
             if callable(chat_fn):
@@ -244,30 +318,18 @@ def _invoke_openrouter_embedded_s2(
         except ImportError:
             pass
 
-    # 2. Pure-stdlib OpenRouter HTTP transport fallback
     api_key = _load_openrouter_api_key()
     if not api_key:
-        return {
-            "status": "unconfigured",
-            "reason": "OPENROUTER_API_KEY missing",
-            "model": model,
-        }
+        return {"status": "unconfigured", "reason": "OPENROUTER_API_KEY missing", "model": model}
 
-    url = (
-        base_url
-        or os.environ.get("OPENROUTER_BASE_URL")
-        or OPENROUTER_CHAT_COMPLETIONS_URL
-    )
+    url = base_url or os.environ.get("OPENROUTER_BASE_URL") or OPENROUTER_CHAT_COMPLETIONS_URL
     messages: list[dict[str, str]] = []
     if redacted_system:
         messages.append({"role": "system", "content": redacted_system})
     messages.append({"role": "user", "content": redacted_prompt})
 
     provider_cfg: dict[str, Any] = {"sort": "price", "allow_fallbacks": True}
-    payload: dict[str, Any] = {
-        "model": model,
-        "messages": messages,
-    }
+    payload: dict[str, Any] = {"model": model, "messages": messages}
     if max_tokens is not None:
         payload["max_tokens"] = int(max_tokens)
     if temperature is not None:
@@ -277,10 +339,9 @@ def _invoke_openrouter_embedded_s2(
         provider_cfg["require_parameters"] = True
     payload["provider"] = provider_cfg
 
-    body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
-        data=body,
+        data=json.dumps(payload).encode("utf-8"),
         headers={
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
@@ -292,11 +353,7 @@ def _invoke_openrouter_embedded_s2(
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             raw_resp = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError) as exc:
-        return {
-            "status": "error",
-            "error": f"{type(exc).__name__}: {exc}",
-            "model": model,
-        }
+        return {"status": "error", "error": f"{type(exc).__name__}: {exc}", "model": model}
 
     choices = raw_resp.get("choices") or []
     content = ""
@@ -305,14 +362,12 @@ def _invoke_openrouter_embedded_s2(
         if isinstance(msg, Mapping):
             content = str(msg.get("content") or "")
     usage = raw_resp.get("usage") or {}
-    in_tok = int(usage.get("prompt_tokens", 0) or 0)
-    out_tok = int(usage.get("completion_tokens", 0) or 0)
     return {
         "status": "ok",
         "content": content,
         "model": str(raw_resp.get("model") or model),
-        "input_tokens": in_tok,
-        "output_tokens": out_tok,
+        "input_tokens": int(usage.get("prompt_tokens", 0) or 0),
+        "output_tokens": int(usage.get("completion_tokens", 0) or 0),
         "cache_hit": bool(raw_resp.get("cache_hit", False)),
     }
 
@@ -321,28 +376,18 @@ def _parse_json_output(raw_text: str) -> tuple[bool, Any]:
     text = raw_text.strip()
     if text.startswith("```"):
         lines = text.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
+        lines = lines[1:] if lines and lines[0].startswith("```") else lines
+        lines = lines[:-1] if lines and lines[-1].strip() == "```" else lines
         text = "\n".join(lines).strip()
     try:
         return True, json.loads(text)
     except ValueError:
         return False, None
 
-# Re-export referenced helpers cleanly so callers can inspect them if needed.
-_UNUSED_SSOT_REFS = (
-    BreakerResult,
-    ConformalGate,
-    JevS1Decision,
-    compile_dag,
-    canonical_hash,
-    canonical_json_dumps,
-    decide_tri_state,
-    fingerprint_cause,
-    fingerprint_diff,
-)
+
+# ---------------------------------------------------------------------------
+# Exceptions & Receipts
+# ---------------------------------------------------------------------------
 
 
 class DagExecutionError(RuntimeError):
@@ -383,28 +428,17 @@ class NodeExecutionReceipt:
     output: Any = None
     error: str | None = None
     cache_hit: bool = False
+    backend: str = _ACTIVE_BACKEND
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "node_id": self.node_id,
-            "node_kind": self.node_kind,
-            "wave_index": self.wave_index,
-            "execution_tier": self.execution_tier,
-            "status": self.status,
-            "latency_ms": round(float(self.latency_ms), 4),
-            "tokens_used": int(self.tokens_used),
-            "input_tokens": int(self.input_tokens),
-            "output_tokens": int(self.output_tokens),
-            "estimated_cost_usd": float(self.estimated_cost_usd),
-            "jev_call_id": self.jev_call_id,
-            "jev_model_id": self.jev_model_id,
-            "model_id": self.model_id,
-            "tri_state": self.tri_state,
-            "breaker_results": list(self.breaker_results),
-            "output": self.output,
-            "error": self.error,
-            "cache_hit": bool(self.cache_hit),
-        }
+        data = asdict(self)
+        data["latency_ms"] = round(float(self.latency_ms), 4)
+        data["tokens_used"] = int(self.tokens_used)
+        data["input_tokens"] = int(self.input_tokens)
+        data["output_tokens"] = int(self.output_tokens)
+        data["estimated_cost_usd"] = float(self.estimated_cost_usd)
+        data["cache_hit"] = bool(self.cache_hit)
+        return data
 
 
 @dataclass
@@ -429,6 +463,7 @@ class SmartScriptDagReceipt:
     hosted_jev_calls: int = 0
     tier3_escalations: int = 0
     error: str | None = None
+    backend: str = _ACTIVE_BACKEND
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -450,10 +485,14 @@ class SmartScriptDagReceipt:
             "hosted_jev_calls": int(self.hosted_jev_calls),
             "tier3_escalations": int(self.tier3_escalations),
             "error": self.error,
+            "backend": self.backend,
         }
 
     def to_jsonl_line(self) -> str:
-        return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        payload = self.to_dict()
+        if HAS_SMARTSCRIPT_DEPOT and _depot_canonical_json_dumps is not None:
+            return _depot_canonical_json_dumps(payload)
+        return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
     def write_jsonl(self, path: str | Path) -> Path:
         target = Path(path)
@@ -463,47 +502,206 @@ class SmartScriptDagReceipt:
         return target
 
 
+# ---------------------------------------------------------------------------
+# smartscript-depot delegation bridges (wave sort, viz, speculative, factory)
+# ---------------------------------------------------------------------------
+
+
+def _plan_to_depot_manifest(plan: DagPlan | Mapping[str, Any]) -> Any:
+    """Convert a Fractalpus ``DagPlan`` or raw dict into a ``smartscript_depot.DagManifest``."""
+    dag_plan = lift_plan(plan) if isinstance(plan, Mapping) else plan
+    depot_steps = [
+        _DepotDagNode(
+            id=n.id,
+            kind=n.kind,
+            ref=str(n.spec.get("ref") or n.spec.get("target_id") or ""),
+            params=dict(n.spec),
+            depends_on=list(n.depends_on),
+        )
+        for n in dag_plan.nodes
+    ]
+    return _DepotDagManifest(
+        schema_version=str(getattr(dag_plan, "schema_version", "smartscript.v2")),
+        id=str(dag_plan.plan_id),
+        name=str(dag_plan.plan_id),
+        steps=depot_steps,
+    )
+
+
 def compute_execution_waves(plan: DagPlan) -> list[tuple[DagNode, ...]]:
     """Group DAG nodes into dependency-resolved parallel execution waves.
 
-    Every dependency of a node appears in a strictly earlier wave.
-    Raises ``DagValidationError`` if there is an unresolved dependency or cycle.
+    Delegates missing-dep and cycle validation to ``smartscript_depot.core.dag.topological_sort_steps``
+    when available, then layers nodes into deterministic parallel waves.
     """
     node_map: dict[str, DagNode] = {node.id: node for node in plan.nodes}
     if not node_map:
         return []
 
+    if HAS_SMARTSCRIPT_DEPOT and _depot_topo_sort is not None and _DepotDagNode is not None:
+        depot_nodes = [
+            _DepotDagNode(id=n.id, kind=n.kind, params=dict(n.spec), depends_on=list(n.depends_on))
+            for n in plan.nodes
+        ]
+        try:
+            _depot_topo_sort(depot_nodes)
+        except _DepotDagValidationError as exc:
+            raise DagValidationError(str(exc)) from exc
+
     remaining: dict[str, set[str]] = {}
     for node in plan.nodes:
         deps = set(node.depends_on)
-        missing = deps - set(node_map.keys())
+        missing = deps - node_map.keys()
         if missing:
-            raise DagValidationError(
-                f"Node {node.id!r} references missing dependencies: {sorted(missing)}"
-            )
+            raise DagValidationError(f"Node {node.id!r} references missing dependencies: {sorted(missing)}")
         remaining[node.id] = deps
 
-    waves: list[tuple[DagNode, ...]] = []
     order_index = {node.id: idx for idx, node in enumerate(plan.nodes)}
-
+    waves: list[tuple[DagNode, ...]] = []
     while remaining:
-        ready = sorted(
-            (nid for nid, deps in remaining.items() if not deps),
-            key=lambda nid: order_index[nid],
-        )
+        ready = sorted((nid for nid, deps in remaining.items() if not deps), key=lambda nid: order_index[nid])
         if not ready:
-            cycle_nodes = sorted(remaining.keys())
-            raise DagValidationError(
-                f"Unresolved dependency cycle detected among nodes: {cycle_nodes}"
-            )
+            raise DagValidationError(f"Unresolved dependency cycle detected among nodes: {sorted(remaining)}")
         waves.append(tuple(node_map[nid] for nid in ready))
         ready_set = set(ready)
         for nid in ready:
             del remaining[nid]
         for deps in remaining.values():
             deps.difference_update(ready_set)
-
     return waves
+
+
+def render_dag_ascii(plan: DagPlan | Mapping[str, Any]) -> str:
+    """Render a DAG plan as a Unicode tree via ``smartscript_depot.frontier.visualize``."""
+    if HAS_SMARTSCRIPT_DEPOT and _depot_render_ascii_tree is not None:
+        return _depot_render_ascii_tree(_plan_to_depot_manifest(plan))
+    dag_plan = lift_plan(plan) if isinstance(plan, Mapping) else plan
+    lines = [str(dag_plan.plan_id)]
+    for node in dag_plan.nodes:
+        dep_str = f" <- {','.join(node.depends_on)}" if node.depends_on else ""
+        lines.append(f"  - [{node.kind}] {node.id}{dep_str}")
+    return "\n".join(lines)
+
+
+def render_dag_mermaid(plan: DagPlan | Mapping[str, Any]) -> str:
+    """Render a DAG plan as Mermaid ``flowchart LR`` via ``smartscript_depot.frontier.visualize``."""
+    if HAS_SMARTSCRIPT_DEPOT and _depot_render_mermaid is not None:
+        return _depot_render_mermaid(_plan_to_depot_manifest(plan))
+    dag_plan = lift_plan(plan) if isinstance(plan, Mapping) else plan
+    lines = ["flowchart LR"]
+    for node in dag_plan.nodes:
+        lines.append(f'    {node.id}["{node.id} ({node.kind})"]')
+        for dep in node.depends_on:
+            lines.append(f"    {dep} --> {node.id}")
+    return "\n".join(lines)
+
+
+def run_speculative_race(
+    arms: Mapping[str, Callable[..., Any]] | Sequence[Callable[..., Any]],
+    payload: Any = None,
+    *,
+    judge: Callable[..., bool] | None = None,
+    quorum: int = 1,
+    timeout_s: float | None = None,
+    cancel_losers: bool = True,
+) -> dict[str, Any]:
+    """Run concurrent hedged arms via ``smartscript_depot.frontier.speculative.Race``."""
+    if HAS_SMARTSCRIPT_DEPOT and _DepotRace is not None:
+        receipt = _DepotRace(
+            arms,
+            judge=judge,
+            quorum=quorum,
+            timeout_s=timeout_s,
+            cancel_losers=cancel_losers,
+        ).run(payload)
+        out = receipt.to_dict()
+        out["backend"] = "smartscript_depot"
+        return out
+    arm_items = list(arms.items()) if isinstance(arms, Mapping) else [(f"arm_{i}", fn) for i, fn in enumerate(arms)]
+    arm_id, fn = arm_items[0]
+    val = _invoke_callable(fn, payload if isinstance(payload, Mapping) else {})
+    return {"combinator": "Race", "ok": True, "winner_id": arm_id, "winner_value": val, "verdict": "OK", "backend": "fallback"}
+
+
+def run_speculative_pair(
+    fast_arm: Callable[..., Any],
+    deep_arm: Callable[..., Any],
+    payload: Any = None,
+    *,
+    confidence_threshold: float = 0.85,
+    judge: Callable[..., bool] | None = None,
+    timeout_s: float | None = None,
+    parallel_launch: bool = True,
+) -> dict[str, Any]:
+    """Run speculative fast+deep execution via ``smartscript_depot.frontier.speculative.Speculate``."""
+    if HAS_SMARTSCRIPT_DEPOT and _DepotSpeculate is not None:
+        receipt = _DepotSpeculate(
+            fast_arm,
+            deep_arm,
+            confidence_threshold=confidence_threshold,
+            judge=judge,
+            timeout_s=timeout_s,
+            parallel_launch=parallel_launch,
+        ).run(payload)
+        out = receipt.to_dict()
+        out["backend"] = "smartscript_depot"
+        return out
+    val = _invoke_callable(fast_arm, payload if isinstance(payload, Mapping) else {})
+    return {"combinator": "Speculate", "ok": True, "winner_id": "fast", "winner_value": val, "verdict": "OK", "backend": "fallback"}
+
+
+def compose_dag_smartscript(
+    name: str,
+    graph: Any,
+    *,
+    version: str = "0.2.0",
+    ability: str = "",
+) -> type[Any]:
+    """Lift an algebraic ``Comb`` graph into a ``SmartScript`` subclass via ``SmartScriptFactory``."""
+    if not HAS_SMARTSCRIPT_DEPOT or _DepotSmartScriptFactory is None:
+        raise RuntimeError("smartscript-depot is required for compose_dag_smartscript()")
+    return _DepotSmartScriptFactory.compose(name, graph, version=version, ability=ability)
+
+
+def execute_depot_manifest(
+    plan: DagPlan | Mapping[str, Any],
+    *,
+    context: Mapping[str, Any] | None = None,
+    router: Any = None,
+) -> dict[str, Any]:
+    """Execute a plan directly through ``smartscript_depot.core.executor.DagExecutor``."""
+    if not HAS_SMARTSCRIPT_DEPOT or _DepotDagExecutor is None:
+        receipt = HybridDagExecutor().execute(plan, context=context)
+        return receipt.to_dict()
+    manifest = _plan_to_depot_manifest(plan)
+    run_receipt = _DepotDagExecutor(router=router).execute(manifest, context=dict(context or {}))
+    out = run_receipt.to_dict()
+    out["backend"] = "smartscript_depot"
+    return out
+
+
+def _fold_depot_verdict(status: str, plan_hash: str) -> dict[str, Any] | None:
+    """Fold overall DAG status into a ``smartscript_depot.ConstitutionalVerdictV1``."""
+    if not HAS_SMARTSCRIPT_DEPOT or _DepotConstitutionalVerdictV1 is None or _DepotAlignmentVerdict is None:
+        return None
+    mapping = {
+        "ok": (_DepotAlignmentVerdict.ALIGNED.value, "proceed"),
+        "blocked": (_DepotAlignmentVerdict.VIOLATION.value, "halt"),
+        "escalated": (_DepotAlignmentVerdict.ESCALATE_TO_CURIOUS_S2.value, "escalate"),
+        "error": (_DepotAlignmentVerdict.VIOLATION.value, "halt"),
+    }
+    verdict_val, g8_action = mapping.get(status, (_DepotAlignmentVerdict.ALIGNED.value, "proceed"))
+    return _DepotConstitutionalVerdictV1(
+        verdict=verdict_val,
+        g8_action=g8_action,
+        target_sha256=plan_hash,
+        provenance="s0_deterministic",
+    ).to_dict()
+
+
+# ---------------------------------------------------------------------------
+# Node helper utilities
+# ---------------------------------------------------------------------------
 
 
 def _extract_hybrid_anchor(node: DagNode) -> HybridNodeAnchor | None:
@@ -515,9 +713,7 @@ def _extract_hybrid_anchor(node: DagNode) -> HybridNodeAnchor | None:
             return HybridNodeAnchor(
                 node_tier=str(raw["node_tier"]),
                 prompt_template=str(raw.get("prompt_template", "")),
-                expected_schema=dict(raw.get("expected_schema", {}))
-                if isinstance(raw.get("expected_schema"), Mapping)
-                else {},
+                expected_schema=dict(raw["expected_schema"]) if isinstance(raw.get("expected_schema"), Mapping) else {},
                 confidence_threshold=float(raw.get("confidence_threshold", 0.8)),
                 model_id=str(raw.get("model_id", HOSTED_JEV_MODEL_ID)),
                 fallback_to_system2=bool(raw.get("fallback_to_system2", True)),
@@ -528,11 +724,11 @@ def _extract_hybrid_anchor(node: DagNode) -> HybridNodeAnchor | None:
 
 
 def _build_step_proxy(node: DagNode, hybrid_anchor: HybridNodeAnchor | None) -> types.SimpleNamespace:
-    metadata = node.spec.get("metadata", {})
+    meta = node.spec.get("metadata", {})
     return types.SimpleNamespace(
         action=node.kind,
         params=node.spec,
-        metadata=metadata if isinstance(metadata, Mapping) else {},
+        metadata=meta if isinstance(meta, Mapping) else {},
         desktop_anchor=None,
         browser_anchor=None,
         cli_anchor=None,
@@ -548,54 +744,38 @@ def _invoke_callable(fn: Callable[..., Any], context: Mapping[str, Any]) -> Any:
         return fn()
 
 
-def _invoke_portal_verb_handler(
-    fn: Callable[..., Any],
-    params: Mapping[str, Any],
-    context: Mapping[str, Any],
-) -> Any:
+def _invoke_portal_verb_handler(fn: Callable[..., Any], params: Mapping[str, Any], context: Mapping[str, Any]) -> Any:
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
         return fn(params, context)
-
-    params_list = list(sig.parameters.values())
-    if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params_list):
+    plist = list(sig.parameters.values())
+    if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in plist):
         return fn(params, context)
-    pos_args = [
-        p
-        for p in params_list
-        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    ]
-    if len(pos_args) >= 2:
+    pos = [p for p in plist if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    if len(pos) >= 2:
         return fn(params, context)
-    if len(pos_args) == 1:
+    if len(pos) == 1:
         return fn(params)
     return fn()
 
 
 def _extract_portal_verb_params(spec: Mapping[str, Any]) -> dict[str, Any]:
     params: dict[str, Any] = {}
-    if isinstance(spec.get("inputs"), Mapping):
-        params.update(spec["inputs"])
-    if isinstance(spec.get("input_bindings"), Mapping):
-        params.update(spec["input_bindings"])
-    if isinstance(spec.get("params"), Mapping):
-        params.update(spec["params"])
+    for key in ("inputs", "input_bindings", "params"):
+        if isinstance(spec.get(key), Mapping):
+            params.update(spec[key])
     return params
 
 
 def _extract_g8_verdicts(value: Any) -> list[str]:
-    found: list[str] = []
-    if isinstance(value, Mapping):
-        for key in ("g8_verdict", "verdict"):
-            v = value.get(key)
-            if isinstance(v, str) and v.lower() in {"proceed", "escalate", "hold", "revise"}:
-                found.append(v.lower())
-        vs = value.get("verdicts")
-        if isinstance(vs, Sequence) and not isinstance(vs, (str, bytes)):
-            for item in vs:
-                if isinstance(item, str) and item.lower() in {"proceed", "escalate", "hold", "revise"}:
-                    found.append(item.lower())
+    if not isinstance(value, Mapping):
+        return []
+    valid = {"proceed", "escalate", "hold", "revise"}
+    found = [str(value[k]).lower() for k in ("g8_verdict", "verdict") if isinstance(value.get(k), str) and value[k].lower() in valid]
+    vs = value.get("verdicts")
+    if isinstance(vs, Sequence) and not isinstance(vs, (str, bytes)):
+        found.extend(item.lower() for item in vs if isinstance(item, str) and item.lower() in valid)
     return found
 
 
@@ -606,14 +786,34 @@ def _evaluate_condition(cond: Any, context: Mapping[str, Any], outputs: Mapping[
         except TypeError:
             return cond(context)
     if isinstance(cond, str):
-        if cond in context:
-            return context[cond]
-        if cond in outputs:
-            return outputs[cond]
-        return cond
-    if isinstance(cond, bool):
-        return cond
+        return context[cond] if cond in context else outputs.get(cond, cond)
     return cond
+
+
+def _mk_receipt(
+    node: DagNode,
+    wave_index: int,
+    tier: str,
+    status: str,
+    t0: float,
+    breakers: list[dict[str, Any]] | None = None,
+    **kwargs: Any,
+) -> NodeExecutionReceipt:
+    return NodeExecutionReceipt(
+        node_id=node.id,
+        node_kind=node.kind,
+        wave_index=wave_index,
+        execution_tier=tier,
+        status=status,
+        latency_ms=(time.perf_counter() - t0) * 1000.0,
+        breaker_results=breakers if breakers is not None else [],
+        **kwargs,
+    )
+
+
+# ---------------------------------------------------------------------------
+# HybridDagExecutor (delegating algebra, waves, speculative, verdicts)
+# ---------------------------------------------------------------------------
 
 
 class HybridDagExecutor:
@@ -717,26 +917,19 @@ class HybridDagExecutor:
         self.record_trajectories = bool(record_trajectories)
 
     def _run_preflight_breakers(self) -> list[BreakerResult]:
-        results: list[BreakerResult] = []
-        g1 = check_g1_preflight(
-            worktree_path=self.worktree_path,
-            required_paths=self.required_paths,
-            required_commands=self.required_commands,
-            require_python=self.require_python,
-            min_free_bytes=self.min_free_bytes,
-        )
-        results.append(g1)
-
-        if any(
-            x is not None
-            for x in (
-                self.contract_payload,
-                self.contract_timestamp_iso,
-                self.contract_max_age_s,
-                self.cli_path,
-                self.expected_subcommands,
+        results = [
+            check_g1_preflight(
+                worktree_path=self.worktree_path,
+                required_paths=self.required_paths,
+                required_commands=self.required_commands,
+                require_python=self.require_python,
+                min_free_bytes=self.min_free_bytes,
             )
-        ) or self.contract_required_keys:
+        ]
+        if self.contract_required_keys or any(
+            x is not None
+            for x in (self.contract_payload, self.contract_timestamp_iso, self.contract_max_age_s, self.cli_path, self.expected_subcommands)
+        ):
             results.append(
                 check_g3_freshness_contract(
                     payload=self.contract_payload,
@@ -747,11 +940,9 @@ class HybridDagExecutor:
                     expected_subcommands=self.expected_subcommands,
                 )
             )
-
-        if any(
-            x is not None
-            for x in (self.lock_path, self.lock_pid, self.repo_root, self.base_ref, self.head_ref)
-        ) or self.forbidden_paths:
+        if self.forbidden_paths or any(
+            x is not None for x in (self.lock_path, self.lock_pid, self.repo_root, self.base_ref, self.head_ref)
+        ):
             results.append(
                 check_g5_worktree_hygiene(
                     lock_path=self.lock_path,
@@ -762,18 +953,10 @@ class HybridDagExecutor:
                     head_ref=self.head_ref,
                 )
             )
-
-        if any(
+        if self.payload_required_keys or any(
             x is not None
-            for x in (
-                self.raw_payload,
-                self.payload_max_bytes,
-                self.outage_tracker,
-                self.branch_name,
-                self.conflict_probe,
-                self.gate_exit_codes,
-            )
-        ) or self.payload_required_keys:
+            for x in (self.raw_payload, self.payload_max_bytes, self.outage_tracker, self.branch_name, self.conflict_probe, self.gate_exit_codes)
+        ):
             results.append(
                 check_g6_payload_merge_gate(
                     raw_payload=self.raw_payload,
@@ -786,8 +969,24 @@ class HybridDagExecutor:
                     gate_exit_codes=self.gate_exit_codes,
                 )
             )
-
         return results
+
+    def _resolve_private_cerebellum_dir(self) -> Path | None:
+        candidate = Path(self.cerebellum_dir) if self.cerebellum_dir is not None else (
+            Path(self.repo_root) / ".ops" / "cerebellum" if self.repo_root is not None else Path(".ops") / "cerebellum"
+        )
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return None
+        if ".ops" in resolved.parts:
+            return candidate
+        repo_base = Path(self.repo_root).resolve() if self.repo_root is not None else Path.cwd().resolve()
+        try:
+            resolved.relative_to(repo_base)
+            return None
+        except ValueError:
+            return candidate
 
     def _finalize_receipt(
         self,
@@ -810,10 +1009,12 @@ class HybridDagExecutor:
         tier3_escalations = sum(
             1 for r in node_receipts if r.execution_tier == "tier3_escalate_s2" or r.status == "escalated"
         )
-        plan_hash = getattr(plan, "plan_hash", None) or canonical_hash(plan.to_dict())
+        plan_hash = str(getattr(plan, "plan_hash", None) or canonical_hash(plan.to_dict()))
+        if g8_verdict is None:
+            g8_verdict = _fold_depot_verdict(status, plan_hash)
         receipt = SmartScriptDagReceipt(
             plan_id=plan.plan_id,
-            plan_hash=str(plan_hash),
+            plan_hash=plan_hash,
             status=status,
             started_at_utc=started_at_utc,
             finished_at_utc=_utc_now_iso(),
@@ -829,6 +1030,7 @@ class HybridDagExecutor:
             hosted_jev_calls=hosted_jev_calls,
             tier3_escalations=tier3_escalations,
             error=error,
+            backend=_ACTIVE_BACKEND,
         )
         if self.receipt_path is not None:
             receipt.write_jsonl(self.receipt_path)
@@ -845,7 +1047,7 @@ class HybridDagExecutor:
                 if self.record_trajectories:
                     _record_dag_cerebellum_trajectory(
                         plan=plan,
-                        plan_hash=str(plan_hash),
+                        plan_hash=plan_hash,
                         wave_count=wave_count,
                         status=status,
                         node_receipts=node_receipts,
@@ -857,29 +1059,6 @@ class HybridDagExecutor:
                     )
         return receipt
 
-    def _resolve_private_cerebellum_dir(self) -> Path | None:
-        if self.cerebellum_dir is not None:
-            candidate = Path(self.cerebellum_dir)
-        elif self.repo_root is not None:
-            candidate = Path(self.repo_root) / ".ops" / "cerebellum"
-        else:
-            candidate = Path(".ops") / "cerebellum"
-
-        try:
-            resolved = candidate.resolve()
-        except OSError:
-            return None
-
-        if ".ops" in resolved.parts:
-            return candidate
-
-        repo_base = Path(self.repo_root).resolve() if self.repo_root is not None else Path.cwd().resolve()
-        try:
-            resolved.relative_to(repo_base)
-            return None
-        except ValueError:
-            return candidate
-
     def _resolve_portal_verb_handler(self, verb_id: str) -> Callable[..., Any] | None:
         if verb_id in self.callables and callable(self.callables[verb_id]):
             return self.callables[verb_id]
@@ -887,11 +1066,9 @@ class HybridDagExecutor:
             from fractalpus.smartscripts.auto_composer import get_portal_verb_handler
 
             handler = get_portal_verb_handler(verb_id)
-            if callable(handler):
-                return handler
+            return handler if callable(handler) else None
         except Exception:
             return None
-        return None
 
     def execute(
         self,
@@ -912,20 +1089,11 @@ class HybridDagExecutor:
         for br in preflight_results:
             if br.status == "TRIP":
                 if self.raise_on_block:
-                    raise BreakerTrippedError(
-                        f"Preflight breaker {br.breaker} tripped: {br.reason}",
-                        breaker_result=br,
-                    )
+                    raise BreakerTrippedError(f"Preflight breaker {br.breaker} tripped: {br.reason}", breaker_result=br)
                 return self._finalize_receipt(
-                    plan=dag_plan,
-                    status="blocked",
-                    started_at_utc=started_at_utc,
-                    t0=t0,
-                    adaptive_concurrency=adaptive_concurrency,
-                    wave_count=0,
-                    node_receipts=[],
-                    breaker_results=all_breaker_dicts,
-                    error=br.reason,
+                    plan=dag_plan, status="blocked", started_at_utc=started_at_utc, t0=t0,
+                    adaptive_concurrency=adaptive_concurrency, wave_count=0, node_receipts=[],
+                    breaker_results=all_breaker_dicts, error=br.reason,
                 )
 
         waves = compute_execution_waves(dag_plan)
@@ -939,25 +1107,16 @@ class HybridDagExecutor:
             if len(wave_nodes) == 1:
                 wave_results = [
                     self._execute_node(
-                        wave_nodes[0],
-                        wave_index=wave_index,
-                        context=ctx,
-                        outputs=outputs,
-                        completed_ids=completed_ids,
-                        skipped_ids=skipped_ids,
+                        wave_nodes[0], wave_index=wave_index, context=ctx,
+                        outputs=outputs, completed_ids=completed_ids, skipped_ids=skipped_ids,
                     )
                 ]
             else:
                 with ThreadPoolExecutor(max_workers=effective_workers) as pool:
                     futures = [
                         pool.submit(
-                            self._execute_node,
-                            node,
-                            wave_index=wave_index,
-                            context=dict(ctx),
-                            outputs=dict(outputs),
-                            completed_ids=set(completed_ids),
-                            skipped_ids=set(skipped_ids),
+                            self._execute_node, node, wave_index=wave_index, context=dict(ctx),
+                            outputs=dict(outputs), completed_ids=set(completed_ids), skipped_ids=set(skipped_ids),
                         )
                         for node in wave_nodes
                     ]
@@ -969,8 +1128,7 @@ class HybridDagExecutor:
                 outputs[node.id] = receipt.output
                 if receipt.status in {"ok", "verified_noop"}:
                     completed_ids.add(node.id)
-                if new_skips:
-                    skipped_ids.update(new_skips)
+                skipped_ids.update(new_skips)
                 g8_verdicts_collected.extend(_extract_g8_verdicts(node.spec))
                 g8_verdicts_collected.extend(_extract_g8_verdicts(receipt.output))
 
@@ -980,25 +1138,12 @@ class HybridDagExecutor:
             g8_summary = reduced.to_dict() if hasattr(reduced, "to_dict") else dict(reduced)  # type: ignore[arg-type]
 
         statuses = {r.status for r in node_receipts}
-        if "error" in statuses:
-            overall = "error"
-        elif "blocked" in statuses:
-            overall = "blocked"
-        elif "escalated" in statuses:
-            overall = "escalated"
-        else:
-            overall = "ok"
+        overall = "error" if "error" in statuses else ("blocked" if "blocked" in statuses else ("escalated" if "escalated" in statuses else "ok"))
 
         return self._finalize_receipt(
-            plan=dag_plan,
-            status=overall,
-            started_at_utc=started_at_utc,
-            t0=t0,
-            adaptive_concurrency=adaptive_concurrency,
-            wave_count=len(waves),
-            node_receipts=node_receipts,
-            breaker_results=all_breaker_dicts,
-            g8_verdict=g8_summary,
+            plan=dag_plan, status=overall, started_at_utc=started_at_utc, t0=t0,
+            adaptive_concurrency=adaptive_concurrency, wave_count=len(waves),
+            node_receipts=node_receipts, breaker_results=all_breaker_dicts, g8_verdict=g8_summary,
         )
 
     def _execute_node(
@@ -1016,44 +1161,18 @@ class HybridDagExecutor:
         node_breakers: list[dict[str, Any]] = []
 
         if node.id in skipped_ids:
-            return (
-                NodeExecutionReceipt(
-                    node_id=node.id,
-                    node_kind=node.kind,
-                    wave_index=wave_index,
-                    execution_tier="tier0_det",
-                    status="skipped",
-                    latency_ms=(time.perf_counter() - t0) * 1000.0,
-                ),
-                new_skips,
-            )
+            return _mk_receipt(node, wave_index, "tier0_det", "skipped", t0), new_skips
 
         hybrid_anchor = _extract_hybrid_anchor(node)
-        step_proxy = _build_step_proxy(node, hybrid_anchor)
-        blocked, block_reason = is_tier_b_blocked_step(step_proxy)
+        blocked, block_reason = is_tier_b_blocked_step(_build_step_proxy(node, hybrid_anchor))
         if blocked:
             if self.raise_on_block:
-                raise TierBBlockedError(
-                    f"Node {node.id!r} blocked by Tier-B gate: {block_reason}"
-                )
-            return (
-                NodeExecutionReceipt(
-                    node_id=node.id,
-                    node_kind=node.kind,
-                    wave_index=wave_index,
-                    execution_tier="tier0_det",
-                    status="blocked",
-                    latency_ms=(time.perf_counter() - t0) * 1000.0,
-                    error=block_reason,
-                ),
-                new_skips,
-            )
+                raise TierBBlockedError(f"Node {node.id!r} blocked by Tier-B gate: {block_reason}")
+            return _mk_receipt(node, wave_index, "tier0_det", "blocked", t0, error=block_reason), new_skips
 
         # G4 author loop check
         diff_hashes = node.spec.get("diff_hashes", context.get("diff_hashes"))
-        already_satisfied = bool(
-            node.spec.get("already_satisfied", context.get("already_satisfied", False))
-        )
+        already_satisfied = bool(node.spec.get("already_satisfied", context.get("already_satisfied", False)))
         if diff_hashes is not None or already_satisfied:
             g4 = check_g4_author_loop(
                 diff_hashes=tuple(diff_hashes) if diff_hashes is not None else (),
@@ -1061,38 +1180,11 @@ class HybridDagExecutor:
             )
             node_breakers.append(g4.to_dict())
             if g4.status == "VERIFIED_NOOP":
-                return (
-                    NodeExecutionReceipt(
-                        node_id=node.id,
-                        node_kind=node.kind,
-                        wave_index=wave_index,
-                        execution_tier="tier0_det",
-                        status="verified_noop",
-                        latency_ms=(time.perf_counter() - t0) * 1000.0,
-                        breaker_results=node_breakers,
-                        output={"exit_code": 0, "status": "VERIFIED_NOOP"},
-                    ),
-                    new_skips,
-                )
+                return _mk_receipt(node, wave_index, "tier0_det", "verified_noop", t0, node_breakers, output={"exit_code": 0, "status": "VERIFIED_NOOP"}), new_skips
             if g4.status == "TRIP":
                 if self.raise_on_block:
-                    raise BreakerTrippedError(
-                        f"Node {node.id!r} tripped G4: {g4.reason}",
-                        breaker_result=g4,
-                    )
-                return (
-                    NodeExecutionReceipt(
-                        node_id=node.id,
-                        node_kind=node.kind,
-                        wave_index=wave_index,
-                        execution_tier="tier0_det",
-                        status="blocked",
-                        latency_ms=(time.perf_counter() - t0) * 1000.0,
-                        breaker_results=node_breakers,
-                        error=g4.reason,
-                    ),
-                    new_skips,
-                )
+                    raise BreakerTrippedError(f"Node {node.id!r} tripped G4: {g4.reason}", breaker_result=g4)
+                return _mk_receipt(node, wave_index, "tier0_det", "blocked", t0, node_breakers, error=g4.reason), new_skips
 
         # G2 retry-cause check
         cause_sig = node.spec.get("cause_signature", context.get("cause_signature"))
@@ -1107,383 +1199,185 @@ class HybridDagExecutor:
             node_breakers.append(g2.to_dict())
             if g2.status == "TRIP":
                 if self.raise_on_block:
-                    raise BreakerTrippedError(
-                        f"Node {node.id!r} tripped G2: {g2.reason}",
-                        breaker_result=g2,
-                    )
-                return (
-                    NodeExecutionReceipt(
-                        node_id=node.id,
-                        node_kind=node.kind,
-                        wave_index=wave_index,
-                        execution_tier="tier0_det",
-                        status="blocked",
-                        latency_ms=(time.perf_counter() - t0) * 1000.0,
-                        breaker_results=node_breakers,
-                        error=g2.reason,
-                    ),
-                    new_skips,
-                )
+                    raise BreakerTrippedError(f"Node {node.id!r} tripped G2: {g2.reason}", breaker_result=g2)
+                return _mk_receipt(node, wave_index, "tier0_det", "blocked", t0, node_breakers, error=g2.reason), new_skips
 
-        # Dispatch by node kind / hybrid anchor tier
         try:
-            if node.kind == "jev_s1" or (
-                hybrid_anchor is not None and hybrid_anchor.node_tier == "system1_jev"
-            ):
-                receipt = self._run_jev_s1_node(
-                    node, wave_index=wave_index, context=context, node_breakers=node_breakers, t0=t0
-                )
-                return receipt, new_skips
-
-            if node.kind == "embedded_s2":
-                receipt = self._run_embedded_s2_node(
-                    node,
-                    wave_index=wave_index,
-                    context=context,
-                    outputs=outputs,
-                    node_breakers=node_breakers,
-                    t0=t0,
-                )
-                return receipt, new_skips
-
-            if node.kind == "agentic_explore":
-                receipt = self._run_agentic_explore_node(
-                    node,
-                    wave_index=wave_index,
-                    context=context,
-                    outputs=outputs,
-                    node_breakers=node_breakers,
-                    t0=t0,
-                )
-                return receipt, new_skips
-
-            if node.kind == "escalate_s2":
-                receipt = self._run_escalate_s2_node(
-                    node, wave_index=wave_index, context=context, node_breakers=node_breakers, t0=t0
-                )
-                return receipt, new_skips
-
-            if node.kind == "det":
-                out = self._run_det_node(node, context)
-                return (
-                    NodeExecutionReceipt(
-                        node_id=node.id,
-                        node_kind=node.kind,
-                        wave_index=wave_index,
-                        execution_tier="tier0_det",
-                        status="ok",
-                        latency_ms=(time.perf_counter() - t0) * 1000.0,
-                        breaker_results=node_breakers,
-                        output=out,
-                    ),
-                    new_skips,
-                )
-
-            if node.kind == "call":
+            kind = node.kind
+            if kind == "jev_s1" or (hybrid_anchor is not None and hybrid_anchor.node_tier == "system1_jev"):
+                return self._run_jev_s1_node(node, wave_index=wave_index, context=context, node_breakers=node_breakers, t0=t0), new_skips
+            if kind == "embedded_s2":
+                return self._run_embedded_s2_node(node, wave_index=wave_index, context=context, outputs=outputs, node_breakers=node_breakers, t0=t0), new_skips
+            if kind == "agentic_explore":
+                return self._run_agentic_explore_node(node, wave_index=wave_index, context=context, outputs=outputs, node_breakers=node_breakers, t0=t0), new_skips
+            if kind == "escalate_s2":
+                return self._run_escalate_s2_node(node, wave_index=wave_index, context=context, node_breakers=node_breakers, t0=t0), new_skips
+            if kind == "det":
+                return _mk_receipt(node, wave_index, "tier0_det", "ok", t0, node_breakers, output=self._run_det_node(node, context)), new_skips
+            if kind == "call":
                 out, err, meta = self._run_call_node(node, context)
-                return (
-                    NodeExecutionReceipt(
-                        node_id=node.id,
-                        node_kind=node.kind,
-                        wave_index=wave_index,
-                        execution_tier="subplaybook",
-                        status="error" if err else "ok",
-                        latency_ms=(time.perf_counter() - t0) * 1000.0,
-                        tokens_used=int(meta.get("tokens_used", 0)),
-                        estimated_cost_usd=float(meta.get("estimated_cost_usd", 0.0)),
-                        breaker_results=node_breakers,
-                        output=out,
-                        error=err,
-                        cache_hit=bool(meta.get("cache_hit", False)),
-                    ),
-                    new_skips,
+                return _mk_receipt(
+                    node, wave_index, "subplaybook", "error" if err else "ok", t0, node_breakers,
+                    tokens_used=int(meta.get("tokens_used", 0)),
+                    estimated_cost_usd=float(meta.get("estimated_cost_usd", 0.0)),
+                    output=out, error=err, cache_hit=bool(meta.get("cache_hit", False)),
+                ), new_skips
+            if kind == "race":
+                raw_arms = node.spec.get("arms", ())
+                arms = {name: self.callables[name] for name in raw_arms if name in self.callables} if isinstance(raw_arms, Sequence) else {}
+                out = run_speculative_race(
+                    arms or self.callables, context,
+                    quorum=int(node.spec.get("quorum", 1)),
+                    timeout_s=node.spec.get("timeout_s"),
                 )
-
-            if node.kind == "seq":
+                return _mk_receipt(node, wave_index, "tier1_speculative", "ok" if out.get("ok") else "error", t0, node_breakers, output=out), new_skips
+            if kind == "speculate":
+                fast_fn = self.callables.get(str(node.spec.get("fast", "")))
+                deep_fn = self.callables.get(str(node.spec.get("deep", "")))
+                if not callable(fast_fn) or not callable(deep_fn):
+                    raise DagExecutionError(f"Speculate node {node.id!r} requires registered 'fast' and 'deep' callables")
+                out = run_speculative_pair(
+                    fast_fn, deep_fn, context,
+                    confidence_threshold=float(node.spec.get("confidence_threshold", 0.85)),
+                    timeout_s=node.spec.get("timeout_s"),
+                    parallel_launch=bool(node.spec.get("parallel_launch", True)),
+                )
+                return _mk_receipt(node, wave_index, "tier1_speculative", "ok" if out.get("ok") else "error", t0, node_breakers, output=out), new_skips
+            if kind == "seq":
                 children = list(node.spec.get("children", ()))
                 done = [c for c in children if c in completed_ids]
                 pending = [c for c in children if c not in completed_ids]
-                return (
-                    NodeExecutionReceipt(
-                        node_id=node.id,
-                        node_kind=node.kind,
-                        wave_index=wave_index,
-                        execution_tier="tier1_local",
-                        status="ok",
-                        latency_ms=(time.perf_counter() - t0) * 1000.0,
-                        breaker_results=node_breakers,
-                        output={"children": children, "completed": done, "pending": pending},
-                    ),
-                    new_skips,
-                )
-
-            if node.kind == "parallel":
-                req = node.spec.get("requested_concurrency", self.requested_concurrency)
-                meta = resolve_adaptive_concurrency(requested=req)
-                return (
-                    NodeExecutionReceipt(
-                        node_id=node.id,
-                        node_kind=node.kind,
-                        wave_index=wave_index,
-                        execution_tier="tier1_local",
-                        status="ok",
-                        latency_ms=(time.perf_counter() - t0) * 1000.0,
-                        breaker_results=node_breakers,
-                        output={"adaptive_concurrency": meta},
-                    ),
-                    new_skips,
-                )
-
-            if node.kind == "branch":
+                return _mk_receipt(node, wave_index, "tier1_local", "ok", t0, node_breakers, output={"children": children, "completed": done, "pending": pending}), new_skips
+            if kind == "parallel":
+                meta = resolve_adaptive_concurrency(requested=node.spec.get("requested_concurrency", self.requested_concurrency))
+                return _mk_receipt(node, wave_index, "tier1_local", "ok", t0, node_breakers, output={"adaptive_concurrency": meta}), new_skips
+            if kind == "branch":
                 routes = node.spec.get("routes", {})
-                cond = node.spec.get("condition")
-                val = _evaluate_condition(cond, context, outputs)
-                selected_key = str(val)
+                selected_key = str(_evaluate_condition(node.spec.get("condition"), context, outputs))
                 selected_target = routes.get(selected_key) if isinstance(routes, Mapping) else None
                 if isinstance(routes, Mapping):
-                    for key, target in routes.items():
-                        if str(key) != selected_key and isinstance(target, str) and target != selected_target:
-                            new_skips.add(target)
-                return (
-                    NodeExecutionReceipt(
-                        node_id=node.id,
-                        node_kind=node.kind,
-                        wave_index=wave_index,
-                        execution_tier="tier1_local",
-                        status="ok",
-                        latency_ms=(time.perf_counter() - t0) * 1000.0,
-                        breaker_results=node_breakers,
-                        output={"selected_key": selected_key, "selected_target": selected_target},
-                    ),
-                    new_skips,
-                )
-
-            if node.kind == "map":
-                items_key = node.spec.get("items_key", "items")
-                items = list(node.spec.get("items", context.get(items_key, ())))
+                    new_skips.update(
+                        target for key, target in routes.items()
+                        if str(key) != selected_key and isinstance(target, str) and target != selected_target
+                    )
+                return _mk_receipt(node, wave_index, "tier1_local", "ok", t0, node_breakers, output={"selected_key": selected_key, "selected_target": selected_target}), new_skips
+            if kind == "map":
+                items = list(node.spec.get("items", context.get(node.spec.get("items_key", "items"), ())))
                 fn_name = node.spec.get("callable")
                 fn = self.callables.get(fn_name) if isinstance(fn_name, str) else None
-                mapped = [fn(item) if callable(fn) else item for item in items]
-                return (
-                    NodeExecutionReceipt(
-                        node_id=node.id,
-                        node_kind=node.kind,
-                        wave_index=wave_index,
-                        execution_tier="tier1_local",
-                        status="ok",
-                        latency_ms=(time.perf_counter() - t0) * 1000.0,
-                        breaker_results=node_breakers,
-                        output={"items": mapped, "count": len(mapped)},
-                    ),
-                    new_skips,
-                )
-
-            if node.kind == "try_fallback":
+                if HAS_SMARTSCRIPT_DEPOT and _DepotMap is not None and _DepotInvoke is not None and callable(fn):
+                    res = _DepotMap(_DepotInvoke("local", fn=fn))(items, _DepotExecContext(inputs=dict(context)))
+                    mapped = list(res.value) if res.value is not None else []
+                else:
+                    mapped = [fn(item) if callable(fn) else item for item in items]
+                return _mk_receipt(node, wave_index, "tier1_local", "ok", t0, node_breakers, output={"items": mapped, "count": len(mapped)}), new_skips
+            if kind == "try_fallback":
                 has_committed = bool(node.spec.get("has_committed", False))
                 post_commit_deopt = bool(node.spec.get("post_commit_deopt", False))
-                primary = node.spec.get("primary")
-                fallback = node.spec.get("fallback")
+                primary, fallback = node.spec.get("primary"), node.spec.get("fallback")
                 primary_fn = self.callables.get(primary) if isinstance(primary, str) else None
                 fallback_fn = self.callables.get(fallback) if isinstance(fallback, str) else None
                 try:
                     if not callable(primary_fn):
                         raise DagExecutionError(f"Primary callable {primary!r} not found")
                     out = _invoke_callable(primary_fn, context)
-                    return (
-                        NodeExecutionReceipt(
-                            node_id=node.id,
-                            node_kind=node.kind,
-                            wave_index=wave_index,
-                            execution_tier="tier1_local",
-                            status="ok",
-                            latency_ms=(time.perf_counter() - t0) * 1000.0,
-                            breaker_results=node_breakers,
-                            output={"branch": "primary", "value": out},
-                        ),
-                        new_skips,
-                    )
+                    return _mk_receipt(node, wave_index, "tier1_local", "ok", t0, node_breakers, output={"branch": "primary", "value": out}), new_skips
                 except Exception as exc:
                     if has_committed and not post_commit_deopt:
-                        raise DagExecutionError(
-                            f"Node {node.id!r} failed after commit without post_commit_deopt: {exc}"
-                        ) from exc
+                        raise DagExecutionError(f"Node {node.id!r} failed after commit without post_commit_deopt: {exc}") from exc
                     if not callable(fallback_fn):
                         raise
                     out = _invoke_callable(fallback_fn, context)
-                    return (
-                        NodeExecutionReceipt(
-                            node_id=node.id,
-                            node_kind=node.kind,
-                            wave_index=wave_index,
-                            execution_tier="tier1_local",
-                            status="ok",
-                            latency_ms=(time.perf_counter() - t0) * 1000.0,
-                            breaker_results=node_breakers,
-                            output={"branch": "fallback", "value": out},
-                        ),
-                        new_skips,
-                    )
-
-            return (
-                NodeExecutionReceipt(
-                    node_id=node.id,
-                    node_kind=node.kind,
-                    wave_index=wave_index,
-                    execution_tier="tier0_det",
-                    status="error",
-                    latency_ms=(time.perf_counter() - t0) * 1000.0,
-                    breaker_results=node_breakers,
-                    error=f"Unsupported node kind: {node.kind!r}",
-                ),
-                new_skips,
-            )
+                    return _mk_receipt(node, wave_index, "tier1_local", "ok", t0, node_breakers, output={"branch": "fallback", "value": out}), new_skips
+            return _mk_receipt(node, wave_index, "tier0_det", "error", t0, node_breakers, error=f"Unsupported node kind: {kind!r}"), new_skips
         except (TierBBlockedError, BreakerTrippedError):
             raise
         except Exception as exc:
-            return (
-                NodeExecutionReceipt(
-                    node_id=node.id,
-                    node_kind=node.kind,
-                    wave_index=wave_index,
-                    execution_tier="tier0_det",
-                    status="error",
-                    latency_ms=(time.perf_counter() - t0) * 1000.0,
-                    breaker_results=node_breakers,
-                    error=f"{type(exc).__name__}: {exc}",
-                ),
-                new_skips,
-            )
+            return _mk_receipt(node, wave_index, "tier0_det", "error", t0, node_breakers, error=f"{type(exc).__name__}: {exc}"), new_skips
 
     def _run_det_node(self, node: DagNode, context: Mapping[str, Any]) -> Any:
         spec = node.spec
         if spec.get("use_native_portal") or ("command_argv" in spec and spec["command_argv"] is not None):
-            raw_inputs: dict[str, Any] = (
-                dict(context.get("inputs", {}))
-                if isinstance(context.get("inputs"), Mapping)
-                else {}
-            )
+            raw_inputs: dict[str, Any] = dict(context["inputs"]) if isinstance(context.get("inputs"), Mapping) else {}
             if isinstance(spec.get("inputs"), Mapping):
                 raw_inputs.update(spec["inputs"])
             receipt = execute_v2_s0_node(
-                node,
-                inputs=raw_inputs,
-                native_bin=spec.get("native_bin"),
+                node, inputs=raw_inputs, native_bin=spec.get("native_bin"),
                 dry_run=bool(spec.get("dry_run", False)),
                 prefer_native=bool(spec.get("prefer_native", True)),
                 verify_parity=bool(spec.get("verify_parity", False)),
             )
             if isinstance(receipt, ParityReceipt):
                 if receipt.native.bucket_a_blocked or receipt.python.bucket_a_blocked:
-                    raise DagExecutionError(
-                        receipt.native.error or receipt.python.error or "bucket_a_blocked"
-                    )
+                    raise DagExecutionError(receipt.native.error or receipt.python.error or "bucket_a_blocked")
                 return {
-                    "returncode": receipt.native.exit_code,
-                    "stdout": receipt.native.stdout,
-                    "stderr": receipt.native.stderr,
-                    "engine": receipt.native.engine,
-                    "differential_match": receipt.differential_match,
-                    "parity_receipt": receipt.to_dict(),
+                    "returncode": receipt.native.exit_code, "stdout": receipt.native.stdout,
+                    "stderr": receipt.native.stderr, "engine": receipt.native.engine,
+                    "differential_match": receipt.differential_match, "parity_receipt": receipt.to_dict(),
                 }
             if isinstance(receipt, PortalStepReceipt):
                 if receipt.bucket_a_blocked or (not receipt.ok and receipt.engine == "guard"):
                     raise DagExecutionError(receipt.error or "bucket_a_blocked")
                 return {
-                    "returncode": receipt.exit_code,
-                    "stdout": receipt.stdout,
-                    "stderr": receipt.stderr,
-                    "engine": receipt.engine,
-                    "fallback_used": receipt.fallback_used,
-                    "fallback_reason": receipt.fallback_reason,
-                    "coerced_inputs": receipt.coerced_inputs,
+                    "returncode": receipt.exit_code, "stdout": receipt.stdout, "stderr": receipt.stderr,
+                    "engine": receipt.engine, "fallback_used": receipt.fallback_used,
+                    "fallback_reason": receipt.fallback_reason, "coerced_inputs": receipt.coerced_inputs,
                 }
 
         explicit_verb = spec.get("portal_verb")
         verb_id_raw = explicit_verb if explicit_verb is not None else spec.get("target_id")
         if isinstance(verb_id_raw, str) and verb_id_raw.strip():
-            verb_id = verb_id_raw.strip()
-            handler = self._resolve_portal_verb_handler(verb_id)
+            handler = self._resolve_portal_verb_handler(verb_id_raw.strip())
             if handler is not None:
-                return _invoke_portal_verb_handler(
-                    handler, _extract_portal_verb_params(spec), context
-                )
+                return _invoke_portal_verb_handler(handler, _extract_portal_verb_params(spec), context)
             if explicit_verb is not None:
-                raise DagExecutionError(f"Portal verb {verb_id!r} not registered")
+                raise DagExecutionError(f"Portal verb {verb_id_raw.strip()!r} not registered")
 
         if "callable" in spec and spec["callable"] is not None:
             name = spec["callable"]
             fn = name if callable(name) else self.callables.get(str(name))
             if not callable(fn):
                 raise DagExecutionError(f"Deterministic callable {name!r} not registered")
+            if HAS_SMARTSCRIPT_DEPOT and _DepotInvoke is not None:
+                res = _DepotInvoke("local", fn=lambda inp, _ctx: _invoke_callable(fn, inp))(context, _DepotExecContext(inputs=dict(context)))
+                if not res.ok:
+                    raise DagExecutionError(res.error or "det_callable_failed")
+                return res.value
             return _invoke_callable(fn, context)
 
         if "command" in spec and spec["command"] is not None:
             cmd = spec["command"]
             argv = shlex.split(cmd) if isinstance(cmd, str) else [str(x) for x in cmd]
-            proc = subprocess.run(
-                argv,
-                shell=False,
-                capture_output=True,
-                text=True,
-                check=False,
-                **windows_silent_subprocess_kwargs(),
-            )
-            return {
-                "returncode": proc.returncode,
-                "stdout": proc.stdout,
-                "stderr": proc.stderr,
-            }
+            proc = subprocess.run(argv, shell=False, capture_output=True, text=True, check=False, **windows_silent_subprocess_kwargs())
+            return {"returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
 
-        if "ref" in spec:
-            return {"ref": spec["ref"]}
+        return {"ref": spec["ref"]} if "ref" in spec else {"node_id": node.id, "kind": "det"}
 
-        return {"node_id": node.id, "kind": "det"}
-
-    def _run_call_node(
-        self, node: DagNode, context: Mapping[str, Any]
-    ) -> tuple[Any, str | None, dict[str, Any]]:
+    def _run_call_node(self, node: DagNode, context: Mapping[str, Any]) -> tuple[Any, str | None, dict[str, Any]]:
         spec = node.spec
         explicit_verb = spec.get("portal_verb")
         verb_id_raw = explicit_verb if explicit_verb is not None else spec.get("target_id")
         if isinstance(verb_id_raw, str) and verb_id_raw.strip():
-            verb_id = verb_id_raw.strip()
-            handler = self._resolve_portal_verb_handler(verb_id)
+            handler = self._resolve_portal_verb_handler(verb_id_raw.strip())
             if handler is not None:
-                return (
-                    _invoke_portal_verb_handler(
-                        handler, _extract_portal_verb_params(spec), context
-                    ),
-                    None,
-                    {},
-                )
+                return _invoke_portal_verb_handler(handler, _extract_portal_verb_params(spec), context), None, {}
             if explicit_verb is not None:
-                return None, f"Portal verb {verb_id!r} not registered", {}
-
+                return None, f"Portal verb {verb_id_raw.strip()!r} not registered", {}
         if self.subplaybook_executor is not None:
             return self.subplaybook_executor(node, context), None, {}
         if self.subplaybook_composer is not None:
-            ref = node.spec.get("ref")
-            pid, digest = parse_immutable_ref(str(ref or ""))
-            raw_bindings = node.spec.get("input_bindings", {})
-            bindings = dict(raw_bindings) if isinstance(raw_bindings, Mapping) else {}
-            version = node.spec.get("target_version")
-            use_cache = bool(node.spec.get("use_cache", True))
+            pid, digest = parse_immutable_ref(str(spec.get("ref") or ""))
+            bindings = dict(spec["input_bindings"]) if isinstance(spec.get("input_bindings"), Mapping) else {}
             anchor = SubPlaybookAnchor(
-                target_playbook_id=pid,
-                target_version=version,
-                target_sha256=digest,
-                input_bindings=bindings,
+                target_playbook_id=pid, target_version=spec.get("target_version"),
+                target_sha256=digest, input_bindings=bindings,
             )
-            receipt = self.subplaybook_composer.invoke(anchor, context, use_cache=use_cache)
-            return (
-                receipt.to_dict(),
-                None,
-                {
-                    "cache_hit": bool(receipt.cache_hit),
-                    "tokens_used": int(receipt.tokens_used),
-                    "estimated_cost_usd": float(receipt.estimated_cost_usd),
-                },
-            )
+            rec = self.subplaybook_composer.invoke(anchor, context, use_cache=bool(spec.get("use_cache", True)))
+            return rec.to_dict(), None, {
+                "cache_hit": bool(rec.cache_hit),
+                "tokens_used": int(rec.tokens_used),
+                "estimated_cost_usd": float(rec.estimated_cost_usd),
+            }
         return None, "No subplaybook_composer or subplaybook_executor configured", {}
 
     def _run_jev_s1_node(
@@ -1496,12 +1390,10 @@ class HybridDagExecutor:
         t0: float,
     ) -> NodeExecutionReceipt:
         model_id = str(node.spec.get("model_id", HOSTED_JEV_MODEL_ID))
-        state = node.spec.get("state", context.get("state", {}))
-        questions = node.spec.get("questions", ())
         try:
             decision = ask_s1_pack(
-                state,
-                questions,
+                node.spec.get("state", context.get("state", {})),
+                node.spec.get("questions", ()),
                 model=model_id,
                 budget_ledger=self.budget_ledger,
                 budget_scope=self.budget_scope,
@@ -1509,58 +1401,23 @@ class HybridDagExecutor:
                 ask_pack_fn=self.ask_pack_fn,
             )
         except InsufficientBudgetError as exc:
-            return NodeExecutionReceipt(
-                node_id=node.id,
-                node_kind=node.kind,
-                wave_index=wave_index,
-                execution_tier="tier2_jev_s1",
-                status="blocked",
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-                jev_model_id=model_id,
-                breaker_results=node_breakers,
-                error=f"InsufficientBudgetError: {exc}",
-            )
+            return _mk_receipt(node, wave_index, "tier2_jev_s1", "blocked", t0, node_breakers, jev_model_id=model_id, error=f"InsufficientBudgetError: {exc}")
 
-        in_tok = int(decision.input_tokens or 0)
-        out_tok = int(decision.output_tokens or 0)
-        est_cost = estimate_hosted_jev_cost_usd(in_tok, out_tok) or 0.0
-        status = "ok"
-        tri_state = decision.tri_state
-        output: Any = {
-            "answer": decision.answer,
-            "skipped_reason": decision.skipped_reason,
-            "answered_model": decision.answered_model,
-        }
-
-        if decision.status == "error" or (
-            decision.skipped_reason and decision.answer is None
-        ):
-            status = "escalated"
-            tri_state = "escalate"
+        in_tok, out_tok = int(decision.input_tokens or 0), int(decision.output_tokens or 0)
+        status, tri_state = "ok", decision.tri_state
+        output: dict[str, Any] = {"answer": decision.answer, "skipped_reason": decision.skipped_reason, "answered_model": decision.answered_model}
+        if decision.status == "error" or (decision.skipped_reason and decision.answer is None):
+            status, tri_state = "escalated", "escalate"
             if self.s2_handler is not None:
-                route_info = resolve_escalate_s2_route(
-                    gear=node.spec.get("gear"),
-                    tier=str(node.spec.get("tier", "peer_sniper")),
-                )
+                route_info = resolve_escalate_s2_route(gear=node.spec.get("gear"), tier=str(node.spec.get("tier", "peer_sniper")))
                 output["escalation_route"] = route_info
                 output["s2_result"] = self.s2_handler(node, context, route_info)
-
-        return NodeExecutionReceipt(
-            node_id=node.id,
-            node_kind=node.kind,
-            wave_index=wave_index,
-            execution_tier="tier2_jev_s1",
-            status=status,
-            latency_ms=(time.perf_counter() - t0) * 1000.0,
-            tokens_used=in_tok + out_tok,
-            input_tokens=in_tok,
-            output_tokens=out_tok,
-            estimated_cost_usd=est_cost,
-            jev_call_id=decision.call_id,
-            jev_model_id=decision.answered_model or model_id,
-            tri_state=tri_state,
-            breaker_results=node_breakers,
-            output=output,
+        return _mk_receipt(
+            node, wave_index, "tier2_jev_s1", status, t0, node_breakers,
+            tokens_used=in_tok + out_tok, input_tokens=in_tok, output_tokens=out_tok,
+            estimated_cost_usd=estimate_hosted_jev_cost_usd(in_tok, out_tok) or 0.0,
+            jev_call_id=decision.call_id, jev_model_id=decision.answered_model or model_id,
+            tri_state=tri_state, output=output,
             error=decision.skipped_reason if status == "escalated" else None,
         )
 
@@ -1579,181 +1436,73 @@ class HybridDagExecutor:
         template = str(spec.get("prompt_template") or spec.get("prompt") or "")
         system_prompt = spec.get("system_prompt")
         output_schema = spec.get("output_schema", "text")
-        max_tokens = spec.get("max_tokens")
-        temperature = spec.get("temperature")
+        max_tokens, temperature = spec.get("max_tokens"), spec.get("temperature")
         verify_with_jev_s1 = bool(spec.get("verify_with_jev_s1", False))
         fallback_kind = spec.get("fallback_kind")
 
-        # Resolve input_bindings from upstream outputs and execution context
-        render_vars: dict[str, Any] = dict(context)
-        render_vars.update(outputs)
+        render_vars: dict[str, Any] = {**context, **outputs}
         bindings = spec.get("input_bindings")
         if isinstance(bindings, Mapping):
             for var_name, src_key in bindings.items():
                 if isinstance(src_key, str):
-                    if src_key in outputs:
-                        render_vars[str(var_name)] = outputs[src_key]
-                    elif src_key in context:
-                        render_vars[str(var_name)] = context[src_key]
-                    else:
-                        render_vars[str(var_name)] = src_key
+                    render_vars[str(var_name)] = outputs[src_key] if src_key in outputs else context.get(src_key, src_key)
                 else:
                     render_vars[str(var_name)] = src_key
 
-        class _SafeFormatDict(dict[str, Any]):
+        class _SafeDict(dict[str, Any]):
             def __missing__(self, key: str) -> str:
                 return "{" + key + "}"
 
-        rendered_prompt = template.format_map(_SafeFormatDict(render_vars))
-
-        # Budget reservation (fail closed if BudgetLedger cap exceeded)
-        est_in_tokens = max(1, len(rendered_prompt) // 4)
-        est_out_tokens = int(max_tokens) if isinstance(max_tokens, int) and max_tokens > 0 else 256
-        est_usd = estimate_embedded_s2_cost_usd(est_in_tokens, est_out_tokens)
+        rendered_prompt = template.format_map(_SafeDict(render_vars))
+        est_in = max(1, len(rendered_prompt) // 4)
+        est_out = int(max_tokens) if isinstance(max_tokens, int) and max_tokens > 0 else 256
         reservation_id: str | None = None
         if self.budget_ledger is not None:
             try:
-                handle = self.budget_ledger.reserve(
+                reservation_id = self.budget_ledger.reserve(
                     agent_id=f"embedded_s2:{node.id}",
                     scope_key=self.budget_scope,
-                    estimated_usd=est_usd,
-                )
-                reservation_id = handle.reservation_id
+                    estimated_usd=estimate_embedded_s2_cost_usd(est_in, est_out),
+                ).reservation_id
             except InsufficientBudgetError as exc:
-                return NodeExecutionReceipt(
-                    node_id=node.id,
-                    node_kind=node.kind,
-                    wave_index=wave_index,
-                    execution_tier="tier_2_5_embedded_s2",
-                    status="blocked",
-                    latency_ms=(time.perf_counter() - t0) * 1000.0,
-                    model_id=model_id,
-                    breaker_results=node_breakers,
-                    error=f"InsufficientBudgetError: {exc}",
-                )
+                return _mk_receipt(node, wave_index, "tier_2_5_embedded_s2", "blocked", t0, node_breakers, model_id=model_id, error=f"InsufficientBudgetError: {exc}")
 
-        def _rollback_budget(reason: str) -> None:
+        def _fallback(reason: str, unconfigured: bool = False) -> NodeExecutionReceipt:
             if self.budget_ledger is not None and reservation_id is not None:
                 try:
                     self.budget_ledger.rollback(reservation_id, reason=reason)
                 except Exception:
                     pass
-
-        def _handle_fallback(reason: str, unconfigured: bool = False) -> NodeExecutionReceipt:
-            _rollback_budget(reason)
             if fallback_kind == "det":
-                fb_callable = spec.get("fallback_callable")
-                fn = self.callables.get(fb_callable) if isinstance(fb_callable, str) else None
-                fb_val = _invoke_callable(fn, context) if callable(fn) else None
-                return NodeExecutionReceipt(
-                    node_id=node.id,
-                    node_kind=node.kind,
-                    wave_index=wave_index,
-                    execution_tier="tier_2_5_embedded_s2",
-                    status="fallback",
-                    latency_ms=(time.perf_counter() - t0) * 1000.0,
-                    model_id=model_id,
-                    breaker_results=node_breakers,
-                    output={"fallback_kind": "det", "value": fb_val, "reason": reason},
-                    error=reason,
-                )
+                fn = self.callables.get(str(spec.get("fallback_callable", "")))
+                return _mk_receipt(node, wave_index, "tier_2_5_embedded_s2", "fallback", t0, node_breakers, model_id=model_id, output={"fallback_kind": "det", "value": _invoke_callable(fn, context) if callable(fn) else None, "reason": reason}, error=reason)
             if fallback_kind == "escalate_s2":
-                route_info = resolve_escalate_s2_route(
-                    gear=spec.get("gear"),
-                    tier=str(spec.get("tier", "peer_sniper")),
-                )
-                s2_res = (
-                    self.s2_handler(node, context, route_info)
-                    if self.s2_handler is not None
-                    else None
-                )
-                return NodeExecutionReceipt(
-                    node_id=node.id,
-                    node_kind=node.kind,
-                    wave_index=wave_index,
-                    execution_tier="tier_2_5_embedded_s2",
-                    status="fallback",
-                    latency_ms=(time.perf_counter() - t0) * 1000.0,
-                    model_id=model_id,
-                    breaker_results=node_breakers,
-                    output={
-                        "fallback_kind": "escalate_s2",
-                        "route": route_info,
-                        "s2_result": s2_res,
-                        "reason": reason,
-                    },
-                    error=reason,
-                )
+                route = resolve_escalate_s2_route(gear=spec.get("gear"), tier=str(spec.get("tier", "peer_sniper")))
+                s2_res = self.s2_handler(node, context, route) if self.s2_handler is not None else None
+                return _mk_receipt(node, wave_index, "tier_2_5_embedded_s2", "fallback", t0, node_breakers, model_id=model_id, output={"fallback_kind": "escalate_s2", "route": route, "s2_result": s2_res, "reason": reason}, error=reason)
             if fallback_kind == "hold":
-                return NodeExecutionReceipt(
-                    node_id=node.id,
-                    node_kind=node.kind,
-                    wave_index=wave_index,
-                    execution_tier="tier_2_5_embedded_s2",
-                    status="fallback",
-                    latency_ms=(time.perf_counter() - t0) * 1000.0,
-                    model_id=model_id,
-                    breaker_results=node_breakers,
-                    output={"fallback_kind": "hold", "verdict": "hold", "reason": reason},
-                    error=reason,
-                )
-            return NodeExecutionReceipt(
-                node_id=node.id,
-                node_kind=node.kind,
-                wave_index=wave_index,
-                execution_tier="tier_2_5_embedded_s2",
-                status="skipped_unconfigured" if unconfigured else "error",
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-                model_id=model_id,
-                breaker_results=node_breakers,
-                error=reason,
-            )
+                return _mk_receipt(node, wave_index, "tier_2_5_embedded_s2", "fallback", t0, node_breakers, model_id=model_id, output={"fallback_kind": "hold", "verdict": "hold", "reason": reason}, error=reason)
+            return _mk_receipt(node, wave_index, "tier_2_5_embedded_s2", "skipped_unconfigured" if unconfigured else "error", t0, node_breakers, model_id=model_id, error=reason)
 
         try:
             if self.embedded_s2_fn is not None:
-                resp = dict(
-                    self.embedded_s2_fn(
-                        prompt=rendered_prompt,
-                        system_prompt=system_prompt,
-                        model=model_id,
-                        output_schema=output_schema,
-                        max_tokens=max_tokens,
-                        temperature=temperature,
-                        node=node,
-                        context=context,
-                    )
-                )
+                resp = dict(self.embedded_s2_fn(prompt=rendered_prompt, system_prompt=system_prompt, model=model_id, output_schema=output_schema, max_tokens=max_tokens, temperature=temperature, node=node, context=context))
             else:
-                resp = _invoke_openrouter_embedded_s2(
-                    prompt=rendered_prompt,
-                    system_prompt=system_prompt,
-                    model=model_id,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    output_schema=output_schema,
-                    base_url=spec.get("base_url") or self.openrouter_base_url,
-                )
+                resp = _invoke_openrouter_embedded_s2(prompt=rendered_prompt, system_prompt=system_prompt, model=model_id, max_tokens=max_tokens, temperature=temperature, output_schema=output_schema, base_url=spec.get("base_url") or self.openrouter_base_url)
         except Exception as exc:
-            return _handle_fallback(f"{type(exc).__name__}: {exc}", unconfigured=False)
+            return _fallback(f"{type(exc).__name__}: {exc}")
 
         resp_status = str(resp.get("status", "ok")).lower()
         if resp_status == "unconfigured":
-            return _handle_fallback(
-                str(resp.get("reason") or "OPENROUTER_API_KEY missing"),
-                unconfigured=True,
-            )
+            return _fallback(str(resp.get("reason") or "OPENROUTER_API_KEY missing"), unconfigured=True)
         if resp_status == "error":
-            return _handle_fallback(
-                str(resp.get("error") or "embedded_s2_call_failed"),
-                unconfigured=False,
-            )
+            return _fallback(str(resp.get("error") or "embedded_s2_call_failed"))
 
-        in_tok = int(resp.get("input_tokens", est_in_tokens) or 0)
+        in_tok = int(resp.get("input_tokens", est_in) or 0)
         out_tok = int(resp.get("output_tokens", 0) or 0)
         cache_hit = bool(resp.get("cache_hit", False))
         actual_cost = estimate_embedded_s2_cost_usd(in_tok, out_tok, cache_hit=cache_hit)
         used_model = str(resp.get("model") or model_id)
-
         if self.budget_ledger is not None and reservation_id is not None:
             try:
                 self.budget_ledger.commit(reservation_id, actual_usd=actual_cost)
@@ -1762,102 +1511,28 @@ class HybridDagExecutor:
 
         raw_content = resp.get("content", "")
         parsed_content: Any = raw_content
-
-        # S0 output_schema validation
         if output_schema == "json_object" or isinstance(output_schema, Mapping):
-            if isinstance(raw_content, Mapping):
-                parsed_obj: Any = dict(raw_content)
-                ok_json = True
-            else:
-                ok_json, parsed_obj = _parse_json_output(str(raw_content))
+            ok_json, parsed_obj = (True, dict(raw_content)) if isinstance(raw_content, Mapping) else _parse_json_output(str(raw_content))
             if not ok_json or not isinstance(parsed_obj, Mapping):
-                return NodeExecutionReceipt(
-                    node_id=node.id,
-                    node_kind=node.kind,
-                    wave_index=wave_index,
-                    execution_tier="tier_2_5_embedded_s2",
-                    status="error",
-                    latency_ms=(time.perf_counter() - t0) * 1000.0,
-                    tokens_used=in_tok + out_tok,
-                    input_tokens=in_tok,
-                    output_tokens=out_tok,
-                    estimated_cost_usd=actual_cost,
-                    model_id=used_model,
-                    breaker_results=node_breakers,
-                    output={"raw_content": raw_content, "model": used_model},
-                    error="output_schema_validation_failed: expected JSON object",
-                    cache_hit=cache_hit,
-                )
+                return _mk_receipt(node, wave_index, "tier_2_5_embedded_s2", "error", t0, node_breakers, tokens_used=in_tok + out_tok, input_tokens=in_tok, output_tokens=out_tok, estimated_cost_usd=actual_cost, model_id=used_model, output={"raw_content": raw_content, "model": used_model}, error="output_schema_validation_failed: expected JSON object", cache_hit=cache_hit)
             if isinstance(output_schema, Mapping):
-                missing_keys = [k for k in output_schema.keys() if k not in parsed_obj]
+                missing_keys = [k for k in output_schema if k not in parsed_obj]
                 if missing_keys:
-                    return NodeExecutionReceipt(
-                        node_id=node.id,
-                        node_kind=node.kind,
-                        wave_index=wave_index,
-                        execution_tier="tier_2_5_embedded_s2",
-                        status="error",
-                        latency_ms=(time.perf_counter() - t0) * 1000.0,
-                        tokens_used=in_tok + out_tok,
-                        input_tokens=in_tok,
-                        output_tokens=out_tok,
-                        estimated_cost_usd=actual_cost,
-                        model_id=used_model,
-                        breaker_results=node_breakers,
-                        output={"parsed": dict(parsed_obj), "model": used_model},
-                        error=f"output_schema_validation_failed: missing required keys {sorted(missing_keys)}",
-                        cache_hit=cache_hit,
-                    )
+                    return _mk_receipt(node, wave_index, "tier_2_5_embedded_s2", "error", t0, node_breakers, tokens_used=in_tok + out_tok, input_tokens=in_tok, output_tokens=out_tok, estimated_cost_usd=actual_cost, model_id=used_model, output={"parsed": dict(parsed_obj), "model": used_model}, error=f"output_schema_validation_failed: missing required keys {sorted(missing_keys)}", cache_hit=cache_hit)
             parsed_content = dict(parsed_obj)
 
-        output_payload: dict[str, Any] = {
-            "content": parsed_content,
-            "model": used_model,
-        }
-
-        # Optional Jev S1 claims_match_receipts sniff check
+        out_payload: dict[str, Any] = {"content": parsed_content, "model": used_model}
         tri_state: str | None = None
         if verify_with_jev_s1:
-            jev_decision = ask_s1_pack(
+            jd = ask_s1_pack(
                 {"prompt": rendered_prompt, "embedded_s2_output": parsed_content},
-                [
-                    {
-                        "id": "claims_match_receipts",
-                        "type": "noul",
-                        "prompt": "Do the embedded_s2 output claims match the provided inputs and receipts?",
-                    }
-                ],
-                model=HOSTED_JEV_MODEL_ID,
-                budget_ledger=self.budget_ledger,
-                budget_scope=self.budget_scope,
-                conformal_gate=self.conformal_gate,
-                ask_pack_fn=self.ask_pack_fn,
+                [{"id": "claims_match_receipts", "type": "noul", "prompt": "Do the embedded_s2 output claims match the provided inputs and receipts?"}],
+                model=HOSTED_JEV_MODEL_ID, budget_ledger=self.budget_ledger, budget_scope=self.budget_scope,
+                conformal_gate=self.conformal_gate, ask_pack_fn=self.ask_pack_fn,
             )
-            tri_state = jev_decision.tri_state
-            output_payload["jev_s1_verification"] = {
-                "status": jev_decision.status,
-                "answer": jev_decision.answer,
-                "tri_state": jev_decision.tri_state,
-                "skipped_reason": jev_decision.skipped_reason,
-            }
-
-        return NodeExecutionReceipt(
-            node_id=node.id,
-            node_kind=node.kind,
-            wave_index=wave_index,
-            execution_tier="tier_2_5_embedded_s2",
-            status="ok",
-            latency_ms=(time.perf_counter() - t0) * 1000.0,
-            tokens_used=in_tok + out_tok,
-            input_tokens=in_tok,
-            output_tokens=out_tok,
-            estimated_cost_usd=actual_cost,
-            model_id=used_model,
-            tri_state=tri_state,
-            breaker_results=node_breakers,
-            output=output_payload,
-            cache_hit=cache_hit,
-        )
+            tri_state = jd.tri_state
+            out_payload["jev_s1_verification"] = {"status": jd.status, "answer": jd.answer, "tri_state": jd.tri_state, "skipped_reason": jd.skipped_reason}
+        return _mk_receipt(node, wave_index, "tier_2_5_embedded_s2", "ok", t0, node_breakers, tokens_used=in_tok + out_tok, input_tokens=in_tok, output_tokens=out_tok, estimated_cost_usd=actual_cost, model_id=used_model, tri_state=tri_state, output=out_payload, cache_hit=cache_hit)
 
     def _run_agentic_explore_node(
         self,
@@ -1870,136 +1545,57 @@ class HybridDagExecutor:
         t0: float,
     ) -> NodeExecutionReceipt:
         spec = node.spec
-        engine_context = {**context, **outputs}
+        engine_ctx = {**context, **outputs}
         goal = str(spec.get("goal") or spec.get("prompt") or "")
-        initial_files = spec.get("initial_files")
-        output_schema = spec.get("output_schema")
-        system_prompt = spec.get("system_prompt")
-        model = spec.get("model")
-        jev_pre_gate = spec.get("jev_pre_gate")
-        jev_final_check = spec.get("jev_final_check")
-        toolset = spec.get("toolset")
+        initial_files, output_schema = spec.get("initial_files"), spec.get("output_schema")
 
         if self.agentic_engine is not None:
-            if hasattr(self.agentic_engine, "run") and callable(self.agentic_engine.run):
-                raw_result = self.agentic_engine.run(
-                    goal,
-                    context=engine_context,
-                    initial_files=initial_files,
-                    output_schema=output_schema,
-                )
+            if callable(getattr(self.agentic_engine, "run", None)):
+                raw_result = self.agentic_engine.run(goal, context=engine_ctx, initial_files=initial_files, output_schema=output_schema)
             else:
-                raw_result = self.agentic_engine(
-                    goal,
-                    context=engine_context,
-                    initial_files=initial_files,
-                    output_schema=output_schema,
-                    node=node,
-                )
+                raw_result = self.agentic_engine(goal, context=engine_ctx, initial_files=initial_files, output_schema=output_schema, node=node)
         else:
             try:
                 from fractalpus.smartscripts.agentic_engine import SmartScriptAgenticEngine
             except ImportError as exc:
-                return NodeExecutionReceipt(
-                    node_id=node.id,
-                    node_kind=node.kind,
-                    wave_index=wave_index,
-                    execution_tier="tier_2_5_agentic_explore",
-                    status="escalated",
-                    latency_ms=(time.perf_counter() - t0) * 1000.0,
-                    tri_state="escalate",
-                    breaker_results=node_breakers,
-                    output={
-                        "g8_verdict": "escalate",
-                        "status": "intelligence_unavailable",
-                        "error": str(exc),
-                    },
-                    error=f"agentic_engine_unavailable: {exc}",
-                )
+                return _mk_receipt(node, wave_index, "tier_2_5_agentic_explore", "escalated", t0, node_breakers, tri_state="escalate", output={"g8_verdict": "escalate", "status": "intelligence_unavailable", "error": str(exc)}, error=f"agentic_engine_unavailable: {exc}")
+            ek: dict[str, Any] = {"repo_root": self.repo_root if self.repo_root is not None else "."}
+            for k in ("toolset", "system_prompt", "model", "jev_pre_gate", "jev_final_check"):
+                if spec.get(k) is not None:
+                    ek[k] = spec[k]
+            raw_result = SmartScriptAgenticEngine(**ek).run(goal, context=engine_ctx, initial_files=initial_files, output_schema=output_schema)
 
-            engine_kwargs: dict[str, Any] = {
-                "repo_root": self.repo_root if self.repo_root is not None else "."
-            }
-            for key, val in (
-                ("toolset", toolset),
-                ("system_prompt", system_prompt),
-                ("model", model),
-                ("jev_pre_gate", jev_pre_gate),
-                ("jev_final_check", jev_final_check),
-            ):
-                if val is not None:
-                    engine_kwargs[key] = val
-            engine = SmartScriptAgenticEngine(**engine_kwargs)
-            raw_result = engine.run(
-                goal,
-                context=engine_context,
-                initial_files=initial_files,
-                output_schema=output_schema,
-            )
-
-        if hasattr(raw_result, "to_dict") and callable(raw_result.to_dict):
-            receipt_dict = dict(raw_result.to_dict())
+        if callable(getattr(raw_result, "to_dict", None)):
+            rd = dict(raw_result.to_dict())
         elif is_dataclass(raw_result) and not isinstance(raw_result, type):
-            receipt_dict = asdict(raw_result)
+            rd = asdict(raw_result)
         elif isinstance(raw_result, Mapping):
-            receipt_dict = dict(raw_result)
+            rd = dict(raw_result)
         else:
-            receipt_dict = {"status": "error", "result": str(raw_result)}
+            rd = {"status": "error", "result": str(raw_result)}
 
-        rec_status = str(receipt_dict.get("status") or "")
+        rec_status = str(rd.get("status") or "")
         if rec_status == "ok":
-            node_status = "ok"
-            g8_verdict = "proceed"
-            tri_state = "proceed"
-            err: str | None = None
+            node_status, g8_v, tri, err = "ok", "proceed", "proceed", None
         elif rec_status in {"intelligence_unavailable", "escalated"}:
-            node_status = "escalated"
-            g8_verdict = "escalate"
-            tri_state = "escalate"
-            err = str(receipt_dict.get("error") or receipt_dict.get("reason") or rec_status)
+            node_status, g8_v, tri, err = "escalated", "escalate", "escalate", str(rd.get("error") or rd.get("reason") or rec_status)
         else:
-            node_status = "escalated"
-            g8_verdict = "hold"
-            tri_state = "hold"
-            err = str(receipt_dict.get("error") or receipt_dict.get("reason") or rec_status or "non_ok_status")
+            node_status, g8_v, tri, err = "escalated", "hold", "hold", str(rd.get("error") or rd.get("reason") or rec_status or "non_ok_status")
 
-        in_tok = int(receipt_dict.get("input_tokens") or 0)
-        out_tok = int(receipt_dict.get("output_tokens") or 0)
-        raw_total_tok = receipt_dict.get("tokens_used")
-        tokens_used = int(raw_total_tok) if raw_total_tok is not None else (in_tok + out_tok)
-        est_cost = float(receipt_dict.get("estimated_cost_usd") or 0.0)
-        model_id_val = receipt_dict.get("served_model") or receipt_dict.get("model")
-        model_id = str(model_id_val) if model_id_val is not None else None
-
-        jev_call_ids = receipt_dict.get("jev_call_ids")
-        if isinstance(jev_call_ids, Sequence) and not isinstance(jev_call_ids, (str, bytes)) and len(jev_call_ids) > 0:
-            jev_call_id = str(jev_call_ids[0]) if jev_call_ids[0] is not None else None
-        else:
-            raw_jev_id = receipt_dict.get("jev_call_id")
-            jev_call_id = str(raw_jev_id) if raw_jev_id is not None else None
-
-        return NodeExecutionReceipt(
-            node_id=node.id,
-            node_kind=node.kind,
-            wave_index=wave_index,
-            execution_tier="tier_2_5_agentic_explore",
-            status=node_status,
-            latency_ms=(time.perf_counter() - t0) * 1000.0,
-            tokens_used=tokens_used,
-            input_tokens=in_tok,
-            output_tokens=out_tok,
-            estimated_cost_usd=est_cost,
-            jev_call_id=jev_call_id,
-            model_id=model_id,
-            tri_state=tri_state,
-            breaker_results=node_breakers,
-            output={
-                "g8_verdict": g8_verdict,
-                "status": rec_status,
-                "model": model_id,
-                "agentic_receipt": receipt_dict,
-            },
-            error=err,
+        in_tok, out_tok = int(rd.get("input_tokens") or 0), int(rd.get("output_tokens") or 0)
+        tokens_used = int(rd["tokens_used"]) if rd.get("tokens_used") is not None else (in_tok + out_tok)
+        model_id = str(rd.get("served_model") or rd.get("model")) if (rd.get("served_model") or rd.get("model")) is not None else None
+        jev_ids = rd.get("jev_call_ids")
+        jev_call_id = (
+            str(jev_ids[0]) if isinstance(jev_ids, Sequence) and not isinstance(jev_ids, (str, bytes)) and jev_ids and jev_ids[0] is not None
+            else (str(rd["jev_call_id"]) if rd.get("jev_call_id") is not None else None)
+        )
+        return _mk_receipt(
+            node, wave_index, "tier_2_5_agentic_explore", node_status, t0, node_breakers,
+            tokens_used=tokens_used, input_tokens=in_tok, output_tokens=out_tok,
+            estimated_cost_usd=float(rd.get("estimated_cost_usd") or 0.0),
+            jev_call_id=jev_call_id, model_id=model_id, tri_state=tri,
+            output={"g8_verdict": g8_v, "status": rec_status, "model": model_id, "agentic_receipt": rd}, error=err,
         )
 
     def _run_escalate_s2_node(
@@ -2011,37 +1607,15 @@ class HybridDagExecutor:
         node_breakers: list[dict[str, Any]],
         t0: float,
     ) -> NodeExecutionReceipt:
-        route_info = resolve_escalate_s2_route(
-            gear=node.spec.get("gear"),
-            tier=str(node.spec.get("tier", "peer_sniper")),
-        )
+        route_info = resolve_escalate_s2_route(gear=node.spec.get("gear"), tier=str(node.spec.get("tier", "peer_sniper")))
         if self.s2_handler is not None:
-            result = self.s2_handler(node, context, route_info)
-            return NodeExecutionReceipt(
-                node_id=node.id,
-                node_kind=node.kind,
-                wave_index=wave_index,
-                execution_tier="tier3_escalate_s2",
-                status="ok",
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-                breaker_results=node_breakers,
-                output={"route": route_info, "result": result},
-            )
-        return NodeExecutionReceipt(
-            node_id=node.id,
-            node_kind=node.kind,
-            wave_index=wave_index,
-            execution_tier="tier3_escalate_s2",
-            status="escalated",
-            latency_ms=(time.perf_counter() - t0) * 1000.0,
-            breaker_results=node_breakers,
-            output={"route": route_info},
-        )
+            return _mk_receipt(node, wave_index, "tier3_escalate_s2", "ok", t0, node_breakers, output={"route": route_info, "result": self.s2_handler(node, context, route_info)})
+        return _mk_receipt(node, wave_index, "tier3_escalate_s2", "escalated", t0, node_breakers, output={"route": route_info})
 
 
-# ===========================================================================
-# Unified Wave-4A helpers: Cerebellum recorder, Sub-Playbook, & Legacy Runtime
-# ===========================================================================
+# ---------------------------------------------------------------------------
+# Cerebellum trajectory recording
+# ---------------------------------------------------------------------------
 
 _TEMPLATE_TOKEN_RE = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
 _FULL_TOKEN_RE = re.compile(r"^\{\{\s*([^{}]+?)\s*\}\}$")
@@ -2056,21 +1630,11 @@ _TIER_TO_TRAJECTORY_STEP: dict[str, tuple[str, str]] = {
 
 
 def _emit_cerebellum_trajectory(
-    *,
-    trajectory_id: str,
-    workflow_name: str,
-    steps: list[Any],
-    total_latency_ms: float,
-    total_tokens: int,
-    timestamp_utc: str,
-    source_tier: str,
-    state_dir: Path,
-    repo_root: Path | str | None,
-    inputs: dict[str, Any] | None = None,
-    outputs: dict[str, Any] | None = None,
-    provenance: str = "live_execution",
-    session_id: str = "",
-    metadata: dict[str, Any] | None = None,
+    *, trajectory_id: str, workflow_name: str, steps: list[Any], total_latency_ms: float,
+    total_tokens: int, timestamp_utc: str, source_tier: str, state_dir: Path,
+    repo_root: Path | str | None, inputs: dict[str, Any] | None = None,
+    outputs: dict[str, Any] | None = None, provenance: str = "live_execution",
+    session_id: str = "", metadata: dict[str, Any] | None = None,
 ) -> None:
     if not steps:
         return
@@ -2078,75 +1642,39 @@ def _emit_cerebellum_trajectory(
     from fractalpus.smartscripts.trajectory_cerebellum import ActionTrajectory
 
     traj = ActionTrajectory(
-        trajectory_id=trajectory_id,
-        workflow_name=workflow_name,
-        steps=steps,
-        inputs=inputs if inputs is not None else {},
-        outputs=outputs if outputs is not None else {},
-        verified=True,
-        provenance=provenance,
-        source_tier=source_tier,
-        session_id=session_id,
-        total_latency_ms=float(total_latency_ms),
-        total_tokens=int(total_tokens),
-        timestamp_utc=timestamp_utc,
-        metadata=metadata or {},
+        trajectory_id=trajectory_id, workflow_name=workflow_name, steps=steps,
+        inputs=inputs or {}, outputs=outputs or {}, verified=True, provenance=provenance,
+        source_tier=source_tier, session_id=session_id, total_latency_ms=float(total_latency_ms),
+        total_tokens=int(total_tokens), timestamp_utc=timestamp_utc, metadata=metadata or {},
     )
     LiveTrajectoryRecorder(state_dir=state_dir, repo_root=repo_root).record_trajectory(traj)
 
 
 def _record_dag_cerebellum_trajectory(
-    *,
-    plan: DagPlan,
-    plan_hash: str,
-    wave_count: int,
-    status: str,
-    node_receipts: list[NodeExecutionReceipt],
-    total_latency_ms: float,
-    total_tokens: int,
-    timestamp_utc: str,
-    state_dir: Path,
-    repo_root: Path | str | None,
+    *, plan: DagPlan, plan_hash: str, wave_count: int, status: str,
+    node_receipts: list[NodeExecutionReceipt], total_latency_ms: float, total_tokens: int,
+    timestamp_utc: str, state_dir: Path, repo_root: Path | str | None,
 ) -> None:
     try:
         from fractalpus.smartscripts.trajectory_cerebellum import TrajectoryStep
 
-        steps: list[TrajectoryStep] = []
+        steps = []
         for idx, nr in enumerate(node_receipts):
-            if nr.execution_tier in _TIER_TO_TRAJECTORY_STEP:
-                modality, action = _TIER_TO_TRAJECTORY_STEP[nr.execution_tier]
-            elif nr.node_kind == "call":
-                modality, action = "smartscript", "call"
-            else:
-                modality, action = "cli", "exec"
-            outputs_dict = (
-                dict(nr.output)
-                if isinstance(nr.output, Mapping)
-                else ({} if nr.output is None else {"result": nr.output})
+            modality, action = _TIER_TO_TRAJECTORY_STEP.get(
+                nr.execution_tier, ("smartscript", "call") if nr.node_kind == "call" else ("cli", "exec")
             )
-            steps.append(
-                TrajectoryStep(
-                    step_index=idx,
-                    modality=modality,
-                    action=action,
-                    params={"node_id": nr.node_id, "node_kind": nr.node_kind, "wave_index": nr.wave_index},
-                    outputs=outputs_dict,
-                    latency_ms=float(nr.latency_ms),
-                    tokens_used=int(nr.tokens_used),
-                    succeeded=(nr.status in {"ok", "verified_noop"}),
-                    metadata={"execution_tier": nr.execution_tier},
-                )
-            )
+            outputs_dict = dict(nr.output) if isinstance(nr.output, Mapping) else ({} if nr.output is None else {"result": nr.output})
+            steps.append(TrajectoryStep(
+                step_index=idx, modality=modality, action=action,
+                params={"node_id": nr.node_id, "node_kind": nr.node_kind, "wave_index": nr.wave_index},
+                outputs=outputs_dict, latency_ms=float(nr.latency_ms), tokens_used=int(nr.tokens_used),
+                succeeded=nr.status in {"ok", "verified_noop"}, metadata={"execution_tier": nr.execution_tier},
+            ))
         _emit_cerebellum_trajectory(
             trajectory_id=f"{plan.plan_id}:{plan_hash[:12]}:{uuid.uuid4().hex[:8]}",
-            workflow_name=str(plan.plan_id),
-            steps=steps,
-            total_latency_ms=total_latency_ms,
-            total_tokens=total_tokens,
-            timestamp_utc=timestamp_utc,
-            source_tier="hybrid_dag",
-            state_dir=state_dir,
-            repo_root=repo_root,
+            workflow_name=str(plan.plan_id), steps=steps, total_latency_ms=total_latency_ms,
+            total_tokens=total_tokens, timestamp_utc=timestamp_utc, source_tier="hybrid_dag",
+            state_dir=state_dir, repo_root=repo_root,
             metadata={"plan_hash": plan_hash, "wave_count": int(wave_count), "status": status},
         )
     except Exception:
@@ -2154,48 +1682,34 @@ def _record_dag_cerebellum_trajectory(
 
 
 def _record_live_cerebellum_trajectory(
-    *,
-    runtime: Any,
-    manifest: Any,
-    effective_inputs: Mapping[str, Any],
-    step_outputs: list[dict[str, Any]],
-    aggregate_outputs: Mapping[str, Any],
-    receipt: Any,
-    provenance: str | None,
-    cerebellum_dir: Path | str | None = None,
+    *, runtime: Any, manifest: Any, effective_inputs: Mapping[str, Any],
+    step_outputs: list[dict[str, Any]], aggregate_outputs: Mapping[str, Any],
+    receipt: Any, provenance: str | None, cerebellum_dir: Path | str | None = None,
     repo_root: Path | str | None = None,
 ) -> None:
-    """Best-effort recording of a verified live SmartScript run to private cerebellum JSONL."""
     try:
         from fractalpus.smartscripts.native_portal_bridge import check_bucket_a_step
         from fractalpus.smartscripts.runtime_cells.store import _resolve_repo_root
         from fractalpus.smartscripts.trajectory_cerebellum import CliAnchor, TrajectoryStep
 
-        resolved_repo_root = _resolve_repo_root(runtime.store.store_dir, repo_root)
-        target_dir_raw = cerebellum_dir if cerebellum_dir is not None else getattr(runtime, "cerebellum_dir", None)
-        target_dir = Path(target_dir_raw) if target_dir_raw is not None else resolved_repo_root / ".ops" / "cerebellum"
-
-        out_by_idx = {
-            item["step_index"]: dict(item)
-            for item in step_outputs
-            if isinstance(item, Mapping) and isinstance(item.get("step_index"), int)
-        }
-        traj_steps: list[TrajectoryStep] = []
+        resolved_root = _resolve_repo_root(runtime.store.store_dir, repo_root)
+        target_raw = cerebellum_dir if cerebellum_dir is not None else getattr(runtime, "cerebellum_dir", None)
+        target_dir = Path(target_raw) if target_raw is not None else resolved_root / ".ops" / "cerebellum"
+        out_by_idx = {item["step_index"]: dict(item) for item in step_outputs if isinstance(item, Mapping) and isinstance(item.get("step_index"), int)}
+        traj_steps = []
         for idx, step in enumerate(manifest.steps or ()):
             res = out_by_idx.get(step.step_index, {})
             if res.get("skipped"):
                 continue
             step_kind = str(getattr(step, "step_kind", "") or "").lower()
-            raw_modality = str(getattr(step, "modality", "") or "").lower()
-            is_cli = raw_modality == "cli" or step_kind in {"shell", "cli", "command", "native_command"}
-            modality = "cli" if is_cli else (raw_modality or "cli")
-            raw_action = str(getattr(step, "action", "") or step_kind or "shell")
-            step_action = (
-                raw_action if raw_action in {"assert_exit", "assert_stdout", "exec"} else "exec"
-            ) if modality == "cli" else raw_action
+            raw_mod = str(getattr(step, "modality", "") or "").lower()
+            is_cli = raw_mod == "cli" or step_kind in {"shell", "cli", "command", "native_command"}
+            modality = "cli" if is_cli else (raw_mod or "cli")
+            raw_act = str(getattr(step, "action", "") or step_kind or "shell")
+            step_act = (raw_act if raw_act in {"assert_exit", "assert_stdout", "exec"} else "exec") if modality == "cli" else raw_act
             params = dict(getattr(step, "params", None) or {})
-            step_meta: dict[str, Any] = {"step_kind": step_kind, "smartscript_action": raw_action}
-            cli_anchor: CliAnchor | None = None
+            meta: dict[str, Any] = {"step_kind": step_kind, "smartscript_action": raw_act}
+            cli_anchor = None
             if is_cli:
                 raw_argv = params.get("argv") or params.get("command_argv") or params.get("command")
                 if isinstance(raw_argv, (list, tuple)) and raw_argv:
@@ -2203,65 +1717,34 @@ def _record_live_cerebellum_trajectory(
                     try:
                         check_bucket_a_step(argv=argv)
                     except Exception as guard_exc:
-                        step_meta["bucket_a_warning"] = str(guard_exc)
-                    cli_anchor = CliAnchor(
-                        argv=argv,
-                        cwd_pattern=str(params.get("cwd", "") or ""),
-                        expected_exit_code=0,
-                    )
-            traj_steps.append(
-                TrajectoryStep(
-                    step_index=idx,
-                    modality=modality,
-                    action=step_action,
-                    params=params,
-                    cli_anchor=cli_anchor,
-                    outputs=dict(res.get("outputs") or {}) if isinstance(res.get("outputs"), Mapping) else {},
-                    latency_ms=float(res.get("latency_ms", 0.0) or 0.0),
-                    tokens_used=int(res.get("tokens_used", 0) or 0),
-                    succeeded=bool(res.get("succeeded", True)),
-                    metadata=step_meta,
-                )
-            )
+                        meta["bucket_a_warning"] = str(guard_exc)
+                    cli_anchor = CliAnchor(argv=argv, cwd_pattern=str(params.get("cwd", "") or ""), expected_exit_code=0)
+            traj_steps.append(TrajectoryStep(
+                step_index=idx, modality=modality, action=step_act, params=params, cli_anchor=cli_anchor,
+                outputs=dict(res.get("outputs") or {}) if isinstance(res.get("outputs"), Mapping) else {},
+                latency_ms=float(res.get("latency_ms", 0.0) or 0.0), tokens_used=int(res.get("tokens_used", 0) or 0),
+                succeeded=bool(res.get("succeeded", True)), metadata=meta,
+            ))
         _emit_cerebellum_trajectory(
-            trajectory_id=f"ss-{receipt.receipt_id[:12]}",
-            workflow_name=str(manifest.skill_id),
-            steps=traj_steps,
-            inputs=dict(effective_inputs),
-            outputs=dict(aggregate_outputs),
+            trajectory_id=f"ss-{receipt.receipt_id[:12]}", workflow_name=str(manifest.skill_id),
+            steps=traj_steps, inputs=dict(effective_inputs), outputs=dict(aggregate_outputs),
             provenance=str(provenance or manifest.provenance or "live_execution"),
-            source_tier=str(receipt.execution_mode),
-            session_id=str(receipt.execution_id or ""),
-            total_latency_ms=float(receipt.latency_ms),
-            total_tokens=int(receipt.tokens_used),
-            timestamp_utc=str(receipt.timestamp_utc),
-            state_dir=target_dir,
-            repo_root=resolved_repo_root,
-            metadata={
-                "skill_id": manifest.skill_id,
-                "version": int(manifest.version),
-                "workflow_name": str(manifest.workflow_name),
-                "receipt_id": str(receipt.receipt_id),
-            },
+            source_tier=str(receipt.execution_mode), session_id=str(receipt.execution_id or ""),
+            total_latency_ms=float(receipt.latency_ms), total_tokens=int(receipt.tokens_used),
+            timestamp_utc=str(receipt.timestamp_utc), state_dir=target_dir, repo_root=resolved_root,
+            metadata={"skill_id": manifest.skill_id, "version": int(manifest.version), "workflow_name": str(manifest.workflow_name), "receipt_id": str(receipt.receipt_id)},
         )
     except Exception as exc:
         logger.debug("Skipping live cerebellum trajectory recording for %s: %s", manifest.skill_id, exc)
 
 
 def _validate_typed_specs(
-    specs: Sequence[InputParamSpec],
-    values: Mapping[str, Any],
-    *,
-    apply_defaults: bool,
-    keep_extra: bool,
-    strict_allowed: bool,
-    validate_defaults: bool = True,
-    on_error: Callable[..., Any],
+    specs: Sequence[InputParamSpec], values: Mapping[str, Any], *, apply_defaults: bool,
+    keep_extra: bool, strict_allowed: bool, validate_defaults: bool = True, on_error: Callable[..., Any],
 ) -> tuple[bool, dict[str, Any], str]:
     validated: dict[str, Any] = {}
-    spec_names: set[str] = set()
+    spec_names = {s.name for s in specs}
     for spec in specs:
-        spec_names.add(spec.name)
         from_default = False
         if spec.name in values:
             val = deepcopy(values[spec.name])
@@ -2270,8 +1753,7 @@ def _validate_typed_specs(
                 return False, {}, on_error(spec.name, "required field is missing")
             if spec.default is None:
                 continue
-            val = deepcopy(spec.default)
-            from_default = True
+            val, from_default = deepcopy(spec.default), True
         elif spec.required:
             return False, {}, on_error(spec.name, "required field is missing")
         else:
@@ -2280,32 +1762,16 @@ def _validate_typed_specs(
             validated[spec.name] = val
             continue
         if not _matches_param_type(val, spec.param_type):
-            return False, {}, on_error(
-                spec.name,
-                f"expected type '{spec.param_type}', got '{type(val).__name__}'",
-                kind="type",
-                spec=spec,
-                val=val,
-            )
+            return False, {}, on_error(spec.name, f"expected type '{spec.param_type}', got '{type(val).__name__}'", kind="type", spec=spec, val=val)
         if spec.allowed_values is not None:
-            matched = (
-                any(_strict_equal(val, allowed) for allowed in spec.allowed_values)
-                if strict_allowed
-                else (val in spec.allowed_values)
-            )
+            matched = any(_strict_equal(val, a) for a in spec.allowed_values) if strict_allowed else (val in spec.allowed_values)
             if not matched:
-                return False, {}, on_error(
-                    spec.name,
-                    f"value {val!r} not in allowed values {spec.allowed_values!r}",
-                    kind="allowed",
-                    spec=spec,
-                    val=val,
-                )
+                return False, {}, on_error(spec.name, f"value {val!r} not in allowed values {spec.allowed_values!r}", kind="allowed", spec=spec, val=val)
         validated[spec.name] = val
     if keep_extra:
-        for key, val in values.items():
-            if key not in spec_names:
-                validated[key] = deepcopy(val)
+        for k, v in values.items():
+            if k not in spec_names:
+                validated[k] = deepcopy(v)
     return True, validated, ""
 
 
@@ -2319,42 +1785,29 @@ class SubPlaybookError(CerebellumError):
 
 
 class SubPlaybookCycleError(SubPlaybookError):
-    """Raised when a static or runtime sub-playbook cycle is detected."""
-
     def __init__(self, call_chain: Sequence[str], message: str | None = None) -> None:
         self.call_chain: tuple[str, ...] = tuple(str(node) for node in call_chain)
         super().__init__(message or f"sub-playbook cycle detected: {' -> '.join(self.call_chain)}")
 
 
 class SubPlaybookContractError(SubPlaybookError):
-    """Raised when input binding or typed I/O contract validation fails."""
-
     def __init__(self, *, field_name: str, direction: str, detail: str, message: str | None = None) -> None:
         if direction not in ("input", "output"):
             raise ValueError(f"direction must be 'input' or 'output', got {direction!r}")
-        self.field_name = str(field_name)
-        self.direction = direction
-        self.detail = str(detail)
+        self.field_name, self.direction, self.detail = str(field_name), direction, str(detail)
         super().__init__(message or f"sub-playbook {direction} contract error for '{self.field_name}': {self.detail}")
 
 
 class SubPlaybookDepthError(SubPlaybookError):
-    """Raised only when an explicit caller/anchor max_recursion_depth is exceeded."""
-
     def __init__(self, depth: int, max_depth: int, call_chain: Sequence[str] = ()) -> None:
-        self.depth = int(depth)
-        self.max_depth = int(max_depth)
+        self.depth, self.max_depth = int(depth), int(max_depth)
         self.call_chain: tuple[str, ...] = tuple(str(node) for node in call_chain)
         chain_str = f" ({' -> '.join(self.call_chain)})" if self.call_chain else ""
-        super().__init__(
-            f"sub-playbook recursion depth {self.depth} exceeds explicit max_depth {self.max_depth}{chain_str}"
-        )
+        super().__init__(f"sub-playbook recursion depth {self.depth} exceeds explicit max_depth {self.max_depth}{chain_str}")
 
 
 @dataclass(frozen=True)
 class SubPlaybookContract:
-    """Typed input/output contract metadata for a registered sub-playbook."""
-
     playbook_id: str
     version: int = 1
     sha256: str = ""
@@ -2363,18 +1816,13 @@ class SubPlaybookContract:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "playbook_id": self.playbook_id,
-            "version": self.version,
-            "sha256": self.sha256,
-            "inputs": [spec.to_dict() for spec in self.inputs],
-            "outputs": [spec.to_dict() for spec in self.outputs],
+            "playbook_id": self.playbook_id, "version": self.version, "sha256": self.sha256,
+            "inputs": [s.to_dict() for s in self.inputs], "outputs": [s.to_dict() for s in self.outputs],
         }
 
 
 @dataclass(frozen=True)
 class SubPlaybookReceipt:
-    """Execution receipt emitted for every sub-playbook invocation."""
-
     playbook_id: str
     version: int
     sha256: str
@@ -2392,23 +1840,10 @@ class SubPlaybookReceipt:
     error: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "playbook_id": self.playbook_id,
-            "version": self.version,
-            "sha256": self.sha256,
-            "status": self.status,
-            "cache_hit": self.cache_hit,
-            "cache_key": self.cache_key,
-            "call_chain": list(self.call_chain),
-            "depth": self.depth,
-            "bound_inputs": deepcopy(self.bound_inputs),
-            "outputs": deepcopy(self.outputs),
-            "latency_ms": self.latency_ms,
-            "tokens_used": self.tokens_used,
-            "estimated_cost_usd": self.estimated_cost_usd,
-            "child_receipts": [child.to_dict() for child in self.child_receipts],
-            "error": self.error,
-        }
+        d = asdict(self)
+        d["call_chain"] = list(self.call_chain)
+        d["child_receipts"] = [c.to_dict() for c in self.child_receipts]
+        return d
 
 
 def _normalize_sha256(value: str) -> str:
@@ -2417,11 +1852,8 @@ def _normalize_sha256(value: str) -> str:
 
 
 def _resolve_dotted_path(expr: str, context: Mapping[str, Any]) -> Any:
-    segments = [seg.strip() for seg in expr.split(".") if seg.strip()]
-    if not segments:
-        return _MISSING
     current: Any = context
-    for seg in segments:
+    for seg in (s.strip() for s in expr.split(".") if s.strip()):
         if isinstance(current, Mapping) and seg in current:
             current = current[seg]
         elif isinstance(current, (list, tuple)) and seg.isdigit() and 0 <= int(seg) < len(current):
@@ -2435,13 +1867,10 @@ def _bind_value(value: Any, parent_context: Mapping[str, Any], *, field_name: st
     if isinstance(value, str):
         full_match = _FULL_TOKEN_RE.match(value.strip())
         if full_match and value == value.strip():
-            expr = full_match.group(1).strip()
-            resolved = _resolve_dotted_path(expr, parent_context)
+            resolved = _resolve_dotted_path(full_match.group(1).strip(), parent_context)
             if resolved is _MISSING:
                 if strict:
-                    raise SubPlaybookContractError(
-                        field_name=field_name, direction="input", detail=f"missing context variable '{expr}'"
-                    )
+                    raise SubPlaybookContractError(field_name=field_name, direction="input", detail=f"missing context variable '{full_match.group(1).strip()}'")
                 return value
             return deepcopy(resolved)
         if "{{" not in value:
@@ -2452,62 +1881,38 @@ def _bind_value(value: Any, parent_context: Mapping[str, Any], *, field_name: st
             resolved = _resolve_dotted_path(expr, parent_context)
             if resolved is _MISSING:
                 if strict:
-                    raise SubPlaybookContractError(
-                        field_name=field_name, direction="input", detail=f"missing context variable '{expr}'"
-                    )
+                    raise SubPlaybookContractError(field_name=field_name, direction="input", detail=f"missing context variable '{expr}'")
                 return match.group(0)
             return f"{resolved}"
 
         return _TEMPLATE_TOKEN_RE.sub(_replace, value)
     if isinstance(value, Mapping):
-        return {
-            str(k): _bind_value(v, parent_context, field_name=f"{field_name}.{k}", strict=strict)
-            for k, v in value.items()
-        }
+        return {str(k): _bind_value(v, parent_context, field_name=f"{field_name}.{k}", strict=strict) for k, v in value.items()}
     if isinstance(value, list):
-        return [
-            _bind_value(item, parent_context, field_name=f"{field_name}[{idx}]", strict=strict)
-            for idx, item in enumerate(value)
-        ]
+        return [_bind_value(item, parent_context, field_name=f"{field_name}[{idx}]", strict=strict) for idx, item in enumerate(value)]
     return deepcopy(value)
 
 
-def bind_parameters(
-    bindings: Mapping[str, Any], parent_context: Mapping[str, Any], *, strict: bool = True
-) -> dict[str, Any]:
-    """Resolve ``{{var}}`` and ``{{a.b.c}}`` templates from ``parent_context``."""
-    return {
-        str(key): _bind_value(val, parent_context, field_name=str(key), strict=strict)
-        for key, val in bindings.items()
-    }
+def bind_parameters(bindings: Mapping[str, Any], parent_context: Mapping[str, Any], *, strict: bool = True) -> dict[str, Any]:
+    return {str(k): _bind_value(v, parent_context, field_name=str(k), strict=strict) for k, v in bindings.items()}
 
 
-def validate_contract_values(
-    specs: Sequence[InputParamSpec],
-    values: Mapping[str, Any],
-    *,
-    direction: str,
-    apply_defaults: bool = False,
-) -> dict[str, Any]:
-    """Validate a mapping of input/output values against typed ``InputParamSpec``s."""
+def validate_contract_values(specs: Sequence[InputParamSpec], values: Mapping[str, Any], *, direction: str, apply_defaults: bool = False) -> dict[str, Any]:
     if direction not in ("input", "output"):
         raise ValueError(f"direction must be 'input' or 'output', got {direction!r}")
 
     def _raise_contract(field_name: str, detail: str, **_kw: Any) -> str:
         raise SubPlaybookContractError(field_name=field_name, direction=direction, detail=detail)
 
-    _, validated, _ = _validate_typed_specs(
-        specs, values, apply_defaults=apply_defaults, keep_extra=True, strict_allowed=False, on_error=_raise_contract
-    )
+    _, validated, _ = _validate_typed_specs(specs, values, apply_defaults=apply_defaults, keep_extra=True, strict_allowed=False, on_error=_raise_contract)
     return validated
 
 
 def detect_call_graph_cycles(edges: Mapping[str, Sequence[str]]) -> list[tuple[str, ...]]:
-    """Deterministically detect all unique cycles in a directed call graph."""
     nodes = sorted(set(edges.keys()) | {dst for dsts in edges.values() for dst in dsts})
     seen_cycles: set[tuple[str, ...]] = set()
     cycles: list[tuple[str, ...]] = []
-    state: dict[str, int] = {node: 0 for node in nodes}
+    state: dict[str, int] = {n: 0 for n in nodes}
     stack: list[str] = []
 
     def _dfs(node: str) -> None:
@@ -2515,14 +1920,10 @@ def detect_call_graph_cycles(edges: Mapping[str, Sequence[str]]) -> list[tuple[s
         stack.append(node)
         for neighbor in sorted(edges.get(node, ())):
             if state.get(neighbor, 0) == 1:
-                raw_cycle = stack[stack.index(neighbor):] + [neighbor]
-                core = raw_cycle[:-1]
-                if core:
-                    min_idx = min(range(len(core)), key=lambda i: core[i])
-                    rotated = core[min_idx:] + core[:min_idx]
-                    norm: tuple[str, ...] = tuple(rotated) + (rotated[0],)
-                else:
-                    norm = tuple(raw_cycle)
+                core = stack[stack.index(neighbor):]
+                min_idx = min(range(len(core)), key=lambda i: core[i])
+                rotated = core[min_idx:] + core[:min_idx]
+                norm = tuple(rotated) + (rotated[0],)
                 if norm not in seen_cycles:
                     seen_cycles.add(norm)
                     cycles.append(norm)
@@ -2538,7 +1939,6 @@ def detect_call_graph_cycles(edges: Mapping[str, Sequence[str]]) -> list[tuple[s
 
 
 def compute_acyclic_depth(root_id: str, edges: Mapping[str, Sequence[str]]) -> int:
-    """Compute the true maximum DAG depth from ``root_id`` (``0`` for a leaf)."""
     memo: dict[str, int] = {}
     visiting: list[str] = []
 
@@ -2558,13 +1958,11 @@ def compute_acyclic_depth(root_id: str, edges: Mapping[str, Sequence[str]]) -> i
 
 
 def parse_immutable_ref(ref: str) -> tuple[str, str]:
-    """Parse ``<id>@sha256:<64-hex>`` or ``<id>@<64-hex>`` into ``(playbook_id, hex_lower)``."""
     raw = str(ref or "").strip()
     if "@" not in raw:
         raise SubPlaybookError(f"malformed immutable playbook ref (missing '@'): {ref!r}")
     playbook_id, digest_part = raw.rsplit("@", 1)
-    playbook_id = playbook_id.strip()
-    digest = _normalize_sha256(digest_part)
+    playbook_id, digest = playbook_id.strip(), _normalize_sha256(digest_part)
     if not playbook_id:
         raise SubPlaybookError(f"malformed immutable playbook ref (empty playbook_id): {ref!r}")
     if not _SHA256_HEX_RE.match(digest):
@@ -2573,33 +1971,25 @@ def parse_immutable_ref(ref: str) -> tuple[str, str]:
 
 
 def apply_output_namespace(receipt: SubPlaybookReceipt, namespace: str) -> dict[str, Any]:
-    """Wrap ``receipt.outputs`` under ``namespace`` when non-empty, else return a deepcopy."""
     ns = str(namespace or "").strip()
     return {ns: deepcopy(receipt.outputs)} if ns else deepcopy(receipt.outputs)
 
 
 def _runner_accepts_child_invoker(runner: Callable[..., Any]) -> bool:
     try:
-        sig = inspect.signature(runner)
+        params = list(inspect.signature(runner).parameters.values())
     except (TypeError, ValueError):
         return False
-    positional = 0
-    for param in sig.parameters.values():
-        if param.kind is inspect.Parameter.VAR_POSITIONAL:
-            return True
-        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
-            positional += 1
-    return positional >= 2
+    if any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params):
+        return True
+    return sum(1 for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)) >= 2
 
 
 class SubPlaybookCache:
-    """Thread-safe content-addressed cache for sub-playbook execution receipts."""
-
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._entries: dict[str, SubPlaybookReceipt] = {}
-        self._hits = 0
-        self._misses = 0
+        self._hits = self._misses = 0
 
     @staticmethod
     def make_cache_key(target_playbook_id: str, target_sha256: str, bound_inputs: Mapping[str, Any]) -> str:
@@ -2625,9 +2015,9 @@ class SubPlaybookCache:
     def invalidate(self, playbook_id: str | None = None) -> int:
         with self._lock:
             if playbook_id is None:
-                count = len(self._entries)
+                n = len(self._entries)
                 self._entries.clear()
-                return count
+                return n
             keys = [k for k, r in self._entries.items() if r.playbook_id == playbook_id]
             for k in keys:
                 del self._entries[k]
@@ -2649,60 +2039,35 @@ class _RegisteredEntry:
 
 
 class SubPlaybookComposer:
-    """Registers, validates, caches, and recursively invokes sub-playbooks."""
-
     def __init__(self, *, playbook_registry: PlaybookRegistry | None = None, cache: SubPlaybookCache | None = None) -> None:
         self._playbook_registry = playbook_registry
         self._cache = cache if cache is not None else SubPlaybookCache()
         self._entries: dict[str, _RegisteredEntry] = {}
 
     def register(
-        self,
-        playbook_id: str,
-        runner: Callable[..., Any],
-        *,
-        contract: SubPlaybookContract | None = None,
-        version: int = 1,
-        sha256: str = "",
-        child_refs: Sequence[str] = (),
+        self, playbook_id: str, runner: Callable[..., Any], *, contract: SubPlaybookContract | None = None,
+        version: int = 1, sha256: str = "", child_refs: Sequence[str] = (),
     ) -> None:
         pid = str(playbook_id).strip()
         if not pid:
             raise SubPlaybookError("playbook_id must be non-empty")
         norm_sha = _normalize_sha256(sha256)
         resolved = contract if contract is not None else SubPlaybookContract(playbook_id=pid, version=version, sha256=norm_sha)
-        self._entries[pid] = _RegisteredEntry(
-            playbook_id=pid, runner=runner, contract=resolved, version=int(version), sha256=norm_sha,
-            child_refs=tuple(str(r) for r in child_refs),
-        )
+        self._entries[pid] = _RegisteredEntry(pid, runner, resolved, int(version), norm_sha, tuple(str(r) for r in child_refs))
 
     def register_compiled(
-        self,
-        playbook: CompiledPlaybook,
-        runner: Callable[..., Any] | None = None,
-        *,
-        contract: SubPlaybookContract | None = None,
+        self, playbook: CompiledPlaybook, runner: Callable[..., Any] | None = None, *, contract: SubPlaybookContract | None = None,
     ) -> None:
         if playbook.playbook_sha256:
             ok, reason = playbook.verify_seal()
             if not ok:
-                raise PlaybookIntegrityError(
-                    f"compiled playbook '{playbook.playbook_id}' failed seal verification: {reason}"
-                )
+                raise PlaybookIntegrityError(f"compiled playbook '{playbook.playbook_id}' failed seal verification: {reason}")
             norm_sha = _normalize_sha256(playbook.playbook_sha256)
         else:
             norm_sha = _normalize_sha256(playbook.compute_sha256())
-        resolved = contract if contract is not None else SubPlaybookContract(
-            playbook_id=playbook.playbook_id, version=playbook.version, sha256=norm_sha, inputs=tuple(playbook.input_schema)
-        )
-
-        def _default_runner(bound_inputs: Mapping[str, Any]) -> dict[str, Any]:
-            return {
-                "playbook_id": playbook.playbook_id, "workflow_name": playbook.workflow_name,
-                "version": playbook.version, "inputs": dict(bound_inputs), "executed_at": _utc_now_iso(),
-            }
-
-        self.register(playbook.playbook_id, runner if runner is not None else _default_runner, contract=resolved, version=playbook.version, sha256=norm_sha)
+        resolved = contract or SubPlaybookContract(playbook.playbook_id, playbook.version, norm_sha, tuple(playbook.input_schema))
+        default_runner = lambda bi: {"playbook_id": playbook.playbook_id, "workflow_name": playbook.workflow_name, "version": playbook.version, "inputs": dict(bi), "executed_at": _utc_now_iso()}  # noqa: E731
+        self.register(playbook.playbook_id, runner or default_runner, contract=resolved, version=playbook.version, sha256=norm_sha)
 
     def _build_edges(self) -> dict[str, list[str]]:
         return {pid: list(entry.child_refs) for pid, entry in sorted(self._entries.items())}
@@ -2712,8 +2077,7 @@ class SubPlaybookComposer:
         cycles = detect_call_graph_cycles(edges)
         if cycles:
             raise SubPlaybookCycleError(cycles[0])
-        depths = {pid: compute_acyclic_depth(pid, edges) for pid in sorted(edges.keys())}
-        return {"acyclic": True, "depths": depths, "edges": {k: list(v) for k, v in sorted(edges.items())}}
+        return {"acyclic": True, "depths": {pid: compute_acyclic_depth(pid, edges) for pid in sorted(edges)}, "edges": {k: list(v) for k, v in sorted(edges.items())}}
 
     def _resolve_target(self, anchor: SubPlaybookAnchor) -> _RegisteredEntry:
         pid = anchor.target_playbook_id
@@ -2721,8 +2085,7 @@ class SubPlaybookComposer:
             return self._entries[pid]
         if self._playbook_registry is not None:
             playbook = (
-                self._playbook_registry(pid, anchor.target_version)
-                if callable(self._playbook_registry)
+                self._playbook_registry(pid, anchor.target_version) if callable(self._playbook_registry)
                 else (self._playbook_registry.get(pid) if isinstance(self._playbook_registry, Mapping) else None)
             )
             if playbook is not None:
@@ -2733,81 +2096,58 @@ class SubPlaybookComposer:
                     norm_sha = _normalize_sha256(playbook.playbook_sha256)
                 else:
                     norm_sha = _normalize_sha256(playbook.compute_sha256())
-                contract = SubPlaybookContract(
-                    playbook_id=playbook.playbook_id, version=playbook.version, sha256=norm_sha, inputs=tuple(playbook.input_schema)
-                )
+                contract = SubPlaybookContract(playbook.playbook_id, playbook.version, norm_sha, tuple(playbook.input_schema))
                 return _RegisteredEntry(
-                    playbook_id=playbook.playbook_id,
-                    runner=lambda bi: {
-                        "playbook_id": playbook.playbook_id, "workflow_name": playbook.workflow_name,
-                        "version": playbook.version, "inputs": dict(bi),
-                    },
-                    contract=contract, version=playbook.version, sha256=norm_sha, child_refs=(),
+                    playbook.playbook_id,
+                    lambda bi: {"playbook_id": playbook.playbook_id, "workflow_name": playbook.workflow_name, "version": playbook.version, "inputs": dict(bi)},
+                    contract, playbook.version, norm_sha, (),
                 )
         raise SubPlaybookError(f"sub-playbook '{pid}' is not registered")
 
     def invoke(
-        self,
-        anchor: SubPlaybookAnchor,
-        parent_context: Mapping[str, Any],
-        *,
-        active_stack: tuple[str, ...] = (),
-        use_cache: bool = True,
-        max_depth: int | None = None,
-        enforce_anchor_depth: bool = False,
+        self, anchor: SubPlaybookAnchor, parent_context: Mapping[str, Any], *,
+        active_stack: tuple[str, ...] = (), use_cache: bool = True,
+        max_depth: int | None = None, enforce_anchor_depth: bool = False,
     ) -> SubPlaybookReceipt:
         pid = anchor.target_playbook_id
         if pid in active_stack:
             raise SubPlaybookCycleError(active_stack + (pid,))
-        effective_max_depth = max_depth if max_depth is not None else (anchor.max_recursion_depth if enforce_anchor_depth else None)
-        if effective_max_depth is not None and len(active_stack) >= effective_max_depth:
-            raise SubPlaybookDepthError(depth=len(active_stack), max_depth=effective_max_depth, call_chain=active_stack + (pid,))
+        eff_max = max_depth if max_depth is not None else (anchor.max_recursion_depth if enforce_anchor_depth else None)
+        if eff_max is not None and len(active_stack) >= eff_max:
+            raise SubPlaybookDepthError(depth=len(active_stack), max_depth=eff_max, call_chain=active_stack + (pid,))
         entry = self._resolve_target(anchor)
-        if anchor.target_sha256:
-            expected_sha, actual_sha = _normalize_sha256(anchor.target_sha256), _normalize_sha256(entry.sha256)
-            if not hmac.compare_digest(expected_sha, actual_sha):
-                raise PlaybookIntegrityError(f"sub-playbook '{pid}' sha256 mismatch: expected {expected_sha}, got {actual_sha}")
+        if anchor.target_sha256 and not hmac.compare_digest(_normalize_sha256(anchor.target_sha256), _normalize_sha256(entry.sha256)):
+            raise PlaybookIntegrityError(f"sub-playbook '{pid}' sha256 mismatch: expected {_normalize_sha256(anchor.target_sha256)}, got {_normalize_sha256(entry.sha256)}")
         if anchor.target_version is not None and entry.version != anchor.target_version:
             raise SubPlaybookError(f"sub-playbook '{pid}' version mismatch: expected {anchor.target_version}, got {entry.version}")
-        raw_bound = bind_parameters(anchor.input_bindings, parent_context, strict=True)
-        bound_inputs = validate_contract_values(entry.contract.inputs, raw_bound, direction="input", apply_defaults=True)
+        bound_inputs = validate_contract_values(entry.contract.inputs, bind_parameters(anchor.input_bindings, parent_context, strict=True), direction="input", apply_defaults=True)
         new_stack = active_stack + (pid,)
         cache_key = SubPlaybookCache.make_cache_key(pid, entry.sha256, bound_inputs)
         if use_cache:
             cached = self._cache.get(cache_key)
             if cached is not None:
-                cache_cost = estimate_hosted_jev_cost_usd(0, 0, cache_hit=True)
+                c_cost = estimate_hosted_jev_cost_usd(0, 0, cache_hit=True)
                 return SubPlaybookReceipt(
-                    playbook_id=cached.playbook_id, version=cached.version, sha256=cached.sha256,
-                    status=cached.status, cache_hit=True, cache_key=cache_key, call_chain=new_stack,
-                    depth=len(active_stack), bound_inputs=deepcopy(bound_inputs), outputs=deepcopy(cached.outputs),
-                    latency_ms=0.0, tokens_used=0, estimated_cost_usd=0.0 if cache_cost is None else cache_cost,
-                    child_receipts=cached.child_receipts, error=cached.error,
+                    cached.playbook_id, cached.version, cached.sha256, cached.status, True, cache_key,
+                    new_stack, len(active_stack), deepcopy(bound_inputs), deepcopy(cached.outputs),
+                    0.0, 0, 0.0 if c_cost is None else c_cost, cached.child_receipts, cached.error,
                 )
         child_receipts: list[SubPlaybookReceipt] = []
 
         def _child_invoker(child_anchor: SubPlaybookAnchor, child_context: Mapping[str, Any] | None = None) -> SubPlaybookReceipt:
-            rec = self.invoke(
-                child_anchor, child_context if child_context is not None else bound_inputs,
-                active_stack=new_stack, use_cache=use_cache, max_depth=max_depth, enforce_anchor_depth=enforce_anchor_depth,
-            )
+            rec = self.invoke(child_anchor, child_context if child_context is not None else bound_inputs, active_stack=new_stack, use_cache=use_cache, max_depth=max_depth, enforce_anchor_depth=enforce_anchor_depth)
             child_receipts.append(rec)
             return rec
 
         t0 = time.perf_counter()
-        raw_outputs = entry.runner(bound_inputs, _child_invoker) if _runner_accepts_child_invoker(entry.runner) else entry.runner(bound_inputs)
+        raw_out = entry.runner(bound_inputs, _child_invoker) if _runner_accepts_child_invoker(entry.runner) else entry.runner(bound_inputs)
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-        if not isinstance(raw_outputs, Mapping):
-            raise SubPlaybookContractError(
-                field_name="outputs", direction="output", detail=f"runner must return a mapping, got '{type(raw_outputs).__name__}'"
-            )
-        validated_outputs = validate_contract_values(entry.contract.outputs, raw_outputs, direction="output", apply_defaults=False)
+        if not isinstance(raw_out, Mapping):
+            raise SubPlaybookContractError(field_name="outputs", direction="output", detail=f"runner must return a mapping, got '{type(raw_out).__name__}'")
         receipt = SubPlaybookReceipt(
-            playbook_id=entry.playbook_id, version=entry.version, sha256=entry.sha256, status="ok",
-            cache_hit=False, cache_key=cache_key, call_chain=new_stack, depth=len(active_stack),
-            bound_inputs=deepcopy(bound_inputs), outputs=validated_outputs, latency_ms=latency_ms,
-            tokens_used=0, estimated_cost_usd=sum(r.estimated_cost_usd for r in child_receipts),
-            child_receipts=tuple(child_receipts), error="",
+            entry.playbook_id, entry.version, entry.sha256, "ok", False, cache_key, new_stack, len(active_stack),
+            deepcopy(bound_inputs), validate_contract_values(entry.contract.outputs, raw_out, direction="output", apply_defaults=False),
+            latency_ms, 0, sum(r.estimated_cost_usd for r in child_receipts), tuple(child_receipts), "",
         )
         if use_cache:
             self._cache.put(cache_key, receipt)
@@ -2824,33 +2164,17 @@ def _resolve_recursive_renderer() -> Any:
     caller = None
     try:
         caller = frame.f_back.f_back if frame is not None and frame.f_back is not None else None
-        if (
-            caller is not None
-            and caller.f_code.co_name == "render_step_params"
-            and caller.f_globals.get("__name__") == "fractalpus.smartscripts.runtime"
-        ):
+        if caller is not None and caller.f_code.co_name == "render_step_params" and caller.f_globals.get("__name__") == "fractalpus.smartscripts.runtime":
             bound = getattr(caller.f_locals.get("self"), "render_step_params", None)
             if callable(bound):
                 return bound
     finally:
-        del caller
-        del frame
+        del caller, frame
     return render_step_params
 
 
-def render_step_params(
-    params: Any,
-    inputs: dict[str, Any],
-    step_outputs: list[dict[str, Any]],
-    *,
-    defer_unresolved_steps: bool = False,
-) -> Any:
-    """Pure template substitution for ``{{key}}`` and ``{{steps.<idx>.outputs.<field>}}``."""
-    from fractalpus.smartscripts.runtime_cells.store import (
-        _FULL_PLACEHOLDER_RE,
-        _PLACEHOLDER_RE,
-        _resolve_placeholder,
-    )
+def render_step_params(params: Any, inputs: dict[str, Any], step_outputs: list[dict[str, Any]], *, defer_unresolved_steps: bool = False) -> Any:
+    from fractalpus.smartscripts.runtime_cells.store import _FULL_PLACEHOLDER_RE, _PLACEHOLDER_RE, _resolve_placeholder
 
     if isinstance(params, str):
         full_match = _FULL_PLACEHOLDER_RE.match(params)
@@ -2882,126 +2206,86 @@ def render_step_params(
     return deepcopy(params)
 
 
-def execute_step(
-    runtime: Any,
-    step: Any,
-    resolved_params: dict[str, Any],
-    context: dict[str, Any],
-    *,
-    health_target: tuple[Path, int | None] | None = None,
-) -> dict[str, Any]:
-    """Execute a single ``SmartScriptStep`` safely with bounded retries."""
+def execute_step(runtime: Any, step: Any, resolved_params: dict[str, Any], context: dict[str, Any], *, health_target: tuple[Path, int | None] | None = None) -> dict[str, Any]:
     from fractalpus.smartscripts.compiler import validate_step_safety
-    from fractalpus.smartscripts.runtime_cells.failure_classifier import (
-        _RUNNABLE_HEALTH_STATES,
-        _dispatch_state,
-        _is_trivial_noop_step,
-    )
+    from fractalpus.smartscripts.runtime_cells.failure_classifier import _RUNNABLE_HEALTH_STATES, _dispatch_state, _is_trivial_noop_step
 
     ok, reason = validate_step_safety(step)
     if ok and step.step_kind == "shell":
         argv = resolved_params.get("argv")
-        if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
+        if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
             ok, reason = False, "shell step requires non-empty list of string argv"
         else:
             jit_root = context.get("jit_root")
             if jit_root is not None:
                 from fractalpus.smartscripts.autonomic_jit_distiller import jit_argv_rejection_reason
 
-                rejection = jit_argv_rejection_reason(argv, jit_root)
-                if rejection:
+                if rejection := jit_argv_rejection_reason(argv, jit_root):
                     ok, reason = False, rejection
             if ok and any("<USER_HOME>" in tok for tok in argv):
                 from fractalpus.smartscripts.autonomic_jit_distiller import resolve_user_home_in_argv
 
-                expanded_argv, resolve_err = resolve_user_home_in_argv(argv, repo_root=jit_root)
+                expanded, resolve_err = resolve_user_home_in_argv(argv, repo_root=jit_root)
                 if resolve_err:
                     ok, reason = False, resolve_err
                 else:
-                    resolved_params = {**resolved_params, "argv": expanded_argv}
+                    resolved_params = {**resolved_params, "argv": expanded}
             if ok and jit_root is not None:
                 resolved_params = {**resolved_params, "cwd": str(jit_root)}
     if not ok:
-        return {
-            "step_index": step.step_index, "step_kind": step.step_kind, "action": step.action,
-            "exit_code": 1, "stdout": "", "stderr": reason, "outputs": {}, "latency_ms": 0.0,
-            "tokens_used": 0, "succeeded": False, "attempts": 0, "error_message": f"unsafe step: {reason}",
-        }
+        return {"step_index": step.step_index, "step_kind": step.step_kind, "action": step.action, "exit_code": 1, "stdout": "", "stderr": reason, "outputs": {}, "latency_ms": 0.0, "tokens_used": 0, "succeeded": False, "attempts": 0, "error_message": f"unsafe step: {reason}"}
 
-    max_retries = max(0, int(step.retry_max))
-    backoff_s = max(0.0, float(step.retry_backoff_s))
-    t_start = time.perf_counter()
-    last_result: dict[str, Any] = {}
-    attempts = 0
+    max_retries, backoff_s = max(0, int(step.retry_max)), max(0.0, float(step.retry_backoff_s))
+    t_start, last_result, attempts = time.perf_counter(), {}, 0
     for attempt_idx in range(max_retries + 1):
         if health_target is not None:
             state, _ = _dispatch_state(*health_target)
             if state not in _RUNNABLE_HEALTH_STATES:
-                return {
-                    "step_index": step.step_index, "succeeded": False, "attempts": attempts,
-                    "health_veto": f"health_{state}", "exit_code": 1,
-                }
+                return {"step_index": step.step_index, "succeeded": False, "attempts": attempts, "health_veto": f"health_{state}", "exit_code": 1}
         attempts = attempt_idx + 1
         last_result = runtime._execute_step_once(step, resolved_params, context)
         if last_result.get("succeeded"):
             break
         if attempt_idx < max_retries and backoff_s > 0.0:
             time.sleep(backoff_s)
-
-    last_result["latency_ms"] = (time.perf_counter() - t_start) * 1000.0
-    last_result["attempts"] = attempts
+    last_result["latency_ms"], last_result["attempts"] = (time.perf_counter() - t_start) * 1000.0, attempts
     if last_result.get("succeeded") and not last_result.get("skipped") and not _is_trivial_noop_step(step, resolved_params):
         last_result["baseline_tokens"] = max(0, int(step.avg_tokens_used))
     return last_result
 
 
-def execute_step_once(
-    runtime: Any,
-    step: Any,
-    resolved_params: dict[str, Any],
-    context: dict[str, Any],
-) -> dict[str, Any]:
+def execute_step_once(runtime: Any, step: Any, resolved_params: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
     kind = step.step_kind
-    stdout, stderr, exit_code, tokens_used, error_message, succeeded = "", "", 0, 0, "", False
+    stdout = stderr = error_message = ""
+    exit_code = tokens_used = 0
+    succeeded = False
     outputs: dict[str, Any] = {}
 
     if kind == "shell":
-        raw_env = resolved_params.get("env")
-        env = {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, dict) else None
+        env = {str(k): str(v) for k, v in resolved_params["env"].items()} if isinstance(resolved_params.get("env"), dict) else None
         try:
-            proc = subprocess.run(
-                resolved_params["argv"], shell=False, capture_output=True, text=True,
-                timeout=step.timeout_s, cwd=resolved_params.get("cwd"), env=env,
-                **windows_silent_subprocess_kwargs(),
-            )
+            proc = subprocess.run(resolved_params["argv"], shell=False, capture_output=True, text=True, timeout=step.timeout_s, cwd=resolved_params.get("cwd"), env=env, **windows_silent_subprocess_kwargs())
             context["shell_started"] = True
             stdout, stderr, exit_code = proc.stdout or "", proc.stderr or "", int(proc.returncode)
-            outputs = {"stdout": stdout, "stderr": stderr, "exit_code": exit_code}
-            succeeded = exit_code == int(step.expected_exit_code)
+            outputs, succeeded = {"stdout": stdout, "stderr": stderr, "exit_code": exit_code}, exit_code == int(step.expected_exit_code)
             if not succeeded:
                 error_message = f"exit_code {exit_code} != expected {step.expected_exit_code}"
         except subprocess.TimeoutExpired as exc:
             context["shell_started"] = True
             stdout = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
             stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-            exit_code = 124
-            outputs = {"stdout": stdout, "stderr": stderr, "exit_code": exit_code}
-            error_message = f"TimeoutExpired after {step.timeout_s}s"
+            exit_code, outputs, error_message = 124, {"stdout": stdout, "stderr": stderr, "exit_code": 124}, f"TimeoutExpired after {step.timeout_s}s"
         except OSError as exc:
-            exit_code, stderr, error_message = 1, str(exc), f"OSError: {exc}"
-            outputs = {"stdout": "", "stderr": stderr, "exit_code": exit_code}
+            exit_code, stderr, error_message, outputs = 1, str(exc), f"OSError: {exc}", {"stdout": "", "stderr": str(exc), "exit_code": 1}
     elif kind == "python_callable":
-        callable_name = step.action or str(resolved_params.get("callable_name", ""))
-        fn = runtime.callable_registry.get(callable_name)
+        cname = step.action or str(resolved_params.get("callable_name", ""))
+        fn = runtime.callable_registry.get(cname)
         if fn is None:
-            exit_code, error_message = 1, f"callable {callable_name!r} not found in registry"
+            exit_code, error_message = 1, f"callable {cname!r} not found in registry"
             stderr = error_message
         else:
             try:
-                if "args" in resolved_params or "kwargs" in resolved_params:
-                    ret = fn(*resolved_params.get("args", ()), **resolved_params.get("kwargs", {}))
-                else:
-                    ret = fn(**{k: v for k, v in resolved_params.items() if k != "callable_name"})
+                ret = fn(*resolved_params.get("args", ()), **resolved_params.get("kwargs", {})) if ("args" in resolved_params or "kwargs" in resolved_params) else fn(**{k: v for k, v in resolved_params.items() if k != "callable_name"})
                 if isinstance(ret, dict):
                     outputs = deepcopy(ret)
                     if "exit_code" in ret:
@@ -3023,10 +2307,8 @@ def execute_step_once(
             try:
                 ret = runtime.cul_adapter(step, resolved_params)
                 if isinstance(ret, dict):
-                    outputs = deepcopy(ret.get("outputs", ret))
-                    exit_code = int(ret.get("exit_code", 0))
-                    stdout, stderr = str(ret.get("stdout", "")), str(ret.get("stderr", ""))
-                    tokens_used = int(ret.get("tokens_used", 0))
+                    outputs, exit_code = deepcopy(ret.get("outputs", ret)), int(ret.get("exit_code", 0))
+                    stdout, stderr, tokens_used = str(ret.get("stdout", "")), str(ret.get("stderr", "")), int(ret.get("tokens_used", 0))
                     succeeded = bool(ret["succeeded"]) if "succeeded" in ret else (exit_code == int(step.expected_exit_code))
                     if not succeeded:
                         error_message = str(ret.get("error_message") or f"cul_action failed with exit_code {exit_code}")
@@ -3036,13 +2318,11 @@ def execute_step_once(
                 exit_code, stderr = 1, f"{type(exc).__name__}: {exc}"
                 error_message = stderr
     elif kind == "assertion":
-        raw_cond = resolved_params.get("condition")
-        if raw_cond is not None:
+        if (raw_cond := resolved_params.get("condition")) is not None:
             cond = raw_cond if isinstance(raw_cond, SkillCondition) else SkillCondition.from_dict(raw_cond)
-            cond_ok, cond_reason = _evaluate_skill_condition(cond, context)
-            succeeded, exit_code = cond_ok, (0 if cond_ok else 1)
-            outputs = {"passed": cond_ok, "reason": cond_reason}
-            if not cond_ok:
+            ok_c, cond_reason = _evaluate_skill_condition(cond, context)
+            succeeded, exit_code, outputs = ok_c, (0 if ok_c else 1), {"passed": ok_c, "reason": cond_reason}
+            if not ok_c:
                 error_message = stderr = cond_reason
         else:
             passed = bool(resolved_params.get("passed", False))
@@ -3053,75 +2333,49 @@ def execute_step_once(
         exit_code, error_message = 1, f"unsupported step_kind {kind!r}"
         stderr = error_message
 
-    return {
-        "step_index": step.step_index, "step_kind": kind, "action": step.action,
-        "exit_code": exit_code, "stdout": stdout, "stderr": stderr, "outputs": outputs,
-        "latency_ms": 0.0, "tokens_used": tokens_used, "succeeded": succeeded, "attempts": 1,
-        "error_message": error_message,
-    }
+    return {"step_index": step.step_index, "step_kind": kind, "action": step.action, "exit_code": exit_code, "stdout": stdout, "stderr": stderr, "outputs": outputs, "latency_ms": 0.0, "tokens_used": tokens_used, "succeeded": succeeded, "attempts": 1, "error_message": error_message}
 
 
 def validate_inputs(manifest: Any, inputs: dict[str, Any]) -> tuple[bool, dict[str, Any], str]:
-    def _fmt_err(name: str, detail: str, *, kind: str = "missing", spec: Any = None, val: Any = None) -> str:
+    def _fmt_err(name: str, _detail: str, *, kind: str = "missing", spec: Any = None, val: Any = None) -> str:
         if kind == "type" and spec is not None:
             return f"input {name!r} expected type {spec.param_type!r}, got {type(val).__name__}"
         if kind == "allowed" and spec is not None:
             return f"input {name!r}={val!r} not in allowed_values {spec.allowed_values!r}"
         return f"missing required input {name!r}"
 
-    ok, effective, err = _validate_typed_specs(
-        manifest.input_schema,
-        inputs,
-        apply_defaults=True,
-        keep_extra=True,
-        strict_allowed=True,
-        validate_defaults=False,
-        on_error=_fmt_err,
-    )
+    ok, effective, err = _validate_typed_specs(manifest.input_schema, inputs, apply_defaults=True, keep_extra=True, strict_allowed=True, validate_defaults=False, on_error=_fmt_err)
     if not ok:
         return False, {}, err
     for key, pattern in manifest.input_patterns.items():
         if key not in effective:
             continue
         try:
-            matched = re.fullmatch(pattern, str(effective[key]))
+            if re.fullmatch(pattern, str(effective[key])) is None:
+                return False, {}, f"input {key!r}={effective[key]!r} did not match pattern {pattern!r}"
         except re.error as exc:
             return False, {}, f"invalid input_patterns regex for {key!r}: {exc}"
-        if matched is None:
-            return False, {}, f"input {key!r}={effective[key]!r} did not match pattern {pattern!r}"
     return True, effective, ""
 
 
-def run_canary_recovery(
-    runtime: Any,
-    *,
-    repo_root: Path | str | None = None,
-    heal: bool = True,
-    skill_ids: Sequence[str] | None = None,
-) -> dict[str, Any]:
+def run_canary_recovery(runtime: Any, *, repo_root: Path | str | None = None, heal: bool = True, skill_ids: Sequence[str] | None = None) -> dict[str, Any]:
     from fractalpus.smartscripts.canary import run_smartscript_canary
     from fractalpus.smartscripts.runtime_cells.store import _resolve_repo_root
 
-    root = _resolve_repo_root(runtime.store.store_dir, repo_root)
-    return run_smartscript_canary(root, store_dir=runtime.store.store_dir, heal=heal, skill_ids=skill_ids)
+    return run_smartscript_canary(_resolve_repo_root(runtime.store.store_dir, repo_root), store_dir=runtime.store.store_dir, heal=heal, skill_ids=skill_ids)
 
 
 def get_stats(receipt_log_path: Path) -> dict[str, Any]:
-    zeros: dict[str, Any] = {
-        "total_runs": 0, "successful_runs": 0, "system1_hits": 0, "system1_hit_rate": 0.0,
-        "heals_performed": 0, "fallbacks": 0, "avg_latency_ms": 0.0, "tokens_used": 0, "baseline_tokens_saved": 0,
-    }
+    zeros: dict[str, Any] = {"total_runs": 0, "successful_runs": 0, "system1_hits": 0, "system1_hit_rate": 0.0, "heals_performed": 0, "fallbacks": 0, "avg_latency_ms": 0.0, "tokens_used": 0, "baseline_tokens_saved": 0}
     if not receipt_log_path.is_file():
         return zeros
-    total_runs = successful_runs = system1_hits = heals_performed = fallbacks = 0
+    total_runs = successful_runs = system1_hits = heals_performed = fallbacks = tokens_used = baseline_tokens_saved = 0
     total_latency_ms = 0.0
-    tokens_used = baseline_tokens_saved = 0
     with receipt_log_path.open("r", encoding="utf-8") as fh:
         for line in fh:
-            line = line.strip()
-            if not line:
+            if not (s := line.strip()):
                 continue
-            data = json.loads(line)
+            data = json.loads(s)
             if data.get("execution_mode") == "dry_run" or data.get("hit_or_miss") == "dry_run":
                 continue
             total_runs += 1
@@ -3132,83 +2386,53 @@ def get_stats(receipt_log_path: Path) -> dict[str, Any]:
             total_latency_ms += float(data.get("latency_ms", 0.0))
             tokens_used += int(data.get("tokens_used", 0))
             baseline_tokens_saved += int(data.get("baseline_tokens_saved", 0))
-    if total_runs == 0:
+    if not total_runs:
         return zeros
-    return {
-        "total_runs": total_runs, "successful_runs": successful_runs, "system1_hits": system1_hits,
-        "system1_hit_rate": system1_hits / total_runs, "heals_performed": heals_performed,
-        "fallbacks": fallbacks, "avg_latency_ms": total_latency_ms / total_runs,
-        "tokens_used": tokens_used, "baseline_tokens_saved": baseline_tokens_saved,
-    }
+    return {"total_runs": total_runs, "successful_runs": successful_runs, "system1_hits": system1_hits, "system1_hit_rate": system1_hits / total_runs, "heals_performed": heals_performed, "fallbacks": fallbacks, "avg_latency_ms": total_latency_ms / total_runs, "tokens_used": tokens_used, "baseline_tokens_saved": baseline_tokens_saved}
 
 
 def run_skill(
-    runtime: Any,
-    skill_id: str,
-    inputs: dict[str, Any],
-    *,
-    version: int | None = None,
-    auto_heal: bool = False,
-    dry_run: bool = False,
-    execution_id: str | None = None,
-    provenance: str | None = None,
-    ledger_path: Path | str | None = None,
-    require_live_provenance: bool = True,
-    repo_root: Path | str | None = None,
+    runtime: Any, skill_id: str, inputs: dict[str, Any], *, version: int | None = None,
+    auto_heal: bool = False, dry_run: bool = False, execution_id: str | None = None,
+    provenance: str | None = None, ledger_path: Path | str | None = None,
+    require_live_provenance: bool = True, repo_root: Path | str | None = None,
     cerebellum_dir: Path | str | None = None,
 ) -> Any:
-    """Execute a compiled SmartScript through the full guarded pipeline."""
     from fractalpus.smartscripts.healer import _health_lock, _read_state_file
     from fractalpus.smartscripts.recorder import PROVENANCE_SYNTHETIC, emit_capability_ledger_event
     from fractalpus.smartscripts.runtime_cells.failure_classifier import (
-        FAILURE_CLASS_POST_COMMIT_NONFATAL,
-        FAILURE_CLASS_STRUCTURAL_DRIFT,
-        _RUNNABLE_HEALTH_STATES,
-        _dispatch_state,
-        _has_live_work,
-        _has_non_skipped_live_step,
-        _is_trivial_noop_step,
-        classify_execution_failure,
-        is_half_open_probe_due,
+        FAILURE_CLASS_POST_COMMIT_NONFATAL, FAILURE_CLASS_STRUCTURAL_DRIFT, _RUNNABLE_HEALTH_STATES,
+        _dispatch_state, _has_live_work, _has_non_skipped_live_step, _is_trivial_noop_step,
+        classify_execution_failure, is_half_open_probe_due,
     )
     from fractalpus.smartscripts.runtime_cells.receipts import SmartScriptExecutionReceipt
     from fractalpus.smartscripts.runtime_cells.store import _atomic_write_json, _resolve_repo_root
 
-    t_start = time.perf_counter()
-    exec_id = execution_id or uuid.uuid4().hex
+    t_start, exec_id = time.perf_counter(), execution_id or uuid.uuid4().hex
     target_ledger = Path(ledger_path) if ledger_path is not None else runtime.ledger_path
 
     def record_invocation() -> str:
-        kw: dict[str, Any] = {
-            "capability_id": skill_id, "state": "invoked", "kind": "smartscript",
-            "detail": {"version": version}, "execution_id": exec_id,
-        }
+        kw: dict[str, Any] = {"capability_id": skill_id, "state": "invoked", "kind": "smartscript", "detail": {"version": version}, "execution_id": exec_id}
         if provenance is not None:
             kw["provenance"] = provenance
         return emit_capability_ledger_event(target_ledger, **kw)["event_id"]
 
     def record_execution() -> str:
-        return emit_capability_ledger_event(
-            target_ledger, capability_id=manifest.skill_id, state="executed", kind="smartscript",
-            detail={"version": manifest.version}, execution_id=exec_id,
-            parent_event_id=invoked_event_id, provenance=effective_provenance,
-        )["event_id"]
+        return emit_capability_ledger_event(target_ledger, capability_id=manifest.skill_id, state="executed", kind="smartscript", detail={"version": manifest.version}, execution_id=exec_id, parent_event_id=invoked_event_id, provenance=effective_provenance)["event_id"]
 
     plan_dry_run = bool(dry_run)
     is_dry_run = plan_dry_run or (isinstance(inputs, dict) and inputs.get("dry_run") is True)
     is_jit = skill_id.lower().startswith("jit-")
-
     try:
         manifest, manifest_path, script_path = runtime.store.load_manifest(skill_id, version)
         if manifest.skill_id != skill_id:
             raise ValueError("manifest skill_id does not match requested skill")
     except (FileNotFoundError, ValueError) as exc:
-        load_invoked_id = None if is_dry_run or is_jit else record_invocation()
         return runtime._make_failure_receipt(
             skill_id=skill_id, version=int(version) if version is not None else 0, workflow_name=skill_id,
             fallback_reason="load_failed", t_start=t_start, dry_run=is_dry_run,
             error_details={"message": f"{type(exc).__name__}: {exc}"}, execution_id=exec_id,
-            parent_event_id=load_invoked_id, provenance=provenance, ledger_path=target_ledger,
+            parent_event_id=None if is_dry_run or is_jit else record_invocation(), provenance=provenance, ledger_path=target_ledger,
         )
 
     if not is_dry_run and not (isinstance(inputs, dict) and "dry_run" in inputs):
@@ -3216,115 +2440,69 @@ def run_skill(
             is_dry_run = True
 
     invoked_event_id = None if is_dry_run or is_jit else record_invocation()
-    preflight_failure = partial(
-        runtime._make_failure_receipt, dry_run=is_dry_run, t_start=t_start,
-        execution_id=exec_id, parent_event_id=invoked_event_id, provenance=provenance, ledger_path=target_ledger,
-    )
-
+    preflight_failure = partial(runtime._make_failure_receipt, dry_run=is_dry_run, t_start=t_start, execution_id=exec_id, parent_event_id=invoked_event_id, provenance=provenance, ledger_path=target_ledger)
     sdir = runtime.store.skill_dir(skill_id)
     health_target = (sdir, manifest.version if version is None else None)
     state, health = _dispatch_state(*health_target)
     if state not in _RUNNABLE_HEALTH_STATES:
-        return preflight_failure(
-            skill_id=skill_id, version=manifest.version, workflow_name=manifest.workflow_name,
-            fallback_reason=f"health_{state}",
-            error_details={
-                "health_state": state, "consecutive_failures": health.get("consecutive_failures", 0),
-                "last_failure_reason": health.get("last_failure_reason", ""),
-            },
-        )
+        return preflight_failure(skill_id=skill_id, version=manifest.version, workflow_name=manifest.workflow_name, fallback_reason=f"health_{state}", error_details={"health_state": state, "consecutive_failures": health.get("consecutive_failures", 0), "last_failure_reason": health.get("last_failure_reason", "")})
     if not is_dry_run and state == "degraded" and is_half_open_probe_due(health):
         try:
             with _health_lock(sdir):
                 cur_health = _read_state_file(sdir / "health.json")
-                cur_health["half_open_probe"] = True
-                cur_health["last_probe_utc"] = _utc_now_iso()
+                cur_health.update({"half_open_probe": True, "last_probe_utc": _utc_now_iso()})
                 _atomic_write_json(sdir / "health.json", cur_health)
         except OSError:
             pass
 
     effective_provenance = provenance or manifest.provenance
     if (require_live_provenance or is_jit) and (manifest.provenance == PROVENANCE_SYNTHETIC or provenance == PROVENANCE_SYNTHETIC):
-        return preflight_failure(
-            skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name,
-            fallback_reason="synthetic_provenance_rejected",
-            error_details={"policy": "NC-RSI-2", "manifest_provenance": manifest.provenance, "run_provenance": provenance},
-            provenance=effective_provenance,
-        )
+        return preflight_failure(skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name, fallback_reason="synthetic_provenance_rejected", error_details={"policy": "NC-RSI-2", "manifest_provenance": manifest.provenance, "run_provenance": provenance}, provenance=effective_provenance)
 
-    step_effects = [classify_step_effect(s) for s in manifest.steps]
-    commit_point_index = compute_commit_point_index(manifest.steps)
-
+    step_effects, commit_point_index = [classify_step_effect(s) for s in manifest.steps], compute_commit_point_index(manifest.steps)
     if not manifest.enabled:
         return preflight_failure(skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name, fallback_reason="skill_disabled")
     if manifest.rollback_disabled:
-        return preflight_failure(
-            skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name,
-            fallback_reason="rollback_disabled", error_details={"rollback_reason": manifest.rollback_reason},
-        )
+        return preflight_failure(skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name, fallback_reason="rollback_disabled", error_details={"rollback_reason": manifest.rollback_reason})
     ok, integrity_reason = manifest.verify_integrity(script_path)
     if not ok:
-        return preflight_failure(
-            skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name,
-            fallback_reason="integrity_failed", error_details={"reason": integrity_reason},
-        )
+        return preflight_failure(skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name, fallback_reason="integrity_failed", error_details={"reason": integrity_reason})
     valid_inputs, effective_inputs, input_err = runtime._validate_inputs(manifest, inputs)
     if not valid_inputs:
-        return preflight_failure(
-            skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name,
-            fallback_reason="input_validation_failed", error_details={"reason": input_err},
-        )
+        return preflight_failure(skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name, fallback_reason="input_validation_failed", error_details={"reason": input_err})
     pre_ctx: dict[str, Any] = {"inputs": effective_inputs, "outputs": {}}
     for cond in manifest.preconditions:
         cond_ok, cond_reason = _evaluate_skill_condition(cond, pre_ctx)
         if not cond_ok:
-            return preflight_failure(
-                skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name,
-                fallback_reason="precondition_failed", error_details={"reason": cond_reason, "field_path": cond.field_path},
-            )
+            return preflight_failure(skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name, fallback_reason="precondition_failed", error_details={"reason": cond_reason, "field_path": cond.field_path})
 
     def _supports_preview(m: Any) -> bool:
-        if not any(getattr(s, "name", None) == "dry_run" for s in (m.input_schema or ())) or not m.steps:
-            return False
-        for st in m.steps:
-            ser = json.dumps(st.params, default=str)
-            if not any(tok in ser for tok in ("{{dry_run}}", "{{inputs.dry_run}}", "{dry_run}", "{inputs.dry_run}")):
-                return False
-        return True
+        return bool(m.steps) and any(getattr(s, "name", None) == "dry_run" for s in (m.input_schema or ())) and all(
+            any(tok in json.dumps(st.params, default=str) for tok in ("{{dry_run}}", "{{inputs.dry_run}}", "{dry_run}", "{inputs.dry_run}")) for st in m.steps
+        )
 
     if plan_dry_run or (is_dry_run and not _supports_preview(manifest)):
         planned_steps: list[dict[str, Any]] = []
         for step in manifest.steps:
-            ctx_dry: dict[str, Any] = {"inputs": effective_inputs, "outputs": {}, "steps": []}
-            if step.when is not None and not _evaluate_skill_condition(step.when, ctx_dry)[0]:
+            if step.when is not None and not _evaluate_skill_condition(step.when, {"inputs": effective_inputs, "outputs": {}, "steps": []})[0]:
                 planned_steps.append({"step_index": step.step_index, "skipped": True, "kind": step.step_kind})
                 continue
             try:
                 rp = runtime.render_step_params(step.params, effective_inputs, [], defer_unresolved_steps=True)
             except (KeyError, IndexError) as exc:
-                return preflight_failure(
-                    skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name,
-                    fallback_reason="template_render_failed", failed_step_index=step.step_index,
-                    error_details={"message": f"{type(exc).__name__}: {exc}"},
-                )
+                return preflight_failure(skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name, fallback_reason="template_render_failed", failed_step_index=step.step_index, error_details={"message": f"{type(exc).__name__}: {exc}"})
             planned_steps.append({"step_index": step.step_index, "skipped": False, "kind": step.step_kind, "params": rp})
         dry_receipt = SmartScriptExecutionReceipt(
-            receipt_id=uuid.uuid4().hex, timestamp_utc=_utc_now_iso(), skill_id=manifest.skill_id,
-            version=manifest.version, workflow_name=manifest.workflow_name, execution_mode="dry_run",
-            hit_or_miss="dry_run", success=True, healed=False, healed_to_version=None,
-            fallback_to_system2=False, fallback_reason=None, failed_step_index=None, error_details=None,
-            step_outputs=[], outputs={"dry_run": True, "planned_steps": planned_steps},
-            latency_ms=(time.perf_counter() - t_start) * 1000.0, tokens_used=0,
-            baseline_tokens_saved=0, tokens_saved_est=0,
+            receipt_id=uuid.uuid4().hex, timestamp_utc=_utc_now_iso(), skill_id=manifest.skill_id, version=manifest.version,
+            workflow_name=manifest.workflow_name, execution_mode="dry_run", hit_or_miss="dry_run", success=True,
+            healed=False, healed_to_version=None, fallback_to_system2=False, fallback_reason=None, failed_step_index=None,
+            error_details=None, step_outputs=[], outputs={"dry_run": True, "planned_steps": planned_steps},
+            latency_ms=(time.perf_counter() - t_start) * 1000.0, tokens_used=0, baseline_tokens_saved=0, tokens_saved_est=0,
         )
         return runtime._record_receipt(dry_receipt, execution_id=exec_id, provenance=effective_provenance, ledger_path=target_ledger)
 
     if not manifest.steps:
-        return preflight_failure(
-            skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name,
-            fallback_reason="empty_steps_rejected", error_details={"policy": "AG-RSI-1", "reason": "manifest has zero steps"},
-            provenance=effective_provenance,
-        )
+        return preflight_failure(skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name, fallback_reason="empty_steps_rejected", error_details={"policy": "AG-RSI-1", "reason": "manifest has zero steps"}, provenance=effective_provenance)
 
     jit_root = _resolve_repo_root(runtime.store.store_dir, repo_root).resolve() if is_jit else None
     step_outputs: list[dict[str, Any]] = []
@@ -3332,34 +2510,20 @@ def run_skill(
     total_tokens = 0
 
     def _finish_healed(heal_result: Any, combined_outputs: list[dict[str, Any]], parent_ev: str | None) -> Any:
-        healed_ver = getattr(heal_result, "new_version", None)
-        healed_mpath_raw = getattr(heal_result, "new_manifest_path", None)
+        healed_ver, healed_mpath = getattr(heal_result, "new_version", None), getattr(heal_result, "new_manifest_path", None)
         if _has_live_work(combined_outputs):
-            runtime._update_health_on_success(
-                manifest.skill_id, int(healed_ver) if healed_ver is not None else manifest.version,
-                manifest=None if healed_ver is not None else manifest,
-                manifest_path=Path(healed_mpath_raw) if healed_mpath_raw else manifest_path,
-            )
+            runtime._update_health_on_success(manifest.skill_id, int(healed_ver) if healed_ver is not None else manifest.version, manifest=None if healed_ver is not None else manifest, manifest_path=Path(healed_mpath) if healed_mpath else manifest_path)
         rec = SmartScriptExecutionReceipt(
-            receipt_id=uuid.uuid4().hex, timestamp_utc=_utc_now_iso(), skill_id=manifest.skill_id,
-            version=manifest.version, workflow_name=manifest.workflow_name, execution_mode="system1_healed",
-            hit_or_miss="healed", success=True, healed=True, healed_to_version=healed_ver,
-            fallback_to_system2=False, fallback_reason=None, failed_step_index=None, error_details=None,
-            step_outputs=combined_outputs, outputs=deepcopy(getattr(heal_result, "outputs", aggregate_outputs)),
+            receipt_id=uuid.uuid4().hex, timestamp_utc=_utc_now_iso(), skill_id=manifest.skill_id, version=manifest.version,
+            workflow_name=manifest.workflow_name, execution_mode="system1_healed", hit_or_miss="healed", success=True,
+            healed=True, healed_to_version=healed_ver, fallback_to_system2=False, fallback_reason=None, failed_step_index=None,
+            error_details=None, step_outputs=combined_outputs, outputs=deepcopy(getattr(heal_result, "outputs", aggregate_outputs)),
             latency_ms=(time.perf_counter() - t_start) * 1000.0, tokens_used=total_tokens,
-            execution_id=exec_id, parent_event_id=parent_ev, provenance=effective_provenance,
-            ledger_path=str(target_ledger),
+            execution_id=exec_id, parent_event_id=parent_ev, provenance=effective_provenance, ledger_path=str(target_ledger),
         )
-        recorded = runtime._record_receipt(
-            rec, execution_id=exec_id, parent_event_id=parent_ev,
-            provenance=effective_provenance, ledger_path=target_ledger,
-        )
+        recorded = runtime._record_receipt(rec, execution_id=exec_id, parent_event_id=parent_ev, provenance=effective_provenance, ledger_path=target_ledger)
         if not is_dry_run:
-            _record_live_cerebellum_trajectory(
-                runtime=runtime, manifest=manifest, effective_inputs=effective_inputs,
-                step_outputs=combined_outputs, aggregate_outputs=getattr(heal_result, "outputs", aggregate_outputs),
-                receipt=recorded, provenance=effective_provenance, cerebellum_dir=cerebellum_dir, repo_root=repo_root,
-            )
+            _record_live_cerebellum_trajectory(runtime=runtime, manifest=manifest, effective_inputs=effective_inputs, step_outputs=combined_outputs, aggregate_outputs=getattr(heal_result, "outputs", aggregate_outputs), receipt=recorded, provenance=effective_provenance, cerebellum_dir=cerebellum_dir, repo_root=repo_root)
         return recorded
 
     for step_pos, step in enumerate(manifest.steps):
@@ -3372,12 +2536,7 @@ def run_skill(
         try:
             resolved_params = runtime.render_step_params(step.params, effective_inputs, step_outputs)
         except (KeyError, IndexError) as exc:
-            return preflight_failure(
-                skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name,
-                fallback_reason="template_render_failed", failed_step_index=step.step_index,
-                error_details={"message": f"{type(exc).__name__}: {exc}"}, step_outputs=step_outputs,
-                outputs=aggregate_outputs, tokens_used=total_tokens, provenance=effective_provenance,
-            )
+            return preflight_failure(skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name, fallback_reason="template_render_failed", failed_step_index=step.step_index, error_details={"message": f"{type(exc).__name__}: {exc}"}, step_outputs=step_outputs, outputs=aggregate_outputs, tokens_used=total_tokens, provenance=effective_provenance)
         rendered_step = deepcopy(step)
         rendered_step.params = resolved_params
         result = runtime.execute_step(rendered_step, resolved_params, context, health_target=health_target)
@@ -3385,11 +2544,7 @@ def run_skill(
             invoked_event_id = record_invocation()
         step_outputs.append(result)
         if result.get("health_veto"):
-            return preflight_failure(
-                skill_id=skill_id, version=manifest.version, workflow_name=manifest.workflow_name,
-                fallback_reason=result["health_veto"], failed_step_index=step.step_index,
-                step_outputs=step_outputs, outputs=aggregate_outputs, tokens_used=total_tokens,
-            )
+            return preflight_failure(skill_id=skill_id, version=manifest.version, workflow_name=manifest.workflow_name, fallback_reason=result["health_veto"], failed_step_index=step.step_index, step_outputs=step_outputs, outputs=aggregate_outputs, tokens_used=total_tokens)
         total_tokens += int(result.get("tokens_used", 0))
         if isinstance(result.get("outputs"), dict):
             aggregate_outputs.update(result["outputs"])
@@ -3399,35 +2554,21 @@ def run_skill(
                 return runtime._make_failure_receipt(
                     skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name,
                     fallback_reason="step_failed", t_start=t_start, dry_run=True, failed_step_index=step.step_index,
-                    error_details={
-                        "exit_code": result.get("exit_code"), "error_message": result.get("error_message", ""),
-                        "stderr": result.get("stderr", ""),
-                        "step_effect": step_effects[step.step_index] if step.step_index < len(step_effects) else None,
-                    },
+                    error_details={"exit_code": result.get("exit_code"), "error_message": result.get("error_message", ""), "stderr": result.get("stderr", ""), "step_effect": step_effects[step.step_index] if step.step_index < len(step_effects) else None},
                     step_outputs=step_outputs, outputs=aggregate_outputs, tokens_used=total_tokens,
-                    execution_id=exec_id, parent_event_id=invoked_event_id,
-                    provenance=effective_provenance, ledger_path=target_ledger,
+                    execution_id=exec_id, parent_event_id=invoked_event_id, provenance=effective_provenance, ledger_path=target_ledger,
                 )
             failure_class = classify_execution_failure(
                 exit_code=int(result["exit_code"]) if result.get("exit_code") is not None else None,
-                error_message=str(result.get("error_message", "")), stderr=str(result.get("stderr", "")),
-                stdout=str(result.get("stdout", "")),
+                error_message=str(result.get("error_message", "")), stderr=str(result.get("stderr", "")), stdout=str(result.get("stdout", "")),
                 outputs=result.get("outputs") if isinstance(result.get("outputs"), Mapping) else None,
-                step_kind=step.step_kind, skill_id=manifest.skill_id,
-                failed_step_index=step.step_index, commit_point_index=commit_point_index,
+                step_kind=step.step_kind, skill_id=manifest.skill_id, failed_step_index=step.step_index, commit_point_index=commit_point_index,
             )
             if failure_class == FAILURE_CLASS_POST_COMMIT_NONFATAL:
-                warning_msg = str(
-                    (result.get("outputs") or {}).get("partial_cleanup_warning")
-                    or (result.get("outputs") or {}).get("error")
-                    or result.get("stderr") or result.get("error_message")
-                    or "post_commit_nonfatal_cleanup_warning"
-                )
+                warning_msg = str((result.get("outputs") or {}).get("partial_cleanup_warning") or (result.get("outputs") or {}).get("error") or result.get("stderr") or result.get("error_message") or "post_commit_nonfatal_cleanup_warning")
                 logger.warning("SmartScript %s step %s encountered POST_COMMIT_NONFATAL warning: %s", manifest.skill_id, step.step_index, warning_msg)
                 result.update({"exit_code": 0, "succeeded": True, "error_message": ""})
-                if not isinstance(result.get("outputs"), dict):
-                    result["outputs"] = {}
-                result["outputs"].update({"exit_code": 0, "partial_cleanup_warning": warning_msg, "post_commit_nonfatal": True})
+                result.setdefault("outputs", {}).update({"exit_code": 0, "partial_cleanup_warning": warning_msg, "post_commit_nonfatal": True})
                 if not _is_trivial_noop_step(step, resolved_params):
                     result["baseline_tokens"] = max(0, int(step.avg_tokens_used))
                 aggregate_outputs.update(result["outputs"])
@@ -3435,192 +2576,93 @@ def run_skill(
 
             can_auto_heal = bool(auto_heal) and version is None and not is_dry_run
             active_healer = runtime.healer
-            should_invoke_healer = can_auto_heal and (not is_jit or context.get("shell_started"))
-            if active_healer is None and failure_class == FAILURE_CLASS_STRUCTURAL_DRIFT and should_invoke_healer:
+            should_heal = can_auto_heal and (not is_jit or context.get("shell_started"))
+            if active_healer is None and failure_class == FAILURE_CLASS_STRUCTURAL_DRIFT and should_heal:
                 from fractalpus.smartscripts.healer import SelfHealingEngine
 
                 active_healer = SelfHealingEngine()
-            if should_invoke_healer and active_healer is not None:
+            if should_heal and active_healer is not None:
                 from fractalpus.smartscripts.healer import StepFailureContext
 
-                failure_ctx = StepFailureContext(
-                    skill_id=manifest.skill_id, version=manifest.version, failed_step_index=step.step_index,
-                    failed_step=step, resolved_params=resolved_params, inputs=effective_inputs,
-                    prior_step_outputs=list(step_outputs[:-1]), exit_code=int(result.get("exit_code", 1)),
-                    stdout=str(result.get("stdout", "")), stderr=str(result.get("stderr", "")),
-                    error_message=str(result.get("error_message", "")), postcondition_violations=[], jit_root=jit_root,
+                heal_result = active_healer.heal_and_resume(
+                    runtime, manifest,
+                    StepFailureContext(skill_id=manifest.skill_id, version=manifest.version, failed_step_index=step.step_index, failed_step=step, resolved_params=resolved_params, inputs=effective_inputs, prior_step_outputs=list(step_outputs[:-1]), exit_code=int(result.get("exit_code", 1)), stdout=str(result.get("stdout", "")), stderr=str(result.get("stderr", "")), error_message=str(result.get("error_message", "")), postcondition_violations=[], jit_root=jit_root),
+                    effective_inputs,
                 )
-                heal_result = active_healer.heal_and_resume(runtime, manifest, failure_ctx, effective_inputs)
                 total_tokens += int(getattr(heal_result, "tokens_used", 0) or 0)
                 if getattr(heal_result, "healed", False):
-                    heal_so = list(getattr(heal_result, "step_outputs", []) or [])
-                    return _finish_healed(heal_result, heal_so if heal_so else list(step_outputs), record_execution())
+                    return _finish_healed(heal_result, list(getattr(heal_result, "step_outputs", []) or step_outputs), record_execution())
                 if auto_heal and runtime.healer is not None:
                     heal_reason = str(getattr(heal_result, "error_message", "") or getattr(heal_result, "repair_reason", "") or "heal_failed")
-                    runtime._update_health_on_failure(
-                        manifest.skill_id, manifest.version, heal_reason, manifest=manifest, manifest_path=manifest_path,
-                        failure_class=failure_class,
-                        exit_code=int(result["exit_code"]) if result.get("exit_code") is not None else None,
-                        stderr=str(result.get("stderr", "")), stdout=str(result.get("stdout", "")),
-                        outputs=result.get("outputs") if isinstance(result.get("outputs"), Mapping) else None,
-                        step_kind=step.step_kind, step_timeout_s=step.timeout_s,
-                    )
-                    return runtime._make_failure_receipt(
-                        skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name,
-                        fallback_reason=heal_reason, t_start=t_start, failed_step_index=step.step_index,
-                        error_details={"error_message": result.get("error_message", ""), "heal_reason": heal_reason, "failure_class": failure_class},
-                        step_outputs=step_outputs, outputs=aggregate_outputs, tokens_used=total_tokens,
-                        execution_id=exec_id, parent_event_id=invoked_event_id,
-                        provenance=effective_provenance, ledger_path=target_ledger,
-                    )
+                    runtime._update_health_on_failure(manifest.skill_id, manifest.version, heal_reason, manifest=manifest, manifest_path=manifest_path, failure_class=failure_class, exit_code=int(result["exit_code"]) if result.get("exit_code") is not None else None, stderr=str(result.get("stderr", "")), stdout=str(result.get("stdout", "")), outputs=result.get("outputs") if isinstance(result.get("outputs"), Mapping) else None, step_kind=step.step_kind, step_timeout_s=step.timeout_s)
+                    return runtime._make_failure_receipt(skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name, fallback_reason=heal_reason, t_start=t_start, failed_step_index=step.step_index, error_details={"error_message": result.get("error_message", ""), "heal_reason": heal_reason, "failure_class": failure_class}, step_outputs=step_outputs, outputs=aggregate_outputs, tokens_used=total_tokens, execution_id=exec_id, parent_event_id=invoked_event_id, provenance=effective_provenance, ledger_path=target_ledger)
 
-            health_transition, consecutive_failures, _ = runtime._update_health_on_failure(
-                manifest.skill_id, manifest.version, str(result.get("error_message", "step_failed")),
-                manifest=manifest, manifest_path=manifest_path, failure_class=failure_class,
-                exit_code=int(result["exit_code"]) if result.get("exit_code") is not None else None,
-                stderr=str(result.get("stderr", "")), stdout=str(result.get("stdout", "")),
-                outputs=result.get("outputs") if isinstance(result.get("outputs"), Mapping) else None,
-                step_kind=step.step_kind, step_timeout_s=step.timeout_s,
-            )
+            ht, cf, _ = runtime._update_health_on_failure(manifest.skill_id, manifest.version, str(result.get("error_message", "step_failed")), manifest=manifest, manifest_path=manifest_path, failure_class=failure_class, exit_code=int(result["exit_code"]) if result.get("exit_code") is not None else None, stderr=str(result.get("stderr", "")), stdout=str(result.get("stdout", "")), outputs=result.get("outputs") if isinstance(result.get("outputs"), Mapping) else None, step_kind=step.step_kind, step_timeout_s=step.timeout_s)
             return runtime._make_failure_receipt(
-                skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name,
-                fallback_reason="step_failed", t_start=t_start, failed_step_index=step.step_index,
-                error_details={
-                    "exit_code": result.get("exit_code"), "error_message": result.get("error_message", ""),
-                    "stderr": result.get("stderr", ""), "failure_class": failure_class,
-                    "step_effect": step_effects[step.step_index] if step.step_index < len(step_effects) else None,
-                },
-                step_outputs=step_outputs, outputs=aggregate_outputs, tokens_used=total_tokens,
-                execution_id=exec_id, parent_event_id=invoked_event_id,
-                provenance=effective_provenance, ledger_path=target_ledger,
-                deopt_payload=runtime._emit_deopt_bailout(
-                    skill_id=manifest.skill_id, version=manifest.version, failed_step_index=step.step_index,
-                    commit_point_index=commit_point_index, failed_assertion=str(result.get("error_message", "step_failed")),
-                    stdout_excerpt=str(result.get("stdout", "")), stderr_excerpt=str(result.get("stderr", "")),
-                    health_transition=health_transition, consecutive_failures=consecutive_failures,
-                    manifest=manifest, repo_root=repo_root, executed_steps=manifest.steps[: step_pos + 1],
-                ),
+                skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name, fallback_reason="step_failed", t_start=t_start, failed_step_index=step.step_index,
+                error_details={"exit_code": result.get("exit_code"), "error_message": result.get("error_message", ""), "stderr": result.get("stderr", ""), "failure_class": failure_class, "step_effect": step_effects[step.step_index] if step.step_index < len(step_effects) else None},
+                step_outputs=step_outputs, outputs=aggregate_outputs, tokens_used=total_tokens, execution_id=exec_id, parent_event_id=invoked_event_id, provenance=effective_provenance, ledger_path=target_ledger,
+                deopt_payload=runtime._emit_deopt_bailout(skill_id=manifest.skill_id, version=manifest.version, failed_step_index=step.step_index, commit_point_index=commit_point_index, failed_assertion=str(result.get("error_message", "step_failed")), stdout_excerpt=str(result.get("stdout", "")), stderr_excerpt=str(result.get("stderr", "")), health_transition=ht, consecutive_failures=cf, manifest=manifest, repo_root=repo_root, executed_steps=manifest.steps[: step_pos + 1]),
             )
 
     if not _has_non_skipped_live_step(step_outputs):
-        return preflight_failure(
-            skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name,
-            fallback_reason="no_live_steps_executed", step_outputs=step_outputs,
-            outputs=aggregate_outputs, tokens_used=total_tokens, provenance=effective_provenance,
-        )
+        return preflight_failure(skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name, fallback_reason="no_live_steps_executed", step_outputs=step_outputs, outputs=aggregate_outputs, tokens_used=total_tokens, provenance=effective_provenance)
     if not _has_live_work(step_outputs):
-        return preflight_failure(
-            skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name,
-            fallback_reason="trivial_noop_step_rejected", error_details={"policy": "AG-RSI-1"},
-            step_outputs=step_outputs, outputs=aggregate_outputs, tokens_used=total_tokens, provenance=effective_provenance,
-        )
+        return preflight_failure(skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name, fallback_reason="trivial_noop_step_rejected", error_details={"policy": "AG-RSI-1"}, step_outputs=step_outputs, outputs=aggregate_outputs, tokens_used=total_tokens, provenance=effective_provenance)
     if is_jit and not is_dry_run and invoked_event_id is None:
-        return runtime._make_failure_receipt(
-            skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name,
-            fallback_reason="no_steps_executed", t_start=t_start, step_outputs=step_outputs,
-            execution_id=exec_id, ledger_path=target_ledger,
-        )
+        return runtime._make_failure_receipt(skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name, fallback_reason="no_steps_executed", t_start=t_start, step_outputs=step_outputs, execution_id=exec_id, ledger_path=target_ledger)
 
     executed_event_id = None if is_dry_run else record_execution()
-    post_ctx: dict[str, Any] = {"inputs": effective_inputs, "outputs": aggregate_outputs, "steps": step_outputs}
+    post_ctx = {"inputs": effective_inputs, "outputs": aggregate_outputs, "steps": step_outputs}
     violations = [r for cond in manifest.postconditions for ok_c, r in (_evaluate_skill_condition(cond, post_ctx),) if not ok_c]
-
     if violations:
         if is_dry_run:
-            return runtime._make_failure_receipt(
-                skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name,
-                fallback_reason="postcondition_failed", t_start=t_start, dry_run=True,
-                error_details={"violations": violations}, step_outputs=step_outputs,
-                outputs=aggregate_outputs, tokens_used=total_tokens, execution_id=exec_id,
-                parent_event_id=executed_event_id or invoked_event_id,
-                provenance=effective_provenance, ledger_path=target_ledger,
-            )
+            return runtime._make_failure_receipt(skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name, fallback_reason="postcondition_failed", t_start=t_start, dry_run=True, error_details={"violations": violations}, step_outputs=step_outputs, outputs=aggregate_outputs, tokens_used=total_tokens, execution_id=exec_id, parent_event_id=executed_event_id or invoked_event_id, provenance=effective_provenance, ledger_path=target_ledger)
         if auto_heal and version is None and runtime.healer is not None and manifest.steps:
             from fractalpus.smartscripts.healer import StepFailureContext
 
-            last_step = manifest.steps[-1]
-            failure_ctx = StepFailureContext(
-                skill_id=manifest.skill_id, version=manifest.version, failed_step_index=last_step.step_index,
-                failed_step=last_step, resolved_params=last_step.params, inputs=effective_inputs,
-                prior_step_outputs=list(step_outputs[:-1]), exit_code=0, stdout="", stderr="; ".join(violations),
-                error_message="postcondition_failed", postcondition_violations=violations, jit_root=jit_root,
-            )
-            heal_result = runtime.healer.heal_and_resume(runtime, manifest, failure_ctx, effective_inputs)
+            last = manifest.steps[-1]
+            heal_result = runtime.healer.heal_and_resume(runtime, manifest, StepFailureContext(skill_id=manifest.skill_id, version=manifest.version, failed_step_index=last.step_index, failed_step=last, resolved_params=last.params, inputs=effective_inputs, prior_step_outputs=list(step_outputs[:-1]), exit_code=0, stdout="", stderr="; ".join(violations), error_message="postcondition_failed", postcondition_violations=violations, jit_root=jit_root), effective_inputs)
             total_tokens += int(getattr(heal_result, "tokens_used", 0) or 0)
             if getattr(heal_result, "healed", False):
                 return _finish_healed(heal_result, list(getattr(heal_result, "step_outputs", step_outputs)), executed_event_id)
-
-        postcond_msg = f"postcondition_failed: {'; '.join(violations)}"
-        health_transition, consecutive_failures, _ = runtime._update_health_on_failure(
-            manifest.skill_id, manifest.version, postcond_msg, manifest=manifest, manifest_path=manifest_path,
-        )
+        pmsg = f"postcondition_failed: {'; '.join(violations)}"
+        ht, cf, _ = runtime._update_health_on_failure(manifest.skill_id, manifest.version, pmsg, manifest=manifest, manifest_path=manifest_path)
         return runtime._make_failure_receipt(
-            skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name,
-            fallback_reason="postcondition_failed", t_start=t_start, error_details={"violations": violations},
-            step_outputs=step_outputs, outputs=aggregate_outputs, tokens_used=total_tokens,
-            execution_id=exec_id, parent_event_id=executed_event_id or invoked_event_id,
-            provenance=effective_provenance, ledger_path=target_ledger,
-            deopt_payload=runtime._emit_deopt_bailout(
-                skill_id=manifest.skill_id, version=manifest.version,
-                failed_step_index=manifest.steps[-1].step_index if manifest.steps else 0,
-                commit_point_index=commit_point_index, failed_assertion=postcond_msg,
-                stdout_excerpt="", stderr_excerpt="; ".join(violations),
-                health_transition=health_transition, consecutive_failures=consecutive_failures,
-                manifest=manifest, repo_root=repo_root, executed_steps=manifest.steps,
-            ),
+            skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name, fallback_reason="postcondition_failed", t_start=t_start, error_details={"violations": violations}, step_outputs=step_outputs, outputs=aggregate_outputs, tokens_used=total_tokens, execution_id=exec_id, parent_event_id=executed_event_id or invoked_event_id, provenance=effective_provenance, ledger_path=target_ledger,
+            deopt_payload=runtime._emit_deopt_bailout(skill_id=manifest.skill_id, version=manifest.version, failed_step_index=manifest.steps[-1].step_index if manifest.steps else 0, commit_point_index=commit_point_index, failed_assertion=pmsg, stdout_excerpt="", stderr_excerpt="; ".join(violations), health_transition=ht, consecutive_failures=cf, manifest=manifest, repo_root=repo_root, executed_steps=manifest.steps),
         )
 
     if not is_dry_run:
         runtime._update_health_on_success(manifest.skill_id, manifest.version, manifest=manifest, manifest_path=manifest_path)
     receipt = SmartScriptExecutionReceipt(
-        receipt_id=uuid.uuid4().hex, timestamp_utc=_utc_now_iso(), skill_id=manifest.skill_id,
-        version=manifest.version, workflow_name=manifest.workflow_name,
-        execution_mode="dry_run" if is_dry_run else "system1",
-        hit_or_miss="dry_run" if is_dry_run else "hit",
-        success=True, healed=False, healed_to_version=None, fallback_to_system2=False,
-        fallback_reason=None, failed_step_index=None, error_details=None, step_outputs=step_outputs,
-        outputs=aggregate_outputs, latency_ms=(time.perf_counter() - t_start) * 1000.0,
+        receipt_id=uuid.uuid4().hex, timestamp_utc=_utc_now_iso(), skill_id=manifest.skill_id, version=manifest.version,
+        workflow_name=manifest.workflow_name, execution_mode="dry_run" if is_dry_run else "system1",
+        hit_or_miss="dry_run" if is_dry_run else "hit", success=True, healed=False, healed_to_version=None,
+        fallback_to_system2=False, fallback_reason=None, failed_step_index=None, error_details=None,
+        step_outputs=step_outputs, outputs=aggregate_outputs, latency_ms=(time.perf_counter() - t_start) * 1000.0,
         tokens_used=total_tokens, provenance=effective_provenance,
     )
-    recorded = runtime._record_receipt(
-        receipt, execution_id=exec_id, parent_event_id=executed_event_id,
-        provenance=effective_provenance, ledger_path=target_ledger,
-    )
+    recorded = runtime._record_receipt(receipt, execution_id=exec_id, parent_event_id=executed_event_id, provenance=effective_provenance, ledger_path=target_ledger)
     if not is_dry_run:
-        _record_live_cerebellum_trajectory(
-            runtime=runtime, manifest=manifest, effective_inputs=effective_inputs,
-            step_outputs=step_outputs, aggregate_outputs=aggregate_outputs,
-            receipt=recorded, provenance=effective_provenance, cerebellum_dir=cerebellum_dir, repo_root=repo_root,
-        )
+        _record_live_cerebellum_trajectory(runtime=runtime, manifest=manifest, effective_inputs=effective_inputs, step_outputs=step_outputs, aggregate_outputs=aggregate_outputs, receipt=recorded, provenance=effective_provenance, cerebellum_dir=cerebellum_dir, repo_root=repo_root)
     return recorded
 
 
 def update_capability_index(store_dir: Path | str, *, fractalpus_version: str = "3.1.0") -> dict[str, Any]:
-    """Rebuild `<store_dir>/capability_index.json` via canonical compiler helper."""
     from fractalpus.smartscripts.compiler import refresh_capability_index
 
-    index_path = refresh_capability_index(store_dir, fractalpus_version=fractalpus_version)
-    return json.loads(index_path.read_text(encoding="utf-8"))
+    return json.loads(refresh_capability_index(store_dir, fractalpus_version=fractalpus_version).read_text(encoding="utf-8"))
 
 
 def shadow_verify_skill(
-    skill_id: str,
-    *,
-    store_dir: Path | str = ".ops/smartscripts",
-    version: int | None = None,
-    fixtures: list[dict[str, Any]] | None = None,
-    auto_activate: bool = False,
-    allow_synthetic: bool = False,
-    check_shadowing: bool = True,
+    skill_id: str, *, store_dir: Path | str = ".ops/smartscripts", version: int | None = None,
+    fixtures: list[dict[str, Any]] | None = None, auto_activate: bool = False,
+    allow_synthetic: bool = False, check_shadowing: bool = True,
 ) -> dict[str, Any]:
-    """Validate a SmartScript against AG-RSI-1 and NC-RSI-2 before activation."""
     from fractalpus.smartscripts.recorder import PROVENANCE_SYNTHETIC
     from fractalpus.smartscripts.runtime_cells.failure_classifier import _is_trivial_noop_step
-    from fractalpus.smartscripts.runtime_cells.store import (
-        SmartScriptStore,
-        _atomic_write_json,
-        _discover_versions,
-    )
+    from fractalpus.smartscripts.runtime_cells.store import SmartScriptStore, _atomic_write_json, _discover_versions
 
     root = Path(store_dir)
     store = SmartScriptStore(root, include_builtin=False)
@@ -3653,38 +2695,32 @@ def shadow_verify_skill(
 
         rt = SmartScriptRuntime(root)
         for idx, fx in enumerate(fixtures):
-            fx_inputs = fx.get("inputs", {}) if isinstance(fx, dict) else {}
-            fx_expected = fx.get("expected_outputs") if isinstance(fx, dict) else None
-            rec = rt.run(skill_id, fx_inputs, version=manifest.version, auto_heal=False, dry_run=False, provenance=manifest.provenance)
-            matched = (
-                bool(rec.success) and not bool(rec.healed) and rec.version == manifest.version
-                and (fx_expected is None or all(k in rec.outputs and rec.outputs[k] == v for k, v in fx_expected.items()))
-            )
+            fx_in = fx.get("inputs", {}) if isinstance(fx, dict) else {}
+            fx_exp = fx.get("expected_outputs") if isinstance(fx, dict) else None
+            rec = rt.run(skill_id, fx_in, version=manifest.version, auto_heal=False, dry_run=False, provenance=manifest.provenance)
+            matched = bool(rec.success) and not bool(rec.healed) and rec.version == manifest.version and (fx_exp is None or all(k in rec.outputs and rec.outputs[k] == v for k, v in fx_exp.items()))
             fixture_results.append({"index": idx, "passed": matched, "receipt_id": rec.receipt_id})
             if not matched:
                 return {"skill_id": skill_id, "version": manifest.version, "verified": False, "reason": f"fixture_{idx}_failed", "fixtures": fixture_results}
     if auto_activate:
         sdir = store.skill_dir(skill_id)
         active_path = sdir / "active.json"
-        existing: dict[str, Any] = {}
-        if active_path.is_file():
-            try:
-                existing = json.loads(active_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                existing = {}
+        try:
+            existing = json.loads(active_path.read_text(encoding="utf-8")) if active_path.is_file() else {}
+        except (OSError, json.JSONDecodeError):
+            existing = {}
         prev_v = existing.get("active_version")
-        versions = sorted(set(_discover_versions(sdir)) | set(existing.get("versions", [])) | {manifest.version})
         _atomic_write_json(active_path, {
             **existing, "skill_id": skill_id, "active_version": manifest.version,
             "previous_version": prev_v if prev_v != manifest.version else existing.get("previous_version"),
-            "versions": versions, "health_state": "healthy", "consecutive_failures": 0,
+            "versions": sorted(set(_discover_versions(sdir)) | set(existing.get("versions", [])) | {manifest.version}),
+            "health_state": "healthy", "consecutive_failures": 0,
         })
         update_capability_index(root)
     return {"skill_id": skill_id, "version": manifest.version, "verified": True, "reason": "ok", "auto_activated": auto_activate, "fixtures": fixture_results}
 
 
 def retire_skill(skill_id: str, *, store_dir: Path | str = ".ops/smartscripts", reason: str = "") -> dict[str, Any]:
-    """Mark a skill as retired, persist `health.json`, and strip it from `capability_index.json`."""
     from fractalpus.smartscripts.healer import _health_lock, _read_state_file
     from fractalpus.smartscripts.runtime_cells.store import SmartScriptStore, _atomic_write_json
 
@@ -3709,7 +2745,6 @@ def retire_skill(skill_id: str, *, store_dir: Path | str = ".ops/smartscripts", 
 
 
 def get_skill_status(skill_id: str | None = None, *, store_dir: Path | str = ".ops/smartscripts") -> dict[str, Any]:
-    """Return status dict for a single skill or all skills in `store_dir`."""
     from fractalpus.smartscripts.healer import _health_lock, _health_snapshot
     from fractalpus.smartscripts.runtime_cells.store import SmartScriptStore, _discover_versions
 
@@ -3721,157 +2756,85 @@ def get_skill_status(skill_id: str | None = None, *, store_dir: Path | str = ".o
             return {"skill_id": skill_id, "exists": False}
         with _health_lock(sdir):
             state, health, active_data = _health_snapshot(sdir)
-        return {
-            "skill_id": skill_id, "exists": True, "active_version": active_data.get("active_version"),
-            "previous_version": active_data.get("previous_version"), "versions": _discover_versions(sdir),
-            "health_state": state, "consecutive_failures": int(health.get("consecutive_failures", 0)),
-            "degraded": bool(health.get("degraded", False)),
-        }
+        return {"skill_id": skill_id, "exists": True, "active_version": active_data.get("active_version"), "previous_version": active_data.get("previous_version"), "versions": _discover_versions(sdir), "health_state": state, "consecutive_failures": int(health.get("consecutive_failures", 0)), "degraded": bool(health.get("degraded", False))}
     skills = [get_skill_status(str(s["skill_id"]), store_dir=root) for s in store.list_skills()]
     return {"store_dir": str(root), "count": len(skills), "skills": skills}
 
 
 def verify_deterministic_replay(
-    runtime: Any,
-    skill_id: str,
-    inputs: dict[str, Any] | None = None,
-    *,
-    expected_outputs: dict[str, Any] | None = None,
-    ledger_path: Path | str | None = None,
-    provenance: str | None = None,
-    require_live_provenance: bool = True,
+    runtime: Any, skill_id: str, inputs: dict[str, Any] | None = None, *,
+    expected_outputs: dict[str, Any] | None = None, ledger_path: Path | str | None = None,
+    provenance: str | None = None, require_live_provenance: bool = True,
 ) -> dict[str, Any]:
-    """Run ``skill_id`` deterministically, verify outputs, and record ledger events."""
     from fractalpus.smartscripts.recorder import emit_capability_ledger_event
     from fractalpus.smartscripts.runtime_cells.failure_classifier import _has_live_work
 
-    target_ledger = Path(ledger_path) if ledger_path is not None else runtime.ledger_path
-    exec_id = uuid.uuid4().hex
+    target_ledger, exec_id = Path(ledger_path) if ledger_path is not None else runtime.ledger_path, uuid.uuid4().hex
     runtime._last_effective_event_id = None
     replay_inputs = dict(inputs or {})
-    effective_replay_dry_run = replay_inputs.get("dry_run") is True
-    if not effective_replay_dry_run and "dry_run" not in replay_inputs:
+    eff_dry = replay_inputs.get("dry_run") is True
+    if not eff_dry and "dry_run" not in replay_inputs:
         try:
             loaded_manifest, _, _ = runtime.store.load_manifest(skill_id)
-            effective_replay_dry_run = any(
-                getattr(s, "name", None) == "dry_run" and getattr(s, "default", None) is True
-                for s in (loaded_manifest.input_schema or ())
-            )
+            eff_dry = any(getattr(s, "name", None) == "dry_run" and getattr(s, "default", None) is True for s in (loaded_manifest.input_schema or ()))
         except (FileNotFoundError, ValueError):
             pass
-    if effective_replay_dry_run:
-        return {
-            "skill_id": skill_id, "execution_id": exec_id, "verified": False, "succeeded": False,
-            "outputs_match": False, "receipt_id": None, "outputs": {}, "ledger_path": str(target_ledger),
-            "reason": "dry_run_not_allowed_for_replay_verification",
-        }
-    receipt = runtime.run(
-        skill_id, replay_inputs, auto_heal=False, dry_run=False, execution_id=exec_id,
-        provenance=provenance, ledger_path=target_ledger, require_live_provenance=require_live_provenance,
-    )
+    if eff_dry:
+        return {"skill_id": skill_id, "execution_id": exec_id, "verified": False, "succeeded": False, "outputs_match": False, "receipt_id": None, "outputs": {}, "ledger_path": str(target_ledger), "reason": "dry_run_not_allowed_for_replay_verification"}
+    receipt = runtime.run(skill_id, replay_inputs, auto_heal=False, dry_run=False, execution_id=exec_id, provenance=provenance, ledger_path=target_ledger, require_live_provenance=require_live_provenance)
     succeeded = bool(receipt.success) and receipt.execution_mode != "dry_run" and _has_live_work(receipt.step_outputs)
     outputs_match = True if expected_outputs is None else all(k in receipt.outputs and receipt.outputs[k] == v for k, v in expected_outputs.items())
-    effective_event_id = getattr(runtime, "_last_effective_event_id", None)
-    verified = succeeded and outputs_match and (effective_event_id is not None)
+    eff_ev = getattr(runtime, "_last_effective_event_id", None)
+    verified = succeeded and outputs_match and (eff_ev is not None)
     if verified:
-        verified_kwargs: dict[str, Any] = {
-            "capability_id": skill_id, "state": "verified", "kind": "smartscript",
-            "execution_id": exec_id, "parent_event_id": effective_event_id,
-            "detail": {"mode": "deterministic_replay", "receipt_id": receipt.receipt_id},
-        }
+        vk: dict[str, Any] = {"capability_id": skill_id, "state": "verified", "kind": "smartscript", "execution_id": exec_id, "parent_event_id": eff_ev, "detail": {"mode": "deterministic_replay", "receipt_id": receipt.receipt_id}}
         if (receipt.provenance or provenance) is not None:
-            verified_kwargs["provenance"] = receipt.provenance or provenance
-        emit_capability_ledger_event(target_ledger, **verified_kwargs)
-    return {
-        "skill_id": skill_id, "execution_id": exec_id, "verified": verified, "succeeded": succeeded,
-        "outputs_match": outputs_match, "receipt_id": receipt.receipt_id,
-        "outputs": deepcopy(receipt.outputs), "ledger_path": str(target_ledger),
-    }
+            vk["provenance"] = receipt.provenance or provenance
+        emit_capability_ledger_event(target_ledger, **vk)
+    return {"skill_id": skill_id, "execution_id": exec_id, "verified": verified, "succeeded": succeeded, "outputs_match": outputs_match, "receipt_id": receipt.receipt_id, "outputs": deepcopy(receipt.outputs), "ledger_path": str(target_ledger)}
+
+
+# ---------------------------------------------------------------------------
+# CLI self-probe
+# ---------------------------------------------------------------------------
 
 
 def _run_verify_live() -> dict[str, Any]:
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_path = Path(tmpdir)
         receipt_file = tmp_path / "dag_receipts.jsonl"
-
-        plan = lift_plan(
-            {
-                "schema_version": "smartscript.v2",
-                "plan_id": "verify-live-dag",
-                "nodes": [
-                    {"id": "det_a", "kind": "det", "depends_on": [], "spec": {"callable": "fn_a"}},
-                    {"id": "det_b", "kind": "det", "depends_on": [], "spec": {"callable": "fn_b"}},
-                    {
-                        "id": "jev_check",
-                        "kind": "jev_s1",
-                        "depends_on": ["det_a", "det_b"],
-                        "spec": {
-                            "wire_type": "noul",
-                            "questions": [{"id": "ok", "type": "noul", "prompt": "Is output valid?"}],
-                        },
-                    },
-                    {
-                        "id": "s2_esc",
-                        "kind": "escalate_s2",
-                        "depends_on": ["jev_check"],
-                        "spec": {"tier": "peer_sniper"},
-                    },
-                ],
-            }
-        )
-
-        executor = HybridDagExecutor(
-            callables={
-                "fn_a": lambda: {"branch": "a", "ok": True},
-                "fn_b": lambda: {"branch": "b", "ok": True},
-            },
+        plan = lift_plan({
+            "schema_version": "smartscript.v2",
+            "plan_id": "verify-live-dag",
+            "nodes": [
+                {"id": "det_a", "kind": "det", "depends_on": [], "spec": {"callable": "fn_a"}},
+                {"id": "det_b", "kind": "det", "depends_on": [], "spec": {"callable": "fn_b"}},
+                {"id": "jev_check", "kind": "jev_s1", "depends_on": ["det_a", "det_b"], "spec": {"wire_type": "noul", "questions": [{"id": "ok", "type": "noul", "prompt": "Is output valid?"}]}},
+                {"id": "s2_esc", "kind": "escalate_s2", "depends_on": ["jev_check"], "spec": {"tier": "peer_sniper"}},
+            ],
+        })
+        receipt = HybridDagExecutor(
+            callables={"fn_a": lambda: {"branch": "a", "ok": True}, "fn_b": lambda: {"branch": "b", "ok": True}},
             receipt_path=receipt_file,
-        )
-        receipt = executor.execute(plan, context={"state": {"probe": True}})
-
-        # Breaker self-checks
+        ).execute(plan, context={"state": {"probe": True}})
         g1_trip = check_g1_preflight(worktree_path=tmp_path / "does-not-exist-worktree")
-        tier_b_blocked, _ = is_tier_b_blocked_step(
-            types.SimpleNamespace(
-                action="cli",
-                params={"command": "git push --force origin main"},
-                metadata={},
-                desktop_anchor=None,
-                browser_anchor=None,
-                cli_anchor=None,
-                sub_playbook_anchor=None,
-                hybrid_anchor=None,
-            )
-        )
+        tier_b_blocked, _ = is_tier_b_blocked_step(types.SimpleNamespace(action="cli", params={"command": "git push --force origin main"}, metadata={}, desktop_anchor=None, browser_anchor=None, cli_anchor=None, sub_playbook_anchor=None, hybrid_anchor=None))
         g4_trip = check_g4_author_loop(diff_hashes=["aaa", "aaa", "aaa"], max_repeats=2)
-
-        parsed_lines = [
-            json.loads(line)
-            for line in receipt_file.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+        parsed = [json.loads(ln) for ln in receipt_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
         checks = {
             "wave_count_ge_3": receipt.wave_count >= 3,
-            "receipt_jsonl_roundtrip": len(parsed_lines) == 1
-            and parsed_lines[0]["plan_id"] == "verify-live-dag",
+            "receipt_jsonl_roundtrip": len(parsed) == 1 and parsed[0]["plan_id"] == "verify-live-dag",
             "g1_missing_worktree_trips": g1_trip.status == "TRIP",
             "tier_b_blocks_force_push": bool(tier_b_blocked),
             "g4_loop_trips": g4_trip.status == "TRIP",
+            "backend_declared": receipt.backend in {"smartscript_depot", "fallback"},
         }
-        return {
-            "ok": all(checks.values()),
-            "checks": checks,
-            "receipt": receipt.to_dict(),
-        }
+        return {"ok": all(checks.values()), "backend": _ACTIVE_BACKEND, "smartscript_depot_version": SMARTSCRIPT_DEPOT_VERSION, "checks": checks, "receipt": receipt.to_dict()}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Hybrid smartscript.v2 DAG Executor")
-    parser.add_argument(
-        "--verify-live",
-        action="store_true",
-        help="Run the live multi-wave DAG self-probe and emit JSON receipt.",
-    )
+    parser.add_argument("--verify-live", action="store_true", help="Run the live multi-wave DAG self-probe and emit JSON receipt.")
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.verify_live:
         result = _run_verify_live()

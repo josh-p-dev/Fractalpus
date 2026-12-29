@@ -32,11 +32,6 @@ import time
 from typing import Any, Callable
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
-_SCRIPTS_DIR = Path(__file__).resolve().parent
-if str(_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS_DIR))
 
 DEFAULT_COUNT = 50
 DEFAULT_CONCURRENCY = 1
@@ -183,7 +178,7 @@ def _resolve_live_rpc_config(
     model_override: str = "",
 ) -> dict[str, str]:
     """Resolve ConversationService credentials, project ID, and configured model."""
-    import config_loader
+    from scripts import config_loader
     from fractalpus.bus_cells._cs_endpoint_store import resolve_cs_credentials
 
     cfg = config_loader.load_config(_REPO_ROOT)
@@ -453,7 +448,7 @@ def _run_live_rpc_benchmark(
     project_id_override: str = "",
     model_override: str = "",
 ) -> dict[str, Any]:
-    import org_bus
+    from scripts import org_bus
 
     cfg = _resolve_live_rpc_config(
         project_id_override=project_id_override,

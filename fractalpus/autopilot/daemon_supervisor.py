@@ -55,7 +55,6 @@ SUBSYSTEM_NAMES: tuple[str, ...] = (
     "reopen_radar",
     "blind_witness",
     "faculty_formation",
-    "smartscripts_hunter",
     "immortality",
     "disk_worktree_watchdog",
     "restart_reviver",
@@ -73,7 +72,6 @@ DEFAULT_SUBSYSTEM_CADENCES: dict[str, float] = {
     "reopen_radar": 300.0,
     "blind_witness": 600.0,
     "faculty_formation": 900.0,
-    "smartscripts_hunter": 600.0,
     "immortality": 120.0,
     "disk_worktree_watchdog": 300.0,
     "restart_reviver": 180.0,
@@ -1228,59 +1226,6 @@ class AutopilotDaemonSupervisor:
             "formed": formed,
         }
 
-    def _run_smartscripts_hunter(self, *, dry_run: bool) -> dict[str, Any]:
-        import importlib
-
-        try:
-            mod = importlib.import_module("fractalpus.smartscripts_hunter")
-        except ImportError:
-            return {
-                "status": "skipped",
-                "reason": "organ_not_yet_installed",
-                "dry_run": dry_run,
-                "organ": "smartscripts_hunter",
-            }
-        if dry_run:
-            return {
-                "dry_run": True,
-                "status": "dry_run_fast_path",
-                "organ": "smartscripts_hunter",
-                "available": True,
-            }
-        fn = (
-            getattr(mod, "run_hunt_cycle", None)
-            or getattr(mod, "hunt", None)
-            or getattr(mod, "run_hunter", None)
-            or getattr(mod, "scan_repo", None)
-            or getattr(mod, "run", None)
-        )
-        if not callable(fn):
-            return {
-                "status": "unavailable",
-                "reason": "smartscripts_hunter_entrypoint_missing",
-                "organ": "smartscripts_hunter",
-            }
-        try:
-            res = fn(repo_root=self.repo_dir, dry_run=False)
-        except TypeError:
-            res = fn(self.repo_dir)
-        if isinstance(res, dict):
-            res.setdefault("organ", "smartscripts_hunter")
-            res.setdefault("status", "ok")
-            return res
-        if hasattr(res, "to_dict"):
-            payload = res.to_dict()
-            if isinstance(payload, dict):
-                payload.setdefault("organ", "smartscripts_hunter")
-                payload.setdefault("status", "ok")
-                return payload
-        if dataclasses.is_dataclass(res):
-            payload = dataclasses.asdict(res)
-            payload.setdefault("organ", "smartscripts_hunter")
-            payload.setdefault("status", "ok")
-            return payload
-        return {"status": "ok", "organ": "smartscripts_hunter", "result": res}
-
     def _run_immortality(self, *, dry_run: bool) -> dict[str, Any]:
         try:
             from fractalpus.autopilot.immortality import AutopilotWatchdog
@@ -1453,7 +1398,6 @@ class AutopilotDaemonSupervisor:
             "reopen_radar": self._run_reopen_radar,
             "blind_witness": self._run_blind_witness,
             "faculty_formation": self._run_faculty_formation,
-            "smartscripts_hunter": self._run_smartscripts_hunter,
             "immortality": self._run_immortality,
             "disk_worktree_watchdog": self._run_disk_worktree_watchdog,
             "restart_reviver": self._run_restart_reviver,

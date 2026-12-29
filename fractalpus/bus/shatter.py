@@ -819,9 +819,25 @@ def _local_branch_exists(repo_root: Path, branch: str) -> bool:
     return proc.returncode == 0
 
 
+def _globs_overlap(glob_a: str, glob_b: str) -> bool:
+    """Conservative glob overlap check replacing pruned specialization._helpers."""
+    import fnmatch
+
+    a = str(glob_a or "").replace("\\", "/").lstrip("./").strip()
+    b = str(glob_b or "").replace("\\", "/").lstrip("./").strip()
+    if not a or not b:
+        return False
+    if a == b or fnmatch.fnmatch(a, b) or fnmatch.fnmatch(b, a):
+        return True
+    pa = a.split("*")[0].rstrip("/")
+    pb = b.split("*")[0].rstrip("/")
+    if not pa or not pb:
+        return True
+    return pa == pb or pa.startswith(pb + "/") or pb.startswith(pa + "/")
+
+
 def _collect_cross_lane_overlaps(normalized_lanes: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     from fractalpus.architect.wave_partitioner import _verify_all_lanes_disjoint
-    from fractalpus.specialization._helpers import _globs_overlap
 
     overlaps: list[dict[str, Any]] = []
     seen_slots: set[str] = set()

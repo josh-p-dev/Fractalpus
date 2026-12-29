@@ -3,7 +3,7 @@
 Auto-wires five orthogonal verification organs before a PR is opened:
 1. Immutable safety rails (`fractalpus.rsi.immutable_rails`) — fail-closed.
 2. BoN-MAV weak-to-strong diff verification (`fractalpus.bon_mav.verifier`) — fail-closed on hard veto / P0.
-3. Neuro-PBT spec-to-invariant + cement-test anti-pattern scan (`fractalpus.neuro_pbt`) — advisory.
+3. Cement-test anti-pattern scan — advisory.
 4. Epistemic calibration + CAGE-Cal quorum debiasing (`fractalpus.calibration`, `fractalpus.economics.cage_cal`) — advisory.
 5. Visual PR reflex + web asset contract (`fractalpus.cul.auto_pr_visual_reflex`, `fractalpus.contracts.web_asset_contract`) — fail-closed on path traversal / forbidden script tags.
 
@@ -320,54 +320,12 @@ def _run_neuro_pbt_check(
     diff_text: str,
     repo_root: Path,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Run Check 3: Neuro-PBT spec-to-invariant check + cement-test anti-pattern scan."""
+    """Run Check 3: Cement-test anti-pattern scan."""
+    del files_list, repo_root
     warnings: list[str] = []
-    pbt_results: list[dict[str, Any]] = []
     anti_patterns: list[dict[str, Any]] = []
 
-    # 3a. Synthesize & run PBT specs for changed non-test .py files on disk
-    try:
-        from fractalpus.neuro_pbt import run_pbt_suite, synthesize_invariants
-    except Exception:
-        synthesize_invariants = None
-        run_pbt_suite = None
-
-    if synthesize_invariants is not None and run_pbt_suite is not None:
-        for rel in files_list:
-            norm = rel.replace("\\", "/")
-            if not norm.endswith(".py"):
-                continue
-            base = Path(norm).name
-            if norm.startswith("tests/") or "/tests/" in norm or base.startswith("test_"):
-                continue
-            file_path = repo_root / norm
-            if not file_path.is_file():
-                continue
-            try:
-                synth = synthesize_invariants(file_path, use_jev=False)
-                specs = tuple(getattr(synth, "specs", ()) or ())
-                if not specs:
-                    continue
-                pbt_report = run_pbt_suite(file_path, specs, trials=15, use_jev=False)
-                passed = bool(getattr(pbt_report, "passed", True))
-                failed_count = int(getattr(pbt_report, "failed_specs", 0) or 0)
-                pbt_results.append(
-                    {
-                        "file": norm,
-                        "spec_count": len(specs),
-                        "passed": passed,
-                        "failed_specs": failed_count,
-                    }
-                )
-                if not passed or failed_count > 0:
-                    warnings.append(
-                        f"neuro_pbt[{norm}]: {failed_count}/{len(specs)} synthesized invariants failed"
-                    )
-            except Exception:
-                # Fail-open if a file cannot be imported cleanly in isolation.
-                continue
-
-    # 3b. Scan added diff lines for cement-test anti-patterns
+    # Scan added diff lines for cement-test anti-patterns
     added_by_file = _extract_added_lines_by_file(diff_text)
     for file_path, lines in added_by_file.items():
         is_test_file = (
@@ -388,11 +346,10 @@ def _run_neuro_pbt_check(
                 )
                 warnings.append(f"cement_test[workflow_yml_grep_in_test] in {file_path}")
 
-    passed_all = all(bool(r.get("passed", True)) for r in pbt_results)
     return (
         {
-            "passed": passed_all,
-            "pbt_results": pbt_results,
+            "passed": True,
+            "pbt_results": [],
             "anti_patterns": anti_patterns,
         },
         warnings,

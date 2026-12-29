@@ -8,7 +8,6 @@ Reads stdin once and runs all 3 PreInvocation hooks in deterministic order:
 """
 from __future__ import annotations
 
-import importlib
 import importlib.util
 import json
 import os
@@ -63,79 +62,6 @@ def _load_sibling_module(name: str) -> Any:
 
 def _get_envelope() -> Any:
     return _load_sibling_module("_hook_envelope")
-
-
-def _load_stigmergic_bridge_module() -> Any | None:
-    """Lazy-load ``fractalpus.stigmergic_bus_bridge`` (pure-stdlib safe, fail-open)."""
-    cache_key = "stigmergic_bus_bridge"
-    cached = _MODULE_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-    mod_name = "fractalpus.stigmergic_bus_bridge"
-    fp_dir = str(_HOOKS_DIR.parent / "fractalpus")
-    if Path(fp_dir).is_dir():
-        fp_mod = sys.modules.get("fractalpus")
-        if fp_mod is None:
-            fp_pkg = types.ModuleType("fractalpus")
-            fp_pkg.__path__ = [fp_dir]  # type: ignore[attr-defined]
-            fp_pkg.__package__ = "fractalpus"
-            sys.modules["fractalpus"] = fp_pkg
-        elif hasattr(fp_mod, "__path__") and fp_dir not in list(fp_mod.__path__):
-            try:
-                fp_mod.__path__.insert(0, fp_dir)
-            except (AttributeError, TypeError):
-                pass
-    try:
-        mod = importlib.import_module(mod_name)
-        _MODULE_CACHE[cache_key] = mod
-        return mod
-    except Exception:
-        return None
-
-
-def _resolve_stigmergy_ops_dir(payload: dict[str, Any]) -> Path | None:
-    candidates: list[str] = []
-    for key in ("cwd", "workspace_root", "repo_root"):
-        val = payload.get(key)
-        if isinstance(val, str) and val.strip():
-            candidates.append(val.strip())
-    for list_key in ("workspacePaths", "workspace_paths"):
-        vals = payload.get(list_key)
-        if isinstance(vals, list):
-            for item in vals:
-                if isinstance(item, str) and item.strip():
-                    candidates.append(item.strip())
-    for raw in candidates:
-        ops = Path(raw) / ".ops"
-        if (ops / "pheromones").is_dir():
-            return ops
-    return None
-
-
-def _sense_stigmergic_context(payload: dict[str, Any]) -> str:
-    if os.environ.get("FRACTALPUS_DISABLE_STIGMERGY_HOOKS", "").strip().lower() in _OPT_OUT_TRUTHY:
-        return ""
-    ops_dir = _resolve_stigmergy_ops_dir(payload)
-    if ops_dir is None:
-        return ""
-    ph_dir = ops_dir / "pheromones"
-    try:
-        if not any(ph_dir.glob("*.pheromones.json")):
-            return ""
-    except OSError:
-        return ""
-    bridge_mod = _load_stigmergic_bridge_module()
-    if bridge_mod is None:
-        return ""
-    bridge_cls = getattr(bridge_mod, "StigmergicBusBridge", None)
-    if bridge_cls is None:
-        return ""
-    raw_globs = payload.get("owned_globs")
-    keys = [str(g) for g in raw_globs if g] if isinstance(raw_globs, list) else None
-    repo_id = ""
-    bridge = bridge_cls(ops_dir, repo_id=repo_id, enabled=True, use_jev=False)
-    sensed = bridge.sense_pre_invocation_context(keys=keys or None, max_chars=400)
-    return str(sensed.get("block") or "") if isinstance(sensed, dict) else ""
 
 
 def _redact_single_line(text: str, max_len: int = 220) -> str:
@@ -276,22 +202,7 @@ def dispatch_pre_invocation(payload: dict[str, Any], *, allow_native: bool = Tru
         except Exception as exc:
             _log_stderr("fractal_topology_guard degraded", f"{type(exc).__name__}: {exc}")
 
-    # 4. Default-ON stigmergic pheromone context (pure-stdlib safe, fail-open)
-    try:
-        stig_ctx = _sense_stigmergic_context(payload)
-        if stig_ctx:
-            stig_res = env.format_hook_response(
-                harness=harness,
-                event_type=env.EventType.PRE_INVOCATION,
-                additional_context=stig_ctx,
-            )
-            _collect_pre_invocation_output(
-                stig_res, inject_steps, system_messages, additional_contexts, termination_behavior
-            )
-    except Exception as exc:
-        _log_stderr("stigmergic_bus_bridge degraded", f"{type(exc).__name__}: {exc}")
-
-    # 5. Durable file-inbox URGENT/HIGH drain (<5ms no-op fast path; fail-open).
+    # 4. Durable file-inbox URGENT/HIGH drain (<5ms no-op fast path; fail-open).
     # On Antigravity, strict PreInvocationHookResult delivers `injectSteps` intact on
     # every model invocation (whereas PreToolUse/PostToolUse drop additionalContext).
     # Also publish fresh live ANTIGRAVITY_LS_ADDRESS + CSRF to private `.ops/.cs_endpoint.json`

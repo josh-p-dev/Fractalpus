@@ -165,22 +165,13 @@ def _cmd_replay(args: argparse.Namespace) -> int:
 
 
 def _cmd_ledger(args: argparse.Namespace) -> int:
-    from fractalpus.cerebellum.evolution_ledger import EvolutionLedger
-
-    state_dir = Path(args.state_dir) if args.state_dir else (Path(".ops") / "cerebellum")
-    ledger = EvolutionLedger(ledger_path=state_dir / "evolution_ledger.jsonl")
-    chain_ok, errors = ledger.verify_chain()
     payload: dict[str, Any] = {
-        "ok": chain_ok,
-        "ledger_path": str(ledger.ledger_path),
-        "chain_valid": chain_ok,
-        "errors": errors,
-        "summary": ledger.summary(),
+        "ok": False,
+        "error": "fractalpus.cerebellum.evolution_ledger was archived in v5.5.0 (archive/frontier-2026-12-28).",
+        "state_dir": str(getattr(args, "state_dir", None) or (Path(".ops") / "cerebellum")),
     }
-    if getattr(args, "pack_id", None):
-        payload["entries"] = [e.to_dict() for e in ledger.read_entries(pack_id=str(args.pack_id))]
     _emit(payload, as_json=bool(args.json))
-    return 0 if chain_ok else 1
+    return 1
 
 
 def cmd_gh_cerebellum(args: argparse.Namespace) -> int:

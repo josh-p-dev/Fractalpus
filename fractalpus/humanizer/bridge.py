@@ -522,20 +522,9 @@ def project_context_for_consumer(
     available_shard_ids: Sequence[str] | None = None,
     required_couplings: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, Any] | None:
-    """Fail-open bridge to ``fractalpus.context_membrane.joint_sufficiency.project_for_consumer``."""
-    try:
-        from fractalpus.context_membrane.joint_sufficiency import project_for_consumer
-
-        projection = project_for_consumer(
-            raw_or_shards,
-            consumer_role=consumer_role,
-            max_bytes=max_bytes,
-            available_shard_ids=available_shard_ids,
-            required_couplings=required_couplings,
-        )
-        return projection.to_dict()
-    except Exception:
-        return None
+    """Removed context_membrane bridge (returns None)."""
+    del raw_or_shards, consumer_role, max_bytes, available_shard_ids, required_couplings
+    return None
 
 
 __all__ = [

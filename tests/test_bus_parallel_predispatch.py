@@ -131,8 +131,6 @@ def test_bind_pre_dispatch_context_parallelizes_overlay_and_capsule(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """_bind_pre_dispatch_context executes overlay, capsule, and memory_cone concurrently."""
-    import fractalpus.context_membrane.joint_sufficiency  # noqa: F401 (warm import)
-
     delay_s = 0.20
     starts: list[float] = []
     ends: list[float] = []

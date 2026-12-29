@@ -223,10 +223,6 @@ def _is_budget_or_leakage_error(exc: BaseException) -> bool:
         ins_err = __getattr__("InsufficientBudgetError")
         if ins_err is not None and isinstance(exc, ins_err):
             return True
-    if "fractalpus.stigmergic_bus_bridge" in sys.modules:
-        leak_err = __getattr__("_BridgeLeakageError")
-        if leak_err is not None and isinstance(exc, leak_err):
-            return True
     return False
 
 
@@ -236,22 +232,9 @@ def _make_stigmergic_bridge(
     repo_id: str = "fractalpus",
     use_jev: bool = True,
 ) -> Any | None:
-    bridge_cls = sys.modules[__name__].StigmergicBusBridge
-    if bridge_cls is None:
-        return None
-    target_ops = pathlib.Path(ops_dir) if ops_dir is not None else (pathlib.Path.cwd() / ".ops")
-    try:
-        return bridge_cls(
-            target_ops,
-            repo_id=repo_id or "fractalpus",
-            enabled=True,
-            use_jev=bool(use_jev),
-            telemetry_path=None,
-        )
-    except Exception as exc:
-        record_degraded_organ("stigmergic_bridge", exc, context="init", ops_dir=target_ops, emit_stderr=True)
-        print(f"[stigmergic-bridge] warn: init failed ({exc})", file=sys.stderr, flush=True)
-        return None
+    """Stigmergic bus bridge removed (returns None)."""
+    del ops_dir, repo_id, use_jev
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -275,32 +258,14 @@ def _load_budget_ledger() -> dict[str, Any]:
 
 
 def _load_stigmergic_bus_bridge() -> dict[str, Any]:
-    try:
-        from fractalpus.stigmergic_bus_bridge import (
-            BridgeLaunchResult,
-            StigmergicBusBridge,
-        )
-
-        return {
-            "BridgeLaunchResult": BridgeLaunchResult,
-            "StigmergicBusBridge": StigmergicBusBridge,
-        }
-    except Exception as exc:
-        record_degraded_organ("stigmergic_bus_bridge", exc, context="import", emit_stderr=False)
-        return {
-            "BridgeLaunchResult": None,
-            "StigmergicBusBridge": None,
-        }
+    return {
+        "BridgeLaunchResult": None,
+        "StigmergicBusBridge": None,
+    }
 
 
 def _load_bridge_leakage_error() -> dict[str, Any]:
-    try:
-        from fractalpus.stigmergic_bus_bridge import LeakageError as _BridgeLeakageError
-
-        return {"_BridgeLeakageError": _BridgeLeakageError}
-    except Exception as exc:
-        record_degraded_organ("stigmergic_bus_bridge.LeakageError", exc, context="import", emit_stderr=False)
-        return {"_BridgeLeakageError": None}
+    return {"_BridgeLeakageError": None}
 
 
 def _load_auto_transmission() -> dict[str, Any]:
@@ -428,36 +393,14 @@ def _fallback_normalize_task_family(value: Any, *, default: str = "general") -> 
 
 
 def _load_specialization_selector() -> dict[str, Any]:
-    try:
-        from fractalpus.specialization_selector import (
-            DEFAULT_STORE_DIR as SPECIALIZATION_DEFAULT_STORE_DIR,
-        )
-        from fractalpus.specialization_selector import (
-            RoleOutcomeEventV1,
-            SelectionReceiptV1,
-            SpecializationStore,
-            normalize_task_family,
-            select_specialist,
-        )
-
-        return {
-            "SPECIALIZATION_DEFAULT_STORE_DIR": SPECIALIZATION_DEFAULT_STORE_DIR,
-            "RoleOutcomeEventV1": RoleOutcomeEventV1,
-            "SelectionReceiptV1": SelectionReceiptV1,
-            "SpecializationStore": SpecializationStore,
-            "normalize_task_family": normalize_task_family,
-            "select_specialist": select_specialist,
-        }
-    except Exception as exc:
-        record_degraded_organ("specialization_selector", exc, context="import", emit_stderr=False)
-        return {
-            "SPECIALIZATION_DEFAULT_STORE_DIR": pathlib.Path(".ops") / "specialization",
-            "RoleOutcomeEventV1": None,
-            "SelectionReceiptV1": None,
-            "SpecializationStore": None,
-            "normalize_task_family": _fallback_normalize_task_family,
-            "select_specialist": None,
-        }
+    return {
+        "SPECIALIZATION_DEFAULT_STORE_DIR": pathlib.Path(".ops") / "specialization",
+        "RoleOutcomeEventV1": None,
+        "SelectionReceiptV1": None,
+        "SpecializationStore": None,
+        "normalize_task_family": _fallback_normalize_task_family,
+        "select_specialist": None,
+    }
 
 
 def _load_shift_capsule() -> dict[str, Any]:

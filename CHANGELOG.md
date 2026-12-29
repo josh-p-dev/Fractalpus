@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.5.1] - 2026-12-28
+
+Polish & full-asset release **Fractalpus v5.5.1 — "Clean Human-Facing `/` Slash Commands, New `/status` Skill & 10/10 Strict-Wiring Release Gate"**.
+
+### Added, Changed & Fixed (Since v5.5.0)
+- **Clean Human-Facing `/` Slash Commands & New `/status` Skill (#4288, #4285):** Marked 19 agent-internal skills with `disable-slash-command: true` so they stay available to agents without cluttering the human `/` selector, leaving 8 clean plain-English human commands (`/init-org`, `/status`, `/upgrade`, `/setup-keys`, `/exorcise`, `/recover-intent`, `/smartscripts`, `/cul`), modernized all 7 existing human skill descriptions/docs, updated `plugin.json` `suggestedPrompts`, and added regression tests in `tests/test_human_slash_commands.py`.
+- **10/10 Strict-Wiring Release Gate (#4287, #4286):** Removed the pruned `fractalpus/arena/singularity_arena.py` probe from `holdout_arena_shift_budgets.py` and deleted the unwired residual `fractalpus/cognition/` subpackage (`-1,588 LOC`), restoring `10/10` (`0` failing) on `fractalpus.organ_activation_audit --strict-wiring`.
+
 ## [5.5.0] - 2026-12-28
 
 Lean architecture release **Fractalpus v5.5.0 — "The Great Pruning: -195k LOC Shelfware Removal, Zero `[STIGMERGY]` Spam, Thin `Smartscript-Depot` Bridge & Interactive `init` Autonomy Picker"**.

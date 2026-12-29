@@ -132,7 +132,7 @@ fractalpus keys set --both --prompt --whitelist-recommended --verify-live
 > - **Parallelism & Adaptive Topology:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) plus `topology.sniper_max_files: 20` — zero arbitrary slot caps; bounded only by disjoint file ownership and physical backpressure.
 > - **Model Tier Defaults (`fractalpus.config.json`):** L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` (`models.peer_sniper_enabled: false`).
 > - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
-> - **Verified Surface Parity:** `171` top-level `fractalpus` CLI commands · `5` PCP levels × `16` core PCP roles · `28` bundled skills · `81` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
+> - **Verified Surface Parity:** `172` top-level `fractalpus` CLI commands · `5` PCP levels × `16` core PCP roles · `28` bundled skills · `81` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
 > - **Latest Highlights (`v5.4.4` from `CHANGELOG.md`):**
 >   - **Frontier Pillars F1, F2, F3 Complete (#4039, #4051, #4026, #4041):**
 >   - **Wave-2 & Wave-3 Frontier Organs (#4140, #4146, #4149, #4153):**
@@ -144,9 +144,9 @@ fractalpus keys set --both --prompt --whitelist-recommended --verify-live
 
 ---
 
-## 4. Native CLI Reference (All 171 Top-Level Commands — v5.4.4)
+## 4. Native CLI Reference (All 172 Top-Level Commands — v5.4.4)
 
-Fractalpus `v5.4.4` exposes **171 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v5.4.4` exposes **172 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
 
 ### Unified Living CLI — 15 Domain Verbs (`fractalpus --help`)
 
@@ -270,6 +270,7 @@ Key nested v3 surfaces:
 | `fractalpus frontier-replay` | `[verify\|replay\|retract] [--json]` | Frontier F11 Hippocampal Sleep-Replay Stigmergic Index & Transitive Auto-Retraction Engine |
 | `fractalpus frontier-egraph` | `[verify\|optimize\|saturate] [--json]` | Frontier F6 Effect-Aware E-Graph Equality Saturation & DAG Superoptimizer |
 | `fractalpus sovereign` | `[status\|failover\|arbitrage\|verify] [--json]` | Sovereign Harness-Agnostic Executive Runtime & Subscription Arbitrage CLI |
+| `fractalpus frontier-cul-hardening` | `[verify\|matrix\|playbook\|ssrf] [--json]` | Frontier R2 Ghost Hands Cross-OS Hardening, Cerebellum Playbooks & S0 SSRF Guard |
 | `fractalpus native-cutover` | `status\|install\|evaluate\|activate\|rollback` | Blood-native 3-OS cutover, circuit breaker, and oracle gate manager |
 | `fractalpus exorcise` | `[args...]` | AI-native 5-phase brownfield repository exorcism council |
 | `fractalpus v3-doctor` | `[--json]` | Living organism health and readiness diagnostics |

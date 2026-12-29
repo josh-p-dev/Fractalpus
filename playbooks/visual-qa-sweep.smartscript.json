@@ -1,0 +1,117 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "visual-qa-sweep",
+  "name": "visual-qa-sweep",
+  "description": "Checks target URL HTTP health, observes the rendered page via Ghost Hands with private local captures, and emits a visual and behavioral delta receipt.",
+  "version": "1.0.0",
+  "tags": [
+    "visual-qa",
+    "ghost-hands",
+    "health-check",
+    "verification",
+    "receipt"
+  ],
+  "inputs": {
+    "target_url": {
+      "type": "string",
+      "required": true,
+      "default": "http://127.0.0.1:3000",
+      "description": "Local or target HTTP URL to health-check and visually inspect."
+    },
+    "capture_dir": {
+      "type": "string",
+      "required": false,
+      "default": ".ops/captures/visual-qa",
+      "description": "Private local directory under .ops/captures/ for storing Ghost Hands screenshots and visual diff artifacts."
+    },
+    "timeout_s": {
+      "type": "integer",
+      "required": false,
+      "default": 15,
+      "description": "HTTP health check timeout in seconds."
+    }
+  },
+  "outputs": {
+    "health": "${{ steps.localhost_health.outputs.health }}",
+    "session": "${{ steps.ghost_hands_observe.outputs.session }}",
+    "visual_diff": "${{ steps.ghost_hands_observe.outputs.visual_diff }}",
+    "receipt": "${{ steps.delta_receipt.outputs.receipt }}"
+  },
+  "steps": [
+    {
+      "id": "localhost_health",
+      "name": "Check target URL HTTP health",
+      "kind": "det",
+      "description": "Checks the target URL HTTP status and latency using Python stdlib urllib.request without external curl dependencies.",
+      "depends_on": [],
+      "command": "python -c \"import json, time, urllib.request; url='${{ inputs.target_url }}'; t0=time.time(); req=urllib.request.Request(url, method='GET'); resp=urllib.request.urlopen(req, timeout=${{ inputs.timeout_s }}); print(json.dumps({'url': url, 'status': resp.status, 'ok': 200 <= resp.status < 400, 'elapsed_ms': round((time.time()-t0)*1000, 2)}))\"",
+      "inputs": {
+        "target_url": "${{ inputs.target_url }}",
+        "timeout_s": "${{ inputs.timeout_s }}"
+      },
+      "outputs": [
+        {
+          "port": "health",
+          "schema_type": "JsonObject",
+          "description": "HTTP health check result containing url, status, ok flag, and elapsed_ms."
+        }
+      ]
+    },
+    {
+      "id": "ghost_hands_observe",
+      "name": "Observe rendered page via Ghost Hands",
+      "kind": "call",
+      "uses": "fractalpus/ghost-hands-observe@1.0.0",
+      "description": "Observes the rendered page using Ghost Hands / fractalpus cul while keeping captures strictly private under .ops/captures/.",
+      "depends_on": [
+        "localhost_health"
+      ],
+      "command": "fractalpus cul observe --url \"${{ inputs.target_url }}\" --capture-dir \"${{ inputs.capture_dir }}\" --private",
+      "inputs": {
+        "target_url": "${{ inputs.target_url }}",
+        "capture_dir": "${{ inputs.capture_dir }}",
+        "health": "${{ steps.localhost_health.outputs.health }}"
+      },
+      "outputs": [
+        {
+          "port": "session",
+          "schema_type": "GhostHandsSession",
+          "description": "Ghost Hands observation session metadata with private local capture paths."
+        },
+        {
+          "port": "visual_diff",
+          "schema_type": "VisualDiff",
+          "description": "Visual diff summary captured against baseline or prior rendered state."
+        }
+      ]
+    },
+    {
+      "id": "delta_receipt",
+      "name": "Compute visual and behavioral delta receipt",
+      "kind": "det",
+      "description": "Aggregates HTTP health, Ghost Hands session, and visual diff outputs into a structured visual and behavioral delta receipt JSON.",
+      "depends_on": [
+        "localhost_health",
+        "ghost_hands_observe"
+      ],
+      "command": "python -c \"import json, datetime; receipt={'schema_version': 'smartscript.v2', 'playbook': 'visual-qa-sweep', 'generated_at': datetime.datetime.utcnow().isoformat()+'Z', 'health': json.loads('${{ steps.localhost_health.outputs.health }}'), 'session': json.loads('${{ steps.ghost_hands_observe.outputs.session }}'), 'visual_diff': json.loads('${{ steps.ghost_hands_observe.outputs.visual_diff }}'), 'private_captures_only': True}; print(json.dumps(receipt))\"",
+      "inputs": {
+        "health": "${{ steps.localhost_health.outputs.health }}",
+        "session": "${{ steps.ghost_hands_observe.outputs.session }}",
+        "visual_diff": "${{ steps.ghost_hands_observe.outputs.visual_diff }}"
+      },
+      "outputs": [
+        {
+          "port": "receipt",
+          "schema_type": "JsonObject",
+          "description": "Structured visual and behavioral delta receipt combining health, session, and visual diff outputs."
+        }
+      ]
+    }
+  ],
+  "safety_rails": {
+    "no_destructive_mutations": true,
+    "redact_secrets": true,
+    "no_invented_caps": true
+  }
+}

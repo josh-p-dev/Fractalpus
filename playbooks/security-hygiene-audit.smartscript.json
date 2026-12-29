@@ -1,0 +1,108 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "security-hygiene-audit",
+  "name": "security-hygiene-audit",
+  "description": "Runs a non-destructive security hygiene audit covering OSS shield checks, git-tracked secret pattern scanning, and airgap artifact leak verification.",
+  "version": "1.0.0",
+  "tags": [
+    "security",
+    "hygiene",
+    "audit",
+    "secrets",
+    "airgap",
+    "oss-shield"
+  ],
+  "inputs": {
+    "repo_path": {
+      "type": "path",
+      "required": false,
+      "default": ".",
+      "description": "Path to the git repository root to audit."
+    },
+    "strict": {
+      "type": "boolean",
+      "required": false,
+      "default": true,
+      "description": "Fail the audit if any warning or leak pattern is detected."
+    }
+  },
+  "outputs": {
+    "shield_report": "${{ steps.oss_shield.outputs.shield_report }}",
+    "secrets_report": "${{ steps.secrets_scan.outputs.secrets_report }}",
+    "audit_report": "${{ steps.airgap_check.outputs.audit_report }}"
+  },
+  "steps": [
+    {
+      "id": "oss_shield",
+      "name": "OSS Shield Check",
+      "kind": "det",
+      "description": "Run the Fractalpus OSS shield doctor check and emit a structured JSON security report.",
+      "depends_on": [],
+      "uses": "fractalpus/oss-shield@1.0.0",
+      "command": "fractalpus doctor oss-shield --json",
+      "inputs": {
+        "repo_path": "${{ inputs.repo_path }}",
+        "strict": "${{ inputs.strict }}"
+      },
+      "outputs": [
+        {
+          "port": "shield_report",
+          "schema_type": "SecurityReport",
+          "description": "Structured JSON report from fractalpus doctor oss-shield."
+        }
+      ]
+    },
+    {
+      "id": "secrets_scan",
+      "name": "Git-Tracked Secrets Pattern Scan",
+      "kind": "det",
+      "description": "Scan git-tracked files for leaked secret patterns while skipping .env files and private key material.",
+      "depends_on": [
+        "oss_shield"
+      ],
+      "uses": "fractalpus/secrets-pattern-scan@1.0.0",
+      "command": "git -C \"${{ inputs.repo_path }}\" grep -I -n -E \"(AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}|sk-[A-Za-z0-9]{20,}|BEGIN (RSA|OPENSSH|EC|DSA) PRIVATE KEY)\" -- . \":!*.env\" \":!.env*\" \":!*.pem\" \":!*.key\" || true",
+      "inputs": {
+        "repo_path": "${{ inputs.repo_path }}",
+        "strict": "${{ inputs.strict }}",
+        "shield_report": "${{ steps.oss_shield.outputs.shield_report }}"
+      },
+      "outputs": [
+        {
+          "port": "secrets_report",
+          "schema_type": "SecurityReport",
+          "description": "Redacted summary of secret pattern matches across git-tracked files."
+        }
+      ]
+    },
+    {
+      "id": "airgap_check",
+      "name": "Airgap & Private Artifact Check",
+      "kind": "det",
+      "description": "Verify that no private local paths, desktop/browser captures, or horcrux artifacts are tracked in git, aggregating prior security reports.",
+      "depends_on": [
+        "oss_shield",
+        "secrets_scan"
+      ],
+      "command": "git -C \"${{ inputs.repo_path }}\" ls-files | grep -E \"(^\\.ops/|\\.cul-capture\\.(png|mp4)$|horcrux|id_rsa|\\.env$)\" || true",
+      "inputs": {
+        "repo_path": "${{ inputs.repo_path }}",
+        "strict": "${{ inputs.strict }}",
+        "shield_report": "${{ steps.oss_shield.outputs.shield_report }}",
+        "secrets_report": "${{ steps.secrets_scan.outputs.secrets_report }}"
+      },
+      "outputs": [
+        {
+          "port": "audit_report",
+          "schema_type": "AuditReport",
+          "description": "Combined security hygiene audit report referencing shield_report, secrets_report, and airgap check findings."
+        }
+      ]
+    }
+  ],
+  "safety_rails": {
+    "no_destructive_mutations": true,
+    "redact_secrets": true,
+    "no_invented_caps": true
+  }
+}

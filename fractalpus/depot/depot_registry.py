@@ -1,0 +1,437 @@
+"""Local/file-backed registry for Fractalpus Depot SmartScript packs.
+
+Pure Python 3.10+ stdlib only (no external dependencies).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from fractalpus.smartscripts.port_graph import PortSpec
+
+__all__ = [
+    "DepotManifest",
+    "DepotPackEntry",
+    "DepotRegistry",
+    "DepotRegistryError",
+    "PackNotFoundError",
+    "PackRef",
+]
+
+_IDENT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_REF_RE = re.compile(r"^depot/([^/@]+)/([^/@]+)@(.+)$")
+
+
+class DepotRegistryError(Exception):
+    """Base error raised for Depot registry validation or loading failures."""
+
+
+class PackNotFoundError(DepotRegistryError):
+    """Raised when a requested Depot pack reference cannot be resolved."""
+
+
+def _normalize_sha256(raw: str) -> str:
+    cleaned = str(raw).strip()
+    if cleaned.lower().startswith("sha256:"):
+        cleaned = cleaned[7:]
+    cleaned = cleaned.strip().lower()
+    if cleaned and not _SHA256_RE.match(cleaned):
+        raise DepotRegistryError(f"Invalid sha256 digest: {raw!r}")
+    return cleaned
+
+
+def _parse_ports(raw: Any) -> tuple[PortSpec, ...]:
+    if not raw:
+        return ()
+    items = raw if isinstance(raw, (list, tuple)) else [raw]
+    parsed: list[PortSpec] = []
+    for item in items:
+        if isinstance(item, PortSpec):
+            parsed.append(item)
+        elif isinstance(item, Mapping):
+            parsed.append(PortSpec.from_dict(item))
+        elif isinstance(item, str):
+            text = item.strip()
+            if not text:
+                continue
+            if ":" in text:
+                port_name, schema_type = text.split(":", 1)
+                parsed.append(
+                    PortSpec(
+                        port=port_name.strip() or schema_type.strip().lower(),
+                        schema_type=schema_type.strip() or "Any",
+                    )
+                )
+            else:
+                parsed.append(PortSpec(port=text.lower(), schema_type=text))
+    return tuple(parsed)
+
+
+@dataclass(frozen=True)
+class PackRef:
+    """Parsed reference to a Fractalpus Depot pack."""
+
+    namespace: str
+    name: str
+    version: str | None = None
+    sha256: str | None = None
+
+    @property
+    def pack_id(self) -> str:
+        return f"depot/{self.namespace}/{self.name}"
+
+    @property
+    def canonical(self) -> str:
+        if self.sha256:
+            return f"depot/{self.namespace}/{self.name}@sha256:{self.sha256}"
+        return f"depot/{self.namespace}/{self.name}@{self.version}"
+
+    @classmethod
+    def parse(cls, ref_str: str) -> PackRef:
+        if not isinstance(ref_str, str):
+            raise DepotRegistryError(f"Pack reference must be a string, got {type(ref_str).__name__}")
+        cleaned = ref_str.strip()
+        match = _REF_RE.match(cleaned)
+        if not match:
+            raise DepotRegistryError(
+                f"Invalid pack reference {ref_str!r}; expected depot/<namespace>/<name>@<version|sha256:<hex>>"
+            )
+        raw_ns, raw_name, qualifier = match.groups()
+        if not _IDENT_RE.match(raw_ns):
+            raise DepotRegistryError(f"Invalid pack namespace {raw_ns!r}")
+        if not _IDENT_RE.match(raw_name):
+            raise DepotRegistryError(f"Invalid pack name {raw_name!r}")
+
+        namespace = raw_ns.lower()
+        name = raw_name.lower()
+        qual = qualifier.strip()
+        if not qual:
+            raise DepotRegistryError(f"Missing version or sha256 qualifier in {ref_str!r}")
+
+        if qual.lower().startswith("sha256:"):
+            digest = qual[7:].strip()
+            if not _SHA256_RE.match(digest):
+                raise DepotRegistryError(f"Invalid sha256 digest in pack reference {ref_str!r}")
+            return cls(namespace=namespace, name=name, version=None, sha256=digest.lower())
+
+        if "/" in qual or any(ch.isspace() for ch in qual):
+            raise DepotRegistryError(f"Invalid version qualifier {qual!r} in {ref_str!r}")
+        return cls(namespace=namespace, name=name, version=qual, sha256=None)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pack_id": self.pack_id,
+            "namespace": self.namespace,
+            "name": self.name,
+            "version": self.version,
+            "sha256": self.sha256,
+            "canonical": self.canonical,
+        }
+
+
+@dataclass(frozen=True)
+class DepotPackEntry:
+    """Single pack entry stored in a :class:`DepotManifest`."""
+
+    pack_id: str
+    namespace: str
+    name: str
+    version: str
+    sha256: str
+    description: str = ""
+    inputs: tuple[PortSpec, ...] = ()
+    outputs: tuple[PortSpec, ...] = ()
+    payload_path: str | None = None
+    payload_content: str | bytes | Mapping[str, Any] | None = None
+    tags: tuple[str, ...] = ()
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def ref(self) -> str:
+        return f"{self.pack_id}@sha256:{self.sha256}"
+
+    def to_dict(self) -> dict[str, Any]:
+        payload_content_out: Any = self.payload_content
+        if isinstance(payload_content_out, bytes):
+            payload_content_out = payload_content_out.decode("utf-8", errors="replace")
+        elif isinstance(payload_content_out, Mapping):
+            payload_content_out = dict(payload_content_out)
+        return {
+            "pack_id": self.pack_id,
+            "namespace": self.namespace,
+            "name": self.name,
+            "version": self.version,
+            "sha256": self.sha256,
+            "ref": self.ref,
+            "description": self.description,
+            "inputs": [p.to_dict() for p in self.inputs],
+            "outputs": [p.to_dict() for p in self.outputs],
+            "payload_path": self.payload_path,
+            "payload_content": payload_content_out,
+            "tags": list(self.tags),
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DepotPackEntry:
+        raw_ns = str(data.get("namespace") or "").strip()
+        raw_name = str(data.get("name") or "").strip()
+        raw_pack_id = str(data.get("pack_id") or data.get("id") or "").strip()
+
+        if raw_pack_id.startswith("depot/") and (not raw_ns or not raw_name):
+            parts = raw_pack_id.split("/")
+            if len(parts) == 3:
+                raw_ns = raw_ns or parts[1]
+                raw_name = raw_name or parts[2]
+
+        if not raw_ns or not raw_name:
+            raise DepotRegistryError(
+                f"Depot pack entry requires namespace and name (got pack_id={raw_pack_id!r})"
+            )
+        if not _IDENT_RE.match(raw_ns) or not _IDENT_RE.match(raw_name):
+            raise DepotRegistryError(
+                f"Invalid namespace/name in depot pack entry: {raw_ns!r}/{raw_name!r}"
+            )
+
+        namespace = raw_ns.lower()
+        name = raw_name.lower()
+        pack_id = f"depot/{namespace}/{name}"
+        version = str(data.get("version") or "0.0.0").strip()
+        sha256 = _normalize_sha256(str(data.get("sha256") or ""))
+        description = str(data.get("description") or "")
+
+        raw_inputs = data.get("inputs") if data.get("inputs") is not None else data.get("consumes")
+        raw_outputs = data.get("outputs") if data.get("outputs") is not None else data.get("produces")
+        inputs = _parse_ports(raw_inputs)
+        outputs = _parse_ports(raw_outputs)
+
+        raw_tags = data.get("tags") or ()
+        if isinstance(raw_tags, (list, tuple)):
+            tags = tuple(str(t).strip() for t in raw_tags if str(t).strip())
+        elif isinstance(raw_tags, str) and raw_tags.strip():
+            tags = tuple(t.strip() for t in raw_tags.split(",") if t.strip())
+        else:
+            tags = ()
+
+        raw_meta = data.get("metadata")
+        metadata = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
+
+        payload_path_raw = data.get("payload_path")
+        payload_path = str(payload_path_raw) if payload_path_raw else None
+        payload_content = data.get("payload_content")
+
+        return cls(
+            pack_id=pack_id,
+            namespace=namespace,
+            name=name,
+            version=version,
+            sha256=sha256,
+            description=description,
+            inputs=inputs,
+            outputs=outputs,
+            payload_path=payload_path,
+            payload_content=payload_content,
+            tags=tags,
+            metadata=metadata,
+        )
+
+
+@dataclass(frozen=True)
+class DepotManifest:
+    """Manifest describing a collection of Depot packs."""
+
+    schema_version: str = "depot.v1"
+    name: str = "local"
+    packs: tuple[DepotPackEntry, ...] = ()
+    source: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "name": self.name,
+            "source": self.source,
+            "packs": [p.to_dict() for p in self.packs],
+        }
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        source: str = "",
+        base_dir: Path | None = None,
+    ) -> DepotManifest:
+        del base_dir  # reserved for callers passing base directory context
+        schema_version = str(data.get("schema_version") or "depot.v1")
+        name = str(data.get("name") or "local")
+        manifest_source = source or str(data.get("source") or "")
+        raw_packs = data.get("packs") or ()
+        if not isinstance(raw_packs, (list, tuple)):
+            raise DepotRegistryError("Depot manifest 'packs' must be a list")
+        packs: list[DepotPackEntry] = []
+        for item in raw_packs:
+            if isinstance(item, DepotPackEntry):
+                packs.append(item)
+            elif isinstance(item, Mapping):
+                packs.append(DepotPackEntry.from_dict(item))
+            else:
+                raise DepotRegistryError(f"Invalid pack entry type: {type(item).__name__}")
+        return cls(
+            schema_version=schema_version,
+            name=name,
+            packs=tuple(packs),
+            source=manifest_source,
+        )
+
+
+class DepotRegistry:
+    """In-memory and file/directory-backed registry for Depot packs."""
+
+    def __init__(
+        self,
+        *,
+        manifest: DepotManifest | None = None,
+        base_dir: Path | None = None,
+    ) -> None:
+        self.manifest = manifest or DepotManifest()
+        self.base_dir = Path(base_dir) if base_dir is not None else None
+        self._entries: list[DepotPackEntry] = list(self.manifest.packs)
+
+    @classmethod
+    def from_json_file(cls, path: str | Path) -> DepotRegistry:
+        manifest_path = Path(path)
+        if not manifest_path.is_file():
+            raise DepotRegistryError(f"Depot manifest file not found: {manifest_path}")
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise DepotRegistryError(f"Failed to read depot manifest {manifest_path}: {exc}") from exc
+        if not isinstance(data, Mapping):
+            raise DepotRegistryError(f"Depot manifest must be a JSON object: {manifest_path}")
+        manifest = DepotManifest.from_dict(data, source=str(manifest_path), base_dir=manifest_path.parent)
+        return cls(manifest=manifest, base_dir=manifest_path.parent)
+
+    @classmethod
+    def from_directory(cls, directory: str | Path) -> DepotRegistry:
+        dir_path = Path(directory)
+        if not dir_path.is_dir():
+            raise DepotRegistryError(f"Depot directory not found: {dir_path}")
+
+        for index_name in ("index.json", "manifest.json"):
+            candidate = dir_path / index_name
+            if candidate.is_file():
+                return cls.from_json_file(candidate)
+
+        entries: list[DepotPackEntry] = []
+        for json_file in sorted(dir_path.glob("*.json")):
+            try:
+                data = json.loads(json_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise DepotRegistryError(f"Failed to read pack manifest {json_file}: {exc}") from exc
+            if not isinstance(data, Mapping):
+                continue
+            if "packs" in data and isinstance(data["packs"], (list, tuple)):
+                sub_manifest = DepotManifest.from_dict(data, source=str(json_file), base_dir=dir_path)
+                entries.extend(sub_manifest.packs)
+            else:
+                entries.append(DepotPackEntry.from_dict(data))
+
+        manifest = DepotManifest(name=dir_path.name, packs=tuple(entries), source=str(dir_path))
+        return cls(manifest=manifest, base_dir=dir_path)
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        base_dir: Path | None = None,
+        source: str = "memory",
+    ) -> DepotRegistry:
+        manifest = DepotManifest.from_dict(data, source=source, base_dir=base_dir)
+        return cls(manifest=manifest, base_dir=base_dir)
+
+    def add_entry(self, entry: DepotPackEntry) -> None:
+        self._entries.append(entry)
+        self.manifest = DepotManifest(
+            schema_version=self.manifest.schema_version,
+            name=self.manifest.name,
+            packs=tuple(self._entries),
+            source=self.manifest.source,
+        )
+
+    def resolve(self, ref_str: str) -> DepotPackEntry:
+        ref = PackRef.parse(ref_str)
+        for entry in self._entries:
+            if entry.pack_id.lower() != ref.pack_id:
+                continue
+            if ref.sha256 is not None:
+                if entry.sha256.lower() == ref.sha256:
+                    return entry
+            elif entry.version == ref.version:
+                return entry
+        raise PackNotFoundError(f"Depot pack not found: {ref.canonical}")
+
+    def load_payload(self, entry: DepotPackEntry) -> bytes:
+        if entry.payload_path:
+            path = Path(entry.payload_path)
+            if not path.is_absolute() and self.base_dir is not None:
+                path = self.base_dir / path
+            if not path.is_file():
+                raise DepotRegistryError(f"Pack payload file not found for {entry.pack_id}: {path}")
+            try:
+                return path.read_bytes()
+            except OSError as exc:
+                raise DepotRegistryError(
+                    f"Failed to read pack payload for {entry.pack_id} ({path}): {exc}"
+                ) from exc
+
+        if entry.payload_content is not None:
+            content = entry.payload_content
+            if isinstance(content, bytes):
+                return content
+            if isinstance(content, str):
+                return content.encode("utf-8")
+            if isinstance(content, Mapping):
+                return json.dumps(
+                    content,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                ).encode("utf-8")
+            raise DepotRegistryError(
+                f"Unsupported payload_content type for {entry.pack_id}: {type(content).__name__}"
+            )
+
+        raise DepotRegistryError(f"No payload available for depot pack {entry.pack_id}")
+
+    def search(self, query: str | None = None, namespace: str | None = None) -> list[DepotPackEntry]:
+        norm_ns = namespace.strip().lower() if namespace else None
+        norm_q = query.strip().lower() if query else None
+        results: list[DepotPackEntry] = []
+        for entry in self._entries:
+            if norm_ns and entry.namespace.lower() != norm_ns:
+                continue
+            if norm_q:
+                haystack = " ".join(
+                    (
+                        entry.pack_id,
+                        entry.namespace,
+                        entry.name,
+                        entry.version,
+                        entry.description,
+                        " ".join(entry.tags),
+                    )
+                ).lower()
+                if norm_q not in haystack:
+                    continue
+            results.append(entry)
+        return results
+
+    def list_packs(self) -> list[DepotPackEntry]:
+        return list(self._entries)

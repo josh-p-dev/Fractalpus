@@ -228,6 +228,7 @@ def test_immune_loop_emits_paired_decision_effects(
 
     report = run_immune_cycle(work_dir, ops_dir=ops_dir, run_shield=False)
     assert Path(report["output_path"]).is_file()
+    assert report["immune_shield"] is None
 
     records = _read_jsonl(resolve_ledger_path())
     _assert_paired_emitter_events(
@@ -237,6 +238,30 @@ def test_immune_loop_emits_paired_decision_effects(
         event="immune_loop.cycle_completed",
         action="run_immune_cycle",
     )
+
+
+def test_immune_loop_retired_shield_is_invoked_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir()
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    with pytest.raises(RuntimeError, match=r"fractalpus\.arena\.red_team_chaos_axis was retired"):
+        run_immune_cycle(tmp_path, ops_dir=ops_dir, run_shield=True)
+
+    assert not (ops_dir / "immune" / "immune_shield_receipt.json").exists()
+    assert not (ops_dir / "immune" / "immune_report.json").exists()
+    invoked = _assert_invoked_only_emitter_event(
+        _read_jsonl(resolve_ledger_path()),
+        organ_id="fractalpus.immune.immune_loop",
+        surface="cli_status",
+        event="immune_loop.cycle_completed",
+        action="run_continuous_immune_shield_gate",
+    )
+    assert invoked["detail"]["passed"] is False
+    assert invoked["detail"]["decision_effect"]["crash_count"] == 1
 
 
 # 2. fractalpus/immune/pipeline_core.py

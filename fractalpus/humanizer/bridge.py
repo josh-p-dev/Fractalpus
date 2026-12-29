@@ -210,10 +210,17 @@ def score_text(text: str, *, prefer_native: bool = True) -> dict[str, Any]:
     if prefer_native:
         native = _try_native_humanizer("score", ["--input", "-"], stdin_text=text)
         if native is not None:
-            if "jargon_score" not in native and "human_clarity_score" in native:
-                native["jargon_score"] = round(
-                    max(0.0, 100.0 - float(native["human_clarity_score"])), 2
-                )
+            if "jargon_score" not in native:
+                if "human_clarity_score" in native:
+                    native["jargon_score"] = round(
+                        max(0.0, 100.0 - float(native["human_clarity_score"])), 2
+                    )
+                elif "jargon_density" in native:
+                    native["jargon_score"] = round(
+                        min(100.0, float(native["jargon_density"]) * 100.0), 2
+                    )
+                else:
+                    native["jargon_score"] = _score_fallback(text)["jargon_score"]
             return native
     return _score_fallback(text)
 

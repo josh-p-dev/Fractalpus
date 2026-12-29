@@ -10,16 +10,6 @@ import sys
 from typing import Any
 
 from fractalpus.commands import CommandSpec
-from fractalpus.humanizer.anti_slop_prose_gate import audit_prose_slop
-from fractalpus.humanizer.bridge import (
-    get_metaphor_pack,
-    score_text,
-)
-from fractalpus.quality.deliverable_qa_gate import (
-    validate_deliverable_qa_receipt,
-    verify_deliverable_qa,
-    write_deliverable_qa_receipt,
-)
 
 
 def _read_input_text(args: argparse.Namespace, *, allow_implicit_stdin: bool = True) -> str:
@@ -54,6 +44,8 @@ def _write_qa_receipt_if_requested(
     if qa_receipt is None:
         return
     if hasattr(qa_receipt, "receipt_sha256") and hasattr(qa_receipt, "to_dict"):
+        from fractalpus.quality.deliverable_qa_gate import write_deliverable_qa_receipt
+
         write_deliverable_qa_receipt(qa_receipt, out_path)
     elif isinstance(qa_receipt, dict):
         out_path.write_text(
@@ -109,6 +101,11 @@ def _gate_humanizer_report(
     as_json: bool,
     plain_key: str,
 ) -> int:
+    from fractalpus.quality.deliverable_qa_gate import (
+        validate_deliverable_qa_receipt,
+        verify_deliverable_qa,
+    )
+
     out_sha256 = hashlib.sha256(emitted_text.encode("utf-8")).hexdigest()
     qa_receipt = verify_deliverable_qa(
         kind="humanizer_report",
@@ -154,6 +151,8 @@ def cmd_humanizer(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
 
     if subcmd == "score":
+        from fractalpus.humanizer.bridge import score_text
+
         text = _read_input_text(args)
         result = score_text(text)
         _emit(result, as_json=True)
@@ -182,6 +181,8 @@ def cmd_humanizer(args: argparse.Namespace) -> int:
         )
 
     if subcmd == "metaphor":
+        from fractalpus.humanizer.bridge import get_metaphor_pack
+
         result = get_metaphor_pack(
             str(getattr(args, "metaphor", "kitchen") or "kitchen"),
             deterministic=bool(getattr(args, "deterministic", False)),
@@ -214,6 +215,7 @@ def cmd_humanizer(args: argparse.Namespace) -> int:
         )
 
     if subcmd == "investigate":
+        from fractalpus.quality.deliverable_qa_gate import validate_deliverable_qa_receipt
         from fractalpus.smartscripts.humanizer_portal_pack import (
             run_investigative_humanizer_portal,
         )
@@ -266,6 +268,8 @@ def cmd_humanizer(args: argparse.Namespace) -> int:
         return 0
 
     if subcmd == "audit-slop":
+        from fractalpus.humanizer.anti_slop_prose_gate import audit_prose_slop
+
         text = _read_input_text(args)
         result = audit_prose_slop(
             text,

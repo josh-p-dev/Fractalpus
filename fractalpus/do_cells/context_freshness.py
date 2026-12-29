@@ -12,7 +12,45 @@ from pathlib import Path
 import time
 from typing import Any
 
-from smartscript_depot.constitution.kernel import compute_cache_key
+try:
+    import smartscript_depot as _smartscript_depot
+
+    _DEPOT_VERSION: str | None = getattr(_smartscript_depot, "__version__", None)
+except ImportError:
+    _DEPOT_VERSION = None
+
+try:
+    from smartscript_depot.constitution.kernel import (
+        compute_cache_key as _depot_compute_cache_key,
+    )
+except ImportError:
+    _depot_compute_cache_key = None
+
+try:
+    from smartscript_depot.context.descend import (
+        ContextDescendEngine,
+        ContextGrant,
+        ContextNeed,
+        ContextSlice,
+        DefaultLocalJudge,
+        DescendReceipt,
+        MerkleFreshnessChecker,
+        compute_merkle_root as _depot_compute_merkle_root,
+    )
+except ImportError:
+    ContextDescendEngine = None  # type: ignore[assignment,misc]
+    ContextGrant = None  # type: ignore[assignment,misc]
+    ContextNeed = None  # type: ignore[assignment,misc]
+    ContextSlice = None  # type: ignore[assignment,misc]
+    DefaultLocalJudge = None  # type: ignore[assignment,misc]
+    DescendReceipt = None  # type: ignore[assignment,misc]
+    MerkleFreshnessChecker = None  # type: ignore[assignment,misc]
+    _depot_compute_merkle_root = None  # type: ignore[assignment]
+
+_DEPOT_ACTIVE: bool = (
+    MerkleFreshnessChecker is not None and _depot_compute_merkle_root is not None
+)
+_DESCENT_URI = "depot://context/descend"
 
 CELL_META: dict[str, Any] = {
     "name": "context_freshness",
@@ -23,6 +61,40 @@ CELL_META: dict[str, Any] = {
 CONTEXT_STALE = "CONTEXT_STALE"
 _MISSING_SENTINEL = "__MISSING__"
 _MERKLE_SCHEMA_VER = "context_merkle.v1"
+
+
+def _depot_meta() -> dict[str, Any]:
+    """Return depot backend metadata fields for cell outputs."""
+    meta: dict[str, Any] = {
+        "depot_backend_active": _DEPOT_ACTIVE,
+        "depot_version": _DEPOT_VERSION,
+    }
+    if _DEPOT_ACTIVE:
+        meta["descent_uri"] = _DESCENT_URI
+    return meta
+
+
+def _fallback_compute_cache_key(
+    *,
+    artifact_sha: str,
+    context_bundle_sha: str,
+    constitution_dag_sha: str,
+    prompt_sha: str,
+    model_id: str,
+    schema_ver: str,
+) -> str:
+    """Stdlib SHA-256 fallback when smartscript_depot.constitution.kernel is unavailable."""
+    payload = "|".join(
+        (
+            schema_ver,
+            artifact_sha,
+            context_bundle_sha,
+            constitution_dag_sha,
+            prompt_sha,
+            model_id,
+        )
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 class ContextStaleError(RuntimeError):
@@ -163,8 +235,10 @@ def _hash_file_bytes(path: Path) -> str:
         return _MISSING_SENTINEL
 
 
-def _compute_merkle_root(files_dict: dict[str, str]) -> str:
+def _compute_merkle_root(files_dict: dict[str, str], git_head_sha: str = "") -> str:
     """Compute a deterministic Merkle root over sorted ``(rel_path, sha256)`` pairs."""
+    if _DEPOT_ACTIVE and _depot_compute_merkle_root is not None:
+        return _depot_compute_merkle_root(git_head_sha, files_dict)
     digest = hashlib.sha256()
     for rel_path, file_sha in sorted(files_dict.items()):
         digest.update(rel_path.encode("utf-8"))
@@ -172,7 +246,8 @@ def _compute_merkle_root(files_dict: dict[str, str]) -> str:
         digest.update(file_sha.encode("utf-8"))
         digest.update(b"\n")
     entries_sha = digest.hexdigest()
-    return compute_cache_key(
+    key_fn = _depot_compute_cache_key or _fallback_compute_cache_key
+    return key_fn(
         artifact_sha=entries_sha,
         context_bundle_sha=entries_sha,
         constitution_dag_sha="",
@@ -196,17 +271,18 @@ def build_context_merkle(
         files_dict[key] = _hash_file_bytes(resolved)
 
     ordered_files = {k: files_dict[k] for k in sorted(files_dict)}
-    merkle_root = _compute_merkle_root(ordered_files)
     head = (
         git_head_sha
         if git_head_sha is not None
         else (_read_git_head_sha(root) if root is not None else "")
     )
+    merkle_root = _compute_merkle_root(ordered_files, head)
     return {
         "git_head_sha": head,
         "files": ordered_files,
         "merkle_root": merkle_root,
         "computed_utc": datetime.now(UTC).isoformat(),
+        **_depot_meta(),
     }
 
 
@@ -240,10 +316,17 @@ def verify_context_freshness(
         else (_read_git_head_sha(root) if root is not None else "")
     )
     head_changed = bool(bundle_head and current_head and current_head != bundle_head)
-    current_merkle = _compute_merkle_root(current_files)
+    expected_files_str = {str(k): str(v) for k, v in files_map.items()}
+    if _DEPOT_ACTIVE and MerkleFreshnessChecker is not None:
+        checker = MerkleFreshnessChecker(bundle_head, expected_files_str)
+        depot_fresh = checker.check_fresh(current_head, current_files)
+    else:
+        depot_fresh = (not stale) and (not head_changed)
+    is_fresh = (not stale) and (not head_changed) and depot_fresh
+    current_merkle = _compute_merkle_root(current_files, current_head)
     elapsed_ms = (time.perf_counter() - started) * 1000.0
 
-    if not stale and not head_changed:
+    if is_fresh:
         return {
             "fresh": True,
             "code": None,
@@ -252,6 +335,7 @@ def verify_context_freshness(
             "elapsed_ms": elapsed_ms,
             "merkle_root": bundle.get("merkle_root", current_merkle),
             "refreshed_bundle": None,
+            **_depot_meta(),
         }
 
     refreshed = (
@@ -271,6 +355,7 @@ def verify_context_freshness(
         "elapsed_ms": elapsed_ms,
         "merkle_root": current_merkle,
         "refreshed_bundle": refreshed,
+        **_depot_meta(),
     }
 
 
@@ -283,6 +368,7 @@ def handle(ctx: dict[str, Any]) -> dict[str, Any]:
             "ok": True,
             "fresh": True,
             "code": None,
+            **_depot_meta(),
         }
 
     res = verify_context_freshness(

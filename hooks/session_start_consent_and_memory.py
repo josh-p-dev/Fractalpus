@@ -10,12 +10,43 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
+import importlib.util
 import json
 import math
 from pathlib import Path
 import sys
 import time
 from typing import Any
+
+_ENVELOPE_MOD: Any = None
+
+
+def _get_envelope() -> Any:
+    """Lazy-load sibling ``hooks/_hook_envelope.py`` without mutating ``sys.path``."""
+    global _ENVELOPE_MOD
+    if _ENVELOPE_MOD is not None:
+        return _ENVELOPE_MOD
+    env_path = Path(__file__).resolve().parent / "_hook_envelope.py"
+    existing = sys.modules.get("hooks._hook_envelope")
+    if existing is not None and getattr(existing, "__file__", None):
+        try:
+            if Path(existing.__file__).resolve() == env_path.resolve():
+                _ENVELOPE_MOD = existing
+                return existing
+        except OSError:
+            pass
+    spec = importlib.util.spec_from_file_location("hooks._hook_envelope", str(env_path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load _hook_envelope from {env_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["hooks._hook_envelope"] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop("hooks._hook_envelope", None)
+        raise
+    _ENVELOPE_MOD = mod
+    return mod
 
 __all__ = [
     "DEFAULT_MAX_MEMORY_CHARS",
@@ -68,12 +99,16 @@ def _log_degraded_organ(
             return
         if not force and not _is_initialized_ops_dir(ops_dir):
             return
+        try:
+            err_msg = str(_get_envelope().redact_secret_text(str(exc), max_len=240))
+        except Exception:
+            err_msg = str(exc)[:240]
         entry = {
             "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "organ": str(organ),
             "context": str(context),
             "error_type": type(exc).__name__,
-            "error": str(exc)[:240],
+            "error": err_msg,
         }
         with (ops_dir / "degraded_organs.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -514,14 +549,7 @@ def _read_stdin_payload() -> dict[str, Any]:
         stream = sys.stdin
         if stream is None or stream.isatty():
             return {}
-        buf = getattr(stream, "buffer", None)
-        if buf is not None:
-            raw = buf.read().decode("utf-8-sig", errors="replace")
-        else:
-            raw = stream.read()
-        if not raw or not raw.strip():
-            return {}
-        data = json.loads(raw)
+        data = _get_envelope().read_stdin_json(default={})
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
@@ -601,8 +629,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _write_json(payload: Mapping[str, Any]) -> None:
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    try:
+        _get_envelope().emit_response(dict(payload))
+    except Exception:
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -63,9 +63,10 @@ def get_hooks_dir() -> Path:
 def load_plugin_script(module_name: str, *, alias: str | None = None) -> ModuleType:
     """Load `<plugin_root>/scripts/<module_name>.py` with single-instance identity.
 
-    Ensures the resolved scripts directory is on `sys.path` so bare sibling
-    imports inside runtime scripts (`import config_loader`, `import pcp_engine`,
-    `import gh_board`) resolve to the same single module instances.
+    Appends the resolved scripts directory to `sys.path` (without prepending at
+    index 0) so bare sibling imports inside runtime scripts (`import
+    config_loader`, `import pcp_engine`, `import gh_board`) resolve to the same
+    single module instances without shadowing stdlib or installed packages.
     """
     scripts_dir = get_scripts_dir()
     script_path = (scripts_dir / f"{module_name}.py").resolve()
@@ -74,7 +75,7 @@ def load_plugin_script(module_name: str, *, alias: str | None = None) -> ModuleT
 
     scripts_dir_str = str(scripts_dir)
     if scripts_dir_str not in sys.path:
-        sys.path.insert(0, scripts_dir_str)
+        sys.path.append(scripts_dir_str)
 
     existing = sys.modules.get(module_name)
     if existing is not None:

@@ -152,7 +152,7 @@ def test_plan_contract_gate_blocks_and_allows_real_cases(tmp_path: Path) -> None
         intent="Converge bus launch/retire",
         alternatives_rejected=["skip verification"],
         invariants=["fail closed before budget reserve"],
-        verification=["pytest tests/test_w1b_bus_launch_retire_convergence.py"],
+        verification=["pytest tests/test_bus_launch_retire_convergence.py"],
         consumer_wiring_proof={
             "producer_paths": ["fractalpus/bus/launch.py"],
             "runtime_callers": ["cmd_launch"],

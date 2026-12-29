@@ -10,13 +10,6 @@ unless ``--fix`` is passed without ``--dry-run``.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path as _Path
-import sys as _sys
-
-if not __package__:
-    _pkg_parent = str(_Path(__file__).resolve().parent.parent)
-    if _pkg_parent not in _sys.path:
-        _sys.path.insert(0, _pkg_parent)
 
 from fractalpus.doctor_cells import CELL_CHECKS, build_check_registry
 from fractalpus.doctor_cells._common import (

@@ -370,7 +370,7 @@ def _syntax_check_file(path: Path) -> tuple[bool, str | None]:
 def _ensure_import_path(root: Path) -> bool:
     root_str = str(root)
     if root_str not in sys.path:
-        sys.path.insert(0, root_str)
+        sys.path.append(root_str)
         return True
     return False
 

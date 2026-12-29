@@ -613,9 +613,10 @@ def test_default_sources_metadata_workflow_and_sensitive_paths_unweakened() -> N
     assert any(f.category == "sensitive_path" and f.rule_id == "SP-001" for f in wf_findings)
     assert evaluate_verdict(wf_findings, wf_sens).verdict == VERDICT_BLOCK
 
-    sp_diff = _make_unified_diff("hooks/custom_hook.py", ["x = 1"])
+    hook_path = "hooks/custom_hook.py"
+    sp_diff = _make_unified_diff(hook_path, ["x = 1"])
     sp_findings, sp_sens = scan_diff(sp_diff)
-    assert "hooks/custom_hook.py" in sp_sens
+    assert sp_sens == [hook_path]
     assert evaluate_verdict(sp_findings, sp_sens).verdict == VERDICT_REVIEW_REQUIRED
 
 

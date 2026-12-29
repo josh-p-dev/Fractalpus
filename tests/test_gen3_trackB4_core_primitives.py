@@ -16,18 +16,6 @@ from typing import Any
 
 import pytest
 
-from smartscript_depot.constitution import kernel as depot_kernel
-from smartscript_depot.constitution.kernel import (
-    WaiverUnauthorizedError,
-    verify_receipt,
-)
-from smartscript_depot.core.base import SmartScript as DepotSmartScript
-from smartscript_depot.core.mixins import (
-    AirgapSafeMixin as DepotAirgapSafeMixin,
-    CuriousS2Mixin as DepotCuriousS2Mixin,
-    DoctrineGroundedMixin as DepotDoctrineGroundedMixin,
-)
-
 from fractalpus.smartscripts import base as fp_base
 from fractalpus.smartscripts import constitution_kernel as fp_kernel
 from fractalpus.smartscripts import mixins as fp_mixins
@@ -58,6 +46,35 @@ from fractalpus.smartscripts.mixins import (
     StageRatchetMixin,
 )
 
+try:
+    from smartscript_depot.constitution import kernel as depot_kernel
+    from smartscript_depot.constitution.kernel import (
+        WaiverUnauthorizedError,
+        verify_receipt,
+    )
+    from smartscript_depot.core.base import SmartScript as DepotSmartScript
+    from smartscript_depot.core.mixins import (
+        AirgapSafeMixin as DepotAirgapSafeMixin,
+        CuriousS2Mixin as DepotCuriousS2Mixin,
+        DoctrineGroundedMixin as DepotDoctrineGroundedMixin,
+    )
+
+    HAS_SMARTSCRIPT_DEPOT = True
+except ImportError:
+    depot_kernel = None  # type: ignore[assignment]
+    WaiverUnauthorizedError = Exception  # type: ignore[assignment,misc]
+    verify_receipt = None  # type: ignore[assignment]
+    DepotSmartScript = object  # type: ignore[assignment,misc]
+    DepotAirgapSafeMixin = object  # type: ignore[assignment,misc]
+    DepotCuriousS2Mixin = object  # type: ignore[assignment,misc]
+    DepotDoctrineGroundedMixin = object  # type: ignore[assignment,misc]
+    HAS_SMARTSCRIPT_DEPOT = False
+
+_REQUIRES_DEPOT = pytest.mark.skipif(
+    not HAS_SMARTSCRIPT_DEPOT,
+    reason="smartscript-depot optional dependency is not installed",
+)
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TEST_HMAC_KEY = "gen3-b4-unit-test-hmac-key"
 
@@ -80,6 +97,7 @@ class _DoubleScript(SmartScript):
         return {"value": value * 2}
 
 
+@_REQUIRES_DEPOT
 def test_depot_available_and_smartscript_subclassing() -> None:
     assert BASE_DEPOT_AVAILABLE is True
     assert MIXINS_DEPOT_AVAILABLE is True
@@ -96,6 +114,7 @@ def test_depot_available_and_smartscript_subclassing() -> None:
     assert len(receipt.signature_sha256) == 64
 
 
+@_REQUIRES_DEPOT
 def test_pipe_and_fanout_algebra_on_fractalpus_smartscripts() -> None:
     add_one = _AddOneScript()
     double = _DoubleScript()
@@ -115,6 +134,7 @@ def test_pipe_and_fanout_algebra_on_fractalpus_smartscripts() -> None:
     assert right_out == {"value": 6}
 
 
+@_REQUIRES_DEPOT
 def test_smartscript_factory_specialize_compose_derive() -> None:
     specialized_cls = SmartScriptFactory.specialize(
         _AddOneScript,
@@ -144,6 +164,7 @@ def test_smartscript_factory_specialize_compose_derive() -> None:
     assert derived_cls.name == "add-one-derived"
 
 
+@_REQUIRES_DEPOT
 def test_fractalpus_mixins_subclass_depot_counterparts() -> None:
     assert issubclass(DoctrineGroundedMixin, DepotDoctrineGroundedMixin)
     assert issubclass(AirgapSafeMixin, DepotAirgapSafeMixin)
@@ -151,6 +172,7 @@ def test_fractalpus_mixins_subclass_depot_counterparts() -> None:
     assert ConstitutionalMixin is not None
 
 
+@_REQUIRES_DEPOT
 def test_depot_mixins_are_behavioral() -> None:
     # RetryMixin: retries idempotent callable until success
     retrier = RetryMixin()
@@ -207,6 +229,7 @@ def test_depot_mixins_are_behavioral() -> None:
         StageRatchetMixin._validate_stage(-1)
 
 
+@_REQUIRES_DEPOT
 def test_constitution_kernel_delegation(tmp_path: Path) -> None:
     # scan_artifact_findings preserves smartscript_depot findings (equal on standard
     # snippets, superset if augmented for quoted-literal mock tautologies)

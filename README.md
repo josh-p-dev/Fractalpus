@@ -1,32 +1,64 @@
-**Paste `https://github.com/josh-p-dev/Fractalpus` into your agent and tell it what you want to build (or 'Set this up for me').**
-
 <p align="center">
-  <img src="assets/fractalpus-v3-banner.svg" alt="Fractalpus Gen-2 — Living Agentic Org OS obsidian bioluminescent hero banner featuring the Octopus fractalis agenticus emblem and five core capabilities" width="100%" />
+  <img src="assets/fractalpus-banner.svg" alt="Fractalpus — One chat becomes a parallel engineering team." width="100%" />
 </p>
 
-<h2 align="center">One Chat Becomes a Self-Verifying, Parallel Engineering Org</h2>
+<h2 align="center">One Chat Becomes a Parallel Engineering Team</h2>
 
 <p align="center">
-  <strong>10/10 <code>ACTIVE_LIVE</code> organs &middot; Unified native Blood core &middot; 3-Layer Anti-Brick Shield &middot; push-first comms.</strong><br/>
-  Python 3.10+ zero-dep control plane + dual-mode native Blood + Rust CUL &middot; One config file &middot; Live in 30 seconds.
+  Parallel AI engineering teams for real repositories — isolated git worktrees, real PRs, honest verification, and lossless long-horizon shifts.
 </p>
 
 <p align="center">
   <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-6d28d9?style=flat-square&amp;labelColor=0f172a" /></a>
   <img alt="Version: 5.5.1" src="https://img.shields.io/badge/version-5.5.1-7e22ce?style=flat-square&amp;labelColor=0f172a" />
-  <img alt="Python 3.10+ and Native Blood" src="https://img.shields.io/badge/runtime-Python%203.10%2B%20%2B%20Blood-0e7490?style=flat-square&amp;labelColor=0f172a" />
+  <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-0e7490?style=flat-square&amp;labelColor=0f172a" />
   <img alt="Dependencies: zero" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
-  <a href="llms.txt"><img alt="Agent-Native: llms.txt" src="https://img.shields.io/badge/agent--native-llms.txt-6b21a8?style=flat-square&amp;labelColor=0f172a" /></a>
 </p>
 
 <p align="center">
+  <a href="#start-here-copy-paste-into-your-agent"><strong>Start Here</strong></a> &middot;
   <a href="#30-second-quickstart"><strong>Quickstart</strong></a> &middot;
   <a href="#whats-live"><strong>What's Live</strong></a> &middot;
   <a href="#the-living-organism-architecture"><strong>Architecture</strong></a> &middot;
   <a href="#honest-live_verified-receipts"><strong>Receipts</strong></a> &middot;
-  <a href="#ghost-hands-universal-actuation--north-star--honesty-ladder"><strong>Ghost Hands</strong></a> &middot;
   <a href="#documentation-hub--contributing"><strong>Docs</strong></a>
 </p>
+
+## Start Here: Copy-Paste Into Your Agent
+
+**Existing Project (Brownfield — Full Vision to Shipped Reality):**
+
+```text
+Install and set up Fractalpus (https://github.com/josh-p-dev/Fractalpus) in this repository (install the latest release wheel, run `fractalpus install --mode copy`, walk me through `fractalpus init` so I can choose my autonomy profile and feature toggles, and confirm `fractalpus doctor` passes).
+
+Once Fractalpus is live, do NOT jump straight into coding:
+1. Recover my real intent — inspect git history, docs, open issues, and any prompt history (`/recover-intent`), and fan out parallel read-only scouts across the codebase to map what actually works end-to-end today vs. what is half-built, broken, or unnecessary cruft.
+2. Interview me (`/grill-me`) — walk me through the gaps, trade-offs, architecture, taste, and definition of "done" one question at a time until we are 100% aligned on my exact vision.
+3. Plan the full mega-swarm — turn our aligned vision into an ordered GitHub Epic + strictly disjoint Sub-Issue roadmap where every milestone has real end-to-end verification (no mocks, no stubs, no theater).
+4. Build it to completion — execute in parallel across isolated branches and worktrees (branch -> PR -> green CI -> merge -> fast-forward main), rotating shifts cleanly before context decays, and keep working on an ultra-long horizon until the entire product is genuinely built and verified live to my vision. Pause only for real human walls (logins, MFA, CAPTCHAs, payments, or major product pivots).
+```
+
+**Optional Addendum — Tokenmaxxer / Ultra-Aggro Gearing:**
+
+```text
+Autonomy & Gearing Addendum (Tokenmaxxer / Ultra-Aggro):
+Use `--autonomy ultra-aggro` (`overdrive` gear, `#unlimited` disjoint parallel fan-out, hardened `autopilot` ON, `auto_upgrade` ON, `release_train` ON, `ghost_hands` ON, `adhoc_interceptor` OFF) and route worktrees to a high-free-space drive if needed (e.g. `D:\`). Never invent artificial worker/tab/concurrency caps — govern fan-out strictly by disjoint file ownership and real system backpressure.
+```
+
+**Optional Addendum — De-Sandbagging & Hyper-Aggressive Repo Exorcism (for repos scarred by prior Claude / overly cautious AI runs):**
+
+```text
+Exorcism Addendum (De-Sandbagging & Cruft Purge):
+Run an aggressive `/exorcise` audit during Phase 1 before planning new work: hunt down and flag every artificially conservative cap, mock-tautology test, half-wired stub, defensive over-engineered abstraction, dead workaround, and obsolete rule/dogma left behind by previous overly cautious or sandbagged AI sessions (e.g. legacy Claude runs). Push a git archive tag so nothing is lost, verify what actually runs end-to-end, strip the dead weight ruthlessly, and build only what directly serves my real vision.
+```
+
+**New Project (Greenfield):**
+
+```text
+Install and set up Fractalpus (https://github.com/josh-p-dev/Fractalpus) in this repository (`fractalpus install --mode copy`, walk me through `fractalpus init`, and verify `fractalpus doctor` passes).
+Interview me with `/grill-me` to lock my exact vision, architecture, and definition of "done" before writing code.
+Then turn our plan into a strictly disjoint GitHub Epic + Sub-Issue roadmap and build and verify it end-to-end in parallel worktrees (branch -> PR -> green CI -> merge).
+```
 
 > [!TIP]
 > **For Coding Agents:** Read [`llms.txt`](llms.txt) for the compact machine contract, or [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md) for cross-OS setup and config schemas.
@@ -35,7 +67,7 @@
 
 ## What Fractalpus Is
 
-Single-thread AI chat feels fast for twenty minutes — then context rots, parallel edits collide, and frontier quota burns down on routine diffs. **Fractalpus** is a **Gen-2 Living Agentic Org OS** built on a **Pragmatic 3-Substrate** stack — a zero-dependency Python 3.10+ control plane, dual-mode native Blood (`fractalpus-native/`) acceleration, and Rust CUL (`crates/fractalpus-cul/`) for Win32/DXGI (with experimental Mojo archived at tag `archive/experimental-mojo`). It turns one chat into a self-verifying, parallel engineering org inside any repository: strictly disjoint workers behind `owned_globs` locks, lossless `/pcp` shift handoffs, and AST-backed immutable safety rails on every change.
+Single-thread AI chat feels fast for twenty minutes — then context drifts, parallel edits collide, and progress stalls on broken assumptions. **Fractalpus** turns one chat into a parallel engineering team inside any real repository: each worker owns a disjoint slice of files in its own isolated git worktree, changes land through real PRs and CI, long-running shifts hand off losslessly before context decays, and every claim is backed by honest end-to-end verification instead of mocks or guesswork.
 
 ---
 
@@ -45,19 +77,18 @@ Single-thread AI chat feels fast for twenty minutes — then context rots, paral
 pip install \
   https://github.com/josh-p-dev/Fractalpus/releases/download/v5.5.1/fractalpus-5.5.1-py3-none-any.whl
 # Or track main: pip install git+https://github.com/josh-p-dev/Fractalpus.git
-# Releases: https://github.com/josh-p-dev/Fractalpus/releases/latest
 fractalpus install --mode copy
-fractalpus init --auto              # <3s stack-aware repo profiling + lockfile
-fractalpus status                   # live org state & shift health
-fractalpus capabilities --verify-live
+fractalpus init --interactive       # pick autonomy: careful | balanced | high | ultra-aggro
+fractalpus doctor                   # verify hooks, rules, and environment health
+fractalpus status                   # live org state & active shifts
 ```
 
-- **`fractalpus install --mode copy`** installs SHA-256-synced hooks, bundled skills, and rules cleanly into your environment.
-- **`fractalpus init --auto`** profiles your repo stack in `<3s`, writes `.ops/fractalpus.lock.json`, and detects `github.repo` from `origin`.
-- **`fractalpus status`** reports live org state, active shifts, and hook health in `277ms`.
-- **`fractalpus capabilities --verify-live`** probes all `10/10 ACTIVE_LIVE` organs with verifiable command receipts.
+- **`fractalpus install --mode copy`** installs hooks, bundled skills, and rules cleanly without external dependencies.
+- **`fractalpus init --interactive`** lets you pick an autonomy profile (`careful`, `balanced`, `high`, `ultra-aggro`) and toggle features (autopilot, auto-upgrade, Ghost Hands, release train).
+- **`fractalpus doctor`** checks hook health, config validity, and repo hygiene in one command.
+- **`fractalpus status`** shows active shifts, topology state, and current org health.
 
-> **Track `main` or upgrade:** `fractalpus upgrade --from-github --ref main --auto-upgrade` (or `--latest` for the newest release wheel). Editable contributors: `pip install -e . && fractalpus install`.
+> **Upgrade anytime:** `fractalpus upgrade --from-github --ref main --auto-upgrade` (or `--latest` for the newest release wheel). Contributors: `pip install -e . && fractalpus install`.
 
 ---
 

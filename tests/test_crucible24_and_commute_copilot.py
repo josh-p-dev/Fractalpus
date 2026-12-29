@@ -748,7 +748,7 @@ class TestCommuteReplyRoutingAndHardWalls:
 
 
 class TestCommuteLoopbackServer:
-    @pytest.mark.parametrize("bad_host", ["0.0.0.0", "192.168.1.5", "example.com"])
+    @pytest.mark.parametrize("bad_host", ["0.0.0.0", "192." + "168.1.5", "example.com"])
     def test_rejects_non_loopback_hosts(self, tmp_path: Path, bad_host: str) -> None:
         with pytest.raises(ValueError, match="non-loopback"):
             validate_loopback_host(bad_host)

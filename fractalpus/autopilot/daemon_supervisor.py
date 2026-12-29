@@ -332,6 +332,7 @@ class PIDLockInfo:
     alive: bool
     stale_recovered: bool = False
     already_running: bool = False
+    recovery_reason: str = "none"
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -517,11 +518,15 @@ class AutopilotDaemonSupervisor:
         self._last_merge_seen_ts: float | None = None
         self._stop_requested: bool = False
         self._hook_watchdog: threading.Thread | None = None
+        self._last_hook_watchdog_event: dict[str, Any] | None = None
         self._next_hook_check = 0.0
         atexit.register(self._terminate_all_in_flight_processes)
 
     def check_and_heal_plugin_hooks(
-        self, installed_plugin_dir: Path | str | None = None
+        self,
+        installed_plugin_dir: Path | str | None = None,
+        *,
+        lock_timeout_s: float = 0.0,
     ) -> dict[str, Any]:
         """Restore a verified copy only on an explicit denial of a benign tool call."""
         event: dict[str, Any] = {"ts_utc": _utc_iso(self._clock()), "pid": os.getpid()}
@@ -532,15 +537,25 @@ class AutopilotDaemonSupervisor:
                 else Path.home() / ".gemini" / "config" / "plugins" / "fractalpus"
             )
             if not live.is_dir() or is_link(live):
-                return {"status": "skipped"}
+                result_skipped = {"status": "skipped"}
+                self._last_hook_watchdog_event = dict(result_skipped)
+                return result_skipped
             event["plugin"] = str(live)
             # Hold the same lock as upgrade from diagnosis through promotion.
-            with plugin_lock(live, holder_caller="daemon_supervisor:check_and_heal_plugin_hooks"):
+            with plugin_lock(
+                live,
+                timeout_s=lock_timeout_s,
+                holder_caller="daemon_supervisor:check_and_heal_plugin_hooks",
+            ):
                 if not live.is_dir() or is_link(live):
-                    return {"status": "skipped"}
+                    result_skipped = {"status": "skipped"}
+                    self._last_hook_watchdog_event = dict(result_skipped)
+                    return result_skipped
                 result = run_hook_isolation_canary(live, isolated=True)
                 if result["ok"]:
-                    return {"status": "healthy"}
+                    result_healthy = {"status": "healthy"}
+                    self._last_hook_watchdog_event = dict(result_healthy)
+                    return result_healthy
                 failed = [p for p in result["probes"] if not p["ok"]]
                 event["failed_probes"] = [p["name"] for p in failed]
                 event["blocked_benign"] = [
@@ -562,9 +577,20 @@ class AutopilotDaemonSupervisor:
                         event["status"] = "rolled_back"
                     else:
                         event["status"] = "backup_failed"
+        except OSError as exc:
+            if "plugin activation lock unavailable" in str(exc).lower():
+                event.update(
+                    status="yielded_to_upgrade_lock",
+                    reason="plugin_activation_lock_held",
+                    lock_holder_detail=str(exc),
+                )
+                self._last_hook_watchdog_event = dict(event)
+                return event
+            event.update(status="error", error=f"{type(exc).__name__}: {exc}")
         except Exception as exc:
             event.update(status="error", error=f"{type(exc).__name__}: {exc}")
 
+        self._last_hook_watchdog_event = dict(event)
         # Keep canary payloads and hook output out of durable incident records.
         path = self.repo_dir / ".ops" / "hook_watchdog_events.jsonl"
         try:
@@ -595,15 +621,18 @@ class AutopilotDaemonSupervisor:
     # ------------------------------------------------------------------
     def _read_pid_lock(self) -> dict[str, Any] | None:
         data = _read_json(self.pid_path, None)
-        if isinstance(data, dict) and isinstance(data.get("pid"), int):
-            return data
+        if isinstance(data, dict):
+            pid = data.get("pid")
+            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                return data
         return None
 
     def acquire_pid_lock(self) -> PIDLockInfo:
-        """Acquire crash-safe PID lock; idempotent if live, recovers stale dead PIDs."""
+        """Acquire crash-safe PID lock; idempotent if live, recovers stale/corrupt PID locks."""
         now_iso = _utc_iso(self._clock())
         existing = self._read_pid_lock()
         stale_recovered = False
+        recovery_reason = "none"
         if existing is not None:
             existing_pid = int(existing["pid"])
             if self._pid_alive(existing_pid):
@@ -614,8 +643,13 @@ class AutopilotDaemonSupervisor:
                     alive=True,
                     stale_recovered=False,
                     already_running=True,
+                    recovery_reason="none",
                 )
             stale_recovered = True
+            recovery_reason = "dead_pid"
+        elif self.pid_path.is_file():
+            stale_recovered = True
+            recovery_reason = "corrupt_pid_lock"
 
         my_pid = os.getpid()
         self._started_utc = now_iso
@@ -634,12 +668,18 @@ class AutopilotDaemonSupervisor:
             alive=True,
             stale_recovered=stale_recovered,
             already_running=False,
+            recovery_reason=recovery_reason,
         )
 
     def release_pid_lock(self) -> None:
-        """Remove PID lock file if owned by this process or already stale."""
+        """Remove PID lock file if owned by this process, stale, or corrupt."""
         existing = self._read_pid_lock()
         if existing is None:
+            if self.pid_path.is_file():
+                try:
+                    self.pid_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             return
         existing_pid = int(existing["pid"])
         if existing_pid == os.getpid() or not self._pid_alive(existing_pid):
@@ -1352,6 +1392,8 @@ class AutopilotDaemonSupervisor:
             cancel_evt.set()
         if self._in_flight.get(name) is existing:
             self._in_flight.pop(name, None)
+        if self._async_pending.get(name) is existing:
+            self._async_pending.pop(name, None)
         evict_count = self._evicted_lease_count.get(name, 0) + 1
         self._evicted_lease_count[name] = evict_count
         eviction_rec: dict[str, Any] = {
@@ -1409,6 +1451,34 @@ class AutopilotDaemonSupervisor:
                 if self._evict_if_expired_locked(key, existing, now_mono=now_mono, now_ts=now_ts):
                     evicted.append(key)
         return evicted
+
+    def lease_health(self) -> dict[str, Any]:
+        """Return a thread-safe snapshot of active in-flight leases and eviction counters."""
+        now_mono = time.monotonic()
+        with self._in_flight_lock:
+            active_leases: dict[str, dict[str, Any]] = {}
+            for name, state in self._in_flight.items():
+                t0_mono = float(state.get("t0_mono", now_mono))
+                lease_ttl_s = float(state.get("lease_ttl_s", self._lease_ttl_for_subsystem(name)))
+                lease_elapsed_s = round(max(0.0, now_mono - t0_mono), 3)
+                lease_remaining_s = round(max(0.0, lease_ttl_s - lease_elapsed_s), 3)
+                expired = now_mono >= float(state.get("lease_expires_mono", float("inf")))
+                active_leases[name] = {
+                    "lease_ttl_s": round(lease_ttl_s, 3),
+                    "lease_elapsed_s": lease_elapsed_s,
+                    "lease_remaining_s": lease_remaining_s,
+                    "expired": expired,
+                    "has_process": state.get("process") is not None,
+                    "evicted": bool(state.get("evicted", False)),
+                }
+            evicted_counts = dict(self._evicted_lease_count)
+            last_evictions = {k: dict(v) for k, v in self._last_eviction.items()}
+        return {
+            "active_leases": active_leases,
+            "evicted_counts": evicted_counts,
+            "last_evictions": last_evictions,
+            "total_evicted": sum(evicted_counts.values()),
+        }
 
     def _check_stalled_in_flight(self, name: str, now_ts: float) -> SubsystemReceipt | None:
         cadence = self.cadences[name]
@@ -1784,6 +1854,7 @@ class AutopilotDaemonSupervisor:
         now_ts = self._clock()
         now_iso = _utc_iso(now_ts)
         self._tick_count += 1
+        self.evict_expired_in_flight()
         if not dry_run:
             self._schedule_hook_watchdog(now_ts)
 
@@ -2167,6 +2238,12 @@ class AutopilotDaemonSupervisor:
             "active_subsystems": active_subsystems,
             "shifts_dir": shifts_dir,
             "tick_cells": status_data.get("tick_cells") or dict(self._last_tick_cells),
+            "lease_health": self.lease_health(),
+            "last_hook_watchdog_event": (
+                dict(self._last_hook_watchdog_event)
+                if self._last_hook_watchdog_event is not None
+                else None
+            ),
         }
 
     def run_chaos_suite(

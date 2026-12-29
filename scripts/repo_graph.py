@@ -42,8 +42,241 @@ except ImportError:
                 print(json.dumps(data))
 
 IGNORED_DIRS: frozenset[str] = frozenset(
-    {".git", ".ops", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache"}
+    {
+        ".git",
+        ".ops",
+        "__pycache__",
+        ".venv",
+        "venv",
+        "node_modules",
+        ".pytest_cache",
+        ".worktrees",
+        "workspaces",
+        "build",
+        "dist",
+        "target",
+        "out",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+        ".nox",
+        ".eggs",
+        "site-packages",
+        "vendor",
+        "third_party",
+        ".next",
+        ".nuxt",
+        ".cargo",
+        "htmlcov",
+        "coverage",
+    }
 )
+
+DEFAULT_CODE_GRAPH_MAX_MB = 128.0
+CODE_GRAPH_MAX_MB_ENV = "FRACTALPUS_CODE_GRAPH_MAX_MB"
+_BYTES_PER_MB = 1024 * 1024
+
+
+def get_code_graph_max_bytes(max_mb: float | None = None) -> int:
+    """Return the hard byte cap for ``code_graph.db`` (default 128 MiB)."""
+    if max_mb is not None:
+        try:
+            val = float(max_mb)
+            if math.isfinite(val) and val > 0.0:
+                return max(1, int(val * _BYTES_PER_MB))
+        except (TypeError, ValueError):
+            pass
+    raw = os.environ.get(CODE_GRAPH_MAX_MB_ENV, "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if math.isfinite(val) and val > 0.0:
+                return max(1, int(val * _BYTES_PER_MB))
+        except ValueError:
+            pass
+    return int(DEFAULT_CODE_GRAPH_MAX_MB * _BYTES_PER_MB)
+
+
+def db_total_size_bytes(db_path: Path | str) -> int:
+    """Return combined byte size of a SQLite DB and its ``-wal``/``-shm`` sidecars."""
+    base = Path(db_path)
+    total = 0
+    for suffix in ("", "-wal", "-shm"):
+        candidate = Path(f"{base}{suffix}") if suffix else base
+        try:
+            if candidate.is_file():
+                total += candidate.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def _remove_db_and_sidecars(db_path: Path) -> None:
+    """Safely remove a SQLite DB and its ``-wal``/``-shm`` sidecars (main DB first)."""
+    if db_path.exists():
+        try:
+            db_path.unlink()
+        except OSError:
+            return
+    for suffix in ("-wal", "-shm"):
+        candidate = Path(f"{db_path}{suffix}")
+        try:
+            if candidate.exists():
+                candidate.unlink()
+        except OSError:
+            pass
+
+
+@dataclass(frozen=True)
+class _GitignoreRule:
+    regex: re.Pattern[str]
+    negated: bool
+    dir_only: bool
+
+
+def _gitignore_glob_to_regex(pattern: str) -> str:
+    """Convert a single gitignore glob segment (without leading/trailing ``/``) to regex."""
+    out: list[str] = []
+    i = 0
+    n = len(pattern)
+    while i < n:
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern[i:] == "/**":
+            out.append("/.*")
+            i = n
+        elif pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            out.append("[^/]")
+            i += 1
+        elif pattern[i] == "[":
+            end = pattern.find("]", i + 1)
+            if end == -1:
+                out.append(re.escape("["))
+                i += 1
+            else:
+                body = pattern[i + 1 : end]
+                if body.startswith("!"):
+                    body = "^" + body[1:]
+                elif body.startswith("^"):
+                    body = "\\" + body
+                out.append(f"[{body}]")
+                i = end + 1
+        elif pattern[i] == "\\" and i + 1 < n:
+            out.append(re.escape(pattern[i + 1]))
+            i += 2
+        else:
+            out.append(re.escape(pattern[i]))
+            i += 1
+    return "".join(out)
+
+
+def _strip_unescaped_trailing_ws(line: str) -> str:
+    """Strip unescaped trailing spaces/tabs per gitignore rules."""
+    end = len(line)
+    while end > 0 and line[end - 1] in (" ", "\t"):
+        bs_count = 0
+        j = end - 2
+        while j >= 0 and line[j] == "\\":
+            bs_count += 1
+            j -= 1
+        if bs_count % 2 == 1:
+            break
+        end -= 1
+    return line[:end]
+
+
+class _GitignoreMatcher:
+    """Pure-stdlib matcher for root ``.gitignore`` directory and glob patterns."""
+
+    def __init__(self, rules: tuple[_GitignoreRule, ...] = ()) -> None:
+        self._rules = rules
+
+    def __bool__(self) -> bool:
+        return bool(self._rules)
+
+    @classmethod
+    def from_text(cls, text: str) -> "_GitignoreMatcher":
+        rules: list[_GitignoreRule] = []
+        for raw_line in text.splitlines():
+            line = _strip_unescaped_trailing_ws(raw_line.rstrip("\r\n"))
+            if not line:
+                continue
+            if line.startswith("#"):
+                continue
+            negated = False
+            if line.startswith("!"):
+                negated = True
+                line = line[1:]
+            elif line.startswith(r"\#") or line.startswith(r"\!"):
+                line = line[1:]
+            if not line:
+                continue
+            dir_only = line.endswith("/")
+            if dir_only:
+                line = line.rstrip("/")
+            if not line:
+                continue
+            anchored = line.startswith("/") or ("/" in line)
+            if line.startswith("/"):
+                line = line.lstrip("/")
+            if not line:
+                continue
+            body_re = _gitignore_glob_to_regex(line)
+            prefix = "^" if anchored else "(?:^|/)"
+            try:
+                compiled = re.compile(f"{prefix}{body_re}$")
+            except re.error:
+                continue
+            rules.append(_GitignoreRule(regex=compiled, negated=negated, dir_only=dir_only))
+        return cls(tuple(rules))
+
+    def is_ignored(self, rel_posix: str, *, is_dir: bool = False) -> bool:
+        """Return True if ``rel_posix`` (relative to repo root) is ignored."""
+        if not self._rules:
+            return False
+        norm = rel_posix.replace("\\", "/").strip("/")
+        if not norm:
+            return False
+        ignored = False
+        for rule in self._rules:
+            if rule.dir_only and not is_dir:
+                continue
+            if rule.regex.search(norm):
+                ignored = not rule.negated
+        return ignored
+
+    def is_ignored_path(self, rel_posix: str, *, is_dir: bool = False) -> bool:
+        """Return True if ``rel_posix`` or any ancestor directory is ignored."""
+        if not self._rules:
+            return False
+        norm = rel_posix.replace("\\", "/").strip("/")
+        if not norm:
+            return False
+        parts = norm.split("/")
+        for idx in range(1, len(parts)):
+            ancestor = "/".join(parts[:idx])
+            if self.is_ignored(ancestor, is_dir=True):
+                return True
+        return self.is_ignored(norm, is_dir=is_dir)
+
+
+def _load_gitignore(repo_root: Path) -> _GitignoreMatcher:
+    """Load root ``.gitignore`` from ``repo_root`` (empty matcher if absent)."""
+    gitignore_path = repo_root / ".gitignore"
+    try:
+        if not gitignore_path.is_file():
+            return _GitignoreMatcher()
+        text = gitignore_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return _GitignoreMatcher()
+    return _GitignoreMatcher.from_text(text)
 
 DURABILITY_HIGH = "HIGH"
 DURABILITY_MEDIUM = "MEDIUM"
@@ -1037,7 +1270,12 @@ def _test_tree_references_targets(
     return False
 
 
-def _to_posix_rel(path: Path | str, repo_root: Path) -> str | None:
+def _to_posix_rel(
+    path: Path | str,
+    repo_root: Path,
+    *,
+    gitignore: _GitignoreMatcher | None = None,
+) -> str | None:
     """Normalize a path to POSIX rel_path under repo_root, or None if outside/ignored."""
     raw = Path(path)
     if raw.is_absolute():
@@ -1055,23 +1293,40 @@ def _to_posix_rel(path: Path | str, repo_root: Path) -> str | None:
         return None
     if parts[-1] in IGNORED_DIRS:
         return None
-    return "/".join(parts)
+    rel_posix = "/".join(parts)
+    matcher = _load_gitignore(repo_root) if gitignore is None else gitignore
+    if matcher and matcher.is_ignored_path(rel_posix, is_dir=candidate.is_dir()):
+        return None
+    return rel_posix
 
 
 def _walk_python_files(repo_root: Path) -> list[str]:
     """Return sorted POSIX relative paths for all Python files under repo_root."""
+    gitignore = _load_gitignore(repo_root)
     results: list[str] = []
     for dirpath, dirnames, filenames in os.walk(repo_root):
-        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
+        cur_dir = Path(dirpath)
+        try:
+            rel_dir = cur_dir.relative_to(repo_root)
+            rel_dir_posix = "" if not rel_dir.parts else "/".join(rel_dir.parts)
+        except ValueError:
+            rel_dir_posix = ""
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in IGNORED_DIRS:
+                continue
+            child_rel = f"{rel_dir_posix}/{d}" if rel_dir_posix else d
+            if gitignore.is_ignored(child_rel, is_dir=True):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
         for fname in sorted(filenames):
             if not fname.endswith(".py"):
                 continue
-            full = Path(dirpath) / fname
-            try:
-                rel = full.relative_to(repo_root)
-            except ValueError:
+            file_rel = f"{rel_dir_posix}/{fname}" if rel_dir_posix else fname
+            if gitignore.is_ignored(file_rel, is_dir=False):
                 continue
-            results.append("/".join(rel.parts))
+            results.append(file_rel)
     results.sort()
     return results
 
@@ -1182,8 +1437,16 @@ def _resolve_import_target(
 class RepoGraph:
     """SQLite WAL + FTS5 BM25F code graph for Python repositories."""
 
-    def __init__(self, db_path: Path | str, repo_root: Path | str | None = None) -> None:
+    def __init__(
+        self,
+        db_path: Path | str,
+        repo_root: Path | str | None = None,
+        *,
+        max_db_mb: float | None = None,
+    ) -> None:
         self._is_memory = str(db_path) == ":memory:"
+        self.max_db_bytes = get_code_graph_max_bytes(max_db_mb)
+        self.was_reset_for_size_cap = False
         if self._is_memory:
             self.db_path = Path(":memory:")
             self.repo_root = (
@@ -1203,6 +1466,18 @@ class RepoGraph:
                     self.repo_root = self.db_path.parent.resolve()
             else:
                 self.repo_root = Path(repo_root).resolve()
+            if self.db_path.exists() or any(
+                Path(f"{self.db_path}{s}").exists() for s in ("-wal", "-shm")
+            ):
+                if db_total_size_bytes(self.db_path) > self.max_db_bytes:
+                    _remove_db_and_sidecars(self.db_path)
+                    remaining = db_total_size_bytes(self.db_path)
+                    if remaining > self.max_db_bytes:
+                        raise OSError(
+                            f"code_graph DB exceeds size cap ({remaining} > {self.max_db_bytes} bytes) "
+                            "and could not be reset"
+                        )
+                    self.was_reset_for_size_cap = True
             self._conn = sqlite3.connect(str(self.db_path))
 
         self.last_parse_errors: dict[str, str] = {}
@@ -1224,12 +1499,55 @@ class RepoGraph:
             self.close()
             raise
 
+    def _estimated_db_bytes(self) -> int:
+        """Return max of on-disk DB+sidecar bytes and SQLite page_count*page_size."""
+        on_disk = 0 if self._is_memory else db_total_size_bytes(self.db_path)
+        if self._conn is None:
+            return on_disk
+        try:
+            pc_row = self._conn.execute("PRAGMA page_count;").fetchone()
+            ps_row = self._conn.execute("PRAGMA page_size;").fetchone()
+            logical = int(pc_row[0]) * int(ps_row[0]) if pc_row and ps_row else 0
+        except sqlite3.Error:
+            logical = 0
+        return max(on_disk, logical)
+
+    def _reset_oversized_db(self) -> None:
+        """Close, remove oversized DB + sidecars, and recreate an empty bounded DB."""
+        if self._is_memory:
+            return
+        try:
+            if self._conn is not None:
+                self._conn.rollback()
+        except sqlite3.Error:
+            pass
+        self.close()
+        _remove_db_and_sidecars(self.db_path)
+        remaining = db_total_size_bytes(self.db_path)
+        if remaining > self.max_db_bytes:
+            raise OSError(
+                f"code_graph DB exceeds size cap ({remaining} > {self.max_db_bytes} bytes) "
+                "and could not be reset"
+            )
+        self.was_reset_for_size_cap = True
+        self._conn = sqlite3.connect(str(self.db_path))
+        self._conn.execute("PRAGMA busy_timeout = 5000;")
+        row = self._conn.execute("PRAGMA journal_mode;").fetchone()
+        if not row or str(row[0]).lower() != "wal":
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA synchronous=NORMAL;")
+        self._init_schema()
+        try:
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        except sqlite3.Error:
+            pass
+
     @classmethod
-    def for_repo(cls, repo_root: Path | str) -> "RepoGraph":
+    def for_repo(cls, repo_root: Path | str, *, max_db_mb: float | None = None) -> "RepoGraph":
         """Open or create ``<repo_root>/.ops/cache/code_graph.db``."""
         root = Path(repo_root).resolve()
         db_path = root / ".ops" / "cache" / "code_graph.db"
-        return cls(db_path=db_path, repo_root=root)
+        return cls(db_path=db_path, repo_root=root, max_db_mb=max_db_mb)
 
     @classmethod
     def open_for_impact(
@@ -1300,22 +1618,23 @@ class RepoGraph:
     ) -> dict[str, Any]:
         """Compute impacted test files without building a full cold SQLite graph."""
         root = Path(repo_root).resolve()
+        gitignore = _load_gitignore(root)
 
         normalized_changed: list[str] = []
         seen_changed: set[str] = set()
         for raw_path in changed_paths:
-            rel = _to_posix_rel(raw_path, root)
+            rel = _to_posix_rel(raw_path, root, gitignore=gitignore)
             if rel is None:
                 fallback = _strip_leading_dot_slash(str(raw_path))
-                if fallback:
+                if fallback and not gitignore.is_ignored_path(fallback):
                     rel = fallback
             if rel and rel not in seen_changed:
                 seen_changed.add(rel)
                 normalized_changed.append(rel)
 
-        # Warm DB fast path: reuse existing complete cache DB if available.
+        # Warm DB fast path: reuse existing complete cache DB if within size cap.
         db_path = root / ".ops" / "cache" / "code_graph.db"
-        if db_path.is_file():
+        if db_path.is_file() and db_total_size_bytes(db_path) <= get_code_graph_max_bytes():
             try:
                 with cls.for_repo(root) as graph:
                     if graph.is_build_complete():
@@ -1429,11 +1748,19 @@ class RepoGraph:
         if tests_dir.is_dir() and needle_tuple:
             for dirpath, dirnames, filenames in os.walk(tests_dir):
                 cur_dir = Path(dirpath)
+                try:
+                    rel_dir = cur_dir.relative_to(root)
+                    rel_dir_posix = "" if not rel_dir.parts else "/".join(rel_dir.parts)
+                except ValueError:
+                    rel_dir_posix = ""
                 dirnames[:] = sorted(
                     d
                     for d in dirnames
                     if d not in IGNORED_DIRS
                     and not (d == "fixtures" and cur_dir == tests_dir)
+                    and not gitignore.is_ignored(
+                        f"{rel_dir_posix}/{d}" if rel_dir_posix else d, is_dir=True
+                    )
                 )
                 for fname in sorted(filenames):
                     if not fname.endswith(".py"):
@@ -1444,6 +1771,8 @@ class RepoGraph:
                     try:
                         rel = "/".join(full_path.relative_to(root).parts)
                     except ValueError:
+                        continue
+                    if gitignore.is_ignored(rel, is_dir=False):
                         continue
                     if rel in impacted_tests or not _is_test_file(rel):
                         continue
@@ -1893,6 +2222,9 @@ class RepoGraph:
         root = Path(repo_root).resolve() if repo_root is not None else self.repo_root
         self.repo_root = root
 
+        if not self._is_memory and db_total_size_bytes(self.db_path) > self.max_db_bytes:
+            self._reset_oversized_db()
+
         cur = self._conn.cursor()
         rev = self._bump_revision()
         cur.execute("DELETE FROM graph_meta WHERE key = 'build_complete'")
@@ -1918,8 +2250,40 @@ class RepoGraph:
             self._insert_parsed_file(parsed, revision=rev, durability=dur)
             alias_cache[rel_path] = parsed.import_aliases
             parsed_count += 1
+            if not self._is_memory and parsed_count % 25 == 0:
+                if self._estimated_db_bytes() > self.max_db_bytes:
+                    self._reset_oversized_db()
+                    self.last_stats = {
+                        "backdated_count": 0,
+                        "semantic_changed_count": 0,
+                        "durability_skipped_high": 0,
+                        "skipped_unchanged": 0,
+                        "size_cap_exceeded": 1,
+                    }
+                    return 0
+
+        if not self._is_memory and self._estimated_db_bytes() > self.max_db_bytes:
+            self._reset_oversized_db()
+            self.last_stats = {
+                "backdated_count": 0,
+                "semantic_changed_count": 0,
+                "durability_skipped_high": 0,
+                "skipped_unchanged": 0,
+                "size_cap_exceeded": 1,
+            }
+            return 0
 
         self._resolve_edges(alias_cache, rowids_to_resolve=None)
+        if not self._is_memory and self._estimated_db_bytes() > self.max_db_bytes:
+            self._reset_oversized_db()
+            self.last_stats = {
+                "backdated_count": 0,
+                "semantic_changed_count": 0,
+                "durability_skipped_high": 0,
+                "skipped_unchanged": 0,
+                "size_cap_exceeded": 1,
+            }
+            return 0
         for dur in seen_durabilities:
             cur.execute(
                 "INSERT OR REPLACE INTO graph_meta (key, value) VALUES (?, ?)",
@@ -1956,10 +2320,22 @@ class RepoGraph:
         root = Path(repo_root).resolve() if repo_root is not None else self.repo_root
         self.repo_root = root
 
+        if not self._is_memory and self._estimated_db_bytes() > self.max_db_bytes:
+            self._reset_oversized_db()
+            self.last_stats = {
+                "backdated_count": 0,
+                "semantic_changed_count": 0,
+                "durability_skipped_high": 0,
+                "skipped_unchanged": 0,
+                "size_cap_exceeded": 1,
+            }
+            return 0
+
+        gitignore = _load_gitignore(root)
         normalized: list[str] = []
         seen_norm: set[str] = set()
         for raw_path in changed_paths:
-            rel = _to_posix_rel(raw_path, root)
+            rel = _to_posix_rel(raw_path, root, gitignore=gitignore)
             if rel is None or not rel.endswith(".py") or rel in seen_norm:
                 continue
             seen_norm.add(rel)

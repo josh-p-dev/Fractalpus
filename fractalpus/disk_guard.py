@@ -24,6 +24,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "DEFAULT_WARN_GB",
     "DEFAULT_BLOCK_GB",
+    "DEFAULT_CODE_GRAPH_MAX_MB",
     "DISABLE_DISK_GUARD_ENV",
     "PROTECTED_WAVE_NAMES",
     "DEFAULT_MIN_AGE_HOURS",
@@ -37,12 +38,15 @@ __all__ = [
 SCHEMA_VERSION = "1.0"
 DEFAULT_WARN_GB = 15.0
 DEFAULT_BLOCK_GB = 5.0
+DEFAULT_CODE_GRAPH_MAX_MB = 128.0
 DISABLE_DISK_GUARD_ENV = "FRACTALPUS_DISABLE_DISK_GUARD"
 PROTECTED_WAVE_NAMES = frozenset({"v3_foom"})
 DEFAULT_MIN_AGE_HOURS = 24.0
 
 _WARN_GB_ENV = "FRACTALPUS_DISK_WARN_GB"
 _BLOCK_GB_ENV = "FRACTALPUS_DISK_BLOCK_GB"
+_CODE_GRAPH_MAX_MB_ENV = "FRACTALPUS_CODE_GRAPH_MAX_MB"
+_BYTES_PER_MB = 1024**2
 _BYTES_PER_GB = 1024**3
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
 _LIVE_OPS_NAMES = frozenset({".ops", "shifts", "bus", "briefs"})
@@ -822,6 +826,188 @@ def _is_live_operational(cand_path: Path, ops_path: Path) -> bool:
     return False
 
 
+def _parse_code_graph_max_bytes(
+    explicit_mb: float | int | str | None,
+    env_map: Mapping[str, str],
+) -> int:
+    if explicit_mb is not None:
+        try:
+            val = float(explicit_mb)
+            if math.isfinite(val) and val > 0.0:
+                return max(1, int(val * _BYTES_PER_MB))
+        except (TypeError, ValueError):
+            pass
+    raw = env_map.get(_CODE_GRAPH_MAX_MB_ENV)
+    if raw is not None and str(raw).strip() != "":
+        try:
+            val = float(str(raw).strip())
+            if math.isfinite(val) and val > 0.0:
+                return max(1, int(val * _BYTES_PER_MB))
+        except ValueError:
+            pass
+    return int(DEFAULT_CODE_GRAPH_MAX_MB * _BYTES_PER_MB)
+
+
+def _audit_and_reap_code_graph(
+    ops_path: Path,
+    *,
+    apply: bool,
+    now_ts: float,
+    min_age: float,
+    min_age_seconds: float,
+    max_code_graph_bytes: int,
+    disk_status: str,
+    protect_lower: set[str],
+    candidates: list[dict[str, Any]],
+    protected: list[dict[str, Any]],
+    deleted: list[dict[str, Any]],
+    errors: list[dict[str, Any]],
+) -> None:
+    """Audit (and optionally reap) oversized or stale-under-pressure code_graph.db + sidecars."""
+    cache_dir = ops_path / "cache"
+    if not cache_dir.exists() and not _is_link_or_reparse(cache_dir):
+        return
+    if _is_link_or_reparse(cache_dir):
+        protected.append(
+            {
+                "path": str(cache_dir / "code_graph.db"),
+                "kind": "code_graph_db",
+                "reason_code": "reparse_or_symlink",
+                "reason": "Cache directory is a symlink or reparse point.",
+                "size_bytes": 0,
+            }
+        )
+        return
+    if not cache_dir.is_dir():
+        return
+
+    members: list[tuple[Path, str]] = []
+    for suffix, kind in (
+        ("", "code_graph_db"),
+        ("-wal", "code_graph_sidecar"),
+        ("-shm", "code_graph_sidecar"),
+    ):
+        cand = cache_dir / f"code_graph.db{suffix}"
+        if cand.exists() or _is_link_or_reparse(cand):
+            members.append((cand, kind))
+    if not members:
+        return
+
+    if "code_graph" in protect_lower or "code_graph.db" in protect_lower:
+        for cand, kind in members:
+            size_bytes = 0 if _is_link_or_reparse(cand) else _inspect_tree(cand)[0]
+            protected.append(
+                {
+                    "path": str(cand),
+                    "kind": kind,
+                    "reason_code": "protected_name",
+                    "reason": "Matches protected name: code_graph.db.",
+                    "size_bytes": size_bytes,
+                }
+            )
+        return
+
+    non_link_members: list[tuple[Path, str, int, float]] = []
+    total_size = 0
+    newest_mtime = 0.0
+    for cand, kind in members:
+        if _is_link_or_reparse(cand):
+            protected.append(
+                {
+                    "path": str(cand),
+                    "kind": kind,
+                    "reason_code": "reparse_or_symlink",
+                    "reason": "Candidate is a symlink or reparse point.",
+                    "size_bytes": 0,
+                }
+            )
+            continue
+        try:
+            st = os.lstat(cand)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        size_bytes = int(st.st_size)
+        mtime = float(st.st_mtime)
+        total_size += size_bytes
+        newest_mtime = max(newest_mtime, mtime)
+        non_link_members.append((cand, kind, size_bytes, mtime))
+
+    if not non_link_members:
+        return
+
+    age_seconds = max(0.0, now_ts - newest_mtime)
+    oversized = total_size > max_code_graph_bytes
+    under_pressure = disk_status in {"warn", "block"}
+    stale_under_pressure = under_pressure and age_seconds >= min_age_seconds
+
+    if not oversized and not stale_under_pressure:
+        reason_code = "too_recent" if under_pressure else "code_graph_within_bounds"
+        reason = (
+            f"Under disk pressure ({disk_status}) but newest mtime is "
+            f"{age_seconds / 3600.0:.2f}h old (< min_age_hours={min_age:.2f}h)."
+            if under_pressure
+            else (
+                f"Within size cap ({total_size} <= {max_code_graph_bytes} bytes) "
+                f"and disk status is {disk_status}."
+            )
+        )
+        for cand, kind, size_bytes, _ in non_link_members:
+            protected.append(
+                {
+                    "path": str(cand),
+                    "kind": kind,
+                    "reason_code": reason_code,
+                    "reason": reason,
+                    "size_bytes": size_bytes,
+                }
+            )
+        return
+
+    trigger_reason = (
+        "oversized_code_graph" if oversized else "stale_code_graph_disk_pressure"
+    )
+    main_db_failed = False
+    for cand, kind, size_bytes, _ in non_link_members:
+        entry: dict[str, Any] = {
+            "path": str(cand),
+            "kind": kind,
+            "reason_code": trigger_reason,
+            "size_bytes": size_bytes,
+            "size_gb": round(size_bytes / _BYTES_PER_GB, 4),
+            "age_hours": round(age_seconds / 3600.0, 2),
+        }
+        candidates.append(entry)
+        if not apply:
+            continue
+        if kind == "code_graph_sidecar" and main_db_failed:
+            errors.append(
+                {
+                    "path": str(cand),
+                    "kind": kind,
+                    "error": "Skipped sidecar deletion because main code_graph.db could not be unlinked.",
+                }
+            )
+            continue
+        try:
+            if _is_link_or_reparse(cand):
+                raise OSError("refusing to delete symlink or reparse point")
+            cand.unlink()
+        except OSError as exc:
+            if kind == "code_graph_db":
+                main_db_failed = True
+            errors.append(
+                {
+                    "path": str(cand),
+                    "kind": kind,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+        else:
+            deleted.append(entry)
+
+
 def audit_and_reap_ops(
     ops_root: str | Path,
     *,
@@ -834,19 +1020,23 @@ def audit_and_reap_ops(
     worktree_root: str | Path | None = None,
     repo_root: str | Path | None = None,
     now_epoch: float | None = None,
+    code_graph_max_mb: float | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Audit (and optionally reap) stale operational artifacts under *ops_root*.
 
     Dry-run by default (`apply=False` performs zero deletions).
     """
+    env_map = os.environ if env is None else env
     ops_path = Path(ops_root)
     repo_path = Path(repo_root) if repo_root is not None else None
     wt_root_path = Path(worktree_root) if worktree_root is not None else None
     now_ts = time.time() if now_epoch is None else float(now_epoch)
     min_age = float(min_age_hours)
     min_age_seconds = max(0.0, min_age) * 3600.0
+    max_code_graph_bytes = _parse_code_graph_max_bytes(code_graph_max_mb, env_map)
 
-    disk_before = check_disk_space(ops_path)
+    disk_before = check_disk_space(ops_path, env=env_map)
 
     scan_dirs: list[Path] = [ops_path / "shifts"]
     if repo_path is not None:
@@ -1055,13 +1245,28 @@ def audit_and_reap_ops(
             else:
                 deleted.append(entry)
 
+    _audit_and_reap_code_graph(
+        ops_path,
+        apply=apply,
+        now_ts=now_ts,
+        min_age=min_age,
+        min_age_seconds=min_age_seconds,
+        max_code_graph_bytes=max_code_graph_bytes,
+        disk_status=str(disk_before.get("status", "ok")),
+        protect_lower=protected_lower,
+        candidates=candidates,
+        protected=protected,
+        deleted=deleted,
+        errors=errors,
+    )
+
     candidates.sort(key=lambda item: item["path"])
     protected.sort(key=lambda item: item["path"])
     deleted.sort(key=lambda item: item["path"])
 
     reclaimable_bytes = sum(int(item["size_bytes"]) for item in candidates)
     reclaimed_bytes = sum(int(item["size_bytes"]) for item in deleted)
-    disk_after = check_disk_space(ops_path)
+    disk_after = check_disk_space(ops_path, env=env_map)
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -1115,6 +1320,15 @@ def _build_parser() -> argparse.ArgumentParser:
         type=float,
         default=DEFAULT_MIN_AGE_HOURS,
         help=f"Minimum age in hours before reaping (default: {DEFAULT_MIN_AGE_HOURS}).",
+    )
+    reap_p.add_argument(
+        "--code-graph-max-mb",
+        type=float,
+        default=None,
+        help=(
+            "Maximum allowed size (MiB) for <ops_root>/cache/code_graph.db + sidecars "
+            f"(default: {DEFAULT_CODE_GRAPH_MAX_MB} or {_CODE_GRAPH_MAX_MB_ENV})."
+        ),
     )
     reap_p.add_argument(
         "--protect",
@@ -1179,6 +1393,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             include_runs=bool(args.include_runs),
             worktree_root=args.worktree_root,
             repo_root=args.repo_root,
+            code_graph_max_mb=args.code_graph_max_mb,
         )
         if args.json:
             print(json.dumps(result, indent=2))

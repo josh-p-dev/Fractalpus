@@ -10,10 +10,14 @@ import re
 from typing import Any
 
 from ._common import (
+    _CACHE_MISS,
     SCHEMA_VERSION,
     _atomic_write_json,
+    _cache_get,
+    _cache_set,
     _make_check,
     _read_json,
+    _read_text_cached,
     _resolve_attr,
     _resolve_ops_dir,
     _sha256_file,
@@ -22,6 +26,11 @@ from ._common import (
 
 _PYPROJECT_VER_RE = re.compile(r'(?m)^\s*version\s*=\s*["\']([^"\']+)["\']')
 _PYPROJECT_NAME_RE = re.compile(r'(?m)^\s*name\s*=\s*["\']([^"\']+)["\']')
+_MANIFEST_RELS: tuple[str, ...] = (
+    ".claude-plugin/plugin.json",
+    ".codex-plugin/plugin.json",
+    "plugin.json",
+)
 
 LOCKFILE_VERSION_KEYS: tuple[str, ...] = (
     "installed_version",
@@ -31,25 +40,49 @@ LOCKFILE_VERSION_KEYS: tuple[str, ...] = (
 )
 
 
-def _check_parity_release_semver(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
-    cid = "parity.release_semver"
-    versions: dict[str, str] = {}
+def _load_repo_manifests(repo_root: Path) -> dict[str, Any]:
+    """Load pyproject.toml and plugin.json manifests once per run."""
+    key = f"repo_manifests:{repo_root}"
+    cached = _cache_get(key)
+    if cached is not _CACHE_MISS:
+        return cached
 
+    pyproject_name: str | None = None
+    pyproject_version: str | None = None
     pyproject = repo_root / "pyproject.toml"
     if pyproject.is_file():
-        try:
-            m = _PYPROJECT_VER_RE.search(pyproject.read_text(encoding="utf-8"))
-            if m:
-                versions["pyproject.toml"] = m.group(1).strip()
-        except OSError:
-            pass
+        text, err = _read_text_cached(pyproject, encoding="utf-8")
+        if not err and text is not None:
+            name_m = _PYPROJECT_NAME_RE.search(text)
+            if name_m is not None:
+                pyproject_name = name_m.group(1).strip()
+            ver_m = _PYPROJECT_VER_RE.search(text)
+            if ver_m is not None:
+                pyproject_version = ver_m.group(1).strip()
 
-    for rel in (".claude-plugin/plugin.json", ".codex-plugin/plugin.json", "plugin.json"):
+    plugin_versions: dict[str, str] = {}
+    for rel in _MANIFEST_RELS:
         p = repo_root / rel
         if p.is_file():
             data, err = _read_json(p)
             if not err and isinstance(data, dict) and isinstance(data.get("version"), str):
-                versions[rel] = data["version"].strip()
+                plugin_versions[rel] = data["version"].strip()
+
+    result: dict[str, Any] = {
+        "pyproject_name": pyproject_name,
+        "pyproject_version": pyproject_version,
+        "plugin_versions": plugin_versions,
+    }
+    return _cache_set(key, result)
+
+
+def _check_parity_release_semver(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "parity.release_semver"
+    manifests = _load_repo_manifests(repo_root)
+    versions: dict[str, str] = {}
+    if manifests["pyproject_version"] is not None:
+        versions["pyproject.toml"] = manifests["pyproject_version"]
+    versions.update(manifests["plugin_versions"])
 
     if len(versions) <= 1:
         return _make_check(
@@ -172,25 +205,19 @@ def _check_parity_plugin_root_order(repo_root: Path, ctx: dict[str, Any]) -> dic
 
 
 def _detect_repo_version(repo_root: Path) -> tuple[str | None, str | None]:
-    pyproject = repo_root / "pyproject.toml"
-    if pyproject.is_file():
-        try:
-            text = pyproject.read_text(encoding="utf-8")
-            name_m = _PYPROJECT_NAME_RE.search(text)
-            if name_m is not None and name_m.group(1).strip().lower() == "fractalpus":
-                m = _PYPROJECT_VER_RE.search(text)
-                if m:
-                    return m.group(1).strip(), "pyproject.toml"
-        except OSError:
-            pass
-    for rel in (".claude-plugin/plugin.json", ".codex-plugin/plugin.json", "plugin.json"):
-        p = repo_root / rel
-        if p.is_file():
-            data, err = _read_json(p)
-            if not err and isinstance(data, dict) and isinstance(data.get("version"), str):
-                ver = data["version"].strip()
-                if ver:
-                    return ver, rel
+    manifests = _load_repo_manifests(repo_root)
+    pyproject_name = manifests["pyproject_name"]
+    pyproject_version = manifests["pyproject_version"]
+    if (
+        pyproject_name is not None
+        and pyproject_name.lower() == "fractalpus"
+        and pyproject_version is not None
+    ):
+        return pyproject_version, "pyproject.toml"
+    for rel in _MANIFEST_RELS:
+        ver = manifests["plugin_versions"].get(rel)
+        if ver:
+            return ver, rel
     return None, None
 
 

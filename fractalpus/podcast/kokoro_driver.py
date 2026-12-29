@@ -2,129 +2,37 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import json
-import os
 from pathlib import Path
-import re
-import shlex
 import shutil
-import subprocess
-import sys
 import tempfile
 from typing import Any
 
-from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+from fractalpus.podcast.accelerator_discovery import (
+    CLI_ENTRYPOINTS as _CLI_ENTRYPOINTS,  # noqa: F401
+    CONDA_HOME_NAMES as _CONDA_HOME_NAMES,  # noqa: F401
+    CONDA_SYSTEM_RELPATHS as _CONDA_SYSTEM_RELPATHS,  # noqa: F401
+    DEEP_PROBE_SCRIPT as _DEEP_PROBE_SCRIPT,
+    DEEP_PROBE_TIMEOUT_S as _DEEP_PROBE_TIMEOUT_S,  # noqa: F401
+    FAST_PROBE_SCRIPT as _FAST_PROBE_SCRIPT,  # noqa: F401
+    MACOS_CHILD_ENV_PRELUDE as _MACOS_CHILD_ENV_PRELUDE,  # noqa: F401
+    MACOS_ESPEAK_DYLIBS as _MACOS_ESPEAK_DYLIBS,  # noqa: F401
+    PROBE_TIMEOUT_S as _PROBE_TIMEOUT_S,  # noqa: F401
+    build_subprocess_env as _build_subprocess_env,  # noqa: F401
+    candidate_interpreters as _candidate_interpreters,  # noqa: F401
+    discover_accelerator_runtime,
+    macos_extra_bin_dirs as _macos_extra_bin_dirs,  # noqa: F401
+    probe_python_interpreter,
+    rank_backend_candidate as _select_backend_and_rank,  # noqa: F401
+    run_probe_subprocess as _run_subprocess,
+    shebang_interpreter as _shebang_interpreter,  # noqa: F401
+    which_tool as _which_tool,  # noqa: F401
+)
 
 KOKORO_SAMPLE_RATE = 24000
-_PROBE_TIMEOUT_S = 12.0
-_DEEP_PROBE_TIMEOUT_S = 45.0
-_CLI_ENTRYPOINTS = ("mlx_audio.tts.generate", "kokoro-tts", "kokoro")
-_CONDA_HOME_NAMES = ("miniforge3", "mambaforge", "miniconda3", "anaconda3", "micromamba")
-_CONDA_SYSTEM_RELPATHS = (
-    ("Caskroom", "miniforge", "base"),
-    ("Caskroom", "miniconda", "base"),
-    ("Caskroom", "mambaforge", "base"),
-    ("anaconda3",),
-    ("miniforge3",),
-    ("miniconda3",),
-)
-_MACOS_ESPEAK_DYLIBS = (
-    "/opt/homebrew/lib/libespeak-ng.dylib",
-    "/opt/homebrew/opt/espeak-ng/lib/libespeak-ng.dylib",
-    "/usr/local/lib/libespeak-ng.dylib",
-    "/usr/local/opt/espeak-ng/lib/libespeak-ng.dylib",
-)
-_PYTHON_BIN_RE = re.compile(r"^python3(?:\.\d+)?$")
-_EXEC_SHEBANG_RE = re.compile(r"""exec['"]?\s+['"]([^'"]+)['"]""")
-
-_MACOS_CHILD_ENV_PRELUDE = (
-    "if sys.platform == 'darwin':\n"
-    "    os.environ.setdefault('PYTORCH_ENABLE_MPS_FALLBACK', '1')\n"
-    "    if not os.environ.get('PHONEMIZER_ESPEAK_LIBRARY', '').strip():\n"
-    f"        for _p in {_MACOS_ESPEAK_DYLIBS!r}:\n"
-    "            if os.path.isfile(_p):\n"
-    "                os.environ['PHONEMIZER_ESPEAK_LIBRARY'] = _p\n"
-    "                break\n"
-)
-
-_FAST_PROBE_SCRIPT = r"""
-import importlib.util, json, sys
-def _has(name):
-    try:
-        return importlib.util.find_spec(name) is not None
-    except Exception:
-        return False
-print(json.dumps({
-    "python": sys.executable, "kokoro": _has("kokoro"), "soundfile": _has("soundfile"),
-    "torch": _has("torch"), "mlx_audio": _has("mlx_audio"), "kokoro_onnx": _has("kokoro_onnx"),
-    "cuda_available": None, "cuda_verified": False, "mps_available": None,
-    "mlx_available": None, "gpu_name": None, "probe_mode": "find_spec",
-}))
-"""
-
-_DEEP_PROBE_SCRIPT = (
-    "import importlib, json, os, sys\n"
-    + _MACOS_CHILD_ENV_PRELUDE
-    + r"""
-out = {
-    "python": sys.executable, "kokoro": False, "soundfile": False, "torch": False,
-    "mlx_audio": False, "kokoro_onnx": False, "cuda_available": None, "cuda_verified": False,
-    "mps_available": False, "mlx_available": False, "gpu_name": None,
-    "mps_gpu_name": None, "mlx_gpu_name": None, "probe_mode": "deep_import",
-}
-try:
-    from kokoro import KPipeline  # noqa: F401
-    out["kokoro"] = True
-except Exception:
-    pass
-try:
-    import soundfile  # noqa: F401
-    out["soundfile"] = True
-except Exception:
-    pass
-try:
-    import torch
-    cuda_ok = bool(torch.cuda.is_available())
-    gpu_name = str(torch.cuda.get_device_name(0)) if cuda_ok else None
-    mps_b = getattr(getattr(torch, "backends", None), "mps", None)
-    try:
-        mps_ok = bool(mps_b.is_available()) if mps_b is not None else False
-    except Exception:
-        mps_ok = False
-    out.update({"torch": True, "cuda_available": cuda_ok, "cuda_verified": True, "mps_available": mps_ok, "gpu_name": gpu_name})
-    if mps_ok:
-        out["mps_gpu_name"] = "Apple Silicon (MPS)"
-except Exception:
-    pass
-try:
-    importlib.import_module("mlx_audio.tts")
-    import mlx.core as mx
-    metal = getattr(mx, "metal", None)
-    mlx_ok = bool(metal.is_available()) if metal is not None and hasattr(metal, "is_available") else True
-    mlx_gpu = None
-    if mlx_ok and metal is not None and callable(getattr(metal, "device_info", None)):
-        try:
-            info = metal.device_info()
-            mlx_gpu = str(info["device_name"]) if isinstance(info, dict) and info.get("device_name") else None
-        except Exception:
-            pass
-    out.update({"mlx_audio": True, "mlx_available": mlx_ok})
-    if mlx_ok:
-        out["mlx_gpu_name"] = mlx_gpu or "Apple Silicon (MLX)"
-except Exception:
-    pass
-try:
-    from kokoro_onnx import Kokoro  # noqa: F401
-    out["kokoro_onnx"] = True
-except Exception:
-    pass
-print(json.dumps(out))
-"""
-)
-
 _PROBE_SCRIPT = _DEEP_PROBE_SCRIPT
 
 _BATCH_SYNTH_SCRIPT = (
@@ -139,7 +47,10 @@ except Exception:
     sf = None
 
 SAMPLE_RATE, SILENCE_RMS_THRESHOLD = 24000, 1e-4
-LEAKED_SPEAKER_RE = re.compile(r"^\s*(?:Maya|Leo|Narrator|Host|Speaker)\s*:", re.IGNORECASE)
+LEAKED_SPEAKER_RE = re.compile(
+    r"^\s*(?:[-•*]\s+)?(?:\*\*)?\[?(?:Maya|Leo|Narrator|(?:Co-?)?Host(?:\s*\d+)?|Guest(?:\s*[A-Za-z0-9]+)?|Interviewer(?:\s*\d+)?|Speaker(?:[_\s-]*[A-Za-z0-9]+)?)\]?\s*(?::\*\*|\*\*:|:)",
+    re.IGNORECASE,
+)
 DEFAULT_MLX_MODELS = ("mlx-community/Kokoro-82M-bf16", "Prince-Canuma/Kokoro-82M-bf16", "hexgrad/Kokoro-82M")
 
 
@@ -214,10 +125,20 @@ def _init_mlx_backend(state: dict[str, object]):
 def _init_kokoro_backend(state: dict[str, object]):
     import torch
     from kokoro import KPipeline
-    cuda_ok = bool(torch.cuda.is_available())
+    cuda_ok = False
+    gpu_name = "cpu"
+    try:
+        if bool(torch.cuda.is_available()):
+            count_fn = getattr(torch.cuda, "device_count", None)
+            if (int(count_fn()) if callable(count_fn) else 1) > 0:
+                name = str(torch.cuda.get_device_name(0))
+                if name.strip():
+                    cuda_ok, gpu_name = True, name
+    except Exception:
+        cuda_ok, gpu_name = False, "cpu"
     mps_b = getattr(getattr(torch, "backends", None), "mps", None)
     mps_ok = bool(mps_b.is_available()) if mps_b is not None else False
-    device, gpu_name = ("cuda", str(torch.cuda.get_device_name(0))) if cuda_ok else (("mps", "Apple Silicon (MPS)") if mps_ok else ("cpu", "cpu"))
+    device, gpu_name = ("cuda", gpu_name) if cuda_ok else (("mps", "Apple Silicon (MPS)") if mps_ok else ("cpu", "cpu"))
     try:
         pipeline = KPipeline(lang_code="a", repo_id="hexgrad/Kokoro-82M", device=device)
     except Exception:
@@ -363,253 +284,13 @@ if __name__ == "__main__":
 )
 
 
-def _macos_extra_bin_dirs(home: Path) -> list[Path]:
-    return [Path("/opt/homebrew/bin"), Path("/usr/local/bin"), home / ".local" / "bin"]
-
-
-def _build_subprocess_env(
-    base_env: Mapping[str, str] | None = None, *, platform: str | None = None,
-    home: Path | None = None, extra_bin_dirs: Sequence[Path] | None = None,
-    espeak_candidates: Sequence[Path] | None = None,
-) -> dict[str, str]:
-    """Build subprocess environment with macOS GUI PATH, espeak-ng, and MPS fallback."""
-    env = dict(os.environ) if base_env is None else dict(base_env)
-    if (sys.platform if platform is None else platform) != "darwin":
-        return env
-    add_dirs = list(extra_bin_dirs) if extra_bin_dirs is not None else _macos_extra_bin_dirs(Path.home() if home is None else home)
-    existing = [p for p in env.get("PATH", "").split(":") if p]
-    for d in add_dirs:
-        if (s := d.as_posix()) and s not in existing:
-            existing.append(s)
-    env["PATH"] = ":".join(existing)
-    if not env.get("PHONEMIZER_ESPEAK_LIBRARY", "").strip():
-        dylibs = tuple(espeak_candidates) if espeak_candidates is not None else tuple(Path(p) for p in _MACOS_ESPEAK_DYLIBS)
-        if found_dylib := next((str(p) for p in dylibs if p.is_file()), None):
-            env["PHONEMIZER_ESPEAK_LIBRARY"] = found_dylib
-    if not env.get("PYTORCH_ENABLE_MPS_FALLBACK", "").strip():
-        env["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
-    return env
-
-
-def _which_tool(
-    name: str, *, platform: str | None = None,
-    extra_dirs: Sequence[Path] | None = None, home: Path | None = None,
-) -> str | None:
-    """Resolve an executable on PATH, falling back to Homebrew/local dirs on macOS."""
-    if found := shutil.which(name):
-        return found
-    if (sys.platform if platform is None else platform) != "darwin" and extra_dirs is None:
-        return None
-    dirs = list(extra_dirs) if extra_dirs is not None else _macos_extra_bin_dirs(Path.home() if home is None else home)
-    if path_str := os.pathsep.join(str(d) for d in dirs if d.is_dir()):
-        if found := shutil.which(name, path=path_str):
-            return found
-    return next((str(d / name) for d in dirs if (d / name).is_file() and (os.name == "nt" or os.access(d / name, os.X_OK))), None)
-
-
-def _shebang_interpreter(
-    script_path: Path, *, platform: str | None = None,
-    extra_dirs: Sequence[Path] | None = None, home: Path | None = None,
-) -> Path | None:
-    """Extract a Python interpreter path from a CLI entrypoint script's shebang."""
-    try:
-        head = script_path.read_bytes()[:1024]
-    except OSError:
-        return None
-    if not head.startswith(b"#!"):
-        return None
-    lines = head.decode("utf-8", errors="replace").splitlines()
-    first = lines[0][2:].strip() if lines else ""
-    if not first:
-        return None
-    if (direct := Path(first)).is_file() and "python" in direct.name.lower():
-        return direct
-    try:
-        parts = shlex.split(first, posix=(os.name != "nt"))
-    except ValueError:
-        parts = first.split()
-    if not parts:
-        return None
-    head_name = Path(parts[0]).name.lower()
-    if head_name == "sh" and len(lines) >= 2:
-        match = _EXEC_SHEBANG_RE.search(lines[1])
-        target = Path(match.group(1)) if match else None
-        return target if target and target.is_file() and "python" in target.name.lower() else None
-    if head_name == "env":
-        for tok in parts[1:]:
-            if tok.startswith("-") or "=" in tok:
-                continue
-            resolved = _which_tool(tok, platform=platform, extra_dirs=extra_dirs, home=home) if "python" in tok.lower() else None
-            return Path(resolved) if resolved else None
-        return None
-    cand = Path(parts[0])
-    return cand if cand.is_file() and "python" in cand.name.lower() else None
-
-
-def _candidate_interpreters(
-    *,
-    home: Path | None = None,
-    cwd: Path | None = None,
-    platform: str | None = None,
-    system_prefixes: Sequence[Path] | None = None,
-    extra_bin_dirs: Sequence[Path] | None = None,
-) -> list[Path]:
-    """Build a deduplicated list of candidate Python interpreters without hardcoded user paths."""
-    plat = sys.platform if platform is None else platform
-    is_posix = plat != "win32" and (plat == "darwin" or os.name != "nt")
-    resolved_home = Path.home() if home is None else home
-    resolved_cwd = Path.cwd() if cwd is None else cwd
-    sys_prefixes = list(system_prefixes) if system_prefixes is not None else ([Path("/opt/homebrew"), Path("/usr/local")] if is_posix else [])
-    bin_dirs = list(extra_bin_dirs) if extra_bin_dirs is not None else (_macos_extra_bin_dirs(resolved_home) if plat == "darwin" else [])
-    candidates: list[Path] = []
-    seen: set[str] = set()
-
-    def _add(p: Path) -> None:
-        key = os.path.normcase(os.path.abspath(str(p)))
-        if key not in seen and p.is_file():
-            seen.add(key)
-            candidates.append(p)
-
-    def _add_env_dir(env_dir: Path) -> None:
-        rels = (Path("bin") / "python3", Path("bin") / "python") if is_posix else (Path("python.exe"), Path("Scripts") / "python.exe")
-        for rel in rels:
-            if (env_dir / rel).is_file():
-                _add(env_dir / rel)
-                return
-
-    def _add_subdirs(parent: Path) -> None:
-        try:
-            for child in (sorted(parent.iterdir()) if parent.is_dir() else ()):
-                if child.is_dir():
-                    _add_env_dir(child)
-        except OSError:
-            return
-
-    def _add_conda_base(base_dir: Path) -> None:
-        if base_dir.is_dir():
-            _add_env_dir(base_dir)
-            _add_subdirs(base_dir / "envs")
-
-    def _add_bin_pythons(bin_dir: Path) -> None:
-        try:
-            if not bin_dir.is_dir():
-                return
-            _add(bin_dir / "python3")
-            for entry in sorted(bin_dir.iterdir()):
-                if _PYTHON_BIN_RE.match(entry.name) and entry.is_file():
-                    _add(entry)
-        except OSError:
-            return
-
-    if env_override := os.environ.get("FRACTALPUS_KOKORO_PYTHON", "").strip():
-        _add(Path(env_override))
-    if sys.executable:
-        _add(Path(sys.executable))
-    for env_var in ("VIRTUAL_ENV", "CONDA_PREFIX"):
-        if val := os.environ.get(env_var, "").strip():
-            _add_env_dir(Path(val))
-    for cli_name in _CLI_ENTRYPOINTS:
-        if cli_path := _which_tool(cli_name, platform=plat, extra_dirs=bin_dirs, home=resolved_home):
-            if interp := _shebang_interpreter(Path(cli_path), platform=plat, extra_dirs=bin_dirs, home=resolved_home):
-                _add(interp)
-
-    for venv_dir in (resolved_cwd / ".venv", resolved_cwd / "venv", resolved_home / ".venv"):
-        _add_env_dir(venv_dir)
-    try:
-        for entry in (sorted(resolved_home.iterdir()) if resolved_home.is_dir() else ()):
-            if entry.is_dir() and entry.name.lower().startswith(("kokoro", "tts", "mlx")):
-                _add_env_dir(entry / ".venv")
-                _add_env_dir(entry / "venv")
-    except OSError:
-        pass
-
-    for base_name in _CONDA_HOME_NAMES:
-        _add_conda_base(resolved_home / base_name)
-    if (conda_envs_txt := resolved_home / ".conda" / "environments.txt").is_file():
-        try:
-            for line in conda_envs_txt.read_text(encoding="utf-8", errors="replace").splitlines():
-                if (stripped := line.strip()) and not stripped.startswith("#"):
-                    _add_env_dir(Path(stripped).expanduser())
-        except OSError:
-            pass
-
-    for prefix in sys_prefixes:
-        for rel_parts in _CONDA_SYSTEM_RELPATHS:
-            _add_conda_base(prefix.joinpath(*rel_parts))
-    for rel_tool in ((".local", "share", "uv", "tools"), ("Library", "Application Support", "uv", "tools"), (".local", "pipx", "venvs"), ("Library", "Application Support", "pipx", "venvs")):
-        _add_subdirs(resolved_home.joinpath(*rel_tool))
-    try:
-        for ver_dir in (sorted((resolved_home / ".pyenv" / "versions").iterdir()) if (resolved_home / ".pyenv" / "versions").is_dir() else ()):
-            if ver_dir.is_dir():
-                _add_env_dir(ver_dir)
-                _add_subdirs(ver_dir / "envs")
-    except OSError:
-        pass
-
-    if is_posix:
-        for prefix in sys_prefixes:
-            _add_bin_pythons(prefix / "bin")
-            try:
-                for py_opt in (sorted((prefix / "opt").glob("python@3.*")) if (prefix / "opt").is_dir() else ()):
-                    if py_opt.is_dir():
-                        _add_bin_pythons(py_opt / "bin")
-            except OSError:
-                continue
-    return candidates
-
-
-def _run_subprocess(cmd: list[str], *, timeout: float, use_macos_env: bool = False) -> subprocess.CompletedProcess[str]:
-    kwargs: dict[str, Any] = {
-        "shell": False, "capture_output": True, "text": True, "encoding": "utf-8",
-        "errors": "replace", "timeout": timeout, "check": False,
-        **windows_silent_subprocess_kwargs(),
-    }
-    if use_macos_env and sys.platform == "darwin":
-        kwargs["env"] = _build_subprocess_env()
-    try:
-        return subprocess.run(cmd, **kwargs)
-    except TypeError as exc:
-        if "env" in kwargs and "multiple values for keyword argument 'env'" in str(exc):
-            kwargs.pop("env", None)
-            return subprocess.run(cmd, **kwargs)
-        raise
-
-
 def _probe_python(python_path: Path, *, timeout_s: float | None = None, deep_import: bool = False) -> dict[str, Any] | None:
-    effective_timeout = (_DEEP_PROBE_TIMEOUT_S if deep_import else _PROBE_TIMEOUT_S) if timeout_s is None else timeout_s
-    try:
-        proc = _run_subprocess([str(python_path), "-c", _DEEP_PROBE_SCRIPT if deep_import else _FAST_PROBE_SCRIPT], timeout=effective_timeout, use_macos_env=deep_import)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0 or not (raw := (proc.stdout or "").strip()):
-        return None
-    try:
-        parsed = json.loads(raw)
-        return dict(parsed) if isinstance(parsed, dict) else None
-    except json.JSONDecodeError:
-        return None
-
-
-def _select_backend_and_rank(info: Mapping[str, Any], *, deep_import: bool) -> tuple[int, str, str | None, str | None] | None:
-    """Return ``(rank, backend, device, gpu_name)`` for the strongest working backend."""
-    kokoro_ready = bool(info.get("kokoro") and info.get("soundfile") and info.get("torch"))
-    mlx_ready, onnx_ready = bool(info.get("mlx_audio")), bool(info.get("kokoro_onnx"))
-    if not deep_import:
-        return (4, "mlx_audio", None, None) if mlx_ready else ((2, "kokoro", None, None) if kokoro_ready else ((1, "kokoro_onnx", None, None) if onnx_ready else None))
-
-    options: list[tuple[int, str, str | None, str | None]] = []
-    if kokoro_ready:
-        if info.get("cuda_available"):
-            options.append((5, "kokoro", "cuda", info.get("gpu_name")))
-        elif info.get("mps_available"):
-            options.append((3, "kokoro", "mps", str(info.get("mps_gpu_name") or info.get("gpu_name") or "Apple Silicon (MPS)")))
-        else:
-            options.append((1, "kokoro", "cpu", None))
-    if mlx_ready:
-        options.append((4, "mlx_audio", "mlx", str(info.get("mlx_gpu_name") or info.get("gpu_name") or "Apple Silicon (MLX)")) if info.get("mlx_available") else (1, "mlx_audio", "cpu", None))
-    if onnx_ready:
-        options.append((1, "kokoro_onnx", "onnx", None))
-    return max(options, key=lambda item: item[0]) if options else None
+    return probe_python_interpreter(
+        python_path,
+        timeout_s=timeout_s,
+        deep_import=deep_import,
+        runner=_run_subprocess,
+    )
 
 
 def discover_kokoro_runtime(
@@ -617,56 +298,12 @@ def discover_kokoro_runtime(
     candidates: Sequence[Path | str] | None = None,
 ) -> dict[str, Any]:
     """Dynamically discover a Kokoro-capable Python interpreter and ffmpeg/ffprobe."""
-    ffmpeg_path, ffprobe_path = _which_tool("ffmpeg"), _which_tool("ffprobe")
-    fast_timeout = _PROBE_TIMEOUT_S if timeout_s is None else timeout_s
-    deep_timeout = _DEEP_PROBE_TIMEOUT_S if timeout_s is None else timeout_s
-    early_stop_rank = 4 if sys.platform == "darwin" else 5
-    probed: list[dict[str, Any]] = []
-    best: dict[str, Any] | None = None
-    best_rank, best_backend, best_device, best_gpu_name = -1, None, None, None
-    candidate_paths = _candidate_interpreters() if candidates is None else [Path(c) for c in candidates]
-
-    for candidate in candidate_paths:
-        if (fast_info := _probe_python(candidate, timeout_s=fast_timeout, deep_import=False)) is None:
-            continue
-        if (fast_choice := _select_backend_and_rank(fast_info, deep_import=False)) is None:
-            probed.append(fast_info)
-            continue
-        if not deep_import:
-            probed.append(fast_info)
-            best, (best_rank, best_backend, best_device, best_gpu_name) = fast_info, fast_choice
-            break
-        if (deep_info := _probe_python(candidate, timeout_s=deep_timeout, deep_import=True)) is None:
-            probed.append(fast_info)
-            continue
-        probed.append(deep_info)
-        choice = _select_backend_and_rank(deep_info, deep_import=True)
-        if choice is not None and choice[0] > best_rank:
-            best, (best_rank, best_backend, best_device, best_gpu_name) = deep_info, choice
-            if best_rank >= early_stop_rank:
-                break
-
-    if not deep_import:
-        cuda_available = mps_available = mlx_available = accelerator_available = None
-        cuda_verified = False
-    elif best is None:
-        cuda_available = cuda_verified = mps_available = mlx_available = accelerator_available = False
-    else:
-        raw_cuda = best.get("cuda_available")
-        cuda_verified = bool(best.get("cuda_verified", raw_cuda is not None))
-        cuda_available = bool(raw_cuda) if raw_cuda is not None else False
-        mps_available, mlx_available = bool(best.get("mps_available", False)), bool(best.get("mlx_available", False))
-        accelerator_available = bool(cuda_available or mps_available or mlx_available)
-
-    return {
-        "available": best is not None, "python": best.get("python") if best else None,
-        "cuda_available": cuda_available, "cuda_verified": cuda_verified,
-        "mps_available": mps_available, "mlx_available": mlx_available,
-        "accelerator_available": accelerator_available, "backend": best_backend,
-        "device": best_device, "gpu_name": best_gpu_name,
-        "probe_mode": str(best.get("probe_mode")) if best and best.get("probe_mode") else ("deep_import" if deep_import else "find_spec"),
-        "ffmpeg": ffmpeg_path, "ffprobe": ffprobe_path, "candidates_probed": len(probed),
-    }
+    return discover_accelerator_runtime(
+        timeout_s=timeout_s,
+        deep_import=deep_import,
+        candidates=candidates,
+        probe_fn=_probe_python,
+    )
 
 
 def run_kokoro_batch(

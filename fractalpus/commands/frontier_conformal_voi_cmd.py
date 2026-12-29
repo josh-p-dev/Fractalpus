@@ -771,7 +771,12 @@ def _cmd_design_experiment(argv: list[str]) -> int:
             print(f"  latent_is_defect={payload['latent_is_defect']} seed={args.seed}")
         plan = payload["plan"]
         if isinstance(plan, dict):
-            action = plan.get("final_action") or plan.get("recommended_action") or plan.get("action")
+            action = (
+                plan.get("recommended_decision")
+                or plan.get("final_action")
+                or plan.get("recommended_action")
+                or plan.get("action")
+            )
             if action is not None:
                 print(f"  action={action}")
     return 0
@@ -840,35 +845,106 @@ def _check_ville_type1_bound(grapa_cls: Any, *, trials: int, seed: int) -> dict[
 
 
 def _check_abrupt_shift_adaptation(online_crc_cls: Any) -> dict[str, Any]:
-    """Verify OnlineConformalCRC raises an alarm and adapts after an abrupt high-loss shift."""
+    """Verify OnlineConformalCRC raises an alarm, emits regime receipts, and preserves continuous log_wealth."""
     crc = online_crc_cls(alpha=0.1, delta=0.05, gamma=0.05)
     domain = "shift_check"
     for _ in range(15):
         crc.update(domain, 0.02, propensity=1.0, observed=True)
-    tau_before = _get_field(crc.get_stratum(domain), "tau", None)
+    stratum_before = crc.get_stratum(domain)
+    tau_before = _get_field(stratum_before, "tau", None)
+    prev_log_wealth = float(_get_field(stratum_before, "log_wealth", 0.0))
 
     alarm_seen = False
+    post_alarm_steps = 0
+    monotonic_continuous_log_wealth = True
     for _ in range(40):
         rec = crc.update(domain, 0.9, propensity=1.0, observed=True)
+        lw_before = float(_get_field(rec, "log_wealth_before", prev_log_wealth))
+        lw_after = float(_get_field(rec, "log_wealth_after", lw_before))
+        if not math.isclose(lw_before, prev_log_wealth, rel_tol=1e-9, abs_tol=1e-9):
+            monotonic_continuous_log_wealth = False
+        if alarm_seen:
+            post_alarm_steps += 1
+            if lw_after < prev_log_wealth - 1e-12 or lw_after <= 0.0:
+                monotonic_continuous_log_wealth = False
         if bool(_get_field(rec, "alarm_triggered", False)):
             alarm_seen = True
-    if not alarm_seen and getattr(crc, "regime_receipts", None):
-        alarm_seen = len(crc.regime_receipts) > 0
-    tau_after = _get_field(crc.get_stratum(domain), "tau", None)
+            if lw_after <= 0.0:
+                monotonic_continuous_log_wealth = False
+        prev_log_wealth = lw_after
+
+    regime_receipts = list(getattr(crc, "regime_receipts", []) or [])
+    regime_receipts_count = len(regime_receipts)
+    if not alarm_seen and regime_receipts_count > 0:
+        alarm_seen = True
+    stratum_after = crc.get_stratum(domain)
+    tau_after = _get_field(stratum_after, "tau", None)
+    final_log_wealth = float(_get_field(stratum_after, "log_wealth", prev_log_wealth))
+    if final_log_wealth <= 0.0:
+        monotonic_continuous_log_wealth = False
     tau_changed = (
         tau_before is not None
         and tau_after is not None
         and not math.isclose(float(tau_before), float(tau_after), rel_tol=1e-9, abs_tol=1e-9)
     )
-    passed = bool(alarm_seen)
+    passed = bool(
+        alarm_seen
+        and regime_receipts_count >= 1
+        and monotonic_continuous_log_wealth
+    )
     return {
         "name": "abrupt_shift_adaptation",
         "passed": passed,
         "alarm_triggered": alarm_seen,
+        "regime_receipts_count": regime_receipts_count,
+        "monotonic_continuous_log_wealth": monotonic_continuous_log_wealth,
+        "post_alarm_steps": post_alarm_steps,
+        "final_log_wealth": final_log_wealth,
         "tau_before": tau_before,
         "tau_after": tau_after,
         "tau_changed": tau_changed,
     }
+
+
+def _realized_utility_per_dollar_ms(
+    *,
+    is_defect: bool,
+    escalated_or_blocked: bool,
+    failure_loss_usd: float,
+    criticality: float,
+    irreversibility: float,
+    total_cost_usd: float,
+    total_latency_ms: float,
+    latency_weight: float = 1e-5,
+) -> float:
+    """Compute realized risk-adjusted utility per dollar-millisecond."""
+    l_fail = failure_loss_usd * criticality * irreversibility
+    l_block = min(l_fail * 0.5, failure_loss_usd * 0.25)
+    avoided_defect_loss = l_fail if (is_defect and escalated_or_blocked) else 0.0
+    defect_penalty = l_fail if (is_defect and not escalated_or_blocked) else 0.0
+    false_positive_loss = l_block if ((not is_defect) and escalated_or_blocked) else 0.0
+    latency_penalty = total_latency_ms * latency_weight
+    net_utility = (
+        avoided_defect_loss
+        - defect_penalty
+        - false_positive_loss
+        - total_cost_usd
+        - latency_penalty
+    )
+    denom = max((total_cost_usd + 1e-6) * (total_latency_ms + 1.0), 1e-12)
+    return net_utility / denom
+
+
+def _bayes_update_risk(prior: float, probe: Any, observed_defect: bool) -> float:
+    """Exact Bayesian posterior update for a single verification probe observation."""
+    p = max(1e-6, min(1.0 - 1e-6, float(prior)))
+    sens = float(_get_field(probe, "sensitivity", 0.85))
+    spec = float(_get_field(probe, "specificity", 0.85))
+    if observed_defect:
+        denom = p * sens + (1.0 - p) * (1.0 - spec)
+        return max(1e-6, min(1.0 - 1e-6, (p * sens) / max(denom, 1e-12)))
+    denom = p * (1.0 - sens) + (1.0 - p) * spec
+    return max(1e-6, min(1.0 - 1e-6, (p * (1.0 - sens)) / max(denom, 1e-12)))
 
 
 def _check_holdout_voi_dominance(
@@ -877,52 +953,163 @@ def _check_holdout_voi_dominance(
     *,
     trials: int,
     seed: int,
+    online_crc_cls: Any | None = None,
 ) -> dict[str, Any]:
-    """Verify sequential VoI planner achieves mean total cost <= naive never-probe baseline."""
+    """Verify sequential VoI planner dominates uniform-all, random-probe, and never-probe baselines."""
     failure_loss = 100.0
-    designer = designer_cls(
-        probes=default_probe_menu,
-        failure_loss_usd=failure_loss,
-        criticality=1.0,
-        irreversibility=1.0,
-    )
+    latency_weight = 1e-5
+    criticality = 1.0
+    irreversibility = 1.0
+    probes = tuple(default_probe_menu)
     rng = random.Random(seed + 17)
+
     voi_total_cost = 0.0
     baseline_total_cost = 0.0
+    voi_utility_sum = 0.0
+    uniform_utility_sum = 0.0
+    random_utility_sum = 0.0
+    all_propensities_valid = True
+    steps_checked = 0
 
-    for _ in range(trials):
+    for idx in range(trials):
         risk_prob = rng.uniform(0.1, 0.5)
         is_defect = rng.random() < risk_prob
         # Naive baseline: never probe, accept risk without verification.
         baseline_total_cost += failure_loss if is_defect else 0.0
 
-        def observe_fn(probe: Any) -> bool:
+        # Pre-sample paired probe outcomes so all policies face identical realizations.
+        outcome_map: dict[str, bool] = {}
+        for probe in probes:
             sens = float(_get_field(probe, "sensitivity", 0.85))
             spec = float(_get_field(probe, "specificity", 0.85))
             hit_prob = sens if is_defect else (1.0 - spec)
-            return rng.random() < hit_prob
+            outcome_map[str(_get_field(probe, "probe_id", ""))] = rng.random() < hit_prob
+
+        # Fresh OnlineConformalCRC & ActiveExperimentDesigner per independent holdout scenario.
+        # Hold tau at a calibrated risk-decision threshold (0.35) during single-episode
+        # evaluation so IPW-weighted per-probe losses feed the GRAPA e-process without
+        # saturating tau to 1.0 mid-episode.
+        crc = (
+            online_crc_cls(alpha=0.1, delta=0.05, gamma=0.0, initial_tau=0.35)
+            if online_crc_cls is not None
+            else None
+        )
+        designer = designer_cls(
+            probes=probes,
+            conformal_crc=crc,
+            latency_weight_usd_per_ms=latency_weight,
+            failure_loss_usd=failure_loss,
+            criticality=criticality,
+            irreversibility=irreversibility,
+        )
+        scenario_domain = f"holdout_voi_{idx}"
+        tau = float(_get_field(designer.conformal_crc.get_stratum(scenario_domain), "tau", 0.5))
+
+        def observe_fn(probe: Any, m: dict[str, bool] = outcome_map) -> bool:
+            return m[str(_get_field(probe, "probe_id", ""))]
 
         receipt = designer.run_sequential_plan(
             risk_prob,
             observe_fn,
-            domain="holdout_voi",
+            domain=scenario_domain,
             record_activation=False,
         )
+
+        # Verify every executed step logs a valid selection_propensity in (0, 1].
+        steps = list(_get_field(receipt, "steps", []) or [])
+        for step in steps:
+            steps_checked += 1
+            prop = _get_field(step, "selection_propensity", None)
+            if (
+                isinstance(prop, bool)
+                or not isinstance(prop, (int, float))
+                or not math.isfinite(float(prop))
+                or not (0.0 < float(prop) <= 1.0)
+            ):
+                all_propensities_valid = False
+
         probe_cost = float(
             _get_field(receipt, "total_cost_usd", _get_field(receipt, "probe_cost_usd", 0.0))
         )
+        probe_latency = float(_get_field(receipt, "total_latency_ms", 0.0))
         final_action = str(
-            _get_field(receipt, "final_action", _get_field(receipt, "decision", "act"))
+            _get_field(
+                receipt,
+                "recommended_decision",
+                _get_field(receipt, "final_action", _get_field(receipt, "decision", "act")),
+            )
         ).lower()
         escalated_or_blocked = any(
             tok in final_action for tok in ("block", "escalat", "hold", "reject", "halt", "abort")
         )
         residual_loss = 0.0 if (not is_defect or escalated_or_blocked) else failure_loss
         voi_total_cost += probe_cost + residual_loss
+        voi_utility_sum += _realized_utility_per_dollar_ms(
+            is_defect=is_defect,
+            escalated_or_blocked=escalated_or_blocked,
+            failure_loss_usd=failure_loss,
+            criticality=criticality,
+            irreversibility=irreversibility,
+            total_cost_usd=probe_cost,
+            total_latency_ms=probe_latency,
+            latency_weight=latency_weight,
+        )
+
+        # Uniform-all-verify baseline: run all probes in menu.
+        u_risk = risk_prob
+        u_cost = 0.0
+        u_latency = 0.0
+        for probe in probes:
+            u_cost += float(_get_field(probe, "cost_usd", 0.0))
+            u_latency += float(_get_field(probe, "latency_ms", 0.0))
+            u_risk = _bayes_update_risk(u_risk, probe, outcome_map[str(_get_field(probe, "probe_id", ""))])
+        u_blocked = u_risk >= tau
+        uniform_utility_sum += _realized_utility_per_dollar_ms(
+            is_defect=is_defect,
+            escalated_or_blocked=u_blocked,
+            failure_loss_usd=failure_loss,
+            criticality=criticality,
+            irreversibility=irreversibility,
+            total_cost_usd=u_cost,
+            total_latency_ms=u_latency,
+            latency_weight=latency_weight,
+        )
+
+        # Random-probe baseline: run a random non-empty subset in random order.
+        r_probes = list(probes)
+        rng.shuffle(r_probes)
+        k = rng.randint(1, len(r_probes)) if r_probes else 0
+        r_risk = risk_prob
+        r_cost = 0.0
+        r_latency = 0.0
+        for probe in r_probes[:k]:
+            r_cost += float(_get_field(probe, "cost_usd", 0.0))
+            r_latency += float(_get_field(probe, "latency_ms", 0.0))
+            r_risk = _bayes_update_risk(r_risk, probe, outcome_map[str(_get_field(probe, "probe_id", ""))])
+        r_blocked = r_risk >= tau
+        random_utility_sum += _realized_utility_per_dollar_ms(
+            is_defect=is_defect,
+            escalated_or_blocked=r_blocked,
+            failure_loss_usd=failure_loss,
+            criticality=criticality,
+            irreversibility=irreversibility,
+            total_cost_usd=r_cost,
+            total_latency_ms=r_latency,
+            latency_weight=latency_weight,
+        )
 
     mean_voi_cost = voi_total_cost / trials
     mean_baseline_cost = baseline_total_cost / trials
-    passed = mean_voi_cost <= mean_baseline_cost
+    voi_utility_per_dollar_ms = voi_utility_sum / trials
+    uniform_all_utility_per_dollar_ms = uniform_utility_sum / trials
+    random_probe_utility_per_dollar_ms = random_utility_sum / trials
+
+    passed = bool(
+        voi_utility_per_dollar_ms > uniform_all_utility_per_dollar_ms
+        and voi_utility_per_dollar_ms > random_probe_utility_per_dollar_ms
+        and mean_voi_cost < mean_baseline_cost
+        and all_propensities_valid
+    )
     return {
         "name": "holdout_voi_dominance",
         "passed": passed,
@@ -930,6 +1117,11 @@ def _check_holdout_voi_dominance(
         "mean_voi_cost_usd": mean_voi_cost,
         "mean_baseline_cost_usd": mean_baseline_cost,
         "cost_delta_usd": mean_baseline_cost - mean_voi_cost,
+        "voi_utility_per_dollar_ms": voi_utility_per_dollar_ms,
+        "uniform_all_utility_per_dollar_ms": uniform_all_utility_per_dollar_ms,
+        "random_probe_utility_per_dollar_ms": random_probe_utility_per_dollar_ms,
+        "all_propensities_valid": all_propensities_valid,
+        "steps_checked": steps_checked,
     }
 
 
@@ -972,7 +1164,11 @@ def _cmd_verify(argv: list[str]) -> int:
         _check_ville_type1_bound(grapa_cls, trials=args.trials, seed=args.seed),
         _check_abrupt_shift_adaptation(online_crc_cls),
         _check_holdout_voi_dominance(
-            designer_cls, default_probe_menu, trials=args.trials, seed=args.seed
+            designer_cls,
+            default_probe_menu,
+            trials=args.trials,
+            seed=args.seed,
+            online_crc_cls=online_crc_cls,
         ),
     ]
     all_passed = all(bool(c["passed"]) for c in checks)

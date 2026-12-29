@@ -132,7 +132,7 @@ fractalpus keys set --both --prompt --whitelist-recommended --verify-live
 > - **Parallelism & Adaptive Topology:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) plus coupling-based 1-hop sniper fast path — zero arbitrary slot or file-count caps; bounded only by disjoint file ownership and physical backpressure.
 > - **Model Tier Defaults (`fractalpus.config.json`):** L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` (`models.peer_sniper_enabled: false`).
 > - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
-> - **Verified Surface Parity:** `153` top-level `fractalpus` CLI commands · `5` PCP levels × `16` core PCP roles · `29` bundled skills · `77` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
+> - **Verified Surface Parity:** `157` top-level `fractalpus` CLI commands · `5` PCP levels × `16` core PCP roles · `29` bundled skills · `77` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
 > - **Latest Highlights (`v5.7.0` from `CHANGELOG.md`):**
 >   - **Ghost Hands Awakened (Epic `#4331`):** Full Ghost Hands rename (`/ghost-hands`, `fractalpus hands` / `ghost-hands`, CI legacy-name guard), live Python->Rust wire & `ghost-handsd` Job Object supervisor…
 >   - **Speed, Ops & Diagnostics (Epic `#4332`):** Sub-200ms lazy CLI (`27.5ms` `bus --help`) + warm IPC hook daemon (`p50 1.12ms`), fast parallel `/recover-intent` with live Antigravity `USER_INPUT` schema…
@@ -145,9 +145,9 @@ fractalpus keys set --both --prompt --whitelist-recommended --verify-live
 
 ---
 
-## 4. Native CLI Reference (All 153 Top-Level Commands — v5.7.0)
+## 4. Native CLI Reference (All 157 Top-Level Commands — v5.7.0)
 
-Fractalpus `v5.7.0` exposes **153 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v5.7.0` exposes **157 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
 
 ### Unified Living CLI — 15 Domain Verbs (`fractalpus --help`)
 

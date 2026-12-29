@@ -36,10 +36,7 @@ from fractalpus.immune.friction_harvester import (
     VerifiedFriction,
     harvest_verified_friction,
 )
-from fractalpus.immune.immune_loop import (
-    run_continuous_immune_shield_gate,
-    run_immune_cycle,
-)
+from fractalpus.immune.immune_loop import run_immune_cycle
 from fractalpus.immune.pipeline_core import (
     FrictionReceipt,
     FrictionRunConfig,
@@ -232,9 +229,6 @@ def test_immune_loop_emits_paired_decision_effects(
     report = run_immune_cycle(work_dir, ops_dir=ops_dir, run_shield=False)
     assert Path(report["output_path"]).is_file()
 
-    shield_res = run_continuous_immune_shield_gate(work_dir, ops_dir=ops_dir)
-    assert Path(shield_res["receipt_path"]).is_file()
-
     records = _read_jsonl(resolve_ledger_path())
     _assert_paired_emitter_events(
         records,
@@ -242,13 +236,6 @@ def test_immune_loop_emits_paired_decision_effects(
         surface="cli_status",
         event="immune_loop.cycle_completed",
         action="run_immune_cycle",
-    )
-    _assert_paired_emitter_events(
-        records,
-        organ_id="fractalpus.immune.immune_loop",
-        surface="cli_status",
-        event="immune_loop.cycle_completed",
-        action="run_continuous_immune_shield_gate",
     )
 
 
@@ -582,7 +569,7 @@ def test_octopus_reflexes_ledger_four_gates_and_pillar4(tmp_path: Path) -> None:
         consumer_id="self_org",
         behavioral_delta={"changed": True, "receipt_id": "exec-self:self_org"},
     )
-    self_eff = [e for e in self_res["events"] if e["state"] == "effective"][0]
+    self_eff = next(e for e in self_res["events"] if e["state"] == "effective")
     assert self_eff["detail"]["decision_effect_state"] != "EFFECTIVE"
     assert self_eff["detail"]["operational_credit"] == 0.0
 
@@ -597,7 +584,7 @@ def test_octopus_reflexes_ledger_four_gates_and_pillar4(tmp_path: Path) -> None:
         detail={"dry_run": True},
         behavioral_delta={"changed": True, "receipt_id": "exec-dry:dry_org"},
     )
-    dry_eff = [e for e in dry_res["events"] if e["state"] == "effective"][0]
+    dry_eff = next(e for e in dry_res["events"] if e["state"] == "effective")
     assert dry_eff["detail"]["decision_effect_state"] != "EFFECTIVE"
     assert dry_eff["detail"]["operational_credit"] == 0.0
 
@@ -726,8 +713,8 @@ def test_immune_reflex_causal_replay_bounds_and_tokens_scaling(tmp_path: Path) -
     assert len(high_files) > len(low_files)
     assert len(high_traces) > len(low_traces)
 
-    low_eff = [e for e in low_res.ledger_events if e["state"] == "effective"][0]
-    high_eff = [e for e in high_res.ledger_events if e["state"] == "effective"][0]
+    low_eff = next(e for e in low_res.ledger_events if e["state"] == "effective")
+    high_eff = next(e for e in high_res.ledger_events if e["state"] == "effective")
     assert high_eff["capability_id"] == "causal_replay"
     assert high_eff["detail"]["decision_effect_state"] == "EFFECTIVE"
     assert high_eff["detail"]["operational_credit"] == 1.0

@@ -71,8 +71,15 @@ except ImportError:
     HAS_SMARTSCRIPT_DEPOT = False
 
 _REQUIRES_DEPOT = pytest.mark.skipif(
-    not HAS_SMARTSCRIPT_DEPOT,
-    reason="smartscript-depot optional dependency is not installed",
+    not (
+        HAS_SMARTSCRIPT_DEPOT
+        and BASE_DEPOT_AVAILABLE
+        and MIXINS_DEPOT_AVAILABLE
+        and KERNEL_DEPOT_AVAILABLE
+        and depot_kernel is not None
+        and hasattr(depot_kernel, "scan_artifact_findings")
+    ),
+    reason="smartscript-depot >= 0.2.1 optional dependency is not installed",
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent

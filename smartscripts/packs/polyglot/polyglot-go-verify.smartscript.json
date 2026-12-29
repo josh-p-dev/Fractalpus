@@ -1,0 +1,57 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "polyglot-go-verify",
+  "name": "Polyglot Go Verify",
+  "description": "Detects Go modules, validates go.mod syntax, and runs go vet and go test when the Go toolchain is installed (gracefully skipping when absent).",
+  "category": "polyglot",
+  "entrypoint": "fractalpus.smartscripts.library.polyglot_packs:run_polyglot_go_verify",
+  "cost_tier": "s0_deterministic",
+  "tags": [
+    "polyglot",
+    "go",
+    "golang",
+    "verify",
+    "vet",
+    "test",
+    "s0"
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "description": "Absolute or relative path to the target repository root."
+      },
+      "timeout_seconds": {
+        "type": "integer",
+        "minimum": 1,
+        "default": 120,
+        "description": "Per-command timeout in seconds for go vet and go test."
+      }
+    },
+    "required": [
+      "repo_root"
+    ],
+    "additionalProperties": false
+  },
+  "stages": [
+    {
+      "id": "discover_go_modules",
+      "name": "Discover Go Modules",
+      "kind": "scan",
+      "description": "Locate all go.mod files in the repository while skipping vendor, VCS, and build directories."
+    },
+    {
+      "id": "validate_go_mod",
+      "name": "Validate go.mod Syntax",
+      "kind": "audit",
+      "description": "Check module directive, Go version directive format, and balanced parentheses blocks."
+    },
+    {
+      "id": "run_go_toolchain",
+      "name": "Run go vet and go test",
+      "kind": "verify",
+      "description": "Execute go vet ./... and go test ./... per module when go is on PATH, or emit an honest skipped_missing_toolchain receipt."
+    }
+  ]
+}

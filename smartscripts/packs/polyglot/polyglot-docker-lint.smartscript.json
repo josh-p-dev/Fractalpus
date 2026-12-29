@@ -1,0 +1,51 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "polyglot-docker-lint",
+  "name": "Polyglot Docker & Compose Lint",
+  "description": "Pure-Python static auditor for Dockerfiles and Docker Compose files checking pinned base images, non-root USER, hardcoded secrets, unverified curl/wget pipes, and .dockerignore presence.",
+  "category": "polyglot",
+  "entrypoint": "fractalpus.smartscripts.library.polyglot_packs:run_polyglot_docker_lint",
+  "cost_tier": "s0_deterministic",
+  "tags": [
+    "polyglot",
+    "docker",
+    "dockerfile",
+    "docker-compose",
+    "security",
+    "lint",
+    "s0"
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "description": "Absolute or relative path to the target repository root."
+      }
+    },
+    "required": [
+      "repo_root"
+    ],
+    "additionalProperties": false
+  },
+  "stages": [
+    {
+      "id": "discover_container_files",
+      "name": "Discover Dockerfiles and Compose Files",
+      "kind": "scan",
+      "description": "Find Dockerfile*, *.Dockerfile, docker-compose*.yml/.yaml, and compose*.yml/.yaml files."
+    },
+    {
+      "id": "audit_dockerfiles",
+      "name": "Audit Dockerfiles",
+      "kind": "audit",
+      "description": "Check image pinning, final-stage non-root USER, ENV/ARG secrets, unverified shell pipes, and .dockerignore."
+    },
+    {
+      "id": "audit_compose_files",
+      "name": "Audit Compose Files",
+      "kind": "audit",
+      "description": "Check unpinned service images and hardcoded secrets in compose environment sections."
+    }
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "polyglot-ci-workflow-audit",
+  "name": "Polyglot GitHub Actions CI Workflow Audit",
+  "description": "Pure-Python security and reliability auditor for .github/workflows/*.yml/.yaml checking pinned action refs, pull_request_target checkout hazards, job timeouts, least-privilege permissions, and secret echo hazards.",
+  "category": "polyglot",
+  "entrypoint": "fractalpus.smartscripts.library.polyglot_packs:run_polyglot_ci_workflow_audit",
+  "cost_tier": "s0_deterministic",
+  "tags": [
+    "polyglot",
+    "ci",
+    "github-actions",
+    "workflows",
+    "security",
+    "audit",
+    "s0"
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "description": "Absolute or relative path to the target repository root."
+      }
+    },
+    "required": [
+      "repo_root"
+    ],
+    "additionalProperties": false
+  },
+  "stages": [
+    {
+      "id": "discover_workflows",
+      "name": "Discover GitHub Workflows",
+      "kind": "scan",
+      "description": "Locate all .github/workflows/*.yml and .github/workflows/*.yaml files."
+    },
+    {
+      "id": "audit_workflow_security",
+      "name": "Audit Workflow Security & Reliability",
+      "kind": "audit",
+      "description": "Check action ref pinning, pull_request_target head checkout, top-level permissions, job timeout-minutes, and secret echo hazards."
+    }
+  ]
+}

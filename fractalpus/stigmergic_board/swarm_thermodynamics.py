@@ -60,9 +60,12 @@ def _emit_thermo_telemetry(
     action: str,
     board: StigmergicBoard | None,
     effective: bool,
+    before: str,
+    after: str,
+    receipt_id: str,
     detail: dict[str, Any] | None = None,
 ) -> None:
-    """Fail-open telemetry emitter respecting RSI suppression and ops_dir gating."""
+    """Fail-open telemetry emitter with DecisionContractV1 + DecisionEffectV1."""
     try:
         from fractalpus.rsi._io import is_rsi_telemetry_suppressed
 
@@ -83,6 +86,29 @@ def _emit_thermo_telemetry(
         return
 
     ops_target: str | Path = env_ops_dir if env_ops_dir else inferred_ops  # type: ignore[assignment]
+    decision_contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": _ORGAN_ID,
+        "identified_consumer": "fractalpus.stigmergic_board.board",
+        "activation_mechanism": (
+            f"fractalpus/stigmergic_board/swarm_thermodynamics.py:"
+            f"SwarmThermodynamicsController.{action}"
+        ),
+        "default_on": True,
+    }
+    decision_effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": _ORGAN_ID,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
 
@@ -92,6 +118,8 @@ def _emit_thermo_telemetry(
             invoked=True,
             effective=bool(effective),
             provenance="live_execution",
+            decision_contract=decision_contract,
+            decision_effect=decision_effect,
             detail=detail or {"action": action},
             ops_dir=ops_target,
         )
@@ -401,6 +429,9 @@ class SwarmThermodynamicsController:
             action="route",
             board=self.board,
             effective=True,
+            before=f"candidates:{len(safe_arms)}",
+            after=f"selected:{selected_arm}",
+            receipt_id=f"route:{selected_arm}:{temp:.6f}",
             detail={
                 "action": "route",
                 "selected_arm": selected_arm,
@@ -576,6 +607,9 @@ class SwarmThermodynamicsController:
             action="tick",
             board=self.board,
             effective=not deadband_active,
+            before=f"T:{prev_t:.6f}",
+            after=f"{action}:T:{new_t:.6f}",
+            receipt_id=f"tick:{self.state.tick_count}:{action}",
             detail={
                 "action": "tick",
                 "thermo_action": action,
@@ -642,6 +676,9 @@ class SwarmThermodynamicsController:
             action="reinforce_verified",
             board=self.board,
             effective=True,
+            before=f"scope:{norm_scope}",
+            after=f"reinforced:{pheromone_id or 'noop'}",
+            receipt_id=receipt_id,
             detail={
                 "action": "reinforce_verified",
                 "scope": norm_scope,

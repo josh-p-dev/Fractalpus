@@ -491,3 +491,67 @@ class TestStigmergicBoardIntegration:
             assert updated_hits[0].access_count == initial_access_count + 1
         finally:
             board.close()
+
+
+def test_telemetry_emits_decision_contract_and_effect_behavioral_delta(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    board = StigmergicBoard(board_dir=tmp_path / "board")
+    try:
+        ctrl = SwarmThermodynamicsController(board=board, state=ThermoState(temperature=1.0))
+        arms = [
+            CandidateArm(arm_id="a", scope="svc/a", pheromone_strength=2.0, energy_cost=0.1),
+            CandidateArm(arm_id="b", scope="svc/b", pheromone_strength=0.5, energy_cost=0.2),
+        ]
+        ctrl.route(arms)
+        ctrl.tick(arms, repel_spike=1.0)
+        ctrl.reinforce_verified(
+            scope="svc/a",
+            summary="verified telemetry path",
+            receipt_id="rcpt-tele-1",
+            verified=True,
+        )
+    finally:
+        board.close()
+
+    ledger_path = ops_dir / "capability_ledger.jsonl"
+    assert ledger_path.is_file()
+    rows = [
+        json.loads(line)
+        for line in ledger_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    thermo_rows = [
+        row
+        for row in rows
+        if row.get("organ_id") == "fractalpus.stigmergic_board.swarm_thermodynamics"
+    ]
+    phases = {row.get("phase") for row in thermo_rows}
+    assert {
+        "swarm_thermodynamics:route",
+        "swarm_thermodynamics:tick",
+        "swarm_thermodynamics:reinforce_verified",
+    }.issubset(phases)
+
+    for expected_phase in (
+        "swarm_thermodynamics:route",
+        "swarm_thermodynamics:tick",
+        "swarm_thermodynamics:reinforce_verified",
+    ):
+        matching = [r for r in thermo_rows if r.get("phase") == expected_phase]
+        assert matching
+        detail = matching[-1]["detail"]
+        contract = detail["decision_contract"]
+        effect = detail["decision_effect"]
+        assert contract["schema_version"] == "DecisionContractV1"
+        assert contract["producer_id"] == "fractalpus.stigmergic_board.swarm_thermodynamics"
+        assert contract["identified_consumer"] == "fractalpus.stigmergic_board.board"
+        assert effect["schema_version"] == "DecisionEffectV1"
+        assert effect["behavioral_delta"]["changed"] is True
+        assert effect["behavioral_delta"]["receipt_id"]

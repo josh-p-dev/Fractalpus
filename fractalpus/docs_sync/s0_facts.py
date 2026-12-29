@@ -1587,12 +1587,12 @@ def _render_readme_highlights(facts: dict[str, Any]) -> str:
     lines = [
         f"## What's Live in v{ver}",
         "",
-        "| Pillar | Verified Runtime Capability |",
+        "| Capability | Summary |",
         "| :--- | :--- |",
-        f"| **4-System Architecture** | **System-0** Unified `{blood_crate_count}`-Crate Native Blood Core (`<5ms` target, dual-mode parity with fail-closed Python fallback) · **System-1** Hosted `jev-1.16.0` (optional) · **System-2** Embedded OpenRouter `:floor` · **System-2** Agentic Swarm + optional Cross-Family Codex/Astra (explicitly opt-in — never blocks users without Codex). |",
-        "| **Autonomic Living Organs** | `plan-council`, `shatter`, `hunt-smartscripts`, `reopen-ideas`, `deliverable-qa`, `release-train`, `auto-upgrade`, and Standing Self-Ops Authority. |",
-        "| **Pragmatic 3-Substrate & Anti-Brick Shield** | Python orchestrator + native Blood hooks/kernel + Rust `crates/fractalpus-cul/` for Win32/DXGI (experimental Mojo archived at tag `archive/experimental-mojo`); pure-stdlib Bucket-A hooks, `python -I -S -B` isolation canary, atomic A/B rollback, and out-of-band watchdog. |",
-        "| **Honest `LIVE_VERIFIED` Receipts** | Synced with `docs/FOOM_RECEIPT.md`: `<5ms` native hook latency **PENDING / NOT YET MEASURED**; 24-cluster `#368` holdout **PENDING / NOT YET MEASURED**; 12-cluster live holdout **FALSIFIED** (`e < 20`). |",
+        f"| **Native & Python Runtime** | Pure Python 3.10+ control plane with `{blood_crate_count}` native Blood crates (dual-mode parity with fail-closed Python fallback) and optional Rust desktop actuation. |",
+        "| **Optional Accelerators** | Optional OpenRouter `:floor` routing, optional hosted `jev-1.16.0` API (`https://api.typesafe.ai`), and optional cross-family Codex peer review — never required and never blocks offline users. |",
+        "| **Parallel Worktrees & Handoffs** | Disjoint file ownership across isolated git worktrees, lossless shift handoffs, and hook isolation canaries with atomic A/B plugin staging. |",
+        "| **Honest Verification** | Feature branches, green CI, and real end-to-end verification instead of stubs or mock-tautologies. |",
     ]
     return "\n".join(lines)
 
@@ -1601,6 +1601,7 @@ def _render_readme_live_metrics(facts: dict[str, Any]) -> str:
     ver = facts["version"]
     cli_count = facts["cli_count"]
     skill_count = facts["skill_count"]
+    user_invocable_skill_count = int(facts.get("user_invocable_skill_count", 0))
     level_count = facts["level_count"]
     role_count = facts["role_count"]
     script_count = facts["script_count"]
@@ -1624,8 +1625,8 @@ def _render_readme_live_metrics(facts: dict[str, Any]) -> str:
         "| :--- | :--- | :--- |",
         f"| **Version** | `v{ver}` | `pyproject.toml` |",
         f"| **Top-Level CLI Commands** | `{cli_count}` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |",
-        f"| **Bundled Skills** | `{skill_count}` | `skills/*/SKILL.md` |",
-        f"| **PCP Matrix** | `{level_count} × {role_count}` (`{level_count}` levels × `{role_count}` core roles) | `pcp/levels/` × `pcp/roles/` |",
+        f"| **Bundled Skills** | `{skill_count}` (`{user_invocable_skill_count}` human `/` commands) | `skills/*/SKILL.md` |",
+        f"| **Roles & Levels** | `{level_count}` levels × `{role_count}` core roles | `pcp/levels/` × `pcp/roles/` |",
         f"| **Live Scripts** | `{script_count}` | `scripts/*.py` |",
         f"| **Core Python Modules** | `{py_mods}` | `fractalpus/**/*.py` |",
         f"| **Native Blood Crates** | `{blood_crate_count}` | `fractalpus-native/*/package.blood` |",
@@ -1634,8 +1635,6 @@ def _render_readme_live_metrics(facts: dict[str, Any]) -> str:
         f"| **Shift Budgets (Turns)** | L0 `{l0_y}/{l0_r}` · L1–L3 `{sub_y}/{sub_r}` | `fractalpus.config.json` (`shift_budgets`) |",
         f"| **Gear & Auto-Transmission** | `{gear_default}` (`auto_transmission: {auto_tx}`) | `fractalpus.config.json` (`gear_state`) |",
         f"| **Topology & Sniper Fast Path** | `#unlimited` (`null` caps) · `sniper_max_files: {sniper_max_files}` | `fractalpus.config.json` (`topology`) |",
-        "| **Native Hook Latency (`<5ms` target)** | `PENDING / NOT YET MEASURED` | `docs/FOOM_RECEIPT.md` |",
-        "| **`#368` Holdout Status** | 24-cluster: `PENDING / NOT YET MEASURED` · 12-cluster live: `FALSIFIED` (`e < 20`) | `docs/FOOM_RECEIPT.md` |",
     ]
     core_roles = sorted(
         {str(r).strip() for r in (facts.get("core_roles") or []) if isinstance(r, str) and r.strip()}

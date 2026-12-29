@@ -140,6 +140,24 @@ def _norm_dedup_path_key(path: pathlib.Path) -> str:
         return os.path.normcase(os.path.abspath(str(path)))
 
 
+_SHIFT_CARD_LOOKUP_SUBDIRS: tuple[str, ...] = (
+    "active",
+    "",
+    "archive",
+    "archived",
+    "retired",
+)
+
+
+def _direct_shift_card_candidates(sdir: pathlib.Path, cid: str) -> list[pathlib.Path]:
+    """Return ordered O(1) direct candidate shift card paths for `cid` inside `sdir`."""
+    filename = f"{cid}.json"
+    return [
+        sdir / sub / filename if sub else sdir / filename
+        for sub in _SHIFT_CARD_LOOKUP_SUBDIRS
+    ]
+
+
 def _collect_deduped_card_paths(
     entry: dict[str, Any],
     cid: str,
@@ -157,7 +175,8 @@ def _collect_deduped_card_paths(
             if _is_nonempty_str(idx_path):
                 raw_candidates.append((pathlib.Path(str(idx_path)), True))
     if shifts_dir is not None and cid:
-        raw_candidates.append((shifts_dir / f"{cid}.json", False))
+        for cand in _direct_shift_card_candidates(shifts_dir, cid):
+            raw_candidates.append((cand, False))
 
     deduped: list[tuple[pathlib.Path, bool]] = []
     seen_idx: dict[str, int] = {}
@@ -354,7 +373,7 @@ def _discover_card_paths_for_cid(
             resolved = p.resolve()
         except OSError:
             resolved = p
-        key = _norm_dedup_path_key(resolved)
+        key = os.path.normcase(str(resolved))
         if key not in seen_keys:
             seen_keys.add(key)
             queue.append(resolved)
@@ -376,18 +395,8 @@ def _discover_card_paths_for_cid(
 
     for sdir in all_shifts_dirs:
         if sdir is not None and sdir.is_dir():
-            _enqueue(sdir / f"{clean_cid}.json")
-            try:
-                card_files = sorted(sdir.glob("*.json")) + sorted(sdir.glob("*/pcp_card.json"))
-            except OSError:
-                card_files = []
-            for cp in card_files:
-                card = _read_json_dict_quiet(cp)
-                if card is None:
-                    continue
-                rec_cid = str(card.get("conversation_id") or card.get("cid") or "").strip()
-                if rec_cid == clean_cid:
-                    _enqueue(cp)
+            for cand in _direct_shift_card_candidates(sdir, clean_cid):
+                _enqueue(cand)
 
     for entry in _safe_list(manifest.get("conversations")):
         if not isinstance(entry, dict):
@@ -490,14 +499,17 @@ def _stamp_retired_shift_cards(
         resolve_shifts_dir_fn=resolve_shifts_dir_fn,
     )
 
-    # Always guarantee canonical `<shifts_dir>/<cid>.json` and `<repo_root>/.ops/shifts/<cid>.json`
-    # are stamped whenever they exist on disk (prevents status vs bus status split-brain).
+    # Always guarantee canonical `active/<cid>.json`, `<cid>.json`, and archive/retired
+    # candidates under `<shifts_dir>` and `<repo_root>/.ops/shifts` are stamped whenever
+    # they exist on disk (prevents status vs bus status split-brain).
     seen_keys = {_norm_dedup_path_key(cp) for cp, _ in card_pairs}
     direct_candidates: list[pathlib.Path] = []
     if resolved_sdir_path is not None:
-        direct_candidates.append(resolved_sdir_path / f"{clean_cid}.json")
+        direct_candidates.extend(_direct_shift_card_candidates(resolved_sdir_path, clean_cid))
     if raw_repo:
-        direct_candidates.append(pathlib.Path(raw_repo) / ".ops" / "shifts" / f"{clean_cid}.json")
+        direct_candidates.extend(
+            _direct_shift_card_candidates(pathlib.Path(raw_repo) / ".ops" / "shifts", clean_cid)
+        )
     for cand in direct_candidates:
         try:
             resolved = cand.resolve()
@@ -691,13 +703,17 @@ def _build_predecessor_to_successor_index(
 
 
 def _read_shift_index_card(cid: str, all_shifts_dirs: list[pathlib.Path]) -> dict[str, Any] | None:
-    """Return the first readable `<shifts_dir>/<cid>.json` card for `cid`, if any."""
+    """Return the first readable O(1) shift card for `cid` (`active/` before root/archive), if any."""
+    clean_cid = str(cid or "").strip()
+    if not clean_cid:
+        return None
     for sdir in all_shifts_dirs:
         if sdir is None or not sdir.is_dir():
             continue
-        card = _read_json_dict_quiet(sdir / f"{cid}.json")
-        if card is not None:
-            return card
+        for cand in _direct_shift_card_candidates(sdir, clean_cid):
+            card = _read_json_dict_quiet(cand)
+            if card is not None:
+                return card
     return None
 
 
@@ -725,17 +741,21 @@ def _lookup_successor_cid(
     cid: str,
     all_shifts_dirs: list[pathlib.Path],
 ) -> str:
-    """Return immediate `successor_cid` from `<shifts_dir>/<cid>.json` if present."""
+    """Return immediate `successor_cid` from O(1) shift card paths (`active/` before root/archive) if present."""
+    clean_cid = str(cid or "").strip()
+    if not clean_cid:
+        return ""
     for sdir in all_shifts_dirs:
         if sdir is None or not sdir.is_dir():
             continue
-        card = _read_json_dict_quiet(sdir / f"{cid}.json")
-        if card is None:
-            continue
-        for key in ("successor_cid", "new_cid", "new_conversation_id"):
-            succ = str(card.get(key) or "").strip()
-            if succ and succ != cid:
-                return succ
+        for cand in _direct_shift_card_candidates(sdir, clean_cid):
+            card = _read_json_dict_quiet(cand)
+            if card is None:
+                continue
+            for key in ("successor_cid", "new_cid", "new_conversation_id"):
+                succ = str(card.get(key) or "").strip()
+                if succ and succ != clean_cid:
+                    return succ
     return ""
 
 
@@ -776,14 +796,11 @@ def _is_successor_of_cid(
         hops += 1
         if prev == origin_cid:
             return True
-        for sdir in all_shifts_dirs:
-            if sdir is None or not sdir.is_dir():
-                continue
-            pcard = _read_json_dict_quiet(sdir / f"{prev}.json")
-            if pcard is not None:
-                for older in _extract_predecessor_cids(pcard):
-                    if older not in seen_back:
-                        queue.append(older)
+        pcard = _read_shift_index_card(prev, all_shifts_dirs)
+        if pcard is not None:
+            for older in _extract_predecessor_cids(pcard):
+                if older not in seen_back:
+                    queue.append(older)
     return False
 
 

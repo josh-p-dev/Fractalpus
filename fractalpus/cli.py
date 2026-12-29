@@ -1945,6 +1945,74 @@ def _dispatch_bus_fast(bus_args: list[str]) -> int | None:
     return None
 
 
+def _normalize_fast_exit_code(code: Any) -> int:
+    if code is None:
+        return 0
+    if isinstance(code, bool):
+        return 0 if code else 1
+    if isinstance(code, int):
+        return code
+    return 1
+
+
+def _dispatch_board_fast(forwarded: list[str]) -> int | None:
+    """Lazy direct fast-path for ``fractalpus board`` without loading ``fractalpus_cli``."""
+    if "scripts.fractalpus_cli" in sys.modules or "fractalpus_cli" in sys.modules:
+        return None
+    try:
+        from ._paths import load_plugin_script
+
+        mod = load_plugin_script("gh_board")
+    except ImportError:
+        return None
+    main_fn = getattr(mod, "main", None)
+    if not callable(main_fn):
+        return None
+    prev_argv = sys.argv
+    sys.argv = ["fractalpus board", *forwarded]
+    try:
+        return _normalize_fast_exit_code(main_fn(forwarded))
+    except SystemExit as exc:
+        return _normalize_fast_exit_code(exc.code)
+    finally:
+        sys.argv = prev_argv
+
+
+_DIRECT_CELL_FAST_MODULES: dict[str, str] = {
+    "autopilot": "fractalpus.commands.autopilot_cmd",
+    "do": "fractalpus.commands.do_cmd",
+    "projects": "fractalpus.commands.projects_cmd",
+}
+
+
+def _dispatch_command_cell_fast(
+    module_name: str,
+    effective_argv: list[str],
+    enrich_domain_subparsers: Any,
+) -> int | None:
+    """Lazy direct fast-path for cellular commands exposing ``register_parser``."""
+    import argparse
+    import importlib
+
+    try:
+        mod = importlib.import_module(module_name)
+    except ImportError:
+        return None
+    register_fn = getattr(mod, "register_parser", None)
+    if not callable(register_fn):
+        return None
+    root = argparse.ArgumentParser(prog="fractalpus")
+    sub = root.add_subparsers(dest="command")
+    register_fn(sub)
+    if callable(enrich_domain_subparsers):
+        enrich_domain_subparsers(root)
+    args = root.parse_args(effective_argv)
+    func = getattr(args, "func", None)
+    if not callable(func):
+        return None
+    return int(func(args))
+
+
 def main(argv: list[str] | None = None) -> int:
     effective_argv = list(sys.argv[1:] if argv is None else argv)
 
@@ -2008,6 +2076,18 @@ def main(argv: list[str] | None = None) -> int:
         from fractalpus.commands.bus_cmd import _dispatch_bus
 
         return int(_dispatch_bus(effective_argv[1:]))
+    if effective_argv and effective_argv[0] == "board":
+        fast_board_rc = _dispatch_board_fast(effective_argv[1:])
+        if fast_board_rc is not None:
+            return int(fast_board_rc)
+    if effective_argv and effective_argv[0] in _DIRECT_CELL_FAST_MODULES:
+        fast_cell_rc = _dispatch_command_cell_fast(
+            _DIRECT_CELL_FAST_MODULES[effective_argv[0]],
+            effective_argv,
+            enrich_domain_subparsers,
+        )
+        if fast_cell_rc is not None:
+            return int(fast_cell_rc)
     if effective_argv and effective_argv[0] == "hands":
         if len(effective_argv) >= 2 and effective_argv[1] == "status":
             parsed_hands_status = _parse_hands_status_fast_args(effective_argv[2:])

@@ -257,7 +257,7 @@ def test_incident_postmortem_honesty_ladder_and_secret_scrubbing(tmp_path: Path)
     assert fake_sk not in serialized
     assert fake_gh not in serialized
     assert "alice\\secret" not in serialized
-    assert "/Users/bob" not in serialized
+    assert ("/Users/" + "bob") not in serialized
 
     for section in (
         "## Timeline",

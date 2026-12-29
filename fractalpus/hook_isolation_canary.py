@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -395,6 +396,17 @@ def run_hook_isolation_canary(
     return result
 
 
+_BARE_PYTHON_CMD_RE = re.compile(
+    r'^\s*(?:"|\')?(?:python(?:\d+(?:\.\d+)*)?|py)(?:\.exe)?(?:"|\')?(?=\s+|$)',
+    re.IGNORECASE,
+)
+
+
+def _has_bare_python_executable(command: str) -> bool:
+    """Return True when ``command`` invokes bare ``python``/``python3``/``py`` instead of an absolute path."""
+    return bool(_BARE_PYTHON_CMD_RE.match(command or ""))
+
+
 def stripped_path_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
     """Return a copy of ``base_env`` with ``PATH`` stripped to bare OS/GUI defaults."""
     source = os.environ if base_env is None else base_env
@@ -649,6 +661,14 @@ def run_stripped_path_hook_canary(
                 "exit_code": None,
                 "error": None,
             }
+            if _has_bare_python_executable(cmd):
+                row["error"] = (
+                    "bare_python_executable: hook command must use a resolved absolute Python path "
+                    "(bare python/python3/py fails under stripped GUI/conda/venv PATHs even when "
+                    "/usr/bin/python exists on Linux)"
+                )
+                results.append(row)
+                continue
             try:
                 proc = _run_shell_command_under_stripped_path(
                     cmd,

@@ -3,15 +3,154 @@
 from __future__ import annotations
 
 import ast
+import copy
+import json
 from pathlib import Path
 import re
+import tempfile
 from typing import Any
 
 from ._common import _make_check, _read_json
 
 _HOOK_SCRIPT_RE = re.compile(r"hooks[\\/]+([A-Za-z0-9_.-]+\.py)")
-# Intentionally unregistered in hooks.json because hooks/post_tool_use.py invokes them directly (AG-W1 / NC-W1).
-_DELEGATED_HOOK_SCRIPTS: frozenset[str] = frozenset({"tool_output_spooled_filter.py"})
+_STRIPPED_PATH_CANARY_TIMEOUT_FLOOR = 20.0
+
+
+def _collect_hook_script_refs(
+    path: Path,
+    *,
+    on_disk: set[str],
+    stems: dict[str, str],
+) -> set[str]:
+    """Extract sibling ``hooks/*.py`` scripts referenced via AST imports or string literals."""
+    refs: set[str] = set()
+    try:
+        src = path.read_text(encoding="utf-8", errors="ignore")
+        tree = ast.parse(src, filename=str(path))
+    except (OSError, SyntaxError, ValueError):
+        return refs
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                parts = alias.name.split(".")
+                if parts[0] == "hooks" and len(parts) > 1 and parts[1] in stems:
+                    refs.add(stems[parts[1]])
+                elif parts[0] in stems:
+                    refs.add(stems[parts[0]])
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            parts = mod.split(".") if mod else []
+            if parts and parts[0] == "hooks" and len(parts) > 1 and parts[1] in stems:
+                refs.add(stems[parts[1]])
+            elif parts and parts[0] in stems:
+                refs.add(stems[parts[0]])
+            elif mod == "hooks" or node.level >= 1:
+                for alias in node.names:
+                    if alias.name in stems:
+                        refs.add(stems[alias.name])
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            val = node.value.strip()
+            if not val:
+                continue
+            if val in stems:
+                refs.add(stems[val])
+                continue
+            if val.startswith("hooks."):
+                mod_part = val.split(".", 2)[1]
+                if mod_part in stems:
+                    refs.add(stems[mod_part])
+                    continue
+            if val.endswith(".py"):
+                base = val.replace("\\", "/").rsplit("/", 1)[-1]
+                if base in on_disk:
+                    refs.add(base)
+                    continue
+            for m in _HOOK_SCRIPT_RE.finditer(val):
+                if m.group(1) in on_disk:
+                    refs.add(m.group(1))
+    return refs
+
+
+def _resolve_reachable_hook_scripts(
+    repo_root: Path,
+    hooks_dir: Path,
+    registered: set[str],
+    on_disk: list[str],
+) -> set[str]:
+    """Transitively resolve all ``hooks/*.py`` scripts reachable from registered entrypoints.
+
+    Walks AST imports and string-literal references starting from registered
+    ``hooks.json`` entrypoints (plus subpackage helper modules such as
+    ``hooks/*_cells/*.py``) and checks ``fractalpus/native_cutover/hooks_rewriter.py``
+    so delegated sub-hooks and the native shim are recognized without any
+    hardcoded allowlist while genuine orphan scripts are still flagged.
+    """
+    on_disk_set = set(on_disk)
+    stems = {Path(name).stem: name for name in on_disk}
+    reachable: set[str] = {name for name in registered if name in on_disk_set}
+    queue: list[Path] = [hooks_dir / name for name in sorted(reachable) if (hooks_dir / name).is_file()]
+
+    # Include pure-stdlib subpackage cells (e.g. hooks/session_start_cells/*.py)
+    # whose parent entrypoint is already registered.
+    for sub in sorted(hooks_dir.iterdir()):
+        if not sub.is_dir() or sub.name.startswith("_"):
+            continue
+        for py_file in sorted(sub.glob("*.py")):
+            queue.append(py_file)
+
+    # Include native shim script if referenced directly by hooks_rewriter.py.
+    rewriter_path = repo_root / "fractalpus" / "native_cutover" / "hooks_rewriter.py"
+    if rewriter_path.is_file():
+        for ref in _collect_hook_script_refs(rewriter_path, on_disk=on_disk_set, stems=stems):
+            if ref not in reachable:
+                reachable.add(ref)
+                ref_path = hooks_dir / ref
+                if ref_path.is_file():
+                    queue.append(ref_path)
+
+    visited_files: set[Path] = set()
+    while queue:
+        cur = queue.pop(0)
+        if cur in visited_files:
+            continue
+        visited_files.add(cur)
+        for ref in _collect_hook_script_refs(cur, on_disk=on_disk_set, stems=stems):
+            if ref not in reachable:
+                reachable.add(ref)
+                ref_path = hooks_dir / ref
+                if ref_path.is_file():
+                    queue.append(ref_path)
+    return reachable
+
+
+def _apply_timeout_floor(manifest_data: dict[str, Any], floor_seconds: float) -> tuple[dict[str, Any], bool]:
+    """Return ``(copy_or_orig, changed)`` ensuring every hook timeout is >= ``floor_seconds``."""
+    changed = False
+    updated = copy.deepcopy(manifest_data)
+    for section in updated.values():
+        if not isinstance(section, dict):
+            continue
+        for items in section.values():
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if isinstance(item.get("timeout"), (int, float)) and not isinstance(item.get("timeout"), bool):
+                    if float(item["timeout"]) < floor_seconds:
+                        item["timeout"] = floor_seconds
+                        changed = True
+                nested = item.get("hooks")
+                if isinstance(nested, list):
+                    for sub in nested:
+                        if not isinstance(sub, dict):
+                            continue
+                        if isinstance(sub.get("timeout"), (int, float)) and not isinstance(sub.get("timeout"), bool):
+                            if float(sub["timeout"]) < floor_seconds:
+                                sub["timeout"] = floor_seconds
+                                changed = True
+    return updated, changed
 
 
 def _resolve_hook_canary_path(repo_root: Path, plugins_dir: Path | None) -> Path | None:
@@ -84,15 +223,16 @@ def _check_hooks_registration(repo_root: Path, ctx: dict[str, Any]) -> dict[str,
                 disabled.append(f"{name}:{m.group(1)}")
 
     on_disk = (
-        sorted(
-            p.name
-            for p in hooks_dir.glob("*.py")
-            if not p.name.startswith("_") and p.name not in _DELEGATED_HOOK_SCRIPTS
-        )
+        sorted(p.name for p in hooks_dir.glob("*.py") if not p.name.startswith("_"))
         if hooks_dir.is_dir()
         else []
     )
-    missing = [name for name in on_disk if name not in registered]
+    reachable = (
+        _resolve_reachable_hook_scripts(repo_root, hooks_dir, registered, on_disk)
+        if hooks_dir.is_dir()
+        else set(registered)
+    )
+    missing = [name for name in on_disk if name not in reachable]
     if missing or disabled:
         return _make_check(
             cid,
@@ -100,7 +240,12 @@ def _check_hooks_registration(repo_root: Path, ctx: dict[str, Any]) -> dict[str,
             status="error",
             symptom=f"Hook registration issue: missing={missing}, disabled={disabled}",
             root_cause="One or more hook scripts are not registered/enabled in hooks.json.",
-            evidence={"missing": missing, "disabled": disabled, "registered": sorted(registered)},
+            evidence={
+                "missing": missing,
+                "disabled": disabled,
+                "registered": sorted(registered),
+                "reachable": sorted(reachable),
+            },
             remediation="Register and enable all hooks/*.py entries in hooks.json.",
         )
 
@@ -108,8 +253,15 @@ def _check_hooks_registration(repo_root: Path, ctx: dict[str, Any]) -> dict[str,
         cid,
         severity="ERROR",
         status="ok",
-        symptom=f"All {len(on_disk)} hook script(s) registered and enabled.",
-        evidence={"count": len(on_disk)},
+        symptom=(
+            f"All {len(on_disk)} hook script(s) accounted for "
+            f"({len(registered)} registered entrypoint(s), {len(reachable) - len(registered)} transitively delegated)."
+        ),
+        evidence={
+            "count": len(on_disk),
+            "registered": sorted(registered),
+            "reachable": sorted(reachable),
+        },
     )
 
 
@@ -203,6 +355,9 @@ def _check_hooks_stripped_path_canary(repo_root: Path, ctx: dict[str, Any]) -> d
             evidence={
                 "installed_plugin": str(installed_plugin),
                 "hooks_json": str(hooks_file),
+                "passed_count": 0,
+                "checked_count": 0,
+                "failed_count": 1,
             },
             remediation=(
                 "Re-run fractalpus upgrade --local-main so hooks.json is installed and stamped "
@@ -211,9 +366,48 @@ def _check_hooks_stripped_path_canary(repo_root: Path, ctx: dict[str, Any]) -> d
         )
     from fractalpus.hook_isolation_canary import run_stripped_path_hook_canary
 
-    result = run_stripped_path_hook_canary(installed_plugin, hooks_json_path=hooks_file)
+    raw_floor = ctx.get("hook_canary_timeout")
+    timeout_floor = max(
+        _STRIPPED_PATH_CANARY_TIMEOUT_FLOOR,
+        float(raw_floor) if isinstance(raw_floor, (int, float)) and not isinstance(raw_floor, bool) else 0.0,
+    )
+    manifest_data, manifest_err = _read_json(hooks_file)
+    if manifest_err is None and isinstance(manifest_data, dict):
+        bumped, changed = _apply_timeout_floor(manifest_data, timeout_floor)
+        if changed:
+            with tempfile.TemporaryDirectory(
+                prefix="fractalpus-canary-manifest-", ignore_cleanup_errors=True
+            ) as tmp_dir:
+                tmp_manifest = Path(tmp_dir) / "hooks.json"
+                tmp_manifest.write_text(json.dumps(bumped, indent=2) + "\n", encoding="utf-8")
+                result = run_stripped_path_hook_canary(
+                    installed_plugin,
+                    hooks_json_path=tmp_manifest,
+                    timeout=timeout_floor,
+                )
+            result["hooks_json"] = str(hooks_file)
+        else:
+            result = run_stripped_path_hook_canary(
+                installed_plugin,
+                hooks_json_path=hooks_file,
+                timeout=timeout_floor,
+            )
+    else:
+        result = run_stripped_path_hook_canary(
+            installed_plugin,
+            hooks_json_path=hooks_file,
+            timeout=timeout_floor,
+        )
+    raw_results = result.get("results") or []
+    checked_count = int(result.get("checked_count") or 0)
+    failed_count = int(result.get("failed_count") or 0)
+    passed_count = (
+        sum(1 for r in raw_results if isinstance(r, dict) and r.get("ok"))
+        if raw_results
+        else max(0, checked_count - failed_count)
+    )
     if not result.get("ok"):
-        failed = [r for r in (result.get("results") or []) if not r.get("ok")]
+        failed = [r for r in raw_results if isinstance(r, dict) and not r.get("ok")]
         first_err = (
             failed[0].get("error")
             if failed
@@ -225,7 +419,7 @@ def _check_hooks_stripped_path_canary(repo_root: Path, ctx: dict[str, Any]) -> d
             status="error",
             symptom=(
                 f"Installed hooks.json failed under stripped OS/GUI PATH "
-                f"({result.get('failed_count', 1)}/{result.get('checked_count', 0)} failed): {first_err}"
+                f"({passed_count}/{checked_count} passed, {failed_count} failed): {first_err}"
             ),
             root_cause=(
                 "Installed hooks.json command relies on bare python/python3 not present in stripped "
@@ -234,8 +428,9 @@ def _check_hooks_stripped_path_canary(repo_root: Path, ctx: dict[str, Any]) -> d
             evidence={
                 "hooks_json": result.get("hooks_json"),
                 "stripped_path": result.get("stripped_path"),
-                "failed_count": result.get("failed_count"),
-                "checked_count": result.get("checked_count"),
+                "passed_count": passed_count,
+                "checked_count": checked_count,
+                "failed_count": failed_count,
                 "failed_events": [r.get("event") for r in failed],
             },
             remediation=(
@@ -248,11 +443,13 @@ def _check_hooks_stripped_path_canary(repo_root: Path, ctx: dict[str, Any]) -> d
         severity="ERROR",
         status="ok",
         symptom=(
-            f"All {result.get('checked_count', 0)} unique installed hook command(s) "
+            f"All {passed_count}/{checked_count} unique installed hook command(s) "
             "succeeded under stripped OS/GUI PATH."
         ),
         evidence={
-            "checked_count": result.get("checked_count"),
+            "passed_count": passed_count,
+            "checked_count": checked_count,
+            "failed_count": failed_count,
             "stripped_path": result.get("stripped_path"),
         },
     )

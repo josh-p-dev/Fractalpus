@@ -11,8 +11,9 @@ import copy
 from dataclasses import dataclass
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
+import sys
 import tempfile
 from typing import Any, Mapping
 
@@ -49,6 +50,11 @@ _NON_BINARY_SUFFIXES: tuple[str, ...] = (".json", ".txt", ".md", ".sha256", ".si
 _OWNED_SHIM_SCRIPT_RE = re.compile(r"(?:^|[/\\])native_hook_shim\.py$", re.IGNORECASE)
 _CMD_TOKEN_RE = re.compile(r'"([^"]*)"|\'([^\']*)\'|(\S+)')
 _PYTHON_SAFE_FLAGS_RE = re.compile(r"^-[ISBuEsO3qv]+$")
+_BARE_PYTHON_TOKEN_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?)(?:\.exe)?$", re.IGNORECASE)
+_BARE_LEADING_PYTHON_RE = re.compile(
+    r"^(\s*)(?:python(?:\d+(?:\.\d+)*)?)(?:\.exe)?(?=\s+|$)",
+    re.IGNORECASE,
+)
 
 _FORBIDDEN_SHELL_CHARS = frozenset(
     {";", "|", "&", "`", "$", "\n", "\r", "\x00", "<", ">", "(", ")", '"', "'"}
@@ -309,6 +315,113 @@ def _iter_section_command_entries(section_obj: Mapping[str, Any]) -> list[dict[s
     return entries
 
 
+def _is_absolute_any_platform(path_str: str) -> bool:
+    return (
+        os.path.isabs(path_str)
+        or Path(path_str).is_absolute()
+        or PureWindowsPath(path_str).is_absolute()
+        or PurePosixPath(path_str).is_absolute()
+    )
+
+
+def resolve_absolute_python_exe(python_exe: str | None = None) -> str:
+    """Resolve ``python_exe`` (or ``sys.executable``) to a shell-safe absolute path."""
+    if python_exe is None or not str(python_exe).strip():
+        raw = str(sys.executable)
+    else:
+        raw = _validate_shell_safe(str(python_exe), label="python_exe")
+        if _BARE_PYTHON_TOKEN_RE.match(raw):
+            raw = str(sys.executable)
+    candidate = _validate_shell_safe(raw, label="python_exe")
+    if not _is_absolute_any_platform(candidate):
+        candidate = _validate_shell_safe(os.path.abspath(candidate), label="python_exe")
+    return candidate
+
+
+def stamp_hooks_config_python_exe(
+    hooks_config: Mapping[str, Any],
+    *,
+    python_exe: str | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Rewrite bare leading ``python``/``python3`` tokens across ALL sections.
+
+    Returns ``(stamped_config, commands_rewritten)``. Idempotent: commands
+    that already start with a quoted executable path are left untouched.
+    """
+    resolved_exe = resolve_absolute_python_exe(python_exe)
+    quoted_exe = f'"{resolved_exe}"'
+    rendered: dict[str, Any] = copy.deepcopy(dict(hooks_config))
+    stamped_count = 0
+
+    for section_obj in rendered.values():
+        if not isinstance(section_obj, dict):
+            continue
+        for entry in _iter_section_command_entries(section_obj):
+            cmd = entry.get("command")
+            if not isinstance(cmd, str):
+                continue
+            new_cmd, count = _BARE_LEADING_PYTHON_RE.subn(
+                lambda m: f"{m.group(1)}{quoted_exe}",
+                cmd,
+                count=1,
+            )
+            if count > 0 and new_cmd != cmd:
+                entry["command"] = new_cmd
+                stamped_count += 1
+
+    return rendered, stamped_count
+
+
+def stamp_hooks_json_python_exe(
+    hooks_json_path: Path | str,
+    *,
+    python_exe: str | None = None,
+    create_backup: bool = False,
+) -> HooksRewriteResult:
+    """Atomically stamp bare leading Python tokens in ``hooks_json_path``.
+
+    Rewrites bare ``python`` / ``python3`` / ``python.exe`` / ``python3.exe``
+    across ALL hook sections to the resolved quoted absolute ``python_exe``
+    (defaulting to ``sys.executable``).
+    """
+    target = Path(hooks_json_path)
+    if not target.is_file():
+        return HooksRewriteResult(
+            ok=False,
+            mode="python_stamp",
+            hooks_json_path=str(target),
+            commands_rewritten=0,
+            reason="hooks_json_missing",
+        )
+
+    base_config = json.loads(target.read_text(encoding="utf-8-sig"))
+    if not isinstance(base_config, Mapping):
+        raise ValueError(f"Expected JSON object in {target}")
+
+    rendered, stamped_count = stamp_hooks_config_python_exe(
+        base_config,
+        python_exe=python_exe,
+    )
+
+    backup_str: str | None = None
+    if stamped_count > 0:
+        if create_backup:
+            backup_path = target.with_suffix(target.suffix + ".bak")
+            _atomic_write_bytes(backup_path, target.read_bytes())
+            backup_str = str(backup_path)
+        formatted = json.dumps(rendered, indent=2) + "\n"
+        _atomic_write_text_lf(target, formatted)
+
+    return HooksRewriteResult(
+        ok=True,
+        mode="python_stamp",
+        hooks_json_path=str(target),
+        commands_rewritten=stamped_count,
+        backup_path=backup_str,
+        reason="ok" if stamped_count > 0 else "already_stamped",
+    )
+
+
 def _render_hooks_config_with_count(
     base_config: Mapping[str, Any],
     *,
@@ -318,6 +431,7 @@ def _render_hooks_config_with_count(
     native_bin: Path | str | None = None,
     expected_sha256: str | None = None,
     breaker_path: Path | str | None = None,
+    stamp_all_python_hooks: bool = False,
 ) -> tuple[dict[str, Any], int]:
     if mode not in VALID_HOOK_MODES:
         raise ValueError(f"Unsupported hook mode {mode!r}; expected one of {sorted(VALID_HOOK_MODES)}")
@@ -375,6 +489,13 @@ def _render_hooks_config_with_count(
             entry["command"] = python_command
             commands_rewritten += 1
 
+    if stamp_all_python_hooks:
+        rendered, stamped_count = stamp_hooks_config_python_exe(
+            rendered,
+            python_exe=python_exe,
+        )
+        commands_rewritten += stamped_count
+
     return rendered, commands_rewritten
 
 
@@ -387,13 +508,15 @@ def render_hooks_config(
     native_bin: Path | str | None = None,
     expected_sha256: str | None = None,
     breaker_path: Path | str | None = None,
+    stamp_all_python_hooks: bool = False,
 ) -> dict[str, Any]:
     """Return a deep copy of ``base_config`` rewritten for ``mode``.
 
     Leaves ``fractalpus-session-mission``, custom user-defined hooks, and all
-    unrelated keys, matchers, and timeouts untouched. Any owned legacy native
-    or shim commands found in ``PRESERVED_PYTHON_HOOK_SECTIONS`` are always
-    migrated back to Python.
+    unrelated keys, matchers, and timeouts untouched unless
+    ``stamp_all_python_hooks=True``. Any owned legacy native or shim commands
+    found in ``PRESERVED_PYTHON_HOOK_SECTIONS`` are always migrated back to
+    Python.
     """
     rendered, _count = _render_hooks_config_with_count(
         base_config,
@@ -403,6 +526,7 @@ def render_hooks_config(
         native_bin=native_bin,
         expected_sha256=expected_sha256,
         breaker_path=breaker_path,
+        stamp_all_python_hooks=stamp_all_python_hooks,
     )
     return rendered
 
@@ -449,6 +573,7 @@ def rewrite_hooks_json(
     expected_sha256: str | None = None,
     breaker_path: Path | str | None = None,
     ops_dir: Path | str | None = None,
+    stamp_all_python_hooks: bool = False,
 ) -> HooksRewriteResult:
     """Atomically rewrite ``hooks_json_path`` for the requested hook ``mode``."""
     target = Path(hooks_json_path)
@@ -466,6 +591,7 @@ def rewrite_hooks_json(
         native_bin=native_bin,
         expected_sha256=expected_sha256,
         breaker_path=breaker_path,
+        stamp_all_python_hooks=stamp_all_python_hooks,
     )
 
     if commands_rewritten == 0:

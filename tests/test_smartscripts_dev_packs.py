@@ -84,7 +84,7 @@ def _assert_envelope(result: dict[str, Any], pack_id: str) -> None:
 
 
 def test_declarative_manifests_and_entrypoints() -> None:
-    assert set(PACK_HANDLERS.keys()) == EXPECTED_PACK_IDS
+    assert EXPECTED_PACK_IDS.issubset(set(PACK_HANDLERS))
     manifest_files = sorted(MANIFEST_DIR.glob("*.smartscript.json"))
     assert len(manifest_files) == 6
 

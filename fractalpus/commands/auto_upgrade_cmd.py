@@ -11,7 +11,7 @@ import sys
 
 from fractalpus.autopilot.subsystems.downstream_auto_upgrade import SUBSYSTEM_SPEC
 from fractalpus.commands import CommandSpec
-from fractalpus.subprocess_utils import WIN32_DETACHED_PROCESS, windows_silent_subprocess_kwargs
+from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
 from fractalpus.upgrade_cells.downstream_auto_upgrade import (
     format_status_line,
     read_state,
@@ -36,10 +36,6 @@ def _spawn_detached_self(args: argparse.Namespace) -> dict[str, object]:
         cmd.append("--dry-run")
     env = dict(os.environ)
     env["FRACTALPUS_AUTO_UPGRADE_WORKER"] = "1"
-    if sys.platform == "win32":
-        kwargs = windows_silent_subprocess_kwargs(creationflags=WIN32_DETACHED_PROCESS)
-    else:
-        kwargs = {"start_new_session": True}
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
@@ -48,7 +44,7 @@ def _spawn_detached_self(args: argparse.Namespace) -> dict[str, object]:
         env=env,
         shell=False,
         close_fds=True,
-        **kwargs,
+        **headless_subprocess_kwargs(daemon=True),
     )
     return {"ok": True, "status": "spawned_background", "pid": proc.pid}
 

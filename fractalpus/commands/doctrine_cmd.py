@@ -13,6 +13,7 @@ import tempfile
 from typing import Any
 
 from fractalpus.commands import CommandSpec
+from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
 
 _DEFAULT_DOCTRINE_MD_RELPATH = Path("docs/DOCTRINE.md")
 
@@ -168,6 +169,7 @@ def _read_git_diff(repo_dir: Path) -> str:
             encoding="utf-8",
             errors="replace",
             check=False,
+            **headless_subprocess_kwargs(),
         )
     except OSError:
         return ""
@@ -184,6 +186,7 @@ def _read_git_log_oneline(repo_dir: Path, *, limit: int = 10) -> str:
             encoding="utf-8",
             errors="replace",
             check=False,
+            **headless_subprocess_kwargs(),
         )
     except OSError:
         return ""

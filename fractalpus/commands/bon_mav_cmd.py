@@ -19,6 +19,7 @@ from fractalpus.bon_mav.tot_evalue_coding_race import (
 from fractalpus.bon_mav.verifier import list_aspects, verify_diff
 from fractalpus.budget.ledger import BudgetLedger
 from fractalpus.commands import CommandSpec
+from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
 
 
 def _load_diff_text(args: argparse.Namespace) -> str:
@@ -35,6 +36,7 @@ def _load_diff_text(args: argparse.Namespace) -> str:
         capture_output=True,
         text=True,
         check=False,
+        **headless_subprocess_kwargs(),
     )
     if proc.returncode != 0:
         raise RuntimeError(f"git diff {base_ref} failed: {proc.stderr.strip()}")

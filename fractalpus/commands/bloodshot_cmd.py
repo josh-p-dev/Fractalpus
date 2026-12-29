@@ -15,6 +15,7 @@ from pathlib import Path
 
 from fractalpus.bloodshot_runtime import dispatch_python
 from fractalpus.commands import CommandSpec
+from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
 
 _EXIT_NOT_YET_LINKED = 78
 
@@ -133,7 +134,10 @@ def dispatch_bloodshot(argv: list[str]) -> int:
             exe, is_unified = resolved
             cmd = [str(exe), *(["bloodshot"] if is_unified else []), *forwarded]
             try:
-                proc = subprocess.run(cmd, check=False)
+                try:
+                    proc = subprocess.run(cmd, check=False, **headless_subprocess_kwargs())
+                except TypeError:
+                    proc = subprocess.run(cmd, check=False)  # headless-spawn-ok
                 if engine == "auto" and proc.returncode == _EXIT_NOT_YET_LINKED:
                     return dispatch_python(forwarded)
                 return int(proc.returncode)

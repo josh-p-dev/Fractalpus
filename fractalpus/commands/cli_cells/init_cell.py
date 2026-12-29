@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.commands.cli_cells._config_defaults import _FALLBACK_DEFAULT_CONFIG
+from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
 from fractalpus.commands.cli_cells._install_helpers import _prompt_with_default
 from fractalpus.commands.cli_cells._plugin_detect import (
     _check_unborn_head,
@@ -237,6 +238,7 @@ def cmd_init(args: argparse.Namespace) -> int:
                 encoding="utf-8",
                 errors="replace",
                 timeout=10,
+                **headless_subprocess_kwargs(),
             )
             if boot_proc.returncode == 0:
                 print(f"[INIT] created initial baseline commit in {repo_dir}")

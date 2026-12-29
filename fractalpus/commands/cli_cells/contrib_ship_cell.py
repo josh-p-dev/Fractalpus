@@ -14,6 +14,7 @@ from fractalpus.commands.cli_cells._shared import (
     _import_fractalpus_module,
     _load_script_module,
 )
+from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
 
 _PROTECTED_MEGA_EPICS: frozenset[int] = frozenset(
     {313, 314, 316, 317, 318, 345, 346, 355, 356, 359, 360, 361, 365, 368, 617, 296}
@@ -159,6 +160,7 @@ def cmd_ship(args: argparse.Namespace) -> int:
         capture_output=True,
         text=True,
         check=False,
+        **headless_subprocess_kwargs(),
     )
     if mt_proc.returncode != 0:
         receipt["steps"]["merge_tree"] = {"ok": False, "stderr": mt_proc.stderr.strip(), "stdout": mt_proc.stdout.strip()}
@@ -172,7 +174,13 @@ def cmd_ship(args: argparse.Namespace) -> int:
         *gh_repo_args,
         "--json", "statusCheckRollup,state,mergeable,headRefName,headRefOid",
     ]
-    pr_proc = subprocess.run(pr_view_cmd, capture_output=True, text=True, check=False)
+    pr_proc = subprocess.run(
+        pr_view_cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+        **headless_subprocess_kwargs(),
+    )
     checks_ok = False
     if pr_proc.returncode == 0:
         try:
@@ -209,7 +217,13 @@ def cmd_ship(args: argparse.Namespace) -> int:
         receipt["steps"]["merge"] = {"ok": True, "skipped": "dry_run"}
     else:
         merge_cmd = ["gh", "pr", "merge", pr_ref, *gh_repo_args, "--squash", "--delete-branch"]
-        m_proc = subprocess.run(merge_cmd, capture_output=True, text=True, check=False)
+        m_proc = subprocess.run(
+            merge_cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            **headless_subprocess_kwargs(),
+        )
         if m_proc.returncode != 0:
             receipt["steps"]["merge"] = {"ok": False, "stderr": m_proc.stderr.strip()}
             receipt["error"] = f"gh pr merge #{pr_ref} failed"
@@ -224,6 +238,7 @@ def cmd_ship(args: argparse.Namespace) -> int:
                 capture_output=True,
                 text=True,
                 check=False,
+                **headless_subprocess_kwargs(),
             )
             if iv_proc.returncode == 0:
                 try:
@@ -242,6 +257,7 @@ def cmd_ship(args: argparse.Namespace) -> int:
                 capture_output=True,
                 text=True,
                 check=False,
+                **headless_subprocess_kwargs(),
             )
             if c_proc.returncode == 0:
                 receipt["closed_issues"].append(issue_num)
@@ -251,9 +267,21 @@ def cmd_ship(args: argparse.Namespace) -> int:
             receipt["closed_issues"].append(issue_num)
 
     if not dry_run:
-        br_proc = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, check=False)
+        br_proc = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            **headless_subprocess_kwargs(),
+        )
         if br_proc.returncode == 0 and br_proc.stdout.strip() == base:
-            pull_proc = subprocess.run(["git", "pull", "--ff-only", "origin", base], capture_output=True, text=True, check=False)
+            pull_proc = subprocess.run(
+                ["git", "pull", "--ff-only", "origin", base],
+                capture_output=True,
+                text=True,
+                check=False,
+                **headless_subprocess_kwargs(),
+            )
             receipt["steps"]["pull"] = {"ok": pull_proc.returncode == 0, "stderr": pull_proc.stderr.strip()}
 
     if worktree_path:
@@ -297,6 +325,7 @@ def cmd_ship(args: argparse.Namespace) -> int:
                 capture_output=True,
                 text=True,
                 check=False,
+                **headless_subprocess_kwargs(),
             )
             receipt["steps"]["post_sha_issue"] = {"ok": p_proc.returncode == 0}
         else:

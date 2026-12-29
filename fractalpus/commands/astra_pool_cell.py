@@ -10,6 +10,7 @@ import subprocess
 from typing import Any
 
 from fractalpus.commands import CommandSpec
+from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
 
 COMMAND_NAME = "astra-pool"
 HELP = "Run disjoint headless Astra missions"
@@ -55,7 +56,10 @@ def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
         if not re.fullmatch(r"\w[\w./-]*", args.base) or ".." in args.base:
             raise ValueError("Invalid base ref")
         base = subprocess.run(
-            ["git", "merge-base", args.base, "HEAD"], cwd=args.cwd, capture_output=True,
+            ["git", "merge-base", args.base, "HEAD"],
+            cwd=args.cwd,
+            capture_output=True,
+            **headless_subprocess_kwargs(),
         )
         if base.returncode:
             raise ValueError(f"No merge base for {args.base} and HEAD in {args.cwd}")

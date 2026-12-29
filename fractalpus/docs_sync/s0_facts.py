@@ -149,6 +149,39 @@ _PLACEHOLDER_LEAK_GUARD_DOCS: frozenset[str] = frozenset(
     }
 )
 _PLACEHOLDER_LEAK_RE = re.compile(r"\[(GAP|FALLBACK|PLACEHOLDER)\]")
+_VOLATILE_MODULE_COUNT_SPEC_IDS: frozenset[str] = frozenset(
+    {
+        "llms.live_scripts_count",
+    }
+)
+_VOLATILE_MODULE_COUNT_RES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"`\d+`\s+`fractalpus/`\s+Python\s+modules"),
+        "`<N>` `fractalpus/` Python modules",
+    ),
+    (
+        re.compile(r"`\d+`\s+scripts\b"),
+        "`<N>` scripts",
+    ),
+    (
+        re.compile(r"\|\s*\*\*Live Scripts\*\*\s*\|\s*`\d+`\s*\|\s*`scripts/\*\.py`\s*\|"),
+        "| **Live Scripts** | `<N>` | `scripts/*.py` |",
+    ),
+)
+
+
+def _normalize_volatile_module_counts(text: str) -> str:
+    """Normalize volatile exact `.py` module/script count literals for `--check` comparisons.
+
+    Exact total `.py` file counts churn on every parallel PR under `#unlimited`
+    swarms (Amdahl serialization bottleneck). `--write` still refreshes exact
+    counts for releases, while `--check` treats pure module-count drift as
+    non-blocking advisory without weakening version/CLI/skill/role/marker checks.
+    """
+    normalized = text
+    for pat, replacement in _VOLATILE_MODULE_COUNT_RES:
+        normalized = pat.sub(replacement, normalized)
+    return normalized
 
 
 def _model_default(facts: dict[str, Any], tier: str) -> str:
@@ -2153,6 +2186,16 @@ def check_s0_doc_content(
                 found_val = dyn_match.group(0)
                 if found_val == expected_val:
                     matches.append(_make_match(rel_path, spec_id, line, found_val, expected_val))
+                elif spec_id in _VOLATILE_MODULE_COUNT_SPEC_IDS:
+                    matches.append(
+                        _make_match(
+                            rel_path,
+                            f"{spec_id}.advisory",
+                            line,
+                            found_val,
+                            expected_val,
+                        )
+                    )
                 else:
                     mismatches.append(
                         _make_mismatch(
@@ -2364,6 +2407,16 @@ def check_s0_doc_content(
                         f"autogen.{block_id}",
                         line,
                         f"synced ({len(inner_actual)} chars)",
+                        f"synced ({len(inner_expected)} chars)",
+                    )
+                )
+            elif _normalize_volatile_module_counts(inner_actual) == _normalize_volatile_module_counts(inner_expected):
+                matches.append(
+                    _make_match(
+                        rel_path,
+                        f"autogen.{block_id}.volatile_count_advisory",
+                        line,
+                        f"synced ({len(inner_actual)} chars; volatile .py count advisory)",
                         f"synced ({len(inner_expected)} chars)",
                     )
                 )

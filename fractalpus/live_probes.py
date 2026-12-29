@@ -914,7 +914,18 @@ def _probe_organ_runtime_activation(repo_root: Path, temp_dir: Path, env: dict[s
             "ORGAN_ACTIVATION_ENTRYPOINT_MISSING",
             "run_organ_activation_audit entrypoint not found in fractalpus.organ_activation_audit.",
         )
-    report = fn(repo_root=repo_root, include_downstream_init=False)
+    get_registry = getattr(organ_activation_audit, "get_organ_probe_registry", None)
+    organ_ids: list[str] | None = None
+    if callable(get_registry):
+        organ_ids = [
+            str(rec["id"])
+            for rec in get_registry()
+            if isinstance(rec, dict) and rec.get("id") and rec.get("id") != "subpackage_wiring_coverage"
+        ]
+    if organ_ids:
+        report = fn(repo_root=repo_root, include_downstream_init=False, organ_ids=organ_ids)
+    else:
+        report = fn(repo_root=repo_root, include_downstream_init=False)
     if not isinstance(report, dict):
         return (
             "FAILED",

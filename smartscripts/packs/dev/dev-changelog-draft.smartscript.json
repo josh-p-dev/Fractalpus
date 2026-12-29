@@ -1,0 +1,39 @@
+{
+  "id": "dev-changelog-draft",
+  "schema_version": "smartscript.v2",
+  "category": "dev",
+  "entrypoint": "fractalpus.smartscripts.library.dev_packs:run_dev_changelog_draft",
+  "cost_tier": "s0_deterministic",
+  "description": "Auto-detects the latest git tag (or uses since_ref) and groups commits into Conventional Commit sections to draft CHANGELOG.md.",
+  "tags": ["dev", "daily-driver", "changelog", "release", "git"],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Path to the git repository root."
+      },
+      "since_ref": {
+        "type": "string",
+        "default": null,
+        "description": "Optional starting git ref or tag. Auto-detects latest tag when omitted."
+      }
+    },
+    "required": []
+  },
+  "stages": [
+    {
+      "id": "resolve_base_ref",
+      "description": "Use since_ref if provided, otherwise auto-detect latest git tag via git describe --tags --abbrev=0."
+    },
+    {
+      "id": "group_commits",
+      "description": "Parse commit subjects into Features, Fixes, Docs, Chores, and Other sections."
+    },
+    {
+      "id": "render_changelog",
+      "description": "Render clean CHANGELOG.md draft Markdown and structured summary."
+    }
+  ]
+}

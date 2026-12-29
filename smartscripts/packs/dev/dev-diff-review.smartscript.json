@@ -1,0 +1,48 @@
+{
+  "id": "dev-diff-review",
+  "schema_version": "smartscript.v2",
+  "category": "dev",
+  "entrypoint": "fractalpus.smartscripts.library.dev_packs:run_dev_diff_review",
+  "cost_tier": "s0_deterministic",
+  "description": "Scans working tree and diff against a base ref for changed Python AST symbols, missing test updates, oversized files, and potential secret patterns.",
+  "tags": ["dev", "daily-driver", "diff", "review", "security", "ast"],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Path to the git repository root."
+      },
+      "base_ref": {
+        "type": "string",
+        "default": "HEAD",
+        "description": "Git reference to diff against (e.g. HEAD or origin/main)."
+      },
+      "large_file_kb": {
+        "type": "integer",
+        "default": 500,
+        "description": "Size threshold in kilobytes above which changed/staged/untracked files are flagged."
+      }
+    },
+    "required": []
+  },
+  "stages": [
+    {
+      "id": "collect_diff",
+      "description": "Collect changed, staged, and untracked files plus unified diff against base_ref."
+    },
+    {
+      "id": "analyze_ast_and_tests",
+      "description": "Extract added/modified Python AST symbols and check whether corresponding test files changed."
+    },
+    {
+      "id": "check_size_and_secrets",
+      "description": "Flag oversized files (> large_file_kb KB) and scan added diff lines for secret patterns."
+    },
+    {
+      "id": "render_review",
+      "description": "Render structured review findings, metrics, and Markdown report."
+    }
+  ]
+}

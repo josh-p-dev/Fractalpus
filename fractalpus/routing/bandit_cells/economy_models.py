@@ -179,6 +179,52 @@ def _extract_banned_policy(
     return banned, allows
 
 
+def _collect_level_models(
+    config: Mapping[str, Any] | None,
+    level: str | None,
+    cl: Any | None,
+    *,
+    include_gears: bool = True,
+) -> set[str]:
+    """Dynamically collect policy-configured model slugs for a target level."""
+    if not level or not isinstance(config, Mapping):
+        return set()
+    norm_lvl = str(level).strip().lower()
+    if not norm_lvl:
+        return set()
+
+    out: set[str] = set()
+
+    def _add_raw(raw: Any) -> None:
+        if isinstance(raw, str):
+            val = raw.strip()
+            if not val:
+                return
+            out.add(val.lower())
+            if cl is not None and hasattr(cl, "resolve_model_alias"):
+                try:
+                    resolved = str(cl.resolve_model_alias(val, config) or "").strip()
+                    if resolved:
+                        out.add(resolved.lower())
+                except Exception:  # noqa: BLE001, S110
+                    pass
+        elif isinstance(raw, Sequence) and not isinstance(raw, str):
+            for item in raw:
+                _add_raw(item)
+
+    models_cfg = config.get("models")
+    if isinstance(models_cfg, Mapping):
+        _add_raw(models_cfg.get(norm_lvl))
+    if include_gears:
+        gears_cfg = config.get("gears")
+        if isinstance(gears_cfg, Mapping):
+            for gdef in gears_cfg.values():
+                gmodels = gdef.get("models") if isinstance(gdef, Mapping) else None
+                if isinstance(gmodels, Mapping):
+                    _add_raw(gmodels.get(norm_lvl))
+    return out
+
+
 def filter_allowed_arms(
     arms: Sequence[ArmSpec],
     banned_substrings: Sequence[str] | None = None,
@@ -189,6 +235,8 @@ def filter_allowed_arms(
     allow_overrides: Sequence[str] | Mapping[str, Sequence[str]] | None = None,
     config: Mapping[str, Any] | None = None,
     level: str | None = None,
+    allowed_models: Sequence[str] | None = None,
+    allowed_harnesses: Sequence[str | HarnessKind] | None = None,
 ) -> list[ArmSpec]:
     if banned_substrings is None:
         banned, cfg_allow = _extract_banned_policy(config, is_child=is_child, level=level)
@@ -203,18 +251,99 @@ def filter_allowed_arms(
         extra_allow.extend(_normalize_str_list(allow_overrides))
     eff_allow = list(dict.fromkeys([*cfg_allow, *extra_allow]))
 
+    cl = _load_config_loader_mod()
+    cfg_dict = dict(config) if isinstance(config, Mapping) else {}
+
+    allowed_harness_set: set[str] | None = None
+    if allowed_harnesses is not None:
+        allowed_harness_set = {
+            (h.value.lower() if isinstance(h, HarnessKind) else str(h).strip().lower())
+            for h in allowed_harnesses
+            if (h.value if isinstance(h, HarnessKind) else str(h).strip())
+        }
+
+    allowed_models_low: set[str] | None = None
+    if allowed_models is not None:
+        allowed_models_low = set()
+        for raw_m in allowed_models:
+            m_str = str(raw_m or "").strip()
+            if not m_str:
+                continue
+            allowed_models_low.add(m_str.lower())
+            if cl is not None and hasattr(cl, "resolve_model_alias"):
+                try:
+                    resolved_m = str(cl.resolve_model_alias(m_str, cfg_dict) or "").strip()
+                    if resolved_m:
+                        allowed_models_low.add(resolved_m.lower())
+                except Exception:  # noqa: BLE001, S110
+                    pass
+
     out: list[ArmSpec] = []
     for arm in arms:
+        if allowed_harness_set is not None and arm.harness.value.lower() not in allowed_harness_set:
+            continue
         aid_low = arm.arm_id.lower()
-        mod_low = arm.model_or_tool.lower()
-        overridden = any(ov and (ov == mod_low or ov in mod_low or ov == aid_low) for ov in eff_allow)
-        if not overridden and any(sub and (sub in aid_low or sub in mod_low) for sub in banned):
+        mod_raw = arm.model_or_tool.strip()
+        mod_low = mod_raw.lower()
+        resolved_mod = mod_raw
+        if cl is not None and hasattr(cl, "resolve_model_alias") and arm.harness != HarnessKind.LOCAL_JEV:
+            try:
+                resolved_mod = str(cl.resolve_model_alias(mod_raw, cfg_dict) or mod_raw).strip()
+            except Exception:  # noqa: BLE001
+                resolved_mod = mod_raw
+        resolved_low = resolved_mod.lower()
+
+        overridden = any(
+            ov and (ov == mod_low or ov in mod_low or ov == resolved_low or ov in resolved_low or ov == aid_low)
+            for ov in eff_allow
+        )
+        if not overridden and any(
+            sub and (sub in aid_low or sub in mod_low or sub in resolved_low)
+            for sub in banned
+        ):
+            continue
+        if (
+            banned_substrings is None
+            and not overridden
+            and cl is not None
+            and hasattr(cl, "is_model_banned")
+            and arm.harness != HarnessKind.LOCAL_JEV
+            and cfg_dict
+        ):
+            try:
+                is_banned, _ = cl.is_model_banned(resolved_mod, allow_l0=not is_child, cfg=cfg_dict)
+                if is_banned:
+                    continue
+            except Exception:  # noqa: BLE001, S110
+                pass
+        if allowed_models_low is not None and mod_low not in allowed_models_low and resolved_low not in allowed_models_low:
             continue
         if arm.harness == HarnessKind.ASTRA:
             cap = min(int(max_astra_audits_per_pr), int(arm.max_passes_per_pr))
             if astra_passes_used >= cap:
                 continue
         out.append(arm)
+
+    if level and out:
+        for include_gears in (False, True):
+            level_models = _collect_level_models(cfg_dict, level, cl, include_gears=include_gears)
+            if not level_models:
+                continue
+            level_matched: list[ArmSpec] = []
+            for arm in out:
+                mod_raw = arm.model_or_tool.strip()
+                mod_low = mod_raw.lower()
+                resolved_low = mod_low
+                if cl is not None and hasattr(cl, "resolve_model_alias") and arm.harness != HarnessKind.LOCAL_JEV:
+                    try:
+                        resolved_low = str(cl.resolve_model_alias(mod_raw, cfg_dict) or mod_raw).strip().lower()
+                    except Exception:  # noqa: BLE001
+                        resolved_low = mod_low
+                if mod_low in level_models or resolved_low in level_models:
+                    level_matched.append(arm)
+            if level_matched:
+                return level_matched
+
     return out
 
 

@@ -14,9 +14,11 @@ from typing import Any
 from fractalpus.routing.bandit_cells.economy_models import (
     DEFAULT_ARMS,
     ArmSpec,
+    HarnessKind,
+    build_config_driven_arms,
     filter_allowed_arms,
 )
-from fractalpus.specialization.bai_racing import NormalMixtureBAIRacer
+from fractalpus.specialization.bai_racing import NormalMixtureBAIRacer, _BAIArmStats
 
 
 class LagrangianBudgetDual:
@@ -175,9 +177,15 @@ class RoutingEconomy:
         config: Mapping[str, Any] | None = None,
     ) -> None:
         self.mode: str = str(mode or "active").strip().lower()
-        self.arms: tuple[ArmSpec, ...] = tuple(arms) if arms is not None else DEFAULT_ARMS
         self.banned_substrings = tuple(banned_substrings) if banned_substrings is not None else None
         self.config = dict(config) if isinstance(config, Mapping) else None
+        if arms is not None:
+            self.arms: tuple[ArmSpec, ...] = tuple(arms)
+        elif self.config:
+            built = build_config_driven_arms(self.config)
+            self.arms = built if built else DEFAULT_ARMS
+        else:
+            self.arms = DEFAULT_ARMS
         self.dual = LagrangianBudgetDual(total_budget=total_budget)
         self._racer = NormalMixtureBAIRacer([a.arm_id for a in self.arms])
         self._state_path = Path(state_path) if state_path is not None else None
@@ -203,7 +211,11 @@ class RoutingEconomy:
             self.dual = LagrangianBudgetDual.from_dict(raw["dual"])
         if isinstance(raw.get("bai_racer"), Mapping):
             try:
-                self._racer = NormalMixtureBAIRacer.from_dict(raw["bai_racer"])
+                loaded_racer = NormalMixtureBAIRacer.from_dict(raw["bai_racer"])
+                for arm in self.arms:
+                    if arm.arm_id not in loaded_racer._arms:
+                        loaded_racer._arms[arm.arm_id] = _BAIArmStats(arm_id=arm.arm_id)
+                self._racer = loaded_racer
             except Exception:  # noqa: BLE001, S110
                 pass
 
@@ -212,6 +224,9 @@ class RoutingEconomy:
         context: Mapping[str, Any] | None = None,
         *,
         is_child: bool = True,
+        level: str | None = None,
+        allowed_models: Sequence[str] | None = None,
+        allowed_harnesses: Sequence[str | HarnessKind] | None = None,
     ) -> RoutingDecision:
         _ = context
         allowed = filter_allowed_arms(
@@ -219,6 +234,9 @@ class RoutingEconomy:
             banned_substrings=self.banned_substrings,
             is_child=is_child,
             config=self.config,
+            level=level,
+            allowed_models=allowed_models,
+            allowed_harnesses=allowed_harnesses,
         )
         if not allowed:
             raise ValueError("No allowed arms remain after fail-closed banned_models filtering")

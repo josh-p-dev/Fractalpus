@@ -43,8 +43,9 @@ except Exception as _exc:
     select_transmission_gear_and_model = None  # type: ignore[assignment]
 
 try:
-    from fractalpus.routing_economy import RoutingEconomy
+    from fractalpus.routing_economy import HarnessKind, RoutingEconomy
 except Exception:
+    HarnessKind = None  # type: ignore[assignment]
     RoutingEconomy = None  # type: ignore[assignment]
 
 try:
@@ -599,7 +600,25 @@ def route_model_for_role(
                 except OSError:
                     econ_telemetry["state_exists"] = False
             if econ_mode == "active":
-                decision = econ.select_arm(routing_task, is_child=not allow_l0)
+                allowed_models_set = set(config_loader.resolve_allowed_models(allow_l0=allow_l0, cfg=cfg))
+                if allow_l0:
+                    allowed_low = {str(m).strip().lower() for m in allowed_models_set if str(m).strip()}
+                    for equiv_group in (_L0_NEON_XHIGH_MODEL_EQUIVALENTS, _L0_CARBON_MODEL_EQUIVALENTS):
+                        if allowed_low & equiv_group:
+                            for eq in equiv_group:
+                                if not config_loader.is_model_banned(eq, allow_l0=True, cfg=cfg)[0]:
+                                    allowed_models_set.add(eq)
+                allowed_harnesses = (HarnessKind.GEMINI,) if HarnessKind is not None else ("gemini",)
+                try:
+                    decision = econ.select_arm(
+                        routing_task,
+                        is_child=not allow_l0,
+                        level=norm_lvl,
+                        allowed_models=sorted(allowed_models_set),
+                        allowed_harnesses=allowed_harnesses,
+                    )
+                except TypeError:
+                    decision = econ.select_arm(routing_task, is_child=not allow_l0)
                 sel_arm = str(getattr(decision, "arm_id", "") or "").strip()
                 cand_model = str(getattr(decision, "model_or_tool", "") or "").strip()
                 econ_telemetry["selected_arm"] = sel_arm or None

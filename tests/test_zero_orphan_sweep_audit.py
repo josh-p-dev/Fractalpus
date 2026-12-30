@@ -103,3 +103,37 @@ def test_cli_orphan_sweep_entrypoint_end_to_end(tmp_path: Path) -> None:
     assert payload["schema_version"] == "1.0"
     assert payload["passed"] is True
     assert payload["zero_caller_production_orphans"] == 0
+
+
+def test_fractalpus_cli_live_entrypoint_invokes_orphan_sweep(tmp_path: Path, capsys) -> None:
+    import fractalpus.commands as commands_mod
+    from scripts import fractalpus_cli
+
+    discovered = commands_mod.discover_commands()
+    assert "orphan-sweep" in discovered
+    assert discovered["orphan-sweep"].name == "orphan-sweep"
+
+    _write_file(tmp_path, "fractalpus/__init__.py", "")
+    _write_file(
+        tmp_path,
+        "fractalpus/live_worker.py",
+        "def run_work() -> int:\n    return 0\n",
+    )
+    _write_file(
+        tmp_path,
+        "fractalpus/cli.py",
+        (
+            "from fractalpus.live_worker import run_work\n\n"
+            "def main() -> int:\n"
+            "    return run_work()\n"
+        ),
+    )
+
+    rc = fractalpus_cli.main(["orphan-sweep", "--repo-root", str(tmp_path), "--json"])
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    payload = json.loads(captured.out)
+    assert payload["schema_version"] == "1.0"
+    assert payload["passed"] is True
+    assert payload["zero_caller_production_orphans"] == 0
+

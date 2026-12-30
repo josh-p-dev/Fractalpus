@@ -96,6 +96,9 @@ def _collect_status(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
     legacy_plugins = _cli_attr("_detect_legacy_plugins", _detect_legacy_plugins)(plugins_dir)
     effective_cfg = _cli_attr("_load_effective_config", _load_effective_config)(repo_dir=repo_dir)
     role_overrides = _cli_attr("_get_resolved_role_overrides", _get_resolved_role_overrides)(effective_cfg)
+    from fractalpus.public_api import API_VERSION, FractalpusOrg
+
+    org_status = FractalpusOrg(repo_dir).status()
 
     return {
         "plugin_root": str(plugin_root),
@@ -114,6 +117,13 @@ def _collect_status(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
             "has_local_override": has_local_override,
         },
         "legacy_plugins": legacy_plugins,
+        "public_api": {
+            "api_version": API_VERSION,
+            "initialized": org_status.get("initialized"),
+            "schema_version": org_status.get("schema_version"),
+            "mission_status": org_status.get("mission_status"),
+            "files_present": org_status.get("files_present"),
+        },
     }
 
 

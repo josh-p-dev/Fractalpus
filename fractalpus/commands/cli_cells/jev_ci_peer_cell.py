@@ -165,8 +165,34 @@ def cmd_route(args: argparse.Namespace) -> int:
     subcmd = getattr(args, "route_command", "recommend")
     imp = _cli_attr("_import_fractalpus_module", _import_fractalpus_module)
     if subcmd == "recommend":
+        from fractalpus.routing.canonical_router import (
+            CanonicalRouteRequest,
+            build_default_router,
+        )
+        from fractalpus.routing.subscription_arbitrage import ArbitrageTaskSignal
+
         jf_mod = imp("jev_features")
         re_mod = imp("routing_economy")
+        router = build_default_router()
+        req = CanonicalRouteRequest(
+            task=ArbitrageTaskSignal(
+                task_id="cli_route_recommend",
+                semantic_class="general_engineering",
+            )
+        )
+        result = router.route(req)
+        canonical_route = {
+            "selected_substrate": result.decision.selected_substrate,
+            "fallback_chain": list(result.decision.fallback_chain),
+            "pricing_tier": result.decision.pricing_tier,
+            "intelligence_source": result.decision.intelligence_source,
+            "s0_capacity_count": result.s0_capacity_count,
+            "s1_advisor_used": result.s1_advisor_used,
+            "s2_gear": result.s2_gear,
+            "layers_engaged": list(result.layers_engaged),
+            "estimated_marginal_usd": result.decision.estimated_marginal_usd,
+            "daily_budget_usd": result.decision.daily_budget_usd,
+        }
         payload = {
             "ok": True,
             "subcommand": "recommend",
@@ -174,7 +200,17 @@ def cmd_route(args: argparse.Namespace) -> int:
             "filter_fn": re_mod.filter_allowed_arms.__name__,
             "feature_fn": getattr(jf_mod, "extract_routing_feature_vector", getattr(jf_mod, "extract_topology_features")).__name__,
             "topology_fn": jf_mod.extract_topology_features.__name__,
+            "canonical_route": canonical_route,
         }
+        if getattr(args, "json", False):
+            print(json.dumps(payload, indent=2))
+        else:
+            print(
+                f"route recommend ok={payload['ok']} "
+                f"selected={canonical_route['selected_substrate']} "
+                f"s0_capacities={canonical_route['s0_capacity_count']} "
+                f"gear={canonical_route['s2_gear']}"
+            )
     else:
         bl_mod = imp("budget.ledger")
         payload = {
@@ -185,7 +221,7 @@ def cmd_route(args: argparse.Namespace) -> int:
             "receipt": bl_mod.CommitReceipt.__name__,
             "reservation": bl_mod.ReservationHandle.__name__,
         }
-    print(json.dumps(payload, indent=2) if getattr(args, "json", False) else f"route {subcmd} ok={payload['ok']}")
+        print(json.dumps(payload, indent=2) if getattr(args, "json", False) else f"route {subcmd} ok={payload['ok']}")
     return 0
 
 

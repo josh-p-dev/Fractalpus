@@ -745,9 +745,36 @@ priv fn write_confined_atomic(
         },
         .None => (),
     }
-    std.sys.Fs.rename(tmp_path, target_path)?
-    tmp_created = false
-    true
+    match try std.sys.Fs.rename(tmp_path, target_path) {
+        .Ok(_) => {
+            tmp_created = false
+            true
+        },
+        .Err(first_err) => {
+            if std.path.host_flavor() is .Windows {
+                match lstat_kind_safe(target_path) {
+                    .Some(k) => if k is .File {
+                        let _ = try std.sys.Fs.remove(target_path)
+                        match try std.sys.Fs.rename(tmp_path, target_path) {
+                            .Ok(_) => {
+                                tmp_created = false
+                                return true
+                            },
+                            .Err(retry_err) => {
+                                remove_tmp_quiet(tmp_path)
+                                tmp_created = false
+                                fail retry_err
+                            },
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            remove_tmp_quiet(tmp_path)
+            tmp_created = false
+            fail first_err
+        },
+    }
 }
 
 priv fn safe_read_text_file(root: str, path: str) -> Option<str> needs { std.sys.Fs } {

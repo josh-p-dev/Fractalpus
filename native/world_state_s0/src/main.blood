@@ -16,8 +16,8 @@ priv fn cursor_u64_or_zero(cur: std.json.Cursor, field: str) -> u64 {
     return v.as_u64() catch { std.json.Bad { .. } => 0 }
 }
 
-priv fn run_self_test() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let ws = WorldState.new()
+priv fn run_self_test() -> u8 needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+    let ws = WorldState.new()?
     let g1 = ws.acquire_lease("hwnd", "0x1001", "agent-a", 1000, 100)
     if g1.status != "GRANTED" {
         write_line("{\"status\":\"FAIL\",\"step\":\"acquire_1\"}")?
@@ -80,9 +80,7 @@ priv fn dispatch_line(mut ws: WorldState, line: str) -> str {
     if trimmed.is_empty() {
         return ""
     }
-    let cur = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of()) catch {
-        std.json.Bad { .. } => return "{\"status\":\"ERROR\",\"error\":\"invalid_json\"}"
-    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
     let op = cursor_str_or_empty(cur, "op")
     match op {
         "acquire_lease" => {
@@ -203,7 +201,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
         }
 
         let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
-        let ws = WorldState.new()
+        let ws = WorldState.new()?
         for line in input.lines() {
             let out = dispatch_line(mut ws, line)
             if !out.is_empty() {

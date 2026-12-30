@@ -104,10 +104,10 @@ priv fn make_lease_token(resource_kind: str, resource_id: str, agent_id: str, ge
     return "tok-$gen-$resource_kind-$resource_id-$agent_id"
 }
 
-pub fn WorldState.new() -> WorldState {
+pub fn WorldState.new() -> WorldState needs { std.sys.Random } fails { std.sys.IoError } {
     return WorldState {
-        leases: std.SecureMap.new<str, LeaseRecord>()
-        atlas: std.SecureMap.new<str, AtlasEntry>()
+        leases: std.SecureMap.new<str, LeaseRecord>()?
+        atlas: std.SecureMap.new<str, AtlasEntry>()?
         generation: 0
         leases_granted: 0
         lease_conflicts: 0

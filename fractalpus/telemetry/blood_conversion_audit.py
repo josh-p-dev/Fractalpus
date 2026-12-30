@@ -26,11 +26,14 @@ _SKIP_DIR_NAMES = frozenset(
         "target",
         ".venv",
         "venv",
+        "neg_compile_test",
+        "negative_compile",
     }
 )
 _WORKSPACE_MEMBER_RE = re.compile(r'members\s*:\s*\[([^\]]*)\]', re.DOTALL)
 _QUOTED_STRING_RE = re.compile(r'"([^"]+)"')
 _PACKAGE_NAME_RE = re.compile(r'\bname\s*:\s*"([^"]+)"')
+_PACKAGE_ENTRY_RE = re.compile(r'\bentry\s*:')
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
 
@@ -88,6 +91,28 @@ def _parse_package_name(package_blood: Path, fallback_name: str) -> str:
     if match and match.group(1).strip():
         return match.group(1).strip()
     return fallback_name
+
+
+def _package_has_entry(package_blood: Path) -> bool:
+    """Return True if *package_blood* declares an ``entry:`` field (binary crate)."""
+    try:
+        text = package_blood.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return bool(_PACKAGE_ENTRY_RE.search(text))
+
+
+def _workspace_has_compiled_binaries(workspace_root: Path | None) -> bool:
+    """Return True if *workspace_root*/target/release contains at least one compiled binary."""
+    if workspace_root is None:
+        return False
+    release_dir = workspace_root / "target" / "release"
+    if not release_dir.is_dir():
+        return False
+    try:
+        return any(entry.is_file() for entry in release_dir.iterdir())
+    except OSError:
+        return False
 
 
 def _parse_workspace_members(workspace_blood: Path) -> list[str]:
@@ -233,15 +258,19 @@ def discover_blood_crates(repo_root: Path | str) -> list[dict[str, Any]]:
         binary = _find_crate_binary(root, ws_parent, crate_dir, name)
         rel_bin = _rel_posix(binary, root) if binary is not None else None
         sha = _sha256_file(binary) if binary is not None else None
+        is_library = pkg_file.is_file() and not _package_has_entry(pkg_file)
+        compiled = binary is not None or (
+            is_library and _workspace_has_compiled_binaries(ws_parent or ws_root)
+        )
         crates.append(
             {
                 "name": name,
                 "relative_path": _rel_posix(crate_dir, root),
                 "blood_file_count": _count_blood_files(crate_dir, all_dirs),
-                "compiled": binary is not None,
+                "compiled": compiled,
                 "binary_path": rel_bin,
                 "binary_sha256": sha,
-                "native_cutover_status": "compiled" if binary is not None else "source_only",
+                "native_cutover_status": "compiled" if compiled else "source_only",
             }
         )
     return crates

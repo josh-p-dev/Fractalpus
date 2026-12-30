@@ -913,6 +913,12 @@ def _handle_status_fast(
     import json
     from pathlib import Path
 
+    if not as_json and not plugins_dir_arg:
+        from fractalpus.mission_control.tui import run_snapshot
+
+        repo_dir = Path(repo_arg).expanduser().resolve() if repo_arg else Path.cwd().resolve()
+        return int(run_snapshot(repo_dir))
+
     from ._paths import get_plugin_root
     from .status_reader import format_dad, read_status
 

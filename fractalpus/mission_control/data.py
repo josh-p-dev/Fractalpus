@@ -17,7 +17,9 @@ from typing import Any
 from urllib.parse import urlparse
 
 SCHEMA_VERSION = "cockpit.snapshot.v1"
+PLAIN_SUMMARY_SCHEMA_VERSION = "mission_control.summary.v2"
 _MAX_READ_BYTES = 1024 * 1024  # 1 MiB safety bound per state file
+_MAX_TAIL_READ_BYTES = 256 * 1024  # 256 KiB fast tail bound for large JSONL ledgers
 _DEFAULT_SUBPROCESS_TIMEOUT_S = 12.0
 
 
@@ -1026,6 +1028,439 @@ def collect_worktrees_status(
     }
 
 
+def _read_jsonl_tail_safe(path: Path, *, max_bytes: int = _MAX_TAIL_READ_BYTES) -> tuple[list[dict[str, Any]], bool]:
+    """Read tail JSONL rows in O(max_bytes) without scanning multi-MB logs.
+
+    Returns ``(rows, truncated)`` where ``truncated`` is True if the file was
+    larger than ``max_bytes`` and only the recent tail window was scanned.
+    """
+    rows: list[dict[str, Any]] = []
+    truncated = False
+    try:
+        if not path.is_file():
+            return rows, False
+        size = path.stat().st_size
+        if size == 0:
+            return rows, False
+        with path.open("rb") as fh:
+            if size > max_bytes:
+                truncated = True
+                fh.seek(size - max_bytes)
+                raw = fh.read()
+                # Discard partial first line after seeking mid-file
+                nl = raw.find(b"\n")
+                if nl != -1:
+                    raw = raw[nl + 1 :]
+            else:
+                raw = fh.read()
+        text = raw.decode("utf-8", errors="replace")
+    except OSError:
+        return rows, False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            rows.append(obj)
+    return rows, truncated
+
+
+def _read_installed_version() -> str:
+    """Return the installed package version string without exposing paths."""
+    try:
+        from fractalpus import __version__
+
+        return str(__version__ or "").strip()
+    except (ImportError, AttributeError):
+        return ""
+
+
+def collect_backlog_runway(repo_root: Path | str | None = None) -> dict[str, Any]:
+    """Collect a fast, $0 local Backlog Runway summary from ``.ops/`` caches."""
+    root = _resolve_repo_root(repo_root)
+    ops_dir = _prefer_local_ops_dir(root)
+    audit = _read_json_safe(ops_dir / "board_audit_cache.json")
+    mega_epics = _read_json_safe(ops_dir / "mega_epics_cache.json")
+    backlog = _read_json_safe(ops_dir / "integration_backlog.json")
+
+    observed = False
+    total_findings = 0
+    stale_in_progress = 0
+    starved_epics = 0
+    updated_utc = ""
+    mega_epics_tracked = 0
+    queued_items = 0
+
+    if isinstance(audit, dict):
+        observed = True
+        total_findings = int(audit.get("total_findings") or 0)
+        stale_in_progress = int(audit.get("stale_in_progress") or 0)
+        starved_epics = int(audit.get("starved_mega_epics") or 0)
+        updated_utc = str(audit.get("generated_at") or "")
+
+    if isinstance(mega_epics, dict):
+        observed = True
+        epics_val = mega_epics.get("epics") or mega_epics.get("mega_epics") or mega_epics.get("items")
+        if isinstance(epics_val, (list, dict)):
+            mega_epics_tracked = len(epics_val)
+    elif isinstance(mega_epics, list):
+        observed = True
+        mega_epics_tracked = len(mega_epics)
+
+    if isinstance(backlog, dict):
+        observed = True
+        items_val = backlog.get("items") or backlog.get("entries") or backlog.get("backlog")
+        if isinstance(items_val, (list, dict)):
+            queued_items = len(items_val)
+    elif isinstance(backlog, list):
+        observed = True
+        queued_items = len(backlog)
+
+    total_items = max(total_findings, queued_items)
+    if not observed:
+        status = "not_observed"
+        summary = "No local backlog cache recorded yet."
+    elif stale_in_progress > 0 or starved_epics > 0:
+        status = "needs_attention"
+        parts: list[str] = []
+        if starved_epics > 0:
+            parts.append(f"{starved_epics} goal area(s) need more ready work")
+        if stale_in_progress > 0:
+            parts.append(f"{stale_in_progress} stalled active item(s)")
+        summary = "Needs attention: " + ", ".join(parts) + "."
+    elif total_items > 0 or mega_epics_tracked > 0:
+        status = "healthy"
+        details: list[str] = []
+        if mega_epics_tracked > 0:
+            details.append(f"{mega_epics_tracked} active goal area(s)")
+        if total_items > 0:
+            details.append(f"{total_items} tracked item(s)")
+        summary = "Healthy runway: " + ", ".join(details) + "."
+    else:
+        status = "empty"
+        summary = "Backlog is clear with no pending items recorded."
+
+    return {
+        "observed": observed,
+        "status": status,
+        "summary": summary,
+        "total_items": total_items,
+        "stale_in_progress": stale_in_progress,
+        "starved_epics": starved_epics,
+        "mega_epics_tracked": mega_epics_tracked,
+        "updated_utc": updated_utc,
+    }
+
+
+def collect_release_train_status(repo_root: Path | str | None = None) -> dict[str, Any]:
+    """Collect a fast, $0 local Release Train summary without exposing paths."""
+    root = _resolve_repo_root(repo_root)
+    ops_dir = _prefer_local_ops_dir(root)
+    rt = _read_json_safe(ops_dir / "release_train_subsystem_state.json")
+    act = _read_json_safe(ops_dir / "live_release_activation_receipt.json")
+
+    observed = False
+    current_version = ""
+    last_released_version = ""
+    enabled: bool | None = None
+    raw_status = ""
+    skip_reason = ""
+    updated_utc = ""
+
+    if isinstance(act, dict):
+        observed = True
+        current_version = str(act.get("activated_version") or "").strip()
+        updated_utc = str(act.get("activated_utc") or "").strip()
+
+    if isinstance(rt, dict):
+        observed = True
+        last_released_version = str(rt.get("last_released_version") or "").strip()
+        if not current_version:
+            current_version = last_released_version
+        if "enabled" in rt:
+            enabled = bool(rt.get("enabled"))
+        raw_status = str(rt.get("status") or "").strip().lower()
+        skip_reason = str(rt.get("skip_reason") or "").strip().lower()
+        if rt.get("updated_utc"):
+            updated_utc = str(rt["updated_utc"]).strip()
+
+    if not current_version:
+        current_version = _read_installed_version()
+
+    if not observed:
+        train_status = "unknown"
+        if current_version:
+            summary = f"Version {current_version} installed; no release train state recorded yet."
+        else:
+            summary = "No release train state recorded yet."
+    elif enabled is False or skip_reason == "disabled":
+        train_status = "paused"
+        ver_part = f"Version {current_version} live" if current_version else "Release installed"
+        last_part = (
+            f" (last automated cut {last_released_version})"
+            if last_released_version and last_released_version != current_version
+            else ""
+        )
+        summary = f"{ver_part}{last_part}; automated release train is paused."
+    elif raw_status in {"ok", "published", "ready", "idle", "completed"}:
+        train_status = "ready"
+        ver_part = f"Version {current_version} live" if current_version else "Release train ready"
+        summary = f"{ver_part}; release train is ready."
+    elif raw_status in {"running", "active", "cutting"}:
+        train_status = "active"
+        ver_part = f"Version {current_version}" if current_version else "Release"
+        summary = f"{ver_part} live; release train is cutting a new version."
+    else:
+        train_status = raw_status or "unknown"
+        ver_part = f"Version {current_version} live" if current_version else "Release state observed"
+        summary = f"{ver_part}; release train status is {train_status}."
+
+    return {
+        "observed": observed,
+        "current_version": current_version,
+        "last_released_version": last_released_version,
+        "train_status": train_status,
+        "enabled": enabled,
+        "summary": summary,
+        "updated_utc": updated_utc,
+    }
+
+
+def collect_autopilot_health(repo_root: Path | str | None = None) -> dict[str, Any]:
+    """Collect a fast, $0 local Autopilot Tick Health summary."""
+    root = _resolve_repo_root(repo_root)
+    ops_dir = _prefer_local_ops_dir(root)
+    state = _read_json_safe(ops_dir / "autopilot_daemon.json")
+
+    if not isinstance(state, dict):
+        return {
+            "observed": False,
+            "status": "idle",
+            "tick_latency_ms": None,
+            "tick_count": 0,
+            "last_tick_utc": "",
+            "can_spawn": None,
+            "error_count": 0,
+            "active_subsystems_count": 0,
+            "summary": "Idle (autopilot has not reported a heartbeat yet).",
+        }
+
+    raw_status = str(state.get("status") or "unknown").strip().lower()
+    raw_latency = state.get("tick_latency_ms")
+    if raw_latency is None:
+        raw_latency = state.get("duration_ms")
+    if raw_latency is None and isinstance(state.get("tick_cells"), dict):
+        raw_latency = state["tick_cells"].get("elapsed_ms")
+
+    tick_latency_ms: float | None = None
+    if isinstance(raw_latency, (int, float)) and not isinstance(raw_latency, bool) and raw_latency >= 0:
+        tick_latency_ms = round(float(raw_latency), 1)
+
+    tick_count_raw = state.get("tick_count")
+    tick_count = int(tick_count_raw) if isinstance(tick_count_raw, int) and not isinstance(tick_count_raw, bool) else 0
+    last_tick_utc = str(state.get("last_tick_utc") or "").strip()
+    errors_raw = state.get("last_errors")
+    error_count = len(errors_raw) if isinstance(errors_raw, list) else 0
+    subsystems_raw = state.get("active_subsystems")
+    active_subsystems_count = len(subsystems_raw) if isinstance(subsystems_raw, list) else 0
+    bp = state.get("backpressure")
+    can_spawn = bool(bp["can_spawn"]) if isinstance(bp, dict) and "can_spawn" in bp else None
+
+    if raw_status in {"healthy", "running", "ok"}:
+        display_status = "Healthy"
+    elif raw_status == "degraded":
+        display_status = "Degraded"
+    elif raw_status in {"idle", "stopped", "paused"}:
+        display_status = raw_status.capitalize()
+    else:
+        display_status = raw_status.replace("_", " ").capitalize() or "Unknown"
+
+    if tick_latency_ms is not None:
+        latency_str = f"{tick_latency_ms:,.0f} ms tick" if tick_latency_ms >= 10 else f"{tick_latency_ms:.1f} ms tick"
+        if error_count > 0:
+            err_word = "warning" if error_count == 1 else "warnings"
+            summary = f"{display_status} ({latency_str}, {error_count} recent {err_word})"
+        else:
+            summary = f"{display_status} ({latency_str})"
+    elif error_count > 0:
+        err_word = "warning" if error_count == 1 else "warnings"
+        summary = f"{display_status} ({error_count} recent {err_word})"
+    else:
+        summary = f"{display_status}"
+
+    return {
+        "observed": True,
+        "status": raw_status,
+        "tick_latency_ms": tick_latency_ms,
+        "tick_count": tick_count,
+        "last_tick_utc": last_tick_utc,
+        "can_spawn": can_spawn,
+        "error_count": error_count,
+        "active_subsystems_count": active_subsystems_count,
+        "summary": summary,
+    }
+
+
+def collect_cost_savings_roi(repo_root: Path | str | None = None) -> dict[str, Any]:
+    """Collect a fast, bounded-read $0 local Cost & Savings ROI summary."""
+    root = _resolve_repo_root(repo_root)
+    ops_dir = _prefer_local_ops_dir(root)
+
+    local_zero_cost_runs = 0
+    fast_triage_runs = 0
+    deep_reasoning_runs = 0
+    realized_spend_usd = 0.0
+    cache_savings_usd = 0.0
+    observed = False
+    truncated = False
+
+    def _add_money(row: dict[str, Any]) -> None:
+        nonlocal realized_spend_usd, cache_savings_usd
+        spend = row.get("cost_usd")
+        if spend is None:
+            spend = row.get("cost_usd_est")
+        if spend is None:
+            spend = row.get("spend_usd")
+        if isinstance(spend, (int, float)) and not isinstance(spend, bool):
+            realized_spend_usd += float(spend)
+        saved = row.get("cache_savings_usd")
+        if isinstance(saved, (int, float)) and not isinstance(saved, bool):
+            cache_savings_usd += float(saved)
+
+    # 1. Local zero-cost capability ledger (skip paired 'invoked' rows to avoid double-counting)
+    cap_path = ops_dir / "capability_ledger.jsonl"
+    if cap_path.is_file():
+        rows, was_cut = _read_jsonl_tail_safe(cap_path)
+        truncated = truncated or was_cut
+        if rows:
+            observed = True
+            for row in rows:
+                state_val = str(row.get("state") or "").strip().lower()
+                if state_val == "invoked":
+                    continue
+                kind_val = str(row.get("kind") or "").strip().lower()
+                if kind_val in {"native_blood", "smartscript", "local", "zero_cost"}:
+                    local_zero_cost_runs += 1
+                    _add_money(row)
+
+    # 2. SmartScript execution receipts ($0 local automation)
+    ss_path = ops_dir / "smartscripts" / "exec_receipts.jsonl"
+    if ss_path.is_file():
+        rows, was_cut = _read_jsonl_tail_safe(ss_path)
+        truncated = truncated or was_cut
+        if rows:
+            observed = True
+            local_zero_cost_runs += len(rows)
+            for row in rows:
+                _add_money(row)
+
+    # 3. Fast triage receipts
+    jev_path = ops_dir / "jev_receipts.jsonl"
+    if jev_path.is_file():
+        rows, was_cut = _read_jsonl_tail_safe(jev_path)
+        truncated = truncated or was_cut
+        if rows:
+            observed = True
+            fast_triage_runs += len(rows)
+            for row in rows:
+                _add_money(row)
+
+    # 4. Deep reasoning receipts
+    or_path = ops_dir / "openrouter" / "receipts.jsonl"
+    if or_path.is_file():
+        rows, was_cut = _read_jsonl_tail_safe(or_path)
+        truncated = truncated or was_cut
+        if rows:
+            observed = True
+            deep_reasoning_runs += len(rows)
+            for row in rows:
+                _add_money(row)
+
+    total_runs = local_zero_cost_runs + fast_triage_runs + deep_reasoning_runs
+    realized_spend_usd = round(realized_spend_usd, 4)
+    cache_savings_usd = round(cache_savings_usd, 4)
+    window_label = "recent window" if truncated else "all recorded"
+
+    if not observed or total_runs == 0:
+        summary = "No cost receipts recorded yet (local checks run at $0)."
+    else:
+        local_pct = round((local_zero_cost_runs / total_runs) * 100)
+        summary = (
+            f"{local_zero_cost_runs} zero-cost local run(s) ({local_pct}% of {total_runs} {window_label}); "
+            f"${realized_spend_usd:.4f} spent, ${cache_savings_usd:.4f} saved via caching."
+        )
+
+    return {
+        "observed": observed,
+        "local_zero_cost_runs": local_zero_cost_runs,
+        "fast_triage_runs": fast_triage_runs,
+        "deep_reasoning_runs": deep_reasoning_runs,
+        "total_runs": total_runs,
+        "realized_spend_usd": realized_spend_usd,
+        "cache_savings_usd": cache_savings_usd,
+        "window_label": window_label,
+        "summary": summary,
+    }
+
+
+def _summarize_active_waves(swarm: dict[str, Any]) -> dict[str, Any]:
+    """Convert raw swarm hierarchy into plain-English wave counts (zero IDs/slots)."""
+    counts = swarm.get("counts") or {}
+    total_agents = int(swarm.get("total_agents") or 0)
+    observed = bool(swarm.get("observed"))
+    coordinators = int(counts.get("L0", 0)) + int(counts.get("L1", 0)) + int(counts.get("L2", 0))
+    builders = int(counts.get("L3", 0))
+
+    active_count = 0
+    for lvl in ("L0", "L1", "L2", "L3"):
+        for node in (swarm.get("hierarchy") or {}).get(lvl) or []:
+            st = str(node.get("status") or "").strip().lower()
+            if st in {"active", "running", "in_progress"}:
+                active_count += 1
+
+    if not observed:
+        summary = "No active work waves recorded locally."
+    elif total_agents == 0:
+        summary = "Quiet: no active work waves right now."
+    else:
+        active_note = f"{active_count} actively running" if active_count > 0 else "registered"
+        summary = (
+            f"{total_agents} active session(s) ({active_note}): "
+            f"{coordinators} coordinator(s), {builders} builder lane(s)."
+        )
+
+    return {
+        "observed": observed,
+        "total_sessions": total_agents,
+        "active_running": active_count,
+        "coordinators": coordinators,
+        "builder_lanes": builders,
+        "summary": summary,
+    }
+
+
+def collect_plain_english_summary(repo_root: Path | str | None = None) -> dict[str, Any]:
+    """Build a fast (<2s), $0 local plain-English Mission Control summary.
+
+    Deliberately skips slow external ``gh`` queries and ``git worktree list``.
+    """
+    root = _resolve_repo_root(repo_root)
+    swarm = collect_swarm_status(root)
+    return {
+        "schema_version": PLAIN_SUMMARY_SCHEMA_VERSION,
+        "generated_utc": _utc_now_iso(),
+        "backlog_runway": collect_backlog_runway(root),
+        "active_waves": _summarize_active_waves(swarm),
+        "release_train": collect_release_train_status(root),
+        "autopilot_health": collect_autopilot_health(root),
+        "cost_savings_roi": collect_cost_savings_roi(root),
+    }
+
+
 def collect_snapshot(
     repo_root: Path | str | None = None,
     *,
@@ -1051,4 +1486,8 @@ def collect_snapshot(
         "decisions": handoffs_bundle["decisions"],
         "worktrees": collect_worktrees_status(root),
         "cost": collect_cost_status(root),
+        "backlog_runway": collect_backlog_runway(root),
+        "release_train": collect_release_train_status(root),
+        "autopilot_health": collect_autopilot_health(root),
+        "cost_savings_roi": collect_cost_savings_roi(root),
     }

@@ -540,3 +540,68 @@ def test_blender_splash_dismiss_steps_are_pure_and_wired_first() -> None:
     assert workflow_steps[1].get("key") == "Return"
     assert workflow_steps[2].get("key") == "Escape"
 
+
+# ---------------------------------------------------------------------------
+# 6. Phase 37 2-bug cure regressions (Fixes A, B, C)
+# ---------------------------------------------------------------------------
+
+
+def test_fix_a_preserves_default_camera_and_light_and_removes_bogus_lattice() -> None:
+    cam_steps = build_blender_camera_and_lighting_steps(backend="xdotool_xtest")
+    # No bogus Shift+a -> l (Lattice) step
+    for idx in range(len(cam_steps) - 1):
+        if cam_steps[idx].get("key") == "Shift+a":
+            assert cam_steps[idx + 1].get("text") != "l"
+
+    workflow_steps = build_blender_workflow_steps(
+        frames=16,
+        render_engine="EEVEE",
+        backend="xdotool_xtest",
+    )
+    # No 'a' (Select All) immediately before 'x -> Return'
+    for idx in range(len(workflow_steps) - 2):
+        assert not (
+            workflow_steps[idx].get("action") == "key_press"
+            and str(workflow_steps[idx].get("key") or "").lower() == "a"
+            and workflow_steps[idx + 1].get("action") == "key_press"
+            and str(workflow_steps[idx + 1].get("key") or "").lower() == "x"
+            and workflow_steps[idx + 2].get("action") == "key_press"
+            and workflow_steps[idx + 2].get("key") == "Return"
+        )
+
+
+def test_fix_b_orbit_loop_uses_hardware_keys_not_mousedown_2() -> None:
+    driver_src = (
+        Path(__file__).resolve().parents[1]
+        / "fractalpus"
+        / "ghost_hands"
+        / "real_blender_chromium_driver.py"
+    ).read_text(encoding="utf-8")
+    loop_marker = "for frame_idx in range(1, 17):"
+    assert loop_marker in driver_src
+    loop_block = driver_src.split(loop_marker, 1)[1].split("finally:", 1)[0]
+    assert "KP_6" in loop_block
+    assert "Right" in loop_block
+    assert '"button": "middle"' not in loop_block
+    assert "mousedown 2" not in loop_block
+
+
+def test_fix_c_lmms_setup_dialog_dismissed_after_before_png_and_before_xtest() -> None:
+    daw_src = (
+        Path(__file__).resolve().parents[1]
+        / "fractalpus"
+        / "ghost_hands"
+        / "real_daw_showcase_driver.py"
+    ).read_text(encoding="utf-8")
+    assert "Setup LMMS" in daw_src
+    assert "xdotool mousemove --sync 718 577 click 1" in daw_src
+    assert "sleep 2" in daw_src
+    assert "xdotool key Return" in daw_src
+    script_marker = "container_script = ("
+    assert script_marker in daw_src
+    script_block = daw_src.split(script_marker, 1)[1].split("validate_real_daw_command", 1)[0]
+    before_idx = script_block.index("{daw_name}_before.png")
+    dismiss_idx = script_block.index("{lmms_dismiss_dialog_cmd}")
+    xtest_idx = script_block.index("xtest_actions.sh")
+    assert before_idx < dismiss_idx < xtest_idx
+

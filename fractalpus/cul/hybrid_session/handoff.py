@@ -94,11 +94,18 @@ class HybridHandoffChannel:
         self._max_file_bytes = max_file_bytes
 
         if staging_root is None:
+            self._caller_staging_parent: Path | None = None
             self._staging_root = Path(tempfile.mkdtemp(prefix="fractalpus_hybrid_")).resolve()
         else:
             validated = validate_private_output_dir(staging_root)
             validated.mkdir(parents=True, exist_ok=True)
-            self._staging_root = validated.resolve()
+            parent_resolved = validated.resolve()
+            self._caller_staging_parent = parent_resolved
+            safe_sid = re.sub(r"[^A-Za-z0-9_.-]+", "_", self._session_id).strip("._-")
+            prefix = f"hybrid-{safe_sid}-" if safe_sid else "hybrid-"
+            self._staging_root = Path(
+                tempfile.mkdtemp(prefix=prefix, dir=str(parent_resolved))
+            ).resolve()
 
         self._browser_downloads = self._staging_root / "browser_downloads"
         self._browser_uploads = self._staging_root / "browser_uploads"
@@ -398,8 +405,10 @@ class HybridHandoffChannel:
     def cleanup(self) -> dict[str, Any]:
         errors: list[str] = []
         removed = False
+        clipboard_cleared = False
         try:
             self._clipboard.clear()
+            clipboard_cleared = True
         except Exception as exc:  # noqa: BLE001
             errors.append(f"clipboard_clear: {exc}")
 
@@ -411,9 +420,12 @@ class HybridHandoffChannel:
                 errors.append(f"rmtree: {exc}")
 
         exists_after = self._staging_root.exists()
-        self._cleaned_up = not exists_after and not errors
+        clean_teardown = clipboard_cleared and not exists_after and not errors
+        self._cleaned_up = clean_teardown
         return {
             "removed": removed,
+            "clipboard_cleared": clipboard_cleared,
             "staging_dir_exists_after": exists_after,
+            "clean_teardown": clean_teardown,
             "errors": errors,
         }

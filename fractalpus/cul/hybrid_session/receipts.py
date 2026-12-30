@@ -120,6 +120,8 @@ class HybridActionStep:
         _require_enum(self.status, "status", VALID_STATUSES)
         _require_bool(self.simulated, "simulated")
         _require_enum(self.provenance, "provenance", VALID_PROVENANCES)
+        if self.simulated and self.provenance == "live_execution":
+            raise ValueError("simulated=True cannot have provenance='live_execution'")
         _require_number(self.elapsed_ms, "elapsed_ms", min_value=0.0)
         _require_optional_str(self.detail, "detail")
         _require_optional_str(self.error, "error")
@@ -330,6 +332,9 @@ class TeardownAudit:
     desktops_remaining: int = 0
     handles_remaining: int = 0
     entries: tuple[dict[str, Any], ...] = ()
+    clipboard_cleared: bool = True
+    teardown_errors: tuple[str, ...] = ()
+    clean_teardown: bool = True
 
     def __post_init__(self) -> None:
         _require_str(self.reason, "reason", non_empty=True)
@@ -342,11 +347,18 @@ class TeardownAudit:
         _require_strict_int(self.processes_remaining, "processes_remaining", min_value=0)
         _require_strict_int(self.desktops_remaining, "desktops_remaining", min_value=0)
         _require_strict_int(self.handles_remaining, "handles_remaining", min_value=0)
+        _require_bool(self.clipboard_cleared, "clipboard_cleared")
+        _require_bool(self.clean_teardown, "clean_teardown")
         if not isinstance(self.leaked_details, tuple):
             _fail("leaked_details must be a tuple of str")
         for item in self.leaked_details:
             if not isinstance(item, str):
                 _fail("leaked_details entries must be str")
+        if not isinstance(self.teardown_errors, tuple):
+            _fail("teardown_errors must be a tuple of str")
+        for item in self.teardown_errors:
+            if not isinstance(item, str):
+                _fail("teardown_errors entries must be str")
         if not isinstance(self.entries, tuple):
             _fail("entries must be a tuple of dict")
         for entry in self.entries:
@@ -367,6 +379,9 @@ class TeardownAudit:
             "desktops_remaining": self.desktops_remaining,
             "handles_remaining": self.handles_remaining,
             "entries": [dict(e) for e in self.entries],
+            "clipboard_cleared": self.clipboard_cleared,
+            "teardown_errors": list(self.teardown_errors),
+            "clean_teardown": self.clean_teardown,
         }
 
     @classmethod
@@ -377,10 +392,35 @@ class TeardownAudit:
             _fail("leaked_details must be a sequence of str")
         leaked_details = tuple(_require_str(x, "leaked_details[]") for x in raw_details)
 
+        raw_teardown_errors = d.get("teardown_errors", ())
+        if isinstance(raw_teardown_errors, (str, bytes)) or not isinstance(
+            raw_teardown_errors, Sequence
+        ):
+            _fail("teardown_errors must be a sequence of str")
+        teardown_errors = tuple(
+            _require_str(x, "teardown_errors[]") for x in raw_teardown_errors
+        )
+
         raw_entries = d.get("entries", ())
         if isinstance(raw_entries, (str, bytes)) or not isinstance(raw_entries, Sequence):
             _fail("entries must be a sequence of mappings")
         entries = tuple(dict(_require_mapping(x, "entries[]")) for x in raw_entries)
+
+        errors_val = _require_strict_int(
+            _require_field(d, "errors", "TeardownAudit"), "errors", min_value=0
+        )
+        leaked_val = _require_strict_int(
+            _require_field(d, "leaked_resources", "TeardownAudit"),
+            "leaked_resources",
+            min_value=0,
+        )
+        clipboard_cleared = _require_bool(
+            d.get("clipboard_cleared", True), "clipboard_cleared"
+        )
+        default_clean = errors_val == 0 and leaked_val == 0 and clipboard_cleared
+        clean_teardown = _require_bool(
+            d.get("clean_teardown", default_clean), "clean_teardown"
+        )
 
         return cls(
             reason=_require_str(
@@ -401,14 +441,8 @@ class TeardownAudit:
                 "user_tabs_preserved",
                 min_value=0,
             ),
-            errors=_require_strict_int(
-                _require_field(d, "errors", "TeardownAudit"), "errors", min_value=0
-            ),
-            leaked_resources=_require_strict_int(
-                _require_field(d, "leaked_resources", "TeardownAudit"),
-                "leaked_resources",
-                min_value=0,
-            ),
+            errors=errors_val,
+            leaked_resources=leaked_val,
             leaked_details=leaked_details,
             temp_dirs_remaining=_require_strict_int(
                 d.get("temp_dirs_remaining", 0), "temp_dirs_remaining", min_value=0
@@ -423,6 +457,9 @@ class TeardownAudit:
                 d.get("handles_remaining", 0), "handles_remaining", min_value=0
             ),
             entries=entries,
+            clipboard_cleared=clipboard_cleared,
+            teardown_errors=teardown_errors,
+            clean_teardown=clean_teardown,
         )
 
 
@@ -457,6 +494,8 @@ class HybridSessionReceiptV1:
         _require_strict_int(self.fencing_token, "fencing_token", min_value=0)
         _require_bool(self.simulated, "simulated")
         _require_enum(self.provenance, "provenance", VALID_PROVENANCES)
+        if self.simulated and self.provenance == "live_execution":
+            raise ValueError("simulated=True cannot have provenance='live_execution'")
         started = _require_number(self.started_at, "started_at", min_value=0.0)
         completed = _require_number(self.completed_at, "completed_at", min_value=0.0)
         if completed < started:
@@ -481,6 +520,20 @@ class HybridSessionReceiptV1:
             _fail(f"teardown must be TeardownAudit, got {type(self.teardown).__name__}")
         _require_bool(self.ok, "ok")
         _require_optional_str(self.error, "error")
+        if self.ok:
+            if any(s.status != "ok" for s in self.steps):
+                raise ValueError("ok=True is invalid when any step has status != 'ok'")
+            if self.focus_stolen > 0 or not self.focus_intact:
+                raise ValueError("ok=True is invalid when focus was stolen or not intact")
+            if (
+                self.teardown.leaked_resources > 0
+                or self.teardown.errors > 0
+                or not self.teardown.clean_teardown
+                or not self.teardown.clipboard_cleared
+            ):
+                raise ValueError("ok=True is invalid when teardown had errors or leaks")
+            if self.error is not None:
+                raise ValueError("ok=True is invalid when error is set")
 
     def to_dict(self) -> dict[str, Any]:
         return {

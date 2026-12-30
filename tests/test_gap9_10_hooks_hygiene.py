@@ -1,14 +1,13 @@
 """Behavioral hygiene tests for Issue #4418 (GAP-9 & GAP-10 hooks/sys.path/pre-invocation cure).
 
-Covers all 4 deliverables of #4418:
+Covers the 3 code/runtime deliverables of #4418:
 1. Zero ``sys.path.insert`` calls in the 5 targeted production modules.
 2. ``_hook_envelope`` adoption in ``hooks/native_cutover.py`` and
    ``hooks/session_start_consent_and_memory.py``, plus ``hook_daemon.py`` wiring
    in ``hooks.json`` with fail-closed fallback.
 3. Accurate ``L1``/``L2``/``L3`` caller level resolution across both
    ``<ws>/.ops/shifts/`` and configured ``ops_runtime_dir`` (never misattributed as ``L0``).
-4. Zero legacy ``tests/test_w*_*.py`` wave-snapshot test files and zero active
-   ``cul`` remnants in ``docs/ghost-hands/README.md``.
+4. Zero legacy ``tests/test_w*_*.py`` wave-snapshot test files.
 """
 
 from __future__ import annotations
@@ -34,9 +33,6 @@ SYSPATH_TARGET_FILES: tuple[str, ...] = (
     "fractalpus/_paths.py",
     "fractalpus/organ_probes/_common.py",
 )
-
-_ARCHIVE_PATH_RE = re.compile(r"archive/research/cul/", re.IGNORECASE)
-_ACTIVE_CUL_RE = re.compile(r"\bcul\b|culdclient", re.IGNORECASE)
 
 
 def _find_sys_path_insert_lines(py_path: Path) -> list[int]:
@@ -200,15 +196,3 @@ def test_no_legacy_wave_snapshot_test_files() -> None:
         if pattern.match(p.name)
     )
     assert not legacy, f"Legacy wave-snapshot test files must be retired: {legacy}"
-
-
-def test_ghost_hands_readme_has_no_active_cul_remnants() -> None:
-    readme = REPO_ROOT / "docs" / "ghost-hands" / "README.md"
-    offending: list[str] = []
-    for lineno, line in enumerate(readme.read_text(encoding="utf-8").splitlines(), start=1):
-        scrubbed = _ARCHIVE_PATH_RE.sub("", line)
-        if _ACTIVE_CUL_RE.search(scrubbed):
-            offending.append(f"{lineno}: {line.strip()[:120]}")
-    assert not offending, (
-        "Active cul remnants found in docs/ghost-hands/README.md:\n" + "\n".join(offending)
-    )

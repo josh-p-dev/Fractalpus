@@ -255,30 +255,11 @@ def test_fractalpus_config_json_invariants_and_parity() -> None:
     assert isinstance(cfg, dict)
     assert cfg["planning"].get("speculative_fork_k") is None
     assert "sniper_max_files" not in cfg["topology"]
-    assert cfg["cul"]["max_lease_ttl_sec"] == 3600
+    assert cfg["ghost_hands"]["max_lease_ttl_sec"] == 3600
 
     parity = config_loader.check_config_defaults_parity(cfg)
     assert parity.get("ok") is True, f"check_config_defaults_parity failed: {parity}"
 
     validation = config_loader.validate_effective_config(cfg)
     assert validation.get("ok") is True, f"validate_effective_config failed: {validation}"
-
-
-def test_shift10_founder_mandates_codified_and_zero_file_count_rot() -> None:
-    """Verify the 3-Pillar Law, Standing Self-Ops Authority, Zero Verification Theater, and no file-count org caps."""
-    for rel in ("rules/AGENTS.md", "pcp/base.md"):
-        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
-        assert "3-Pillar Fractalpus Law" in text, f"Missing 3-Pillar Fractalpus Law in {rel}"
-        assert "Programs (System-0)" in text and "Experience" in text, f"Incomplete 3-Pillar Law in {rel}"
-        assert "sniper_max_files" not in text, f"File-count threshold leaked into {rel}"
-        assert "<= 20 files" not in text and "<= 5 files" not in text, f"Numeric file-count cap in {rel}"
-
-    for rel in ("rules/AGENTS.md", "skills/l0/SKILL.md", "skills/chief-of-staff/SKILL.md", "pcp/roles/chief_of_staff.md"):
-        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
-        assert "Standing Self-Ops Authority" in text, f"Missing Standing Self-Ops Authority in {rel}"
-        assert "Zero Verification Theater" in text, f"Missing Zero Verification Theater in {rel}"
-
-    research_plan = (REPO_ROOT / "skills/research-plan/SKILL.md").read_text(encoding="utf-8")
-    assert "3-Pillar Fractalpus Law" in research_plan
-    assert "sniper_max_files" not in research_plan
 

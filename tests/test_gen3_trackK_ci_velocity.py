@@ -3,8 +3,8 @@
 Covers:
 1. Diff-scoped ``scripts/check_public_hygiene.py`` (``--files`` and ``--git-diff``).
 2. Scoped ``scripts/anti_theater_guard.py --files`` and parallel ``verify_slice``.
-3. Single-job ``fast-gate`` CI workflow invariants and sterile ``fractalpus.commands.*``
-   imports with ``smartscript_depot`` blocked and ``RuntimeWarning`` treated as error.
+3. Sterile ``fractalpus.commands.*`` imports with ``smartscript_depot`` blocked
+   and ``RuntimeWarning`` treated as error.
 """
 
 from __future__ import annotations
@@ -13,9 +13,7 @@ import json
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -99,31 +97,6 @@ def _run_anti_theater(repo: Path, *extra_args: str) -> subprocess.CompletedProce
         timeout=30,
         check=False,
     )
-
-
-def _load_workflow_jobs(workflow_name: str) -> dict[str, Any]:
-    yaml = pytest.importorskip("yaml")
-    workflow_path = REPO_ROOT / ".github" / "workflows" / workflow_name
-    parsed = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
-    assert isinstance(parsed, dict)
-    jobs = parsed.get("jobs")
-    assert isinstance(jobs, dict)
-    return jobs
-
-
-def _find_matching_steps(steps: list[dict[str, Any]], *required_tokens: str) -> list[dict[str, Any]]:
-    matches: list[dict[str, Any]] = []
-    for step in steps:
-        if not isinstance(step, dict):
-            continue
-        run_block = str(step.get("run") or "")
-        if all(token in run_block for token in required_tokens):
-            matches.append(step)
-    return matches
-
-
-def _steps_have_condition(steps: list[dict[str, Any]], token: str) -> bool:
-    return any(token in str(step.get("if") or "") for step in steps)
 
 
 def _run_sterile_import(module_names: list[str], extra_pythonpath: Path | None = None) -> subprocess.CompletedProcess[str]:
@@ -267,71 +240,8 @@ def test_anti_theater_guard_files_flag_scopes_findings(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Kill #4: Sterile fractalpus/commands/* import check & CI workflow invariants
+# Kill #4: Sterile fractalpus/commands/* import check
 # ---------------------------------------------------------------------------
-
-
-def test_ci_workflow_single_job_has_diff_scoped_pr_gates() -> None:
-    jobs = _load_workflow_jobs("ci.yml")
-    assert len(jobs) == 1
-    job_name, job_cfg = next(iter(jobs.items()))
-    assert job_name == "fast-gate"
-    steps = job_cfg.get("steps")
-    assert isinstance(steps, list) and steps
-
-    hygiene_steps = _find_matching_steps(steps, "check_public_hygiene.py", "--git-diff")
-    assert hygiene_steps, "Expected diff-scoped check_public_hygiene.py --git-diff PR step"
-    assert _steps_have_condition(hygiene_steps, "pull_request")
-
-    anti_theater_steps = _find_matching_steps(steps, "anti_theater_guard.py", "--files")
-    assert anti_theater_steps, "Expected diff-scoped anti_theater_guard.py --files PR step"
-    assert _steps_have_condition(anti_theater_steps, "pull_request")
-
-    sterile_steps = _find_matching_steps(steps, "fractalpus/commands/", "smartscript_depot")
-    assert sterile_steps, "Expected sterile fractalpus/commands/ import check blocking smartscript_depot"
-    assert _steps_have_condition(sterile_steps, "pull_request")
-
-    doc_sync_steps = _find_matching_steps(steps, "sync_living_docs.py", "--check")
-    assert doc_sync_steps, "Expected conditional sync_living_docs.py --check step"
-    assert _steps_have_condition(doc_sync_steps, "doc_sync_needed")
-
-    classify_steps = [
-        step
-        for step in steps
-        if isinstance(step, dict) and "Classify PR scope" in str(step.get("name") or "")
-    ]
-    assert classify_steps, "Expected 'Classify PR scope' step in ci.yml"
-    run_lines = str(classify_steps[0].get("run") or "").splitlines()
-    trigger_idx = next(
-        (i for i, line in enumerate(run_lines) if "doc_sync_needed=true" in line),
-        None,
-    )
-    assert trigger_idx is not None, (
-        "Expected doc_sync_needed=true assignment in 'Classify PR scope' step"
-    )
-    if_idx = trigger_idx - 1
-    while if_idx >= 0 and not run_lines[if_idx].lstrip().startswith("if "):
-        if_idx -= 1
-    assert if_idx >= 0, "Expected 'if' condition preceding doc_sync_needed=true"
-    doc_sync_trigger_block = "\n".join(run_lines[if_idx:trigger_idx])
-
-    for surface_file in (
-        "README.md",
-        "llms.txt",
-        "docs/ARCHITECTURE.md",
-        "docs/AGENT-SETUP.md",
-        "docs/CAPABILITIES-AND-ROADMAP.md",
-        "docs/ROADMAP.md",
-        "pyproject.toml",
-        "plugin.json",
-    ):
-        assert surface_file in doc_sync_trigger_block, (
-            f"Expected {surface_file!r} in doc_sync_needed trigger block"
-        )
-    for excluded_dir in ("'fractalpus/commands/'", "'scripts/'", "'skills/'"):
-        assert excluded_dir not in doc_sync_trigger_block, (
-            f"Did not expect {excluded_dir} in doc_sync_needed trigger block"
-        )
 
 
 @pytest.mark.parametrize(

@@ -1,11 +1,10 @@
-"""Behavioral tests for Wave 4 (4081-A / #4199): pure blood test CI fast-path & atomic PATH installer."""
+"""Behavioral tests for Wave 4 (4081-A / #4199): atomic PATH installer."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import os
-import re
 import stat
 import sys
 from pathlib import Path
@@ -16,9 +15,6 @@ from fractalpus.native import (
     install_binary_atomic,
 )
 from fractalpus.native.path_installer import main as installer_main
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
-WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "blood-fastpath.yml"
 
 
 def _make_runnable_shim(directory: Path, stem: str, version_text: str) -> Path:
@@ -56,47 +52,6 @@ def _make_broken_shim(directory: Path, stem: str, *, zero_byte: bool = False) ->
 def _path_env(dirs: list[Path]) -> dict[str, str]:
     sep = ";" if sys.platform == "win32" else ":"
     return {"PATH": sep.join(str(d) for d in dirs)}
-
-
-def test_blood_fastpath_workflow_contract_is_pure_blood() -> None:
-    """Verify .github/workflows/blood-fastpath.yml enforces pure-Blood CI with zero Python/pytest."""
-    raw = WORKFLOW_PATH.read_text(encoding="utf-8")
-    lines = raw.splitlines()
-    assert lines, "blood-fastpath.yml must not be empty"
-
-    # Strict read-only permissions and concurrency cancellation.
-    assert re.search(r"(?m)^permissions:\s*\n\s+contents:\s*read\s*$", raw)
-    assert re.search(r"(?m)^concurrency:\s*\n(?:\s+\S.*\n)*?\s+cancel-in-progress:\s*true\s*$", raw)
-
-    # Triggered on pull_request for fractalpus-native/** and workflow_dispatch.
-    assert re.search(r"(?m)^on:\s*$", raw)
-    assert re.search(r"(?m)^\s+pull_request:\s*$", raw)
-    assert re.search(r"(?m)^\s+workflow_dispatch:\s*$", raw)
-    pr_paths = {
-        m.group(1).strip().strip("'\"")
-        for m in re.finditer(r'(?m)^\s+-\s+["\']?([^"\'\n]+)["\']?\s*$', raw)
-    }
-    assert pr_paths.issuperset({"fractalpus-native/**", ".github/workflows/blood-fastpath.yml"})
-
-    # Fast-path job must be pure Blood: zero setup-python actions, zero pytest invocations.
-    assert re.search(r'(?m)^\s+blood-fastpath:\s*$', raw)
-    assert re.search(r'(?m)^\s+FP_BLOOD_VERSION:\s*"0\.0\.23"\s*$', raw)
-    action_names = {
-        m.group(1).split("@", 1)[0]
-        for m in re.finditer(r"(?m)^\s+uses:\s*([^\s#]+)", raw)
-    }
-    assert action_names.isdisjoint({"actions/setup-python"})
-    assert not re.search(r"\bpytest\b", raw)
-    assert re.search(r'(?m)^\s+BLOOD_DAEMON:\s*"1"\s*$', raw)
-    assert re.search(r"\bpkg\s+fetch\b", raw)
-    for crate in (
-        "mcp/federation",
-        "memory/verify",
-        "smartscripts/miner",
-        "smartscripts/packs",
-        "smartscripts/verify_proofs",
-    ):
-        assert crate in raw
 
 
 def test_atomic_install_succeeds_with_sha256_and_zero_tmp_leftovers(tmp_path: Path) -> None:

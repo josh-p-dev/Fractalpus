@@ -1,0 +1,235 @@
+namespace budget_ledger_s0
+
+test "health receipt reports pure blood s0 posture" {
+    let h = health_receipt()
+    assert(h.ok)
+    assert(h.package == "budget_ledger_s0")
+    assert(h.engine == "blood_s0")
+    assert(!h.unsafe_used)
+    assert(!h.crypto_std_used)
+    assert(h.secure_map_enforced)
+}
+
+test "aggregate normal events computes totals and tier costs without anomaly" {
+    let req = AggregateRequest {
+        events: [
+            CostEventInput {
+                provider: "hosted_jev"
+                model: "jev-1.16.0"
+                tier: "s1_jev"
+                scope_key: "daily_jev"
+                input_tokens: 100
+                output_tokens: 50
+                cached_tokens: 20
+                cost_usd: 0.002
+                cache_savings_usd: 0.0005
+                latency_ms: 120.0
+                timestamp: 1000.0
+                cache_hit: true
+            }
+            CostEventInput {
+                provider: "openrouter"
+                model: "qwen/qwen3-coder:floor"
+                tier: "s2a_openrouter"
+                scope_key: "s2a"
+                input_tokens: 200
+                output_tokens: 100
+                cached_tokens: 0
+                cost_usd: 0.003
+                cache_savings_usd: 0.0
+                latency_ms: 280.0
+                timestamp: 1100.0
+                cache_hit: false
+            }
+            CostEventInput {
+                provider: "local"
+                model: "blood_s0"
+                tier: "s0_blood"
+                scope_key: "s0"
+                input_tokens: 0
+                output_tokens: 0
+                cached_tokens: 0
+                cost_usd: 0.0
+                cache_savings_usd: 0.0
+                latency_ms: 2.0
+                timestamp: 1200.0
+                cache_hit: false
+            }
+        ]
+        now_ts: 1200.0
+        burn_rate_window_seconds: 3600.0
+        burn_rate_alert_usd_per_hour: 1.0
+        burn_rate_spike_multiplier: 3.0
+        baseline_usd_per_hour: 0.01
+    }
+    let r = aggregate_events(req)
+    assert(r.ok)
+    assert(r.engine == "blood_s0")
+    assert(r.total_events == 3)
+    assert(r.total_input_tokens == 300)
+    assert(r.total_output_tokens == 150)
+    assert(r.total_cached_tokens == 20)
+    assert(r.total_cost_usd == 0.005)
+    assert(r.total_cache_savings_usd == 0.0005)
+    assert(r.hosted_jev_cost_usd == 0.002)
+    assert(r.openrouter_cost_usd == 0.003)
+    assert(r.s0_blood_cost_usd == 0.0)
+    assert(r.window_events == 3)
+    assert(!r.threshold_exceeded)
+    assert(!r.spike_exceeded)
+    assert(!r.burn_rate_anomaly)
+    assert(r.anomaly_reason == "none")
+}
+
+test "aggregate detects threshold anomaly" {
+    let req = AggregateRequest {
+        events: [
+            CostEventInput {
+                provider: "openrouter"
+                model: "m"
+                tier: "s2a_openrouter"
+                scope_key: "s2a"
+                input_tokens: 500
+                output_tokens: 500
+                cached_tokens: 0
+                cost_usd: 2.5
+                cache_savings_usd: 0.0
+                latency_ms: 500.0
+                timestamp: 1950.0
+                cache_hit: false
+            }
+        ]
+        now_ts: 2000.0
+        burn_rate_window_seconds: 1800.0
+        burn_rate_alert_usd_per_hour: 4.0
+        burn_rate_spike_multiplier: 0.0
+        baseline_usd_per_hour: 0.0
+    }
+    let r = aggregate_events(req)
+    assert(r.burn_rate_usd_per_hour == 5.0)
+    assert(r.threshold_exceeded)
+    assert(!r.spike_exceeded)
+    assert(r.burn_rate_anomaly)
+    assert(r.anomaly_reason == "threshold_exceeded")
+}
+
+test "aggregate detects spike anomaly" {
+    let req = AggregateRequest {
+        events: [
+            CostEventInput {
+                provider: "hosted_jev"
+                model: "jev-1.16.0"
+                tier: "s1_jev"
+                scope_key: "daily_jev"
+                input_tokens: 100
+                output_tokens: 50
+                cached_tokens: 0
+                cost_usd: 0.5
+                cache_savings_usd: 0.0
+                latency_ms: 50.0
+                timestamp: 2000.0
+                cache_hit: false
+            }
+        ]
+        now_ts: 2000.0
+        burn_rate_window_seconds: 3600.0
+        burn_rate_alert_usd_per_hour: 10.0
+        burn_rate_spike_multiplier: 2.0
+        baseline_usd_per_hour: 0.2
+    }
+    let r = aggregate_events(req)
+    assert(r.burn_rate_usd_per_hour == 0.5)
+    assert(r.spike_ratio == 2.5)
+    assert(!r.threshold_exceeded)
+    assert(r.spike_exceeded)
+    assert(r.burn_rate_anomaly)
+    assert(r.anomaly_reason == "spike_exceeded")
+}
+
+test "roi observed computes parity with cascade_roi v1" {
+    let req = RoiRequest {
+        observed: true
+        tiers: [
+            RoiTierInput {
+                tier_key: "s0_blood"
+                calls: 10
+                realized_spend_usd: 0.0
+                cache_savings_usd: 0.0
+                input_tokens: 0
+                output_tokens: 0
+                cached_tokens: 0
+                latency_total_ms: 20.0
+                latency_count: 10
+                observed: true
+                cost_metered: true
+                baseline_usd_per_call: 0.015
+                baseline_tokens_per_call: 2000.0
+                baseline_latency_ms_per_call: 1500.0
+            }
+            RoiTierInput {
+                tier_key: "s1_jev"
+                calls: 5
+                realized_spend_usd: 0.01
+                cache_savings_usd: 0.002
+                input_tokens: 500
+                output_tokens: 250
+                cached_tokens: 100
+                latency_total_ms: 500.0
+                latency_count: 5
+                observed: true
+                cost_metered: true
+                baseline_usd_per_call: 0.012
+                baseline_tokens_per_call: 1500.0
+                baseline_latency_ms_per_call: 1200.0
+            }
+            RoiTierInput {
+                tier_key: "s2b_swarm"
+                calls: 2
+                realized_spend_usd: 0.0
+                cache_savings_usd: 0.0
+                input_tokens: 0
+                output_tokens: 0
+                cached_tokens: 0
+                latency_total_ms: 0.0
+                latency_count: 0
+                observed: true
+                cost_metered: false
+                baseline_usd_per_call: 0.0
+                baseline_tokens_per_call: 0.0
+                baseline_latency_ms_per_call: 0.0
+            }
+        ]
+    }
+    let r = compute_roi(req)
+    assert(r.ok)
+    assert(r.engine == "blood_s0")
+    assert(r.schema_version == "cascade_roi.v1")
+    assert(r.observed)
+    assert(r.total_calls == 17)
+    assert(r.realized_spend_usd == 0.01)
+    assert(r.cache_savings_usd == 0.002)
+    assert(r.baseline_usd == 0.21)
+    assert(r.usd_saved == 0.2)
+    assert(r.savings_pct == 95.24)
+    assert(r.baseline_tokens_est == 27500)
+    assert(r.tokens_saved_est == 26750)
+    assert(r.cascade_cost_multiplier == 21.0)
+    assert(r.unmetered_tiers.len() == 1)
+    assert(r.unmetered_tiers[0] == "s2b_swarm")
+}
+
+test "roi unobserved returns zeroed receipt" {
+    let req = RoiRequest {
+        observed: false
+        tiers: []
+    }
+    let r = compute_roi(req)
+    assert(r.ok)
+    assert(r.engine == "blood_s0")
+    assert(r.schema_version == "cascade_roi.v1")
+    assert(!r.observed)
+    assert(r.total_calls == 0)
+    assert(r.baseline_usd == 0.0)
+    assert(r.usd_saved == 0.0)
+    assert(r.unmetered_tiers.len() == 0)
+}

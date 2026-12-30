@@ -1,0 +1,458 @@
+namespace budget_ledger_s0
+
+@derive(std.Json)
+pub struct HealthReceipt {
+    pub ok: bool
+    pub package: str
+    pub engine: str
+    pub unsafe_used: bool
+    pub crypto_std_used: bool
+    pub secure_map_enforced: bool
+}
+
+@derive(std.Json)
+pub struct CostEventInput {
+    pub provider: str
+    pub model: str
+    pub tier: str
+    pub scope_key: str
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub cached_tokens: u64
+    pub cost_usd: f64
+    pub cache_savings_usd: f64
+    pub latency_ms: f64
+    pub timestamp: f64
+    pub cache_hit: bool
+}
+
+@derive(std.Json)
+pub struct AggregateRequest {
+    pub events: Vec<CostEventInput>
+    pub now_ts: f64
+    pub burn_rate_window_seconds: f64
+    pub burn_rate_alert_usd_per_hour: f64
+    pub burn_rate_spike_multiplier: f64
+    pub baseline_usd_per_hour: f64
+}
+
+@derive(std.Json)
+pub struct AggregateReceipt {
+    pub ok: bool
+    pub engine: str
+    pub total_events: u64
+    pub total_input_tokens: u64
+    pub total_output_tokens: u64
+    pub total_cached_tokens: u64
+    pub total_cost_usd: f64
+    pub total_cache_savings_usd: f64
+    pub total_latency_ms: f64
+    pub avg_latency_ms: f64
+    pub hosted_jev_cost_usd: f64
+    pub openrouter_cost_usd: f64
+    pub s0_blood_cost_usd: f64
+    pub window_events: u64
+    pub window_cost_usd: f64
+    pub burn_rate_usd_per_hour: f64
+    pub spike_ratio: f64
+    pub threshold_exceeded: bool
+    pub spike_exceeded: bool
+    pub burn_rate_anomaly: bool
+    pub anomaly_reason: str
+}
+
+@derive(std.Json)
+pub struct RoiTierInput {
+    pub tier_key: str
+    pub calls: u64
+    pub realized_spend_usd: f64
+    pub cache_savings_usd: f64
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub cached_tokens: u64
+    pub latency_total_ms: f64
+    pub latency_count: u64
+    pub observed: bool
+    pub cost_metered: bool
+    pub baseline_usd_per_call: f64
+    pub baseline_tokens_per_call: f64
+    pub baseline_latency_ms_per_call: f64
+}
+
+@derive(std.Json)
+pub struct RoiRequest {
+    pub observed: bool
+    pub tiers: Vec<RoiTierInput>
+}
+
+@derive(std.Json)
+pub struct RoiReceipt {
+    pub ok: bool
+    pub engine: str
+    pub schema_version: str
+    pub observed: bool
+    pub total_calls: u64
+    pub realized_spend_usd: f64
+    pub cache_savings_usd: f64
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub cached_tokens: u64
+    pub total_latency_ms: f64
+    pub avg_latency_ms: f64
+    pub baseline_usd: f64
+    pub baseline_tokens_est: u64
+    pub baseline_latency_ms_est: f64
+    pub usd_saved: f64
+    pub savings_pct: f64
+    pub tokens_saved_est: u64
+    pub latency_ms_saved_est: f64
+    pub cascade_cost_multiplier: f64
+    pub unmetered_tiers: Vec<str>
+}
+
+priv fn round_decimals(value: f64, scale: f64) -> f64 {
+    let scaled = value * scale
+    let rounded = if (scaled >= 0.0) {
+        (scaled + 0.5).floor()
+    } else {
+        (scaled - 0.5).ceil()
+    }
+    rounded / scale
+}
+
+priv fn round_u64(value: f64) -> u64 {
+    if (value <= 0.0) {
+        0u64
+    } else {
+        (value + 0.5).floor().to_u64()
+    }
+}
+
+priv fn clamp_non_neg(value: f64) -> f64 {
+    if (value < 0.0) { 0.0 } else { value }
+}
+
+pub fn health_receipt() -> HealthReceipt {
+    HealthReceipt {
+        ok: true
+        package: "budget_ledger_s0"
+        engine: "blood_s0"
+        unsafe_used: false
+        crypto_std_used: false
+        secure_map_enforced: true
+    }
+}
+
+pub fn aggregate_events(req: AggregateRequest) -> AggregateReceipt {
+    let total_events: u64 = req.events.len()
+    let total_input_tokens: u64 = 0
+    let total_output_tokens: u64 = 0
+    let total_cached_tokens: u64 = 0
+    let total_cost_usd: f64 = 0.0
+    let total_cache_savings_usd: f64 = 0.0
+    let total_latency_ms: f64 = 0.0
+    let hosted_jev_cost_usd: f64 = 0.0
+    let openrouter_cost_usd: f64 = 0.0
+    let s0_blood_cost_usd: f64 = 0.0
+    let window_events: u64 = 0
+    let window_cost_usd: f64 = 0.0
+
+    let use_window = req.now_ts > 0.0 && req.burn_rate_window_seconds > 0.0
+    let window_start = req.now_ts - req.burn_rate_window_seconds
+
+    let i: u64 = 0
+    while (i < total_events) {
+        let ev = req.events[i]
+        let cost = clamp_non_neg(ev.cost_usd)
+        let savings = clamp_non_neg(ev.cache_savings_usd)
+        let lat = clamp_non_neg(ev.latency_ms)
+
+        total_input_tokens += ev.input_tokens
+        total_output_tokens += ev.output_tokens
+        total_cached_tokens += ev.cached_tokens
+        total_cost_usd += cost
+        total_cache_savings_usd += savings
+        total_latency_ms += lat
+
+        if (ev.provider == "hosted_jev" || ev.tier == "s1_jev") {
+            hosted_jev_cost_usd += cost
+        }
+        if (ev.provider == "openrouter" || ev.tier == "s2a_openrouter") {
+            openrouter_cost_usd += cost
+        }
+        if (ev.tier == "s0_blood") {
+            s0_blood_cost_usd += cost
+        }
+
+        if (!use_window || ev.timestamp >= window_start) {
+            window_events += 1
+            window_cost_usd += cost
+        }
+
+        i += 1
+    }
+
+    let avg_latency_ms = if (total_events > 0) {
+        round_decimals(total_latency_ms / total_events.to_f64(), 1000.0)
+    } else {
+        0.0
+    }
+
+    let window_hours = if (req.burn_rate_window_seconds > 0.0) {
+        req.burn_rate_window_seconds / 3600.0
+    } else {
+        1.0
+    }
+    let burn_rate_usd_per_hour = window_cost_usd / window_hours
+
+    let threshold_exceeded = req.burn_rate_alert_usd_per_hour > 0.0
+        && burn_rate_usd_per_hour >= req.burn_rate_alert_usd_per_hour
+
+    let spike_ratio = if (req.baseline_usd_per_hour > 0.0) {
+        burn_rate_usd_per_hour / req.baseline_usd_per_hour
+    } else {
+        0.0
+    }
+    let spike_exceeded = req.baseline_usd_per_hour > 0.0
+        && req.burn_rate_spike_multiplier > 0.0
+        && spike_ratio >= req.burn_rate_spike_multiplier
+
+    let burn_rate_anomaly = threshold_exceeded || spike_exceeded
+    let anomaly_reason = if (threshold_exceeded && spike_exceeded) {
+        "threshold_and_spike_exceeded"
+    } else if (threshold_exceeded) {
+        "threshold_exceeded"
+    } else if (spike_exceeded) {
+        "spike_exceeded"
+    } else {
+        "none"
+    }
+
+    AggregateReceipt {
+        ok: true
+        engine: "blood_s0"
+        total_events: total_events
+        total_input_tokens: total_input_tokens
+        total_output_tokens: total_output_tokens
+        total_cached_tokens: total_cached_tokens
+        total_cost_usd: round_decimals(total_cost_usd, 1000000.0)
+        total_cache_savings_usd: round_decimals(total_cache_savings_usd, 1000000.0)
+        total_latency_ms: round_decimals(total_latency_ms, 1000.0)
+        avg_latency_ms: avg_latency_ms
+        hosted_jev_cost_usd: round_decimals(hosted_jev_cost_usd, 1000000.0)
+        openrouter_cost_usd: round_decimals(openrouter_cost_usd, 1000000.0)
+        s0_blood_cost_usd: round_decimals(s0_blood_cost_usd, 1000000.0)
+        window_events: window_events
+        window_cost_usd: round_decimals(window_cost_usd, 1000000.0)
+        burn_rate_usd_per_hour: round_decimals(burn_rate_usd_per_hour, 1000000.0)
+        spike_ratio: round_decimals(spike_ratio, 10000.0)
+        threshold_exceeded: threshold_exceeded
+        spike_exceeded: spike_exceeded
+        burn_rate_anomaly: burn_rate_anomaly
+        anomaly_reason: anomaly_reason
+    }
+}
+
+pub fn compute_roi(req: RoiRequest) -> RoiReceipt {
+    let total_calls: u64 = 0
+    let realized_spend_usd: f64 = 0.0
+    let cache_savings_usd: f64 = 0.0
+    let input_tokens: u64 = 0
+    let output_tokens: u64 = 0
+    let cached_tokens: u64 = 0
+    let total_latency_ms: f64 = 0.0
+    let latency_count: u64 = 0
+    let unmetered_tiers: Vec<str> = []
+
+    let i: u64 = 0
+    while (i < req.tiers.len()) {
+        let tier = req.tiers[i]
+        total_calls += tier.calls
+        realized_spend_usd += clamp_non_neg(tier.realized_spend_usd)
+        cache_savings_usd += clamp_non_neg(tier.cache_savings_usd)
+        input_tokens += tier.input_tokens
+        output_tokens += tier.output_tokens
+        cached_tokens += tier.cached_tokens
+        total_latency_ms += clamp_non_neg(tier.latency_total_ms)
+        latency_count += tier.latency_count
+        if (tier.observed && !tier.cost_metered) {
+            unmetered_tiers.push(tier.tier_key.clone())
+        }
+        i += 1
+    }
+
+    let is_observed = req.observed && total_calls > 0
+    if (!is_observed) {
+        return RoiReceipt {
+            ok: true
+            engine: "blood_s0"
+            schema_version: "cascade_roi.v1"
+            observed: false
+            total_calls: 0
+            realized_spend_usd: 0.0
+            cache_savings_usd: 0.0
+            input_tokens: 0
+            output_tokens: 0
+            cached_tokens: 0
+            total_latency_ms: 0.0
+            avg_latency_ms: 0.0
+            baseline_usd: 0.0
+            baseline_tokens_est: 0
+            baseline_latency_ms_est: 0.0
+            usd_saved: 0.0
+            savings_pct: 0.0
+            tokens_saved_est: 0
+            latency_ms_saved_est: 0.0
+            cascade_cost_multiplier: 0.0
+            unmetered_tiers: []
+        }
+    }
+
+    let baseline_usd: f64 = 0.0
+    let baseline_tokens_float: f64 = 0.0
+    let baseline_latency_ms_est: f64 = 0.0
+
+    let j: u64 = 0
+    while (j < req.tiers.len()) {
+        let tier = req.tiers[j]
+        if (tier.calls > 0) {
+            let calls_f = tier.calls.to_f64()
+            baseline_usd += calls_f * tier.baseline_usd_per_call
+            baseline_tokens_float += calls_f * tier.baseline_tokens_per_call
+            baseline_latency_ms_est += calls_f * tier.baseline_latency_ms_per_call
+        }
+        j += 1
+    }
+
+    let realized_spend_r = round_decimals(realized_spend_usd, 1000000.0)
+    let cache_savings_r = round_decimals(cache_savings_usd, 1000000.0)
+    let total_latency_r = round_decimals(total_latency_ms, 1000.0)
+    let avg_latency_ms = if (latency_count > 0) {
+        round_decimals(total_latency_r / latency_count.to_f64(), 1000.0)
+    } else {
+        0.0
+    }
+
+    let baseline_usd_r = round_decimals(baseline_usd, 1000000.0)
+    let baseline_tokens_est = round_u64(baseline_tokens_float)
+    let baseline_latency_r = round_decimals(baseline_latency_ms_est, 1000.0)
+
+    let usd_saved = round_decimals(clamp_non_neg(baseline_usd_r - realized_spend_r), 1000000.0)
+    let savings_pct = if (baseline_usd_r > 0.0) {
+        round_decimals((usd_saved / baseline_usd_r) * 100.0, 100.0)
+    } else {
+        0.0
+    }
+    let total_tokens = input_tokens + output_tokens
+    let tokens_saved_est = if (baseline_tokens_est > total_tokens) {
+        baseline_tokens_est - total_tokens
+    } else {
+        0u64
+    }
+    let latency_ms_saved_est = round_decimals(clamp_non_neg(baseline_latency_r - total_latency_r), 1000.0)
+    let cascade_cost_multiplier = if (realized_spend_r > 0.0) {
+        round_decimals(baseline_usd_r / realized_spend_r, 100.0)
+    } else {
+        0.0
+    }
+
+    RoiReceipt {
+        ok: true
+        engine: "blood_s0"
+        schema_version: "cascade_roi.v1"
+        observed: true
+        total_calls: total_calls
+        realized_spend_usd: realized_spend_r
+        cache_savings_usd: cache_savings_r
+        input_tokens: input_tokens
+        output_tokens: output_tokens
+        cached_tokens: cached_tokens
+        total_latency_ms: total_latency_r
+        avg_latency_ms: avg_latency_ms
+        baseline_usd: baseline_usd_r
+        baseline_tokens_est: baseline_tokens_est
+        baseline_latency_ms_est: baseline_latency_r
+        usd_saved: usd_saved
+        savings_pct: savings_pct
+        tokens_saved_est: tokens_saved_est
+        latency_ms_saved_est: latency_ms_saved_est
+        cascade_cost_multiplier: cascade_cost_multiplier
+        unmetered_tiers: unmetered_tiers
+    }
+}
+
+priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut buf)?
+    let text = buf.to_str() catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = if (args.len() > 0) { args[0].clone() } else { "health" }
+
+    if (cmd == "health") {
+        let out = std.json.encode(health_receipt())
+        std.sys.Stdio.write_out(out)?
+        std.sys.Stdio.write_out("\n")?
+        return 0
+    }
+
+    if (cmd == "aggregate") {
+        let raw_opt = read_stdin_text()?
+        if (raw_opt is .Some(raw_json)) {
+            let req = std.json.decode<AggregateRequest>(raw_json) catch {
+                std.json.Bad { .. } => {
+                    std.sys.Stdio.write_out("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"invalid_json\"}\n")?
+                    return 1
+                }
+            }
+            let out = std.json.encode(aggregate_events(req))
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            return 0
+        } else {
+            std.sys.Stdio.write_out("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"invalid_utf8\"}\n")?
+            return 1
+        }
+    }
+
+    if (cmd == "roi") {
+        let raw_opt = read_stdin_text()?
+        if (raw_opt is .Some(raw_json)) {
+            let req = std.json.decode<RoiRequest>(raw_json) catch {
+                std.json.Bad { .. } => {
+                    std.sys.Stdio.write_out("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"invalid_json\"}\n")?
+                    return 1
+                }
+            }
+            let out = std.json.encode(compute_roi(req))
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            return 0
+        } else {
+            std.sys.Stdio.write_out("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"invalid_utf8\"}\n")?
+            return 1
+        }
+    }
+
+    std.sys.Stdio.write_out("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"unknown_subcommand\"}\n")?
+    1
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

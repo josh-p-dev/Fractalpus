@@ -223,3 +223,132 @@ def test_nc_6_2_hardcoded_ablation_stub_strict_exit_1(tmp_path: Path):
         f["rule"] == "hardcoded_ablation_stub" and f["file"] == "scripts/_neg_ctrl_stub.py"
         for f in payload["findings"]
     )
+
+
+def _run_diff_cement(tmp_path: Path, rel_path: str, code: str, added_lines: set[int]) -> list[dict]:
+    full = tmp_path / rel_path
+    full.parent.mkdir(parents=True, exist_ok=True)
+    full.write_text(code, encoding="utf-8")
+    lines = code.splitlines()
+    added_map = {ln: lines[ln - 1] for ln in added_lines if 1 <= ln <= len(lines)}
+    _, hr_lines = anti_theater_guard._check_diff_hand_rolled_file_lists(
+        tmp_path, rel_path, added_map
+    )
+    return anti_theater_guard._check_diff_cement_rules(tmp_path, rel_path, added_map, hr_lines)
+
+
+def test_cement_exact_count_snapshot_positive(tmp_path: Path):
+    code = (
+        "def test_counts(skills, commands, skills_dir):\n"
+        "    assert len(skills) == 64\n"
+        "    assert 8 == len(list(skills_dir.glob('*.md')))\n"
+        "class T:\n"
+        "    def test_eq(self, commands):\n"
+        "        self.assertEqual(len(commands), 12)\n"
+        "        self.assertEqual(5, len(commands))\n"
+    )
+    findings = _run_diff_cement(
+        tmp_path, "tests/test_counts.py", code, {2, 3, 6, 7}
+    )
+    rules_by_line = {f["line"]: f["rule"] for f in findings}
+    assert rules_by_line == {
+        2: "cement_exact_count_snapshot",
+        3: "cement_exact_count_snapshot",
+        6: "cement_exact_count_snapshot",
+        7: "cement_exact_count_snapshot",
+    }
+    assert all(f.get("remediation") for f in findings)
+
+
+def test_cement_exact_count_snapshot_negative(tmp_path: Path):
+    code = (
+        "def test_counts(skills, commands):\n"
+        "    assert len(skills) >= 1\n"
+        "    assert len(skills) > 0\n"
+        "    assert len(skills) <= 200\n"
+        "    assert 'status' in commands\n"
+        "    assert len(skills) == True\n"
+    )
+    findings = _run_diff_cement(
+        tmp_path, "tests/test_counts.py", code, {1, 2, 3, 4, 5, 6}
+    )
+    assert findings == []
+
+
+def test_cement_hardcoded_inventory_tuple_positive(tmp_path: Path):
+    code = (
+        "EXPECTED_SKILLS = ('a', 'b')\n"
+        "FILES = (\n"
+        "    'README.md',\n"
+        "    'AGENTS.md',\n"
+        "    'config.json',\n"
+        "    'ci.yml',\n"
+        "    'release.yaml',\n"
+        "    'helper.py',\n"
+        "    'guide.md',\n"
+        ")\n"
+    )
+    findings = _run_diff_cement(
+        tmp_path, "tests/test_inv.py", code, {1, 2, 3}
+    )
+    rules_by_line = {f["line"]: f["rule"] for f in findings}
+    assert rules_by_line[1] == "cement_hardcoded_inventory_tuple"
+    assert rules_by_line[2] == "cement_hardcoded_inventory_tuple"
+    assert all(f.get("remediation") for f in findings)
+
+
+def test_cement_hardcoded_inventory_tuple_ignores_untouched_and_dedups(tmp_path: Path):
+    code = (
+        "EXPECTED_SKILLS = ('a', 'b')\n"
+        "def test_unrelated():\n"
+        "    assert 1 == 1\n"
+    )
+    findings = _run_diff_cement(tmp_path, "tests/test_inv.py", code, {2, 3})
+    assert findings == []
+
+    py_list_code = (
+        "PATHS = [\n"
+        "    'scripts/a.py',\n"
+        "    'scripts/b.py',\n"
+        "    'scripts/c.py',\n"
+        "    'scripts/d.py',\n"
+        "    'scripts/e.py',\n"
+        "    'scripts/f.py',\n"
+        "    'scripts/g.py',\n"
+        "]\n"
+    )
+    findings_dedup = _run_diff_cement(tmp_path, "tests/test_paths.py", py_list_code, {1})
+    assert not any(f["rule"] == "cement_hardcoded_inventory_tuple" for f in findings_dedup)
+
+
+def test_cement_doc_prose_snapshot_positive(tmp_path: Path):
+    code = (
+        "from pathlib import Path\n"
+        "REPO_ROOT = Path(__file__).resolve().parents[1]\n"
+        "def test_readme():\n"
+        "    doc = (REPO_ROOT / 'README.md').read_text(encoding='utf-8')\n"
+        "    assert 'Exact marketing phrase' in doc\n"
+        "class T:\n"
+        "    def test_guide(self):\n"
+        "        text = (REPO_ROOT / 'docs' / 'guide.md').read_text(encoding='utf-8')\n"
+        "        self.assertIn('Specific heading text', text)\n"
+    )
+    findings = _run_diff_cement(tmp_path, "tests/test_docs.py", code, {5, 9})
+    rules_by_line = {f["line"]: f["rule"] for f in findings}
+    assert rules_by_line == {
+        5: "cement_doc_prose_snapshot",
+        9: "cement_doc_prose_snapshot",
+    }
+    assert all(f.get("remediation") for f in findings)
+
+
+def test_cement_doc_prose_snapshot_negative_tmp_path(tmp_path: Path):
+    code = (
+        "def test_fixture(tmp_path):\n"
+        "    p = tmp_path / 'README.md'\n"
+        "    p.write_text('hello world', encoding='utf-8')\n"
+        "    text = p.read_text(encoding='utf-8')\n"
+        "    assert 'hello' in text\n"
+    )
+    findings = _run_diff_cement(tmp_path, "tests/test_fixture.py", code, {1, 2, 3, 4, 5})
+    assert findings == []

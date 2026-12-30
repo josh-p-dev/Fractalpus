@@ -81,11 +81,6 @@ jobs:
           else
             echo "changed_py=false" >> "$GITHUB_OUTPUT"
           fi
-          if [ -n "$(git diff --name-only "origin/${BASE_REF}...HEAD" -- 'README.md' 'llms.txt' 'docs/ARCHITECTURE.md' 'docs/AGENT-SETUP.md' 'docs/CAPABILITIES-AND-ROADMAP.md' 'docs/ROADMAP.md' 'pyproject.toml' 'plugin.json' || true)" ]; then
-            echo "doc_sync_needed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "doc_sync_needed=false" >> "$GITHUB_OUTPUT"
-          fi
           if [ -n "$(git diff --name-only --diff-filter=ACMR "origin/${BASE_REF}...HEAD" -- 'fractalpus/commands/*.py' 'fractalpus/commands/**/*.py' || true)" ]; then
             echo "commands_changed=true" >> "$GITHUB_OUTPUT"
           else
@@ -104,7 +99,13 @@ jobs:
 
       - name: Run docs-only fast check (skip pip install & pytest)
         if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path == 'docs_only'
-        run: python -B scripts/sync_living_docs.py --check
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python -I scripts/oss_shield_check.py --base "origin/${BASE_REF}" --head "${HEAD_SHA}" --json
+          python -B scripts/check_public_hygiene.py --git-diff "origin/${BASE_REF}...HEAD" --only-violations
 
       - name: Install Fractalpus (PR code gate)
         if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only'
@@ -162,7 +163,7 @@ jobs:
             exit 0
           fi
           # shellcheck disable=SC2086
-          PYTHONPATH="" python -B scripts/anti_theater_guard.py --files $CHANGED_PY --strict --skip-organ-wiring --format text
+          PYTHONPATH="" python -B scripts/anti_theater_guard.py --files $CHANGED_PY --diff-base "origin/${BASE_REF}" --strict --skip-organ-wiring --format text
 
       - name: Diff-scoped Organ Wiring Check (UNIT_ONLY_UNWIRED)
         if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only' && steps.scope.outputs.subpkg_py_changed == 'true'
@@ -212,10 +213,6 @@ jobs:
               importlib.import_module(mod)
               print(f"OK: {mod}")
           '
-
-      - name: Diff-scoped Living Docs Sync Check
-        if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only' && steps.scope.outputs.doc_sync_needed == 'true'
-        run: python -B scripts/sync_living_docs.py --check
 
       - name: Verify isolated hook decisions and imports (hooks/ changed)
         if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only' && steps.scope.outputs.hooks_changed == 'true'

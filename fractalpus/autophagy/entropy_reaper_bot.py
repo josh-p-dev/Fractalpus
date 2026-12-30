@@ -14,19 +14,22 @@ Composes directly with:
 from __future__ import annotations
 
 import ast
+import hashlib
+import json
+import os
+import re
+import subprocess
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-import hashlib
-import json
-import os
 from pathlib import Path, PurePosixPath
-import re
-import subprocess
 from typing import Any
 
-from fractalpus.autophagy.runtime import record_consumer_decision, score_organ_roi_from_ledger
+from fractalpus.autophagy.runtime import (
+    record_consumer_decision,
+    score_organ_roi_from_ledger,
+)
 from fractalpus.budget.ledger import (
     HOSTED_JEV_MODEL_ID,
     HOSTED_JEV_PRICING_BASIS,
@@ -45,19 +48,25 @@ from fractalpus.consolidation.autophagy import (
     scan_ssot_literal_drift,
 )
 from fractalpus.effective_work import STATUS_UNREALIZED_POTENTIAL
-from fractalpus.jev_adapter import DEFAULT_MODEL as JEV_DEFAULT_MODEL, ask_pack
+from fractalpus.jev_adapter import DEFAULT_MODEL as JEV_DEFAULT_MODEL
+from fractalpus.jev_adapter import ask_pack
 from fractalpus.rsi.immutable_rails import ImmutableRailViolation, check_path_immutable
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
     "SCHEMA_VERSION",
+    "ArchiveBeforeDeleteReceipt",
+    "AutonomousPruningReport",
     "ReaperFinding",
     "ReaperPlan",
+    "archive_before_delete",
     "compute_test_churn_to_catch_ratios",
     "detect_dead_compatibility_shims",
-    "detect_ssot_constant_drifts",
     "detect_obsolete_scars",
-    "triage_findings_with_jev",
+    "detect_ssot_constant_drifts",
+    "run_autonomous_pruning_pipeline",
     "run_entropy_reaper_bot",
+    "triage_findings_with_jev",
 ]
 
 SCHEMA_VERSION = "1.0"
@@ -193,6 +202,7 @@ def compute_test_churn_to_catch_ratios(
                 shell=False,
                 timeout=_GIT_TIMEOUT_SECONDS,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
         except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
             return []
@@ -619,6 +629,7 @@ def _is_git_tree_dirty(repo_root: Path) -> bool:
             shell=False,
             timeout=_GIT_TIMEOUT_SECONDS,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         return proc.returncode == 0 and bool(proc.stdout.strip())
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
@@ -756,3 +767,356 @@ def run_entropy_reaper_bot(
         provenance="dry_run" if dry_run else "synthetic_test" if git_log_output is not None else "live_execution",
     )
     return plan
+
+
+@dataclass
+class ArchiveBeforeDeleteReceipt:
+    """Immutable receipt proving a target file was archived before deletion."""
+
+    receipt_id: str
+    candidate_id: str
+    source: str
+    original_path: str
+    archive_path: str
+    sha256: str
+    size_bytes: int
+    archived_utc: str
+    deleted: bool
+    deleted_utc: str | None
+    rollback_metadata: dict[str, Any]
+    reason: str
+    dry_run: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class AutonomousPruningReport:
+    """Unified report produced by the autonomous pruning pipeline."""
+
+    schema_version: str
+    repo_root: str
+    archive_dir: str
+    manifest_path: str | None
+    generated_utc: str
+    dry_run: bool
+    candidates_evaluated: int
+    eligible_count: int
+    archived_count: int
+    pruned_count: int
+    skipped_immutable_count: int
+    skipped_ineligible_count: int
+    receipts: list[ArchiveBeforeDeleteReceipt]
+    expired_prompt_findings: list[dict[str, Any]]
+    borax_shelfware_candidates: list[dict[str, Any]]
+    reaper_plan: dict[str, Any]
+    warnings: list[str] = field(default_factory=list)
+    receipt_sha256: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "repo_root": self.repo_root,
+            "archive_dir": self.archive_dir,
+            "manifest_path": self.manifest_path,
+            "generated_utc": self.generated_utc,
+            "dry_run": self.dry_run,
+            "candidates_evaluated": self.candidates_evaluated,
+            "eligible_count": self.eligible_count,
+            "archived_count": self.archived_count,
+            "pruned_count": self.pruned_count,
+            "skipped_immutable_count": self.skipped_immutable_count,
+            "skipped_ineligible_count": self.skipped_ineligible_count,
+            "receipts": [r.to_dict() for r in self.receipts],
+            "expired_prompt_findings": list(self.expired_prompt_findings),
+            "borax_shelfware_candidates": list(self.borax_shelfware_candidates),
+            "reaper_plan": dict(self.reaper_plan),
+            "warnings": list(self.warnings),
+            "receipt_sha256": self.receipt_sha256,
+        }
+
+
+def archive_before_delete(
+    target_path: Path | str,
+    *,
+    repo_root: Path | str,
+    archive_dir: Path | str,
+    candidate_id: str = "",
+    source: str = "entropy_reaper",
+    reason: str = "",
+    dry_run: bool = True,
+) -> ArchiveBeforeDeleteReceipt:
+    """Archive a file with SHA-256 verification before unlinking it.
+
+    Enforces fail-closed immutable-rail protection so protected paths can
+    never be deleted. In ``dry_run=True`` mode, performs no disk writes or
+    deletions and returns a preview receipt.
+    """
+    root = Path(repo_root).resolve()
+    raw_target = Path(target_path)
+    target = raw_target.resolve() if raw_target.is_absolute() else (root / raw_target).resolve()
+    rel_path = _normalize_relpath(target.relative_to(root))
+
+    # Fail-closed immutable rail check: re-raise on any violation.
+    check_path_immutable(rel_path, repo_root=root, ops_dir=None)
+
+    data = target.read_bytes()
+    sha256 = hashlib.sha256(data).hexdigest()
+    size_bytes = len(data)
+
+    archive_root = Path(archive_dir).resolve()
+    archive_dest = archive_root / f"{sha256[:12]}_{target.name}"
+    rollback_metadata: dict[str, Any] = {
+        "original_relpath": rel_path,
+        "archive_path": str(archive_dest),
+        "sha256": sha256,
+        "size_bytes": size_bytes,
+        "candidate_id": candidate_id,
+        "source": source,
+    }
+    archived_utc = _format_utc(_utc_now())
+    receipt_id = (
+        "abd-"
+        + _sha256_canonical(
+            {
+                "rel_path": rel_path,
+                "sha256": sha256,
+                "candidate_id": candidate_id,
+                "source": source,
+            }
+        )[:12]
+    )
+
+    if dry_run:
+        return ArchiveBeforeDeleteReceipt(
+            receipt_id=receipt_id,
+            candidate_id=candidate_id,
+            source=source,
+            original_path=rel_path,
+            archive_path=str(archive_dest),
+            sha256=sha256,
+            size_bytes=size_bytes,
+            archived_utc=archived_utc,
+            deleted=False,
+            deleted_utc=None,
+            rollback_metadata=rollback_metadata,
+            reason=reason,
+            dry_run=True,
+        )
+
+    archive_dest.parent.mkdir(parents=True, exist_ok=True)
+    archive_dest.write_bytes(data)
+    if not archive_dest.is_file() or hashlib.sha256(archive_dest.read_bytes()).hexdigest() != sha256:
+        raise OSError(f"Archive verification failed for '{rel_path}' at '{archive_dest}'")
+
+    target.unlink()
+    return ArchiveBeforeDeleteReceipt(
+        receipt_id=receipt_id,
+        candidate_id=candidate_id,
+        source=source,
+        original_path=rel_path,
+        archive_path=str(archive_dest),
+        sha256=sha256,
+        size_bytes=size_bytes,
+        archived_utc=archived_utc,
+        deleted=True,
+        deleted_utc=_format_utc(_utc_now()),
+        rollback_metadata=rollback_metadata,
+        reason=reason,
+        dry_run=False,
+    )
+
+
+def _coerce_candidate_dict(item: Any) -> dict[str, Any]:
+    if isinstance(item, dict):
+        return dict(item)
+    to_dict = getattr(item, "to_dict", None)
+    if callable(to_dict):
+        result = to_dict()
+        if isinstance(result, dict):
+            return dict(result)
+    return {}
+
+
+def run_autonomous_pruning_pipeline(
+    repo_root: Path | str = ".",
+    *,
+    ops_dir: Path | str | None = None,
+    archive_dir: Path | str | None = None,
+    dry_run: bool = True,
+    scan_dirs: Sequence[str] = ("pcp", "rules", "skills"),
+    now_utc: datetime | None = None,
+    min_zero_effective_waves: int = 2,
+    min_fair_eval_invocations: int = 5,
+    enable_jev: bool = False,
+    git_log_output: str | None = None,
+    extra_prune_paths: Sequence[str] | None = None,
+) -> AutonomousPruningReport:
+    """Run the unified autonomous pruning pipeline with archive-before-delete."""
+    from fractalpus.autophagy.prompt_retirement_auditor import (
+        scan_expired_reason_expiry_rules,
+    )
+    from fractalpus.consolidation.autophagy_cells.borax_shelfware import (
+        collect_borax_pruning_candidates,
+    )
+
+    root = Path(repo_root).resolve()
+    resolved_ops = Path(ops_dir).resolve() if ops_dir is not None else root / ".ops"
+    resolved_archive_dir = (
+        Path(archive_dir).resolve() if archive_dir is not None else resolved_ops / "autophagy_archive"
+    )
+    warnings: list[str] = []
+
+    reaper_plan = run_entropy_reaper_bot(
+        root,
+        dry_run=dry_run,
+        ops_dir=resolved_ops,
+        enable_jev=enable_jev,
+        git_log_output=git_log_output,
+    )
+    raw_expired = scan_expired_reason_expiry_rules(root, scan_dirs=scan_dirs, now_utc=now_utc)
+    raw_borax = collect_borax_pruning_candidates(
+        resolved_ops,
+        min_zero_effective_waves=min_zero_effective_waves,
+        min_fair_eval_invocations=min_fair_eval_invocations,
+    )
+
+    expired_prompt_findings = [_coerce_candidate_dict(item) for item in (raw_expired or ())]
+    borax_shelfware_candidates = [_coerce_candidate_dict(item) for item in (raw_borax or ())]
+
+    unified_candidates: list[dict[str, Any]] = []
+    for item in expired_prompt_findings:
+        raw_path = item.get("path") or item.get("file_path") or item.get("target_path")
+        if not raw_path:
+            continue
+        eligible = bool(item.get("eligible_for_deletion", item.get("eligible_for_pruning", True)))
+        unified_candidates.append(
+            {
+                "path": str(raw_path),
+                "candidate_id": str(item.get("finding_id") or item.get("candidate_id") or item.get("id") or raw_path),
+                "source": "prompt_retirement_auditor",
+                "reason": str(item.get("reason") or item.get("summary") or "expired_reason_expiry_rule"),
+                "eligible": eligible,
+            }
+        )
+
+    for item in borax_shelfware_candidates:
+        raw_path = (
+            item.get("path")
+            or item.get("file_path")
+            or item.get("target_path")
+            or item.get("artifact_path")
+        )
+        if not raw_path:
+            continue
+        eligible = bool(item.get("eligible_for_pruning", item.get("eligible_for_deletion", False)))
+        unified_candidates.append(
+            {
+                "path": str(raw_path),
+                "candidate_id": str(item.get("organ_id") or item.get("candidate_id") or item.get("id") or raw_path),
+                "source": "borax_shelfware",
+                "reason": str(item.get("reason") or item.get("summary") or "borax_shelfware_pruning"),
+                "eligible": eligible,
+            }
+        )
+
+    for extra_path in extra_prune_paths or ():
+        if not extra_path:
+            continue
+        norm_extra = _normalize_relpath(str(extra_path))
+        unified_candidates.append(
+            {
+                "path": norm_extra,
+                "candidate_id": f"extra-{norm_extra}",
+                "source": "extra_prune_paths",
+                "reason": "explicit_prune_path",
+                "eligible": True,
+            }
+        )
+
+    candidates_evaluated = 0
+    eligible_count = 0
+    archived_count = 0
+    pruned_count = 0
+    skipped_immutable_count = 0
+    skipped_ineligible_count = 0
+    receipts: list[ArchiveBeforeDeleteReceipt] = []
+    processed_paths: set[str] = set()
+
+    for cand in unified_candidates:
+        candidates_evaluated += 1
+        raw_p = Path(cand["path"])
+        if raw_p.is_absolute():
+            try:
+                rel_path = _normalize_relpath(raw_p.resolve().relative_to(root))
+            except ValueError:
+                skipped_ineligible_count += 1
+                warnings.append(f"Skipped candidate outside repo root: {cand['path']}")
+                continue
+        else:
+            rel_path = _normalize_relpath(cand["path"])
+
+        if not _is_path_safe_for_reap(rel_path, root):
+            skipped_immutable_count += 1
+            continue
+
+        if not cand["eligible"]:
+            skipped_ineligible_count += 1
+            continue
+
+        eligible_count += 1
+        target = (root / rel_path).resolve()
+        if not target.is_file() or rel_path in processed_paths:
+            continue
+
+        processed_paths.add(rel_path)
+        receipt = archive_before_delete(
+            target,
+            repo_root=root,
+            archive_dir=resolved_archive_dir,
+            candidate_id=cand["candidate_id"],
+            source=cand["source"],
+            reason=cand["reason"],
+            dry_run=dry_run,
+        )
+        receipts.append(receipt)
+        if not dry_run:
+            archived_count += 1
+            if receipt.deleted:
+                pruned_count += 1
+
+    manifest_path: str | None = None
+    report = AutonomousPruningReport(
+        schema_version=SCHEMA_VERSION,
+        repo_root=str(root),
+        archive_dir=str(resolved_archive_dir),
+        manifest_path=manifest_path,
+        generated_utc=_format_utc(_utc_now()),
+        dry_run=bool(dry_run),
+        candidates_evaluated=candidates_evaluated,
+        eligible_count=eligible_count,
+        archived_count=archived_count,
+        pruned_count=pruned_count,
+        skipped_immutable_count=skipped_immutable_count,
+        skipped_ineligible_count=skipped_ineligible_count,
+        receipts=receipts,
+        expired_prompt_findings=expired_prompt_findings,
+        borax_shelfware_candidates=borax_shelfware_candidates,
+        reaper_plan=reaper_plan.to_dict(),
+        warnings=warnings,
+    )
+
+    if not dry_run:
+        resolved_archive_dir.mkdir(parents=True, exist_ok=True)
+        manifest_file = resolved_archive_dir / "pruning_manifest.json"
+        report.manifest_path = str(manifest_file)
+        report.receipt_sha256 = _sha256_canonical(report.to_dict())
+        manifest_file.write_text(
+            json.dumps(report.to_dict(), indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+    else:
+        report.receipt_sha256 = _sha256_canonical(report.to_dict())
+
+    return report

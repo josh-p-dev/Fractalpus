@@ -23,6 +23,16 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus._paths import load_plugin_script
+from fractalpus.routing._model_slugs import MODEL_SLUG_JEV_1_16_0
+from fractalpus.routing.subscription_arbitrage import (
+    OPENROUTER_FLOOR_MODEL_ID,
+    OPENROUTER_PROVIDER_SORT,
+)
+from fractalpus.routing.thompson_bandit import (
+    HOSTED_JEV_ENDPOINT,
+    HOSTED_JEV_MODEL_ID,
+    estimate_hosted_jev_cost_usd,
+)
 
 ELIGIBLE_WORKLOADS: frozenset[str] = frozenset({
     "smartscript_summarization",
@@ -239,13 +249,378 @@ class S2FloorDiskCache:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp_path, target)
-        except Exception:
+        except (TypeError, ValueError):
             try:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
             raise
         return target
+
+
+def _clamp_unit(value: float) -> float:
+    return max(0.0, min(1.0, float(value)))
+
+
+def _hosted_jev_s1_cost_usd(prompt: str, *, output_tokens: int = 64) -> float:
+    """Compute strictly positive hosted jev-1.16.0 S1 cost in USD."""
+    input_tokens = max(1, len(prompt) // 4)
+    try:
+        cost = float(
+            estimate_hosted_jev_cost_usd(
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+            )
+        )
+    except (TypeError, ValueError):
+        cost = 0.0
+    if cost <= 0.0:
+        cost = 1e-6
+    return round(cost, 8)
+
+
+@dataclass(frozen=True)
+class CalibrationOutcomeReceipt:
+    """Observed outcome receipt for online S1 <-> S2 escalation calibration."""
+
+    predicted_confidence: float
+    actual_correct: bool
+    action_taken: str
+    s1_cost_usd: float
+    s2_cost_usd: float = 0.0
+    hosted_api: bool = True
+    endpoint: str = HOSTED_JEV_ENDPOINT
+    model_id: str = HOSTED_JEV_MODEL_ID
+    workload: str = "general"
+    ts_utc: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "predicted_confidence": _clamp_unit(self.predicted_confidence),
+            "actual_correct": bool(self.actual_correct),
+            "action_taken": str(self.action_taken),
+            "s1_cost_usd": float(self.s1_cost_usd),
+            "s2_cost_usd": float(self.s2_cost_usd),
+            "hosted_api": bool(self.hosted_api),
+            "endpoint": str(self.endpoint),
+            "model_id": str(self.model_id),
+            "workload": str(self.workload),
+            "ts_utc": self.ts_utc or _utc_now_iso(),
+        }
+
+
+@dataclass(frozen=True)
+class EscalationCalibrationDecision:
+    """Online calibration decision for S1 act vs S2 :floor escalate vs hold."""
+
+    outcome: str
+    confidence: float
+    act_threshold: float
+    hold_threshold: float
+    brier_score: float
+    expected_calibration_error: float
+    cumulative_regret: float
+    shift_detected: bool
+    reason: str
+    s1_model_id: str = HOSTED_JEV_MODEL_ID
+    s1_endpoint: str = HOSTED_JEV_ENDPOINT
+    s1_hosted_api: bool = True
+    s2_model_slug: str = OPENROUTER_FLOOR_MODEL_ID
+    s2_provider_sort: str = OPENROUTER_PROVIDER_SORT
+    daily_budget_usd: float | None = None
+    max_tokens: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "outcome": self.outcome,
+            "confidence": round(float(self.confidence), 6),
+            "act_threshold": round(float(self.act_threshold), 6),
+            "hold_threshold": round(float(self.hold_threshold), 6),
+            "brier_score": round(float(self.brier_score), 6),
+            "expected_calibration_error": round(
+                float(self.expected_calibration_error), 6
+            ),
+            "cumulative_regret": round(float(self.cumulative_regret), 6),
+            "shift_detected": bool(self.shift_detected),
+            "reason": self.reason,
+            "s1_model_id": self.s1_model_id,
+            "s1_endpoint": self.s1_endpoint,
+            "s1_hosted_api": bool(self.s1_hosted_api),
+            "s2_model_slug": self.s2_model_slug,
+            "s2_provider_sort": self.s2_provider_sort,
+            "daily_budget_usd": self.daily_budget_usd,
+            "max_tokens": self.max_tokens,
+        }
+
+
+class AdaptiveEscalationCalibrator:
+    """Online Brier/ECE/regret calibrator for hosted S1 <-> S2 :floor escalation."""
+
+    _MIN_ACT_THRESHOLD: float = 0.55
+    _MAX_ACT_THRESHOLD: float = 0.98
+    _MIN_HOLD_THRESHOLD: float = 0.15
+    _ECE_BINS: int = 10
+
+    def __init__(
+        self,
+        *,
+        act_threshold: float = 0.80,
+        hold_threshold: float = 0.45,
+        learning_rate: float = 0.05,
+        window_size: int = 20,
+        shift_brier_threshold: float = 0.22,
+        state_path: Path | str | None = None,
+    ) -> None:
+        self.act_threshold = max(
+            self._MIN_ACT_THRESHOLD,
+            min(self._MAX_ACT_THRESHOLD, float(act_threshold)),
+        )
+        self.hold_threshold = max(
+            self._MIN_HOLD_THRESHOLD,
+            min(self.act_threshold - 0.05, float(hold_threshold)),
+        )
+        self.learning_rate = max(0.001, float(learning_rate))
+        self.window_size = max(4, int(window_size))
+        self.shift_brier_threshold = max(0.01, float(shift_brier_threshold))
+        self.state_path = Path(state_path) if state_path is not None else None
+
+        self._sample_count: int = 0
+        self._brier_sum: float = 0.0
+        self._cumulative_regret: float = 0.0
+        self._recent_briers: list[float] = []
+        self._bin_counts: list[int] = [0] * self._ECE_BINS
+        self._bin_conf_sums: list[float] = [0.0] * self._ECE_BINS
+        self._bin_acc_sums: list[float] = [0.0] * self._ECE_BINS
+
+        if self.state_path is not None and self.state_path.is_file():
+            self._load_state()
+
+    def _load_state(self) -> None:
+        if self.state_path is None:
+            return
+        try:
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, dict):
+            return
+        self.act_threshold = max(
+            self._MIN_ACT_THRESHOLD,
+            min(
+                self._MAX_ACT_THRESHOLD,
+                float(raw.get("act_threshold", self.act_threshold)),
+            ),
+        )
+        self.hold_threshold = max(
+            self._MIN_HOLD_THRESHOLD,
+            min(
+                self.act_threshold - 0.05,
+                float(raw.get("hold_threshold", self.hold_threshold)),
+            ),
+        )
+        self._sample_count = max(0, int(raw.get("sample_count", 0)))
+        self._brier_sum = max(0.0, float(raw.get("brier_sum", 0.0)))
+        self._cumulative_regret = max(0.0, float(raw.get("cumulative_regret", 0.0)))
+        recent = raw.get("recent_briers")
+        if isinstance(recent, list):
+            self._recent_briers = [float(x) for x in recent[-self.window_size :]]
+        for attr, key, caster in (
+            ("_bin_counts", "bin_counts", int),
+            ("_bin_conf_sums", "bin_conf_sums", float),
+            ("_bin_acc_sums", "bin_acc_sums", float),
+        ):
+            vals = raw.get(key)
+            if isinstance(vals, list) and len(vals) == self._ECE_BINS:
+                setattr(self, attr, [caster(v) for v in vals])
+
+    def _save_state(self) -> None:
+        if self.state_path is None:
+            return
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "act_threshold": self.act_threshold,
+            "hold_threshold": self.hold_threshold,
+            "sample_count": self._sample_count,
+            "brier_sum": self._brier_sum,
+            "cumulative_regret": self._cumulative_regret,
+            "recent_briers": self._recent_briers[-self.window_size :],
+            "bin_counts": self._bin_counts,
+            "bin_conf_sums": self._bin_conf_sums,
+            "bin_acc_sums": self._bin_acc_sums,
+            "updated_utc": _utc_now_iso(),
+        }
+        serialized = json.dumps(payload, sort_keys=True, indent=2) + "\n"
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self.state_path.parent),
+            prefix=".calibration_state.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(serialized)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, self.state_path)
+        except (TypeError, ValueError):
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    @property
+    def brier_score(self) -> float:
+        if self._sample_count <= 0:
+            return 0.0
+        return round(self._brier_sum / self._sample_count, 6)
+
+    @property
+    def recent_brier_score(self) -> float:
+        if not self._recent_briers:
+            return 0.0
+        return round(sum(self._recent_briers) / len(self._recent_briers), 6)
+
+    @property
+    def expected_calibration_error(self) -> float:
+        if self._sample_count <= 0:
+            return 0.0
+        ece = 0.0
+        for count, conf_sum, acc_sum in zip(
+            self._bin_counts, self._bin_conf_sums, self._bin_acc_sums
+        ):
+            if count <= 0:
+                continue
+            mean_conf = conf_sum / count
+            mean_acc = acc_sum / count
+            ece += (count / self._sample_count) * abs(mean_conf - mean_acc)
+        return round(ece, 6)
+
+    @property
+    def shift_detected(self) -> bool:
+        return (
+            len(self._recent_briers) >= 4
+            and self.recent_brier_score >= self.shift_brier_threshold
+        )
+
+    def record_outcome(self, receipt: CalibrationOutcomeReceipt) -> dict[str, Any]:
+        """Update online calibration metrics and adapt escalation thresholds."""
+        p = _clamp_unit(receipt.predicted_confidence)
+        y = 1.0 if receipt.actual_correct else 0.0
+        brier = (p - y) ** 2
+
+        self._sample_count += 1
+        self._brier_sum += brier
+        self._recent_briers.append(brier)
+        if len(self._recent_briers) > self.window_size:
+            self._recent_briers = self._recent_briers[-self.window_size :]
+
+        bin_idx = min(self._ECE_BINS - 1, int(p * self._ECE_BINS))
+        self._bin_counts[bin_idx] += 1
+        self._bin_conf_sums[bin_idx] += p
+        self._bin_acc_sums[bin_idx] += y
+
+        action = str(receipt.action_taken or "").strip().lower()
+        if action == "act" and not receipt.actual_correct:
+            self._cumulative_regret += 1.0
+        elif action == "escalate" and receipt.actual_correct:
+            self._cumulative_regret += max(0.0, float(receipt.s2_cost_usd))
+
+        if self.shift_detected or (not receipt.actual_correct and p >= self.act_threshold) or (
+            action == "act" and not receipt.actual_correct
+        ):
+            step = self.learning_rate * (1.5 if self.shift_detected else 1.0)
+            self.act_threshold = min(
+                self._MAX_ACT_THRESHOLD,
+                self.act_threshold + step,
+            )
+        elif receipt.actual_correct and brier < self.shift_brier_threshold:
+            self.act_threshold = max(
+                self._MIN_ACT_THRESHOLD,
+                self.act_threshold - (self.learning_rate * 0.25),
+            )
+
+        self.act_threshold = round(
+            max(self._MIN_ACT_THRESHOLD, min(self._MAX_ACT_THRESHOLD, self.act_threshold)),
+            6,
+        )
+        self.hold_threshold = round(
+            max(
+                self._MIN_HOLD_THRESHOLD,
+                min(self.act_threshold - 0.05, self.hold_threshold),
+            ),
+            6,
+        )
+
+        self._save_state()
+        return self.snapshot()
+
+    def evaluate(
+        self,
+        confidence: float,
+        *,
+        semantic_ambiguity: float = 0.0,
+        required_confidence: float | None = None,
+        s2_model_slug: str | None = None,
+    ) -> EscalationCalibrationDecision:
+        """Decide whether S1 acts directly, escalates to S2 :floor, or holds."""
+        conf = _clamp_unit(confidence)
+        ambiguity = _clamp_unit(semantic_ambiguity)
+        effective_act = max(self.act_threshold, float(required_confidence or 0.0))
+
+        if ambiguity >= 0.7 or (conf < self.hold_threshold and ambiguity >= 0.5):
+            outcome = "hold"
+            reason = "high_semantic_ambiguity_or_low_confidence_hold"
+        elif conf >= effective_act:
+            outcome = "act"
+            reason = "s1_confidence_meets_calibrated_act_threshold"
+        else:
+            outcome = "escalate"
+            reason = (
+                "distribution_shift_escalate_s2_floor"
+                if self.shift_detected
+                else "s1_confidence_below_act_threshold_escalate_s2_floor"
+            )
+
+        return EscalationCalibrationDecision(
+            outcome=outcome,
+            confidence=conf,
+            act_threshold=self.act_threshold,
+            hold_threshold=self.hold_threshold,
+            brier_score=self.brier_score,
+            expected_calibration_error=self.expected_calibration_error,
+            cumulative_regret=round(self._cumulative_regret, 6),
+            shift_detected=self.shift_detected,
+            reason=reason,
+            s1_model_id=HOSTED_JEV_MODEL_ID,
+            s1_endpoint=HOSTED_JEV_ENDPOINT,
+            s1_hosted_api=True,
+            s2_model_slug=(s2_model_slug or "").strip() or OPENROUTER_FLOOR_MODEL_ID,
+            s2_provider_sort=OPENROUTER_PROVIDER_SORT,
+            daily_budget_usd=None,
+            max_tokens=None,
+        )
+
+    def snapshot(self) -> dict[str, Any]:
+        """Return current calibration telemetry snapshot."""
+        return {
+            "act_threshold": round(self.act_threshold, 6),
+            "hold_threshold": round(self.hold_threshold, 6),
+            "brier_score": self.brier_score,
+            "recent_brier_score": self.recent_brier_score,
+            "expected_calibration_error": self.expected_calibration_error,
+            "cumulative_regret": round(self._cumulative_regret, 6),
+            "shift_detected": self.shift_detected,
+            "sample_count": self._sample_count,
+            "s1_model_slug": MODEL_SLUG_JEV_1_16_0,
+            "s1_hosted_api": True,
+            "s1_endpoint": HOSTED_JEV_ENDPOINT,
+            "s1_model_id": HOSTED_JEV_MODEL_ID,
+            "s2_model_slug": OPENROUTER_FLOOR_MODEL_ID,
+            "s2_provider_sort": OPENROUTER_PROVIDER_SORT,
+            "daily_budget_usd": None,
+            "max_tokens": None,
+        }
 
 
 class S2FloorArbitrageActivator:
@@ -259,6 +634,7 @@ class S2FloorArbitrageActivator:
         receipts_path: Path | str | None = None,
         model_slug: str | None = None,
         governor: AdaptiveConcurrencyGovernor | None = None,
+        calibrator: AdaptiveEscalationCalibrator | None = None,
     ) -> None:
         self.repo_root = Path(repo_root) if repo_root is not None else Path.cwd()
         self.model_slug = (model_slug or "").strip() or resolve_s2_floor_model_slug(
@@ -268,6 +644,15 @@ class S2FloorArbitrageActivator:
         self.cache = S2FloorDiskCache(cache_dir or (default_ops / "cache"))
         self.receipts_path = Path(receipts_path or (default_ops / "receipts.jsonl"))
         self.governor = governor or AdaptiveConcurrencyGovernor()
+        self.calibrator = calibrator or AdaptiveEscalationCalibrator(
+            state_path=default_ops / "calibration_state.json"
+        )
+
+    def record_calibration_outcome(
+        self, receipt: CalibrationOutcomeReceipt
+    ) -> dict[str, Any]:
+        """Record an observed S1/S2 outcome into the adaptive calibrator."""
+        return self.calibrator.record_outcome(receipt)
 
     def _append_receipt(self, receipt: Mapping[str, Any]) -> None:
         self.receipts_path.parent.mkdir(parents=True, exist_ok=True)
@@ -301,6 +686,8 @@ class S2FloorArbitrageActivator:
         headroom: HeadroomSnapshot | None = None,
         live: bool = False,
         estimated_unit_cost_usd: float = DEFAULT_UNCACHED_UNIT_COST_USD,
+        s1_confidence: float | None = None,
+        semantic_ambiguity: float = 0.0,
     ) -> dict[str, Any]:
         """Route and execute a workload with SHA-256 caching and receipt emission."""
         decision = route_workload(
@@ -316,6 +703,72 @@ class S2FloorArbitrageActivator:
                 "recommended_concurrency": concurrency,
                 "verification_tier": "unit_verified",
             }
+
+        cal_decision: EscalationCalibrationDecision | None = None
+        if s1_confidence is not None:
+            cal_decision = self.calibrator.evaluate(
+                s1_confidence,
+                semantic_ambiguity=semantic_ambiguity,
+                s2_model_slug=decision.model_slug,
+            )
+            cal_dict = cal_decision.to_dict()
+            s1_cost = _hosted_jev_s1_cost_usd(prompt)
+            tier = "live_verified" if live else "unit_verified"
+            if cal_decision.outcome == "act":
+                receipt = {
+                    "ts_utc": _utc_now_iso(),
+                    "workload": decision.workload,
+                    "model": HOSTED_JEV_MODEL_ID,
+                    "hosted_api": True,
+                    "endpoint": HOSTED_JEV_ENDPOINT,
+                    "cache_hit": False,
+                    "cost_usd": s1_cost,
+                    "cache_savings_usd": 0.0,
+                    "daily_budget_usd": None,
+                    "max_tokens": None,
+                    "outcome": "act",
+                    "calibration_decision": cal_dict,
+                    "verification_tier": tier,
+                    "recommended_concurrency": concurrency,
+                }
+                self._append_receipt(receipt)
+                return {
+                    "routed": True,
+                    "escalated_to_s2": False,
+                    "outcome": "act",
+                    "output": f"[s1_jev:{decision.workload}] {prompt[:160]}",
+                    "decision": decision.to_dict(),
+                    "calibration_decision": cal_dict,
+                    "receipt": receipt,
+                    "verification_tier": tier,
+                }
+            if cal_decision.outcome == "hold":
+                receipt = {
+                    "ts_utc": _utc_now_iso(),
+                    "workload": decision.workload,
+                    "model": HOSTED_JEV_MODEL_ID,
+                    "hosted_api": True,
+                    "endpoint": HOSTED_JEV_ENDPOINT,
+                    "cache_hit": False,
+                    "cost_usd": s1_cost,
+                    "cache_savings_usd": 0.0,
+                    "daily_budget_usd": None,
+                    "max_tokens": None,
+                    "outcome": "hold",
+                    "calibration_decision": cal_dict,
+                    "verification_tier": tier,
+                    "recommended_concurrency": concurrency,
+                }
+                self._append_receipt(receipt)
+                return {
+                    "routed": False,
+                    "escalated_to_s2": False,
+                    "outcome": "hold",
+                    "decision": decision.to_dict(),
+                    "calibration_decision": cal_dict,
+                    "receipt": receipt,
+                    "verification_tier": tier,
+                }
 
         cache_key = compute_sha256_cache_key(
             model_slug=decision.model_slug,
@@ -338,8 +791,11 @@ class S2FloorArbitrageActivator:
                 "verification_tier": "cached",
                 "recommended_concurrency": concurrency,
             }
+            if cal_decision is not None:
+                receipt["calibration_decision"] = cal_decision.to_dict()
+                receipt["provider_sort"] = OPENROUTER_PROVIDER_SORT
             self._append_receipt(receipt)
-            return {
+            result: dict[str, Any] = {
                 "routed": True,
                 "cache_hit": True,
                 "cache_key": cache_key,
@@ -348,6 +804,12 @@ class S2FloorArbitrageActivator:
                 "receipt": receipt,
                 "verification_tier": "cached",
             }
+            if cal_decision is not None:
+                result["escalated_to_s2"] = True
+                result["outcome"] = "escalate"
+                result["calibration_decision"] = cal_decision.to_dict()
+                result["provider_sort"] = OPENROUTER_PROVIDER_SORT
+            return result
 
         if executor is not None:
             output = executor(decision.model_slug, prompt)
@@ -380,8 +842,11 @@ class S2FloorArbitrageActivator:
             "verification_tier": verification_tier,
             "recommended_concurrency": concurrency,
         }
+        if cal_decision is not None:
+            receipt["calibration_decision"] = cal_decision.to_dict()
+            receipt["provider_sort"] = OPENROUTER_PROVIDER_SORT
         self._append_receipt(receipt)
-        return {
+        result = {
             "routed": True,
             "cache_hit": False,
             "cache_key": cache_key,
@@ -390,6 +855,12 @@ class S2FloorArbitrageActivator:
             "receipt": receipt,
             "verification_tier": verification_tier,
         }
+        if cal_decision is not None:
+            result["escalated_to_s2"] = True
+            result["outcome"] = "escalate"
+            result["calibration_decision"] = cal_decision.to_dict()
+            result["provider_sort"] = OPENROUTER_PROVIDER_SORT
+        return result
 
     def scorecard(self) -> dict[str, Any]:
         """Compute compounding scorecard telemetry from real recorded receipts."""
@@ -420,6 +891,8 @@ class S2FloorArbitrageActivator:
             "daily_budget_usd": None,
             "max_tokens": None,
             "cooldown_remaining_seconds": self.governor.cooldown_remaining_seconds(),
+            "provider_sort": OPENROUTER_PROVIDER_SORT,
+            "calibration": self.calibrator.snapshot(),
         }
 
 
@@ -427,6 +900,9 @@ __all__ = [
     "DEFAULT_UNCACHED_UNIT_COST_USD",
     "ELIGIBLE_WORKLOADS",
     "AdaptiveConcurrencyGovernor",
+    "AdaptiveEscalationCalibrator",
+    "CalibrationOutcomeReceipt",
+    "EscalationCalibrationDecision",
     "HeadroomSnapshot",
     "RouteDecision",
     "S2FloorArbitrageActivator",

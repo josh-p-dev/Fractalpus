@@ -1,0 +1,118 @@
+namespace smartscript_seal_s0
+
+priv fn read_input_json(input_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !input_path.is_empty() {
+        let text = std.sys.Fs.read_text(input_path) catch {
+            std.sys.IoError { .. } => return .None
+            std.Malformed { .. } => return .None
+        }
+        .Some(text)
+    } else {
+        let buf = std.bytes.Bytes.new()
+        let _ = std.sys.Stdio.read_in(mut buf)?
+        let text = buf.to_str() catch {
+            std.Malformed { .. } => return .None
+        }
+        .Some(text)
+    }
+}
+
+priv fn write_response(resp: SealResponse) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.json.encode(resp)
+    std.sys.Stdio.write_out(out)?
+    std.sys.Stdio.write_out("\n")?
+    if resp.ok { 0u8 } else { 1u8 }
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = if args.len() > 0u64 { args[0u64].clone() } else { "--version" }
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        std.sys.Stdio.write_out("smartscript_seal_s0 0.1.0\n")?
+        return 0u8
+    }
+
+    if cmd != "seal" && cmd != "verify" && cmd != "replay" {
+        let err_resp = SealResponse {
+            schema_version: "smartscript.seal.v1"
+            ok: false
+            backend: "blood_native"
+            action: cmd
+            pack_id: ""
+            sha256: ""
+            verified: false
+            replay_digest: ""
+            error_code: "UNKNOWN_COMMAND"
+            error: "unknown subcommand"
+        }
+        return write_response(err_resp)?
+    }
+
+    let input_path = ""
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--input" && i + 1u64 < args.len() {
+            input_path = args[i + 1u64].clone()
+            i += 1u64
+        }
+        i += 1u64
+    }
+
+    let raw_opt = read_input_json(input_path)?
+    if raw_opt is .Some(raw_json) {
+        let req = std.json.decode<SealRequest>(raw_json) catch {
+            std.json.Bad { .. } => {
+                let err_resp = SealResponse {
+                    schema_version: "smartscript.seal.v1"
+                    ok: false
+                    backend: "blood_native"
+                    action: cmd
+                    pack_id: ""
+                    sha256: ""
+                    verified: false
+                    replay_digest: ""
+                    error_code: "INVALID_JSON"
+                    error: "failed to decode SealRequest JSON"
+                }
+                return write_response(err_resp)?
+            }
+        }
+        let resp = if cmd == "seal" {
+            seal_pack(req)
+        } else if cmd == "verify" {
+            verify_pack(req)
+        } else {
+            replay_envelope(req)
+        }
+        write_response(resp)?
+    } else {
+        let err_resp = SealResponse {
+            schema_version: "smartscript.seal.v1"
+            ok: false
+            backend: "blood_native"
+            action: cmd
+            pack_id: ""
+            sha256: ""
+            verified: false
+            replay_digest: ""
+            error_code: "IO_ERROR"
+            error: "failed to read input"
+        }
+        write_response(err_resp)?
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

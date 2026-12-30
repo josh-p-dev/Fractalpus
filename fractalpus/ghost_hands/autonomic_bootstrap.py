@@ -509,16 +509,29 @@ def _default_persistent_profile_dir() -> str:
 
 
 def _discover_cul_binaries(root: Path) -> tuple[str | None, str | None]:
+    import shutil
+
     is_win = sys.platform == "win32" or os.name == "nt"
-    candidates_map: dict[str, tuple[str, ...]] = (
+    modern_map: dict[str, tuple[str, ...]] = (
         {
-            "cul_cli": ("ghost-hands-cli.exe", "ghost-hands-cli", "cul_cli.exe", "cul_cli"),
-            "culd": ("ghost-handsd.exe", "ghost-handsd", "culd.exe", "culd"),
+            "cul_cli": ("ghost-hands.exe", "ghost-hands", "ghost-hands-cli.exe", "ghost-hands-cli"),
+            "culd": ("ghost-handsd.exe", "ghost-handsd"),
         }
         if is_win
         else {
-            "cul_cli": ("ghost-hands-cli", "cul_cli"),
-            "culd": ("ghost-handsd", "culd"),
+            "cul_cli": ("ghost-hands", "ghost-hands-cli"),
+            "culd": ("ghost-handsd",),
+        }
+    )
+    legacy_map: dict[str, tuple[str, ...]] = (
+        {
+            "cul_cli": ("cul_cli.exe", "cul_cli"),
+            "culd": ("culd.exe", "culd"),
+        }
+        if is_win
+        else {
+            "cul_cli": ("cul_cli",),
+            "culd": ("culd",),
         }
     )
     found: dict[str, str | None] = {"cul_cli": None, "culd": None}
@@ -534,9 +547,21 @@ def _discover_cul_binaries(root: Path) -> tuple[str | None, str | None]:
             if env_path.is_file():
                 low_name = env_path.name.lower()
                 stem = env_path.stem.lower()
-                if stem in {"ghost-hands-cli", "cul_cli"} or low_name in {"ghost-hands-cli", "ghost-hands-cli.exe", "cul_cli", "cul_cli.exe"}:
+                if stem in {"ghost-hands", "ghost-hands-cli", "cul_cli"} or low_name in {
+                    "ghost-hands",
+                    "ghost-hands.exe",
+                    "ghost-hands-cli",
+                    "ghost-hands-cli.exe",
+                    "cul_cli",
+                    "cul_cli.exe",
+                }:
                     found["cul_cli"] = str(env_path)
-                elif stem in {"ghost-handsd", "culd"} or low_name in {"ghost-handsd", "ghost-handsd.exe", "culd", "culd.exe"}:
+                elif stem in {"ghost-handsd", "culd"} or low_name in {
+                    "ghost-handsd",
+                    "ghost-handsd.exe",
+                    "culd",
+                    "culd.exe",
+                }:
                     found["culd"] = str(env_path)
             elif env_path.is_dir():
                 search_dirs.append(env_path)
@@ -550,36 +575,57 @@ def _discover_cul_binaries(root: Path) -> tuple[str | None, str | None]:
     else:
         search_dirs.append(Path.home() / ".local" / "share" / "fractalpus" / "bin")
 
-    search_dirs.append(root / "crates" / "fractalpus-cul" / "target" / "release")
-    search_dirs.append(root / "crates" / "fractalpus-cul" / "target" / "debug")
+    search_dirs.extend(
+        [
+            root / "target" / "release",
+            root / "target" / "debug",
+            root / "crates" / "fractalpus-ghost-hands" / "target" / "release",
+            root / "crates" / "fractalpus-ghost-hands" / "target" / "debug",
+            root / "crates" / "fractalpus-cul" / "target" / "release",
+            root / "crates" / "fractalpus-cul" / "target" / "debug",
+        ]
+    )
 
-    for directory in search_dirs:
-        if found["cul_cli"] is not None and found["culd"] is not None:
-            break
-        for key, names in candidates_map.items():
-            if found[key] is not None:
-                continue
-            for filename in names:
-                candidate = directory / filename
-                try:
-                    if candidate.is_file():
-                        found[key] = str(candidate)
-                        break
-                except OSError:
+    def _scan_pass(name_map: dict[str, tuple[str, ...]], which_map: tuple[tuple[str, tuple[str, ...]], ...]) -> None:
+        for directory in search_dirs:
+            if found["cul_cli"] is not None and found["culd"] is not None:
+                return
+            for key, names in name_map.items():
+                if found[key] is not None:
                     continue
+                for filename in names:
+                    candidate = directory / filename
+                    try:
+                        if candidate.is_file():
+                            found[key] = str(candidate)
+                            break
+                    except OSError:
+                        continue
 
-    for key, names in (
-        ("cul_cli", ("ghost-hands-cli", "cul_cli")),
-        ("culd", ("ghost-handsd", "culd")),
-    ):
-        if found[key] is None:
-            import shutil
+        for key, names in which_map:
+            if found[key] is None:
+                for bin_name in names:
+                    located = shutil.which(bin_name)
+                    if located:
+                        found[key] = located
+                        break
 
-            for bin_name in names:
-                located = shutil.which(bin_name)
-                if located:
-                    found[key] = located
-                    break
+    # Pass 1: Prefer modern ghost-hands / ghost-hands-cli / ghost-handsd across all locations + PATH.
+    _scan_pass(
+        modern_map,
+        (
+            ("cul_cli", ("ghost-hands", "ghost-hands-cli")),
+            ("culd", ("ghost-handsd",)),
+        ),
+    )
+    # Pass 2: Fall back to deprecated legacy cul_cli / culd only when modern binaries are absent.
+    _scan_pass(
+        legacy_map,
+        (
+            ("cul_cli", ("cul_cli",)),
+            ("culd", ("culd",)),
+        ),
+    )
 
     return found["cul_cli"], found["culd"]
 

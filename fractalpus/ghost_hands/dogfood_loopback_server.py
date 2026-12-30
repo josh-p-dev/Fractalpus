@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -342,6 +343,13 @@ _BLOATED_CHUNK = (
 )
 
 
+_BENIGN_DISCONNECT_ERRORS = (
+    ConnectionResetError,
+    BrokenPipeError,
+    ConnectionAbortedError,
+)
+
+
 class _LoopbackHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -349,6 +357,12 @@ class _LoopbackHTTPServer(ThreadingHTTPServer):
     def __init__(self, server_address: tuple[str, int], handler_class: type[BaseHTTPRequestHandler], owner: DogfoodLoopbackServer) -> None:
         self.owner = owner
         super().__init__(server_address, handler_class)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, _BENIGN_DISCONNECT_ERRORS):
+            return
+        super().handle_error(request, client_address)
 
 
 class _DogfoodRequestHandler(BaseHTTPRequestHandler):
@@ -361,7 +375,7 @@ class _DogfoodRequestHandler(BaseHTTPRequestHandler):
         try:
             self.wfile.write(data)
             return True
-        except (BrokenPipeError, ConnectionResetError):
+        except _BENIGN_DISCONNECT_ERRORS:
             return False
 
     def _send_bytes(self, status: int, content_type: str, body: bytes) -> None:
@@ -372,7 +386,7 @@ class _DogfoodRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self._safe_write(body)
-        except (BrokenPipeError, ConnectionResetError):
+        except _BENIGN_DISCONNECT_ERRORS:
             return
 
     def _send_json(self, status: int, payload: dict[str, Any]) -> None:

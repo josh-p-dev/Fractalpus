@@ -1628,6 +1628,17 @@ class TieredGroundingCascade:
         )
         return _record_and_return(final)
 
+    def ground_hybrid(self, target_query: str, **kwargs: Any) -> Any:
+        """Delegate deterministic-first A11y + Jev Vision fusion grounding."""
+        from fractalpus.ghost_hands.grounding_fusion import GroundingFusionEngine
+
+        engine = GroundingFusionEngine(
+            vision_handler=self.vision_handler,
+            pyramid=self.pyramid,
+            som_grounder=self.som_grounder,
+        )
+        return engine.ground(target_query, **kwargs)
+
     def judge_candidates_gta1(
         self,
         target: GroundingTarget,

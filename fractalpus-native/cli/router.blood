@@ -160,6 +160,16 @@ priv fn route_args(args: [str]) -> RouteResult needs {} {
                 stderr: "",
             }
         }
+        "memory-cone-s0" => {
+            let raw = if args.len() > 1u64 { args[1] } else { "PreInvocation" }
+            let receipt = memory_cone_s0.normalize_hook_event(raw)
+            let body = std.json.encode(receipt)
+            RouteResult {
+                exit_code: if receipt.ok { 0 } else { 1 },
+                stdout: "$body\n",
+                stderr: "",
+            }
+        }
         "--help" | "-h" | "help" => {
             RouteResult {
                 exit_code: 0,

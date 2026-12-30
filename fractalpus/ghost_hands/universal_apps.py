@@ -19,10 +19,58 @@ import shutil
 import subprocess
 import time
 from collections import deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
+
+ALLOWED_HARDWARE_ACTIONS: frozenset[str] = frozenset(
+    {
+        "mouse_move",
+        "mouse_click",
+        "mouse_double_click",
+        "mouse_drag",
+        "mouse_scroll",
+        "keyboard_type",
+        "keyboard_shortcut",
+        "keyboard_press",
+    }
+)
+
+BANNED_HOLLOWING_CHANNELS: frozenset[str] = frozenset(
+    {
+        "bpy",
+        "blender_background_python",
+        "wm_settext",
+        "cdp_runtime_evaluate",
+        "reaper_renderproject",
+        "fluidsynth_cli",
+        "osc_bypass",
+        "rpc_bypass",
+    }
+)
+
+_BANNED_CHANNEL_SUBSTRINGS: tuple[str, ...] = (
+    "bpy",
+    "wm_settext",
+    "runtime.evaluate",
+    "renderproject",
+)
+
+_TK_CLASS_TOKENS: frozenset[str] = frozenset(
+    {"tk", "tktoplevel", "tkchild", "tkinter"}
+)
+
+_TK_PROCESS_NAMES: frozenset[str] = frozenset(
+    {"wish", "wish86", "tk_standin", "tkinter_stub"}
+)
+
+_TK_TITLE_MARKERS: tuple[str, ...] = (
+    "tkinter stand-in",
+    "synthetic stub",
+)
 
 SKIP_DIRS: frozenset[str] = frozenset(
     {
@@ -789,12 +837,357 @@ def discover_universal_apps(
     return registry.discover(include_gpus=include_gpus, include_audio=include_audio)
 
 
+@dataclass(slots=True)
+class WindowSurfaceMetadata:
+    """Read-only metadata describing a live desktop window and its UIA/X11 controls."""
+
+    window_title: str = ""
+    class_name: str = ""
+    wm_class: str = ""
+    process_name: str = ""
+    executable_path: str = ""
+    bounds: tuple[int, int, int, int] = (0, 0, 0, 0)
+    uia_controls: list[dict[str, Any]] = field(default_factory=list)
+    inspection_backend: str = "uia_readonly"
+
+
+@dataclass(slots=True)
+class ControlSurfaceNode:
+    """A single dynamically discovered control node on a live window surface."""
+
+    control_id: str
+    name: str
+    role: str
+    bounds: tuple[int, int, int, int]
+    source: str
+    confidence: float = 0.9
+    hardware_action_kind: str = "mouse_click"
+
+
+@dataclass(slots=True)
+class ControlSurfaceAdaptation:
+    """Zero-overfitting control surface adaptation receipt (Canon Law 1)."""
+
+    app_id: str
+    display_name: str
+    domain: str
+    window_meta: WindowSurfaceMetadata
+    controls: list[ControlSurfaceNode]
+    vision_model: str = MODEL_SLUG_JEV_1_16_0
+    vision_grounded: bool = False
+    canon_law_1_verified: bool = True
+    hardware_input_only: bool = True
+    hardcoded_coordinate_tables: bool = False
+    rejected: bool = False
+    rejection_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize adaptation receipt to a JSON-compatible dictionary."""
+        return dataclasses.asdict(self)
+
+
+def validate_canon_law_1_action(
+    action_kind: str, channel: str = ""
+) -> tuple[bool, str | None]:
+    """Validate that an action uses only Canon Law 1 hardware input and no hollowing channels."""
+    norm_action = str(action_kind or "").strip().lower()
+    if norm_action not in ALLOWED_HARDWARE_ACTIONS:
+        return (
+            False,
+            f"action_kind '{action_kind}' is not in ALLOWED_HARDWARE_ACTIONS",
+        )
+
+    norm_channel = str(channel or "").strip().lower()
+    if norm_channel:
+        if norm_channel in BANNED_HOLLOWING_CHANNELS:
+            return (
+                False,
+                f"channel '{channel}' is in BANNED_HOLLOWING_CHANNELS",
+            )
+        for marker in _BANNED_CHANNEL_SUBSTRINGS:
+            if marker in norm_channel:
+                return (
+                    False,
+                    f"channel '{channel}' contains banned hollowing marker '{marker}'",
+                )
+    return True, None
+
+
+def is_tkinter_standin_window(
+    *,
+    window_title: str = "",
+    class_name: str = "",
+    wm_class: str = "",
+    process_name: str = "",
+    executable_path: str = "",
+) -> tuple[bool, str | None]:
+    """Detect and reject Tkinter / wish / synthetic stand-in windows."""
+    for field_name, raw_val in (("class_name", class_name), ("wm_class", wm_class)):
+        val = str(raw_val or "").strip().lower()
+        if not val:
+            continue
+        tokens = {t for t in _NON_ALNUM_RE.split(val) if t}
+        matched = tokens & _TK_CLASS_TOKENS
+        if matched:
+            token = min(matched)
+            return True, f"rejected Tkinter stand-in via {field_name}='{raw_val}' ({token})"
+
+    for field_name, raw_val in (
+        ("process_name", process_name),
+        ("executable_path", executable_path),
+    ):
+        val = str(raw_val or "").strip()
+        if not val:
+            continue
+        lower_val = val.lower()
+        stem = Path(val).stem.lower()
+        if stem in _TK_PROCESS_NAMES or any(
+            marker in lower_val for marker in ("tk_standin", "tkinter_stub")
+        ):
+            return (
+                True,
+                f"rejected Tkinter stand-in via {field_name}='{raw_val}'",
+            )
+
+    lower_title = str(window_title or "").strip().lower()
+    for marker in _TK_TITLE_MARKERS:
+        if marker in lower_title:
+            return (
+                True,
+                f"rejected Tkinter stand-in via window_title containing '{marker}'",
+            )
+
+    return False, None
+
+
+def _normalize_bounds(raw: Any) -> tuple[int, int, int, int]:
+    if isinstance(raw, (list, tuple)) and len(raw) == 4:
+        try:
+            return (int(raw[0]), int(raw[1]), int(raw[2]), int(raw[3]))
+        except (TypeError, ValueError):
+            return (0, 0, 0, 0)
+    return (0, 0, 0, 0)
+
+
+def _probe_live_os_window() -> WindowSurfaceMetadata:
+    """Perform safe, read-only foreground window inspection; fail-closed on errors."""
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            hwnd = user32.GetForegroundWindow()
+            if not hwnd:
+                return WindowSurfaceMetadata(inspection_backend="win32_readonly")
+            title_buf = ctypes.create_unicode_buffer(512)
+            user32.GetWindowTextW(hwnd, title_buf, 512)
+            class_buf = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, class_buf, 256)
+            return WindowSurfaceMetadata(
+                window_title=title_buf.value,
+                class_name=class_buf.value,
+                inspection_backend="win32_readonly",
+            )
+        except (OSError, AttributeError, ValueError):
+            return WindowSurfaceMetadata(inspection_backend="win32_readonly")
+
+    xprop = shutil.which("xprop")
+    if xprop:
+        try:
+            root_proc = subprocess.run(
+                [xprop, "-root", "_NET_ACTIVE_WINDOW"],
+                text=True,
+                capture_output=True,
+                timeout=3,
+                check=False,
+            )
+            if root_proc.returncode == 0 and "#" in root_proc.stdout:
+                win_id = root_proc.stdout.split("#", 1)[1].strip().split()[0]
+                if win_id and win_id != "0x0":
+                    wm_proc = subprocess.run(
+                        [xprop, "-id", win_id, "WM_CLASS", "_NET_WM_NAME"],
+                        text=True,
+                        capture_output=True,
+                        timeout=3,
+                        check=False,
+                    )
+                    wm_class = ""
+                    title = ""
+                    for line in wm_proc.stdout.splitlines():
+                        if line.startswith("WM_CLASS") and "=" in line:
+                            wm_class = line.split("=", 1)[1].strip()
+                        elif line.startswith("_NET_WM_NAME") and "=" in line:
+                            title = line.split("=", 1)[1].strip().strip('"')
+                    return WindowSurfaceMetadata(
+                        window_title=title,
+                        wm_class=wm_class,
+                        inspection_backend="x11_xprop_readonly",
+                    )
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+
+    return WindowSurfaceMetadata(inspection_backend="unavailable_readonly")
+
+
+def inspect_live_window_surface(
+    window_meta: WindowSurfaceMetadata | Mapping[str, Any] | None = None,
+    *,
+    probe_os: bool = False,
+) -> WindowSurfaceMetadata:
+    """Normalize provided window metadata or perform safe read-only OS window inspection."""
+    if isinstance(window_meta, WindowSurfaceMetadata):
+        return window_meta
+
+    if isinstance(window_meta, Mapping):
+        raw_controls = window_meta.get("uia_controls", [])
+        uia_controls = (
+            [dict(item) for item in raw_controls if isinstance(item, Mapping)]
+            if isinstance(raw_controls, Sequence) and not isinstance(raw_controls, (str, bytes))
+            else []
+        )
+        return WindowSurfaceMetadata(
+            window_title=str(window_meta.get("window_title", "") or ""),
+            class_name=str(window_meta.get("class_name", "") or ""),
+            wm_class=str(window_meta.get("wm_class", "") or ""),
+            process_name=str(window_meta.get("process_name", "") or ""),
+            executable_path=str(window_meta.get("executable_path", "") or ""),
+            bounds=_normalize_bounds(window_meta.get("bounds")),
+            uia_controls=uia_controls,
+            inspection_backend=str(
+                window_meta.get("inspection_backend", "uia_readonly") or "uia_readonly"
+            ),
+        )
+
+    if probe_os:
+        return _probe_live_os_window()
+
+    return WindowSurfaceMetadata()
+
+
+def _build_control_node(
+    raw: Mapping[str, Any], *, default_source: str, index: int
+) -> ControlSurfaceNode | None:
+    action_kind = str(raw.get("hardware_action_kind", "mouse_click") or "mouse_click")
+    channel = str(raw.get("channel", "") or "")
+    ok, _ = validate_canon_law_1_action(action_kind, channel=channel)
+    if not ok:
+        return None
+    name = str(raw.get("name", "") or f"control_{index}")
+    role = str(raw.get("role", "control") or "control")
+    control_id = str(raw.get("control_id", "") or f"{default_source}-{index}")
+    source = str(raw.get("source", default_source) or default_source)
+    try:
+        confidence = float(raw.get("confidence", 0.9))
+    except (TypeError, ValueError):
+        confidence = 0.9
+    return ControlSurfaceNode(
+        control_id=control_id,
+        name=name,
+        role=role,
+        bounds=_normalize_bounds(raw.get("bounds")),
+        source=source,
+        confidence=confidence,
+        hardware_action_kind=action_kind.strip().lower(),
+    )
+
+
+def adapt_control_surface(
+    window_meta: WindowSurfaceMetadata | Mapping[str, Any],
+    *,
+    vision_grounder: Callable[[WindowSurfaceMetadata], Sequence[Mapping[str, Any]]] | None = None,
+) -> ControlSurfaceAdaptation:
+    """Dynamically adapt a live window's control surface under Canon Law 1 (zero overfitting)."""
+    meta = inspect_live_window_surface(window_meta)
+
+    target_hint = (
+        meta.executable_path
+        or meta.process_name
+        or meta.wm_class
+        or meta.window_title
+        or "unknown_app"
+    )
+    classified = classify_executable(target_hint)
+
+    is_tk, tk_reason = is_tkinter_standin_window(
+        window_title=meta.window_title,
+        class_name=meta.class_name,
+        wm_class=meta.wm_class,
+        process_name=meta.process_name,
+        executable_path=meta.executable_path,
+    )
+    if is_tk:
+        return ControlSurfaceAdaptation(
+            app_id=classified.app_id,
+            display_name=classified.display_name,
+            domain=classified.domain,
+            window_meta=meta,
+            controls=[],
+            vision_model=MODEL_SLUG_JEV_1_16_0,
+            vision_grounded=False,
+            canon_law_1_verified=False,
+            hardware_input_only=True,
+            hardcoded_coordinate_tables=False,
+            rejected=True,
+            rejection_reason=tk_reason,
+        )
+
+    controls: list[ControlSurfaceNode] = []
+    for idx, raw_ctrl in enumerate(meta.uia_controls):
+        node = _build_control_node(
+            raw_ctrl, default_source=meta.inspection_backend or "uia_readonly", index=idx
+        )
+        if node is not None:
+            controls.append(node)
+
+    vision_grounded = False
+    if vision_grounder is not None:
+        grounded_raw = vision_grounder(meta)
+        vision_grounded = True
+        for idx, raw_ctrl in enumerate(grounded_raw):
+            if not isinstance(raw_ctrl, Mapping):
+                continue
+            ctrl_payload = dict(raw_ctrl)
+            ctrl_payload["source"] = "jev_vision_grounded"
+            node = _build_control_node(
+                ctrl_payload, default_source="jev_vision_grounded", index=idx
+            )
+            if node is not None:
+                controls.append(node)
+
+    return ControlSurfaceAdaptation(
+        app_id=classified.app_id,
+        display_name=classified.display_name,
+        domain=classified.domain,
+        window_meta=meta,
+        controls=controls,
+        vision_model=MODEL_SLUG_JEV_1_16_0,
+        vision_grounded=vision_grounded,
+        canon_law_1_verified=True,
+        hardware_input_only=True,
+        hardcoded_coordinate_tables=False,
+        rejected=False,
+        rejection_reason=None,
+    )
+
+
 def _main() -> None:
     parser = argparse.ArgumentParser(description="Discover installed desktop apps, GPUs, and audio plugins.")
     parser.add_argument("--no-gpu", action="store_true", help="Skip GPU discovery")
     parser.add_argument("--no-audio", action="store_true", help="Skip audio plugin discovery")
     parser.add_argument("--max-depth", type=int, default=3, help="Max directory scan depth")
+    parser.add_argument(
+        "--adapt-surface-json",
+        type=str,
+        default=None,
+        help="JSON string of WindowSurfaceMetadata to adapt dynamically under Canon Law 1",
+    )
     args = parser.parse_args()
+
+    if args.adapt_surface_json is not None:
+        payload = json.loads(args.adapt_surface_json)
+        adaptation = adapt_control_surface(payload)
+        print(json.dumps(adaptation.to_dict(), indent=2))
+        return
 
     receipt = discover_universal_apps(
         max_depth=args.max_depth,

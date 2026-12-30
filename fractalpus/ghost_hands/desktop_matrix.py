@@ -21,7 +21,25 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.ghost_hands.culd_client import CuldClient, CuldError
-from fractalpus.ghost_hands.errors import CulError, KillSwitchError, PermissionDeniedError
+from fractalpus.ghost_hands.errors import (
+    CulError,
+    KillSwitchError,
+    PermissionDeniedError,
+)
+from fractalpus.ghost_hands.win_hdesk_studio_bridge import (
+    verify_zero_px_desktop1_invariance,
+)
+from fractalpus.ghost_hands.window_isolation_guard import (
+    AtomicHumanInputYieldProbe,
+    CanonLaw1ViolationError,  # noqa: F401
+    Desktop1Snapshot,
+    DesktopLeakError,
+    FocusStealAuditResult,
+    HumanInputYieldTelemetry,
+    HumanTakeoverActiveError,
+    detect_desktop1_leaks,
+    enforce_canon_law_1_hardened,
+)
 
 _VALID_INPUT_MODES = frozenset({"window_message", "isolated_desktop", "foreground_copilot"})
 _VALID_MOUSE_BUTTONS = frozenset({"left", "right", "middle"})
@@ -1478,6 +1496,9 @@ class DesktopMatrix:
         repo_root: str | Path | None = None,
         daemon_binary_path: str | Path | None = None,
         auto_start_daemon: bool = True,
+        human_input_probe: AtomicHumanInputYieldProbe | None = None,
+        desktop1_snapshot_fn: Callable[[], Desktop1Snapshot] | None = None,
+        enforce_canon_law_1: bool = True,
     ) -> None:
         self._cul_cli_path = Path(cul_cli_path) if cul_cli_path is not None else None
         self._repo_root = Path(repo_root) if repo_root is not None else None
@@ -1490,6 +1511,11 @@ class DesktopMatrix:
         self._daemon_binary_path = daemon_binary_path
         self._auto_start_daemon = auto_start_daemon
         self._daemon_supervisor: Any = None
+        self.human_input_probe = human_input_probe or AtomicHumanInputYieldProbe()
+        self._desktop1_snapshot_fn = desktop1_snapshot_fn
+        self._enforce_canon_law_1 = bool(enforce_canon_law_1)
+        self.last_yield_telemetry: HumanInputYieldTelemetry | None = None
+        self.last_focus_audit: FocusStealAuditResult | None = None
 
         if culd_client is not None:
             self._culd_client: CuldClient | None = culd_client
@@ -2047,11 +2073,80 @@ class DesktopMatrix:
         ]
         return dict(self._run_cli(cmd))
 
+    def check_human_input_yield(
+        self,
+        *,
+        action: str = "hardware_input",
+        raise_on_yield: bool = False,
+    ) -> HumanInputYieldTelemetry:
+        """Probe for human input yield and optionally raise on active takeover."""
+        telemetry = self.human_input_probe.check_yield_fast_path()
+        self.last_yield_telemetry = telemetry
+        if raise_on_yield and telemetry.yield_triggered:
+            raise HumanTakeoverActiveError(
+                f"Human takeover active; preempted {action!r} in {telemetry.elapsed_us:.2f}us",
+                details={
+                    "action": action,
+                    "elapsed_us": telemetry.elapsed_us,
+                },
+            )
+        return telemetry
+
+    def validate_canon_law_1(
+        self,
+        command_or_action: Sequence[str] | str,
+        *,
+        action_kind: str = "hardware_input",
+        surface: str = "desktop",
+    ) -> Any:
+        """Validate a command or input payload against hardened Canon Law 1 rules."""
+        return enforce_canon_law_1_hardened(
+            command_or_action,
+            action_kind=action_kind,
+            surface=surface,
+        )
+
+    def verify_desktop1_focus_invariance(
+        self,
+        before_snapshot: Desktop1Snapshot,
+        after_snapshot: Desktop1Snapshot,
+        *,
+        tracked_pids: Sequence[int] = (),
+        suspect_title_substrings: Sequence[str] = (),
+        raise_on_violation: bool = True,
+    ) -> FocusStealAuditResult:
+        """Audit Desktop-1 snapshots for window leaks or focus steals."""
+        leak_report = detect_desktop1_leaks(
+            before_snapshot,
+            after_snapshot,
+            tracked_pids=tracked_pids,
+            suspect_title_substrings=suspect_title_substrings,
+        )
+        audit = verify_zero_px_desktop1_invariance(
+            before_snapshot,
+            after_snapshot,
+            tracked_pids=tracked_pids,
+            suspect_title_substrings=suspect_title_substrings,
+            leak_report=leak_report,
+        )
+        self.last_focus_audit = audit
+        if raise_on_violation and not audit.invariant_held:
+            raise DesktopLeakError(
+                "Desktop-1 focus invariance violated during dispatch",
+                details={
+                    "leaked_hwnds": [w.hwnd for w in leak_report.leaked_windows],
+                    "foreground_stolen_by_pid": leak_report.foreground_stolen_by_pid,
+                    "tracked_pids": sorted(leak_report.tracked_pids),
+                },
+            )
+        return audit
+
     def dispatch_input(
         self,
         spec: InputActionSpec,
         *,
         arm_foreground_copilot: bool = False,
+        raise_on_human_yield: bool = False,
     ) -> DesktopActionReceipt:
         """Dispatch a validated input action with fail-closed safety guards."""
         self._check_kill_switch("dispatch_input")
@@ -2077,6 +2172,40 @@ class DesktopMatrix:
             effective_mode = "isolated_desktop"
         else:
             effective_mode = "window_message"
+
+        telemetry = self.check_human_input_yield(
+            action=spec.action.value,
+            raise_on_yield=raise_on_human_yield,
+        )
+        if telemetry.yield_triggered:
+            return DesktopActionReceipt(
+                ok=False,
+                action=spec.action.value,
+                mode=effective_mode,
+                hwnd=spec.hwnd,
+                dispatched=False,
+                preempted=True,
+                abstained=True,
+                tier=spec.tier.value,
+            )
+
+        if self._enforce_canon_law_1:
+            if spec.text is not None:
+                self.validate_canon_law_1(
+                    spec.text,
+                    action_kind="hardware_input",
+                    surface="desktop",
+                )
+            if spec.desktop_name is not None:
+                self.validate_canon_law_1(
+                    spec.desktop_name,
+                    action_kind="hardware_input",
+                    surface="desktop",
+                )
+
+        before_snap: Desktop1Snapshot | None = None
+        if self._desktop1_snapshot_fn is not None:
+            before_snap = self._desktop1_snapshot_fn()
 
         if self._culd_client is not None:
             params: dict[str, Any] = {
@@ -2110,6 +2239,13 @@ class DesktopMatrix:
             if spec.button is not None:
                 params["button"] = spec.button
             result = self._call_culd("input_dispatch", params)
+            if before_snap is not None and self._desktop1_snapshot_fn is not None:
+                after_snap = self._desktop1_snapshot_fn()
+                self.verify_desktop1_focus_invariance(
+                    before_snap,
+                    after_snap,
+                    raise_on_violation=True,
+                )
             merged = dict(result)
             merged.setdefault("tier", spec.tier.value)
             receipt = DesktopActionReceipt.from_dict(merged)
@@ -2166,6 +2302,13 @@ class DesktopMatrix:
             cmd.append("--arm-foreground-copilot")
 
         data = self._run_cli(cmd)
+        if before_snap is not None and self._desktop1_snapshot_fn is not None:
+            after_snap = self._desktop1_snapshot_fn()
+            self.verify_desktop1_focus_invariance(
+                before_snap,
+                after_snap,
+                raise_on_violation=True,
+            )
         merged = dict(data)
         merged.setdefault("tier", spec.tier.value)
         receipt = DesktopActionReceipt.from_dict(merged)
@@ -2198,6 +2341,19 @@ class DesktopMatrix:
                 f"specs must be a sequence of InputActionSpec, got {type(specs).__name__}"
             )
 
+        telemetry = self.check_human_input_yield(
+            action="input_batch",
+            raise_on_yield=False,
+        )
+        if telemetry.yield_triggered:
+            return {
+                "ok": False,
+                "dispatched": 0,
+                "preempted": True,
+                "abstained": True,
+                "yield_elapsed_us": telemetry.elapsed_us,
+            }
+
         actions: list[dict[str, Any]] = []
         for idx, spec in enumerate(specs):
             if not isinstance(spec, InputActionSpec):
@@ -2213,6 +2369,19 @@ class DesktopMatrix:
                     code="foreground_copilot_not_armed",
                     details={"action": spec.action.value, "hwnd": spec.hwnd},
                 )
+            if self._enforce_canon_law_1:
+                if spec.text is not None:
+                    self.validate_canon_law_1(
+                        spec.text,
+                        action_kind="hardware_input",
+                        surface="desktop",
+                    )
+                if spec.desktop_name is not None:
+                    self.validate_canon_law_1(
+                        spec.desktop_name,
+                        action_kind="hardware_input",
+                        surface="desktop",
+                    )
             actions.append(spec.to_dict())
 
         if self._culd_client is None:

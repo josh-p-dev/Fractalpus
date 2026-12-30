@@ -1609,6 +1609,9 @@ test "guards_extended: L2 strict zero allows a sniper and blocks the next non-sn
         assert gxt_eval(legacy, ev, "L2").allow
         ev.file_paths = ["scripts/fourth.py"]
         assert gxt_eval(legacy, ev, "L2").allow
+        let tagged = "{\"cwd\":\"/repo\",\"level\":\"L2\",\"tags\":[\"l2\",\"sniper\"],\"artifactDirectoryPath\":\"/art_l2_soft0\",\"toolCall\":{\"name\":\"edit_file\",\"args\":{\"Path\":\"/repo/scripts/tagged.py\"}}}"
+        let tagged_root = parse_json_object_secure(tagged)?
+        assert evaluate_extended_pre_tool(tagged_root, extract_hook_event(tagged_root), "L2").allow
     }
 }
 

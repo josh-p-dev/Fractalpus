@@ -98,6 +98,10 @@ class CsrfValidationError(PermissionError):
     """Raised when a mutating request fails CSRF or loopback origin validation."""
 
 
+class LocalPrivacyAirlockError(PermissionError):
+    """Raised when an operation violates the fail-closed local privacy airlock."""
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -134,6 +138,45 @@ def validate_loopback_origin(
         if req_host not in _LOOPBACK_HOSTNAMES:
             return False
     return True
+
+
+def validate_no_external_upload(url: str) -> str:
+    """Fail-closed guard rejecting any non-loopback or non-HTTP(S) upload target."""
+    if not isinstance(url, str) or not url.strip():
+        raise LocalPrivacyAirlockError("Upload URL must be a non-empty loopback HTTP(S) URL.")
+    cleaned = url.strip()
+    parsed = urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"}:
+        raise LocalPrivacyAirlockError(
+            f"Unsupported scheme {parsed.scheme!r}; only loopback http/https URLs are permitted."
+        )
+    hostname = (parsed.hostname or "").strip().lower()
+    if hostname not in _LOOPBACK_HOSTNAMES:
+        raise LocalPrivacyAirlockError(
+            f"External or non-loopback upload target {hostname!r} blocked by local privacy airlock."
+        )
+    return cleaned
+
+
+def resolve_airlocked_capture_path(
+    path: str | Path,
+    *,
+    repo_root: str | Path,
+) -> Path:
+    """Resolve a capture path strictly inside ``<repo_root>/.ops/captures``."""
+    if not str(path).strip():
+        raise LocalPrivacyAirlockError("Capture path must be non-empty.")
+    airlock_dir = (Path(repo_root).resolve() / ".ops" / "captures").resolve()
+    raw = Path(path)
+    candidate = raw.resolve() if raw.is_absolute() else (airlock_dir / raw).resolve()
+    try:
+        candidate.relative_to(airlock_dir)
+    except ValueError as exc:
+        raise LocalPrivacyAirlockError(
+            f"Capture path {candidate} escapes local privacy airlock {airlock_dir}."
+        ) from exc
+    return candidate
 
 
 @dataclass(frozen=True)
@@ -180,6 +223,7 @@ class AimdBackpressureController:
         multiplicative_beta: float = 0.5,
         min_free_ram_mb: float = 512.0,
         max_cpu_percent: float = 85.0,
+        max_gpu_percent: float = 90.0,
         telemetry_probe: Callable[[], HostTelemetry] | None = None,
         telemetry_interval_s: float = 1.0,
         auto_telemetry: bool = False,
@@ -198,6 +242,7 @@ class AimdBackpressureController:
         self.multiplicative_beta = max(0.1, min(0.95, float(multiplicative_beta)))
         self.min_free_ram_mb = max(0.0, float(min_free_ram_mb))
         self.max_cpu_percent = max(1.0, min(100.0, float(max_cpu_percent)))
+        self.max_gpu_percent = max(1.0, min(100.0, float(max_gpu_percent)))
         self._telemetry_probe = (
             telemetry_probe if telemetry_probe is not None else probe_host_telemetry
         )
@@ -208,6 +253,7 @@ class AimdBackpressureController:
         self.last_latency_ms: float = 0.0
         self.last_queue_depth: int = 0
         self.last_cpu_percent: float | None = None
+        self.last_gpu_percent: float | None = None
         self.last_free_ram_mb: float | None = None
         self.last_pressure_sources: tuple[str, ...] = ()
         self.last_telemetry_source: str = "unsampled"
@@ -249,6 +295,7 @@ class AimdBackpressureController:
         queue_depth: int = 0,
         dropped: bool = False,
         cpu_percent: float | None = None,
+        gpu_percent: float | None = None,
         free_ram_mb: float | None = None,
         sample_telemetry: bool | None = None,
     ) -> dict[str, Any]:
@@ -277,6 +324,8 @@ class AimdBackpressureController:
 
             if eff_cpu is not None:
                 self.last_cpu_percent = float(eff_cpu)
+            if gpu_percent is not None:
+                self.last_gpu_percent = float(gpu_percent)
             if eff_free_ram is not None:
                 self.last_free_ram_mb = float(eff_free_ram)
 
@@ -289,6 +338,8 @@ class AimdBackpressureController:
                 pressure.append("dropped_frame")
             if eff_cpu is not None and float(eff_cpu) > self.max_cpu_percent:
                 pressure.append("cpu_pressure")
+            if gpu_percent is not None and float(gpu_percent) > self.max_gpu_percent:
+                pressure.append("gpu_pressure")
             if eff_free_ram is not None:
                 has_ram_reading = (
                     eff_total_ram > 0.0
@@ -328,12 +379,18 @@ class AimdBackpressureController:
                     if self.last_cpu_percent is not None
                     else None
                 ),
+                "gpu_percent": (
+                    round(self.last_gpu_percent, 2)
+                    if self.last_gpu_percent is not None
+                    else None
+                ),
                 "free_ram_mb": (
                     round(self.last_free_ram_mb, 2)
                     if self.last_free_ram_mb is not None
                     else None
                 ),
                 "max_cpu_percent": self.max_cpu_percent,
+                "max_gpu_percent": self.max_gpu_percent,
                 "min_free_ram_mb": self.min_free_ram_mb,
                 "pressure_sources": list(self.last_pressure_sources),
                 "telemetry_source": self.last_telemetry_source,
@@ -418,6 +475,11 @@ class MosaicTile:
     worker_ack_at: str = ""
     handoff_epoch: int = 0
     worker_ack_epoch: int = 0
+    seat_id: str = ""
+    seat_kind: str = "desktop"
+    read_only: bool = True
+    frame_delta_count: int = 0
+    last_delta_bytes: int = 0
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -425,6 +487,11 @@ class MosaicTile:
             "lane_id": self.lane_id or self.tile_id,
             "label": self.label or self.tile_id,
             "surface": self.surface,
+            "seat_id": self.seat_id or self.tile_id,
+            "seat_kind": self.seat_kind,
+            "read_only": self.read_only,
+            "frame_delta_count": self.frame_delta_count,
+            "last_delta_bytes": self.last_delta_bytes,
             "state": self.state,
             "wall_type": self.wall_type,
             "pause_reason": self.pause_reason,
@@ -496,6 +563,9 @@ class MosaicPipControlCenter:
         label: str = "",
         surface: str = "desktop",
         state: str = "autonomous",
+        seat_id: str = "",
+        seat_kind: str = "desktop",
+        read_only: bool = True,
     ) -> dict[str, Any]:
         if not isinstance(tile_id, str) or not tile_id.strip():
             raise ValueError("tile_id must be a non-empty string.")
@@ -513,6 +583,9 @@ class MosaicPipControlCenter:
                     state=state,
                     focus_stolen=False,
                     cursor_stolen=False,
+                    seat_id=seat_id.strip() if seat_id else tid,
+                    seat_kind=seat_kind.strip() if seat_kind else "desktop",
+                    read_only=bool(read_only),
                 )
                 self._tiles[tid] = tile
             else:
@@ -522,6 +595,11 @@ class MosaicPipControlCenter:
                     tile.label = label.strip()
                 if surface:
                     tile.surface = surface.strip()
+                if seat_id:
+                    tile.seat_id = seat_id.strip()
+                if seat_kind:
+                    tile.seat_kind = seat_kind.strip()
+                tile.read_only = bool(read_only)
                 # Fail-closed ownership guard: re-registration cannot strip active
                 # pause/takeover/human-control ownership back to autonomous.
                 if not (tile.state in _LOCKED_CONTROL_STATES and state == "autonomous"):
@@ -563,6 +641,8 @@ class MosaicPipControlCenter:
                 tile.content_type = content_type
                 tile.frame_hash = digest
                 tile.frame_seq += 1
+                tile.frame_delta_count += 1
+                tile.last_delta_bytes = len(raw)
                 tile.updated_at = _utc_now_iso()
                 tile.focus_stolen = False
                 tile.cursor_stolen = False
@@ -577,6 +657,8 @@ class MosaicPipControlCenter:
                 "delta_changed": delta_changed,
                 "frame_seq": tile.frame_seq,
                 "frame_hash": tile.frame_hash,
+                "frame_delta_count": tile.frame_delta_count,
+                "last_delta_bytes": tile.last_delta_bytes,
                 "focus_stolen": tile.focus_stolen,
                 "cursor_stolen": tile.cursor_stolen,
                 "aimd": aimd_state,
@@ -1226,6 +1308,27 @@ class MosaicPipControlCenter:
                 "hard_walls": sorted(HARD_WALL_TYPES),
                 "event_seq": self._event_seq,
                 "csrf_token": self.csrf_token,
+            }
+
+    def get_multi_seat_feed_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            seats = [t.to_public_dict() for t in self._tiles.values()]
+            return {
+                "ok": True,
+                "read_only": True,
+                "privacy_airlock": {
+                    "loopback_only": True,
+                    "external_uploads_allowed": False,
+                    "capture_airlock_dir": str(
+                        (self._repo_root / ".ops" / "captures")
+                        if self._repo_root
+                        else Path(".ops/captures")
+                    ),
+                },
+                "seat_count": len(seats),
+                "seats": seats,
+                "aimd": self.aimd.snapshot(),
+                "event_seq": self._event_seq,
             }
 
     def build_mosaic_html(self, auth_token: str) -> str:

@@ -22,19 +22,20 @@ from __future__ import annotations
 
 import argparse
 import ast
-from collections import Counter, defaultdict, deque
-from concurrent.futures import ProcessPoolExecutor
-from datetime import date, datetime, timezone
 import json
 import os
-from pathlib import Path
 import pickle
 import re
 import subprocess
 import sys
 import time
-from typing import Any, Iterable, Sequence
 import uuid
+from collections import Counter, defaultdict, deque
+from collections.abc import Iterable, Sequence
+from concurrent.futures import ProcessPoolExecutor
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any
 
 SCHEMA_VERSION = "1.0"
 CANONICAL_PROVENANCES = frozenset({"live_execution", "dry_run", "synthetic_test"})
@@ -321,8 +322,22 @@ def _is_cli_shelfware_candidate(rel_path: str) -> bool:
             and name != "__init__.py"
         )
     if norm.startswith("fractalpus/ghost_hands/"):
-        return "wiring" in name or name.endswith("_driver.py")
+        return name != "__init__.py"
+    if norm.startswith("fractalpus/upgrade_cells/"):
+        return name != "__init__.py"
+    if norm.startswith("fractalpus/quality/"):
+        return name != "__init__.py"
     return False
+
+
+def _is_cli_barrier_rel_path(rel_path: str) -> bool:
+    """Return True for CLI dispatcher modules that must not bridge runtime seams to shelfware."""
+    norm = _norm_path(rel_path)
+    return (
+        norm == "fractalpus/cli.py"
+        or norm == "scripts/fractalpus_cli.py"
+        or norm.startswith("fractalpus/commands/")
+    )
 
 
 def _is_runtime_autonomic_entrypoint(
@@ -397,10 +412,7 @@ def _is_test_rel_path(rel_path: str) -> bool:
         return True
     name = Path(norm).name.lower()
     return (
-        name.startswith("test_")
-        or name.endswith("_test.py")
-        or name.endswith("_tests.blood")
-        or name.endswith("_test.blood")
+        name.startswith("test_") or name.endswith(("_test.py", "_tests.blood", "_test.blood"))
     )
 
 
@@ -522,9 +534,7 @@ def _is_type_checking_if(node: ast.If) -> bool:
     test = node.test
     if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
         return True
-    if isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING":
-        return True
-    return False
+    return bool(isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING")
 
 
 def _iter_runtime_nodes(tree: ast.AST) -> Iterable[ast.AST]:
@@ -760,15 +770,11 @@ def _extract_all_literal_names(tree: ast.Module) -> set[str]:
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(
             isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets
-        ):
-            _collect_seq(node.value)
-        elif (
+        ) or (
             isinstance(node, ast.AnnAssign)
             and isinstance(node.target, ast.Name)
             and node.target.id == "__all__"
-        ):
-            _collect_seq(node.value)
-        elif (
+        ) or (
             isinstance(node, ast.AugAssign)
             and isinstance(node.target, ast.Name)
             and node.target.id == "__all__"
@@ -1375,9 +1381,12 @@ def _dynamic_import_consumed(tree: ast.Module, target_mod: str) -> bool:
                 continue
             if isinstance(stmt, ast.Expr):
                 for sub in ast.walk(stmt.value):
-                    if isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Call):
-                        if _matches_target(sub.value):
-                            return True
+                    if (
+                        isinstance(sub, ast.Attribute)
+                        and isinstance(sub.value, ast.Call)
+                        and _matches_target(sub.value)
+                    ):
+                        return True
                     if isinstance(sub, ast.Call) and not _matches_target(sub):
                         args = [*sub.args, *(kw.value for kw in sub.keywords)]
                         if any(
@@ -1482,9 +1491,11 @@ def _consumed_symbols_for_target(
             if import_alias_map is not None
             else local_name
         )
-        if required_symbols is None or exported_name in required_symbols:
-            if _scope_has_real_consumption(tree.body, [(local_name, attr_tail)]):
-                consumed.add(exported_name)
+        if (
+            (required_symbols is None or exported_name in required_symbols)
+            and _scope_has_real_consumption(tree.body, [(local_name, attr_tail)])
+        ):
+            consumed.add(exported_name)
         # Module/facade binding (e.g. `from pkg import facade; facade.sym()`): check attrs.
         base_chain = f"{local_name}.{attr_tail}" if attr_tail else local_name
         attrs = attr_prefix_map.get(base_chain)
@@ -1841,12 +1852,21 @@ def discover_blood_workspace(repo_root: Path) -> dict[str, Any]:
 # Module-level worker state for ProcessPoolExecutor (read-only per worker).
 _WORKER_ALL_NODES: set[str] = set()
 _WORKER_REL_PATHS: dict[str, str] = {}
+_WORKER_COMPUTE_RULE24: bool = False
+_WORKER_EDGES_ONLY: bool = False
 
 
-def _init_worker_state(all_nodes: set[str], rel_paths: dict[str, str]) -> None:
-    global _WORKER_ALL_NODES, _WORKER_REL_PATHS
+def _init_worker_state(
+    all_nodes: set[str],
+    rel_paths: dict[str, str],
+    compute_rule24: bool = True,
+    edges_only: bool = False,
+) -> None:
+    global _WORKER_ALL_NODES, _WORKER_REL_PATHS, _WORKER_COMPUTE_RULE24, _WORKER_EDGES_ONLY
     _WORKER_ALL_NODES = all_nodes
     _WORKER_REL_PATHS = rel_paths
+    _WORKER_COMPUTE_RULE24 = compute_rule24
+    _WORKER_EDGES_ONLY = edges_only
 
 
 def _analyze_python_module_summary(
@@ -1857,6 +1877,7 @@ def _analyze_python_module_summary(
     all_nodes: set[str],
     rel_paths: dict[str, str],
     compute_rule24: bool,
+    edges_only: bool = False,
 ) -> tuple[
     str,
     str | None,
@@ -1899,16 +1920,23 @@ def _analyze_python_module_summary(
     )
     edges.discard(mod_id)
 
-    import_aliases = _extract_import_alias_map(tree, package=pkg, known_modules=all_nodes)
-    consumed_targets, consumed_symbols = _extract_consumed_symbols_map(
-        tree,
-        bindings,
-        mod_id,
-        import_alias_map=import_aliases,
-    )
-    reexports = _extract_reexport_map(tree, package=pkg, known_modules=all_nodes)
-    facade_getters = _extract_facade_getters(tree, mod_id=mod_id, package=pkg, known_modules=all_nodes)
-    getter_call_attrs = _extract_facade_getter_call_attrs(tree, package=pkg, known_modules=all_nodes)
+    if edges_only:
+        consumed_targets: set[str] = set()
+        consumed_symbols: dict[str, set[str]] = {}
+        reexports: dict[str, set[str]] = {}
+        facade_getters: dict[str, str] = {}
+        getter_call_attrs: dict[str, set[str]] = {}
+    else:
+        import_aliases = _extract_import_alias_map(tree, package=pkg, known_modules=all_nodes)
+        consumed_targets, consumed_symbols = _extract_consumed_symbols_map(
+            tree,
+            bindings,
+            mod_id,
+            import_alias_map=import_aliases,
+        )
+        reexports = _extract_reexport_map(tree, package=pkg, known_modules=all_nodes)
+        facade_getters = _extract_facade_getters(tree, mod_id=mod_id, package=pkg, known_modules=all_nodes)
+        getter_call_attrs = _extract_facade_getter_call_attrs(tree, package=pkg, known_modules=all_nodes)
 
     rule24_findings: list[dict[str, Any]] = []
     if compute_rule24:
@@ -1956,7 +1984,8 @@ def _analyze_chunk_worker(
                 src,
                 all_nodes=_WORKER_ALL_NODES,
                 rel_paths=_WORKER_REL_PATHS,
-                compute_rule24=True,
+                compute_rule24=_WORKER_COMPUTE_RULE24,
+                edges_only=_WORKER_EDGES_ONLY,
             )
         )
     return out
@@ -1968,6 +1997,7 @@ def _build_python_graph(
     target_organs_hint: set[str] | None = None,
     compute_rule24: bool = False,
     full_entrypoints_for: set[str] | None = None,
+    edges_only: bool = False,
 ) -> dict[str, Any]:
     active_hooks = parse_active_hooks_from_json(repo_root)
     py_organs: dict[str, str] = {}  # module_id -> rel_path
@@ -2018,11 +2048,14 @@ def _build_python_graph(
     def _apply_discover_cells(mod_id: str) -> None:
         prefix = mod_id + "."
         for sib_id, sib_rel in py_organs.items():
-            if sib_id.startswith(prefix) and "." not in sib_id[len(prefix) :]:
-                if not Path(sib_rel).name.startswith("_"):
-                    graph[mod_id].add(sib_id)
-                    reverse_consumers[sib_id].add(mod_id)
-                    registered_cells.add(sib_id)
+            if (
+                sib_id.startswith(prefix)
+                and "." not in sib_id[len(prefix) :]
+                and not Path(sib_rel).name.startswith("_")
+            ):
+                graph[mod_id].add(sib_id)
+                reverse_consumers[sib_id].add(mod_id)
+                registered_cells.add(sib_id)
 
     def _parse_and_link(mod_id: str) -> None:
         if mod_id in trees:
@@ -2088,7 +2121,8 @@ def _build_python_graph(
 
         def _has_verified_consumed_root(org_id: str) -> bool:
             # 1) Backward BFS over already-parsed runtime edges to find live entrypoint roots.
-            need_runtime = _is_autonomic_organ_path(rel_paths.get(org_id, ""))
+            org_rel = rel_paths.get(org_id, "")
+            need_runtime = _is_autonomic_organ_path(org_rel) or _is_cli_shelfware_candidate(org_rel)
             back_q: deque[str] = deque([org_id])
             back_seen: set[str] = {org_id}
             found_roots: set[str] = set()
@@ -2102,10 +2136,27 @@ def _build_python_graph(
                         back_q.append(cons)
             if not found_roots:
                 return False
-            if need_runtime and not any(
-                _is_runtime_autonomic_entrypoint(r, rel_paths, active_hooks) for r in found_roots
-            ):
-                return False
+            if need_runtime:
+                no_cli_q: deque[str] = deque([org_id])
+                no_cli_seen: set[str] = {org_id}
+                found_runtime_no_cli = False
+                while no_cli_q:
+                    cur_n = no_cli_q.popleft()
+                    if (
+                        cur_n in entrypoint_roots
+                        and _is_runtime_autonomic_entrypoint(cur_n, rel_paths, active_hooks)
+                        and not _is_cli_barrier_rel_path(rel_paths.get(cur_n, ""))
+                    ):
+                        found_runtime_no_cli = True
+                        break
+                    for cons in reverse_consumers.get(cur_n, ()):
+                        if cons not in no_cli_seen and not _is_cli_barrier_rel_path(
+                            rel_paths.get(cons, "")
+                        ):
+                            no_cli_seen.add(cons)
+                            no_cli_q.append(cons)
+                if not found_runtime_no_cli:
+                    return False
             # Registered cells and entrypoints themselves do not need a separate consumer statement.
             if org_id in registered_cells or org_id in entrypoint_roots:
                 return True
@@ -2254,7 +2305,7 @@ def _build_python_graph(
     else:
         items = [(mod_id, rel_paths[mod_id], sources[mod_id]) for mod_id in sorted(sources)]
         results = None
-        if compute_rule24 and len(items) >= 64:
+        if len(items) >= 64:
             workers = max(1, os.cpu_count() or 1)
             if sys.platform == "win32":
                 # Windows WaitForMultipleObjects OS limit (_MAX_WINDOWS_WORKERS = 61 in CPython).
@@ -2271,7 +2322,7 @@ def _build_python_graph(
                 with ProcessPoolExecutor(
                     max_workers=len(chunks),
                     initializer=_init_worker_state,
-                    initargs=(all_nodes, rel_paths),
+                    initargs=(all_nodes, rel_paths, compute_rule24, edges_only),
                 ) as pool:
                     results = [
                         row
@@ -2338,6 +2389,7 @@ def _build_python_graph(
                     all_nodes=all_nodes,
                     rel_paths=rel_paths,
                     compute_rule24=compute_rule24,
+                    edges_only=edges_only,
                 )
                 if perr is not None:
                     parse_errors.append(perr)
@@ -2390,11 +2442,32 @@ def _build_python_graph(
                     visited.add(nxt)
                     q.append(nxt)
 
+    # Dedicated BFS from runtime autonomic entrypoints blocking traversal through
+    # CLI dispatcher modules (fractalpus/cli.py, fractalpus/commands/*, scripts/fractalpus_cli.py).
+    runtime_reachable_no_cli: dict[str, set[str]] = defaultdict(set)
+    for root in sorted(entrypoint_roots):
+        if root not in graph and root not in trees and target_organs_hint is not None:
+            continue
+        if not _is_runtime_autonomic_entrypoint(root, rel_paths, active_hooks):
+            continue
+        if _is_cli_barrier_rel_path(rel_paths.get(root, "")):
+            continue
+        visited = {root}
+        q = deque([root])
+        while q:
+            cur = q.popleft()
+            runtime_reachable_no_cli[cur].add(root)
+            for nxt in graph.get(cur, ()):
+                if nxt not in visited and not _is_cli_barrier_rel_path(rel_paths.get(nxt, "")):
+                    visited.add(nxt)
+                    q.append(nxt)
+
     return {
         "py_organs": py_organs,
         "active_hooks": active_hooks,
         "entrypoint_roots": entrypoint_roots,
         "reachable_from": {k: sorted(v) for k, v in reachable_from.items()},
+        "runtime_reachable_no_cli": {k: sorted(v) for k, v in runtime_reachable_no_cli.items()},
         "reverse_consumers": reverse_consumers,
         "bindings_by_consumer": bindings_by_consumer,
         "consumed_by_consumer": consumed_by_consumer,
@@ -2492,16 +2565,14 @@ def _is_nontrivial_assert(node: ast.Assert) -> bool:
     if isinstance(test, ast.Constant):
         return False
     # Reject bare `assert mod is not None` when mod is only an imported module name.
-    if (
+    return not (
         isinstance(test, ast.Compare)
         and len(test.ops) == 1
         and isinstance(test.ops[0], ast.IsNot)
         and isinstance(test.left, ast.Name)
         and isinstance(test.comparators[0], ast.Constant)
         and test.comparators[0].value is None
-    ):
-        return False
-    return True
+    )
 
 
 def _test_has_behavioral_assertion(tree: ast.AST) -> bool:
@@ -2835,8 +2906,8 @@ def _emit_gate_ledger_receipt(
             kind="ci_gate",
         )
         return
-    except Exception:
-        pass
+    except (ImportError, OSError, RuntimeError, ValueError, TypeError):
+        pass  # Fall through to pure-stdlib ledger fallback below.
     # Pure-stdlib fallback (python -I / PYTHONPATH="" safe)
     try:
         ts = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -3220,7 +3291,7 @@ def audit_organ_wiring(
             for rel in sorted(changed_status)
             if rel.endswith(".py")
             and not _is_test_rel_path(rel)
-            and (rel.startswith("hooks/") or rel.startswith("scripts/") or rel.startswith("fractalpus/"))
+            and rel.startswith(("hooks/", "scripts/", "fractalpus/"))
         ]
         candidate_py_tests = [
             rel for rel in sorted(changed_status) if rel.startswith("tests/") and rel.endswith(".py")
@@ -3365,13 +3436,7 @@ def audit_organ_wiring(
                         }
                     )
             else:
-                active_hooks = py_graph.get("active_hooks", set())
-                rel_paths_map = py_graph.get("rel_paths", {})
-                runtime_roots = [
-                    ep
-                    for ep in entrypoints
-                    if _is_runtime_autonomic_entrypoint(ep, rel_paths_map, active_hooks)
-                ]
+                runtime_roots = py_graph.get("runtime_reachable_no_cli", {}).get(mod_id, [])
                 if not runtime_roots:
                     findings.append(
                         {
@@ -3487,10 +3552,9 @@ def audit_organ_wiring(
                     "remediation": "Dispatch or invoke the crate from cli/main.blood or its consuming crate.",
                 }
             )
-        if is_new_crate and wired:
-            if not _check_blood_live_entrypoint_test(
-                root, info["crate_name"], rel_dir, candidate_blood_tests
-            ):
+        if is_new_crate and wired and not _check_blood_live_entrypoint_test(
+            root, info["crate_name"], rel_dir, candidate_blood_tests
+        ):
                 findings.append(
                     {
                         "rule": "missing_live_entrypoint_test",
@@ -3674,9 +3738,8 @@ def audit_cli_shelfware(
     t0 = time.perf_counter()
     root = Path(repo_root).resolve()
     today_date = today or datetime.now(timezone.utc).date()
-    py_graph = _build_python_graph(root, compute_rule24=False)
-    active_hooks = py_graph.get("active_hooks", set())
-    rel_paths_map = py_graph.get("rel_paths", {})
+    py_graph = _build_python_graph(root, compute_rule24=False, edges_only=True)
+    runtime_reachable_no_cli = py_graph.get("runtime_reachable_no_cli", {})
     shelfware_modules: list[dict[str, Any]] = []
     for mod_id, rel in sorted(py_graph["py_organs"].items()):
         if not _is_cli_shelfware_candidate(rel):
@@ -3691,11 +3754,7 @@ def audit_cli_shelfware(
         if cli_ex and cli_ex["status"] == "valid":
             continue
         entrypoints = py_graph["reachable_from"].get(mod_id, [])
-        runtime_roots = [
-            ep
-            for ep in entrypoints
-            if _is_runtime_autonomic_entrypoint(ep, rel_paths_map, active_hooks)
-        ]
+        runtime_roots = runtime_reachable_no_cli.get(mod_id, [])
         if not runtime_roots:
             shelfware_modules.append(
                 {

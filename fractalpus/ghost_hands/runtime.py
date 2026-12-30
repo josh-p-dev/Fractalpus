@@ -43,11 +43,34 @@ from fractalpus.ghost_hands.closed_loop_agent import (
     InputActionSpec,
     ObservationFrame,
 )
+from fractalpus.ghost_hands.continuous_purity_monitor import (
+    ContinuousPurityMonitor,
+    MonitorSnapshot,
+)
 from fractalpus.ghost_hands.delta_verifier import (
     DeltaVerificationResult,
     DeltaVerifier,
 )
+from fractalpus.ghost_hands.fabric_four_axis_proof import (
+    FourAxisProofResult,
+    run_four_axis_proof,
+)
+from fractalpus.ghost_hands.founder_showcase_orchestrator import (
+    FounderShowcaseManifest,
+    run_founder_showcase,
+)
 from fractalpus.ghost_hands.handoff_queue import HandoffQueue
+from fractalpus.ghost_hands.live_fleet_scheduler import (
+    HostHeadroom,
+    LiveFleetScheduler,
+    probe_host_headroom,
+)
+from fractalpus.ghost_hands.live_headroom_controller import (
+    HeadroomDecision,
+    HostTelemetry,
+    LiveHeadroomController,
+    sample_live_telemetry,
+)
 from fractalpus.ghost_hands.menu_hotkey_discovery import (
     MenuDiscoveryMatch,
     MenuHotkeyDiscovery,
@@ -102,7 +125,12 @@ WIRED_ORGAN_IDS: tuple[str, ...] = (
     "fractalpus.ghost_hands.bloodshot_ux_crucible",
     "fractalpus.ghost_hands.cerebellum_playbook_compiler",
     "fractalpus.ghost_hands.closed_loop_agent",
+    "fractalpus.ghost_hands.continuous_purity_monitor",
     "fractalpus.ghost_hands.delta_verifier",
+    "fractalpus.ghost_hands.fabric_four_axis_proof",
+    "fractalpus.ghost_hands.founder_showcase_orchestrator",
+    "fractalpus.ghost_hands.live_fleet_scheduler",
+    "fractalpus.ghost_hands.live_headroom_controller",
     "fractalpus.ghost_hands.menu_hotkey_discovery",
     "fractalpus.ghost_hands.os_notifier",
     "fractalpus.ghost_hands.platform_matrix_ssrf_guard",
@@ -210,6 +238,9 @@ class GhostHandsRuntime:
         menu_discovery: MenuHotkeyDiscovery | None = None,
         tab_controller: TabPauseController | None = None,
         handoff_queue: HandoffQueue | None = None,
+        fleet_scheduler: LiveFleetScheduler | None = None,
+        headroom_controller: LiveHeadroomController | None = None,
+        purity_monitor: ContinuousPurityMonitor | None = None,
         outcomes_log_path: Path | str | None = None,
     ) -> None:
         self.repo_root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
@@ -225,6 +256,9 @@ class GhostHandsRuntime:
         self.handoff_queue = (
             handoff_queue if handoff_queue is not None else HandoffQueue(repo_root=self.repo_root)
         )
+        self._fleet_scheduler = fleet_scheduler
+        self._headroom_controller = headroom_controller
+        self._purity_monitor = purity_monitor
         if outcomes_log_path is None:
             self.outcomes_log_path = self.repo_root / ".ops" / "ghost_hands_outcomes.jsonl"
         else:
@@ -725,6 +759,72 @@ class GhostHandsRuntime:
         """Dispatch a ``fractalpus bloodshot`` subcommand via the Python runtime."""
         return bloodshot_dispatch_python(argv)
 
+    # ------------------------------------------------------------------
+    # Fleet scheduler, headroom controller, purity monitor, 4-axis proof & showcase
+    # ------------------------------------------------------------------
+
+    def get_fleet_scheduler(self) -> LiveFleetScheduler:
+        """Return the runtime's dynamic, cap-free live fleet scheduler."""
+        if self._fleet_scheduler is None:
+            self._fleet_scheduler = LiveFleetScheduler()
+        return self._fleet_scheduler
+
+    def probe_fleet_headroom(self) -> HostHeadroom:
+        """Probe live host compute/memory headroom via the fleet scheduler."""
+        return probe_host_headroom()
+
+    def get_headroom_controller(self) -> LiveHeadroomController:
+        """Return the runtime's AIMD live headroom & backpressure controller."""
+        if self._headroom_controller is None:
+            self._headroom_controller = LiveHeadroomController()
+        return self._headroom_controller
+
+    def sample_headroom_telemetry(
+        self,
+        *,
+        prefer_gpu: bool = True,
+        gpu_device_index: int | None = None,
+        http_429_count: int = 0,
+        retry_after_seconds: float | None = None,
+    ) -> HostTelemetry:
+        """Sample live host RAM, CPU, GPU, and API 429 telemetry."""
+        return sample_live_telemetry(
+            prefer_gpu=prefer_gpu,
+            gpu_device_index=gpu_device_index,
+            http_429_count=http_429_count,
+            retry_after_seconds=retry_after_seconds,
+        )
+
+    def evaluate_headroom(
+        self,
+        telemetry: HostTelemetry | None = None,
+        *,
+        now: float | None = None,
+    ) -> HeadroomDecision:
+        """Evaluate an AIMD concurrency window decision from live or supplied telemetry."""
+        ctrl = self.get_headroom_controller()
+        if telemetry is None:
+            telemetry = self.sample_headroom_telemetry()
+        return ctrl.update(telemetry, now=now)
+
+    def get_purity_monitor(self) -> ContinuousPurityMonitor:
+        """Return the runtime's cross-session Canon Law 1 purity monitor."""
+        if self._purity_monitor is None:
+            self._purity_monitor = ContinuousPurityMonitor()
+        return self._purity_monitor
+
+    def purity_monitor_snapshot(self) -> MonitorSnapshot:
+        """Return an immutable snapshot of the continuous purity monitor state."""
+        return self.get_purity_monitor().snapshot()
+
+    def run_fabric_four_axis_proof(self, **kwargs: Any) -> FourAxisProofResult:
+        """Run the 4-axis compounding proof benchmark on SharedWorldStateFabric."""
+        return run_four_axis_proof(**kwargs)
+
+    def run_showcase(self, **kwargs: Any) -> FounderShowcaseManifest:
+        """Run the multi-domain Founder Showcase orchestrator under one purity chain."""
+        return run_founder_showcase(**kwargs)
+
     def status(self) -> dict[str, Any]:
         """Return a structured runtime status snapshot across wired organs."""
         platform_report = self.probe_platform()
@@ -737,6 +837,9 @@ class GhostHandsRuntime:
             "active_backends": list(platform_report.active_backends),
             "spatial_event_count": len(self.spatial_memory.events),
             "tab_snapshot": self.tab_controller.snapshot(),
+            "purity_monitor_initialized": self._purity_monitor is not None,
+            "fleet_scheduler_initialized": self._fleet_scheduler is not None,
+            "headroom_controller_initialized": self._headroom_controller is not None,
         }
 
 

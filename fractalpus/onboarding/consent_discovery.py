@@ -9,7 +9,7 @@ Invariants:
 - Pure Python 3.10+ stdlib on the hot path; zero network calls; zero subprocesses.
 - Designed to complete ``evaluate_session_start_consent`` in <5ms (single snapshot read).
 - Zero writes inside ``repo_root`` (never dirties ``git status``; explicit writer guard).
-- Per-capability ``unasked | granted | declined`` state is persisted atomically
+- Per-capability ``unasked | granted | declined | deferred`` state is persisted atomically
   under a cross-process lock in ``~/.fractalpus/config.json`` (or
   ``$FRACTALPUS_USER_CONFIG`` / explicit ``user_config_path``) so already-answered
   organs stay 100% silent on Session 2+.
@@ -42,9 +42,9 @@ from fractalpus.federation_consent.consent_store import (
 
 SCHEMA_VERSION: str = "1.0"
 USER_CONFIG_SECTION: str = "consent_onboarding"
-CONSENT_STATES: frozenset[str] = frozenset({"unasked", "granted", "declined"})
+CONSENT_STATES: frozenset[str] = frozenset({"unasked", "granted", "declined", "deferred"})
 SUPPORTED_HARNESSES: frozenset[str] = frozenset({"antigravity", "codex", "claude_code"})
-ConsentState = Literal["unasked", "granted", "declined"]
+ConsentState = Literal["unasked", "granted", "declined", "deferred"]
 
 _CHAT_LOG_REL_DIRS: tuple[tuple[str, ...], ...] = (
     (".ops", "chat_logs"),
@@ -807,7 +807,7 @@ def _format_prompt_text(
             f"     Setup:   {organ.setup_hint}"
         )
     lines.append(
-        "Choices per capability: granted | declined "
+        "Choices per capability: granted | declined | deferred "
         "(persisted atomically in ~/.fractalpus/config.json; zero changes to this repo)."
     )
     return "\n".join(lines)
@@ -891,7 +891,7 @@ def evaluate_session_start_consent(
         s for s in statuses if s.eligible and not s.configured and s.consent_state == "unasked"
     )
     already_decided = tuple(
-        s.organ_id for s in statuses if s.consent_state in {"granted", "declined"}
+        s.organ_id for s in statuses if s.consent_state in {"granted", "declined", "deferred"}
     )
     should_prompt = bool(pending)
     prompt_text = _format_prompt_text(pending, harness=norm_harness) if should_prompt else ""
@@ -1152,6 +1152,9 @@ def run_day0_consent_discovery(
             activated.append(cap)
             continue
         if user_dec is not None and user_dec.state == "declined":
+            denied.append(cap)
+            continue
+        if user_dec is not None and user_dec.state == "deferred":
             denied.append(cap)
             continue
 

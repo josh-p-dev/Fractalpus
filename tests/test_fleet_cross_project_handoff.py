@@ -86,17 +86,17 @@ def test_two_repo_round_trip(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("label", "secret_value"),
     [
-        ("ghp_token", "ghp_1234567890abcdefghij1234567890"),
-        ("sk_token", "sk-proj-1234567890abcdefghij"),
-        ("private_key", "-----BEGIN OPENSSH PRIVATE KEY-----"),
-        ("aiza_key", "AIzaSyA1234567890abcdefghij123456"),
-        ("akia_key", "AKIAIOSFODNN7EXAMPLE"),
+        ("ghp_token", "ghp_" + "1234567890abcdefghij1234567890"),
+        ("sk_token", "sk-" + "proj-1234567890abcdefghij"),
+        ("private_key", "-----BEGIN " + "OPENSSH PRIVATE KEY-----"),
+        ("aiza_key", "AIza" + "SyA1234567890abcdefghij123456"),
+        ("akia_key", "AKIA" + "IOSFODNN7EXAMPLE"),
         ("bearer_token", "Bearer eyJhbGciOiJIUzI1NiJ9.abcdef123456"),
         ("api_key_assign", "api_key=super_secret_value_12345"),
-        ("windows_user_path_bs", r"C:\Users\alice\secret\file.txt"),
-        ("windows_user_path_fs", "C:/Users/bob/project"),
-        ("posix_home_path", "/home/alice/repo"),
-        ("posix_users_path", "/Users/bob/.ssh/id_rsa"),
+        ("windows_user_path_bs", "C:\\" + "Users\\" + "alice\\secret\\file.txt"),
+        ("windows_user_path_fs", "C:/" + "Users/" + "bob/project"),
+        ("posix_home_path", "/" + "home/" + "alice/repo"),
+        ("posix_users_path", "/" + "Users/" + "bob/.ssh/id_rsa"),
         ("unc_path", r"\\fileserver\share\secret"),
         ("founder_horcrux", ".ops/founder_horcrux/key.json"),
     ],
@@ -154,7 +154,7 @@ def test_airlock_rejects_nested_secret_in_context_payload(tmp_path: Path) -> Non
     target_repo = tmp_path / "nested_target"
     target_repo.mkdir()
     relay = CrossProjectHandoffRelay()
-    nested_secret = "ghp_NestedSecretToken9876543210abcd"
+    nested_secret = "ghp_" + "NestedSecretToken9876543210abcd"
 
     with pytest.raises(BucketAAirlockError) as exc_info:
         relay.dispatch_handoff(

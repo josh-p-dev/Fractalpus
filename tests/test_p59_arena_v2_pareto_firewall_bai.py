@@ -185,7 +185,7 @@ class TestCrossFamilyParetoArena:
         assert r_a.holdout_seal_verified and r_a.negative_ledger_cleared
 
         r_b = arena.evaluate_and_admit(elite_b)
-        assert r_b.promoted and set(arena.frontier.keys()) == {"elite_alpha", "elite_beta"}
+        assert r_b.promoted and {"elite_alpha", "elite_beta"}.issubset(arena.frontier) and len(arena.frontier) == 2
 
         r_dom = arena.evaluate_and_admit(dominated)
         assert not r_dom.promoted
@@ -196,7 +196,7 @@ class TestCrossFamilyParetoArena:
         r_sup = arena.evaluate_and_admit(superior)
         assert r_sup.promoted
         assert set(r_sup.evicted_elites) == {"elite_alpha", "elite_beta"}
-        assert list(arena.frontier.keys()) == ["cand_super"]
+        assert "cand_super" in arena.frontier and len(arena.frontier) == 1
 
         ok, violations = arena.verify_frontier_invariant()
         assert ok and violations == []

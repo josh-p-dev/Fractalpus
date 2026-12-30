@@ -117,7 +117,8 @@ def test_multi_repo_concurrent_arbitration_and_weighted_fair_shares(tmp_path: Pa
     tenants_file = tmp_path / "broker" / "tenants.json"
     assert tenants_file.is_file()
     persisted = json.loads(tenants_file.read_text(encoding="utf-8"))
-    assert set(persisted["tenants"].keys()) == {"repo-a", "repo-b", "repo-c"}
+    assert {"repo-a", "repo-b", "repo-c"}.issubset(persisted["tenants"])
+    assert len(persisted["tenants"]) == 3
 
     # Under ample headroom, total weight = 4.0 -> repo-b gets 50%, repo-a gets 25%
     arb_b_ample = broker.arbitrate("repo-b", active_demand_weight=2.0)

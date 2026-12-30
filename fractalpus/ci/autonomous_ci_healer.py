@@ -19,11 +19,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.infra.hotloop_coalescer import (
+    LedgerWriteCoalescer,
+    coalesce_transient_events,
+)
+from fractalpus.infra.resilience import (
+    CircuitConfig,
+    CircuitOpenError,
+    CircuitRegistry,
+    ErrorClass,
+)
 from fractalpus.routing.s2_floor_arbitrage import (
     S2FloorArbitrageActivator,
     resolve_s2_floor_model_slug,
 )
 from fractalpus.smartscripts.recorder import atomic_append_jsonl
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.vitals.live_hud_receipt_generator import atomic_write_json
 
 SCHEMA_VERSION: str = "1.0"
@@ -440,13 +451,20 @@ def classify_ci_failure(
     )
 
 
-def _default_command_runner(cmd: Sequence[str], cwd: Path) -> tuple[int, str, str]:
+def _default_command_runner(
+    cmd: Sequence[str],
+    cwd: Path,
+    *,
+    timeout_s: float | None = 120.0,
+) -> tuple[int, str, str]:
     proc = subprocess.run(
         list(cmd),
         cwd=str(cwd),
         capture_output=True,
         text=True,
         check=False,
+        timeout=timeout_s,
+        **windows_silent_subprocess_kwargs(),
     )
     return int(proc.returncode), str(proc.stdout or ""), str(proc.stderr or "")
 
@@ -458,6 +476,7 @@ def run_fast_gate_precheck(
     proposed_steps: Sequence[str] = (),
     command_runner: CommandRunner | None = None,
     dry_run: bool = False,
+    timeout_s: float = 120.0,
 ) -> FastGateResult:
     """Enforce repair safety and run targeted ruff / pytest / organ-wiring checks."""
     root = Path(repo_root)
@@ -496,6 +515,7 @@ def run_fast_gate_precheck(
                 "cmd": list(cmd),
                 "returncode": 0,
                 "ok": True,
+                "timed_out": False,
                 "dry_run": True,
                 "stdout": "",
                 "stderr": "",
@@ -513,11 +533,31 @@ def run_fast_gate_precheck(
             ts_utc=ts,
         )
 
-    runner = command_runner or _default_command_runner
+    def _run_cmd(cmd: Sequence[str], cwd: Path) -> tuple[int, str, str]:
+        if command_runner is not None:
+            return command_runner(cmd, cwd)
+        return _default_command_runner(cmd, cwd, timeout_s=timeout_s)
+
     check_results: list[dict[str, Any]] = []
     all_ok = True
     for name, cmd in commands:
-        rc, stdout, stderr = runner(cmd, root)
+        try:
+            rc, stdout, stderr = _run_cmd(cmd, root)
+        except (subprocess.TimeoutExpired, TimeoutError) as exc:
+            all_ok = False
+            check_results.append(
+                {
+                    "name": name,
+                    "cmd": list(cmd),
+                    "returncode": 124,
+                    "ok": False,
+                    "timed_out": True,
+                    "dry_run": False,
+                    "stdout": "",
+                    "stderr": f"fast-gate check timed out (fail-closed): {exc}"[:2000],
+                }
+            )
+            continue
         passed = int(rc) == 0
         if not passed:
             all_ok = False
@@ -527,6 +567,7 @@ def run_fast_gate_precheck(
                 "cmd": list(cmd),
                 "returncode": int(rc),
                 "ok": passed,
+                "timed_out": False,
                 "dry_run": False,
                 "stdout": stdout[:2000],
                 "stderr": stderr[:2000],
@@ -724,6 +765,16 @@ def _load_pending_failures(path: Path) -> list[dict[str, Any]]:
     return records
 
 
+def _failure_item_dedup_key(item: Mapping[str, Any]) -> str:
+    explicit = item.get("dedup_key")
+    if explicit:
+        return str(explicit)
+    log_norm = str(item.get("log_text") or item.get("log") or "").strip()
+    targets_norm = tuple(str(p) for p in (item.get("target_paths") or ()))
+    raw = f"{log_norm}\n{targets_norm!r}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 def run_ci_self_heal_tick(
     repo_root: Path | str,
     *,
@@ -737,6 +788,12 @@ def run_ci_self_heal_tick(
     live: bool = False,
     dry_run: bool = False,
     provenance: str | None = None,
+    coalesce_window_s: float = 5.0,
+    circuit_registry: CircuitRegistry | None = None,
+    circuit_name: str = "ci_self_heal",
+    circuit_config: CircuitConfig | None = None,
+    heal_coalescer: LedgerWriteCoalescer | None = None,
+    timeout_s: float = 120.0,
 ) -> CISelfHealTickReport:
     """Execute one autonomous CI self-heal tick with zero-subprocess fast path."""
     root = Path(repo_root)
@@ -771,6 +828,21 @@ def run_ci_self_heal_tick(
             ts_utc=ts,
         )
 
+    if coalesce_window_s > 0.0:
+        items = list(
+            coalesce_transient_events(
+                items,
+                key_fn=_failure_item_dedup_key,
+                window_s=coalesce_window_s,
+            )
+        )
+
+    registry = circuit_registry or CircuitRegistry()
+    if circuit_config is not None:
+        breaker = registry.register(circuit_name, circuit_config)
+    else:
+        breaker = registry.get(circuit_name)
+
     resolved_store = (
         Path(store_dir)
         if store_dir is not None
@@ -783,6 +855,27 @@ def run_ci_self_heal_tick(
     crystallizations: list[dict[str, Any]] = []
 
     for item in items:
+        item_key_raw = item.get("dedup_key")
+        item_key = str(item_key_raw) if item_key_raw else None
+        try:
+            permit = breaker.acquire(key=item_key)
+        except CircuitOpenError as exc:
+            fast_gates.append(
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "ok": False,
+                    "safety_ok": True,
+                    "safety_reason": "ok",
+                    "checks": [],
+                    "dry_run": bool(dry_run),
+                    "summary": f"deferred by circuit breaker ({exc.state.value}): {exc.reason}",
+                    "circuit_state": exc.state.value,
+                    "retry_after_s": exc.retry_after_s,
+                    "ts_utc": _utc_now_iso(),
+                }
+            )
+            continue
+
         log_text = str(item.get("log_text") or item.get("log") or "")
         target_paths = tuple(str(p) for p in (item.get("target_paths") or ()))
         trajectory_receipts = tuple(item.get("trajectory_receipts") or ())
@@ -804,7 +897,33 @@ def run_ci_self_heal_tick(
             proposed_steps=classification.proposed_steps,
             command_runner=command_runner,
             dry_run=dry_run,
+            timeout_s=timeout_s,
         )
+
+        any_timed_out = any(bool(c.get("timed_out")) for c in fast_gate.checks)
+        if any_timed_out:
+            breaker.record_failure(ErrorClass.TRANSIENT, key=item_key, permit=permit)
+        elif classification.cause_family == "flaky_infra" and not fast_gate.ok:
+            raw_retry_after = item.get("retry_after_s")
+            retry_after_s = float(raw_retry_after) if raw_retry_after is not None else None
+            if (
+                "429" in log_text
+                or "rate limit" in log_text.lower()
+                or retry_after_s is not None
+            ):
+                breaker.record_failure(
+                    ErrorClass.RATE_LIMIT,
+                    key=item_key,
+                    retry_after_s=retry_after_s,
+                    permit=permit,
+                )
+            else:
+                breaker.record_failure(ErrorClass.TRANSIENT, key=item_key, permit=permit)
+        elif fast_gate.ok:
+            breaker.record_success(key=item_key, permit=permit)
+        else:
+            breaker.release_without_outcome(permit)
+
         crystallization = crystallize_ci_repair_smartscript(
             resolved_store,
             classification=classification,
@@ -833,5 +952,23 @@ def run_ci_self_heal_tick(
         ts_utc=ts,
     )
     if not dry_run:
-        atomic_append_jsonl(receipt_path, report.to_dict())
+        if heal_coalescer is not None:
+            heal_coalescer.append(
+                report.to_dict(),
+                bucket="bucket_b",
+                dedup_key=f"tick:{ts}",
+            )
+            heal_coalescer.flush(force=True)
+        else:
+            with LedgerWriteCoalescer(
+                receipt_path,
+                fsync=True,
+                auto_atexit=False,
+            ) as coalescer:
+                coalescer.append(
+                    report.to_dict(),
+                    bucket="bucket_b",
+                    dedup_key=f"tick:{ts}",
+                )
+                coalescer.flush(force=True)
     return report

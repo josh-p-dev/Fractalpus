@@ -15,12 +15,12 @@ import re
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator, TypeVar
+from typing import Any, TypeVar
 
 SCHEMA_VERSION = "1.0"
 OPS_RUNTIME_DIR_ENV = "FRACTALPUS_OPS_RUNTIME_DIR"
@@ -44,30 +44,31 @@ _T = TypeVar("_T")
 _SANITIZE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 __all__ = [
-    "SCHEMA_VERSION",
-    "OPS_RUNTIME_DIR_ENV",
+    "DEFAULT_DEDUP_WINDOW_S",
     "DEFAULT_EPHEMERAL_FALLBACK_SUBDIR",
-    "DEFAULT_PREFIX_HASH_BYTES",
+    "DEFAULT_EXCLUDE_PATTERNS",
     "DEFAULT_FLUSH_INTERVAL_S",
     "DEFAULT_MAX_BATCH_SIZE",
-    "DEFAULT_DEDUP_WINDOW_S",
-    "DEFAULT_EXCLUDE_PATTERNS",
+    "DEFAULT_PREFIX_HASH_BYTES",
+    "OPS_RUNTIME_DIR_ENV",
+    "SCHEMA_VERSION",
     "BucketABypassError",
-    "LedgerCursorState",
-    "ReaderTelemetry",
     "CoalescerStats",
+    "ContentHashMemoizer",
     "EphemeralDbResolution",
     "GitExcludeAudit",
-    "ContentHashMemoizer",
-    "IncrementalLedgerReader",
-    "LedgerWriteCoalescer",
     "IdempotentReservationGuard",
+    "IncrementalLedgerReader",
+    "LedgerCursorState",
+    "LedgerWriteCoalescer",
+    "ReaderTelemetry",
     "atomic_write_json",
+    "build_decision_envelope",
+    "coalesce_transient_events",
+    "emit_hemorrhage_decision_effect",
+    "ensure_git_info_exclude",
     "resolve_ephemeral_db_dir",
     "resolve_git_common_dir",
-    "ensure_git_info_exclude",
-    "build_decision_envelope",
-    "emit_hemorrhage_decision_effect",
 ]
 
 
@@ -571,6 +572,7 @@ class LedgerWriteCoalescer:
         lock_timeout_s: float = 5.0,
         fsync: bool = True,
         auto_atexit: bool = True,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.path = Path(path)
         self._lock_path = Path(f"{self.path}.lock")
@@ -580,11 +582,12 @@ class LedgerWriteCoalescer:
         self._dedup_key_fn = dedup_key_fn
         self._lock_timeout_s = max(0.1, float(lock_timeout_s))
         self._fsync = bool(fsync)
+        self._clock = clock
 
         self._lock = threading.RLock()
         self._buffer: list[bytes] = []
         self._dedup_entries: dict[str, dict[str, Any]] = {}
-        self._last_flush_monotonic = time.monotonic()
+        self._last_flush_monotonic = self._clock()
 
         self._accepted_events = 0
         self._coalesced_writes = 0
@@ -604,7 +607,7 @@ class LedgerWriteCoalescer:
     def _atexit_flush(self) -> None:
         try:
             self.close()
-        except Exception:
+        except Exception:  # noqa: BLE001, S110
             pass
 
     def _buffer_count_locked(self) -> int:
@@ -620,12 +623,14 @@ class LedgerWriteCoalescer:
 
     def _write_blob(self, blob: bytes, *, force_fsync: bool) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with _cross_process_lock(self._lock_path, timeout_s=self._lock_timeout_s):
-            with self.path.open("ab") as fh:
-                fh.write(blob)
-                fh.flush()
-                if force_fsync:
-                    os.fsync(fh.fileno())
+        with (
+            _cross_process_lock(self._lock_path, timeout_s=self._lock_timeout_s),
+            self.path.open("ab") as fh,
+        ):
+            fh.write(blob)
+            fh.flush()
+            if force_fsync:
+                os.fsync(fh.fileno())
 
     def append(
         self,
@@ -666,7 +671,7 @@ class LedgerWriteCoalescer:
             if self._closed:
                 raise RuntimeError(f"LedgerWriteCoalescer is closed for {self.path}")
             self._accepted_events += 1
-            now_mono = time.monotonic()
+            now_mono = self._clock()
             now_utc = _utc_now_iso()
 
             key = (
@@ -704,15 +709,29 @@ class LedgerWriteCoalescer:
                 buf_count > 0
                 and (now_mono - self._last_flush_monotonic) >= self._flush_interval_s
             )
-            if buf_count >= self._max_batch_size or (
-                self._dedup_window_s <= 0.0 and interval_elapsed
-            ):
+            if buf_count >= self._max_batch_size:
+                if self._dedup_window_s > 0.0:
+                    flushed = self.flush(force=False)
+                    if self._buffer_count_locked() >= self._max_batch_size:
+                        flushed += self.flush(force=True)
+                    if flushed > 0:
+                        return {
+                            "status": "flushed",
+                            "bypassed_buffer": False,
+                        }
+                else:
+                    self.flush(force=True)
+                    return {
+                        "status": "flushed",
+                        "bypassed_buffer": False,
+                    }
+            elif self._dedup_window_s <= 0.0 and interval_elapsed:
                 self.flush(force=True)
                 return {
                     "status": "flushed",
                     "bypassed_buffer": False,
                 }
-            if interval_elapsed:
+            elif interval_elapsed:
                 flushed = self.flush(force=False)
                 if flushed > 0:
                     return {
@@ -728,7 +747,7 @@ class LedgerWriteCoalescer:
     def flush(self, *, force: bool = True) -> int:
         """Drain buffered lines (and dedup entries when forced or expired) in one write."""
         with self._lock:
-            now_mono = time.monotonic()
+            now_mono = self._clock()
             lines_to_write: list[bytes] = list(self._buffer)
             expired_keys: list[str] = []
 
@@ -771,7 +790,7 @@ class LedgerWriteCoalescer:
             if self._atexit_registered:
                 try:
                     atexit.unregister(self._atexit_flush)
-                except Exception:
+                except Exception:  # noqa: BLE001, S110
                     pass
                 self._atexit_registered = False
             self._closed = True
@@ -792,10 +811,10 @@ class LedgerWriteCoalescer:
                 sync_errors=self._sync_errors,
             )
 
-    def __enter__(self) -> LedgerWriteCoalescer:
+    def __enter__(self) -> LedgerWriteCoalescer:  # noqa: PYI034
         return self
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.close()
 
 
@@ -807,9 +826,11 @@ class IdempotentReservationGuard:
         *,
         suppress_window_s: float = 60.0,
         max_tracked: int = 4096,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._suppress_window_s = max(0.0, float(suppress_window_s))
         self._max_tracked = max(1, int(max_tracked))
+        self._clock = clock
         self._lock = threading.RLock()
         self._missing: dict[str, tuple[float, int]] = {}
         self._total_calls = 0
@@ -852,7 +873,7 @@ class IdempotentReservationGuard:
             if not is_not_found:
                 raise
 
-            now_mono = time.monotonic()
+            now_mono = self._clock()
             with self._lock:
                 self._not_found_count += 1
                 existing = self._missing.get(reservation_id)
@@ -982,7 +1003,7 @@ def resolve_ephemeral_db_dir(
                     fallback_used=False,
                     volume_reason=volume_reason,
                 )
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
 
     fallback_base = root_path / ".ops" / DEFAULT_EPHEMERAL_FALLBACK_SUBDIR
@@ -1173,7 +1194,7 @@ def emit_hemorrhage_decision_effect(
     is_effective = bool(effective) and provenance == "live_execution"
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
 
     try:
@@ -1188,5 +1209,42 @@ def emit_hemorrhage_decision_effect(
             detail={"action": action, **(detail or {})},
             ops_dir=ops_dir,
         )
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
+
+
+def coalesce_transient_events(
+    events: Sequence[Mapping[str, Any]],
+    *,
+    key_fn: Callable[[Mapping[str, Any]], str],
+    window_s: float = DEFAULT_DEDUP_WINDOW_S,
+    clock: Callable[[], float] = time.monotonic,
+) -> list[dict[str, Any]]:
+    """Coalesce repeated transient event mappings sharing a key within ``window_s``."""
+    effective_window = max(0.0, float(window_s))
+    results: list[dict[str, Any]] = []
+    active: dict[str, tuple[dict[str, Any], float]] = {}
+
+    for event in events:
+        key = key_fn(event)
+        raw_ts = event.get("ts_monotonic")
+        ts_mono = float(raw_ts) if raw_ts is not None else float(clock())
+        now_utc = _utc_now_iso()
+
+        if effective_window > 0.0 and key in active:
+            existing_record, first_mono = active[key]
+            if (ts_mono - first_mono) < effective_window:
+                existing_record["coalesced_count"] += 1
+                existing_record["last_seen_utc"] = now_utc
+                continue
+
+        out = dict(event)
+        out["coalesced_count"] = 1
+        out["dedup_key"] = key
+        out["first_seen_utc"] = now_utc
+        out["last_seen_utc"] = now_utc
+        results.append(out)
+        if effective_window > 0.0:
+            active[key] = (out, ts_mono)
+
+    return results

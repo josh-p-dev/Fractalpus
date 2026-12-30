@@ -33,6 +33,7 @@ from .changelog import (
     render_markdown_changelog,
 )
 from .ci_gate import CIStatus, StatusProvider, check_ci_status
+from .clean_room_gate import CleanRoomGateResult, run_clean_room_gate
 from .git_history import (
     ParsedCommit,
     Semver,
@@ -58,6 +59,7 @@ from .runner import (
     REASON_BEHAVIORAL_DELTA_FAILED,
     REASON_BELOW_MIN_COMMITS,
     REASON_CI_NOT_GREEN,
+    REASON_CLEAN_ROOM_FAILED,
     REASON_COOLDOWN_ACTIVE,
     REASON_DISABLED,
     REASON_NO_UNRELEASED_COMMITS,
@@ -74,6 +76,7 @@ __all__ = [
     "REASON_BEHAVIORAL_DELTA_FAILED",
     "REASON_BELOW_MIN_COMMITS",
     "REASON_CI_NOT_GREEN",
+    "REASON_CLEAN_ROOM_FAILED",
     "REASON_COOLDOWN_ACTIVE",
     "REASON_DISABLED",
     "REASON_NO_UNRELEASED_COMMITS",
@@ -82,6 +85,7 @@ __all__ = [
     "SECTION_ORDER",
     "BehavioralDeltaGateResult",
     "CIStatus",
+    "CleanRoomGateResult",
     "CommandRunner",
     "ParityResult",
     "ParsedCommit",
@@ -107,6 +111,7 @@ __all__ = [
     "render_verified_live_delta_markdown",
     "resolve_github_repo",
     "run_behavioral_delta_gate",
+    "run_clean_room_gate",
     "run_parity_check",
     "run_release",
     "sanitize_release_notes_text",

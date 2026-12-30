@@ -12,6 +12,7 @@ from typing import Any
 from .behavioral_delta_gate import CommandRunner, run_behavioral_delta_gate
 from .changelog import build_structured_changelog, render_markdown_changelog
 from .ci_gate import CIStatus, StatusProvider, check_ci_status
+from .clean_room_gate import run_clean_room_gate
 from .git_history import (
     compute_next_version,
     find_latest_tag,
@@ -37,6 +38,7 @@ REASON_NO_UNRELEASED_COMMITS = "no_unreleased_commits"
 REASON_PARITY_FAILED = "parity_failed"
 REASON_BEHAVIORAL_DELTA_FAILED = "behavioral_delta_failed"
 REASON_MONOTONIC_RATCHET_FAILED = "monotonic_ratchet_failed"
+REASON_CLEAN_ROOM_FAILED = "clean_room_failed"
 REASON_DISABLED = "disabled"
 
 
@@ -197,6 +199,9 @@ def plan_release(
     behavioral_delta_runner: CommandRunner | None = None,
     run_monotonic_ratchet: bool = True,
     monotonic_ratchet_kwargs: dict[str, Any] | None = None,
+    run_clean_room: bool = False,
+    clean_room_runner: Any | None = None,
+    clean_room_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate release readiness without mutating git tags."""
     root = Path(repo_root).resolve()
@@ -228,6 +233,7 @@ def plan_release(
             "cooldown_remaining_seconds": state["cooldown_remaining_seconds"],
             "ci_status": None,
             "parity": None,
+            "clean_room": None,
             "changelog": None,
             "changelog_markdown": "",
             "policy": active_policy.to_dict(),
@@ -254,6 +260,7 @@ def plan_release(
             "cooldown_remaining_seconds": state["cooldown_remaining_seconds"],
             "ci_status": None,
             "parity": None,
+            "clean_room": None,
             "changelog": None,
             "changelog_markdown": "",
             "policy": active_policy.to_dict(),
@@ -321,6 +328,18 @@ def plan_release(
             ready = False
             reason = REASON_MONOTONIC_RATCHET_FAILED
 
+    clean_room_dict: dict[str, Any] | None = None
+    if run_clean_room:
+        clean_room_res = run_clean_room_gate(
+            root,
+            runner=clean_room_runner,
+            **(clean_room_kwargs or {}),
+        )
+        clean_room_dict = clean_room_res.to_dict()
+        if ready and not clean_room_res.ok:
+            ready = False
+            reason = REASON_CLEAN_ROOM_FAILED
+
     resolved_repo = active_policy.github_repo or resolve_github_repo(
         root,
         remote=active_policy.remote,
@@ -352,6 +371,7 @@ def plan_release(
         "parity": parity_result_dict,
         "behavioral_delta": behavioral_delta_dict,
         "monotonic_ratchet": monotonic_ratchet_dict,
+        "clean_room": clean_room_dict,
         "changelog": structured_changelog,
         "changelog_markdown": render_markdown_changelog(
             structured_changelog,
@@ -484,6 +504,9 @@ def run_release(
     run_parity: bool = True,
     run_behavioral_delta: bool | None = None,
     behavioral_delta_runner: CommandRunner | None = None,
+    run_clean_room: bool | None = None,
+    clean_room_runner: Any | None = None,
+    clean_room_kwargs: dict[str, Any] | None = None,
     push_tag: bool = False,
     verify_assets: bool | None = None,
     published_assets: Sequence[dict[str, Any] | str] | None = None,
@@ -499,6 +522,11 @@ def run_release(
     root = Path(repo_root).resolve()
     active_policy = policy if policy is not None else load_policy(root)
     should_run_delta = bool(execute if run_behavioral_delta is None else run_behavioral_delta)
+    should_run_clean_room = bool(
+        (clean_room_runner is not None or clean_room_kwargs is not None)
+        if run_clean_room is None
+        else run_clean_room
+    )
     plan = plan_release(
         root,
         branch=branch,
@@ -508,6 +536,9 @@ def run_release(
         run_parity=run_parity,
         run_behavioral_delta=should_run_delta,
         behavioral_delta_runner=behavioral_delta_runner,
+        run_clean_room=should_run_clean_room,
+        clean_room_runner=clean_room_runner,
+        clean_room_kwargs=clean_room_kwargs,
     )
 
     tag_created = False

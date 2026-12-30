@@ -1,0 +1,116 @@
+namespace world_state_s0
+
+@test
+fn lease_contention_and_same_agent_reacquire() {
+    let ws = WorldState.new()
+    let g1 = ws.acquire_lease("hwnd", "0x10", "agent-a", 1000, 100)
+    assert(g1.status == "GRANTED")
+    assert(g1.generation == 1)
+    assert(g1.expires_at_ms == 1100)
+
+    let conflict = ws.acquire_lease("hwnd", "0x10", "agent-b", 1000, 500)
+    assert(conflict.status == "LEASE_CONFLICT")
+    assert(conflict.holder_agent_id == "agent-a")
+    assert(conflict.generation == 1)
+
+    let re = ws.acquire_lease("hwnd", "0x10", "agent-a", 2000, 500)
+    assert(re.status == "GRANTED")
+    assert(re.generation == 2)
+    assert(re.expires_at_ms == 2500)
+}
+
+@test
+fn lease_ttl_expiry_allows_takeover() {
+    let ws = WorldState.new()
+    let g1 = ws.acquire_lease("hdesk", "desk-1", "agent-a", 500, 100)
+    assert(g1.status == "GRANTED")
+
+    // Exact boundary: now_ms == expires_at_ms counts as expired.
+    let g2 = ws.acquire_lease("hdesk", "desk-1", "agent-b", 500, 600)
+    assert(g2.status == "GRANTED")
+    assert(g2.holder_agent_id == "agent-b")
+    assert(g2.generation == 2)
+}
+
+@test
+fn lease_renew_and_release_paths() {
+    let ws = WorldState.new()
+    let missing_renew = ws.renew_lease("input_lock", "global", "agent-a", "bad", 1000, 100)
+    assert(missing_renew.status == "NOT_FOUND")
+
+    let missing_rel = ws.release_lease("input_lock", "global", "agent-a", "bad")
+    assert(missing_rel.status == "NOT_FOUND")
+
+    let g1 = ws.acquire_lease("input_lock", "global", "agent-a", 1000, 100)
+    assert(g1.status == "GRANTED")
+
+    let bad_renew = ws.renew_lease("input_lock", "global", "agent-b", g1.lease_token, 1000, 200)
+    assert(bad_renew.status == "LEASE_CONFLICT")
+
+    let ok_renew = ws.renew_lease("input_lock", "global", "agent-a", g1.lease_token, 1000, 500)
+    assert(ok_renew.status == "RENEWED")
+    assert(ok_renew.expires_at_ms == 1500)
+
+    let exp_renew = ws.renew_lease("input_lock", "global", "agent-a", g1.lease_token, 1000, 1500)
+    assert(exp_renew.status == "EXPIRED")
+
+    let g2 = ws.acquire_lease("chrome_profile", "prof-1", "agent-a", 1000, 2000)
+    let bad_rel = ws.release_lease("chrome_profile", "prof-1", "agent-b", g2.lease_token)
+    assert(bad_rel.status == "LEASE_CONFLICT")
+
+    let ok_rel = ws.release_lease("chrome_profile", "prof-1", "agent-a", g2.lease_token)
+    assert(ok_rel.status == "RELEASED")
+}
+
+@test
+fn atlas_put_get_dirty_hash_ttl_and_invalidate() {
+    let ws = WorldState.new()
+    let miss = ws.get_atlas("k1", "", 100)
+    assert(miss.status == "NOT_FOUND")
+
+    let e1 = ws.put_atlas("k1", "uia_tree", "{\"a\":1}", "dh-1", "agent-a", 500, 100)
+    let e2 = ws.put_atlas("k2", "dxgi_dirty_tile", "{\"b\":2}", "dh-1", "agent-a", 500, 100)
+    let _ = ws.put_atlas("k3", "jev_grounding", "{\"c\":3}", "dh-2", "agent-b", 500, 100)
+    assert(e1.generation == 1)
+    assert(e2.generation == 2)
+
+    let hit_any = ws.get_atlas("k1", "", 300)
+    assert(hit_any.status == "HIT")
+    assert(hit_any.age_ms == 200)
+
+    let hit_exact = ws.get_atlas("k1", "dh-1", 600)
+    assert(hit_exact.status == "HIT")
+    assert(hit_exact.age_ms == 500)
+
+    let mismatch = ws.get_atlas("k1", "dh-other", 200)
+    assert(mismatch.status == "DIRTY_HASH_MISMATCH")
+
+    let expired = ws.get_atlas("k1", "dh-1", 601)
+    assert(expired.status == "EXPIRED")
+
+    let inv_hash = ws.invalidate_atlas("dh-1")
+    assert(inv_hash.removed_count == 2)
+
+    let inv_key = ws.invalidate_atlas("k3")
+    assert(inv_key.removed_count == 1)
+}
+
+@test
+fn metrics_reflect_operations() {
+    let ws = WorldState.new()
+    let g1 = ws.acquire_lease("hwnd", "1", "a", 1000, 0)
+    let _ = ws.acquire_lease("hwnd", "1", "b", 1000, 10)
+    let _ = ws.put_atlas("s1", "smartscript_hit", "{}", "h1", "a", 500, 0)
+    let _ = ws.get_atlas("s1", "h1", 100)
+    let _ = ws.get_atlas("s1", "wrong", 100)
+
+    let m = ws.metrics()
+    assert(m.active_leases == 1)
+    assert(m.leases_granted == 1)
+    assert(m.lease_conflicts == 1)
+    assert(m.atlas_entries == 1)
+    assert(m.atlas_hits == 1)
+    assert(m.atlas_misses == 1)
+    assert(m.generation == 2)
+    assert(g1.status == "GRANTED")
+}

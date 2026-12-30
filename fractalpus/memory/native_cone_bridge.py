@@ -37,6 +37,14 @@ _ENV_NATIVE_BIN = "FRACTALPUS_MEMORY_CONE_BIN"
 _EXCLUDED_SCAR_STATUSES: frozenset[str] = frozenset(
     {"retired", "inactive", "archived", "superseded", "revoked"}
 )
+_BTW_PRIORITY_RANK: dict[str, int] = {
+    "critical": 0,
+    "urgent": 1,
+    "high": 2,
+    "normal": 3,
+    "low": 4,
+}
+_PROVENANCE_FIELDS: tuple[str, ...] = ("source", "shift_id", "author", "provenance")
 _FNV1A_64_OFFSET = 14695981039346656037
 _FNV1A_64_PRIME = 1099511628211
 _FNV1A_64_MASK = 0xFFFFFFFFFFFFFFFF
@@ -196,6 +204,66 @@ def _truncate_clean(text: str, max_chars: int) -> str:
     return head.rstrip() + "..."
 
 
+def _attach_provenance(entry: dict[str, Any], raw: Mapping[str, Any]) -> None:
+    for field in _PROVENANCE_FIELDS:
+        val = raw.get(field)
+        if val is not None and val != "":
+            entry[field] = val
+
+
+def _collect_provenance_summary(
+    ranked_scars: Sequence[Mapping[str, Any]],
+    ranked_pheromones: Sequence[Mapping[str, Any]],
+    ranked_btw_notes: Sequence[Mapping[str, Any]],
+    deduplicated_counts: Mapping[str, int],
+) -> dict[str, Any]:
+    sources: set[str] = set()
+    shift_ids: set[str] = set()
+    for group in (ranked_scars, ranked_pheromones, ranked_btw_notes):
+        for item in group:
+            src = item.get("source")
+            if isinstance(src, str) and src.strip():
+                sources.add(src.strip())
+            sid = item.get("shift_id")
+            if isinstance(sid, str) and sid.strip():
+                shift_ids.add(sid.strip())
+            prov = item.get("provenance")
+            if isinstance(prov, Mapping):
+                p_src = prov.get("source")
+                if isinstance(p_src, str) and p_src.strip():
+                    sources.add(p_src.strip())
+                p_sid = prov.get("shift_id")
+                if isinstance(p_sid, str) and p_sid.strip():
+                    shift_ids.add(p_sid.strip())
+    return {
+        "sources": sorted(sources),
+        "shift_ids": sorted(shift_ids),
+        "deduplicated_counts": {
+            "scars": int(deduplicated_counts.get("scars", 0)),
+            "pheromones": int(deduplicated_counts.get("pheromones", 0)),
+            "btw_notes": int(deduplicated_counts.get("btw_notes", 0)),
+        },
+    }
+
+
+def _apply_digest_dedup(
+    result: dict[str, Any],
+    previous_digest: str | None,
+) -> dict[str, Any]:
+    prev = previous_digest.strip() if isinstance(previous_digest, str) else ""
+    digest = str(result.get("memory_cone_digest") or "")
+    block = str(result.get("block") or "")
+    if prev and prev == digest:
+        result["deduplicated"] = True
+        result["cone_changed"] = False
+        result["inject_block"] = ""
+    else:
+        result["deduplicated"] = False
+        result["cone_changed"] = True
+        result["inject_block"] = block
+    return result
+
+
 def assemble_memory_cone_python(
     *,
     owned_globs: Sequence[str],
@@ -205,6 +273,8 @@ def assemble_memory_cone_python(
     decay_rate: float = DEFAULT_DECAY_RATE,
     max_chars: int = DEFAULT_MAX_CHARS,
     top_k: int = DEFAULT_TOP_K,
+    btw_notes: Sequence[Mapping[str, Any]] | None = None,
+    previous_digest: str | None = None,
 ) -> dict[str, Any]:
     """Reference Python implementation of memory-cone assembly and ranking."""
     t0 = time.perf_counter()
@@ -212,10 +282,10 @@ def assemble_memory_cone_python(
     decay_val = float(decay_rate)
     k = max(0, int(top_k))
     budget = max(0, int(max_chars))
+    deduplicated_counts: dict[str, int] = {"scars": 0, "pheromones": 0, "btw_notes": 0}
 
-    # 1. Score and filter pheromones.
-    repel_items: list[dict[str, Any]] = []
-    other_items: list[dict[str, Any]] = []
+    # 1. Score, filter, and deduplicate pheromones.
+    pheromone_by_key: dict[tuple[str, str, str], tuple[tuple[float, str, str, str], dict[str, Any]]] = {}
     for ph in pheromones:
         scope = str(ph.get("scope") or ph.get("key") or "")
         key = str(ph.get("key") or "")
@@ -240,14 +310,30 @@ def assemble_memory_cone_python(
         eff = strength * math.exp(-decay_val * dt)
         if not math.isfinite(eff) or eff <= 0.0:
             continue
+        reason = str(ph.get("reason") or ph.get("summary") or key)
+        eff_rounded = round(eff, 6)
         entry: dict[str, Any] = {
             "key": key,
             "kind": kind,
             "scope": scope,
-            "reason": str(ph.get("reason") or ph.get("summary") or key),
-            "effective_strength": round(eff, 6),
+            "reason": reason,
+            "effective_strength": eff_rounded,
         }
-        if kind == "repel":
+        _attach_provenance(entry, ph)
+        dedup_key = (kind, scope.strip().lower(), key.strip().lower())
+        rank_key = (-eff_rounded, scope, key, reason)
+        existing = pheromone_by_key.get(dedup_key)
+        if existing is not None:
+            deduplicated_counts["pheromones"] += 1
+            if rank_key < existing[0]:
+                pheromone_by_key[dedup_key] = (rank_key, entry)
+        else:
+            pheromone_by_key[dedup_key] = (rank_key, entry)
+
+    repel_items: list[dict[str, Any]] = []
+    other_items: list[dict[str, Any]] = []
+    for _, entry in pheromone_by_key.values():
+        if entry["kind"] == "repel":
             repel_items.append(entry)
         else:
             other_items.append(entry)
@@ -256,8 +342,8 @@ def assemble_memory_cone_python(
     other_items.sort(key=lambda r: (-float(r["effective_strength"]), str(r["scope"]), str(r["key"])))
     ranked_pheromones = (repel_items + other_items)[:k]
 
-    # 2. Filter and rank scars.
-    ranked_scars: list[dict[str, Any]] = []
+    # 2. Filter, deduplicate, and rank scars.
+    scar_by_key: dict[tuple[str, ...], tuple[tuple[float, str, str], dict[str, Any]]] = {}
     for sc in scars:
         if sc.get("active") is False:
             continue
@@ -278,24 +364,81 @@ def assemble_memory_cone_python(
         record_id = str(sc.get("record_id") or sc.get("id") or "")
         summary = str(sc.get("summary") or sc.get("title") or "")
         scope = str(sc.get("scope") or sc.get("path") or sc.get("file_path") or "")
-        ranked_scars.append(
-            {
-                "record_id": record_id,
-                "scope": scope,
-                "summary": summary,
-                "score": score,
-                "trust_tier": normalize_scar_trust_tier(trust_tier_raw),
-            }
-        )
+        scar_entry: dict[str, Any] = {
+            "record_id": record_id,
+            "scope": scope,
+            "summary": summary,
+            "score": score,
+            "trust_tier": normalize_scar_trust_tier(trust_tier_raw),
+        }
+        _attach_provenance(scar_entry, sc)
+        norm_rid = record_id.strip().lower()
+        dedup_key = ("id", norm_rid) if norm_rid else ("fallback", scope.strip().lower(), summary.strip().lower())
+        rank_key = (-score, record_id, summary)
+        existing_scar = scar_by_key.get(dedup_key)
+        if existing_scar is not None:
+            deduplicated_counts["scars"] += 1
+            if rank_key < existing_scar[0]:
+                scar_by_key[dedup_key] = (rank_key, scar_entry)
+        else:
+            scar_by_key[dedup_key] = (rank_key, scar_entry)
 
-    ranked_scars.sort(key=lambda s: (-float(s["score"]), str(s["record_id"])))
+    ranked_scars = [item for _, item in scar_by_key.values()]
+    ranked_scars.sort(key=lambda s: (-float(s["score"]), str(s["record_id"]), str(s["summary"])))
     ranked_scars = ranked_scars[:k]
 
-    # 3. Render deterministic cone block.
+    # 3. Filter, deduplicate, and rank mid-flight btw_notes.
+    btw_by_key: dict[tuple[str, str], tuple[tuple[int, str, str], dict[str, Any]]] = {}
+    if btw_notes:
+        for item in btw_notes:
+            if not isinstance(item, Mapping):
+                continue
+            note_text = str(
+                item.get("note") or item.get("text") or item.get("message") or item.get("content") or ""
+            ).strip()
+            if not note_text:
+                continue
+            target = str(item.get("target") or item.get("scope") or "").strip()
+            raw_priority = str(item.get("priority") or "normal").strip().lower()
+            priority = raw_priority if raw_priority in _BTW_PRIORITY_RANK else "normal"
+            priority_rank = _BTW_PRIORITY_RANK[priority]
+            raw_created = item.get("created_at")
+            created_at = "" if raw_created is None else str(raw_created)
+            note_id = str(item.get("id") or item.get("note_id") or "")
+            btw_entry: dict[str, Any] = {
+                "id": note_id,
+                "note": note_text,
+                "priority": priority,
+                "target": target,
+                "created_at": created_at,
+            }
+            _attach_provenance(btw_entry, item)
+            dedup_key = (note_text.lower(), target.lower())
+            rank_key = (priority_rank, created_at, note_id)
+            existing_btw = btw_by_key.get(dedup_key)
+            if existing_btw is not None:
+                deduplicated_counts["btw_notes"] += 1
+                if rank_key < existing_btw[0]:
+                    btw_by_key[dedup_key] = (rank_key, btw_entry)
+            else:
+                btw_by_key[dedup_key] = (rank_key, btw_entry)
+
+    ranked_btw_pairs = sorted(
+        btw_by_key.values(),
+        key=lambda pair: (pair[0][0], pair[0][1], pair[0][2], pair[1]["note"].lower(), pair[1]["target"].lower()),
+    )
+    ranked_btw_notes = [entry for _, entry in ranked_btw_pairs[:k]]
+
+    # 4. Render deterministic cone block.
     lines: list[str] = [CONE_HEADER]
     for ph in ranked_pheromones:
         if ph["kind"] == "repel":
             lines.append(f"[repel:{ph['scope']}] {ph['reason']}")
+    for note in ranked_btw_notes:
+        if note["target"]:
+            lines.append(f"[btw:{note['priority']}:{note['target']}] {note['note']}")
+        else:
+            lines.append(f"[btw:{note['priority']}] {note['note']}")
     for sc in ranked_scars:
         lines.append(f"[scar:{sc['record_id']}] {sc['summary']}")
     for ph in ranked_pheromones:
@@ -306,8 +449,14 @@ def assemble_memory_cone_python(
     block = _truncate_clean(raw_block, budget)
     digest = fnv1a_64_hex(block)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    provenance = _collect_provenance_summary(
+        ranked_scars,
+        ranked_pheromones,
+        ranked_btw_notes,
+        deduplicated_counts,
+    )
 
-    return {
+    result: dict[str, Any] = {
         "ok": True,
         "schema_version": SCHEMA_VERSION,
         "backend": FALLBACK_BACKEND,
@@ -317,11 +466,14 @@ def assemble_memory_cone_python(
         "memory_cone_digest": digest,
         "ranked_scars": ranked_scars,
         "ranked_pheromones": ranked_pheromones,
+        "ranked_btw_notes": ranked_btw_notes,
+        "provenance": provenance,
         "native_elapsed_ms": None,
         "wall_ms": elapsed_ms,
         "binary_sha256": None,
         "binary_path": None,
     }
+    return _apply_digest_dedup(result, previous_digest)
 
 
 def _validate_native_payload(data: Any) -> str | None:
@@ -393,6 +545,8 @@ def assemble_memory_cone(
     decay_rate: float = DEFAULT_DECAY_RATE,
     max_chars: int = DEFAULT_MAX_CHARS,
     top_k: int = DEFAULT_TOP_K,
+    btw_notes: Sequence[Mapping[str, Any]] | None = None,
+    previous_digest: str | None = None,
     repo_root: str | Path | None = None,
     native_bin: str | Path | None = None,
     timeout_s: float = 2.0,
@@ -412,7 +566,7 @@ def assemble_memory_cone(
             fallback_reason = "binary_not_found"
         else:
             binary_sha256 = _file_sha256(resolved)
-            request_payload = {
+            request_payload: dict[str, Any] = {
                 "schema_version": SCHEMA_VERSION,
                 "owned_globs": list(owned_globs),
                 "scars": [dict(s) for s in scars],
@@ -422,6 +576,8 @@ def assemble_memory_cone(
                 "max_chars": int(max_chars),
                 "top_k": int(top_k),
             }
+            if btw_notes is not None:
+                request_payload["btw_notes"] = [dict(n) for n in btw_notes]
             payload_json = json.dumps(request_payload)
             parsed, err, native_wall_ms = _invoke_native_stdin_json(
                 [str(resolved)],
@@ -444,7 +600,16 @@ def assemble_memory_cone(
                     result["wall_ms"] = native_wall_ms
                     result["binary_sha256"] = binary_sha256
                     result["binary_path"] = str(resolved)
-                    return result
+                    if not isinstance(result.get("ranked_btw_notes"), list):
+                        result["ranked_btw_notes"] = []
+                    if not isinstance(result.get("provenance"), dict):
+                        result["provenance"] = _collect_provenance_summary(
+                            result.get("ranked_scars", []),
+                            result.get("ranked_pheromones", []),
+                            result["ranked_btw_notes"],
+                            {"scars": 0, "pheromones": 0, "btw_notes": 0},
+                        )
+                    return _apply_digest_dedup(result, previous_digest)
 
     fb = assemble_memory_cone_python(
         owned_globs=owned_globs,
@@ -454,6 +619,8 @@ def assemble_memory_cone(
         decay_rate=decay_rate,
         max_chars=max_chars,
         top_k=top_k,
+        btw_notes=btw_notes,
+        previous_digest=previous_digest,
     )
     total_wall_ms = fb["wall_ms"] if native_wall_ms is None else (native_wall_ms + fb["wall_ms"])
     fb["used_native"] = False

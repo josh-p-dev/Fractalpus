@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import json
@@ -654,10 +655,10 @@ class CompositionReflexController:
             self._extracted_fingerprints = dict(extracted)
 
     def _save_state(self) -> None:
-        if not self.persist or self.state_path is None:
+        if not self.persist or self.state_path is None or self.repo_root is None:
             return
         try:
-            if not (self.repo_root / ".ops").is_dir():  # type: ignore[operator]
+            if not self.repo_root.is_dir():
                 return
             payload = {
                 "schema_version": 1,
@@ -666,6 +667,42 @@ class CompositionReflexController:
                 "extracted_fingerprints": self._extracted_fingerprints,
             }
             atomic_write_json(self.state_path, payload)
+        except OSError:
+            pass
+
+    def _persist_verified_draft(self, draft: ExtractedPortalDraftV1) -> None:
+        if not self.persist or self.repo_root is None:
+            return
+        try:
+            drafts_dir = self.repo_root / ".ops" / "smartscripts" / "reflex_drafts"
+            drafts_dir.mkdir(parents=True, exist_ok=True)
+            draft_filename = f"{draft.portal_id}.smartscript.json"
+            draft_path = drafts_dir / draft_filename
+            atomic_write_json(draft_path, draft.to_dict())
+
+            notices_path = self.repo_root / ".ops" / "smartscripts" / "pending_pre_invocation_notices.json"
+            existing = read_json_file(notices_path, default={})
+            notices_raw = existing.get("notices") if isinstance(existing, dict) else []
+            notices: list[dict[str, Any]] = [
+                n for n in (notices_raw if isinstance(notices_raw, list) else [])
+                if isinstance(n, dict)
+            ]
+            rel_draft_path = f".ops/smartscripts/reflex_drafts/{draft_filename}"
+            new_notice: dict[str, Any] = {
+                "portal_id": draft.portal_id,
+                "draft_path": rel_draft_path,
+                "summary": draft.description,
+                "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+            replaced = False
+            for idx, item in enumerate(notices):
+                if item.get("portal_id") == draft.portal_id:
+                    notices[idx] = new_notice
+                    replaced = True
+                    break
+            if not replaced:
+                notices.append(new_notice)
+            atomic_write_json(notices_path, {"notices": notices})
         except OSError:
             pass
 
@@ -772,6 +809,9 @@ class CompositionReflexController:
         # Threshold crossed: PAUSE -> EXTRACT -> VERIFY -> RESUME
         draft = self._extract_draft(normalized_cmd, fp, count)
         verification = self.verify_draft(draft)
+
+        if verification.passed and self.repo_root is not None and self.persist:
+            self._persist_verified_draft(draft)
 
         # Reset recurrence counter for this fingerprint in the ring buffer so we don't nag on RESUME.
         remaining = [item for item in self._ring if item.get("fingerprint") != fp]

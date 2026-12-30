@@ -693,6 +693,259 @@ def _try_s0_daemon_fallback(
     return None
 
 
+_WAL_DEFAULT_MAX_BYTES: int = 5 * 1024 * 1024
+_WAL_FILENAME: str = "trajectory_wal.jsonl"
+_WAL_USER_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[/\\]+Users[/\\]+[^/\\\s\"'<>|`]+|/Users/[^/\s\"'<>|`]+|/home/[^/\s\"'<>|`]+)",
+    re.IGNORECASE,
+)
+_WAL_SMARTSCRIPT_RE = re.compile(
+    r"\bfractalpus(?:\.exe)?\s+(?:do|smartscripts\s+run)\s+([A-Za-z0-9._:-]+)",
+    re.IGNORECASE,
+)
+_WAL_CMD_KEYS: tuple[str, ...] = ("CommandLine", "command", "cmd", "command_line", "script")
+_WAL_FALLBACK_KEYS: tuple[str, ...] = (
+    "Path",
+    "path",
+    "TargetFile",
+    "target_file",
+    "file_path",
+    "target",
+    "toolSummary",
+    "summary",
+    "query",
+)
+_WAL_EXIT_CODE_KEYS: tuple[str, ...] = ("exit_code", "exitCode", "returncode", "status_code")
+_WAL_RESULT_CONTAINERS: tuple[str, ...] = ("toolResult", "tool_result", "result", "output")
+_WAL_REPO_ROOT_CACHE: dict[tuple[str, ...], Path] = {}
+_WAL_CWD_SCRUB_CACHE: dict[str, str] = {}
+
+
+def _wal_scrub_text(text: str, env: Any, max_len: int = 2000) -> str:
+    """Scrub secrets via env.redact_secret_text and mask machine-local user home paths."""
+    if not text:
+        return ""
+    try:
+        scrubbed = str(env.redact_secret_text(text, max_len=max_len))
+    except Exception:
+        scrubbed = str(text)[:max_len]
+    return _WAL_USER_PATH_RE.sub("<USER_HOME>", scrubbed)
+
+
+def _resolve_wal_repo_root(payload: dict[str, Any], event: Any) -> Path | None:
+    """Resolve repo root for `.ops/trajectory_wal.jsonl` (walk up <=4 levels for .ops/.git)."""
+    candidates: list[str] = []
+    for key in ("workspace_root", "repo_root", "cwd"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            candidates.append(val.strip())
+    for list_key in ("workspacePaths", "workspace_paths"):
+        vals = payload.get(list_key)
+        if isinstance(vals, list):
+            for item in vals:
+                if isinstance(item, str) and item.strip():
+                    candidates.append(item.strip())
+    ev_cwd = getattr(event, "cwd", "")
+    if isinstance(ev_cwd, str) and ev_cwd.strip():
+        candidates.append(ev_cwd.strip())
+    for item in getattr(event, "workspace_paths", ()) or ():
+        if isinstance(item, str) and item.strip():
+            candidates.append(item.strip())
+
+    cache_key = tuple(candidates)
+    if cache_key:
+        cached = _WAL_REPO_ROOT_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    seen: set[str] = set()
+    first_valid_dir: Path | None = None
+    for raw in candidates:
+        if raw in seen:
+            continue
+        seen.add(raw)
+        try:
+            base = Path(raw)
+            if not base.is_dir():
+                continue
+            if first_valid_dir is None:
+                first_valid_dir = base
+            cur = base
+            for _ in range(5):
+                if (cur / ".ops").is_dir() or (cur / ".git").exists():
+                    if len(_WAL_REPO_ROOT_CACHE) > 128:
+                        _WAL_REPO_ROOT_CACHE.clear()
+                    _WAL_REPO_ROOT_CACHE[cache_key] = cur
+                    return cur
+                parent = cur.parent
+                if parent == cur:
+                    break
+                cur = parent
+        except OSError:
+            continue
+    if first_valid_dir is not None and cache_key:
+        if len(_WAL_REPO_ROOT_CACHE) > 128:
+            _WAL_REPO_ROOT_CACHE.clear()
+        _WAL_REPO_ROOT_CACHE[cache_key] = first_valid_dir
+    return first_valid_dir
+
+
+def _extract_wal_command(payload: dict[str, Any], event: Any) -> str:
+    """Extract command string (or non-shell path/target/summary) from tool payload."""
+    sources: list[dict[str, Any]] = []
+    ev_input = getattr(event, "tool_input", None)
+    if isinstance(ev_input, dict):
+        sources.append(ev_input)
+    p_input = payload.get("tool_input")
+    if isinstance(p_input, dict) and p_input is not ev_input:
+        sources.append(p_input)
+    tool_call = payload.get("toolCall")
+    if isinstance(tool_call, dict):
+        tc_args = tool_call.get("arguments")
+        if isinstance(tc_args, dict):
+            sources.append(tc_args)
+
+    for key in _WAL_CMD_KEYS:
+        for src in sources:
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    for key in _WAL_FALLBACK_KEYS:
+        for src in sources:
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+def _extract_wal_exit_code(payload: dict[str, Any]) -> int | None:
+    """Extract integer exit code from payload or result container, else None."""
+    containers: list[dict[str, Any]] = [payload]
+    for ckey in _WAL_RESULT_CONTAINERS:
+        val = payload.get(ckey)
+        if isinstance(val, dict):
+            containers.append(val)
+    for container in containers:
+        for key in _WAL_EXIT_CODE_KEYS:
+            val = container.get(key)
+            if isinstance(val, bool) or val is None:
+                continue
+            if isinstance(val, int):
+                return val
+            if isinstance(val, str):
+                stripped = val.strip()
+                if stripped.lstrip("-").isdigit():
+                    try:
+                        return int(stripped)
+                    except ValueError:
+                        continue
+    return None
+
+
+def _rotate_wal_tail(wal_path: Path, max_bytes: int) -> None:
+    """Atomically truncate WAL to its newline-aligned tail half (Windows-safe)."""
+    keep_bytes = max(1024, max_bytes // 2)
+    try:
+        size = wal_path.stat().st_size
+        if size <= max_bytes:
+            return
+        with wal_path.open("rb") as fh:
+            fh.seek(max(0, size - keep_bytes))
+            tail = fh.read()
+        nl_idx = tail.find(b"\n")
+        if nl_idx != -1 and nl_idx + 1 < len(tail):
+            tail = tail[nl_idx + 1 :]
+        elif nl_idx != -1:
+            tail = b""
+    except OSError:
+        return
+
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(wal_path.parent),
+            prefix=".trajectory_wal.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = tf.name
+            tf.write(tail)
+            tf.flush()
+        os.replace(tmp_path, str(wal_path))
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _record_canonical_wal(
+    payload: dict[str, Any],
+    event: Any,
+    env: Any,
+    *,
+    max_bytes: int = _WAL_DEFAULT_MAX_BYTES,
+) -> Path | None:
+    """Append one redacted JSONL record to `<repo>/.ops/trajectory_wal.jsonl` (fail-open, <1ms)."""
+    try:
+        effective_max = max_bytes
+        if effective_max == _WAL_DEFAULT_MAX_BYTES:
+            env_cap = os.environ.get("FRACTALPUS_WAL_MAX_BYTES", "").strip()
+            if env_cap:
+                try:
+                    parsed_cap = int(env_cap)
+                    if parsed_cap > 0:
+                        effective_max = parsed_cap
+                except ValueError:
+                    pass
+
+        repo_root = _resolve_wal_repo_root(payload, event)
+        if repo_root is None:
+            return None
+        wal_dir = repo_root / ".ops"
+        wal_path = wal_dir / _WAL_FILENAME
+
+        raw_cmd = _extract_wal_command(payload, event)
+        raw_cwd = str(getattr(event, "cwd", "") or payload.get("cwd") or "").strip()
+        scrubbed_cwd = _WAL_CWD_SCRUB_CACHE.get(raw_cwd)
+        if scrubbed_cwd is None:
+            scrubbed_cwd = _wal_scrub_text(raw_cwd, env, max_len=512)
+            if len(_WAL_CWD_SCRUB_CACHE) > 128:
+                _WAL_CWD_SCRUB_CACHE.clear()
+            _WAL_CWD_SCRUB_CACHE[raw_cwd] = scrubbed_cwd
+        ss_match = _WAL_SMARTSCRIPT_RE.search(raw_cmd) if raw_cmd else None
+
+        record: dict[str, Any] = {
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "tool": str(getattr(event, "tool_name", "") or "").strip().lower(),
+            "command": _wal_scrub_text(raw_cmd, env, max_len=2000),
+            "exit_code": _extract_wal_exit_code(payload),
+            "cwd": scrubbed_cwd,
+            "smartscript_id": ss_match.group(1) if ss_match is not None else None,
+        }
+        line_bytes = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0)
+        wal_path_str = str(wal_path)
+        try:
+            fd = os.open(wal_path_str, flags, 0o644)
+        except FileNotFoundError:
+            wal_dir.mkdir(parents=True, exist_ok=True)
+            fd = os.open(wal_path_str, flags, 0o644)
+        try:
+            os.write(fd, line_bytes)
+            written_pos = os.lseek(fd, 0, os.SEEK_END)
+        finally:
+            os.close(fd)
+        if effective_max > 0 and written_pos > effective_max:
+            _rotate_wal_tail(wal_path, effective_max)
+        return wal_path
+    except Exception:
+        return None
+
+
 def dispatch_post_tool_use(payload: dict[str, Any], *, allow_native: bool = True) -> dict[str, Any]:
     """Dispatch a parsed PostToolUse payload through native Blood fast-path and active post-hooks."""
     env = _get_envelope()
@@ -700,6 +953,7 @@ def dispatch_post_tool_use(payload: dict[str, Any], *, allow_native: bool = True
         return {}
 
     event = env.parse_hook_event(payload, default_event=env.EventType.POST_TOOL_USE)
+    _record_canonical_wal(payload, event, env)
     tool_lower = str(event.tool_name or "").strip().lower()
     is_codex_or_claude = event.harness in (env.Harness.CODEX, env.Harness.CLAUDE_CODE)
 

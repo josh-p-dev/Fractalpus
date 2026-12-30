@@ -19,6 +19,7 @@ from .git_history import (
     list_unreleased_commits,
     resolve_github_repo,
 )
+from .monotonic_ratchet_gate import run_monotonic_ratchet_gate
 from .parity_hook import run_pre_tag_parity_gate
 from .policy import ReleaseTrainPolicy, load_policy
 from .post_cut_hook import run_post_cut_verification
@@ -35,6 +36,7 @@ REASON_CI_NOT_GREEN = "ci_not_green"
 REASON_NO_UNRELEASED_COMMITS = "no_unreleased_commits"
 REASON_PARITY_FAILED = "parity_failed"
 REASON_BEHAVIORAL_DELTA_FAILED = "behavioral_delta_failed"
+REASON_MONOTONIC_RATCHET_FAILED = "monotonic_ratchet_failed"
 REASON_DISABLED = "disabled"
 
 
@@ -193,6 +195,8 @@ def plan_release(
     run_parity: bool = True,
     run_behavioral_delta: bool = False,
     behavioral_delta_runner: CommandRunner | None = None,
+    run_monotonic_ratchet: bool = True,
+    monotonic_ratchet_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate release readiness without mutating git tags."""
     root = Path(repo_root).resolve()
@@ -306,6 +310,17 @@ def plan_release(
             ready = False
             reason = REASON_BEHAVIORAL_DELTA_FAILED
 
+    monotonic_ratchet_dict: dict[str, Any] | None = None
+    if run_monotonic_ratchet and active_policy.require_monotonic_ratchet_gate:
+        ratchet_res = run_monotonic_ratchet_gate(
+            root,
+            **(monotonic_ratchet_kwargs or {}),
+        )
+        monotonic_ratchet_dict = ratchet_res.to_dict()
+        if ready and not ratchet_res.ok:
+            ready = False
+            reason = REASON_MONOTONIC_RATCHET_FAILED
+
     resolved_repo = active_policy.github_repo or resolve_github_repo(
         root,
         remote=active_policy.remote,
@@ -336,6 +351,7 @@ def plan_release(
         "ci_status": ci_status.to_dict() if ci_status is not None else None,
         "parity": parity_result_dict,
         "behavioral_delta": behavioral_delta_dict,
+        "monotonic_ratchet": monotonic_ratchet_dict,
         "changelog": structured_changelog,
         "changelog_markdown": render_markdown_changelog(
             structured_changelog,

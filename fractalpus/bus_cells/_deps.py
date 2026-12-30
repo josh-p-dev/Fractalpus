@@ -340,48 +340,31 @@ def _load_routing_economy() -> dict[str, Any]:
 
 
 def _load_gear_shifting() -> dict[str, Any]:
-    try:
-        from scripts.gear_shifting import (
-            AdaptiveGearController,
-            CoDelQueueDetector,
-            aimd_concurrency_step,
-            resolve_gear,
-            usl_n_peak,
-        )
-
-        return {
-            "AdaptiveGearController": AdaptiveGearController,
-            "CoDelQueueDetector": CoDelQueueDetector,
-            "aimd_concurrency_step": aimd_concurrency_step,
-            "resolve_gear": resolve_gear,
-            "usl_n_peak": usl_n_peak,
-        }
-    except Exception:
+    _symbols = (
+        "AdaptiveGearController",
+        "CoDelQueueDetector",
+        "aimd_concurrency_step",
+        "resolve_gear",
+        "usl_n_peak",
+    )
+    last_exc: Exception | None = None
+    for loader in (
+        lambda: _load_sibling_module("gear_shifting"),
+        lambda: importlib.import_module("scripts.gear_shifting"),
+        lambda: importlib.import_module("gear_shifting"),
+    ):
         try:
-            from gear_shifting import (  # type: ignore[import-not-found]
-                AdaptiveGearController,
-                CoDelQueueDetector,
-                aimd_concurrency_step,
-                resolve_gear,
-                usl_n_peak,
-            )
-
-            return {
-                "AdaptiveGearController": AdaptiveGearController,
-                "CoDelQueueDetector": CoDelQueueDetector,
-                "aimd_concurrency_step": aimd_concurrency_step,
-                "resolve_gear": resolve_gear,
-                "usl_n_peak": usl_n_peak,
-            }
+            mod = loader()
+            return {sym: getattr(mod, sym) for sym in _symbols}
         except Exception as exc:
-            record_degraded_organ("gear_shifting", exc, context="import", emit_stderr=False)
-            return {
-                "AdaptiveGearController": None,
-                "CoDelQueueDetector": None,
-                "aimd_concurrency_step": None,
-                "resolve_gear": None,
-                "usl_n_peak": None,
-            }
+            last_exc = exc
+    record_degraded_organ(
+        "gear_shifting",
+        last_exc if last_exc is not None else ImportError("gear_shifting unavailable"),
+        context="import",
+        emit_stderr=False,
+    )
+    return {sym: None for sym in _symbols}
 
 
 def _fallback_normalize_task_family(value: Any, *, default: str = "general") -> str:

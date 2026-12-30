@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import ast
 import json
 import re
@@ -399,3 +400,90 @@ def test_native_binary_wire_compatible_with_python_decoder() -> None:
     assert dec_py["worker_id"] == "w-native"
     assert dec_py["state"] == "alive"
     assert dec_py["payload"] == "native=1"
+
+
+# ---------------------------------------------------------------------------
+# 7. Live command-registry discovery & argparse entrypoint dispatch
+# ---------------------------------------------------------------------------
+
+
+def test_command_registry_discovers_and_dispatches_autopilot_ipc(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from fractalpus.commands import discover_commands, register_all_commands
+
+    discovered = discover_commands()
+    assert "autopilot-ipc" in discovered
+
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = parser.add_subparsers(dest="command")
+    registered = register_all_commands(subparsers)
+    assert "autopilot-ipc" in registered
+
+    # tick
+    tick_args = parser.parse_args(
+        [
+            "autopilot-ipc",
+            "tick",
+            "--now-ms",
+            "2000",
+            "--last-tick-ms",
+            "1000",
+            "--interval-ms",
+            "500",
+            "--pending",
+            "5",
+            "--batch-limit",
+            "2",
+            "--no-native",
+            "--json",
+        ]
+    )
+    assert tick_args.func(tick_args) == 0
+    tick_out = json.loads(capsys.readouterr().out.strip())
+    assert tick_out["ok"] is True
+    assert tick_out["due"] is True
+    assert tick_out["dispatch"] == 2
+    assert tick_out["remaining"] == 3
+
+    # heartbeat
+    hb_args = parser.parse_args(
+        [
+            "autopilot-ipc",
+            "heartbeat",
+            "--seq",
+            "3",
+            "--ts-ms",
+            "1700000003000",
+            "--worker-id",
+            "w-reg",
+            "--state",
+            "alive",
+            "--payload",
+            "ok",
+            "--no-native",
+            "--json",
+        ]
+    )
+    assert hb_args.func(hb_args) == 0
+    hb_out = json.loads(capsys.readouterr().out.strip())
+    assert hb_out["ok"] is True
+    assert hb_out["frame"].startswith("FP_HB_V1|3|1700000003000|w-reg|alive|2|ok|")
+
+    # bench
+    bench_args = parser.parse_args(
+        ["autopilot-ipc", "bench", "--iterations", "50", "--json"]
+    )
+    assert bench_args.func(bench_args) == 0
+    bench_out = json.loads(capsys.readouterr().out.strip())
+    assert bench_out["ok"] is True
+    assert bench_out["frames_verified"] == 50
+    assert bench_out["sub_ms"] is True
+
+    # budget
+    budget_args = parser.parse_args(["autopilot-ipc", "budget", "--json"])
+    assert budget_args.func(budget_args) == 0
+    budget_out = json.loads(capsys.readouterr().out.strip())
+    assert budget_out["batch_limit"] >= 1
+    assert budget_out["recommended_concurrency"] >= 1
+    assert budget_out["cpu_count"] >= 1

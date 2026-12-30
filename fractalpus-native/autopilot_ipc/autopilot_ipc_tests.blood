@@ -158,3 +158,16 @@ test "bench_runs_and_verifies_all_frames" {
         assert(b.sub_ms)
     }
 }
+
+priv fn test_cli_entrypoint_self_test() -> u8 needs { std.sys.Clock } {
+    provide { std.sys.Stdio.Capture } {
+        run_cli(["self-test"])
+    }
+}
+
+test "cli_entrypoint_self_test" {
+    provide { std.sys.Host } {
+        let code = test_cli_entrypoint_self_test()
+        assert(code == 0u8)
+    }
+}

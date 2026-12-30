@@ -38,6 +38,13 @@ priv fn smoke_autopilot() -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs
     }
 }
 
+priv fn smoke_autopilot_ipc() -> bool needs { std.sys.Clock } {
+    provide { std.sys.Stdio.Capture } {
+        let code = autopilot_ipc.run_cli(["self-test"])
+        code == 0u8
+    }
+}
+
 priv fn smoke_smartscripts() -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
     provide { std.sys.Stdio.Capture } {
         let code = smartscripts.run_cli_args(["--version"])
@@ -187,6 +194,7 @@ priv fn run_self_test(json: bool) -> u8 needs { AuditedCrypto, std.sys.Clock, st
     if smoke_bus() { passed_crates.push("bus") }
     if smoke_bus_comms() { passed_crates.push("bus_comms") }
     if smoke_autopilot() { passed_crates.push("autopilot") }
+    if smoke_autopilot_ipc() { passed_crates.push("autopilot_ipc") }
     if smoke_smartscripts() { passed_crates.push("smartscripts") }
     if smoke_architect() { passed_crates.push("architect") }
     if smoke_memory() { passed_crates.push("memory") }
@@ -293,6 +301,7 @@ priv fn run_cli(args: [str]) -> u8 needs { AuditedCrypto, std.sys.Clock, std.sys
         "bus-comms" | "bus" | "comms" => bus_comms.run_cli_full_args(tail.view_of()),
         "jev" | "astra" => bus_comms.run_cli_full_args(args),
         "autopilot" | "heartbeat" => autopilot.run_cli_args(tail.view_of()),
+        "autopilot-ipc" => autopilot_ipc.run_cli(tail.view_of()),
         "smartscripts" => smartscripts.run_cli_args(tail.view_of()),
         "architect" => architect.run_cli_args(tail.view_of()),
         "memory" => memory.run_cli_args(tail.view_of()),

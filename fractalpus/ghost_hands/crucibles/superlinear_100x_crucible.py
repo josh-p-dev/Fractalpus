@@ -31,11 +31,11 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 from fractalpus.ghost_hands.shared_world_state import (
     FabricMetrics,
     SharedWorldStateFabric,
 )
-from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
 
 try:
     from fractalpus.ghost_hands import visual_delta_bridge as _visual_delta_bridge

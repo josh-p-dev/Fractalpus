@@ -28,6 +28,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 from fractalpus.ghost_hands.crucibles.hardware_heavy_app_crucible import (
     HudAnnotation,
     InputPurityViolationError,
@@ -49,7 +50,6 @@ from fractalpus.ghost_hands.input_purity_gate import (
     VALID_HARDWARE_BACKENDS,
 )
 from fractalpus.ghost_hands.privacy_rail import PrivatePathViolationError
-from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
 
 __all__ = [
     "BLENDER_HARDWARE_HOTKEYS",

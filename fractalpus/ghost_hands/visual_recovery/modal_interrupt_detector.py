@@ -15,9 +15,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 from fractalpus.ghost_hands.jev_vision_pyramid import load_png_rgb, redact_png_regions
 from fractalpus.smartscripts.jev_s1_adapter import ask_s1_pack
-from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
 
 ModalKind = Literal["error_modal", "popup", "focus_shift", "none"]
 _VALID_MODAL_KINDS: frozenset[str] = frozenset({"error_modal", "popup", "focus_shift", "none"})

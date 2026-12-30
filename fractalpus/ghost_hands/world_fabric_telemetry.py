@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.budget.ledger import HOSTED_JEV_ENDPOINT
+from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 from fractalpus.ghost_hands.motor_crystallizer import (
     SMARTSCRIPT_SCHEMA_VERSION,
     compute_skill_sha256,
@@ -36,7 +37,6 @@ from fractalpus.ghost_hands.visual_delta_bridge import (
     TileDeltaResult,
     VisualDeltaCache,
 )
-from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
 
 __all__ = [
     "DEFAULT_OUTPUT_PATH",

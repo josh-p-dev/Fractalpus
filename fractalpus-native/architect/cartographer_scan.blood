@@ -1,0 +1,413 @@
+/// Bounded, sensitive-filtered, binary-screened source scanner and Amdahl contention
+/// scoring for `cartographer`.
+namespace architect
+
+pub fn cart_bounded_scan(
+    root: str,
+    root_entries: Vec<std.sys.DirEntry>,
+    mut total_input_bytes: u64,
+    mut dirs_visited: u64,
+    cached_listings: std.SecureMap<str, Vec<std.sys.DirEntry>>,
+) -> BoundedScanOutcome needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let source_files: Vec<SourceFile> = []
+    let stack: Vec<WalkItem> = []
+    let incomplete = false
+    let queued_uncached: u64 = 0u64
+
+    // Process already-listed root entries first (root existence already verified).
+    for i in 0u64..root_entries.len() {
+        let entry: view std.sys.DirEntry = root_entries[i]
+        let name = entry.name.clone()
+        let abs_child = std.path.join(root, name)
+        if entry.kind is .Dir {
+            if cart_is_sensitive_dir_name(name) || is_skip_dir(name) || cart_is_excluded_test_dir(name) {
+                continue
+            }
+            let is_cached = cached_listings.contains_str(abs_child)
+            if !is_cached && dirs_visited + queued_uncached >= CART_MAX_DIRS_VISITED {
+                incomplete = true
+            } else {
+                if !is_cached {
+                    queued_uncached = queued_uncached + 1u64
+                }
+                stack.push(WalkItem { abs_dir: abs_child, rel_prefix: name })
+            }
+        } else if entry.kind is .File {
+            if cart_is_sensitive_name(name) || is_test_file(name) { continue }
+            let lang = cart_lang_for_ext(file_ext_lower(name))
+            if lang.is_empty() { continue }
+            if source_files.len() >= CART_MAX_FILES_DISCOVERED {
+                incomplete = true
+                break
+            }
+            source_files.push(SourceFile { rel_posix: name, abs_path: abs_child, language: lang })
+        }
+    }
+
+    while stack.len() > 0u64 {
+        if source_files.len() >= CART_MAX_FILES_DISCOVERED {
+            incomplete = true
+            break
+        }
+        let last_idx = stack.len() - 1u64
+        let item = WalkItem {
+            abs_dir: stack[last_idx].abs_dir.clone(),
+            rel_prefix: stack[last_idx].rel_prefix.clone(),
+        }
+        stack.truncate(last_idx)
+
+        let entries = match cached_listings.get_cloned_str(item.abs_dir) {
+            .Some(e) => e,
+            .None => {
+                if queued_uncached > 0u64 {
+                    queued_uncached = queued_uncached - 1u64
+                }
+                match cart_list_bounded_budgeted(item.abs_dir, mut dirs_visited, mut incomplete) {
+                    .Some(e) => e,
+                    .None => continue,
+                }
+            },
+        }
+
+        for i in 0u64..entries.len() {
+            let entry: view std.sys.DirEntry = entries[i]
+            let name = entry.name.clone()
+            let abs_child = std.path.join(item.abs_dir, name)
+            let rel_posix = "${item.rel_prefix}/$name"
+
+            if entry.kind is .Dir {
+                if cart_is_sensitive_dir_name(name) || is_skip_dir(name) || cart_is_excluded_test_dir(name) {
+                    continue
+                }
+                let is_cached = cached_listings.contains_str(abs_child)
+                if !is_cached && dirs_visited + queued_uncached >= CART_MAX_DIRS_VISITED {
+                    incomplete = true
+                } else {
+                    if !is_cached {
+                        queued_uncached = queued_uncached + 1u64
+                    }
+                    stack.push(WalkItem { abs_dir: abs_child, rel_prefix: rel_posix })
+                }
+            } else if entry.kind is .File {
+                if cart_is_sensitive_name(name) || is_test_file(name) { continue }
+                let lang = cart_lang_for_ext(file_ext_lower(name))
+                if lang.is_empty() { continue }
+                if source_files.len() >= CART_MAX_FILES_DISCOVERED {
+                    incomplete = true
+                    break
+                }
+                source_files.push(SourceFile { rel_posix, abs_path: abs_child, language: lang })
+            }
+        }
+    }
+
+    if source_files.is_empty() {
+        return BoundedScanOutcome {
+            files_scanned: 0u64,
+            languages: [],
+            swarm_parallelism_score: 100u64,
+            parallelism_band: "high",
+            amdahl_serial_fraction_est: 0.0,
+            records: [],
+            incomplete,
+        }
+    }
+
+    let lang_counts = std.SecureMap.new<str, u64>()?
+    let files_imports = std.SecureMap.new<str, Vec<str>>()?
+    let records: Vec<FileScanRecord> = []
+
+    for i in 0u64..source_files.len() {
+        if total_input_bytes >= CART_MAX_TOTAL_INPUT_BYTES {
+            incomplete = true
+            break
+        }
+        let remaining = CART_MAX_TOTAL_INPUT_BYTES - total_input_bytes
+        let per_cap = CART_MAX_FILE_BYTES + 1u64
+        let rem_probe = remaining + 1u64
+        let read_cap = if per_cap < rem_probe { per_cap } else { rem_probe }
+        let sf: view SourceFile = source_files[i]
+        let raw_bytes = try {
+            std.sys.Fs.read_regular_bounded_nofollow(sf.abs_path, read_cap)?
+        } catch {
+            std.sys.IoError { .. } => {
+                incomplete = true
+                continue
+            },
+        }
+        let charged = if raw_bytes.len() > remaining { remaining } else { raw_bytes.len() }
+        total_input_bytes = total_input_bytes + charged
+        if raw_bytes.len() > CART_MAX_FILE_BYTES {
+            incomplete = true
+            continue
+        }
+        if raw_bytes.len() > remaining {
+            incomplete = true
+            break
+        }
+        if cart_is_binary_bytes(raw_bytes.view_of()) {
+            continue
+        }
+        let text = try {
+            std.text.from_utf8_slice(raw_bytes.view_of())?
+        } catch {
+            std.Malformed { .. } => {
+                incomplete = true
+                continue
+            },
+        }
+
+        let rel = sf.rel_posix.clone()
+        let lang = sf.language.clone()
+
+        let prev_cnt = lang_counts.get_cloned_str(lang) ?? 0u64
+        lang_counts.insert(lang.clone(), prev_cnt + 1u64)
+
+        let lines = split_lines_vec(text)
+        let total_lines = lines.len()
+        let code_lines = count_code_lines(lines, lang)
+
+        let analysis = if lang == "python" {
+            let py_a = analyze_python(lines)?
+            py_a.imports = cart_extract_python_imports(lines, mut incomplete)?
+            py_a
+        } else if lang == "blood" {
+            analyze_blood(lines)?
+        } else if lang == "rust" {
+            analyze_rust(lines)?
+        } else if lang == "typescript" || lang == "javascript" {
+            analyze_js_ts(lines)?
+        } else if lang == "gdscript" {
+            analyze_gdscript(lines)?
+        } else if lang == "c_cpp" {
+            cart_analyze_c_cpp(lines)?
+        } else {
+            analyze_go(lines)?
+        }
+
+        let fan_out = analysis.imports.len()
+        files_imports.insert(rel.clone(), analysis.imports)
+        let capped_syms = truncate_symbols(analysis.symbols, MAX_SYMBOLS_PER_FILE)
+
+        records.push(FileScanRecord {
+            path: rel,
+            language: lang,
+            lines: total_lines,
+            code_lines,
+            definition_count: analysis.def_count,
+            import_fan_in: 0u64,
+            import_fan_out: fan_out,
+            is_dispatch_hub: analysis.is_hub,
+            contention_score: 0.0,
+            symbols: capped_syms,
+            coupling_edges: [],
+        })
+    }
+
+    if records.is_empty() {
+        return BoundedScanOutcome {
+            files_scanned: 0u64,
+            languages: [],
+            swarm_parallelism_score: 100u64,
+            parallelism_band: "high",
+            amdahl_serial_fraction_est: 0.0,
+            records: [],
+            incomplete,
+        }
+    }
+
+    let module_index = cart_build_bounded_module_index(records, mut incomplete)?
+    let fan_in_map = std.SecureMap.new<str, u64>()?
+    let total_edges_retained: u64 = 0u64
+
+    for i in 0u64..records.len() {
+        let src = records[i].path.clone()
+        let src_lang = records[i].language.clone()
+        let fam = cart_lang_family(src_lang)
+        let raw_imports = files_imports.get_cloned_str(src) ?? []
+        let target_set = std.SecureMap.new<str, bool>()?
+        let file_edge_count: u64 = 0u64
+
+        for j in 0u64..raw_imports.len() {
+            if file_edge_count >= CART_MAX_EDGES_PER_FILE || total_edges_retained >= CART_MAX_TOTAL_EDGES {
+                incomplete = true
+                break
+            }
+            let imp = raw_imports[j].clone()
+            let imp_norm = replace_byte(strip_ws(imp), 92u8, 47u8)
+            let is_path_rel = imp_norm.starts_with("./") || imp_norm.starts_with("../")
+            let raw_candidates: Vec<str> = match cart_resolve_relative_import(src, imp) {
+                .Some(rel_target) => {
+                    if rel_target.is_empty() {
+                        []
+                    } else {
+                        match module_index.exact.get_cloned_str("$fam|$rel_target") {
+                            .Some(c) => c,
+                            .None => {
+                                if !is_path_rel {
+                                    let parent_mod = posix_dirname(rel_target)
+                                    if !parent_mod.is_empty() {
+                                        module_index.exact.get_cloned_str("$fam|$parent_mod") ?? []
+                                    } else {
+                                        []
+                                    }
+                                } else {
+                                    []
+                                }
+                            },
+                        }
+                    }
+                },
+                .None => {
+                    let cleaned = replace_byte(strip_leading_rel_prefix(strip_ws(imp)), 92u8, 47u8)
+                    if cleaned.starts_with("crate::") {
+                        cleaned = slice_str(cleaned, 7u64, cleaned.len())
+                    } else if cleaned.starts_with("self::") {
+                        cleaned = slice_str(cleaned, 6u64, cleaned.len())
+                    } else if cleaned.starts_with("super::") {
+                        cleaned = slice_str(cleaned, 7u64, cleaned.len())
+                    }
+
+                    let direct: Option<Vec<str>> = match module_index.exact.get_cloned_str("$fam|$cleaned") {
+                        .Some(c) => .Some(c),
+                        .None => module_index.global.get_cloned_str("$fam|$cleaned"),
+                    }
+                    match direct {
+                        .Some(c) => c,
+                        .None => {
+                            let mod_head = cart_first_colon_segment(cleaned)
+                            let head_opt: Option<Vec<str>> = if mod_head.len() >= 2u64 {
+                                match module_index.exact.get_cloned_str("$fam|$mod_head") {
+                                    .Some(c) => .Some(c),
+                                    .None => module_index.global.get_cloned_str("$fam|$mod_head"),
+                                }
+                            } else {
+                                .None
+                            }
+                            match head_opt {
+                                .Some(mc) => mc,
+                                .None => {
+                                    if src_lang == "python" && cleaned.contains(".") {
+                                        []
+                                    } else {
+                                        let tail = last_mod_segment(cleaned)
+                                        if tail.len() >= 4u64 {
+                                            match module_index.exact.get_cloned_str("$fam|$tail") {
+                                                .Some(c) => c,
+                                                .None => module_index.global.get_cloned_str("$fam|$tail") ?? [],
+                                            }
+                                        } else {
+                                            []
+                                        }
+                                    }
+                                },
+                            }
+                        },
+                    }
+                },
+            }
+
+            let candidates = cart_dedup_candidates_by_ext(src, src_lang, raw_candidates)
+            for k in 0u64..candidates.len() {
+                if file_edge_count >= CART_MAX_EDGES_PER_FILE || total_edges_retained >= CART_MAX_TOTAL_EDGES {
+                    incomplete = true
+                    break
+                }
+                let tgt = candidates[k].clone()
+                if tgt != src && !target_set.contains_str(tgt) {
+                    target_set.insert(tgt, true)
+                    file_edge_count = file_edge_count + 1u64
+                    total_edges_retained = total_edges_retained + 1u64
+                }
+            }
+        }
+
+        let edges = target_set.keys()
+        edges.sort()
+        for k in 0u64..edges.len() {
+            let tgt = edges[k].clone()
+            let prev = fan_in_map.get_cloned_str(tgt) ?? 0u64
+            fan_in_map.insert(tgt, prev + 1u64)
+        }
+        records[i].coupling_edges = edges
+    }
+
+    let max_lines: u64 = 1u64
+    let max_defs: u64 = 1u64
+    let max_fan_in: u64 = 1u64
+    for rec in mut records {
+        let fi = fan_in_map.get_cloned_str(rec.path) ?? 0u64
+        rec.import_fan_in = fi
+        if rec.lines > max_lines { max_lines = rec.lines }
+        if rec.definition_count > max_defs { max_defs = rec.definition_count }
+        if fi > max_fan_in { max_fan_in = fi }
+    }
+
+    for rec in mut records {
+        rec.contention_score = compute_contention_score(
+            rec.lines,
+            rec.definition_count,
+            rec.import_fan_in,
+            rec.is_dispatch_hub,
+            max_lines,
+            max_defs,
+            max_fan_in,
+        )
+    }
+
+    records.sort_by(|a: FileScanRecord, b: FileScanRecord| -> std.Ordering {
+        if a.contention_score > b.contention_score {
+            .Less
+        } else if a.contention_score < b.contention_score {
+            .Greater
+        } else if a.lines > b.lines {
+            .Less
+        } else if a.lines < b.lines {
+            .Greater
+        } else {
+            a.path.cmp(b.path)
+        }
+    })
+
+    let weighted_lock: f64 = if !records.is_empty() {
+        let peak = records[0u64].contention_score
+        let k3 = if records.len() < 3u64 { records.len() } else { 3u64 }
+        let sum3: f64 = 0.0
+        for i in 0u64..k3 {
+            sum3 = sum3 + records[i].contention_score
+        }
+        let mean_top3 = sum3 / f64_from_u64(k3)
+        0.6 * peak + 0.4 * mean_top3
+    } else {
+        0.0
+    }
+
+    let parallelism_score = round_u64(clamp_f64(100.0 - weighted_lock * 0.85, 0.0, 100.0))
+    let band = if parallelism_score >= 80u64 {
+        "high"
+    } else if parallelism_score >= 55u64 {
+        "moderate"
+    } else {
+        "contended"
+    }
+    let amdahl_serial = round_3(clamp_f64(weighted_lock / 120.0, 0.0, 1.0))
+
+    let lang_keys = lang_counts.keys()
+    lang_keys.sort()
+    let languages: Vec<LangCount> = []
+    for i in 0u64..lang_keys.len() {
+        let lk = lang_keys[i].clone()
+        let lc = lang_counts.get_cloned_str(lk) ?? 0u64
+        languages.push(LangCount { language: lk, count: lc })
+    }
+
+    BoundedScanOutcome {
+        files_scanned: records.len(),
+        languages,
+        swarm_parallelism_score: parallelism_score,
+        parallelism_band: band,
+        amdahl_serial_fraction_est: amdahl_serial,
+        records,
+        incomplete,
+    }
+}

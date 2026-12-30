@@ -1,0 +1,315 @@
+/// Entrypoint ranking, hot-hub extraction, and module clustering for `cartographer`.
+namespace architect
+
+priv struct EntryCandidate {
+    priority: u64,
+    def_count: u64,
+    lines: u64,
+    summary: EntrypointSummary,
+}
+
+priv struct ClusterAccum {
+    file_count: u64,
+    total_lines: u64,
+    cross_edges: u64,
+    lang_counts: Vec<LangCount>,
+}
+
+priv fn cart_cluster_key(rel_posix: str) -> str {
+    match find_byte_from(rel_posix, 47u8, 0u64) {
+        .None => ".",
+        .Some(first_slash) => {
+            let seg0 = slice_str(rel_posix, 0u64, first_slash)
+            if seg0 == "src"
+                || seg0 == "pkg"
+                || seg0 == "packages"
+                || seg0 == "crates"
+                || seg0 == "lib"
+                || seg0 == "apps"
+                || seg0 == "services"
+                || seg0 == "internal"
+                || seg0 == "cmd" {
+                match find_byte_from(rel_posix, 47u8, first_slash + 1u64) {
+                    .Some(second_slash) => slice_str(rel_posix, 0u64, second_slash),
+                    .None => seg0,
+                }
+            } else {
+                seg0
+            }
+        },
+    }
+}
+
+priv fn cart_entrypoint_priority(rec: view FileScanRecord) -> u64 {
+    let base = ascii_lower(posix_basename(rec.path))
+    if base == "main.blood"
+        || base == "main.rs"
+        || base == "main.py"
+        || base == "main.go"
+        || base == "main.ts"
+        || base == "main.js"
+        || base == "main.c"
+        || base == "main.cpp"
+        || base == "__main__.py"
+        || base == "cli.py"
+        || base == "cli.ts"
+        || base == "cli.rs"
+        || base == "server.go"
+        || base == "server.ts"
+        || base == "server.py"
+        || base == "app.py"
+        || base == "app.ts" {
+        return 3u64
+    }
+    if base == "lib.rs"
+        || base == "mod.rs"
+        || base == "index.ts"
+        || base == "index.js"
+        || base == "__init__.py"
+        || rec.path.starts_with("cmd/")
+        || rec.path.starts_with("bin/") {
+        return 2u64
+    }
+    for i in 0u64..rec.symbols.len() {
+        let sn = rec.symbols[i].name
+        if sn == "main" || sn == "run_cli" || sn == "serve" {
+            return 2u64
+        }
+    }
+    0u64
+}
+
+priv fn cart_collect_safe_symbols(rec: view FileScanRecord) -> Vec<str> {
+    let syms: Vec<str> = []
+    for si in 0u64..rec.symbols.len() {
+        if syms.len() >= CART_MAX_SYMBOLS_PER_ENTRY { break }
+        let raw_name = rec.symbols[si].name
+        if cart_is_sensitive_name(raw_name) {
+            continue
+        }
+        let safe_kind = cart_sanitize_control(rec.symbols[si].kind)
+        let safe_name = cart_sanitize_control(raw_name)
+        syms.push("$safe_kind $safe_name")
+    }
+    syms
+}
+
+pub fn cart_build_entrypoints(records: Vec<FileScanRecord>) -> EntrypointsResult {
+    let candidates: Vec<EntryCandidate> = []
+    for i in 0u64..records.len() {
+        let rec: view FileScanRecord = records[i]
+        let prio = cart_entrypoint_priority(rec)
+        if prio == 0u64 {
+            continue
+        }
+        candidates.push(EntryCandidate {
+            priority: prio,
+            def_count: rec.definition_count,
+            lines: rec.lines,
+            summary: EntrypointSummary {
+                path: cart_sanitize_control(rec.path),
+                language: rec.language.clone(),
+                lines: rec.lines,
+                symbols: cart_collect_safe_symbols(rec),
+            },
+        })
+    }
+
+    let is_fallback = candidates.is_empty() && !records.is_empty()
+    if is_fallback {
+        let lim = if records.len() < 5u64 { records.len() } else { 5u64 }
+        for i in 0u64..lim {
+            let rec: view FileScanRecord = records[i]
+            candidates.push(EntryCandidate {
+                priority: 1u64,
+                def_count: rec.definition_count,
+                lines: rec.lines,
+                summary: EntrypointSummary {
+                    path: cart_sanitize_control(rec.path),
+                    language: rec.language.clone(),
+                    lines: rec.lines,
+                    symbols: cart_collect_safe_symbols(rec),
+                },
+            })
+        }
+    }
+
+    candidates.sort_by(|a: EntryCandidate, b: EntryCandidate| -> std.Ordering {
+        if a.priority > b.priority {
+            .Less
+        } else if a.priority < b.priority {
+            .Greater
+        } else if a.def_count > b.def_count {
+            .Less
+        } else if a.def_count < b.def_count {
+            .Greater
+        } else if a.lines > b.lines {
+            .Less
+        } else if a.lines < b.lines {
+            .Greater
+        } else {
+            a.summary.path.cmp(b.summary.path)
+        }
+    })
+
+    let out: Vec<EntrypointSummary> = []
+    let out_lim = if candidates.len() < CART_MAX_ENTRYPOINTS {
+        candidates.len()
+    } else {
+        CART_MAX_ENTRYPOINTS
+    }
+    for i in 0u64..out_lim {
+        out.push(candidates[i].summary.clone())
+    }
+    EntrypointsResult { entrypoints: out, is_fallback }
+}
+
+pub fn cart_build_hot_hubs(records: Vec<FileScanRecord>) -> Vec<HotHub> {
+    let out: Vec<HotHub> = []
+    let lim = if records.len() < CART_MAX_HOT_HUBS {
+        records.len()
+    } else {
+        CART_MAX_HOT_HUBS
+    }
+    for i in 0u64..lim {
+        let rec: view FileScanRecord = records[i]
+        out.push(HotHub {
+            path: cart_sanitize_control(rec.path),
+            language: rec.language.clone(),
+            lines: rec.lines,
+            import_fan_in: rec.import_fan_in,
+            contention_score: rec.contention_score,
+            is_dispatch_hub: rec.is_dispatch_hub,
+        })
+    }
+    out
+}
+
+priv fn cart_inc_lang(mut langs: Vec<LangCount>, lang: str) {
+    for i in 0u64..langs.len() {
+        if langs[i].language == lang {
+            langs[i].count = langs[i].count + 1u64
+            return
+        }
+    }
+    langs.push(LangCount { language: lang.clone(), count: 1u64 })
+}
+
+priv fn cart_primary_lang(langs: Vec<LangCount>) -> str {
+    let best_lang: str = ""
+    let best_count: u64 = 0u64
+    for i in 0u64..langs.len() {
+        if langs[i].count > best_count
+            || (langs[i].count == best_count && !best_lang.is_empty() && langs[i].language < best_lang) {
+            best_count = langs[i].count
+            best_lang = langs[i].language.clone()
+        }
+    }
+    best_lang
+}
+
+pub fn cart_build_clusters(records: Vec<FileScanRecord>) -> Vec<ModuleCluster> needs { std.sys.Random } fails { std.sys.IoError } {
+    let accums = std.SecureMap.new<str, ClusterAccum>()?
+    for i in 0u64..records.len() {
+        let rec: view FileScanRecord = records[i]
+        let raw_key = cart_cluster_key(rec.path)
+        let cross: u64 = 0u64
+        for ei in 0u64..rec.coupling_edges.len() {
+            let target_key = cart_cluster_key(rec.coupling_edges[ei])
+            if target_key != raw_key {
+                cross = cross + 1u64
+            }
+        }
+        let cur = match accums.get_cloned_str(raw_key) {
+            .Some(existing) => existing,
+            .None => ClusterAccum {
+                file_count: 0u64,
+                total_lines: 0u64,
+                cross_edges: 0u64,
+                lang_counts: [],
+            },
+        }
+        cur.file_count = cur.file_count + 1u64
+        cur.total_lines = cur.total_lines + rec.lines
+        cur.cross_edges = cur.cross_edges + cross
+        cart_inc_lang(mut cur.lang_counts, rec.language)
+        accums.insert(raw_key, cur)
+    }
+
+    let raw_keys = accums.keys()
+    raw_keys.sort()
+
+    // Count sanitized display-name collisions across raw cluster identities.
+    let san_counts = std.SecureMap.new<str, u64>()?
+    for i in 0u64..raw_keys.len() {
+        let san = cart_sanitize_control(raw_keys[i])
+        let prev = san_counts.get_cloned_str(san) ?? 0u64
+        san_counts.insert(san, prev + 1u64)
+    }
+
+    // Assign deterministic, collision-free sanitized display names (exact un-sanitized
+    // raw keys keep their base name; colliding sanitized variants get `#2`, `#3`, ...).
+    let display_map = std.SecureMap.new<str, str>()?
+    let used_display = std.SecureMap.new<str, bool>()?
+    for i in 0u64..raw_keys.len() {
+        let rk = raw_keys[i].clone()
+        let san = cart_sanitize_control(rk)
+        let cnt = san_counts.get_cloned_str(san) ?? 1u64
+        if cnt == 1u64 || rk == san {
+            display_map.insert(rk, san.clone())
+            used_display.insert(san, true)
+        }
+    }
+    for i in 0u64..raw_keys.len() {
+        let rk = raw_keys[i].clone()
+        if display_map.contains_str(rk) {
+            continue
+        }
+        let san = cart_sanitize_control(rk)
+        let suffix: u64 = 2u64
+        let candidate = "$san#$suffix"
+        while used_display.contains_str(candidate) {
+            suffix = suffix + 1u64
+            candidate = "$san#$suffix"
+        }
+        display_map.insert(rk, candidate.clone())
+        used_display.insert(candidate, true)
+    }
+
+    let clusters: Vec<ModuleCluster> = []
+    for i in 0u64..raw_keys.len() {
+        let k = raw_keys[i].clone()
+        match accums.get_cloned_str(k) {
+            .Some(acc) => {
+                let disp = display_map.get_cloned_str(k) ?? cart_sanitize_control(k)
+                clusters.push(ModuleCluster {
+                    name: disp,
+                    file_count: acc.file_count,
+                    total_lines: acc.total_lines,
+                    primary_language: cart_primary_lang(acc.lang_counts),
+                    cross_edges: acc.cross_edges,
+                })
+            },
+            .None => (),
+        }
+    }
+
+    clusters.sort_by(|a: ModuleCluster, b: ModuleCluster| -> std.Ordering {
+        if a.file_count > b.file_count {
+            .Less
+        } else if a.file_count < b.file_count {
+            .Greater
+        } else if a.total_lines > b.total_lines {
+            .Less
+        } else if a.total_lines < b.total_lines {
+            .Greater
+        } else {
+            a.name.cmp(b.name)
+        }
+    })
+
+    if clusters.len() > CART_MAX_CLUSTERS {
+        clusters.truncate(CART_MAX_CLUSTERS)
+    }
+    clusters
+}

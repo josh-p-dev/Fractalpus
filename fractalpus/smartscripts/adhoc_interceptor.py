@@ -80,9 +80,11 @@ except ImportError:  # pragma: no cover - optional dependency fallback
 
 __all__ = [
     "HAS_SMARTSCRIPT_DEPOT", "SMARTSCRIPT_DEPOT_VERSION", "VALID_MODES",
+    "AUTO_HEAL_FALLBACK_THRESHOLD",
     "SmartScriptHealth", "SmartScriptHealthCache", "InterceptionRule", "InterceptionDecision",
     "CommandSegment", "CommandFacts", "ThreeGearRouteReceipt",
-    "clear_health_cache", "get_smartscript_health", "resolve_primary_repo_root",
+    "clear_health_cache", "get_smartscript_health", "get_smartscript_input_schema",
+    "format_smartscript_invocation", "resolve_primary_repo_root",
     "strip_quoted_message_args",
     "extract_command_facts", "load_adhoc_intent_router_dag", "route_command_3gear",
     "build_interception_decision_receipt", "evaluate_shell_command",
@@ -92,6 +94,8 @@ __all__ = [
 ]
 
 VALID_MODES: frozenset[str] = frozenset({"enforce", "advisory", "off"})
+AUTO_HEAL_FALLBACK_THRESHOLD: int = 3
+_FALLBACK_COUNTS: dict[tuple[str, str], int] = {}
 _AUTONOMY_PROFILE_ADHOC_MODES: dict[str, str] = {
     "careful": "advisory",
     "balanced": "advisory",
@@ -198,6 +202,29 @@ def _emit_self_heal_ticket(
         "reason": _redact_text(reason.strip())[:500], "command_sha256": _sha256_text(command),
     }
     return _atomic_append_jsonl(ops_dir / "smartscripts" / "self_heal_tickets.jsonl", _redact_obj(ticket))
+
+
+def _emit_auto_heal_trigger(
+    ops_dir: Path, *, rule_id: str, target_id: str, bypass_reason: str,
+    fallback_count: int, command: str, replacement_command: str | None = None,
+    raw_reason: str | None = None,
+) -> bool:
+    """Append a redacted auto-heal trigger record when repeated fallbacks hit threshold."""
+    ticket_reason = (
+        _redact_text(raw_reason.strip())[:500]
+        if isinstance(raw_reason, str) and raw_reason.strip()
+        else _redact_text(f"repeated_fallbacks:{fallback_count}:{bypass_reason}")[:500]
+    )
+    record = {
+        "schema_version": "1.0", "ticket_id": uuid.uuid4().hex, "created_utc": _utc_now_iso(),
+        "source": "adhoc_interceptor", "event": "auto_heal_trigger",
+        "auto_heal_requested": True, "fallback_count": fallback_count,
+        "rule_id": rule_id, "target_id": target_id,
+        "bypass_reason": _redact_text(bypass_reason), "status": "open",
+        "reason": ticket_reason,
+        "replacement_command": replacement_command, "command_sha256": _sha256_text(command),
+    }
+    return _atomic_append_jsonl(ops_dir / "smartscripts" / "self_heal_tickets.jsonl", _redact_obj(record))
 
 
 def _emit_ledger_event(
@@ -544,6 +571,8 @@ class SmartScriptHealthCache:
             return _unhealthy(skill_id, "missing", "capability_index.json missing or invalid")
         skills = idx_data.get("skills")
         if not isinstance(skills, list):
+            skills = idx_data.get("scripts")
+        if not isinstance(skills, list):
             return _unhealthy(skill_id, "missing", "capability_index.json skills list missing or invalid")
 
         idx_entry = next((x for x in skills if isinstance(x, dict) and x.get("skill_id") == skill_id), None)
@@ -603,13 +632,43 @@ class SmartScriptHealthCache:
                 first_missing = result
         return first_missing or _unhealthy(skill_id, "missing", "capability_index.json missing or invalid")
 
+    def get_input_schema(self, skill_id: str, ops_dir: Path | str) -> list[dict[str, Any]]:
+        """Return stat-mtime cached manifest ``input_schema`` entries for ``skill_id``."""
+        sep = os.sep
+        for cand_ops in self._candidate_ops_dirs(ops_dir):
+            ops_s = cand_ops if isinstance(cand_ops, str) else str(cand_ops)
+            skill_s = f"{ops_s}{sep}smartscripts{sep}{skill_id}"
+            ok_active, active_data = self._read_json_cached(f"{skill_s}{sep}active.json")
+            if not ok_active or not isinstance(active_data, dict):
+                continue
+            active_ver = _parse_version_num(active_data.get("active_version", active_data.get("version")))
+            if active_ver is None:
+                continue
+            ok_manifest, manifest = self._read_json_cached(f"{skill_s}{sep}v{active_ver}.manifest.json")
+            if not ok_manifest or not isinstance(manifest, dict):
+                continue
+            raw_schema = manifest.get("input_schema")
+            if isinstance(raw_schema, list):
+                return [
+                    {
+                        "name": entry["name"].strip(),
+                        "required": bool(entry.get("required", False)),
+                        "default": entry.get("default"),
+                        "param_type": str(entry.get("param_type") or entry.get("type") or "str"),
+                    }
+                    for entry in raw_schema
+                    if isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry["name"].strip()
+                ]
+        return []
+
 
 _DEFAULT_HEALTH_CACHE = SmartScriptHealthCache()
 
 
 def clear_health_cache() -> None:
-    """Clear the module-level SmartScript health & config stat cache."""
+    """Clear the module-level SmartScript health, config stat cache, and fallback counts."""
     _DEFAULT_HEALTH_CACHE.clear()
+    _FALLBACK_COUNTS.clear()
 
 
 def resolve_primary_repo_root(start_path: Path | str | None = None) -> Path | None:
@@ -620,6 +679,11 @@ def resolve_primary_repo_root(start_path: Path | str | None = None) -> Path | No
 def get_smartscript_health(skill_id: str, ops_dir: Path | str) -> SmartScriptHealth:
     """Return cached ``SmartScriptHealth`` for ``skill_id`` under ``ops_dir`` (or primary root)."""
     return _DEFAULT_HEALTH_CACHE.get_health(skill_id, ops_dir)
+
+
+def get_smartscript_input_schema(skill_id: str, ops_dir: Path | str) -> list[dict[str, Any]]:
+    """Return cached manifest ``input_schema`` list for ``skill_id`` under ``ops_dir`` (or primary root)."""
+    return _DEFAULT_HEALTH_CACHE.get_input_schema(skill_id, ops_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -1339,8 +1403,52 @@ def _format_input_arg(key: str, val: str) -> str:
     return f"--input {key}={val}"
 
 
-def _build_replacement_command(rule: InterceptionRule, command: str) -> str:
-    """Render rule replacement command, forwarding extracted ``--input K=V`` args."""
+def _resolve_auto_heal_threshold(env: Mapping[str, str]) -> int:
+    raw = env.get("FRACTALPUS_SMARTSCRIPT_AUTO_HEAL_THRESHOLD")
+    if isinstance(raw, str) and raw.strip():
+        try:
+            val = int(raw.strip())
+            if val >= 1:
+                return val
+        except ValueError:
+            pass
+    return AUTO_HEAL_FALLBACK_THRESHOLD
+
+
+def format_smartscript_invocation(
+    skill_id: str, ops_dir: Path | str | None, *, base_command: str | None = None
+) -> str:
+    """Format a runnable SmartScript invocation with required ``--input K=V`` hints."""
+    cmd = (
+        base_command.strip()
+        if isinstance(base_command, str) and base_command.strip()
+        else f"fractalpus smartscripts run {skill_id}"
+    )
+    if ops_dir is None:
+        return cmd
+    schema = get_smartscript_input_schema(skill_id, ops_dir)
+    if not schema:
+        return cmd
+    existing: set[str] = {m.group(1) for m in _INPUT_KV_PRESENT_RE.finditer(cmd)}
+    extras: list[str] = []
+    for entry in schema:
+        if not entry.get("required"):
+            continue
+        name = entry.get("name")
+        if not isinstance(name, str) or not name or name in existing:
+            continue
+        existing.add(name)
+        if name == "repo_root":
+            extras.append("--input repo_root=.")
+        else:
+            extras.append(f"--input {name}=<{name.upper()}>")
+    return f"{cmd} {' '.join(extras)}" if extras else cmd
+
+
+def _build_replacement_command(
+    rule: InterceptionRule, command: str, ops_dir: Path | str | None = None
+) -> str:
+    """Render rule replacement command, forwarding extracted ``--input K=V`` args and required schema hints."""
     cmd = rule.replacement_command
     if rule.kind != "smartscript" or "smartscripts run" not in cmd:
         return cmd
@@ -1374,7 +1482,10 @@ def _build_replacement_command(rule: InterceptionRule, command: str) -> str:
         _add("diff_base", _first_match_value(_INPUT_DIFF_BASE_RE, command))
     if "--target" in low:
         _add("target_path", _first_match_value(_INPUT_TARGET_PATH_RE, command))
-    return f"{cmd} {' '.join(extras)}" if extras else cmd
+    rendered = f"{cmd} {' '.join(extras)}" if extras else cmd
+    if ops_dir is not None:
+        return format_smartscript_invocation(rule.target_id, ops_dir, base_command=rendered)
+    return rendered
 
 
 def evaluate_shell_command(
@@ -1439,7 +1550,7 @@ def evaluate_shell_command(
                     )
             return _allow("no rule matched", eff_mode, t0)
 
-        replacement_cmd = _build_replacement_command(matched_rule, stripped)
+        replacement_cmd = _build_replacement_command(matched_rule, stripped, ops_dir=ops_path)
         raw_reason = _extract_raw_adhoc_reason(stripped, payload)
         ticket_logged = False
         if raw_reason is not None:
@@ -1474,8 +1585,34 @@ def evaluate_shell_command(
         safe_mcp = matched_rule.mcp_tool
         safe_repl = _redact_text(replacement_cmd)
 
+        auto_heal_triggered = False
+        fallback_count = 0
+        if safe_bypass is not None and matched_rule.kind == "smartscript":
+            norm_ops = os.path.normcase(os.path.abspath(str(ops_path))) if ops_path is not None else ""
+            fb_key = (norm_ops, safe_target)
+            fallback_count = _FALLBACK_COUNTS.get(fb_key, 0) + 1
+            _FALLBACK_COUNTS[fb_key] = fallback_count
+            if fallback_count >= _resolve_auto_heal_threshold(active_env):
+                auto_heal_triggered = True
+                if write_ledger and ops_path is not None:
+                    _emit_auto_heal_trigger(
+                        ops_path,
+                        rule_id=safe_rule,
+                        target_id=safe_target,
+                        bypass_reason=safe_bypass,
+                        fallback_count=fallback_count,
+                        command=command,
+                        replacement_command=safe_repl,
+                        raw_reason=raw_reason,
+                    )
+
         if safe_bypass is not None:
             action, reason = "allow", f"fail-open bypass ({safe_bypass})"
+            if auto_heal_triggered:
+                reason = (
+                    f"{reason} [AUTO-HEAL TRIGGERED: repeated fallbacks ({fallback_count}) "
+                    f"for '{safe_target}'; queued recompilation ticket]"
+                )
         else:
             action = "advisory" if matched_rule.advisory_only else ("deny" if eff_mode == "enforce" else "advisory")
             verb = "blocked" if action == "deny" else "matched (advisory)"
@@ -1495,6 +1632,9 @@ def evaluate_shell_command(
             estimated_ms_saved=matched_rule.estimated_ms_saved,
         )
         contract, effect = receipt["decision_contract"], receipt["decision_effect"]
+        if auto_heal_triggered:
+            effect["auto_heal_triggered"] = True
+            effect["fallback_count"] = fallback_count
 
         if write_ledger and ops_path is not None:
             detail: dict[str, Any] = {
@@ -1508,6 +1648,9 @@ def evaluate_shell_command(
             if raw_reason is not None:
                 detail["raw_adhoc_reason"] = _redact_text(raw_reason)[:500]
                 detail["self_heal_ticket_logged"] = ticket_logged
+            if auto_heal_triggered:
+                detail["auto_heal_triggered"] = True
+                detail["fallback_count"] = fallback_count
             _emit_ledger_event(
                 ops_path, detail=detail, event_id=eid,
                 timestamp_utc=effect["timestamp_utc"], provenance=effect["provenance"], pre_redacted=True,
@@ -1528,6 +1671,8 @@ def _list_healthy_smartscript_ids(ops_dir: Path | None) -> list[str]:
     for cand_ops in _DEFAULT_HEALTH_CACHE._candidate_ops_dirs(ops_dir):
         ok, data = _DEFAULT_HEALTH_CACHE._read_json_cached(cand_ops / "smartscripts" / "capability_index.json")
         skills = data.get("skills") if ok and isinstance(data, dict) else None
+        if not isinstance(skills, list) and ok and isinstance(data, dict):
+            skills = data.get("scripts")
         if not isinstance(skills, list):
             continue
         for item in skills:

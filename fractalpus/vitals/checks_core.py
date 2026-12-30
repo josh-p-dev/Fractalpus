@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from collections.abc import Mapping
@@ -540,8 +541,89 @@ def _check_backlog_queue(
     )
 
 
+_COMPILED_GUARDS_CACHE_NAME = "vitals_compiled_code_guards.json"
+_COMPILED_GUARDS_MEM_CACHE: dict[str, tuple[tuple[tuple[str, int, int], ...], dict[str, Any]]] = {}
+_COMPILED_GUARDS_FINGERPRINT_RELPATHS: tuple[str, ...] = (
+    ".ops/graveyard.jsonl",
+    ".ops/compiled_guards.json",
+    ".ops/compiled_guards.jsonl",
+    ".ops/guard_registry.json",
+    ".ops/antibody_registry.json",
+    ".ops/fractalpus.json",
+    "fractalpus.config.json",
+    "scripts/rsi_propose.py",
+    "fractalpus/rsi_propose_cells/guard_compiler.py",
+)
+
+
+def _compiled_guards_fingerprint(repo_root: Path) -> list[list[Any]]:
+    """Compute (relpath, mtime_ns, size) fingerprint for compiled-guard inputs."""
+    fp: list[list[Any]] = []
+    for rel in _COMPILED_GUARDS_FINGERPRINT_RELPATHS:
+        p = repo_root / rel
+        try:
+            st = p.stat()
+            fp.append([rel, int(st.st_mtime_ns), int(st.st_size)])
+        except OSError:
+            fp.append([rel, -1, -1])
+    return fp
+
+
+def _fp_key(fp: list[list[Any]]) -> tuple[tuple[str, int, int], ...]:
+    return tuple((str(item[0]), int(item[1]), int(item[2])) for item in fp)
+
+
+def _load_compiled_guards_cache(repo_root: Path, fp: list[list[Any]]) -> dict[str, Any] | None:
+    """Load cached compiled-guards vitals if the input fingerprint matches."""
+    root_key = str(repo_root.resolve())
+    key = _fp_key(fp)
+    mem_hit = _COMPILED_GUARDS_MEM_CACHE.get(root_key)
+    if mem_hit is not None and mem_hit[0] == key:
+        return dict(mem_hit[1])
+    cache_path = repo_root / ".ops" / ".cache" / _COMPILED_GUARDS_CACHE_NAME
+    try:
+        if not cache_path.is_file():
+            return None
+        cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        if isinstance(cached, Mapping):
+            cached_fp = cached.get("fingerprint")
+            cached_result = cached.get("result")
+            if cached_fp == fp and isinstance(cached_result, Mapping):
+                out = dict(cached_result)
+                _COMPILED_GUARDS_MEM_CACHE[root_key] = (key, dict(out))
+                return out
+    except Exception:  # noqa: BLE001, S110
+        pass
+    return None
+
+
+def _save_compiled_guards_cache(repo_root: Path, fp: list[list[Any]], result: dict[str, Any]) -> None:
+    """Persist compiled-guards vitals keyed by input fingerprint."""
+    root_key = str(repo_root.resolve())
+    _COMPILED_GUARDS_MEM_CACHE[root_key] = (_fp_key(fp), dict(result))
+    ops_dir = repo_root / ".ops"
+    try:
+        if not ops_dir.is_dir():
+            return
+        cache_dir = ops_dir / ".cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        target = cache_dir / _COMPILED_GUARDS_CACHE_NAME
+        tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+        tmp.write_text(
+            json.dumps({"fingerprint": fp, "result": result}, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        tmp.replace(target)
+    except Exception:  # noqa: BLE001, S110
+        pass
+
+
 def _check_compiled_code_guards(repo_root: Path) -> dict[str, Any]:
-    """Query ``rsi_propose.get_compiled_guards_vitals`` with a safe fallback."""
+    """Query ``rsi_propose.get_compiled_guards_vitals`` with fingerprint memoization."""
+    fp = _compiled_guards_fingerprint(repo_root)
+    cached = _load_compiled_guards_cache(repo_root, fp)
+    if cached is not None:
+        return cached
     try:
         rsi_propose = _import_sibling_script("rsi_propose")
 
@@ -550,6 +632,7 @@ def _check_compiled_code_guards(repo_root: Path) -> dict[str, Any]:
         if isinstance(result, Mapping):
             out = dict(result)
             out.setdefault("status", "healthy")
+            _save_compiled_guards_cache(repo_root, fp, out)
             return out
         return {
             "status": "pending",

@@ -381,6 +381,31 @@ def extract_predicates_s0(
     return tuple(conditions)
 
 
+def _normalize_text_token(value: str) -> str:
+    return re.sub(r"\s+", " ", value.strip().lower())
+
+
+def _normalized_idea_key(title: str, source_kind: str, blocker: str) -> str:
+    """Normalized lowercase collapsed-whitespace key scoped to a source kind."""
+    return "|".join(
+        [
+            _normalize_text_token(source_kind),
+            _normalize_text_token(title),
+            _normalize_text_token(blocker),
+        ]
+    )
+
+
+def _cross_source_dedup_key(title: str, blocker: str) -> str:
+    """Normalized cross-source key on ``(title, blocker)``."""
+    return "|".join(
+        [
+            _normalize_text_token(title),
+            _normalize_text_token(blocker),
+        ]
+    )
+
+
 def compute_intake_fingerprint(
     source_kind: str,
     source_path: str,
@@ -417,6 +442,7 @@ class ReopenIdeaV1:
     expiry_utc: str | None = None
     extraction_mode: str = "s0_deterministic"
     intake_fingerprint: str = ""
+    falsification_criteria: tuple[str, ...] = ()
     schema_version: str = "ReopenIdeaV1"
 
     def __post_init__(self) -> None:
@@ -428,6 +454,18 @@ class ReopenIdeaV1:
                 self.blocker,
             )
             object.__setattr__(self, "intake_fingerprint", fp)
+        if not self.falsification_criteria:
+            if self.conditions:
+                criteria = tuple(
+                    f"{c.metric_key} {c.operator} {c.threshold}"
+                    + (f" {c.unit}" if c.unit else "")
+                    + (f" ({c.description})" if c.description else "")
+                    for c in self.conditions
+                )
+            else:
+                target = self.blocker.strip() or self.title.strip() or self.hypothesis_id
+                criteria = (f"Falsify deferred assumption for '{target}' with live evidence",)
+            object.__setattr__(self, "falsification_criteria", criteria)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -441,6 +479,7 @@ class ReopenIdeaV1:
             "reason_deferred": self.reason_deferred,
             "blocker": self.blocker,
             "conditions": [c.to_dict() for c in self.conditions],
+            "falsification_criteria": list(self.falsification_criteria),
             "tags": list(self.tags),
             "proposed_wave_action": self.proposed_wave_action,
             "expiry_utc": self.expiry_utc,
@@ -474,6 +513,7 @@ class ReopenIdeaV1:
                 "blocker": self.blocker,
                 "extraction_mode": self.extraction_mode,
                 "intake_fingerprint": self.intake_fingerprint,
+                "falsification_criteria": list(self.falsification_criteria),
             },
         )
 
@@ -496,6 +536,8 @@ class IntakeReport:
     hypothesis_ids: tuple[str, ...]
     ideas: tuple[ReopenIdeaV1, ...] = field(default_factory=tuple)
     dry_run: bool = False
+    duplicate_filtered_count: int = 0
+    deduplicated_fingerprints: tuple[str, ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -508,6 +550,8 @@ class IntakeReport:
             "mined_count": self.mined_count,
             "ingested_count": self.ingested_count,
             "skipped_existing_count": self.skipped_existing_count,
+            "duplicate_filtered_count": self.duplicate_filtered_count,
+            "deduplicated_fingerprints": list(self.deduplicated_fingerprints),
             "s2_enabled": self.s2_enabled,
             "s2_refined_count": self.s2_refined_count,
             "s2_fallback_count": self.s2_fallback_count,
@@ -1002,21 +1046,39 @@ def _resolve_optional_s2_client(use_s2: bool, s2_client: Any | None) -> tuple[An
         return None, False
 
 
-def mine_repo_ideas(repo_root: Path) -> tuple[list[ReopenIdeaV1], int, dict[str, int]]:
-    """Run all deterministic S0 miners against ``repo_root``."""
+def _mine_repo_ideas_with_dedup(
+    repo_root: Path,
+) -> tuple[list[ReopenIdeaV1], int, dict[str, int], int, list[str]]:
+    """Run all deterministic S0 miners with intra-batch and cross-source deduplication."""
     adr_ideas, adr_scanned = mine_adr_files(repo_root)
     todo_ideas, todo_scanned = mine_todo_blocked(repo_root)
     graveyard_ideas, graveyard_scanned = mine_graveyard_notes(repo_root)
 
-    # Deduplicate within the same scan pass by fingerprint / hypothesis_id.
     deduped: list[ReopenIdeaV1] = []
     seen_ids: set[str] = set()
     seen_fps: set[str] = set()
+    seen_norm_keys: set[str] = set()
+    seen_cross_keys: set[str] = set()
+    intra_dup_count = 0
+    intra_dup_fps: list[str] = []
+
     for idea in (*adr_ideas, *todo_ideas, *graveyard_ideas):
-        if idea.hypothesis_id in seen_ids or idea.intake_fingerprint in seen_fps:
+        norm_key = _normalized_idea_key(idea.title, idea.source_kind, idea.blocker)
+        cross_key = _cross_source_dedup_key(idea.title, idea.blocker)
+        if (
+            idea.hypothesis_id in seen_ids
+            or idea.intake_fingerprint in seen_fps
+            or norm_key in seen_norm_keys
+            or cross_key in seen_cross_keys
+        ):
+            intra_dup_count += 1
+            if idea.intake_fingerprint:
+                intra_dup_fps.append(idea.intake_fingerprint)
             continue
         seen_ids.add(idea.hypothesis_id)
         seen_fps.add(idea.intake_fingerprint)
+        seen_norm_keys.add(norm_key)
+        seen_cross_keys.add(cross_key)
         deduped.append(idea)
 
     source_counts = {
@@ -1024,7 +1086,71 @@ def mine_repo_ideas(repo_root: Path) -> tuple[list[ReopenIdeaV1], int, dict[str,
         "todo_blocked": sum(1 for i in deduped if i.source_kind == "todo_blocked"),
         "graveyard": sum(1 for i in deduped if i.source_kind == "graveyard"),
     }
-    return deduped, adr_scanned + todo_scanned + graveyard_scanned, source_counts
+    return (
+        deduped,
+        adr_scanned + todo_scanned + graveyard_scanned,
+        source_counts,
+        intra_dup_count,
+        intra_dup_fps,
+    )
+
+
+def mine_repo_ideas(repo_root: Path) -> tuple[list[ReopenIdeaV1], int, dict[str, int]]:
+    """Run all deterministic S0 miners against ``repo_root``."""
+    deduped, scanned, source_counts, _dup_count, _dup_fps = _mine_repo_ideas_with_dedup(repo_root)
+    return deduped, scanned, source_counts
+
+
+def _ingest_reopen_ideas_with_dedup(
+    repo_root: Path,
+    ideas: Sequence[ReopenIdeaV1],
+    *,
+    store_path: str | Path | None = None,
+    dry_run: bool = False,
+    now_utc: str | None = None,
+) -> tuple[int, int, str, list[str]]:
+    """Idempotently ingest mined ideas, returning skipped duplicate fingerprints."""
+    now = now_utc or utc_now_iso()
+    reg = ReopenRadarRegistry(store_path=store_path, repo_root=Path(repo_root).resolve())
+    existing_ids: set[str] = set()
+    existing_fps: set[str] = set()
+    existing_norm_keys: set[str] = set()
+    existing_cross_keys: set[str] = set()
+    for hyp in reg.list_all():
+        existing_ids.add(hyp.hypothesis_id)
+        fp = hyp.metadata.get("intake_fingerprint")
+        if isinstance(fp, str) and fp:
+            existing_fps.add(fp)
+        source_kind = str(hyp.metadata.get("source_kind") or "")
+        blocker = str(hyp.metadata.get("blocker") or "")
+        existing_norm_keys.add(_normalized_idea_key(hyp.title, source_kind, blocker))
+        existing_cross_keys.add(_cross_source_dedup_key(hyp.title, blocker))
+
+    ingested = 0
+    skipped = 0
+    skipped_fps: list[str] = []
+    for idea in ideas:
+        norm_key = _normalized_idea_key(idea.title, idea.source_kind, idea.blocker)
+        cross_key = _cross_source_dedup_key(idea.title, idea.blocker)
+        if (
+            idea.hypothesis_id in existing_ids
+            or idea.intake_fingerprint in existing_fps
+            or norm_key in existing_norm_keys
+            or cross_key in existing_cross_keys
+        ):
+            skipped += 1
+            if idea.intake_fingerprint:
+                skipped_fps.append(idea.intake_fingerprint)
+            continue
+        if not dry_run:
+            reg.register(idea.to_hypothesis(now_utc=now))
+        existing_ids.add(idea.hypothesis_id)
+        existing_fps.add(idea.intake_fingerprint)
+        existing_norm_keys.add(norm_key)
+        existing_cross_keys.add(cross_key)
+        ingested += 1
+
+    return ingested, skipped, str(reg.store_path), skipped_fps
 
 
 def ingest_reopen_ideas(
@@ -1038,32 +1164,18 @@ def ingest_reopen_ideas(
     """Idempotently ingest mined ideas into ``.ops/reopen_radar.jsonl``.
 
     Returns ``(ingested_count, skipped_existing_count, resolved_store_path)``.
-    Existing entries (matched by ``hypothesis_id`` or ``intake_fingerprint``)
-    are never duplicated or overwritten.
+    Existing entries (matched by ``hypothesis_id``, ``intake_fingerprint``,
+    normalized ``(title, source_kind, blocker)``, or cross-source
+    ``(title, blocker)``) are never duplicated or overwritten.
     """
-    now = now_utc or utc_now_iso()
-    reg = ReopenRadarRegistry(store_path=store_path, repo_root=Path(repo_root).resolve())
-    existing_ids: set[str] = set()
-    existing_fps: set[str] = set()
-    for hyp in reg.list_all():
-        existing_ids.add(hyp.hypothesis_id)
-        fp = hyp.metadata.get("intake_fingerprint")
-        if isinstance(fp, str) and fp:
-            existing_fps.add(fp)
-
-    ingested = 0
-    skipped = 0
-    for idea in ideas:
-        if idea.hypothesis_id in existing_ids or idea.intake_fingerprint in existing_fps:
-            skipped += 1
-            continue
-        if not dry_run:
-            reg.register(idea.to_hypothesis(now_utc=now))
-        existing_ids.add(idea.hypothesis_id)
-        existing_fps.add(idea.intake_fingerprint)
-        ingested += 1
-
-    return ingested, skipped, str(reg.store_path)
+    ingested, skipped, resolved_store, _skipped_fps = _ingest_reopen_ideas_with_dedup(
+        repo_root,
+        ideas,
+        store_path=store_path,
+        dry_run=dry_run,
+        now_utc=now_utc,
+    )
+    return ingested, skipped, resolved_store
 
 
 def scan_and_ingest(
@@ -1079,7 +1191,9 @@ def scan_and_ingest(
     """Scan ``repo_root``, optionally refine with S2, and idempotently ingest."""
     root = Path(repo_root).resolve()
     now = now_utc or utc_now_iso()
-    mined, scanned_files, source_counts = mine_repo_ideas(root)
+    mined, scanned_files, source_counts, intra_dup_count, intra_dup_fps = (
+        _mine_repo_ideas_with_dedup(root)
+    )
 
     client, s2_enabled = _resolve_optional_s2_client(use_s2, s2_client)
     s2_refined = 0
@@ -1097,13 +1211,14 @@ def scan_and_ingest(
     else:
         final_ideas = mined
 
-    ingested, skipped, resolved_store = ingest_reopen_ideas(
+    ingested, skipped, resolved_store, skipped_fps = _ingest_reopen_ideas_with_dedup(
         root,
         final_ideas,
         store_path=store_path,
         dry_run=dry_run,
         now_utc=now,
     )
+    dedup_fps = tuple(sorted(set(intra_dup_fps) | set(skipped_fps)))
 
     return IntakeReport(
         repo_root=str(root),
@@ -1120,7 +1235,31 @@ def scan_and_ingest(
         hypothesis_ids=tuple(i.hypothesis_id for i in final_ideas),
         ideas=tuple(final_ideas),
         dry_run=dry_run,
+        duplicate_filtered_count=intra_dup_count + skipped,
+        deduplicated_fingerprints=dedup_fps,
     )
+
+
+def compile_ideas_to_blueprints(
+    ideas_or_report: Sequence[ReopenIdeaV1] | IntakeReport,
+    *,
+    max_turns: int | None = None,
+    redact_egress: bool = True,
+) -> list[Any]:
+    """Compile mined ``ReopenIdeaV1`` items into distill-mind blueprint receipts."""
+    from fractalpus.pilots.distill_mind.blueprint_compiler import (
+        compile_blueprint_from_reopen_idea,
+    )
+
+    ideas = ideas_or_report.ideas if isinstance(ideas_or_report, IntakeReport) else ideas_or_report
+    return [
+        compile_blueprint_from_reopen_idea(
+            idea,
+            max_turns=max_turns,
+            redact_egress=redact_egress,
+        )
+        for idea in ideas
+    ]
 
 
 def status_summary(
@@ -1165,6 +1304,7 @@ __all__ = [
     "DEFAULT_S2_MODEL",
     "IntakeReport",
     "ReopenIdeaV1",
+    "compile_ideas_to_blueprints",
     "compute_intake_fingerprint",
     "extract_predicates_s0",
     "ingest_reopen_ideas",

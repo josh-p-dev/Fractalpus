@@ -411,7 +411,14 @@ def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     p_create.add_argument("--body-file", default="")
     p_create.add_argument("--milestone", default="")
     p_create.add_argument("--label", action="append", default=[])
-    p_create.add_argument("--epic", type=int, default=0, help="Parent Epic issue number to link via addSubIssue")
+    p_create.add_argument(
+        "--epic",
+        "--parent",
+        dest="epic",
+        type=int,
+        default=0,
+        help="Parent Epic issue number to link via addSubIssue in one atomic command (alias: --parent)",
+    )
     p_create.add_argument("--dry-run", action="store_true", default=False, help="Preview planned create as single-line JSON without mutating GitHub")
     p_create.add_argument("--no-dedup", action="store_true", default=False, help="Skip Gear-0/Gear-1 semantic deduplication")
     p_create.add_argument("--force", action="store_true", default=False, help="Bypass duplicate-issue block")
@@ -420,7 +427,14 @@ def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
 
     p_link = sub.add_parser("link", help="Link existing issue as native sub-issue of an Epic")
     p_link.add_argument("-R", "--repo", default="")
-    p_link.add_argument("--epic", type=int, required=True)
+    p_link.add_argument(
+        "--epic",
+        "--parent",
+        dest="epic",
+        type=int,
+        required=True,
+        help="Parent Epic issue number (alias: --parent)",
+    )
     p_link.add_argument("--issue", type=int, required=True)
     p_link.add_argument(
         "--replace-parent",

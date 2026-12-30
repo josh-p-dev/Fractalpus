@@ -318,16 +318,70 @@ def cmd_blackboard(args: argparse.Namespace) -> int:
 
 
 def cmd_tablets(args: argparse.Namespace) -> int:
-    from fractalpus.federated_tablets import FederatedRegistry
+    from fractalpus.federated_tablets import FederatedRegistry, IntegrityError
 
     reg_dir = Path(getattr(args, "registry_dir", None) or ".ops/tablets")
-    registry = FederatedRegistry(reg_dir)
-    bundles = registry.list_bundles() if hasattr(registry, "list_bundles") else []
-    payload = {"registry_dir": str(reg_dir), "bundle_count": len(bundles)}
+    registry = FederatedRegistry()
+    exists = reg_dir.exists() and reg_dir.is_dir()
+    sync_summary: dict[str, Any] = {
+        "admitted": 0,
+        "duplicates": 0,
+        "expired": 0,
+        "superseded": 0,
+        "rejected_hygiene": 0,
+        "rejected_integrity": 0,
+        "rejected_local_check": 0,
+    }
+    warning: str | None = None
+    if exists:
+        try:
+            report = registry.sync_from_directory(reg_dir)
+            sync_summary = {
+                "admitted": len(report.admitted),
+                "duplicates": len(report.duplicates),
+                "expired": len(report.expired),
+                "superseded": len(report.superseded),
+                "rejected_hygiene": len(report.rejected_hygiene),
+                "rejected_integrity": len(report.rejected_integrity),
+                "rejected_local_check": len(report.rejected_local_check),
+            }
+        except IntegrityError as exc:
+            warning = str(exc)
+
+    if hasattr(registry, "active_bundles"):
+        bundles = registry.active_bundles()
+    elif hasattr(registry, "list_bundles"):
+        bundles = registry.list_bundles()
+    else:
+        bundles = []
+
+    bundle_items = [
+        {
+            "bundle_id": rec.bundle.bundle_id,
+            "artifact_type": rec.bundle.artifact_type,
+            "publisher_id": rec.bundle.publisher_id,
+            "trust_tier": rec.trust_tier,
+            "expiry_utc": rec.bundle.expiry_utc,
+        }
+        for rec in bundles
+        if hasattr(rec, "bundle")
+    ]
+    payload: dict[str, Any] = {
+        "ok": True,
+        "registry_dir": str(reg_dir),
+        "registry_exists": exists,
+        "bundle_count": len(bundles),
+        "total_records": len(getattr(registry, "_records", {})),
+        "bundles": bundle_items,
+        "sync": sync_summary,
+    }
+    if warning:
+        payload["warning"] = warning
     if getattr(args, "json", False):
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:
-        print(f"tablets registry_dir={reg_dir} bundles={len(bundles)}")
+        status_note = "" if exists else " (empty/uninitialized)"
+        print(f"tablets registry_dir={reg_dir} bundles={len(bundles)}{status_note}")
     return 0
 
 

@@ -59,10 +59,10 @@ priv fn is_write_mode(mode: str) -> bool {
     return mode == "write" || mode == "mutate"
 }
 
-pub fn ConflictDetector.new() -> ConflictDetector {
+pub fn ConflictDetector.new() -> ConflictDetector needs { std.sys.Random } fails { std.sys.IoError } {
     return ConflictDetector {
-        epochs: std.SecureMap.new<str, u64>()
-        leases: std.SecureMap.new<str, LeaseEntry>()
+        epochs: std.SecureMap.new<str, u64>()?
+        leases: std.SecureMap.new<str, LeaseEntry>()?
         next_lease_seq: 0
         total_commits: 0
         total_serializes: 0
@@ -508,9 +508,9 @@ pub fn ConflictDetector.inspect(
 }
 
 /// Reset all leases, epochs, and counters.
-pub fn ConflictDetector.reset(mut det: ConflictDetector) {
-    det.epochs = std.SecureMap.new<str, u64>()
-    det.leases = std.SecureMap.new<str, LeaseEntry>()
+pub fn ConflictDetector.reset(mut det: ConflictDetector) needs { std.sys.Random } fails { std.sys.IoError } {
+    det.epochs = std.SecureMap.new<str, u64>()?
+    det.leases = std.SecureMap.new<str, LeaseEntry>()?
     det.next_lease_seq = 0
     det.total_commits = 0
     det.total_serializes = 0

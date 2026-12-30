@@ -1,8 +1,8 @@
 namespace speculative_conflict_detector
 
-@test
-fn acquire_serialize_and_expiry_takeover() {
-    let det = ConflictDetector.new()
+test "acquire_serialize_and_expiry_takeover" {
+    provide { std.sys.Host } {
+    let det = ConflictDetector.new()?
     let a1 = det.acquire("hwnd:10", "input:email", "agent-a", 0, "write", 500, 100, "l-1")
     assert(a1.decision == "COMMIT")
     assert(a1.reason == "lease_acquired")
@@ -17,11 +17,12 @@ fn acquire_serialize_and_expiry_takeover() {
     let a2 = det.acquire("hwnd:10", "input:email", "agent-b", 0, "mutate", 500, 600, "l-3")
     assert(a2.decision == "COMMIT")
     assert(a2.holder_agent_id == "agent-b")
+    }
 }
 
-@test
-fn commit_advances_epoch_and_rejects_stale() {
-    let det = ConflictDetector.new()
+test "commit_advances_epoch_and_rejects_stale" {
+    provide { std.sys.Host } {
+    let det = ConflictDetector.new()?
     let a1 = det.acquire("tab:1", "btn:save", "agent-a", 0, "write", 1000, 0, "l-1")
     assert(a1.decision == "COMMIT")
 
@@ -37,11 +38,12 @@ fn commit_advances_epoch_and_rejects_stale() {
     assert(stale.decision == "ROLLBACK")
     assert(stale.reason == "epoch_diverged")
     assert(stale.current_epoch == 1)
+    }
 }
 
-@test
-fn check_is_read_only_and_read_leases_coexist() {
-    let det = ConflictDetector.new()
+test "check_is_read_only_and_read_leases_coexist" {
+    provide { std.sys.Host } {
+    let det = ConflictDetector.new()?
     let r1 = det.acquire("tab:2", "lbl:status", "agent-a", 0, "read", 1000, 0, "r-1")
     assert(r1.decision == "COMMIT")
 
@@ -54,11 +56,12 @@ fn check_is_read_only_and_read_leases_coexist() {
     let ins = det.inspect("tab:2", "lbl:status")
     assert(ins.active_leases == 2)
     assert(ins.total_serializes == 0)
+    }
 }
 
-@test
-fn rollback_release_and_reset() {
-    let det = ConflictDetector.new()
+test "rollback_release_and_reset" {
+    provide { std.sys.Host } {
+    let det = ConflictDetector.new()?
     let a1 = det.acquire("win:3", "chk:agree", "agent-a", 0, "mutate", 1000, 0, "m-1")
     assert(a1.decision == "COMMIT")
 
@@ -73,7 +76,7 @@ fn rollback_release_and_reset() {
     assert(rel.status == "RELEASED")
     assert(rel.decision == "COMMIT")
 
-    det.reset()
+    det.reset()?
     let ins = det.inspect("win:3", "chk:agree")
     assert(ins.status == "OK")
     assert(ins.current_epoch == 0)
@@ -81,4 +84,5 @@ fn rollback_release_and_reset() {
     assert(ins.total_commits == 0)
     assert(ins.total_serializes == 0)
     assert(ins.total_rollbacks == 0)
+    }
 }

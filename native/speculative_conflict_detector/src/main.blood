@@ -7,8 +7,9 @@ priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 priv fn cursor_str_or_empty(cur: std.json.Cursor, field: str) -> str {
-    let v = cur.field(field) catch { std.json.Bad { .. } => return "" }
-    return v.as_str() catch { std.json.Bad { .. } => "" }
+    let fallback: str = ""
+    let v = cur.field(field) catch { std.json.Bad { .. } => return fallback }
+    return v.as_str() catch { std.json.Bad { .. } => fallback }
 }
 
 priv fn cursor_u64_or_zero(cur: std.json.Cursor, field: str) -> u64 {
@@ -16,8 +17,8 @@ priv fn cursor_u64_or_zero(cur: std.json.Cursor, field: str) -> u64 {
     return v.as_u64() catch { std.json.Bad { .. } => 0 }
 }
 
-priv fn run_self_test() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let det = ConflictDetector.new()
+priv fn run_self_test() -> u8 needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+    let det = ConflictDetector.new()?
     let a1 = det.acquire("hwnd:1", "btn:submit", "agent-a", 0, "write", 1000, 100, "l-1")
     if a1.decision != "COMMIT" || a1.reason != "lease_acquired" {
         write_line("{\"status\":\"FAIL\",\"step\":\"acquire_1\"}")?
@@ -64,14 +65,12 @@ priv fn run_self_test() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } 
     return 0
 }
 
-priv fn dispatch_line(mut det: ConflictDetector, line: str) -> str {
+priv fn dispatch_line(mut det: ConflictDetector, line: str) -> str needs { std.sys.Random } fails { std.sys.IoError } {
     let trimmed = line.trim()
     if trimmed.is_empty() {
         return ""
     }
-    let cur = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of()) catch {
-        std.json.Bad { .. } => return "{\"status\":\"ERROR\",\"error\":\"invalid_json\"}"
-    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
     let op = cursor_str_or_empty(cur, "op")
     match op {
         "acquire" => {
@@ -137,7 +136,7 @@ priv fn dispatch_line(mut det: ConflictDetector, line: str) -> str {
             return std.json.encode(res)
         }
         "reset" => {
-            det.reset()
+            det.reset()?
             return "{\"status\":\"OK\"}"
         }
         _ => {
@@ -160,9 +159,9 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
         }
 
         let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
-        let det = ConflictDetector.new()
+        let det = ConflictDetector.new()?
         for line in input.lines() {
-            let out = dispatch_line(mut det, line)
+            let out = dispatch_line(mut det, line)?
             if !out.is_empty() {
                 write_line(out)?
             }

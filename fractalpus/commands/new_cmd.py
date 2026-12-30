@@ -19,6 +19,8 @@ from typing import Any
 from fractalpus.commands import CommandSpec
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+_VAR_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+_INPUT_REF_RE = re.compile(r"\$\{\{\s*inputs\.([A-Za-z_][A-Za-z0-9_-]*)\s*\}\}")
 _STEP_OUT_REF_RE = re.compile(
     r"\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)\s*\}\}"
 )
@@ -313,6 +315,210 @@ def _adapt_doc_identity(doc: dict[str, Any], name: str) -> dict[str, Any]:
     return adapted
 
 
+def _parse_var_entries(entries: list[str] | None) -> tuple[dict[str, str], str | None]:
+    """Parse repeatable ``--var key=val`` entries into a dict."""
+    parsed: dict[str, str] = {}
+    for raw in entries or []:
+        if not isinstance(raw, str) or "=" not in raw:
+            return {}, (
+                f"Invalid --var entry {raw!r}: expected 'key=val' format."
+            )
+        key, val = raw.split("=", 1)
+        key = key.strip()
+        if not key or not _VAR_KEY_RE.match(key):
+            return {}, (
+                f"Invalid --var key {key!r} in {raw!r}: key must start with a letter or '_' "
+                "and contain only letters, digits, '_' or '-'."
+            )
+        parsed[key] = val
+    return parsed, None
+
+
+def _extract_template_parameters(doc: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Extract normalized parameter schemas from a SmartScript document's inputs."""
+    raw_inputs = doc.get("inputs")
+    if not isinstance(raw_inputs, dict):
+        return {}
+    params: dict[str, dict[str, Any]] = {}
+    for name, spec in raw_inputs.items():
+        if not isinstance(name, str) or not name:
+            continue
+        if isinstance(spec, dict):
+            params[name] = {
+                "type": str(spec.get("type") or "string"),
+                "required": bool(spec.get("required", False)),
+                "default": spec.get("default") if "default" in spec else None,
+                "description": str(spec.get("description") or ""),
+            }
+        else:
+            params[name] = {
+                "type": "string",
+                "required": False,
+                "default": spec,
+                "description": "",
+            }
+    return params
+
+
+def _coerce_var_value(key: str, raw: str, param_type: str) -> tuple[Any, str | None]:
+    norm = param_type.strip().lower()
+    if norm in ("integer", "int"):
+        try:
+            return int(raw), None
+        except ValueError:
+            return None, f"Variable '{key}' expects integer, got {raw!r}."
+    if norm in ("number", "float"):
+        try:
+            return float(raw), None
+        except ValueError:
+            return None, f"Variable '{key}' expects number, got {raw!r}."
+    if norm in ("boolean", "bool"):
+        low = raw.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True, None
+        if low in ("false", "0", "no", "off"):
+            return False, None
+        return None, f"Variable '{key}' expects boolean (true/false), got {raw!r}."
+    return raw, None
+
+
+def _prompt_for_var(
+    key: str,
+    *,
+    description: str,
+    default: Any,
+    has_default: bool,
+) -> tuple[str | None, str | None]:
+    label = f"Value for '{key}'"
+    if has_default:
+        label += f" [{default}]"
+    if description:
+        label += f" ({description})"
+    try:
+        entered = input(f"{label}: ")
+    except EOFError:
+        if has_default:
+            return str(default), None
+        return None, f"EOF while prompting for required variable '{key}'."
+    if not entered and has_default:
+        return str(default), None
+    if not entered:
+        return None, f"Required variable '{key}' must not be empty."
+    return entered, None
+
+
+def _resolve_template_vars(
+    doc: dict[str, Any],
+    raw_vars: dict[str, str],
+    *,
+    interactive: bool,
+    as_json: bool,
+) -> tuple[dict[str, Any], str | None]:
+    """Resolve template variables using --var overrides, defaults, or interactive prompts."""
+    raw_inputs = doc.get("inputs")
+    inputs_map = raw_inputs if isinstance(raw_inputs, dict) else {}
+    resolved: dict[str, Any] = {}
+    can_prompt = interactive or (sys.stdin.isatty() and not as_json)
+
+    # First coerce any explicitly supplied --var values.
+    for key, raw_val in raw_vars.items():
+        spec = inputs_map.get(key)
+        param_type = str(spec.get("type") or "string") if isinstance(spec, dict) else "string"
+        coerced, err = _coerce_var_value(key, raw_val, param_type)
+        if err:
+            return {}, err
+        resolved[key] = coerced
+
+    missing_required: list[str] = []
+    for key, spec in inputs_map.items():
+        if key in resolved:
+            continue
+        is_dict = isinstance(spec, dict)
+        is_required = bool(spec.get("required", False)) if is_dict else False
+        has_default = (
+            ("default" in spec and spec["default"] is not None)
+            if is_dict
+            else (spec is not None)
+        )
+        default_val = spec.get("default") if is_dict else spec
+        param_type = str(spec.get("type") or "string") if is_dict else "string"
+        desc = str(spec.get("description") or "") if is_dict else ""
+
+        if interactive and is_required:
+            raw_entered, prompt_err = _prompt_for_var(
+                key,
+                description=desc,
+                default=default_val,
+                has_default=has_default,
+            )
+            if prompt_err or raw_entered is None:
+                return {}, prompt_err or f"Missing required variable '{key}'."
+            coerced, err = _coerce_var_value(key, raw_entered, param_type)
+            if err:
+                return {}, err
+            resolved[key] = coerced
+        elif can_prompt and is_required and not has_default:
+            raw_entered, prompt_err = _prompt_for_var(
+                key,
+                description=desc,
+                default=default_val,
+                has_default=False,
+            )
+            if prompt_err or raw_entered is None:
+                return {}, prompt_err or f"Missing required variable '{key}'."
+            coerced, err = _coerce_var_value(key, raw_entered, param_type)
+            if err:
+                return {}, err
+            resolved[key] = coerced
+        elif has_default:
+            resolved[key] = default_val
+        elif is_required:
+            missing_required.append(key)
+
+    if missing_required:
+        joined = ", ".join(missing_required)
+        return {}, (
+            f"Missing required template variable(s): {joined}. "
+            "Pass values with --var key=val or run with --interactive."
+        )
+    return resolved, None
+
+
+def _substitute_input_refs(value: Any, resolved_vars: dict[str, Any]) -> Any:
+    if isinstance(value, str):
+        def _replace(match: re.Match[str]) -> str:
+            key = match.group(1)
+            if key in resolved_vars:
+                return str(resolved_vars[key])
+            return match.group(0)
+
+        return _INPUT_REF_RE.sub(_replace, value)
+    if isinstance(value, dict):
+        return {k: _substitute_input_refs(v, resolved_vars) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_substitute_input_refs(item, resolved_vars) for item in value]
+    return value
+
+
+def _apply_template_vars(
+    doc: dict[str, Any],
+    resolved_vars: dict[str, Any],
+) -> dict[str, Any]:
+    """Update input defaults and substitute ``${{ inputs.<key> }}`` placeholders."""
+    if not resolved_vars:
+        return doc
+    adapted = json.loads(json.dumps(doc))
+    inputs_map = adapted.get("inputs")
+    if isinstance(inputs_map, dict):
+        for key, val in resolved_vars.items():
+            if key in inputs_map and isinstance(inputs_map[key], dict):
+                inputs_map[key]["default"] = val
+    for section in ("description", "outputs", "steps"):
+        if section in adapted:
+            adapted[section] = _substitute_input_refs(adapted[section], resolved_vars)
+    return adapted
+
+
 def _iter_step_refs(value: Any) -> list[tuple[str, str]]:
     refs: list[tuple[str, str]] = []
     if isinstance(value, str):
@@ -555,6 +761,61 @@ def _cmd_list(*, as_json: bool) -> int:
     return 0
 
 
+def _cmd_list_templates(*, as_json: bool) -> int:
+    templates: list[dict[str, Any]] = []
+    for name in sorted(_BUILTIN_STARTERS):
+        meta = _BUILTIN_STARTERS[name]
+        found = _resolve_starter_file(name)
+        source = str(found) if found is not None else "embedded-fallback"
+        exists = found is not None
+        doc: dict[str, Any]
+        if found is not None:
+            try:
+                doc = _load_json_object(found)
+            except (OSError, ValueError, TypeError):
+                doc = _build_embedded_starter(name)
+        else:
+            doc = _build_embedded_starter(name)
+        description = (
+            doc["description"].strip()
+            if isinstance(doc.get("description"), str) and doc["description"].strip()
+            else meta["description"]
+        )
+        version = str(doc.get("version") or "1.0.0")
+        raw_tags = doc.get("tags")
+        tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else list(meta["tags"])
+        templates.append(
+            {
+                "name": name,
+                "description": description,
+                "version": version,
+                "tags": tags,
+                "source": source,
+                "exists": exists,
+                "parameters": _extract_template_parameters(doc),
+            }
+        )
+
+    if as_json:
+        _emit_json({"ok": True, "kind": "list-templates", "templates": templates})
+    else:
+        print("Available SmartScript templates:")
+        for item in templates:
+            status = "file" if item["exists"] else "embedded"
+            print(f"  {item['name']:<24} [{status}] {item['description']}")
+            for pname, pmeta in item["parameters"].items():
+                req = "required" if pmeta["required"] else "optional"
+                default_info = (
+                    f", default={pmeta['default']!r}"
+                    if pmeta["default"] is not None
+                    else ""
+                )
+                print(
+                    f"    --var {pname}=<{pmeta['type']}> ({req}{default_info})"
+                )
+    return 0
+
+
 def _build_pack_manifest(
     *,
     name: str,
@@ -586,12 +847,22 @@ def _render_json_bytes(doc: dict[str, Any]) -> bytes:
 def cmd_new(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
     list_flag = bool(getattr(args, "list_starters", False))
+    list_templates_flag = bool(getattr(args, "list_templates", False))
+    interactive = bool(getattr(args, "interactive", False))
+    raw_var_entries: list[str] = list(getattr(args, "vars", None) or [])
     targets: list[str] = list(getattr(args, "targets", None) or [])
     template_arg: str | None = getattr(args, "template", None)
     force = bool(getattr(args, "force", False))
 
+    if list_templates_flag:
+        return _cmd_list_templates(as_json=as_json)
+
     if list_flag or (len(targets) == 1 and targets[0] == "list"):
         return _cmd_list(as_json=as_json)
+
+    parsed_vars, var_err = _parse_var_entries(raw_var_entries)
+    if var_err:
+        return _emit_error(var_err, as_json=as_json, exit_code=2)
 
     if not targets:
         return _emit_error(
@@ -666,6 +937,17 @@ def cmd_new(args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001
         return _emit_error(str(exc), as_json=as_json, exit_code=1)
 
+    # Resolve and apply template variables (via --var, defaults, or interactive prompt).
+    resolved_vars, resolve_err = _resolve_template_vars(
+        doc,
+        parsed_vars,
+        interactive=interactive,
+        as_json=as_json,
+    )
+    if resolve_err:
+        return _emit_error(resolve_err, as_json=as_json, exit_code=2)
+    doc = _apply_template_vars(doc, resolved_vars)
+
     # Validate in memory BEFORE touching disk.
     validation_errors, validated_with = _validate_with_optional_depot(doc)
     if validation_errors:
@@ -727,17 +1009,18 @@ def cmd_new(args: argparse.Namespace) -> int:
     )
 
     if as_json:
-        _emit_json(
-            {
-                "ok": True,
-                "kind": kind,
-                "name": name,
-                "files": written_files,
-                "sha256": digest,
-                "template": used_template,
-                "validated_with": validated_with,
-            }
-        )
+        payload: dict[str, Any] = {
+            "ok": True,
+            "kind": kind,
+            "name": name,
+            "files": written_files,
+            "sha256": digest,
+            "template": used_template,
+            "validated_with": validated_with,
+        }
+        if resolved_vars:
+            payload["vars"] = resolved_vars
+        _emit_json(payload)
     else:
         print(f"Scaffolded {kind} '{name}' ({validated_with}):")
         for fpath in written_files:
@@ -778,7 +1061,15 @@ def register_parser(
         help="List all built-in starter playbooks and exit.",
     )
     p_new.add_argument(
+        "--list-templates",
+        dest="list_templates",
+        action="store_true",
+        help="List available templates with descriptions and parameter schemas.",
+    )
+    p_new.add_argument(
         "--out",
+        "--output",
+        dest="out",
         default=None,
         help="Output directory for scaffolded files (default: current directory).",
     )
@@ -791,6 +1082,19 @@ def register_parser(
         "--template",
         default=None,
         help="Built-in starter name or path to an existing .smartscript.json template.",
+    )
+    p_new.add_argument(
+        "--var",
+        dest="vars",
+        action="append",
+        default=[],
+        metavar="KEY=VAL",
+        help="Template variable override in key=val format (repeatable).",
+    )
+    p_new.add_argument(
+        "--interactive",
+        action="store_true",
+        help="Prompt interactively for missing required template variables.",
     )
     p_new.add_argument(
         "--force",

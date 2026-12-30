@@ -27,7 +27,11 @@ from fractalpus.smartscripts.port_graph import (
 
 from .depot_registry import DepotRegistry, DepotRegistryError, PackRef
 from .depot_store import DepotStore
-from .depot_verifier import DepotVerificationError, verify_pack_or_raise
+from .depot_verifier import (
+    DepotVerificationError,
+    verify_manifest_signature_or_raise,
+    verify_pack_or_raise,
+)
 
 __all__ = [
     "PipelineValidationError",
@@ -55,6 +59,8 @@ class ProvenanceReceipt:
     sha256: str
     verified: bool
     pack_id: str
+    signed: bool = False
+    signer: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -62,6 +68,8 @@ class ProvenanceReceipt:
             "sha256": self.sha256,
             "verified": self.verified,
             "pack_id": self.pack_id,
+            "signed": self.signed,
+            "signer": self.signer,
         }
 
 
@@ -216,6 +224,11 @@ def _resolve_depot_step(
     uses: str,
     registry: DepotRegistry | None,
     store: DepotStore | None,
+    require_signed: bool = False,
+    signature_secret: bytes | str | None = None,
+    trusted_keys: Mapping[str, bytes | str] | None = None,
+    public_key: bytes | str | None = None,
+    verify_shell_patterns: bool = True,
 ) -> tuple[str, tuple[PortSpec, ...], tuple[PortSpec, ...], ProvenanceReceipt]:
     try:
         parsed_ref = PackRef.parse(uses)
@@ -224,17 +237,38 @@ def _resolve_depot_step(
 
     if registry is not None:
         if store is not None:
-            record = store.install(uses, registry, verifier=verify_pack_or_raise)
+            record = store.install(
+                uses,
+                registry,
+                verifier=verify_pack_or_raise,
+                require_signed=require_signed,
+                signature_secret=signature_secret,
+                trusted_keys=trusted_keys,
+                public_key=public_key,
+                verify_shell_patterns=verify_shell_patterns,
+            )
             entry = registry.resolve(uses)
+            is_signed = bool(entry.signature is not None or registry.manifest.signature is not None)
             receipt = ProvenanceReceipt(
                 pack_ref=uses,
                 sha256=record.sha256,
                 verified=True,
                 pack_id=entry.pack_id,
+                signed=is_signed,
+                signer=entry.signer or registry.manifest.signer,
             )
             return entry.pack_id, entry.inputs, entry.outputs, receipt
 
         entry = registry.resolve(uses)
+        if registry.manifest.signature is not None:
+            verify_manifest_signature_or_raise(
+                registry.manifest.to_dict(),
+                secret=signature_secret,
+                trusted_keys=trusted_keys,
+                public_key=public_key,
+                require_signature=True,
+                pack_id=entry.pack_id,
+            )
         payload = registry.load_payload(entry)
         expected_hash = parsed_ref.sha256 or entry.sha256
         result = verify_pack_or_raise(
@@ -242,12 +276,24 @@ def _resolve_depot_step(
             expected_sha256=expected_hash,
             require_hash=True,
             pack_id=entry.pack_id,
+            manifest=entry.to_dict(),
+            signature=entry.signature,
+            signature_secret=signature_secret,
+            trusted_keys=trusted_keys,
+            public_key=public_key,
+            signature_alg=entry.signature_alg,
+            signer=entry.signer,
+            require_signed=require_signed,
+            check_shell_patterns=verify_shell_patterns,
         )
+        is_signed = bool(entry.signature is not None or registry.manifest.signature is not None)
         receipt = ProvenanceReceipt(
             pack_ref=uses,
             sha256=result.sha256,
             verified=bool(result.ok),
             pack_id=entry.pack_id,
+            signed=is_signed,
+            signer=entry.signer or registry.manifest.signer,
         )
         return entry.pack_id, entry.inputs, entry.outputs, receipt
 
@@ -268,13 +314,22 @@ def _resolve_depot_step(
                 result,
             )
         record = store.get_record(parsed_ref.pack_id)
-        in_ports = _parse_port_specs(record.metadata.get("inputs")) if record else ()
-        out_ports = _parse_port_specs(record.metadata.get("outputs")) if record else ()
+        rec_meta = record.metadata if record is not None else {}
+        is_signed = bool(rec_meta.get("signed"))
+        if require_signed and not is_signed:
+            raise DepotVerificationError(
+                f"Installed pack '{parsed_ref.pack_id}' is unsigned but require_signed=True",
+                result,
+            )
+        in_ports = _parse_port_specs(rec_meta.get("inputs")) if record else ()
+        out_ports = _parse_port_specs(rec_meta.get("outputs")) if record else ()
         receipt = ProvenanceReceipt(
             pack_ref=uses,
             sha256=result.sha256,
             verified=True,
             pack_id=parsed_ref.pack_id,
+            signed=is_signed,
+            signer=str(rec_meta["signer"]) if rec_meta.get("signer") else None,
         )
         return parsed_ref.pack_id, in_ports, out_ports, receipt
 
@@ -288,6 +343,11 @@ def resolve_pipeline(
     *,
     registry: DepotRegistry | None = None,
     store: DepotStore | None = None,
+    require_signed: bool = False,
+    signature_secret: bytes | str | None = None,
+    trusted_keys: Mapping[str, bytes | str] | None = None,
+    public_key: bytes | str | None = None,
+    verify_shell_patterns: bool = True,
 ) -> ResolvedPipeline:
     """Resolve and validate a ``smartscript.v2`` playbook pipeline specification."""
     if not isinstance(spec, Mapping):
@@ -339,6 +399,11 @@ def resolve_pipeline(
                 uses=uses,
                 registry=registry,
                 store=store,
+                require_signed=require_signed,
+                signature_secret=signature_secret,
+                trusted_keys=trusted_keys,
+                public_key=public_key,
+                verify_shell_patterns=verify_shell_patterns,
             )
 
         inputs = _merge_ports(pack_inputs, step_in_overrides)
@@ -475,6 +540,11 @@ def validate_playbook_spec(
     *,
     registry: DepotRegistry | None = None,
     store: DepotStore | None = None,
+    require_signed: bool = False,
+    signature_secret: bytes | str | None = None,
+    trusted_keys: Mapping[str, bytes | str] | None = None,
+    public_key: bytes | str | None = None,
+    verify_shell_patterns: bool = True,
 ) -> dict[str, Any]:
     """Validate a playbook specification and return a structured summary dict."""
     schema_version = (
@@ -491,7 +561,16 @@ def validate_playbook_spec(
     step_count = len(raw_steps) if isinstance(raw_steps, (list, tuple)) else 0
 
     try:
-        resolved = resolve_pipeline(spec, registry=registry, store=store)
+        resolved = resolve_pipeline(
+            spec,
+            registry=registry,
+            store=store,
+            require_signed=require_signed,
+            signature_secret=signature_secret,
+            trusted_keys=trusted_keys,
+            public_key=public_key,
+            verify_shell_patterns=verify_shell_patterns,
+        )
     except (PipelineValidationError, DepotVerificationError, DepotRegistryError) as exc:
         return {
             "ok": False,

@@ -607,7 +607,7 @@ priv fn run_serve_loop() -> u8 needs { std.sys.Random, std.sys.Stdio } {
     0u8
 }
 
-pub fn run_cli(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Random, std.sys.Stdio } {
     if args.len() == 0u64 {
         write_stdout_line(health_json())
         return 0u8

@@ -206,7 +206,7 @@ priv fn smoke_dirty_tile_s0() -> bool needs { std.sys.Fs, std.sys.Random } {
     }
 }
 
-priv fn smoke_input_lease_arbiter() -> bool needs { std.sys.Clock, std.sys.Random } {
+priv fn smoke_input_lease_arbiter() -> bool needs { std.sys.Random } {
     provide { std.sys.Stdio.Capture } {
         let code = input_lease_arbiter.run_cli(["ping"])
         code == 0u8

@@ -19,7 +19,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
+from fractalpus.infra.subprocess_util import (
+    headless_subprocess_kwargs as windows_silent_subprocess_kwargs,
+)
 
 _FILE_LINE_RE = re.compile(
     r"(?<![\w./\\])([A-Za-z0-9_./\\-]+\.[A-Za-z0-9_]+):(\d+)(?:-\d+)?"
@@ -220,7 +222,7 @@ def _execute_verification_command(
             capture_output=True,
             text=True,
             timeout=timeout_s,
-            **headless_subprocess_kwargs(),
+            **windows_silent_subprocess_kwargs(),
         )
     except subprocess.TimeoutExpired:
         digest = hashlib.sha256(f"timeout:{argv}".encode()).hexdigest()[:16]
@@ -361,3 +363,77 @@ def verify_astra_findings(
         verified_scars=verified_scars,
         unverified_findings=unverified_findings,
     )
+
+
+@dataclass(frozen=True)
+class WitnessVerdict:
+    """Aggregated merge-gate verdict derived from witness verification output."""
+
+    decision: str  # approve | advisory_unverified | block_verified_scar | degraded_pass
+    blocks_merge: bool
+    verdict_sha256: str
+    verified_scar_count: int
+    unverified_finding_count: int
+    blocking_scar_ids: list[str] = field(default_factory=list)
+    risk_band: str = "medium"
+    degraded_reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "decision": self.decision,
+            "blocks_merge": self.blocks_merge,
+            "verdict_sha256": self.verdict_sha256,
+            "verified_scar_count": self.verified_scar_count,
+            "unverified_finding_count": self.unverified_finding_count,
+            "blocking_scar_ids": list(self.blocking_scar_ids),
+            "risk_band": self.risk_band,
+            "degraded_reason": self.degraded_reason,
+        }
+
+
+def aggregate_witness_verdict(
+    verification: WitnessVerificationResult,
+    *,
+    risk_band: str = "medium",
+    degraded_reason: str = "",
+) -> WitnessVerdict:
+    """Aggregate a ``WitnessVerificationResult`` into a deterministic ``WitnessVerdict``."""
+    verified_scar_count = len(verification.verified_scars)
+    unverified_finding_count = len(verification.unverified_findings)
+    blocking_scar_ids = [
+        s.scar_id
+        for s in verification.verified_scars
+        if str(s.severity).upper() in ("P0", "P1")
+    ]
+
+    if degraded_reason:
+        decision = "degraded_pass"
+        blocks_merge = False
+        blocking_scar_ids = []
+    elif blocking_scar_ids:
+        decision = "block_verified_scar"
+        blocks_merge = True
+    elif verification.unverified_findings:
+        decision = "advisory_unverified"
+        blocks_merge = False
+    else:
+        decision = "approve"
+        blocks_merge = False
+
+    verdict_payload = (
+        f"{decision}|{blocks_merge}|{risk_band}|{degraded_reason}|"
+        f"{verified_scar_count}|{unverified_finding_count}|{','.join(blocking_scar_ids)}"
+    )
+    verdict_sha256 = hashlib.sha256(verdict_payload.encode("utf-8")).hexdigest()
+
+    return WitnessVerdict(
+        decision=decision,
+        blocks_merge=blocks_merge,
+        verdict_sha256=verdict_sha256,
+        verified_scar_count=verified_scar_count,
+        unverified_finding_count=unverified_finding_count,
+        blocking_scar_ids=blocking_scar_ids,
+        risk_band=risk_band,
+        degraded_reason=degraded_reason,
+    )
+

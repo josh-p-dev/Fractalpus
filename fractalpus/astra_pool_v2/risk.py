@@ -22,7 +22,9 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus._paths import load_plugin_script
-from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
+from fractalpus.infra.subprocess_util import (
+    headless_subprocess_kwargs as windows_silent_subprocess_kwargs,
+)
 
 RISK_BANDS: tuple[str, ...] = ("skip", "low", "medium", "high", "critical")
 
@@ -141,6 +143,84 @@ class DiffRiskAssessment:
             "high_risk_paths": list(self.high_risk_paths),
             "changed_files": list(self.changed_files),
         }
+
+
+@dataclass(frozen=True)
+class RiskTierPolicy:
+    """Audit execution policy resolved from a DiffRiskAssessment."""
+
+    tier: str
+    should_audit: bool
+    max_passes: int
+    effort: str
+    require_witness_arbitration: bool
+    block_on_verified_p0_p1: bool
+    risk_band: str = "skip"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tier": self.tier,
+            "should_audit": bool(self.should_audit),
+            "max_passes": int(self.max_passes),
+            "effort": self.effort,
+            "require_witness_arbitration": bool(self.require_witness_arbitration),
+            "block_on_verified_p0_p1": bool(self.block_on_verified_p0_p1),
+            "risk_band": self.risk_band,
+        }
+
+
+def resolve_risk_tier_policy(assessment: DiffRiskAssessment) -> RiskTierPolicy:
+    """Resolve the audit policy tier for a given DiffRiskAssessment."""
+    band = assessment.band
+    if band in ("skip", "low"):
+        return RiskTierPolicy(
+            tier="skip",
+            should_audit=False,
+            max_passes=0,
+            effort="low",
+            require_witness_arbitration=False,
+            block_on_verified_p0_p1=False,
+            risk_band=band,
+        )
+    if band == "medium":
+        return RiskTierPolicy(
+            tier="standard",
+            should_audit=True,
+            max_passes=1,
+            effort="medium",
+            require_witness_arbitration=True,
+            block_on_verified_p0_p1=True,
+            risk_band="medium",
+        )
+    if band == "high":
+        return RiskTierPolicy(
+            tier="elevated",
+            should_audit=True,
+            max_passes=1,
+            effort="high",
+            require_witness_arbitration=True,
+            block_on_verified_p0_p1=True,
+            risk_band="high",
+        )
+    if band == "critical":
+        return RiskTierPolicy(
+            tier="strict",
+            should_audit=True,
+            max_passes=1,
+            effort="high",
+            require_witness_arbitration=True,
+            block_on_verified_p0_p1=True,
+            risk_band="critical",
+        )
+    return RiskTierPolicy(
+        tier="standard",
+        should_audit=bool(assessment.should_audit),
+        max_passes=1,
+        effort="medium",
+        require_witness_arbitration=True,
+        block_on_verified_p0_p1=True,
+        risk_band=band,
+    )
 
 
 def _normalize_path(raw: str) -> str:
@@ -445,7 +525,7 @@ def collect_git_diff(
         capture_output=True,
         text=True,
         timeout=15,
-        **headless_subprocess_kwargs(),
+        **windows_silent_subprocess_kwargs(),
     )
     head_sha = head_proc.stdout.strip().lower() if head_proc.returncode == 0 else ""
 
@@ -469,7 +549,7 @@ def collect_git_diff(
             capture_output=True,
             text=True,
             timeout=15,
-            **headless_subprocess_kwargs(),
+            **windows_silent_subprocess_kwargs(),
         )
         if verify.returncode == 0:
             diff_args = [f"{valid_base}...HEAD"]
@@ -483,7 +563,7 @@ def collect_git_diff(
         capture_output=True,
         text=True,
         timeout=30,
-        **headless_subprocess_kwargs(),
+        **windows_silent_subprocess_kwargs(),
     )
     files = [line.strip() for line in names_proc.stdout.splitlines() if line.strip()]
 
@@ -494,6 +574,6 @@ def collect_git_diff(
         capture_output=True,
         text=True,
         timeout=30,
-        **headless_subprocess_kwargs(),
+        **windows_silent_subprocess_kwargs(),
     )
     return files, diff_proc.stdout, head_sha

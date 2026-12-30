@@ -26,6 +26,7 @@ import argparse
 from collections.abc import Callable, Iterable, Mapping, Sequence
 import copy
 from dataclasses import dataclass, field
+import fnmatch
 import graphlib
 import hashlib
 import importlib.util
@@ -43,15 +44,20 @@ ACTIVE_NODE_KINDS: frozenset[str] = frozenset(
         "det",
         "jev_s1",
         "embedded_s2",
+        "multimodal_s2",
         "agentic_explore",
         "escalate_s2",
+        "ghost_hands_act",
         "call",
         "seq",
         "parallel",
         "branch",
     }
 )
-NODE_KIND_ALIASES: dict[str, str] = {"llm_s2": "embedded_s2"}
+NODE_KIND_ALIASES: dict[str, str] = {
+    "llm_s2": "embedded_s2",
+    "motor_action": "ghost_hands_act",
+}
 OPTIONAL_NODE_KINDS: frozenset[str] = frozenset({"map", "try_fallback"})
 ALL_NODE_KINDS: frozenset[str] = ACTIVE_NODE_KINDS | OPTIONAL_NODE_KINDS
 
@@ -59,6 +65,48 @@ ALLOWED_JEV_WIRE_TYPES: frozenset[str] = frozenset({"noul", "choice", "score", "
 ALLOWED_EMBEDDED_S2_OUTPUT_MODES: frozenset[str] = frozenset({"text", "json_object"})
 ALLOWED_EMBEDDED_S2_FALLBACK_KINDS: frozenset[str] = frozenset({"det", "escalate_s2", "hold"})
 DEFAULT_EMBEDDED_S2_MODEL: str = "deepseek/deepseek-v4.1-flash-1214"
+
+ALLOWED_MULTIMODAL_S2_ROLES: frozenset[str] = frozenset(
+    {"compile_dag", "synthesize_jev_pack", "temporal_critic", "heal_atlas"}
+)
+ALLOWED_GHOST_HANDS_CHANNELS: frozenset[str] = frozenset(
+    {"native_api", "post_message", "uia", "send_input"}
+)
+ALLOWED_MODALITIES: frozenset[str] = frozenset({"text", "image", "audio", "video"})
+ALLOWED_DEOPT_DRIFT_ACTIONS: frozenset[str] = frozenset(
+    {"escalate_jev_s1", "escalate_multimodal_s2", "abort_fail_closed"}
+)
+DEFAULT_DEOPT_POLICY: dict[str, Any] = {
+    "on_selector_drift": "abort_fail_closed",
+    "fallback_vision": False,
+    "emit_deopt_bailout": True,
+}
+_FORBIDDEN_DEOPT_POLICY_KEYS: frozenset[str] = frozenset(
+    {"regex", "pattern", "regex_verdict", "re_match", "regexp", "match_regex"}
+)
+_FORBIDDEN_DEOPT_POLICY_VALUE_RE = re.compile(
+    r"\b(regex|regex_verdict|re_match|regexp)\b", re.IGNORECASE
+)
+_FALLBACK_ATTACHMENT_FORBIDDEN_PATTERNS: tuple[str, ...] = (
+    ".env",
+    ".env.*",
+    "secrets.json",
+    "id_rsa",
+    "credentials",
+    "credentials.json",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "founder_horcrux",
+    ".ssh/",
+)
+_FORBIDDEN_ATTACHMENT_SUBSTRINGS: tuple[str, ...] = (
+    ".env",
+    "id_rsa",
+    "credentials",
+    "secrets",
+)
 
 # G9 banned trigger tokens and gate keys for jev_s1 nodes.
 _G9_BANNED_TRIGGER_TOKENS: frozenset[str] = frozenset(
@@ -142,6 +190,86 @@ def canonical_hash(value: Any) -> str:
         return str(_ledger_canonical_json_sha256(value))
     payload = canonical_json_dumps(value).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
+
+
+try:
+    from fractalpus.smartscripts.s2_providers.base import (
+        resolve_forbidden_patterns_safe as _resolve_forbidden_patterns_safe,
+    )
+except Exception:  # pragma: no cover - standalone fallback
+    _resolve_forbidden_patterns_safe = None
+
+
+def _validate_attachment_path(raw_path: str, node_id: str) -> None:
+    """Validate attachment path against Bucket-A privacy & traversal rules (GATE-08)."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise DagValidationError(
+            f"multimodal_s2 node '{node_id}': attachment path must be a non-empty string"
+        )
+    if "\x00" in raw_path:
+        raise DagValidationError(
+            f"multimodal_s2 node '{node_id}': attachment path contains null byte"
+        )
+    if raw_path.startswith("\\\\") or raw_path.startswith("//"):
+        raise DagValidationError(
+            f"multimodal_s2 node '{node_id}': UNC attachment path rejected: {raw_path!r}"
+        )
+    norm_posix = raw_path.replace("\\", "/")
+    segments = [seg for seg in norm_posix.split("/") if seg]
+    if ".." in segments:
+        raise DagValidationError(
+            f"multimodal_s2 node '{node_id}': path traversal '..' rejected: {raw_path!r}"
+        )
+
+    lowered_posix = norm_posix.lower()
+    basename = lowered_posix.rsplit("/", 1)[-1]
+
+    for sub in _FORBIDDEN_ATTACHMENT_SUBSTRINGS:
+        if sub in lowered_posix:
+            raise DagValidationError(
+                f"multimodal_s2 node '{node_id}': forbidden attachment path '{sub}' in {raw_path!r}"
+            )
+
+    patterns = (
+        _resolve_forbidden_patterns_safe()
+        if _resolve_forbidden_patterns_safe is not None
+        else _FALLBACK_ATTACHMENT_FORBIDDEN_PATTERNS
+    )
+    for pattern in patterns:
+        norm_pat = str(pattern).replace("\\", "/").lower()
+        if not norm_pat:
+            continue
+        if any(ch in norm_pat for ch in ("*", "?", "[")):
+            if fnmatch.fnmatch(lowered_posix, norm_pat) or fnmatch.fnmatch(basename, norm_pat):
+                raise DagValidationError(
+                    f"multimodal_s2 node '{node_id}': attachment path matches forbidden pattern "
+                    f"{pattern!r}: {raw_path!r}"
+                )
+        elif norm_pat in lowered_posix:
+            raise DagValidationError(
+                f"multimodal_s2 node '{node_id}': attachment path matches forbidden pattern "
+                f"{pattern!r}: {raw_path!r}"
+            )
+
+
+def _check_deopt_policy_recursive(node_id: str, obj: Any) -> None:
+    """Recursively reject forbidden regex semantic verdict rules in ``deopt_policy``."""
+    if isinstance(obj, Mapping):
+        for k, v in obj.items():
+            norm_k = _normalize_token(str(k))
+            if norm_k in _FORBIDDEN_DEOPT_POLICY_KEYS:
+                raise DagValidationError(
+                    f"ghost_hands_act node '{node_id}': forbidden regex key '{k}' in deopt_policy"
+                )
+            _check_deopt_policy_recursive(node_id, v)
+    elif isinstance(obj, Sequence) and not isinstance(obj, (str, bytes)):
+        for item in obj:
+            _check_deopt_policy_recursive(node_id, item)
+    elif isinstance(obj, str):
+        if _FORBIDDEN_DEOPT_POLICY_VALUE_RE.search(obj):
+            raise DagValidationError(
+                f"ghost_hands_act node '{node_id}': forbidden regex rule value {obj!r} in deopt_policy"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -528,13 +656,195 @@ class DagNode:
                     f"det node '{self.id}' requires one of 'callable', 'command', or 'ref'"
                 )
         elif self.kind == "jev_s1":
-            wire_type = spec.get("wire_type")
-            if wire_type not in ALLOWED_JEV_WIRE_TYPES:
-                raise DagValidationError(
-                    f"jev_s1 node '{self.id}': invalid wire_type {wire_type!r}; "
-                    f"allowed={sorted(ALLOWED_JEV_WIRE_TYPES)} ('json' is forbidden)"
-                )
+            raw_pack = (
+                spec.get("questions")
+                if "questions" in spec and spec["questions"] is not None
+                else spec.get("question_pack")
+            )
+            if raw_pack is not None:
+                if (
+                    isinstance(raw_pack, (str, bytes))
+                    or not isinstance(raw_pack, Sequence)
+                    or len(raw_pack) == 0
+                ):
+                    raise DagValidationError(
+                        f"jev_s1 node '{self.id}': 'questions'/'question_pack' must be a non-empty sequence"
+                    )
+                for idx, entry in enumerate(raw_pack):
+                    if not isinstance(entry, Mapping):
+                        raise DagValidationError(
+                            f"jev_s1 node '{self.id}': packed question at index {idx} must be a mapping"
+                        )
+                    entry_wt = entry.get("wire_type") if "wire_type" in entry else entry.get("type")
+                    if entry_wt not in ALLOWED_JEV_WIRE_TYPES:
+                        raise DagValidationError(
+                            f"jev_s1 node '{self.id}': packed question[{idx}] invalid wire_type "
+                            f"{entry_wt!r}; allowed={sorted(ALLOWED_JEV_WIRE_TYPES)} ('json' is forbidden)"
+                        )
+                if "wire_type" in spec and spec["wire_type"] is not None:
+                    if spec["wire_type"] not in ALLOWED_JEV_WIRE_TYPES:
+                        raise DagValidationError(
+                            f"jev_s1 node '{self.id}': invalid wire_type {spec['wire_type']!r}; "
+                            f"allowed={sorted(ALLOWED_JEV_WIRE_TYPES)} ('json' is forbidden)"
+                        )
+            else:
+                wire_type = spec.get("wire_type")
+                if wire_type not in ALLOWED_JEV_WIRE_TYPES:
+                    raise DagValidationError(
+                        f"jev_s1 node '{self.id}': invalid wire_type {wire_type!r}; "
+                        f"allowed={sorted(ALLOWED_JEV_WIRE_TYPES)} ('json' is forbidden)"
+                    )
+            if "ecoc_config" in spec and spec["ecoc_config"] is not None:
+                if not isinstance(spec["ecoc_config"], Mapping):
+                    raise DagValidationError(
+                        f"jev_s1 node '{self.id}': 'ecoc_config' must be a mapping"
+                    )
+            if "packing_mode" in spec and spec["packing_mode"] is not None:
+                if not isinstance(spec["packing_mode"], str) or not spec["packing_mode"].strip():
+                    raise DagValidationError(
+                        f"jev_s1 node '{self.id}': 'packing_mode' must be a non-empty string"
+                    )
+            if "debias_choice" in spec and spec["debias_choice"] is not None:
+                if not isinstance(spec["debias_choice"], bool):
+                    raise DagValidationError(
+                        f"jev_s1 node '{self.id}': 'debias_choice' must be a bool"
+                    )
+            if "mad_confidence_min" in spec and spec["mad_confidence_min"] is not None:
+                mcm = spec["mad_confidence_min"]
+                if (
+                    isinstance(mcm, bool)
+                    or not isinstance(mcm, (int, float))
+                    or not (0.0 <= float(mcm) <= 1.0)
+                ):
+                    raise DagValidationError(
+                        f"jev_s1 node '{self.id}': 'mad_confidence_min' must be a float in [0.0, 1.0]"
+                    )
             _check_g9_no_timer_triggers(self.id, spec, node_kind="jev_s1")
+        elif self.kind == "multimodal_s2":
+            prompt_template = spec.get("prompt_template")
+            prompt = spec.get("prompt")
+            has_prompt = (
+                (isinstance(prompt_template, str) and bool(prompt_template.strip()))
+                or (isinstance(prompt, str) and bool(prompt.strip()))
+            )
+            if not has_prompt:
+                raise DagValidationError(
+                    f"multimodal_s2 node '{self.id}' requires a non-empty 'prompt' or 'prompt_template'"
+                )
+            for att_key in ("attachments", "media_paths"):
+                if att_key in spec and spec[att_key] is not None:
+                    items = spec[att_key]
+                    if isinstance(items, (str, bytes)) or not isinstance(items, Sequence):
+                        raise DagValidationError(
+                            f"multimodal_s2 node '{self.id}': '{att_key}' must be a sequence"
+                        )
+                    for idx, item in enumerate(items):
+                        if isinstance(item, Path):
+                            _validate_attachment_path(str(item), self.id)
+                        elif isinstance(item, str):
+                            _validate_attachment_path(item, self.id)
+                        elif isinstance(item, Mapping):
+                            p = item.get("path")
+                            if not isinstance(p, str) or not p.strip():
+                                raise DagValidationError(
+                                    f"multimodal_s2 node '{self.id}': {att_key}[{idx}] requires non-empty 'path' string"
+                                )
+                            _validate_attachment_path(p, self.id)
+                        else:
+                            raise DagValidationError(
+                                f"multimodal_s2 node '{self.id}': {att_key}[{idx}] must be str, Path, or mapping with 'path'"
+                            )
+            if "output_schema" in spec and spec["output_schema"] is not None:
+                out_schema = spec["output_schema"]
+                if isinstance(out_schema, str):
+                    if out_schema not in ALLOWED_EMBEDDED_S2_OUTPUT_MODES:
+                        raise DagValidationError(
+                            f"multimodal_s2 node '{self.id}': invalid output_schema {out_schema!r}; "
+                            f"expected one of {sorted(ALLOWED_EMBEDDED_S2_OUTPUT_MODES)} or a dict"
+                        )
+                elif not isinstance(out_schema, Mapping):
+                    raise DagValidationError(
+                        f"multimodal_s2 node '{self.id}': 'output_schema' must be 'text', 'json_object', or a dict"
+                    )
+            if "preferred_provider" in spec and spec["preferred_provider"] is not None:
+                if (
+                    not isinstance(spec["preferred_provider"], str)
+                    or not spec["preferred_provider"].strip()
+                ):
+                    raise DagValidationError(
+                        f"multimodal_s2 node '{self.id}': 'preferred_provider' must be a non-empty string"
+                    )
+            if "model" in spec and spec["model"] is not None:
+                if not isinstance(spec["model"], str) or not spec["model"].strip():
+                    raise DagValidationError(
+                        f"multimodal_s2 node '{self.id}': 'model' must be a non-empty string"
+                    )
+            if "require_modalities" in spec and spec["require_modalities"] is not None:
+                mods = spec["require_modalities"]
+                if isinstance(mods, (str, bytes)) or not isinstance(mods, Sequence):
+                    raise DagValidationError(
+                        f"multimodal_s2 node '{self.id}': 'require_modalities' must be a sequence of strings"
+                    )
+                for m in mods:
+                    if not isinstance(m, str) or m not in ALLOWED_MODALITIES:
+                        raise DagValidationError(
+                            f"multimodal_s2 node '{self.id}': invalid modality {m!r}; "
+                            f"allowed={sorted(ALLOWED_MODALITIES)}"
+                        )
+            if "s2_role" in spec and spec["s2_role"] is not None:
+                role = spec["s2_role"]
+                if not isinstance(role, str) or role not in ALLOWED_MULTIMODAL_S2_ROLES:
+                    raise DagValidationError(
+                        f"multimodal_s2 node '{self.id}': invalid s2_role {role!r}; "
+                        f"allowed={sorted(ALLOWED_MULTIMODAL_S2_ROLES)}"
+                    )
+            if "timeout_s" in spec and spec["timeout_s"] is not None:
+                ts = spec["timeout_s"]
+                if isinstance(ts, bool) or not isinstance(ts, (int, float)) or float(ts) <= 0.0:
+                    raise DagValidationError(
+                        f"multimodal_s2 node '{self.id}': 'timeout_s' must be a positive number"
+                    )
+            _check_g9_no_timer_triggers(self.id, spec, node_kind="multimodal_s2")
+        elif self.kind == "ghost_hands_act":
+            action = spec.get("action")
+            if not isinstance(action, str) or not action.strip():
+                raise DagValidationError(
+                    f"ghost_hands_act node '{self.id}' requires a non-empty 'action' string"
+                )
+            if "deopt_policy" not in spec or spec["deopt_policy"] is None:
+                spec["deopt_policy"] = copy.deepcopy(DEFAULT_DEOPT_POLICY)
+            deopt_policy = spec["deopt_policy"]
+            if not isinstance(deopt_policy, Mapping) or len(deopt_policy) == 0:
+                raise DagValidationError(
+                    f"ghost_hands_act node '{self.id}': 'deopt_policy' must be a non-empty mapping"
+                )
+            _check_deopt_policy_recursive(self.id, deopt_policy)
+            if "on_selector_drift" in deopt_policy:
+                drift = deopt_policy["on_selector_drift"]
+                if not isinstance(drift, str) or drift not in ALLOWED_DEOPT_DRIFT_ACTIONS:
+                    raise DagValidationError(
+                        f"ghost_hands_act node '{self.id}': invalid on_selector_drift {drift!r}; "
+                        f"allowed={sorted(ALLOWED_DEOPT_DRIFT_ACTIONS)}"
+                    )
+            if "fallback_vision" in deopt_policy and not isinstance(
+                deopt_policy["fallback_vision"], bool
+            ):
+                raise DagValidationError(
+                    f"ghost_hands_act node '{self.id}': deopt_policy['fallback_vision'] must be a bool"
+                )
+            if "emit_deopt_bailout" in deopt_policy and not isinstance(
+                deopt_policy["emit_deopt_bailout"], bool
+            ):
+                raise DagValidationError(
+                    f"ghost_hands_act node '{self.id}': deopt_policy['emit_deopt_bailout'] must be a bool"
+                )
+            if "channel" in spec and spec["channel"] is not None:
+                ch = spec["channel"]
+                if not isinstance(ch, str) or ch not in ALLOWED_GHOST_HANDS_CHANNELS:
+                    raise DagValidationError(
+                        f"ghost_hands_act node '{self.id}': invalid channel {ch!r}; "
+                        f"allowed={sorted(ALLOWED_GHOST_HANDS_CHANNELS)}"
+                    )
         elif self.kind == "embedded_s2":
             prompt_template = spec.get("prompt_template")
             prompt = spec.get("prompt")
@@ -903,6 +1213,19 @@ def _lift_legacy_v1(raw: Mapping[str, Any]) -> DagPlan:
         elif raw_kind in {"escalate", "escalate_s2", "s2"}:
             kind = "escalate_s2"
             spec = {"tier": str(step.get("tier") or "peer_sniper")}
+        elif raw_kind == "multimodal_s2":
+            kind = "multimodal_s2"
+            spec = dict(step.get("spec") or {})
+            if "prompt" not in spec and "prompt_template" not in spec:
+                if "prompt" in step:
+                    spec["prompt"] = step["prompt"]
+                elif "prompt_template" in step:
+                    spec["prompt_template"] = step["prompt_template"]
+        elif raw_kind in {"ghost_hands_act", "motor_action"}:
+            kind = "ghost_hands_act"
+            spec = dict(step.get("spec") or {})
+            if "action" not in spec and "action" in step:
+                spec["action"] = step["action"]
         elif raw_kind == "seq":
             kind = "seq"
             spec = {"children": list(step.get("children", []))}
@@ -1095,6 +1418,11 @@ __all__ = [
     "ALLOWED_EMBEDDED_S2_OUTPUT_MODES",
     "ALLOWED_EMBEDDED_S2_FALLBACK_KINDS",
     "DEFAULT_EMBEDDED_S2_MODEL",
+    "ALLOWED_MULTIMODAL_S2_ROLES",
+    "ALLOWED_GHOST_HANDS_CHANNELS",
+    "ALLOWED_MODALITIES",
+    "ALLOWED_DEOPT_DRIFT_ACTIONS",
+    "DEFAULT_DEOPT_POLICY",
     "G8_VERDICT_PRECEDENCE",
     "G8_VERDICT_ORDER",
     "DagValidationError",

@@ -31,7 +31,7 @@ import os
 import re
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -219,12 +219,17 @@ def _compute_cost_estimate(nodes: Sequence[Mapping[str, Any]]) -> dict[str, Any]
 
 def run_safety_checks(manifest: Mapping[str, Any]) -> list[dict[str, str]]:
     """Run static safety checks on a candidate ``smartscript.v2`` manifest."""
+    from fractalpus.smartscripts.s2_providers import is_model_banned_safe
+
     checks: list[dict[str, str]] = []
     nodes = list(manifest.get("nodes") or [])
 
     forbidden_hits: list[str] = []
     timer_hits: list[str] = []
     wire_type_hits: list[str] = []
+    banned_model_hits: list[str] = []
+    deopt_policy_hits: list[str] = []
+    ui_tools = {"ghost_hands", "browser", "desktop"}
 
     for node in nodes:
         if not isinstance(node, Mapping):
@@ -259,6 +264,25 @@ def run_safety_checks(manifest: Mapping[str, Any]) -> list[dict[str, str]]:
             wt = spec.get("wire_type")
             if wt not in ALLOWED_JEV_WIRE_TYPES:
                 wire_type_hits.append(f"{nid}:wire_type={wt!r}")
+
+        # Verify no banned models on any node.
+        for model_key in ("model", "model_id"):
+            model_val = spec.get(model_key)
+            if isinstance(model_val, str) and model_val.strip() and is_model_banned_safe(model_val):
+                banned_model_hits.append(f"{nid}:{model_key}={model_val}")
+
+        # GATE-05: UI/motor action nodes must declare a non-empty mapping deopt_policy.
+        is_ui_motor = (
+            kind == "ghost_hands_act"
+            or spec.get("effect_class") == "ui"
+            or bool(spec.get("ui_action"))
+            or bool(spec.get("motor_action"))
+            or str(spec.get("tool") or "").lower() in ui_tools
+        )
+        if is_ui_motor:
+            deopt = spec.get("deopt_policy")
+            if not (isinstance(deopt, Mapping) and bool(deopt)):
+                deopt_policy_hits.append(nid)
 
     checks.append(
         {
@@ -312,6 +336,29 @@ def run_safety_checks(manifest: Mapping[str, Any]) -> list[dict[str, str]]:
                 "detail": str(exc),
             }
         )
+
+    checks.append(
+        {
+            "check": "no_banned_models",
+            "status": "fail" if banned_model_hits else "pass",
+            "detail": (
+                f"Detected banned models: {', '.join(banned_model_hits)}"
+                if banned_model_hits
+                else "No banned models referenced on any node."
+            ),
+        }
+    )
+    checks.append(
+        {
+            "check": "ui_motor_deopt_policy",
+            "status": "fail" if deopt_policy_hits else "pass",
+            "detail": (
+                f"Missing non-empty deopt_policy on UI/motor nodes: {', '.join(deopt_policy_hits)}"
+                if deopt_policy_hits
+                else "All UI/motor nodes declare a non-empty deopt_policy."
+            ),
+        }
+    )
 
     return checks
 
@@ -811,6 +858,103 @@ def compile_nl_to_smartscript(
     )
 
 
+def compile_nl_to_smartscript_v2(
+    description: str,
+    *,
+    name: str | None = None,
+    repo_root: Path | str | None = None,
+    offline: bool = False,
+    use_s2: bool = True,
+    openrouter_client: Any = None,
+    model: str = DEFAULT_NL_CREATOR_MODEL,
+    allow_registry_fallback: bool = True,
+    ui_snapshot: Mapping[str, Any] | str | None = None,
+    media_attachments: Sequence[Any] | None = None,
+    s2_handler: Callable[..., Any] | None = None,
+    registry: Any = None,
+    pilot_prevalence: float | None = None,
+    include_jev_pack: bool | None = None,
+    mad_confidence_min: float = 0.25,
+    ecoc_codebook: str | None = None,
+) -> dict[str, Any]:
+    """Compile plain English into a ``smartscript.v2`` result bundle with active S2 support."""
+    from fractalpus.smartscripts.s2_providers import is_model_banned_safe
+
+    cleaned_desc = (description or "").strip()
+    if not cleaned_desc:
+        raise ValueError("description must be a non-empty string")
+    if is_model_banned_safe(model):
+        raise ValueError(f"Model is banned by policy: {model!r}")
+
+    plan_id = _slugify(name if name else cleaned_desc)
+
+    if media_attachments or ui_snapshot is not None or s2_handler is not None or registry is not None:
+        from fractalpus.smartscripts.auto_composer import (
+            compose_multimodal_s0_s1_s2_dag,
+        )
+
+        result = compose_multimodal_s0_s1_s2_dag(
+            cleaned_desc,
+            ui_snapshot=ui_snapshot,
+            media_attachments=media_attachments,
+            s2_handler=s2_handler,
+            registry=registry,
+            pilot_prevalence=pilot_prevalence,
+            plan_id=plan_id,
+            offline=offline,
+            model=model if not is_model_banned_safe(model) else None,
+            repo_root=repo_root,
+            mad_confidence_min=mad_confidence_min,
+            ecoc_codebook=ecoc_codebook,
+        )
+        validation = result.setdefault("validation", {})
+        if isinstance(validation, dict) and isinstance(result.get("manifest"), Mapping):
+            safety_checks = run_safety_checks(result["manifest"])
+            validation["safety_checks"] = safety_checks
+            validation["safety_passed"] = _safety_checks_passed(safety_checks)
+        return result
+
+    manifest = compile_nl_to_smartscript(
+        cleaned_desc,
+        name=name,
+        repo_root=repo_root,
+        offline=offline,
+        use_s2=use_s2,
+        openrouter_client=openrouter_client,
+        model=model,
+        allow_registry_fallback=allow_registry_fallback,
+    )
+    should_pack = (
+        include_jev_pack
+        if include_jev_pack is not None
+        else any(n.get("kind") == "jev_s1" for n in manifest.get("nodes", ()))
+    )
+    jev_pack: Any = None
+    if should_pack:
+        from fractalpus.smartscripts.auto_composer import synthesize_jev_question_pack
+
+        jev_pack = synthesize_jev_question_pack(
+            cleaned_desc,
+            mad_confidence_min=mad_confidence_min,
+            ecoc_codebook=ecoc_codebook,
+        )
+
+    safety_checks = run_safety_checks(manifest)
+    return {
+        "manifest": manifest,
+        "jev_pack": jev_pack,
+        "validation": {
+            "dag_valid": all(
+                c["status"] == "pass" for c in safety_checks if c["check"] == "smartscript_v2_dag_valid"
+            ),
+            "safety_checks": safety_checks,
+            "safety_passed": _safety_checks_passed(safety_checks),
+        },
+        "provider_used": manifest.get("compiler_model"),
+        "mode": manifest.get("compiler_mode", "deterministic_s0"),
+    }
+
+
 def custom_smartscript_path(manifest: Mapping[str, Any], *, repo_root: Path | str | None = None) -> Path:
     """Return the canonical target path under ``<repo_root>/.ops/smartscripts/custom/``."""
     root = Path(repo_root) if repo_root is not None else Path.cwd()
@@ -1060,6 +1204,7 @@ __all__ = [
     "CUSTOM_SMARTSCRIPTS_REL_DIR",
     "DEFAULT_NL_CREATOR_MODEL",
     "compile_nl_to_smartscript",
+    "compile_nl_to_smartscript_v2",
     "custom_smartscript_path",
     "dry_run_plan",
     "main",

@@ -44,6 +44,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fractalpus.creative_packs.hands import (
+    discover_registered_heavy_app_packs,
+)
 from fractalpus.ghost_hands.delta_verifier import (
     DeltaVerificationResult,
     DeltaVerifier,
@@ -67,19 +70,26 @@ from fractalpus.ghost_hands.privacy_rail import (
 
 __all__ = [
     "CRUCIBLE_SCENARIO_IDS",
+    "EXECUTION_MODE_LIVE_OS_APP",
+    "EXECUTION_MODE_PROTOCOL_LOOPBACK",
+    "EXECUTION_MODE_SYNTHETIC_HOST",
     "PROVENANCE_NATIVE_LIVE",
     "PROVENANCE_SYNTHETIC",
+    "VALID_EXECUTION_MODES",
     "CrucibleReport",
     "CrucibleScenarioResult",
+    "HeavyAppCrucibleResult",
     "IsolationTelemetry",
     "NativeAvailabilityReport",
     "NativeCrucibleBackend",
     "SurfaceDescriptor",
     "UniversalAppCrucible",
     "check_native_availability",
+    "enforce_honesty_ladder",
     "open_native_crucible_backend",
     "resolve_crucible_capture_dir",
     "resolve_ghost_hands_cli_binary",
+    "run_heavy_app_crucible",
     "run_universal_app_crucible",
 ]
 
@@ -2180,3 +2190,127 @@ def run_universal_app_crucible(
         text_payload=text_payload,
     )
     return report.to_dict()
+
+
+# ---------------------------------------------------------------------------
+# Heavy-App Protocol-Loopback Crucible & Honesty Ladder (`GH-INT-002`, `GATE-01`)
+# ---------------------------------------------------------------------------
+
+EXECUTION_MODE_LIVE_OS_APP = "live_os_app"
+EXECUTION_MODE_PROTOCOL_LOOPBACK = "protocol_loopback"
+EXECUTION_MODE_SYNTHETIC_HOST = "synthetic_host"
+VALID_EXECUTION_MODES: frozenset[str] = frozenset(
+    {
+        EXECUTION_MODE_LIVE_OS_APP,
+        EXECUTION_MODE_PROTOCOL_LOOPBACK,
+        EXECUTION_MODE_SYNTHETIC_HOST,
+    }
+)
+
+
+def enforce_honesty_ladder(
+    execution_mode: str,
+    *,
+    live_verified: bool,
+    os_app_state_delta: bool = False,
+) -> None:
+    """Fail closed when execution mode or live verification claims violate the Honesty Ladder."""
+    if execution_mode not in VALID_EXECUTION_MODES:
+        raise ValueError(
+            f"Invalid execution_mode {execution_mode!r}; expected one of {sorted(VALID_EXECUTION_MODES)}"
+        )
+    if live_verified and (
+        execution_mode != EXECUTION_MODE_LIVE_OS_APP or not os_app_state_delta
+    ):
+        raise ValueError(
+            f"Honesty ladder violation: live_verified=True requires "
+            f"execution_mode={EXECUTION_MODE_LIVE_OS_APP!r} and os_app_state_delta=True "
+            f"(got execution_mode={execution_mode!r}, os_app_state_delta={os_app_state_delta!r})"
+        )
+
+
+@dataclass(frozen=True)
+class HeavyAppCrucibleResult:
+    """Structured receipt for a single heavy-app driver crucible check."""
+
+    driver: str
+    ok: bool
+    execution_mode: str
+    live_verified: bool
+    os_app_state_delta: bool
+    capability: dict[str, Any] = field(default_factory=dict)
+    details: dict[str, Any] = field(default_factory=dict)
+    error: str | None = None
+    duration_ms: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "driver": self.driver,
+            "ok": bool(self.ok),
+            "execution_mode": self.execution_mode,
+            "live_verified": bool(self.live_verified),
+            "os_app_state_delta": bool(self.os_app_state_delta),
+            "capability": dict(self.capability),
+            "details": dict(self.details),
+            "error": self.error,
+            "duration_ms": round(float(self.duration_ms), 3),
+        }
+
+
+def run_heavy_app_crucible(
+    *,
+    drivers: Sequence[str] | None = None,
+    repo_root: str | os.PathLike[str] | None = None,
+    claim_live_verified: bool = False,
+) -> dict[str, Any]:
+    """Run protocol-loopback crucible checks for heavy-app drivers.
+
+    Never claims ``live_verified=True`` without an observed ``live_os_app``
+    state delta. Passing ``claim_live_verified=True`` when no live OS app
+    delta exists raises :class:`ValueError` (fail-closed).
+    """
+    t0 = time.perf_counter()
+    timestamp_utc = _utc_now_iso()
+    _ = repo_root  # reserved for future live-app capture path resolution
+
+    from fractalpus.ghost_hands import heavy_app_drivers as _had
+
+    raw_rows = _had.run_heavy_app_crucible_checks(drivers=drivers)
+    results = [HeavyAppCrucibleResult(**row) for row in raw_rows]
+
+    execution_mode = EXECUTION_MODE_PROTOCOL_LOOPBACK
+    os_app_state_delta = False
+    live_verified = False
+    if claim_live_verified:
+        enforce_honesty_ladder(
+            execution_mode,
+            live_verified=True,
+            os_app_state_delta=os_app_state_delta,
+        )
+    else:
+        enforce_honesty_ladder(
+            execution_mode,
+            live_verified=live_verified,
+            os_app_state_delta=os_app_state_delta,
+        )
+
+    passed = sum(1 for r in results if r.ok)
+    total = len(results)
+    ok = passed == total and total > 0
+    registered_packs = discover_registered_heavy_app_packs()
+
+    return {
+        "ok": ok,
+        "execution_mode": execution_mode,
+        "live_verified": live_verified,
+        "os_app_state_delta": os_app_state_delta,
+        "registered_packs": registered_packs,
+        "results": [r.to_dict() for r in results],
+        "summary": {
+            "total": total,
+            "passed": passed,
+            "failed": total - passed,
+        },
+        "timestamp_utc": timestamp_utc,
+        "duration_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+    }

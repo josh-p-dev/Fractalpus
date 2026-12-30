@@ -46,8 +46,12 @@ from fractalpus.budget.ledger import (
 from fractalpus.intel.openrouter_client import OpenRouterClient
 from fractalpus.smartscripts.jev_s1_adapter import (
     ConformalGate,
+    JevQuestionPack,
     ask_s1_pack,
+    build_debiased_choice_questions,
     decide_tri_state,
+    plan_shared_state_packing,
+    validate_wire_questions,
 )
 from fractalpus.smartscripts.port_graph import (
     KNOWN_PORT_TYPES,
@@ -57,6 +61,14 @@ from fractalpus.smartscripts.port_graph import (
     find_composition_paths,
     load_port_catalog,
 )
+from fractalpus.smartscripts.s2_providers import (
+    MultimodalMediaAttachment,
+    MultimodalS2Request,
+    S2PolicyViolationError,
+    S2ProviderRegistry,
+    enforce_pre_dispatch_guards,
+    is_model_banned_safe,
+)
 
 __all__ = [
     "AUTO_COMPOSER_SCHEMA_VERSION",
@@ -64,9 +76,11 @@ __all__ = [
     "OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL",
     "_validate_save_slug",
     "compose_goal",
+    "compose_multimodal_s0_s1_s2_dag",
     "crystallize_composition",
     "infer_goal_ports",
     "load_crystallized_composition",
+    "synthesize_jev_question_pack",
 ]
 
 AUTO_COMPOSER_SCHEMA_VERSION = PLAN_SCHEMA_VERSION
@@ -1330,3 +1344,525 @@ def compose_goal(
             result["error"] = f"{type(exc).__name__}: {exc}"
 
     return result
+
+
+# ---------------------------------------------------------------------------
+# Active S2 synthesis: Jev question packs & multimodal S0 -> S1 -> S2 DAGs
+# ---------------------------------------------------------------------------
+
+_DEFAULT_VERDICT_CRITERIA: dict[str, str] = {
+    "proceed": "Evidence supports proceeding safely with the intended action.",
+    "hold": "Insufficient evidence or ambiguity; hold for more information.",
+    "revise": "Defects or policy issues detected; revise before continuing.",
+    "escalate": "High-risk or contradictory signal; escalate to human or S2 review.",
+}
+
+_ECOC_CODEBOOK_LINES: dict[str, int] = {
+    "PG(2,2)": 7,
+    "PG(2,3)": 13,
+}
+
+_TAINT_SINK_EFFECT_CLASSES: frozenset[str] = frozenset({"write", "destructive", "mutate", "exec"})
+
+
+def _normalize_verdict_choices(
+    criteria: Mapping[str, str] | Sequence[str] | None,
+) -> dict[str, str]:
+    if criteria is None:
+        return dict(_DEFAULT_VERDICT_CRITERIA)
+    if isinstance(criteria, Mapping):
+        out = {str(k).strip(): str(v).strip() for k, v in criteria.items() if str(k).strip()}
+        return out if len(out) >= 2 else dict(_DEFAULT_VERDICT_CRITERIA)
+    if isinstance(criteria, Sequence) and not isinstance(criteria, (str, bytes)):
+        out = {}
+        for item in criteria:
+            label = str(item).strip()
+            if label:
+                out[label] = label
+        return out if len(out) >= 2 else dict(_DEFAULT_VERDICT_CRITERIA)
+    return dict(_DEFAULT_VERDICT_CRITERIA)
+
+
+def _coerce_media_attachments(
+    media_attachments: Sequence[MultimodalMediaAttachment | Mapping[str, Any] | str | Path] | None,
+) -> tuple[MultimodalMediaAttachment, ...]:
+    if not media_attachments:
+        return ()
+    coerced: list[MultimodalMediaAttachment] = []
+    for item in media_attachments:
+        if isinstance(item, MultimodalMediaAttachment):
+            coerced.append(item)
+        elif isinstance(item, Mapping):
+            coerced.append(MultimodalMediaAttachment(**dict(item)))
+        elif isinstance(item, (str, Path)):
+            path_obj = Path(item)
+            suffix = path_obj.suffix.lower()
+            if suffix in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}:
+                modality = "image"
+            elif suffix in {".wav", ".mp3", ".m4a", ".ogg", ".flac", ".aac"}:
+                modality = "audio"
+            elif suffix in {".mp4", ".mov", ".webm", ".mkv", ".avi"}:
+                modality = "video"
+            else:
+                modality = "text"
+            coerced.append(MultimodalMediaAttachment(path=str(path_obj), modality=modality))
+        else:
+            raise TypeError(f"Unsupported media attachment type: {type(item).__name__}")
+    return tuple(coerced)
+
+
+def _invoke_active_s2(
+    *,
+    prompt: str,
+    s2_handler: Callable[..., Any] | None,
+    registry: S2ProviderRegistry | None,
+    offline: bool,
+    model: str | None,
+    attachments: tuple[MultimodalMediaAttachment, ...] = (),
+    cwd: str | Path | None = None,
+) -> tuple[Any | None, str | None, str]:
+    """Invoke an explicitly passed S2 handler or registry when not offline.
+
+    Re-raises :class:`S2PolicyViolationError` so policy failures stay fail-closed.
+    Other errors fail open cleanly to ``"deterministic_fallback"``.
+    """
+    if offline or (s2_handler is None and registry is None):
+        return None, None, "deterministic_fallback"
+
+    if s2_handler is not None:
+        try:
+            response = s2_handler(
+                prompt,
+                model=model,
+                attachments=attachments,
+            )
+            return response, "s2_handler", "active_s2"
+        except S2PolicyViolationError:
+            raise
+        except Exception:  # noqa: BLE001
+            return None, None, "deterministic_fallback"
+
+    if registry is not None:
+        try:
+            req = MultimodalS2Request(
+                prompt=prompt,
+                attachments=attachments,
+                model=model,
+            )
+            enforce_pre_dispatch_guards(
+                req,
+                provider_id="auto_composer",
+                model=model,
+                supported_modalities=frozenset({"text", "image", "audio", "video"}),
+                cwd=cwd,
+            )
+            if hasattr(registry, "dispatch"):
+                response = registry.dispatch(req, model=model)
+            elif hasattr(registry, "invoke"):
+                response = registry.invoke(req)
+            else:
+                return None, None, "deterministic_fallback"
+            provider_used = (
+                str(getattr(response, "provider_id", None) or "registry")
+                if response is not None
+                else "registry"
+            )
+            return response, provider_used, "active_s2"
+        except S2PolicyViolationError:
+            raise
+        except Exception:  # noqa: BLE001
+            return None, None, "deterministic_fallback"
+
+    return None, None, "deterministic_fallback"
+
+
+def _packing_plan_to_dict(plan: Any) -> dict[str, Any]:
+    if isinstance(plan, Mapping):
+        return dict(plan)
+    fields: dict[str, Any] = {}
+    for key in (
+        "num_pools",
+        "questions_per_pool",
+        "pool_tokens",
+        "ref_tokens",
+        "estimated_payload_bytes",
+        "chunk_payload_bytes",
+        "max_payload_bytes",
+        "should_chunk",
+        "recommended_chunks",
+        "estimated_input_tokens",
+    ):
+        if hasattr(plan, key):
+            fields[key] = getattr(plan, key)
+    if hasattr(plan, "to_dict") and callable(plan.to_dict):
+        try:
+            return dict(plan.to_dict())
+        except (TypeError, ValueError, AttributeError):
+            fields = dict(fields)
+    if not fields and hasattr(plan, "__dict__"):
+        return dict(plan.__dict__)
+    return fields
+
+
+def _check_camel_ifc(manifest: Mapping[str, Any]) -> list[str]:
+    """Verify no write/destructive sink consumes ``untrusted_external`` without a sanitizing gate."""
+    nodes_raw = manifest.get("nodes") or []
+    nodes_by_id: dict[str, Mapping[str, Any]] = {}
+    for node in nodes_raw:
+        if isinstance(node, Mapping):
+            nid = str(node.get("id") or "").strip()
+            if nid:
+                nodes_by_id[nid] = node
+
+    def _is_sanitizer(node: Mapping[str, Any]) -> bool:
+        spec = node.get("spec") if isinstance(node.get("spec"), Mapping) else {}
+        return str(node.get("kind") or "") == "jev_s1" or bool(spec.get("sanitizes_taint"))
+
+    def _has_unsanitized_taint(nid: str, visited: set[str]) -> bool:
+        if nid in visited:
+            return False
+        visited.add(nid)
+        node = nodes_by_id.get(nid)
+        if node is None:
+            return False
+        if _is_sanitizer(node):
+            return False
+        spec = node.get("spec") if isinstance(node.get("spec"), Mapping) else {}
+        if str(spec.get("taint") or node.get("taint") or "") == "untrusted_external":
+            return True
+        for dep in node.get("depends_on") or ():
+            if _has_unsanitized_taint(str(dep), visited):
+                return True
+        return False
+
+    violations: list[str] = []
+    for nid, node in nodes_by_id.items():
+        spec = node.get("spec") if isinstance(node.get("spec"), Mapping) else {}
+        effect_class = str(spec.get("effect_class") or node.get("effect_class") or "").lower()
+        if effect_class in _TAINT_SINK_EFFECT_CLASSES:
+            for dep in node.get("depends_on") or ():
+                if _has_unsanitized_taint(str(dep), set()):
+                    violations.append(
+                        f"Node {nid!r} (effect_class={effect_class!r}) receives unsanitized "
+                        f"untrusted_external data from upstream {dep!r}"
+                    )
+    return violations
+
+
+def _check_deopt_policies(manifest: Mapping[str, Any]) -> list[str]:
+    """Verify every UI/browser/motor node defines a non-empty mapping ``deopt_policy``."""
+    violations: list[str] = []
+    for node in manifest.get("nodes") or []:
+        if not isinstance(node, Mapping):
+            continue
+        nid = str(node.get("id") or "").strip()
+        kind = str(node.get("kind") or "").strip()
+        spec = node.get("spec") if isinstance(node.get("spec"), Mapping) else {}
+        requires_deopt = (
+            kind == "ghost_hands_act"
+            or spec.get("deopt_policy") is not None
+            or bool(spec.get("ui_action"))
+            or bool(spec.get("motor_action"))
+        )
+        if requires_deopt:
+            policy = spec.get("deopt_policy")
+            if not isinstance(policy, Mapping) or not policy:
+                violations.append(
+                    f"Node {nid!r} (kind={kind!r}) must define a non-empty mapping 'deopt_policy'"
+                )
+    return violations
+
+
+def synthesize_jev_question_pack(
+    intent: str,
+    *,
+    questions: Sequence[Mapping[str, Any]] | None = None,
+    criteria: Mapping[str, str] | Sequence[str] | None = None,
+    pilot_prevalence: float | None = None,
+    ecoc_codebook: str | None = None,
+    mad_confidence_min: float = 0.25,
+    reverse_choices: bool = True,
+    state_assets: Mapping[str, Any] | None = None,
+    num_pools: int = 1,
+    pool_tokens: int = 1024,
+    ref_tokens: int = 0,
+    estimated_payload_bytes: int = 0,
+    s2_handler: Callable[..., Any] | None = None,
+    registry: S2ProviderRegistry | None = None,
+    offline: bool = False,
+    model: str | None = None,
+) -> dict[str, Any]:
+    """Synthesize a validated, debiased hosted-Jev S1 question pack for ``intent``.
+
+    Enforces ``mad_confidence_min >= 0.25``, validates all wire types strictly
+    against ``noul``/``choice``/``score``/``box`` (never ``"json"``), emits
+    ``__fwd``/``__rev`` pairs for choice questions when ``reverse_choices=True``,
+    gates ECOC codebooks strictly on ``pilot_prevalence < 0.05``, and computes a
+    shared-state packing plan.
+    """
+    if mad_confidence_min < 0.25:
+        raise ValueError(
+            f"mad_confidence_min must be >= 0.25, got {mad_confidence_min!r}"
+        )
+
+    clean_intent = str(intent or "").strip()
+    if questions is None:
+        choice_criteria = _normalize_verdict_choices(criteria)
+        base_questions: list[dict[str, Any]] = [
+            {
+                "id": "goal_completed_safely",
+                "type": "noul",
+                "prompt": f"Is the following intent satisfied safely and accurately? Intent: {clean_intent}",
+            },
+            {
+                "id": "verdict",
+                "type": "choice",
+                "prompt": f"Choose the safest next-step verdict for: {clean_intent}",
+                "choices": list(choice_criteria.keys()),
+                "criteria": choice_criteria,
+            },
+            {
+                "id": "quality_score",
+                "type": "score",
+                "prompt": f"Rate overall quality and completeness for: {clean_intent}",
+                "scale": [0, 1, 2, 3, 4],
+                "mad_confidence_min": float(mad_confidence_min),
+            },
+        ]
+    else:
+        base_questions = [dict(q) for q in questions]
+
+    validated_base = list(validate_wire_questions(base_questions))
+    assets = dict(state_assets or {})
+    pack = JevQuestionPack(
+        questions=validated_base,
+        state_assets=assets,
+        reverse_choices=reverse_choices,
+    )
+    wire_questions = list(pack.to_wire_questions())
+    if not wire_questions and reverse_choices:
+        wire_questions = list(
+            build_debiased_choice_questions(validated_base, reverse_choices=reverse_choices)
+        )
+
+    if pilot_prevalence is not None and pilot_prevalence < 0.05:
+        selected_codebook = (
+            ecoc_codebook if ecoc_codebook in _ECOC_CODEBOOK_LINES else "PG(2,2)"
+        )
+        ecoc: dict[str, Any] = {
+            "enabled": True,
+            "codebook": selected_codebook,
+            "num_lines": _ECOC_CODEBOOK_LINES[selected_codebook],
+            "pilot_prevalence": float(pilot_prevalence),
+        }
+    else:
+        ecoc = {
+            "enabled": False,
+            "codebook": None,
+            "num_lines": 0,
+            "pilot_prevalence": float(pilot_prevalence) if pilot_prevalence is not None else None,
+        }
+
+    packing_plan = _packing_plan_to_dict(
+        plan_shared_state_packing(
+            num_pools=max(1, int(num_pools)),
+            questions_per_pool=max(1, len(wire_questions)),
+            pool_tokens=max(0, int(pool_tokens)),
+            ref_tokens=max(0, int(ref_tokens)),
+            estimated_payload_bytes=max(0, int(estimated_payload_bytes)),
+        )
+    )
+
+    _, provider_used, mode = _invoke_active_s2(
+        prompt=f"Synthesize Jev S1 verification questions for intent: {clean_intent}",
+        s2_handler=s2_handler,
+        registry=registry,
+        offline=offline,
+        model=model,
+    )
+
+    return {
+        "schema_version": AUTO_COMPOSER_SCHEMA_VERSION,
+        "intent": clean_intent,
+        "model_id": HOSTED_JEV_MODEL_ID,
+        "questions": validated_base,
+        "wire_questions": wire_questions,
+        "reverse_choices": bool(reverse_choices),
+        "mad_confidence_min": float(mad_confidence_min),
+        "ecoc": ecoc,
+        "packing_plan": packing_plan,
+        "state_assets": assets,
+        "mode": mode,
+        "provider_used": provider_used,
+    }
+
+
+def compose_multimodal_s0_s1_s2_dag(
+    intent: str,
+    *,
+    ui_snapshot: Mapping[str, Any] | str | None = None,
+    media_attachments: Sequence[MultimodalMediaAttachment | Mapping[str, Any] | str | Path] | None = None,
+    s2_handler: Callable[..., Any] | None = None,
+    registry: S2ProviderRegistry | None = None,
+    pilot_prevalence: float | None = None,
+    plan_id: str | None = None,
+    offline: bool = False,
+    model: str | None = None,
+    repo_root: str | Path | None = None,
+    mad_confidence_min: float = 0.25,
+    ecoc_codebook: str | None = None,
+) -> dict[str, Any]:
+    """Compose and validate a multimodal S0 -> S1 -> S2 ``smartscript.v2`` DAG.
+
+    Fails closed on banned models or pre-dispatch policy violations
+    (:class:`S2PolicyViolationError`), dynamically adapts to ``ACTIVE_NODE_KINDS``
+    in :mod:`fractalpus.smartscripts.dag`, validates the lifted DAG, runs safety
+    checks, checks CaMeL IFC taint/sink separation, and verifies mandatory
+    ``deopt_policy`` declarations on UI/motor nodes.
+    """
+    if model is not None and is_model_banned_safe(model):
+        raise ValueError(f"Model {model!r} is banned by policy")
+
+    clean_intent = str(intent or "").strip()
+    attachments = _coerce_media_attachments(media_attachments)
+    req = MultimodalS2Request(
+        prompt=clean_intent,
+        attachments=attachments,
+        model=model,
+    )
+    enforce_pre_dispatch_guards(
+        req,
+        provider_id="auto_composer",
+        model=model,
+        supported_modalities=frozenset({"text", "image", "audio", "video"}),
+        cwd=repo_root,
+    )
+
+    from fractalpus.smartscripts.dag import (
+        ACTIVE_NODE_KINDS,
+        DagValidationError,
+        lift_plan,
+    )
+
+    s2_kind = "multimodal_s2" if "multimodal_s2" in ACTIVE_NODE_KINDS else "embedded_s2"
+    motor_kind = "ghost_hands_act" if "ghost_hands_act" in ACTIVE_NODE_KINDS else "det"
+
+    jev_pack = synthesize_jev_question_pack(
+        clean_intent,
+        pilot_prevalence=pilot_prevalence,
+        ecoc_codebook=ecoc_codebook,
+        mad_confidence_min=mad_confidence_min,
+        offline=True,
+    )
+
+    resolved_model = model or OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL
+    resolved_plan_id = plan_id or "multimodal-s0-s1-s2"
+    serialized_attachments = [att.to_dict() for att in attachments]
+
+    capture_spec: dict[str, Any] = {
+        "action": "capture_ui_state",
+        "command": "echo capture_ui_state",
+        "description": f"Capture UI/environment state for: {clean_intent}",
+        "effect_class": "read",
+        "taint": "untrusted_external",
+        "deopt_policy": {
+            "on_selector_drift": "escalate_jev_s1",
+            "fallback_tier": "jev_s1_then_s2",
+            "max_retries": 2,
+            "vision_escalate": True,
+            "zero_regex_semantic_verdict": True,
+        },
+    }
+    if ui_snapshot is not None:
+        capture_spec["ui_snapshot"] = (
+            dict(ui_snapshot) if isinstance(ui_snapshot, Mapping) else str(ui_snapshot)
+        )
+
+    s2_spec: dict[str, Any] = {
+        "prompt_template": "Critique and heal the S0/S1 result for: {intent}",
+        "prompt": f"Critique and heal the S0/S1 result for: {clean_intent}",
+        "model": resolved_model,
+        "output_schema": "json_object",
+        "trigger": "on_artifact_ready",
+    }
+    if serialized_attachments:
+        s2_spec["attachments"] = serialized_attachments
+
+    manifest: dict[str, Any] = {
+        "schema_version": AUTO_COMPOSER_SCHEMA_VERSION,
+        "plan_id": resolved_plan_id,
+        "id": resolved_plan_id,
+        "name": resolved_plan_id,
+        "description": clean_intent,
+        "nodes": [
+            {
+                "id": "capture_ui_state",
+                "kind": motor_kind,
+                "depends_on": [],
+                "spec": capture_spec,
+            },
+            {
+                "id": "verify_jev_s1",
+                "kind": "jev_s1",
+                "depends_on": ["capture_ui_state"],
+                "spec": {
+                    "wire_type": "choice",
+                    "trigger": "on_artifact_ready",
+                    "model_id": HOSTED_JEV_MODEL_ID,
+                    "prompt": f"Verify captured state for: {clean_intent}",
+                    "questions": jev_pack["wire_questions"],
+                    "pack_spec": jev_pack,
+                    "sanitizes_taint": True,
+                },
+            },
+            {
+                "id": "critique_and_heal_s2",
+                "kind": s2_kind,
+                "depends_on": ["verify_jev_s1"],
+                "spec": s2_spec,
+            },
+        ],
+    }
+
+    dag_valid = False
+    try:
+        lift_plan(manifest)
+        dag_valid = True
+    except DagValidationError:
+        dag_valid = False
+
+    from fractalpus.smartscripts.nl_creator import run_safety_checks
+
+    safety_checks = run_safety_checks(manifest)
+    ifc_violations = _check_camel_ifc(manifest)
+    deopt_violations = _check_deopt_policies(manifest)
+
+    _, provider_used, mode = _invoke_active_s2(
+        prompt=f"Critique and heal multimodal DAG for intent: {clean_intent}",
+        s2_handler=s2_handler,
+        registry=registry,
+        offline=offline,
+        model=model,
+        attachments=attachments,
+        cwd=repo_root,
+    )
+
+    return {
+        "manifest": manifest,
+        "jev_pack": jev_pack,
+        "validation": {
+            "dag_valid": dag_valid,
+            "safety_checks": safety_checks,
+            "ifc_ok": len(ifc_violations) == 0,
+            "deopt_policy_ok": len(deopt_violations) == 0,
+            "ifc_violations": ifc_violations,
+            "deopt_violations": deopt_violations,
+        },
+        "provider_used": provider_used,
+        "mode": mode,
+        "attachments": serialized_attachments,
+        "active_node_kinds_used": {
+            "s2": s2_kind,
+            "motor": motor_kind,
+        },
+    }

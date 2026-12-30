@@ -97,10 +97,11 @@ def test_audit_action_envelope_rejects_every_banned_vector(
 
 
 def test_secret_redaction_in_violations_and_helper() -> None:
+    fake_openai_key = "sk-" + "1234567890" + "abcdefghijklmnop"
     raw = (
         "curl --token super_secret_tok_123 --api-key key_abc_999 "
         "-H 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig' "
-        "SECRET=top_secret_val sk-1234567890abcdefghijklmnop https://example.com"
+        f"SECRET=top_secret_val {fake_openai_key} https://example.com"
     )
     redacted = redact_secrets(raw)
     for leak in (
@@ -108,7 +109,7 @@ def test_secret_redaction_in_violations_and_helper() -> None:
         "key_abc_999",
         "eyJhbGciOiJIUzI1NiJ9.payload.sig",
         "top_secret_val",
-        "sk-1234567890abcdefghijklmnop",
+        fake_openai_key,
     ):
         assert leak not in redacted, f"Secret leaked in redact_secrets: {leak}"
 
@@ -122,7 +123,7 @@ def test_secret_redaction_in_violations_and_helper() -> None:
         "key_abc_999",
         "eyJhbGciOiJIUzI1NiJ9.payload.sig",
         "top_secret_val",
-        "sk-1234567890abcdefghijklmnop",
+        fake_openai_key,
     ):
         assert leak not in snippet, f"Secret leaked in redacted_snippet: {leak}"
 

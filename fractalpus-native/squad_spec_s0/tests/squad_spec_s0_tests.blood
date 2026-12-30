@@ -166,3 +166,10 @@ test "select_roster greedy complementary chemistry with no size cap" {
     assert(resp.role_diversity_count == 2)
     assert(resp.required_skill_coverage == 1.0)
 }
+
+test "run_cli_args handles version flag" {
+    provide { std.sys.Host } {
+        let code = run_cli_args(["--version"])
+        assert(code == 0u8)
+    }
+}

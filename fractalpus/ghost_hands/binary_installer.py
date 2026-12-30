@@ -21,6 +21,7 @@ import platform
 import re
 import ssl
 import sys
+import tarfile
 import tempfile
 import urllib.error
 import urllib.parse
@@ -36,12 +37,20 @@ SCHEMA_VERSION = "1.0"
 DEFAULT_GITHUB_REPO = "josh-p-dev/Fractalpus"
 WINDOWS_BUNDLE_ASSET = "fractalpus-ghost-hands-windows-x86_64.zip"
 LEGACY_WINDOWS_BUNDLE_ASSET = "fractalpus-cul-windows-x86_64.zip"
-LINUX_BUNDLE_ASSET = "fractalpus-ghost-hands-linux-x86_64.zip"
-MACOS_ARM64_BUNDLE_ASSET = "fractalpus-ghost-hands-macos-arm64.zip"
-MACOS_X86_64_BUNDLE_ASSET = "fractalpus-ghost-hands-macos-x86_64.zip"
+LINUX_BUNDLE_ASSET = "fractalpus-ghost-hands-linux-x86_64.tar.gz"
+MACOS_ARM64_BUNDLE_ASSET = "fractalpus-ghost-hands-macos-arm64.tar.gz"
+MACOS_X86_64_BUNDLE_ASSET = "fractalpus-ghost-hands-macos-x86_64.tar.gz"
 WINDOWS_STANDALONE_ASSETS: tuple[str, ...] = (
     "ghost-hands-cli-windows-x86_64.exe",
     "ghost-handsd-windows-x86_64.exe",
+)
+LINUX_STANDALONE_ASSETS: tuple[str, ...] = (
+    "ghost-hands-cli-linux-x86_64",
+    "ghost-handsd-linux-x86_64",
+)
+MACOS_ARM64_STANDALONE_ASSETS: tuple[str, ...] = (
+    "ghost-hands-cli-macos-arm64",
+    "ghost-handsd-macos-arm64",
 )
 LEGACY_WINDOWS_STANDALONE_ASSETS: tuple[str, ...] = (
     "cul_cli-windows-x86_64.exe",
@@ -667,6 +676,175 @@ def safe_extract_gzip_binary(
     return dest
 
 
+def _validate_tar_members(
+    tf: tarfile.TarFile,
+    *,
+    expected_names: Sequence[str],
+    max_uncompressed_bytes: int,
+) -> list[tarfile.TarInfo]:
+    expected_set = set(expected_names)
+    seen: set[str] = set()
+    declared_total = 0
+    selected: list[tarfile.TarInfo] = []
+
+    for info in tf.getmembers():
+        name = info.name
+        if not name:
+            raise UnsafeArchiveError("Archive contains an empty member name.")
+        if "\x00" in name:
+            raise UnsafeArchiveError(f"Archive member contains NUL byte: {name!r}")
+        if info.isdir():
+            raise UnsafeArchiveError(f"Archive must not contain directories: {name!r}")
+        if name.startswith(("/", "\\")):
+            raise UnsafeArchiveError(f"Archive member uses an absolute path: {name!r}")
+        if ":" in name:
+            raise UnsafeArchiveError(f"Archive member contains a drive/colon prefix: {name!r}")
+        if "/" in name or "\\" in name:
+            raise UnsafeArchiveError(f"Archive member must be at archive root: {name!r}")
+        if name == ".." or ".." in name.split("/"):
+            raise UnsafeArchiveError(f"Archive member contains traversal segment: {name!r}")
+        if name in seen:
+            raise UnsafeArchiveError(f"Archive contains duplicate member: {name!r}")
+        if info.issym():
+            raise UnsafeArchiveError(f"Archive member is a symlink: {name!r}")
+        if info.islnk():
+            raise UnsafeArchiveError(f"Archive member is a hardlink: {name!r}")
+        if not info.isreg():
+            raise UnsafeArchiveError(
+                f"Archive member has non-regular tar type {info.type!r}: {name!r}"
+            )
+        if name not in expected_set:
+            raise UnsafeArchiveError(f"Archive contains unexpected member: {name!r}")
+        if info.size < 0:
+            raise UnsafeArchiveError(f"Archive member has negative size: {name!r}")
+        declared_total += info.size
+        if declared_total > max_uncompressed_bytes:
+            raise UnsafeArchiveError(
+                f"Archive uncompressed size exceeds limit ({max_uncompressed_bytes} bytes)."
+            )
+        seen.add(name)
+        selected.append(info)
+
+    missing = [name for name in expected_names if name not in seen]
+    if missing:
+        raise UnsafeArchiveError(f"Archive is missing expected binaries: {missing}")
+
+    return selected
+
+
+def safe_extract_tar_gz_binaries(
+    tar_bytes: bytes,
+    target_dir: Path,
+    *,
+    expected_names: Sequence[str] = EXPECTED_POSIX_BINARIES,
+    expected_hashes: Mapping[str, str] | None = None,
+    max_uncompressed_bytes: int = 256 * 1024 * 1024,
+    chmod_executable: bool = True,
+) -> list[Path]:
+    """Validate and atomically extract expected binaries from ``tar_bytes`` (``.tar.gz``)."""
+    try:
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
+            return _extract_validated_tar_members(
+                tf,
+                target_dir,
+                expected_names=expected_names,
+                expected_hashes=expected_hashes,
+                max_uncompressed_bytes=max_uncompressed_bytes,
+                chmod_executable=chmod_executable,
+            )
+    except (tarfile.TarError, EOFError, zlib.error, OSError, ValueError) as exc:
+        raise UnsafeArchiveError(f"Invalid tar.gz archive: {exc}") from exc
+
+
+def _extract_validated_tar_members(
+    tf: tarfile.TarFile,
+    target_dir: Path,
+    *,
+    expected_names: Sequence[str],
+    expected_hashes: Mapping[str, str] | None,
+    max_uncompressed_bytes: int,
+    chmod_executable: bool,
+) -> list[Path]:
+    members = _validate_tar_members(
+        tf,
+        expected_names=expected_names,
+        max_uncompressed_bytes=max_uncompressed_bytes,
+    )
+    dest = Path(target_dir)
+    dest.mkdir(parents=True, exist_ok=True)
+
+    temp_triples: list[tuple[Path, Path, str]] = []
+    actual_total = 0
+    try:
+        for info in members:
+            in_handle = tf.extractfile(info)
+            if in_handle is None:
+                raise UnsafeArchiveError(
+                    f"Archive member is unreadable as a regular file: {info.name!r}"
+                )
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{info.name}.",
+                suffix=".tmp",
+                dir=str(dest),
+            )
+            tmp_path = Path(tmp_name)
+            hasher = hashlib.sha256()
+            try:
+                with os.fdopen(fd, "wb") as out_handle, in_handle:
+                    while True:
+                        chunk = in_handle.read(_CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        actual_total += len(chunk)
+                        if actual_total > max_uncompressed_bytes:
+                            raise UnsafeArchiveError(
+                                f"Actual extracted size exceeds limit ({max_uncompressed_bytes} bytes)."
+                            )
+                        hasher.update(chunk)
+                        out_handle.write(chunk)
+                    out_handle.flush()
+                    os.fsync(out_handle.fileno())
+            except Exception:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            temp_triples.append((tmp_path, dest / info.name, hasher.hexdigest().lower()))
+
+        if expected_hashes:
+            for _tmp_path, final_path, extracted_hex in temp_triples:
+                expected_hex = expected_hashes.get(final_path.name)
+                if expected_hex is None:
+                    continue
+                cleaned = expected_hex.strip().lower()
+                if _HEX64_RE.fullmatch(cleaned) is None:
+                    raise ChecksumVerificationError(
+                        f"Expected SHA-256 digest for {final_path.name!r} must be 64 hex characters, "
+                        f"got {expected_hex!r}."
+                    )
+                if not hmac.compare_digest(extracted_hex, cleaned):
+                    raise ChecksumVerificationError(
+                        f"SHA-256 mismatch for extracted binary {final_path.name}: "
+                        f"expected {cleaned}, got {extracted_hex}."
+                    )
+
+        for tmp_path, final_path, _extracted_hex in temp_triples:
+            if chmod_executable and os.name != "nt":
+                os.chmod(tmp_path, 0o755)
+            os.replace(tmp_path, final_path)
+        _fsync_dir_best_effort(dest)
+        temp_triples.clear()
+    finally:
+        for tmp_path, _final_path, _extracted_hex in temp_triples:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    return [dest / name for name in expected_names]
+
+
 def safe_extract_binaries(
     zip_bytes: bytes,
     target_dir: Path,
@@ -675,8 +853,21 @@ def safe_extract_binaries(
     expected_hashes: Mapping[str, str] | None = None,
     max_uncompressed_bytes: int = 256 * 1024 * 1024,
     chmod_executable: bool = True,
+    archive_name: str | None = None,
 ) -> list[Path]:
-    """Validate and atomically extract expected binaries from ``zip_bytes``."""
+    """Validate and atomically extract expected binaries from ``.zip`` or ``.tar.gz`` bytes."""
+    lower_name = (archive_name or "").lower()
+    if lower_name.endswith((".tar.gz", ".tgz")) or (
+        not lower_name and zip_bytes.startswith(b"\x1f\x8b")
+    ):
+        return safe_extract_tar_gz_binaries(
+            zip_bytes,
+            target_dir,
+            expected_names=expected_names,
+            expected_hashes=expected_hashes,
+            max_uncompressed_bytes=max_uncompressed_bytes,
+            chmod_executable=chmod_executable,
+        )
     try:
         zf = zipfile.ZipFile(io.BytesIO(zip_bytes), "r")
     except (zipfile.BadZipFile, OSError, ValueError) as exc:
@@ -1056,6 +1247,7 @@ def install_ghost_hands_binaries(
         expected_names=expected_binaries,
         expected_hashes=expected_binary_hashes,
         chmod_executable=True,
+        archive_name=resolved["asset_name"],
     )
     binary_hashes = {path.name: _sha256_file(path) for path in installed_paths}
     for name, expected_bin_hex in expected_binary_hashes.items():
@@ -1114,7 +1306,14 @@ def verify_release_binary_manifest(
 ) -> dict[str, Any]:
     """Inspect a release directory for Ghost Hands binary assets and verify checksums."""
     directory = Path(dist_dir)
-    preferred_assets = (WINDOWS_BUNDLE_ASSET, *WINDOWS_STANDALONE_ASSETS)
+    preferred_assets = (
+        WINDOWS_BUNDLE_ASSET,
+        *WINDOWS_STANDALONE_ASSETS,
+        MACOS_ARM64_BUNDLE_ASSET,
+        *MACOS_ARM64_STANDALONE_ASSETS,
+        LINUX_BUNDLE_ASSET,
+        *LINUX_STANDALONE_ASSETS,
+    )
     legacy_assets = (LEGACY_WINDOWS_BUNDLE_ASSET, *LEGACY_WINDOWS_STANDALONE_ASSETS)
     candidate_assets = (*preferred_assets, *legacy_assets)
     assets: list[dict[str, Any]] = []

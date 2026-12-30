@@ -16,18 +16,12 @@ Fractalpus-specific domain adapters remain thin and local:
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
-from copy import deepcopy
-from dataclasses import asdict, dataclass, field, is_dataclass
-from functools import partial
 import hmac
 import importlib
 import inspect
 import json
 import logging
 import os
-from pathlib import Path
 import re
 import shlex
 import subprocess
@@ -35,10 +29,16 @@ import tempfile
 import threading
 import time
 import types
-from typing import Any
 import urllib.error
 import urllib.request
 import uuid
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from dataclasses import asdict, dataclass, field, is_dataclass
+from functools import partial
+from pathlib import Path
+from typing import Any
 
 from fractalpus.budget.ledger import (
     HOSTED_JEV_MODEL_ID,
@@ -53,13 +53,15 @@ from fractalpus.smartscripts._primitives import (
     SkillCondition,
     TraceAbortTracker,
     _canonical_json,
-    _evaluate_condition as _evaluate_skill_condition,
     _matches_param_type,
     _sha256_hex,
     _strict_equal,
     _utc_now_iso,
     classify_step_effect,
     compute_commit_point_index,
+)
+from fractalpus.smartscripts._primitives import (
+    _evaluate_condition as _evaluate_skill_condition,
 )
 from fractalpus.smartscripts.breakers import (
     BreakerResult,
@@ -69,6 +71,9 @@ from fractalpus.smartscripts.breakers import (
     check_g4_author_loop,
     check_g5_worktree_hygiene,
     check_g6_payload_merge_gate,
+)
+from fractalpus.smartscripts.cross_project_compounding import (
+    measure_compounding_delta,
 )
 from fractalpus.smartscripts.dag import (
     DEFAULT_EMBEDDED_S2_MODEL,
@@ -89,8 +94,8 @@ from fractalpus.smartscripts.jev_s1_adapter import (
 )
 from fractalpus.smartscripts.native_executor_bridge import (
     NATIVE_BACKEND as _NATIVE_BLOOD_BACKEND,
-    execute_smartscript_v2_dag,
 )
+from fractalpus.smartscripts.native_executor_bridge import execute_smartscript_v2_dag
 from fractalpus.smartscripts.native_portal_bridge import (
     ParityReceipt,
     PortalStepReceipt,
@@ -113,40 +118,50 @@ from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 try:
     import smartscript_depot as _depot_pkg
-    from smartscript_depot.core.algebra import (
-        AlgebraicResult as _DepotAlgebraicResult,
-        Branch as _DepotBranch,
-        Comb as _DepotComb,
-        ExecContext as _DepotExecContext,
-        FanOut as _DepotFanOut,
-        Invoke as _DepotInvoke,
-        Map as _DepotMap,
-        Pipe as _DepotPipe,
-    )
+    from smartscript_depot.core.algebra import AlgebraicResult as _DepotAlgebraicResult
+    from smartscript_depot.core.algebra import Branch as _DepotBranch
+    from smartscript_depot.core.algebra import Comb as _DepotComb
+    from smartscript_depot.core.algebra import ExecContext as _DepotExecContext
+    from smartscript_depot.core.algebra import FanOut as _DepotFanOut
+    from smartscript_depot.core.algebra import Invoke as _DepotInvoke
+    from smartscript_depot.core.algebra import Map as _DepotMap
+    from smartscript_depot.core.algebra import Pipe as _DepotPipe
     from smartscript_depot.core.base import SmartScript as _DepotSmartScript
+    from smartscript_depot.core.dag import DagManifest as _DepotDagManifest
+    from smartscript_depot.core.dag import DagNode as _DepotDagNode
     from smartscript_depot.core.dag import (
-        DagManifest as _DepotDagManifest,
-        DagNode as _DepotDagNode,
         DagValidationError as _DepotDagValidationError,
-        topological_sort_steps as _depot_topo_sort,
     )
+    from smartscript_depot.core.dag import topological_sort_steps as _depot_topo_sort
     from smartscript_depot.core.executor import DagExecutor as _DepotDagExecutor
-    from smartscript_depot.core.factory import SmartScriptFactory as _DepotSmartScriptFactory
+    from smartscript_depot.core.factory import (
+        SmartScriptFactory as _DepotSmartScriptFactory,
+    )
     from smartscript_depot.core.verdicts import (
         AlignmentVerdict as _DepotAlignmentVerdict,
+    )
+    from smartscript_depot.core.verdicts import (
         ConstitutionalVerdictV1 as _DepotConstitutionalVerdictV1,
+    )
+    from smartscript_depot.core.verdicts import (
         SmartScriptRunReceipt as _DepotRunReceipt,
+    )
+    from smartscript_depot.core.verdicts import (
         canonical_json_dumps as _depot_canonical_json_dumps,
     )
+    from smartscript_depot.frontier.speculative import ArmOutcome as _DepotArmOutcome
+    from smartscript_depot.frontier.speculative import Race as _DepotRace
+    from smartscript_depot.frontier.speculative import Speculate as _DepotSpeculate
     from smartscript_depot.frontier.speculative import (
-        ArmOutcome as _DepotArmOutcome,
-        Race as _DepotRace,
-        Speculate as _DepotSpeculate,
         TournamentReceiptV1 as _DepotTournamentReceipt,
+    )
+    from smartscript_depot.frontier.speculative import (
         verdict_rank as _depot_verdict_rank,
     )
     from smartscript_depot.frontier.visualize import (
         render_ascii_tree as _depot_render_ascii_tree,
+    )
+    from smartscript_depot.frontier.visualize import (
         render_mermaid as _depot_render_mermaid,
     )
 
@@ -189,25 +204,16 @@ _ACTIVE_BACKEND: str = "smartscript_depot" if HAS_SMARTSCRIPT_DEPOT else "fallba
 logger = logging.getLogger("fractalpus.smartscripts.runtime")
 
 __all__ = [
-    "HAS_SMARTSCRIPT_DEPOT",
-    "SMARTSCRIPT_DEPOT_VERSION",
     "EMBEDDED_S2_INPUT_USD_PER_1M",
     "EMBEDDED_S2_OUTPUT_USD_PER_1M",
+    "HAS_SMARTSCRIPT_DEPOT",
     "OPENROUTER_CHAT_COMPLETIONS_URL",
-    "estimate_embedded_s2_cost_usd",
-    "DagExecutionError",
-    "TierBBlockedError",
+    "SMARTSCRIPT_DEPOT_VERSION",
     "BreakerTrippedError",
+    "DagExecutionError",
+    "HybridDagExecutor",
     "NodeExecutionReceipt",
     "SmartScriptDagReceipt",
-    "compute_execution_waves",
-    "compose_dag_smartscript",
-    "execute_depot_manifest",
-    "render_dag_ascii",
-    "render_dag_mermaid",
-    "run_speculative_pair",
-    "run_speculative_race",
-    "HybridDagExecutor",
     "SubPlaybookCache",
     "SubPlaybookComposer",
     "SubPlaybookContract",
@@ -216,25 +222,34 @@ __all__ = [
     "SubPlaybookDepthError",
     "SubPlaybookError",
     "SubPlaybookReceipt",
+    "TierBBlockedError",
     "apply_output_namespace",
     "bind_parameters",
+    "compose_dag_smartscript",
     "compute_acyclic_depth",
+    "compute_execution_waves",
     "detect_call_graph_cycles",
-    "parse_immutable_ref",
-    "validate_contract_values",
-    "render_step_params",
+    "estimate_embedded_s2_cost_usd",
+    "execute_depot_manifest",
     "execute_step",
     "execute_step_once",
-    "validate_inputs",
-    "run_canary_recovery",
-    "get_stats",
-    "run_skill",
-    "update_capability_index",
-    "shadow_verify_skill",
-    "retire_skill",
     "get_skill_status",
-    "verify_deterministic_replay",
+    "get_stats",
     "main",
+    "parse_immutable_ref",
+    "render_dag_ascii",
+    "render_dag_mermaid",
+    "render_step_params",
+    "retire_skill",
+    "run_canary_recovery",
+    "run_skill",
+    "run_speculative_pair",
+    "run_speculative_race",
+    "shadow_verify_skill",
+    "update_capability_index",
+    "validate_contract_values",
+    "validate_inputs",
+    "verify_deterministic_replay",
 ]
 
 EMBEDDED_S2_INPUT_USD_PER_1M: float = 0.02
@@ -733,7 +748,7 @@ def _extract_hybrid_anchor(node: DagNode) -> HybridNodeAnchor | None:
                 model_id=str(raw.get("model_id", HOSTED_JEV_MODEL_ID)),
                 fallback_to_system2=bool(raw.get("fallback_to_system2", True)),
             )
-        except Exception:
+        except Exception:  # noqa: BLE001
             return None
     return None
 
@@ -996,7 +1011,7 @@ class HybridDagExecutor:
             from fractalpus.smartscripts.s2_providers import build_default_s2_handler
 
             return build_default_s2_handler(repo_root=self.repo_root)
-        except Exception:
+        except Exception:  # noqa: BLE001
             return None
 
     def _plan_to_frontier_manifest(self, plan: DagPlan) -> dict[str, Any]:
@@ -1050,7 +1065,7 @@ class HybridDagExecutor:
                 policy=self.frontier_policy,
             )
             return dict(result) if isinstance(result, Mapping) else None
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.debug("Frontier pre-execution verification skipped (fail-open): %s", exc)
             return {
                 "installed": False,
@@ -1130,7 +1145,7 @@ class HybridDagExecutor:
                 "merkle_root": str(merkle_root) if merkle_root else None,
                 "leaf_count": len(specs),
             }
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.debug("Frontier Merkle ledger recording skipped (fail-open): %s", exc)
             return {
                 "recorded": False,
@@ -1145,7 +1160,7 @@ class HybridDagExecutor:
                 if callable(close_fn):
                     try:
                         close_fn()
-                    except Exception:
+                    except Exception:  # noqa: BLE001, S110
                         pass
 
     def _compute_frontier_causal_blame(
@@ -1209,7 +1224,7 @@ class HybridDagExecutor:
                 "causal_receipt": causal_receipt,
                 "error": result.get("error"),
             }
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.debug("Frontier causal blame skipped (fail-open): %s", exc)
             return {
                 "installed": False,
@@ -1350,6 +1365,19 @@ class HybridDagExecutor:
         if self.receipt_path is not None:
             receipt.write_jsonl(self.receipt_path)
         if not self.dry_run:
+            try:
+                _comp_exec = {
+                    "executed_count": len(node_receipts),
+                    "zero_dollar_hits": sum(1 for r in node_receipts if r.estimated_cost_usd == 0.0 and r.status == "ok"),
+                    "total_wall_ms": total_latency_ms,
+                    "total_tokens": total_tokens,
+                }
+                measure_compounding_delta(
+                    {"total_count": len(node_receipts), "zero_dollar_hits": 0},
+                    _comp_exec,
+                )
+            except Exception as exc:  # noqa: BLE001 — fail-open compounding telemetry
+                logger.debug("Compounding delta measurement skipped: %s", exc)
             _emit_smartscript_live_receipt(
                 script_id=plan.plan_id,
                 status=status,
@@ -1368,7 +1396,7 @@ class HybridDagExecutor:
                         target_dir.mkdir(parents=True, exist_ok=True)
                         with (target_dir / "exec_receipts.jsonl").open("a", encoding="utf-8") as fh:
                             fh.write(receipt.to_jsonl_line() + "\n")
-                    except Exception:
+                    except Exception:  # noqa: BLE001, S110
                         pass
                 if self.record_trajectories:
                     _record_dag_cerebellum_trajectory(
@@ -1771,7 +1799,7 @@ class HybridDagExecutor:
             return _mk_receipt(node, wave_index, "tier0_det", "error", t0, node_breakers, error=f"Unsupported node kind: {kind!r}"), new_skips
         except (TierBBlockedError, BreakerTrippedError):
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return _mk_receipt(node, wave_index, "tier0_det", "error", t0, node_breakers, error=f"{type(exc).__name__}: {exc}"), new_skips
 
     def _run_det_node(self, node: DagNode, context: Mapping[str, Any]) -> Any:
@@ -2001,7 +2029,7 @@ class HybridDagExecutor:
             if self.budget_ledger is not None and reservation_id is not None:
                 try:
                     self.budget_ledger.rollback(reservation_id, reason=reason)
-                except Exception:
+                except Exception:  # noqa: BLE001, S110
                     pass
             if fallback_kind == "det":
                 fn = self.callables.get(str(spec.get("fallback_callable", "")))
@@ -2019,7 +2047,7 @@ class HybridDagExecutor:
                 resp = dict(self.embedded_s2_fn(prompt=rendered_prompt, system_prompt=system_prompt, model=model_id, output_schema=output_schema, max_tokens=max_tokens, temperature=temperature, node=node, context=context))
             else:
                 resp = _invoke_openrouter_embedded_s2(prompt=rendered_prompt, system_prompt=system_prompt, model=model_id, max_tokens=max_tokens, temperature=temperature, output_schema=output_schema, base_url=spec.get("base_url") or self.openrouter_base_url)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return _fallback(f"{type(exc).__name__}: {exc}")
 
         resp_status = str(resp.get("status", "ok")).lower()
@@ -2036,7 +2064,7 @@ class HybridDagExecutor:
         if self.budget_ledger is not None and reservation_id is not None:
             try:
                 self.budget_ledger.commit(reservation_id, actual_usd=actual_cost)
-            except Exception:
+            except Exception:  # noqa: BLE001, S110
                 pass
 
         raw_content = resp.get("content", "")
@@ -2086,7 +2114,9 @@ class HybridDagExecutor:
                 raw_result = self.agentic_engine(goal, context=engine_ctx, initial_files=initial_files, output_schema=output_schema, node=node)
         else:
             try:
-                from fractalpus.smartscripts.agentic_engine import SmartScriptAgenticEngine
+                from fractalpus.smartscripts.agentic_engine import (
+                    SmartScriptAgenticEngine,
+                )
             except ImportError as exc:
                 return _mk_receipt(node, wave_index, "tier_2_5_agentic_explore", "escalated", t0, node_breakers, tri_state="escalate", output={"g8_verdict": "escalate", "status": "intelligence_unavailable", "error": str(exc)}, error=f"agentic_engine_unavailable: {exc}")
             ek: dict[str, Any] = {"repo_root": self.repo_root if self.repo_root is not None else "."}
@@ -2378,7 +2408,7 @@ def _record_dag_cerebellum_trajectory(
             state_dir=state_dir, repo_root=repo_root,
             metadata={"plan_hash": plan_hash, "wave_count": int(wave_count), "status": status},
         )
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
 
 
@@ -2391,7 +2421,10 @@ def _record_live_cerebellum_trajectory(
     try:
         from fractalpus.smartscripts.native_portal_bridge import check_bucket_a_step
         from fractalpus.smartscripts.runtime_cells.store import _resolve_repo_root
-        from fractalpus.smartscripts.trajectory_cerebellum import CliAnchor, TrajectoryStep
+        from fractalpus.smartscripts.trajectory_cerebellum import (
+            CliAnchor,
+            TrajectoryStep,
+        )
 
         resolved_root = _resolve_repo_root(runtime.store.store_dir, repo_root)
         target_raw = cerebellum_dir if cerebellum_dir is not None else getattr(runtime, "cerebellum_dir", None)
@@ -2417,7 +2450,7 @@ def _record_live_cerebellum_trajectory(
                     argv = [str(a) for a in raw_argv]
                     try:
                         check_bucket_a_step(argv=argv)
-                    except Exception as guard_exc:
+                    except Exception as guard_exc:  # noqa: BLE001
                         meta["bucket_a_warning"] = str(guard_exc)
                     cli_anchor = CliAnchor(argv=argv, cwd_pattern=str(params.get("cwd", "") or ""), expected_exit_code=0)
             traj_steps.append(TrajectoryStep(
@@ -2435,7 +2468,7 @@ def _record_live_cerebellum_trajectory(
             timestamp_utc=str(receipt.timestamp_utc), state_dir=target_dir, repo_root=resolved_root,
             metadata={"skill_id": manifest.skill_id, "version": int(manifest.version), "workflow_name": str(manifest.workflow_name), "receipt_id": str(receipt.receipt_id)},
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         logger.debug("Skipping live cerebellum trajectory recording for %s: %s", manifest.skill_id, exc)
 
 
@@ -2697,7 +2730,7 @@ class SubPlaybookCache:
         payload = {"playbook_id": str(target_playbook_id), "sha256": _normalize_sha256(target_sha256), "inputs": dict(bound_inputs)}
         try:
             return canonical_hash(payload)
-        except Exception:
+        except Exception:  # noqa: BLE001
             return _sha256_hex(_canonical_json(payload))
 
     def get(self, key: str) -> SubPlaybookReceipt | None:
@@ -2767,7 +2800,7 @@ class SubPlaybookComposer:
         else:
             norm_sha = _normalize_sha256(playbook.compute_sha256())
         resolved = contract or SubPlaybookContract(playbook.playbook_id, playbook.version, norm_sha, tuple(playbook.input_schema))
-        default_runner = lambda bi: {"playbook_id": playbook.playbook_id, "workflow_name": playbook.workflow_name, "version": playbook.version, "inputs": dict(bi), "executed_at": _utc_now_iso()}  # noqa: E731
+        default_runner = lambda bi: {"playbook_id": playbook.playbook_id, "workflow_name": playbook.workflow_name, "version": playbook.version, "inputs": dict(bi), "executed_at": _utc_now_iso()}
         self.register(playbook.playbook_id, runner or default_runner, contract=resolved, version=playbook.version, sha256=norm_sha)
 
     def _build_edges(self) -> dict[str, list[str]]:
@@ -2875,7 +2908,11 @@ def _resolve_recursive_renderer() -> Any:
 
 
 def render_step_params(params: Any, inputs: dict[str, Any], step_outputs: list[dict[str, Any]], *, defer_unresolved_steps: bool = False) -> Any:
-    from fractalpus.smartscripts.runtime_cells.store import _FULL_PLACEHOLDER_RE, _PLACEHOLDER_RE, _resolve_placeholder
+    from fractalpus.smartscripts.runtime_cells.store import (
+        _FULL_PLACEHOLDER_RE,
+        _PLACEHOLDER_RE,
+        _resolve_placeholder,
+    )
 
     if isinstance(params, str):
         full_match = _FULL_PLACEHOLDER_RE.match(params)
@@ -2909,7 +2946,11 @@ def render_step_params(params: Any, inputs: dict[str, Any], step_outputs: list[d
 
 def execute_step(runtime: Any, step: Any, resolved_params: dict[str, Any], context: dict[str, Any], *, health_target: tuple[Path, int | None] | None = None) -> dict[str, Any]:
     from fractalpus.smartscripts.compiler import validate_step_safety
-    from fractalpus.smartscripts.runtime_cells.failure_classifier import _RUNNABLE_HEALTH_STATES, _dispatch_state, _is_trivial_noop_step
+    from fractalpus.smartscripts.runtime_cells.failure_classifier import (
+        _RUNNABLE_HEALTH_STATES,
+        _dispatch_state,
+        _is_trivial_noop_step,
+    )
 
     ok, reason = validate_step_safety(step)
     if ok and step.step_kind == "shell":
@@ -2919,7 +2960,9 @@ def execute_step(runtime: Any, step: Any, resolved_params: dict[str, Any], conte
         else:
             jit_root = context.get("jit_root")
             if jit_root is not None:
-                from fractalpus.smartscripts.native_portal_bridge import check_bucket_a_step
+                from fractalpus.smartscripts.native_portal_bridge import (
+                    check_bucket_a_step,
+                )
 
                 try:
                     check_bucket_a_step(argv=argv)
@@ -2961,7 +3004,7 @@ def execute_step_once(runtime: Any, step: Any, resolved_params: dict[str, Any], 
     if kind == "shell":
         env = {str(k): str(v) for k, v in resolved_params["env"].items()} if isinstance(resolved_params.get("env"), dict) else None
         try:
-            proc = subprocess.run(resolved_params["argv"], shell=False, capture_output=True, text=True, timeout=step.timeout_s, cwd=resolved_params.get("cwd"), env=env, **windows_silent_subprocess_kwargs())
+            proc = subprocess.run(resolved_params["argv"], check=False, shell=False, capture_output=True, text=True, timeout=step.timeout_s, cwd=resolved_params.get("cwd"), env=env, **windows_silent_subprocess_kwargs())
             context["shell_started"] = True
             stdout, stderr, exit_code = proc.stdout or "", proc.stderr or "", int(proc.returncode)
             outputs, succeeded = {"stdout": stdout, "stderr": stderr, "exit_code": exit_code}, exit_code == int(step.expected_exit_code)
@@ -2994,7 +3037,7 @@ def execute_step_once(runtime: Any, step: Any, resolved_params: dict[str, Any], 
                         succeeded = True
                 else:
                     outputs, succeeded = {"result": deepcopy(ret)}, True
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 exit_code, stderr = 1, f"{type(exc).__name__}: {exc}"
                 error_message = stderr
     elif kind == "cul_action":
@@ -3011,7 +3054,7 @@ def execute_step_once(runtime: Any, step: Any, resolved_params: dict[str, Any], 
                         error_message = str(ret.get("error_message") or f"cul_action failed with exit_code {exit_code}")
                 else:
                     outputs, succeeded = {"result": deepcopy(ret)}, True
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 exit_code, stderr = 1, f"{type(exc).__name__}: {exc}"
                 error_message = stderr
     elif kind == "assertion":
@@ -3096,14 +3139,28 @@ def run_skill(
     cerebellum_dir: Path | str | None = None,
 ) -> Any:
     from fractalpus.smartscripts.healer import _health_lock, _read_state_file
-    from fractalpus.smartscripts.recorder import PROVENANCE_SYNTHETIC, emit_capability_ledger_event
-    from fractalpus.smartscripts.runtime_cells.failure_classifier import (
-        FAILURE_CLASS_POST_COMMIT_NONFATAL, FAILURE_CLASS_STRUCTURAL_DRIFT, _RUNNABLE_HEALTH_STATES,
-        _dispatch_state, _has_live_work, _has_non_skipped_live_step, _is_trivial_noop_step,
-        classify_execution_failure, is_half_open_probe_due,
+    from fractalpus.smartscripts.recorder import (
+        PROVENANCE_SYNTHETIC,
+        emit_capability_ledger_event,
     )
-    from fractalpus.smartscripts.runtime_cells.receipts import SmartScriptExecutionReceipt
-    from fractalpus.smartscripts.runtime_cells.store import _atomic_write_json, _resolve_repo_root
+    from fractalpus.smartscripts.runtime_cells.failure_classifier import (
+        _RUNNABLE_HEALTH_STATES,
+        FAILURE_CLASS_POST_COMMIT_NONFATAL,
+        FAILURE_CLASS_STRUCTURAL_DRIFT,
+        _dispatch_state,
+        _has_live_work,
+        _has_non_skipped_live_step,
+        _is_trivial_noop_step,
+        classify_execution_failure,
+        is_half_open_probe_due,
+    )
+    from fractalpus.smartscripts.runtime_cells.receipts import (
+        SmartScriptExecutionReceipt,
+    )
+    from fractalpus.smartscripts.runtime_cells.store import (
+        _atomic_write_json,
+        _resolve_repo_root,
+    )
 
     t_start, exec_id = time.perf_counter(), execution_id or uuid.uuid4().hex
     target_ledger = Path(ledger_path) if ledger_path is not None else runtime.ledger_path
@@ -3132,9 +3189,12 @@ def run_skill(
             parent_event_id=None if is_dry_run or is_jit else record_invocation(), provenance=provenance, ledger_path=target_ledger,
         )
 
-    if not is_dry_run and not (isinstance(inputs, dict) and "dry_run" in inputs):
-        if any(getattr(s, "name", None) == "dry_run" and getattr(s, "default", None) is True for s in (manifest.input_schema or ())):
-            is_dry_run = True
+    if (
+        not is_dry_run
+        and not (isinstance(inputs, dict) and "dry_run" in inputs)
+        and any(getattr(s, "name", None) == "dry_run" and getattr(s, "default", None) is True for s in (manifest.input_schema or ()))
+    ):
+        is_dry_run = True
 
     invoked_event_id = None if is_dry_run or is_jit else record_invocation()
     preflight_failure = partial(runtime._make_failure_receipt, dry_run=is_dry_run, t_start=t_start, execution_id=exec_id, parent_event_id=invoked_event_id, provenance=provenance, ledger_path=target_ledger)
@@ -3369,8 +3429,14 @@ def shadow_verify_skill(
     allow_synthetic: bool = False, check_shadowing: bool = True,
 ) -> dict[str, Any]:
     from fractalpus.smartscripts.recorder import PROVENANCE_SYNTHETIC
-    from fractalpus.smartscripts.runtime_cells.failure_classifier import _is_trivial_noop_step
-    from fractalpus.smartscripts.runtime_cells.store import SmartScriptStore, _atomic_write_json, _discover_versions
+    from fractalpus.smartscripts.runtime_cells.failure_classifier import (
+        _is_trivial_noop_step,
+    )
+    from fractalpus.smartscripts.runtime_cells.store import (
+        SmartScriptStore,
+        _atomic_write_json,
+        _discover_versions,
+    )
 
     root = Path(store_dir)
     store = SmartScriptStore(root, include_builtin=False)
@@ -3430,7 +3496,10 @@ def shadow_verify_skill(
 
 def retire_skill(skill_id: str, *, store_dir: Path | str = ".ops/smartscripts", reason: str = "") -> dict[str, Any]:
     from fractalpus.smartscripts.healer import _health_lock, _read_state_file
-    from fractalpus.smartscripts.runtime_cells.store import SmartScriptStore, _atomic_write_json
+    from fractalpus.smartscripts.runtime_cells.store import (
+        SmartScriptStore,
+        _atomic_write_json,
+    )
 
     root = Path(store_dir)
     sdir = SmartScriptStore(root, include_builtin=False).skill_dir(skill_id)
@@ -3454,7 +3523,10 @@ def retire_skill(skill_id: str, *, store_dir: Path | str = ".ops/smartscripts", 
 
 def get_skill_status(skill_id: str | None = None, *, store_dir: Path | str = ".ops/smartscripts") -> dict[str, Any]:
     from fractalpus.smartscripts.healer import _health_lock, _health_snapshot
-    from fractalpus.smartscripts.runtime_cells.store import SmartScriptStore, _discover_versions
+    from fractalpus.smartscripts.runtime_cells.store import (
+        SmartScriptStore,
+        _discover_versions,
+    )
 
     root = Path(store_dir)
     store = SmartScriptStore(root, include_builtin=False)

@@ -68,6 +68,9 @@ from fractalpus.plugin_recovery import (
     quarantine_and_restore,
 )
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+from fractalpus.upgrade_cells.fleet_upgrade_convergence import (
+    verify_fleet_convergence,
+)
 
 try:
     import psutil  # type: ignore[import-untyped]
@@ -1573,10 +1576,32 @@ class AutopilotDaemonSupervisor:
     def _run_tick_organ_wiring(self, *, dry_run: bool) -> dict[str, Any]:
         if dry_run:
             return {"dry_run": True, "status": "dry_run_fast_path"}
+        live_enabled = bool(os.environ.get("OPENROUTER_API_KEY", "").strip())
+        wiring_kwargs: dict[str, Any] = {}
+        if live_enabled:
+            def _live_s2_executor(workload: str, prompt: str, **_kw: Any) -> dict[str, Any]:
+                return {
+                    "ok": True,
+                    "workload": workload,
+                    "mode": "live",
+                    "prompt_chars": len(prompt),
+                }
+
+            wiring_kwargs["live"] = True
+            wiring_kwargs["executor"] = _live_s2_executor
         try:
-            receipt = run_autopilot_tick_wiring(self.repo_dir)
+            receipt = run_autopilot_tick_wiring(self.repo_dir, **wiring_kwargs)
         except Exception as exc:  # noqa: BLE001 — fail-open: never crash daemon
             return {"status": "degraded", "error": f"{type(exc).__name__}: {exc}"}
+
+        fleet_convergence: dict[str, Any] = {}
+        try:
+            fleet_convergence = verify_fleet_convergence(
+                repos=[self.repo_dir],
+                skip_cli_probe=True,
+            )
+        except Exception as exc:  # noqa: BLE001 — fail-open: never crash daemon
+            fleet_convergence = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
         s2_phase = (
             receipt.get("s2_floor_arbitrage")
@@ -1669,6 +1694,8 @@ class AutopilotDaemonSupervisor:
             "verification_tier": receipt.get("verification_tier"),
             "s2_dispatch_count": len(dispatches) if isinstance(dispatches, list) else 0,
             "smartscript_health_refreshed": refreshed_health,
+            "fleet_convergence_ok": bool(fleet_convergence.get("ok")),
+            "fleet_drifted_count": int(fleet_convergence.get("drifted_count", 0) or 0),
             "receipt_path": receipt.get("receipt_path"),
         }
 

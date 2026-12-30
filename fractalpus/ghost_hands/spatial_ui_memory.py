@@ -1188,6 +1188,150 @@ class SpatialUIMemoryGraph:
 
         return result
 
+    def apply_drift_heal(
+        self,
+        *,
+        semantic_object_id: str,
+        window_id: str,
+        new_roi_norm_milli: tuple[int, int, int, int],
+        dpi_scale: float,
+        drift_receipt: Mapping[str, Any],
+        anchor_metadata: Mapping[str, Any] | None = None,
+        frame_hash: str | None = None,
+        now_ms: int | None = None,
+    ) -> SpatialElementAnchor:
+        """Atomically update an anchor with a versioned drift-healing receipt."""
+        sem_id = _require_non_empty_str(semantic_object_id, "semantic_object_id")
+        win_id = _require_non_empty_str(window_id, "window_id")
+        roi = _validate_roi(new_roi_norm_milli)
+        eff_dpi = _require_positive_finite_float(dpi_scale, "dpi_scale")
+        eff_now = _now_monotonic_ms(now_ms)
+
+        receipt_copy = dict(drift_receipt)
+        _reject_raw_image_payload(receipt_copy, path="apply_drift_heal.drift_receipt")
+
+        extra_meta = dict(anchor_metadata) if isinstance(anchor_metadata, Mapping) else {}
+        _reject_raw_image_payload(extra_meta, path="apply_drift_heal.anchor_metadata")
+
+        prior = self._anchors.get((win_id, sem_id))
+        win_state = self._window_state.get(win_id)
+        if prior is not None:
+            old_cx, old_cy = _roi_center(prior.roi_norm_milli)
+            new_cx, new_cy = _roi_center(roi)
+            dx = new_cx - old_cx
+            dy = new_cy - old_cy
+            new_lver = max(
+                prior.layout_version + 1,
+                int(win_state["layout_version"]) + 1 if win_state else prior.layout_version + 1,
+            )
+            eff_fhash = frame_hash or prior.frame_hash
+            eff_modality = prior.modality
+            eff_scroll = prior.scroll_offset
+            eff_ttl = prior.ttl_ms
+            merged_meta = dict(prior.metadata)
+            stability = min(1.0, max(0.5, round(prior.landmark_stability, 4)))
+            fingerprint = str(
+                extra_meta.get("visual_fingerprint") or prior.element_fingerprint
+            )
+        else:
+            dx = 0
+            dy = 0
+            new_lver = int(win_state["layout_version"]) + 1 if win_state else 1
+            eff_fhash = frame_hash or (
+                str(win_state["frame_hash"]) if win_state else "drift_heal_init"
+            )
+            eff_modality = str(win_state["modality"]) if win_state else "still"
+            eff_scroll = (
+                tuple(win_state["scroll_offset"]) if win_state else (0, 0)
+            )
+            eff_ttl = self.default_ttl_ms
+            merged_meta = {}
+            stability = 0.7
+            fingerprint = str(
+                extra_meta.get("visual_fingerprint")
+                or _default_element_fingerprint(win_id, sem_id, roi, new_lver, eff_fhash)
+            )
+
+        merged_meta.update(extra_meta)
+        history = list(merged_meta.get("drift_receipt_history", []))
+        history.append(receipt_copy)
+        merged_meta["last_drift_receipt"] = receipt_copy
+        merged_meta["drift_receipt_history"] = history[-16:]
+        merged_meta["drift_version"] = int(receipt_copy.get("version", new_lver))
+
+        obs_id = f"drift_heal_{sem_id}_v{merged_meta['drift_version']}"
+        occluded, modal_depth = self._compute_occlusion(win_id, roi)
+
+        updated_anchor = SpatialElementAnchor(
+            semantic_object_id=sem_id,
+            element_fingerprint=fingerprint,
+            window_id=win_id,
+            observation_id=obs_id,
+            layout_version=new_lver,
+            frame_hash=eff_fhash,
+            modality=eff_modality,
+            roi_norm_milli=roi,
+            dpi_scale=eff_dpi,
+            scroll_offset=eff_scroll,
+            displacement_dx=dx,
+            displacement_dy=dy,
+            landmark_stability=stability,
+            occluded=occluded,
+            modal_depth=modal_depth,
+            created_monotonic_ms=eff_now,
+            ttl_ms=eff_ttl,
+            metadata=merged_meta,
+        )
+
+        # Atomic replacement of anchor + window state + append-only drift event
+        self._anchors[(win_id, sem_id)] = updated_anchor
+        self._window_state[win_id] = {
+            "frame_hash": eff_fhash,
+            "layout_version": new_lver,
+            "dpi_scale": eff_dpi,
+            "scroll_offset": list(eff_scroll),
+            "modality": eff_modality,
+            "last_observation_id": obs_id,
+            "last_timestamp_ms": eff_now,
+        }
+        self._append_event(
+            event_kind="drift_heal",
+            observation_id=obs_id,
+            window_id=win_id,
+            layout_version=new_lver,
+            frame_hash=eff_fhash,
+            timestamp_ms=eff_now,
+            payload={
+                "semantic_object_id": sem_id,
+                "drift_receipt": receipt_copy,
+            },
+        )
+        return updated_anchor
+
+    def heal_drifted_anchor(
+        self,
+        *,
+        semantic_object_id: str,
+        window_id: str,
+        current_geometry: Mapping[str, Any] | Any,
+        healer: Any | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Invoke :class:`LayoutDriftHealer` against this memory graph."""
+        from fractalpus.ghost_hands.layout_drift_healer import LayoutDriftHealer
+
+        active_healer = (
+            healer if healer is not None else LayoutDriftHealer(memory_graph=self)
+        )
+        if active_healer.memory_graph is None:
+            active_healer.memory_graph = self
+        return active_healer.heal(
+            semantic_object_id=semantic_object_id,
+            window_id=window_id,
+            current_geometry=current_geometry,
+            **kwargs,
+        )
+
     def export_snapshot(self) -> dict[str, Any]:
         """Export a JSON-serializable, raw-image-free snapshot of the memory graph."""
         snapshot: dict[str, Any] = {

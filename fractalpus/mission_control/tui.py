@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import re
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
-from fractalpus.mission_control.data import collect_snapshot
+from fractalpus.mission_control.data import (
+    collect_plain_english_summary,
+    collect_snapshot,
+)
 
 _RESET = "\x1b[0m"
 _BOLD = "\x1b[1m"
@@ -205,6 +209,80 @@ def render_tui(snapshot: dict[str, Any], *, use_color: bool = True) -> str:
             lines.append(_paint(f"  ... +{len(wt_items) - 8} more worktrees", _DIM, use_color=use_color))
 
     return "\n".join(lines) + "\n"
+
+
+_UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+_LANE_TAG_RE = re.compile(r"\[L[0-3][^\]]*\]")
+_SLOT_TOKEN_RE = re.compile(r"\b(?:sniper|l[0-3])_[a-zA-Z0-9_-]+\b", re.IGNORECASE)
+_TICKET_NUM_RE = re.compile(r"#\d+\b")
+_WIN_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s,;)]+")
+_UNIX_PATH_RE = re.compile(r"/(?:Users|home|tmp|var|opt)/[^\s,;)]+")
+_SITE_PKG_RE = re.compile(r"\S*site-packages\S*", re.IGNORECASE)
+_INTERNAL_FIELDS_RE = re.compile(
+    r"\b(?:plugin_root|schema_version|legacy_org_config|tick_latency_ms)\b"
+)
+_INTERNAL_ACRONYMS_RE = re.compile(r"\b(?:CID|PCP|BAI|MAST|S0|S1|S2)\b")
+_MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
+
+
+def _sanitize_plain_english(text: str) -> str:
+    """Strip internal IDs, acronyms, ticket soup, and filesystem paths."""
+    cleaned = str(text or "")
+    cleaned = _UUID_RE.sub("", cleaned)
+    cleaned = _LANE_TAG_RE.sub("", cleaned)
+    cleaned = _SLOT_TOKEN_RE.sub("", cleaned)
+    cleaned = _TICKET_NUM_RE.sub("", cleaned)
+    cleaned = _WIN_PATH_RE.sub("", cleaned)
+    cleaned = _UNIX_PATH_RE.sub("", cleaned)
+    cleaned = _SITE_PKG_RE.sub("", cleaned)
+    cleaned = _INTERNAL_FIELDS_RE.sub("", cleaned)
+    cleaned = _INTERNAL_ACRONYMS_RE.sub("", cleaned)
+    cleaned = _MULTI_SPACE_RE.sub(" ", cleaned).strip()
+    return cleaned
+
+
+def render_plain_snapshot(summary: dict[str, Any], *, use_color: bool = False) -> str:
+    """Render a warm, plain-English, jargon-free Mission Control snapshot."""
+    lines: list[str] = []
+    title = _paint("Fractalpus Mission Control", f"{_BOLD}{_CYAN}", use_color=use_color)
+    ts = str(summary.get("generated_utc") or "").strip()
+    ts_short = ts.replace("T", " ").rstrip("Z") if ts else ""
+    if ts_short:
+        lines.append(f"{title}  {_paint(f'({ts_short} UTC)', _DIM, use_color=use_color)}")
+    else:
+        lines.append(title)
+    lines.append(_paint("-" * 60, _CYAN, use_color=use_color))
+
+    sections = (
+        ("Backlog Runway", summary.get("backlog_runway") or {}, "No local backlog summary recorded yet."),
+        ("Active Waves", summary.get("active_waves") or {}, "No active work waves recorded locally."),
+        ("Release Train", summary.get("release_train") or {}, "No release train state recorded yet."),
+        ("Autopilot Health", summary.get("autopilot_health") or {}, "Idle (no heartbeat recorded yet)."),
+        ("Cost & Savings ROI", summary.get("cost_savings_roi") or {}, "No cost receipts recorded yet (local checks run at $0)."),
+    )
+    for label, section, fallback in sections:
+        heading = _paint(label, f"{_BOLD}{_CYAN}", use_color=use_color)
+        raw_text = str(section.get("summary") or "").strip() if isinstance(section, dict) else ""
+        safe_text = _sanitize_plain_english(raw_text) or fallback
+        lines.append(f"{heading}")
+        lines.append(f"  {safe_text}")
+
+    return "\n".join(lines) + "\n"
+
+
+def run_snapshot(
+    repo_root: Path | str | None = None,
+    *,
+    use_color: bool | None = None,
+) -> int:
+    """Render the fast (<2s), $0 local plain-English snapshot and exit 0."""
+    color = sys.stdout.isatty() if use_color is None else use_color
+    summary = collect_plain_english_summary(repo_root)
+    sys.stdout.write(render_plain_snapshot(summary, use_color=color))
+    sys.stdout.flush()
+    return 0
 
 
 def run_tui(

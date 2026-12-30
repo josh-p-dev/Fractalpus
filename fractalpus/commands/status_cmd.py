@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import CommandSpec
@@ -55,6 +56,12 @@ def cmd_status(args: argparse.Namespace) -> int:
         if getattr(args, "shifts_dir", None):
             sr_argv.extend(["--shifts-dir", str(args.shifts_dir)])
         return int(status_reader.main(sr_argv))
+
+    if not getattr(args, "json", False) and not getattr(args, "plugins_dir", None):
+        from fractalpus.mission_control.tui import run_snapshot
+
+        repo_root = Path(args.repo).resolve() if getattr(args, "repo", None) else Path.cwd().resolve()
+        return int(run_snapshot(repo_root))
 
     cli = get_cli_module()
     return int(cli.cmd_status(args))

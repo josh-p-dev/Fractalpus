@@ -18,10 +18,17 @@ def cmd_ui(args: argparse.Namespace) -> int:
         create_cockpit_server,
         validate_loopback_host,
     )
-    from fractalpus.mission_control.tui import run_tui
+    from fractalpus.mission_control.tui import run_snapshot, run_tui
 
     repo_root = Path(args.repo).resolve() if getattr(args, "repo", None) else Path.cwd().resolve()
     include_prs = not bool(getattr(args, "no_prs", False))
+
+    if getattr(args, "snapshot", False):
+        if getattr(args, "json", False):
+            snap = collect_snapshot(repo_root, include_prs=False)
+            print(json.dumps(snap, indent=2, default=str))
+            return 0
+        return run_snapshot(repo_root)
 
     if getattr(args, "once", False) and getattr(args, "json", False):
         snap = collect_snapshot(repo_root, include_prs=include_prs)
@@ -78,6 +85,11 @@ def register_parser(
     )
     p_ui.add_argument("--repo", default=None, help="Repository directory to inspect (defaults to cwd).")
     p_ui.add_argument("--tui", action="store_true", help="Render ANSI terminal dashboard instead of HTTP server.")
+    p_ui.add_argument(
+        "--snapshot",
+        action="store_true",
+        help="Render a fast ($0 local) plain-English Mission Control snapshot and exit 0.",
+    )
     p_ui.add_argument("--once", action="store_true", help="Render a single snapshot and exit 0.")
     p_ui.add_argument("--json", action="store_true", help="Emit raw JSON snapshot (with --once).")
     p_ui.add_argument("--port", type=int, default=0, help="TCP port to bind (default: 0 ephemeral).")

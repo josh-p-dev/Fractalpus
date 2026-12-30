@@ -20,6 +20,7 @@ import queue
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -64,6 +65,7 @@ from fractalpus.ghost_hands.tier_policy import (
 _PROTOCOL_MAX_BROWSERS_PER_SIDECAR = 64
 _PROTOCOL_MAX_TABS_PER_BROWSER = 16
 _PROTOCOL_MAX_CALLS_PER_SEC_PER_SIDECAR = 256
+_CREATE_NO_WINDOW: int = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
 
 _MCP_PROTOCOL_VERSION = "2025-11-25"
 _MCP_UNTRUSTED_PREFIXES = (
@@ -245,6 +247,19 @@ class BloodBrowserFetchResult:
     tree: str = ""
     elements: str = ""
     sidecar_id: str = ""
+    cdp_live: bool = False
+
+
+def probe_live_cdp_status(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 9222,
+    timeout_s: float = 0.25,
+) -> dict[str, Any]:
+    """Probe loopback CDP liveness via ``real_browser_bridge.ensure_dual_mode_cdp_bridge``."""
+    from fractalpus.ghost_hands.real_browser_bridge import ensure_dual_mode_cdp_bridge
+
+    return ensure_dual_mode_cdp_bridge(host=host, port=port, timeout=timeout_s)
 
 
 def _emit_decision_effect(**kwargs: Any) -> dict[str, Any] | None:
@@ -466,14 +481,16 @@ class BloodBrowserMcpClient:
             self._closed = self._initialized = False
             self._stdout_queue = queue.Queue()
             try:
-                proc = subprocess.Popen(
-                    list(self._command),
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    env=self._prepare_env(),
-                    bufsize=0,
-                )
+                popen_kwargs: dict[str, Any] = {
+                    "stdin": subprocess.PIPE,
+                    "stdout": subprocess.PIPE,
+                    "stderr": subprocess.PIPE,
+                    "env": self._prepare_env(),
+                    "bufsize": 0,
+                }
+                if sys.platform == "win32":
+                    popen_kwargs["creationflags"] = _CREATE_NO_WINDOW
+                proc = subprocess.Popen(list(self._command), **popen_kwargs)
             except OSError as exc:
                 raise BloodBrowserProtocolError(f"Failed to start blood-browser MCP process: {exc}") from exc
             self._proc = proc
@@ -636,7 +653,14 @@ class BloodBrowserMcpClient:
 
         if self._container_name and (not exited_cleanly or self._is_docker):
             try:
-                subprocess.run(["docker", "rm", "-f", self._container_name], capture_output=True, timeout=10.0, check=False)
+                run_kwargs: dict[str, Any] = {
+                    "capture_output": True,
+                    "timeout": 10.0,
+                    "check": False,
+                }
+                if sys.platform == "win32":
+                    run_kwargs["creationflags"] = _CREATE_NO_WINDOW
+                subprocess.run(["docker", "rm", "-f", self._container_name], **run_kwargs)
             except (OSError, subprocess.TimeoutExpired):
                 pass
 
@@ -923,6 +947,40 @@ class BloodBrowserSwarmAdapter:
         """Return True if a runnable Blood Browser backend is currently available."""
         return bool(self._probe_fn(self._config, force=force).available)
 
+    def probe_cdp_live(
+        self,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 9222,
+        timeout_s: float = 0.25,
+    ) -> bool:
+        """Return True if a live loopback CDP endpoint is reachable/attached."""
+        return bool(probe_live_cdp_status(host=host, port=port, timeout_s=timeout_s).get("cdp_live"))
+
+    def runtime_status(
+        self,
+        *,
+        cdp_host: str = "127.0.0.1",
+        cdp_port: int = 9222,
+        timeout_s: float = 0.25,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Return honest Blood Browser + live loopback CDP status with zero invented caps."""
+        probe = self._probe_fn(self._config, force=force)
+        cdp_status = probe_live_cdp_status(host=cdp_host, port=cdp_port, timeout_s=timeout_s)
+        cdp_live = bool(getattr(probe, "cdp_live", False) or cdp_status.get("cdp_live", False))
+        return {
+            "available": bool(probe.available or cdp_live),
+            "blood_available": bool(probe.available),
+            "backend_kind": str(getattr(probe, "backend_kind", "")),
+            "cdp_live": cdp_live,
+            "cdp_endpoint": str(cdp_status.get("http_url") or ""),
+            "cdp_browser_name": str(cdp_status.get("browser_name") or ""),
+            "pooled_connections": int(cdp_status.get("pooled_connections", 0)),
+            "max_tabs": None,
+            "reason": str(getattr(probe, "reason", "") or cdp_status.get("error") or ""),
+        }
+
     def validate_destination(
         self, url: str, *, loopback_grant: SignedLoopbackGrant | None = None
     ) -> tuple[str, str, int, str]:
@@ -1011,7 +1069,7 @@ class BloodBrowserSwarmAdapter:
     def _empty_result(
         self, *, url: str, final_url: str, status_code: int, requires_tier2: bool,
         escalation_reason: EscalationReason, backend_kind: str, start_mono: float,
-        error: str | None = None, redirect_hops: int = 0,
+        error: str | None = None, redirect_hops: int = 0, cdp_live: bool = False,
     ) -> BloodBrowserFetchResult:
         fenced = fence_web_content_with_telemetry("", source_url=final_url)
         return self._emit_fetch_effect(
@@ -1021,7 +1079,7 @@ class BloodBrowserSwarmAdapter:
                 telemetry=fenced.telemetry, requires_tier2=requires_tier2,
                 escalation_reason=escalation_reason, backend_kind=backend_kind,
                 elapsed_ms=(time.monotonic() - start_mono) * 1000.0,
-                redirect_hops=redirect_hops, error=error,
+                redirect_hops=redirect_hops, error=error, cdp_live=cdp_live,
             )
         )
 
@@ -1112,12 +1170,14 @@ class BloodBrowserSwarmAdapter:
 
         self._assert_kill_switch_clear()
         probe = self._probe_fn(self._config, force=False)
+        probe_cdp_live = bool(getattr(probe, "cdp_live", False))
         if not probe.available:
+            cdp_live_now = probe_cdp_live or self.probe_cdp_live(timeout_s=0.1)
             return self._empty_result(
                 url=url, final_url=final_url, status_code=status_code, requires_tier2=True,
                 escalation_reason=EscalationReason.BLOOD_BINARY_UNAVAILABLE,
                 backend_kind="unavailable", start_mono=start_mono,
-                error=probe.reason, redirect_hops=redirect_hops,
+                error=probe.reason, redirect_hops=redirect_hops, cdp_live=cdp_live_now,
             )
 
         final_host = (urlsplit(final_url).hostname or "").lower().rstrip(".")
@@ -1184,6 +1244,7 @@ class BloodBrowserSwarmAdapter:
                 elapsed_ms=(time.monotonic() - start_mono) * 1000.0,
                 redirect_hops=redirect_hops, capture_path=saved_capture,
                 tree=tree, elements=elements, sidecar_id=sidecar_id,
+                cdp_live=probe_cdp_live,
             )
         )
 
@@ -1215,4 +1276,5 @@ __all__ = [
     "TierAffinityCache",
     "TierAffinityEntry",
     "detect_escalation_reason",
+    "probe_live_cdp_status",
 ]

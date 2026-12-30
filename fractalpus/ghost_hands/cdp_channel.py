@@ -117,6 +117,7 @@ def is_cdp_method_denied(
     return False
 
 
+_CREATE_NO_WINDOW: int = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 _PROCESS_SET_QUOTA_AND_TERMINATE = 0x0300
@@ -1550,6 +1551,8 @@ class OwnedBrowser:
             "encoding": "utf-8",
             "errors": "replace",
         }
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = _CREATE_NO_WINDOW
         if (
             not self._headless
             and not self._visible
@@ -1831,6 +1834,241 @@ class WebSocketCDPTransport:
         await self.close()
 
 
+def _validate_loopback_ws_endpoint(ws_url: str) -> str:
+    """Validate that *ws_url* targets a loopback ``ws``/``wss`` endpoint (ports 1..65535)."""
+    raw = (ws_url or "").strip()
+    display = redact_cdp_tokens(raw)
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("ws", "wss"):
+        raise BlockedOriginError(
+            f"Unsupported CDP WebSocket URL scheme: {parsed.scheme!r}",
+            details={"ws_url": display},
+        )
+    host = (parsed.hostname or "").lower()
+    if host not in _LOOPBACK_HOSTS:
+        raise BlockedOriginError(
+            f"CDP WebSocket pool is restricted to loopback hosts {sorted(_LOOPBACK_HOSTS)}, got {host!r}",
+            details={"ws_url": display, "host": host},
+        )
+    try:
+        port = int(parsed.port if parsed.port is not None else (443 if parsed.scheme == "wss" else 80))
+    except ValueError as exc:
+        raise BlockedOriginError(
+            f"Invalid port in CDP WebSocket URL: {display!r}",
+            details={"ws_url": display},
+        ) from exc
+    if not (1 <= port <= 65535):
+        raise BlockedOriginError(
+            f"CDP WebSocket port out of valid range (1..65535): {port}",
+            details={"ws_url": display, "port": port},
+        )
+    return raw
+
+
+@dataclass
+class _PooledCDPEntry:
+    ws_url: str
+    transport: WebSocketCDPTransport
+    created_at: float
+    last_used_at: float
+    reuse_count: int = 0
+
+
+class PersistentCDPPool:
+    """Thread-safe keep-alive pool for loopback CDP WebSocket transports.
+
+    Enforces loopback-only URLs (``127.0.0.1``, ``::1``, ``localhost``) and has
+    ZERO invented connection caps (``max_connections: None``).
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[str, _PooledCDPEntry] = {}
+        self._creates = 0
+        self._reuses = 0
+        self._evictions = 0
+
+    def get(self, ws_url: str) -> WebSocketCDPTransport | None:
+        """Return a pooled transport for *ws_url* if present."""
+        normalized = _validate_loopback_ws_endpoint(ws_url)
+        with self._lock:
+            entry = self._entries.get(normalized)
+            if entry is None:
+                return None
+            entry.last_used_at = time.monotonic()
+            return entry.transport
+
+    def acquire(
+        self,
+        ws_url: str,
+        *,
+        transport_factory: Callable[[str], WebSocketCDPTransport] | None = None,
+        connect_timeout: float = 10.0,
+        command_timeout: float = 10.0,
+        event_handler: Callable[[dict[str, Any]], None] | None = None,
+    ) -> tuple[WebSocketCDPTransport, bool]:
+        """Return ``(transport, reused)`` for a validated loopback *ws_url*."""
+        normalized = _validate_loopback_ws_endpoint(ws_url)
+        now = time.monotonic()
+        with self._lock:
+            existing = self._entries.get(normalized)
+            if existing is not None:
+                existing.last_used_at = now
+                existing.reuse_count += 1
+                self._reuses += 1
+                return existing.transport, True
+            transport = (
+                transport_factory(normalized)
+                if transport_factory is not None
+                else WebSocketCDPTransport(
+                    normalized,
+                    connect_timeout=connect_timeout,
+                    command_timeout=command_timeout,
+                    event_handler=event_handler,
+                )
+            )
+            self._entries[normalized] = _PooledCDPEntry(
+                ws_url=normalized,
+                transport=transport,
+                created_at=now,
+                last_used_at=now,
+            )
+            self._creates += 1
+            return transport, False
+
+    async def aacquire(
+        self,
+        ws_url: str,
+        *,
+        transport_factory: Callable[[str], WebSocketCDPTransport] | None = None,
+        connect_timeout: float = 10.0,
+        command_timeout: float = 10.0,
+        event_handler: Callable[[dict[str, Any]], None] | None = None,
+    ) -> tuple[WebSocketCDPTransport, bool]:
+        """Acquire and ensure connected; evict and recreate once on stale transport."""
+        transport, reused = self.acquire(
+            ws_url,
+            transport_factory=transport_factory,
+            connect_timeout=connect_timeout,
+            command_timeout=command_timeout,
+            event_handler=event_handler,
+        )
+        try:
+            await transport.connect()
+            return transport, reused
+        except Exception:
+            if not reused:
+                await self.aevict(ws_url)
+                raise
+            await self.aevict(ws_url)
+            fresh, _ = self.acquire(
+                ws_url,
+                transport_factory=transport_factory,
+                connect_timeout=connect_timeout,
+                command_timeout=command_timeout,
+                event_handler=event_handler,
+            )
+            try:
+                await fresh.connect()
+            except Exception:
+                await self.aevict(ws_url)
+                raise
+            return fresh, False
+
+    def evict(self, ws_url: str) -> WebSocketCDPTransport | None:
+        """Remove and return the pooled transport for *ws_url*, if any."""
+        normalized = _validate_loopback_ws_endpoint(ws_url)
+        with self._lock:
+            entry = self._entries.pop(normalized, None)
+            if entry is None:
+                return None
+            self._evictions += 1
+            return entry.transport
+
+    async def aevict(self, ws_url: str) -> bool:
+        """Evict *ws_url* and close its underlying WebSocket transport."""
+        transport = self.evict(ws_url)
+        if transport is None:
+            return False
+        close_fn = getattr(transport, "close", None)
+        if callable(close_fn):
+            try:
+                await close_fn()
+            except Exception as exc:
+                logger.debug("PersistentCDPPool.aevict close failed: %s", redact_cdp_tokens(str(exc)))
+        return True
+
+    def list_endpoints(self) -> tuple[str, ...]:
+        """Return an immutable snapshot of pooled loopback WebSocket URLs."""
+        with self._lock:
+            return tuple(self._entries.keys())
+
+    def stats(self) -> dict[str, Any]:
+        """Return honest pool counters with zero invented connection caps."""
+        with self._lock:
+            return {
+                "active_connections": len(self._entries),
+                "creates": self._creates,
+                "reuses": self._reuses,
+                "evictions": self._evictions,
+                "max_connections": None,
+            }
+
+    async def aclose_all(self) -> int:
+        """Evict and close every pooled transport."""
+        with self._lock:
+            entries = list(self._entries.values())
+            self._entries.clear()
+            self._evictions += len(entries)
+        for entry in entries:
+            close_fn = getattr(entry.transport, "close", None)
+            if callable(close_fn):
+                try:
+                    await close_fn()
+                except Exception as exc:
+                    logger.debug("PersistentCDPPool.aclose_all close failed: %s", redact_cdp_tokens(str(exc)))
+        return len(entries)
+
+    def close_all(self) -> int:
+        """Clear pool and close transports synchronously or schedule on the running loop."""
+        with self._lock:
+            entries = list(self._entries.values())
+            self._entries.clear()
+            self._evictions += len(entries)
+        if not entries:
+            return 0
+
+        async def _close_entries() -> None:
+            for entry in entries:
+                close_fn = getattr(entry.transport, "close", None)
+                if callable(close_fn):
+                    try:
+                        await close_fn()
+                    except Exception as exc:
+                        logger.debug("PersistentCDPPool.close_all close failed: %s", redact_cdp_tokens(str(exc)))
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            asyncio.run(_close_entries())
+        else:
+            loop.create_task(_close_entries())
+        return len(entries)
+
+
+_DEFAULT_CDP_POOL_LOCK = threading.Lock()
+_DEFAULT_CDP_POOL: PersistentCDPPool | None = None
+
+
+def get_persistent_cdp_pool() -> PersistentCDPPool:
+    """Return the process-wide thread-safe :class:`PersistentCDPPool` instance."""
+    global _DEFAULT_CDP_POOL
+    with _DEFAULT_CDP_POOL_LOCK:
+        if _DEFAULT_CDP_POOL is None:
+            _DEFAULT_CDP_POOL = PersistentCDPPool()
+        return _DEFAULT_CDP_POOL
+
+
 def probe_rendered_browser() -> tuple[bool, str]:
     """Check whether a rendered browser backend (CDP Chromium or playwright) is available."""
     if find_chromium_executable() and has_websockets():
@@ -1935,12 +2173,14 @@ __all__ = [
     "MAX_WS_FRAME_BYTES",
     "OwnedBrowser",
     "PROFILE_LOCK_FILENAME",
+    "PersistentCDPPool",
     "ProfileDirectoryLock",
     "TargetAllowlist",
     "WebSocketCDPTransport",
     "WindowsJobObject",
     "capture_rendered_page_cdp",
     "find_chromium_executable",
+    "get_persistent_cdp_pool",
     "has_websockets",
     "is_cdp_method_denied",
     "probe_rendered_browser",

@@ -16,19 +16,53 @@ Matches the line-delimited wire protocol in
 
 from __future__ import annotations
 
+import atexit
 import base64
 import ipaddress
 import json
+import mmap
 import os
+import queue
 import re
 import socket
+import struct
 import sys
-from typing import Any, BinaryIO, Dict, Optional, TextIO
+import threading
+import time
+from typing import Any, BinaryIO, Dict, Optional, Sequence, TextIO
 
 from fractalpus.ghost_hands.errors import CulError
 
 CULD_RPC_VERSION = 1
 JSONL_PROTOCOL_VERSION = "1.0"
+
+# Wave 12A compact binary input_batch (GHIB) framing matching shm_ipc.rs.
+INPUT_BATCH_MAGIC = b"GHIB"
+INPUT_BATCH_VERSION = 1
+TAG_POST_MESSAGE = 1
+TAG_MOVE = 2
+TAG_CLICK = 3
+TAG_KEY = 4
+TAG_SCROLL = 5
+TAG_UIA_INVOKE = 6
+
+# Shared-memory SPSC ring header size: [write_pos: u32, read_pos: u32, capacity: u32, reserved: u32].
+SHM_HEADER_SIZE = 16
+
+_STRUCT_HEADER = struct.Struct("<BH")
+_STRUCT_POST_MESSAGE = struct.Struct("<BQIQq")
+_STRUCT_MOVE = struct.Struct("<BQii")
+_STRUCT_CLICK = struct.Struct("<BQiiB")
+_STRUCT_KEY = struct.Struct("<BQHB")
+_STRUCT_SCROLL = struct.Struct("<BQiiii")
+_STRUCT_UIA_INVOKE = struct.Struct("<BQQ")
+_STRUCT_RING_HEADER = struct.Struct("<IIII")
+_STRUCT_FRAME_LEN = struct.Struct("<I")
+
+_EFFECT_QUEUE: "queue.SimpleQueue[tuple[str, Any]]" = queue.SimpleQueue()
+_EFFECT_THREAD_LOCK = threading.Lock()
+_EFFECT_THREAD: Optional[threading.Thread] = None
+_EFFECT_BATCH_LIMIT = 64
 
 _USER_HOME_TOKEN = "<USER_HOME>"
 _USER_PATH_PATTERNS = (
@@ -76,6 +110,92 @@ def _is_loopback_host(host: str) -> bool:
     return addr.is_loopback
 
 
+def _write_effect_batch(items: list[dict[str, Any]]) -> int:
+    """Drain a batch of decision-effect payloads to ``octopus_ledger``."""
+    if not items:
+        return 0
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return 0
+    written = 0
+    for item in items:
+        try:
+            record_organ_activation(
+                item["organ_id"],
+                phase=item["phase"],
+                invoked=True,
+                effective=item["effective"],
+                provenance=item["provenance"],
+                decision_contract=item["contract"],
+                decision_effect=item["effect"],
+                detail=item["detail"],
+                ops_dir=item["ops_dir"],
+            )
+            written += 1
+        except Exception:
+            pass
+    return written
+
+
+def _effect_writer_loop() -> None:
+    """Background daemon loop that batches queued decision-effect writes."""
+    while True:
+        kind, payload = _EFFECT_QUEUE.get()
+        if kind == "flush":
+            done_event, count_box = payload
+            done_event.set()
+            continue
+        batch: list[dict[str, Any]] = [payload]
+        flushes: list[tuple[threading.Event, list[int]]] = []
+        while len(batch) < _EFFECT_BATCH_LIMIT:
+            try:
+                next_kind, next_payload = _EFFECT_QUEUE.get_nowait()
+            except queue.Empty:
+                break
+            if next_kind == "flush":
+                flushes.append(next_payload)
+                break
+            batch.append(next_payload)
+        written = _write_effect_batch(batch)
+        for done_event, count_box in flushes:
+            count_box[0] = written
+            done_event.set()
+
+
+def _ensure_effect_writer_started() -> None:
+    """Lazily start the background daemon writer thread."""
+    global _EFFECT_THREAD
+    thread = _EFFECT_THREAD
+    if thread is not None and thread.is_alive():
+        return
+    with _EFFECT_THREAD_LOCK:
+        if _EFFECT_THREAD is None or not _EFFECT_THREAD.is_alive():
+            _EFFECT_THREAD = threading.Thread(
+                target=_effect_writer_loop,
+                name="culd-decision-effect-writer",
+                daemon=True,
+            )
+            _EFFECT_THREAD.start()
+
+
+def flush_decision_effects(timeout: float = 2.0) -> int:
+    """Flush queued decision-effect events and return the number drained."""
+    thread = _EFFECT_THREAD
+    if thread is None or not thread.is_alive():
+        if _EFFECT_QUEUE.empty():
+            return 0
+        _ensure_effect_writer_started()
+    done_event = threading.Event()
+    count_box = [0]
+    _EFFECT_QUEUE.put(("flush", (done_event, count_box)))
+    done_event.wait(timeout=max(0.0, timeout))
+    return count_box[0]
+
+
+atexit.register(flush_decision_effects)
+
+
 def _emit_decision_effect(
     *,
     action: str,
@@ -90,10 +210,6 @@ def _emit_decision_effect(
     ops_dir: Any = None,
     detail: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    try:
-        from fractalpus.octopus_ledger.emitter import record_organ_activation
-    except Exception:
-        return None
     organ_id = "fractalpus.ghost_hands.culd_client"
     eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
     contract = {
@@ -116,20 +232,270 @@ def _emit_decision_effect(
             "receipt_id": str(receipt_id),
         },
     }
+    payload = {
+        "organ_id": organ_id,
+        "phase": f"cul:{action}",
+        "effective": bool(effective),
+        "provenance": provenance,
+        "contract": contract,
+        "effect": effect,
+        "detail": {"action": action, **(detail or {})},
+        "ops_dir": eff_ops,
+    }
     try:
-        return record_organ_activation(
-            organ_id,
-            phase=f"cul:{action}",
-            invoked=True,
-            effective=bool(effective),
-            provenance=provenance,
-            decision_contract=contract,
-            decision_effect=effect,
-            detail={"action": action, **(detail or {})},
-            ops_dir=eff_ops,
-        )
+        _ensure_effect_writer_started()
+        _EFFECT_QUEUE.put(("event", payload))
+        return {"queued": True}
     except Exception:
         return None
+
+
+def encode_input_batch(records: Sequence[dict[str, Any]]) -> bytes:
+    """Encode input records using Wave 12A compact binary ``GHIB`` framing.
+
+    Matches ``crates/fractalpus-ghost-hands/src/bin/ghost_handsd_cells/shm_ipc.rs``
+    byte-for-byte (little-endian).
+    """
+    if len(records) > 0xFFFF:
+        raise ValueError("input_batch record count exceeds u16::MAX")
+    out = bytearray()
+    out.extend(INPUT_BATCH_MAGIC)
+    out.extend(_STRUCT_HEADER.pack(INPUT_BATCH_VERSION, len(records)))
+    for idx, rec in enumerate(records):
+        if not isinstance(rec, dict):
+            raise ValueError(f"input_batch record[{idx}] must be a dict, got {type(rec).__name__}")
+        rec_type = rec.get("type") or rec.get("kind")
+        if rec_type == "post_message":
+            out.extend(
+                _STRUCT_POST_MESSAGE.pack(
+                    TAG_POST_MESSAGE,
+                    int(rec["hwnd"]),
+                    int(rec["msg"]),
+                    int(rec.get("wparam", 0)),
+                    int(rec.get("lparam", 0)),
+                )
+            )
+        elif rec_type == "move":
+            out.extend(
+                _STRUCT_MOVE.pack(
+                    TAG_MOVE,
+                    int(rec["hwnd"]),
+                    int(rec["x"]),
+                    int(rec["y"]),
+                )
+            )
+        elif rec_type == "click":
+            out.extend(
+                _STRUCT_CLICK.pack(
+                    TAG_CLICK,
+                    int(rec["hwnd"]),
+                    int(rec["x"]),
+                    int(rec["y"]),
+                    int(rec.get("button", 0)),
+                )
+            )
+        elif rec_type == "key":
+            out.extend(
+                _STRUCT_KEY.pack(
+                    TAG_KEY,
+                    int(rec["hwnd"]),
+                    int(rec["vk"]),
+                    int(rec.get("flags", 0)),
+                )
+            )
+        elif rec_type == "scroll":
+            out.extend(
+                _STRUCT_SCROLL.pack(
+                    TAG_SCROLL,
+                    int(rec["hwnd"]),
+                    int(rec["x"]),
+                    int(rec["y"]),
+                    int(rec.get("delta_x", 0)),
+                    int(rec.get("delta_y", 0)),
+                )
+            )
+        elif rec_type == "uia_invoke":
+            out.extend(
+                _STRUCT_UIA_INVOKE.pack(
+                    TAG_UIA_INVOKE,
+                    int(rec["hwnd"]),
+                    int(rec["action_hash"]),
+                )
+            )
+        else:
+            raise ValueError(f"unsupported input_batch record type: {rec_type!r}")
+    return bytes(out)
+
+
+def decode_input_batch(buf: bytes) -> list[dict[str, Any]]:
+    """Decode a compact binary ``GHIB`` input batch frame into record dicts."""
+    if len(buf) < 7:
+        raise ValueError("input_batch buffer too short")
+    if buf[:4] != INPUT_BATCH_MAGIC:
+        raise ValueError("input_batch invalid magic")
+    version, count = _STRUCT_HEADER.unpack_from(buf, 4)
+    if version != INPUT_BATCH_VERSION:
+        raise ValueError(f"input_batch unsupported version: {version}")
+
+    cursor = 7
+    records: list[dict[str, Any]] = []
+    buf_len = len(buf)
+    for _ in range(count):
+        if cursor >= buf_len:
+            raise ValueError("input_batch truncated payload")
+        tag = buf[cursor]
+        if tag == TAG_POST_MESSAGE:
+            end = cursor + _STRUCT_POST_MESSAGE.size
+            if end > buf_len:
+                raise ValueError("input_batch truncated payload")
+            _, hwnd, msg, wparam, lparam = _STRUCT_POST_MESSAGE.unpack_from(buf, cursor)
+            records.append(
+                {
+                    "type": "post_message",
+                    "hwnd": hwnd,
+                    "msg": msg,
+                    "wparam": wparam,
+                    "lparam": lparam,
+                }
+            )
+            cursor = end
+        elif tag == TAG_MOVE:
+            end = cursor + _STRUCT_MOVE.size
+            if end > buf_len:
+                raise ValueError("input_batch truncated payload")
+            _, hwnd, x, y = _STRUCT_MOVE.unpack_from(buf, cursor)
+            records.append({"type": "move", "hwnd": hwnd, "x": x, "y": y})
+            cursor = end
+        elif tag == TAG_CLICK:
+            end = cursor + _STRUCT_CLICK.size
+            if end > buf_len:
+                raise ValueError("input_batch truncated payload")
+            _, hwnd, x, y, button = _STRUCT_CLICK.unpack_from(buf, cursor)
+            records.append({"type": "click", "hwnd": hwnd, "x": x, "y": y, "button": button})
+            cursor = end
+        elif tag == TAG_KEY:
+            end = cursor + _STRUCT_KEY.size
+            if end > buf_len:
+                raise ValueError("input_batch truncated payload")
+            _, hwnd, vk, flags = _STRUCT_KEY.unpack_from(buf, cursor)
+            records.append({"type": "key", "hwnd": hwnd, "vk": vk, "flags": flags})
+            cursor = end
+        elif tag == TAG_SCROLL:
+            end = cursor + _STRUCT_SCROLL.size
+            if end > buf_len:
+                raise ValueError("input_batch truncated payload")
+            _, hwnd, x, y, delta_x, delta_y = _STRUCT_SCROLL.unpack_from(buf, cursor)
+            records.append(
+                {
+                    "type": "scroll",
+                    "hwnd": hwnd,
+                    "x": x,
+                    "y": y,
+                    "delta_x": delta_x,
+                    "delta_y": delta_y,
+                }
+            )
+            cursor = end
+        elif tag == TAG_UIA_INVOKE:
+            end = cursor + _STRUCT_UIA_INVOKE.size
+            if end > buf_len:
+                raise ValueError("input_batch truncated payload")
+            _, hwnd, action_hash = _STRUCT_UIA_INVOKE.unpack_from(buf, cursor)
+            records.append({"type": "uia_invoke", "hwnd": hwnd, "action_hash": action_hash})
+            cursor = end
+        else:
+            raise ValueError(f"input_batch unknown record tag: {tag}")
+
+    if cursor != buf_len:
+        raise ValueError("input_batch trailing bytes")
+    return records
+
+
+class ShmRingReader:
+    """Zero-base64 Windows shared-memory SPSC ring buffer reader.
+
+    Matches the 16-byte ``RingHeader`` layout and wrap-around semantics of
+    ``crates/fractalpus-ghost-hands/src/bin/ghost_handsd_cells/shm_ipc.rs``.
+    """
+
+    def __init__(self, name: str, capacity: int) -> None:
+        if sys.platform != "win32":
+            raise OSError(f"ShmRingReader is supported only on Windows, got {sys.platform!r}")
+        if capacity < 8 or capacity > 0xFFFFFFFF:
+            raise ValueError("ring buffer capacity must be in 8..=u32::MAX")
+        self.name = name
+        self._mm: Optional[mmap.mmap] = mmap.mmap(
+            -1,
+            SHM_HEADER_SIZE + capacity,
+            tagname=name,
+        )
+        _, _, mapped_cap, _ = _STRUCT_RING_HEADER.unpack_from(self._mm, 0)
+        if mapped_cap == 0 or mapped_cap > capacity:
+            self.close()
+            raise ValueError("shared memory ring capacity mismatch")
+        self._capacity = mapped_cap
+
+    @property
+    def capacity(self) -> int:
+        """Return the ring buffer data capacity in bytes."""
+        return self._capacity
+
+    def try_read(self) -> bytes | None:
+        """Pop the next framed payload if available, or return ``None``."""
+        mm = self._mm
+        if mm is None:
+            raise ValueError("ShmRingReader is closed")
+        cap = self._capacity
+        write_pos, read_pos, _, _ = _STRUCT_RING_HEADER.unpack_from(mm, 0)
+        used = (write_pos + cap - read_pos) % cap
+        if used < 4:
+            return None
+
+        cursor = read_pos
+        if cursor + 4 <= cap:
+            (frame_len,) = _STRUCT_FRAME_LEN.unpack_from(mm, SHM_HEADER_SIZE + cursor)
+            cursor = (cursor + 4) % cap
+        else:
+            first = cap - cursor
+            len_bytes = (
+                mm[SHM_HEADER_SIZE + cursor : SHM_HEADER_SIZE + cap]
+                + mm[SHM_HEADER_SIZE : SHM_HEADER_SIZE + (4 - first)]
+            )
+            (frame_len,) = _STRUCT_FRAME_LEN.unpack(len_bytes)
+            cursor = 4 - first
+
+        if 4 + frame_len > used:
+            raise ValueError("corrupted ring buffer frame length")
+
+        first = min(cap - cursor, frame_len)
+        start = SHM_HEADER_SIZE + cursor
+        if first == frame_len:
+            data = bytes(mm[start : start + first])
+            cursor += first
+            if cursor == cap:
+                cursor = 0
+        else:
+            rem = frame_len - first
+            data = bytes(mm[start : start + first]) + bytes(
+                mm[SHM_HEADER_SIZE : SHM_HEADER_SIZE + rem]
+            )
+            cursor = rem
+
+        struct.pack_into("<I", mm, 4, cursor)
+        return data
+
+    def close(self) -> None:
+        """Close the underlying shared-memory mapping."""
+        mm = self._mm
+        self._mm = None
+        if mm is not None:
+            mm.close()
+
+    def __enter__(self) -> "ShmRingReader":
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
 
 
 class CuldError(CulError):
@@ -200,7 +566,13 @@ class CuldClient:
         self._sock: Optional[socket.socket] = None
         self._reader: Optional[TextIO] = None
         self._pipe: Optional[BinaryIO] = None
+        self._pipe_buf: bytearray = bytearray()
         self._next_request_id: int = 1
+
+    @property
+    def transport(self) -> str:
+        """Return ``"pipe"`` when using a Windows named pipe, else ``"tcp"``."""
+        return "pipe" if self.pipe_path is not None else "tcp"
 
     @property
     def connected(self) -> bool:
@@ -211,7 +583,7 @@ class CuldClient:
         """Open the persistent TCP or Windows Named Pipe connection if not already connected."""
         if self.connected:
             return self
-        transport = "pipe" if self.pipe_path is not None else "tcp"
+        transport = self.transport
         try:
             if self.pipe_path is not None:
                 if sys.platform != "win32":
@@ -221,12 +593,32 @@ class CuldClient:
                             f"{self.pipe_path!r}"
                         )
                     )
-                try:
-                    pipe = open(self.pipe_path, "r+b", buffering=0)
-                except OSError as exc:
+                deadline = time.monotonic() + max(0.0, self.timeout)
+                backoff = 0.005
+                last_exc: Optional[OSError] = None
+                pipe: Optional[BinaryIO] = None
+                while True:
+                    try:
+                        pipe = open(self.pipe_path, "r+b", buffering=0)
+                        break
+                    except (FileNotFoundError, PermissionError, OSError) as exc:
+                        winerr = getattr(exc, "winerror", None)
+                        is_transient = isinstance(exc, (FileNotFoundError, PermissionError)) or winerr in (
+                            2,
+                            231,
+                        )
+                        now = time.monotonic()
+                        if not is_transient or now >= deadline:
+                            last_exc = exc
+                            break
+                        time.sleep(min(backoff, max(0.0, deadline - now)))
+                        backoff = min(backoff * 1.5, 0.05)
+                if pipe is None:
                     raise CuldError(
-                        _redact_user_paths(f"failed to open named pipe {self.pipe_path!r}: {exc}")
-                    ) from exc
+                        _redact_user_paths(
+                            f"failed to open named pipe {self.pipe_path!r}: {last_exc}"
+                        )
+                    ) from last_exc
                 self._pipe = pipe
             else:
                 if not _is_loopback_host(self.host):
@@ -286,6 +678,7 @@ class CuldClient:
         self._reader = None
         self._sock = None
         self._pipe = None
+        self._pipe_buf.clear()
         if reader is not None:
             try:
                 reader.close()
@@ -316,7 +709,18 @@ class CuldClient:
             if self._pipe is not None:
                 self._pipe.write(payload)
                 self._pipe.flush()
-                raw_line = self._pipe.readline()
+                while True:
+                    nl_idx = self._pipe_buf.find(b"\n")
+                    if nl_idx != -1:
+                        raw_line = bytes(self._pipe_buf[: nl_idx + 1])
+                        del self._pipe_buf[: nl_idx + 1]
+                        break
+                    chunk = self._pipe.read(4096)
+                    if not chunk:
+                        raw_line = bytes(self._pipe_buf)
+                        self._pipe_buf.clear()
+                        break
+                    self._pipe_buf.extend(chunk)
                 line = raw_line.decode("utf-8")
             else:
                 assert self._sock is not None and self._reader is not None
@@ -828,6 +1232,34 @@ class CuldClient:
                     f"nodes[{idx}] must be a dict, got {type(node).__name__}"
                 )
         return self.call_v1("axtree_delta", {"surface_id": surface_id, "nodes": nodes})
+
+    def input_batch(
+        self,
+        actions: Sequence[dict[str, Any]],
+        *,
+        channel: str = "post_message",
+        binary: bool = True,
+    ) -> dict[str, Any]:
+        """Dispatch a batched input request using compact binary ``GHIB`` when possible."""
+        if binary:
+            try:
+                encoded = encode_input_batch(actions)
+            except (ValueError, TypeError, KeyError, struct.error):
+                encoded = None
+            if encoded is not None:
+                return self.call_v1(
+                    "input_batch",
+                    {
+                        "channel": channel,
+                        "binary_b64": base64.b64encode(encoded).decode("ascii"),
+                    },
+                )
+        return self.call_v1("input_batch", {"channel": channel, "actions": list(actions)})
+
+    def read_shm_frame(self, shm_name: str, capacity: int) -> bytes | None:
+        """Read the next frame directly from a shared-memory ring buffer (zero-base64)."""
+        with ShmRingReader(shm_name, capacity) as reader:
+            return reader.try_read()
 
     def shutdown(self) -> str:
         """Send ``SHUTDOWN``, verify ``OK BYE``, and close the socket."""

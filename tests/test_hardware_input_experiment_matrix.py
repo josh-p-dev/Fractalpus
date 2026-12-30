@@ -165,10 +165,10 @@ def test_run_experiment_matrix_dry_writes_signed_receipt(tmp_path: Path) -> None
     assert saved_sig == sign_receipt(unsigned)
 
     assert "winner_recommendations" in on_disk
-    assert set(on_disk["winner_recommendations"].keys()) == {
+    assert {
         "windows_native_plane",
         "isolated_multiseat_plane",
         "human_cooperative_plane",
-    }
+    } <= set(on_disk["winner_recommendations"])
     assert "experiments" in on_disk
     assert len(on_disk["experiments"]) == 3

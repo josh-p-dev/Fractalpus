@@ -8,12 +8,19 @@ crates, and Ephemeral Squad Processes stay 100% harness-agnostic.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass, field
 import json
 import os
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
+
+from fractalpus.sovereign.harness_telemetry import (
+    HarnessTelemetryLogger,
+    NormalizedHarnessTelemetryRecord,
+    canonicalize_harness_id,
+    normalize_harness_telemetry_payload,
+)
 
 DEFAULT_MISSION_REL_PATH = Path(".ops") / "MISSION.json"
 DEFAULT_CURRENT_REL_PATH = Path(".ops") / "CURRENT.md"
@@ -261,9 +268,7 @@ class AntigravityHarnessAdapter:
             )
         ):
             return True
-        if repo_root is not None and (Path(repo_root) / ".antigravity").is_dir():
-            return True
-        return False
+        return bool(repo_root is not None and (Path(repo_root) / ".antigravity").is_dir())
 
     def prepare_mission_handoff(
         self,
@@ -316,6 +321,15 @@ class AntigravityHarnessAdapter:
             entrypoint="fractalpus-native hooks",
         )
 
+    def normalize_telemetry(
+        self,
+        payload: Mapping[str, Any],
+    ) -> NormalizedHarnessTelemetryRecord:
+        return normalize_harness_telemetry_payload(
+            payload,
+            default_harness_id=self.harness_id,
+        )
+
 
 class CodexCliHarnessAdapter:
     """Executive harness adapter for OpenAI Codex CLI."""
@@ -331,9 +345,7 @@ class CodexCliHarnessAdapter:
         e = env if env is not None else os.environ
         if any(e.get(k) for k in ("CODEX_SANDBOX", "CODEX_SESSION_ID", "OPENAI_CODEX_CLI")):
             return True
-        if repo_root is not None and (Path(repo_root) / ".codex").is_dir():
-            return True
-        return False
+        return bool(repo_root is not None and (Path(repo_root) / ".codex").is_dir())
 
     def prepare_mission_handoff(
         self,
@@ -379,6 +391,15 @@ class CodexCliHarnessAdapter:
             entrypoint="fractalpus-native hooks",
         )
 
+    def normalize_telemetry(
+        self,
+        payload: Mapping[str, Any],
+    ) -> NormalizedHarnessTelemetryRecord:
+        return normalize_harness_telemetry_payload(
+            payload,
+            default_harness_id=self.harness_id,
+        )
+
 
 class ClaudeCodeHarnessAdapter:
     """Executive harness adapter for Claude Code CLI."""
@@ -394,9 +415,7 @@ class ClaudeCodeHarnessAdapter:
         e = env if env is not None else os.environ
         if any(e.get(k) for k in ("CLAUDECODE", "CLAUDE_CODE", "CLAUDE_PROJECT_DIR")):
             return True
-        if repo_root is not None and (Path(repo_root) / ".claude").is_dir():
-            return True
-        return False
+        return bool(repo_root is not None and (Path(repo_root) / ".claude").is_dir())
 
     def prepare_mission_handoff(
         self,
@@ -437,6 +456,15 @@ class ClaudeCodeHarnessAdapter:
             config_path=str(Path(repo_root) / ".claude" / "settings.json"),
             events=("SessionStart", "PreToolUse", "PostToolUse", "Stop"),
             entrypoint="fractalpus-native hooks",
+        )
+
+    def normalize_telemetry(
+        self,
+        payload: Mapping[str, Any],
+    ) -> NormalizedHarnessTelemetryRecord:
+        return normalize_harness_telemetry_payload(
+            payload,
+            default_harness_id=self.harness_id,
         )
 
 
@@ -504,6 +532,15 @@ class SovereignStandaloneAdapter:
             entrypoint="fractalpus-native hooks",
         )
 
+    def normalize_telemetry(
+        self,
+        payload: Mapping[str, Any],
+    ) -> NormalizedHarnessTelemetryRecord:
+        return normalize_harness_telemetry_payload(
+            payload,
+            default_harness_id=self.harness_id,
+        )
+
 
 _ADAPTER_REGISTRY: tuple[ExecutiveHarnessAdapter, ...] = (
     AntigravityHarnessAdapter(),
@@ -567,3 +604,64 @@ def dispatch_with_substrate_failover(
         env=env,
     )
     return result.to_dict()
+
+
+def _resolve_telemetry_adapter(
+    payload: Mapping[str, Any],
+    *,
+    harness_id: str | None = None,
+) -> ExecutiveHarnessAdapter:
+    if harness_id is not None and harness_id.strip():
+        return get_harness_adapter(canonicalize_harness_id(harness_id))
+    known_ids = {adapter.harness_id for adapter in _ADAPTER_REGISTRY}
+    for key in ("harness_id", "substrate_id", "harness", "provider", "client", "source"):
+        raw = payload.get(key)
+        if isinstance(raw, str) and raw.strip():
+            canonical = canonicalize_harness_id(raw)
+            if canonical in known_ids:
+                return get_harness_adapter(canonical)
+    return detect_active_harness()
+
+
+def route_and_normalize_telemetry(
+    payload: Mapping[str, Any],
+    *,
+    harness_id: str | None = None,
+    logger: HarnessTelemetryLogger | None = None,
+) -> NormalizedHarnessTelemetryRecord:
+    """Resolve the target harness adapter, normalize telemetry, and optionally record it."""
+    adapter = _resolve_telemetry_adapter(payload, harness_id=harness_id)
+    normalize_fn = getattr(adapter, "normalize_telemetry", None)
+    if callable(normalize_fn):
+        normalized = normalize_fn(payload)
+    else:
+        normalized = normalize_harness_telemetry_payload(
+            payload,
+            default_harness_id=adapter.harness_id,
+        )
+    if logger is not None:
+        logger.record(normalized.to_telemetry_event())
+    return normalized
+
+
+def record_parity_gate_telemetry(
+    receipt: Any,
+    *,
+    harness_id: str | None = None,
+    logger: HarnessTelemetryLogger | None = None,
+) -> NormalizedHarnessTelemetryRecord:
+    """Normalize and optionally record a Parity Gate receipt object or mapping."""
+    if isinstance(receipt, Mapping):
+        payload: Mapping[str, Any] = receipt
+    elif hasattr(receipt, "to_dict") and callable(receipt.to_dict):
+        payload = receipt.to_dict()
+    else:
+        raise TypeError(
+            f"Expected a Mapping or object with .to_dict() for parity gate receipt, "
+            f"got {type(receipt).__name__}"
+        )
+    return route_and_normalize_telemetry(
+        payload,
+        harness_id=harness_id,
+        logger=logger,
+    )

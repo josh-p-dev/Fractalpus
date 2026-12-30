@@ -268,3 +268,83 @@ def test_release_train_runner_invokes_precut_hard_gate_fail_closed(tmp_path: Pat
     assert run_res["ready"] is False
     assert run_res["reason"] == REASON_PRECUT_HARD_GATE_FAILED
     assert run_res["tag_created"] is False
+
+
+def _seed_disk_smartscript(
+    store_dir: Path,
+    skill_id: str,
+    *,
+    degraded: bool = False,
+    enabled: bool = True,
+    health_payload: dict[str, str] | None = None,
+) -> Path:
+    skill_dir = store_dir / skill_id
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    script_path = skill_dir / "v1_script.py"
+    script_path.write_text("def run(inputs):\n    return {'ok': True}\n", encoding="utf-8")
+    manifest = {
+        "skill_id": skill_id,
+        "workflow_name": skill_id,
+        "version": 1,
+        "enabled": enabled,
+        "degraded": degraded,
+        "rollback_disabled": False,
+        "provenance": "live_execution",
+        "script_filename": "v1_script.py",
+        "steps": [],
+    }
+    (skill_dir / "v1.manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (skill_dir / "active.json").write_text(
+        json.dumps({"skill_id": skill_id, "active_version": 1, "versions": [1]}),
+        encoding="utf-8",
+    )
+    if health_payload is not None:
+        (skill_dir / "health.json").write_text(json.dumps(health_payload), encoding="utf-8")
+    return skill_dir
+
+
+def test_smartscript_store_and_doctor_surface_health_state(tmp_path: Path, capsys) -> None:
+    """SmartScriptStore.list_skills() and _cmd_doctor surface health_state from health.json and fallbacks."""
+    from fractalpus.smartscripts.__main__ import _cmd_doctor
+    from fractalpus.smartscripts.runtime_cells.store import SmartScriptStore
+
+    store_dir = tmp_path / "smartscripts_store"
+    store_dir.mkdir()
+
+    _seed_disk_smartscript(
+        store_dir,
+        "skill-healthy",
+        health_payload={"status": "healthy"},
+    )
+    _seed_disk_smartscript(
+        store_dir,
+        "skill-degraded-file",
+        health_payload={"health": "degraded"},
+    )
+    _seed_disk_smartscript(
+        store_dir,
+        "skill-fresh-no-health",
+    )
+    _seed_disk_smartscript(
+        store_dir,
+        "skill-degraded-manifest",
+        degraded=True,
+    )
+
+    store = SmartScriptStore(store_dir, include_builtin=False)
+    listed = {item["skill_id"]: item for item in store.list_skills()}
+
+    assert listed["skill-healthy"]["health_state"] == "healthy"
+    assert listed["skill-degraded-file"]["health_state"] == "degraded"
+    assert listed["skill-fresh-no-health"]["health_state"] == "unknown"
+    assert listed["skill-degraded-manifest"]["health_state"] == "degraded"
+
+    # Verify _cmd_doctor (--json) surfaces health_counts["healthy"] >= 1 (not "unknown")
+    args = argparse.Namespace(store_dir=str(store_dir), sandbox=None, json=True)
+    _cmd_doctor(args)
+    captured = capsys.readouterr()
+    doctor_out = json.loads(captured.out)
+    health_counts = doctor_out.get("health_counts", {})
+    assert health_counts.get("healthy", 0) >= 1
+    assert health_counts.get("degraded", 0) >= 2
+    assert health_counts.get("unknown", 0) >= 1

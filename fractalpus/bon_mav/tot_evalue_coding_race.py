@@ -11,17 +11,17 @@ supermartingale e-values (Ville's inequality).
 from __future__ import annotations
 
 import ast
-from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
 import hashlib
 import math
 import shutil
 import subprocess
 import threading
 import time
-from typing import Any
 import uuid
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from typing import Any
 
 from fractalpus.budget.ledger import (
     HOSTED_JEV_MODEL_ID,
@@ -49,16 +49,17 @@ from fractalpus.sovereign.hyper_squad_runner import (
     HyperSquadRunner,
     _extract_rate_limit_info,
 )
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
-    "BranchRaceState",
-    "BranchStepOutput",
-    "BranchStrategySpec",
-    "CodingRaceResult",
     "DEFAULT_ALGORITHMIC_STRATEGIES",
     "DEFAULT_BET_FRACTION",
     "DEFAULT_CHECKPOINT_WEIGHTS",
     "DEFAULT_PRUNE_THRESHOLD",
+    "BranchRaceState",
+    "BranchStepOutput",
+    "BranchStrategySpec",
+    "CodingRaceResult",
     "RaceConfig",
     "SequentialEValueTracker",
     "VerificationCheckpoint",
@@ -397,6 +398,9 @@ class RaceConfig:
     use_ruff: bool = True
     use_jev: bool = False
     max_retries_429: int = 3
+    fwer_adjust: bool = False
+    stop_on_single_survivor: bool = False
+    verify_winner_with_bon_mav: bool = False
     provenance: str = PROVENANCE_LIVE
     ops_dir: str | None = None
     repo_root: str | None = None
@@ -459,6 +463,9 @@ class RaceConfig:
             "use_ruff": self.use_ruff,
             "use_jev": self.use_jev,
             "max_retries_429": self.max_retries_429,
+            "fwer_adjust": self.fwer_adjust,
+            "stop_on_single_survivor": self.stop_on_single_survivor,
+            "verify_winner_with_bon_mav": self.verify_winner_with_bon_mav,
             "provenance": self.provenance,
             "ops_dir": self.ops_dir,
             "repo_root": self.repo_root,
@@ -490,6 +497,7 @@ class CodingRaceResult:
     decision_contract: dict[str, Any]
     decision_effect: dict[str, Any]
     provenance: str
+    winner_verification: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -518,6 +526,11 @@ class CodingRaceResult:
             "decision_contract": dict(self.decision_contract),
             "decision_effect": dict(self.decision_effect),
             "provenance": self.provenance,
+            "winner_verification": (
+                dict(self.winner_verification)
+                if self.winner_verification is not None
+                else None
+            ),
         }
 
 
@@ -546,6 +559,7 @@ class SequentialEValueTracker:
         *,
         prune_threshold: float = DEFAULT_PRUNE_THRESHOLD,
         bet_fraction: float = DEFAULT_BET_FRACTION,
+        fwer_num_branches: int | None = None,
     ) -> None:
         if (
             isinstance(prune_threshold, bool)
@@ -565,8 +579,17 @@ class SequentialEValueTracker:
             raise ValueError(
                 f"bet_fraction must be a finite float in (0.0, 1.0), got {bet_fraction!r}"
             )
+        if fwer_num_branches is not None and (
+            isinstance(fwer_num_branches, bool)
+            or not isinstance(fwer_num_branches, int)
+            or fwer_num_branches < 2
+        ):
+            raise ValueError(
+                f"fwer_num_branches must be an integer >= 2 or None, got {fwer_num_branches!r}"
+            )
         self.prune_threshold: float = float(prune_threshold)
         self.bet_fraction: float = float(bet_fraction)
+        self.fwer_num_branches: int | None = fwer_num_branches
         self._log_e: dict[tuple[str, str], float] = {}
         self._history: list[dict[str, Any]] = []
         self._step_count: int = 0
@@ -592,8 +615,7 @@ class SequentialEValueTracker:
                 new_log = self._log_e.get(key, 0.0) + math.log(factor)
                 self._log_e[key] = new_log
                 e_val = self._safe_exp(new_log)
-                if e_val > best_for_a:
-                    best_for_a = e_val
+                best_for_a = max(best_for_a, e_val)
             max_e_values[branch_a] = best_for_a
 
         entry: dict[str, Any] = {
@@ -606,9 +628,18 @@ class SequentialEValueTracker:
 
     @staticmethod
     def _safe_exp(log_val: float) -> float:
+        if math.isnan(log_val) or log_val == float("-inf"):
+            return 0.0
         if log_val > _LOG_OVERFLOW_THRESHOLD:
             return float("inf")
-        return math.exp(log_val)
+        return max(math.exp(log_val), 0.0)
+
+    def effective_threshold(self, num_branches: int | None = None) -> float:
+        """Return the effective pruning threshold with optional Bonferroni FWER guard."""
+        k = num_branches if num_branches is not None else self.fwer_num_branches
+        if k is not None and not isinstance(k, bool) and isinstance(k, int) and k >= 2:
+            return self.prune_threshold * float(k * (k - 1))
+        return self.prune_threshold
 
     def log_e_value(self, leader_id: str, challenger_id: str) -> float:
         """Return the cumulative log e-value testing ``leader_id`` beats ``challenger_id``."""
@@ -618,23 +649,31 @@ class SequentialEValueTracker:
         """Return the anytime-valid e-value (``inf`` on overflow above ``exp(709)``)."""
         return self._safe_exp(self.log_e_value(leader_id, challenger_id))
 
-    def should_prune(self, leader_id: str, challenger_id: str) -> tuple[bool, float]:
+    def should_prune(
+        self,
+        leader_id: str,
+        challenger_id: str,
+        *,
+        num_branches: int | None = None,
+    ) -> tuple[bool, float]:
         """Return ``(prune, e_value)`` testing whether ``leader_id`` dominates ``challenger_id``.
 
         The ``1 / prune_threshold`` Ville bound applies to this single fixed
         ordered pair ``(leader_id, challenger_id)`` under the conditional null
-        ``H_0: E[d_t | F_{t-1}] <= 0``. Adaptive leader selection and multiple
-        comparisons across ``K * (K - 1)`` pairs require multiplicity
-        adjustment for a race-wide family-wise error guarantee.
+        ``H_0: E[d_t | F_{t-1}] <= 0``. When ``fwer_num_branches`` (or
+        ``num_branches``) is provided with ``K >= 2``, the Bonferroni FWER guard
+        scales the threshold by ``K * (K - 1)`` across all ordered pairs.
         """
         e_val = self.e_value(leader_id, challenger_id)
-        return (e_val >= self.prune_threshold, e_val)
+        return (e_val >= self.effective_threshold(num_branches=num_branches), e_val)
 
     def snapshot(self) -> dict[str, Any]:
         """Return a JSON-serializable snapshot of tracker parameters and history."""
         return {
             "prune_threshold": self.prune_threshold,
             "bet_fraction": self.bet_fraction,
+            "fwer_num_branches": self.fwer_num_branches,
+            "effective_prune_threshold": self.effective_threshold(),
             "steps": self._step_count,
             "pairs": {
                 f"{a}->{b}": self._safe_exp(val) for (a, b), val in sorted(self._log_e.items())
@@ -687,6 +726,7 @@ def _run_ruff_check(
             capture_output=True,
             timeout=10.0,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         clean = proc.returncode == 0
     except (OSError, subprocess.SubprocessError):
@@ -1070,20 +1110,20 @@ def _coerce_step_output(
 
 class _MutableBranchState:
     __slots__ = (
+        "checkpoints",
+        "cost_usd",
+        "error",
+        "failed_cost_usd",
+        "prune_e_value",
+        "pruned_at_step",
+        "pruned_by_branch_id",
+        "retries_429",
         "spec",
         "status",
         "steps_executed",
         "steps_failed",
-        "checkpoints",
-        "cost_usd",
-        "failed_cost_usd",
         "tokens_in",
         "tokens_out",
-        "pruned_at_step",
-        "pruned_by_branch_id",
-        "prune_e_value",
-        "retries_429",
-        "error",
     )
 
     def __init__(self, spec: BranchStrategySpec) -> None:
@@ -1357,10 +1397,10 @@ def _select_leader(states: Sequence[_MutableBranchState]) -> _MutableBranchState
     )
 
 
-def _select_final_winner(states: Sequence[_MutableBranchState]) -> _MutableBranchState | None:
+def _rank_candidate_states(
+    states: Sequence[_MutableBranchState],
+) -> list[_MutableBranchState]:
     candidates = [s for s in states if s.best_checkpoint is not None]
-    if not candidates:
-        return None
 
     def _rank(s: _MutableBranchState) -> tuple[float, int, float, str]:
         best = s.best_checkpoint
@@ -1372,7 +1412,12 @@ def _select_final_winner(states: Sequence[_MutableBranchState]) -> _MutableBranc
             s.spec.branch_id,
         )
 
-    return min(candidates, key=_rank)
+    return sorted(candidates, key=_rank)
+
+
+def _select_final_winner(states: Sequence[_MutableBranchState]) -> _MutableBranchState | None:
+    ranked = _rank_candidate_states(states)
+    return ranked[0] if ranked else None
 
 
 def run_tot_evalue_coding_race(
@@ -1395,6 +1440,7 @@ def run_tot_evalue_coding_race(
     squad_client_fn: Callable[[dict[str, Any]], Any] | None = None,
     available_ram_mb: int | None = None,
     os_cpu_count: int | None = None,
+    verifier: Any | None = None,
 ) -> CodingRaceResult:
     """Execute a speculative multi-branch Tree-of-Thoughts coding race with e-value pruning."""
     if not isinstance(task_prompt, str) or not task_prompt.strip():
@@ -1434,6 +1480,7 @@ def run_tot_evalue_coding_race(
     tracker = SequentialEValueTracker(
         prune_threshold=cfg.prune_threshold,
         bet_fraction=cfg.bet_fraction,
+        fwer_num_branches=(len(specs) if cfg.fwer_adjust and len(specs) >= 2 else None),
     )
     ruff_cache: dict[str, bool] = {}
     ruff_cache_lock = threading.Lock()
@@ -1575,7 +1622,66 @@ def run_tot_evalue_coding_race(
                         state.prune_e_value = e_val
                         pruned_branch_ids.append(state.spec.branch_id)
 
-    winner = _select_final_winner(states)
+        if cfg.stop_on_single_survivor and len(specs) > 1 and len(pruned_branch_ids) > 0:
+            remaining_active = [s for s in states if s.status == "active"]
+            if len(remaining_active) == 1 and remaining_active[0].best_checkpoint is not None:
+                remaining_active[0].status = "completed"
+                break
+
+    winner_verification: dict[str, Any] | None = None
+    if verifier is not None or cfg.verify_winner_with_bon_mav:
+        active_verifier = verifier
+        if active_verifier is None:
+            from fractalpus.bon_mav.verifier import BoNMAVVerifier
+
+            active_verifier = BoNMAVVerifier(
+                use_jev=cfg.use_jev,
+                provenance=cfg.provenance,
+            )
+        ranked_candidates = _rank_candidate_states(states)
+        winner = None
+        rejected_branch_ids: list[str] = []
+        vetoed_branch_ids: list[str] = []
+        verified_candidates: list[dict[str, Any]] = []
+        for candidate_state in ranked_candidates:
+            best_cp = candidate_state.best_checkpoint
+            assert best_cp is not None
+            ver_res = active_verifier.verify_candidate(
+                candidate_state.spec.branch_id,
+                code=best_cp.code,
+                patch_diff=best_cp.patch_diff,
+                score=best_cp.composite_score,
+            )
+            is_approved = bool(getattr(ver_res, "approved", False))
+            is_hard_vetoed = bool(getattr(ver_res, "hard_vetoed", False))
+            if hasattr(ver_res, "to_dict") and callable(ver_res.to_dict):
+                verified_candidates.append(ver_res.to_dict())
+            elif isinstance(ver_res, Mapping):
+                verified_candidates.append(dict(ver_res))
+            else:
+                verified_candidates.append(
+                    {
+                        "candidate_id": candidate_state.spec.branch_id,
+                        "approved": is_approved,
+                        "hard_vetoed": is_hard_vetoed,
+                    }
+                )
+            if is_hard_vetoed:
+                vetoed_branch_ids.append(candidate_state.spec.branch_id)
+            if is_approved and not is_hard_vetoed:
+                if winner is None:
+                    winner = candidate_state
+            else:
+                rejected_branch_ids.append(candidate_state.spec.branch_id)
+        winner_verification = {
+            "verified": winner is not None,
+            "winner_branch_id": winner.spec.branch_id if winner is not None else None,
+            "rejected_branch_ids": rejected_branch_ids,
+            "vetoed_branch_ids": vetoed_branch_ids,
+            "candidates": verified_candidates,
+        }
+    else:
+        winner = _select_final_winner(states)
     winner_branch_id = winner.spec.branch_id if winner is not None else None
     winning_cp = winner.best_checkpoint if winner is not None else None
     winning_code = winning_cp.code if winning_cp is not None else ""
@@ -1683,4 +1789,5 @@ def run_tot_evalue_coding_race(
         decision_contract=decision_contract,
         decision_effect=decision_effect,
         provenance=cfg.provenance,
+        winner_verification=winner_verification,
     )

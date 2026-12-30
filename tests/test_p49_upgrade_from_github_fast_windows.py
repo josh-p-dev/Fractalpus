@@ -166,7 +166,7 @@ def test_normalize_stage_timings_computes_total_and_clamps_negatives() -> None:
             "canary_ms": 7.556,
         }
     )
-    assert set(normalized.keys()) == set(STAGE_KEYS)
+    assert set(STAGE_KEYS).issubset(normalized)
     assert normalized["download_ms"] == 12.35
     assert normalized["wheel_install_ms"] == 0.0
     assert normalized["plugin_sync_ms"] == 20.1

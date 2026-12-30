@@ -30,7 +30,7 @@ import time
 from typing import Any, Callable, Iterator
 import urllib.error
 import urllib.request
-import zipfile
+import zipfile  # noqa: F401  # retained for test monkeypatch compatibility
 
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
@@ -554,11 +554,13 @@ def _release_has_sha256_asset(body: dict[str, Any]) -> bool:
 def fetch_latest_github_release(
     *,
     github_repo: str = DEFAULT_GITHUB_REPO,
+    api_base_url: str = "https://api.github.com",
     etag: str = "",
     timeout: float = 10.0,
 ) -> dict[str, Any]:
     """Query GitHub latest release API using HTTP ``ETag`` to avoid rate limits."""
-    url = f"https://api.github.com/repos/{github_repo}/releases/latest"
+    base = str(api_base_url or "https://api.github.com").rstrip("/")
+    url = f"{base}/repos/{github_repo}/releases/latest"
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": "fractalpus-auto-upgrade",
@@ -574,6 +576,28 @@ def fetch_latest_github_release(
             tag = str(body.get("tag_name") or "").strip() if isinstance(body, dict) else ""
             version = tag.lstrip("vV") if tag else ""
             wheel_sha256_verified = _release_has_sha256_asset(body) if isinstance(body, dict) else False
+            raw_assets = body.get("assets") if isinstance(body, dict) and isinstance(body.get("assets"), list) else []
+            wheel_name = ""
+            wheel_url = ""
+            wheel_sha256 = ""
+            checksums_url = ""
+            for asset in raw_assets:
+                if not isinstance(asset, dict):
+                    continue
+                a_name = str(asset.get("name") or "").strip()
+                a_lower = a_name.lower()
+                a_url = str(asset.get("browser_download_url") or "").strip()
+                if a_lower.endswith(".whl") and a_url:
+                    a_sha = _normalize_sha256_hex(str(asset.get("digest") or ""))
+                    if not wheel_url or (not wheel_sha256 and a_sha):
+                        wheel_name = a_name
+                        wheel_url = a_url
+                        wheel_sha256 = a_sha
+                if (
+                    a_lower in ("sha256sums.txt", "checksums.txt")
+                    or a_lower.endswith("-sha256sums.txt")
+                ) and not checksums_url:
+                    checksums_url = a_url
             return {
                 "ok": bool(tag),
                 "status": status,
@@ -582,6 +606,11 @@ def fetch_latest_github_release(
                 "version": version,
                 "etag": new_etag,
                 "wheel_sha256_verified": wheel_sha256_verified,
+                "wheel_name": wheel_name,
+                "wheel_url": wheel_url,
+                "wheel_sha256": wheel_sha256,
+                "checksums_url": checksums_url,
+                "assets": raw_assets,
                 "error": "" if tag else "missing_tag_name",
             }
     except urllib.error.HTTPError as exc:
@@ -594,6 +623,11 @@ def fetch_latest_github_release(
                 "version": "",
                 "etag": etag,
                 "wheel_sha256_verified": False,
+                "wheel_name": "",
+                "wheel_url": "",
+                "wheel_sha256": "",
+                "checksums_url": "",
+                "assets": [],
                 "error": "",
             }
         return {
@@ -604,6 +638,11 @@ def fetch_latest_github_release(
             "version": "",
             "etag": etag,
             "wheel_sha256_verified": False,
+            "wheel_name": "",
+            "wheel_url": "",
+            "wheel_sha256": "",
+            "checksums_url": "",
+            "assets": [],
             "error": f"http_{exc.code}",
         }
     except Exception as exc:  # noqa: BLE001
@@ -615,6 +654,11 @@ def fetch_latest_github_release(
             "version": "",
             "etag": etag,
             "wheel_sha256_verified": False,
+            "wheel_name": "",
+            "wheel_url": "",
+            "wheel_sha256": "",
+            "checksums_url": "",
+            "assets": [],
             "error": f"{type(exc).__name__}: {exc}",
         }
 
@@ -909,9 +953,10 @@ def verify_staged_wheel_canary(
 
     if target.is_file() and target.suffix.lower() == ".whl":
         try:
+            from fractalpus.upgrade_cells.canary_rollback import safe_extract_zip
+
             with tempfile.TemporaryDirectory(prefix="fractalpus_canary_") as tmp_dir:
-                with zipfile.ZipFile(target, "r") as zf:
-                    zf.extractall(tmp_dir)
+                safe_extract_zip(target, tmp_dir)
                 return _run_probe(Path(tmp_dir))
         except Exception as exc:  # noqa: BLE001
             return {
@@ -1075,9 +1120,17 @@ def run_downstream_auto_upgrade(
                 write_state(state_path, receipt)
             return receipt
 
-        if staged_wheel_path is not None and resolved_expected_sha:
+        if staged_wheel_path is not None:
             staged_path = Path(staged_wheel_path).expanduser()
             if staged_path.is_file() and staged_path.suffix.lower() == ".whl":
+                if not resolved_expected_sha:
+                    receipt["status"] = "failed"
+                    receipt["canary_ok"] = False
+                    receipt["sha256_mismatch"] = True
+                    receipt["rolled_back"] = True
+                    receipt["error"] = "pre_swap_sha256_failed: missing_expected_sha256"
+                    write_state(state_path, receipt)
+                    return receipt
                 sha_ok, sha_detail = _verify_wheel_file_sha256(staged_path, resolved_expected_sha)
                 if not sha_ok:
                     receipt["status"] = "failed"

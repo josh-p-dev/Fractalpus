@@ -12,12 +12,14 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
@@ -86,6 +88,68 @@ def parse_sha256sums(sums_text: str) -> dict[str, str]:
         if base not in parsed:
             parsed[base] = digest
     return parsed
+
+
+def safe_extract_zip(
+    archive_path: Path | str,
+    dest_dir: Path | str,
+) -> list[Path]:
+    """Safely extract a zip/wheel archive into *dest_dir*, rejecting traversal and symlinks.
+
+    Fail-closed checks performed on every archive entry BEFORE writing any bytes:
+    - Rejects NUL bytes in member names.
+    - Rejects symlink entries (``(external_attr >> 16) & 0o170000 == 0o120000``).
+    - Rejects absolute POSIX paths, Windows drive-letter/UNC paths, and ``..`` traversal
+      (including backslash-separated traversal).
+    - Verifies the resolved target path stays strictly inside ``dest_dir.resolve()``.
+    """
+    archive = Path(archive_path)
+    if not archive.is_file():
+        raise FileNotFoundError(f"archive_missing:{archive}")
+    dest = Path(dest_dir).resolve(strict=False)
+    dest.mkdir(parents=True, exist_ok=True)
+    extracted: list[Path] = []
+    with zipfile.ZipFile(archive, "r") as zf:
+        infos = zf.infolist()
+        validated: list[tuple[zipfile.ZipInfo, Path]] = []
+        for info in infos:
+            raw_name = info.filename
+            if "\x00" in raw_name:
+                raise ValueError(f"zip_nul_byte_rejected:{raw_name!r}")
+            unix_mode = (info.external_attr >> 16) & 0o170000
+            if unix_mode == stat.S_IFLNK:
+                raise ValueError(f"zip_symlink_rejected:{raw_name}")
+            norm_name = raw_name.replace("\\", "/")
+            if (
+                raw_name.startswith("/")
+                or norm_name.startswith("/")
+                or PureWindowsPath(raw_name).is_absolute()
+                or bool(PureWindowsPath(raw_name).drive)
+                or bool(re.match(r"^[A-Za-z]:", norm_name))
+            ):
+                raise ValueError(f"zip_absolute_path_rejected:{raw_name}")
+            parts = norm_name.split("/")
+            if ".." in parts or ".." in PurePosixPath(norm_name).parts:
+                raise ValueError(f"zip_path_traversal_rejected:{raw_name}")
+            if not norm_name or norm_name == ".":
+                continue
+            target = (dest / norm_name).resolve(strict=False)
+            try:
+                target.relative_to(dest)
+            except ValueError as exc:
+                raise ValueError(f"zip_escape_rejected:{raw_name}") from exc
+            if target == dest:
+                continue
+            validated.append((info, target))
+        for info, target in validated:
+            if info.is_dir() or info.filename.endswith(("/", "\\")):
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src, target.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+            extracted.append(target)
+    return extracted
 
 
 def verify_artifact_sha256(
@@ -1116,6 +1180,7 @@ __all__ = [
     "recycle_stale_mcp_before_swap",
     "restore_install_backup",
     "run_five_point_canary",
+    "safe_extract_zip",
     "verify_artifact_sha256",
     "verify_release_artifacts",
     "write_upgrade_receipt",

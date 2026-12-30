@@ -19,6 +19,7 @@ Workspace {
     "smartscripts/verify_proofs",
     "smartscript_runner",
     "smartscript_dag_s0",
+    "smartscript_seal_s0",
     "architect",
     "memory",
     "memory/verify",

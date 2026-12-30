@@ -1,0 +1,44 @@
+// Standalone Blood S0 CLI entry point for universal_apps_s0.
+// Reads executable paths from CLI args or stdin (one per line),
+// emits deterministic JSON receipts with "classifier": "blood_s0".
+
+@derive(std.Json)
+pub struct ReceiptEnvelope {
+    pub classifier: str,
+    pub count: u64,
+    pub apps: Vec<AppReceipt>,
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let apps: Vec<AppReceipt> = []
+
+        if (args.len() > 0) {
+            for arg in args {
+                let line = arg.trim()
+                if (!line.is_empty()) {
+                    apps.push(classify_executable(line))
+                }
+            }
+        } else {
+            let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+            for raw_line in input.lines() {
+                let line = raw_line.trim()
+                if (!line.is_empty()) {
+                    apps.push(classify_executable(line))
+                }
+            }
+        }
+
+        let envelope = ReceiptEnvelope {
+            classifier: "blood_s0",
+            count: apps.len(),
+            apps: apps,
+        }
+        let out = std.json.encode(envelope)
+        std.sys.Stdio.write_out(out)?
+        std.sys.Stdio.write_out("\n")?
+        return 0
+    }
+}

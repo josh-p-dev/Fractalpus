@@ -1,0 +1,221 @@
+// Pure deterministic S0 executable classifier for universal_apps_s0.
+// Follows all Blood v0.0.23 hazard guards: zero std.Unsafe, zero unseeded maps, zero unaudited crypto.
+
+@derive(std.Json)
+pub struct AppReceipt {
+    pub app_id: str,
+    pub display_name: str,
+    pub executable_path: str,
+    pub domains: Vec<str>,
+    pub channels: Vec<str>,
+    pub classifier: str,
+}
+
+pub fn to_lower_ascii(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if (i >= n) {
+            break
+        }
+        let ch = s.byte(i)
+        if (ch >= 65 && ch <= 90) {
+            b.push_byte(ch + 32)
+        } else {
+            b.push_byte(ch)
+        }
+        continue(i + 1)
+    }
+    return b.to_str() catch { _ => s.clone() }
+}
+
+pub fn extract_basename(path: str) -> str {
+    let trimmed = path.trim()
+    let n = trimmed.len()
+    let last_sep: u64 = 0
+    let found_sep = false
+    loop (i: u64 = 0) {
+        if (i >= n) {
+            break
+        }
+        let ch = trimmed.byte(i)
+        if (ch == 47 || ch == 92) {
+            last_sep = i + 1
+            found_sep = true
+        }
+        continue(i + 1)
+    }
+    let name = if (found_sep && last_sep < n) {
+        trimmed[last_sep..n].to_str()
+    } else {
+        trimmed.clone()
+    }
+    let lower = to_lower_ascii(name)
+    if (lower.ends_with(".exe") && name.len() > 4) {
+        return name[0..(name.len() - 4)].to_str()
+    }
+    if (lower.ends_with(".app") && name.len() > 4) {
+        return name[0..(name.len() - 4)].to_str()
+    }
+    if (lower.ends_with(".bat") && name.len() > 4) {
+        return name[0..(name.len() - 4)].to_str()
+    }
+    if (lower.ends_with(".cmd") && name.len() > 4) {
+        return name[0..(name.len() - 4)].to_str()
+    }
+    if (lower.ends_with(".sh") && name.len() > 3) {
+        return name[0..(name.len() - 3)].to_str()
+    }
+    return name
+}
+
+pub fn normalize_app_id(display_name: str) -> str {
+    let lower = to_lower_ascii(display_name)
+    let b = std.bytes.Bytes.with_capacity(lower.len())
+    let prev_dash = true
+    let n = lower.len()
+    loop (i: u64 = 0) {
+        if (i >= n) {
+            break
+        }
+        let ch = lower.byte(i)
+        let is_alnum = (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57)
+        if (is_alnum) {
+            b.push_byte(ch)
+            prev_dash = false
+        } else {
+            if (!prev_dash) {
+                b.push_byte(45)
+                prev_dash = true
+            }
+        }
+        continue(i + 1)
+    }
+    let raw = b.to_str() catch { _ => lower }
+    let rlen = raw.len()
+    if (rlen > 0 && raw.byte(rlen - 1) == 45) {
+        return raw[0..(rlen - 1)].to_str()
+    }
+    if (raw.is_empty()) {
+        return "unknown-app"
+    }
+    return raw
+}
+
+priv fn push_unique(mut xs: Vec<str>, item: str) {
+    if (!xs.contains(item)) {
+        xs.push(item)
+    }
+}
+
+pub fn classify_domains(app_id: str, path_lower: str) -> Vec<str> {
+    let domains: Vec<str> = []
+
+    if (app_id.contains("blender") || app_id.contains("maya") || app_id.contains("houdini") || app_id.contains("cinema4d") || app_id.contains("unreal") || app_id.contains("unity") || app_id.contains("godot")) {
+        push_unique(mut domains, "3d_render")
+    }
+    if (app_id.contains("ableton") || app_id.contains("reaper") || app_id.contains("fl64") || app_id.contains("flstudio") || app_id.contains("cubase") || app_id.contains("protools") || app_id.contains("bitwig") || app_id.contains("audacity") || app_id.contains("ardour") || app_id.contains("fluidsynth")) {
+        push_unique(mut domains, "daw_audio")
+    }
+    if (app_id.contains("chrome") || app_id.contains("chromium") || app_id.contains("msedge") || app_id.contains("edge") || app_id.contains("brave") || app_id.contains("firefox") || app_id.contains("opera") || app_id.contains("vivaldi")) {
+        push_unique(mut domains, "browser_cdp")
+    }
+    if (app_id.contains("ffmpeg") || app_id.contains("ffprobe") || app_id.contains("vlc") || app_id.contains("obs") || app_id.contains("handbrake") || app_id.contains("resolve") || app_id.contains("premiere") || app_id.contains("kdenlive")) {
+        push_unique(mut domains, "media_mux")
+    }
+    if (app_id.contains("code") || app_id.contains("vscode") || app_id.contains("cursor") || app_id.contains("antigravity") || app_id.contains("intellij") || app_id.contains("pycharm") || app_id.contains("rider") || app_id.contains("neovim") || app_id.contains("nvim") || app_id.contains("vim") || app_id.contains("sublime") || app_id.contains("zed")) {
+        push_unique(mut domains, "ide_code")
+    }
+    if (app_id.contains("photoshop") || app_id.contains("gimp") || app_id.contains("inkscape") || app_id.contains("krita") || app_id.contains("figma") || app_id.contains("illustrator") || app_id.contains("affinity") || app_id.contains("afterfx") || app_id.contains("aftereffects")) {
+        push_unique(mut domains, "creative_gui")
+    }
+    if (path_lower.contains("/windows/system32") || path_lower.contains("\\windows\\system32") || app_id.contains("powershell") || app_id.contains("pwsh") || app_id == "cmd" || app_id == "bash" || app_id == "zsh" || app_id == "sh" || app_id.contains("explorer") || app_id.contains("taskmgr")) {
+        push_unique(mut domains, "system_tool")
+    }
+    if (domains.is_empty()) {
+        push_unique(mut domains, "system_tool")
+    }
+    return domains
+}
+
+pub fn classify_channels(app_id: str, domains: Vec<str>) -> Vec<str> {
+    let channels: Vec<str> = []
+
+    if (domains.contains("browser_cdp")) {
+        push_unique(mut channels, "cdp")
+        push_unique(mut channels, "uia")
+        push_unique(mut channels, "isolated_hdesk")
+        push_unique(mut channels, "wgc_dxgi_vision")
+        push_unique(mut channels, "ipc")
+    }
+    if (domains.contains("3d_render")) {
+        push_unique(mut channels, "python_api")
+        push_unique(mut channels, "cli_scripting")
+        push_unique(mut channels, "wgc_dxgi_vision")
+        push_unique(mut channels, "isolated_hdesk")
+        push_unique(mut channels, "ipc")
+    }
+    if (domains.contains("daw_audio")) {
+        if (app_id.contains("fluidsynth")) {
+            push_unique(mut channels, "cli_scripting")
+            push_unique(mut channels, "ipc")
+        } else {
+            push_unique(mut channels, "osc")
+            push_unique(mut channels, "uia")
+            push_unique(mut channels, "isolated_hdesk")
+            push_unique(mut channels, "wgc_dxgi_vision")
+            push_unique(mut channels, "ipc")
+        }
+    }
+    if (domains.contains("media_mux")) {
+        push_unique(mut channels, "cli_scripting")
+        push_unique(mut channels, "ipc")
+        if (app_id.contains("obs") || app_id.contains("resolve") || app_id.contains("premiere") || app_id.contains("vlc") || app_id.contains("kdenlive")) {
+            push_unique(mut channels, "uia")
+            push_unique(mut channels, "wgc_dxgi_vision")
+        }
+    }
+    if (domains.contains("ide_code")) {
+        push_unique(mut channels, "cli_scripting")
+        push_unique(mut channels, "uia")
+        push_unique(mut channels, "ipc")
+        push_unique(mut channels, "wgc_dxgi_vision")
+    }
+    if (domains.contains("creative_gui")) {
+        push_unique(mut channels, "uia")
+        push_unique(mut channels, "isolated_hdesk")
+        push_unique(mut channels, "wgc_dxgi_vision")
+        push_unique(mut channels, "ipc")
+        if (app_id.contains("gimp") || app_id.contains("krita") || app_id.contains("photoshop") || app_id.contains("inkscape")) {
+            push_unique(mut channels, "python_api")
+            push_unique(mut channels, "cli_scripting")
+        }
+    }
+    if (domains.contains("system_tool")) {
+        push_unique(mut channels, "cli_scripting")
+        push_unique(mut channels, "uia")
+        push_unique(mut channels, "ipc")
+    }
+    if (channels.is_empty()) {
+        push_unique(mut channels, "cli_scripting")
+        push_unique(mut channels, "uia")
+    }
+    return channels
+}
+
+pub fn classify_executable(raw_path: str) -> AppReceipt {
+    let trimmed = raw_path.trim()
+    let display_name = extract_basename(trimmed)
+    let app_id = normalize_app_id(display_name)
+    let path_lower = to_lower_ascii(trimmed)
+    let domains = classify_domains(app_id, path_lower)
+    let channels = classify_channels(app_id, domains)
+    return AppReceipt {
+        app_id: app_id,
+        display_name: display_name,
+        executable_path: trimmed.to_str(),
+        domains: domains,
+        channels: channels,
+        classifier: "blood_s0",
+    }
+}

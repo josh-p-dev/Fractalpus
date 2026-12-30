@@ -74,6 +74,7 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "proc_hygiene_s0",
         "input_lease_arbiter",
         "memory_cone_s0",
+        "bus_router_s0",
         "sys_ffi",
         "cli",
     ]

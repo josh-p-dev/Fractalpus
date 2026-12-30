@@ -29,6 +29,7 @@ _SKIP_DIRS: frozenset[str] = frozenset(
 
 _CACHE_LOCK = threading.Lock()
 _STATUS_CACHE: dict[tuple[str, bool], tuple[tuple[Any, ...], WorktreeStatus]] = {}
+_WORKTREE_LIST_CACHE: dict[str, tuple[tuple[Any, ...], list[dict[str, Any]]]] = {}
 
 
 def _norm_key(path: str | Path) -> str:
@@ -313,9 +314,43 @@ class WorktreeStatus:
         }
 
 
-def list_worktrees_fast(repo_root: str | Path) -> list[dict[str, Any]]:
+def _worktree_list_fingerprint(commondir: str) -> tuple[Any, ...]:
+    wt_dir = os.path.join(commondir, "worktrees")
+    try:
+        st = os.stat(wt_dir)
+    except OSError:
+        return (None, ())
+    names: list[str] = []
+    try:
+        with os.scandir(wt_dir) as it:
+            for entry in it:
+                names.append(entry.name)
+    except OSError:
+        return (st.st_mtime_ns, ())
+    names.sort()
+    return (st.st_mtime_ns, tuple(names))
+
+
+def list_worktrees_fast(
+    repo_root: str | Path,
+    *,
+    use_cache: bool = True,
+) -> list[dict[str, Any]]:
     """Discover worktrees via ``git --no-optional-locks worktree list --porcelain``."""
-    proc = _run_git(repo_root, ["worktree", "list", "--porcelain"])
+    root_str = os.path.normpath(os.path.abspath(str(repo_root)))
+    cache_key: str | None = None
+    fp: tuple[Any, ...] | None = None
+    if use_cache:
+        _, commondir = _resolve_git_dirs(root_str)
+        if commondir is not None:
+            cache_key = _norm_key(commondir)
+            fp = _worktree_list_fingerprint(commondir)
+            with _CACHE_LOCK:
+                cached = _WORKTREE_LIST_CACHE.get(cache_key)
+            if cached is not None and cached[0] == fp:
+                return [dict(item) for item in cached[1]]
+
+    proc = _run_git(root_str, ["worktree", "list", "--porcelain"])
     if proc.returncode != 0:
         return []
 
@@ -353,6 +388,10 @@ def list_worktrees_fast(repo_root: str | Path) -> list[dict[str, Any]]:
             current["prunable"] = True
     if current:
         worktrees.append(current)
+
+    if use_cache and cache_key is not None and fp is not None:
+        with _CACHE_LOCK:
+            _WORKTREE_LIST_CACHE[cache_key] = (fp, [dict(item) for item in worktrees])
     return worktrees
 
 
@@ -481,7 +520,7 @@ def scan_worktrees_fast(
     """Scan all worktrees of ``repo_root`` concurrently."""
     t0 = time.perf_counter()
     root_str = os.path.normpath(os.path.abspath(str(repo_root)))
-    entries = list_worktrees_fast(root_str)
+    entries = list_worktrees_fast(root_str, use_cache=use_cache)
     if not entries:
         return {
             "repo_root": root_str,
@@ -534,10 +573,14 @@ def clear_status_cache(path: str | Path | None = None) -> None:
     with _CACHE_LOCK:
         if path is None:
             _STATUS_CACHE.clear()
+            _WORKTREE_LIST_CACHE.clear()
             return
         key = _norm_key(path)
         for k in [k for k in _STATUS_CACHE if k[0] == key]:
             _STATUS_CACHE.pop(k, None)
+        _, commondir = _resolve_git_dirs(os.path.normpath(os.path.abspath(str(path))))
+        if commondir is not None:
+            _WORKTREE_LIST_CACHE.pop(_norm_key(commondir), None)
 
 
 def main(argv: list[str] | None = None) -> int:

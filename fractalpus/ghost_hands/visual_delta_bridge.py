@@ -14,7 +14,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -23,21 +23,28 @@ from fractalpus.ghost_hands.shared_world_state import SharedWorldStateFabric
 
 __all__ = [
     "DEFAULT_TTL_MS",
+    "DIRTY_TILE_S0_ENV_VAR",
     "TILE_SIZE",
     "VISUAL_DELTA_ENV_VAR",
     "CachedTileHit",
     "DirtyRegion",
     "DirtyTile",
+    "DirtyWindowEntry",
     "TileDeltaResult",
     "TileHash",
     "VisualDeltaCache",
     "VisualDeltaTelemetry",
+    "WindowCaptureIndexer",
+    "WindowCaptureRegion",
+    "WindowIndexResult",
+    "compute_dirty_bboxes",
     "compute_tile_hash",
     "slice_frame_to_tiles",
 ]
 
 TILE_SIZE: int = 64
 DEFAULT_TTL_MS: int = 30_000
+DIRTY_TILE_S0_ENV_VAR: str = "FRACTALPUS_DIRTY_TILE_S0_BIN"
 VISUAL_DELTA_ENV_VAR: str = "FRACTALPUS_VISUAL_DELTA_CACHE_BIN"
 
 _FNV1A_OFFSET_BASIS: int = 0xCBF29CE484222325
@@ -50,10 +57,41 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def _dirty_tile_s0_binary_path() -> Path:
+    repo_root = Path(__file__).resolve().parents[2]
+    exe = "dirty_tile_s0.exe" if os.name == "nt" else "dirty_tile_s0"
+    return repo_root / "fractalpus-native" / "dirty_tile_s0" / "build" / exe
+
+
 def _default_binary_path() -> Path:
+    s0_path = _dirty_tile_s0_binary_path()
+    if s0_path.is_file():
+        return s0_path
     repo_root = Path(__file__).resolve().parents[2]
     exe = "visual_delta_cache.exe" if os.name == "nt" else "visual_delta_cache"
     return repo_root / "native" / "visual_delta_cache" / "target" / "release" / exe
+
+
+def _resolve_binary_path_candidates(binary_path: str | Path | None = None) -> Path:
+    """Resolve dirty-tile native binary in strict precedence order:
+    a) explicit binary_path arg
+    b) FRACTALPUS_DIRTY_TILE_S0_BIN env var
+    c) fractalpus-native/dirty_tile_s0/build/dirty_tile_s0(.exe)
+    d) FRACTALPUS_VISUAL_DELTA_CACHE_BIN env var
+    e) legacy native/visual_delta_cache/target/release/visual_delta_cache(.exe)
+    """
+    if binary_path is not None:
+        return Path(binary_path)
+    s0_env = os.environ.get(DIRTY_TILE_S0_ENV_VAR, "").strip()
+    if s0_env:
+        return Path(s0_env)
+    s0_path = _dirty_tile_s0_binary_path()
+    if s0_path.is_file():
+        return s0_path
+    legacy_env = os.environ.get(VISUAL_DELTA_ENV_VAR, "").strip()
+    if legacy_env:
+        return Path(legacy_env)
+    return _default_binary_path()
 
 
 def _compute_sha256(path: Path) -> str:
@@ -109,6 +147,52 @@ class DirtyRegion:
     h: int
 
 
+def compute_dirty_bboxes(
+    dirty_tiles: Sequence[DirtyTile],
+    tile_size: int = TILE_SIZE,
+) -> list[DirtyRegion]:
+    """Merge horizontally contiguous dirty tiles per row into ``DirtyRegion`` boxes sorted by ``(y, x)``."""
+    if not dirty_tiles:
+        return []
+    if tile_size <= 0:
+        raise ValueError(f"tile_size must be positive, got {tile_size}")
+
+    rows: dict[int, list[int]] = {}
+    for dt in dirty_tiles:
+        rows.setdefault(int(dt.row), []).append(int(dt.col))
+
+    regions: list[DirtyRegion] = []
+    for row in sorted(rows):
+        cols = sorted(set(rows[row]))
+        col_start = cols[0]
+        col_end = cols[0]
+        for col in cols[1:]:
+            if col == col_end + 1:
+                col_end = col
+            else:
+                regions.append(
+                    DirtyRegion(
+                        x=col_start * tile_size,
+                        y=row * tile_size,
+                        w=(col_end - col_start + 1) * tile_size,
+                        h=tile_size,
+                    )
+                )
+                col_start = col
+                col_end = col
+        regions.append(
+            DirtyRegion(
+                x=col_start * tile_size,
+                y=row * tile_size,
+                w=(col_end - col_start + 1) * tile_size,
+                h=tile_size,
+            )
+        )
+
+    regions.sort(key=lambda r: (r.y, r.x))
+    return regions
+
+
 @dataclass(slots=True)
 class TileDeltaResult:
     surface_id: str
@@ -123,6 +207,39 @@ class TileDeltaResult:
     used_native: bool
     fallback_reason: str
     vision_model: str
+    dirty_bboxes: list[DirtyRegion] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class WindowCaptureRegion:
+    window_id: str
+    x: int
+    y: int
+    w: int
+    h: int
+    frame_hash: str
+
+
+@dataclass(slots=True)
+class DirtyWindowEntry:
+    window_id: str
+    x: int
+    y: int
+    w: int
+    h: int
+    frame_hash: str
+    reason: str
+
+
+@dataclass(slots=True)
+class WindowIndexResult:
+    dirty_windows: list[DirtyWindowEntry]
+    unchanged_windows: list[str]
+    total_windows: int
+    skipped_count: int
+    elapsed_ms: float
+    used_native: bool
+    fallback_reason: str
 
 
 @dataclass(slots=True)
@@ -288,12 +405,7 @@ class VisualDeltaCache:
         return self._vision_model
 
     def _resolve_binary_path(self, binary_path: str | Path | None) -> Path:
-        if binary_path is not None:
-            return Path(binary_path)
-        env_override = os.environ.get(VISUAL_DELTA_ENV_VAR, "").strip()
-        if env_override:
-            return Path(env_override)
-        return _default_binary_path()
+        return _resolve_binary_path_candidates(binary_path)
 
     def _init_native(
         self,
@@ -467,10 +579,11 @@ class VisualDeltaCache:
         tiles: list[TileHash],
         surface_cache: dict[tuple[int, int], _CachedTileEntry],
         now_ms: int,
-    ) -> tuple[list[DirtyTile], list[CachedTileHit]] | None:
+    ) -> tuple[list[DirtyTile], list[CachedTileHit], list[DirtyRegion] | None] | None:
         payload = {
             "op": "diff_frame",
             "now_ms": now_ms,
+            "tile_size": self._tile_size,
             "tiles": [{"col": t.col, "row": t.row, "hash": t.hash} for t in tiles],
             "cached_tiles": [
                 {
@@ -516,12 +629,24 @@ class VisualDeltaCache:
                 )
                 for item in raw_hits
             ]
+            raw_bboxes = resp.get("dirty_bboxes")
+            dirty_bboxes: list[DirtyRegion] | None = None
+            if isinstance(raw_bboxes, list):
+                dirty_bboxes = [
+                    DirtyRegion(
+                        x=int(item["x"]),
+                        y=int(item["y"]),
+                        w=int(item["w"]),
+                        h=int(item["h"]),
+                    )
+                    for item in raw_bboxes
+                ]
         except (KeyError, TypeError, ValueError) as exc:
             self._used_native = False
             self._fallback_reason = f"native diff_frame malformed tile item: {exc}"
             return None
 
-        return dirty_tiles, cached_hits
+        return dirty_tiles, cached_hits, dirty_bboxes
 
     def process_frame(
         self,
@@ -552,13 +677,19 @@ class VisualDeltaCache:
             surface_cache = self._cache.setdefault(surface_id, {})
             self._hydrate_from_fabric(surface_id, tiles, surface_cache, ts)
 
-            diff_out: tuple[list[DirtyTile], list[CachedTileHit]] | None = None
+            diff_out: (
+                tuple[list[DirtyTile], list[CachedTileHit], list[DirtyRegion] | None] | None
+            ) = None
             if self._used_native:
                 diff_out = self._native_diff_frame(tiles, surface_cache, ts)
             if diff_out is None:
-                diff_out = self._python_diff_frame(tiles, surface_cache, ts)
+                py_dirty, py_hits = self._python_diff_frame(tiles, surface_cache, ts)
+                dirty_tiles, cached_hits, dirty_bboxes = py_dirty, py_hits, None
+            else:
+                dirty_tiles, cached_hits, dirty_bboxes = diff_out
 
-            dirty_tiles, cached_hits = diff_out
+            if dirty_bboxes is None:
+                dirty_bboxes = compute_dirty_bboxes(dirty_tiles, tile_size=self._tile_size)
 
             if dirty_tiles:
                 callback_result = (
@@ -614,6 +745,7 @@ class VisualDeltaCache:
                 used_native=self._used_native,
                 fallback_reason=self._fallback_reason,
                 vision_model=self._vision_model,
+                dirty_bboxes=dirty_bboxes,
             )
 
     def _python_invalidated_coords(
@@ -707,4 +839,227 @@ class VisualDeltaCache:
                 binary_sha256=self._binary_sha256,
                 fallback_reason=self._fallback_reason,
                 vision_model=self._vision_model,
+            )
+
+
+class WindowCaptureIndexer:
+    """Thread-safe per-window capture region indexer with native Blood S0 dispatch."""
+
+    def __init__(
+        self,
+        *,
+        binary_path: str | Path | None = None,
+        prefer_native: bool = True,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._state: dict[str, WindowCaptureRegion] = {}
+        self._binary_path: Path | None = None
+        self._used_native: bool = False
+        self._fallback_reason: str = ""
+
+        if not prefer_native:
+            self._fallback_reason = "prefer_native=False"
+            return
+
+        resolved = _resolve_binary_path_candidates(binary_path)
+        if not resolved.is_file():
+            self._fallback_reason = f"native binary not found: {resolved}"
+            return
+
+        self._binary_path = resolved
+        probe = self._invoke_native({"op": "self_test"})
+        if probe is not None and probe.get("ok") is True:
+            self._used_native = True
+            self._fallback_reason = ""
+        else:
+            self._used_native = False
+            if not self._fallback_reason:
+                self._fallback_reason = "native self_test failed"
+
+    @property
+    def used_native(self) -> bool:
+        return self._used_native
+
+    @property
+    def fallback_reason(self) -> str:
+        return self._fallback_reason
+
+    def _invoke_native(self, payload: dict[str, Any]) -> dict[str, Any] | None:
+        if self._binary_path is None:
+            return None
+        try:
+            proc = subprocess.run(
+                [str(self._binary_path)],
+                input=json.dumps(payload, separators=(",", ":")),
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            self._used_native = False
+            self._fallback_reason = f"native invocation error: {exc}"
+            return None
+
+        if proc.returncode != 0:
+            self._used_native = False
+            self._fallback_reason = f"native exited with code {proc.returncode}"
+            return None
+
+        stdout = (proc.stdout or "").strip()
+        if not stdout:
+            self._used_native = False
+            self._fallback_reason = "native returned empty stdout"
+            return None
+
+        try:
+            parsed = json.loads(stdout)
+        except json.JSONDecodeError as exc:
+            self._used_native = False
+            self._fallback_reason = f"native returned invalid JSON: {exc}"
+            return None
+
+        if not isinstance(parsed, dict):
+            self._used_native = False
+            self._fallback_reason = "native returned non-object JSON"
+            return None
+        return parsed
+
+    def _python_index_windows(
+        self,
+        windows: Sequence[WindowCaptureRegion],
+    ) -> tuple[list[DirtyWindowEntry], list[str]]:
+        dirty: list[DirtyWindowEntry] = []
+        unchanged: list[str] = []
+
+        for win in windows:
+            prev = self._state.get(win.window_id)
+            if prev is None:
+                dirty.append(
+                    DirtyWindowEntry(
+                        window_id=win.window_id,
+                        x=win.x,
+                        y=win.y,
+                        w=win.w,
+                        h=win.h,
+                        frame_hash=win.frame_hash,
+                        reason="new",
+                    )
+                )
+            elif (prev.x, prev.y, prev.w, prev.h) != (win.x, win.y, win.w, win.h):
+                dirty.append(
+                    DirtyWindowEntry(
+                        window_id=win.window_id,
+                        x=win.x,
+                        y=win.y,
+                        w=win.w,
+                        h=win.h,
+                        frame_hash=win.frame_hash,
+                        reason="moved_or_resized",
+                    )
+                )
+            elif prev.frame_hash != win.frame_hash:
+                dirty.append(
+                    DirtyWindowEntry(
+                        window_id=win.window_id,
+                        x=win.x,
+                        y=win.y,
+                        w=win.w,
+                        h=win.h,
+                        frame_hash=win.frame_hash,
+                        reason="mutated",
+                    )
+                )
+            else:
+                unchanged.append(win.window_id)
+
+        return dirty, unchanged
+
+    def _native_index_windows(
+        self,
+        windows: Sequence[WindowCaptureRegion],
+    ) -> tuple[list[DirtyWindowEntry], list[str]] | None:
+        payload = {
+            "op": "index_windows",
+            "windows": [
+                {
+                    "window_id": w.window_id,
+                    "x": w.x,
+                    "y": w.y,
+                    "w": w.w,
+                    "h": w.h,
+                    "frame_hash": w.frame_hash,
+                }
+                for w in windows
+            ],
+            "previous_windows": [
+                {
+                    "window_id": w.window_id,
+                    "x": w.x,
+                    "y": w.y,
+                    "w": w.w,
+                    "h": w.h,
+                    "frame_hash": w.frame_hash,
+                }
+                for w in self._state.values()
+            ],
+        }
+        resp = self._invoke_native(payload)
+        if resp is None or not resp.get("ok", True):
+            return None
+
+        raw_dirty = resp.get("dirty_windows")
+        raw_unchanged = resp.get("unchanged_windows")
+        if not isinstance(raw_dirty, list) or not isinstance(raw_unchanged, list):
+            self._used_native = False
+            self._fallback_reason = "native index_windows missing dirty_windows/unchanged_windows"
+            return None
+
+        try:
+            dirty = [
+                DirtyWindowEntry(
+                    window_id=str(item["window_id"]),
+                    x=int(item["x"]),
+                    y=int(item["y"]),
+                    w=int(item["w"]),
+                    h=int(item["h"]),
+                    frame_hash=str(item["frame_hash"]),
+                    reason=str(item["reason"]),
+                )
+                for item in raw_dirty
+            ]
+            unchanged = [str(wid) for wid in raw_unchanged]
+        except (KeyError, TypeError, ValueError) as exc:
+            self._used_native = False
+            self._fallback_reason = f"native index_windows malformed entry: {exc}"
+            return None
+
+        return dirty, unchanged
+
+    def index_windows(
+        self,
+        windows: Sequence[WindowCaptureRegion],
+    ) -> WindowIndexResult:
+        """Index a batch of window capture regions, identifying dirty vs unchanged windows."""
+        t0 = time.perf_counter()
+        with self._lock:
+            out: tuple[list[DirtyWindowEntry], list[str]] | None = None
+            if self._used_native:
+                out = self._native_index_windows(windows)
+            if out is None:
+                out = self._python_index_windows(windows)
+
+            dirty, unchanged = out
+            for win in windows:
+                self._state[win.window_id] = win
+
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return WindowIndexResult(
+                dirty_windows=dirty,
+                unchanged_windows=unchanged,
+                total_windows=len(windows),
+                skipped_count=len(unchanged),
+                elapsed_ms=elapsed_ms,
+                used_native=self._used_native,
+                fallback_reason=self._fallback_reason,
             )

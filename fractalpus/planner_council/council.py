@@ -12,17 +12,17 @@ Composes:
 from __future__ import annotations
 
 import ast
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
 import hashlib
 import json
-from pathlib import Path
 import os
 import re
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from fractalpus._paths import get_scripts_dir
@@ -33,13 +33,21 @@ from fractalpus.intel.openrouter_client import (
     redact_egress_text,
 )
 from fractalpus.planner_council.contract import (
+    DisjointOwnershipProof,
+    DualCheckArbitrationVerdict,
     PlanContractV1,
+    arbitrate_dual_check,
+    compile_frozen_plan_markdown,
     matches_any_glob,
     normalize_repo_path,
+    prove_disjoint_ownership,
+    render_frozen_plan_md,
     requires_cross_family_redteam,
     seal_plan_contract,
+    validate_recall_citations,
 )
 from fractalpus.specialization.personas import BigFiveVector, PersonaPromptCompiler
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 # Canonical AmbitionMaxxing council dyad vectors (zero duplicated BigFive math)
 A1_BOLD_PROPOSER = BigFiveVector(E=1.0, A=1.0, C=1.0, N=-1.0, O=1.0)
@@ -217,7 +225,7 @@ def _load_forbidden_path_regexes(repo_root: Path) -> list[re.Pattern[str]] | Non
         patterns = config_loader.resolve_forbidden_patterns(cwd=repo_root)
         if isinstance(patterns, list):
             return patterns
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
     return None
 
@@ -238,7 +246,7 @@ def _format_func_signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
     try:
         args_str = ast.unparse(node.args)
-    except Exception:
+    except Exception:  # noqa: BLE001
         args_str = ", ".join(arg.arg for arg in node.args.args)
     return f"{prefix} {node.name}({args_str}) (L{node.lineno})"
 
@@ -270,6 +278,7 @@ def _is_git_repo(repo_root: Path) -> bool:
             text=True,
             check=False,
             timeout=5,
+            **windows_silent_subprocess_kwargs(),
         )
         return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
     except OSError:
@@ -286,6 +295,7 @@ def _has_git_commit(repo_root: Path, base_sha: str | None) -> bool:
             capture_output=True,
             check=False,
             timeout=5,
+            **windows_silent_subprocess_kwargs(),
         )
         return proc.returncode == 0
     except OSError:
@@ -301,6 +311,7 @@ def _read_grounding_bytes(repo_root: Path, rel_posix: str, resolved: Path, base_
                 capture_output=True,
                 check=False,
                 timeout=10,
+                **windows_silent_subprocess_kwargs(),
             )
             if proc.returncode == 0:
                 return proc.stdout
@@ -442,7 +453,7 @@ def _resolve_invoke_astra_script(repo_root: Path) -> Path | None:
     candidates: list[Path] = []
     try:
         candidates.append(get_scripts_dir() / "invoke_astra_portable.py")
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
     candidates.append(repo_root / "scripts" / "invoke_astra_portable.py")
     for candidate in candidates:
@@ -459,7 +470,7 @@ def _resolve_peer_sniper_label(repo_root: Path) -> str:
         resolved = config_loader.resolve_model("peer_sniper", cwd=repo_root)
         if isinstance(resolved, str) and resolved.strip():
             return resolved.strip()
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
     return "peer_sniper"
 
@@ -520,13 +531,11 @@ def _find_placeholder_fields(
     """Return field paths containing placeholder or empty values."""
     offending: list[str] = []
 
-    if require_critique or "critique" in payload:
-        if _is_placeholder_text(payload.get("critique")):
-            offending.append("critique")
+    if (require_critique or "critique" in payload) and _is_placeholder_text(payload.get("critique")):
+        offending.append("critique")
 
-    if require_all or "intent" in payload:
-        if _is_placeholder_text(payload.get("intent")):
-            offending.append("intent")
+    if (require_all or "intent" in payload) and _is_placeholder_text(payload.get("intent")):
+        offending.append("intent")
 
     for list_field in ("alternatives_rejected", "invariants", "verification"):
         if require_all or list_field in payload:
@@ -548,9 +557,10 @@ def _find_placeholder_fields(
                         f"consumer_wiring_proof.{sub_list}",
                         offending=offending,
                     )
-            if require_all or "autonomic_trigger" in cwp:
-                if _is_placeholder_text(cwp.get("autonomic_trigger")):
-                    offending.append("consumer_wiring_proof.autonomic_trigger")
+            if (require_all or "autonomic_trigger" in cwp) and _is_placeholder_text(
+                cwp.get("autonomic_trigger")
+            ):
+                offending.append("consumer_wiring_proof.autonomic_trigger")
 
     return offending
 
@@ -570,6 +580,39 @@ def _extract_cwp(raw: Any, fallback: Mapping[str, Any] | None = None) -> dict[st
     }
 
 
+def _resolve_citations(
+    explicit: Sequence[str] | None,
+    a2_out: Mapping[str, Any],
+    a1_out: Mapping[str, Any],
+    key: str,
+) -> tuple[str, ...]:
+    if explicit is not None:
+        return tuple(str(x) for x in explicit)
+    for source in (a2_out, a1_out):
+        raw = source.get(key)
+        if isinstance(raw, (list, tuple)) and raw:
+            return tuple(str(x) for x in raw)
+    return ()
+
+
+def _atomic_write_text(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return path
+
+
 @dataclass(frozen=True)
 class CouncilRunResult:
     """Result from executing the AmbitionMaxxing Planner Council."""
@@ -584,6 +627,9 @@ class CouncilRunResult:
     saved_path: str | None = None
     rounds: int = 1
     errors: tuple[str, ...] = ()
+    ownership_proof: DisjointOwnershipProof | None = None
+    arbitration: DualCheckArbitrationVerdict | None = None
+    frozen_plan_md: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -597,6 +643,9 @@ class CouncilRunResult:
             "saved_path": self.saved_path,
             "rounds": self.rounds,
             "errors": list(self.errors),
+            "ownership_proof": self.ownership_proof.to_dict() if self.ownership_proof is not None else None,
+            "arbitration": self.arbitration.to_dict() if self.arbitration is not None else None,
+            "frozen_plan_md": self.frozen_plan_md,
         }
 
 
@@ -646,7 +695,7 @@ class PlannerCouncilEngine:
             raise RuntimeError(f"openrouter_seat_{seat}_failed:{result.error or 'unknown'}")
         parsed = json.loads(result.text)
         if not isinstance(parsed, dict):
-            raise ValueError(f"openrouter_seat_{seat}_non_object_json")
+            raise ValueError(f"openrouter_seat_{seat}_non_object_json")  # noqa: TRY004
         return parsed
 
     def _default_astra_runner(self, context: dict[str, Any]) -> dict[str, Any]:
@@ -688,6 +737,7 @@ class PlannerCouncilEngine:
                 text=True,
                 check=False,
                 timeout=300,
+                **windows_silent_subprocess_kwargs(),
             )
             if proc.returncode != 0 or not out_path.is_file():
                 err_detail = proc.stderr.strip()[:240]
@@ -759,10 +809,42 @@ class PlannerCouncilEngine:
         output_path: str | Path | None = None,
         now_utc: datetime | None = None,
         max_rounds: int = 3,
+        lane_globs: Mapping[str, Sequence[str]] | None = None,
+        prior_art_citations: Sequence[str] | None = None,
+        graveyard_citations: Sequence[str] | None = None,
+        require_citations: bool = False,
+        plan_md_output_path: str | Path | None = None,
     ) -> CouncilRunResult:
         """Execute bounded a_1 -> a_2 reconciliation (+ Astra when triggered) and seal PlanContractV1."""
         norm_globs = sorted({normalize_repo_path(g) for g in owned_globs})
         needs_cf = requires_cross_family_redteam(norm_globs)
+        ownership_proof: DisjointOwnershipProof | None = None
+        if lane_globs is not None:
+            ownership_proof = prove_disjoint_ownership(lane_globs)
+            if not ownership_proof.ok:
+                conflict_errors = tuple(
+                    f"disjoint_ownership_conflict:{c.lane_a}<->{c.lane_b}:{c.pattern_a}|{c.pattern_b}:{c.reason}"
+                    for c in ownership_proof.conflicts
+                ) or ("disjoint_ownership_conflict:unknown",)
+                early_arbitration = arbitrate_dual_check(
+                    a1_proposal=None,
+                    a2_critique=None,
+                    cross_family_report=None,
+                    requires_cross_family=needs_cf,
+                    lane_globs=lane_globs,
+                    prior_art_citations=prior_art_citations,
+                    graveyard_citations=graveyard_citations,
+                    require_citations=require_citations,
+                )
+                return CouncilRunResult(
+                    ok=False,
+                    contract=None,
+                    requires_cross_family=needs_cf,
+                    rounds=0,
+                    errors=conflict_errors,
+                    ownership_proof=ownership_proof,
+                    arbitration=early_arbitration,
+                )
         if max_rounds < 2:
             return CouncilRunResult(
                 ok=False,
@@ -770,6 +852,7 @@ class PlannerCouncilEngine:
                 requires_cross_family=needs_cf,
                 rounds=0,
                 errors=(f"invalid_max_rounds:{max_rounds}",),
+                ownership_proof=ownership_proof,
             )
 
         llm_fn = self._llm_runner or self._default_llm_runner
@@ -827,7 +910,7 @@ class PlannerCouncilEngine:
                     payload=a1_payload,
                     require_all=True,
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 return CouncilRunResult(
                     ok=False,
                     contract=None,
@@ -872,7 +955,7 @@ class PlannerCouncilEngine:
                     require_all=False,
                     require_critique=True,
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 return CouncilRunResult(
                     ok=False,
                     contract=None,
@@ -966,7 +1049,7 @@ class PlannerCouncilEngine:
                         }
                     )
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 return CouncilRunResult(
                     ok=False,
                     contract=None,
@@ -993,6 +1076,34 @@ class PlannerCouncilEngine:
                     errors=(f"cross_family_not_sealed:{cf_verdict}",),
                 )
 
+        eff_prior_art = _resolve_citations(prior_art_citations, a2_out, a1_out, "prior_art_citations")
+        eff_graveyard = _resolve_citations(graveyard_citations, a2_out, a1_out, "graveyard_citations")
+
+        arbitration = arbitrate_dual_check(
+            a1_proposal=a1_out,
+            a2_critique=a2_out,
+            cross_family_report=cf_report,
+            requires_cross_family=needs_cf,
+            lane_globs=lane_globs,
+            prior_art_citations=eff_prior_art,
+            graveyard_citations=eff_graveyard,
+            require_citations=require_citations,
+        )
+        if not arbitration.ok:
+            return CouncilRunResult(
+                ok=False,
+                contract=None,
+                a1_proposal=a1_out,
+                a2_critique=a2_out,
+                cross_family_report=cf_report,
+                cross_family_sha256=cf_sha,
+                requires_cross_family=needs_cf,
+                rounds=rounds_completed,
+                errors=arbitration.reasons or ("dual_check_arbitration_failed",),
+                ownership_proof=ownership_proof,
+                arbitration=arbitration,
+            )
+
         now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
         expiry_ts = (now + timedelta(hours=float(expiry_hours))).isoformat().replace("+00:00", "Z")
 
@@ -1013,6 +1124,8 @@ class PlannerCouncilEngine:
                 cross_family_sha256=cf_sha,
                 sealed_utc=now.isoformat().replace("+00:00", "Z"),
                 expiry=expiry_ts,
+                prior_art_citations=eff_prior_art,
+                graveyard_citations=eff_graveyard,
             )
         except ValueError as exc:
             return CouncilRunResult(
@@ -1025,11 +1138,21 @@ class PlannerCouncilEngine:
                 requires_cross_family=needs_cf,
                 rounds=rounds_completed,
                 errors=(f"seal_failed:{exc}",),
+                ownership_proof=ownership_proof,
+                arbitration=arbitration,
             )
+
+        frozen_plan_md = render_frozen_plan_md(
+            contract,
+            ownership_proof=ownership_proof,
+            arbitration=arbitration,
+        )
 
         saved_path: str | None = None
         if output_path is not None:
             saved_path = str(contract.save_atomic(output_path))
+        if plan_md_output_path is not None:
+            _atomic_write_text(Path(plan_md_output_path), frozen_plan_md)
 
         return CouncilRunResult(
             ok=True,
@@ -1041,6 +1164,9 @@ class PlannerCouncilEngine:
             requires_cross_family=needs_cf,
             saved_path=saved_path,
             rounds=rounds_completed,
+            ownership_proof=ownership_proof,
+            arbitration=arbitration,
+            frozen_plan_md=frozen_plan_md,
         )
 
 
@@ -1064,7 +1190,14 @@ __all__ = [
     "A2_ANTAGONISTIC_SKEPTIC",
     "AstraRunner",
     "CouncilRunResult",
+    "DisjointOwnershipProof",
+    "DualCheckArbitrationVerdict",
     "LLMRunner",
     "PlannerCouncilEngine",
+    "arbitrate_dual_check",
+    "compile_frozen_plan_markdown",
+    "prove_disjoint_ownership",
+    "render_frozen_plan_md",
     "run_planner_council",
+    "validate_recall_citations",
 ]

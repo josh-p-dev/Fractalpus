@@ -16,6 +16,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.fleet.cross_project_handoff import (
+    BucketAAirlockError,
+    CrossProjectHandoffRelay,
+)
 from fractalpus.fleet.fleet_manifest import (
     FleetAirgapViolationError,
     FleetManifest,
@@ -26,6 +30,7 @@ from fractalpus.fleet.fleet_manifest import (
     transitive_dependents,
     validate_dag,
 )
+from fractalpus.fleet.self_healer import FleetSelfHealer
 from fractalpus.resource_lease import (
     LeaseContentionError,
     LeaseError,
@@ -721,6 +726,10 @@ def run_wave(
     fail_fast: bool = True,
     heartbeat_interval_seconds: float | None = None,
     dry_run: bool = False,
+    self_heal: bool = False,
+    self_healer: FleetSelfHealer | None = None,
+    emit_handoffs: bool = False,
+    handoff_relay: CrossProjectHandoffRelay | None = None,
 ) -> dict[str, Any]:
     """Execute a multi-repo fleet DAG wave-by-wave with fenced resource leases.
 
@@ -740,6 +749,14 @@ def run_wave(
     mgr = ResourceLeaseManager(lease_dir)
     run_id = f"wave-{uuid.uuid4().hex[:12]}"
     started_at = _utc_now_iso()
+    heal_receipt_data: dict[str, Any] | None = None
+    handoff_receipts: list[dict[str, Any]] = []
+
+    if self_heal or self_healer is not None:
+        healer = self_healer or FleetSelfHealer()
+        heal_receipt_data = healer.heal_fleet(manifest, dry_run=dry_run).to_dict()
+
+    relay = handoff_relay or (CrossProjectHandoffRelay() if emit_handoffs else None)
 
     repo_results: dict[str, dict[str, Any]] = {}
     failed_set: set[str] = set()
@@ -874,6 +891,36 @@ def run_wave(
                 elif outcome["status"] == "blocked":
                     blocked_set.add(rname)
                     wave_failed = True
+                elif relay is not None and outcome.get("ok") and not dry_run:
+                    src_repo = by_name[rname]
+                    for ds_name in transitive_dependents(manifest, [rname]):
+                        ds_repo = by_name[ds_name]
+                        if not ds_repo.path:
+                            continue
+                        try:
+                            env = relay.dispatch_handoff(
+                                source_repo=src_repo.name,
+                                target_repo_path=ds_repo.path,
+                                target_repo=ds_repo.name,
+                                source_visibility=src_repo.visibility,
+                                target_visibility=ds_repo.visibility,
+                                task_title=f"upstream-ready:{src_repo.name}",
+                                task_instructions=(
+                                    f"Upstream repository '{src_repo.name}' completed wave "
+                                    f"{wave_idx} ({run_id}); proceed with '{ds_repo.name}'."
+                                ),
+                                context_payload={"run_id": run_id, "wave": wave_idx},
+                            )
+                            handoff_receipts.append(env.to_dict())
+                        except BucketAAirlockError as exc:
+                            handoff_receipts.append(
+                                {
+                                    "ok": False,
+                                    "source_repo": src_repo.name,
+                                    "target_repo": ds_repo.name,
+                                    "error": str(exc),
+                                }
+                            )
 
         # Mark transitive downstream dependents of failed/rolled_back/blocked repos as halted.
         roots = failed_set | rolled_back_set | blocked_set
@@ -923,7 +970,14 @@ def run_wave(
                         }
             break
 
-    return _snapshot(finished_at=_utc_now_iso())
+    final_payload = _snapshot(finished_at=_utc_now_iso())
+    if heal_receipt_data is not None:
+        final_payload["self_heal"] = heal_receipt_data
+    if handoff_receipts:
+        final_payload["handoffs"] = handoff_receipts
+    if heal_receipt_data is not None or handoff_receipts:
+        _write_state_atomic(state_path, final_payload)
+    return final_payload
 
 
 def _is_entry_already_rolled_back(entry: dict[str, Any]) -> bool:

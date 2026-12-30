@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from fractalpus.autopilot.fast_boot_watchdog import scan_boot_stalls
 from fractalpus.bus.reap_orphans import card_issue, card_worktree
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
@@ -851,6 +852,15 @@ class StuckSwarmDetector:
         state = self._load_state()
 
         events: list[dict[str, Any]] = []
+        try:
+            self.last_boot_stall_report = scan_boot_stalls(
+                cards.values(),
+                stall_threshold_sec=self.nudge_threshold_sec,
+                restart_threshold_sec=self.escalate_threshold_sec,
+                now=now,
+            )
+        except Exception:  # noqa: BLE001
+            self.last_boot_stall_report = None
         events.extend(self._sweep_stalled_lanes(cards, state, now))
         events.extend(self._sweep_cos_failover(cards, state, now, check_prs=check_prs))
         events.extend(self._sweep_zombies(cards, state, now))

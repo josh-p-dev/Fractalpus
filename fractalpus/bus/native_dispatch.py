@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 BACKEND_NATIVE = "native_blood_s0"
+BACKEND_S0_IPC = "s0_ipc_daemon"
 BACKEND_PYTHON_FALLBACK = "python_fallback"
 
 ENV_NATIVE_BIN = "FRACTALPUS_NATIVE_BUS_BIN"
@@ -279,6 +280,47 @@ def _run_native_or_fallback(
     )
 
 
+def _try_s0_ipc_dispatch(
+    *,
+    op: str,
+    repo_root: str | Path = ".",
+    ops_dir: str | Path | None = None,
+    call_fn: Callable[[], Any],
+) -> NativeDispatchResult | None:
+    """Attempt a warm persistent S0 IPC daemon call when its state file exists.
+
+    Fails closed (returns ``None``) so callers fall through to the subprocess
+    or pure-Python fallback path whenever the daemon is absent or errors.
+    """
+    if _is_native_disabled():
+        return None
+    from fractalpus.bus.s0_ipc_client import DEFAULT_STATE_FILENAME
+
+    eff_ops = (
+        Path(ops_dir)
+        if (ops_dir is not None and str(ops_dir).strip())
+        else (Path(repo_root) / ".ops")
+    )
+    if not (eff_ops / DEFAULT_STATE_FILENAME).is_file():
+        return None
+    try:
+        res = call_fn()
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return None
+    if getattr(res, "transport", None) == "ipc":
+        return NativeDispatchResult(
+            op=op,
+            ok=bool(res.ok),
+            data=res.data,
+            backend=BACKEND_S0_IPC,
+            fallback_reason=None,
+            binary_path=res.endpoint,
+            elapsed_ms=res.elapsed_ms,
+            returncode=0,
+        )
+    return None
+
+
 def dispatch_status(
     *,
     repo_root: str | Path = ".",
@@ -288,6 +330,23 @@ def dispatch_status(
     timeout_s: float = DEFAULT_TIMEOUT_S,
 ) -> NativeDispatchResult:
     """Dispatch read-only ``bus status --json`` with ``status_view.v1`` parity."""
+    from fractalpus.bus.s0_ipc_client import ipc_status
+
+    ipc_res = _try_s0_ipc_dispatch(
+        op="status",
+        repo_root=repo_root,
+        ops_dir=ops_dir,
+        call_fn=lambda: ipc_status(
+            repo_root=repo_root,
+            ops_dir=ops_dir,
+            shifts_dir=shifts_dir,
+            include_telemetry=include_telemetry,
+            timeout_s=timeout_s,
+        ),
+    )
+    if ipc_res is not None:
+        return ipc_res
+
     repo_str = str(repo_root)
     args = ["bus", "status", "--repo", repo_str, "--json"]
     if ops_dir is not None and str(ops_dir).strip():
@@ -329,6 +388,27 @@ def dispatch_directory(
     act = str(action or "load").strip().lower()
     if act not in ("load", "resolve"):
         raise ValueError(f"Unsupported directory dispatch action: {action!r}")
+
+    if act == "resolve" and not str(address or "").strip():
+        raise ValueError("dispatch_directory(action='resolve') requires non-empty address")
+
+    from fractalpus.bus.s0_ipc_client import ipc_directory
+
+    extra_shift = Path(shifts_dirs[0]) if (shifts_dirs and str(shifts_dirs[0]).strip()) else None
+    ipc_res = _try_s0_ipc_dispatch(
+        op=f"directory:{act}",
+        ops_dir=ops_dir,
+        call_fn=lambda: ipc_directory(
+            action=act,
+            address=str(address),
+            sender_cid=str(sender_cid or ""),
+            ops_dir=ops_dir,
+            shifts_dir=extra_shift,
+            timeout_s=timeout_s,
+        ),
+    )
+    if ipc_res is not None:
+        return ipc_res
 
     args = ["bus", "directory", act]
     if ops_dir is not None and str(ops_dir).strip():
@@ -457,6 +537,23 @@ def dispatch_rebind(
     timeout_s: float = DEFAULT_TIMEOUT_S,
 ) -> NativeDispatchResult:
     """Dispatch ``bus rebind`` with truthful fallback to Python directory/card rebind."""
+    from fractalpus.bus.s0_ipc_client import ipc_rebind
+
+    ipc_res = _try_s0_ipc_dispatch(
+        op="rebind",
+        ops_dir=ops_dir,
+        call_fn=lambda: ipc_rebind(
+            role_key=str(role_key),
+            new_cid=str(new_cid),
+            old_cid=str(old_cid or ""),
+            ops_dir=ops_dir,
+            shifts_dir=shifts_dir,
+            timeout_s=timeout_s,
+        ),
+    )
+    if ipc_res is not None:
+        return ipc_res
+
     args = ["bus", "rebind", "--role-key", str(role_key), "--new-cid", str(new_cid)]
     if str(old_cid or "").strip():
         args.extend(["--old-cid", str(old_cid)])
@@ -564,6 +661,23 @@ def dispatch_send(
     timeout_s: float = DEFAULT_TIMEOUT_S,
 ) -> NativeDispatchResult:
     """Dispatch ``bus send`` with truthful fallback to ``fractalpus.comms.router``."""
+    from fractalpus.bus.s0_ipc_client import ipc_send
+
+    ipc_res = _try_s0_ipc_dispatch(
+        op="send",
+        ops_dir=ops_dir,
+        call_fn=lambda: ipc_send(
+            to_cid=str(to),
+            body={"message": str(message)},
+            from_cid=str(sender_cid or "native_dispatch"),
+            kind=str(kind),
+            ops_dir=ops_dir,
+            timeout_s=timeout_s,
+        ),
+    )
+    if ipc_res is not None:
+        return ipc_res
+
     args = [
         "bus",
         "send",

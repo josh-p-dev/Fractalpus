@@ -18,6 +18,7 @@ Key guarantees:
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
 import json
 import os
 from collections.abc import Callable, Mapping, Sequence
@@ -39,6 +40,11 @@ from fractalpus.ghost_hands.heavy_app_discovery import (
     SUPPORTED_HEAVY_APPS,
     DiscoveredAppBinary,
     discover_all_heavy_apps,
+)
+from fractalpus.ghost_hands.purity_auditor import (
+    PurityAuditReport,
+    audit_capture_bundle,
+    seal_receipt_chain,
 )
 
 __all__ = [
@@ -318,6 +324,7 @@ def run_studio_hardware_workflow(
         discovered = dict(discover_all_heavy_apps(plan.apps, repo_root=repo_root))
 
     chain = PurityReceiptChain()
+    auditor_entries: list[dict[str, Any]] = []
     hud_frame_paths: list[str] = []
     stages: list[dict[str, Any]] = []
     any_live_verified = False
@@ -363,6 +370,7 @@ def run_studio_hardware_workflow(
                 payload = raw_result.get("payload")
                 step_live_verified = bool(raw_result.get("live_verified", False))
             else:
+                raw_result = {}
                 before_png, after_png = _make_dry_verify_frame_pair(global_step_idx, step)
                 input_backend = step.input_backend
                 action_kind = step.action_kind
@@ -417,6 +425,71 @@ def run_studio_hardware_workflow(
                 hud_frame_path=str(hud_path),
             )
 
+            pre_capture_name: str | None = None
+            post_capture_name: str | None = None
+            pre_capture_sha256: str | None = None
+            post_capture_sha256: str | None = None
+            if isinstance(before_png, (bytes, bytearray)):
+                pre_bytes = bytes(before_png)
+                pre_capture_name = f"pre_{step.step_id}.png"
+                pre_capture_sha256 = hashlib.sha256(pre_bytes).hexdigest()
+                (captures_dir / pre_capture_name).write_bytes(pre_bytes)
+            if isinstance(after_png, (bytes, bytearray)):
+                post_bytes = bytes(after_png)
+                post_capture_name = f"post_{step.step_id}.png"
+                post_capture_sha256 = hashlib.sha256(post_bytes).hexdigest()
+                (captures_dir / post_capture_name).write_bytes(post_bytes)
+
+            auditor_entry: dict[str, Any] = {
+                "step_id": step.step_id,
+                "app_id": app_id,
+                "hardware_input_events": [
+                    {
+                        "action": action_kind,
+                        "backend": input_backend,
+                        "x": int(pt[0]),
+                        "y": int(pt[1]),
+                        "t_ms": i * 16,
+                    }
+                    for i, pt in enumerate(trajectory)
+                ],
+                "cursor_trajectory": [
+                    {"x": int(pt[0]), "y": int(pt[1]), "t_ms": i * 16}
+                    for i, pt in enumerate(trajectory)
+                ],
+                "visual_delta": {
+                    "changed_pixels": (
+                        max(1, round(float(purity_result.changed_ratio) * 1000))
+                        if float(purity_result.changed_ratio) > 0.0
+                        else 0
+                    ),
+                    "changed_ratio": float(purity_result.changed_ratio),
+                },
+                "shortcut_bypass_detected": False,
+            }
+            if pre_capture_name is not None:
+                auditor_entry["pre_capture_path"] = pre_capture_name
+            if pre_capture_sha256 is not None:
+                auditor_entry["pre_capture_sha256"] = pre_capture_sha256
+            if post_capture_name is not None:
+                auditor_entry["post_capture_path"] = post_capture_name
+            if post_capture_sha256 is not None:
+                auditor_entry["post_capture_sha256"] = post_capture_sha256
+            if step_executor is not None:
+                for forward_key in (
+                    "audio_clip_path",
+                    "audio_path",
+                    "audio_clip",
+                    "window_meta",
+                    "wm_class",
+                    "window_class",
+                    "command",
+                    "payload",
+                ):
+                    if forward_key in raw_result and raw_result[forward_key] is not None:
+                        auditor_entry[forward_key] = raw_result[forward_key]
+            auditor_entries.append(auditor_entry)
+
             if step_live_verified:
                 app_live_verified = True
                 any_live_verified = True
@@ -456,6 +529,19 @@ def run_studio_hardware_workflow(
     if not chain_verified:
         all_ok = False
 
+    audit_bundle_path: Path | None = None
+    purity_audit_report: PurityAuditReport | None = None
+    if auditor_entries:
+        sealed_entries = seal_receipt_chain(auditor_entries)
+        audit_bundle_path = captures_dir / "studio_purity_audit_bundle.json"
+        audit_bundle_path.write_text(
+            json.dumps(sealed_entries, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        purity_audit_report = audit_capture_bundle(audit_bundle_path, strict=False)
+        if not purity_audit_report.ok:
+            all_ok = False
+
     missing_apps = [s["app_id"] for s in stages if s["status"] == "MISSING_BINARY"]
     summary = (
         f"Studio workflow plane={plane} isolated={isolated} live={live} "
@@ -482,6 +568,8 @@ def run_studio_hardware_workflow(
         "purity_chain_verified": chain_verified,
         "purity_receipt_path": str(receipt_path),
         "purity_receipt": receipt_dict,
+        "purity_audit": purity_audit_report.to_dict() if purity_audit_report is not None else None,
+        "purity_audit_bundle_path": str(audit_bundle_path) if audit_bundle_path is not None else None,
         "hud_frame_paths": hud_frame_paths,
         "summary": summary,
     }

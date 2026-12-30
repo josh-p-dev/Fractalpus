@@ -28,6 +28,7 @@ from fractalpus.budget.ledger import (
     HOSTED_JEV_PRICING_BASIS,
     OPENROUTER_DEEPSEEK_V41_1214_MODEL,
 )
+from fractalpus.ghost_hands.input_purity_gate import _scan_banned_shortcuts
 from fractalpus.ghost_hands.privacy_rail import (
     PrivatePathViolationError,
     is_inside_git_repo_or_worktree,
@@ -49,6 +50,8 @@ except ImportError:
     MODEL_SLUG_JEV_1_16_0 = HOSTED_JEV_MODEL_ID
 
 __all__ = [
+    "HOLLOW_WINDOW_CLASSES",
+    "AdversarialCriticVerdict",
     "AntiHollowingError",
     "AudioForensicsMetrics",
     "FrameDiffMetrics",
@@ -56,10 +59,26 @@ __all__ = [
     "analyze_frame_pair",
     "analyze_wav_audio",
     "build_s2_critic_request",
+    "compute_png_shannon_entropy",
+    "detect_tkinter_standin",
     "evaluate_multimodal_av",
     "reject_hollow_payload",
+    "run_adversarial_anti_hollowing_critic",
     "validate_capture_path_local",
 ]
+
+HOLLOW_WINDOW_CLASSES: frozenset[str] = frozenset(
+    {"tk", "toplevel", "tkinter", "tkchild", "tkdialog", "wish", "tcl/tk"}
+)
+_WINDOW_CLASS_KEYS: tuple[str, ...] = (
+    "wm_class",
+    "WM_CLASS",
+    "window_class",
+    "class_name",
+    "app_class",
+)
+_NESTED_WINDOW_META_KEYS: tuple[str, ...] = ("window_meta", "target_window")
+_WINDOW_CLASS_SPLIT_RE = re.compile(r"[\s.:,/]+")
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -869,3 +888,284 @@ def evaluate_multimodal_av(
         encoding="utf-8",
     )
     return report
+
+
+def _check_window_class_value(raw_val: Any) -> tuple[bool, str | None]:
+    if isinstance(raw_val, str):
+        stripped = raw_val.strip()
+        if not stripped:
+            return False, None
+        lowered = stripped.lower()
+        if lowered in HOLLOW_WINDOW_CLASSES:
+            return True, f"Tkinter/hollow stand-in window class detected: {raw_val!r}"
+        for token in _WINDOW_CLASS_SPLIT_RE.split(lowered):
+            if token and token in HOLLOW_WINDOW_CLASSES:
+                return True, f"Tkinter/hollow stand-in window class detected: {raw_val!r}"
+        return False, None
+    if isinstance(raw_val, (list, tuple)):
+        for item in raw_val:
+            detected, reason = _check_window_class_value(item)
+            if detected:
+                return detected, reason
+    return False, None
+
+
+def detect_tkinter_standin(
+    window_meta: Mapping[str, Any] | str | None,
+) -> tuple[bool, str | None]:
+    """Detect hollow Tkinter/Tcl-Tk stand-in windows from window metadata or class string."""
+    if window_meta is None:
+        return False, None
+    if isinstance(window_meta, str):
+        return _check_window_class_value(window_meta)
+    if not isinstance(window_meta, Mapping):
+        return False, None
+
+    for key in _WINDOW_CLASS_KEYS:
+        if key in window_meta:
+            detected, reason = _check_window_class_value(window_meta[key])
+            if detected:
+                return detected, reason
+
+    for nested_key in _NESTED_WINDOW_META_KEYS:
+        nested = window_meta.get(nested_key)
+        if isinstance(nested, (Mapping, str)):
+            detected, reason = detect_tkinter_standin(nested)
+            if detected:
+                return detected, reason
+
+    return False, None
+
+
+def compute_png_shannon_entropy(
+    png_path: str | Path,
+    *,
+    repo_root: str | Path | None = None,
+    enforce_privacy_rail: bool = True,
+) -> float:
+    """Compute Shannon entropy in bits (0.0 to 8.0) over the RGB pixel byte histogram."""
+    if enforce_privacy_rail:
+        resolved = validate_capture_path_local(png_path, repo_root=repo_root)
+    else:
+        resolved = Path(png_path)
+
+    raw_bytes = resolved.read_bytes()
+    width, height, channels, pixels = _decode_png_rgb_or_rgba(raw_bytes)
+    total_pixels = width * height
+    if total_pixels <= 0 or not pixels:
+        return 0.0
+
+    counts = [0] * 256
+    rgb_channels = min(channels, 3)
+    if channels == 2:
+        rgb_channels = 1
+
+    if channels == rgb_channels:
+        for b in pixels:
+            counts[b] += 1
+        total_samples = len(pixels)
+    else:
+        total_samples = total_pixels * rgb_channels
+        for idx in range(total_pixels):
+            base = idx * channels
+            for c in range(rgb_channels):
+                counts[pixels[base + c]] += 1
+
+    if total_samples <= 0:
+        return 0.0
+
+    entropy = 0.0
+    inv_total = 1.0 / float(total_samples)
+    for count in counts:
+        if count > 0:
+            p = count * inv_total
+            entropy -= p * math.log2(p)
+
+    return 0.0 if entropy <= 0.0 else round(entropy, 6)
+
+
+@dataclasses.dataclass
+class AdversarialCriticVerdict:
+    """Fail-closed verdict from the Cross-Family Adversarial Anti-Hollowing Critic."""
+
+    ok: bool
+    verdict: str
+    defects: tuple[str, ...]
+    reasons: tuple[str, ...]
+    frame_diff: FrameDiffMetrics | None
+    after_entropy_bits: float | None
+    audio_forensics: AudioForensicsMetrics | None
+    tkinter_standin_detected: bool
+    shortcut_bypass_detected: bool
+    stage1_jev: dict[str, Any]
+    stage2_s2: dict[str, Any]
+    evidence_hashes: dict[str, str]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": bool(self.ok),
+            "verdict": str(self.verdict),
+            "defects": [str(d) for d in self.defects],
+            "reasons": [str(r) for r in self.reasons],
+            "frame_diff": self.frame_diff.to_dict() if self.frame_diff is not None else None,
+            "after_entropy_bits": (
+                float(self.after_entropy_bits)
+                if self.after_entropy_bits is not None
+                else None
+            ),
+            "audio_forensics": (
+                self.audio_forensics.to_dict() if self.audio_forensics is not None else None
+            ),
+            "tkinter_standin_detected": bool(self.tkinter_standin_detected),
+            "shortcut_bypass_detected": bool(self.shortcut_bypass_detected),
+            "stage1_jev": dict(self.stage1_jev),
+            "stage2_s2": dict(self.stage2_s2),
+            "evidence_hashes": {str(k): str(v) for k, v in self.evidence_hashes.items()},
+        }
+
+
+def run_adversarial_anti_hollowing_critic(
+    *,
+    before_frame: str | Path | None = None,
+    after_frame: str | Path | None = None,
+    audio_clip: str | Path | None = None,
+    window_meta: Mapping[str, Any] | str | None = None,
+    payload: Mapping[str, Any] | None = None,
+    rubric: str = "Verify genuine hardware-driven visual/audio output with zero hollowing",
+    min_entropy_bits: float = 0.05,
+    reject_clipping: bool = True,
+    require_visual_mutation: bool = False,
+    require_audio: bool = False,
+    enforce_privacy_rail: bool = True,
+    repo_root: str | Path | None = None,
+) -> AdversarialCriticVerdict:
+    """Run the Phase 33 Cross-Family Adversarial Anti-Hollowing Critic."""
+    defects: list[str] = []
+    reasons: list[str] = []
+    evidence_hashes: dict[str, str] = {}
+
+    # 1. Tkinter / hollow stand-in window class check
+    tk_detected, tk_reason = detect_tkinter_standin(
+        window_meta if window_meta is not None else payload
+    )
+    if tk_detected:
+        defects.append("TKINTER_STANDIN_DETECTED")
+        reasons.append(tk_reason or "Tkinter/hollow stand-in window class detected")
+
+    # 2. Visual frame-diff & Shannon entropy forensics
+    frame_diff: FrameDiffMetrics | None = None
+    after_entropy_bits: float | None = None
+    if before_frame is not None and after_frame is not None:
+        frame_diff = analyze_frame_pair(
+            before_frame,
+            after_frame,
+            repo_root=repo_root,
+            enforce_privacy_rail=enforce_privacy_rail,
+        )
+        evidence_hashes["before_frame_sha256"] = frame_diff.before_sha256
+        evidence_hashes["after_frame_sha256"] = frame_diff.after_sha256
+        after_entropy_bits = compute_png_shannon_entropy(
+            after_frame,
+            repo_root=repo_root,
+            enforce_privacy_rail=enforce_privacy_rail,
+        )
+        if frame_diff.is_frozen:
+            defects.append("FROZEN_VISUAL_FRAME")
+            reasons.append("Before and after frames are identical (frozen visual frame).")
+        if frame_diff.is_blank_after:
+            defects.append("FLAT_COLOR_FRAME")
+            reasons.append("After frame is a uniform flat/solid color.")
+        if after_entropy_bits < min_entropy_bits:
+            defects.append("LOW_ENTROPY_RENDER")
+            reasons.append(
+                f"After-frame Shannon entropy {after_entropy_bits:.6f} bits is below "
+                f"minimum threshold {min_entropy_bits:.6f} bits."
+            )
+    elif require_visual_mutation:
+        defects.append("MISSING_VISUAL_FRAMES")
+        reasons.append("Visual mutation required but before_frame/after_frame not provided.")
+
+    # 3. Audio forensics
+    audio_forensics: AudioForensicsMetrics | None = None
+    if audio_clip is not None:
+        audio_forensics = analyze_wav_audio(
+            audio_clip,
+            repo_root=repo_root,
+            enforce_privacy_rail=enforce_privacy_rail,
+        )
+        evidence_hashes["audio_clip_sha256"] = audio_forensics.audio_sha256
+        if audio_forensics.is_silent:
+            defects.append("SILENT_AUDIO_CLIP")
+            reasons.append(
+                f"Audio clip is silent (rms_dbfs={audio_forensics.rms_dbfs:.2f})."
+            )
+        if reject_clipping and audio_forensics.clipping_detected:
+            defects.append("CLIPPED_AUDIO_CLIP")
+            reasons.append(
+                f"Audio clip exhibits digital clipping (peak_dbfs={audio_forensics.peak_dbfs:.2f})."
+            )
+    elif require_audio:
+        defects.append("MISSING_AUDIO_CLIP")
+        reasons.append("Audio verification required but audio_clip not provided.")
+
+    # 4. Banned hollowing shortcut scan
+    shortcut_bypass_detected = False
+    if payload is not None:
+        shortcut_hits = list(_scan_banned_shortcuts(payload))
+        seen_msgs = {msg for _, msg in shortcut_hits}
+        _extra_shortcut_patterns = (
+            ("SHORTCUT_CDP_EVAL", re.compile(r"\bcdp_evaluate\b", re.IGNORECASE), "cdp_evaluate"),
+            ("SHORTCUT_CDP_EVAL", re.compile(r"\bpage\.evaluate\b", re.IGNORECASE), "page.evaluate"),
+            ("SHORTCUT_WIN_MSG", re.compile(r"\bSendMessageW\b", re.IGNORECASE), "SendMessageW"),
+            ("SHORTCUT_WIN_MSG", re.compile(r"\bPostMessageW\b", re.IGNORECASE), "PostMessageW"),
+            ("SHORTCUT_OSC_RPC", re.compile(r"\bpythonosc\b", re.IGNORECASE), "pythonosc"),
+            ("SHORTCUT_OSC_RPC", re.compile(r"\bxmlrpc\b", re.IGNORECASE), "xmlrpc"),
+            ("SHORTCUT_OSC_RPC", re.compile(r"\bjsonrpc\b", re.IGNORECASE), "jsonrpc"),
+        )
+        payload_blob = json.dumps(payload, default=str)
+        for code, pat, label in _extra_shortcut_patterns:
+            msg = f"banned hollowing shortcut detected: '{label}'"
+            if msg not in seen_msgs and pat.search(payload_blob):
+                seen_msgs.add(msg)
+                shortcut_hits.append((code, msg))
+        if shortcut_hits:
+            shortcut_bypass_detected = True
+            for code, msg in shortcut_hits:
+                defects.append(code)
+                reasons.append(msg)
+
+    # 5. Stage 1 (Honest hosted Jev Vision metadata) & Stage 2 (OpenRouter S2 :floor)
+    stage1_jev: dict[str, Any] = {
+        "model": MODEL_SLUG_JEV_1_16_0,
+        "endpoint": HOSTED_JEV_ENDPOINT,
+        "pricing_basis": HOSTED_JEV_PRICING_BASIS,
+        "hosted": True,
+        "local_execution": False,
+        "zero_cost_claim": False,
+        "evaluated_at_utc": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+    }
+    stage2_s2 = build_s2_critic_request(
+        rubric,
+        before_frame=before_frame,
+        after_frame=after_frame,
+        audio_clip=audio_clip,
+        frame_diff=frame_diff,
+        audio_forensics=audio_forensics,
+    )
+
+    unique_defects = tuple(dict.fromkeys(defects))
+    ok = len(unique_defects) == 0
+    return AdversarialCriticVerdict(
+        ok=ok,
+        verdict="pass" if ok else "fail",
+        defects=unique_defects,
+        reasons=tuple(reasons),
+        frame_diff=frame_diff,
+        after_entropy_bits=after_entropy_bits,
+        audio_forensics=audio_forensics,
+        tkinter_standin_detected=tk_detected,
+        shortcut_bypass_detected=shortcut_bypass_detected,
+        stage1_jev=stage1_jev,
+        stage2_s2=stage2_s2,
+        evidence_hashes=evidence_hashes,
+    )

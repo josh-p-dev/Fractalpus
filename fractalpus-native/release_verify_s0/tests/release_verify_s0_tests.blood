@@ -1,0 +1,70 @@
+namespace release_verify_s0
+
+test "sha256 NIST vectors" {
+    assert(sha256_str("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert(sha256_str("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+}
+
+test "manifest_hash_json order-independent determinism" {
+    provide { std.sys.Host } {
+        let raw_a = "{\"entries\":[{\"path\":\"b.txt\",\"file_path\":\"\",\"sha256\":\"2222\"},{\"path\":\"a.txt\",\"file_path\":\"\",\"sha256\":\"1111\"}]}"
+        let raw_b = "{\"entries\":[{\"path\":\"a.txt\",\"file_path\":\"\",\"sha256\":\"1111\"},{\"path\":\"b.txt\",\"file_path\":\"\",\"sha256\":\"2222\"}]}"
+        let out_a = manifest_hash_json(raw_a)
+        let out_b = manifest_hash_json(raw_b)
+        assert(std.text.contains(out_a, "\"ok\":true"))
+        assert(out_a == out_b)
+    }
+}
+
+test "parity_verify_json detects clean, missing, extra, and drifted" {
+    provide { std.sys.Host } {
+        let clean = "{\"surface\":\"win\",\"expected_version\":\"1.0.0\",\"actual_version\":\"1.0.0\",\"expected_files\":[{\"path\":\"a\",\"sha256\":\"aaa\"},{\"path\":\"b\",\"sha256\":\"bbb\"}],\"actual_files\":[{\"path\":\"b\",\"sha256\":\"bbb\"},{\"path\":\"a\",\"sha256\":\"aaa\"}]}"
+        let out_clean = parity_verify_json(clean)
+        assert(std.text.contains(out_clean, "\"ok\":true"))
+        assert(std.text.contains(out_clean, "\"missing_files\":[]"))
+        assert(std.text.contains(out_clean, "\"extra_files\":[]"))
+        assert(std.text.contains(out_clean, "\"drift_details\":[]"))
+
+        let drifted = "{\"surface\":\"win\",\"expected_version\":\"1.0.0\",\"actual_version\":\"1.0.1\",\"expected_files\":[{\"path\":\"a\",\"sha256\":\"aaa\"},{\"path\":\"m\",\"sha256\":\"mmm\"}],\"actual_files\":[{\"path\":\"a\",\"sha256\":\"tampered\"},{\"path\":\"x\",\"sha256\":\"xxx\"}]}"
+        let out_drifted = parity_verify_json(drifted)
+        assert(std.text.contains(out_drifted, "\"ok\":false"))
+        assert(std.text.contains(out_drifted, "\"missing_files\":[\"m\"]"))
+        assert(std.text.contains(out_drifted, "\"extra_files\":[\"x\"]"))
+        assert(std.text.contains(out_drifted, "version_mismatch:expected=1.0.0,actual=1.0.1"))
+        assert(std.text.contains(out_drifted, "sha256_mismatch:a:expected=aaa,actual=tampered"))
+    }
+}
+
+test "precut_verify_json version mismatch and file scan" {
+    provide { std.sys.Host } {
+        let mismatch = "{\"expected_version\":\"2.0.0\",\"actual_version\":\"1.9.9\",\"nul_scan_paths\":[]}"
+        let out_mm = precut_verify_json(mismatch)
+        assert(std.text.contains(out_mm, "\"ok\":false"))
+        assert(std.text.contains(out_mm, "\"verdict\":\"FAIL\""))
+        assert(std.text.contains(out_mm, "\"version_ok\":false"))
+
+        let ok_empty = "{\"expected_version\":\"2.0.0\",\"actual_version\":\"2.0.0\",\"nul_scan_paths\":[]}"
+        let out_ok = precut_verify_json(ok_empty)
+        assert(std.text.contains(out_ok, "\"ok\":true"))
+        assert(std.text.contains(out_ok, "\"verdict\":\"PASS\""))
+        assert(std.text.contains(out_ok, "\"version_ok\":true"))
+    }
+}
+
+priv fn test_release_verify_s0_cli_entrypoint() -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    run_cli_args(["self-test"])
+}
+
+test "cli version and self-test" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let c1 = run_cli_args(["--version"])
+            assert(c1 == 0u8)
+            let c2 = test_release_verify_s0_cli_entrypoint()
+            assert(c2 == 0u8)
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert(std.text.contains(out, "release_verify_s0 0.1.0"))
+            assert(std.text.contains(out, "\"crate\":\"release_verify_s0\""))
+        }
+    }
+}

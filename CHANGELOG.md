@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.20.1] - 2026-12-30
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering P0 Windows `--from-github` upgrade & windowless binary cures, Pure-Blood S0 expansion, Ghost Hands multi-seat studio & browser farm upgrades, and autonomic brain, docs-sync, onboarding & governance improvements (26 merged PRs since `v5.20.0`, `a439051d..77175758`).
+
+### Fixed & Added — P0 Windows `--from-github` Upgrade & Windowless Binary Cures
+- **`#5478` (`#5458`):** Synced `fractalpus-nativew.exe` across all native bin slots and preferred installed wheel plugin root on `--from-github`.
+- **`#5460` (`#5457`):** Excluded `PLUGIN_COPY_EXCLUDED_DIRS` and pruned stale leaked dirs in `_sync_tree_in_place`.
+- **`#5477`:** Added unified multi-repo micro-release propagation, airlock handoff, and post-release convergence verifier.
+
+### Added — Pure-Blood S0 Expansion
+- **`#5426`:** Added SmartScript v2 motif matcher and `$0` replay accelerator.
+- **`#5438`:** Added hook policy, plan-contract gate, and orphan-reap evaluator.
+- **`#5430`:** Added world-state spatial index and `<1ms` hit-rate cache.
+- **`#5445`:** Added skill-preference and routing policy matcher.
+- **`#5405`:** Added multi-seat fabric lease and temporal ring arbitrator.
+- **`#5443`:** Added Pure-Blood subtractive parity gate.
+- **`#5441`:** Recognized live-Python-bridged drop-in cellular Blood crates.
+
+### Added & Fixed — Ghost Hands Multi-Seat Studio & Browser Farm
+- **`#5461`:** Added native-rate radix-2 FFT octave bands.
+- **`#5446`:** Fixed live 3-seat Docker studio Blender X11 / LMMS / Chromium CC0 pipelines.
+- **`#5431`:** Added human-safe host isolation proof and multimodal critic.
+- **`#5428`:** Added parallel private Chrome profile isolation and Canon Law 1 browser farm.
+- **`#5425`:** Integrated HDESK/WGC/WASAPI multi-seat telemetry into the adaptive scheduler.
+
+### Added & Fixed — Autonomic Brain, Docs-Sync, Onboarding & Governance
+- **`#5468`:** Shipped 3-Gear Autonomous Docs-Sync Pipeline (`S0 -> S1 Jev -> S2 DeepSeek`).
+- **`#5469`:** Added anytime-valid BAI racing in specialization auto-evolver.
+- **`#5459`:** Added `astra_pool_v2` risk-tier routing and witness verdict aggregation.
+- **`#5444`:** Added `arena_v2` cross-family Pareto arena and e-value BAI router.
+- **`#5442`:** Added metacognition gravity-well retry detector and intervention bridge.
+- **`#5440`:** Added native memory-cone bridge and priority btw inbox.
+- **`#5439`:** Added octopus-mesh neural router.
+- **`#5437`:** Added S2 `:floor` 429 fallback router.
+- **`#5419`:** Added clean-room multi-stack onboarding crucible.
+- **`#5418`:** Whitelisted `bus launch-one --level L0` under RED lock.
+- **`#5417`:** Hardened MCP server discovery, comms, and federation.
+
 ## [5.20.0] - 2026-12-30
 
 Milestone minor release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering the fast Windows upgrade cure & windowless sweep, Pure-Blood S0 expansion, Ghost Hands multi-seat studio & creative pipelines, and autonomic brain, capsules, SmartScripts & governance upgrades (29 merged PRs since `v5.19.0`, `736c449b..dcd67829`).

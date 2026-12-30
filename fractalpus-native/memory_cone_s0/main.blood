@@ -1,0 +1,258 @@
+namespace memory_cone_s0
+
+@derive(Eq, Show, std.Json)
+pub struct HealthReceipt {
+    pub ok: bool,
+    pub package: str,
+    pub unsafe_used: bool,
+    pub crypto_std_used: bool,
+    pub secure_map_enforced: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HookFrameReceipt {
+    pub ok: bool,
+    pub engine: str,
+    pub event_type: str,
+    pub phase: str,
+    pub preserve_s1_s2_smartscripts: bool,
+    pub error: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ConeAssembleReceipt {
+    pub ok: bool,
+    pub engine: str,
+    pub globs: Vec<str>,
+    pub block: str,
+    pub truncated: bool,
+    pub char_count: u64,
+}
+
+priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+    let out = "$line\n"
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout_write_failed"),
+    }
+}
+
+priv fn contains_str(items: [str], target: str) -> bool {
+    for item in items {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn join_strings(items: [str], sep: str) -> str {
+    let out = ""
+    let first = true
+    for item in items {
+        if first {
+            out = item.clone()
+            first = false
+        } else {
+            out = "$out$sep$item"
+        }
+    }
+    out
+}
+
+priv fn has_drive_colon(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    let limit = if bytes.len() < 2u64 { bytes.len() } else { 2u64 }
+    let i: u64 = 0u64
+    while i < limit {
+        if bytes[i] == 58u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn has_dotdot_segment(s: str) -> bool {
+    let segs = s.split("/")
+    for seg in segs {
+        if seg == ".." {
+            return true
+        }
+    }
+    false
+}
+
+priv fn floor_char_boundary(s: str, max_bytes: u64) -> u64 {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    if max_bytes >= n {
+        return n
+    }
+    let idx = max_bytes
+    while idx > 0u64 && (bytes[idx] & 0xC0u8) == 0x80u8 {
+        idx -= 1u64
+    }
+    idx
+}
+
+pub fn normalize_hook_event(raw: str) -> HookFrameReceipt {
+    let trimmed = raw.trim()
+    match trimmed {
+        "PreInvocation" | "pre-invocation" | "pre_invocation" | "preinvocation" => HookFrameReceipt {
+            ok: true,
+            engine: "blood_s0",
+            event_type: "PreInvocation",
+            phase: "pre-invocation",
+            preserve_s1_s2_smartscripts: true,
+            error: "",
+        },
+        "PostInvocation" | "post-invocation" | "post_invocation" | "postinvocation" => HookFrameReceipt {
+            ok: true,
+            engine: "blood_s0",
+            event_type: "PostInvocation",
+            phase: "post-invocation",
+            preserve_s1_s2_smartscripts: true,
+            error: "",
+        },
+        "PreToolUse" | "pre-tool-use" | "pre_tool_use" | "pretooluse" => HookFrameReceipt {
+            ok: true,
+            engine: "blood_s0",
+            event_type: "PreToolUse",
+            phase: "pre-tool-use",
+            preserve_s1_s2_smartscripts: true,
+            error: "",
+        },
+        "PostToolUse" | "post-tool-use" | "post_tool_use" | "posttooluse" => HookFrameReceipt {
+            ok: true,
+            engine: "blood_s0",
+            event_type: "PostToolUse",
+            phase: "post-tool-use",
+            preserve_s1_s2_smartscripts: true,
+            error: "",
+        },
+        _ => HookFrameReceipt {
+            ok: false,
+            engine: "blood_s0",
+            event_type: "",
+            phase: "",
+            preserve_s1_s2_smartscripts: true,
+            error: "unsupported_hook_event",
+        },
+    }
+}
+
+pub fn normalize_globs_csv(raw: str) -> Vec<str> {
+    let parts = raw.split(",")
+    let out: Vec<str> = []
+    for part in parts {
+        let s = part.trim().replace("\\", "/")
+        while s.starts_with("./") {
+            s = s[2u64..s.len()].clone()
+        }
+        while s.starts_with("/") {
+            s = s[1u64..s.len()].clone()
+        }
+        while s.ends_with("/") {
+            s = s[0u64..s.len() - 1u64].clone()
+        }
+        if s.len() == 0u64 {
+            continue
+        }
+        if has_drive_colon(s) {
+            continue
+        }
+        if has_dotdot_segment(s) {
+            continue
+        }
+        if !contains_str(out.view_of(), s) {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+pub fn assemble_cone_block(header: str, max_chars: u64, globs_csv: str, items_pipe: str) -> ConeAssembleReceipt {
+    let globs = normalize_globs_csv(globs_csv)
+    let lines: Vec<str> = []
+    if header.len() > 0u64 {
+        lines.push(header.clone())
+    }
+    if globs.len() > 0u64 {
+        let scope = join_strings(globs.view_of(), ", ")
+        lines.push("Scope: $scope")
+    }
+    let items = items_pipe.split("|")
+    for item in items {
+        let trimmed = item.trim()
+        if trimmed.len() > 0u64 {
+            lines.push(trimmed.clone())
+        }
+    }
+    let block = join_strings(lines.view_of(), "\n")
+    let truncated = false
+    if max_chars > 0u64 && block.len() > max_chars {
+        let cut = floor_char_boundary(block, max_chars)
+        block = block[0u64..cut].clone()
+        truncated = true
+    }
+    let char_count = block.len()
+    ConeAssembleReceipt {
+        ok: true,
+        engine: "blood_s0",
+        globs: globs,
+        block: block,
+        truncated: truncated,
+        char_count: char_count,
+    }
+}
+
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio } {
+    if args.len() == 0u64 {
+        write_stdout_line("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"missing_subcommand\"}")
+        return 1u8
+    }
+
+    let cmd = args[0]
+
+    if cmd == "health" {
+        write_stdout_line(std.json.encode(HealthReceipt {
+            ok: true,
+            package: "memory_cone_s0",
+            unsafe_used: false,
+            crypto_std_used: false,
+            secure_map_enforced: true,
+        }))
+        return 0u8
+    }
+
+    if cmd == "frame-hook" {
+        let raw = if args.len() >= 2u64 { args[1] } else { "" }
+        let receipt = normalize_hook_event(raw)
+        write_stdout_line(std.json.encode(receipt))
+        return if receipt.ok { 0u8 } else { 1u8 }
+    }
+
+    if cmd == "assemble-cone" {
+        let header = if args.len() >= 2u64 { args[1] } else { "" }
+        let max_raw = if args.len() >= 3u64 { args[2] } else { "0" }
+        let parsed_max: Option<u64> = try std.num.parse_u64(max_raw)
+        let max_chars = parsed_max ?? 0u64
+        let globs_csv = if args.len() >= 4u64 { args[3] } else { "" }
+        let items_pipe = if args.len() >= 5u64 { args[4] } else { "" }
+        let receipt = assemble_cone_block(header, max_chars, globs_csv, items_pipe)
+        write_stdout_line(std.json.encode(receipt))
+        return 0u8
+    }
+
+    write_stdout_line("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"unknown_subcommand\"}")
+    1u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args.view_of())
+    }
+}

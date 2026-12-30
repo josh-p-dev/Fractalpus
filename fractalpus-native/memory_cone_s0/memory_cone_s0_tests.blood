@@ -1,0 +1,65 @@
+namespace memory_cone_s0
+
+test "normalize_hook_event_all_four_and_invalid" {
+    let r1 = normalize_hook_event("PreInvocation")
+    assert(r1.ok)
+    assert(r1.engine == "blood_s0")
+    assert(r1.event_type == "PreInvocation")
+    assert(r1.phase == "pre-invocation")
+    assert(r1.preserve_s1_s2_smartscripts)
+    assert(r1.error == "")
+
+    let r1b = normalize_hook_event("pre_invocation")
+    assert(r1b.ok && r1b.event_type == "PreInvocation" && r1b.phase == "pre-invocation")
+
+    let r2 = normalize_hook_event("post-invocation")
+    assert(r2.ok && r2.event_type == "PostInvocation" && r2.phase == "post-invocation")
+
+    let r3 = normalize_hook_event("pretooluse")
+    assert(r3.ok && r3.event_type == "PreToolUse" && r3.phase == "pre-tool-use")
+
+    let r4 = normalize_hook_event("PostToolUse")
+    assert(r4.ok && r4.event_type == "PostToolUse" && r4.phase == "post-tool-use")
+
+    let bad = normalize_hook_event("unknown-event")
+    assert(!bad.ok)
+    assert(bad.error == "unsupported_hook_event")
+}
+
+test "normalize_globs_csv_dedup_and_traversal_rejection" {
+    let globs = normalize_globs_csv(" ./src\\*.py , /src/*.py/ , ../secret , a/../b , C:/Windows/system32 , , docs/** , docs/** ")
+    assert(globs.len() == 2u64)
+    assert(globs[0] == "src/*.py")
+    assert(globs[1] == "docs/**")
+}
+
+test "assemble_cone_block_assembly_and_truncation" {
+    let full = assemble_cone_block("[Memory Cone]", 0u64, "src/*.py, docs/**", "item one | | item two ")
+    assert(full.ok)
+    assert(full.engine == "blood_s0")
+    assert(!full.truncated)
+    assert(full.globs.len() == 2u64)
+    assert(full.block == "[Memory Cone]\nScope: src/*.py, docs/**\nitem one\nitem two")
+    assert(full.char_count == full.block.len())
+
+    let trunc = assemble_cone_block("[Memory Cone]", 20u64, "src/*.py", "item one | item two")
+    assert(trunc.ok)
+    assert(trunc.truncated)
+    assert(trunc.char_count <= 20u64)
+    assert(trunc.char_count == trunc.block.len())
+}
+
+priv fn test_cli_helper(args: [str]) -> u8 needs {} {
+    provide { std.sys.Stdio.Capture } {
+        run_cli(args)
+    }
+}
+
+test "cli_health_frame_hook_and_assemble_cone" {
+    provide { std.sys.Host } {
+        assert(test_cli_helper(["health"]) == 0u8)
+        assert(test_cli_helper(["frame-hook", "pre-tool-use"]) == 0u8)
+        assert(test_cli_helper(["frame-hook", "bogus"]) == 1u8)
+        assert(test_cli_helper(["assemble-cone", "Header", "12", "src/*.py", "a|b"]) == 0u8)
+    }
+}

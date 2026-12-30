@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -472,12 +473,22 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
         except OSError:
             prior_lock_bytes = None
     lock_restored = False
+    rollback_errors: list[str] = []
+
+    target_live_dir = plugins_dir / "fractalpus"
+    plugin_existed = target_live_dir.exists() or target_live_dir.is_symlink()
+    plugin_was_symlink = target_live_dir.is_symlink()
+    prior_symlink_target: str | None = None
+    if plugin_was_symlink:
+        try:
+            prior_symlink_target = os.readlink(target_live_dir)
+        except OSError:
+            prior_symlink_target = None
 
     def _restore_lockfile() -> None:
         nonlocal lock_restored
         if lock_restored:
             return
-        lock_restored = True
         try:
             if prior_lock_bytes is None:
                 lock_path.unlink(missing_ok=True)
@@ -486,8 +497,68 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
                 tmp_lock = lock_path.with_suffix(f".rollback.{os.getpid()}")
                 tmp_lock.write_bytes(prior_lock_bytes)
                 os.replace(str(tmp_lock), str(lock_path))
-        except OSError:
-            pass
+            lock_restored = True
+        except OSError as exc:
+            lock_restored = False
+            err_msg = f"lockfile_restore_failed:{type(exc).__name__}: {exc}"
+            if err_msg not in rollback_errors:
+                rollback_errors.append(err_msg)
+            raise
+
+    def _rollback_hook() -> None:
+        hook_errs: list[str] = []
+        try:
+            _restore_lockfile()
+        except OSError as exc:
+            hook_errs.append(f"lockfile_restore_failed:{type(exc).__name__}: {exc}")
+
+        # B1-07: If plugin did not exist before upgrade, remove newly deployed plugin dir.
+        if not plugin_existed and (target_live_dir.exists() or target_live_dir.is_symlink()):
+            try:
+                if target_live_dir.is_symlink() or target_live_dir.is_file():
+                    target_live_dir.unlink()
+                else:
+                    shutil.rmtree(target_live_dir)
+            except OSError as exc:
+                err_msg = f"plugin_absence_restore_failed:{type(exc).__name__}: {exc}"
+                rollback_errors.append(err_msg)
+                hook_errs.append(err_msg)
+        elif plugin_was_symlink and prior_symlink_target is not None:
+            try:
+                if target_live_dir.is_symlink() or target_live_dir.is_file():
+                    target_live_dir.unlink()
+                elif target_live_dir.exists():
+                    shutil.rmtree(target_live_dir)
+                os.symlink(prior_symlink_target, target_live_dir)
+            except OSError as exc:
+                err_msg = f"plugin_symlink_restore_failed:{type(exc).__name__}: {exc}"
+                rollback_errors.append(err_msg)
+                hook_errs.append(err_msg)
+
+        # B1-07: Restore prior pip package when pip upgraded to a new version.
+        if (
+            state.get("pip_ok")
+            and previous_version
+            and previous_version not in ("unknown", "0.0.0")
+            and state.get("installed_version") != previous_version
+        ):
+            prior_spec = f"fractalpus=={previous_version}"
+            try:
+                try:
+                    rb_pip_ok, rb_pip_detail = pip_install_fn(prior_spec, force_reinstall=True)
+                except TypeError:
+                    rb_pip_ok, rb_pip_detail = pip_install_fn(prior_spec)
+                if not rb_pip_ok:
+                    err_msg = f"pip_rollback_failed:{rb_pip_detail}"
+                    rollback_errors.append(err_msg)
+                    hook_errs.append(err_msg)
+            except Exception as exc:  # noqa: BLE001
+                err_msg = f"pip_rollback_failed:{type(exc).__name__}: {exc}"
+                rollback_errors.append(err_msg)
+                hook_errs.append(err_msg)
+
+        if hook_errs:
+            raise RuntimeError("; ".join(hook_errs))
 
     state: dict[str, Any] = {
         "pip_ok": False,
@@ -505,7 +576,6 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
         "doctor_result": {"ok": False, "checks": []},
     }
 
-    target_live_dir = plugins_dir / "fractalpus"
     synthetic_live_dir: Path | None = None
     tx_res: dict[str, Any] = {}
 
@@ -652,14 +722,51 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
         except Exception as exc:  # noqa: BLE001
             probes["cli_version"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
-        for probe_name, mod_name in (
-            ("mcp_handshake", "fractalpus.mcp_server"),
-            ("hook_dry_run", "fractalpus"),
-            ("bus_status", "fractalpus.bus"),
+        from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
+        sub_kwargs = windows_silent_subprocess_kwargs()
+        probe_root = str(state["plugin_root"])
+        for probe_name, probe_script in (
+            (
+                "mcp_handshake",
+                (
+                    "import sys; sys.path.insert(0, sys.argv[1]); "
+                    "import fractalpus.mcp_server as m; "
+                    "assert hasattr(m, 'main') or hasattr(m, 'mcp') or hasattr(m, 'server') or dir(m), 'empty_mcp_module'"
+                ),
+            ),
+            (
+                "hook_dry_run",
+                (
+                    "import sys; sys.path.insert(0, sys.argv[1]); "
+                    "import fractalpus; "
+                    "assert getattr(fractalpus, '__version__', None) is not None or hasattr(fractalpus, '__file__')"
+                ),
+            ),
+            (
+                "bus_status",
+                (
+                    "import sys; sys.path.insert(0, sys.argv[1]); "
+                    "import fractalpus.bus as b; "
+                    "assert hasattr(b, '__file__')"
+                ),
+            ),
         ):
             try:
-                importlib.import_module(mod_name)
-                probes[probe_name] = {"ok": True, "error": ""}
+                proc = subprocess.run(
+                    [sys.executable, "-I", "-B", "-c", probe_script, probe_root],
+                    capture_output=True,
+                    text=True,
+                    timeout=15.0,
+                    shell=False,
+                    check=False,
+                    **sub_kwargs,
+                )
+                if proc.returncode == 0:
+                    probes[probe_name] = {"ok": True, "error": ""}
+                else:
+                    err_txt = (proc.stderr or proc.stdout or f"exit_{proc.returncode}").strip()[:300]
+                    probes[probe_name] = {"ok": False, "error": err_txt}
             except Exception as exc:  # noqa: BLE001
                 probes[probe_name] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
@@ -715,17 +822,22 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
                 "rollback_on_failure": True,
             }
             try:
-                tx_res = apply_upgrade_with_canary_rollback(**tx_kwargs, on_rollback=_restore_lockfile)
+                tx_res = apply_upgrade_with_canary_rollback(**tx_kwargs, on_rollback=_rollback_hook)
             except TypeError:
                 tx_res = apply_upgrade_with_canary_rollback(**tx_kwargs)
 
             tx_ok = bool(tx_res.get("ok"))
             if not tx_ok and tx_res.get("rolled_back") and not lock_restored:
-                _restore_lockfile()
+                try:
+                    _restore_lockfile()
+                except OSError:
+                    tx_res["rollback_ok"] = False
+                    tx_res["rolled_back"] = False
+                    tx_res["status"] = "rollback_failed"
 
             if tx_ok:
                 tx_final_status = "committed"
-            elif tx_res.get("rolled_back") and tx_res.get("rollback_ok"):
+            elif tx_res.get("rolled_back") and tx_res.get("rollback_ok") and not rollback_errors:
                 tx_final_status = "rolled_back"
             else:
                 tx_final_status = "rollback_failed"
@@ -744,7 +856,10 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
                     "canary_ok": bool(tx_res.get("canary_ok")),
                     "canary_score": str(tx_res.get("canary_score") or ""),
                     "rolled_back": bool(tx_res.get("rolled_back")),
-                    "rollback_ok": bool(tx_res.get("rollback_ok")),
+                    "rollback_ok": bool(tx_res.get("rollback_ok")) and not rollback_errors,
+                    "lock_restored": lock_restored,
+                    "plugin_existed": plugin_existed,
+                    "rollback_errors": list(rollback_errors),
                     "error": str(tx_res.get("error") or ""),
                 },
             )

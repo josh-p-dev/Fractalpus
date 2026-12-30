@@ -17,6 +17,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -33,6 +35,7 @@ import zipfile
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 DEFAULT_GITHUB_REPO = "josh-p-dev/Fractalpus"
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 STATE_FILENAME = "auto_upgrade_state.json"
 ACK_FILENAME = "auto_upgrade_ack.json"
 LOCK_FILENAME = "auto_upgrade.lock"
@@ -496,8 +499,39 @@ def acquire_lock(lock_path: Path, *, stale_after_sec: float = 600.0) -> Iterator
                 pass
 
 
+def _normalize_sha256_hex(raw: str) -> str:
+    """Return lowercase 64-char hex digest if valid, else empty string."""
+    val = str(raw or "").strip()
+    if val.lower().startswith("sha256:"):
+        val = val[7:].strip()
+    return val.lower() if _SHA256_HEX_RE.match(val) else ""
+
+
+def _verify_wheel_file_sha256(wheel_path: Path, expected_sha256: str) -> tuple[bool, str]:
+    """Stream-hash *wheel_path* and compare against *expected_sha256* before extraction."""
+    expected = _normalize_sha256_hex(expected_sha256)
+    if not expected:
+        return False, "invalid_expected_sha256"
+    if not wheel_path.is_file():
+        return False, f"staged_path_missing:{wheel_path}"
+    hasher = hashlib.sha256()
+    try:
+        with wheel_path.open("rb") as fh:
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+    except OSError as exc:
+        return False, f"wheel_read_error:{exc}"
+    actual = hasher.hexdigest().lower()
+    if not hmac.compare_digest(actual, expected):
+        return False, f"sha256_mismatch:{wheel_path.name}"
+    return True, actual
+
+
 def _release_has_sha256_asset(body: dict[str, Any]) -> bool:
-    """Return True iff release JSON advertises a wheel with a SHA-256 digest or checksum manifest."""
+    """Return True iff release JSON advertises a wheel with a valid 64-hex SHA-256 digest or checksum manifest."""
     assets = body.get("assets")
     if not isinstance(assets, list):
         return False
@@ -507,10 +541,10 @@ def _release_has_sha256_asset(body: dict[str, Any]) -> bool:
         if not isinstance(asset, dict):
             continue
         name = str(asset.get("name") or "").strip().lower()
-        digest = str(asset.get("digest") or "").strip().lower()
+        digest = str(asset.get("digest") or "").strip()
         if name.endswith(".whl"):
             has_wheel = True
-            if digest.startswith("sha256:") and len(digest) >= 71:
+            if digest.lower().startswith("sha256:") and _SHA256_HEX_RE.match(digest[7:].strip()):
                 return True
         if name in ("sha256sums.txt", "checksums.txt") or name.endswith("-sha256sums.txt"):
             has_sums = True
@@ -803,10 +837,16 @@ def count_active_shifts(
 def verify_staged_wheel_canary(
     stage_or_wheel: Path | str,
     *,
+    expected_sha256: str | None = None,
+    require_sha256: bool = False,
     python_executable: str | None = None,
     timeout: float = 30.0,
 ) -> dict[str, Any]:
-    """Run an isolated pre-swap canary import against a staged directory or ``.whl`` file."""
+    """Run an isolated pre-swap canary import against a staged directory or ``.whl`` file.
+
+    When *expected_sha256* is supplied (or *require_sha256* is True), verifies
+    the wheel's SHA-256 digest BEFORE any extraction or import (B1-06).
+    """
     target = Path(stage_or_wheel).expanduser()
     if not target.exists():
         return {
@@ -815,6 +855,16 @@ def verify_staged_wheel_canary(
             "version": "",
             "error": f"staged_path_missing:{target}",
         }
+    if target.is_file() and target.suffix.lower() == ".whl" and (expected_sha256 is not None or require_sha256):
+        sha_ok, sha_detail = _verify_wheel_file_sha256(target, expected_sha256 or "")
+        if not sha_ok:
+            return {
+                "ok": False,
+                "canary_ok": False,
+                "sha256_mismatch": True,
+                "version": "",
+                "error": sha_detail,
+            }
     py = python_executable or sys.executable
     canary_code = (
         "import sys; sys.path.insert(0, sys.argv[1]); "
@@ -896,6 +946,7 @@ def run_downstream_auto_upgrade(
     upgrade_runner: Callable[..., dict[str, Any]] | None = None,
     pre_swap_canary: Callable[[], dict[str, Any]] | None = None,
     staged_wheel_path: Path | str | None = None,
+    expected_wheel_sha256: str | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Execute one fail-closed downstream opt-in auto-upgrade check/apply cycle."""
@@ -1010,6 +1061,33 @@ def run_downstream_auto_upgrade(
             receipt["target_ref"] = target_ref
             return receipt
 
+        resolved_expected_sha = str(
+            expected_wheel_sha256
+            if expected_wheel_sha256 is not None
+            else (fetch_res.get("wheel_sha256") or "")
+        ).strip()
+        if resolved_expected_sha and not _normalize_sha256_hex(resolved_expected_sha):
+            receipt["status"] = "blocked"
+            receipt["skipped_reason"] = "invalid_wheel_sha256"
+            receipt["sha256_mismatch"] = True
+            receipt["error"] = "Invalid non-hex wheel SHA-256 digest"
+            if not dry_run:
+                write_state(state_path, receipt)
+            return receipt
+
+        if staged_wheel_path is not None and resolved_expected_sha:
+            staged_path = Path(staged_wheel_path).expanduser()
+            if staged_path.is_file() and staged_path.suffix.lower() == ".whl":
+                sha_ok, sha_detail = _verify_wheel_file_sha256(staged_path, resolved_expected_sha)
+                if not sha_ok:
+                    receipt["status"] = "failed"
+                    receipt["canary_ok"] = False
+                    receipt["sha256_mismatch"] = True
+                    receipt["rolled_back"] = True
+                    receipt["error"] = f"pre_swap_sha256_failed: {sha_detail}"
+                    write_state(state_path, receipt)
+                    return receipt
+
         if pre_swap_canary is not None or (
             cfg.get("verify_canary", True) and staged_wheel_path is not None
         ):
@@ -1017,7 +1095,10 @@ def run_downstream_auto_upgrade(
                 canary_res = (
                     pre_swap_canary()
                     if pre_swap_canary is not None
-                    else verify_staged_wheel_canary(staged_wheel_path)  # type: ignore[arg-type]
+                    else verify_staged_wheel_canary(
+                        staged_wheel_path,  # type: ignore[arg-type]
+                        expected_sha256=resolved_expected_sha or None,
+                    )
                 )
             except Exception as exc:  # noqa: BLE001
                 canary_res = {

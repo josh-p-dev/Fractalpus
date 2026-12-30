@@ -40,10 +40,14 @@ test "aggregate_registry_json handles empty and malformed inputs gracefully" {
     assert std.text.contains(malformed, "\"hud_status\":\"healthy\"")
 }
 
+priv fn test_multi_repo_hub_s0_entrypoint() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    multi_repo_hub_s0.run_cli_args(["health"])
+}
+
 test "run_cli_args health entrypoint returns exit 0" {
     provide { std.sys.Host } {
         provide { std.sys.Stdio.Capture } {
-            let code = multi_repo_hub_s0.run_cli_args(["health"])
+            let code = test_multi_repo_hub_s0_entrypoint()
             assert code == 0u8
         }
     }

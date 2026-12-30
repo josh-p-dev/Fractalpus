@@ -348,7 +348,13 @@ def _resolve_verified_release_wheel_spec(
     if not any(line.strip() and not line.strip().startswith("#") for line in sums_text.splitlines()):
         return fallback if allow_unverified_source else _fail("checksum_manifest_empty")
 
-    parsed_sums = parse_sha256sums(sums_text)
+    try:
+        parsed_sums = parse_sha256sums(sums_text)
+    except ValueError as exc:
+        return fallback if allow_unverified_source else _fail(
+            f"checksum_manifest_invalid:{exc}",
+            sha256_mismatch=True,
+        )
     expected = parsed_sums.get(wheel_name, "").lower()
     if not expected or not _SHA256_HEX_RE.match(expected):
         return fallback if allow_unverified_source else _fail(f"checksum_entry_missing_or_malformed:{wheel_name}")
@@ -504,12 +510,41 @@ def verify_all_release_assets_sha256(
         from fractalpus.upgrade_cells.canary_rollback import parse_sha256sums
 
         expected_map = parse_sha256sums(sums_text)
-    except (ImportError, ValueError):
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "verified_assets": [],
+            "failed_assets": [
+                {
+                    "name": "SHA256SUMS.txt",
+                    "sha256_mismatch": True,
+                    "error": str(exc),
+                }
+            ],
+            "sha256_mismatch": True,
+            "error": f"invalid SHA256SUMS.txt: {exc}",
+        }
+    except ImportError:
         expected_map = {}
         for line in sums_text.splitlines():
             parts = line.strip().split()
             if len(parts) >= 2 and _SHA256_HEX_RE.match(parts[0]):
-                expected_map[parts[1].lstrip("*")] = parts[0].lower()
+                key = parts[1].lstrip("*")
+                if key in expected_map:
+                    return {
+                        "ok": False,
+                        "verified_assets": [],
+                        "failed_assets": [
+                            {
+                                "name": "SHA256SUMS.txt",
+                                "sha256_mismatch": True,
+                                "error": f"duplicate_sha256sums_entry:{key}",
+                            }
+                        ],
+                        "sha256_mismatch": True,
+                        "error": f"invalid SHA256SUMS.txt: duplicate_sha256sums_entry:{key}",
+                    }
+                expected_map[key] = parts[0].lower()
 
     verified_assets: list[str] = []
     failed_assets: list[dict[str, Any]] = []

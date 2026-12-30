@@ -53,8 +53,13 @@ def _normalize_sum_key(raw_name: str) -> str:
 
 
 def parse_sha256sums(sums_text: str) -> dict[str, str]:
-    """Parse ``<64-hex>  <filename>`` or ``<64-hex> *<filename>`` checksum manifests."""
+    """Parse ``<64-hex>  <filename>`` or ``<64-hex> *<filename>`` checksum manifests.
+
+    Fail-closed on duplicate normalized filenames or ambiguous basenames with
+    conflicting digests (B1-05).
+    """
     parsed: dict[str, str] = {}
+    basename_digests: dict[str, str] = {}
     if not isinstance(sums_text, str):
         return parsed
     for line in sums_text.splitlines():
@@ -68,9 +73,17 @@ def parse_sha256sums(sums_text: str) -> dict[str, str]:
         name = _normalize_sum_key(match.group(2))
         if not name:
             continue
+        if name in parsed:
+            raise ValueError(f"duplicate_sha256sums_entry:{name}")
         parsed[name] = digest
         base = name.rsplit("/", 1)[-1]
-        if base and base not in parsed:
+        if base:
+            prev_base = basename_digests.get(base)
+            if prev_base is not None and not hmac.compare_digest(prev_base, digest):
+                raise ValueError(f"ambiguous_sha256sums_basename:{base}")
+            basename_digests[base] = digest
+    for base, digest in basename_digests.items():
+        if base not in parsed:
             parsed[base] = digest
     return parsed
 
@@ -170,7 +183,26 @@ def verify_release_artifacts(
             "error": "no_artifacts_to_verify",
         }
 
-    sums = parse_sha256sums(sums_text)
+    try:
+        sums = parse_sha256sums(sums_text)
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "verified_artifacts": [],
+            "failed_artifacts": [
+                {
+                    "name": name,
+                    "path": str(path),
+                    "sha256_mismatch": True,
+                    "expected": "",
+                    "actual": "",
+                    "error": str(exc),
+                }
+                for name, path in items
+            ],
+            "sha256_mismatch": True,
+            "error": str(exc),
+        }
     if not sums:
         return {
             "ok": False,
@@ -515,11 +547,46 @@ def restore_install_backup(
     try:
         os.replace(str(tmp_new), str(live))
     except OSError as exc:
+        comp_error = ""
         if tmp_old.exists() and not live.exists():
             try:
                 os.replace(str(tmp_old), str(live))
+            except OSError as comp_exc:
+                comp_error = f"{type(comp_exc).__name__}: {comp_exc}"
+        live_missing = not live.exists()
+        if live_missing:
+            # Preserve recovery material and write a recovery journal (B1-09).
+            journal_path = live.parent / f".{live.name}.rollback_journal.json"
+            journal_payload = {
+                "timestamp_utc": _utc_now_iso(),
+                "live_dir": str(live),
+                "backup_dir": str(backup),
+                "displaced_live_path": str(tmp_old) if tmp_old.exists() else "",
+                "staged_restore_path": str(tmp_new) if tmp_new.exists() else "",
+                "live_dir_missing": True,
+                "replace_error": f"{type(exc).__name__}: {exc}",
+                "compensation_error": comp_error,
+            }
+            try:
+                journal_path.write_text(
+                    json.dumps(journal_payload, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
             except OSError:
                 pass
+            return {
+                "ok": False,
+                "live_dir": str(live),
+                "backup_dir": str(backup),
+                "backup_preserved_path": str(backup),
+                "displaced_live_path": str(tmp_old) if tmp_old.exists() else "",
+                "recovery_journal_path": str(journal_path),
+                "live_dir_missing": True,
+                "error": (
+                    f"restore_failed_compensation_failed:{type(exc).__name__}: {exc}"
+                    + (f"; compensation:{comp_error}" if comp_error else "")
+                ),
+            }
         if tmp_new.exists():
             shutil.rmtree(tmp_new, ignore_errors=True)
         return {

@@ -269,7 +269,58 @@ def _resolve_native_target_tag(
     return ("latest", "")
 
 
-def _sync_native_binary_path(binary_path: str | Path | None) -> dict[str, Any]:
+def _sync_native_sha256sums_targets(
+    binary_path: Path,
+    *,
+    repo_root: Path | None = None,
+    home_dir: Path | None = None,
+) -> list[str]:
+    """Refresh ``SHA256SUMS.txt`` Windows alias entries across native install targets."""
+    if os.name != "nt" and not binary_path.name.lower().endswith(".exe"):
+        return []
+    from fractalpus.upgrade_cells.activation_receipt import compute_file_sha256
+    from fractalpus.upgrade_cells.local_main_sync import sync_windows_native_sha256sums
+
+    sha = compute_file_sha256(binary_path)
+    if not sha:
+        return []
+    home = Path(home_dir).expanduser() if home_dir is not None else Path.home()
+    candidates: list[Path] = [
+        binary_path.parent / "SHA256SUMS.txt",
+        home / ".local" / "bin" / "SHA256SUMS.txt",
+    ]
+    if repo_root is not None:
+        candidates.append(Path(repo_root) / ".ops" / "native" / "SHA256SUMS.txt")
+    py_dir = Path(sys.executable).parent
+    if py_dir.is_dir():
+        candidates.append(py_dir / "SHA256SUMS.txt")
+
+    synced: list[str] = []
+    seen: set[Path] = set()
+    for sums_path in candidates:
+        try:
+            key = sums_path.resolve()
+        except OSError:
+            key = sums_path
+        if key in seen:
+            continue
+        seen.add(key)
+        if not sums_path.parent.is_dir():
+            continue
+        try:
+            if sync_windows_native_sha256sums(sums_path, sha, binary_name=binary_path.name):
+                synced.append(str(sums_path))
+        except OSError:
+            continue
+    return synced
+
+
+def _sync_native_binary_path(
+    binary_path: str | Path | None,
+    *,
+    repo_root: Path | None = None,
+    home_dir: Path | None = None,
+) -> dict[str, Any]:
     """Audit PATH shadowing and atomically sync a refreshed native binary onto PATH.
 
     Fail-safe: never raises or aborts a completed upgrade.
@@ -278,6 +329,9 @@ def _sync_native_binary_path(binary_path: str | Path | None) -> dict[str, Any]:
         audit_path_shadowing,
         default_install_dir,
         install_binary_atomic,
+    )
+    from fractalpus.upgrade_cells.local_main_sync import (
+        replace_binary_with_rename_aside,
     )
 
     raw_path = str(binary_path or "").strip()
@@ -308,6 +362,7 @@ def _sync_native_binary_path(binary_path: str | Path | None) -> dict[str, Any]:
         except OSError:
             already_in_dest = str(candidate.parent) == str(dest_dir)
 
+        installed_path = candidate
         if not already_in_dest:
             install_res = install_binary_atomic(
                 candidate,
@@ -319,6 +374,19 @@ def _sync_native_binary_path(binary_path: str | Path | None) -> dict[str, Any]:
             receipt["native_path_install_reason"] = str(install_res.reason)
             if install_res.ok:
                 receipt["native_path_status"] = "installed"
+                installed_path = Path(install_res.target_path)
+            elif os.name == "nt" and not install_res.shadowing_detected:
+                # Windows WinError 5 / PermissionError fallback under active hook traffic.
+                target_path = dest_dir / candidate.name
+                fallback = replace_binary_with_rename_aside(candidate, target_path, make_executable=True)
+                if fallback.get("ok"):
+                    receipt["native_path_installed"] = True
+                    receipt["native_path_target"] = str(target_path)
+                    receipt["native_path_install_reason"] = str(fallback.get("method") or "rename_aside")
+                    receipt["native_path_status"] = "installed"
+                    installed_path = target_path
+                else:
+                    receipt["native_path_status"] = "install_warning"
             elif install_res.shadowing_detected:
                 receipt["native_path_status"] = "shadowing_warning"
                 receipt["native_path_shadowing_detected"] = True
@@ -326,6 +394,13 @@ def _sync_native_binary_path(binary_path: str | Path | None) -> dict[str, Any]:
                     receipt["native_path_shadowing_path"] = str(install_res.shadowing_path)
             else:
                 receipt["native_path_status"] = "install_warning"
+        synced_sums = _sync_native_sha256sums_targets(
+            installed_path,
+            repo_root=repo_root,
+            home_dir=home_dir,
+        )
+        if synced_sums:
+            receipt["native_sha256sums_synced"] = synced_sums
         return receipt
     except Exception as exc:  # noqa: BLE001
         return {

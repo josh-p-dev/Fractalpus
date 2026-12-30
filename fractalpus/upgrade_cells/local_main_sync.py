@@ -249,6 +249,138 @@ def default_user_local_bin_native_path(*, home_dir: Path | None = None) -> Path:
     return base / ".local" / "bin" / bin_name
 
 
+def _cleanup_stale_old_binaries(directory: Path, binary_name: str) -> list[str]:
+    """Best-effort removal of stale ``<binary_name>.old.*`` rename-aside files."""
+    removed: list[str] = []
+    if not directory.is_dir():
+        return removed
+    pattern = f"{binary_name}.old.*"
+    for stale in directory.glob(pattern):
+        try:
+            stale.unlink(missing_ok=True)
+            removed.append(str(stale))
+        except OSError:
+            continue
+    return removed
+
+
+def replace_binary_with_rename_aside(
+    src: Path,
+    dest: Path,
+    *,
+    make_executable: bool = True,
+) -> dict[str, Any]:
+    """Replace ``dest`` with ``src``, using Windows rename-aside on ``WinError 5``/``32``.
+
+    Sequence on Windows when direct replace is blocked by active hook traffic:
+    ``target -> target.old.<pid>``, ``stage -> target``, plus best-effort cleanup
+    of stale ``*.old.*`` files.
+    """
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    cleaned = _cleanup_stale_old_binaries(dest.parent, dest.name)
+    stage = dest.parent / f"{dest.name}.stage.{os.getpid()}"
+    backup_aside: Path | None = None
+    try:
+        _atomic_copy_file(src, stage, make_executable=make_executable)
+        try:
+            os.replace(stage, dest)
+            return {
+                "ok": True,
+                "method": "atomic_replace",
+                "backup_aside": "",
+                "cleaned_stale": cleaned,
+            }
+        except OSError as exc:
+            is_lock = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
+            if not is_lock or not dest.exists():
+                raise
+            candidate = dest.with_name(f"{dest.name}.old.{os.getpid()}")
+            counter = 1
+            while candidate.exists():
+                candidate = dest.with_name(f"{dest.name}.old.{os.getpid()}.{counter}")
+                counter += 1
+            os.replace(dest, candidate)
+            backup_aside = candidate
+            os.replace(stage, dest)
+            try:
+                candidate.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return {
+                "ok": True,
+                "method": "rename_aside",
+                "backup_aside": str(candidate),
+                "cleaned_stale": cleaned,
+            }
+    finally:
+        if stage.exists():
+            try:
+                stage.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return {
+        "ok": False,
+        "method": "failed",
+        "backup_aside": str(backup_aside or ""),
+        "cleaned_stale": cleaned,
+    }
+
+
+def sync_windows_native_sha256sums(
+    sums_path: Path,
+    sha256: str,
+    *,
+    binary_name: str = "fractalpus-native.exe",
+) -> bool:
+    """Write/refresh ``SHA256SUMS.txt`` with Windows alias entries kept in sync.
+
+    On Windows (or for ``.exe`` binaries), writes both
+    ``<sha256>  fractalpus-native.exe`` and
+    ``<sha256>  fractalpus-native-windows-x86_64.exe``.
+    """
+    digest = str(sha256 or "").strip().lower()
+    if not digest:
+        return False
+    sums_path.parent.mkdir(parents=True, exist_ok=True)
+    existing_lines: list[str] = []
+    if sums_path.is_file():
+        existing_lines = sums_path.read_text(encoding="utf-8", errors="replace").splitlines()
+
+    is_windows_bin = os.name == "nt" or binary_name.lower().endswith(".exe")
+    if is_windows_bin:
+        desired_names = [binary_name]
+        if binary_name.lower() == "fractalpus-native.exe":
+            desired_names.append("fractalpus-native-windows-x86_64.exe")
+        elif binary_name.lower() == "fractalpus-native-windows-x86_64.exe":
+            desired_names.insert(0, "fractalpus-native.exe")
+    else:
+        desired_names = [binary_name]
+
+    updated_lines: list[str] = []
+    seen_names: set[str] = set()
+    desired_lower = {name.lower() for name in desired_names}
+    for line in existing_lines:
+        stripped = line.lstrip()
+        parts = line.split()
+        entry_name = parts[1].lstrip("*") if (not stripped.startswith("#") and len(parts) >= 2) else ""
+        if entry_name and (
+            entry_name.lower() in desired_lower
+            or (not is_windows_bin and entry_name.startswith("fractalpus-native"))
+        ):
+            canonical = next((n for n in desired_names if n.lower() == entry_name.lower()), desired_names[0])
+            if canonical.lower() not in seen_names:
+                updated_lines.append(f"{digest}  {canonical}")
+                seen_names.add(canonical.lower())
+            continue
+        updated_lines.append(line)
+    for name in desired_names:
+        if name.lower() not in seen_names:
+            updated_lines.append(f"{digest}  {name}")
+            seen_names.add(name.lower())
+    _atomic_write_bytes(sums_path, ("\n".join(updated_lines) + "\n").encode("utf-8"))
+    return True
+
+
 def sync_native_binary_to_local_bin(
     source_binary: Path | str | None,
     *,
@@ -314,7 +446,7 @@ def sync_native_binary_to_local_bin(
             same_file = False
 
         if not same_file:
-            _atomic_copy_file(src, dest, make_executable=True)
+            replace_binary_with_rename_aside(src, dest, make_executable=True)
 
         dest_sha = compute_file_sha256(dest)
         if dest_sha != sha:
@@ -327,33 +459,7 @@ def sync_native_binary_to_local_bin(
             }
 
         sums_path = dest.parent / "SHA256SUMS.txt"
-        existing_lines: list[str] = []
-        if sums_path.is_file():
-            existing_lines = sums_path.read_text(
-                encoding="utf-8", errors="replace"
-            ).splitlines()
-        new_entry = f"{sha}  {dest.name}"
-        updated_lines: list[str] = []
-        replaced = False
-        for line in existing_lines:
-            stripped = line.lstrip()
-            parts = line.split()
-            is_native_entry = (
-                not stripped.startswith("#")
-                and len(parts) >= 2
-                and parts[1].lstrip("*").startswith("fractalpus-native")
-            )
-            if is_native_entry:
-                if not replaced:
-                    updated_lines.append(new_entry)
-                    replaced = True
-                continue
-            updated_lines.append(line)
-        if not replaced:
-            updated_lines.append(new_entry)
-        _atomic_write_bytes(
-            sums_path, ("\n".join(updated_lines) + "\n").encode("utf-8")
-        )
+        sync_windows_native_sha256sums(sums_path, sha, binary_name=dest.name)
         return {
             "ok": True,
             "source": str(src),

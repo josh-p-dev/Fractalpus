@@ -1,0 +1,214 @@
+namespace world_state_merkle
+
+const VERSION: str = "world_state_merkle 0.1.0 (blood v0.0.23)"
+
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+priv fn cursor_str_or_default(cur: std.json.Cursor, field: str, fallback: str) -> str {
+    let v = cur.field(field) catch { std.json.Bad { .. } => return fallback.clone() }
+    return v.as_str() catch { std.json.Bad { .. } => fallback.clone() }
+}
+
+priv fn cursor_str_or_empty(cur: std.json.Cursor, field: str) -> str {
+    return cursor_str_or_default(cur, field, "")
+}
+
+priv fn cursor_u64_or_zero(cur: std.json.Cursor, field: str) -> u64 {
+    let v = cur.field(field) catch { std.json.Bad { .. } => return 0 }
+    return v.as_u64() catch { std.json.Bad { .. } => 0 }
+}
+
+priv fn cursor_bool_or_false(cur: std.json.Cursor, field: str) -> bool {
+    let v = cur.field(field) catch { std.json.Bad { .. } => return false }
+    return v.as_bool() catch { std.json.Bad { .. } => false }
+}
+
+priv fn parse_tiles(cur: std.json.Cursor) -> Vec<TileDelta> {
+    let out: Vec<TileDelta> = []
+    let tv = cur.field("tiles") catch { std.json.Bad { .. } => return out }
+    let kind = tv.kind() catch { std.json.Bad { .. } => return out }
+    if kind is .Array {
+        let i: u64 = 0
+        while true {
+            let item = tv.index(i) catch { std.json.Bad { .. } => break }
+            out.push(TileDelta {
+                tile_id: cursor_str_or_empty(item, "tile_id")
+                hash: cursor_str_or_empty(item, "hash")
+            })
+            i += 1
+        }
+        return out
+    }
+    if kind is .Object {
+        while true {
+            let f_opt = tv.next_field() catch { std.json.Bad { .. } => break }
+            let .Some(f) = f_opt else { break }
+            let kb = std.bytes.Bytes.new()
+            kb.push_bytes(f.key_raw)
+            let k = kb.to_str() catch { std.Malformed { .. } => continue }
+            let h = f.value.as_str() catch { std.json.Bad { .. } => continue }
+            out.push(TileDelta { tile_id: k, hash: h })
+        }
+    }
+    return out
+}
+
+priv fn parse_seat_input(item: std.json.Cursor) -> SeatInput {
+    return SeatInput {
+        seat_id: cursor_str_or_empty(item, "seat_id")
+        uia_hash: cursor_str_or_empty(item, "uia_hash")
+        vision_hash: cursor_str_or_empty(item, "vision_hash")
+        tiles: parse_tiles(item)
+    }
+}
+
+priv fn parse_seats_field(cur: std.json.Cursor, field: str) -> Vec<SeatInput> {
+    let out: Vec<SeatInput> = []
+    let arr = cur.field(field) catch { std.json.Bad { .. } => return out }
+    let i: u64 = 0
+    while true {
+        let item = arr.index(i) catch { std.json.Bad { .. } => break }
+        out.push(parse_seat_input(item))
+        i += 1
+    }
+    return out
+}
+
+priv fn elapsed_ms_since(start_ns: u64) -> f64 {
+    let end_ns = std.perf.now_ns()
+    let diff = if end_ns >= start_ns { end_ns - start_ns } else { 0 }
+    return diff.to_f64() / 1000000.0
+}
+
+priv fn self_test_json() -> str {
+    let start_ns = std.perf.now_ns()
+    let idx = MerkleIndex.new()
+    let empty_root = idx.root()
+    let expected_empty = fnv1a_64_hex("empty")
+    if empty_root != expected_empty {
+        return "{\"ok\":false,\"error\":\"empty_root_mismatch\",\"backend\":\"blood_s0\"}"
+    }
+    let up = idx.upsert_seat("s0", "uia0", "vis0", [TileDelta { tile_id: "t0", hash: "h0" }], true)
+    let q = idx.query("s0")
+    if !q.found || !verify_merkle_proof(q.seat_hash, q.proof, up.root_hash) {
+        return "{\"ok\":false,\"error\":\"proof_failed\",\"backend\":\"blood_s0\"}"
+    }
+    let elapsed = elapsed_ms_since(start_ns)
+    let root_j = std.json.encode(up.root_hash)
+    return "{\"ok\":true,\"root_hash\":$root_j,\"backend\":\"blood_s0\",\"elapsed_ms\":$elapsed,\"seat_count\":${up.seat_count}}"
+}
+
+priv fn dispatch_json(payload: str) -> str {
+    let start_ns = std.perf.now_ns()
+    let trimmed = payload.trim()
+    if trimmed.is_empty() {
+        return "{\"ok\":false,\"error\":\"empty_input\",\"backend\":\"blood_s0\"}"
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+    let op = cursor_str_or_empty(cur, "op")
+    match op {
+        "upsert" => {
+            let idx = MerkleIndex.new()
+            let base_seats = parse_seats_field(cur, "seats")
+            idx.load_seats(base_seats)
+            let seat_id = cursor_str_or_empty(cur, "seat_id")
+            let uia_hash = cursor_str_or_empty(cur, "uia_hash")
+            let vision_hash = cursor_str_or_empty(cur, "vision_hash")
+            let tiles = parse_tiles(cur)
+            let replace_tiles = cursor_bool_or_false(cur, "replace_tiles")
+            let res = idx.upsert_seat(seat_id, uia_hash, vision_hash, tiles, replace_tiles)
+            let elapsed = elapsed_ms_since(start_ns)
+            let root_j = std.json.encode(res.root_hash)
+            let sid_j = std.json.encode(res.seat_id)
+            let sh_j = std.json.encode(res.seat_hash)
+            let prev_j = std.json.encode(res.previous_seat_hash)
+            return "{\"ok\":true,\"op\":\"upsert\",\"root_hash\":$root_j,\"backend\":\"blood_s0\",\"elapsed_ms\":$elapsed,\"seat_id\":$sid_j,\"seat_hash\":$sh_j,\"previous_seat_hash\":$prev_j,\"changed\":${res.changed},\"dirty_tile_count\":${res.dirty_tile_count},\"seat_count\":${res.seat_count}}"
+        }
+        "root" => {
+            let idx = MerkleIndex.new()
+            let seats = parse_seats_field(cur, "seats")
+            idx.load_seats(seats)
+            let root_hash = idx.root()
+            let elapsed = elapsed_ms_since(start_ns)
+            let root_j = std.json.encode(root_hash)
+            return "{\"ok\":true,\"op\":\"root\",\"root_hash\":$root_j,\"backend\":\"blood_s0\",\"elapsed_ms\":$elapsed,\"seat_count\":${idx.len()}}"
+        }
+        "diff" => {
+            let before_seats = parse_seats_field(cur, "before")
+            if before_seats.len() == 0 {
+                before_seats = parse_seats_field(cur, "before_seats")
+            }
+            let after_seats = parse_seats_field(cur, "after")
+            if after_seats.len() == 0 {
+                after_seats = parse_seats_field(cur, "after_seats")
+            }
+            let before = MerkleIndex.new()
+            before.load_seats(before_seats)
+            let after = MerkleIndex.new()
+            after.load_seats(after_seats)
+            let d = diff_indices(mut before, mut after)
+            let elapsed = elapsed_ms_since(start_ns)
+            let root_j = std.json.encode(d.after_root)
+            let before_j = std.json.encode(d.before_root)
+            let changed_j = std.json.encode(d.changed_seats)
+            let added_j = std.json.encode(d.added_seats)
+            let removed_j = std.json.encode(d.removed_seats)
+            return "{\"ok\":true,\"op\":\"diff\",\"root_hash\":$root_j,\"backend\":\"blood_s0\",\"elapsed_ms\":$elapsed,\"before_root\":$before_j,\"after_root\":$root_j,\"changed_seats\":$changed_j,\"added_seats\":$added_j,\"removed_seats\":$removed_j,\"dirty_tile_count\":${d.dirty_tile_count}}"
+        }
+        "query" => {
+            let idx = MerkleIndex.new()
+            let seats = parse_seats_field(cur, "seats")
+            idx.load_seats(seats)
+            let seat_id = cursor_str_or_empty(cur, "seat_id")
+            let q = idx.query(seat_id)
+            let elapsed = elapsed_ms_since(start_ns)
+            let root_j = std.json.encode(q.root_hash)
+            let sid_j = std.json.encode(q.seat_id)
+            let sh_j = std.json.encode(q.seat_hash)
+            let uia_j = std.json.encode(q.uia_hash)
+            let vis_j = std.json.encode(q.vision_hash)
+            let proof_j = std.json.encode(q.proof)
+            return "{\"ok\":true,\"op\":\"query\",\"root_hash\":$root_j,\"backend\":\"blood_s0\",\"elapsed_ms\":$elapsed,\"found\":${q.found},\"seat_id\":$sid_j,\"seat_hash\":$sh_j,\"uia_hash\":$uia_j,\"vision_hash\":$vis_j,\"tile_count\":${q.tile_count},\"proof\":$proof_j}"
+        }
+        "benchmark" => {
+            let seat_count = cursor_u64_or_zero(cur, "seat_count")
+            let tiles_per_seat = cursor_u64_or_zero(cur, "tiles_per_seat")
+            let query_iterations = cursor_u64_or_zero(cur, "query_iterations")
+            let b = run_benchmark(seat_count, tiles_per_seat, query_iterations)
+            let elapsed = elapsed_ms_since(start_ns)
+            let root_j = std.json.encode(b.root_hash)
+            return "{\"ok\":true,\"op\":\"benchmark\",\"root_hash\":$root_j,\"backend\":\"blood_s0\",\"elapsed_ms\":$elapsed,\"seat_count\":${b.seat_count},\"tiles_per_seat\":${b.tiles_per_seat},\"query_iterations\":${b.query_iterations},\"build_ms\":${b.build_ms},\"avg_read_ms\":${b.avg_read_ms},\"under_0_1ms\":${b.under_0_1ms}}"
+        }
+        "self_test" => {
+            return self_test_json()
+        }
+        _ => {
+            return "{\"ok\":false,\"error\":\"unknown_op\",\"backend\":\"blood_s0\"}"
+        }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() > 0 {
+            if args[0] == "--version" {
+                write_line(VERSION)?
+                return 0
+            }
+            if args[0] == "--self-test" {
+                write_line(self_test_json())?
+                return 0
+            }
+            let input = std.sys.Fs.read_text(args[0])?
+            write_line(dispatch_json(input))?
+            return 0
+        }
+
+        let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+        write_line(dispatch_json(input))?
+        return 0
+    }
+}

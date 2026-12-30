@@ -1,0 +1,165 @@
+{
+  "schema_version": "smartscript.v2",
+  "skill_id": "triad-visual-cinema-critic",
+  "workflow_name": "Triad Visual Cinema Critic",
+  "description": "6-pass iterative Blender + REAPER VFX/audio critique with S0 deterministic media gate -> S1 jev-1.16.0 Vision photorealism gate -> S2 DeepSeek V4.1-1214:floor art-direction escalation.",
+  "category": "triad_creative",
+  "mutating": false,
+  "triad_meta": {
+    "is_triad_meta_pack": true,
+    "cascade_order": [
+      "S0",
+      "S1",
+      "S2"
+    ],
+    "early_exit_enabled": true,
+    "s1_model": "jev-1.16.0",
+    "s2_model": "deepseek/deepseek-v4.1-flash-1214:floor"
+  },
+  "input_schema": [
+    {
+      "name": "render_image_path",
+      "param_type": "string",
+      "required": true,
+      "default": ""
+    },
+    {
+      "name": "audio_wav_path",
+      "param_type": "string",
+      "required": false,
+      "default": ""
+    },
+    {
+      "name": "video_mp4_path",
+      "param_type": "string",
+      "required": false,
+      "default": ""
+    },
+    {
+      "name": "pass_index",
+      "param_type": "integer",
+      "required": false,
+      "default": 1
+    },
+    {
+      "name": "min_pixel_variance",
+      "param_type": "number",
+      "required": false,
+      "default": 120.0
+    },
+    {
+      "name": "min_audio_rms",
+      "param_type": "number",
+      "required": false,
+      "default": 0.005
+    },
+    {
+      "name": "target_resolution",
+      "param_type": "string",
+      "required": false,
+      "default": "1920x1080"
+    }
+  ],
+  "ports": {
+    "inputs": [
+      "render_image_path",
+      "audio_wav_path",
+      "video_mp4_path",
+      "pass_index",
+      "min_pixel_variance",
+      "min_audio_rms",
+      "target_resolution"
+    ],
+    "outputs": [
+      "s0",
+      "s1",
+      "s2",
+      "final_verdict",
+      "art_direction_adjustments"
+    ]
+  },
+  "preconditions": [
+    "render_image_path points to a readable rendered frame file",
+    "pass_index is between 1 and 6 inclusive",
+    "min_pixel_variance >= 0 and min_audio_rms >= 0",
+    "target_resolution matches WIDTHxHEIGHT format"
+  ],
+  "postconditions": [
+    "s0 deterministic media gate executed before any remote model call",
+    "s1 vision gate executed only when s0.verdict == 'pass'",
+    "s2 art-direction escalation executed only when s1.verdict == 'escalate'",
+    "final_verdict is one of pass, act, hold, reject, or escalate"
+  ],
+  "steps": [
+    {
+      "step_index": 0,
+      "step_id": "s0_media_gate",
+      "tier": "S0",
+      "step_kind": "python_callable",
+      "modality": "media",
+      "description": "Deterministic <5ms/$0 media checks on PNG/MP4/WAV outputs (non-empty file, image pixel variance / non-flat color / resolution check, audio non-silent RMS/LUFS check).",
+      "callable": "fractalpus.smartscripts.triad.media_gate:verify_render_and_audio",
+      "input_bindings": {
+        "render_image_path": "inputs.render_image_path",
+        "audio_wav_path": "inputs.audio_wav_path",
+        "video_mp4_path": "inputs.video_mp4_path",
+        "min_pixel_variance": "inputs.min_pixel_variance",
+        "min_audio_rms": "inputs.min_audio_rms",
+        "target_resolution": "inputs.target_resolution"
+      },
+      "output_namespace": "s0",
+      "run_when": "true",
+      "early_exit_on": {
+        "verdict": [
+          "hold",
+          "reject"
+        ],
+        "reason": "s0_deterministic_media_reject"
+      }
+    },
+    {
+      "step_index": 1,
+      "step_id": "s1_photorealism_gate",
+      "tier": "S1",
+      "step_kind": "jev_s1_gate",
+      "modality": "vision",
+      "model": "jev-1.16.0",
+      "description": "Calibrated photorealism & visual-quality tri-state gate (act = cinema-grade pass, hold = glaring defect/plastic artifact, escalate = nuanced lighting/material/composition refinement needed).",
+      "input_bindings": {
+        "render_image_path": "inputs.render_image_path",
+        "video_mp4_path": "inputs.video_mp4_path",
+        "pass_index": "inputs.pass_index",
+        "s0_metrics": "s0.metrics"
+      },
+      "output_namespace": "s1",
+      "run_when": "s0.verdict == 'pass'",
+      "early_exit_on": {
+        "verdict": [
+          "act",
+          "hold"
+        ]
+      }
+    },
+    {
+      "step_index": 2,
+      "step_id": "s2_art_direction_escalation",
+      "tier": "S2",
+      "step_kind": "s2_deepseek_floor",
+      "modality": "llm",
+      "model": "deepseek/deepseek-v4.1-flash-1214:floor",
+      "provider_sort": "price",
+      "description": "Triggered only on s1.verdict == 'escalate'; emits concrete, actionable next-pass art-direction & Blender/REAPER parameter adjustments.",
+      "input_bindings": {
+        "render_image_path": "inputs.render_image_path",
+        "audio_wav_path": "inputs.audio_wav_path",
+        "video_mp4_path": "inputs.video_mp4_path",
+        "pass_index": "inputs.pass_index",
+        "s0_metrics": "s0.metrics",
+        "s1_critique": "s1.critique"
+      },
+      "output_namespace": "s2",
+      "run_when": "s1.verdict == 'escalate'",
+      "early_exit_on": null
+    }
+  ]
+}

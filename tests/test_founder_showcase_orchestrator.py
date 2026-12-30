@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import struct
 import threading
@@ -14,6 +15,7 @@ from unittest.mock import patch
 import pytest
 
 from fractalpus.cli import main as cli_main
+from fractalpus.commands import discover_commands
 from fractalpus.ghost_hands.founder_showcase_orchestrator import (
     EXIT_FAILURE,
     EXIT_OK,
@@ -88,6 +90,39 @@ def test_cli_run_and_verify_roundtrip(tmp_path: Path, capsys: pytest.CaptureFixt
     verify_payload = json.loads(captured_verify.out)
     assert verify_payload["exit_code"] == EXIT_OK
     assert verify_payload["valid"] is True
+
+
+def test_commands_discovery_and_dispatch_live_entrypoint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """ORGAN_WIRING_GATE: discover gh-founder-showcase via fractalpus.commands and run live handler."""
+    specs = discover_commands()
+    assert "gh-founder-showcase" in specs
+    spec = specs["gh-founder-showcase"]
+    assert spec.register_parser is not None
+    assert spec.handler is not None
+
+    root_parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = root_parser.add_subparsers(dest="command")
+    cmd_parser = spec.register_parser(subparsers)
+
+    out_dir = tmp_path / "commands_dispatch_out"
+    args = cmd_parser.parse_args(["--run", "--output-dir", str(out_dir), "--json"])
+    rc = spec.handler(args)
+    assert rc == EXIT_OK
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["exit_code"] == EXIT_OK
+    assert payload["verification_level"] == "unit_verified"
+
+    manifest_path = Path(payload["manifest_path"])
+    assert manifest_path.is_file()
+    ok, code, errors, loaded = verify_founder_showcase_manifest(manifest_path)
+    assert ok is True
+    assert code == EXIT_OK
+    assert errors == []
+    assert loaded["verification_level"] == "unit_verified"
 
 
 def test_parallel_3_domain_execution_under_single_purity_chain(tmp_path: Path) -> None:

@@ -9,36 +9,54 @@ per-origin HTTP 429 / ``Retry-After`` AIMD backpressure.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
+import logging
+import os
+import random
+import re
+import shutil
+import tempfile
+import threading
+import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import timezone
 from email.utils import parsedate_to_datetime
-import json
-import logging
-import os
 from pathlib import Path
-import random
-import time
 from typing import Any, Protocol
 from urllib.parse import urlparse
-import uuid
 
 from fractalpus.ghost_hands.browser_executor import (
+    _CHALLENGE_BODY_MARKERS,
     TAB_STATUS_COMPLETED,
     TAB_STATUS_FAILED,
     TAB_STATUS_PAUSED_FOR_HUMAN_HANDOFF,
-    TAB_STATUS_PENDING as TAB_STATUS_PENDING,
     TAB_STATUS_RUNNING,
     TIER01_PER_TAB_RAM_MB,
     TIER2_PER_TAB_RAM_MB,
     LoopbackHttpTransport,
-    _CHALLENGE_BODY_MARKERS,
     extract_title_and_text,
+)
+from fractalpus.ghost_hands.browser_executor import (
+    TAB_STATUS_PENDING as TAB_STATUS_PENDING,
+)
+from fractalpus.ghost_hands.browser_executor import (
     is_kill_switch_engaged as _be_is_kill_switch_engaged,
+)
+from fractalpus.ghost_hands.browser_executor import (
     is_reconnectable_error as _be_is_reconnectable_error,
+)
+from fractalpus.ghost_hands.browser_executor import (
     parse_retry_after as _be_parse_retry_after,
 )
-from fractalpus.ghost_hands.errors import BridgeError, KillSwitchError, PermissionDeniedError, TerminalUIError
+from fractalpus.ghost_hands.errors import (
+    BridgeError,
+    KillSwitchError,
+    PermissionDeniedError,
+    TerminalUIError,
+)
 from fractalpus.ghost_hands.pool_scheduler import probe_live_host_headroom
 from fractalpus.ghost_hands.real_browser_bridge import (
     DEFAULT_SWARM_TAB_GROUP_COLOR,
@@ -60,7 +78,10 @@ from fractalpus.ghost_hands.tier_policy import (
 logger = logging.getLogger(__name__)
 
 try:
-    from fractalpus.ghost_hands.blood_browser_installer import BloodBrowserConfig, load_blood_browser_config
+    from fractalpus.ghost_hands.blood_browser_installer import (
+        BloodBrowserConfig,
+        load_blood_browser_config,
+    )
 except ImportError:
     BloodBrowserConfig = None  # type: ignore[assignment,misc]
     load_blood_browser_config = None  # type: ignore[assignment]
@@ -106,7 +127,7 @@ def _positive_int(val: Any) -> int | None:
     return None
 
 
-def parse_retry_after(value: str | int | float | None, *, now: float | None = None) -> float | None:
+def parse_retry_after(value: str | float | None, *, now: float | None = None) -> float | None:
     """Parse an HTTP ``Retry-After`` header (delta-seconds or HTTP-date)."""
     if value is None or isinstance(value, bool):
         return None
@@ -209,7 +230,7 @@ class DynamicFarmGovernor:
         self._admissible_samples.append(admissible)
         return admissible, {"free_ram_gb": free_ram_gb, "cpu_load": cpu_load, "cpu_count": cpu_count, "admissible_concurrency": admissible}
 
-    async def record_429(self, origin: str, *, retry_after: str | int | float | None = None, current_in_flight: int | None = None) -> float:
+    async def record_429(self, origin: str, *, retry_after: str | float | None = None, current_in_flight: int | None = None) -> float:
         """Record an HTTP 429 response, apply AIMD multiplicative decrease, and return delay."""
         async with self._lock:
             state = self._origin_state(origin)
@@ -1077,18 +1098,192 @@ class TieredBrowserFarmBackend:
                     logger.debug("TieredBrowserFarmBackend.aclose close() ignoring error: %s", exc)
 
 
+@dataclass(frozen=True)
+class SeatProfilePartition:
+    """Isolated Chromium profile partition allocated for a single seat."""
+
+    seat_id: str
+    sanitized_seat_id: str
+    partition_hash: str
+    session_partition_id: str
+    root_dir: Path
+    user_data_dir: Path
+    download_dir: Path
+    cookie_jar_path: Path
+    cache_dir: Path
+
+    def build_chrome_launch_args(
+        self,
+        *,
+        extra_args: Sequence[str] = (),
+        headless: bool = False,
+        remote_debugging_port: int | None = None,
+    ) -> list[str]:
+        """Build Chromium CLI launch args enforcing strict per-seat isolation."""
+        args = [
+            f"--user-data-dir={self.user_data_dir}",
+            f"--disk-cache-dir={self.cache_dir}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-default-apps",
+        ]
+        if headless:
+            args.append("--headless=new")
+        if remote_debugging_port is not None:
+            args.append(f"--remote-debugging-port={int(remote_debugging_port)}")
+        args.extend(str(a) for a in extra_args)
+        return args
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "seat_id": self.seat_id,
+            "sanitized_seat_id": self.sanitized_seat_id,
+            "partition_hash": self.partition_hash,
+            "session_partition_id": self.session_partition_id,
+            "root_dir": str(self.root_dir),
+            "user_data_dir": str(self.user_data_dir),
+            "download_dir": str(self.download_dir),
+            "cookie_jar_path": str(self.cookie_jar_path),
+            "cache_dir": str(self.cache_dir),
+        }
+
+
+_SEAT_ID_SANITIZE_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+class PrivateProfilePartitionManager:
+    """Thread-safe manager for deterministic per-seat Chromium profile partitions."""
+
+    def __init__(
+        self,
+        base_root: str | Path | None = None,
+        *,
+        governor: DynamicFarmGovernor | None = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        if base_root is None:
+            self.base_root = Path(tempfile.mkdtemp(prefix="fractalpus_chrome_seats_"))
+            self._owns_base_root = True
+        else:
+            self.base_root = Path(base_root)
+            self._owns_base_root = False
+        self.governor = governor if governor is not None else DynamicFarmGovernor()
+        self._active_partitions: dict[str, SeatProfilePartition] = {}
+
+    def allocate_seat(self, seat_id: str) -> SeatProfilePartition:
+        """Deterministically allocate an isolated Chromium partition for *seat_id*."""
+        raw_id = str(seat_id)
+        sanitized = _SEAT_ID_SANITIZE_RE.sub("-", raw_id).strip("-_")[:32] or "seat"
+        partition_hash = hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:16]
+        session_partition_id = f"seat-{sanitized}-{partition_hash}"
+
+        with self._lock:
+            root_dir = self.base_root / session_partition_id
+            user_data_dir = root_dir / "user_data"
+            download_dir = root_dir / "downloads"
+            cookie_jar_path = root_dir / "cookies" / "Cookies.sqlite"
+            cache_dir = root_dir / "cache"
+            default_profile_dir = user_data_dir / "Default"
+
+            for directory in (root_dir, user_data_dir, download_dir, cookie_jar_path.parent, cache_dir, default_profile_dir):
+                directory.mkdir(parents=True, exist_ok=True)
+
+            prefs = {
+                "download": {
+                    "default_directory": str(download_dir),
+                    "prompt_for_download": False,
+                    "directory_upgrade": True,
+                },
+                "savefile": {
+                    "default_directory": str(download_dir),
+                },
+                "profile": {
+                    "name": session_partition_id,
+                },
+            }
+            prefs_path = default_profile_dir / "Preferences"
+            tmp_path = default_profile_dir / "Preferences.tmp"
+            tmp_path.write_text(json.dumps(prefs, indent=2), encoding="utf-8")
+            tmp_path.replace(prefs_path)
+
+            partition = SeatProfilePartition(
+                seat_id=raw_id,
+                sanitized_seat_id=sanitized,
+                partition_hash=partition_hash,
+                session_partition_id=session_partition_id,
+                root_dir=root_dir,
+                user_data_dir=user_data_dir,
+                download_dir=download_dir,
+                cookie_jar_path=cookie_jar_path,
+                cache_dir=cache_dir,
+            )
+            self._active_partitions[raw_id] = partition
+            return partition
+
+    def get_seat(self, seat_id: str) -> SeatProfilePartition | None:
+        with self._lock:
+            return self._active_partitions.get(str(seat_id))
+
+    def active_seats(self) -> dict[str, SeatProfilePartition]:
+        with self._lock:
+            return dict(self._active_partitions)
+
+    def compute_admissible_seats(self) -> tuple[int, dict[str, Any]]:
+        """Delegate seat concurrency admission to live host RAM/CPU governor."""
+        return self.governor.compute_admissible_concurrency()
+
+    def release_seat(self, seat_id: str) -> bool:
+        """Atomically remove only *seat_id*'s partition directory. Idempotent."""
+        with self._lock:
+            partition = self._active_partitions.pop(str(seat_id), None)
+            if partition is None:
+                return False
+            shutil.rmtree(partition.root_dir, ignore_errors=True)
+            return True
+
+    def cleanup_all(self) -> int:
+        """Release all active seat partitions and remove owned base root. Idempotent."""
+        with self._lock:
+            seat_ids = list(self._active_partitions.keys())
+            removed = 0
+            for sid in seat_ids:
+                if self.release_seat(sid):
+                    removed += 1
+            if self._owns_base_root and self.base_root.exists():
+                shutil.rmtree(self.base_root, ignore_errors=True)
+            return removed
+
+    def __enter__(self) -> PrivateProfilePartitionManager:  # noqa: PYI034
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: object,
+    ) -> None:
+        self.cleanup_all()
+
+
 class HyperParallelBrowserFarmV2:
     """Hyper-parallel 32+ tab concurrent research & E2E executor."""
 
     def __init__(
         self, backend: BrowserFarmBackend, *, governor: DynamicFarmGovernor | None = None,
         supervisor: CDPReconnectSupervisor | None = None, handoff_state: TabHandoffState | None = None,
+        profile_manager: PrivateProfilePartitionManager | None = None,
         max_429_retries_per_job: int = 5, excerpt_chars: int = 512,
     ) -> None:
         self.backend = backend
         self.governor = governor if governor is not None else DynamicFarmGovernor()
         self.supervisor = supervisor if supervisor is not None else CDPReconnectSupervisor()
         self.handoff_state = handoff_state if handoff_state is not None else TabHandoffState()
+        if profile_manager is not None:
+            self.profile_manager = profile_manager
+            self._owns_profile_manager = False
+        else:
+            self.profile_manager = PrivateProfilePartitionManager(governor=self.governor)
+            self._owns_profile_manager = True
         self.max_429_retries_per_job = max(0, int(max_429_retries_per_job))
         self.excerpt_chars = max(64, int(excerpt_chars))
 
@@ -1136,6 +1331,8 @@ class HyperParallelBrowserFarmV2:
                 return
 
             await _acquire_global_slot()
+            seat_id = f"{run_id}:{job.job_id}"
+            self.profile_manager.allocate_seat(seat_id)
             reconnects = backoffs_429 = 0
             target_id: str | None = None
             try:
@@ -1189,6 +1386,7 @@ class HyperParallelBrowserFarmV2:
                         await self.supervisor.safe_close_swarm_tab(self.backend, target_id)
                     except Exception as close_exc:
                         logger.debug("Ignoring close error for %s: %s", target_id, close_exc)
+                self.profile_manager.release_seat(seat_id)
                 await _release_global_slot()
 
         await asyncio.gather(*(_run_one(i, job) for i, job in enumerate(jobs)))
@@ -1215,3 +1413,29 @@ class HyperParallelBrowserFarmV2:
             elapsed_ms=(time.monotonic() - started_mono) * 1000.0,
             results=final_results, handoff_events=self.handoff_state.list_events(),
         )
+
+
+BrowserFarmV2 = HyperParallelBrowserFarmV2
+
+
+async def run_browser_farm_v2(
+    jobs: Sequence[TabJob],
+    *,
+    backend: BrowserFarmBackend | None = None,
+    governor: DynamicFarmGovernor | None = None,
+    profile_manager: PrivateProfilePartitionManager | None = None,
+    **kwargs: Any,
+) -> BrowserFarmRunReport:
+    """Convenience helper to execute *jobs* with ``HyperParallelBrowserFarmV2``."""
+    resolved_backend = backend if backend is not None else LoopbackHTTPFarmBackend()
+    farm = HyperParallelBrowserFarmV2(
+        resolved_backend,
+        governor=governor,
+        profile_manager=profile_manager,
+        **kwargs,
+    )
+    try:
+        return await farm.run_batch(jobs)
+    finally:
+        if farm._owns_profile_manager:
+            farm.profile_manager.cleanup_all()

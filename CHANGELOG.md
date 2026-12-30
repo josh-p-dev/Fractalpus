@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v5.9.1] - 2026-12-30
+
+Patch release hardening `fractalpus doctor`, `local_self_upgrade`, and Ghost Hands Astra R2 P0/P1 safety walls.
+
+### Fixed
+- **`#4585` (`#4584`):** Fix `fractalpus doctor` `hooks.registration` false-positive on `hook_daemon.py` and cure `local_self_upgrade` post-receipt stall.
+- **`#4622` (`#4586`):** Surface exact sub-step errors in `local_main_sync.py` and `upgrade_cmd.py` (eliminate silent `local_main: [failed]`).
+- **`#4626` (`#4588`):** Fix Astra R2 P0 Hybrid Session `rmtree` data-loss bug and 5 P1 hardening fixes.
+- **`#4627` (`#4587`):** Fix Astra R2 P0 Tier-B Policy & Approval safety walls and 3 P1 hardening fixes.
+
 ## [5.9.0] - 2026-12-29
 
 3-OS Native Ghost Hands Binaries, Lean Nuclear Release Pipeline & Full `v6.0`–`v6.4` Autonomy Wave **Fractalpus v5.9.0**.

@@ -122,7 +122,7 @@ L0 Project Lead (strategy & ground-truth)
 1. **Disjoint `#unlimited` Worktrees & Adaptive Topology:** Complex multi-subsystem epics run the strict 4-tier `L0 -> L1 -> L2 -> Mode A L3 -> /swarm` org with `one writer per file` in isolated git worktrees. Focused fixes and isolated disjoint codemods take the **1-hop sniper fast lane** (`fractalpus bus launch-sniper`) with zero multi-tier overhead.
 2. **4-System Architecture:**
    - **System-0 (Pure-Blood `fractalpus-native`, `<5ms`, `$0`):** Deterministic policy, disjoint-glob locks, routing, and SHA-256-sealed **SmartScripts v2** workflows.
-   - **System-1 (Optional Hosted `jev-1.16.0`, `https://api.typesafe.ai`):** Fast calibrated visual grounding, triage, and semantic classification.
+   - **System-1 (Optional Hosted `jev-1.16.0`):** Fast calibrated visual grounding, triage, and semantic classification.
    - **System-2 (Optional DeepSeek V4.1-1214 `:floor`):** Low-cost structured planning and synthesis.
    - **Multi-Tier Antigravity & Codex Swarms:** Frontier models plan, review, and verify while faster models execute disjoint slices in parallel.
 3. **Emergent Adaptive Human-Facing Skills:** Interactive skills (`/fractalpus`, `/init-org`, `/podcast`, `/fractalpus-feedback`, `/exorcise`) inspect your real repository context first, then generate tailored multi-round `ask_question` prompts instead of rigid boilerplate forms.
@@ -156,7 +156,7 @@ Every `/` command adapts to your live project context and saves durable preferen
 
 Ghost Hands is **Default-ON** (`balanced`, `high`, `ultra-aggro`) and follows **Canon Law 1 — Hybrid Read / Hardware Write**:
 
-- **Hybrid Read (Read-Only Perception):** Reads OS accessibility trees (UIA/AX), live pixels (WGC/DXGI), and optional hosted `jev-1.16.0` Vision (`https://api.typesafe.ai`) to understand any desktop app or browser UI.
+- **Hybrid Read (Read-Only Perception):** Reads OS accessibility trees (UIA/AX), live pixels (WGC/DXGI), and optional hosted `jev-1.16.0` Vision to understand any desktop app or browser UI.
 - **Hardware Write (100% Genuine OS Input):** Executes 100% genuine OS hardware-level mouse movement, clicks, drags, scrolls, and keyboard input inside isolated virtual desktops and private Chrome profiles — zero shortcut hollowing (`bpy`/`WM_SETTEXT`/CDP JS injection bypasses are hard-banned).
 - **Tier B Human Confirmation Pauses:** Automatically pauses for explicit human confirmation on logins, MFA, CAPTCHAs, payments, external posts/messages, or destructive actions. Real captures stay strictly local outside git.
 
@@ -218,11 +218,11 @@ Run `/fractalpus-feedback` in this repository to help improve Fractalpus upstrea
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
 | **Version** | `v5.20.1` | `pyproject.toml` |
-| **Top-Level CLI Commands** | `277` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
-| **Bundled Skills** | `29` (`10` human `/` commands) | `skills/*/SKILL.md` |
+| **Top-Level CLI Commands** | `278` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
+| **Bundled Skills** | `31` (`12` human `/` commands) | `skills/*/SKILL.md` |
 | **Roles & Levels** | `5` levels × `16` core roles | `pcp/levels/` × `pcp/roles/` |
 | **Live Scripts** | `73` | `scripts/*.py` |
-| **Core Python Modules** | `1793` | `fractalpus/**/*.py` |
+| **Core Python Modules** | `1799` | `fractalpus/**/*.py` |
 | **Native Blood Crates** | `52` | `fractalpus-native/*/package.blood` |
 | **Registered Organ Probes** | `10` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
 | **Model Defaults (`fractalpus.config.json`)** | L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` | `fractalpus.config.json` (`models`) |
@@ -231,7 +231,7 @@ Run `/fractalpus-feedback` in this repository to help improve Fractalpus upstrea
 | **Topology & Sniper Fast Path** | `#unlimited` (`null` caps) · coupling-based 1-hop sniper | `fractalpus.config.json` (`topology`) |
 
 <details>
-<summary>Compact Inventory (16 PCP roles · 29 skills · 52 Blood crates)</summary>
+<summary>Compact Inventory (16 PCP roles · 31 skills · 52 Blood crates)</summary>
 
 - **Native Blood Crates (52):** `architect` · `autopilot` · `autopilot_fast_ticks` · `autopilot_ipc` · `budget_ledger_s0` · `bus` · `bus_comms` · `bus_dispatch` · `bus_router_s0` · `bus_status_fast` · `cli`
   `cli_doctor_fast` · `conflict_cone_s0` · `contract_verify_s0` · `cutover_oracle_s0` · `dirty_tile_s0` · `disjoint_glob_s0` · `doctrine_gate_s0` · `hook_policy_s0` · `hooks` · `humanizer` · `input_lease_arbiter`
@@ -240,12 +240,13 @@ Run `/fractalpus-feedback` in this repository to help improve Fractalpus upstrea
   `wire_mesh` · `worktree_diff_s0` · `world_delta_index_s0` · `world_ring_shm` · `world_state_delta_s0`
 - **PCP Roles (16):** `architect` · `blood_worker` · `bounty_hunter` · `builder` · `chief_of_staff` · `coordinator` · `formal_prover` · `ghost_hands_operator` · `integrator` · `mutation_verifier` · `oss_diplomat`
   `researcher` · `showrunner` · `skeptic` · `taste_critic` · `verifier`
-- **Skills (29):** `/astra-sniper` · `/blood` · `/borax-party` · `/chief-of-staff` · `/exorcise` · `/fractalpus` · `/gh-board` · `/gh-portal` · `/ghost-hands` · `/humanizer` · `/init-org` · `/jev` · `/l0` · `/l1` · `/l2`
-  `/l3` · `/ops-delegate` · `/pcp` · `/peer-reviewer` · `/podcast` · `/recover-intent` · `/research-plan` · `/rsi-loop` · `/setup-keys` · `/shatter` · `/shift-handoff` · `/smartscripts` · `/status` · `/upgrade`
+- **Skills (31):** `/astra-sniper` · `/blood` · `/borax-party` · `/chief-of-staff` · `/exorcise` · `/fractalpus` · `/fractalpus-feedback` · `/gh-board` · `/gh-portal` · `/ghost-hands` · `/humanizer` · `/init-org`
+  `/jev` · `/l0` · `/l1` · `/l2` · `/l3` · `/ops-delegate` · `/pcp` · `/peer-reviewer` · `/podcast` · `/recover-intent` · `/research-plan` · `/rsi-loop` · `/setup-keys` · `/shatter` · `/shift-handoff` · `/smartscripts`
+  `/status` · `/submit-feedback` · `/upgrade`
 
 </details>
 
-Full CLI inventory (277 commands): see [`llms.txt`](llms.txt) and [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md).
+Full CLI inventory (278 commands): see [`llms.txt`](llms.txt) and [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md).
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:END -->
 
 </details>

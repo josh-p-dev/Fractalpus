@@ -20,6 +20,13 @@ if _LEGACY_PATH.is_file():
             if not (_attr.startswith("__") and _attr.endswith("__")):
                 globals()[_attr] = getattr(_legacy_mod, _attr)
 
+from .behavioral_delta_gate import (
+    BehavioralDeltaGateResult,
+    CommandRunner,
+    render_verified_live_delta_markdown,
+    run_behavioral_delta_gate,
+    sanitize_release_notes_text,
+)
 from .changelog import (
     SECTION_ORDER,
     build_structured_changelog,
@@ -40,12 +47,15 @@ from .git_history import (
 from .parity import ParityResult, run_parity_check
 from .policy import ReleaseTrainPolicy, load_policy
 from .receipts import (
+    load_latest_behavioral_delta_receipt,
     load_latest_receipt,
     record_clean_micro_release,
+    write_behavioral_delta_receipt,
     write_latest_notification,
     write_receipt,
 )
 from .runner import (
+    REASON_BEHAVIORAL_DELTA_FAILED,
     REASON_BELOW_MIN_COMMITS,
     REASON_CI_NOT_GREEN,
     REASON_COOLDOWN_ACTIVE,
@@ -61,6 +71,7 @@ from .runner import (
 )
 
 __all__ = [
+    "REASON_BEHAVIORAL_DELTA_FAILED",
     "REASON_BELOW_MIN_COMMITS",
     "REASON_CI_NOT_GREEN",
     "REASON_COOLDOWN_ACTIVE",
@@ -69,7 +80,9 @@ __all__ = [
     "REASON_PARITY_FAILED",
     "REASON_READY",
     "SECTION_ORDER",
+    "BehavioralDeltaGateResult",
     "CIStatus",
+    "CommandRunner",
     "ParityResult",
     "ParsedCommit",
     "ReleaseTrainPolicy",
@@ -84,16 +97,21 @@ __all__ = [
     "get_head_sha",
     "get_status",
     "list_unreleased_commits",
+    "load_latest_behavioral_delta_receipt",
     "load_latest_receipt",
     "load_policy",
     "parse_conventional_commit",
     "plan_release",
     "record_clean_micro_release",
     "render_markdown_changelog",
+    "render_verified_live_delta_markdown",
     "resolve_github_repo",
+    "run_behavioral_delta_gate",
     "run_parity_check",
     "run_release",
+    "sanitize_release_notes_text",
     "verify_published_release_assets",
+    "write_behavioral_delta_receipt",
     "write_latest_notification",
     "write_receipt",
 ]

@@ -63,6 +63,39 @@ def load_latest_receipt(
         return None
 
 
+def write_behavioral_delta_receipt(
+    repo_root: Path,
+    payload: dict[str, Any],
+    *,
+    receipt_dir: str = ".ops/release_train",
+    prefix: str = "behavioral_delta",
+) -> Path:
+    """Write a timestamped behavioral-delta receipt and update `behavioral_delta_latest.json`."""
+    out_dir = Path(repo_root) / receipt_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+    receipt_path = out_dir / f"{prefix}_{ts}.json"
+    _atomic_write_json(receipt_path, payload)
+    _atomic_write_json(out_dir / "behavioral_delta_latest.json", payload)
+    return receipt_path
+
+
+def load_latest_behavioral_delta_receipt(
+    repo_root: Path,
+    *,
+    receipt_dir: str = ".ops/release_train",
+) -> dict[str, Any] | None:
+    """Load `behavioral_delta_latest.json` from *receipt_dir*, or None if missing/invalid."""
+    latest = Path(repo_root) / receipt_dir / "behavioral_delta_latest.json"
+    if not latest.is_file():
+        return None
+    try:
+        loaded = json.loads(latest.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else None
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+
+
 def write_latest_notification(
     repo_root: Path,
     payload: dict[str, Any],

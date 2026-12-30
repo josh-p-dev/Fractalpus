@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
+from .behavioral_delta_gate import sanitize_release_notes_text
 from .git_history import ParsedCommit
 
 SECTION_ORDER: tuple[tuple[str, str], ...] = (
@@ -93,8 +94,12 @@ def _render_entry_line(entry: dict[str, Any]) -> str:
     return " ".join(parts)
 
 
-def render_markdown_changelog(structured: dict[str, Any]) -> str:
-    """Render a structured changelog dictionary into Markdown."""
+def render_markdown_changelog(
+    structured: dict[str, Any],
+    *,
+    verified_live_delta_markdown: str = "",
+) -> str:
+    """Render a structured changelog dictionary into sanitized Markdown."""
     version = structured.get("version") or "Unreleased"
     lines: list[str] = [f"## {version}", ""]
 
@@ -110,17 +115,20 @@ def render_markdown_changelog(structured: dict[str, Any]) -> str:
     if not sections:
         lines.append("_No unreleased commits._")
         lines.append("")
-        return "\n".join(lines).rstrip() + "\n"
+    else:
+        for section in sections:
+            title = section.get("title") or section.get("key") or "Other"
+            entries = section.get("entries") or []
+            if not entries:
+                continue
+            lines.append(f"### {title}")
+            lines.append("")
+            for entry in entries:
+                lines.append(_render_entry_line(entry))
+            lines.append("")
 
-    for section in sections:
-        title = section.get("title") or section.get("key") or "Other"
-        entries = section.get("entries") or []
-        if not entries:
-            continue
-        lines.append(f"### {title}")
-        lines.append("")
-        for entry in entries:
-            lines.append(_render_entry_line(entry))
-        lines.append("")
-
-    return "\n".join(lines).rstrip() + "\n"
+    rendered = sanitize_release_notes_text("\n".join(lines).rstrip() + "\n")
+    delta_block = sanitize_release_notes_text(verified_live_delta_markdown or "").strip()
+    if delta_block:
+        return f"{rendered.rstrip()}\n\n{delta_block}\n"
+    return rendered

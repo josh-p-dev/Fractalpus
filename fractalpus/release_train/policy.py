@@ -20,6 +20,7 @@ class ReleaseTrainPolicy:
     receipt_dir: str = ".ops/release_train"
     require_ci_green: bool = True
     require_parity: bool = True
+    require_behavioral_delta_gate: bool = True
     tag_prefix: str = "v"
     remote: str = "origin"
     github_repo: str = ""
@@ -146,6 +147,10 @@ def load_policy(
         require_parity=_coerce_bool(
             rt.get("require_parity"),
             defaults.require_parity,
+        ),
+        require_behavioral_delta_gate=_coerce_bool(
+            rt.get("require_behavioral_delta_gate"),
+            defaults.require_behavioral_delta_gate,
         ),
         tag_prefix=(
             str(rt.get("tag_prefix") if rt.get("tag_prefix") is not None else defaults.tag_prefix)

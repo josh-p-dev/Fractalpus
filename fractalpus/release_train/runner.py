@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from .behavioral_delta_gate import CommandRunner, run_behavioral_delta_gate
 from .changelog import build_structured_changelog, render_markdown_changelog
 from .ci_gate import CIStatus, StatusProvider, check_ci_status
 from .git_history import (
@@ -32,6 +33,7 @@ REASON_COOLDOWN_ACTIVE = "cooldown_active"
 REASON_CI_NOT_GREEN = "ci_not_green"
 REASON_NO_UNRELEASED_COMMITS = "no_unreleased_commits"
 REASON_PARITY_FAILED = "parity_failed"
+REASON_BEHAVIORAL_DELTA_FAILED = "behavioral_delta_failed"
 REASON_DISABLED = "disabled"
 
 
@@ -188,6 +190,8 @@ def plan_release(
     ci_provider: StatusProvider | None = None,
     now: datetime.datetime | None = None,
     run_parity: bool = True,
+    run_behavioral_delta: bool = False,
+    behavioral_delta_runner: CommandRunner | None = None,
 ) -> dict[str, Any]:
     """Evaluate release readiness without mutating git tags."""
     root = Path(repo_root).resolve()
@@ -285,6 +289,22 @@ def plan_release(
             ready = False
             reason = REASON_PARITY_FAILED
 
+    behavioral_delta_dict: dict[str, Any] | None = None
+    verified_live_delta_md = ""
+    if run_behavioral_delta and active_policy.require_behavioral_delta_gate:
+        delta_res = run_behavioral_delta_gate(
+            root,
+            version=state["next_tag"],
+            previous_tag=state["latest_tag"],
+            runner=behavioral_delta_runner,
+            receipt_dir=active_policy.receipt_dir,
+        )
+        behavioral_delta_dict = delta_res.to_dict()
+        verified_live_delta_md = delta_res.verified_live_delta_markdown
+        if ready and not delta_res.ok:
+            ready = False
+            reason = REASON_BEHAVIORAL_DELTA_FAILED
+
     resolved_repo = active_policy.github_repo or resolve_github_repo(
         root,
         remote=active_policy.remote,
@@ -314,8 +334,12 @@ def plan_release(
         "cooldown_remaining_seconds": state["cooldown_remaining_seconds"],
         "ci_status": ci_status.to_dict() if ci_status is not None else None,
         "parity": parity_result_dict,
+        "behavioral_delta": behavioral_delta_dict,
         "changelog": structured_changelog,
-        "changelog_markdown": render_markdown_changelog(structured_changelog),
+        "changelog_markdown": render_markdown_changelog(
+            structured_changelog,
+            verified_live_delta_markdown=verified_live_delta_md,
+        ),
         "policy": active_policy.to_dict(),
     }
 
@@ -441,6 +465,8 @@ def run_release(
     ci_provider: StatusProvider | None = None,
     now: datetime.datetime | None = None,
     run_parity: bool = True,
+    run_behavioral_delta: bool | None = None,
+    behavioral_delta_runner: CommandRunner | None = None,
     push_tag: bool = False,
     verify_assets: bool | None = None,
     published_assets: Sequence[dict[str, Any] | str] | None = None,
@@ -448,6 +474,7 @@ def run_release(
     """Plan and optionally execute a micro-release train tag, writing a receipt."""
     root = Path(repo_root).resolve()
     active_policy = policy if policy is not None else load_policy(root)
+    should_run_delta = bool(execute if run_behavioral_delta is None else run_behavioral_delta)
     plan = plan_release(
         root,
         branch=branch,
@@ -455,6 +482,8 @@ def run_release(
         ci_provider=ci_provider,
         now=now,
         run_parity=run_parity,
+        run_behavioral_delta=should_run_delta,
+        behavioral_delta_runner=behavioral_delta_runner,
     )
 
     tag_created = False

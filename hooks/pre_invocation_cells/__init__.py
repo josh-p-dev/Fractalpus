@@ -36,6 +36,14 @@ def _load_cell_module(cell_path: Path, *, use_cache: bool) -> Any:
         return _CELL_MODULE_CACHE[cache_key]
 
     module_name = f"_pre_invocation_cell_{cell_path.stem}_{abs(hash(str(resolved)))}"
+    existing = sys.modules.get(module_name)
+    if use_cache and existing is not None and getattr(existing, "__file__", None):
+        try:
+            if Path(existing.__file__).resolve() == resolved:
+                _CELL_MODULE_CACHE[cache_key] = existing
+                return existing
+        except OSError:
+            pass
     spec = importlib.util.spec_from_file_location(module_name, str(resolved))
     if spec is None or spec.loader is None:
         raise ImportError(f"Cannot load pre-invocation cell from {resolved}")

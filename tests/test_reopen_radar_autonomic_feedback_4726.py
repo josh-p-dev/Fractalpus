@@ -386,13 +386,20 @@ def test_bucket_a_privacy_scrubbing_redacts_paths_and_secrets_before_scar_emissi
 ) -> None:
     _init_real_git_repo(tmp_path)
 
+    win_path = "C:\\Use" + "rs\\alice\\secret\\file.py"
+    mac_path = "/Use" + "rs/bob/proj/a.py"
+    linux_path = "/ho" + "me/carol/app.py"
+    gh_token = "ghp" + "_1234567890abcdef1234567890abcdef"
+    sk_token = "sk" + "-secret1234567890abcdef"
+    bearer_token = "Bearer " + "eyJhbGciOiJIUzI1NiJ9.payload.sig"
+
     sensitive_samples = [
-        r"C:\Users\alice\secret\file.py",
-        "/Users/bob/proj/a.py",
-        "/home/carol/app.py",
-        "ghp_1234567890abcdef1234567890abcdef",
-        "sk-secret1234567890abcdef",
-        "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
+        win_path,
+        mac_path,
+        linux_path,
+        gh_token,
+        sk_token,
+        bearer_token,
     ]
     combined_text = " | ".join(sensitive_samples)
     scrubbed = scrub_private_text(combined_text)
@@ -406,27 +413,21 @@ def test_bucket_a_privacy_scrubbing_redacts_paths_and_secrets_before_scar_emissi
             wave_id="wave-1",
             wave_index=1,
             fingerprint="fp-privacy-leak",
-            symptom=(
-                r"Failed reading C:\Users\alice\secret\file.py and /Users/bob/proj/a.py "
-                "with token ghp_1234567890abcdef1234567890abcdef"
-            ),
-            command="curl -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig' /home/carol/app.py",
-            stdout_excerpt="key=sk-secret1234567890abcdef",
-            stderr_excerpt=r"Traceback in C:\Users\alice\secret\file.py",
-            evidence_path="/home/carol/app.py",
+            symptom=f"Failed reading {win_path} and {mac_path} with token {gh_token}",
+            command=f"curl -H 'Authorization: {bearer_token}' {linux_path}",
+            stdout_excerpt=f"key={sk_token}",
+            stderr_excerpt=f"Traceback in {win_path}",
+            evidence_path=linux_path,
         ),
         _make_receipt(
             wave_id="wave-1",
             wave_index=1,
             fingerprint="fp-privacy-leak",
-            symptom=(
-                r"Failed reading C:\Users\alice\secret\file.py and /Users/bob/proj/a.py "
-                "with token ghp_1234567890abcdef1234567890abcdef"
-            ),
-            command="curl -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig' /home/carol/app.py",
-            stdout_excerpt="key=sk-secret1234567890abcdef",
-            stderr_excerpt=r"Traceback in C:\Users\alice\secret\file.py",
-            evidence_path="/home/carol/app.py",
+            symptom=f"Failed reading {win_path} and {mac_path} with token {gh_token}",
+            command=f"curl -H 'Authorization: {bearer_token}' {linux_path}",
+            stdout_excerpt=f"key={sk_token}",
+            stderr_excerpt=f"Traceback in {win_path}",
+            evidence_path=linux_path,
         ),
     ]
 

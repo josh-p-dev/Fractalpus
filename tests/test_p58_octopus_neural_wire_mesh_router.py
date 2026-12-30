@@ -20,6 +20,7 @@ from fractalpus.octopus_mesh.wire_mesh import (
     escalate_wire_modality,
     roundtrip_wire_frame,
 )
+from scripts.config_loader import MODEL_SLUG_GEMINI_4_NEON_XHIGH
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -103,7 +104,7 @@ def test_coupled_or_high_risk_or_failing_history_escalates_to_4tier(
         "anthropic-sonnet",
         "gemini-hydrogen-low",
         "gemini-flash-lite",
-        "gemini-4-neon-xhigh",
+        MODEL_SLUG_GEMINI_4_NEON_XHIGH,
     ],
 )
 def test_neural_routing_rejects_banned_models_fail_closed(

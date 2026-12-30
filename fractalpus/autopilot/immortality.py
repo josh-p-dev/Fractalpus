@@ -18,7 +18,10 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 import uuid
 
-from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+from fractalpus.subprocess_utils import (
+    build_powershell_command,
+    windows_silent_subprocess_kwargs,
+)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -588,7 +591,7 @@ def _spawn_via_cim_broker(cmd: list[str], cwd: str | None) -> int | None:
         "Write-Output $r.ProcessId"
     )
     proc = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+        build_powershell_command(ps_script),
         capture_output=True,
         text=True,
         timeout=20.0,

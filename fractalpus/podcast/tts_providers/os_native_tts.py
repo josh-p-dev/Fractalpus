@@ -13,7 +13,10 @@ from fractalpus.podcast.tts_providers import (
     measure_wav_duration,
     stitch_wav_files_stdlib,
 )
-from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+from fractalpus.subprocess_utils import (
+    build_powershell_command,
+    windows_silent_subprocess_kwargs,
+)
 
 __all__ = ["OSNativeTTSProvider"]
 
@@ -54,7 +57,7 @@ def _synth_segment_os(text: str, out_wav: Path, *, speed: float = 1.0) -> bool:
             "$s.Dispose()"
         )
         proc = subprocess.run(
-            [ps, "-NoProfile", "-NonInteractive", "-Command", script],
+            build_powershell_command(script, executable=ps),
             shell=False,
             capture_output=True,
             text=True,

@@ -15,9 +15,10 @@ import argparse
 import copy
 import json
 import os
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from fractalpus.smartscripts._primitives import _evaluate_condition, _utc_now_iso
 from fractalpus.smartscripts.breakers import extract_cli_subcommands
@@ -43,8 +44,11 @@ from fractalpus.smartscripts.runtime import (
 )
 
 __all__ = [
+    "CanaryDriftReceipt",
     "CanarySkillReport",
     "SmartScriptCanary",
+    "emit_drift_receipt",
+    "probe_runtime_drift",
     "run_smartscript_canary",
 ]
 
@@ -63,7 +67,7 @@ def _load_fleet_skill_ids() -> frozenset[str]:
         from fractalpus.smartscripts.fleet_ops import FLEET_SKILL_IDS
 
         return frozenset(FLEET_SKILL_IDS)
-    except Exception:
+    except Exception:  # noqa: BLE001
         return frozenset()
 
 
@@ -84,9 +88,7 @@ def _is_auto_enable_eligible_fleet_manifest(
             return False
     if manifest_data.get("rollback_disabled") is True:
         return False
-    if str(manifest_data.get("rollback_reason") or "").strip():
-        return False
-    return True
+    return not str(manifest_data.get("rollback_reason") or "").strip()
 
 
 def _read_active_manifest_raw(sdir: Path, active: Mapping[str, Any]) -> dict[str, Any]:
@@ -103,6 +105,117 @@ def _read_active_manifest_raw(sdir: Path, active: Mapping[str, Any]) -> dict[str
     if manifest_path is None:
         return {}
     return _read_state_file(manifest_path)
+
+
+@dataclass(frozen=True)
+class CanaryDriftReceipt:
+    """Structured drift receipt emitted by continuous canary probing."""
+
+    skill_id: str
+    drifted: bool
+    drift_kind: str = "none"
+    severity: str = "info"
+    recommended_action: str = "none"
+    breaker_state: str = "closed"
+    reason: str = ""
+    timestamp_utc: str = ""
+    schema_version: str = "1.0"
+    details: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "skill_id": self.skill_id,
+            "drifted": self.drifted,
+            "drift_kind": self.drift_kind,
+            "severity": self.severity,
+            "recommended_action": self.recommended_action,
+            "breaker_state": self.breaker_state,
+            "reason": self.reason,
+            "timestamp_utc": self.timestamp_utc,
+            "schema_version": self.schema_version,
+            "details": copy.deepcopy(self.details),
+        }
+
+
+def emit_drift_receipt(
+    receipt: CanaryDriftReceipt,
+    *,
+    store_dir: Path | str | None = None,
+) -> Path | None:
+    """Atomically persist a ``CanaryDriftReceipt`` under ``<store_dir>/drift_receipts/``."""
+    if store_dir is None:
+        return None
+    safe_skill_id = (
+        str(receipt.skill_id)
+        .replace("/", "_")
+        .replace("\\", "_")
+        .replace("..", "_")
+        .strip()
+        or "unknown"
+    )
+    receipt_path = Path(store_dir) / "drift_receipts" / f"{safe_skill_id}.drift.json"
+    receipt_path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_json(receipt_path, receipt.to_dict())
+    return receipt_path
+
+
+def probe_runtime_drift(
+    skill_id: str,
+    *,
+    error: str = "",
+    cli_schema_ok: bool = True,
+    dry_run_ok: bool = True,
+    breaker_state: str = "closed",
+    store_dir: Path | str | None = None,
+    details: Mapping[str, Any] | None = None,
+) -> CanaryDriftReceipt:
+    """Evaluate runtime drift signals and optionally emit a structured drift receipt."""
+    err_text = str(error or "").strip()
+    if breaker_state == "demoted":
+        drifted = True
+        drift_kind = "circuit_demoted"
+        severity = "critical"
+        recommended_action = "recompile"
+    elif breaker_state == "open":
+        drifted = True
+        drift_kind = "circuit_open"
+        severity = "warning"
+        recommended_action = "recompile"
+    elif not cli_schema_ok:
+        drifted = True
+        drift_kind = "cli_schema_drift"
+        severity = "critical"
+        recommended_action = "recompile"
+    elif not dry_run_ok:
+        drifted = True
+        drift_kind = "dry_run_failure"
+        severity = "warning"
+        recommended_action = "recompile"
+    elif err_text:
+        drifted = True
+        drift_kind = "runtime_degradation"
+        severity = "warning"
+        recommended_action = "recompile"
+    else:
+        drifted = False
+        drift_kind = "none"
+        severity = "info"
+        recommended_action = "none"
+
+    receipt = CanaryDriftReceipt(
+        skill_id=skill_id,
+        drifted=drifted,
+        drift_kind=drift_kind,
+        severity=severity,
+        recommended_action=recommended_action,
+        breaker_state=breaker_state,
+        reason=err_text if err_text else (drift_kind if drifted else ""),
+        timestamp_utc=_utc_now_iso(),
+        details=dict(details) if details is not None else {},
+    )
+    if drifted and store_dir is not None:
+        emit_drift_receipt(receipt, store_dir=store_dir)
+    return receipt
 
 
 @dataclass
@@ -290,7 +403,7 @@ def _discover_cellular_cli_subcommands() -> set[str]:
             for alias in getattr(spec, "aliases", ()) or ():
                 if alias:
                     discovered.add(str(alias))
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
 
     try:
@@ -301,8 +414,8 @@ def _discover_cellular_cli_subcommands() -> set[str]:
         register_all_cli_cells(sub, skip_cmds=set(discovered))
         choices = getattr(sub, "choices", None)
         if isinstance(choices, Mapping):
-            discovered.update(str(k) for k in choices.keys() if k)
-    except Exception:
+            discovered.update(str(k) for k in choices if k)
+    except Exception:  # noqa: BLE001, S110
         pass
 
     try:
@@ -311,8 +424,8 @@ def _discover_cellular_cli_subcommands() -> set[str]:
         for attr in ("DOMAIN_MAP", "DOMAINS", "DOMAIN_SUBCOMMANDS"):
             obj = getattr(domain_router, attr, None)
             if isinstance(obj, Mapping):
-                discovered.update(str(k) for k in obj.keys() if k)
-    except Exception:
+                discovered.update(str(k) for k in obj if k)
+    except Exception:  # noqa: BLE001, S110
         pass
 
     return discovered
@@ -345,7 +458,7 @@ class SmartScriptCanary:
             if cli_path.is_file():
                 try:
                     found.update(extract_cli_subcommands(cli_path))
-                except Exception:
+                except Exception:  # noqa: BLE001, S110
                     pass
         if found:
             return found
@@ -358,7 +471,7 @@ class SmartScriptCanary:
             if cli_path.is_file():
                 try:
                     found.update(extract_cli_subcommands(cli_path))
-                except Exception:
+                except Exception:  # noqa: BLE001, S110
                     pass
 
         found.update(_discover_cellular_cli_subcommands())
@@ -462,7 +575,7 @@ class SmartScriptCanary:
             spec = get_fleet_catalog().get(manifest.skill_id)
             if spec is not None:
                 fleet_hints = dict(spec.default_flag_hints)
-        except Exception:
+        except Exception:  # noqa: BLE001
             fleet_hints = {}
 
         patched_steps = copy.deepcopy(manifest.steps)
@@ -584,7 +697,7 @@ class SmartScriptCanary:
 
         try:
             update_capability_index(self.store_dir)
-        except Exception:
+        except Exception:  # noqa: BLE001, S110
             pass
         return did_enable
 
@@ -606,6 +719,95 @@ class SmartScriptCanary:
                 repaired=repaired,
             )
         self._dequeue_skill(skill_id)
+
+    def probe_skill_drift(
+        self,
+        skill_id: str,
+        *,
+        emit_receipt: bool = True,
+        known_subcommands: set[str] | None = None,
+        breaker_state: str = "closed",
+    ) -> CanaryDriftReceipt:
+        """Probe a skill for integrity, CLI schema, and in-memory dry-run drift."""
+        try:
+            manifest, _, script_path = self.store.load_manifest(skill_id)
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            receipt = CanaryDriftReceipt(
+                skill_id=skill_id,
+                drifted=True,
+                drift_kind="integrity_failure",
+                severity="critical",
+                recommended_action="recompile",
+                breaker_state=breaker_state,
+                reason=f"load_failed: {exc}",
+                timestamp_utc=_utc_now_iso(),
+            )
+            if emit_receipt:
+                emit_drift_receipt(receipt, store_dir=self.store_dir)
+            return receipt
+
+        integrity_ok, integrity_err = manifest.verify_integrity(script_path)
+        if not integrity_ok:
+            receipt = CanaryDriftReceipt(
+                skill_id=skill_id,
+                drifted=True,
+                drift_kind="integrity_failure",
+                severity="critical",
+                recommended_action="recompile",
+                breaker_state=breaker_state,
+                reason=f"integrity_failed: {integrity_err}",
+                timestamp_utc=_utc_now_iso(),
+                details={"version": int(manifest.version)},
+            )
+            if emit_receipt:
+                emit_drift_receipt(receipt, store_dir=self.store_dir)
+            return receipt
+
+        subcommands = (
+            known_subcommands
+            if known_subcommands is not None
+            else self._discover_known_cli_subcommands()
+        )
+        schema_errors: list[str] = []
+        for idx, step in enumerate(manifest.steps):
+            step_idx = _step_index_or_default(step, idx)
+            ok_schema, schema_msg = _check_step_cli_schema(
+                step,
+                known_subcommands=subcommands,
+                repo_root=self.repo_root,
+                step_index=step_idx,
+            )
+            if not ok_schema:
+                schema_errors.append(f"step[{step_idx}]: {schema_msg}")
+        cli_schema_ok = len(schema_errors) == 0
+
+        probe_inputs = _build_dry_run_inputs(manifest, self.repo_root)
+        runtime = SmartScriptRuntime(store_dir=self.store_dir)
+        dry_run_ok, dry_run_err = _validate_candidate_plan_in_memory(
+            runtime, manifest, probe_inputs
+        )
+
+        err_parts: list[str] = []
+        if not cli_schema_ok:
+            err_parts.append("; ".join(schema_errors))
+        if not dry_run_ok:
+            err_parts.append(f"dry_run_failed: {dry_run_err}")
+
+        receipt = probe_runtime_drift(
+            skill_id,
+            error="; ".join(err_parts),
+            cli_schema_ok=cli_schema_ok,
+            dry_run_ok=dry_run_ok,
+            breaker_state=breaker_state,
+            store_dir=self.store_dir if emit_receipt else None,
+            details={
+                "version": int(manifest.version),
+                "cli_schema_ok": cli_schema_ok,
+                "dry_run_ok": dry_run_ok,
+                "schema_errors": schema_errors,
+            },
+        )
+        return receipt
 
     def probe_and_heal_skill(
         self,
@@ -728,16 +930,7 @@ class SmartScriptCanary:
                 and last_failure_class not in ("STRUCTURAL_DRIFT", "EXECUTION_FAILURE")
             )
         )
-        if repaired:
-            recovery_proven = cli_schema_passed and dry_run_passed
-            recovery_error = ""
-        elif transient_or_cooling:
-            recovery_proven = cli_schema_passed and dry_run_passed
-            recovery_error = ""
-        elif live_preview_executed and last_failure_class != "STRUCTURAL_DRIFT":
-            recovery_proven = cli_schema_passed and dry_run_passed
-            recovery_error = ""
-        elif prev_state == "healthy" and needs_enable and orig_integrity_ok:
+        if repaired or transient_or_cooling or live_preview_executed and last_failure_class != "STRUCTURAL_DRIFT" or prev_state == "healthy" and needs_enable and orig_integrity_ok:
             recovery_proven = cli_schema_passed and dry_run_passed
             recovery_error = ""
         else:

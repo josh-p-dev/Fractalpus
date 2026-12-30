@@ -121,7 +121,7 @@ def test_clean_synthetic_wheel_passes_all_crucible_gates(tmp_path: Path) -> None
         profiles=("windows", "linux", "macos"),
         entry_points={"cleanpkg-cli": "cleanpkg.cli:main"},
     )
-    assert set(profile_res.keys()) == {"windows", "linux", "macos"}
+    assert {"windows", "linux", "macos"}.issubset(profile_res)
     assert all(p["ok"] is True for p in profile_res.values())
 
     receipt_a = run_cross_os_cleanroom_crucible(

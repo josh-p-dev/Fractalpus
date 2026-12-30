@@ -8,6 +8,20 @@ import pathlib
 from typing import Any
 
 from fractalpus.bus import BusCommandSpec, resolve_org_bus
+from fractalpus.bus.worktree_pool import (
+    build_shared_cargo_env,
+    resolve_shared_cargo_target_dir,
+)
+
+__all__ = [
+    "BUS_COMMAND_SPEC",
+    "audit_worktrees",
+    "build_shared_cargo_env",
+    "classify_worktrees",
+    "cmd_audit_worktrees",
+    "register_worktree_commands",
+    "resolve_shared_cargo_target_dir",
+]
 
 
 def _emit_bus_decision_effect(

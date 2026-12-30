@@ -15,6 +15,28 @@ from contextlib import closing
 from typing import Any
 
 from fractalpus.bus import register_bus_command
+from fractalpus.bus.machine_pressure_broker import (
+    acquire_machine_lease,
+    inspect_machine_pressure,
+    machine_pressure_lease,
+    reclaim_dead_leases,
+    release_machine_lease,
+    resolve_machine_lease_dir,
+    sample_machine_pressure,
+)
+
+__all__ = [
+    "_command",
+    "acquire_machine_lease",
+    "inspect_machine_pressure",
+    "machine_pressure_lease",
+    "reclaim_dead_leases",
+    "register_lease_command",
+    "release_machine_lease",
+    "resolve_machine_lease_dir",
+    "resource_lease",
+    "sample_machine_pressure",
+]
 
 _NS = 1_000_000_000
 _MAX = 2**63 - 1

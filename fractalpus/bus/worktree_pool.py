@@ -45,6 +45,7 @@ __all__ = [
     "SPILLOVER_HEADROOM_ENV",
     "VolumeInfo",
     "bind_pool_conversation",
+    "build_shared_cargo_env",
     "cleanup_retired_lanes",
     "discover_local_volumes",
     "format_pool_brief_section",
@@ -55,6 +56,7 @@ __all__ = [
     "register_pool_worktree",
     "register_worktree_pool_command",
     "resolve_card_hints_path",
+    "resolve_shared_cargo_target_dir",
     "resolve_worktree_pool_plan",
 ]
 
@@ -205,6 +207,60 @@ def _emit_bus_decision_effect(
         )
     except Exception:
         return None
+
+
+def resolve_shared_cargo_target_dir(
+    repo_root: str | Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    pool_plan: Mapping[str, Any] | None = None,
+) -> Path:
+    """Resolve the shared Cargo target directory across sibling git worktrees."""
+    effective_env = os.environ if env is None else env
+    explicit = str(effective_env.get("CARGO_TARGET_DIR") or "").strip()
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+
+    if pool_plan is not None:
+        planned = str(pool_plan.get("shared_cargo_target_dir") or "").strip()
+        if planned:
+            return Path(planned).expanduser().resolve()
+
+    resolved_root = Path(_checked_path(repo_root)).expanduser().resolve()
+    try:
+        rc, out, _err = _run_command(
+            ["git", "-C", str(resolved_root), "rev-parse", "--git-common-dir"]
+        )
+    except OSError:
+        return resolved_root / ".ops" / "cargo_target"
+
+    common_raw = str(out or "").strip()
+    if rc == 0 and common_raw:
+        common_dir = Path(common_raw)
+        if not common_dir.is_absolute():
+            common_dir = (resolved_root / common_dir).resolve()
+        else:
+            common_dir = common_dir.resolve()
+        canonical_root = common_dir.parent if common_dir.name == ".git" else common_dir
+        return canonical_root / ".ops" / "cargo_target"
+
+    return resolved_root / ".ops" / "cargo_target"
+
+
+def build_shared_cargo_env(
+    repo_root: str | Path,
+    *,
+    base_env: Mapping[str, str] | None = None,
+    pool_plan: Mapping[str, Any] | None = None,
+) -> dict[str, str]:
+    """Return an environment mapping with ``CARGO_TARGET_DIR`` set if not already overridden."""
+    result = dict(os.environ if base_env is None else base_env)
+    if str(result.get("CARGO_TARGET_DIR") or "").strip():
+        return result
+    result["CARGO_TARGET_DIR"] = str(
+        resolve_shared_cargo_target_dir(repo_root, env=result, pool_plan=pool_plan)
+    )
+    return result
 
 
 def format_pool_brief_section(plan: Mapping[str, Any]) -> str:
@@ -486,6 +542,10 @@ def provision_ephemeral_worktree(
         "entry": entry,
         "worktree_path": str(wt_path),
         "branch": str(branch),
+        "cargo_env": build_shared_cargo_env(resolved_root, base_env=env, pool_plan=plan),
+        "shared_cargo_target_dir": str(
+            resolve_shared_cargo_target_dir(resolved_root, env=env, pool_plan=plan)
+        ),
     }
 
 

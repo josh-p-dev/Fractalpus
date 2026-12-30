@@ -1,0 +1,5 @@
+Package {
+    name: "visual_delta_cache"
+    version: "0.1.0"
+    entry: "visual_delta_cache.main"
+}

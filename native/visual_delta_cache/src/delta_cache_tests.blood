@@ -1,0 +1,119 @@
+namespace visual_delta_cache
+
+test "fnv1a_64_known_vectors" {
+    // Standard FNV-1a 64-bit test vectors
+    assert(fnv1a_64_str("") == 0xcbf29ce484222325)
+    assert(fnv1a_64_str("a") == 0xaf63dc4c8601ec8c)
+    assert(fnv1a_64_str("foobar") == 0x85944171f73967e8)
+    assert(fnv1a_64_str("tile-a") != fnv1a_64_str("tile-b"))
+}
+
+test "diff_frame_cache_hit_on_unchanged_tiles" {
+    provide { std.sys.Host } {
+    let cached: Vec<CachedTile> = [
+        CachedTile {
+            col: 0
+            row: 0
+            hash: "h-0-0"
+            updated_at_ms: 1000
+            ttl_ms: 5000
+            vision_model: "jev-1.16.0"
+            grounding_json: "{\"role\":\"button\"}"
+        },
+        CachedTile {
+            col: 1
+            row: 0
+            hash: "h-1-0"
+            updated_at_ms: 1000
+            ttl_ms: 5000
+            vision_model: "jev-1.16.0"
+            grounding_json: "{\"role\":\"input\"}"
+        },
+    ]
+    let incoming: Vec<IncomingTile> = [
+        IncomingTile { col: 0, row: 0, hash: "h-0-0" },
+        IncomingTile { col: 1, row: 0, hash: "h-1-0" },
+    ]
+    let res = diff_frame_stateless(incoming, cached, 2500)?
+    assert(res.ok)
+    assert(res.dirty_tiles.len() == 0)
+    assert(res.cached_hits.len() == 2)
+    assert(res.cache_hits == 2)
+    assert(res.cache_misses == 0)
+    assert(res.vision_calls_saved == 2)
+    assert(res.hit_rate == 1.0)
+    assert(res.cached_hits[0].age_ms == 1500)
+    assert(res.cached_hits[0].vision_model == "jev-1.16.0")
+    }
+}
+
+test "diff_frame_detects_new_mutated_and_expired_tiles" {
+    provide { std.sys.Host } {
+    let cached: Vec<CachedTile> = [
+        CachedTile {
+            col: 0
+            row: 0
+            hash: "h-old"
+            updated_at_ms: 1000
+            ttl_ms: 5000
+            vision_model: "jev-1.16.0"
+            grounding_json: "{}"
+        },
+        CachedTile {
+            col: 1
+            row: 0
+            hash: "h-exp"
+            updated_at_ms: 1000
+            ttl_ms: 500
+            vision_model: "jev-1.16.0"
+            grounding_json: "{}"
+        },
+        CachedTile {
+            col: 2
+            row: 0
+            hash: "h-fresh"
+            updated_at_ms: 1000
+            ttl_ms: 5000
+            vision_model: "jev-1.16.0"
+            grounding_json: "{\"ok\":true}"
+        },
+    ]
+    let incoming: Vec<IncomingTile> = [
+        IncomingTile { col: 0, row: 0, hash: "h-new" },
+        IncomingTile { col: 1, row: 0, hash: "h-exp" },
+        IncomingTile { col: 2, row: 0, hash: "h-fresh" },
+        IncomingTile { col: 3, row: 0, hash: "h-brand-new" },
+    ]
+    let res = diff_frame_stateless(incoming, cached, 2000)?
+    assert(res.ok)
+    assert(res.cache_hits == 1)
+    assert(res.cache_misses == 3)
+    assert(res.vision_calls_saved == 1)
+    assert(res.hit_rate == 0.25)
+    assert(res.dirty_tiles.len() == 3)
+    assert(res.dirty_tiles[0].reason == "mutated")
+    assert(res.dirty_tiles[1].reason == "expired")
+    assert(res.dirty_tiles[2].reason == "new")
+    }
+}
+
+test "invalidate_computes_exact_overlapping_tiles_and_remaining_count" {
+    provide { std.sys.Host } {
+    let cached: Vec<CachedTile> = [
+        CachedTile { col: 0, row: 0, hash: "a", updated_at_ms: 0, ttl_ms: 5000, vision_model: "m", grounding_json: "{}" },
+        CachedTile { col: 1, row: 0, hash: "b", updated_at_ms: 0, ttl_ms: 5000, vision_model: "m", grounding_json: "{}" },
+        CachedTile { col: 0, row: 1, hash: "c", updated_at_ms: 0, ttl_ms: 5000, vision_model: "m", grounding_json: "{}" },
+        CachedTile { col: 1, row: 1, hash: "d", updated_at_ms: 0, ttl_ms: 5000, vision_model: "m", grounding_json: "{}" },
+        CachedTile { col: 5, row: 5, hash: "e", updated_at_ms: 0, ttl_ms: 5000, vision_model: "m", grounding_json: "{}" },
+    ]
+    // Region (32, 32, 64, 64) spans x=[32..95] -> cols 0..1, y=[32..95] -> rows 0..1 (4 tiles).
+    let regions: Vec<DirtyRegion> = [
+        DirtyRegion { x: 32, y: 32, w: 64, h: 64 },
+    ]
+    let res = invalidate_stateless(cached, regions, 64)?
+    assert(res.ok)
+    assert(res.tile_size == 64)
+    assert(res.invalidated_count == 4)
+    assert(res.remaining_count == 1)
+    }
+}

@@ -1,0 +1,137 @@
+namespace visual_delta_cache
+
+const VERSION: str = "visual_delta_cache 0.1.0 (blood v0.0.23)"
+
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+priv fn cursor_str_or_default(cur: std.json.Cursor, field: str, fallback: str) -> str {
+    let v = cur.field(field) catch { std.json.Bad { .. } => return fallback.clone() }
+    return v.as_str() catch { std.json.Bad { .. } => fallback.clone() }
+}
+
+priv fn cursor_str_or_empty(cur: std.json.Cursor, field: str) -> str {
+    return cursor_str_or_default(cur, field, "")
+}
+
+priv fn cursor_u64_or_zero(cur: std.json.Cursor, field: str) -> u64 {
+    let v = cur.field(field) catch { std.json.Bad { .. } => return 0 }
+    return v.as_u64() catch { std.json.Bad { .. } => 0 }
+}
+
+priv fn parse_incoming_tiles(cur: std.json.Cursor) -> Vec<IncomingTile> {
+    let out: Vec<IncomingTile> = []
+    let arr = cur.field("tiles") catch { std.json.Bad { .. } => return out }
+    let i: u64 = 0
+    while true {
+        let item = arr.index(i) catch { std.json.Bad { .. } => break }
+        out.push(IncomingTile {
+            col: cursor_u64_or_zero(item, "col")
+            row: cursor_u64_or_zero(item, "row")
+            hash: cursor_str_or_empty(item, "hash")
+        })
+        i += 1
+    }
+    return out
+}
+
+priv fn parse_cached_tiles(cur: std.json.Cursor) -> Vec<CachedTile> {
+    let out: Vec<CachedTile> = []
+    let arr = cur.field("cached_tiles") catch { std.json.Bad { .. } => return out }
+    let i: u64 = 0
+    while true {
+        let item = arr.index(i) catch { std.json.Bad { .. } => break }
+        out.push(CachedTile {
+            col: cursor_u64_or_zero(item, "col")
+            row: cursor_u64_or_zero(item, "row")
+            hash: cursor_str_or_empty(item, "hash")
+            updated_at_ms: cursor_u64_or_zero(item, "updated_at_ms")
+            ttl_ms: cursor_u64_or_zero(item, "ttl_ms")
+            vision_model: cursor_str_or_empty(item, "vision_model")
+            grounding_json: cursor_str_or_empty(item, "grounding_json")
+        })
+        i += 1
+    }
+    return out
+}
+
+priv fn parse_regions(cur: std.json.Cursor) -> Vec<DirtyRegion> {
+    let out: Vec<DirtyRegion> = []
+    let arr = cur.field("regions") catch { std.json.Bad { .. } => return out }
+    let i: u64 = 0
+    while true {
+        let item = arr.index(i) catch { std.json.Bad { .. } => break }
+        out.push(DirtyRegion {
+            x: cursor_u64_or_zero(item, "x")
+            y: cursor_u64_or_zero(item, "y")
+            w: cursor_u64_or_zero(item, "w")
+            h: cursor_u64_or_zero(item, "h")
+        })
+        i += 1
+    }
+    return out
+}
+
+priv fn self_test_json() -> str {
+    let h1 = fnv1a_64_str("tile-0-0")
+    let h2 = fnv1a_64_str("tile-0-0")
+    if h1 != h2 || h1 == 0 {
+        return "{\"ok\":false,\"crate\":\"visual_delta_cache\",\"tile_size\":64,\"zero_unsafe\":true}"
+    }
+    return "{\"ok\":true,\"crate\":\"visual_delta_cache\",\"tile_size\":64,\"zero_unsafe\":true}"
+}
+
+priv fn dispatch_json(payload: str) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let trimmed = payload.trim()
+    if trimmed.is_empty() {
+        return "{\"ok\":false,\"error\":\"empty_input\"}"
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+    let op = cursor_str_or_empty(cur, "op")
+    match op {
+        "diff_frame" => {
+            let tiles = parse_incoming_tiles(cur)
+            let cached = parse_cached_tiles(cur)
+            let now_ms = cursor_u64_or_zero(cur, "now_ms")
+            let res = diff_frame_stateless(tiles, cached, now_ms)?
+            return std.json.encode(res)
+        }
+        "invalidate" => {
+            let cached = parse_cached_tiles(cur)
+            let regions = parse_regions(cur)
+            let tile_size = cursor_u64_or_zero(cur, "tile_size")
+            let res = invalidate_stateless(cached, regions, tile_size)?
+            return std.json.encode(res)
+        }
+        "self_test" => {
+            return self_test_json()
+        }
+        _ => {
+            return "{\"ok\":false,\"error\":\"unknown_op\"}"
+        }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() > 0 {
+            if args[0] == "--version" {
+                write_line(VERSION)?
+                return 0
+            }
+            if args[0] == "--self-test" {
+                write_line(self_test_json())?
+                return 0
+            }
+            let input = std.sys.Fs.read_text(args[0])?
+            write_line(dispatch_json(input)?)?
+            return 0
+        }
+
+        let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+        write_line(dispatch_json(input)?)?
+        return 0
+    }
+}

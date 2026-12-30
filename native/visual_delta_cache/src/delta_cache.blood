@@ -1,0 +1,283 @@
+namespace visual_delta_cache
+
+pub const DEFAULT_TILE_SIZE: u64 = 64
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf29ce484222325
+const FNV1A_PRIME: u64 = 0x100000001b3
+
+/// Pure-Blood FNV-1a 64-bit hash over bytes with explicit wrapping overflow.
+@overflow(wrap)
+pub fn fnv1a_64_bytes(data: Vec<u8>) -> u64 {
+    let hash: u64 = FNV1A_OFFSET_BASIS
+    for b in data {
+        hash = hash ^ b.to_u64()
+        hash = hash * FNV1A_PRIME
+    }
+    return hash
+}
+
+/// Pure-Blood FNV-1a 64-bit hash over a UTF-8 string.
+pub fn fnv1a_64_str(s: str) -> u64 {
+    return fnv1a_64_bytes(std.bytes.of_str(s))
+}
+
+/// Incoming 64x64 tile descriptor for a frame diff.
+@derive(std.Json)
+pub struct IncomingTile {
+    pub col: u64
+    pub row: u64
+    pub hash: str
+}
+
+/// Cached tile grounding entry stored in `std.SecureMap`.
+@derive(std.Json)
+pub struct CachedTile {
+    pub col: u64
+    pub row: u64
+    pub hash: str
+    pub updated_at_ms: u64
+    pub ttl_ms: u64
+    pub vision_model: str
+    pub grounding_json: str
+}
+
+/// Tile that requires fresh vision grounding (`reason`: "new", "mutated", or "expired").
+@derive(std.Json)
+pub struct DirtyTile {
+    pub col: u64
+    pub row: u64
+    pub hash: str
+    pub reason: str
+}
+
+/// Tile served directly from the shared visual hash cache without a vision call.
+@derive(std.Json)
+pub struct CachedHit {
+    pub col: u64
+    pub row: u64
+    pub hash: str
+    pub vision_model: str
+    pub grounding_json: str
+    pub age_ms: u64
+}
+
+/// Result of `diff_frame`, including hit-rate and vision-call savings telemetry.
+@derive(std.Json)
+pub struct DiffFrameResult {
+    pub ok: bool
+    pub dirty_tiles: Vec<DirtyTile>
+    pub cached_hits: Vec<CachedHit>
+    pub cache_hits: u64
+    pub cache_misses: u64
+    pub vision_calls_saved: u64
+    pub hit_rate: f64
+}
+
+/// Pixel-space bounding box to invalidate in the tile cache.
+@derive(Copy, std.Json)
+pub struct DirtyRegion {
+    pub x: u64
+    pub y: u64
+    pub w: u64
+    pub h: u64
+}
+
+/// Tile coordinate `(col, row)`.
+@derive(Copy, std.Json)
+pub struct TileCoord {
+    pub col: u64
+    pub row: u64
+}
+
+/// Result of `invalidate`.
+@derive(std.Json)
+pub struct InvalidateResult {
+    pub ok: bool
+    pub tile_size: u64
+    pub invalidated_tiles: Vec<TileCoord>
+    pub invalidated_count: u64
+    pub remaining_count: u64
+}
+
+/// Pure-Blood 64x64 WGC/DXGI dirty-tile delta deduplicator & shared visual hash cache.
+/// Enforces `std.SecureMap` on all untrusted keys and zero `std.Unsafe`.
+pub struct VisualDeltaCache {
+    priv entries: std.SecureMap<str, CachedTile>
+    priv total_hits: u64
+    priv total_misses: u64
+    priv total_vision_calls_saved: u64
+}
+
+priv fn tile_key(col: u64, row: u64) -> str {
+    return "$col:$row"
+}
+
+pub fn VisualDeltaCache.new() -> VisualDeltaCache needs { std.sys.Random } fails { std.sys.IoError } {
+    return VisualDeltaCache {
+        entries: std.SecureMap.new<str, CachedTile>()?
+        total_hits: 0
+        total_misses: 0
+        total_vision_calls_saved: 0
+    }
+}
+
+pub fn VisualDeltaCache.put(mut cache: VisualDeltaCache, tile: CachedTile) {
+    let key = tile_key(tile.col, tile.row)
+    cache.entries.insert(move key, tile.clone())
+}
+
+pub fn VisualDeltaCache.len(cache: VisualDeltaCache) -> u64 {
+    return cache.entries.len()
+}
+
+/// Compare incoming tiles against cached tiles at `now_ms`.
+/// Fresh matching hashes become `cached_hits` (`cache_hits += 1`, `vision_calls_saved += 1`).
+/// New, mutated, or TTL-expired tiles become `dirty_tiles` (`cache_misses += 1`).
+pub fn VisualDeltaCache.diff_frame(
+    mut cache: VisualDeltaCache,
+    tiles: Vec<IncomingTile>,
+    now_ms: u64,
+) -> DiffFrameResult {
+    let dirty_tiles: Vec<DirtyTile> = []
+    let cached_hits: Vec<CachedHit> = []
+    let cache_hits: u64 = 0
+    let cache_misses: u64 = 0
+    let vision_calls_saved: u64 = 0
+
+    for t in tiles {
+        let key = tile_key(t.col, t.row)
+        let .Some(existing) = cache.entries.get_cloned(key) else {
+            dirty_tiles.push(DirtyTile {
+                col: t.col
+                row: t.row
+                hash: t.hash.clone()
+                reason: "new"
+            })
+            cache_misses += 1
+            continue
+        }
+
+        let age_ms = if now_ms >= existing.updated_at_ms { now_ms - existing.updated_at_ms } else { 0 }
+        if age_ms > existing.ttl_ms {
+            dirty_tiles.push(DirtyTile {
+                col: t.col
+                row: t.row
+                hash: t.hash.clone()
+                reason: "expired"
+            })
+            cache_misses += 1
+            continue
+        }
+
+        if existing.hash != t.hash {
+            dirty_tiles.push(DirtyTile {
+                col: t.col
+                row: t.row
+                hash: t.hash.clone()
+                reason: "mutated"
+            })
+            cache_misses += 1
+            continue
+        }
+
+        cached_hits.push(CachedHit {
+            col: t.col
+            row: t.row
+            hash: t.hash.clone()
+            vision_model: existing.vision_model
+            grounding_json: existing.grounding_json
+            age_ms: age_ms
+        })
+        cache_hits += 1
+        vision_calls_saved += 1
+    }
+
+    cache.total_hits += cache_hits
+    cache.total_misses += cache_misses
+    cache.total_vision_calls_saved += vision_calls_saved
+
+    let total = cache_hits + cache_misses
+    let hit_rate = if total == 0 { 0.0 } else { cache_hits.to_f64() / total.to_f64() }
+
+    return DiffFrameResult {
+        ok: true
+        dirty_tiles: dirty_tiles
+        cached_hits: cached_hits
+        cache_hits: cache_hits
+        cache_misses: cache_misses
+        vision_calls_saved: vision_calls_saved
+        hit_rate: hit_rate
+    }
+}
+
+/// Compute exact overlapping `(col, row)` tiles for `regions` at `tile_size` (default 64),
+/// remove them from the cache, and return `invalidated_tiles` and `remaining_count`.
+pub fn VisualDeltaCache.invalidate(
+    mut cache: VisualDeltaCache,
+    regions: Vec<DirtyRegion>,
+    tile_size: u64,
+) -> InvalidateResult needs { std.sys.Random } fails { std.sys.IoError } {
+    let ts = if tile_size == 0 { DEFAULT_TILE_SIZE } else { tile_size }
+    let seen = std.SecureMap.new<str, bool>()?
+    let invalidated_tiles: Vec<TileCoord> = []
+
+    for r in regions {
+        if r.w == 0 || r.h == 0 {
+            continue
+        }
+        let col_start = r.x / ts
+        let col_end = (r.x + r.w - 1) / ts
+        let row_start = r.y / ts
+        let row_end = (r.y + r.h - 1) / ts
+
+        let row = row_start
+        while row <= row_end {
+            let col = col_start
+            while col <= col_end {
+                let key = tile_key(col, row)
+                if seen.get_cloned(key) is .None {
+                    seen.insert(key.clone(), true)
+                    invalidated_tiles.push(TileCoord { col: col, row: row })
+                    let _ = cache.entries.remove(key)
+                }
+                col += 1
+            }
+            row += 1
+        }
+    }
+
+    let invalidated_count = invalidated_tiles.len()
+    let remaining_count = cache.entries.len()
+    return InvalidateResult {
+        ok: true
+        tile_size: ts
+        invalidated_tiles: invalidated_tiles
+        invalidated_count: invalidated_count
+        remaining_count: remaining_count
+    }
+}
+
+/// Stateless helper: load `cached_tiles` into a fresh `VisualDeltaCache` and diff `tiles` at `now_ms`.
+pub fn diff_frame_stateless(
+    tiles: Vec<IncomingTile>,
+    cached_tiles: Vec<CachedTile>,
+    now_ms: u64,
+) -> DiffFrameResult needs { std.sys.Random } fails { std.sys.IoError } {
+    let cache = VisualDeltaCache.new()?
+    for ct in cached_tiles {
+        cache.put(ct)
+    }
+    return cache.diff_frame(tiles, now_ms)
+}
+
+/// Stateless helper: load `cached_tiles` into a fresh `VisualDeltaCache` and invalidate `regions`.
+pub fn invalidate_stateless(
+    cached_tiles: Vec<CachedTile>,
+    regions: Vec<DirtyRegion>,
+    tile_size: u64,
+) -> InvalidateResult needs { std.sys.Random } fails { std.sys.IoError } {
+    let cache = VisualDeltaCache.new()?
+    for ct in cached_tiles {
+        cache.put(ct)
+    }
+    return cache.invalidate(regions, tile_size)?
+}

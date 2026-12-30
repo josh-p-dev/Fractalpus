@@ -1,3 +1,4 @@
+# wiring-exempt: reason=CLI-invoked calibration evaluator; runtime hook/autopilot wiring tracked separately expiry=2027-06-30
 """Closed-loop Thompson/Pareto posterior calibration evaluator.
 
 Reads ``routing_ledger.jsonl`` outcomes (or deterministic offline replay JSONL

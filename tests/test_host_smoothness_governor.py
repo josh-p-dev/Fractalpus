@@ -143,3 +143,29 @@ def test_managed_subprocess_context_manager_terminates_live_child() -> None:
     elapsed = time.monotonic() - start
     assert proc.poll() is not None
     assert elapsed < 10.0
+
+
+def test_host_governor_cli_cell_live_json_and_discovery(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Drop-in CLI cell ``host-governor`` is auto-discovered and emits live headroom telemetry."""
+    import json
+
+    from fractalpus.commands import get_command_spec
+    from fractalpus.commands.host_governor_cmd import main as host_governor_main
+
+    spec = get_command_spec("host-governor")
+    assert spec is not None
+    assert spec.name == "host-governor"
+
+    rc = host_governor_main(["--check", "--json", "--sample-interval", "0.02"])
+    assert rc in (0, 1)
+
+    captured = capsys.readouterr()
+    data = json.loads(captured.out)
+    assert isinstance(data["admitted"], bool)
+    assert 0.0 <= data["cpu_pct"] <= 100.0
+    assert 0.0 <= data["ram_pct"] <= 100.0
+    assert data["source"] in ("win32", "procfs", "psutil")
+    assert (rc == 0) is data["admitted"]
+

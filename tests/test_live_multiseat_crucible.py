@@ -176,6 +176,26 @@ def test_desktop1_non_interference_when_cursor_and_foreground_unchanged(
     assert verify_receipt_signature(persisted) is True
 
 
+def test_live_command_discovery_and_dispatch(capsys: pytest.CaptureFixture[str]) -> None:
+    """Live fractalpus.commands discovery exposes gh-multiseat-crucible and dispatches cleanly."""
+    from fractalpus.commands import discover_commands
+
+    commands = discover_commands()
+    spec = commands.get("gh-multiseat-crucible")
+    assert spec is not None
+    assert spec.dispatch is not None
+
+    rc = spec.dispatch(["--probe-only", "--json"])
+    assert rc == 0
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert "headroom_governed_max_seats" in payload
+    assert isinstance(payload["headroom_governed_max_seats"], int)
+    assert "docker_available" in payload
+    assert isinstance(payload["docker_available"], bool)
+
+
 def test_cli_help_and_probe_only_json() -> None:
     """CLI exposes gh-multiseat-crucible --help and --probe-only --json."""
     help_proc = subprocess.run(

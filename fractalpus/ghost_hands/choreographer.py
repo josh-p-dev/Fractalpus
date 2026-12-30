@@ -32,6 +32,7 @@ import uuid
 if TYPE_CHECKING:
     from fractalpus.ghost_hands.grounding_cascade import TieredGroundingCascade
 
+from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 from fractalpus.ghost_hands.errors import (
     AuthGateError,
     KillSwitchError,
@@ -216,6 +217,13 @@ __all__ = [
     "NodeExecutionResult",
     "ChoreographyRunReport",
     "SwarmChoreographer",
+    "CanonLawViolationError",
+    "BANNED_HOLLOWING_PATTERNS",
+    "validate_canon_law_1",
+    "UniversalControlLandmark",
+    "UniversalPerceptionResolver",
+    "CrossAppHandoffArtifact",
+    "CrossAppStepReceipt",
 ]
 
 HUMAN_HANDOFF_REQUIRED = "HUMAN_HANDOFF_REQUIRED"
@@ -472,6 +480,276 @@ class IrreversibleActionError(TerminalUIError):
     """Raised when an irreversible external action is attempted without explicit opt-in."""
 
     code: str = "irreversible_action"
+
+
+class CanonLawViolationError(ChoreographyError):
+    """Raised when an action or metadata violates Canon Law 1 (Hybrid Read / Hardware Write)."""
+
+    code: str = "canon_law_1_violation"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        shortcut_category: str,
+        matched_pattern: str,
+        offending_text: str,
+        context: str = "choreographer",
+    ) -> None:
+        self.shortcut_category = str(shortcut_category)
+        self.matched_pattern = str(matched_pattern)
+        self.offending_text = str(offending_text)
+        self.context = str(context)
+        super().__init__(
+            message,
+            details={
+                "shortcut_category": self.shortcut_category,
+                "matched_pattern": self.matched_pattern,
+                "offending_text": self.offending_text,
+                "context": self.context,
+            },
+        )
+
+
+BANNED_HOLLOWING_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "blender_headless_python",
+        re.compile(
+            r"\bblender\b[^\n]*(?:--background|-b)\b[^\n]*(?:--python|-P)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "blender_bpy_bypass",
+        re.compile(r"\bimport\s+bpy\b|\bbpy\.[a-zA-Z_]|\bbpy\b", re.IGNORECASE),
+    ),
+    ("fluidsynth_cli", re.compile(r"\bfluidsynth\b", re.IGNORECASE)),
+    (
+        "reaper_cli_render",
+        re.compile(r"\breaper\b[^\n]*-renderproject\b", re.IGNORECASE),
+    ),
+    ("wm_settext_injection", re.compile(r"\bWM_SETTEXT\b", re.IGNORECASE)),
+    ("cdp_runtime_evaluate", re.compile(r"\bRuntime\.evaluate\b", re.IGNORECASE)),
+    (
+        "api_download_bypass",
+        re.compile(
+            r"\b(?:urllib(?:\.request)?\.(?:urlopen|urlretrieve)|curl\s+(?:-[A-Za-z0-9]+\s+)*https?://|wget\s+https?://)",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+def _iter_strings(value: Any) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping):
+        for v in value.values():
+            yield from _iter_strings(v)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _iter_strings(item)
+
+
+def validate_canon_law_1(
+    action_text: str,
+    *,
+    context: str = "choreographer",
+    metadata: Mapping[str, Any] | None = None,
+) -> None:
+    """Scan *action_text* and string values in *metadata* for banned hollowing patterns."""
+    candidates: list[str] = []
+    if action_text:
+        candidates.append(str(action_text))
+    if metadata is not None:
+        candidates.extend(_iter_strings(metadata))
+
+    for text in candidates:
+        for category, pattern in BANNED_HOLLOWING_PATTERNS:
+            match = pattern.search(text)
+            if match is not None:
+                raise CanonLawViolationError(
+                    f"Canon Law 1 violation ({category}) in {context}: {match.group(0)!r}",
+                    shortcut_category=category,
+                    matched_pattern=pattern.pattern,
+                    offending_text=match.group(0),
+                    context=context,
+                )
+
+
+@dataclass(frozen=True)
+class UniversalControlLandmark:
+    """Universal read-only perception landmark resolved without hardcoded coordinates."""
+
+    control_id: str
+    label: str
+    perception_source: str  # "uia_readonly" | "x11_readonly" | "jev_vision_landmark"
+    bbox: tuple[int, int, int, int]
+    confidence: float
+    vision_model_slug: str = MODEL_SLUG_JEV_1_16_0
+    hardware_input_channel: str = "os_hardware_input"
+    zero_hardcoded_coords: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "control_id": self.control_id,
+            "label": self.label,
+            "perception_source": self.perception_source,
+            "bbox": list(self.bbox),
+            "confidence": float(self.confidence),
+            "vision_model_slug": self.vision_model_slug,
+            "hardware_input_channel": self.hardware_input_channel,
+            "zero_hardcoded_coords": bool(self.zero_hardcoded_coords),
+        }
+
+
+class UniversalPerceptionResolver:
+    """Resolves UI control landmarks via read-only UIA/X11 trees or hosted Jev Vision."""
+
+    def __init__(
+        self,
+        *,
+        vision_landmark_fn: Callable[
+            [str, str, Mapping[str, Any] | None], Mapping[str, Any] | None
+        ]
+        | None = None,
+    ) -> None:
+        self._vision_landmark_fn = vision_landmark_fn
+
+    def resolve(
+        self,
+        query: str,
+        *,
+        app_id: str,
+        a11y_nodes: Sequence[Mapping[str, Any]] = (),
+        perception_backend: str = "uia_readonly",
+        frame_context: Mapping[str, Any] | None = None,
+    ) -> UniversalControlLandmark:
+        norm_query = str(query).strip().lower()
+        query_tokens = [tok for tok in re.split(r"[\s_\-]+", norm_query) if tok]
+
+        # 1. Search read-only UIA/X11 accessibility nodes first.
+        for idx, node in enumerate(a11y_nodes):
+            label = str(node.get("name") or node.get("label") or "").strip()
+            role = str(node.get("role") or "").strip()
+            haystack = f"{label} {role}".strip().lower()
+            if not haystack or not norm_query:
+                continue
+            if norm_query in haystack or (
+                query_tokens and all(tok in haystack for tok in query_tokens)
+            ):
+                raw_bbox = node.get("bbox") or (0, 0, 0, 0)
+                bbox = (
+                    int(raw_bbox[0]),
+                    int(raw_bbox[1]),
+                    int(raw_bbox[2]),
+                    int(raw_bbox[3]),
+                )
+                control_id = str(
+                    node.get("control_id") or node.get("id") or f"{app_id}:a11y:{idx}"
+                )
+                return UniversalControlLandmark(
+                    control_id=control_id,
+                    label=label or query,
+                    perception_source=perception_backend,
+                    bbox=bbox,
+                    confidence=float(node.get("confidence", 1.0)),
+                    vision_model_slug=MODEL_SLUG_JEV_1_16_0,
+                    hardware_input_channel="os_hardware_input",
+                    zero_hardcoded_coords=True,
+                )
+
+        # 2. Fallback to hosted Jev Vision landmark resolution.
+        if self._vision_landmark_fn is not None:
+            vision_hit = self._vision_landmark_fn(query, app_id, frame_context)
+            if vision_hit is not None:
+                raw_bbox = vision_hit.get("bbox") or (0, 0, 0, 0)
+                bbox = (
+                    int(raw_bbox[0]),
+                    int(raw_bbox[1]),
+                    int(raw_bbox[2]),
+                    int(raw_bbox[3]),
+                )
+                return UniversalControlLandmark(
+                    control_id=str(
+                        vision_hit.get("control_id") or f"{app_id}:jev:{norm_query}"
+                    ),
+                    label=str(vision_hit.get("label") or query),
+                    perception_source="jev_vision_landmark",
+                    bbox=bbox,
+                    confidence=float(vision_hit.get("confidence", 0.0)),
+                    vision_model_slug=MODEL_SLUG_JEV_1_16_0,
+                    hardware_input_channel="os_hardware_input",
+                    zero_hardcoded_coords=True,
+                )
+
+        raise VisualAssertionError(
+            f"Unable to resolve universal control landmark for {query!r} in {app_id!r}"
+        )
+
+
+@dataclass(frozen=True)
+class CrossAppHandoffArtifact:
+    """Verified handoff artifact passed between stages in a cross-app composition."""
+
+    artifact_id: str
+    stage_id: str
+    source_app_id: str
+    target_app_id: str
+    artifact_name: str
+    content_sha256: str
+    payload: dict[str, Any]
+    created_at: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "artifact_id": self.artifact_id,
+            "stage_id": self.stage_id,
+            "source_app_id": self.source_app_id,
+            "target_app_id": self.target_app_id,
+            "artifact_name": self.artifact_name,
+            "content_sha256": self.content_sha256,
+            "payload": dict(self.payload),
+            "created_at": float(self.created_at),
+        }
+
+
+@dataclass(frozen=True)
+class CrossAppStepReceipt:
+    """Verifiable execution receipt emitted for each stage of a cross-app composition."""
+
+    step_id: str
+    app_id: str
+    lane_id: str
+    action: str
+    hardware_input_channel: str
+    perception_landmark: UniversalControlLandmark | None
+    canon_law_1_verified: bool
+    handoff_artifacts_in: tuple[str, ...]
+    handoff_artifacts_out: tuple[str, ...]
+    status: str
+    jev_model_slug: str
+    receipt_sha256: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "step_id": self.step_id,
+            "app_id": self.app_id,
+            "lane_id": self.lane_id,
+            "action": self.action,
+            "hardware_input_channel": self.hardware_input_channel,
+            "perception_landmark": (
+                self.perception_landmark.to_dict()
+                if self.perception_landmark is not None
+                else None
+            ),
+            "canon_law_1_verified": bool(self.canon_law_1_verified),
+            "handoff_artifacts_in": list(self.handoff_artifacts_in),
+            "handoff_artifacts_out": list(self.handoff_artifacts_out),
+            "status": self.status,
+            "jev_model_slug": self.jev_model_slug,
+            "receipt_sha256": self.receipt_sha256,
+        }
 
 
 class ReversibilityClass(str, Enum):
@@ -3327,6 +3605,16 @@ class MultiAppChoreographer:
             )
 
         plan.validate(repo_root=self.repo_root)
+        for _lane in plan.lanes:
+            validate_canon_law_1(
+                _lane.action,
+                context=f"choreographer.lane:{_lane.lane_id}.action",
+            )
+            if _lane.target:
+                validate_canon_law_1(
+                    _lane.target,
+                    context=f"choreographer.lane:{_lane.lane_id}.target",
+                )
         validate_private_dir(
             self.artifact_dir,
             repo_root=self.repo_root,
@@ -3774,6 +4062,261 @@ class MultiAppChoreographer:
             visual_assertion_receipts=visual_assertion_receipts,
             rollback_receipts=rollback_receipts,
         )
+
+    def execute_composition(
+        self,
+        receipt: Any,
+        *,
+        stage_executors: Mapping[
+            str,
+            Callable[
+                [str, dict[str, Any], UniversalControlLandmark | None],
+                dict[str, Any],
+            ],
+        ]
+        | None = None,
+        perception_resolver: UniversalPerceptionResolver | None = None,
+        a11y_snapshots: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+        control_queries: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Execute a composed cross-app plan with Canon Law 1 and perception receipts."""
+        raw_nodes = getattr(getattr(receipt, "plan", None), "nodes", ()) or ()
+        act_nodes = [
+            node for node in raw_nodes if getattr(node, "kind", None) == "ghost_hands_act"
+        ]
+
+        lanes: list[ChoreographyLaneSpec] = []
+        node_by_id: dict[str, Any] = {}
+        producer_by_artifact: dict[str, str] = {}
+        consumers_by_artifact: dict[str, list[str]] = {}
+        landmarks_by_node: dict[str, UniversalControlLandmark | None] = {}
+
+        for node in act_nodes:
+            node_id = str(getattr(node, "id", None) or getattr(node, "node_id", ""))
+            spec = dict(getattr(node, "spec", {}) or {})
+            node_by_id[node_id] = node
+            validate_canon_law_1(
+                str(spec.get("action", "")),
+                context=f"execute_composition:{node_id}",
+                metadata=spec,
+            )
+            handoff_out = spec.get("handoff_out")
+            if isinstance(handoff_out, str) and handoff_out.strip():
+                producer_by_artifact[handoff_out] = node_id
+            handoff_in = spec.get("handoff_in")
+            if isinstance(handoff_in, str) and handoff_in.strip():
+                consumers_by_artifact.setdefault(handoff_in, []).append(node_id)
+            elif isinstance(handoff_in, (list, tuple)):
+                for art in handoff_in:
+                    if isinstance(art, str) and art.strip():
+                        consumers_by_artifact.setdefault(art, []).append(node_id)
+
+        for node in act_nodes:
+            node_id = str(getattr(node, "id", None) or getattr(node, "node_id", ""))
+            spec = dict(getattr(node, "spec", {}) or {})
+            app_id = str(spec.get("app_id") or spec.get("target_app_id") or node_id)
+            action = str(spec.get("action") or "inspect")
+            target = str(spec.get("target") or "")
+            surface_kind = (
+                SURFACE_BROWSER_TAB_GROUP
+                if spec.get("lane_kind") == "private_chrome"
+                else SURFACE_DESKTOP_HDESK
+            )
+
+            handoff_out = spec.get("handoff_out")
+            produces_artifact = (
+                str(handoff_out)
+                if isinstance(handoff_out, str) and handoff_out.strip()
+                else None
+            )
+
+            raw_in = spec.get("handoff_in")
+            consumes_list: list[str] = []
+            if isinstance(raw_in, str) and raw_in.strip():
+                consumes_list.append(raw_in)
+            elif isinstance(raw_in, (list, tuple)):
+                consumes_list.extend(str(a) for a in raw_in if isinstance(a, str) and a.strip())
+
+            deps: list[str] = list(getattr(node, "depends_on", ()) or ())
+            for art in consumes_list:
+                prod_id = producer_by_artifact.get(art)
+                if prod_id and prod_id not in deps and prod_id != node_id:
+                    deps.append(prod_id)
+
+            query = (
+                (control_queries or {}).get(node_id)
+                or (control_queries or {}).get(app_id)
+                or spec.get("control_query")
+            )
+            landmark: UniversalControlLandmark | None = None
+            if (
+                perception_resolver is not None
+                and query
+                and (
+                    (a11y_snapshots and node_id in a11y_snapshots)
+                    or (a11y_snapshots and app_id in a11y_snapshots)
+                    or perception_resolver._vision_landmark_fn is not None
+                )
+            ):
+                nodes_for_app = ()
+                if a11y_snapshots:
+                    nodes_for_app = (
+                        a11y_snapshots.get(node_id)
+                        or a11y_snapshots.get(app_id)
+                        or ()
+                    )
+                landmark = perception_resolver.resolve(
+                    str(query),
+                    app_id=app_id,
+                    a11y_nodes=nodes_for_app,
+                    perception_backend=str(
+                        spec.get("perception_backend", "uia_readonly")
+                    ),
+                    frame_context=spec,
+                )
+            landmarks_by_node[node_id] = landmark
+
+            policy_action = (
+                ("navigate" if surface_kind == SURFACE_BROWSER_TAB_GROUP else "inspect")
+                if action.startswith("execute_workflow_step:")
+                else action
+            )
+            lanes.append(
+                ChoreographyLaneSpec(
+                    lane_id=node_id,
+                    surface_kind=surface_kind,
+                    app_origin=(
+                        f"https://{app_id}.local"
+                        if surface_kind == SURFACE_BROWSER_TAB_GROUP
+                        else f"app://{app_id}"
+                    ),
+                    action=policy_action,
+                    target=target,
+                    depends_on=tuple(deps),
+                    produces_artifact=produces_artifact,
+                    consumes_artifacts=tuple(consumes_list),
+                    context=spec,
+                )
+            )
+
+        plan_id = f"comp-{getattr(receipt, 'receipt_id', None) or uuid.uuid4().hex[:8]}"
+        plan = ChoreographyPlan(plan_id=plan_id, lanes=tuple(lanes))
+
+        exec_map: dict[
+            str, Callable[[ChoreographyLaneSpec, dict[str, Any]], Any]
+        ] = {}
+        stage_exec_map = dict(stage_executors or {})
+        for lane in lanes:
+            nid = lane.lane_id
+            lane_app_id = str((lane.context or {}).get("app_id") or nid)
+            stage_fn = stage_exec_map.get(nid) or stage_exec_map.get(lane_app_id)
+            lm = landmarks_by_node.get(nid)
+            if stage_fn is not None:
+
+                def _make_exec(
+                    _fn: Callable[
+                        [str, dict[str, Any], UniversalControlLandmark | None],
+                        dict[str, Any],
+                    ],
+                    _nid: str,
+                    _lm: UniversalControlLandmark | None,
+                ) -> Callable[[ChoreographyLaneSpec, dict[str, Any]], dict[str, Any]]:
+                    def _run(_lane: ChoreographyLaneSpec, consumed: dict[str, Any]) -> dict[str, Any]:
+                        return _fn(_nid, consumed, _lm)
+
+                    return _run
+
+                exec_map[nid] = _make_exec(stage_fn, nid, lm)
+
+        report = self.run(plan, executors=exec_map)
+
+        step_receipts: list[CrossAppStepReceipt] = []
+        handoff_artifacts: list[CrossAppHandoffArtifact] = []
+        now = time.time()
+
+        for lane in lanes:
+            nid = lane.lane_id
+            res = report.lane_results.get(nid)
+            status = res.status if res is not None else "SKIPPED"
+            spec = dict(lane.context)
+            app_id = str(spec.get("app_id") or spec.get("target_app_id") or nid)
+            lm = landmarks_by_node.get(nid)
+            h_in = tuple(lane.consumes_artifacts)
+            h_out = (lane.produces_artifact,) if lane.produces_artifact else ()
+
+            digest_payload = json.dumps(
+                {
+                    "step_id": nid,
+                    "app_id": app_id,
+                    "lane_id": nid,
+                    "action": lane.action,
+                    "status": status,
+                    "handoff_artifacts_in": list(h_in),
+                    "handoff_artifacts_out": list(h_out),
+                    "jev_model_slug": MODEL_SLUG_JEV_1_16_0,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            receipt_sha256 = hashlib.sha256(digest_payload).hexdigest()
+
+            step_receipts.append(
+                CrossAppStepReceipt(
+                    step_id=nid,
+                    app_id=app_id,
+                    lane_id=nid,
+                    action=lane.action,
+                    hardware_input_channel="os_hardware_input",
+                    perception_landmark=lm,
+                    canon_law_1_verified=True,
+                    handoff_artifacts_in=h_in,
+                    handoff_artifacts_out=h_out,
+                    status=status,
+                    jev_model_slug=MODEL_SLUG_JEV_1_16_0,
+                    receipt_sha256=receipt_sha256,
+                )
+            )
+
+            if lane.produces_artifact and res is not None and res.status == "SUCCEEDED":
+                art_name = lane.produces_artifact
+                payload = res.output if isinstance(res.output, dict) else {"value": res.output}
+                art_bytes = json.dumps(
+                    payload, sort_keys=True, separators=(",", ":"), default=str
+                ).encode("utf-8")
+                content_sha = hashlib.sha256(art_bytes).hexdigest()
+                consumer_ids = consumers_by_artifact.get(art_name, [])
+                target_app = (
+                    str(
+                        dict(getattr(node_by_id[consumer_ids[0]], "spec", {}) or {}).get(
+                            "app_id", consumer_ids[0]
+                        )
+                    )
+                    if consumer_ids
+                    else ""
+                )
+                handoff_artifacts.append(
+                    CrossAppHandoffArtifact(
+                        artifact_id=f"art-{report.run_id}-{nid}",
+                        stage_id=nid,
+                        source_app_id=app_id,
+                        target_app_id=target_app,
+                        artifact_name=art_name,
+                        content_sha256=content_sha,
+                        payload=dict(payload),
+                        created_at=now,
+                    )
+                )
+
+        return {
+            "status": report.status,
+            "plan_id": report.plan_id,
+            "run_id": report.run_id,
+            "jev_model_slug": MODEL_SLUG_JEV_1_16_0,
+            "canon_law_1_enforced": True,
+            "step_receipts": step_receipts,
+            "handoff_artifacts": handoff_artifacts,
+            "plan_report": report,
+        }
 
 
 def _run_verify_plan() -> dict[str, Any]:

@@ -1605,6 +1605,186 @@ def _healer_upgrade_lock() -> Iterator[tuple[bool, Path, str | None]]:
             _release_if_owned(lp, tok)
 
 
+def _extract_shebang_interpreter(bin_path: Path) -> str | None:
+    """Return the interpreter path from a script's ``#!`` shebang line, if present."""
+    try:
+        with bin_path.open("rb") as handle:
+            first_line = handle.readline(4096)
+    except OSError:
+        return None
+    if not first_line.startswith(b"#!"):
+        return None
+    text = first_line[2:].decode("utf-8", errors="replace").strip()
+    if not text:
+        return None
+    if text[0] in ('"', "'"):
+        quote = text[0]
+        end = text.find(quote, 1)
+        return text[1:end].strip() if end != -1 else text[1:].strip()
+    return text.split(None, 1)[0].strip()
+
+
+def _is_valid_dist_info(dist_dir: Path) -> tuple[bool, str]:
+    """Return ``(is_valid, reason)`` for a ``fractalpus-*.dist-info`` directory."""
+    meta = dist_dir / "METADATA"
+    if not meta.is_file():
+        return False, "missing_metadata"
+    try:
+        text = meta.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return False, f"unreadable_metadata:{exc}"
+    has_name = False
+    has_version = False
+    for line in text.splitlines():
+        if not line.strip():
+            break
+        lower = line.lower()
+        if lower.startswith("name:") and line.split(":", 1)[1].strip():
+            has_name = True
+        elif lower.startswith("version:") and line.split(":", 1)[1].strip():
+            has_version = True
+    if not has_name or not has_version:
+        return False, "missing_name_or_version"
+    return True, ""
+
+
+def detect_dirty_install_states(
+    *,
+    site_packages_dirs: list[Path | str] | None = None,
+    bin_dirs: list[Path | str] | None = None,
+    plugins_dir: Path | str | None = None,
+    python_executable: str | None = None,
+) -> dict[str, Any]:
+    """Detect broken wheels, editable shadows, and stale console-script binaries."""
+    effective_sp = _discover_site_packages_dirs(site_packages_dirs, plugins_dir=plugins_dir)
+    broken_wheels: list[dict[str, Any]] = []
+    editable_shadows: list[dict[str, Any]] = []
+    stale_binaries: list[dict[str, Any]] = []
+    issues: list[str] = []
+
+    for sp_dir in effective_sp:
+        if not sp_dir.is_dir():
+            continue
+        try:
+            entries = sorted(sp_dir.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+
+        valid_wheels: list[Path] = []
+        editable_candidates: list[Path] = []
+
+        for entry in entries:
+            name_lower = entry.name.lower()
+            if (
+                name_lower.startswith("fractalpus-")
+                and name_lower.endswith(".dist-info")
+                and entry.is_dir()
+            ):
+                is_valid, reason = _is_valid_dist_info(entry)
+                if is_valid:
+                    valid_wheels.append(entry)
+                else:
+                    broken_wheels.append(
+                        {"path": str(entry), "kind": "dist-info", "reason": reason}
+                    )
+                    issues.append(f"broken_wheel:{entry}:{reason}")
+                continue
+
+            is_pth = "fractalpus" in name_lower and name_lower.endswith(".pth")
+            is_egg_link = name_lower == "fractalpus.egg-link"
+            if (is_pth or is_egg_link) and entry.is_file():
+                is_editable = name_lower.startswith("__editable__.fractalpus") or is_egg_link
+                if is_editable:
+                    editable_candidates.append(entry)
+                try:
+                    lines = [
+                        ln.strip()
+                        for ln in entry.read_text(encoding="utf-8", errors="replace").splitlines()
+                        if ln.strip() and not ln.strip().startswith("#")
+                    ]
+                except OSError as exc:
+                    broken_wheels.append(
+                        {
+                            "path": str(entry),
+                            "kind": "egg-link" if is_egg_link else "pth",
+                            "reason": f"unreadable:{exc}",
+                        }
+                    )
+                    issues.append(f"broken_wheel:{entry}:unreadable:{exc}")
+                    continue
+                target_lines = [ln for ln in lines if not ln.startswith("import ")]
+                if target_lines:
+                    missing_targets: list[str] = []
+                    for tgt in target_lines:
+                        tgt_path = Path(tgt)
+                        resolved_tgt = tgt_path if tgt_path.is_absolute() else (sp_dir / tgt)
+                        if not resolved_tgt.exists():
+                            missing_targets.append(tgt)
+                    if missing_targets:
+                        broken_wheels.append(
+                            {
+                                "path": str(entry),
+                                "kind": "egg-link" if is_egg_link else "pth",
+                                "reason": "missing_target",
+                                "missing_targets": missing_targets,
+                            }
+                        )
+                        issues.append(f"broken_wheel:{entry}:missing_target")
+
+        if valid_wheels and editable_candidates:
+            wheel_paths = [str(w) for w in valid_wheels]
+            for cand in editable_candidates:
+                editable_shadows.append(
+                    {
+                        "path": str(cand),
+                        "kind": "egg-link" if cand.name.lower().endswith(".egg-link") else "pth",
+                        "coexists_with": wheel_paths,
+                    }
+                )
+                issues.append(f"editable_shadow:{cand}")
+
+    norm_expected_py = _normalize_scope_path(python_executable) if python_executable else ""
+    for raw_bin in (bin_dirs or []):
+        bin_dir = Path(raw_bin)
+        if not bin_dir.is_dir():
+            continue
+        for fname in ("fractalpus", "fractalpus.exe", "fractalpus-script.py"):
+            cand = bin_dir / fname
+            if not cand.is_file():
+                continue
+            shebang = _extract_shebang_interpreter(cand)
+            if not shebang:
+                continue
+            shebang_path = Path(shebang)
+            if not shebang_path.exists():
+                stale_binaries.append(
+                    {
+                        "path": str(cand),
+                        "shebang": shebang,
+                        "reason": "missing_interpreter",
+                    }
+                )
+                issues.append(f"stale_binary:{cand}:missing_interpreter")
+            elif norm_expected_py and _normalize_scope_path(shebang) != norm_expected_py:
+                stale_binaries.append(
+                    {
+                        "path": str(cand),
+                        "shebang": shebang,
+                        "expected_python": python_executable,
+                        "reason": "interpreter_mismatch",
+                    }
+                )
+                issues.append(f"stale_binary:{cand}:interpreter_mismatch")
+
+    return {
+        "ok": not broken_wheels and not editable_shadows and not stale_binaries,
+        "broken_wheels": broken_wheels,
+        "editable_shadows": editable_shadows,
+        "stale_binaries": stale_binaries,
+        "issues": issues,
+    }
+
+
 def heal_dirty_install(
     *,
     repo_root: Path | str | None = None,
@@ -1612,6 +1792,8 @@ def heal_dirty_install(
     home_dir: Path | str | None = None,
     dry_run: bool = False,
     site_packages_dirs: list[Path | str] | None = None,
+    bin_dirs: list[Path | str] | None = None,
+    receipt_path: Path | str | None = None,
     python_prober: Callable[[str | Path], dict[str, Any]] | None = None,
     process_lister: Callable[[], list[dict[str, Any]]] | None = None,
     process_killer: Callable[[int], bool] | None = None,
@@ -1702,6 +1884,23 @@ def heal_dirty_install(
                 "repo_root": str(resolved_repo),
                 "plugins_dir": str(resolved_plugins),
                 "errors": errors,
+                "dirty_states": {
+                    "before": {
+                        "ok": False,
+                        "broken_wheels": [],
+                        "editable_shadows": [],
+                        "stale_binaries": [],
+                        "issues": [],
+                    },
+                    "after": {
+                        "ok": False,
+                        "broken_wheels": [],
+                        "editable_shadows": [],
+                        "stale_binaries": [],
+                        "issues": [],
+                    },
+                    "repaired": [],
+                },
                 "split_brain": {
                     "ok": False,
                     "dry_run": bool(dry_run),
@@ -1757,6 +1956,37 @@ def heal_dirty_install(
             home_dir=resolved_home if home_dir is not None else None,
             repo_root=resolved_repo,
         )
+        dirty_states_before = detect_dirty_install_states(
+            site_packages_dirs=effective_sp_dirs,
+            bin_dirs=bin_dirs,
+            plugins_dir=resolved_plugins,
+        )
+        repaired_dirty_states: list[dict[str, Any]] = []
+        if not dry_run:
+            dirty_targets = (
+                list(dirty_states_before["broken_wheels"])
+                + list(dirty_states_before["editable_shadows"])
+                + list(dirty_states_before["stale_binaries"])
+            )
+            for item in dirty_targets:
+                res = remove_path_resilient(
+                    item["path"],
+                    max_retries=max_retries,
+                    retry_delay_s=retry_delay_s,
+                    remove_fn=remove_fn,
+                )
+                repaired_dirty_states.append(res)
+                if not res.get("ok"):
+                    errors.append(
+                        f"dirty_state_remove_failed:{item['path']}:{res.get('error', '')}"
+                    )
+            dirty_states_after = detect_dirty_install_states(
+                site_packages_dirs=effective_sp_dirs,
+                bin_dirs=bin_dirs,
+                plugins_dir=resolved_plugins,
+            )
+        else:
+            dirty_states_after = dirty_states_before
         sp_scan = scan_site_packages_conflicts(
             site_packages_dirs=effective_sp_dirs,
             authoritative_version=auth_version,
@@ -1925,12 +2155,17 @@ def heal_dirty_install(
         and (True if doctor_summary is None else doctor_summary["ok"])
     )
 
-    return {
+    result: dict[str, Any] = {
         "ok": bool(ok),
         "dry_run": bool(dry_run),
         "repo_root": str(resolved_repo),
         "plugins_dir": str(resolved_plugins),
         "errors": errors,
+        "dirty_states": {
+            "before": dirty_states_before,
+            "after": dirty_states_after,
+            "repaired": repaired_dirty_states,
+        },
         "split_brain": split_brain_result,
         "mcp_processes": mcp_result,
         "lockfile": lockfile_result,
@@ -1938,3 +2173,22 @@ def heal_dirty_install(
         "shadow_eviction": shadow_result,
         "doctor": doctor_summary,
     }
+    if receipt_path is not None:
+        from fractalpus.upgrade_cells.canary_rollback import write_upgrade_receipt
+
+        receipt = write_upgrade_receipt(
+            receipt_path,
+            {
+                "event": "dirty_install_heal",
+                "timestamp_utc": _utc_now_iso(),
+                "ok": bool(ok),
+                "dry_run": bool(dry_run),
+                "repo_root": str(resolved_repo),
+                "plugins_dir": str(resolved_plugins),
+                "errors": list(errors),
+                "dirty_states_before_ok": bool(dirty_states_before["ok"]),
+                "dirty_states_after_ok": bool(dirty_states_after["ok"]),
+            },
+        )
+        result["receipt"] = receipt
+    return result

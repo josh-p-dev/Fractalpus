@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import glob
 import json
 import os
@@ -12,6 +13,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
@@ -671,6 +673,12 @@ def shatter_wave(
     }
     metadata["merkle_root"] = s0_merkle_root
     metadata["s0_engine"] = str(s0_graph.get("engine") or "python_s0")
+    arbiter_lanes = manifest_lanes if isinstance(manifest_lanes, list) else []
+    disjoint_arbiter_s0 = arbitrate_lanes_disjoint_s0(arbiter_lanes, repo_root=root)
+    report["disjoint_arbiter_s0"] = disjoint_arbiter_s0
+    metadata["disjoint_arbiter_backend"] = str(
+        disjoint_arbiter_s0.get("backend") or "python_fallback"
+    )
     report["wave_id"] = resolved_wave_id
     report["dry_run"] = dry_run
 
@@ -864,16 +872,423 @@ def _globs_overlap(glob_a: str, glob_b: str) -> bool:
     return pa == pb or pa.startswith(pb + "/") or pb.startswith(pa + "/")
 
 
+def resolve_disjoint_glob_s0_binary(repo_root: str | Path | None = None) -> Path | None:
+    """Resolve the compiled Blood S0 ``disjoint_glob_s0`` binary if present."""
+    env_bin = str(os.environ.get("FRACTALPUS_DISJOINT_GLOB_S0_BIN") or "").strip()
+    if env_bin:
+        candidate = Path(env_bin)
+        if candidate.is_file():
+            return candidate
+
+    exe_names = (
+        ("disjoint_glob_s0.exe", "disjoint_glob_s0")
+        if os.name == "nt"
+        else ("disjoint_glob_s0", "disjoint_glob_s0.exe")
+    )
+
+    search_roots: list[Path] = []
+    if repo_root is not None:
+        search_roots.append(Path(repo_root).resolve())
+    pkg_root = Path(__file__).resolve().parents[2]
+    if pkg_root not in search_roots:
+        search_roots.append(pkg_root)
+
+    for root in search_roots:
+        crate_dir = root / "fractalpus-native" / "disjoint_glob_s0"
+        for base_dir in (crate_dir / "build", crate_dir):
+            for name in exe_names:
+                candidate = base_dir / name
+                if candidate.is_file():
+                    return candidate
+    return None
+
+
+def _has_glob_wildcards(pattern: str) -> bool:
+    return any(ch in pattern for ch in ("*", "?", "["))
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """Compile a POSIX glob pattern supporting ``**``, ``*``, and ``?`` into a regex."""
+    i = 0
+    n = len(pattern)
+    parts: list[str] = ["^"]
+    while i < n:
+        ch = pattern[i]
+        if ch == "*":
+            if i + 1 < n and pattern[i + 1] == "*":
+                if i + 2 < n and pattern[i + 2] == "/":
+                    parts.append("(?:.*/)?")
+                    i += 3
+                else:
+                    parts.append(".*")
+                    i += 2
+            else:
+                parts.append("[^/]*")
+                i += 1
+        elif ch == "?":
+            parts.append("[^/]")
+            i += 1
+        else:
+            parts.append(re.escape(ch))
+            i += 1
+    parts.append("$")
+    return re.compile("".join(parts))
+
+
+def _literal_prefix(pattern: str) -> str:
+    idx = len(pattern)
+    for ch in ("*", "?", "["):
+        pos = pattern.find(ch)
+        if pos != -1 and pos < idx:
+            idx = pos
+    return pattern[:idx].rstrip("/")
+
+
+def _literal_suffix(pattern: str) -> str:
+    last_wild = max(pattern.rfind("*"), pattern.rfind("?"), pattern.rfind("]"))
+    if last_wild == -1:
+        return pattern
+    return pattern[last_wild + 1 :]
+
+
+def _glob_matches_path(pattern: str, path: str) -> bool:
+    if not pattern or not path:
+        return False
+    if not _has_glob_wildcards(pattern):
+        return pattern == path or path.startswith(pattern + "/")
+    if _glob_to_regex(pattern).match(path):
+        return True
+    return fnmatch.fnmatchcase(path, pattern)
+
+
+def _patterns_overlap_s0(pat_a: str, pat_b: str) -> bool:
+    if not pat_a or not pat_b:
+        return False
+    if pat_a == pat_b:
+        return True
+    a_wild = _has_glob_wildcards(pat_a)
+    b_wild = _has_glob_wildcards(pat_b)
+    if not a_wild and not b_wild:
+        return pat_a.startswith(pat_b + "/") or pat_b.startswith(pat_a + "/")
+    if a_wild and not b_wild:
+        if _glob_matches_path(pat_a, pat_b):
+            return True
+        pa = _literal_prefix(pat_a)
+        return bool(pa) and (pa == pat_b or pa.startswith(pat_b + "/"))
+    if b_wild and not a_wild:
+        if _glob_matches_path(pat_b, pat_a):
+            return True
+        pb = _literal_prefix(pat_b)
+        return bool(pb) and (pb == pat_a or pb.startswith(pat_a + "/"))
+    if _glob_matches_path(pat_a, pat_b) or _glob_matches_path(pat_b, pat_a):
+        return True
+    pa = _literal_prefix(pat_a)
+    pb = _literal_prefix(pat_b)
+    if pa and pb and not (pa == pb or pa.startswith(pb + "/") or pb.startswith(pa + "/")):
+        return False
+    sa = _literal_suffix(pat_a)
+    sb = _literal_suffix(pat_b)
+    return not (sa and sb and not (sa.endswith(sb) or sb.endswith(sa)))
+
+
+def _arbitrate_lanes_python_s0(
+    norm_lanes: Sequence[Mapping[str, Any]],
+    norm_locks: Sequence[Mapping[str, str]],
+) -> dict[str, Any]:
+    """Pure-Python parity-matched Stage-0 disjoint-glob and merge-conflict arbiter."""
+    overlaps: list[dict[str, Any]] = []
+    lock_conflicts: list[dict[str, Any]] = []
+    predicted_merge_conflicts: list[dict[str, Any]] = []
+    seen_merge_keys: set[tuple[str, str, str, str]] = set()
+    seen_overlap_keys: set[tuple[str, str, str, tuple[str, ...]]] = set()
+    seen_lock_keys: set[tuple[str, str, str]] = set()
+
+    def _add_overlap(kind: str, path: str, other_path: str, lanes_involved: Sequence[str]) -> None:
+        sorted_lanes = sorted(str(x) for x in lanes_involved)
+        key = (kind, path, other_path, tuple(sorted_lanes))
+        if key in seen_overlap_keys:
+            return
+        seen_overlap_keys.add(key)
+        overlaps.append(
+            {
+                "kind": kind,
+                "path": path,
+                "other_path": other_path,
+                "lanes": sorted_lanes,
+            }
+        )
+
+    def _add_merge_conflict(lane_a: str, lane_b: str, path: str, reason: str) -> None:
+        a, b = (lane_a, lane_b) if lane_a <= lane_b else (lane_b, lane_a)
+        key = (a, b, path, reason)
+        if key in seen_merge_keys:
+            return
+        seen_merge_keys.add(key)
+        predicted_merge_conflicts.append(
+            {
+                "lane_a": a,
+                "lane_b": b,
+                "path": path,
+                "reason": reason,
+            }
+        )
+
+    def _add_lock_conflict(path: str, lock_owner: str, lane_slot: str) -> None:
+        key = (path, lock_owner, lane_slot)
+        if key in seen_lock_keys:
+            return
+        seen_lock_keys.add(key)
+        lock_conflicts.append(
+            {
+                "path": path,
+                "lock_owner": lock_owner,
+                "lane": lane_slot,
+            }
+        )
+
+    # 1. Duplicate slot detection (O(N))
+    slot_counts: dict[str, list[str]] = {}
+    for lane in norm_lanes:
+        slot = str(lane.get("slot") or "")
+        slot_counts.setdefault(slot.casefold(), []).append(slot)
+    for folded, raw_slots in sorted(slot_counts.items()):
+        if len(raw_slots) > 1:
+            rep = raw_slots[0]
+            _add_overlap("duplicate_slot", rep, rep, raw_slots)
+            _add_merge_conflict(rep, raw_slots[1], rep, "duplicate_slot")
+
+    # 2. Index exact paths & wildcard patterns (O(N))
+    exact_owners: dict[str, list[str]] = {}
+    wildcard_entries: list[tuple[str, str]] = []  # (slot, pattern)
+    lane_all_patterns: list[tuple[str, list[str]]] = []
+
+    for lane in norm_lanes:
+        slot = str(lane.get("slot") or "")
+        combined = list(
+            dict.fromkeys(
+                [str(p) for p in (lane.get("files") or ()) if str(p)]
+                + [str(g) for g in (lane.get("owned_globs") or ()) if str(g)]
+            )
+        )
+        lane_all_patterns.append((slot, combined))
+        for pat in combined:
+            if _has_glob_wildcards(pat):
+                wildcard_entries.append((slot, pat))
+            else:
+                owners = exact_owners.setdefault(pat, [])
+                if slot not in owners:
+                    owners.append(slot)
+
+    # 3. Exact path collisions (O(N))
+    for path, owners in sorted(exact_owners.items()):
+        if len(owners) > 1:
+            sorted_owners = sorted(owners)
+            _add_overlap("exact_overlap", path, path, sorted_owners)
+            for idx_a in range(len(sorted_owners)):
+                for idx_b in range(idx_a + 1, len(sorted_owners)):
+                    _add_merge_conflict(sorted_owners[idx_a], sorted_owners[idx_b], path, "exact_overlap")
+
+    # 4. Directory prefix collisions (O(N * depth))
+    for path, owners in sorted(exact_owners.items()):
+        parts = path.split("/")
+        for depth in range(1, len(parts)):
+            anc = "/".join(parts[:depth])
+            anc_owners = exact_owners.get(anc)
+            if not anc_owners:
+                continue
+            for lane_a in anc_owners:
+                for lane_b in owners:
+                    if lane_a == lane_b:
+                        continue
+                    _add_overlap("prefix_overlap", anc, path, [lane_a, lane_b])
+                    _add_merge_conflict(lane_a, lane_b, path, "prefix_overlap")
+
+    # 5. Wildcard glob collisions (only runs when wildcards are present)
+    if wildcard_entries:
+        for wild_slot, wild_pat in wildcard_entries:
+            for other_slot, other_pats in lane_all_patterns:
+                if other_slot == wild_slot:
+                    continue
+                for other_pat in other_pats:
+                    if _patterns_overlap_s0(wild_pat, other_pat):
+                        _add_overlap("glob_overlap", wild_pat, other_pat, [wild_slot, other_slot])
+                        _add_merge_conflict(wild_slot, other_slot, other_pat, "glob_overlap")
+
+    # 6. Active file-lock contention
+    for lock in norm_locks:
+        lock_path = lock["path"]
+        lock_owner = lock["owner"]
+        if not lock_path:
+            continue
+        # Direct exact match
+        for lane_slot in exact_owners.get(lock_path, ()):
+            if lane_slot != lock_owner:
+                _add_lock_conflict(lock_path, lock_owner, lane_slot)
+        # Ancestor directory match (lane owns parent dir of locked file)
+        parts = lock_path.split("/")
+        for depth in range(1, len(parts)):
+            anc = "/".join(parts[:depth])
+            for lane_slot in exact_owners.get(anc, ()):
+                if lane_slot != lock_owner:
+                    _add_lock_conflict(lock_path, lock_owner, lane_slot)
+        # Wildcard match
+        for wild_slot, wild_pat in wildcard_entries:
+            if wild_slot != lock_owner and _patterns_overlap_s0(wild_pat, lock_path):
+                _add_lock_conflict(lock_path, lock_owner, wild_slot)
+
+    return {
+        "ok": True,
+        "lane_count": len(norm_lanes),
+        "disjoint_verified": len(overlaps) == 0 and len(lock_conflicts) == 0,
+        "overlap_count": len(overlaps),
+        "overlaps": overlaps,
+        "lock_conflicts": lock_conflicts,
+        "predicted_merge_conflicts": predicted_merge_conflicts,
+        "merge_conflict_count": len(predicted_merge_conflicts),
+    }
+
+
+def arbitrate_lanes_disjoint_s0(
+    lanes: Sequence[Mapping[str, Any]],
+    *,
+    active_locks: Sequence[Mapping[str, Any]] | None = None,
+    repo_root: str | Path | None = None,
+    prefer_native: bool = True,
+    timeout_s: float = 5.0,
+) -> dict[str, Any]:
+    """Arbitrate lane disjointness, file-lock contention, and merge conflicts via Blood S0.
+
+    Prefers the compiled ``disjoint_glob_s0`` Blood binary when ``prefer_native=True``
+    and not disabled via ``FRACTALPUS_DISJOINT_GLOB_S0_DISABLE=1``, with a full
+    parity-matched pure-Python fallback and zero hardcoded lane caps.
+    """
+    t0 = time.perf_counter()
+    norm_lanes = _normalize_lane_specs(lanes)
+    payload_lanes = [
+        {
+            "slot": str(ln.get("slot") or ""),
+            "files": [str(f) for f in (ln.get("files") or ()) if str(f)],
+            "owned_globs": [str(g) for g in (ln.get("owned_globs") or ()) if str(g)],
+            "dependencies": [str(d) for d in (ln.get("dependencies") or ()) if str(d)],
+        }
+        for ln in norm_lanes
+    ]
+    norm_locks: list[dict[str, str]] = []
+    for raw_lock in active_locks or ():
+        if not isinstance(raw_lock, Mapping):
+            continue
+        lpath = _normalize_path_token(str(raw_lock.get("path") or ""))
+        if not lpath:
+            continue
+        lowner = str(
+            raw_lock.get("owner")
+            or raw_lock.get("lane")
+            or raw_lock.get("slot")
+            or ""
+        ).strip()
+        norm_locks.append({"path": lpath, "owner": lowner})
+
+    disable_env = (
+        str(os.environ.get("FRACTALPUS_DISJOINT_GLOB_S0_DISABLE") or "").strip().lower()
+        in ("1", "true", "yes")
+    )
+    fallback_reason: str | None = None
+
+    if prefer_native and not disable_env:
+        binary = resolve_disjoint_glob_s0_binary(repo_root)
+        if binary is not None:
+            request_payload = json.dumps(
+                {
+                    "op": "arbitrate",
+                    "lanes": payload_lanes,
+                    "active_locks": norm_locks,
+                }
+            )
+            try:
+                proc = subprocess.run(
+                    [str(binary)],
+                    input=request_payload,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=timeout_s,
+                    check=False,
+                    **windows_silent_subprocess_kwargs(),
+                )
+            except subprocess.TimeoutExpired:
+                fallback_reason = "native_timeout"
+            except OSError as exc:
+                fallback_reason = f"native_os_error:{exc}"
+            else:
+                if proc.returncode != 0:
+                    fallback_reason = f"native_exit_{proc.returncode}"
+                else:
+                    try:
+                        parsed = json.loads(proc.stdout)
+                    except (ValueError, TypeError) as exc:
+                        fallback_reason = f"native_invalid_json:{exc}"
+                    else:
+                        if isinstance(parsed, Mapping) and parsed.get("ok") is True:
+                            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                            overlaps = list(parsed.get("overlaps") or ())
+                            lock_conflicts = list(parsed.get("lock_conflicts") or ())
+                            predicted = list(parsed.get("predicted_merge_conflicts") or ())
+                            return {
+                                "ok": True,
+                                "backend": str(parsed.get("backend") or "blood_s0"),
+                                "used_native": True,
+                                "elapsed_ms": elapsed_ms,
+                                "lane_count": int(parsed.get("lane_count", len(payload_lanes))),
+                                "disjoint_verified": bool(parsed.get("disjoint_verified", False)),
+                                "overlap_count": int(parsed.get("overlap_count", len(overlaps))),
+                                "overlaps": overlaps,
+                                "lock_conflicts": lock_conflicts,
+                                "predicted_merge_conflicts": predicted,
+                                "merge_conflict_count": int(
+                                    parsed.get("merge_conflict_count", len(predicted))
+                                ),
+                                "fallback_reason": None,
+                            }
+                        fallback_reason = "native_error_payload"
+        else:
+            fallback_reason = "binary_not_found"
+    elif disable_env:
+        fallback_reason = "env_disabled"
+    else:
+        fallback_reason = "prefer_native_false"
+
+    py_result = _arbitrate_lanes_python_s0(payload_lanes, norm_locks)
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    return {
+        "ok": True,
+        "backend": "python_fallback",
+        "used_native": False,
+        "elapsed_ms": elapsed_ms,
+        "lane_count": py_result["lane_count"],
+        "disjoint_verified": py_result["disjoint_verified"],
+        "overlap_count": py_result["overlap_count"],
+        "overlaps": py_result["overlaps"],
+        "lock_conflicts": py_result["lock_conflicts"],
+        "predicted_merge_conflicts": py_result["predicted_merge_conflicts"],
+        "merge_conflict_count": py_result["merge_conflict_count"],
+        "fallback_reason": fallback_reason,
+    }
+
+
 def _collect_cross_lane_overlaps(normalized_lanes: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     from fractalpus.architect.wave_partitioner import _verify_all_lanes_disjoint
 
     overlaps: list[dict[str, Any]] = []
-    # Wire Stage-0 disjointness check into live overlap verification.
+    # Wire Stage-0 disjointness check & Blood S0 disjoint-glob arbiter into live overlap verification.
     _s0_disjoint = verify_lanes_disjoint_s0(normalized_lanes)
     if not _s0_disjoint.get("disjoint_verified", True):
         for s0_ov in _s0_disjoint.get("overlaps") or ():
             if s0_ov.get("type") not in ("duplicate_slot", "file_overlap"):
                 overlaps.append(dict(s0_ov))
+    _s0_arbiter = arbitrate_lanes_disjoint_s0(normalized_lanes)
+    if not _s0_arbiter.get("disjoint_verified", True):
+        for lc in _s0_arbiter.get("lock_conflicts") or ():
+            overlaps.append({"type": "lock_conflict", **dict(lc)})
     seen_slots: set[str] = set()
     duplicate_slots: set[str] = set()
     file_owners: dict[str, set[str]] = {}
@@ -1554,11 +1969,13 @@ BUS_COMMAND_SPEC = BusCommandSpec(
 __all__ = [
     "BUS_COMMAND_SPEC",
     "_resolve_wave_id",
+    "arbitrate_lanes_disjoint_s0",
     "cmd_shatter",
     "evaluate_autonomic_shatter_reflex",
     "expand_scope_globs",
     "plan_collision_free_worktree_handoff",
     "register_shatter_commands",
+    "resolve_disjoint_glob_s0_binary",
     "run_shatter_cli",
     "shatter_wave",
     "shatter_wave_fast_s0",

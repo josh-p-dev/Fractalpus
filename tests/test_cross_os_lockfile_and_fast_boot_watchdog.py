@@ -126,10 +126,11 @@ class TestAtomicWriteLockfile:
 
 
 class TestDaemonStateAndLockPaths:
-    def test_windows_uses_localappdata_and_avoids_onedrive_repo(self) -> None:
-        env = {"LOCALAPPDATA": r"C:\Users\dev\AppData\Local"}
-        onedrive_repo = r"C:\Users\dev\OneDrive\repo"
-        other_repo = r"C:\Users\dev\OneDrive\other-repo"
+    def test_windows_uses_localappdata_and_avoids_onedrive_repo(self, tmp_path: Path) -> None:
+        localappdata = str(tmp_path / "AppData" / "Local")
+        onedrive_repo = str(tmp_path / "OneDrive" / "repo")
+        other_repo = str(tmp_path / "OneDrive" / "other-repo")
+        env = {"LOCALAPPDATA": localappdata}
 
         state_a1 = resolve_daemon_state_dir(onedrive_repo, platform="win32", env=env)
         state_a2 = resolve_daemon_state_dir(onedrive_repo, platform="win32", env=env)
@@ -138,7 +139,7 @@ class TestDaemonStateAndLockPaths:
             "autopilot.pid", repo_root=onedrive_repo, platform="win32", env=env
         )
 
-        assert str(state_a1).startswith(r"C:\Users\dev\AppData\Local")
+        assert str(state_a1).startswith(localappdata)
         assert "fractalpus" in state_a1.parts
         assert "repos" in state_a1.parts
         assert state_a1 == state_a2
@@ -153,10 +154,11 @@ class TestDaemonStateAndLockPaths:
             assert "onedrive" not in str(state_dir).lower()
 
     def test_posix_prefers_xdg_runtime_dir_then_xdg_state_home(self) -> None:
-        repo = "/home/dev/work/repo"
+        repo = "/srv/runner/work/repo"
+        xdg_state = "/srv/runner/.local/state"
         env_both = {
             "XDG_RUNTIME_DIR": "/run/user/1000",
-            "XDG_STATE_HOME": "/home/dev/.local/state",
+            "XDG_STATE_HOME": xdg_state,
         }
         state_runtime = resolve_daemon_state_dir(repo, platform="linux", env=env_both)
         state_runtime_2 = resolve_daemon_state_dir(repo, platform="linux", env=env_both)
@@ -164,9 +166,9 @@ class TestDaemonStateAndLockPaths:
         assert "fractalpus" in state_runtime.parts
         assert state_runtime == state_runtime_2
 
-        env_state_only = {"XDG_STATE_HOME": "/home/dev/.local/state"}
+        env_state_only = {"XDG_STATE_HOME": xdg_state}
         state_home = resolve_daemon_state_dir(repo, platform="linux", env=env_state_only)
-        assert state_home.as_posix().startswith("/home/dev/.local/state")
+        assert state_home.as_posix().startswith(xdg_state)
         assert "fractalpus" in state_home.parts
         assert state_home.name == state_runtime.name
 

@@ -214,41 +214,49 @@ _LEDGER_CALL_NAMES = frozenset(
         "record_capability_event",
     }
 )
-_RUNTIME_AUTONOMIC_ENTRYPOINTS = frozenset(
-    {
-        "fractalpus/bus/__init__.py",
-        "fractalpus/bus/launch.py",
-        "fractalpus/bus/retire.py",
-        "fractalpus/mcp_server/server.py",
-        "fractalpus/mcp_server/tools.py",
-        "fractalpus/autopilot/__init__.py",
-        "fractalpus/autopilot/daemon_supervisor.py",
-        "fractalpus/autopilot/multi_repo_hub.py",
-        "fractalpus/autopilot/heartbeat_supervisor.py",
-        "fractalpus/smartscripts/dag_executor.py",
-        "fractalpus/ghost_hands/runner.py",
-        "fractalpus/supervisor/__init__.py",
-        "fractalpus/consolidation/__init__.py",
-        "fractalpus/consolidation/sleep_engine.py",
-        "fractalpus/octopus_bootstrap/__init__.py",
-        "fractalpus/octopus_bootstrap/day0.py",
-        "scripts/org_bus.py",
-    }
+_RUNTIME_AUTONOMIC_SEAM_MODULES: dict[str, tuple[str, ...]] = {
+    "fractalpus/bus": ("__init__.py", "launch.py", "retire.py"),
+    "fractalpus/mcp_server": ("server.py", "tools.py"),
+    "fractalpus/autopilot": (
+        "__init__.py",
+        "daemon_supervisor.py",
+        "multi_repo_hub.py",
+        "heartbeat_supervisor.py",
+    ),
+    "fractalpus/smartscripts": ("dag_executor.py",),
+    "fractalpus/ghost_hands": ("runner.py",),
+    "fractalpus/supervisor": ("__init__.py",),
+    "fractalpus/consolidation": ("__init__.py", "sleep_engine.py"),
+    "fractalpus/octopus_bootstrap": ("__init__.py", "day0.py"),
+    "scripts": ("org_bus.py",),
+}
+_RUNTIME_AUTONOMIC_ENTRYPOINTS: frozenset[str] = frozenset(
+    f"{pkg}/{mod}"
+    for pkg, mods in _RUNTIME_AUTONOMIC_SEAM_MODULES.items()
+    for mod in mods
 )
-_SUGGESTED_LIVE_SEAMS: tuple[str, ...] = (
+_SUGGESTED_LIVE_SEAM_DIRS: tuple[str, ...] = (
     "hooks/",
     "fractalpus/bus/",
-    "fractalpus/autopilot/daemon_supervisor.py",
-    "fractalpus/autopilot/multi_repo_hub.py",
-    "fractalpus/autopilot/heartbeat_supervisor.py",
     "fractalpus/release_train/",
-    "fractalpus/smartscripts/dag_executor.py",
-    "fractalpus/ghost_hands/runner.py",
-    "fractalpus/ghost_hands/studio*.py",
     "fractalpus/mcp_server/",
     "fractalpus/consolidation/",
     "fractalpus/supervisor/",
     "fractalpus/octopus_bootstrap/",
+)
+_SUGGESTED_LIVE_SEAMS: tuple[str, ...] = (
+    _SUGGESTED_LIVE_SEAM_DIRS[0],
+    _SUGGESTED_LIVE_SEAM_DIRS[1],
+    *(
+        f"fractalpus/autopilot/{mod}"
+        for mod in _RUNTIME_AUTONOMIC_SEAM_MODULES["fractalpus/autopilot"]
+        if mod != "__init__.py"
+    ),
+    _SUGGESTED_LIVE_SEAM_DIRS[2],
+    "fractalpus/smartscripts/dag_executor.py",
+    "fractalpus/ghost_hands/runner.py",
+    "fractalpus/ghost_hands/studio*.py",
+    *_SUGGESTED_LIVE_SEAM_DIRS[3:],
     "scripts/org_bus.py",
 )
 _CLI_PASSIVE_ENTRYPOINTS = frozenset(

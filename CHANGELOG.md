@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v5.9.3] - 2026-12-30
+
+Patch release curing downstream post-upgrade consent discovery & autopilot activation, adding native auto-worktree provisioning for `fractalpus bus launch-sniper`, and completing `schedule()` Python/Blood guard parity.
+
+### Added
+- **`#4654`:** Native auto-provisioned linked git worktrees for `fractalpus bus launch-sniper`.
+
+### Fixed
+- **P0 `#4656`:** Cure downstream post-upgrade consent discovery and autopilot activation.
+- **`#4645`:** Ensure `schedule()` Python/Blood guard parity.
+
 ## [v5.9.2] - 2026-12-30
 
 Patch release landing Wave 10B hardening, live `routing_economy` telemetry, zero-`scripts` wheel parity, and autopilot/watchdog/bus reliability cures.

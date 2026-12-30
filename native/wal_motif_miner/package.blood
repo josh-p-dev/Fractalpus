@@ -1,0 +1,5 @@
+Package {
+    name: "wal_motif_miner"
+    version: "0.1.0"
+    entry: "wal_motif_miner.main"
+}

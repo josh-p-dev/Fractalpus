@@ -902,6 +902,19 @@ def compile_motif_to_store(
 
     label = _slugify(str(motif.get("label") or motif_id))
     skill_id = f"{label}-{motif_id.removeprefix('motif-')[:8]}"
+    try:
+        from fractalpus.smartscripts.store_gc import is_noise_skill_id
+
+        is_noise, noise_reason = is_noise_skill_id(
+            skill_id,
+            manifest_data={"steps": list(steps)},
+        )
+        if is_noise:
+            raise ValueError(
+                f"JIT noise filter rejected {skill_id!r} ({noise_reason})"
+            )
+    except ImportError:
+        pass
     target_dir = Path(out_dir) if out_dir is not None else store_p / skill_id
     target_dir.mkdir(parents=True, exist_ok=True)
 

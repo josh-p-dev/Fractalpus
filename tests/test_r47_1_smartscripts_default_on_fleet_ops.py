@@ -152,6 +152,9 @@ def _make_boundary_runner(
         # gh run rerun ...
         if cmd[:3] == ["gh", "run", "rerun"]:
             return _done(0, "rerun queued\n", "")
+        # gh release view ...
+        if cmd[:3] == ["gh", "release", "view"]:
+            return _done(0, json.dumps({"tagName": "v6.5.0", "assets": [], "isDraft": False, "isPrerelease": False}), "")
         # git pull / checkout / rev-parse / status / worktree / diff
         if cmd[:4] == ["git", "rev-parse", "--abbrev-ref", "HEAD"]:
             return _done(0, "main\n", "")
@@ -198,9 +201,16 @@ def _make_boundary_runner(
                 "",
             )
         if cmd[:3] == [sys.executable, "-m", "fractalpus"] and tuple(cmd[3:5]) in {
-            ("board", "link"), ("bus", "retire"), ("bus", "rebind"), ("bus", "tidy"),
+            ("board", "link"), ("board", "list"), ("bus", "retire"), ("bus", "rebind"), ("bus", "tidy"),
+            ("autopilot", "status"), ("cascade", "report"), ("smartscripts", "list"),
         }:
-            return _done(0, "ok\n", "")
+            return _done(0, "{}\n", "")
+        if cmd[:3] == [sys.executable, "-m", "fractalpus"] and cmd[3] in {
+            "reopen-radar", "--version", "doctor", "upgrade",
+        }:
+            return _done(0, "{}\n" if "--json" in cmd else "fractalpus 6.5.0\n", "")
+        if cmd[:5] == [sys.executable, "-W", "error::RuntimeWarning", "-m", "fractalpus"]:
+            return _done(0, "fractalpus 6.5.0\n", "")
         if cmd[:2] == [sys.executable, "-B"] and cmd[2] in {
             "scripts/oss_shield_check.py", "scripts/check_public_hygiene.py", "scripts/borax_stub_audit.py",
         }:
@@ -581,6 +591,18 @@ def test_all_six_fleet_smartscripts_execute_via_runtime_without_inventing_saving
             "dry_run": False,
         },
         "worktree-and-bus-hygiene": {
+            "repo_root": str(repo),
+            "dry_run": False,
+        },
+        "roadmap-replenish": {
+            "repo_root": str(repo),
+            "dry_run": False,
+        },
+        "live-dogfood-crucible": {
+            "repo_root": str(repo),
+            "dry_run": False,
+        },
+        "release-verify-upgrade": {
             "repo_root": str(repo),
             "dry_run": False,
         },

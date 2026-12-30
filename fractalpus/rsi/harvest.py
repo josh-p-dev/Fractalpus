@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +33,9 @@ from .events import emit_event
 
 CURSOR_REL = Path("rsi") / "harvest_cursor.json"
 SNAPSHOTS_REL = Path("rsi") / "wave_snapshots.jsonl"
+CROSS_SHIFT_SCARS_REL = Path("rsi") / "cross_shift_scars.json"
+DEFAULT_SCAR_EXPIRES_AFTER_WAVES = 5
+DEFAULT_SCAR_TTL_DAYS = 30
 SNAPSHOT_MAX_LINE_BYTES = 65536
 HASH_WINDOW_BYTES = 256
 _GRAVEYARD_INDEX_TAIL_BYTES = 262144
@@ -381,6 +386,8 @@ def harvest_wave(
     *,
     wave_id: str | None = None,
     dry_run: bool = False,
+    distill_cross_shift: bool = False,
+    shift_id: str = "",
 ) -> dict[str, Any]:
     """Harvest delta telemetry across wave ledgers and persist a snapshot."""
     ops_path = Path(ops_dir)
@@ -502,4 +509,476 @@ def harvest_wave(
             },
         )
 
+    if distill_cross_shift:
+        snapshot["cross_shift_friction"] = harvest_cross_shift_friction(
+            ops_path,
+            shift_id=shift_id,
+            wave_id=wave_id,
+            dry_run=dry_run,
+        )
+
     return snapshot
+
+
+_VALID_SCAR_SEVERITIES = frozenset({"P0", "P1", "P2"})
+_UPGRADE_KEYWORDS = ("upgrade", "migration", "self-upgrade", "self_upgrade", "schema")
+_FRICTION_EVENT_KEYWORDS = ("friction", "failure", "fail", "error", "ci", "upgrade")
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _format_iso_utc(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _extract_affected_paths(record: Mapping[str, Any]) -> list[str]:
+    paths: set[str] = set()
+    for key in ("affected_paths", "paths", "files"):
+        val = record.get(key)
+        if isinstance(val, (list, tuple, set)):
+            for item in val:
+                s = str(item or "").strip()
+                if s:
+                    paths.add(s)
+        elif isinstance(val, str) and val.strip():
+            paths.add(val.strip())
+    for key in ("file", "path", "target_path"):
+        val = record.get(key)
+        if isinstance(val, str) and val.strip():
+            paths.add(val.strip())
+    return sorted(paths)
+
+
+def _is_smartscript_failure(record: Mapping[str, Any]) -> bool:
+    if record.get("ok") is False or record.get("success") is False:
+        return True
+    for code_key in ("exit_code", "returncode"):
+        code = record.get(code_key)
+        if isinstance(code, int) and not isinstance(code, bool) and code != 0:
+            return True
+    if record.get("error") or record.get("error_type"):
+        return True
+    status = str(record.get("status") or "").strip().lower()
+    return status in {"error", "fail", "failed", "exception", "timeout", "crashed"}
+
+
+def _is_upgrade_related(record: Mapping[str, Any]) -> bool:
+    parts: list[str] = []
+    for key in ("signal_kind", "skill_id", "workflow_name", "command", "title", "symptom", "error", "event"):
+        val = record.get(key)
+        if val is not None:
+            parts.append(str(val))
+    tags = record.get("tags")
+    if isinstance(tags, (list, tuple, set)):
+        parts.extend(str(t) for t in tags)
+    haystack = " ".join(parts).lower()
+    return any(kw in haystack for kw in _UPGRADE_KEYWORDS)
+
+
+def _is_friction_rsi_event(record: Mapping[str, Any]) -> bool:
+    event_name = str(record.get("event") or record.get("type") or "").strip().lower()
+    if any(kw in event_name for kw in _FRICTION_EVENT_KEYWORDS):
+        return True
+    payload = record.get("payload")
+    if isinstance(payload, Mapping):
+        payload_text = json.dumps(payload, sort_keys=True, ensure_ascii=False).lower()
+        if any(kw in payload_text for kw in _FRICTION_EVENT_KEYWORDS):
+            return True
+    return False
+
+
+def _normalize_signal(
+    raw: Mapping[str, Any],
+    *,
+    default_kind: str,
+    source_file: str,
+    default_shift_id: str,
+    default_wave_id: str | None,
+    now_iso: str,
+) -> dict[str, Any]:
+    signal_kind = str(raw.get("signal_kind") or default_kind).strip() or default_kind
+    title = ""
+    for key in ("title", "summary", "rule", "event", "skill_id", "workflow_name", "error_type"):
+        val = str(raw.get(key) or "").strip()
+        if val:
+            title = val
+            break
+    if not title:
+        title = signal_kind
+
+    symptom = ""
+    for key in ("symptom", "error", "message", "reason", "detail", "stderr", "description"):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            symptom = val.strip()
+            break
+    if not symptom:
+        payload = raw.get("payload")
+        if isinstance(payload, Mapping) and payload:
+            symptom = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+        else:
+            symptom = title
+
+    counterexample = ""
+    for key in ("counterexample", "command", "traceback", "stderr"):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            counterexample = val.strip()
+            break
+
+    affected_paths = _extract_affected_paths(raw)
+    raw_sev = str(raw.get("severity") or "P1").strip().upper()
+    severity = raw_sev if raw_sev in _VALID_SCAR_SEVERITIES else "P1"
+
+    reason = str(raw.get("reason") or "").strip() or f"Harvested {signal_kind}: {title}"
+    verification_condition = (
+        str(raw.get("verification_condition") or "").strip()
+        or f"Verify {title} no longer reproduces"
+    )
+    sig_shift = str(raw.get("shift_id") or default_shift_id or "").strip()
+    sig_wave_raw = raw.get("wave_id") if raw.get("wave_id") is not None else default_wave_id
+    sig_wave = str(sig_wave_raw).strip() if sig_wave_raw is not None and str(sig_wave_raw).strip() else None
+    sig_ts = str(raw.get("ts_utc") or raw.get("timestamp") or raw.get("created_at") or now_iso).strip() or now_iso
+
+    digest_input: dict[str, Any] = {
+        "source_file": source_file,
+        "record": dict(raw),
+    }
+    if source_file == "extra_signals":
+        digest_input["shift_id"] = sig_shift
+        digest_input["wave_id"] = sig_wave or ""
+    receipt_digest = "sha256:" + sha256_canonical_json(digest_input)
+
+    fp_hex = sha256_canonical_json(
+        {
+            "signal_kind": signal_kind,
+            "title": title,
+            "symptom": symptom,
+            "affected_paths": sorted(affected_paths),
+        }
+    )
+
+    return {
+        "scar_id": f"xshift-{fp_hex[:16]}",
+        "fingerprint": f"sha256:{fp_hex}",
+        "signal_kind": signal_kind,
+        "severity": severity,
+        "title": title,
+        "symptom": symptom,
+        "counterexample": counterexample,
+        "affected_paths": sorted(affected_paths),
+        "shift_id": sig_shift,
+        "wave_id": sig_wave,
+        "ts_utc": sig_ts,
+        "reason": reason,
+        "verification_condition": verification_condition,
+        "receipt": {
+            "source_file": source_file,
+            "shift_id": sig_shift,
+            "wave_id": sig_wave,
+            "ts_utc": sig_ts,
+            "receipt_digest": receipt_digest,
+        },
+    }
+
+
+def _load_cross_shift_scars_store(store_path: Path) -> list[dict[str, Any]]:
+    raw = _safe_load_json(store_path)
+    if isinstance(raw, dict):
+        scars = raw.get("scars")
+        if isinstance(scars, list):
+            return [dict(s) for s in scars if isinstance(s, dict)]
+    elif isinstance(raw, list):
+        return [dict(s) for s in raw if isinstance(s, dict)]
+    return []
+
+
+def harvest_cross_shift_friction(
+    ops_dir: Path | str,
+    *,
+    shift_id: str = "",
+    wave_id: str | None = None,
+    wave_index: int | None = None,
+    extra_signals: Sequence[Mapping[str, Any]] | None = None,
+    expires_after_waves: int = DEFAULT_SCAR_EXPIRES_AFTER_WAVES,
+    ttl_days: int = DEFAULT_SCAR_TTL_DAYS,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Harvest and deduplicate cross-shift friction signals into `<ops_dir>/rsi/cross_shift_scars.json`."""
+    ops_path = Path(ops_dir)
+    store_path = ops_path / CROSS_SHIFT_SCARS_REL
+    now_dt = datetime.now(timezone.utc)
+    ts_utc = _format_iso_utc(now_dt)
+    expires_at_iso = _format_iso_utc(now_dt + timedelta(days=int(ttl_days)))
+    created_wave_idx = int(wave_index) if wave_index is not None else 0
+
+    existing_list = _load_cross_shift_scars_store(store_path)
+    scars_by_id: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for rec in existing_list:
+        sid = str(rec.get("scar_id") or "").strip()
+        if not sid:
+            continue
+        if sid not in scars_by_id:
+            order.append(sid)
+        scars_by_id[sid] = rec
+
+    raw_signals: list[tuple[str, str, Mapping[str, Any]]] = []
+
+    # 1. cognitive_traces.jsonl -> runtime_error
+    cog_path = ops_path / "cognitive_traces.jsonl"
+    for rec in read_jsonl_safe(cog_path):
+        if _is_cognitive_error(rec):
+            raw_signals.append(("cognitive_traces.jsonl", "runtime_error", rec))
+
+    # 2. smartscripts/exec_receipts.jsonl -> upgrade_friction or smartscript_failure
+    ss_path = ops_path / "smartscripts" / "exec_receipts.jsonl"
+    for rec in read_jsonl_safe(ss_path):
+        if _is_smartscript_failure(rec):
+            kind = "upgrade_friction" if _is_upgrade_related(rec) else "smartscript_failure"
+            raw_signals.append(("smartscripts/exec_receipts.jsonl", kind, rec))
+
+    # 3. graveyard.jsonl -> graveyard_scar
+    gy_path = ops_path / "graveyard.jsonl"
+    for rec in read_jsonl_safe(gy_path):
+        if _is_active_scar(rec):
+            raw_signals.append(("graveyard.jsonl", "graveyard_scar", rec))
+
+    # 4. rsi/events.jsonl -> friction/failure/ci/upgrade events
+    ev_path = ops_path / "rsi" / "events.jsonl"
+    for rec in read_jsonl_safe(ev_path):
+        if _is_friction_rsi_event(rec):
+            ev_text = json.dumps(rec, sort_keys=True, ensure_ascii=False).lower()
+            if "upgrade" in ev_text:
+                kind = "upgrade_friction"
+            elif "ci" in ev_text:
+                kind = "ci_friction"
+            else:
+                kind = "rsi_friction"
+            raw_signals.append(("rsi/events.jsonl", kind, rec))
+
+    # 5. optional ci_friction.jsonl and upgrade_friction.jsonl
+    ci_path = ops_path / "ci_friction.jsonl"
+    if ci_path.is_file():
+        for rec in read_jsonl_safe(ci_path):
+            raw_signals.append(("ci_friction.jsonl", "ci_friction", rec))
+
+    upg_path = ops_path / "upgrade_friction.jsonl"
+    if upg_path.is_file():
+        for rec in read_jsonl_safe(upg_path):
+            raw_signals.append(("upgrade_friction.jsonl", "upgrade_friction", rec))
+
+    # 6. extra_signals
+    if extra_signals:
+        for sig in extra_signals:
+            if isinstance(sig, Mapping):
+                raw_signals.append(("extra_signals", "external_friction", sig))
+
+    new_signals_count = 0
+    deduped_count = 0
+
+    for source_file, default_kind, raw_rec in raw_signals:
+        norm = _normalize_signal(
+            raw_rec,
+            default_kind=default_kind,
+            source_file=source_file,
+            default_shift_id=shift_id,
+            default_wave_id=wave_id,
+            now_iso=ts_utc,
+        )
+        sid = norm["scar_id"]
+        receipt = norm["receipt"]
+        receipt_digest = receipt["receipt_digest"]
+
+        if sid not in scars_by_id:
+            source_shifts = sorted({norm["shift_id"]}) if norm["shift_id"] else []
+            source_waves = sorted({norm["wave_id"]}) if norm["wave_id"] else []
+            scars_by_id[sid] = {
+                "scar_id": sid,
+                "fingerprint": norm["fingerprint"],
+                "signal_kind": norm["signal_kind"],
+                "severity": norm["severity"],
+                "title": norm["title"],
+                "symptom": norm["symptom"],
+                "counterexample": norm["counterexample"],
+                "affected_paths": norm["affected_paths"],
+                "source_shifts": source_shifts,
+                "source_waves": source_waves,
+                "occurrence_count": 1,
+                "first_seen_utc": norm["ts_utc"],
+                "last_seen_utc": norm["ts_utc"],
+                "evidence_receipts": [receipt],
+                "reason": norm["reason"],
+                "expires_after_waves": int(expires_after_waves),
+                "created_wave_index": created_wave_idx,
+                "expires_at_utc": expires_at_iso,
+                "verification_condition": norm["verification_condition"],
+                "superseded_by": None,
+                "status": "active",
+            }
+            order.append(sid)
+            new_signals_count += 1
+        else:
+            existing = scars_by_id[sid]
+            existing_receipts = existing.get("evidence_receipts")
+            if not isinstance(existing_receipts, list):
+                existing_receipts = []
+                existing["evidence_receipts"] = existing_receipts
+            seen_digests = {
+                str(r.get("receipt_digest") or "")
+                for r in existing_receipts
+                if isinstance(r, Mapping)
+            }
+            deduped_count += 1
+            if receipt_digest in seen_digests:
+                continue
+
+            existing_receipts.append(receipt)
+            existing["occurrence_count"] = int(existing.get("occurrence_count") or 0) + 1
+            existing["last_seen_utc"] = max(
+                str(existing.get("last_seen_utc") or ""),
+                norm["ts_utc"],
+            ) or norm["ts_utc"]
+
+            shifts = {str(s) for s in (existing.get("source_shifts") or []) if str(s).strip()}
+            if norm["shift_id"]:
+                shifts.add(norm["shift_id"])
+            existing["source_shifts"] = sorted(shifts)
+
+            waves = {str(w) for w in (existing.get("source_waves") or []) if str(w).strip()}
+            if norm["wave_id"]:
+                waves.add(norm["wave_id"])
+            existing["source_waves"] = sorted(waves)
+
+    active_scars = [scars_by_id[sid] for sid in order if sid in scars_by_id]
+
+    if not dry_run:
+        atomic_write_json(
+            store_path,
+            {
+                "schema_version": "1.0",
+                "updated_utc": ts_utc,
+                "scars": active_scars,
+            },
+            ops_dir=ops_path,
+        )
+
+    return {
+        "schema_version": "1.0",
+        "shift_id": shift_id,
+        "wave_id": wave_id,
+        "harvested_utc": ts_utc,
+        "dry_run": bool(dry_run),
+        "new_signals_count": new_signals_count,
+        "deduped_count": deduped_count,
+        "active_scars_count": len(active_scars),
+        "scars": active_scars,
+        "store_path": str(store_path),
+    }
+
+
+def prune_expired_harvested_scars(
+    ops_dir: Path | str,
+    *,
+    current_wave_index: int | None = None,
+    now_utc: datetime | None = None,
+    superseded_map: Mapping[str, str] | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Prune expired, superseded, or malformed scars from `<ops_dir>/rsi/cross_shift_scars.json`."""
+    ops_path = Path(ops_dir)
+    store_path = ops_path / CROSS_SHIFT_SCARS_REL
+    now_dt = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    else:
+        now_dt = now_dt.astimezone(timezone.utc)
+    ts_utc = _format_iso_utc(now_dt)
+
+    existing_scars = _load_cross_shift_scars_store(store_path)
+    before_count = len(existing_scars)
+
+    kept: list[dict[str, Any]] = []
+    pruned_records: list[dict[str, Any]] = []
+
+    for scar in existing_scars:
+        scar_id = str(scar.get("scar_id") or "").strip()
+        reason = str(scar.get("reason") or "").strip()
+        expires_after = scar.get("expires_after_waves")
+        expires_at_raw = scar.get("expires_at_utc")
+        status = str(scar.get("status") or "active").strip().lower()
+        superseded_by = (
+            superseded_map.get(scar_id)
+            if isinstance(superseded_map, Mapping) and scar_id in superseded_map
+            else scar.get("superseded_by")
+        )
+
+        prune_reason: str | None = None
+
+        # (a) missing non-empty reason or missing both expires_after_waves and expires_at_utc
+        if not reason or (expires_after is None and not str(expires_at_raw or "").strip()):
+            prune_reason = "missing_reason_or_expiry"
+        # (d) superseded or already marked pruned/superseded
+        elif superseded_by or status in ("pruned", "superseded"):
+            prune_reason = "superseded" if (superseded_by or status == "superseded") else "status_pruned"
+        else:
+            # (b) expires_at_utc <= now_utc
+            exp_dt = _parse_iso_utc(expires_at_raw)
+            if exp_dt is not None and exp_dt <= now_dt:
+                prune_reason = "expired_ttl"
+            # (c) wave expiry
+            elif current_wave_index is not None and expires_after is not None:
+                try:
+                    created_idx = int(scar.get("created_wave_index") or 0)
+                    if int(current_wave_index) - created_idx >= int(expires_after):
+                        prune_reason = "expired_waves"
+                except (TypeError, ValueError):
+                    prune_reason = "invalid_wave_expiry"
+
+        if prune_reason is not None:
+            pruned_records.append(
+                {
+                    "scar_id": scar_id,
+                    "reason": reason,
+                    "prune_reason": prune_reason,
+                    "superseded_by": superseded_by,
+                }
+            )
+        else:
+            kept.append(scar)
+
+    if not dry_run and store_path.is_file():
+        atomic_write_json(
+            store_path,
+            {
+                "schema_version": "1.0",
+                "updated_utc": ts_utc,
+                "scars": kept,
+            },
+            ops_dir=ops_path,
+        )
+
+    return {
+        "schema_version": "1.0",
+        "pruned_at_utc": ts_utc,
+        "before_count": before_count,
+        "after_count": len(kept),
+        "pruned_count": len(pruned_records),
+        "pruned_ids": [r["scar_id"] for r in pruned_records],
+        "pruned_records": pruned_records,
+        "dry_run": bool(dry_run),
+        "store_path": str(store_path),
+    }

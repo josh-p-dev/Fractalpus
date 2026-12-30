@@ -23,8 +23,11 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
+import hmac
+import inspect
 import json
 import math
+from pathlib import Path
 import time
 from typing import Any, Literal
 
@@ -107,6 +110,18 @@ __all__ = [
     "ActionGatewayDecision",
     "SpatialUIMemoryGraph",
     "ActionGateway",
+    "ATLAS_DESCRIPTOR_LEN",
+    "ATLAS_DHASH_HEX_LEN",
+    "compute_atlas_anchor_seal",
+    "verify_atlas_anchor_seal",
+    "AtlasAnchor",
+    "AtlasMatchResult",
+    "match_atlas_anchor",
+    "SpatialVisualAtlas",
+    "AtlasHealResult",
+    "heal_atlas_anchor",
+    "AtlasDecoyStressResult",
+    "stress_test_atlas_decoys",
 ]
 
 
@@ -1760,3 +1775,900 @@ class ActionGateway:
                 "fenced_ui_text": fenced_ui_text,
             },
         )
+
+
+# ---------------------------------------------------------------------------
+# Compiled Per-App Spatial-Visual Atlas (#4625)
+# ---------------------------------------------------------------------------
+
+ATLAS_DESCRIPTOR_LEN: int = 64
+ATLAS_DHASH_HEX_LEN: int = 16
+_ATLAS_HEX_CHARS: frozenset[str] = frozenset("0123456789abcdef")
+_ATLAS_SEAL_ROUND_DIGITS: int = 8
+_ATLAS_FULL_DHASH_MASK: int = (1 << 64) - 1
+
+
+def _validate_optional_non_empty_str(value: Any, name: str) -> str | None:
+    if value is None:
+        return None
+    return _require_non_empty_str(value, name)
+
+
+def _validate_atlas_coord(raw: Any, name: str = "relative_anchor_norm_milli") -> tuple[int, int]:
+    if not isinstance(raw, (tuple, list)) or len(raw) != 2:
+        raise ValueError(f"{name} must be a 2-tuple/list of ints in [0, 1000], got {raw!r}")
+    x = _require_int(raw[0], f"{name}[0]", min_value=0)
+    y = _require_int(raw[1], f"{name}[1]", min_value=0)
+    if x > 1000 or y > 1000:
+        raise ValueError(f"{name} entries must be in [0, 1000], got ({x}, {y})")
+    return (x, y)
+
+
+def _validate_atlas_descriptor(
+    raw: Any,
+    name: str = "integral_8x8_descriptor",
+) -> tuple[float, ...]:
+    if not isinstance(raw, (tuple, list)) or len(raw) != ATLAS_DESCRIPTOR_LEN:
+        length = len(raw) if isinstance(raw, (tuple, list)) else type(raw).__name__
+        raise ValueError(
+            f"{name} must be a sequence of length {ATLAS_DESCRIPTOR_LEN}, got {length!r}"
+        )
+    out: list[float] = []
+    for idx, val in enumerate(raw):
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(
+                f"{name}[{idx}] must be a finite numeric value (not bool), got {val!r}"
+            )
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise ValueError(f"{name}[{idx}] must be finite, got {val!r}")
+        out.append(fval)
+    return tuple(out)
+
+
+def _validate_dhash_64(value: Any, name: str = "dhash_64") -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a {ATLAS_DHASH_HEX_LEN}-char hex string, got {value!r}")
+    lowered = value.strip().lower()
+    if len(lowered) != ATLAS_DHASH_HEX_LEN or any(ch not in _ATLAS_HEX_CHARS for ch in lowered):
+        raise ValueError(
+            f"{name} must be exactly {ATLAS_DHASH_HEX_LEN} hex characters, got {value!r}"
+        )
+    return lowered
+
+
+def _validate_dpi_scale_pct(value: Any, name: str = "dpi_scale_pct") -> int:
+    return _require_int(value, name, min_value=1)
+
+
+def _hamming_distance_hex64(a: str, b: str) -> int:
+    return (int(a, 16) ^ int(b, 16)).bit_count()
+
+
+def _descriptor_l2_distance(a: Sequence[float], b: Sequence[float]) -> float:
+    total = sum((float(x) - float(y)) ** 2 for x, y in zip(a, b, strict=True))
+    return math.sqrt(total / float(ATLAS_DESCRIPTOR_LEN))
+
+
+def _coord_euclidean_distance(a: tuple[int, int], b: tuple[int, int]) -> float:
+    return math.hypot(float(a[0] - b[0]), float(a[1] - b[1]))
+
+
+def _flip_dhash_bits(dhash_hex: str, count: int) -> str:
+    """Deterministically flip ``count`` evenly spaced bits in a 64-bit dhash."""
+    val = int(dhash_hex, 16)
+    step = max(1, 64 // count)
+    flipped = 0
+    idx = 0
+    seen: set[int] = set()
+    while flipped < count and flipped < 64:
+        bit = (idx * step + (idx // 64)) % 64
+        if bit not in seen:
+            seen.add(bit)
+            val ^= 1 << bit
+            flipped += 1
+        idx += 1
+    return f"{val & _ATLAS_FULL_DHASH_MASK:016x}"
+
+
+def _validate_ops_capture_path(path_value: str | Path, name: str) -> Path:
+    """Validate that a capture path is strictly contained under ``.ops/captures/``."""
+    raw = str(path_value)
+    if not raw or not raw.strip():
+        raise ValueError(f"{name} must be a non-empty path under .ops/captures/")
+    if "\x00" in raw:
+        raise ValueError(f"{name} must not contain null bytes")
+    raw_parts = raw.replace("\\", "/").split("/")
+    if ".." in raw_parts:
+        raise ValueError(f"{name} must not contain path traversal segments ('..'): {raw!r}")
+    normalized_parts = [p.lower() for p in raw_parts if p and p != "."]
+    found_idx: int | None = None
+    for i in range(len(normalized_parts) - 2):
+        if normalized_parts[i] == ".ops" and normalized_parts[i + 1] == "captures":
+            found_idx = i
+            break
+    if found_idx is None:
+        raise ValueError(
+            f"{name} must be contained strictly inside '.ops/captures/', got {raw!r}"
+        )
+    return Path(raw)
+
+
+def compute_atlas_anchor_seal(
+    *,
+    control_id: str,
+    uia_runtime_id: str | None,
+    relative_anchor_norm_milli: tuple[int, int] | Sequence[int],
+    integral_8x8_descriptor: Sequence[float],
+    dhash_64: str,
+    hotkey_or_api_shortcut: str | None,
+    dpi_scale_pct: int,
+    theme: str,
+) -> str:
+    """Compute canonical SHA-256 hex digest seal for an :class:`AtlasAnchor`."""
+    desc = _validate_atlas_descriptor(integral_8x8_descriptor)
+    payload = {
+        "control_id": _require_non_empty_str(control_id, "control_id"),
+        "uia_runtime_id": _validate_optional_non_empty_str(uia_runtime_id, "uia_runtime_id"),
+        "relative_anchor_norm_milli": list(_validate_atlas_coord(relative_anchor_norm_milli)),
+        "integral_8x8_descriptor": [round(v, _ATLAS_SEAL_ROUND_DIGITS) for v in desc],
+        "dhash_64": _validate_dhash_64(dhash_64),
+        "hotkey_or_api_shortcut": _validate_optional_non_empty_str(
+            hotkey_or_api_shortcut, "hotkey_or_api_shortcut"
+        ),
+        "dpi_scale_pct": _validate_dpi_scale_pct(dpi_scale_pct),
+        "theme": _require_non_empty_str(theme, "theme"),
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def verify_atlas_anchor_seal(anchor: AtlasAnchor) -> bool:
+    """Verify an :class:`AtlasAnchor` seal using constant-time digest comparison."""
+    if not isinstance(anchor, AtlasAnchor) or not isinstance(anchor.sha256_seal, str):
+        return False
+    expected = compute_atlas_anchor_seal(
+        control_id=anchor.control_id,
+        uia_runtime_id=anchor.uia_runtime_id,
+        relative_anchor_norm_milli=anchor.relative_anchor_norm_milli,
+        integral_8x8_descriptor=anchor.integral_8x8_descriptor,
+        dhash_64=anchor.dhash_64,
+        hotkey_or_api_shortcut=anchor.hotkey_or_api_shortcut,
+        dpi_scale_pct=anchor.dpi_scale_pct,
+        theme=anchor.theme,
+    )
+    return hmac.compare_digest(anchor.sha256_seal, expected)
+
+
+@dataclass(frozen=True)
+class AtlasAnchor:
+    """Immutable, SHA-256-sealed spatial-visual UI anchor (no raw image bytes)."""
+
+    control_id: str
+    uia_runtime_id: str | None
+    relative_anchor_norm_milli: tuple[int, int]
+    integral_8x8_descriptor: tuple[float, ...]
+    dhash_64: str
+    hotkey_or_api_shortcut: str | None
+    dpi_scale_pct: int
+    theme: str
+    sha256_seal: str = ""
+
+    def __post_init__(self) -> None:
+        control_id = _require_non_empty_str(self.control_id, "control_id")
+        uia_runtime_id = _validate_optional_non_empty_str(
+            self.uia_runtime_id, "uia_runtime_id"
+        )
+        coord = _validate_atlas_coord(self.relative_anchor_norm_milli)
+        descriptor = _validate_atlas_descriptor(self.integral_8x8_descriptor)
+        dhash = _validate_dhash_64(self.dhash_64)
+        hotkey = _validate_optional_non_empty_str(
+            self.hotkey_or_api_shortcut, "hotkey_or_api_shortcut"
+        )
+        dpi_pct = _validate_dpi_scale_pct(self.dpi_scale_pct)
+        theme = _require_non_empty_str(self.theme, "theme")
+
+        _reject_raw_image_payload(
+            {
+                "control_id": control_id,
+                "uia_runtime_id": uia_runtime_id,
+                "hotkey_or_api_shortcut": hotkey,
+                "theme": theme,
+                "dhash_64": dhash,
+                "sha256_seal": self.sha256_seal,
+            },
+            path="AtlasAnchor",
+        )
+
+        object.__setattr__(self, "control_id", control_id)
+        object.__setattr__(self, "uia_runtime_id", uia_runtime_id)
+        object.__setattr__(self, "relative_anchor_norm_milli", coord)
+        object.__setattr__(self, "integral_8x8_descriptor", descriptor)
+        object.__setattr__(self, "dhash_64", dhash)
+        object.__setattr__(self, "hotkey_or_api_shortcut", hotkey)
+        object.__setattr__(self, "dpi_scale_pct", dpi_pct)
+        object.__setattr__(self, "theme", theme)
+
+        if not isinstance(self.sha256_seal, str):
+            raise ValueError(f"sha256_seal must be a str, got {type(self.sha256_seal).__name__}")
+        if self.sha256_seal == "":
+            seal = compute_atlas_anchor_seal(
+                control_id=control_id,
+                uia_runtime_id=uia_runtime_id,
+                relative_anchor_norm_milli=coord,
+                integral_8x8_descriptor=descriptor,
+                dhash_64=dhash,
+                hotkey_or_api_shortcut=hotkey,
+                dpi_scale_pct=dpi_pct,
+                theme=theme,
+            )
+            object.__setattr__(self, "sha256_seal", seal)
+
+    def verify_seal(self) -> bool:
+        """Return True iff ``self.sha256_seal`` matches the recomputed canonical seal."""
+        return verify_atlas_anchor_seal(self)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "control_id": self.control_id,
+            "uia_runtime_id": self.uia_runtime_id,
+            "relative_anchor_norm_milli": list(self.relative_anchor_norm_milli),
+            "integral_8x8_descriptor": list(self.integral_8x8_descriptor),
+            "dhash_64": self.dhash_64,
+            "hotkey_or_api_shortcut": self.hotkey_or_api_shortcut,
+            "dpi_scale_pct": self.dpi_scale_pct,
+            "theme": self.theme,
+            "sha256_seal": self.sha256_seal,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> AtlasAnchor:
+        if not isinstance(data, Mapping):
+            raise ValueError(f"AtlasAnchor.from_dict expects a mapping, got {type(data).__name__}")
+        _reject_raw_image_payload(data, path="AtlasAnchor.from_dict")
+        return cls(
+            control_id=data["control_id"],
+            uia_runtime_id=data.get("uia_runtime_id"),
+            relative_anchor_norm_milli=data["relative_anchor_norm_milli"],
+            integral_8x8_descriptor=data["integral_8x8_descriptor"],
+            dhash_64=data["dhash_64"],
+            hotkey_or_api_shortcut=data.get("hotkey_or_api_shortcut"),
+            dpi_scale_pct=data["dpi_scale_pct"],
+            theme=data["theme"],
+            sha256_seal=data.get("sha256_seal", ""),
+        )
+
+
+@dataclass(frozen=True)
+class AtlasMatchResult:
+    """Result of matching a candidate observation against an :class:`AtlasAnchor`."""
+
+    matched: bool
+    confidence: float
+    drift_detected: bool
+    reason: str
+    control_id: str
+    descriptor_l2_distance: float
+    dhash_hamming_distance: int
+    coord_delta_milli: float
+    seal_valid: bool
+    details: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "matched": self.matched,
+            "confidence": self.confidence,
+            "drift_detected": self.drift_detected,
+            "reason": self.reason,
+            "control_id": self.control_id,
+            "descriptor_l2_distance": self.descriptor_l2_distance,
+            "dhash_hamming_distance": self.dhash_hamming_distance,
+            "coord_delta_milli": self.coord_delta_milli,
+            "seal_valid": self.seal_valid,
+            "details": dict(self.details),
+        }
+
+
+def match_atlas_anchor(
+    reference: AtlasAnchor,
+    candidate: AtlasAnchor | Mapping[str, Any],
+    *,
+    max_descriptor_l2: float = 0.25,
+    max_dhash_hamming: int = 12,
+    max_coord_delta_milli: float = 40.0,
+    require_same_dpi: bool = False,
+    require_same_theme: bool = False,
+) -> AtlasMatchResult:
+    """Fail-closed matcher comparing a candidate observation against a sealed reference anchor."""
+    if not verify_atlas_anchor_seal(reference):
+        return AtlasMatchResult(
+            matched=False,
+            confidence=0.0,
+            drift_detected=True,
+            reason="invalid_anchor_seal",
+            control_id=reference.control_id,
+            descriptor_l2_distance=float("inf"),
+            dhash_hamming_distance=64,
+            coord_delta_milli=float("inf"),
+            seal_valid=False,
+            details={"reference_seal": reference.sha256_seal},
+        )
+
+    cand_anchor = (
+        candidate if isinstance(candidate, AtlasAnchor) else AtlasAnchor.from_dict(candidate)
+    )
+
+    desc_l2 = _descriptor_l2_distance(
+        reference.integral_8x8_descriptor, cand_anchor.integral_8x8_descriptor
+    )
+    dhash_dist = _hamming_distance_hex64(reference.dhash_64, cand_anchor.dhash_64)
+    coord_delta = _coord_euclidean_distance(
+        reference.relative_anchor_norm_milli, cand_anchor.relative_anchor_norm_milli
+    )
+
+    desc_sim = max(0.0, 1.0 - (desc_l2 / max(max_descriptor_l2 * 2.0, 1e-9)))
+    dhash_sim = max(0.0, 1.0 - (float(dhash_dist) / 64.0))
+    coord_sim = max(0.0, 1.0 - (coord_delta / max(max_coord_delta_milli * 2.0, 1e-9)))
+    confidence = max(0.0, min(1.0, (0.45 * desc_sim) + (0.35 * dhash_sim) + (0.20 * coord_sim)))
+
+    details: dict[str, Any] = {
+        "max_descriptor_l2": max_descriptor_l2,
+        "max_dhash_hamming": max_dhash_hamming,
+        "max_coord_delta_milli": max_coord_delta_milli,
+        "reference_dpi_scale_pct": reference.dpi_scale_pct,
+        "candidate_dpi_scale_pct": cand_anchor.dpi_scale_pct,
+        "reference_theme": reference.theme,
+        "candidate_theme": cand_anchor.theme,
+    }
+
+    if require_same_dpi and reference.dpi_scale_pct != cand_anchor.dpi_scale_pct:
+        return AtlasMatchResult(
+            matched=False,
+            confidence=confidence,
+            drift_detected=True,
+            reason="dpi_mismatch",
+            control_id=reference.control_id,
+            descriptor_l2_distance=desc_l2,
+            dhash_hamming_distance=dhash_dist,
+            coord_delta_milli=coord_delta,
+            seal_valid=True,
+            details=details,
+        )
+
+    if require_same_theme and reference.theme != cand_anchor.theme:
+        return AtlasMatchResult(
+            matched=False,
+            confidence=confidence,
+            drift_detected=True,
+            reason="theme_mismatch",
+            control_id=reference.control_id,
+            descriptor_l2_distance=desc_l2,
+            dhash_hamming_distance=dhash_dist,
+            coord_delta_milli=coord_delta,
+            seal_valid=True,
+            details=details,
+        )
+
+    if desc_l2 > max_descriptor_l2:
+        return AtlasMatchResult(
+            matched=False,
+            confidence=confidence,
+            drift_detected=True,
+            reason="descriptor_drift",
+            control_id=reference.control_id,
+            descriptor_l2_distance=desc_l2,
+            dhash_hamming_distance=dhash_dist,
+            coord_delta_milli=coord_delta,
+            seal_valid=True,
+            details=details,
+        )
+
+    if dhash_dist > max_dhash_hamming:
+        return AtlasMatchResult(
+            matched=False,
+            confidence=confidence,
+            drift_detected=True,
+            reason="dhash_drift",
+            control_id=reference.control_id,
+            descriptor_l2_distance=desc_l2,
+            dhash_hamming_distance=dhash_dist,
+            coord_delta_milli=coord_delta,
+            seal_valid=True,
+            details=details,
+        )
+
+    if coord_delta > max_coord_delta_milli:
+        return AtlasMatchResult(
+            matched=False,
+            confidence=confidence,
+            drift_detected=True,
+            reason="coord_drift",
+            control_id=reference.control_id,
+            descriptor_l2_distance=desc_l2,
+            dhash_hamming_distance=dhash_dist,
+            coord_delta_milli=coord_delta,
+            seal_valid=True,
+            details=details,
+        )
+
+    return AtlasMatchResult(
+        matched=True,
+        confidence=confidence,
+        drift_detected=False,
+        reason="matched",
+        control_id=reference.control_id,
+        descriptor_l2_distance=desc_l2,
+        dhash_hamming_distance=dhash_dist,
+        coord_delta_milli=coord_delta,
+        seal_valid=True,
+        details=details,
+    )
+
+
+class SpatialVisualAtlas:
+    """Compiled per-app registry of SHA-256-sealed :class:`AtlasAnchor` entries."""
+
+    def __init__(
+        self,
+        app_id: str,
+        *,
+        version: str = "1.0.0",
+        metadata: Mapping[str, Any] | None = None,
+    ) -> None:
+        self.app_id = _require_non_empty_str(app_id, "app_id")
+        self.version = _require_non_empty_str(version, "version")
+        meta_copy: dict[str, Any] = dict(metadata) if metadata is not None else {}
+        _reject_raw_image_payload(meta_copy, path="SpatialVisualAtlas.metadata")
+        self.metadata = meta_copy
+        self._anchors: dict[str, AtlasAnchor] = {}
+
+    @property
+    def atlas_seal(self) -> str:
+        """Canonical SHA-256 digest over app_id, version, and sorted anchor seals."""
+        pairs = [
+            [cid, self._anchors[cid].sha256_seal]
+            for cid in sorted(self._anchors)
+        ]
+        payload = {
+            "app_id": self.app_id,
+            "version": self.version,
+            "anchors": pairs,
+        }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def register(self, anchor: AtlasAnchor, *, verify_seal: bool = True) -> AtlasAnchor:
+        if not isinstance(anchor, AtlasAnchor):
+            raise ValueError(f"anchor must be an AtlasAnchor, got {type(anchor).__name__}")
+        if verify_seal and not verify_atlas_anchor_seal(anchor):
+            raise ValueError(f"Cannot register anchor {anchor.control_id!r} with invalid sha256_seal")
+        self._anchors[anchor.control_id] = anchor
+        return anchor
+
+    def get(self, control_id: str) -> AtlasAnchor | None:
+        return self._anchors.get(control_id)
+
+    def remove(self, control_id: str) -> AtlasAnchor | None:
+        return self._anchors.pop(control_id, None)
+
+    def list_anchors(self) -> tuple[AtlasAnchor, ...]:
+        return tuple(self._anchors[cid] for cid in sorted(self._anchors))
+
+    def verify_seals(self) -> dict[str, bool]:
+        return {
+            cid: verify_atlas_anchor_seal(self._anchors[cid])
+            for cid in sorted(self._anchors)
+        }
+
+    def all_seals_valid(self) -> bool:
+        return all(verify_atlas_anchor_seal(a) for a in self._anchors.values())
+
+    def match_anchor(
+        self,
+        control_id: str,
+        candidate: AtlasAnchor | Mapping[str, Any],
+        **kwargs: Any,
+    ) -> AtlasMatchResult:
+        ref = self._anchors.get(control_id)
+        if ref is None:
+            return AtlasMatchResult(
+                matched=False,
+                confidence=0.0,
+                drift_detected=True,
+                reason="anchor_not_found",
+                control_id=control_id,
+                descriptor_l2_distance=float("inf"),
+                dhash_hamming_distance=64,
+                coord_delta_milli=float("inf"),
+                seal_valid=False,
+            )
+        return match_atlas_anchor(ref, candidate, **kwargs)
+
+    def find_best_match(
+        self,
+        candidate: AtlasAnchor | Mapping[str, Any],
+        **kwargs: Any,
+    ) -> AtlasMatchResult:
+        if not self._anchors:
+            return AtlasMatchResult(
+                matched=False,
+                confidence=0.0,
+                drift_detected=True,
+                reason="empty_atlas",
+                control_id="",
+                descriptor_l2_distance=float("inf"),
+                dhash_hamming_distance=64,
+                coord_delta_milli=float("inf"),
+                seal_valid=False,
+            )
+        results = [
+            match_atlas_anchor(anchor, candidate, **kwargs)
+            for anchor in self.list_anchors()
+        ]
+        results.sort(key=lambda r: (r.matched, r.confidence), reverse=True)
+        return results[0]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "app_id": self.app_id,
+            "version": self.version,
+            "metadata": dict(self.metadata),
+            "atlas_seal": self.atlas_seal,
+            "anchors": {
+                cid: self._anchors[cid].to_dict()
+                for cid in sorted(self._anchors)
+            },
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SpatialVisualAtlas:
+        if not isinstance(data, Mapping):
+            raise ValueError(
+                f"SpatialVisualAtlas.from_dict expects a mapping, got {type(data).__name__}"
+            )
+        _reject_raw_image_payload(data, path="SpatialVisualAtlas.from_dict")
+        atlas = cls(
+            app_id=data["app_id"],
+            version=data.get("version", "1.0.0"),
+            metadata=data.get("metadata"),
+        )
+        raw_anchors = data.get("anchors", {})
+        if isinstance(raw_anchors, Mapping):
+            for entry in raw_anchors.values():
+                anchor = AtlasAnchor.from_dict(entry)
+                atlas.register(anchor, verify_seal=False)
+        elif isinstance(raw_anchors, Sequence):
+            for entry in raw_anchors:
+                anchor = AtlasAnchor.from_dict(entry)
+                atlas.register(anchor, verify_seal=False)
+        return atlas
+
+
+@dataclass(frozen=True)
+class AtlasHealResult:
+    """Outcome of attempting to heal a drifted :class:`AtlasAnchor` via S2."""
+
+    healed: bool
+    anchor: AtlasAnchor
+    healing_receipt: dict[str, Any]
+    previous_seal: str
+    new_seal: str
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "healed": self.healed,
+            "anchor": self.anchor.to_dict(),
+            "healing_receipt": dict(self.healing_receipt),
+            "previous_seal": self.previous_seal,
+            "new_seal": self.new_seal,
+            "reason": self.reason,
+        }
+
+
+def _extract_healed_anchor_fields(response: Any) -> dict[str, Any] | None:
+    if not isinstance(response, Mapping):
+        return None
+    _reject_raw_image_payload(response, path="s2_heal_response")
+    for nested_key in ("healed_anchor", "output", "result"):
+        nested = response.get(nested_key)
+        if isinstance(nested, Mapping) and (
+            "integral_8x8_descriptor" in nested or "dhash_64" in nested
+        ):
+            return dict(nested)
+    if "integral_8x8_descriptor" in response or "dhash_64" in response:
+        return dict(response)
+    return None
+
+
+def _invoke_s2_heal_handler(
+    handler: Callable[..., Any],
+    request_payload: Mapping[str, Any],
+    context: Mapping[str, Any],
+) -> Any:
+    sig = inspect.signature(handler)
+    positional = [
+        p
+        for p in sig.parameters.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+    if has_varargs or len(positional) >= 3:
+        node = dict(request_payload)
+        route_info = {"provider": "s2_atlas_heal", "kind": "atlas_anchor_heal"}
+        return handler(node, dict(context), route_info)
+    return handler(dict(request_payload))
+
+
+def heal_atlas_anchor(
+    anchor: AtlasAnchor,
+    *,
+    before_capture_path: str | Path,
+    after_capture_path: str | Path,
+    s2_handler: Callable[..., Any] | None = None,
+    repo_root: Path | str | None = None,
+    context: Mapping[str, Any] | None = None,
+) -> AtlasHealResult:
+    """Invoke S2 vision healing over validated ``.ops/captures/`` paths and re-seal on success."""
+    before_path = _validate_ops_capture_path(before_capture_path, "before_capture_path")
+    after_path = _validate_ops_capture_path(after_capture_path, "after_capture_path")
+
+    eff_context: dict[str, Any] = dict(context) if context is not None else {}
+    _reject_raw_image_payload(eff_context, path="heal_atlas_anchor.context")
+
+    if s2_handler is None:
+        from fractalpus.smartscripts.s2_providers import build_default_s2_handler
+
+        handler = build_default_s2_handler(repo_root=repo_root)
+    else:
+        handler = s2_handler
+
+    request_payload: dict[str, Any] = {
+        "control_id": anchor.control_id,
+        "anchor": anchor.to_dict(),
+        "before_capture_path": str(before_path),
+        "after_capture_path": str(after_path),
+    }
+
+    previous_seal = anchor.sha256_seal
+    try:
+        response = _invoke_s2_heal_handler(handler, request_payload, eff_context)
+    except Exception as exc:
+        receipt = {
+            "control_id": anchor.control_id,
+            "before_capture_path": str(before_path),
+            "after_capture_path": str(after_path),
+            "previous_seal": previous_seal,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+        return AtlasHealResult(
+            healed=False,
+            anchor=anchor,
+            healing_receipt=receipt,
+            previous_seal=previous_seal,
+            new_seal=previous_seal,
+            reason=f"s2_handler_error: {type(exc).__name__}",
+        )
+
+    try:
+        extracted = _extract_healed_anchor_fields(response)
+        if extracted is None:
+            raise ValueError("S2 response missing valid healed anchor fields")
+        healed_anchor = AtlasAnchor(
+            control_id=extracted.get("control_id", anchor.control_id),
+            uia_runtime_id=extracted.get("uia_runtime_id", anchor.uia_runtime_id),
+            relative_anchor_norm_milli=extracted.get(
+                "relative_anchor_norm_milli", anchor.relative_anchor_norm_milli
+            ),
+            integral_8x8_descriptor=extracted["integral_8x8_descriptor"],
+            dhash_64=extracted["dhash_64"],
+            hotkey_or_api_shortcut=extracted.get(
+                "hotkey_or_api_shortcut", anchor.hotkey_or_api_shortcut
+            ),
+            dpi_scale_pct=extracted.get("dpi_scale_pct", anchor.dpi_scale_pct),
+            theme=extracted.get("theme", anchor.theme),
+            sha256_seal="",
+        )
+    except Exception as exc:
+        receipt = {
+            "control_id": anchor.control_id,
+            "before_capture_path": str(before_path),
+            "after_capture_path": str(after_path),
+            "previous_seal": previous_seal,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+        return AtlasHealResult(
+            healed=False,
+            anchor=anchor,
+            healing_receipt=receipt,
+            previous_seal=previous_seal,
+            new_seal=previous_seal,
+            reason=f"invalid_s2_response: {type(exc).__name__}",
+        )
+
+    receipt = {
+        "control_id": healed_anchor.control_id,
+        "before_capture_path": str(before_path),
+        "after_capture_path": str(after_path),
+        "previous_seal": previous_seal,
+        "new_seal": healed_anchor.sha256_seal,
+        "receipt_hash": _compute_receipt_hash(
+            {
+                "control_id": healed_anchor.control_id,
+                "previous_seal": previous_seal,
+                "new_seal": healed_anchor.sha256_seal,
+                "before_capture_path": str(before_path),
+                "after_capture_path": str(after_path),
+            }
+        ),
+    }
+    return AtlasHealResult(
+        healed=True,
+        anchor=healed_anchor,
+        healing_receipt=receipt,
+        previous_seal=previous_seal,
+        new_seal=healed_anchor.sha256_seal,
+        reason="healed",
+    )
+
+
+@dataclass(frozen=True)
+class AtlasDecoyStressResult:
+    """Result of running deterministic hard-negative decoy stress tests on an anchor."""
+
+    control_id: str
+    total_decoys: int
+    false_accepts: int
+    decoy_pass_rate: float
+    hardened: bool
+    decoy_results: tuple[dict[str, Any], ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "control_id": self.control_id,
+            "total_decoys": self.total_decoys,
+            "false_accepts": self.false_accepts,
+            "decoy_pass_rate": self.decoy_pass_rate,
+            "hardened": self.hardened,
+            "decoy_results": [dict(r) for r in self.decoy_results],
+        }
+
+
+def stress_test_atlas_decoys(
+    anchor: AtlasAnchor,
+    *,
+    max_descriptor_l2: float = 0.25,
+    max_dhash_hamming: int = 12,
+    max_coord_delta_milli: float = 40.0,
+    require_same_dpi: bool = False,
+    require_same_theme: bool = False,
+) -> AtlasDecoyStressResult:
+    """Generate 5 deterministic hard-negative decoys and verify all are rejected."""
+    x, y = anchor.relative_anchor_norm_milli
+    desc = anchor.integral_8x8_descriptor
+    d_min = min(desc)
+    d_max = max(desc)
+    if d_max - d_min < 1e-9:
+        lo, hi = 0.0, 1.0
+    else:
+        lo, hi = d_min, d_max
+    midpoint = (lo + hi) * 0.5
+
+    # 1. adjacent_offset_shift
+    nx = x + 70 if x <= 930 else max(0, x - 70)
+    ny = y + 60 if y <= 940 else max(0, y - 60)
+    decoy_shift = AtlasAnchor(
+        control_id=anchor.control_id,
+        uia_runtime_id=anchor.uia_runtime_id,
+        relative_anchor_norm_milli=(nx, ny),
+        integral_8x8_descriptor=desc,
+        dhash_64=anchor.dhash_64,
+        hotkey_or_api_shortcut=anchor.hotkey_or_api_shortcut,
+        dpi_scale_pct=anchor.dpi_scale_pct,
+        theme=anchor.theme,
+    )
+
+    # 2. stroke_erasure
+    erased_desc = tuple(
+        0.0 if 16 <= i < 48 else v for i, v in enumerate(desc)
+    )
+    decoy_erasure = AtlasAnchor(
+        control_id=anchor.control_id,
+        uia_runtime_id=anchor.uia_runtime_id,
+        relative_anchor_norm_milli=anchor.relative_anchor_norm_milli,
+        integral_8x8_descriptor=erased_desc,
+        dhash_64=_flip_dhash_bits(anchor.dhash_64, 24),
+        hotkey_or_api_shortcut=anchor.hotkey_or_api_shortcut,
+        dpi_scale_pct=anchor.dpi_scale_pct,
+        theme=anchor.theme,
+    )
+
+    # 3. contrast_theme_inversion
+    inverted_desc = tuple((lo + hi) - v for v in desc)
+    flipped_theme = "dark" if anchor.theme.lower() == "light" else "light"
+    decoy_invert = AtlasAnchor(
+        control_id=anchor.control_id,
+        uia_runtime_id=anchor.uia_runtime_id,
+        relative_anchor_norm_milli=anchor.relative_anchor_norm_milli,
+        integral_8x8_descriptor=inverted_desc,
+        dhash_64=f"{(int(anchor.dhash_64, 16) ^ _ATLAS_FULL_DHASH_MASK):016x}",
+        hotkey_or_api_shortcut=anchor.hotkey_or_api_shortcut,
+        dpi_scale_pct=anchor.dpi_scale_pct,
+        theme=flipped_theme,
+    )
+
+    # 4. dpi_scale_perturbation
+    new_dpi = 150 if anchor.dpi_scale_pct == 100 else max(50, anchor.dpi_scale_pct + 50)
+    scaled_desc = tuple(
+        (desc[i] * 0.6) + (desc[(i + 1) % ATLAS_DESCRIPTOR_LEN] * 0.4)
+        for i in range(ATLAS_DESCRIPTOR_LEN)
+    )
+    decoy_dpi = AtlasAnchor(
+        control_id=anchor.control_id,
+        uia_runtime_id=anchor.uia_runtime_id,
+        relative_anchor_norm_milli=anchor.relative_anchor_norm_milli,
+        integral_8x8_descriptor=scaled_desc,
+        dhash_64=_flip_dhash_bits(anchor.dhash_64, 16),
+        hotkey_or_api_shortcut=anchor.hotkey_or_api_shortcut,
+        dpi_scale_pct=new_dpi,
+        theme=anchor.theme,
+    )
+
+    # 5. disabled_state_dimming
+    dimmed_desc = tuple(midpoint + ((v - midpoint) * 0.35) for v in desc)
+    decoy_dim = AtlasAnchor(
+        control_id=anchor.control_id,
+        uia_runtime_id=anchor.uia_runtime_id,
+        relative_anchor_norm_milli=anchor.relative_anchor_norm_milli,
+        integral_8x8_descriptor=dimmed_desc,
+        dhash_64=_flip_dhash_bits(anchor.dhash_64, 18),
+        hotkey_or_api_shortcut=anchor.hotkey_or_api_shortcut,
+        dpi_scale_pct=anchor.dpi_scale_pct,
+        theme=anchor.theme,
+    )
+
+    decoys: tuple[tuple[str, AtlasAnchor], ...] = (
+        ("adjacent_offset_shift", decoy_shift),
+        ("stroke_erasure", decoy_erasure),
+        ("contrast_theme_inversion", decoy_invert),
+        ("dpi_scale_perturbation", decoy_dpi),
+        ("disabled_state_dimming", decoy_dim),
+    )
+
+    results: list[dict[str, Any]] = []
+    false_accepts = 0
+    for decoy_name, decoy_anchor in decoys:
+        res = match_atlas_anchor(
+            anchor,
+            decoy_anchor,
+            max_descriptor_l2=max_descriptor_l2,
+            max_dhash_hamming=max_dhash_hamming,
+            max_coord_delta_milli=max_coord_delta_milli,
+            require_same_dpi=require_same_dpi,
+            require_same_theme=require_same_theme,
+        )
+        if res.matched:
+            false_accepts += 1
+        results.append(
+            {
+                "decoy_kind": decoy_name,
+                "matched": res.matched,
+                "reason": res.reason,
+                "descriptor_l2_distance": res.descriptor_l2_distance,
+                "dhash_hamming_distance": res.dhash_hamming_distance,
+                "coord_delta_milli": res.coord_delta_milli,
+                "confidence": res.confidence,
+            }
+        )
+
+    total = len(decoys)
+    pass_rate = (total - false_accepts) / float(total) if total else 1.0
+    return AtlasDecoyStressResult(
+        control_id=anchor.control_id,
+        total_decoys=total,
+        false_accepts=false_accepts,
+        decoy_pass_rate=pass_rate,
+        hardened=(false_accepts == 0),
+        decoy_results=tuple(results),
+    )
+

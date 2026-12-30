@@ -68,6 +68,7 @@ class LoopPredicate:
     max_iterations: int
     convergence_key: str
     bound_source: str
+    requires_post_state_verification: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -76,6 +77,7 @@ class LoopPredicate:
             "max_iterations": int(self.max_iterations),
             "convergence_key": self.convergence_key,
             "bound_source": self.bound_source,
+            "requires_post_state_verification": bool(self.requires_post_state_verification),
         }
 
 
@@ -88,6 +90,7 @@ class LoopSpec:
     observed_repetitions: int
     predicate: LoopPredicate
     body_actions: list[str] = field(default_factory=list)
+    requires_post_state_verification: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -96,6 +99,7 @@ class LoopSpec:
             "observed_repetitions": int(self.observed_repetitions),
             "predicate": self.predicate.to_dict(),
             "body_actions": list(self.body_actions),
+            "requires_post_state_verification": bool(self.requires_post_state_verification),
         }
 
 
@@ -116,7 +120,14 @@ def _extract_condition(final_step: Mapping[str, Any]) -> tuple[dict[str, Any], s
         cond = copy.deepcopy(dict(delta))
         key = str(next(iter(cond.keys())))
         return cond, key
-    return {"ready": True}, "ready"
+    return (
+        {
+            "ready": False,
+            "unverified_post_state": True,
+            "reason": "missing_expected_post_state_and_verified_delta",
+        },
+        "unverified_post_state",
+    )
 
 
 def synthesize_loops(
@@ -147,18 +158,24 @@ def synthesize_loops(
                 indices = [int(items[k].get("index", k)) for k in range(i, j)]
                 max_iters, bound_source = _derive_bound(count, active_policy)
                 condition, conv_key = _extract_condition(final_step)
+                requires_post_state_verification = bool(
+                    conv_key == "unverified_post_state" or condition.get("unverified_post_state")
+                )
                 predicate = LoopPredicate(
                     mode=active_policy.default_mode,
                     condition=condition,
                     max_iterations=max_iters,
                     convergence_key=conv_key,
                     bound_source=bound_source,
+                    requires_post_state_verification=requires_post_state_verification,
                 )
                 node_id = str(current.get("node_id") or f"step_{indices[0]}")
                 collapsed = copy.deepcopy(current)
                 collapsed["is_loop"] = True
                 collapsed["observed_repetitions"] = count
                 collapsed["loop_predicate"] = predicate.to_dict()
+                if requires_post_state_verification:
+                    collapsed["requires_post_state_verification"] = True
                 if "expected_post_state" in final_step:
                     collapsed["expected_post_state"] = copy.deepcopy(final_step["expected_post_state"])
                 out_steps.append(collapsed)
@@ -169,6 +186,7 @@ def synthesize_loops(
                         observed_repetitions=count,
                         predicate=predicate,
                         body_actions=[sig[1]],
+                        requires_post_state_verification=requires_post_state_verification,
                     ).to_dict()
                 )
                 i = j
@@ -189,18 +207,24 @@ def synthesize_loops(
                 indices = [int(items[k].get("index", k)) for k in range(i, j)]
                 max_iters, bound_source = _derive_bound(count, active_policy)
                 condition, conv_key = _extract_condition(final_step)
+                requires_post_state_verification = bool(
+                    conv_key == "unverified_post_state" or condition.get("unverified_post_state")
+                )
                 predicate = LoopPredicate(
                     mode=active_policy.default_mode,
                     condition=condition,
                     max_iterations=max_iters,
                     convergence_key=conv_key,
                     bound_source=bound_source,
+                    requires_post_state_verification=requires_post_state_verification,
                 )
                 node_id = str(current.get("node_id") or f"step_{indices[0]}")
                 collapsed = copy.deepcopy(current)
                 collapsed["is_loop"] = True
                 collapsed["observed_repetitions"] = count
                 collapsed["loop_predicate"] = predicate.to_dict()
+                if requires_post_state_verification:
+                    collapsed["requires_post_state_verification"] = True
                 if "expected_post_state" in final_step:
                     collapsed["expected_post_state"] = copy.deepcopy(final_step["expected_post_state"])
                 out_steps.append(collapsed)
@@ -211,6 +235,7 @@ def synthesize_loops(
                         observed_repetitions=count,
                         predicate=predicate,
                         body_actions=[pair_sig[0][1], pair_sig[1][1]],
+                        requires_post_state_verification=requires_post_state_verification,
                     ).to_dict()
                 )
                 i = j

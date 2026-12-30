@@ -1,4 +1,4 @@
-﻿"""Behavioral tests for the Unified Final Cut Audio-Video & Purity Gate."""
+"""Behavioral tests for the Unified Final Cut Audio-Video & Purity Gate."""
 
 from __future__ import annotations
 

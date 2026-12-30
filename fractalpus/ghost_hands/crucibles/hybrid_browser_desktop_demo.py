@@ -1,4 +1,4 @@
-﻿"""Hybrid Browser + Native Desktop Proof-Bundle Demo Crucible.
+"""Hybrid Browser + Native Desktop Proof-Bundle Demo Crucible.
 
 Drives a real isolated Chromium/Edge browser via CDP across two tabs on a local
 HTTP app, captures the browser HWND before and after via ``ghost-hands-cli``
@@ -850,7 +850,7 @@ def _check_hosted_jev(before_png: Path, after_png: Path, enabled: bool) -> dict[
         verifier = JevVisualEffectVerifier()
         verdict = verifier.verify(before_png, after_png)
         return {"hosted_jev_available": True, "checked": True, "verdict": str(verdict)}
-    except Exception as exc:  # noqa: BLE001 â€” optional hosted Jev check must fail closed
+    except Exception as exc:  # noqa: BLE001 — optional hosted Jev check must fail closed
         return {"hosted_jev_available": False, "checked": False, "reason": f"{type(exc).__name__}: {exc}"}
 
 

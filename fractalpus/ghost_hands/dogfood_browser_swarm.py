@@ -1,4 +1,4 @@
-﻿"""Ghost Hands persistent-profile browser dogfood swarm and public surface audit."""
+"""Ghost Hands persistent-profile browser dogfood swarm and public surface audit."""
 
 from __future__ import annotations
 
@@ -769,7 +769,7 @@ def run_public_surface_audit(
         "- Transport: `http_public_read`", f"- Mode: `{validated_mode}`",
         f"- Pages checked: {len(pages)}", f"- Findings: {len(findings)}",
         f"- Redacted defects written: {defects_written}", "", "## Pages", "",
-        *[f"- `{p['url']}` (HTTP {p['http_status']}) â€” issues: {', '.join(p['issues']) if p['issues'] else 'none'}" for p in pages],
+        *[f"- `{p['url']}` (HTTP {p['http_status']}) — issues: {', '.join(p['issues']) if p['issues'] else 'none'}" for p in pages],
     ]
     (resolved_artifacts / "public_surface_audit.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
     _emit_organ_decision_effect(

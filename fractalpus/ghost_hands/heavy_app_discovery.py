@@ -1,4 +1,4 @@
-﻿"""Universal, zero-hardcode heavy-app binary discovery for Ghost Hands (#4877).
+"""Universal, zero-hardcode heavy-app binary discovery for Ghost Hands (#4877).
 
 Discovers Chrome and arbitrary registered desktop apps across:
 1. Explicit env override (``FRACTALPUS_<APP>_BIN``)

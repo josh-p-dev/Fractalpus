@@ -1,4 +1,4 @@
-﻿"""Live zero-focus-theft proof harness for Ghost Hands.
+"""Live zero-focus-theft proof harness for Ghost Hands.
 
 Runs two real end-to-end proofs without stealing foreground window focus or
 moving the user's cursor:
@@ -335,7 +335,7 @@ def get_foreground_hwnd() -> int:
         user32.GetForegroundWindow.restype = wintypes.HWND
         hwnd = user32.GetForegroundWindow()
         return int(hwnd or 0)
-    except Exception:  # noqa: BLE001 â€” best-effort Win32 probe fallback
+    except Exception:  # noqa: BLE001 — best-effort Win32 probe fallback
         return 0
 
 
@@ -350,7 +350,7 @@ def get_cursor_pos() -> tuple[int, int]:
         pt = _POINT()
         if user32.GetCursorPos(ctypes.byref(pt)):
             return (int(pt.x), int(pt.y))
-    except Exception:  # noqa: S110, BLE001 â€” best-effort Win32 probe fallback
+    except Exception:  # noqa: S110, BLE001 — best-effort Win32 probe fallback
         pass
     return (0, 0)
 
@@ -920,7 +920,7 @@ def run_native_desktop_proof(
                 time.sleep(0.2)
                 _capture_hwnd_png(user32, gdi32, hwnd, after_png)
                 user32.PostMessageW(hwnd, _WM_CLOSE, 0, 0)
-            except Exception as exc:  # noqa: BLE001 â€” marshal worker thread failure back to caller
+            except Exception as exc:  # noqa: BLE001 — marshal worker thread failure back to caller
                 worker_outcome["error"] = f"{type(exc).__name__}: {exc}"
 
         thread = threading.Thread(target=_desktop_thread, name="ghost-hands-native-proof", daemon=True)
@@ -943,7 +943,7 @@ def run_native_desktop_proof(
         result["pixel_diff_count"] = diff_count
         result["pixel_diff_ratio"] = round(diff_ratio, 6)
         result["passed"] = bool(diff_count > 0 and artifact_sha256)
-    except Exception as exc:  # noqa: BLE001 â€” capture live proof failure into structured receipt
+    except Exception as exc:  # noqa: BLE001 — capture live proof failure into structured receipt
         result["error"] = f"{type(exc).__name__}: {exc}"
     finally:
         try:
@@ -992,7 +992,7 @@ class _LoopbackCDPSession:
     def close(self) -> None:
         try:
             self._ws.close()
-        except Exception:  # noqa: S110, BLE001 â€” best-effort websocket teardown
+        except Exception:  # noqa: S110, BLE001 — best-effort websocket teardown
             pass
 
     def _record_event(self, msg: dict[str, Any]) -> None:
@@ -1264,7 +1264,7 @@ def run_browser_proof(
             and browser_png.is_file()
             and browser_png.stat().st_size > 0
         )
-    except Exception as exc:  # noqa: BLE001 â€” capture live proof failure into structured receipt
+    except Exception as exc:  # noqa: BLE001 — capture live proof failure into structured receipt
         result["error"] = f"{type(exc).__name__}: {exc}"
     finally:
         if cdp is not None:

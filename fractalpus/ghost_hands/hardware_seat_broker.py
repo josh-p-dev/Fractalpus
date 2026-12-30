@@ -1,4 +1,4 @@
-﻿"""Hardware seat broker with strict input purity gating and shared world-state fabric.
+"""Hardware seat broker with strict input purity gating and shared world-state fabric.
 
 Coordinates concurrent disjoint hardware seats across isolated Windows virtual
 desktops (`windows_isolated`) and Linux uinput seats (`linux_uinput`) while

@@ -1,4 +1,4 @@
-﻿"""Exp B â€” Multi-Seat Concurrent WSL2/Docker GPU X11/Wayland + ``uinput``.
+"""Exp B — Multi-Seat Concurrent WSL2/Docker GPU X11/Wayland + ``uinput``.
 
 Governs seat scaling dynamically from real available RAM and CPU headroom
 (zero invented caps). Probes WSL2 Ubuntu for GPU/input/display prerequisites,

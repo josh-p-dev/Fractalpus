@@ -1,4 +1,4 @@
-﻿"""Universal desktop application, GPU, and audio plugin discovery registry.
+"""Universal desktop application, GPU, and audio plugin discovery registry.
 
 Provides fast, bounded-depth discovery across standard OS install trees with
 optional Blood S0 native classification dispatch and fail-closed Python parity

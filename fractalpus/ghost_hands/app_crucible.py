@@ -1,20 +1,20 @@
-﻿"""Universal Desktop App Live Crucible for Ghost Hands.
+"""Universal Desktop App Live Crucible for Ghost Hands.
 
 Proves that Ghost Hands' closed-loop ``observe -> ground -> act -> verify``
 engine operates generically on arbitrary native GUI applications with zero
 app-specific hardcoding, scripts, or window-title conditionals.
 
 Five universal crucible scenarios:
-1. ``menu_hotkey_discovery`` â€” Dynamic menu & shortcut discovery + execution
+1. ``menu_hotkey_discovery`` — Dynamic menu & shortcut discovery + execution
    via :class:`~fractalpus.ghost_hands.menu_hotkey_discovery.MenuHotkeyDiscovery`.
-2. ``text_entry_delta`` â€” Text entry + objective before/after visual or UI-state
+2. ``text_entry_delta`` — Text entry + objective before/after visual or UI-state
    delta verification via :class:`~fractalpus.ghost_hands.delta_verifier.DeltaVerifier`.
-3. ``drag_gesture_delta`` â€” Pointer drag / slider / canvas gesture execution +
+3. ``drag_gesture_delta`` — Pointer drag / slider / canvas gesture execution +
    delta confirmation.
-4. ``multi_window_isolation`` â€” Multi-window background isolation asserting
+4. ``multi_window_isolation`` — Multi-window background isolation asserting
    ``focus_stolen == False``, ``cursor_stolen == False``, and
    ``cursor_displacement_px == 0`` via :class:`~fractalpus.ghost_hands.hdesk_barrier.ForegroundFocusGuard`.
-5. ``fail_closed_unavailability`` â€” Fail-closed reporting (``ok: False`` with
+5. ``fail_closed_unavailability`` — Fail-closed reporting (``ok: False`` with
    explicit ``reason``, ``error_code``, and ``unavailable_reason``) whenever
    native ``ghost-hands-cli`` or the display server is unavailable.
 
@@ -179,7 +179,7 @@ def _default_cursor_pos() -> tuple[int, int]:
         pt = _POINT()
         if user32.GetCursorPos(ctypes.byref(pt)):
             return (int(pt.x), int(pt.y))
-    except Exception:  # noqa: S110, BLE001 â€” best-effort host cursor probe
+    except Exception:  # noqa: S110, BLE001 — best-effort host cursor probe
         pass
     return (0, 0)
 
@@ -1772,7 +1772,7 @@ class UniversalAppCrucible:
                         t0=t0,
                         timestamp_utc=timestamp_utc,
                     )
-            except Exception as exc:  # noqa: BLE001 â€” fail closed when native backend unavailable
+            except Exception as exc:  # noqa: BLE001 — fail closed when native backend unavailable
                 msg = str(exc)
                 err_code = (
                     "NATIVE_BACKEND_UNSUPPORTED_PLATFORM"

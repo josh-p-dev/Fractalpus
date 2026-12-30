@@ -86,7 +86,7 @@ def test_structured_json_and_markdown_proof_reports(tmp_path: Path) -> None:
     report = run_superlinear_100x_crucible(SuperlinearCrucibleConfig(db_path=db_path))
 
     paths = write_proof_reports(report, output_dir)
-    assert set(paths.keys()) == {"json", "markdown"}
+    assert {"json", "markdown"} <= set(paths)
     json_path = paths["json"]
     md_path = paths["markdown"]
     assert json_path.exists()

@@ -1,0 +1,69 @@
+/// Unit tests for `bus_dispatch` standalone S0 native bus inbox & card dispatch engine.
+namespace bus_dispatch
+
+test "card_indexing_and_lookup" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let raw = "[{\"cid\":\"c1\",\"slot\":\"s1\",\"level\":\"L2\",\"status\":\"active\",\"parent_cid\":\"root\",\"priority\":10},{\"cid\":\"c2\",\"slot\":\"s2\",\"level\":\"L3\",\"status\":\"pending\",\"parent_cid\":\"c1\",\"priority\":5}]"
+        let cards = parse_cards_json(raw)
+        assert(cards.len() == 2u64)
+
+        let hit = index_and_lookup_cards(cards, "c2")
+        assert(hit.indexed_count == 2u64)
+        assert(hit.lookup_found)
+        assert(hit.lookup_cid == "c2")
+
+        let miss = index_and_lookup_cards(cards, "c999")
+        assert(miss.indexed_count == 2u64)
+        assert(!miss.lookup_found)
+    }
+}
+
+test "priority_inbox_sorting_and_tie_breaking" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let raw = "[{\"id\":\"m3\",\"target_cid\":\"c1\",\"sender_cid\":\"s\",\"priority\":5,\"seq\":2,\"payload\":\"a\"},{\"id\":\"m1\",\"target_cid\":\"c1\",\"sender_cid\":\"s\",\"priority\":10,\"seq\":5,\"payload\":\"b\"},{\"id\":\"m2\",\"target_cid\":\"c1\",\"sender_cid\":\"s\",\"priority\":5,\"seq\":1,\"payload\":\"c\"},{\"id\":\"m0\",\"target_cid\":\"c1\",\"sender_cid\":\"s\",\"priority\":5,\"seq\":2,\"payload\":\"d\"}]"
+        let msgs = parse_inbox_json(raw)
+        assert(msgs.len() == 4u64)
+
+        let res = route_inbox_messages(msgs, 0u64)
+        assert(res.total_messages == 4u64)
+        assert(res.routed_count == 4u64)
+        // Order: priority DESC (10 first), then seq ASC (1 before 2), then id ASC (m0 before m3)
+        assert(res.routed[0u64].id == "m1")
+        assert(res.routed[1u64].id == "m2")
+        assert(res.routed[2u64].id == "m0")
+        assert(res.routed[3u64].id == "m3")
+    }
+}
+
+test "inbox_batch_slicing" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let raw = "[{\"id\":\"m1\",\"target_cid\":\"c1\",\"sender_cid\":\"s\",\"priority\":1,\"seq\":1,\"payload\":\"p1\"},{\"id\":\"m2\",\"target_cid\":\"c1\",\"sender_cid\":\"s\",\"priority\":3,\"seq\":1,\"payload\":\"p2\"},{\"id\":\"m3\",\"target_cid\":\"c1\",\"sender_cid\":\"s\",\"priority\":2,\"seq\":1,\"payload\":\"p3\"}]"
+        let msgs = parse_inbox_json(raw)
+        let res = route_inbox_messages(msgs, 2u64)
+        assert(res.total_messages == 3u64)
+        assert(res.routed_count == 2u64)
+        assert(res.routed[0u64].id == "m2")
+        assert(res.routed[1u64].id == "m3")
+    }
+}
+
+test "bench_execution" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let res = run_bench(32u64, 5u64)
+        assert(res.count == 32u64)
+        assert(res.iterations == 5u64)
+    }
+}
+
+priv fn test_bus_dispatch_entrypoint() needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let code = run_cli(["health"])
+    assert(code == 0u8)
+}
+
+test "bus_dispatch_run_cli_health" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            test_bus_dispatch_entrypoint()
+        }
+    }
+}

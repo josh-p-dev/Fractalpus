@@ -31,6 +31,13 @@ priv fn smoke_bus_comms() -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs
     }
 }
 
+priv fn smoke_bus_dispatch() -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    provide { std.sys.Stdio.Capture } {
+        let code = bus_dispatch.run_cli(["health"])
+        code == 0u8
+    }
+}
+
 priv fn smoke_autopilot() -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, autopilot.Win32Kernel32 } {
     provide { std.sys.Stdio.Capture } {
         let code = autopilot.run_cli_args(["--version"])
@@ -193,6 +200,7 @@ priv fn run_self_test(json: bool) -> u8 needs { AuditedCrypto, std.sys.Clock, st
     if smoke_hooks() { passed_crates.push("hooks") }
     if smoke_bus() { passed_crates.push("bus") }
     if smoke_bus_comms() { passed_crates.push("bus_comms") }
+    if smoke_bus_dispatch() { passed_crates.push("bus_dispatch") }
     if smoke_autopilot() { passed_crates.push("autopilot") }
     if smoke_smartscripts() { passed_crates.push("smartscripts") }
     if smoke_smartscript_runner() { passed_crates.push("smartscript_runner") }
@@ -299,6 +307,7 @@ priv fn run_cli(args: [str]) -> u8 needs { AuditedCrypto, std.sys.Clock, std.sys
         }
         "bus-s0" => bus_s0.run_cli(tail),
         "bus-comms" | "bus" | "comms" => bus_comms.run_cli_full_args(tail.view_of()),
+        "bus-dispatch" => bus_dispatch.run_cli(tail),
         "jev" | "astra" => bus_comms.run_cli_full_args(args),
         "autopilot" | "heartbeat" => autopilot.run_cli_args(tail.view_of()),
         "smartscripts" => smartscripts.run_cli_args(tail.view_of()),

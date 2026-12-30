@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.8.1] - 2026-12-29
+
+Release-parity & living-docs root-cause cure **Fractalpus v5.8.1 — "Auto-Generated CLI Doc Parity, 418x CLI Cold-Start, Pure-Blood S0 Hooks, Continuous Micro-Release Train, Nightly RSI Loop & Epistemic Federation"**.
+
+### Added, Changed & Fixed (Since v5.6.2 / v5.8.0)
+- **Permanent `doc_missing_cli_command` Root-Cause Cure (`fractalpus/docs_sync/s0_facts.py`, `docs/LIVING_DOCS_MANIFEST.json`, `llms.txt`, `docs/AGENT-SETUP.md`):** Added the `cli_commands_index` autogen block to `scripts/sync_living_docs.py` (`--write` / `--check`) using the exact AST CLI discovery source of truth shared with `scripts/check_public_hygiene.py`, automatically keeping every registered `fractalpus <cmd>` subcommand synced across `llms.txt` and `docs/AGENT-SETUP.md`.
+- **418x CLI Cold-Start Fastpath & Pure-Blood S0 Hook Cutover:** Shipped lazy CLI dispatch, Pure-Blood S0 hook cutover, and native Blood bus-shatter S0 acceleration.
+- **Continuous Micro-Release Train, Nightly RSI Loop & Epistemic Federation:** Shipped autonomous continuous micro-release train (`fractalpus release-train`), nightly RSI loop (`fractalpus rsi-loop`), cross-project epistemic federation (`fractalpus federation`), Jev auto-tuner e-value (`fractalpus jev-tune`), Ghost Hands replay vault (`fractalpus replay-vault`), and zero-file-count semantic routing (`fractalpus routing`).
+- **Zero-Shelfware `0/1172` Wiring Ratchet & Downstream Mega-Swarm Friction Fixes:** Enforced zero-shelfware organ wiring, installed=active profile activation, boot dashboard, auto-memory ingest, human-first L0, and downstream CLI polish.
+
 ## [5.8.0] - 2026-12-29
 
 Major feature & release-gate milestone **Fractalpus v5.8.0 — "Ghost Hands Awakened (3-OS Parity), Living MCP, Smartscript-Depot & 26 Creative Packs, `$0` Mission Control & Cost Meter, Official `fractalpus-action`, Living RSI & Autonomous Roadmap Track-Layer"**.

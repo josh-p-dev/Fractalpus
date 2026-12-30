@@ -139,6 +139,11 @@ class TestDoctorPowershellProfileCheck:
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
         monkeypatch.setattr(shell_profile.sys, "platform", "win32")
+        monkeypatch.setattr(
+            shell_profile.shutil,
+            "which",
+            lambda _name: "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+        )
 
         def fake_run(*args, **kwargs):
             return subprocess.CompletedProcess(args[0], 0, stdout="1\n", stderr="")
@@ -160,6 +165,11 @@ class TestDoctorPowershellProfileCheck:
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
         monkeypatch.setattr(shell_profile.sys, "platform", "win32")
+        monkeypatch.setattr(
+            shell_profile.shutil,
+            "which",
+            lambda _name: "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+        )
         profile_file = tmp_path / "Microsoft.PowerShell_profile.ps1"
         original_content = "Write-Host 'slow profile'\n"
         profile_file.write_text(original_content, encoding="utf-8")
@@ -188,6 +198,11 @@ class TestDoctorPowershellProfileCheck:
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
         monkeypatch.setattr(shell_profile.sys, "platform", "win32")
+        monkeypatch.setattr(
+            shell_profile.shutil,
+            "which",
+            lambda _name: "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+        )
         calls = {"count": 0}
 
         def fake_run(cmd, *args, **kwargs):

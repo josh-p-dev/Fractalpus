@@ -1,19 +1,30 @@
-#![cfg(all(windows, feature = "windows_live"))]
-
 //! Windows 10 2004+ per-process WASAPI loopback audio capture via
-//! `ActivateAudioInterfaceAsync` (`VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`).
+//! `ActivateAudioInterfaceAsync` (`VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`),
+//! plus cross-platform rolling PCM ring buffer (`WasapiAudioRingBuffer`) and
+//! background loopback recorder (`WasapiProcessLoopbackRecorder`).
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
-use std::slice;
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 
-use windows::core::{implement, Interface, HRESULT, IUnknown, PROPVARIANT};
+#[cfg(all(windows, feature = "windows_live"))]
+use std::slice;
+#[cfg(all(windows, feature = "windows_live"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(all(windows, feature = "windows_live"))]
+use std::sync::Condvar;
+#[cfg(all(windows, feature = "windows_live"))]
+use std::time::{Duration, Instant};
+
+#[cfg(all(windows, feature = "windows_live"))]
+use windows::core::{implement, IUnknown, Interface, HRESULT, PROPVARIANT};
+#[cfg(all(windows, feature = "windows_live"))]
 use windows::Win32::Foundation::{
     CloseHandle, HANDLE, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
+#[cfg(all(windows, feature = "windows_live"))]
 use windows::Win32::Media::Audio::{
     ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
     IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
@@ -25,30 +36,36 @@ use windows::Win32::Media::Audio::{
     PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
     WAVEFORMATEX,
 };
-use windows::Win32::System::Com::{
-    CoInitializeEx, CoUninitialize, BLOB, COINIT_MULTITHREADED,
-};
+#[cfg(all(windows, feature = "windows_live"))]
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, BLOB, COINIT_MULTITHREADED};
+#[cfg(all(windows, feature = "windows_live"))]
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+#[cfg(all(windows, feature = "windows_live"))]
 use windows::Win32::System::Variant::VT_BLOB;
 
 use crate::platform::PlatformError;
 
 /// IEEE 32-bit floating-point PCM format tag (`WAVE_FORMAT_IEEE_FLOAT`).
+#[cfg(all(windows, feature = "windows_live"))]
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
 
 /// Default activation timeout for `ActivateAudioInterfaceAsync`.
+#[cfg(all(windows, feature = "windows_live"))]
 const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Default buffer duration in 100-nanosecond units (200 ms).
+#[cfg(all(windows, feature = "windows_live"))]
 const BUFFER_DURATION_HNS: i64 = 2_000_000;
 
 /// Default event wait timeout when reading a packet from WASAPI.
+#[cfg(all(windows, feature = "windows_live"))]
 const READ_EVENT_WAIT_MS: u32 = 250;
 
 /// ABI-compatible stack representation of a `VT_BLOB` `PROPVARIANT`.
 ///
 /// Passed by const pointer to `ActivateAudioInterfaceAsync`, which reads the
 /// blob synchronously without taking ownership or invoking `PropVariantClear`.
+#[cfg(all(windows, feature = "windows_live"))]
 #[repr(C)]
 struct RawBlobPropVariant {
     vt: u16,
@@ -97,11 +114,172 @@ impl ProcessLoopbackConfig {
     }
 }
 
+/// Timestamped interleaved f32 PCM audio chunk.
+#[derive(Clone, Debug)]
+pub struct WasapiPcmChunk {
+    pub timestamp_us: u64,
+    pub sample_rate_hz: u32,
+    pub channels: u16,
+    pub samples: Vec<f32>,
+}
+
+#[inline]
+fn chunk_ram_bytes(chunk: &WasapiPcmChunk) -> usize {
+    chunk.samples.len().saturating_mul(size_of::<f32>())
+}
+
+#[inline]
+fn chunk_frames(chunk: &WasapiPcmChunk) -> usize {
+    let ch = chunk.channels.max(1) as usize;
+    chunk.samples.len() / ch
+}
+
+struct RingState {
+    chunks: VecDeque<WasapiPcmChunk>,
+    ram_bytes: usize,
+    total_frames: usize,
+}
+
+/// Thread-safe rolling PCM ring buffer governed strictly by `max_ram_bytes` and
+/// `window_seconds`. Zero disk writes on the hot path and zero invented
+/// FPS/concurrency caps.
+pub struct WasapiAudioRingBuffer {
+    max_ram_bytes: usize,
+    window_us: u64,
+    sample_rate_hz: u32,
+    channels: u16,
+    state: Mutex<RingState>,
+}
+
+impl WasapiAudioRingBuffer {
+    pub fn new(
+        max_ram_bytes: usize,
+        window_seconds: f64,
+        sample_rate_hz: u32,
+        channels: u16,
+    ) -> Self {
+        let window_us = if window_seconds.is_finite() && window_seconds > 0.0 {
+            (window_seconds * 1_000_000.0).round() as u64
+        } else {
+            0
+        };
+        Self {
+            max_ram_bytes,
+            window_us,
+            sample_rate_hz,
+            channels,
+            state: Mutex::new(RingState {
+                chunks: VecDeque::new(),
+                ram_bytes: 0,
+                total_frames: 0,
+            }),
+        }
+    }
+
+    pub fn push_chunk(&self, chunk: WasapiPcmChunk) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let added_bytes = chunk_ram_bytes(&chunk);
+        let added_frames = chunk_frames(&chunk);
+        state.ram_bytes = state.ram_bytes.saturating_add(added_bytes);
+        state.total_frames = state.total_frames.saturating_add(added_frames);
+        state.chunks.push_back(chunk);
+
+        if self.window_us > 0 {
+            if let Some(newest_ts) = state.chunks.back().map(|c| c.timestamp_us) {
+                while let Some(oldest) = state.chunks.front() {
+                    if newest_ts.saturating_sub(oldest.timestamp_us) > self.window_us {
+                        if let Some(evicted) = state.chunks.pop_front() {
+                            state.ram_bytes =
+                                state.ram_bytes.saturating_sub(chunk_ram_bytes(&evicted));
+                            state.total_frames =
+                                state.total_frames.saturating_sub(chunk_frames(&evicted));
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        while state.ram_bytes > self.max_ram_bytes {
+            if let Some(evicted) = state.chunks.pop_front() {
+                state.ram_bytes = state.ram_bytes.saturating_sub(chunk_ram_bytes(&evicted));
+                state.total_frames = state.total_frames.saturating_sub(chunk_frames(&evicted));
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn push_samples(&self, timestamp_us: u64, samples: Vec<f32>) {
+        self.push_chunk(WasapiPcmChunk {
+            timestamp_us,
+            sample_rate_hz: self.sample_rate_hz,
+            channels: self.channels,
+            samples,
+        });
+    }
+
+    pub fn snapshot_trailing(&self, seconds: f64) -> Vec<WasapiPcmChunk> {
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return Vec::new();
+        }
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(newest_ts) = state.chunks.back().map(|c| c.timestamp_us) else {
+            return Vec::new();
+        };
+        let span_us = (seconds * 1_000_000.0).round() as u64;
+        let cutoff_us = newest_ts.saturating_sub(span_us);
+        state
+            .chunks
+            .iter()
+            .filter(|c| c.timestamp_us >= cutoff_us)
+            .cloned()
+            .collect()
+    }
+
+    pub fn drain_all_interleaved(&self) -> Vec<f32> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let total_samples: usize = state.chunks.iter().map(|c| c.samples.len()).sum();
+        let mut out = Vec::with_capacity(total_samples);
+        while let Some(chunk) = state.chunks.pop_front() {
+            out.extend_from_slice(&chunk.samples);
+        }
+        state.ram_bytes = 0;
+        state.total_frames = 0;
+        out
+    }
+
+    pub fn ram_bytes(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ram_bytes
+    }
+
+    pub fn chunk_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .chunks
+            .len()
+    }
+
+    pub fn total_frames(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .total_frames
+    }
+}
+
+#[cfg(all(windows, feature = "windows_live"))]
 #[implement(IActivateAudioInterfaceCompletionHandler)]
 struct ActivationCompletionHandler {
     signal: Arc<(Mutex<Option<bool>>, Condvar)>,
 }
 
+#[cfg(all(windows, feature = "windows_live"))]
 impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationCompletionHandler_Impl {
     fn ActivateCompleted(
         &self,
@@ -116,6 +294,7 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationCompletionHandl
     }
 }
 
+#[cfg(all(windows, feature = "windows_live"))]
 pub struct WasapiProcessLoopbackSession {
     config: ProcessLoopbackConfig,
     audio_client: IAudioClient,
@@ -125,6 +304,7 @@ pub struct WasapiProcessLoopbackSession {
     com_initialized: bool,
 }
 
+#[cfg(all(windows, feature = "windows_live"))]
 impl WasapiProcessLoopbackSession {
     pub fn open(config: ProcessLoopbackConfig) -> Result<Self, PlatformError> {
         config.validate()?;
@@ -219,12 +399,9 @@ impl WasapiProcessLoopbackSession {
 
         let mut activate_hr = HRESULT(0);
         let mut activated_unknown: Option<IUnknown> = None;
-        unsafe {
-            operation.GetActivateResult(&mut activate_hr, &mut activated_unknown)
-        }
-        .map_err(|e| {
-            PlatformError::OsBackendError(format!("GetActivateResult failed: {}", e))
-        })?;
+        unsafe { operation.GetActivateResult(&mut activate_hr, &mut activated_unknown) }.map_err(
+            |e| PlatformError::OsBackendError(format!("GetActivateResult failed: {}", e)),
+        )?;
 
         if activate_hr.is_err() {
             return Err(PlatformError::OsBackendError(format!(
@@ -396,6 +573,7 @@ impl WasapiProcessLoopbackSession {
     }
 }
 
+#[cfg(all(windows, feature = "windows_live"))]
 impl Drop for WasapiProcessLoopbackSession {
     fn drop(&mut self) {
         self.stop();
@@ -412,18 +590,195 @@ impl Drop for WasapiProcessLoopbackSession {
     }
 }
 
+#[cfg(not(all(windows, feature = "windows_live")))]
+pub struct WasapiProcessLoopbackSession {
+    config: ProcessLoopbackConfig,
+}
+
+#[cfg(not(all(windows, feature = "windows_live")))]
+impl WasapiProcessLoopbackSession {
+    pub fn open(config: ProcessLoopbackConfig) -> Result<Self, PlatformError> {
+        config.validate()?;
+        Err(PlatformError::BackendUnavailable(
+            "wasapi_process_loopback_windows_live_only",
+        ))
+    }
+
+    pub fn config(&self) -> &ProcessLoopbackConfig {
+        &self.config
+    }
+
+    pub fn read_pcm_f32(&mut self, _max_frames: usize) -> Result<Vec<f32>, PlatformError> {
+        Err(PlatformError::BackendUnavailable(
+            "wasapi_process_loopback_windows_live_only",
+        ))
+    }
+
+    pub fn stop(&mut self) {}
+}
+
+/// Dedicated background WASAPI process-loopback recorder that feeds a
+/// `WasapiAudioRingBuffer` with monotonic microsecond timestamps.
+#[cfg(all(windows, feature = "windows_live"))]
+pub struct WasapiProcessLoopbackRecorder {
+    target_pid: u32,
+    stop_flag: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(all(windows, feature = "windows_live"))]
+impl WasapiProcessLoopbackRecorder {
+    pub fn start(
+        config: ProcessLoopbackConfig,
+        ring: Arc<WasapiAudioRingBuffer>,
+    ) -> Result<Self, PlatformError> {
+        config.validate()?;
+        let target_pid = config.target_pid;
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_flag_thread = Arc::clone(&stop_flag);
+        let open_signal: Arc<(Mutex<Option<Result<(), PlatformError>>>, Condvar)> =
+            Arc::new((Mutex::new(None), Condvar::new()));
+        let open_signal_thread = Arc::clone(&open_signal);
+
+        let worker = std::thread::Builder::new()
+            .name(format!("wasapi-loopback-{}", target_pid))
+            .spawn(move || {
+                let session_res = WasapiProcessLoopbackSession::open(config);
+                let mut session = match session_res {
+                    Ok(s) => {
+                        let (lock, cvar) = &*open_signal_thread;
+                        if let Ok(mut guard) = lock.lock() {
+                            *guard = Some(Ok(()));
+                            cvar.notify_all();
+                        }
+                        s
+                    }
+                    Err(e) => {
+                        let (lock, cvar) = &*open_signal_thread;
+                        if let Ok(mut guard) = lock.lock() {
+                            *guard = Some(Err(e));
+                            cvar.notify_all();
+                        }
+                        return;
+                    }
+                };
+
+                let start_instant = Instant::now();
+                let max_frames_per_read = (session.config().sample_rate_hz / 10).max(480) as usize;
+                while !stop_flag_thread.load(Ordering::Relaxed) {
+                    match session.read_pcm_f32(max_frames_per_read) {
+                        Ok(samples) if !samples.is_empty() => {
+                            let ts_us = start_instant.elapsed().as_micros() as u64;
+                            ring.push_samples(ts_us, samples);
+                        }
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+                session.stop();
+            })
+            .map_err(|e| {
+                PlatformError::OsBackendError(format!(
+                    "failed to spawn wasapi loopback recorder thread: {}",
+                    e
+                ))
+            })?;
+
+        let open_result = {
+            let (lock, cvar) = &*open_signal;
+            let mut guard = lock.lock().map_err(|_| {
+                PlatformError::OsBackendError("recorder open signal mutex poisoned".to_string())
+            })?;
+            while guard.is_none() {
+                guard = cvar.wait(guard).map_err(|_| {
+                    PlatformError::OsBackendError("recorder open condvar wait failed".to_string())
+                })?;
+            }
+            guard.take().unwrap_or(Ok(()))
+        };
+
+        if let Err(e) = open_result {
+            stop_flag.store(true, Ordering::Relaxed);
+            let _ = worker.join();
+            return Err(e);
+        }
+
+        Ok(Self {
+            target_pid,
+            stop_flag,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn target_pid(&self) -> u32 {
+        self.target_pid
+    }
+
+    pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(all(windows, feature = "windows_live"))]
+impl Drop for WasapiProcessLoopbackRecorder {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(not(all(windows, feature = "windows_live")))]
+pub struct WasapiProcessLoopbackRecorder {
+    target_pid: u32,
+}
+
+#[cfg(not(all(windows, feature = "windows_live")))]
+impl WasapiProcessLoopbackRecorder {
+    pub fn start(
+        config: ProcessLoopbackConfig,
+        _ring: Arc<WasapiAudioRingBuffer>,
+    ) -> Result<Self, PlatformError> {
+        config.validate()?;
+        Err(PlatformError::BackendUnavailable(
+            "wasapi_process_loopback_windows_live_only",
+        ))
+    }
+
+    pub fn target_pid(&self) -> u32 {
+        self.target_pid
+    }
+
+    pub fn stop(&mut self) {}
+}
+
+#[cfg(not(all(windows, feature = "windows_live")))]
+impl Drop for WasapiProcessLoopbackRecorder {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Probes whether Windows 10 2004+ per-process WASAPI loopback is supported.
 ///
 /// Returns `1` when supported, `0` when unavailable/unsupported.
 #[no_mangle]
 pub extern "C" fn ghost_hands_wasapi_probe_support() -> i32 {
-    let pid = std::process::id();
-    match WasapiProcessLoopbackSession::open(ProcessLoopbackConfig::for_pid(pid)) {
-        Ok(mut session) => {
-            session.stop();
-            1
+    #[cfg(all(windows, feature = "windows_live"))]
+    {
+        let pid = std::process::id();
+        match WasapiProcessLoopbackSession::open(ProcessLoopbackConfig::for_pid(pid)) {
+            Ok(mut session) => {
+                session.stop();
+                1
+            }
+            Err(_) => 0,
         }
-        Err(_) => 0,
+    }
+    #[cfg(not(all(windows, feature = "windows_live")))]
+    {
+        0
     }
 }
 
@@ -432,9 +787,17 @@ pub extern "C" fn ghost_hands_wasapi_probe_support() -> i32 {
 /// Returns an opaque heap-allocated handle on success, or null on failure.
 #[no_mangle]
 pub extern "C" fn ghost_hands_wasapi_open_pid(pid: u32) -> *mut c_void {
-    match WasapiProcessLoopbackSession::open(ProcessLoopbackConfig::for_pid(pid)) {
-        Ok(session) => Box::into_raw(Box::new(session)).cast::<c_void>(),
-        Err(_) => ptr::null_mut(),
+    #[cfg(all(windows, feature = "windows_live"))]
+    {
+        match WasapiProcessLoopbackSession::open(ProcessLoopbackConfig::for_pid(pid)) {
+            Ok(session) => Box::into_raw(Box::new(session)).cast::<c_void>(),
+            Err(_) => ptr::null_mut(),
+        }
+    }
+    #[cfg(not(all(windows, feature = "windows_live")))]
+    {
+        let _ = pid;
+        ptr::null_mut()
     }
 }
 
@@ -447,44 +810,60 @@ pub extern "C" fn ghost_hands_wasapi_read_f32(
     out_buf: *mut f32,
     max_samples: usize,
 ) -> isize {
-    if handle.is_null() || (max_samples > 0 && out_buf.is_null()) {
-        return -1;
-    }
-    if max_samples == 0 {
-        return 0;
-    }
-    let session = unsafe { &mut *handle.cast::<WasapiProcessLoopbackSession>() };
-    let channels = session.config().channels.max(1) as usize;
-    let max_frames = max_samples / channels;
-    if max_frames == 0 {
-        return 0;
-    }
-    match session.read_pcm_f32(max_frames) {
-        Ok(samples) => {
-            let count = samples.len().min(max_samples);
-            unsafe {
-                ptr::copy_nonoverlapping(samples.as_ptr(), out_buf, count);
-            }
-            count as isize
+    #[cfg(all(windows, feature = "windows_live"))]
+    {
+        if handle.is_null() || (max_samples > 0 && out_buf.is_null()) {
+            return -1;
         }
-        Err(_) => -1,
+        if max_samples == 0 {
+            return 0;
+        }
+        let session = unsafe { &mut *handle.cast::<WasapiProcessLoopbackSession>() };
+        let channels = session.config().channels.max(1) as usize;
+        let max_frames = max_samples / channels;
+        if max_frames == 0 {
+            return 0;
+        }
+        match session.read_pcm_f32(max_frames) {
+            Ok(samples) => {
+                let count = samples.len().min(max_samples);
+                unsafe {
+                    ptr::copy_nonoverlapping(samples.as_ptr(), out_buf, count);
+                }
+                count as isize
+            }
+            Err(_) => -1,
+        }
+    }
+    #[cfg(not(all(windows, feature = "windows_live")))]
+    {
+        let _ = (handle, out_buf, max_samples);
+        -1
     }
 }
 
 /// Stops and frees a per-process WASAPI loopback session handle.
 #[no_mangle]
 pub extern "C" fn ghost_hands_wasapi_close(handle: *mut c_void) {
-    if handle.is_null() {
-        return;
+    #[cfg(all(windows, feature = "windows_live"))]
+    {
+        if handle.is_null() {
+            return;
+        }
+        let mut session = unsafe { Box::from_raw(handle.cast::<WasapiProcessLoopbackSession>()) };
+        session.stop();
     }
-    let mut session = unsafe { Box::from_raw(handle.cast::<WasapiProcessLoopbackSession>()) };
-    session.stop();
+    #[cfg(not(all(windows, feature = "windows_live")))]
+    {
+        let _ = handle;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(all(windows, feature = "windows_live"))]
     #[test]
     fn audioclient_activation_params_layout_and_size() {
         assert_eq!(
@@ -535,5 +914,55 @@ mod tests {
     #[test]
     fn probe_support_returns_non_negative() {
         assert!(ghost_hands_wasapi_probe_support() >= 0);
+    }
+
+    #[test]
+    fn ring_buffer_evicts_oldest_on_ram_budget() {
+        // 4 samples * 4 bytes = 16 bytes per chunk; budget 32 bytes => max 2 chunks.
+        let ring = WasapiAudioRingBuffer::new(32, 60.0, 48_000, 2);
+        ring.push_samples(1_000, vec![1.0, 1.0, 1.0, 1.0]);
+        ring.push_samples(2_000, vec![2.0, 2.0, 2.0, 2.0]);
+        assert_eq!(ring.chunk_count(), 2);
+        assert_eq!(ring.ram_bytes(), 32);
+        assert_eq!(ring.total_frames(), 4);
+
+        ring.push_samples(3_000, vec![3.0, 3.0, 3.0, 3.0]);
+        assert_eq!(ring.chunk_count(), 2);
+        assert_eq!(ring.ram_bytes(), 32);
+        assert_eq!(ring.total_frames(), 4);
+
+        let drained = ring.drain_all_interleaved();
+        assert_eq!(drained, vec![2.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0]);
+        assert_eq!(ring.chunk_count(), 0);
+        assert_eq!(ring.ram_bytes(), 0);
+        assert_eq!(ring.total_frames(), 0);
+    }
+
+    #[test]
+    fn ring_buffer_evicts_oldest_on_time_window() {
+        // 2-second window (2_000_000 us).
+        let ring = WasapiAudioRingBuffer::new(1024 * 1024, 2.0, 48_000, 2);
+        ring.push_samples(1_000_000, vec![1.0, 1.0]);
+        ring.push_samples(2_000_000, vec![2.0, 2.0]);
+        ring.push_samples(3_500_000, vec![3.0, 3.0]);
+        // 3_500_000 - 1_000_000 = 2_500_000 > 2_000_000 => first chunk evicted.
+        assert_eq!(ring.chunk_count(), 2);
+        let drained = ring.drain_all_interleaved();
+        assert_eq!(drained, vec![2.0, 2.0, 3.0, 3.0]);
+    }
+
+    #[test]
+    fn ring_buffer_snapshot_trailing_returns_recent_chunks() {
+        let ring = WasapiAudioRingBuffer::new(1024 * 1024, 10.0, 48_000, 2);
+        ring.push_samples(1_000_000, vec![1.0, 1.0]);
+        ring.push_samples(2_500_000, vec![2.0, 2.0]);
+        ring.push_samples(3_000_000, vec![3.0, 3.0]);
+
+        let snap = ring.snapshot_trailing(0.6);
+        assert_eq!(snap.len(), 2);
+        assert_eq!(snap[0].timestamp_us, 2_500_000);
+        assert_eq!(snap[1].timestamp_us, 3_000_000);
+        // Snapshot is non-destructive.
+        assert_eq!(ring.chunk_count(), 3);
     }
 }

@@ -1,11 +1,14 @@
+pub mod audio_dsp;
 pub mod backend;
 pub mod dxgi;
 pub mod human_interrupt;
 pub mod input_boundary;
 pub mod linux;
 pub mod macos;
+pub mod mp4_ring_muxer;
 pub mod topology;
 pub mod uia_channel;
+pub mod wasapi_loopback_win;
 pub mod window_message;
 pub mod windows_backend;
 
@@ -23,13 +26,15 @@ pub mod uia_win;
 #[cfg(all(windows, feature = "windows_live"))]
 pub mod virtual_desktop_win;
 #[cfg(all(windows, feature = "windows_live"))]
-pub mod wasapi_loopback_win;
-#[cfg(all(windows, feature = "windows_live"))]
 pub mod wgc_win;
 
 use std::error::Error;
 use std::fmt;
 
+pub use audio_dsp::{
+    detect_onsets, goertzel_power, measure_tone_isolation_db, OnsetAnalysis, OnsetConfig,
+    ToneIsolationMetrics,
+};
 pub use backend::{
     AccessibilityNode, ActuationAction, ActuationReceipt, CapabilityProbe, CapabilityStatus,
     CapturedFrame, OsBackendDescriptor, OsKind, PermissionDiagnostic, PermissionState, PixelFormat,
@@ -46,10 +51,18 @@ pub use input_boundary::{
     encode_utf16_units, interpolate_drag_points, parse_vk_name, InputBoundary, InputCommand,
     InputScopeMode, ModifierState, MouseButton, OwnedWindowInputAdapter, UniversalInputAction,
 };
+pub use mp4_ring_muxer::{
+    validate_ops_captures_path, AudioChunkEntry, ClipExportReceipt, TemporalAvRingBuffer,
+    TemporalAvRingConfig, TemporalAvRingStats, VideoFrameEntry,
+};
 pub use topology::*;
 pub use uia_channel::{
     encode_uia_action, parse_uia_action_kind, ElementAllowlist, EncodedUiaCommand,
     StaticElementAllowlist, UiaChannelAdapter, UiaPatternAction, UiaPatternKind,
+};
+pub use wasapi_loopback_win::{
+    ProcessLoopbackConfig, WasapiAudioRingBuffer, WasapiPcmChunk, WasapiProcessLoopbackRecorder,
+    WasapiProcessLoopbackSession,
 };
 pub use window_message::{
     encode_action, format_timeout_error, pack_client_coords, pack_key_lparam, parse_action_kind,
@@ -64,8 +77,6 @@ pub use dxgi_win::{
     capture_hwnd_print_window_bgra, CaptureBackendKind, DirtyRect, DxgiDirtyTileObservation,
     PixelCaptureFrame, WinDxgiDuplicationSource,
 };
-#[cfg(all(windows, feature = "windows_live"))]
-pub use wasapi_loopback_win::{ProcessLoopbackConfig, WasapiProcessLoopbackSession};
 #[cfg(all(windows, feature = "windows_live"))]
 pub use wgc_win::{
     capture_hwnd_wgc_bgra, shannon_entropy_bgra, WgcFrame, WgcWindowCaptureSession,

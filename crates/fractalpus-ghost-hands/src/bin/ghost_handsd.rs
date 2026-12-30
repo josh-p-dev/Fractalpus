@@ -25,6 +25,8 @@ use serde_json::json;
 
 #[path = "ghost_handsd_cells/bench.rs"]
 mod bench;
+#[path = "ghost_handsd_cells/bench_av_proofs.rs"]
+mod bench_av_proofs;
 #[path = "ghost_handsd_cells/capture.rs"]
 mod capture;
 #[path = "ghost_handsd_cells/desktops.rs"]
@@ -39,6 +41,8 @@ mod server;
 mod shm_ipc;
 #[path = "ghost_handsd_cells/state.rs"]
 mod state;
+#[path = "ghost_handsd_cells/temporal_ring_rpc.rs"]
+mod temporal_ring_rpc;
 #[cfg(test)]
 #[path = "ghost_handsd_cells/tests.rs"]
 mod tests;
@@ -80,6 +84,11 @@ fn main() {
     let mut bench_dxgi_4k_iters: Option<usize> = None;
     let mut bench_human_preempt_iters: Option<usize> = None;
     let mut bench_all_live = false;
+    let mut emit_tone_hz: Option<f64> = None;
+    let mut duration_ms: u64 = 4_000;
+    let mut wasapi_proof_p2 = false;
+    let mut av_sync_proof_p5 = false;
+    let mut repo_root: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -203,6 +212,43 @@ fn main() {
                 i += 1;
                 continue;
             }
+            "--emit-tone-hz" => {
+                if let Some(hz) = args.get(i + 1).and_then(|s| s.parse::<f64>().ok()) {
+                    emit_tone_hz = Some(hz);
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --emit-tone-hz requires a numeric frequency in Hz");
+                std::process::exit(2);
+            }
+            "--duration-ms" => {
+                if let Some(ms) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) {
+                    duration_ms = ms;
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --duration-ms requires a non-negative integer");
+                std::process::exit(2);
+            }
+            "--wasapi-proof-p2" => {
+                wasapi_proof_p2 = true;
+                i += 1;
+                continue;
+            }
+            "--av-sync-proof-p5" => {
+                av_sync_proof_p5 = true;
+                i += 1;
+                continue;
+            }
+            "--repo-root" => {
+                if let Some(val) = args.get(i + 1) {
+                    repo_root = Some(PathBuf::from(val));
+                    i += 2;
+                    continue;
+                }
+                eprintln!("error: --repo-root requires a filesystem path argument");
+                std::process::exit(2);
+            }
             "--version" | "-V" => {
                 let want_json = args.iter().any(|a| a == "--json");
                 let windows_live = cfg!(all(windows, feature = "windows_live"));
@@ -230,7 +276,7 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: ghost-handsd [--version|-V [--json]] [--bind <addr>] [--pipe \\\\.\\pipe\\<name>] [--kill-switch-path <path>] [--dry-run] [--bench [N]] [--ws-bench [--ws-writers N] [--ws-readers N] [--ws-iters N]] [--bench-input-batch [N]] [--bench-dxgi-4k [N]] [--bench-human-preempt [N]] [--bench-all-live]"
+                    "Usage: ghost-handsd [--version|-V [--json]] [--bind <addr>] [--pipe \\\\.\\pipe\\<name>] [--kill-switch-path <path>] [--dry-run] [--bench [N]] [--ws-bench [--ws-writers N] [--ws-readers N] [--ws-iters N]] [--bench-input-batch [N]] [--bench-dxgi-4k [N]] [--bench-human-preempt [N]] [--bench-all-live] [--emit-tone-hz <f64> [--duration-ms <u64>]] [--wasapi-proof-p2] [--av-sync-proof-p5 [--repo-root <path>]]"
                 );
                 return;
             }
@@ -239,6 +285,56 @@ fn main() {
                 std::process::exit(2);
             }
         }
+    }
+
+    if let Some(hz) = emit_tone_hz {
+        match bench_av_proofs::run_emit_tone(hz, duration_ms) {
+            Ok(()) => {
+                println!(
+                    "{}",
+                    json!({
+                        "op": "emit_tone",
+                        "hz": hz,
+                        "duration_ms": duration_ms,
+                        "passed": true,
+                    })
+                );
+                return;
+            }
+            Err(err) => {
+                println!(
+                    "{}",
+                    json!({
+                        "op": "emit_tone",
+                        "hz": hz,
+                        "duration_ms": duration_ms,
+                        "passed": false,
+                        "error": err,
+                    })
+                );
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if wasapi_proof_p2 {
+        let (receipt, passed) = bench_av_proofs::run_wasapi_proof_p2();
+        println!("{}", receipt);
+        if !passed {
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if av_sync_proof_p5 {
+        let root = repo_root
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let (receipt, passed) = bench_av_proofs::run_av_sync_proof_p5(&root);
+        println!("{}", receipt);
+        if !passed {
+            std::process::exit(1);
+        }
+        return;
     }
 
     if bench_all_live {

@@ -69,6 +69,7 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "world_ring_shm",
         "cli_doctor_fast",
         "bus_status_fast",
+        "dirty_tile_s0",
         "sys_ffi",
         "cli",
     ]
@@ -145,6 +146,7 @@ priv fn capabilities_json() -> str needs {} {
             "doctor",
             "vitals",
             "world-ring-shm",
+            "dirty-tile-s0",
             "sys-ffi",
         ],
         linked_crates: canonical_crates(),

@@ -1,3 +1,4 @@
+# wiring-exempt: reason=Dedicated read-only <100ms operator CLI scorecard dashboard (issue #4882); intentionally invoked on-demand via CLI cell expiry=2027-06-30
 """Fast, pure-stdlib 4-System Compounding Scorecard & RSI Velocity aggregator.
 
 Designed to stay well under 100ms on hot paths:

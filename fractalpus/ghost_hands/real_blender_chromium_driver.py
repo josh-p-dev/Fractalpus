@@ -62,17 +62,20 @@ __all__ = [
     "VALID_RENDER_ENGINES",
     "AntiTkinterViolationError",
     "WindowClassViolationError",
+    "build_blender_camera_and_lighting_steps",
     "build_blender_workflow_steps",
     "build_chromium_acquisition_steps",
     "build_polyhaven_cc0_click_steps",
     "build_xdotool_command",
     "enforce_canon_law_1",
+    "is_temp_download_file",
     "plan_real_blender_chromium_run",
     "run_chromium_polyhaven_cc0_download",
     "run_real_blender_chromium_driver",
     "validate_output_dir",
     "validate_wm_class",
     "verify_real_window_classes",
+    "wait_for_finalized_downloads",
 ]
 
 DEFAULT_BROWSER_IMAGE = "fractalpus/ghost-seat-browser:latest"
@@ -108,6 +111,7 @@ _ALLOWED_DRIVER_BACKENDS = frozenset({"xdotool_xtest", "uinput"})
 _RECEIPT_FILENAME = "real_blender_chromium_receipt.json"
 _POLYHAVEN_RECEIPT_FILENAME = "polyhaven_cc0_download_receipt.json"
 _IGNORED_DOWNLOAD_SUFFIXES = frozenset({".crdownload", ".json", ".part", ".tmp"})
+_IGNORED_DOWNLOAD_PREFIXES = (".org.chromium.Chromium.", ".com.google.Chrome.", ".~")
 _XPROP_QUOTED_RE = re.compile(r'"([^"]+)"')
 _EXTRA_BANNED_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
@@ -518,12 +522,269 @@ def build_chromium_acquisition_steps(
     ]
 
 
+def build_blender_camera_and_lighting_steps(
+    *,
+    backend: str = "xdotool_xtest",
+) -> list[dict[str, Any]]:
+    """Build pure Canon Law 1 hardware-input steps to ensure an active camera and lights."""
+    eff_backend = _validate_driver_backend(backend)
+    steps: list[dict[str, Any]] = [
+        {
+            "action": "key_press",
+            "backend": eff_backend,
+            "key": "Shift+a",
+            "description": "Open Blender Add menu for camera",
+        },
+        {
+            "action": "key_type",
+            "backend": eff_backend,
+            "text": "c",
+            "description": "Select Camera from Blender Add menu",
+        },
+        {
+            "action": "key_press",
+            "backend": eff_backend,
+            "key": "Return",
+            "description": "Add real Camera object to scene",
+        },
+        {
+            "action": "key_press",
+            "backend": eff_backend,
+            "key": "g",
+            "description": "Move camera to frame battle arena",
+        },
+        {
+            "action": "key_type",
+            "backend": eff_backend,
+            "text": "y",
+            "description": "Constrain camera move along Y axis",
+        },
+        {
+            "action": "key_type",
+            "backend": eff_backend,
+            "text": "-8",
+            "description": "Pull camera back from arena center",
+        },
+        {
+            "action": "key_press",
+            "backend": eff_backend,
+            "key": "Return",
+            "description": "Confirm camera location",
+        },
+        {
+            "action": "key_press",
+            "backend": eff_backend,
+            "key": "Control_L+Alt_L+KP_0",
+            "description": "Align active camera to current viewport framing",
+        },
+        {
+            "action": "key_press",
+            "backend": eff_backend,
+            "key": "Shift+a",
+            "description": "Open Blender Add menu for Sun light",
+        },
+        {
+            "action": "key_type",
+            "backend": eff_backend,
+            "text": "l",
+            "description": "Select Light submenu from Add menu",
+        },
+        {
+            "action": "key_type",
+            "backend": eff_backend,
+            "text": "s",
+            "description": "Select Sun light",
+        },
+        {
+            "action": "key_press",
+            "backend": eff_backend,
+            "key": "Return",
+            "description": "Add Sun light to scene",
+        },
+        {
+            "action": "key_press",
+            "backend": eff_backend,
+            "key": "Shift+a",
+            "description": "Open Blender Add menu for Area light",
+        },
+        {
+            "action": "key_type",
+            "backend": eff_backend,
+            "text": "l",
+            "description": "Select Light submenu from Add menu",
+        },
+        {
+            "action": "key_type",
+            "backend": eff_backend,
+            "text": "a",
+            "description": "Select Area light",
+        },
+        {
+            "action": "key_press",
+            "backend": eff_backend,
+            "key": "Return",
+            "description": "Add Area fill light to scene",
+        },
+    ]
+    enforce_canon_law_1(steps)
+    return steps
+
+
+def _build_blender_animation_steps(
+    *,
+    backend: str = "xdotool_xtest",
+    frames: int = DEFAULT_FRAMES,
+) -> list[dict[str, Any]]:
+    """Build multi-keyframe animation steps via pure hardware input."""
+    eff_backend = _validate_driver_backend(backend)
+    frame_advance = max(1, min(int(frames), 24))
+    steps: list[dict[str, Any]] = [
+        {
+            "action": "key_press",
+            "backend": eff_backend,
+            "key": "i",
+            "description": "Insert initial keyframe (LocRotScale)",
+        },
+        {
+            "action": "key_press",
+            "backend": eff_backend,
+            "key": "Return",
+            "description": "Confirm initial keyframe insertion",
+        },
+        {
+            "action": "key_press",
+            "backend": eff_backend,
+            "key": "Right",
+            "description": f"Advance timeline cursor (frame step 1/{frame_advance})",
+        },
+        {
+            "action": "mouse_drag",
+            "backend": eff_backend,
+            "button": "middle",
+            "from_x": 640,
+            "from_y": 360,
+            "to_x": 760,
+            "to_y": 340,
+            "description": "Orbit viewport for mid-shot camera cut",
+        },
+        {
+            "action": "key_press",
+            "backend": eff_backend,
+            "key": "Control_L+Alt_L+KP_0",
+            "description": "Snap active camera to orbited viewpoint",
+        },
+        {
+            "action": "key_press",
+            "backend": eff_backend,
+            "key": "i",
+            "description": "Insert second animation keyframe",
+        },
+        {
+            "action": "key_press",
+            "backend": eff_backend,
+            "key": "Return",
+            "description": "Confirm second keyframe insertion",
+        },
+        {
+            "action": "key_press",
+            "backend": eff_backend,
+            "key": "Right",
+            "description": "Advance timeline cursor to final keyframe",
+        },
+        {
+            "action": "mouse_drag",
+            "backend": eff_backend,
+            "button": "middle",
+            "from_x": 760,
+            "from_y": 340,
+            "to_x": 620,
+            "to_y": 330,
+            "description": "Orbit viewport for final camera cut",
+        },
+        {
+            "action": "key_press",
+            "backend": eff_backend,
+            "key": "i",
+            "description": "Insert final animation keyframe",
+        },
+        {
+            "action": "key_press",
+            "backend": eff_backend,
+            "key": "Return",
+            "description": "Confirm final keyframe insertion",
+        },
+    ]
+    enforce_canon_law_1(steps)
+    return steps
+
+
+def _wire_camera_lighting_and_animation(
+    base_steps: Sequence[Mapping[str, Any]],
+    *,
+    backend: str,
+    frames: int,
+    animate: bool,
+) -> list[dict[str, Any]]:
+    steps = [dict(s) for s in base_steps]
+    cam_light_steps = build_blender_camera_and_lighting_steps(backend=backend)
+    should_animate = bool(animate) or int(frames) > 1
+    anim_steps = (
+        _build_blender_animation_steps(backend=backend, frames=frames)
+        if should_animate
+        else []
+    )
+
+    render_idx: int | None = None
+    for idx, step in enumerate(steps):
+        if step.get("action") == "key_press":
+            key = str(step.get("key") or "").strip()
+            if key in {"F12", "Control_L+F12"}:
+                render_idx = idx
+                break
+
+    if render_idx is not None:
+        steps = [
+            *steps[:render_idx],
+            *cam_light_steps,
+            *anim_steps,
+            *steps[render_idx:],
+        ]
+    else:
+        steps = [*steps, *cam_light_steps, *anim_steps]
+
+    if should_animate:
+        replaced_render = False
+        for step in steps:
+            if step.get("action") == "key_press" and str(step.get("key") or "").strip() == "F12":
+                step["key"] = "Control_L+F12"
+                step["description"] = "Render multi-frame animation via Control_L+F12"
+                replaced_render = True
+            elif (
+                step.get("action") == "key_press"
+                and str(step.get("key") or "").strip() == "Control_L+F12"
+            ):
+                replaced_render = True
+        if not replaced_render:
+            steps.append(
+                {
+                    "action": "key_press",
+                    "backend": backend,
+                    "key": "Control_L+F12",
+                    "description": "Render multi-frame animation via Control_L+F12",
+                }
+            )
+
+    enforce_canon_law_1(steps)
+    return steps
+
+
 def build_blender_workflow_steps(
     *,
     render_engine: str = DEFAULT_RENDER_ENGINE,
     frames: int = DEFAULT_FRAMES,
     backend: str = "xdotool_xtest",
     scene_name: str = "battle_arena_hero",
+    animate: bool = False,
 ) -> list[dict[str, Any]]:
     """Build pure hardware-input steps for multi-step Blender 3D scene composition and render."""
     eff_backend = _validate_driver_backend(backend)
@@ -540,11 +801,17 @@ def build_blender_workflow_steps(
         compose_blender_scene_steps,
     )
 
-    return compose_blender_scene_steps(
+    base_steps = compose_blender_scene_steps(
         render_engine=engine,
         frames=frame_count,
         backend=eff_backend,
         scene_name=scene_name,
+    )
+    return _wire_camera_lighting_and_animation(
+        base_steps,
+        backend=eff_backend,
+        frames=frame_count,
+        animate=animate,
     )
 
 
@@ -556,6 +823,7 @@ def plan_real_blender_chromium_run(
     display: int = DEFAULT_DISPLAY,
     render_engine: str = DEFAULT_RENDER_ENGINE,
     frames: int = DEFAULT_FRAMES,
+    animate: bool = False,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Validate inputs and produce a Canon Law 1 execution plan (no side effects)."""
@@ -595,7 +863,12 @@ def plan_real_blender_chromium_run(
         display=eff_display,
         repo_root=repo_root,
     )
-    blender_steps = list(scene_plan.all_steps)
+    blender_steps = _wire_camera_lighting_and_animation(
+        list(scene_plan.all_steps),
+        backend="xdotool_xtest",
+        frames=eff_frames,
+        animate=animate,
+    )
     all_steps = [*browser_steps, *blender_steps]
     enforce_canon_law_1(all_steps)
 
@@ -1081,6 +1354,14 @@ def build_polyhaven_cc0_click_steps(
     return steps
 
 
+def is_temp_download_file(path: Path) -> bool:
+    """Return True if ``path`` looks like an in-progress Chromium/browser temp file."""
+    name = path.name
+    if any(name.startswith(prefix) for prefix in _IGNORED_DOWNLOAD_PREFIXES):
+        return True
+    return path.suffix.lower() in _IGNORED_DOWNLOAD_SUFFIXES
+
+
 def _discover_downloaded_files(
     out_dir: Path,
     baseline_names: set[str],
@@ -1091,7 +1372,7 @@ def _discover_downloaded_files(
             continue
         if entry.name in baseline_names:
             continue
-        if entry.suffix.lower() in _IGNORED_DOWNLOAD_SUFFIXES:
+        if is_temp_download_file(entry):
             continue
         try:
             if entry.stat().st_size > 0:
@@ -1099,6 +1380,53 @@ def _discover_downloaded_files(
         except OSError:
             continue
     return found
+
+
+def wait_for_finalized_downloads(
+    out_dir: Path,
+    baseline_names: set[str],
+    *,
+    timeout_s: float = 15.0,
+    poll_interval_s: float = 0.25,
+) -> list[Path]:
+    """Wait until no temp download files remain and >=1 finalized file has stable size."""
+    deadline = time.monotonic() + float(timeout_s)
+    prev_sizes: dict[str, int] = {}
+    last_finalized: list[Path] = []
+    while time.monotonic() < deadline:
+        temp_present = False
+        try:
+            entries = sorted(out_dir.iterdir())
+        except OSError:
+            time.sleep(poll_interval_s)
+            continue
+
+        for entry in entries:
+            if entry.is_file() and entry.name not in baseline_names and is_temp_download_file(entry):
+                temp_present = True
+                break
+
+        finalized = _discover_downloaded_files(out_dir, baseline_names)
+        last_finalized = finalized
+        cur_sizes: dict[str, int] = {}
+        stable_found = False
+        for entry in finalized:
+            try:
+                sz = entry.stat().st_size
+            except OSError:
+                continue
+            if sz > 0:
+                cur_sizes[entry.name] = sz
+                if prev_sizes.get(entry.name) == sz:
+                    stable_found = True
+
+        if not temp_present and finalized and stable_found:
+            return finalized
+
+        prev_sizes = cur_sizes
+        time.sleep(poll_interval_s)
+
+    return last_finalized
 
 
 def run_chromium_polyhaven_cc0_download(
@@ -1204,12 +1532,12 @@ def run_chromium_polyhaven_cc0_download(
             elif step.get("action") == "key_press" and step.get("key") == "Control_L+s":
                 time.sleep(1.5)
 
-        deadline = time.monotonic() + eff_wait_s
-        while time.monotonic() < deadline:
-            downloaded_paths = _discover_downloaded_files(out_dir, baseline_names)
-            if downloaded_paths:
-                break
-            time.sleep(0.5)
+        downloaded_paths = wait_for_finalized_downloads(
+            out_dir,
+            baseline_names,
+            timeout_s=eff_wait_s,
+            poll_interval_s=0.25,
+        )
     finally:
         try:
             _run_subprocess_checked([docker_bin, "rm", "-f", browser_name], timeout_s=15.0)

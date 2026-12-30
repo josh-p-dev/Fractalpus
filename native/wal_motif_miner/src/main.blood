@@ -1,5 +1,7 @@
 namespace wal_motif_miner
 
+// CLI entrypoint for wal_motif_miner; dispatches mining into motif_miner.blood (mine_bytes / MineConfig).
+
 const VERSION: str = "wal_motif_miner 0.1.0 (blood v0.0.23)"
 
 priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {

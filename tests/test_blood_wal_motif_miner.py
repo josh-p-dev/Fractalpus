@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 import sys
@@ -9,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from fractalpus.commands import discover_commands
 from fractalpus.smartscripts.blood_motif_bridge import (
     BACKEND_BLOOD,
     BACKEND_PYTHON,
@@ -193,6 +195,38 @@ def test_fallback_when_env_override_binary_missing(
     assert res["backend"] == BACKEND_PYTHON
     assert res["fallback_reason"] is not None
     assert res["motif_count"] >= 1
+
+
+def test_commands_registry_live_dispatch(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    commands = discover_commands()
+    spec = commands.get("wal-miner")
+    assert spec is not None
+    assert spec.register_parser is not None
+
+    wal = tmp_path / "reg_wal.jsonl"
+    ckpt = tmp_path / "reg_wal.ckpt.json"
+    _write_jsonl(
+        wal,
+        [
+            {"tool": "scan"}, {"tool": "patch"},
+            {"tool": "scan"}, {"tool": "patch"},
+        ],
+    )
+
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = parser.add_subparsers(dest="command")
+    spec.register_parser(subparsers)
+    ns = parser.parse_args(
+        ["wal-miner", "mine", "--wal", str(wal), "--checkpoint", str(ckpt), "--force-python", "--json"]
+    )
+    rc = ns.func(ns)
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["lines_scanned"] == 4
+    assert payload["motif_count"] >= 1
 
 
 def test_cli_live_entrypoints(tmp_path: Path) -> None:

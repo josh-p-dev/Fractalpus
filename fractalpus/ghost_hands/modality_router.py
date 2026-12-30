@@ -67,6 +67,7 @@ __all__ = [
     "JEV_VISION_CALL_COST_USD",
     "JEV_PYRAMID_7TILE_COST_USD",
     "estimate_jev_cost_usd",
+    "is_hosted_jev_configured",
     "CulTier",
     "CulRouteStats",
     "CulRouteResult",
@@ -102,6 +103,13 @@ JEV_STD_2027_OUTPUT_USD_PER_1M_TOKENS = TYPESAFE_STD_2027_OUTPUT_USD_PER_1M
 JEV_TEXT_CALL_COST_USD = 0.000032
 JEV_VISION_CALL_COST_USD = 0.000234
 JEV_PYRAMID_7TILE_COST_USD = 0.000310
+
+
+def is_hosted_jev_configured() -> bool:
+    """Return True when a hosted Jev API key is configured in the environment."""
+    return bool(
+        (os.environ.get("JEV_API_KEY") or os.environ.get("SYSTEMONE_API_KEY") or "").strip()
+    )
 
 
 def estimate_jev_cost_usd(input_tokens: int, output_tokens: int = 0) -> float:
@@ -388,6 +396,7 @@ class CulRouteStats:
     tier_affinity_hit: bool = False
     tier01_engine_calls: int = 0
     tier2_engine_calls: int = 0
+    vision_s1_first_class: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable copy of the route telemetry."""
@@ -418,6 +427,7 @@ class CulRouteStats:
             "tier_affinity_hit": self.tier_affinity_hit,
             "tier01_engine_calls": self.tier01_engine_calls,
             "tier2_engine_calls": self.tier2_engine_calls,
+            "vision_s1_first_class": self.vision_s1_first_class,
         }
 
 
@@ -507,6 +517,7 @@ class CulModalityRouter:
         default_min_confidence: float = 0.80,
         tier3_estimated_cost_usd: float = JEV_VISION_CALL_COST_USD,
         worker_id_default: str = "cul-worker",
+        prefer_vision_s1: bool | None = None,
     ) -> None:
         self.element_store = element_store
         self.native_bridge = native_bridge
@@ -541,6 +552,7 @@ class CulModalityRouter:
         self.default_min_confidence = float(default_min_confidence)
         self.tier3_estimated_cost_usd = float(tier3_estimated_cost_usd)
         self.worker_id_default = worker_id_default
+        self.prefer_vision_s1 = prefer_vision_s1
 
         self._stats_lock = threading.Lock()
         self._last_stats: CulRouteStats | None = None
@@ -583,6 +595,7 @@ class CulModalityRouter:
         lease_ttl_sec: float = 30.0,
         action: str | None = None,
         surface: str = "browser",
+        prefer_vision_s1: bool | None = None,
         _prechecked_policy: bool = False,
     ) -> CulRouteResult:
         """Route *query* across deterministic Tiers 0-2 and optional paid Tier 3."""
@@ -607,6 +620,7 @@ class CulModalityRouter:
                 lease_ttl_sec=lease_ttl_sec,
                 action=action,
                 surface=surface,
+                prefer_vision_s1=prefer_vision_s1,
                 _prechecked_policy=_prechecked_policy,
             )
         except Exception as exc:
@@ -684,6 +698,7 @@ class CulModalityRouter:
         lease_ttl_sec: float = 30.0,
         action: str | None = None,
         surface: str = "browser",
+        prefer_vision_s1: bool | None = None,
         _prechecked_policy: bool = False,
     ) -> CulRouteResult:
         """Internal routing implementation wrapped by :meth:`route`."""
@@ -830,6 +845,163 @@ class CulModalityRouter:
             else float(estimated_cost_usd)
         )
         last_error: Exception | None = None
+        eff_prefer_vision = (
+            self.prefer_vision_s1 if prefer_vision_s1 is None else prefer_vision_s1
+        )
+        vision_attempted = False
+
+        def _try_vision_tier(*, first_class: bool = False) -> CulRouteResult | None:
+            nonlocal last_error, vision_attempted
+            if not (allow_vision and self.vision_handler is not None) or vision_attempted:
+                return None
+            vision_attempted = True
+            if first_class:
+                stats.vision_s1_first_class = True
+            vision_handler = self.vision_handler
+
+            def _run_t3() -> Any:
+                stats.attempts += 1
+                stats.tier3_calls += 1
+                stats.execution_kind = EXECUTION_KIND_HOSTED_JEV
+                return vision_handler(
+                    query,
+                    normalized_origin,
+                    route_pattern,
+                    viewport_hash,
+                    req_params,
+                )
+
+            try:
+                value = self.pool_scheduler.execute(
+                    wid,
+                    normalized_origin,
+                    int(CulTier.VISION_FALLBACK),
+                    _run_t3,
+                    estimated_cost_usd=cost,
+                    lease_ttl_sec=lease_ttl_sec,
+                )
+            except Exception as exc:
+                if isinstance(exc, TerminalUIError) or is_terminal_error(exc):
+                    stats.terminal_error = type(exc).__name__
+                    _attach_route_stats(exc, stats)
+                    raise
+                if isinstance(exc, BudgetExhaustedError) or is_budget_error(exc):
+                    stats.budget_exhausted = True
+                    _attach_route_stats(exc, stats)
+                    raise
+                if isinstance(exc, RetryableUIError) or is_retryable_error(exc):
+                    last_error = exc
+                    return CulRouteResult(
+                        selected_tier=None,
+                        value=None,
+                        stats=stats,
+                        element_hit=None,
+                        error=exc,
+                    )
+                raise
+
+            abstained = isinstance(value, dict) and bool(value.get("abstained", False))
+            explicit_ok_false = isinstance(value, dict) and value.get("ok") is False
+            vision_unsuccessful = abstained or explicit_ok_false
+            if not vision_unsuccessful:
+                stats.selected_tier = CulTier.VISION_FALLBACK
+            reported_cost = cost
+            if isinstance(value, dict):
+                raw_cost = value.get("estimated_cost_usd")
+                if (
+                    isinstance(raw_cost, (int, float))
+                    and not isinstance(raw_cost, bool)
+                    and math.isfinite(raw_cost)
+                    and raw_cost >= 0.0
+                ):
+                    reported_cost = float(raw_cost)
+
+                if (
+                    self.enable_tier0_writeback
+                    and not value.get("cache_written", False)
+                    and not vision_unsuccessful
+                    and (value.get("tier0_writeback", False) or self.vision_pyramid is not None)
+                ):
+                    bbox = value.get("bbox")
+                    if (
+                        isinstance(bbox, (tuple, list))
+                        and len(bbox) == 4
+                        and all(
+                            isinstance(coord, int) and not isinstance(coord, bool)
+                            for coord in bbox
+                        )
+                    ):
+                        try:
+                            raw_conf = value.get("confidence", min_conf)
+                            conf = (
+                                float(raw_conf)
+                                if isinstance(raw_conf, (int, float))
+                                and not isinstance(raw_conf, bool)
+                                and math.isfinite(raw_conf)
+                                else min_conf
+                            )
+                            self.element_store.upsert(
+                                app_origin=normalized_origin,
+                                route_pattern=route_pattern,
+                                element_key=str(value.get("element_key") or query),
+                                role_tag=str(value.get("role_tag") or "visual_target"),
+                                attrs=json.dumps(
+                                    {
+                                        "source": str(value.get("source") or "tier3_vision"),
+                                        "confidence": conf,
+                                    },
+                                    sort_keys=True,
+                                ),
+                                visible_text=str(
+                                    value.get("visible_text") or value.get("label") or query
+                                ),
+                                bbox=(bbox[0], bbox[1], bbox[2], bbox[3]),
+                                viewport_hash=viewport_hash,
+                                locator=value.get("locator") or "",
+                            )
+                        except TypeError:
+                            raise
+                        except Exception as exc:
+                            logger.warning(
+                                "Tier-0 ElementStore write-back failed for origin=%s route=%s query=%r: %s",
+                                normalized_origin,
+                                route_pattern,
+                                query,
+                                exc,
+                            )
+
+            delta = reported_cost - cost
+            if (
+                delta != 0.0
+                and hasattr(self.pool_scheduler, "_budget_lock")
+                and hasattr(self.pool_scheduler, "_paid_spent_usd")
+            ):
+                with self.pool_scheduler._budget_lock:
+                    self.pool_scheduler._paid_spent_usd = max(
+                        0.0, self.pool_scheduler._paid_spent_usd + delta
+                    )
+
+            stats.estimated_cost_usd = reported_cost
+            return CulRouteResult(
+                selected_tier=None if vision_unsuccessful else CulTier.VISION_FALLBACK,
+                value=value,
+                stats=stats,
+                element_hit=None,
+                error=None,
+            )
+
+        # Explicit Vision-First S1 (ahead of free tiers).
+        if (
+            eff_prefer_vision is True
+            and allow_vision
+            and self.vision_handler is not None
+            and not req_params.get("deterministic_first")
+        ):
+            vision_res = _try_vision_tier(first_class=True)
+            if vision_res is not None and (vision_res.success or not allow_free_tiers):
+                return vision_res
+            if vision_res is not None and not vision_res.success and allow_free_tiers:
+                stats.escalations += 1
 
         if allow_free_tiers:
             # Compiled Cerebellum / Demoted CLI-FS short-circuit ($0.00)
@@ -920,6 +1092,19 @@ class CulModalityRouter:
             )
             if hit is None:
                 stats.cache_skipped = True
+                # Auto Vision-First S1 when hosted Jev is configured and no deterministic handlers exist.
+                if (
+                    eff_prefer_vision is None
+                    and is_hosted_jev_configured()
+                    and allow_vision
+                    and self.vision_handler is not None
+                    and not req_params.get("deterministic_first")
+                    and self.a11y_handler is None
+                    and self.dom_handler is None
+                ):
+                    vision_res = _try_vision_tier(first_class=True)
+                    if vision_res is not None and vision_res.success:
+                        return vision_res
             else:
                 def _run_t0() -> Any:
                     stats.attempts += 1
@@ -1163,138 +1348,9 @@ class CulModalityRouter:
                     )
 
         # Tier 3: VISION_FALLBACK (paid)
-        if allow_vision and self.vision_handler is not None:
-            vision_handler = self.vision_handler
-
-            def _run_t3() -> Any:
-                stats.attempts += 1
-                stats.tier3_calls += 1
-                stats.execution_kind = EXECUTION_KIND_HOSTED_JEV
-                return vision_handler(
-                    query,
-                    normalized_origin,
-                    route_pattern,
-                    viewport_hash,
-                    req_params,
-                )
-
-            try:
-                value = self.pool_scheduler.execute(
-                    wid,
-                    normalized_origin,
-                    int(CulTier.VISION_FALLBACK),
-                    _run_t3,
-                    estimated_cost_usd=cost,
-                    lease_ttl_sec=lease_ttl_sec,
-                )
-            except Exception as exc:
-                if isinstance(exc, TerminalUIError) or is_terminal_error(exc):
-                    stats.terminal_error = type(exc).__name__
-                    _attach_route_stats(exc, stats)
-                    raise
-                if isinstance(exc, BudgetExhaustedError) or is_budget_error(exc):
-                    stats.budget_exhausted = True
-                    _attach_route_stats(exc, stats)
-                    raise
-                if isinstance(exc, RetryableUIError) or is_retryable_error(exc):
-                    return CulRouteResult(
-                        selected_tier=None,
-                        value=None,
-                        stats=stats,
-                        element_hit=None,
-                        error=exc,
-                    )
-                raise
-            else:
-                abstained = isinstance(value, dict) and bool(value.get("abstained", False))
-                explicit_ok_false = isinstance(value, dict) and value.get("ok") is False
-                vision_unsuccessful = abstained or explicit_ok_false
-                if not vision_unsuccessful:
-                    stats.selected_tier = CulTier.VISION_FALLBACK
-                reported_cost = cost
-                if isinstance(value, dict):
-                    raw_cost = value.get("estimated_cost_usd")
-                    if (
-                        isinstance(raw_cost, (int, float))
-                        and not isinstance(raw_cost, bool)
-                        and math.isfinite(raw_cost)
-                        and raw_cost >= 0.0
-                    ):
-                        reported_cost = float(raw_cost)
-
-                    if (
-                        self.enable_tier0_writeback
-                        and not value.get("cache_written", False)
-                        and not vision_unsuccessful
-                        and (value.get("tier0_writeback", False) or self.vision_pyramid is not None)
-                    ):
-                        bbox = value.get("bbox")
-                        if (
-                            isinstance(bbox, (tuple, list))
-                            and len(bbox) == 4
-                            and all(
-                                isinstance(coord, int) and not isinstance(coord, bool)
-                                for coord in bbox
-                            )
-                        ):
-                            try:
-                                raw_conf = value.get("confidence", min_conf)
-                                conf = (
-                                    float(raw_conf)
-                                    if isinstance(raw_conf, (int, float))
-                                    and not isinstance(raw_conf, bool)
-                                    and math.isfinite(raw_conf)
-                                    else min_conf
-                                )
-                                self.element_store.upsert(
-                                    app_origin=normalized_origin,
-                                    route_pattern=route_pattern,
-                                    element_key=str(value.get("element_key") or query),
-                                    role_tag=str(value.get("role_tag") or "visual_target"),
-                                    attrs=json.dumps(
-                                        {
-                                            "source": str(value.get("source") or "tier3_vision"),
-                                            "confidence": conf,
-                                        },
-                                        sort_keys=True,
-                                    ),
-                                    visible_text=str(
-                                        value.get("visible_text") or value.get("label") or query
-                                    ),
-                                    bbox=(bbox[0], bbox[1], bbox[2], bbox[3]),
-                                    viewport_hash=viewport_hash,
-                                    locator=value.get("locator") or "",
-                                )
-                            except TypeError:
-                                raise
-                            except Exception as exc:
-                                logger.warning(
-                                    "Tier-0 ElementStore write-back failed for origin=%s route=%s query=%r: %s",
-                                    normalized_origin,
-                                    route_pattern,
-                                    query,
-                                    exc,
-                                )
-
-                delta = reported_cost - cost
-                if (
-                    delta != 0.0
-                    and hasattr(self.pool_scheduler, "_budget_lock")
-                    and hasattr(self.pool_scheduler, "_paid_spent_usd")
-                ):
-                    with self.pool_scheduler._budget_lock:
-                        self.pool_scheduler._paid_spent_usd = max(
-                            0.0, self.pool_scheduler._paid_spent_usd + delta
-                        )
-
-                stats.estimated_cost_usd = reported_cost
-                return CulRouteResult(
-                    selected_tier=None if vision_unsuccessful else CulTier.VISION_FALLBACK,
-                    value=value,
-                    stats=stats,
-                    element_hit=None,
-                    error=None,
-                )
+        vision_res = _try_vision_tier(first_class=False)
+        if vision_res is not None:
+            return vision_res
 
         return CulRouteResult(
             selected_tier=None,
@@ -1320,6 +1376,7 @@ class CulModalityRouter:
         lease_ttl_sec: float = 30.0,
         action: str | None = None,
         surface: str = "browser",
+        prefer_vision_s1: bool | None = None,
     ) -> CulRouteResult:
         """Async wrapper running :meth:`route` in a worker thread."""
         return await asyncio.to_thread(
@@ -1337,6 +1394,7 @@ class CulModalityRouter:
             lease_ttl_sec=lease_ttl_sec,
             action=action,
             surface=surface,
+            prefer_vision_s1=prefer_vision_s1,
         )
 
 

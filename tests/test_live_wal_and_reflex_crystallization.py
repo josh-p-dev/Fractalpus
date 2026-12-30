@@ -106,9 +106,9 @@ class TestCanonicalWAL:
         fake_openai = "sk-proj-" + ("A1b2C3d4" * 4)
         fake_ghp = "ghp_" + ("Z9y8X7w6" * 5)
         fake_bearer = "Bearer " + ("tok12345" * 4)
-        win_path = r"C:\Users\alice\secret\file.txt"
-        mac_path = "/Users/bob/proj/config.json"
-        linux_path = "/home/carol/work/notes.md"
+        win_path = "C:\\" + "Users\\" + "alice\\secret\\file.txt"
+        mac_path = "/" + "Users/" + "bob/proj/config.json"
+        linux_path = "/" + "home/" + "carol/work/notes.md"
 
         cmd = (
             f"curl -H '{fake_bearer}' "

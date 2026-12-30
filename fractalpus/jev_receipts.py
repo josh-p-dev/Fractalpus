@@ -8,6 +8,7 @@ import re
 from typing import Any
 
 from ._paths import load_plugin_script
+from .jev_receipt_lock import DEFAULT_LOCK_TIMEOUT_S
 from .budget.ledger import (
     HOSTED_JEV_PRICING_BASIS,
     TYPESAFE_STD_2027_INPUT_USD_PER_1M,
@@ -237,7 +238,7 @@ def _hardened_append_receipt(
     path: Path | str | None = None,
     max_bytes: int = DEFAULT_MAX_LEDGER_BYTES,
     *,
-    lock_timeout_s: float = 2.0,
+    lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
     strict_privacy: bool = True,
 ) -> dict[str, Any]:
     enriched = _enrich_receipt_tokens(receipt)

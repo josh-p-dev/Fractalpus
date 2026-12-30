@@ -13,6 +13,12 @@ from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
 
+from fractalpus.overlay_pruner import (
+    OverlayPruneReport,
+    is_overlay_stale,
+    prune_overlay_store,
+    prune_stale_overlays,
+)
 from fractalpus.topology_ledger import canonical_json_sha256
 
 from ._helpers import (
@@ -72,6 +78,10 @@ __all__ = [
     "AutoOverlayResolutionV1",
     "_overlay_outcome_stats",
     "resolve_auto_overlay",
+    "OverlayPruneReport",
+    "is_overlay_stale",
+    "prune_stale_overlays",
+    "prune_overlay_store",
 ]
 
 

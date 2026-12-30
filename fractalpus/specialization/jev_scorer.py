@@ -682,14 +682,23 @@ def score_candidates_with_hosted_jev(
     )
 
 
+from fractalpus.specialization.jev_triage import (
+    DEFAULT_HOSTED_JEV_TRIAGE_ENABLED,
+    HostedJevTriageReceipt,
+    triage_with_hosted_jev,
+)
+
 __all__ = [
+    "DEFAULT_HOSTED_JEV_TRIAGE_ENABLED",
     "HOSTED_JEV_ENDPOINT",
     "HOSTED_JEV_MODEL_ID",
     "HOSTED_JEV_PRICING_BASIS",
-    "JevCandidateScoreResult",
     "TYPESAFE_STD_2027_INPUT_USD_PER_1M",
     "TYPESAFE_STD_2027_OUTPUT_USD_PER_1M",
+    "HostedJevTriageReceipt",
+    "JevCandidateScoreResult",
     "estimate_hosted_jev_cost_usd",
     "resolve_jev_api_key",
     "score_candidates_with_hosted_jev",
+    "triage_with_hosted_jev",
 ]

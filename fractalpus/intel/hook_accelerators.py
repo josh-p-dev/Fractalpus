@@ -12,23 +12,27 @@ OpenRouter ``deepseek/deepseek-v4.1-flash-1214`` with deterministic S0 fallbacks
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import tempfile
+import time
 import uuid
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
+from fractalpus.budget.ledger import HOSTED_JEV_ENDPOINT, HOSTED_JEV_MODEL_ID
 from fractalpus.infra.resilience import CircuitRegistry
 from fractalpus.intel.openrouter_client import (
+    OPENROUTER_DEEPSEEK_V41_1214_MODEL,
     OpenRouterClient,
     resolve_openrouter_key,
 )
 
-DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4.1-flash-1214"
+DEFAULT_OPENROUTER_MODEL = OPENROUTER_DEEPSEEK_V41_1214_MODEL
 DEFAULT_OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_SPOOL_THRESHOLD_BYTES = 8192
 DEFAULT_TIMEOUT_SECONDS = 6.0
@@ -178,8 +182,8 @@ def _read_key_file(raw_path: str) -> str:
             tok = line.strip()
             if tok and not tok.startswith("#"):
                 return tok
-    except Exception:
-        pass
+    except (OSError, UnicodeError):
+        return ""
     return ""
 
 
@@ -199,8 +203,8 @@ def _read_key_from_json(json_path: Path) -> str:
                 file_val = _read_key_file(key_file)
                 if file_val:
                     return file_val
-    except Exception:
-        pass
+    except (OSError, ValueError, TypeError):
+        return ""
     return ""
 
 
@@ -208,12 +212,10 @@ def _allow_hkcu_registry_fallback() -> bool:
     """Return True when Windows HKCU\\Environment fallback is permitted (hermetic in pytest)."""
     if os.name != "nt":
         return False
-    if (
+    return not (
         os.environ.get("PYTEST_CURRENT_TEST")
         and os.environ.get("FRACTALPUS_ALLOW_REGISTRY_IN_PYTEST", "").strip() != "1"
-    ):
-        return False
-    return True
+    )
 
 
 def _extract_key_token(raw_value: str | None) -> str:
@@ -233,22 +235,247 @@ def _resolve_existing_ops_dir(ops_dir: str | Path | None = None) -> Path | None:
     if ops_dir is not None:
         try:
             candidates.append(Path(ops_dir))
-        except Exception:
+        except (OSError, TypeError, ValueError):
             pass
     env_ops = os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
     if env_ops:
         candidates.append(Path(env_ops))
     try:
         candidates.append(Path.cwd() / ".ops")
-    except Exception:
+    except OSError:
         pass
     for cand in candidates:
         try:
             if cand.is_dir():
                 return cand
-        except Exception:
+        except OSError:
             continue
     return None
+
+
+def resolve_floor_model(model: str | None = None) -> str:
+    """Resolve OpenRouter model with universal ``:floor`` price-sorted routing."""
+    base = (model or "").strip() or OPENROUTER_DEEPSEEK_V41_1214_MODEL
+    if ":" in base:
+        return base
+    return f"{base}:floor"
+
+
+def _live_tier_receipts_path(resolved_ops: Path) -> Path:
+    return resolved_ops / "cost" / "live_tier_receipts.jsonl"
+
+
+def record_live_tier_receipt(
+    *,
+    tier: str,
+    action: str,
+    latency_ms: float,
+    success: bool,
+    model: str | None = None,
+    provider: str | None = None,
+    endpoint: str | None = None,
+    cost_usd: float | None = None,
+    cache_hit: bool = False,
+    provenance: str | None = None,
+    hosted_jev: bool | None = None,
+    ops_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Record a live S0/S1/S2 execution receipt into ``<ops>/cost/live_tier_receipts.jsonl``.
+
+    Fail-open: only writes when ``_resolve_existing_ops_dir(ops_dir)`` finds an existing
+    ``.ops`` directory; never creates ``.ops`` from scratch.
+    """
+    norm_tier = str(tier or "s0").strip().lower()
+    if norm_tier not in ("s0", "s1", "s2"):
+        norm_tier = "s0"
+
+    if norm_tier == "s1":
+        resolved_model = (model or "").strip() or HOSTED_JEV_MODEL_ID
+        resolved_provider = (provider or "").strip() or "hosted_jev"
+        resolved_endpoint = (endpoint or "").strip() or HOSTED_JEV_ENDPOINT
+        resolved_provenance = (provenance or "").strip() or "hosted_jev_live"
+        resolved_hosted_jev = True if hosted_jev is None else bool(hosted_jev)
+        resolved_cost: float | None = (
+            float(cost_usd) if cost_usd is not None else None
+        )
+    elif norm_tier == "s2":
+        resolved_model = resolve_floor_model(model)
+        resolved_provider = (provider or "").strip() or "openrouter_floor"
+        resolved_endpoint = (endpoint or "").strip() or DEFAULT_OPENROUTER_URL
+        resolved_provenance = (provenance or "").strip() or "openrouter_floor_live"
+        resolved_hosted_jev = False if hosted_jev is None else bool(hosted_jev)
+        resolved_cost = float(cost_usd) if cost_usd is not None else None
+    else:
+        resolved_model = (model or "").strip() or "deterministic_s0"
+        resolved_provider = (provider or "").strip() or "local_s0"
+        resolved_endpoint = (endpoint or "").strip() or "local"
+        resolved_provenance = (provenance or "").strip() or "local_s0_deterministic"
+        resolved_hosted_jev = False if hosted_jev is None else bool(hosted_jev)
+        resolved_cost = 0.0 if cost_usd is None else float(cost_usd)
+
+    receipt: dict[str, Any] = {
+        "schema_version": "live_tier_receipt.v1",
+        "timestamp_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "tier": norm_tier,
+        "action": str(action or "unknown"),
+        "model": resolved_model,
+        "provider": resolved_provider,
+        "endpoint": resolved_endpoint,
+        "latency_ms": round(max(0.0, float(latency_ms)), 3),
+        "cost_usd": round(resolved_cost, 9) if resolved_cost is not None else None,
+        "cache_hit": bool(cache_hit),
+        "success": bool(success),
+        "provenance": resolved_provenance,
+        "hosted_jev": resolved_hosted_jev,
+    }
+
+    resolved_ops = _resolve_existing_ops_dir(ops_dir)
+    if resolved_ops is not None:
+        try:
+            receipts_path = _live_tier_receipts_path(resolved_ops)
+            receipts_path.parent.mkdir(parents=True, exist_ok=True)
+            with receipts_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(receipt, ensure_ascii=False, sort_keys=True) + "\n")
+        except (OSError, TypeError, ValueError):
+            pass
+    return receipt
+
+
+def load_live_tier_receipts(ops_dir: str | Path | None = None) -> list[dict[str, Any]]:
+    """Load live S0/S1/S2 execution receipts from ``<ops>/cost/live_tier_receipts.jsonl``."""
+    resolved_ops = _resolve_existing_ops_dir(ops_dir)
+    if resolved_ops is None:
+        return []
+    receipts_path = _live_tier_receipts_path(resolved_ops)
+    if not receipts_path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        for raw_line in receipts_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                parsed = json.loads(line)
+                if isinstance(parsed, dict):
+                    out.append(parsed)
+            except (ValueError, TypeError):
+                continue
+    except OSError:
+        return []
+    return out
+
+
+def _before_after_delta(values: Sequence[float]) -> tuple[float | None, float | None, float | None]:
+    if not values:
+        return None, None, None
+    if len(values) == 1:
+        v = round(values[0], 6)
+        return v, v, 0.0
+    mid = len(values) // 2
+    before = sum(values[:mid]) / mid
+    after = sum(values[mid:]) / (len(values) - mid)
+    return round(before, 6), round(after, 6), round(after - before, 6)
+
+
+def compute_compounding_routing_weights(
+    receipts: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    ops_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Compute per-tier empirical ROI metrics and normalized adaptive routing weights."""
+    loaded: list[Mapping[str, Any]] = (
+        list(receipts) if receipts is not None else load_live_tier_receipts(ops_dir=ops_dir)
+    )
+    by_tier: dict[str, list[Mapping[str, Any]]] = {"s0": [], "s1": [], "s2": []}
+    for rec in loaded:
+        t = str(rec.get("tier") or "").strip().lower()
+        if t in by_tier:
+            by_tier[t].append(rec)
+
+    tiers_report: dict[str, dict[str, Any]] = {}
+    raw_scores: dict[str, float] = {}
+    for tier_name in ("s0", "s1", "s2"):
+        items = by_tier[tier_name]
+        count = len(items)
+        hits = sum(1 for r in items if bool(r.get("success")))
+        hit_rate = round(hits / count, 6) if count > 0 else 0.0
+        hit_rate_pct = round(hit_rate * 100.0, 2)
+        cache_hits = sum(1 for r in items if bool(r.get("cache_hit")))
+        cache_hit_rate = round(cache_hits / count, 6) if count > 0 else 0.0
+
+        latencies = [
+            max(0.0, float(r["latency_ms"]))
+            for r in items
+            if isinstance(r.get("latency_ms"), (int, float))
+        ]
+        avg_latency_ms = round(sum(latencies) / len(latencies), 3) if latencies else 0.0
+        before_lat, after_lat, delta_lat = _before_after_delta(latencies)
+
+        costs = [
+            max(0.0, float(r["cost_usd"]))
+            for r in items
+            if isinstance(r.get("cost_usd"), (int, float))
+        ]
+        total_cost_usd = round(sum(costs), 9)
+        cost_per_task_usd: float | None = (
+            round(sum(costs) / len(costs), 9) if costs else None
+        )
+        before_cost, after_cost, delta_cost = _before_after_delta(costs)
+
+        if count > 0:
+            eff_cost = cost_per_task_usd if cost_per_task_usd is not None else 0.0
+            latency_factor = 1.0 / (1.0 + avg_latency_ms / 100.0)
+            cost_factor = 1.0 / (1.0 + eff_cost * 1000.0)
+            roi_score = round(max(0.001, hit_rate * latency_factor * cost_factor), 6)
+            evidence_level = "live_verified"
+        else:
+            roi_score = 0.0
+            evidence_level = "unmeasured"
+
+        raw_scores[tier_name] = roi_score
+        tiers_report[tier_name] = {
+            "count": count,
+            "hits": hits,
+            "hit_rate": hit_rate,
+            "hit_rate_pct": hit_rate_pct,
+            "cache_hits": cache_hits,
+            "cache_hit_rate": cache_hit_rate,
+            "avg_latency_ms": avg_latency_ms,
+            "cost_per_task_usd": cost_per_task_usd,
+            "total_cost_usd": total_cost_usd,
+            "before_latency_ms": before_lat,
+            "after_latency_ms": after_lat,
+            "delta_latency_ms": delta_lat,
+            "before_cost_usd": before_cost,
+            "after_cost_usd": after_cost,
+            "delta_cost_usd": delta_cost,
+            "roi_score": roi_score,
+            "evidence_level": evidence_level,
+        }
+
+    total_roi = sum(raw_scores.values())
+    if total_roi > 0.0:
+        w_s0 = round(raw_scores["s0"] / total_roi, 6)
+        w_s1 = round(raw_scores["s1"] / total_roi, 6)
+        w_s2 = round(max(0.0, 1.0 - w_s0 - w_s1), 6)
+        weights = {"s0": w_s0, "s1": w_s1, "s2": w_s2}
+    else:
+        weights = {"s0": 0.34, "s1": 0.33, "s2": 0.33}
+
+    return {
+        "schema_version": "compounding_routing_weights.v1",
+        "tiers": tiers_report,
+        "weights": weights,
+        "caps": {
+            "daily_budget_usd": None,
+            "max_tokens": None,
+            "auto_provider_routing": True,
+        },
+        "floor_model": resolve_floor_model(),
+        "hosted_jev_model": HOSTED_JEV_MODEL_ID,
+        "total_receipts": len(loaded),
+    }
 
 
 def _meter_embedded_openrouter_call(
@@ -259,7 +486,7 @@ def _meter_embedded_openrouter_call(
     input_tokens: int,
     output_tokens: int,
     base_url_custom: bool,
-) -> None:
+) -> float:
     """Fail-open BudgetLedger + DecisionEffectV1 metering for a successful S2 call."""
     cost_usd: float = 0.0
     receipt_id = f"hook_acc_{uuid.uuid4().hex[:12]}"
@@ -268,8 +495,8 @@ def _meter_embedded_openrouter_call(
     ledger: Any = None
     try:
         from fractalpus.budget.ledger import (
-            BudgetLedger,
             DEFAULT_DAILY_EMBEDDED_LLM_SCOPE,
+            BudgetLedger,
             estimate_openrouter_cost_usd,
         )
 
@@ -285,13 +512,13 @@ def _meter_embedded_openrouter_call(
         commit_receipt = ledger.commit(handle.reservation_id, cost_usd)
         if getattr(commit_receipt, "reservation_id", None):
             receipt_id = str(commit_receipt.reservation_id)
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
     finally:
         if ledger is not None:
             try:
                 ledger.close()
-            except Exception:
+            except Exception:  # noqa: BLE001, S110
                 pass
 
     # 2. DecisionContractV1 + DecisionEffectV1 telemetry (fail-open).
@@ -333,8 +560,9 @@ def _meter_embedded_openrouter_call(
                 "base_url_custom": base_url_custom,
             },
         )
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
+    return cost_usd
 
 
 def resolve_openrouter_api_key(api_key: str | None = None) -> str:
@@ -353,13 +581,13 @@ def resolve_openrouter_api_key(api_key: str | None = None) -> str:
     local_cfg: Path | None = None
     try:
         local_cfg = Path.cwd() / ".ops" / "fractalpus.local.json"
-    except Exception:
+    except OSError:
         local_cfg = None
 
     secrets_cfg: Path | None = None
     try:
         secrets_cfg = Path.home() / ".fractalpus" / "secrets.json"
-    except Exception:
+    except (OSError, RuntimeError):
         secrets_cfg = None
 
     resolved = resolve_openrouter_key(
@@ -391,7 +619,7 @@ def redact_for_egress(text: str) -> str:
             posix_home = home_str.replace("\\", "/")
             if posix_home != home_str:
                 out = out.replace(posix_home, "<USER_HOME>")
-    except Exception:
+    except (OSError, RuntimeError):
         pass
     for pat in _HOME_PATH_PATTERNS:
         out = pat.sub("<USER_HOME>", out)
@@ -408,7 +636,7 @@ def _resolve_default_cache_dir(ops_dir: str | Path | None = None) -> Path | None
             cand = Path(ops_dir)
             if cand.is_dir():
                 explicit_ops = cand
-        except Exception:
+        except (OSError, TypeError, ValueError):
             pass
     if explicit_ops is None:
         env_ops = os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
@@ -417,7 +645,7 @@ def _resolve_default_cache_dir(ops_dir: str | Path | None = None) -> Path | None
                 cand = Path(env_ops)
                 if cand.is_dir():
                     explicit_ops = cand
-            except Exception:
+            except (OSError, TypeError, ValueError):
                 pass
     if explicit_ops is not None:
         return explicit_ops / "intel_cache" / "hook_accelerators"
@@ -455,6 +683,7 @@ def _call_embedded_openrouter(
     endpoint = (
         base_url or os.environ.get("FRACTALPUS_OPENROUTER_URL") or DEFAULT_OPENROUTER_URL
     ).strip()
+    routed_model = resolve_floor_model(model)
 
     # Enforce Bucket-A pre-egress redaction before anything reaches OpenRouterClient.
     redacted_prompt = redact_for_egress(prompt)
@@ -466,12 +695,13 @@ def _call_embedded_openrouter(
         if resolved_cache_dir is not None
         else None
     )
+    t0 = time.perf_counter()
     try:
         client = OpenRouterClient(
             api_key=api_key,
             allow_registry_fallback=_allow_hkcu_registry_fallback(),
             endpoint=endpoint,
-            default_model=model,
+            default_model=routed_model,
             cache_path=cache_path,
             cache_enabled=cache_path is not None,
             redact_egress=True,
@@ -487,15 +717,41 @@ def _call_embedded_openrouter(
         result = client.ask_text(
             redacted_prompt,
             system=redacted_system,
-            model=model,
+            model=routed_model,
             temperature=0.1,
             max_tokens=None,
             reasoning=None,
         )
-    except Exception:
+    except Exception:  # noqa: BLE001
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        if resolved_ops is not None:
+            record_live_tier_receipt(
+                tier="s2",
+                action=action,
+                model=routed_model,
+                endpoint=endpoint,
+                latency_ms=latency_ms,
+                cost_usd=None,
+                cache_hit=False,
+                success=False,
+                ops_dir=resolved_ops,
+            )
         return None
 
+    latency_ms = (time.perf_counter() - t0) * 1000.0
     if not result.ok or not isinstance(result.text, str) or not result.text.strip():
+        if resolved_ops is not None:
+            record_live_tier_receipt(
+                tier="s2",
+                action=action,
+                model=routed_model,
+                endpoint=endpoint,
+                latency_ms=latency_ms,
+                cost_usd=None,
+                cache_hit=bool(getattr(result, "cached", False)),
+                success=False,
+                ops_dir=resolved_ops,
+            )
         return None
 
     txt_out = result.text.strip()
@@ -510,13 +766,24 @@ def _call_embedded_openrouter(
             if isinstance(result.output_tokens, int) and result.output_tokens > 0
             else max(1, len(txt_out) // 4)
         )
-        _meter_embedded_openrouter_call(
+        metered_cost = _meter_embedded_openrouter_call(
             resolved_ops,
             action=action,
-            model=model,
+            model=routed_model,
             input_tokens=in_tok,
             output_tokens=out_tok,
             base_url_custom=base_url_custom,
+        )
+        record_live_tier_receipt(
+            tier="s2",
+            action=action,
+            model=routed_model,
+            endpoint=endpoint,
+            latency_ms=latency_ms,
+            cost_usd=metered_cost,
+            cache_hit=bool(getattr(result, "cached", False)),
+            success=True,
+            ops_dir=resolved_ops,
         )
     return txt_out
 
@@ -583,12 +850,21 @@ def summarize_spooled_output(
     ops_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Capability 1: Semantic Log Spooler for >8KB tool outputs (fail-open, SHA-256 cached)."""
+    t0 = time.perf_counter()
     raw_bytes = raw_text.encode("utf-8", errors="replace")
     sha256 = hashlib.sha256(raw_bytes).hexdigest()
     spool_str = str(spool_path) if spool_path is not None else ""
 
     if len(raw_bytes) <= threshold_bytes:
         s0 = _extract_s0_log_signals(raw_text)
+        record_live_tier_receipt(
+            tier="s0",
+            action="summarize_spooled_output",
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            success=True,
+            cache_hit=False,
+            ops_dir=ops_dir,
+        )
         return {
             "engine": ENGINE_S0_DETERMINISTIC,
             "sha256": sha256,
@@ -607,6 +883,14 @@ def summarize_spooled_output(
         out["cache_hit"] = True
         if spool_str:
             out["spool_path"] = spool_str
+        record_live_tier_receipt(
+            tier="s0",
+            action="summarize_spooled_output",
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            success=True,
+            cache_hit=True,
+            ops_dir=ops_dir,
+        )
         return out
 
     disk_cache_path: Path | None = None
@@ -629,8 +913,16 @@ def summarize_spooled_output(
                     out["cache_hit"] = True
                     if spool_str:
                         out["spool_path"] = spool_str
+                    record_live_tier_receipt(
+                        tier="s0",
+                        action="summarize_spooled_output",
+                        latency_ms=(time.perf_counter() - t0) * 1000.0,
+                        success=True,
+                        cache_hit=True,
+                        ops_dir=ops_dir,
+                    )
                     return out
-            except Exception:
+            except (OSError, ValueError, TypeError):
                 pass
 
     s0 = _extract_s0_log_signals(raw_text)
@@ -690,6 +982,14 @@ def summarize_spooled_output(
                     pass
             return result
 
+    record_live_tier_receipt(
+        tier="s0",
+        action="summarize_spooled_output",
+        latency_ms=(time.perf_counter() - t0) * 1000.0,
+        success=True,
+        cache_hit=False,
+        ops_dir=ops_dir,
+    )
     return {
         "engine": ENGINE_S0_DETERMINISTIC,
         "sha256": sha256,
@@ -723,9 +1023,18 @@ def synthesize_lane_briefing(
     ops_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Capability 2: L0-L4 Pre-Dispatch Context Synthesizer (<=150 words, fail-open)."""
+    t0 = time.perf_counter()
     cleaned = str(raw_context or "").strip()
     words = cleaned.split()
     if len(words) <= compact_threshold_words:
+        record_live_tier_receipt(
+            tier="s0",
+            action="synthesize_lane_briefing",
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            success=True,
+            cache_hit=False,
+            ops_dir=ops_dir,
+        )
         return {
             "briefing": cleaned,
             "engine": ENGINE_S0_COMPACT,
@@ -771,6 +1080,14 @@ def synthesize_lane_briefing(
             }
 
     clamped = _clamp_words(redact_for_egress(cleaned), max_words)
+    record_live_tier_receipt(
+        tier="s0",
+        action="synthesize_lane_briefing",
+        latency_ms=(time.perf_counter() - t0) * 1000.0,
+        success=True,
+        cache_hit=False,
+        ops_dir=ops_dir,
+    )
     return {
         "briefing": clamped,
         "engine": ENGINE_S0_COMPACT,
@@ -794,6 +1111,7 @@ def distill_trace_candidates(
     Emits structured candidate ``arrival_tablets`` and parameterized ``smartscripts``
     ready for Stage-4 sleep_engine/octopus_brain consumption (zero disk writes).
     """
+    t0 = time.perf_counter()
     sanitized_items: list[str] = []
     for item in traces:
         if isinstance(item, Mapping):
@@ -862,6 +1180,14 @@ def distill_trace_candidates(
                     "command_template": entry.splitlines()[0][:160],
                 }
             )
+    record_live_tier_receipt(
+        tier="s0",
+        action="distill_trace_candidates",
+        latency_ms=(time.perf_counter() - t0) * 1000.0,
+        success=True,
+        cache_hit=False,
+        ops_dir=ops_dir,
+    )
     return {
         "schema_version": "trace_distill.v1",
         "engine": ENGINE_S0_DETERMINISTIC,
@@ -879,10 +1205,14 @@ __all__ = [
     "ENGINE_EMBEDDED_S2",
     "ENGINE_S0_COMPACT",
     "ENGINE_S0_DETERMINISTIC",
+    "compute_compounding_routing_weights",
     "distill_trace_candidates",
     "extract_negations",
     "is_embedded_llm_disabled",
+    "load_live_tier_receipts",
+    "record_live_tier_receipt",
     "redact_for_egress",
+    "resolve_floor_model",
     "resolve_openrouter_api_key",
     "summarize_spooled_output",
     "synthesize_lane_briefing",

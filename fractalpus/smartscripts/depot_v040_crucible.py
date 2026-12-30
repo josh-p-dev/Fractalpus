@@ -249,7 +249,7 @@ def _stage_depot_v040_substrate(sd: Any, work_repo: Path) -> dict[str, Any]:
         schema_version="smartscript.v2",
         id="crucible-depot-algebra-pack",
         name="Crucible Depot Algebra Pack",
-        version="0.4.0",
+        version=str(getattr(sd, "__version__", "unversioned")),
         ability="crucible.verify",
         steps=[],
         metadata={"origin": "depot_v040_crucible"},

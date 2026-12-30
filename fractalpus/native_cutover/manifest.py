@@ -9,8 +9,8 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime as _dt
-import hmac
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -106,13 +106,20 @@ def is_unified_native_binary(binary_path: Path | str) -> bool:
     return False
 
 
-def canonical_domain_subcommand(domain: str) -> str:
+def canonical_domain_subcommand(
+    domain: str, *, native_root: Path | str | None = None
+) -> str:
     if not isinstance(domain, str):
         raise ValueError(f"Unsupported domain {domain!r}: expected non-empty string")
     key = domain.strip().lower()
-    if not key or key not in DOMAIN_SUBCOMMAND_MAP:
+    if not key:
         raise ValueError(f"Unsupported domain {domain!r}")
-    return DOMAIN_SUBCOMMAND_MAP[key]
+    if key in DOMAIN_SUBCOMMAND_MAP:
+        return DOMAIN_SUBCOMMAND_MAP[key]
+    discovered = resolve_discovered_crate_domains(native_root)
+    if key in discovered:
+        return discovered[key]
+    raise ValueError(f"Unsupported domain {domain!r}")
 
 
 def build_domain_argv(
@@ -1558,6 +1565,442 @@ def check_host_abi_preflight(
         reason="ok" if ok else ",".join(reasons),
         details=details,
     )
+
+
+# ---------------------------------------------------------------------------
+# Cellular Blood Crate Auto-Discovery & Build-Time Registry Synthesis Engine
+# ---------------------------------------------------------------------------
+
+CELLULAR_REGISTRY_BEGIN_MARKER: str = "// BEGIN:CELLULAR_CRATE_REGISTRY"
+CELLULAR_REGISTRY_END_MARKER: str = "// END:CELLULAR_CRATE_REGISTRY"
+CELLULAR_DISCOVERY_SKIP_DIRS: frozenset[str] = frozenset(
+    {".git", "target", ".blood", "build", "__pycache__", "node_modules", ".venv", "venv"}
+)
+CRATE_METADATA_FILENAMES: tuple[str, ...] = ("crate.registry.json", "blood_crate.json")
+
+_BLOOD_PKG_NAME_RE = re.compile(r'\bname\s*:\s*"([^"]+)"')
+_BLOOD_PKG_VERSION_RE = re.compile(r'\bversion\s*:\s*"([^"]+)"')
+_BLOOD_PKG_ENTRY_RE = re.compile(r'\bentry\s*:\s*"([^"]+)"')
+_BLOOD_PKG_CAPS_RE = re.compile(r"\bcaps\s*:\s*\[([^\]]*)\]", re.DOTALL)
+_BLOOD_PKG_ALLOW_FFI_RE = re.compile(r"\ballow_ffi\s*:\s*(true|false)\b")
+_BLOOD_QUOTED_STR_RE = re.compile(r'"([^"]+)"')
+
+
+@dataclasses.dataclass(frozen=True)
+class BloodCrateDescriptor:
+    rel_path: str
+    name: str
+    version: str
+    entry: str
+    caps: tuple[str, ...]
+    allow_ffi: bool
+    include_in_workspace: bool
+    include_in_cli_deps: bool
+    subcommand: str | None = None
+    smoke_fn: str | None = None
+    smoke_args: tuple[str, ...] = ("--version",)
+    linked_module: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rel_path": self.rel_path,
+            "name": self.name,
+            "version": self.version,
+            "entry": self.entry,
+            "caps": list(self.caps),
+            "allow_ffi": self.allow_ffi,
+            "include_in_workspace": self.include_in_workspace,
+            "include_in_cli_deps": self.include_in_cli_deps,
+            "subcommand": self.subcommand,
+            "smoke_fn": self.smoke_fn,
+            "smoke_args": list(self.smoke_args),
+            "linked_module": self.linked_module,
+        }
+
+
+@dataclasses.dataclass(frozen=True)
+class BloodRegistrySyncResult:
+    native_root: str
+    in_sync: bool
+    written: bool
+    discovered_crates: tuple[str, ...]
+    drifted_files: tuple[str, ...]
+    updated_files: tuple[str, ...]
+    missing_by_file: dict[str, list[str]]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "native_root": self.native_root,
+            "in_sync": self.in_sync,
+            "written": self.written,
+            "discovered_crates": list(self.discovered_crates),
+            "drifted_files": list(self.drifted_files),
+            "updated_files": list(self.updated_files),
+            "missing_by_file": {k: list(v) for k, v in self.missing_by_file.items()},
+        }
+
+
+def _parse_package_blood(text: str) -> dict[str, Any]:
+    name_m = _BLOOD_PKG_NAME_RE.search(text)
+    version_m = _BLOOD_PKG_VERSION_RE.search(text)
+    entry_m = _BLOOD_PKG_ENTRY_RE.search(text)
+    caps_m = _BLOOD_PKG_CAPS_RE.search(text)
+    ffi_m = _BLOOD_PKG_ALLOW_FFI_RE.search(text)
+    caps: tuple[str, ...] = ()
+    if caps_m:
+        caps = tuple(
+            tok.strip().strip('"')
+            for tok in caps_m.group(1).split(",")
+            if tok.strip()
+        )
+    return {
+        "name": name_m.group(1) if name_m else "",
+        "version": version_m.group(1) if version_m else "0.1.0",
+        "entry": entry_m.group(1) if entry_m else "main.blood",
+        "caps": caps,
+        "allow_ffi": (ffi_m.group(1) == "true") if ffi_m else False,
+    }
+
+
+def _load_crate_metadata(crate_dir: Path) -> dict[str, Any]:
+    for filename in CRATE_METADATA_FILENAMES:
+        meta_path = crate_dir / filename
+        if meta_path.is_file():
+            try:
+                raw = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    return raw
+            except (OSError, json.JSONDecodeError):
+                return {}
+    return {}
+
+
+def _has_ancestor_package_blood(crate_dir: Path, root: Path) -> bool:
+    parent = crate_dir.parent
+    while parent != root and parent != parent.parent:
+        if (parent / "package.blood").is_file():
+            return True
+        parent = parent.parent
+    return False
+
+
+def discover_blood_crates(native_root: Path | str) -> tuple[BloodCrateDescriptor, ...]:
+    root = Path(native_root)
+    if not root.is_dir():
+        return ()
+
+    root_resolved = root.resolve()
+    discovered: list[BloodCrateDescriptor] = []
+
+    for dirpath, dirnames, filenames in os.walk(root_resolved):
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if not d.startswith(".") and d not in CELLULAR_DISCOVERY_SKIP_DIRS
+        )
+        current = Path(dirpath)
+        if current == root_resolved:
+            continue
+        if "package.blood" not in filenames:
+            continue
+
+        rel_path = current.relative_to(root_resolved).as_posix()
+        pkg_text = (current / "package.blood").read_text(encoding="utf-8")
+        pkg = _parse_package_blood(pkg_text)
+        name = pkg["name"] or current.name
+        meta = _load_crate_metadata(current)
+
+        allow_ffi = (
+            bool(meta["allow_ffi"]) if "allow_ffi" in meta else bool(pkg["allow_ffi"])
+        )
+        include_in_workspace = (
+            bool(meta["include_in_workspace"])
+            if "include_in_workspace" in meta
+            else True
+        )
+        if "cli_dep" in meta:
+            include_in_cli_deps = bool(meta["cli_dep"])
+        elif rel_path == "cli" or _has_ancestor_package_blood(current, root_resolved):
+            include_in_cli_deps = False
+        else:
+            include_in_cli_deps = True
+
+        subcommand = meta.get("subcommand")
+        if not isinstance(subcommand, str) or not subcommand.strip():
+            subcommand = None
+        else:
+            subcommand = subcommand.strip()
+
+        smoke_fn = meta.get("smoke_fn")
+        if not isinstance(smoke_fn, str) or not smoke_fn.strip():
+            smoke_fn = None
+        else:
+            smoke_fn = smoke_fn.strip()
+
+        raw_smoke_args = meta.get("smoke_args")
+        if isinstance(raw_smoke_args, list) and all(
+            isinstance(a, str) for a in raw_smoke_args
+        ):
+            smoke_args: tuple[str, ...] = tuple(raw_smoke_args)
+        else:
+            smoke_args = ("--version",)
+
+        linked_module = meta.get("linked_module")
+        if not isinstance(linked_module, str) or not linked_module.strip():
+            linked_module = None
+        else:
+            linked_module = linked_module.strip()
+
+        discovered.append(
+            BloodCrateDescriptor(
+                rel_path=rel_path,
+                name=name,
+                version=pkg["version"],
+                entry=pkg["entry"],
+                caps=pkg["caps"],
+                allow_ffi=allow_ffi,
+                include_in_workspace=include_in_workspace,
+                include_in_cli_deps=include_in_cli_deps,
+                subcommand=subcommand,
+                smoke_fn=smoke_fn,
+                smoke_args=smoke_args,
+                linked_module=linked_module,
+            )
+        )
+
+    discovered.sort(key=lambda c: c.rel_path)
+    return tuple(discovered)
+
+
+def _sync_workspace_blood(
+    text: str, crates: Sequence[BloodCrateDescriptor]
+) -> tuple[str, list[str]]:
+    members_re = re.compile(r"(\bmembers\s*:\s*\[)([^\]]*)(\])", re.DOTALL)
+    match = members_re.search(text)
+    if not match:
+        return text, []
+
+    existing = set(_BLOOD_QUOTED_STR_RE.findall(match.group(2)))
+    missing = sorted(
+        c.rel_path
+        for c in crates
+        if c.include_in_workspace and c.rel_path not in existing
+    )
+    if not missing:
+        return text, []
+
+    body = match.group(2)
+    additions = "".join(f'    "{rel}",\n' for rel in missing)
+    if body.endswith("\n"):
+        new_body = body + additions
+    elif body.strip():
+        sep = "," if not body.rstrip().endswith(",") else ""
+        new_body = f"{body}{sep}\n{additions}"
+    else:
+        new_body = "\n" + additions
+
+    updated = text[: match.start(2)] + new_body + text[match.end(2) :]
+    return updated, missing
+
+
+def _format_cli_dep_line(crate: BloodCrateDescriptor) -> str:
+    caps_formatted = ", ".join(crate.caps)
+    ffi_suffix = ", allow_ffi: true" if crate.allow_ffi else ""
+    return (
+        f'Dep {{ name: "{crate.name}", source: .Path {{ path: "../{crate.rel_path}" }}, '
+        f"caps: [{caps_formatted}]{ffi_suffix} }}"
+    )
+
+
+def _sync_cli_package_blood(
+    text: str, crates: Sequence[BloodCrateDescriptor]
+) -> tuple[str, list[str]]:
+    deps_re = re.compile(r"(\bdeps\s*:\s*\[)([^\]]*)(\])", re.DOTALL)
+    match = deps_re.search(text)
+    if not match:
+        return text, []
+
+    deps_body = match.group(2)
+    missing_crates: list[BloodCrateDescriptor] = []
+    for crate in crates:
+        if not crate.include_in_cli_deps:
+            continue
+        if f'name: "{crate.name}"' not in deps_body and f'"../{crate.rel_path}"' not in deps_body:
+            missing_crates.append(crate)
+
+    if not missing_crates:
+        return text, []
+
+    missing_names = [c.name for c in missing_crates]
+    additions = "".join(f"    {_format_cli_dep_line(c)},\n" for c in missing_crates)
+    if deps_body.endswith("\n"):
+        new_body = deps_body + additions
+    elif deps_body.strip():
+        sep = "," if not deps_body.rstrip().endswith(",") else ""
+        new_body = f"{deps_body}{sep}\n{additions}"
+    else:
+        new_body = "\n" + additions
+
+    updated = text[: match.start(2)] + new_body + text[match.end(2) :]
+    return updated, missing_names
+
+
+def _sync_cli_main_blood(
+    text: str, crates: Sequence[BloodCrateDescriptor]
+) -> tuple[str, list[str]]:
+    missing: list[str] = []
+    lines: list[str] = []
+
+    for crate in crates:
+        needs_sub = bool(crate.subcommand and f'"{crate.subcommand}"' not in text)
+        needs_smoke = bool(crate.smoke_fn and crate.smoke_fn not in text)
+        if not needs_sub and not needs_smoke:
+            continue
+        if needs_sub and crate.subcommand:
+            missing.append(crate.subcommand)
+            lines.append(
+                f'// route: "{crate.subcommand}" -> {crate.name} ({crate.rel_path})'
+            )
+        if needs_smoke and crate.smoke_fn:
+            if not needs_sub:
+                missing.append(crate.smoke_fn)
+            args_str = " ".join(crate.smoke_args)
+            lines.append(
+                f"// smoke: {crate.smoke_fn}({args_str}) -> {crate.name}"
+            )
+
+    if not lines:
+        return text, []
+
+    block = "\n".join(
+        [CELLULAR_REGISTRY_BEGIN_MARKER, *lines, CELLULAR_REGISTRY_END_MARKER]
+    )
+    marker_re = re.compile(
+        re.escape(CELLULAR_REGISTRY_BEGIN_MARKER)
+        + r".*?"
+        + re.escape(CELLULAR_REGISTRY_END_MARKER),
+        re.DOTALL,
+    )
+    if marker_re.search(text):
+        updated = marker_re.sub(block, text, count=1)
+    else:
+        sep = "\n\n" if text and not text.endswith("\n\n") else ("\n" if text and not text.endswith("\n") else "")
+        updated = f"{text}{sep}{block}\n"
+    return updated, missing
+
+
+def _sync_cli_tests_blood(
+    text: str, crates: Sequence[BloodCrateDescriptor]
+) -> tuple[str, list[str]]:
+    missing: list[str] = []
+    additions: list[str] = []
+
+    for crate in crates:
+        if crate.linked_module and crate.linked_module not in text:
+            missing.append(crate.linked_module)
+            additions.append(
+                f'// assert_valid_health & assert_valid_capabilities: "{crate.linked_module}"'
+            )
+        if crate.subcommand and crate.subcommand not in text:
+            missing.append(crate.subcommand)
+            additions.append(
+                f'// assert_valid_capabilities: "{crate.subcommand}"'
+            )
+
+    if not additions:
+        return text, []
+
+    block = "\n".join(
+        [CELLULAR_REGISTRY_BEGIN_MARKER, *additions, CELLULAR_REGISTRY_END_MARKER]
+    )
+    marker_re = re.compile(
+        re.escape(CELLULAR_REGISTRY_BEGIN_MARKER)
+        + r".*?"
+        + re.escape(CELLULAR_REGISTRY_END_MARKER),
+        re.DOTALL,
+    )
+    if marker_re.search(text):
+        updated = marker_re.sub(block, text, count=1)
+    else:
+        sep = "\n\n" if text and not text.endswith("\n\n") else ("\n" if text and not text.endswith("\n") else "")
+        updated = f"{text}{sep}{block}\n"
+    return updated, missing
+
+
+def synthesize_blood_registries(
+    native_root: Path | str, *, write: bool = False
+) -> BloodRegistrySyncResult:
+    root = Path(native_root)
+    crates = discover_blood_crates(root)
+    discovered_names = tuple(c.rel_path for c in crates)
+
+    targets = (
+        ("workspace.blood", _sync_workspace_blood),
+        ("cli/package.blood", _sync_cli_package_blood),
+        ("cli/main.blood", _sync_cli_main_blood),
+        ("cli/cli_tests.blood", _sync_cli_tests_blood),
+    )
+
+    drifted_files: list[str] = []
+    updated_files: list[str] = []
+    missing_by_file: dict[str, list[str]] = {}
+
+    for rel_file, sync_fn in targets:
+        target_path = root / rel_file
+        if not target_path.is_file():
+            continue
+        original = target_path.read_text(encoding="utf-8")
+        new_text, missing = sync_fn(original, crates)
+        if missing:
+            drifted_files.append(rel_file)
+            missing_by_file[rel_file] = missing
+            if write and new_text != original:
+                _atomic_write_text(target_path, new_text)
+                updated_files.append(rel_file)
+
+    written = bool(updated_files)
+    in_sync = True if write else not drifted_files
+    result = BloodRegistrySyncResult(
+        native_root=str(root),
+        in_sync=in_sync,
+        written=written,
+        discovered_crates=discovered_names,
+        drifted_files=tuple(drifted_files),
+        updated_files=tuple(updated_files),
+        missing_by_file=missing_by_file,
+    )
+    _emit_manifest_decision_effect(
+        effective=written or not drifted_files,
+        before=f"blood_registry_sync:{'drifted' if drifted_files else 'clean'}",
+        after=f"blood_registry_sync:{'synced' if in_sync else 'drifted'}",
+        receipt_id=f"blood_registry_sync:{len(discovered_names)}:{int(written)}",
+        detail={
+            "discovered_count": len(discovered_names),
+            "drifted_files": list(drifted_files),
+            "updated_files": list(updated_files),
+            "write": write,
+        },
+    )
+    return result
+
+
+def check_blood_registry_drift(native_root: Path | str) -> BloodRegistrySyncResult:
+    return synthesize_blood_registries(native_root, write=False)
+
+
+def resolve_discovered_crate_domains(
+    native_root: Path | str | None = None,
+) -> dict[str, str]:
+    domains = dict(DOMAIN_SUBCOMMAND_MAP)
+    if native_root is None:
+        return domains
+    for crate in discover_blood_crates(native_root):
+        if crate.subcommand:
+            sub = crate.subcommand.strip().lower()
+            domains[crate.name.strip().lower()] = sub
+            domains[crate.rel_path.strip().lower()] = sub
+            domains[sub] = sub
+    return domains
 
 
 def main(argv: Sequence[str] | None = None) -> int:

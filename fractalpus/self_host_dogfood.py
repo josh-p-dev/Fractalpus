@@ -2455,8 +2455,7 @@ def _create_sterile_dogfood_repo(repo_dir: Path) -> Path:
 
     import fractalpus
 
-    installed_ver = str(getattr(fractalpus, "__version__", "5.0.0"))
-    downstream_ver = installed_ver if installed_ver.startswith("5.") else "5.0.0"
+    downstream_ver = str(getattr(fractalpus, "__version__", "")).strip() or "dev"
 
     ops_subdir = repo_dir / ".ops"
     ops_subdir.mkdir(parents=True, exist_ok=True)

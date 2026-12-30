@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.12.0] - 2026-12-30
+
+Milestone minor release completing five major epics — Host-Smoothness OS Governor (Epic `#4778`), Full Pure-Blood (`.blood`) S0 Runtime Conversion (Epic `#4748`), Universal Hybrid Browser + Desktop Autonomy (Epic `#4714`), Multi-Project Stress Crucible (Epic `#4720`), and Zero-Babysitting Fleet Self-Healing (Epic `#4733`) — plus all 6/6 Blood-First Multi-Hundred-Agent Control Plane Core code PRs (Epic `#4741`).
+
+### Added — Host-Smoothness OS Governor (Epic `#4778` Complete)
+- **`#4779` (`#4794`):** Live OS CPU/RAM headroom admission gate and Win32 `BelowNormal` priority + Job-Object subprocess governor (`fractalpus host-governor`).
+- **`#4780` (`#4793`):** Event-driven `AdaptiveScheduler` for Autopilot with `<2%` idle CPU guard.
+- **`#4781` (`#4796`):** PowerShell `-NoProfile` helper and opt-in backed-up PowerShell profile fast-guard (`profile-guard`).
+- **`#4782` (`#4792`):** Hard Anti-Desktop-1-Leak isolation guard using isolated `CreateDesktopW` HDESK and Job-Object window containment.
+
+### Added — Full Pure-Blood (`.blood`) S0 Runtime Conversion (Epic `#4748` Complete)
+- **`#4749` (`#4795`):** Pure-Blood compiled `smartscript.v2` DAG runtime (`<5 ms`) and fail-closed bridge.
+- **`#4750` (`#4790`):** Pure-Blood pre-dispatch memory cone, scar, and pheromone indexer (`<1 ms`, `p50=0.81ms`).
+- **`#4751` (`#4788`):** Pure-Blood unified multi-repo autopilot hub and pressure broker (`<5 ms`).
+- **`#4752` (`#4785`):** Pure-Blood conversion coverage scorecard (`fractalpus blood status`) and regression gate (`40+` native crates).
+
+### Added — Blood-First Multi-Hundred-Agent Control Plane Core (Epic `#4741` 6/6 Code PRs)
+- **`#4746` (`#4774`):** Live shared multi-agent world-state fabric (`19,900x` fresher at 100 concurrent agents, zero collisions, zero focus steals).
+- **`#4742` (`#4783`):** Blood-First S0 Universal App Capability & Bridge Discovery Registry (dynamically discovers `3,651` local apps).
+- **`#4743` (`#4777`):** Parallel private Chrome CDP CC0 asset acquisition engine and SmartScript v2 pack.
+- **`#4744` (`#4767`):** App-agnostic `StudioPipeline` DAG, SmartScript pack, and tests.
+- **`#4745` (`#4773`):** One-command `fractalpus ghost-hands studio` CLI and `<10 ms` warm daemon benchmark (`0.1178ms` — `2,755x` speedup).
+- **`#4747` (`#4776`):** Permanent Anti-Hollowing Constitution lock across PCP, Ghost Hands documentation, and tests.
+
+### Added — Universal Hybrid Browser + Desktop Autonomy (Epic `#4714` Complete)
+- **`#4715` (`#4789`):** Universal fast persistent `ghost-handsd` engine (`0.192 ms` warm RTT), `windows_live` discovery cure, isolated `CreateDesktopW` HDESK + Job-Object cleanup, and bounded `PrintWindow` capture.
+
+### Added — Multi-Project Stress Crucible (`#4720`) & Zero-Babysitting Fleet Self-Healing (`#4733`)
+- **`#4722` (`#4766`):** Live 3-repo simultaneous swarm stress crucible (`75.8 MiB` unified hub, `p50=4.99ms`).
+- **`#4734` (`#4786`):** Autonomous `FleetSelfHealer` for cross-repo lock, daemon, and CI recovery.
+- **`#4735` (`#4784`):** Live cross-project task handoff with Bucket-A airlock isolation.
+- **`#4736` (`#4787`):** Fail-closed `ReleasePostVerifier` post-cut release self-verification watchdog.
+
 ## [v5.11.0] - 2026-12-30
 
 Milestone minor release completing Default-ON Pure-Blood S0 & Live Federation (Epic `#4701` 4/4) and Compounding Self-Improvement & Live Telemetry (Epic `#4724` 3/3), alongside major advances in Universal Hybrid Browser + Desktop Autonomy (Epic `#4714` 3/4).

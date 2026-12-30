@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import struct
@@ -11,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+import fractalpus.commands
+from fractalpus.commands import discover_commands, get_command_spec
 from fractalpus.ghost_hands.browser_hardware_proof import (
     PurityChainTamperError,
     PurityReceiptChain,
@@ -292,3 +295,66 @@ class TestEndToEndProofAndCliWiring:
         combined = proc.stdout + "\n" + proc.stderr
         assert "--seat-mode" in combined
         assert "--verify-receipt" in combined
+
+    def test_fractalpus_commands_discovery_and_live_dispatch(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        discovered = discover_commands()
+        assert "gh-browser-proof" in discovered
+        spec = get_command_spec("gh-browser-proof")
+        assert spec is not None
+        assert spec.name == "gh-browser-proof"
+        assert spec.passthrough is True
+        assert spec.handler is not None
+        assert spec.dispatch is not None
+
+        # Verify --help through the discovered CommandSpec.handler
+        help_rc = spec.handler(argparse.Namespace(gh_browser_proof_args=["--help"]))
+        help_captured = capsys.readouterr()
+        assert help_rc == 0
+        assert "--seat-mode" in help_captured.out
+        assert "--verify-receipt" in help_captured.out
+
+        # Run a live proof and verify its receipt via fractalpus.commands dispatch
+        output_dir = tmp_path / "downloads"
+        captures_dir = tmp_path / "captures"
+        receipt_path = tmp_path / "receipts" / "proof.json"
+
+        run_rc = spec.handler(
+            argparse.Namespace(
+                gh_browser_proof_args=[
+                    "--url",
+                    "http://127.0.0.1/cc0-fixture",
+                    "--seat-mode",
+                    "desktop2_sendinput",
+                    "--output-dir",
+                    str(output_dir),
+                    "--captures-dir",
+                    str(captures_dir),
+                    "--receipt-path",
+                    str(receipt_path),
+                    "--json",
+                ]
+            )
+        )
+        run_captured = capsys.readouterr()
+        assert run_rc == 0, f"stderr={run_captured.err}"
+        run_payload = json.loads(run_captured.out)
+        assert run_payload["claimed_local_jev"] is False
+        assert run_payload["jev_execution_mode"] == "hosted_api"
+        assert receipt_path.is_file()
+
+        verify_rc = spec.handler(
+            argparse.Namespace(
+                gh_browser_proof_args=[
+                    "--verify-receipt",
+                    str(receipt_path),
+                    "--json",
+                ]
+            )
+        )
+        verify_captured = capsys.readouterr()
+        assert verify_rc == 0, f"stderr={verify_captured.err}"
+        verify_payload = json.loads(verify_captured.out)
+        assert verify_payload["ok"] is True
+        assert fractalpus.commands.get_command_spec("gh-browser-proof") is spec

@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.17.0] - 2026-12-30
+
+Milestone minor release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering 4 new Pure-Blood S0 crates (`23` -> `27` crates in `fractalpus-native/`), live RSI hardening and the mathematical anti-shelfware BFS gate, the multi-seat real creative studio and native Windows HDESK control plane with Phase 31 live-proof runtime fixes, the real-computer workflow SmartScript v2 pack library, and Autopilot Hub self-healing CI and E2E benchmarks (20 merged PRs since `v5.16.0`).
+
+### Added — 4 New Pure-Blood S0 Crates (`23` -> `27` crates in `fractalpus-native/`)
+- **`#5179`:** Added `cli_doctor_fast` and `bus_status_fast` Pure-Blood S0 native engines.
+- **`#5191`:** Added `autopilot_fast_ticks` Pure-Blood S0 native engine.
+- **`#5183`:** Added `smartscript_dag_s0` Pure-Blood S0 native DAG engine.
+
+### Added & Fixed — Live RSI Hardening & Anti-Shelfware Gate
+- **`#5176`:** Hardened Windows `--from-github` upgrades with `WinError 5` rename-aside, `WinError 32` backup relocation, `SHA256SUMS.txt` alias support, sniper topology guard, and `smartscripts doctor` `ledger_files`.
+- **`#5178`:** Added mathematical anti-shelfware BFS reachability gate and real-seam activation of Phase 27/28 engines.
+- **`#5209`:** Added live OpenRouter `:floor` + hosted Jev cost/latency/hit-rate governor.
+
+### Added & Fixed — Multi-Seat Real Creative Studio & Windows HDESK Control Plane
+- **`#5177`:** Phase 29 real-studio 3x live polish and Chromium PolyHaven CC0 XTest download.
+- **`#5199`:** Real multi-step Blender 3D scene composer.
+- **`#5193`:** Real DAW original orchestral composer.
+- **`#5201`:** Real 3-seat studio choreographer.
+- **`#5211`:** Phase 31 live-proof runtime fixes for the 3-seat choreographer, Blender, and DAW drivers.
+- **`#5185`:** Native Windows HDESK studio bridge and `WindowIsolationGuard`.
+- **`#5202`:** Per-seat private Chrome profile isolation.
+- **`#5182`:** Shared `jev-1.16.0` grounding cache and 256-seat live fabric 4-axis proof.
+- **`#5180`:** Real-time watchable preview and multi-seat mission control feed.
+- **`#5192`:** Cross-family adversarial anti-hollowing and visual/audio quality critic.
+
+### Added — Autopilot Hub, Self-Healing CI, SmartScript v2 Pack Library & E2E Benchmarks
+- **`#5181`:** Multi-repo self-healing playbooks and live Autopilot Hub wiring.
+- **`#5200`:** Autonomous live self-healing CI and SmartScript v2 crystallization loop.
+- **`#5210`:** Real-computer workflow SmartScript v2 pack library (`#5175`).
+- **`#5184`:** Continuous E2E creative and engineering benchmark suite.
+
 ## [5.16.0] - 2026-12-30
 
 Milestone minor release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering live real-seam S0 + S1 + S2 + SmartScripts activation across all hooks and control-plane seams (Epic `#5143`), real-container Docker creative studio and Canon Law 1 vision-motor grounding (Phase 29 4/4 `#5119`), Founder-grade showcase and fleet compounding (Phase 28 4/4 `#5091`), and Windows load-resilient hook canary and self-upgrade diagnostics (`#5158` / `#5156`).

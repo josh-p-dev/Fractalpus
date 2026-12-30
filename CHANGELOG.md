@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.14.0] - 2026-12-30
+
+Milestone minor release shipping under the zero-bypass Monotonic Ratchet Release Gate, completing five major epics — Phase 10 Autonomous S2 Routing & Clean-Room Onboarding (Epic `#4934`), Phase 11 Canonical `smartscript-depot v0.4.0` Unification (Epic `#4939`), Phase 13 Pure-Blood S0 Multi-Seat & Sub-2ms Hook Runtime (Epic `#4949`), Phase 15 Visual Landmark Graph & Multimodal Quality Gates (Epic `#4974`), and Phase 16 Closed-Loop Calibration, 20-Repo Scale & Packaging Parity (Epic `#4979`) — plus Phase 14 DAW Hardware-Input GUI Crucible (`#5014`) and zero-findings Organ Wiring across all 1,404 organs (`#4985` / `#5005`).
+
+### Added — Phase 10: Autonomous S2 Routing, Auto-Heal & Clean-Room Onboarding (Epic `#4934` Complete)
+- Autonomous S2 `:floor` routing activation, degraded-SmartScript auto-heal, `PreToolUse` worktree isolation guard, and clean-room 4-stack onboarding crucible (`#4984`).
+
+### Added — Phase 11: Canonical `smartscript-depot v0.4.0` Single-Substrate Unification (Epic `#4939` Complete)
+- Unified `smartscript-depot v0.4.0` adapter, bridge refresh, `depot-parity` CLI (`#4971`), PackRegistry + `StaticProofCertificateV1` delegation (`#4973`), cognitive algebra triad/auto-composer delegation (`#4972`), and cross-repo Vision-Motor end-to-end crucible (`#4970`).
+
+### Added — Phase 13: Pure-Blood S0 Multi-Seat Fabric & Sub-2ms Hook Runtime (Epic `#4949` Complete)
+- **`#4989`:** Pure-Blood S0 Multi-Seat Lease Broker.
+- **`#4995`:** Lock-Free World-State Merkle Index (128-seat `avg_read_ms=2.6e-5`).
+- **`#4988`:** Pure-Blood SmartScript WAL Motif Miner.
+- **`#4987`:** Sub-2ms Native Hook Latency Crucible.
+
+### Added — Phase 15: Visual Landmark Graph & Multimodal Quality Gates (Epic `#4974` Complete)
+- **`#5002`:** Cross-Seat Visual Landmark Graph.
+- **`#5008`:** Vision-Motor Skill Compiler to `smartscript-depot v0.4.0` Pack Publisher.
+- **`#5016`:** Per-Process Audio Spectral Quality Gate.
+- **`#5004`:** Video Render Frame-Coherence Gate.
+
+### Added — Phase 16: Closed-Loop Calibration, 20-Repo Scale & Packaging Parity (Epic `#4979` Complete)
+- **`#5006`:** Closed-Loop Bandit/Thompson Calibration Evaluator.
+- **`#5003`:** Multi-Project Hub 20-Repo Scale Stress Crucible.
+- **`#5010`:** Zero-Drift Release Packaging Parity Auditor.
+- **`#5001`:** Automated Shift-Handoff Lossless Continuity Verifier.
+
+### Added & Hardened — Phase 14 Hardware Crucible & Zero-Findings Organ Wiring
+- **`#5014` (`#4956`):** Canon Law 1 Hardware-Input DAW GUI Crucible (Phase 14 1/4).
+- **`#5005` (`#4985`):** Achieved `0` findings across all `1,404` organs in `scripts/check_organ_wiring.py --json`.
+
 ## [5.13.0] - 2026-12-30
 
 Milestone minor release shipping under the new zero-bypass Monotonic Ratchet Release Gate, completing Phase 0 Anti-Hollowing & Constitutional Purity (Epic `#4838`), Phase 1 Zero-Touch Autonomic Composable SmartScripts Engine (Epic `#4824`), Hardware-Input Multi-Seat Ghost Hands (Epic `#4843`), Triad 3-System Composable Meta-Packs (Epic `#4815`), Default-ON Host Smoothness & Adaptive Autopilot (Epic `#4797`), and Telemetry / Review / Windows Upgrade Hardening (Epics `#4804`, `#4810`).

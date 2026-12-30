@@ -510,8 +510,21 @@ priv fn ge_sniper_card(event: HookEvent) -> Option<std.SecureMap<str, std.json.V
 }
 
 priv fn ge_sniper_flag(obj: std.SecureMap<str, std.json.Value>) -> bool {
-    map_get_bool(obj, "sniper") || ascii_lower(map_get_str(obj, "role").trim()) == "sniper"
+    if map_get_bool(obj, "sniper") || ascii_lower(map_get_str(obj, "role").trim()) == "sniper"
         || ascii_lower(map_get_str(obj, "composable_role").trim()) == "sniper"
+    {
+        return true
+    }
+    if obj.get_view_str("tags") is .Some(v) {
+        if v.is_array() {
+            for tag in extract_str_list_from_val(v) {
+                if ascii_lower(tag.trim()) == "sniper" {
+                    return true
+                }
+            }
+        }
+    }
+    false
 }
 
 priv fn ge_sniper_scope(root: std.SecureMap<str, std.json.Value>, event: HookEvent) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Random } {

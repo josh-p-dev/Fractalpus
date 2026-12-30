@@ -7,7 +7,7 @@ import json
 import os
 import tempfile
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -725,6 +725,32 @@ def query_local_memory(
     return results
 
 
+def run_federated_fleet_playbooks(
+    repos: Sequence[Path | str | Mapping[str, Any]],
+    *,
+    playbooks: Sequence[str] | None = None,
+    dry_run: bool = False,
+    hub_dir: str | Path | None = None,
+    airgap: bool = False,
+    governor: Any | None = None,
+    sleep_fn: Any | None = None,
+) -> dict[str, Any]:
+    """Run multi-repo fleet playbooks and attach local Federation v2 hub status."""
+    from fractalpus.autopilot.multi_repo_playbooks import run_fleet_playbooks
+
+    report = run_fleet_playbooks(
+        repos,
+        playbooks=playbooks,
+        dry_run=dry_run,
+        governor=governor,
+        sleep_fn=sleep_fn,
+    )
+    status = hub_status(hub_dir=hub_dir, airgap=airgap)
+    result = dict(report) if isinstance(report, Mapping) else {"report": report}
+    result["federation_hub"] = status.to_dict()
+    return result
+
+
 __all__ = [
     "canonical_json_bytes",
     "check_airgap_mode",
@@ -737,4 +763,5 @@ __all__ = [
     "pull_items",
     "query_local_memory",
     "resolve_hub_dir",
+    "run_federated_fleet_playbooks",
 ]

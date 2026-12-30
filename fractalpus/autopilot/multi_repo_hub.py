@@ -945,3 +945,67 @@ class MultiRepoAutopilotHub:
             result["throttled"] = snap.get("throttled")
             result["scheduler"] = snap
         return result
+
+    def run_fleet_playbooks_pass(
+        self,
+        *,
+        playbooks: Sequence[str] | None = None,
+        dry_run: bool = False,
+        federation_hub_dir: Path | str | None = None,
+        airgap: bool = False,
+        governor: Any | None = None,
+        sleep_fn: Any | None = None,
+    ) -> dict[str, Any]:
+        """Run fleet playbooks across this hub's enrolled repositories."""
+        return run_hub_fleet_playbooks(
+            state_path=self.paths["state"],
+            hub_dir=self.paths["dir"],
+            playbooks=playbooks,
+            dry_run=dry_run,
+            federation_hub_dir=federation_hub_dir,
+            airgap=airgap,
+            governor=governor,
+            sleep_fn=sleep_fn,
+        )
+
+
+def run_hub_fleet_playbooks(
+    *,
+    repos: Sequence[Path | str | Mapping[str, Any]] | None = None,
+    state_path: Path | str | None = None,
+    hub_dir: Path | str | None = None,
+    playbooks: Sequence[str] | None = None,
+    dry_run: bool = False,
+    federation_hub_dir: Path | str | None = None,
+    airgap: bool = False,
+    governor: Any | None = None,
+    sleep_fn: Any | None = None,
+) -> dict[str, Any]:
+    """Run multi-repo fleet playbooks for enrolled hub repos with Federation v2 hub status."""
+    from fractalpus.autopilot.multi_repo_playbooks import run_fleet_playbooks
+    from fractalpus.federation_v2.hub import hub_status, run_federated_fleet_playbooks
+
+    target_repos: Sequence[Path | str | Mapping[str, Any]] = (
+        list_enrolled_repos(state_path=state_path, hub_dir=hub_dir) if repos is None else repos
+    )
+    report = run_federated_fleet_playbooks(
+        target_repos,
+        playbooks=playbooks,
+        dry_run=dry_run,
+        hub_dir=federation_hub_dir,
+        airgap=airgap,
+        governor=governor,
+        sleep_fn=sleep_fn,
+    )
+    if not isinstance(report, Mapping):
+        report = run_fleet_playbooks(
+            target_repos,
+            playbooks=playbooks,
+            dry_run=dry_run,
+            governor=governor,
+            sleep_fn=sleep_fn,
+        )
+    result = dict(report) if isinstance(report, Mapping) else {"report": report}
+    if "federation_hub" not in result:
+        result["federation_hub"] = hub_status(hub_dir=federation_hub_dir, airgap=airgap).to_dict()
+    return result

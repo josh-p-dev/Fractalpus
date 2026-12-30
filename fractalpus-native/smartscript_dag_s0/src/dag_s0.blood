@@ -1,0 +1,207 @@
+namespace smartscript_dag_s0
+
+@derive(std.Json)
+pub struct DagNodeInput {
+    pub id: str
+    pub kind: str
+    pub depends_on: Vec<str>
+    pub spec_json: str
+}
+
+@derive(std.Json)
+pub struct DagTopoRequest {
+    pub plan_id: str
+    pub nodes: Vec<DagNodeInput>
+}
+
+@derive(std.Json)
+pub struct NodeDepHash {
+    pub id: str
+    pub dep_hash: str
+}
+
+@derive(std.Json)
+pub struct DagTopoResponse {
+    pub ok: bool
+    pub backend: str
+    pub plan_id: str
+    pub topo_order: Vec<str>
+    pub waves: Vec<Vec<str>>
+    pub node_dep_hashes: Vec<NodeDepHash>
+    pub plan_dep_hash: str
+    pub error: str
+    pub error_code: str
+}
+
+priv fn fnv1a_update_bytes(hash: u64, data: str) -> u64 {
+    let h = hash
+    let raw = std.bytes.of_str(data)
+    for b in raw {
+        h = h ^ b.to_u64()
+        h = h.wrapping_mul(1099511628211u64)
+    }
+    h
+}
+
+priv fn fnv1a_update_sep(hash: u64) -> u64 {
+    let h = hash ^ 31u64
+    h.wrapping_mul(1099511628211u64)
+}
+
+priv fn u64_to_hex(val: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16)
+    let shift: u64 = 60
+    loop {
+        let nibble = ((val >> shift) & 15u64).to_u8()
+        let ch: u8 = if (nibble < 10u8) { 48u8 + nibble } else { 87u8 + nibble }
+        out.push_byte(ch)
+        if (shift == 0) {
+            break
+        }
+        shift -= 4
+    }
+    out.to_str() catch { std.Malformed { .. } => "0000000000000000" }
+}
+
+priv fn dag_topo_err(plan_id: str, code: str, msg: str) -> DagTopoResponse {
+    DagTopoResponse {
+        ok: false
+        backend: "blood_s0"
+        plan_id: plan_id.clone()
+        topo_order: []
+        waves: []
+        node_dep_hashes: []
+        plan_dep_hash: ""
+        error: msg.clone()
+        error_code: code.clone()
+    }
+}
+
+pub fn resolve_dag_topo(req: DagTopoRequest) -> DagTopoResponse needs { std.sys.Random } {
+    let n = req.nodes.len()
+    let id_to_idx: std.SecureMap<str, u64> = std.SecureMap.new() catch {
+        std.sys.IoError { .. } => return dag_topo_err(req.plan_id, "RNG_ERROR", "failed to initialize secure map")
+    }
+
+    // Pass 1: validate non-empty and unique node IDs
+    for i in 0..n {
+        let node = req.nodes[i]
+        let trimmed = node.id.trim()
+        if (trimmed.is_empty()) {
+            return dag_topo_err(req.plan_id, "EMPTY_NODE_ID", "node at index $i has empty id")
+        }
+        if (id_to_idx.contains(node.id)) {
+            return dag_topo_err(req.plan_id, "DUPLICATE_NODE_ID", "duplicate node id: ${node.id}")
+        }
+        id_to_idx.insert(node.id.clone(), i)
+    }
+
+    // Pass 2: build indegree and adjacency lists
+    let indegree: Vec<u64> = Vec.filled(n, 0)
+    let dependents: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        dependents.push([])
+    }
+
+    for i in 0..n {
+        let node = req.nodes[i]
+        for dep in node.depends_on {
+            let dep_idx = id_to_idx.get(dep) catch {
+                NotFound { .. } => return dag_topo_err(req.plan_id, "MISSING_DEPENDENCY", "node ${node.id} depends on missing node $dep")
+            }
+            if (dep_idx == i) {
+                return dag_topo_err(req.plan_id, "CYCLE_DETECTED", "node ${node.id} depends on itself")
+            }
+            let cur_in = indegree[i]
+            indegree[i] = cur_in + 1
+            dependents[dep_idx].push(i)
+        }
+    }
+
+    // Pass 3: Kahn's topological sort grouped into waves, preserving input order
+    let done: Vec<bool> = Vec.filled(n, false)
+    let topo_indices: Vec<u64> = Vec.with_capacity(n)
+    let topo_order: Vec<str> = Vec.with_capacity(n)
+    let waves: Vec<Vec<str>> = []
+    let processed: u64 = 0
+
+    loop {
+        if (processed >= n) {
+            break
+        }
+        let ready: Vec<u64> = []
+        for i in 0..n {
+            if (!done[i] && indegree[i] == 0) {
+                ready.push(i)
+            }
+        }
+        if (ready.is_empty()) {
+            return dag_topo_err(req.plan_id, "CYCLE_DETECTED", "DAG contains a cycle")
+        }
+        let wave_ids: Vec<str> = Vec.with_capacity(ready.len())
+        for idx in ready {
+            done[idx] = true
+            let nid = req.nodes[idx].id.clone()
+            topo_indices.push(idx)
+            topo_order.push(nid.clone())
+            wave_ids.push(nid)
+            processed += 1
+        }
+        for idx in ready {
+            for next_idx in dependents[idx] {
+                let d = indegree[next_idx]
+                if (d > 0) {
+                    indegree[next_idx] = d - 1
+                }
+            }
+        }
+        waves.push(wave_ids)
+    }
+
+    // Pass 4: compute deterministic 64-bit FNV-1a dep_hash per node in topo_order
+    let dep_hash_by_idx: Vec<str> = Vec.filled(n, "")
+    let node_dep_hashes: Vec<NodeDepHash> = Vec.with_capacity(n)
+    let plan_h: u64 = 14695981039346656037u64
+    plan_h = fnv1a_update_bytes(plan_h, req.plan_id)
+
+    for idx in topo_indices {
+        let node = req.nodes[idx]
+        let h: u64 = 14695981039346656037u64
+        h = fnv1a_update_bytes(h, node.id)
+        h = fnv1a_update_sep(h)
+        h = fnv1a_update_bytes(h, node.kind)
+        h = fnv1a_update_sep(h)
+        h = fnv1a_update_bytes(h, node.spec_json)
+        for dep in node.depends_on {
+            let dep_idx = id_to_idx.get(dep) catch {
+                NotFound { .. } => 0u64
+            }
+            h = fnv1a_update_sep(h)
+            h = fnv1a_update_bytes(h, dep_hash_by_idx[dep_idx])
+        }
+        let hex_hash = u64_to_hex(h)
+        dep_hash_by_idx[idx] = hex_hash.clone()
+        node_dep_hashes.push(NodeDepHash {
+            id: node.id.clone()
+            dep_hash: hex_hash.clone()
+        })
+        plan_h = fnv1a_update_sep(plan_h)
+        plan_h = fnv1a_update_bytes(plan_h, node.id)
+        plan_h = fnv1a_update_sep(plan_h)
+        plan_h = fnv1a_update_bytes(plan_h, hex_hash)
+    }
+
+    let plan_dep_hash = u64_to_hex(plan_h)
+
+    DagTopoResponse {
+        ok: true
+        backend: "blood_s0"
+        plan_id: req.plan_id.clone()
+        topo_order: topo_order
+        waves: waves
+        node_dep_hashes: node_dep_hashes
+        plan_dep_hash: plan_dep_hash
+        error: ""
+        error_code: ""
+    }
+}

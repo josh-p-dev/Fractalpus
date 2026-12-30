@@ -1177,12 +1177,23 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
     wal_path = store_path / "trajectories.wal.jsonl"
     ledger_files: list[str] = []
+    known_ledger_names = {
+        "exec_receipts.jsonl",
+        "receipts.jsonl",
+        "trajectories.wal.jsonl",
+    }
     if store_readable:
         try:
             ledger_files = sorted(
-                p.name
-                for p in store_path.iterdir()
-                if p.is_file() and "ledger" in p.name.lower()
+                {
+                    p.name
+                    for p in store_path.iterdir()
+                    if p.is_file()
+                    and (
+                        "ledger" in p.name.lower()
+                        or p.name.lower() in known_ledger_names
+                    )
+                }
             )
         except OSError:
             ledger_files = []

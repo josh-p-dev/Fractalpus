@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=Invoked by studio CLI and Phase 31 showcase orchestrator (#5130) expiry=2027-06-30
 """Real-Blender + Real-Chromium Canon Law 1 XTest/uinput Hardware-Input Driver.
 
 Drives genuine Chromium and Blender GUI windows inside isolated Xvfb/Docker
@@ -10,11 +11,13 @@ receipts, and honest hosted-Jev visual effect verification.
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import time
 import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -54,15 +57,18 @@ __all__ = [
     "DEFAULT_DISPLAY",
     "DEFAULT_FRAMES",
     "DEFAULT_OUTPUT_DIR",
+    "DEFAULT_POLYHAVEN_CC0_URL",
     "DEFAULT_RENDER_ENGINE",
     "VALID_RENDER_ENGINES",
     "AntiTkinterViolationError",
     "WindowClassViolationError",
     "build_blender_workflow_steps",
     "build_chromium_acquisition_steps",
+    "build_polyhaven_cc0_click_steps",
     "build_xdotool_command",
     "enforce_canon_law_1",
     "plan_real_blender_chromium_run",
+    "run_chromium_polyhaven_cc0_download",
     "run_real_blender_chromium_driver",
     "validate_output_dir",
     "validate_wm_class",
@@ -76,6 +82,10 @@ DEFAULT_FRAMES = 1
 DEFAULT_RENDER_ENGINE = "CYCLES"
 VALID_RENDER_ENGINES = frozenset({"CYCLES", "EEVEE"})
 DEFAULT_OUTPUT_DIR = Path(".ops") / "captures" / "real_studio_proof"
+DEFAULT_POLYHAVEN_CC0_URL = (
+    "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rusty_metal_02/"
+    "rusty_metal_02_diff_1k.jpg"
+)
 CHROMIUM_WM_CLASSES = frozenset({"chromium", "chromium-browser", "google-chrome"})
 BLENDER_WM_CLASSES = frozenset({"blender"})
 BANNED_STANDIN_WM_CLASSES = frozenset(
@@ -96,6 +106,8 @@ BANNED_STANDIN_WM_CLASSES = frozenset(
 
 _ALLOWED_DRIVER_BACKENDS = frozenset({"xdotool_xtest", "uinput"})
 _RECEIPT_FILENAME = "real_blender_chromium_receipt.json"
+_POLYHAVEN_RECEIPT_FILENAME = "polyhaven_cc0_download_receipt.json"
+_IGNORED_DOWNLOAD_SUFFIXES = frozenset({".crdownload", ".json", ".part", ".tmp"})
 _XPROP_QUOTED_RE = re.compile(r'"([^"]+)"')
 _EXTRA_BANNED_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
@@ -678,6 +690,19 @@ def _query_container_wm_class(
     display: int,
 ) -> str:
     env_display = f":{display}"
+    probe_script = (
+        'wid=""; '
+        "for _i in 1 2 3 4 5 6 7 8; do "
+        "wid=$(wmctrl -lx 2>/dev/null | awk 'NR==1 {print $1}'); "
+        'if [ -z "$wid" ]; then '
+        "wid=$(xdotool getactivewindow 2>/dev/null || xdotool search --onlyvisible --name . 2>/dev/null | head -n 1); "
+        "fi; "
+        'if [ -n "$wid" ]; then break; fi; '
+        "sleep 0.5; "
+        "done; "
+        'if [ -z "$wid" ]; then exit 1; fi; '
+        'xprop -id "$wid" WM_CLASS'
+    )
     proc = _run_subprocess_checked(
         [
             docker_bin,
@@ -687,10 +712,7 @@ def _query_container_wm_class(
             container_name,
             "sh",
             "-c",
-            (
-                "wid=$(xdotool getactivewindow 2>/dev/null || xdotool search --onlyvisible --name . | head -n 1); "
-                "xprop -id \"$wid\" WM_CLASS"
-            ),
+            probe_script,
         ],
         timeout_s=15.0,
     )
@@ -886,4 +908,254 @@ def run_real_blender_chromium_driver(
     receipt_path = out_dir / _RECEIPT_FILENAME
     receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True), encoding="utf-8")
     receipt["receipt_path"] = str(receipt_path)
+    return receipt
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def build_polyhaven_cc0_click_steps(
+    *,
+    polyhaven_url: str = DEFAULT_POLYHAVEN_CC0_URL,
+    backend: str = "xdotool_xtest",
+) -> list[dict[str, Any]]:
+    """Build pure Canon Law 1 XTest/xdotool hardware steps for PolyHaven CC0 download."""
+    eff_backend = _validate_driver_backend(backend)
+    url = str(polyhaven_url).strip()
+    if not url or not url.startswith(("http://", "https://")):
+        raise ValueError(
+            f"polyhaven_url must be a valid http(s) URL, got {polyhaven_url!r}"
+        )
+
+    steps: list[dict[str, Any]] = [
+        {
+            "action": "mouse_move",
+            "backend": eff_backend,
+            "x": 280,
+            "y": 54,
+            "description": "Move pointer to Chromium address bar",
+        },
+        {
+            "action": "mouse_click",
+            "backend": eff_backend,
+            "x": 280,
+            "y": 54,
+            "button": "left",
+            "description": "Click Chromium address bar",
+        },
+        {
+            "action": "key_press",
+            "backend": eff_backend,
+            "key": "Control_L+l",
+            "description": "Focus and select Chromium address bar via Control_L+l",
+        },
+        {
+            "action": "key_type",
+            "backend": eff_backend,
+            "text": url,
+            "description": "Type PolyHaven CC0 asset URL",
+        },
+        {
+            "action": "key_press",
+            "backend": eff_backend,
+            "key": "Return",
+            "description": "Navigate Chromium to PolyHaven CC0 asset",
+        },
+        {
+            "action": "key_press",
+            "backend": eff_backend,
+            "key": "Control_L+s",
+            "description": "Open Chromium native Save As dialog via Control_L+s",
+        },
+        {
+            "action": "key_press",
+            "backend": eff_backend,
+            "key": "Return",
+            "description": "Confirm Chromium Save As dialog into Downloads",
+        },
+    ]
+    enforce_canon_law_1(steps)
+    return steps
+
+
+def _discover_downloaded_files(
+    out_dir: Path,
+    baseline_names: set[str],
+) -> list[Path]:
+    found: list[Path] = []
+    for entry in sorted(out_dir.iterdir()):
+        if not entry.is_file():
+            continue
+        if entry.name in baseline_names:
+            continue
+        if entry.suffix.lower() in _IGNORED_DOWNLOAD_SUFFIXES:
+            continue
+        try:
+            if entry.stat().st_size > 0:
+                found.append(entry)
+        except OSError:
+            continue
+    return found
+
+
+def run_chromium_polyhaven_cc0_download(
+    *,
+    output_dir: str | Path = DEFAULT_OUTPUT_DIR,
+    polyhaven_url: str = DEFAULT_POLYHAVEN_CC0_URL,
+    browser_image: str = DEFAULT_BROWSER_IMAGE,
+    display: int = DEFAULT_DISPLAY,
+    live: bool = False,
+    download_wait_s: float = 15.0,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Execute (or plan in non-live mode) a real Chromium PolyHaven CC0 hardware-click download."""
+    eff_display = int(display)
+    if eff_display < 2:
+        raise ValueError(f"display must be >= 2 for Desktop-1 isolation, got {display!r}")
+
+    eff_wait_s = float(download_wait_s)
+    if eff_wait_s <= 0.0:
+        raise ValueError(f"download_wait_s must be > 0, got {download_wait_s!r}")
+
+    out_dir = validate_output_dir(output_dir, repo_root=repo_root)
+    steps = build_polyhaven_cc0_click_steps(polyhaven_url=polyhaven_url)
+    xdotool_commands = [build_xdotool_command(step, display=eff_display) for step in steps]
+    enforce_canon_law_1(steps)
+    enforce_canon_law_1(xdotool_commands)
+
+    chain = _record_steps_in_chain(steps)
+    chain_ok = chain.verify_chain()
+
+    if not live:
+        return {
+            "schema_version": "PolyHavenCC0DownloadReceiptV1",
+            "timestamp_utc": _utc_now_iso(),
+            "verification_level": "unit_verified",
+            "mode": "plan",
+            "polyhaven_url": polyhaven_url,
+            "output_dir": str(out_dir),
+            "display": eff_display,
+            "browser_image": browser_image,
+            "steps": steps,
+            "xdotool_commands": xdotool_commands,
+            "chain_verified": chain_ok,
+            "purity_chain_verified": chain_ok,
+            "purity_chain": chain.to_dict(),
+            "downloaded_files": [],
+        }
+
+    docker_bin = shutil.which("docker")
+    if not docker_bin:
+        raise RuntimeError("docker binary not found on PATH for live execution")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    baseline_names = {p.name for p in out_dir.iterdir() if p.is_file()}
+    gpu_available, _ = _probe_gpu()
+    gpu_args = ["--gpus", "all"] if gpu_available else []
+    run_id = uuid.uuid4().hex[:10]
+    browser_name = f"fractalpus-polyhaven-browser-{run_id}"
+    display_str = f":{eff_display}"
+
+    wm_classes_verified: list[str] = []
+    downloaded_paths: list[Path] = []
+
+    try:
+        launch_proc = _run_subprocess_checked(
+            [
+                docker_bin,
+                "run",
+                "-d",
+                "--rm",
+                "--name",
+                browser_name,
+                "-e",
+                f"DISPLAY={display_str}",
+                "-v",
+                f"{out_dir}:/workspace/out",
+                "-v",
+                f"{out_dir}:/root/Downloads",
+                *gpu_args,
+                browser_image,
+            ],
+            timeout_s=60.0,
+        )
+        if launch_proc.returncode != 0:
+            raise RuntimeError(
+                f"Failed to launch Chromium container: {launch_proc.stderr.strip()}"
+            )
+
+        raw_wm = _query_container_wm_class(docker_bin, browser_name, eff_display)
+        wm_classes_verified = validate_wm_class("browser", raw_wm)
+
+        for idx, (step, argv) in enumerate(zip(steps, xdotool_commands, strict=True)):
+            step_proc = _run_subprocess_checked(
+                [docker_bin, "exec", "-e", f"DISPLAY={display_str}", browser_name, *argv],
+                timeout_s=30.0,
+            )
+            if step_proc.returncode != 0:
+                raise RuntimeError(
+                    f"Chromium hardware step failed ({argv}): {step_proc.stderr.strip()}"
+                )
+            if step.get("action") == "key_press" and step.get("key") == "Return" and idx < len(steps) - 1:
+                time.sleep(4.0)
+            elif step.get("action") == "key_press" and step.get("key") == "Control_L+s":
+                time.sleep(1.5)
+
+        deadline = time.monotonic() + eff_wait_s
+        while time.monotonic() < deadline:
+            downloaded_paths = _discover_downloaded_files(out_dir, baseline_names)
+            if downloaded_paths:
+                break
+            time.sleep(0.5)
+    finally:
+        try:
+            _run_subprocess_checked([docker_bin, "rm", "-f", browser_name], timeout_s=15.0)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    downloaded_files: list[dict[str, Any]] = [
+        {
+            "path": str(path),
+            "name": path.name,
+            "size_bytes": path.stat().st_size,
+            "sha256": _sha256_file(path),
+        }
+        for path in downloaded_paths
+    ]
+    chain_ok = chain.verify_chain()
+    verification_level = "live_verified" if downloaded_files else "live_unverified"
+
+    receipt: dict[str, Any] = {
+        "schema_version": "PolyHavenCC0DownloadReceiptV1",
+        "timestamp_utc": _utc_now_iso(),
+        "verification_level": verification_level,
+        "mode": "live",
+        "polyhaven_url": polyhaven_url,
+        "output_dir": str(out_dir),
+        "display": eff_display,
+        "browser_image": browser_image,
+        "wm_classes_verified": wm_classes_verified,
+        "steps": steps,
+        "xdotool_commands": xdotool_commands,
+        "chain_verified": chain_ok,
+        "purity_chain_verified": chain_ok,
+        "purity_chain": chain.to_dict(),
+        "downloaded_files": downloaded_files,
+    }
+
+    receipt_path = out_dir / _POLYHAVEN_RECEIPT_FILENAME
+    receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True), encoding="utf-8")
+    receipt["receipt_path"] = str(receipt_path)
+
+    if not downloaded_files:
+        raise RuntimeError(
+            f"Live PolyHaven CC0 download produced no downloaded asset files in {out_dir} "
+            f"within {eff_wait_s:.1f}s (receipt={receipt_path})"
+        )
+
     return receipt

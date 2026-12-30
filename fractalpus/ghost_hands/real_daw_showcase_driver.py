@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=Invoked by studio CLI and Phase 31 showcase orchestrator (#5130) expiry=2027-06-30
 """Real DAW Showcase Driver — Canon Law 1 Hardware-Input Orchestrator.
 
 Coordinates an isolated Linux/Docker Xvfb + XTest/uinput seat running a real
@@ -541,6 +542,7 @@ def run_real_daw_docker_seat(
     plan_path.write_text(json.dumps(plan, indent=2), encoding="utf-8")
 
     # Probe WM_CLASS inside container with isolated Xvfb display
+    daw_launch_cmd = "lmms --allowroot" if plan["daw"] == "lmms" else plan["daw"]
     probe_cmd = [
         docker_bin,
         "run",
@@ -554,8 +556,18 @@ def run_real_daw_docker_seat(
         "-c",
         (
             f"Xvfb :{display} -screen 0 1280x720x24 >/dev/null 2>&1 & "
-            f"sleep 1; {plan['daw']} >/dev/null 2>&1 & "
-            "sleep 2; xprop -root _NET_ACTIVE_WINDOW WM_CLASS 2>/dev/null || true"
+            f"sleep 1; {daw_launch_cmd} >/dev/null 2>&1 & "
+            "wid=''; "
+            "for _ in 1 2 3 4 5 6 7 8; do "
+            "wid=$(wmctrl -lx 2>/dev/null | awk 'NR==1 {print $1}'); "
+            '[ -n "$wid" ] && break; '
+            "sleep 0.5; "
+            "done; "
+            'if [ -n "$wid" ]; then '
+            'xprop -id "$wid" WM_CLASS; '
+            "else "
+            "xprop -root _NET_ACTIVE_WINDOW WM_CLASS 2>/dev/null || true; "
+            "fi"
         ),
     ]
     run_proc = subprocess.run(probe_cmd, capture_output=True, text=True, check=False, timeout=60)
@@ -599,40 +611,64 @@ def run_real_daw_docker_seat(
 # ---------------------------------------------------------------------------
 
 
-def _read_mono_pcm_samples(wav_path: Path, *, max_samples: int = 2048) -> tuple[int, list[float]]:
+def _read_mono_pcm_samples(
+    wav_path: Path,
+    *,
+    max_samples: int = 2048,
+    silence_threshold: float = 1e-4,
+) -> tuple[int, list[float]]:
     with wave.open(str(wav_path), "rb") as wf:
         sample_rate = wf.getframerate()
         channels = wf.getnchannels()
         sampwidth = wf.getsampwidth()
-        n_frames = min(wf.getnframes(), max_samples)
-        raw = wf.readframes(n_frames)
+        total_frames = wf.getnframes()
+        if total_frames == 0 or max_samples <= 0 or sampwidth not in (1, 2, 3, 4):
+            return sample_rate, []
 
-    if not raw or n_frames == 0:
-        return sample_rate, []
+        chunk_frames = max(4096, max_samples)
+        samples: list[float] = []
+        found_audio = False
 
-    samples: list[float] = []
-    if sampwidth == 1:
-        vals = [(b - 128) / 128.0 for b in raw]
-    elif sampwidth == 2:
-        count = len(raw) // 2
-        vals = [v / 32768.0 for v in struct.unpack(f"<{count}h", raw[: count * 2])]
-    elif sampwidth == 3:
-        vals = []
-        for i in range(0, len(raw) - 2, 3):
-            b = raw[i : i + 3]
-            val = int.from_bytes(b, byteorder="little", signed=True)
-            vals.append(val / 8388608.0)
-    elif sampwidth == 4:
-        count = len(raw) // 4
-        vals = [v / 2147483648.0 for v in struct.unpack(f"<{count}i", raw[: count * 4])]
-    else:
-        return sample_rate, []
+        while len(samples) < max_samples:
+            raw = wf.readframes(chunk_frames)
+            if not raw:
+                break
 
-    if channels <= 1:
-        samples = vals
-    else:
-        for i in range(0, len(vals) - channels + 1, channels):
-            samples.append(sum(vals[i : i + channels]) / channels)
+            if sampwidth == 1:
+                vals = [(b - 128) / 128.0 for b in raw]
+            elif sampwidth == 2:
+                count = len(raw) // 2
+                vals = [v / 32768.0 for v in struct.unpack(f"<{count}h", raw[: count * 2])]
+            elif sampwidth == 3:
+                vals = [
+                    int.from_bytes(raw[i : i + 3], byteorder="little", signed=True) / 8388608.0
+                    for i in range(0, len(raw) - 2, 3)
+                ]
+            else:
+                count = len(raw) // 4
+                vals = [v / 2147483648.0 for v in struct.unpack(f"<{count}i", raw[: count * 4])]
+
+            if channels <= 1:
+                mono_chunk = vals
+            else:
+                mono_chunk = [
+                    sum(vals[i : i + channels]) / channels
+                    for i in range(0, len(vals) - channels + 1, channels)
+                ]
+
+            if not found_audio:
+                start_idx = next(
+                    (idx for idx, s in enumerate(mono_chunk) if abs(s) > silence_threshold),
+                    None,
+                )
+                if start_idx is None:
+                    continue
+                found_audio = True
+                mono_chunk = mono_chunk[start_idx:]
+
+            remaining = max_samples - len(samples)
+            samples.extend(mono_chunk[:remaining])
+
     return sample_rate, samples
 
 

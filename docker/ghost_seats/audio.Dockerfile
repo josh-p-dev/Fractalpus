@@ -24,4 +24,4 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /workspace
 
-CMD ["sh", "-c", "Xvfb :99 -screen 0 1920x1080x24 & sleep 1 && openbox & sleep 0.5 && pulseaudio --start --exit-idle-time=-1 || true; exec lmms"]
+CMD ["sh", "-c", "Xvfb :99 -screen 0 1920x1080x24 & sleep 1 && openbox & sleep 0.5 && pulseaudio --start --exit-idle-time=-1 || true; exec lmms --allowroot"]

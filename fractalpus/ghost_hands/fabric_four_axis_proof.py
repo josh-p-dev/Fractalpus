@@ -27,6 +27,8 @@ from fractalpus.ghost_hands.shared_world_state import SharedWorldStateFabric
 SCHEMA_VERSION = "fractalpus.fabric_four_axis_proof.v1"
 
 DEFAULT_TIERS: tuple[int, ...] = (1, 16, 64, 200)
+DEFAULT_GROUNDING_STRESS_TIERS: tuple[int, ...] = (1, 16, 64, 256)
+DEFAULT_GROUNDING_MODEL_SLUG: str = "jev-1.16.0"
 DEFAULT_OPS_PER_SEAT: int = 8
 DEFAULT_TILE_COUNT: int = 8
 DEFAULT_COLD_COST_USD: float = 0.0025
@@ -43,6 +45,8 @@ VALID_VERIFICATION_LEVELS: frozenset[str] = frozenset({"unit_verified", "live_ve
 __all__ = [
     "DEFAULT_COLD_COST_USD",
     "DEFAULT_COLD_LATENCY_MS",
+    "DEFAULT_GROUNDING_MODEL_SLUG",
+    "DEFAULT_GROUNDING_STRESS_TIERS",
     "DEFAULT_HIT_COST_USD",
     "DEFAULT_OPS_PER_SEAT",
     "DEFAULT_TIERS",
@@ -58,6 +62,8 @@ __all__ = [
     "evaluate_four_axis_proof",
     "load_and_verify_proof_receipt",
     "run_four_axis_proof",
+    "run_live_grounding_four_axis_proof",
+    "run_live_grounding_stress_tier",
     "run_tier_benchmark",
     "verify_proof_receipt",
     "write_proof_receipt",
@@ -611,6 +617,194 @@ def run_four_axis_proof(
             cold_cost_usd=cold_cost_usd,
             hit_cost_usd=hit_cost_usd,
             cold_latency_ms=cold_latency_ms,
+            prefer_native=prefer_native,
+        )
+        for seat_count in distinct_tiers
+    ]
+    verification_level = "live_verified" if live_telemetry_backed else "unit_verified"
+    return evaluate_four_axis_proof(tier_metrics, verification_level=verification_level)
+
+
+def run_live_grounding_stress_tier(
+    seats: int,
+    *,
+    ops_per_seat: int = DEFAULT_OPS_PER_SEAT,
+    tile_count: int = DEFAULT_TILE_COUNT,
+    cold_cost_usd: float = DEFAULT_COLD_COST_USD,
+    cold_latency_ms: float = DEFAULT_COLD_LATENCY_MS,
+    model_slug: str = DEFAULT_GROUNDING_MODEL_SLUG,
+    db_path: str | Path | None = None,
+    prefer_native: bool = False,
+) -> TierMetrics:
+    if isinstance(seats, bool) or not isinstance(seats, int) or seats < 1:
+        raise ValueError(f"seats must be a positive integer, got {seats!r}")
+    if isinstance(ops_per_seat, bool) or not isinstance(ops_per_seat, int) or ops_per_seat < 1:
+        raise ValueError(f"ops_per_seat must be a positive integer, got {ops_per_seat!r}")
+    if isinstance(tile_count, bool) or not isinstance(tile_count, int) or tile_count < 1:
+        raise ValueError(f"tile_count must be a positive integer, got {tile_count!r}")
+
+    fabric = SharedWorldStateFabric(db_path=db_path, prefer_native=prefer_native)
+    dirty_hashes = [f"dirty_v1_tile_{idx}" for idx in range(tile_count)]
+    content_keys = [f"grounding:tile:{idx}" for idx in range(tile_count)]
+
+    refresh_step_ms = max(1, round(DEFAULT_BASE_STALENESS_MS / max(1, seats)))
+    base_now_ms = 1_700_000_000_000
+
+    def _run_seat(seat_idx: int) -> tuple[int, int, list[float], list[float], list[float], list[float]]:
+        agent_id = f"seat-{seat_idx}"
+        lease_res = fabric.acquire_lease(
+            resource_kind="seat",
+            resource_id=f"seat-slot-{seat_idx}",
+            agent_id=agent_id,
+            ttl_ms=DEFAULT_LEASE_TTL_MS,
+            now_ms=base_now_ms,
+        )
+        hits = 0
+        misses = 0
+        staleness_samples: list[float] = []
+        accuracy_samples: list[float] = []
+        cost_samples: list[float] = []
+        latency_samples: list[float] = []
+
+        try:
+            for op_idx in range(ops_per_seat):
+                tile_idx = (seat_idx + op_idx) % tile_count
+                content_key = content_keys[tile_idx]
+                expected_hash = dirty_hashes[tile_idx]
+                lookup_now_ms = base_now_ms + ((op_idx + 1) * refresh_step_ms)
+
+                lookup = fabric.get_grounding(
+                    content_key=content_key,
+                    expected_dirty_hash=expected_hash,
+                    now_ms=lookup_now_ms,
+                )
+
+                if lookup.ok and lookup.entry is not None:
+                    hits += 1
+                    staleness_samples.append(float(max(0, lookup.age_ms)))
+                    accuracy_samples.append(float(lookup.entry.confidence))
+                    cost_samples.append(float(lookup.cost_usd))
+                    latency_samples.append(float(lookup.lookup_latency_ms))
+                else:
+                    misses += 1
+                    t_put = time.perf_counter()
+                    fabric.put_grounding(
+                        content_key=content_key,
+                        dirty_hash=expected_hash,
+                        payload_json=f'{{"tile":{tile_idx},"seat":{seat_idx},"op":{op_idx}}}',
+                        author_agent_id=agent_id,
+                        ttl_ms=DEFAULT_TILE_TTL_MS,
+                        model_slug=model_slug,
+                        confidence=DEFAULT_HIT_ACCURACY,
+                        grounding_cost_usd=cold_cost_usd,
+                        grounding_latency_ms=cold_latency_ms,
+                        now_ms=base_now_ms,
+                    )
+                    elapsed_put_ms = (time.perf_counter() - t_put) * 1000.0
+                    staleness_samples.append(float(DEFAULT_BASE_STALENESS_MS))
+                    accuracy_samples.append(DEFAULT_MISS_ACCURACY)
+                    cost_samples.append(float(cold_cost_usd))
+                    latency_samples.append(
+                        float(lookup.lookup_latency_ms) + elapsed_put_ms + float(cold_latency_ms)
+                    )
+        finally:
+            if lease_res.ok and lease_res.lease is not None:
+                fabric.release_lease(
+                    resource_kind="seat",
+                    resource_id=f"seat-slot-{seat_idx}",
+                    agent_id=agent_id,
+                    lease_token=lease_res.lease.lease_token,
+                )
+
+        return hits, misses, staleness_samples, accuracy_samples, cost_samples, latency_samples
+
+    start_wall = time.perf_counter()
+    all_staleness: list[float] = []
+    all_accuracy: list[float] = []
+    all_cost: list[float] = []
+    all_latency: list[float] = []
+    total_hits = 0
+    total_misses = 0
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=seats) as executor:
+            futures = [executor.submit(_run_seat, seat_idx) for seat_idx in range(seats)]
+            for fut in concurrent.futures.as_completed(futures):
+                hits, misses, staleness_s, acc_s, cost_s, lat_s = fut.result()
+                total_hits += hits
+                total_misses += misses
+                all_staleness.extend(staleness_s)
+                all_accuracy.extend(acc_s)
+                all_cost.extend(cost_s)
+                all_latency.extend(lat_s)
+    finally:
+        used_native = fabric.used_native
+        fabric.close()
+
+    elapsed_ms = (time.perf_counter() - start_wall) * 1000.0
+    total_ops = total_hits + total_misses
+    hit_rate = (total_hits / total_ops) if total_ops > 0 else 0.0
+
+    staleness_ci = compute_confidence_interval(all_staleness)
+    accuracy_ci = compute_confidence_interval(all_accuracy)
+    cost_ci = compute_confidence_interval(all_cost)
+    latency_ci = compute_confidence_interval(all_latency)
+
+    sorted_latency = sorted(all_latency)
+    p50_latency_ms = _percentile(sorted_latency, 50.0)
+    p95_latency_ms = _percentile(sorted_latency, 95.0)
+
+    return TierMetrics(
+        seats=seats,
+        total_ops=total_ops,
+        atlas_hits=total_hits,
+        atlas_misses=total_misses,
+        hit_rate=hit_rate,
+        staleness_ms=staleness_ci.mean,
+        staleness_ci=staleness_ci,
+        accuracy=accuracy_ci.mean,
+        accuracy_ci=accuracy_ci,
+        cost_per_action_usd=cost_ci.mean,
+        cost_ci=cost_ci,
+        p50_latency_ms=p50_latency_ms,
+        p95_latency_ms=p95_latency_ms,
+        latency_ci=latency_ci,
+        used_native=used_native,
+        elapsed_ms=elapsed_ms,
+    )
+
+
+def run_live_grounding_four_axis_proof(
+    *,
+    tiers: Sequence[int] = DEFAULT_GROUNDING_STRESS_TIERS,
+    ops_per_seat: int = DEFAULT_OPS_PER_SEAT,
+    tile_count: int = DEFAULT_TILE_COUNT,
+    cold_cost_usd: float = DEFAULT_COLD_COST_USD,
+    cold_latency_ms: float = DEFAULT_COLD_LATENCY_MS,
+    model_slug: str = DEFAULT_GROUNDING_MODEL_SLUG,
+    db_path: str | Path | None = None,
+    prefer_native: bool = False,
+    live_telemetry_backed: bool = False,
+) -> FourAxisProofResult:
+    cleaned: list[int] = []
+    for raw in tiers:
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+            raise ValueError(f"All tier values must be positive integers, got {raw!r}")
+        cleaned.append(raw)
+
+    distinct_tiers = sorted(set(cleaned))
+    if len(distinct_tiers) < 2:
+        raise ValueError(f"tiers must contain at least 2 distinct positive integers, got {tiers!r}")
+
+    tier_metrics = [
+        run_live_grounding_stress_tier(
+            seat_count,
+            ops_per_seat=ops_per_seat,
+            tile_count=tile_count,
+            cold_cost_usd=cold_cost_usd,
+            cold_latency_ms=cold_latency_ms,
+            model_slug=model_slug,
+            db_path=db_path,
             prefer_native=prefer_native,
         )
         for seat_count in distinct_tiers

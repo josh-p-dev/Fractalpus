@@ -21,7 +21,7 @@ import subprocess
 import tempfile
 import time
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -38,14 +38,18 @@ __all__ = [
     "DEFAULT_MIN_SUPPORT",
     "DEFAULT_WAL_RELPATH",
     "ENV_BIN_OVERRIDE",
+    "ENV_DAG_S0_BIN_OVERRIDE",
     "benchmark_wal_miner",
+    "crystallize_motifs_s0",
     "extract_graduation_candidates",
     "mine_wal_motifs",
     "miner_status",
+    "resolve_smartscript_dag_s0_binary",
     "resolve_wal_motif_miner_binary",
 ]
 
 ENV_BIN_OVERRIDE = "FRACTALPUS_WAL_MOTIF_MINER_BIN"
+ENV_DAG_S0_BIN_OVERRIDE = "FRACTALPUS_SMARTSCRIPT_DAG_S0_BIN"
 DEFAULT_WAL_RELPATH = Path(".ops") / "trajectory_wal.jsonl"
 DEFAULT_MIN_NGRAM = 2
 DEFAULT_MAX_NGRAM = 4
@@ -69,6 +73,18 @@ _NATIVE_CANDIDATE_RELPATHS: tuple[Path, ...] = (
     Path("native") / "wal_motif_miner" / "build" / "wal_motif_miner",
     Path("native") / "wal_motif_miner" / "wal_motif_miner.exe",
     Path("native") / "wal_motif_miner" / "wal_motif_miner",
+)
+_DAG_S0_CANDIDATE_RELPATHS: tuple[Path, ...] = (
+    Path("fractalpus-native") / "smartscript_dag_s0" / "target" / "release" / "smartscript_dag_s0.exe",
+    Path("fractalpus-native") / "smartscript_dag_s0" / "target" / "release" / "smartscript_dag_s0",
+    Path("fractalpus-native") / "smartscript_dag_s0" / "target" / "debug" / "smartscript_dag_s0.exe",
+    Path("fractalpus-native") / "smartscript_dag_s0" / "target" / "debug" / "smartscript_dag_s0",
+    Path("fractalpus-native") / "smartscript_dag_s0" / "target" / "smartscript_dag_s0.exe",
+    Path("fractalpus-native") / "smartscript_dag_s0" / "target" / "smartscript_dag_s0",
+    Path("fractalpus-native") / "smartscript_dag_s0" / "build" / "smartscript_dag_s0.exe",
+    Path("fractalpus-native") / "smartscript_dag_s0" / "build" / "smartscript_dag_s0",
+    Path("fractalpus-native") / "smartscript_dag_s0" / "smartscript_dag_s0.exe",
+    Path("fractalpus-native") / "smartscript_dag_s0" / "smartscript_dag_s0",
 )
 
 
@@ -686,4 +702,279 @@ def benchmark_wal_miner(
         "median_ms": round(median_ms, 3),
         "max_ms": round(max(timings_ms), 3),
         "sub_10ms": median_ms < 10.0,
+    }
+
+
+def resolve_smartscript_dag_s0_binary(
+    repo_root: Path | str | None = None,
+) -> tuple[Path | None, str]:
+    """Dynamically locate the compiled Blood ``smartscript_dag_s0`` binary.
+
+    Resolution order:
+    1. Environment variable ``FRACTALPUS_SMARTSCRIPT_DAG_S0_BIN``.
+    2. Build output locations under ``<repo_root>/fractalpus-native/smartscript_dag_s0/``.
+    3. ``PATH`` lookup for ``smartscript_dag_s0`` / ``smartscript_dag_s0.exe``.
+    """
+    env_override = os.environ.get(ENV_DAG_S0_BIN_OVERRIDE, "").strip()
+    if env_override:
+        candidate = Path(env_override).expanduser()
+        if candidate.is_file():
+            return candidate.resolve(), "env_override"
+        return None, f"env_override_missing:{candidate}"
+
+    root = Path(repo_root).resolve() if repo_root is not None else _default_repo_root()
+    for rel in _DAG_S0_CANDIDATE_RELPATHS:
+        candidate = root / rel
+        if candidate.is_file():
+            return candidate.resolve(), f"repo:{rel.as_posix()}"
+
+    for exe_name in ("smartscript_dag_s0", "smartscript_dag_s0.exe"):
+        found = shutil.which(exe_name)
+        if found:
+            return Path(found).resolve(), "path"
+
+    return None, "not_built"
+
+
+def _normalize_s0_motif(raw: Mapping[str, Any]) -> dict[str, Any] | None:
+    ngram_raw = raw.get("ngram")
+    key_raw = raw.get("key")
+    if isinstance(ngram_raw, (list, tuple)):
+        ngram = [str(x).strip() for x in ngram_raw if str(x).strip()]
+    elif isinstance(key_raw, str) and key_raw.strip():
+        ngram = [part.strip() for part in key_raw.split("->") if part.strip()]
+    else:
+        return None
+    if not ngram:
+        return None
+    key = (
+        str(key_raw).strip()
+        if isinstance(key_raw, str) and key_raw.strip()
+        else " -> ".join(ngram)
+    )
+    count = int(raw.get("count", raw.get("support", 0)) or 0)
+    length = int(raw.get("length", len(ngram)) or len(ngram))
+    raw_score_x1000 = raw.get("score_x1000")
+    if isinstance(raw_score_x1000, (int, float)):
+        score_x1000 = int(raw_score_x1000)
+        score = round(score_x1000 / 1000.0, 3)
+    else:
+        raw_score = raw.get("score")
+        score = (
+            round(float(raw_score), 3)
+            if isinstance(raw_score, (int, float))
+            else round(float(count * length), 3)
+        )
+        score_x1000 = round(score * 1000)
+    steps_saved_per_run = int(raw.get("steps_saved_per_run", max(1, length - 1)) or max(1, length - 1))
+    total_steps_saved = int(
+        raw.get("total_steps_saved", steps_saved_per_run * count) or (steps_saved_per_run * count)
+    )
+    return {
+        "ngram": ngram,
+        "key": key,
+        "count": count,
+        "length": length,
+        "score": score,
+        "score_x1000": score_x1000,
+        "steps_saved_per_run": steps_saved_per_run,
+        "total_steps_saved": total_steps_saved,
+    }
+
+
+def _crystallize_motifs_python(
+    tokens: list[str],
+    *,
+    min_ngram: int,
+    max_ngram: int,
+    min_support: int,
+    top: int,
+) -> list[dict[str, Any]]:
+    counts: Counter[tuple[str, ...]] = Counter()
+    token_count = len(tokens)
+    for n in range(min_ngram, max_ngram + 1):
+        if n <= 0 or n > token_count:
+            continue
+        for idx in range(token_count - n + 1):
+            counts[tuple(tokens[idx : idx + n])] += 1
+
+    motifs: list[dict[str, Any]] = []
+    for ngram, count in counts.items():
+        if count < min_support:
+            continue
+        length = len(ngram)
+        score = round(float(count * length), 3)
+        steps_saved_per_run = max(1, length - 1)
+        motifs.append(
+            {
+                "ngram": list(ngram),
+                "key": " -> ".join(ngram),
+                "count": count,
+                "length": length,
+                "score": score,
+                "score_x1000": round(score * 1000),
+                "steps_saved_per_run": steps_saved_per_run,
+                "total_steps_saved": steps_saved_per_run * count,
+            }
+        )
+
+    motifs.sort(key=lambda item: (-item["count"], -item["length"], item["key"]))
+    if top > 0:
+        motifs = motifs[:top]
+    return motifs
+
+
+def _invoke_native_crystallizer(
+    bin_path: Path,
+    *,
+    tokens: list[str],
+    min_ngram: int,
+    max_ngram: int,
+    min_support: int,
+    top: int,
+    timeout_s: float,
+) -> tuple[list[dict[str, Any]] | None, str | None]:
+    payload_in = json.dumps(
+        {
+            "tokens": tokens,
+            "min_ngram": min_ngram,
+            "max_ngram": max_ngram,
+            "min_support": min_support,
+            "top": top,
+        },
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    try:
+        proc = subprocess.run(
+            [str(bin_path), "crystallize"],
+            input=payload_in,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        return None, f"timeout:{timeout_s}s"
+    except OSError as exc:
+        return None, f"exec_error:{exc}"
+
+    if proc.returncode != 0:
+        stderr_snippet = (proc.stderr or "").strip().splitlines()
+        reason = stderr_snippet[0][:160] if stderr_snippet else f"exit_code:{proc.returncode}"
+        return None, f"nonzero_exit:{proc.returncode}:{reason}"
+
+    stdout_text = (proc.stdout or "").strip()
+    if not stdout_text:
+        return None, "empty_stdout"
+
+    try:
+        payload = json.loads(stdout_text)
+    except json.JSONDecodeError as exc:
+        return None, f"invalid_json:{exc}"
+
+    if not isinstance(payload, dict):
+        return None, "non_object_json"
+    if payload.get("ok") is False:
+        err = payload.get("error") or payload.get("reason") or "native_error"
+        return None, f"native_error:{err}"
+
+    raw_motifs = payload.get("motifs")
+    if not isinstance(raw_motifs, list):
+        return None, "missing_motifs_list"
+
+    motifs: list[dict[str, Any]] = []
+    for item in raw_motifs:
+        if isinstance(item, Mapping):
+            norm = _normalize_s0_motif(item)
+            if norm is not None:
+                motifs.append(norm)
+
+    motifs.sort(key=lambda item: (-item["count"], -item["length"], item["key"]))
+    if top > 0:
+        motifs = motifs[:top]
+    return motifs, None
+
+
+def crystallize_motifs_s0(
+    tokens: Sequence[str],
+    *,
+    min_ngram: int = DEFAULT_MIN_NGRAM,
+    max_ngram: int = DEFAULT_MAX_NGRAM,
+    min_support: int = DEFAULT_MIN_SUPPORT,
+    top: int = 0,
+    force_python: bool = False,
+    repo_root: Path | str | None = None,
+    timeout_s: float = 10.0,
+) -> dict[str, Any]:
+    """Crystallize recurring action n-gram motifs via Blood S0 with Python fallback."""
+    t0 = time.perf_counter()
+    clean_tokens = [str(t).strip() for t in tokens if t is not None and str(t).strip()]
+    min_ng = max(1, int(min_ngram))
+    max_ng = max(min_ng, int(max_ngram))
+    min_sup = max(1, int(min_support))
+    top_k = max(0, int(top))
+
+    bin_path: Path | None = None
+    bin_source = "forced_python" if force_python else "not_checked"
+    backend = BACKEND_PYTHON
+    fallback_reason: str | None = None
+    motifs: list[dict[str, Any]] | None = None
+
+    if not force_python:
+        bin_path, bin_source = resolve_smartscript_dag_s0_binary(repo_root=repo_root)
+        if bin_path is not None:
+            native_motifs, native_err = _invoke_native_crystallizer(
+                bin_path,
+                tokens=clean_tokens,
+                min_ngram=min_ng,
+                max_ngram=max_ng,
+                min_support=min_sup,
+                top=top_k,
+                timeout_s=timeout_s,
+            )
+            if native_motifs is not None:
+                motifs = native_motifs
+                backend = BACKEND_BLOOD
+            else:
+                fallback_reason = native_err
+        else:
+            fallback_reason = bin_source
+
+    if motifs is None:
+        motifs = _crystallize_motifs_python(
+            clean_tokens,
+            min_ngram=min_ng,
+            max_ngram=max_ng,
+            min_support=min_sup,
+            top=top_k,
+        )
+        backend = BACKEND_PYTHON
+
+    graduation_candidates = _build_graduation_candidates(
+        motifs,
+        min_support=min_sup,
+        backend=backend,
+    )
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+
+    return {
+        "ok": True,
+        "backend": backend,
+        "binary_path": str(bin_path) if bin_path is not None else None,
+        "binary_source": bin_source,
+        "fallback_reason": fallback_reason,
+        "token_count": len(clean_tokens),
+        "min_ngram": min_ng,
+        "max_ngram": max_ng,
+        "min_support": min_sup,
+        "motif_count": len(motifs),
+        "motifs": motifs,
+        "graduation_candidate_count": len(graduation_candidates),
+        "graduation_candidates": graduation_candidates,
+        "elapsed_ms": elapsed_ms,
+        "timestamp": _utc_now_iso(),
     }

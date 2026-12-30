@@ -18,6 +18,7 @@ Workspace {
     "smartscripts/miner",
     "smartscripts/verify_proofs",
     "smartscript_runner",
+    "smartscript_dag_s0",
     "architect",
     "memory",
     "memory/verify",

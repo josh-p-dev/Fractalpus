@@ -65,6 +65,18 @@ def _start_detached_background(
     except OSError:
         pass
 
+    if subsystems is not None and len(subsystems) == 0:
+        return {
+            "ok": False,
+            "already_running": False,
+            "background": True,
+            "status": "error",
+            "error": "At least one autopilot subsystem is required.",
+            "pid_path": str(pid_path),
+            "status_path": str(status_path),
+            "log_path": str(log_path),
+        }
+
     cmd = [
         sys.executable,
         "-B",
@@ -81,7 +93,7 @@ def _start_detached_background(
     ]
     if shifts_dir:
         cmd.extend(["--shifts-dir", str(shifts_dir)])
-    if subsystems:
+    if subsystems is not None:
         cmd.extend(["--subsystems", ",".join(subsystems)])
     if dry_run:
         cmd.append("--dry-run")
@@ -100,12 +112,30 @@ def _start_detached_background(
             break
         time.sleep(0.025)
 
+    exit_code = proc.poll()
+    if exit_code is not None and exit_code != 0:
+        return {
+            "ok": False,
+            "already_running": False,
+            "background": True,
+            "pid": int(proc.pid),
+            "status": "failed",
+            "exit_code": int(exit_code),
+            "error": f"autopilot_exited_with_code_{exit_code}",
+            "pid_path": str(pid_path),
+            "status_path": str(status_path),
+            "log_path": str(log_path),
+            "stale_pid_cleaned": bool(pid_check.get("cleaned")),
+            **spawn_telemetry,
+        }
+
     return {
         "ok": True,
         "already_running": False,
         "background": True,
         "pid": int(proc.pid),
-        "status": "running",
+        "status": "exited" if exit_code == 0 else "running",
+        **({"exit_code": 0} if exit_code == 0 else {}),
         "pid_path": str(pid_path),
         "status_path": str(status_path),
         "log_path": str(log_path),

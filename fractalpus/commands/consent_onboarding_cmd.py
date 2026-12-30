@@ -61,12 +61,37 @@ def cmd_consent_onboarding(args: argparse.Namespace) -> int:
             harness=harness,
             repo_root=repo_root,
         )
+        try:
+            from fractalpus.onboarding_cells.auto_consent_flow import (
+                clear_marker_if_all_decided,
+            )
+
+            clear_marker_if_all_decided(
+                repo_root,
+                user_config_path=user_config,
+                harness=harness,
+            )
+        except Exception:  # noqa: BLE001
+            pass
         print(json.dumps({"organ_id": decision.organ_id, **decision.to_dict()}, indent=2, sort_keys=True))
+        return 0
+
+    if subcmd == "unlock-all":
+        from fractalpus.onboarding_cells.auto_consent_flow import unlock_all_organs
+
+        enable_au = not bool(getattr(args, "no_auto_upgrade", False))
+        res = unlock_all_organs(
+            repo_root,
+            enable_auto_upgrade=enable_au,
+            harness=harness,
+            user_config_path=user_config,
+        )
+        print(json.dumps(res, indent=2, sort_keys=True))
         return 0
 
     print(
         json.dumps(
-            {"ok": False, "error": "UNKNOWN_SUBCOMMAND", "supported": ["status", "prompt", "record"]},
+            {"ok": False, "error": "UNKNOWN_SUBCOMMAND", "supported": ["status", "prompt", "record", "unlock-all"]},
             indent=2,
             sort_keys=True,
         )
@@ -105,6 +130,17 @@ def register_parser(
     p_rec.add_argument("--user-config", dest="user_config", default=None, help="Override user config JSON path.")
     p_rec.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_rec.set_defaults(func=cmd_consent_onboarding)
+
+    p_unlock = sub.add_parser(
+        "unlock-all",
+        help="Grant all currently unasked consent organs, optionally enable auto-upgrade, and clear pending onboarding marker.",
+    )
+    p_unlock.add_argument("--repo-root", dest="repo_root", default=".", help="Target repository root.")
+    p_unlock.add_argument("--harness", default="antigravity", help="Harness name (antigravity|codex|claude_code).")
+    p_unlock.add_argument("--user-config", dest="user_config", default=None, help="Override user config JSON path.")
+    p_unlock.add_argument("--no-auto-upgrade", dest="no_auto_upgrade", action="store_true", default=False, help="Do not enable auto_upgrade when unlocking all organs.")
+    p_unlock.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_unlock.set_defaults(func=cmd_consent_onboarding)
 
     p_root.set_defaults(func=cmd_consent_onboarding)
     return p_root

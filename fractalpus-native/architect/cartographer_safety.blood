@@ -1,0 +1,560 @@
+/// Path safety validation, sensitive-path redaction, Unicode/Markdown sanitization,
+/// and bounded no-follow directory listing/file reading helpers for `cartographer`.
+namespace architect
+
+pub fn validate_safe_path(path: str) -> bool {
+    let n = path.len()
+    if n == 0u64 {
+        return false
+    }
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return false
+        }
+        if b == 58u8 {
+            let is_drive_colon = i == 1u64
+                && is_ascii_alpha(path.byte(0u64))
+                && (n == 2u64 || path.byte(2u64) == 47u8 || path.byte(2u64) == 92u8)
+            if !is_drive_colon {
+                return false
+            }
+        }
+    }
+
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let is_sep = if i == n {
+            true
+        } else {
+            let b = path.byte(i)
+            b == 47u8 || b == 92u8
+        }
+        if is_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2u64
+                && path.byte(seg_start) == 46u8
+                && path.byte(seg_start + 1u64) == 46u8 {
+                return false
+            }
+            seg_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn validate_budget(max_bytes: u64, emit_json: bool) -> bool {
+    let min_b = if emit_json { MIN_JSON_TABLET_BYTES } else { MIN_MD_TABLET_BYTES }
+    max_bytes >= min_b && max_bytes <= HARD_MAX_TABLET_BYTES
+}
+
+// ============================================================================
+// Sensitive-path & identifier exclusion / redaction + Markdown sanitization
+// ============================================================================
+
+priv fn cart_is_sensitive_name_raw(name: str) -> bool {
+    let low = ascii_lower(name)
+    if low.starts_with(".env")
+        && low != ".env.example"
+        && low != ".env.sample"
+        && low != ".env.template" {
+        return true
+    }
+    if low == ".ssh"
+        || low == ".aws"
+        || low == ".gnupg"
+        || low == ".kube"
+        || low == "private"
+        || low == "keystore"
+        || low == "vault" {
+        return true
+    }
+    if low.contains("secret")
+        || low.contains("token")
+        || low.contains("api_key")
+        || low.contains("apikey")
+        || low.contains("canary")
+        || low.contains("credential")
+        || low.contains("password")
+        || low.contains("passwd")
+        || low.contains("private_key")
+        || low.contains("id_rsa")
+        || low.contains("id_ed25519")
+        || low.ends_with(".pem")
+        || low.ends_with(".key")
+        || low.ends_with(".p12")
+        || low.ends_with(".pfx")
+        || low.ends_with(".kdbx") {
+        return true
+    }
+    false
+}
+
+pub fn cart_is_sensitive_name(name: str) -> bool {
+    if cart_is_sensitive_name_raw(name) {
+        return true
+    }
+    let clean = cart_sanitize_control(name)
+    clean != name && cart_is_sensitive_name_raw(clean)
+}
+
+pub fn cart_is_sensitive_dir_name(name: str) -> bool {
+    if ascii_lower(name).starts_with(".env") || cart_is_sensitive_name_raw(name) {
+        return true
+    }
+    let clean = cart_sanitize_control(name)
+    if clean != name {
+        return ascii_lower(clean).starts_with(".env") || cart_is_sensitive_name_raw(clean)
+    }
+    false
+}
+
+priv fn cart_is_sensitive_path(path: str) -> bool {
+    let n = path.len()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let is_sep = if i == n {
+            true
+        } else {
+            let b = path.byte(i)
+            b == 47u8 || b == 92u8
+        }
+        if is_sep {
+            if i > seg_start {
+                let seg = slice_str(path, seg_start, i)
+                let is_final = i == n
+                if is_final {
+                    if cart_is_sensitive_name(seg) {
+                        return true
+                    }
+                } else if cart_is_sensitive_dir_name(seg) {
+                    return true
+                }
+            }
+            seg_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn cart_is_sensitive_dir_path(path: str) -> bool {
+    let n = path.len()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let is_sep = if i == n {
+            true
+        } else {
+            let b = path.byte(i)
+            b == 47u8 || b == 92u8
+        }
+        if is_sep {
+            if i > seg_start {
+                let seg = slice_str(path, seg_start, i)
+                if cart_is_sensitive_dir_name(seg) {
+                    return true
+                }
+            }
+            seg_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn cart_sanitize_control(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 27u8 {
+            // Strip ANSI CSI/OSC escape sequence (ESC [ ... final-byte or ESC + 1 byte).
+            i = i + 1u64
+            if i < n && s.byte(i) == 91u8 {
+                i = i + 1u64
+                while i < n {
+                    let cb = s.byte(i)
+                    i = i + 1u64
+                    if cb >= 64u8 && cb <= 126u8 {
+                        break
+                    }
+                }
+            }
+            continue
+        }
+        // Strip Unicode NEL (U+0085: C2 85).
+        if b == 194u8 && i + 1u64 < n && s.byte(i + 1u64) == 133u8 {
+            i = i + 2u64
+            continue
+        }
+        // Strip Unicode line/paragraph separators & bidi controls (U+2028..U+202E: E2 80 A8..AE)
+        // and bidi isolates (U+2066..U+2069: E2 81 A6..A9).
+        if b == 226u8 && i + 2u64 < n {
+            let b1 = s.byte(i + 1u64)
+            let b2 = s.byte(i + 2u64)
+            if (b1 == 128u8 && b2 >= 168u8 && b2 <= 174u8)
+                || (b1 == 129u8 && b2 >= 166u8 && b2 <= 169u8) {
+                i = i + 3u64
+                continue
+            }
+        }
+        if b < 32u8 || b == 127u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn cart_safe_meta(s: str) -> str {
+    let clean = cart_sanitize_control(s)
+    if cart_is_sensitive_path(clean) {
+        return "[redacted]"
+    }
+    clean
+}
+
+priv fn cart_safe_meta_dir(s: str) -> str {
+    let clean = cart_sanitize_control(s)
+    if cart_is_sensitive_dir_path(clean) {
+        return "[redacted]"
+    }
+    clean
+}
+
+pub fn cart_is_safe_cmd_cwd(raw_cwd: str) -> bool {
+    if raw_cwd == "." {
+        return true
+    }
+    if raw_cwd.is_empty() || raw_cwd == ".." {
+        return false
+    }
+    if cart_sanitize_control(raw_cwd) != raw_cwd {
+        return false
+    }
+    for i in 0u64..raw_cwd.len() {
+        let b = raw_cwd.byte(i)
+        if b < 32u8 || b == 127u8 || b == 47u8 || b == 92u8 || b == 58u8 {
+            return false
+        }
+    }
+    if cart_is_sensitive_dir_name(raw_cwd) {
+        return false
+    }
+    true
+}
+
+priv fn cart_sanitize_cmd(cmd: CommandSpec) -> Option<CommandSpec> {
+    if !cart_is_safe_cmd_cwd(cmd.cwd) {
+        return .None
+    }
+    let safe_argv: Vec<str> = []
+    for i in 0u64..cmd.argv.len() {
+        safe_argv.push(cart_safe_meta(cmd.argv[i]))
+    }
+    .Some(CommandSpec {
+        cwd: cmd.cwd.clone(),
+        argv: safe_argv,
+        confidence: cart_safe_meta(cmd.confidence),
+    })
+}
+
+priv fn cart_sanitize_cmd_vec(cmds: Vec<CommandSpec>) -> Vec<CommandSpec> {
+    let out: Vec<CommandSpec> = []
+    for i in 0u64..cmds.len() {
+        match cart_sanitize_cmd(cmds[i]) {
+            .Some(c) => out.push(c),
+            .None => (),
+        }
+    }
+    out
+}
+
+pub fn cart_sanitize_tablet(mut t: C5ArrivalTablet) {
+    t.schema_version = cart_safe_meta(t.schema_version)
+    t.analysis_mode = cart_safe_meta(t.analysis_mode)
+    t.repo_label = cart_safe_meta_dir(t.repo_label)
+    t.parallelism_band = cart_safe_meta(t.parallelism_band)
+    for s in mut t.stacks {
+        s = cart_safe_meta(s)
+    }
+    t.build_commands = cart_sanitize_cmd_vec(t.build_commands)
+    t.test_commands = cart_sanitize_cmd_vec(t.test_commands)
+    t.recommended_verify_cmd = match t.recommended_verify_cmd {
+        .Some(cmd) => cart_sanitize_cmd(cmd),
+        .None => .None,
+    }
+    for ep in mut t.entrypoints {
+        ep.path = cart_safe_meta(ep.path)
+        ep.language = cart_safe_meta(ep.language)
+        for sym in mut ep.symbols {
+            sym = cart_safe_meta(sym)
+        }
+    }
+    for hub in mut t.hot_hubs {
+        hub.path = cart_safe_meta(hub.path)
+        hub.language = cart_safe_meta(hub.language)
+    }
+    for cl in mut t.module_clusters {
+        cl.name = cart_safe_meta_dir(cl.name)
+        cl.primary_language = cart_safe_meta(cl.primary_language)
+    }
+    for tr in mut t.test_roots {
+        tr = cart_safe_meta_dir(tr)
+    }
+    for lm in mut t.safety_landmarks {
+        lm = cart_safe_meta(lm)
+    }
+}
+
+pub fn cart_escape_md(s: str) -> str {
+    let clean = cart_sanitize_control(s)
+    let n = clean.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = clean.byte(i)
+        if b == 96u8 {
+            // Replace backticks so inline code spans cannot be broken out of.
+            out.push_byte(39u8)
+        } else if b == 92u8
+            || b == 91u8
+            || b == 93u8
+            || b == 42u8
+            || b == 60u8
+            || b == 62u8
+            || b == 124u8 {
+            out.push_byte(92u8)
+            out.push_byte(b)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn cart_format_code_span_md(s: str) -> str {
+    let clean = cart_sanitize_control(s)
+    let n = clean.len()
+    let max_ticks: u64 = 0u64
+    let cur_ticks: u64 = 0u64
+    for i in 0u64..n {
+        if clean.byte(i) == 96u8 {
+            cur_ticks = cur_ticks + 1u64
+            if cur_ticks > max_ticks {
+                max_ticks = cur_ticks
+            }
+        } else {
+            cur_ticks = 0u64
+        }
+    }
+    let fence_len = max_ticks + 1u64
+    let needs_pad = if n == 0u64 {
+        false
+    } else {
+        let first = clean.byte(0u64)
+        let last = clean.byte(n - 1u64)
+        let all_spaces = for i in 0u64..n {
+            if clean.byte(i) != 32u8 {
+                break false
+            }
+        } else {
+            true
+        }
+        first == 96u8 || last == 96u8 || (!all_spaces && first == 32u8 && last == 32u8)
+    }
+    let out = std.bytes.Bytes.with_capacity(n + fence_len * 2u64 + 2u64)
+    for _ in 0u64..fence_len {
+        out.push_byte(96u8)
+    }
+    if needs_pad {
+        out.push_byte(32u8)
+    }
+    out.push_str(clean)
+    if needs_pad {
+        out.push_byte(32u8)
+    }
+    for _ in 0u64..fence_len {
+        out.push_byte(96u8)
+    }
+    out.to_str() ?? "``"
+}
+
+pub fn cart_portable_root_label(root: str) -> str {
+    let normalized = replace_byte(root, 92u8, 47u8)
+    let end = normalized.len()
+    while end > 0u64 && normalized.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    if end == 0u64 {
+        return "."
+    }
+    let trimmed = slice_str(normalized, 0u64, end)
+    let base = posix_basename(trimmed)
+    if base.is_empty() || base == "." || cart_is_sensitive_dir_name(base) {
+        return "."
+    }
+    cart_sanitize_control(base)
+}
+
+pub fn cart_truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    let v: view str = s[0u64..cut]
+    v.to_owned()
+}
+
+pub fn cart_is_binary_bytes(data: [u8]) -> bool {
+    for i in 0u64..data.len {
+        if data[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cart_heap_sift_down(mut heap: Vec<std.sys.DirEntry>, start: u64) {
+    let n = heap.len()
+    let idx = start
+    while true {
+        let left = idx * 2u64 + 1u64
+        if left >= n {
+            break
+        }
+        let right = left + 1u64
+        let largest = if right < n && heap[right].name > heap[left].name {
+            right
+        } else {
+            left
+        }
+        if heap[largest].name > heap[idx].name {
+            let tmp = heap[idx].clone()
+            heap[idx] = heap[largest].clone()
+            heap[largest] = tmp
+            idx = largest
+        } else {
+            break
+        }
+    }
+}
+
+priv fn cart_list_bounded(
+    path: str,
+    mut incomplete: bool,
+) -> Option<Vec<std.sys.DirEntry>> needs { std.sys.Fs } {
+    // Blood v0.0.23 stdlib constraint: std.sys.Fs only exposes `list(path)` with no
+    // streaming cursor API in v0.0.23 (tracked for sys_ffi streaming readdir upgrade
+    // once BB-0 lands). Use a bounded top-K (K=4096) max-heap selection so we NEVER
+    // sort more than K=4096 retained entries while preserving deterministic ordering.
+    // Verify `path` itself is a real directory (not a symlink) via lstat before listing.
+    let st = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            incomplete = true
+            return .None
+        },
+    }
+    if !(st.kind is .Dir) {
+        incomplete = true
+        return .None
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            incomplete = true
+            return .None
+        },
+    }
+    if entries.len() <= CART_MAX_DIR_ENTRIES {
+        entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
+            a.name.cmp(b.name)
+        })
+        return .Some(entries)
+    }
+
+    incomplete = true
+    let top: Vec<std.sys.DirEntry> = Vec.with_capacity(CART_MAX_DIR_ENTRIES)
+    for i in 0u64..CART_MAX_DIR_ENTRIES {
+        top.push(entries[i].clone())
+    }
+    let half = CART_MAX_DIR_ENTRIES / 2u64
+    let h = half
+    while h > 0u64 {
+        h = h - 1u64
+        cart_heap_sift_down(mut top, h)
+    }
+    for i in CART_MAX_DIR_ENTRIES..entries.len() {
+        if entries[i].name < top[0u64].name {
+            top[0u64] = entries[i].clone()
+            cart_heap_sift_down(mut top, 0u64)
+        }
+    }
+    top.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
+        a.name.cmp(b.name)
+    })
+    .Some(top)
+}
+
+pub fn cart_list_bounded_budgeted(
+    path: str,
+    mut dirs_visited: u64,
+    mut incomplete: bool,
+) -> Option<Vec<std.sys.DirEntry>> needs { std.sys.Fs } {
+    if dirs_visited >= CART_MAX_DIRS_VISITED {
+        incomplete = true
+        return .None
+    }
+    dirs_visited = dirs_visited + 1u64
+    cart_list_bounded(path, mut incomplete)
+}
+
+pub fn cart_read_text_bounded(
+    path: str,
+    mut total_input_bytes: u64,
+    mut incomplete: bool,
+) -> Option<str> needs { std.sys.Fs } {
+    if total_input_bytes >= CART_MAX_TOTAL_INPUT_BYTES {
+        incomplete = true
+        return .None
+    }
+    let remaining = CART_MAX_TOTAL_INPUT_BYTES - total_input_bytes
+    let per_cap = CART_MAX_MANIFEST_BYTES + 1u64
+    let rem_probe = remaining + 1u64
+    let read_cap = if per_cap < rem_probe { per_cap } else { rem_probe }
+    let raw = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, read_cap)?
+    } catch {
+        std.sys.IoError { .. } => {
+            incomplete = true
+            return .None
+        },
+    }
+    let charged = if raw.len() > remaining { remaining } else { raw.len() }
+    total_input_bytes = total_input_bytes + charged
+    if raw.len() > CART_MAX_MANIFEST_BYTES || raw.len() > remaining {
+        incomplete = true
+        return .None
+    }
+    if cart_is_binary_bytes(raw.view_of()) {
+        incomplete = true
+        return .None
+    }
+    try {
+        .Some(std.text.from_utf8_slice(raw.view_of())?)
+    } catch {
+        std.Malformed { .. } => {
+            incomplete = true
+            .None
+        },
+    }
+}

@@ -17,6 +17,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
 _SAFE_RESOURCE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _LEASE_SUFFIX = ".lease.json"
 _BROKER_LOCK_NAME = ".broker.lock"
@@ -25,6 +30,10 @@ _AUDIT_LOG_NAME = ".lease_audit.jsonl"
 _STILL_ACTIVE = 259
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _ERROR_ACCESS_DENIED = 5
+_ERROR_SHARING_VIOLATION = 32
+_ERROR_LOCK_VIOLATION = 33
+_LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
+_LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
 _CORRUPT_GRACE_SECONDS = 1.0
 _LOCK_STALE_SECONDS = 30.0
 _DEFAULT_LOCK_TIMEOUT = 10.0
@@ -32,11 +41,19 @@ _LOCK_RETRY_BASE = 0.005
 _LOCK_RETRY_MAX = 0.05
 
 
+class LeaseError(RuntimeError):
+    """Base error for resource lease broker failures."""
+
+
+class FencingTokenStoreError(LeaseError):
+    """Raised when the fencing token watermark store is unreadable or corrupt."""
+
+
 class InvalidResourceNameError(ValueError):
     """Raised when a lease resource name fails validation."""
 
 
-class LeaseContentionError(RuntimeError):
+class LeaseContentionError(LeaseError):
     """Raised when a lease cannot be acquired because another active owner holds it."""
 
     def __init__(self, message: str, *, resource: str = "", existing: ResourceLease | None = None) -> None:
@@ -54,11 +71,12 @@ class LeaseFencingError(LeaseOwnershipError):
 
 
 def validate_resource_name(name: str) -> str:
-    """Validate and return a safe lease resource identifier.
+    """Validate and return a canonical lowercase lease resource identifier.
 
     Allows ``^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`` and explicitly rejects empty or
     whitespace names, path traversal (``..``), path separators (``/``, ``\\``),
-    and null bytes.
+    and null bytes. Always returns the canonical lowercase slug so case-variant
+    names (e.g. ``GPU`` and ``gpu``) share one lease file and fencing sequence.
     """
     if not isinstance(name, str) or not name:
         raise InvalidResourceNameError("Resource name must be a non-empty string.")
@@ -72,7 +90,10 @@ def validate_resource_name(name: str) -> str:
         raise InvalidResourceNameError(
             f"Invalid resource name {name!r}; expected ^[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$."
         )
-    return name
+    return name.lower()
+
+
+canonicalize_resource_name = validate_resource_name
 
 
 def _validate_fencing_token(token: Any) -> int:
@@ -183,116 +204,154 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
                 pass
 
 
-def _unlink_with_retry(path: Path, *, max_wait_seconds: float = 0.5) -> None:
-    """Unlink a file, retrying briefly on Windows sharing violations (WinError 32)."""
-    deadline = time.monotonic() + max_wait_seconds
-    while True:
-        try:
-            path.unlink()
-            return
-        except FileNotFoundError:
-            return
-        except PermissionError:
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(0.002 + random.uniform(0.0, 0.005))
+if os.name == "nt":
+
+    class _OVERLAPPED(ctypes.Structure):
+        _fields_ = [
+            ("Internal", ctypes.c_void_p),
+            ("InternalHigh", ctypes.c_void_p),
+            ("Offset", ctypes.c_uint32),
+            ("OffsetHigh", ctypes.c_uint32),
+            ("hEvent", ctypes.c_void_p),
+        ]
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.LockFileEx.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(_OVERLAPPED),
+    ]
+    _kernel32.LockFileEx.restype = ctypes.c_int
+    _kernel32.UnlockFileEx.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(_OVERLAPPED),
+    ]
+    _kernel32.UnlockFileEx.restype = ctypes.c_int
 
 
-def _is_stale_lock_file(lock_path: Path, *, stale_seconds: float = _LOCK_STALE_SECONDS) -> bool:
-    """Return True if a broker lock file is older than ``stale_seconds`` and owner is dead.
+def _try_lock_fd(fd: int) -> bool:
+    """Attempt a non-blocking OS-held exclusive lock on ``fd``."""
+    if os.name == "nt":
+        handle = msvcrt.get_osfhandle(fd)
+        overlapped = _OVERLAPPED()
+        ok = _kernel32.LockFileEx(
+            handle,
+            _LOCKFILE_EXCLUSIVE_LOCK | _LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            ctypes.byref(overlapped),
+        )
+        if ok:
+            return True
+        err = ctypes.get_last_error()
+        if err in (_ERROR_LOCK_VIOLATION, _ERROR_SHARING_VIOLATION, _ERROR_ACCESS_DENIED):
+            return False
+        raise ctypes.WinError(err)
 
-    Checks ``st_mtime`` before opening the file so normal contenders on Windows
-    never hold a read handle that could trigger WinError 32 on the holder's unlink.
-    """
-    local_host = socket.gethostname()
     try:
-        stat = lock_path.stat()
-    except (FileNotFoundError, OSError):
-        return False
-
-    if (time.time() - stat.st_mtime) < stale_seconds:
-        return False
-
-    try:
-        raw = lock_path.read_text(encoding="utf-8")
-    except (FileNotFoundError, OSError):
-        return False
-
-    try:
-        data = json.loads(raw)
-    except (ValueError, json.JSONDecodeError):
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return True
-
-    if not isinstance(data, dict):
-        return True
-
-    raw_ts = data.get("timestamp")
-    try:
-        ts = float(raw_ts) if raw_ts is not None else stat.st_mtime
-    except (TypeError, ValueError):
-        ts = stat.st_mtime
-
-    if (time.time() - ts) < stale_seconds:
+    except BlockingIOError:
         return False
 
-    host = str(data.get("hostname", ""))
-    raw_pid = data.get("pid")
-    if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and (not host or host == local_host):
-        return not is_pid_alive(raw_pid)
-    return False
+
+def _unlock_fd(fd: int) -> None:
+    """Release an OS-held exclusive lock on ``fd``."""
+    if os.name == "nt":
+        handle = msvcrt.get_osfhandle(fd)
+        overlapped = _OVERLAPPED()
+        _kernel32.UnlockFileEx(handle, 0, 1, 0, ctypes.byref(overlapped))
+        return
+    fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 @contextmanager
 def _broker_lock(lock_path: Path, timeout_seconds: float = _DEFAULT_LOCK_TIMEOUT) -> Iterator[None]:
-    """Acquire an exclusive cross-process lock file via O_CREAT|O_EXCL."""
+    """Acquire an OS-held exclusive lock on a persistent broker lock file.
+
+    Uses Win32 ``LockFileEx`` on Windows and ``fcntl.flock`` on POSIX. The lock
+    file is persistent (never unlinked while contended) and automatically
+    released by the OS kernel on exit or process crash, eliminating stale-lock
+    unlink races and guaranteeing bounded contention timeouts on every retry path.
+    """
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + max(0.0, float(timeout_seconds))
-    local_host = socket.gethostname()
-    acquired = False
+    fd: int | None = None
 
     while True:
-        payload = (
-            json.dumps(
-                {"pid": os.getpid(), "hostname": local_host, "timestamp": time.time()},
-                sort_keys=True,
-            )
-            + "\n"
-        ).encode("utf-8")
         try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except (FileExistsError, PermissionError):
-            if _is_stale_lock_file(lock_path):
-                try:
-                    _unlink_with_retry(lock_path, max_wait_seconds=0.1)
-                except (FileNotFoundError, PermissionError):
-                    pass
-                continue
-            if time.monotonic() >= deadline:
+            candidate_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError as exc:
+            now = time.monotonic()
+            if now >= deadline:
                 raise LeaseContentionError(
-                    f"Timed out waiting for lease broker lock after {timeout_seconds}s."
-                )
-            time.sleep(min(_LOCK_RETRY_MAX, _LOCK_RETRY_BASE + random.uniform(0.0, 0.015)))
+                    f"Timed out waiting for lease broker lock after {timeout_seconds}s: {exc}"
+                ) from exc
+            remaining = deadline - now
+            backoff = min(_LOCK_RETRY_MAX, _LOCK_RETRY_BASE + random.uniform(0.0, 0.015))
+            time.sleep(min(backoff, remaining))
             continue
 
         try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(payload)
-                fh.flush()
-                os.fsync(fh.fileno())
+            locked = _try_lock_fd(candidate_fd)
+        except OSError as exc:
+            try:
+                os.close(candidate_fd)
+            except OSError:
+                pass
+            now = time.monotonic()
+            if now >= deadline:
+                raise LeaseContentionError(
+                    f"Timed out waiting for lease broker lock after {timeout_seconds}s: {exc}"
+                ) from exc
+            remaining = deadline - now
+            backoff = min(_LOCK_RETRY_MAX, _LOCK_RETRY_BASE + random.uniform(0.0, 0.015))
+            time.sleep(min(backoff, remaining))
+            continue
         except BaseException:
             try:
-                _unlink_with_retry(lock_path)
-            except (FileNotFoundError, PermissionError):
+                os.close(candidate_fd)
+            except OSError:
                 pass
             raise
-        acquired = True
-        break
+
+        if locked:
+            fd = candidate_fd
+            break
+
+        try:
+            os.close(candidate_fd)
+        except OSError:
+            pass
+
+        now = time.monotonic()
+        if now >= deadline:
+            raise LeaseContentionError(
+                f"Timed out waiting for lease broker lock after {timeout_seconds}s."
+            )
+        remaining = deadline - now
+        backoff = min(_LOCK_RETRY_MAX, _LOCK_RETRY_BASE + random.uniform(0.0, 0.015))
+        time.sleep(min(backoff, remaining))
 
     try:
         yield
     finally:
-        if acquired:
-            _unlink_with_retry(lock_path)
+        if fd is not None:
+            try:
+                _unlock_fd(fd)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 @dataclass
@@ -337,7 +396,7 @@ class ResourceLease:
         raw_meta = data.get("metadata")
         metadata = dict(raw_meta) if isinstance(raw_meta, dict) else {}
         return cls(
-            resource=str(data["resource"]),
+            resource=validate_resource_name(str(data["resource"])),
             owner_pid=int(data["owner_pid"]),
             owner_cid=str(data.get("owner_cid", "")),
             acquired_at=str(data.get("acquired_at", "")),
@@ -395,21 +454,32 @@ class ResourceLeaseManager:
             raw = path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return {}
-        except OSError:
-            return {}
+        except OSError as exc:
+            raise FencingTokenStoreError(
+                f"Failed to read fencing token store {path}: {exc}"
+            ) from exc
         try:
             data = json.loads(raw)
-        except (ValueError, json.JSONDecodeError):
-            return {}
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise FencingTokenStoreError(
+                f"Corrupt fencing token store {path}: {exc}"
+            ) from exc
         if not isinstance(data, dict):
-            return {}
+            raise FencingTokenStoreError(
+                f"Invalid fencing token store {path}: expected JSON object, got {type(data).__name__}."
+            )
         out: dict[str, int] = {}
         for key, value in data.items():
-            if isinstance(key, str):
-                try:
-                    out[key] = int(value)
-                except (TypeError, ValueError):
-                    continue
+            if not isinstance(key, str) or not key:
+                raise FencingTokenStoreError(
+                    f"Invalid resource key {key!r} in fencing token store {path}."
+                )
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise FencingTokenStoreError(
+                    f"Invalid fencing token value {value!r} for {key!r} in {path}; expected non-negative int."
+                )
+            canon = validate_resource_name(key)
+            out[canon] = max(out.get(canon, 0), value)
         return out
 
     def _save_fencing_tokens(self, tokens: dict[str, int]) -> None:
@@ -417,10 +487,11 @@ class ResourceLeaseManager:
         _atomic_write_bytes(self._fencing_state_path(), payload)
 
     def _allocate_fencing_token(self, resource: str, *, existing_token: int = 0) -> int:
+        canon = validate_resource_name(resource)
         tokens = self._load_fencing_tokens()
-        current = max(int(tokens.get(resource, 0) or 0), int(existing_token or 0))
+        current = max(int(tokens.get(canon, 0) or 0), int(existing_token or 0))
         next_token = current + 1
-        tokens[resource] = next_token
+        tokens[canon] = next_token
         self._save_fencing_tokens(tokens)
         return next_token
 
@@ -470,6 +541,8 @@ class ResourceLeaseManager:
     def _reclaim_reason(self, lease: ResourceLease, *, now: float | None = None) -> str | None:
         if lease.is_expired(now=now):
             return "expired"
+        if lease.owner_pid <= 0:
+            return None
         local_host = socket.gethostname()
         if (not lease.hostname or lease.hostname == local_host) and not is_pid_alive(lease.owner_pid):
             return "dead_owner"
@@ -488,10 +561,11 @@ class ResourceLeaseManager:
         path = self._lease_path(safe_resource)
         existing_token = 0
 
+        existing: ResourceLease | None = None
         if path.exists():
             try:
                 existing = self._read_lease(path)
-            except (TypeError, ValueError, KeyError, json.JSONDecodeError, OSError):
+            except (TypeError, ValueError, KeyError, json.JSONDecodeError):
                 try:
                     age = time.time() - path.stat().st_mtime
                 except FileNotFoundError:
@@ -556,14 +630,21 @@ class ResourceLeaseManager:
         )
         payload = (json.dumps(lease.to_dict(), indent=2, sort_keys=True) + "\n").encode("utf-8")
         _atomic_write_bytes(path, payload)
-        self._append_audit(
-            "acquire",
-            resource=safe_resource,
-            owner_pid=lease.owner_pid,
-            owner_cid=lease.owner_cid,
-            owner_repo=lease.owner_repo,
-            fencing_token=lease.fencing_token,
-        )
+        try:
+            self._append_audit(
+                "acquire",
+                resource=safe_resource,
+                owner_pid=lease.owner_pid,
+                owner_cid=lease.owner_cid,
+                owner_repo=lease.owner_repo,
+                fencing_token=lease.fencing_token,
+            )
+        except BaseException:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            raise
         return lease
 
     def _release_unlocked(
@@ -593,20 +674,23 @@ class ResourceLeaseManager:
         if not force:
             if existing is None:
                 return False
-            if fencing_token is not None:
-                token = _validate_fencing_token(fencing_token)
-                if existing.fencing_token != token:
-                    raise LeaseFencingError(
-                        f"Stale fencing token {token} for {safe_resource!r}; "
-                        f"active token is {existing.fencing_token}."
-                    )
+            if fencing_token is None:
+                raise LeaseFencingError(
+                    f"fencing_token is required to release {safe_resource!r} unless force=True."
+                )
+            token = _validate_fencing_token(fencing_token)
+            if existing.fencing_token != token:
+                raise LeaseFencingError(
+                    f"Stale fencing token {token} for {safe_resource!r}; "
+                    f"active token is {existing.fencing_token}."
+                )
             if owner_pid is not None:
                 expected_pid = int(owner_pid)
                 if existing.owner_pid != expected_pid:
                     raise LeaseOwnershipError(
                         f"Lease {safe_resource!r} is owned by pid={existing.owner_pid}, not pid={expected_pid}."
                     )
-            elif owner_cid is None or fencing_token is None:
+            elif owner_cid is None and existing.owner_pid > 0:
                 expected_pid = os.getpid()
                 if existing.owner_pid != expected_pid:
                     raise LeaseOwnershipError(
@@ -702,16 +786,21 @@ class ResourceLeaseManager:
                             self._lease_path(prev.resource).unlink()
                         except FileNotFoundError:
                             pass
-                        self._append_audit(
-                            "acquire_multi_rollback",
-                            resource=prev.resource,
-                            owner_pid=prev.owner_pid,
-                            owner_cid=prev.owner_cid,
-                            owner_repo=prev.owner_repo,
-                            fencing_token=prev.fencing_token,
-                            reason="contention" if isinstance(exc, LeaseContentionError) else type(exc).__name__,
-                            detail=f"failed on {safe_resource}",
-                        )
+                    reason = "contention" if isinstance(exc, LeaseContentionError) else type(exc).__name__
+                    for prev in reversed(acquired):
+                        try:
+                            self._append_audit(
+                                "acquire_multi_rollback",
+                                resource=prev.resource,
+                                owner_pid=prev.owner_pid,
+                                owner_cid=prev.owner_cid,
+                                owner_repo=prev.owner_repo,
+                                fencing_token=prev.fencing_token,
+                                reason=reason,
+                                detail=f"failed on {safe_resource}",
+                            )
+                        except OSError:
+                            pass
                     raise
                 acquired.append(lease)
             return acquired
@@ -852,10 +941,30 @@ class ResourceLeaseManager:
         sorted_rev = sorted({validate_resource_name(r) for r in resources}, reverse=True)
         if not sorted_rev:
             return {}
+
+        canonical_tokens: dict[str, int] = {}
+        if fencing_tokens is not None:
+            for raw_key, raw_tok in fencing_tokens.items():
+                key = validate_resource_name(raw_key)
+                tok = _validate_fencing_token(raw_tok)
+                if key in canonical_tokens and canonical_tokens[key] != tok:
+                    raise LeaseFencingError(
+                        f"Conflicting fencing tokens for resource {key!r}: "
+                        f"{canonical_tokens[key]} vs {tok}."
+                    )
+                canonical_tokens[key] = tok
+
+        if not force:
+            missing = [res for res in sorted_rev if res not in canonical_tokens]
+            if missing:
+                raise LeaseFencingError(
+                    f"fencing_tokens missing for release_many resources: {', '.join(sorted(missing))}"
+                )
+
         results: dict[str, bool] = {}
         with _broker_lock(self._lock_path()):
             for safe_resource in sorted_rev:
-                token = fencing_tokens.get(safe_resource) if fencing_tokens is not None else None
+                token = canonical_tokens.get(safe_resource)
                 results[safe_resource] = self._release_unlocked(
                     safe_resource,
                     owner_pid=owner_pid,
@@ -891,7 +1000,7 @@ class ResourceLeaseManager:
         path = self._lease_path(safe_resource)
         try:
             existing = self._read_lease(path)
-        except (TypeError, ValueError, KeyError, json.JSONDecodeError, OSError):
+        except (TypeError, ValueError, KeyError, json.JSONDecodeError):
             existing = None
 
         if existing is None:
@@ -1096,7 +1205,7 @@ class ResourceLeaseManager:
                 continue
             if not isinstance(data, dict):
                 continue
-            if safe_resource is not None and data.get("resource") != safe_resource:
+            if safe_resource is not None and str(data.get("resource", "")).lower() != safe_resource:
                 continue
             entries.append(data)
 
@@ -1291,14 +1400,17 @@ def lease_audit_entries(
 
 
 __all__ = [
+    "FencingTokenStoreError",
     "InvalidResourceNameError",
     "LeaseContentionError",
+    "LeaseError",
     "LeaseFencingError",
     "LeaseOwnershipError",
     "ResourceLease",
     "ResourceLeaseManager",
     "acquire_lease",
     "acquire_leases",
+    "canonicalize_resource_name",
     "default_lease_dir",
     "is_pid_alive",
     "lease_audit_entries",

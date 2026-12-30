@@ -1636,6 +1636,27 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
         default=None,
         help="Home directory override for --heal (defaults to current user home).",
     )
+    p_upgrade.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        default=False,
+        help="Non-interactive mode: never block on stdin; defer consent onboarding marker for first live session.",
+    )
+    p_upgrade.add_argument(
+        "--non-interactive",
+        dest="non_interactive",
+        action="store_true",
+        default=False,
+        help="Run non-interactively without prompting for consent; write pending marker instead.",
+    )
+    p_upgrade.add_argument(
+        "--no-consent",
+        dest="no_consent",
+        action="store_true",
+        default=False,
+        help="Skip interactive consent switchboard prompt during upgrade.",
+    )
     p_upgrade.add_argument("--json", action="store_true", help="Output JSON.")
     p_upgrade.set_defaults(func=cmd_upgrade)
     return p_upgrade

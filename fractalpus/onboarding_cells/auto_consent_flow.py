@@ -1,0 +1,716 @@
+"""Unified auto-consent onboarding & capability playbook sync cell.
+
+Wires all 4 real user entry seams with zero nag loops and strict non-TTY safety:
+1. Initial install (``fractalpus init``)
+2. Manual upgrade (``fractalpus upgrade``)
+3. Background auto-upgrade (``downstream_auto_upgrade``)
+4. First live chat session (``hooks/session_start.py`` / ``hooks/session_start_consent_and_memory.py``)
+
+Core invariants:
+- Pure Python stdlib + existing ``consent_discovery`` / ``capability_playbook_generator`` / ``downstream_auto_upgrade``.
+- Never blocks on stdin when ``sys.stdin.isatty()`` is False, in CI, or when ``--yes``/``--no-consent`` is set.
+- Writes ``.ops/PENDING_CONSENT_ONBOARDING.json`` when headless/non-TTY so the first live chat session offers the switchboard once.
+- Clears ``.ops/PENDING_CONSENT_ONBOARDING.json`` once decisions are recorded; never re-nags already-decided organs.
+- Never prints or stores secret key values — only presence/non-emptiness.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from fractalpus.onboarding.consent_discovery import (
+    ORGAN_IDS,
+    OrganDiscoveryStatus,
+    default_user_config_path,
+    discover_organs,
+    record_consent_decisions,
+)
+from fractalpus.onboarding_cells.capability_playbook_generator import (
+    sync_capability_playbook,
+)
+
+SCHEMA_VERSION: str = "1.0"
+PENDING_MARKER_REL: Path = Path(".ops") / "PENDING_CONSENT_ONBOARDING.json"
+DECIDED_STATES: frozenset[str] = frozenset({"granted", "declined", "deferred"})
+_USER_CONFIG_SECTION: str = "consent_onboarding"
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _read_json_dict(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(payload, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _resolve_user_config_path(user_config_path: str | Path | None = None) -> Path:
+    if user_config_path is not None:
+        return Path(user_config_path).expanduser()
+    return default_user_config_path()
+
+
+def _resolve_repo_root(repo_root: str | Path) -> Path:
+    return Path(repo_root).expanduser().resolve()
+
+
+def _is_ci_env(env: Mapping[str, str] | None = None) -> bool:
+    eff_env = os.environ if env is None else env
+    for key in ("CI", "GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "JENKINS_URL", "FRACTALPUS_NON_INTERACTIVE"):
+        val = str(eff_env.get(key, "")).strip().lower()
+        if val in {"1", "true", "yes", "on"}:
+            return True
+    return False
+
+
+def is_interactive_tty(*, env: Mapping[str, str] | None = None) -> bool:
+    """Return True only when stdin is a real TTY and not in a CI/non-interactive env."""
+    if _is_ci_env(env):
+        return False
+    try:
+        return bool(sys.stdin is not None and sys.stdin.isatty())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def detect_local_organ_signals(
+    repo_root: str | Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    user_config_path: str | Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Detect presence of local keys and CLI tools without leaking secret values."""
+    del user_config_path
+    root = _resolve_repo_root(repo_root)
+    eff_env = os.environ if env is None else env
+    has_openrouter = bool(str(eff_env.get("OPENROUTER_API_KEY", "")).strip())
+    has_jev = bool(str(eff_env.get("JEV_API_KEY", "")).strip())
+    has_codex = shutil.which("codex") is not None
+    has_blood = shutil.which("blood") is not None
+
+    has_chat_logs = False
+    for rel in ((".ops", "chat_logs"), (".ops", "transcripts"), (".codex", "sessions"), (".claude", "chats")):
+        candidate = root.joinpath(*rel)
+        try:
+            if candidate.is_dir() and any(candidate.iterdir()):
+                has_chat_logs = True
+                break
+        except OSError:
+            continue
+
+    return {
+        "openrouter_s2_floor": {
+            "detected": has_openrouter,
+            "signal": "OPENROUTER_API_KEY detected" if has_openrouter else "no key detected",
+        },
+        "hosted_jev_s1": {
+            "detected": has_jev,
+            "signal": "JEV_API_KEY detected" if has_jev else "no key detected",
+        },
+        "peer_reviewer_codex": {
+            "detected": has_codex,
+            "signal": "codex CLI detected" if has_codex else "codex CLI not on PATH",
+        },
+        "native_blood_hooks": {
+            "detected": has_blood,
+            "signal": "blood CLI detected" if has_blood else "native fallback available",
+        },
+        "brownfield_intent_recovery": {
+            "detected": has_chat_logs,
+            "signal": "local chat logs detected" if has_chat_logs else "no local chat logs",
+        },
+        "cross_project_federation": {
+            "detected": False,
+            "signal": "$0 local-only sharing",
+        },
+    }
+
+
+def _load_extended_decisions(user_config_path: str | Path | None = None) -> dict[str, str]:
+    """Read persisted consent decision states (including ``deferred``) from user config."""
+    cfg_path = _resolve_user_config_path(user_config_path)
+    data = _read_json_dict(cfg_path)
+    section = data.get(_USER_CONFIG_SECTION)
+    if not isinstance(section, dict):
+        return {}
+    raw_decisions = section.get("decisions")
+    if not isinstance(raw_decisions, dict):
+        return {}
+    result: dict[str, str] = {}
+    for organ_id, rec in raw_decisions.items():
+        if isinstance(organ_id, str) and isinstance(rec, dict):
+            state = str(rec.get("state") or "").strip().lower()
+            if state:
+                result[organ_id] = state
+    return result
+
+
+def get_auto_upgrade_status(
+    repo_root: str | Path,
+    *,
+    user_config_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Return whether ``auto_upgrade`` is enabled and whether the user has been asked."""
+    root = _resolve_repo_root(repo_root)
+    u_path = _resolve_user_config_path(user_config_path)
+    u_data = _read_json_dict(u_path)
+    r_data = _read_json_dict(root / ".ops" / "fractalpus.json")
+
+    u_au = u_data.get("auto_upgrade") if isinstance(u_data.get("auto_upgrade"), dict) else {}
+    r_au = r_data.get("auto_upgrade") if isinstance(r_data.get("auto_upgrade"), dict) else {}
+    section = u_data.get(_USER_CONFIG_SECTION) if isinstance(u_data.get(_USER_CONFIG_SECTION), dict) else {}
+
+    enabled = bool(r_au.get("enabled") is True or u_au.get("enabled") is True)
+    decided = bool(
+        enabled
+        or section.get("auto_upgrade_decided") is True
+        or r_au.get("decided") is True
+        or u_au.get("decided") is True
+    )
+    return {
+        "enabled": enabled,
+        "decided": decided,
+        "unasked": not decided,
+    }
+
+
+def record_auto_upgrade_decision(
+    enabled: bool,
+    repo_root: str | Path,
+    *,
+    user_config_path: str | Path | None = None,
+    apply_to_repo: bool = True,
+) -> dict[str, Any]:
+    """Persist ``auto_upgrade`` choice and mark it decided so it is not re-asked."""
+    root = _resolve_repo_root(repo_root)
+    u_path = _resolve_user_config_path(user_config_path)
+    now_iso = _utc_now_iso()
+
+    if apply_to_repo:
+        repo_cfg_path = root / ".ops" / "fractalpus.json"
+        repo_data = _read_json_dict(repo_cfg_path)
+        r_au = dict(repo_data.get("auto_upgrade")) if isinstance(repo_data.get("auto_upgrade"), dict) else {}
+        r_au["enabled"] = bool(enabled)
+        r_au["decided"] = True
+        r_au["decided_utc"] = now_iso
+        repo_data["auto_upgrade"] = r_au
+        _atomic_write_json(repo_cfg_path, repo_data)
+
+    u_data = _read_json_dict(u_path)
+    section = dict(u_data.get(_USER_CONFIG_SECTION)) if isinstance(u_data.get(_USER_CONFIG_SECTION), dict) else {}
+    section["auto_upgrade_decided"] = True
+    section["auto_upgrade_enabled"] = bool(enabled)
+    section["auto_upgrade_decided_utc"] = now_iso
+    u_data[_USER_CONFIG_SECTION] = section
+    _atomic_write_json(u_path, u_data)
+    return {"enabled": bool(enabled), "decided": True, "decided_utc": now_iso}
+
+
+def get_unasked_organs(
+    repo_root: str | Path,
+    *,
+    harness: str = "antigravity",
+    user_config_path: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[OrganDiscoveryStatus]:
+    """Return all registered consent organs that are still ``unasked``."""
+    root = _resolve_repo_root(repo_root)
+    cfg_path = _resolve_user_config_path(user_config_path)
+    extended = _load_extended_decisions(cfg_path)
+    statuses = discover_organs(
+        root,
+        harness=harness,
+        user_config_path=cfg_path,
+        env=env,
+    )
+    unasked: list[OrganDiscoveryStatus] = []
+    for item in statuses:
+        ext_state = extended.get(item.organ_id, "")
+        if ext_state in DECIDED_STATES or item.consent_state in DECIDED_STATES:
+            continue
+        unasked.append(item)
+    return unasked
+
+
+def record_deferred_decisions(
+    organ_ids: Sequence[str],
+    *,
+    user_config_path: str | Path | None = None,
+    actor: str = "user",
+    harness: str = "antigravity",
+) -> None:
+    """Persist ``deferred`` decisions so skipped organs do not trigger nag loops."""
+    if not organ_ids:
+        return
+    cfg_path = _resolve_user_config_path(user_config_path)
+    data = _read_json_dict(cfg_path)
+    section = dict(data.get(_USER_CONFIG_SECTION)) if isinstance(data.get(_USER_CONFIG_SECTION), dict) else {}
+    decisions = dict(section.get("decisions")) if isinstance(section.get("decisions"), dict) else {}
+    now_iso = _utc_now_iso()
+    for oid in organ_ids:
+        if oid in ORGAN_IDS:
+            decisions[oid] = {
+                "state": "deferred",
+                "decided_utc": now_iso,
+                "actor": actor,
+                "harness": harness,
+            }
+    section["schema_version"] = SCHEMA_VERSION
+    section["decisions"] = decisions
+    data[_USER_CONFIG_SECTION] = section
+    _atomic_write_json(cfg_path, data)
+
+
+def sync_playbook_safe(
+    repo_root: str | Path,
+    *,
+    force: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Fail-open wrapper around ``sync_capability_playbook``."""
+    try:
+        return sync_capability_playbook(repo_root, force=force, dry_run=dry_run)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "written": False, "changed": False, "error": str(exc)}
+
+
+def read_pending_consent_marker(repo_root: str | Path) -> dict[str, Any]:
+    marker_path = _resolve_repo_root(repo_root) / PENDING_MARKER_REL
+    return _read_json_dict(marker_path)
+
+
+def clear_pending_consent_marker(repo_root: str | Path) -> bool:
+    marker_path = _resolve_repo_root(repo_root) / PENDING_MARKER_REL
+    if marker_path.is_file():
+        try:
+            marker_path.unlink()
+            return True
+        except OSError:
+            return False
+    return False
+
+
+def clear_marker_if_all_decided(
+    repo_root: str | Path,
+    *,
+    user_config_path: str | Path | None = None,
+    harness: str = "antigravity",
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Clear ``.ops/PENDING_CONSENT_ONBOARDING.json`` when no unasked organs remain."""
+    unasked = get_unasked_organs(
+        repo_root,
+        harness=harness,
+        user_config_path=user_config_path,
+        env=env,
+    )
+    au = get_auto_upgrade_status(repo_root, user_config_path=user_config_path)
+    if not unasked and not au["unasked"]:
+        return clear_pending_consent_marker(repo_root)
+    return False
+
+
+def write_pending_consent_marker(
+    repo_root: str | Path,
+    *,
+    reason: str = "init_non_interactive",
+    installed_version: str = "",
+    previous_version: str = "",
+    harness: str = "antigravity",
+    user_config_path: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Write ``.ops/PENDING_CONSENT_ONBOARDING.json`` if any organs or ``auto_upgrade`` are unasked."""
+    root = _resolve_repo_root(repo_root)
+    unasked = get_unasked_organs(
+        root,
+        harness=harness,
+        user_config_path=user_config_path,
+        env=env,
+    )
+    au = get_auto_upgrade_status(root, user_config_path=user_config_path)
+    if not unasked and not au["unasked"]:
+        cleared = clear_pending_consent_marker(root)
+        return {
+            "written": False,
+            "cleared": cleared,
+            "unasked_count": 0,
+            "auto_upgrade_unasked": False,
+        }
+
+    signals = detect_local_organ_signals(root, env=env, user_config_path=user_config_path)
+    now_iso = _utc_now_iso()
+    marker_path = root / PENDING_MARKER_REL
+    existing = _read_json_dict(marker_path)
+    created_utc = str(existing.get("created_utc") or now_iso)
+
+    unasked_items: list[dict[str, Any]] = []
+    for organ in unasked:
+        sig = signals.get(organ.organ_id) or {}
+        unasked_items.append(
+            {
+                "organ_id": organ.organ_id,
+                "display_name": organ.display_name,
+                "benefit": organ.benefit,
+                "cost_summary": organ.cost_summary,
+                "setup_hint": organ.setup_hint,
+                "configured": bool(organ.configured),
+                "eligible": bool(organ.eligible),
+                "detected": bool(sig.get("detected", False)),
+                "detected_signal": str(sig.get("signal") or ""),
+            }
+        )
+
+    payload: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "reason": reason,
+        "harness": harness,
+        "installed_version": str(installed_version or ""),
+        "previous_version": str(previous_version or ""),
+        "created_utc": created_utc,
+        "updated_utc": now_iso,
+        "unasked_organs": unasked_items,
+        "auto_upgrade_unasked": bool(au["unasked"]),
+        "auto_upgrade_enabled": bool(au["enabled"]),
+    }
+    _atomic_write_json(marker_path, payload)
+    return {
+        "written": True,
+        "path": str(marker_path),
+        "unasked_count": len(unasked_items),
+        "unasked_organs": unasked_items,
+        "auto_upgrade_unasked": bool(au["unasked"]),
+    }
+
+
+def format_consent_switchboard_text(
+    unasked: Sequence[OrganDiscoveryStatus],
+    *,
+    auto_upgrade_unasked: bool = False,
+    signals: Mapping[str, Mapping[str, Any]] | None = None,
+) -> str:
+    """Format a plain-English Consent Switchboard summary."""
+    total = len(unasked) + (1 if auto_upgrade_unasked else 0)
+    lines = [
+        f"[CONSENT_ONBOARDING_DUE] {total} Fractalpus capability(ies) need your decision (one-time switchboard; decided items are never re-asked):"
+    ]
+    for idx, organ in enumerate(unasked, start=1):
+        sig = (signals or {}).get(organ.organ_id) or {}
+        det_label = str(sig.get("signal") or "").strip()
+        det_suffix = f" | {det_label}" if det_label else ""
+        lines.append(
+            f"  {idx}. {organ.display_name} [{organ.organ_id}]{det_suffix}\n"
+            f"     Cost: {organ.cost_summary}\n"
+            f"     Why:  {organ.benefit}"
+        )
+    if auto_upgrade_unasked:
+        lines.append(
+            "  + Auto-Upgrade [auto_upgrade]: Keep Fractalpus and .ops/CAPABILITY_PLAYBOOK.md up to date automatically ($0 background check)."
+        )
+    lines.append(
+        "Reply with: 'unlock all' (recommended), 'skip', or choose per organ (grant/decline/defer)."
+    )
+    return "\n".join(lines)
+
+
+def run_interactive_consent_switchboard(
+    repo_root: str | Path,
+    *,
+    reason: str = "init",
+    installed_version: str = "",
+    harness: str = "antigravity",
+    user_config_path: str | Path | None = None,
+    input_fn: Callable[[str], str] = input,
+    print_fn: Callable[[str], Any] = print,
+    env: Mapping[str, str] | None = None,
+    auto_upgrade_explicit: bool = False,
+) -> dict[str, Any]:
+    """Run the plain-English interactive Consent Switchboard for unasked organs only."""
+    root = _resolve_repo_root(repo_root)
+    cfg_path = _resolve_user_config_path(user_config_path)
+    unasked = get_unasked_organs(root, harness=harness, user_config_path=cfg_path, env=env)
+    au = get_auto_upgrade_status(root, user_config_path=cfg_path)
+    offer_au = bool(au["unasked"] and not auto_upgrade_explicit)
+
+    if not unasked and not offer_au:
+        clear_pending_consent_marker(root)
+        return {
+            "prompted": False,
+            "reason": reason,
+            "decided_organs": {},
+            "auto_upgrade_set": None,
+            "marker_cleared": True,
+        }
+
+    signals = detect_local_organ_signals(root, env=env, user_config_path=cfg_path)
+    print_fn(
+        "\n"
+        + format_consent_switchboard_text(
+            unasked,
+            auto_upgrade_unasked=offer_au,
+            signals=signals,
+        )
+    )
+
+    decided: dict[str, str] = {}
+    deferred: list[str] = []
+    auto_upgrade_choice: bool | None = None
+
+    try:
+        if unasked:
+            choice = (
+                input_fn("Unlock all recommended? [A]ll / [C]ustom / [S]kip for now (default: A): ")
+                .strip()
+                .lower()
+            )
+            if choice in ("", "a", "all", "y", "yes", "unlock", "unlock all"):
+                for organ in unasked:
+                    decided[organ.organ_id] = "granted"
+            elif choice in ("s", "skip", "d", "defer", "later"):
+                deferred.extend(organ.organ_id for organ in unasked)
+            elif choice in ("n", "no", "decline", "none"):
+                for organ in unasked:
+                    decided[organ.organ_id] = "declined"
+            else:
+                for organ in unasked:
+                    ans = (
+                        input_fn(f"  {organ.display_name} ({organ.cost_summary}) [g/n/d]: ")
+                        .strip()
+                        .lower()
+                    )
+                    if ans in ("g", "y", "yes", "grant", "enable"):
+                        decided[organ.organ_id] = "granted"
+                    elif ans in ("n", "no", "decline", "deny", "disable"):
+                        decided[organ.organ_id] = "declined"
+                    else:
+                        deferred.append(organ.organ_id)
+
+        if offer_au:
+            au_ans = (
+                input_fn("Enable automatic background Fractalpus upgrades? [Y/n]: ")
+                .strip()
+                .lower()
+            )
+            auto_upgrade_choice = au_ans not in ("n", "no", "false", "0")
+    except (EOFError, KeyboardInterrupt):
+        marker = write_pending_consent_marker(
+            root,
+            reason=f"{reason}_interrupted",
+            installed_version=installed_version,
+            harness=harness,
+            user_config_path=cfg_path,
+            env=env,
+        )
+        return {
+            "prompted": True,
+            "interrupted": True,
+            "decided_organs": {},
+            "deferred_organs": [],
+            "auto_upgrade_set": None,
+            "marker": marker,
+        }
+
+    if decided:
+        record_consent_decisions(
+            decided,
+            user_config_path=cfg_path,
+            actor="user",
+            harness=harness,
+            repo_root=root,
+        )
+    if deferred:
+        record_deferred_decisions(
+            deferred,
+            user_config_path=cfg_path,
+            actor="user",
+            harness=harness,
+        )
+    if auto_upgrade_choice is not None:
+        record_auto_upgrade_decision(
+            auto_upgrade_choice,
+            root,
+            user_config_path=cfg_path,
+            apply_to_repo=True,
+        )
+
+    cleared = clear_pending_consent_marker(root)
+    return {
+        "prompted": True,
+        "interrupted": False,
+        "reason": reason,
+        "decided_organs": decided,
+        "deferred_organs": deferred,
+        "auto_upgrade_set": auto_upgrade_choice,
+        "marker_cleared": cleared,
+    }
+
+
+def unlock_all_organs(
+    repo_root: str | Path,
+    *,
+    enable_auto_upgrade: bool = True,
+    harness: str = "antigravity",
+    user_config_path: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """One-shot helper to grant all currently unasked organs, optionally enable auto-upgrade, and clear marker."""
+    root = _resolve_repo_root(repo_root)
+    cfg_path = _resolve_user_config_path(user_config_path)
+    unasked = get_unasked_organs(root, harness=harness, user_config_path=cfg_path, env=env)
+    to_grant = {organ.organ_id: "granted" for organ in unasked}
+    if to_grant:
+        record_consent_decisions(
+            to_grant,
+            user_config_path=cfg_path,
+            actor="user",
+            harness=harness,
+            repo_root=root,
+        )
+    au_res = record_auto_upgrade_decision(
+        bool(enable_auto_upgrade),
+        root,
+        user_config_path=cfg_path,
+        apply_to_repo=True,
+    )
+    cleared = clear_pending_consent_marker(root)
+    return {
+        "ok": True,
+        "granted": sorted(to_grant.keys()),
+        "auto_upgrade": au_res,
+        "marker_cleared": cleared,
+    }
+
+
+def run_auto_consent_seam(
+    repo_root: str | Path,
+    *,
+    seam: str,
+    non_interactive: bool = False,
+    no_consent: bool = False,
+    auto_upgrade_explicit: bool = False,
+    previous_version: str = "",
+    installed_version: str = "",
+    harness: str = "antigravity",
+    user_config_path: str | Path | None = None,
+    input_fn: Callable[[str], str] = input,
+    print_fn: Callable[[str], Any] = print,
+    env: Mapping[str, str] | None = None,
+    force_playbook: bool = False,
+    dry_run: bool = False,
+    interactive_override: bool | None = None,
+) -> dict[str, Any]:
+    """Unified entry point called by init, upgrade, and background auto-upgrade seams."""
+    root = _resolve_repo_root(repo_root)
+    playbook_res = sync_playbook_safe(root, force=force_playbook, dry_run=dry_run)
+    if dry_run:
+        unasked = get_unasked_organs(root, harness=harness, user_config_path=user_config_path, env=env)
+        au = get_auto_upgrade_status(root, user_config_path=user_config_path)
+        return {
+            "seam": seam,
+            "dry_run": True,
+            "playbook": playbook_res,
+            "unasked_count": len(unasked),
+            "auto_upgrade_unasked": bool(au["unasked"]),
+        }
+
+    is_tty = (
+        bool(interactive_override)
+        if interactive_override is not None
+        else is_interactive_tty(env=env)
+    )
+    should_prompt = bool(is_tty and not non_interactive and not no_consent)
+    if should_prompt:
+        consent_res = run_interactive_consent_switchboard(
+            root,
+            reason=seam,
+            installed_version=installed_version,
+            harness=harness,
+            user_config_path=user_config_path,
+            input_fn=input_fn,
+            print_fn=print_fn,
+            env=env,
+            auto_upgrade_explicit=auto_upgrade_explicit,
+        )
+        return {
+            "seam": seam,
+            "mode": "interactive",
+            "playbook": playbook_res,
+            "consent": consent_res,
+        }
+
+    marker_res = write_pending_consent_marker(
+        root,
+        reason=f"{seam}_non_interactive" if not seam.endswith("auto_upgrade") else seam,
+        installed_version=installed_version,
+        previous_version=previous_version,
+        harness=harness,
+        user_config_path=user_config_path,
+        env=env,
+    )
+    return {
+        "seam": seam,
+        "mode": "deferred_marker",
+        "playbook": playbook_res,
+        "marker": marker_res,
+    }
+
+
+__all__ = [
+    "DECIDED_STATES",
+    "PENDING_MARKER_REL",
+    "SCHEMA_VERSION",
+    "clear_marker_if_all_decided",
+    "clear_pending_consent_marker",
+    "detect_local_organ_signals",
+    "format_consent_switchboard_text",
+    "get_auto_upgrade_status",
+    "get_unasked_organs",
+    "is_interactive_tty",
+    "read_pending_consent_marker",
+    "record_auto_upgrade_decision",
+    "record_deferred_decisions",
+    "run_auto_consent_seam",
+    "run_interactive_consent_switchboard",
+    "sync_playbook_safe",
+    "unlock_all_organs",
+    "write_pending_consent_marker",
+]

@@ -98,6 +98,16 @@ DEFAULT_ASYNC_GRACE_SECONDS: float = 0.05
 _CURRENT_IN_FLIGHT_STATE = threading.local()
 
 
+def current_cancel_event() -> threading.Event | None:
+    """Return the cooperative cancel_event for the currently executing in-flight worker, if any."""
+    state = getattr(_CURRENT_IN_FLIGHT_STATE, "state", None)
+    if isinstance(state, dict):
+        evt = state.get("cancel_event")
+        if isinstance(evt, threading.Event):
+            return evt
+    return None
+
+
 def _terminate_process_tree(proc: Any) -> bool:
     """Force-terminate a child subprocess (and its process tree on Windows) and reap it."""
     if proc is None:
@@ -332,9 +342,33 @@ def is_pid_alive(pid: int) -> bool:
         return False
 
 
+def _is_autopilot_process(pid: int) -> bool | None:
+    """Verify whether ``pid`` belongs to a Fractalpus autopilot process (PID reuse guard).
+
+    Returns ``True`` if cmdline matches, ``False`` if cmdline is readable and clearly
+    belongs to an unrelated process, or ``None`` if process inspection is unavailable.
+    """
+    if psutil is None:
+        return None
+    try:
+        proc = psutil.Process(pid)
+        cmdline = " ".join(proc.cmdline()).lower()
+        if not cmdline.strip():
+            return None
+        return "fractalpus" in cmdline and "autopilot" in cmdline
+    except Exception:
+        return None
+
+
 def _terminate_pid(pid: int) -> bool:
-    """Best-effort graceful termination of another process."""
+    """Best-effort graceful termination of another process with PID reuse guard."""
     if pid <= 0 or pid == os.getpid():
+        return False
+    if _is_autopilot_process(pid) is False:
+        logging.getLogger(__name__).warning(
+            "Refusing to terminate PID %d: process cmdline does not match fractalpus autopilot (PID reuse guard)",
+            pid,
+        )
         return False
     if psutil is not None:
         try:
@@ -490,14 +524,21 @@ class AutopilotDaemonSupervisor:
                         **windows_silent_subprocess_kwargs(),
                         capture_output=True,
                         text=True,
-                        timeout=1.5,
+                        timeout=15.0,
                         check=False,
                     )
                     if proc.returncode == 0:
                         return sum(1 for line in proc.stdout.splitlines() if line.startswith("worktree "))
                 except Exception:
                     pass
-                return 0
+                worktrees_dir = self.repo_dir / ".worktrees"
+                if worktrees_dir.is_dir():
+                    try:
+                        extra = sum(1 for p in worktrees_dir.iterdir() if p.is_dir())
+                        return 1 + extra
+                    except OSError:
+                        pass
+                return 1
 
             self.governor = DynamicResourceGovernor(
                 repo_root=self.repo_dir,
@@ -767,6 +808,9 @@ class AutopilotDaemonSupervisor:
     # Subsystem execution (fail-open, bounded, fast dry-run)
     # ------------------------------------------------------------------
     def _run_merge_train(self, *, dry_run: bool) -> dict[str, Any]:
+        cancel_evt = current_cancel_event()
+        if cancel_evt is not None and cancel_evt.is_set():
+            return {"status": "cancelled", "ok": True, "reason": "cancel_event_set"}
         if dry_run:
             return {
                 "dry_run": True,
@@ -784,6 +828,9 @@ class AutopilotDaemonSupervisor:
         return cycle.to_dict()
 
     def _run_heartbeat(self, *, dry_run: bool) -> dict[str, Any]:
+        cancel_evt = current_cancel_event()
+        if cancel_evt is not None and cancel_evt.is_set():
+            return {"status": "cancelled", "ok": True, "reason": "cancel_event_set"}
         cached = getattr(self, "_heartbeat_daemon", None)
         if cached is None or type(cached) is not HeartbeatSupervisorDaemon:
             cached = HeartbeatSupervisorDaemon(
@@ -812,12 +859,21 @@ class AutopilotDaemonSupervisor:
                 "dispatched": [],
                 "reason": "dry_run_fast_path",
             }
-        sniper = CITriageSniperV2(
-            repo_root=self.repo_dir,
-            dry_run=False,
-            use_jev=True,
-            clock=self._clock,
-        )
+        try:
+            sniper = CITriageSniperV2(
+                repo_root=self.repo_dir,
+                dry_run=False,
+                use_jev=True,
+                governor=self.governor,
+                clock=self._clock,
+            )
+        except TypeError:
+            sniper = CITriageSniperV2(
+                repo_root=self.repo_dir,
+                dry_run=False,
+                use_jev=True,
+                clock=self._clock,
+            )
         return sniper.run_once()
 
     def _run_orphan_reaper(self, *, dry_run: bool) -> dict[str, Any]:
@@ -1309,9 +1365,17 @@ class AutopilotDaemonSupervisor:
                 "dry_run": dry_run,
             }
         try:
+            from fractalpus.autopilot.heartbeat_cells.watchdog_v2 import HeartbeatWatchdogV2
+
             watchdog = AutopilotWatchdog(self.repo_dir)
             health = watchdog.check()
             evicted = watchdog.reclaim_leases(persist=not dry_run)
+            hb_watchdog = HeartbeatWatchdogV2(
+                self.repo_dir,
+                pid_alive_fn=self._pid_alive,
+                clock=self._clock,
+            )
+            hb_age = hb_watchdog._heartbeat_age_sec(self._clock())
             return {
                 "schema_version": "DecisionEffectV1",
                 "organ": "immortality",
@@ -1321,6 +1385,10 @@ class AutopilotDaemonSupervisor:
                 "healthy": health.healthy,
                 "health_status": health.status,
                 "health": health.to_dict(),
+                "heartbeat_watchdog_v2": {
+                    "last_tick_age_sec": hb_age,
+                    "max_heartbeat_stale_sec": hb_watchdog.max_heartbeat_stale_sec,
+                },
                 "evicted_leases_count": len(evicted),
                 "evicted_leases": [item.to_dict() for item in evicted],
             }
@@ -1336,7 +1404,10 @@ class AutopilotDaemonSupervisor:
 
     def _run_disk_worktree_watchdog(self, *, dry_run: bool) -> dict[str, Any]:
         try:
-            from fractalpus.autopilot.disk_worktree_watchdog import DiskWorktreeWatchdog
+            from fractalpus.autopilot.disk_worktree_watchdog import (
+                DiskWorktreeWatchdog,
+                collect_active_shift_worktree_info,
+            )
         except ImportError as exc:
             return {
                 "schema_version": "DecisionEffectV1",
@@ -1347,9 +1418,15 @@ class AutopilotDaemonSupervisor:
                 "dry_run": dry_run,
             }
         try:
+            active_shift_paths, _active_branches = collect_active_shift_worktree_info(
+                self.repo_dir,
+                shifts_dir=self.shifts_dir,
+            )
+            protected_paths = (self.repo_dir, *sorted(active_shift_paths))
             watchdog = DiskWorktreeWatchdog(
                 self.repo_dir,
-                active_worktree_paths=(self.repo_dir,),
+                active_worktree_paths=protected_paths,
+                shifts_dir=self.shifts_dir,
             )
             sweep_receipt = watchdog.sweep(dry_run=dry_run)
             return {
@@ -1582,6 +1659,7 @@ class AutopilotDaemonSupervisor:
         now_mono = time.monotonic()
         now_ts = self._clock()
         evicted: list[str] = []
+        cooperative_joins: list[tuple[str, dict[str, Any], threading.Thread]] = []
         with self._in_flight_lock:
             keys = [name] if name is not None else list(self._in_flight.keys())
             for key in keys:
@@ -1599,6 +1677,23 @@ class AutopilotDaemonSupervisor:
                     continue
                 if self._evict_if_expired_locked(key, existing, now_mono=now_mono, now_ts=now_ts):
                     evicted.append(key)
+                elif (
+                    proc is None
+                    and isinstance(thread, threading.Thread)
+                    and thread.is_alive()
+                    and now_mono >= float(existing.get("lease_expires_mono", float("inf")))
+                ):
+                    cooperative_joins.append((key, existing, thread))
+
+        for key, existing, thread in cooperative_joins:
+            thread.join(timeout=0.05)
+            if not thread.is_alive():
+                with self._in_flight_lock:
+                    if self._in_flight.get(key) is existing:
+                        if self._evict_if_expired_locked(
+                            key, existing, now_mono=time.monotonic(), now_ts=self._clock()
+                        ):
+                            evicted.append(key)
         return evicted
 
     def lease_health(self) -> dict[str, Any]:
@@ -1632,6 +1727,8 @@ class AutopilotDaemonSupervisor:
     def _check_stalled_in_flight(self, name: str, now_ts: float) -> SubsystemReceipt | None:
         cadence = self.cadences[name]
         now_mono = time.monotonic()
+        cooperative_thread: threading.Thread | None = None
+        cooperative_existing: dict[str, Any] | None = None
         with self._in_flight_lock:
             existing = self._in_flight.get(name)
             if existing is None:
@@ -1640,29 +1737,58 @@ class AutopilotDaemonSupervisor:
             if thread.is_alive():
                 if self._evict_if_expired_locked(name, existing, now_mono=now_mono, now_ts=now_ts):
                     return None
-                t0_mono = float(existing.get("t0_mono", now_mono))
-                lease_ttl_s = float(existing.get("lease_ttl_s", self._lease_ttl_for_subsystem(name)))
-                lease_elapsed_s = round(max(0.0, now_mono - t0_mono), 3)
-                lease_remaining_s = round(max(0.0, lease_ttl_s - lease_elapsed_s), 3)
-                return SubsystemReceipt(
-                    name=name,
-                    ok=False,
-                    status="in_flight_timeout",
-                    ran_utc=_utc_iso(now_ts),
-                    duration_ms=0.0,
-                    cadence_sec=cadence,
-                    summary={
-                        "reason": "previous_execution_still_running",
-                        "lease_ttl_s": round(lease_ttl_s, 3),
-                        "lease_elapsed_s": lease_elapsed_s,
-                        "lease_remaining_s": lease_remaining_s,
-                        "evicted": False,
-                        "evicted_count": self._evicted_lease_count.get(name, 0),
-                    },
-                    error="previous_execution_still_running",
-                )
-            self._in_flight.pop(name, None)
-            return None
+                if (
+                    existing.get("process") is None
+                    and now_mono >= float(existing.get("lease_expires_mono", float("inf")))
+                ):
+                    cooperative_thread = thread
+                    cooperative_existing = existing
+            else:
+                self._in_flight.pop(name, None)
+                return None
+
+        if cooperative_thread is not None and cooperative_existing is not None:
+            cooperative_thread.join(timeout=0.05)
+            with self._in_flight_lock:
+                cur = self._in_flight.get(name)
+                if cur is None:
+                    return None
+                if not cooperative_thread.is_alive():
+                    if cur is cooperative_existing:
+                        self._evict_if_expired_locked(
+                            name, cooperative_existing, now_mono=time.monotonic(), now_ts=now_ts
+                        )
+                    return None
+
+        with self._in_flight_lock:
+            existing = self._in_flight.get(name)
+            if existing is None:
+                return None
+            thread = existing["thread"]
+            if not thread.is_alive():
+                self._in_flight.pop(name, None)
+                return None
+            t0_mono = float(existing.get("t0_mono", now_mono))
+            lease_ttl_s = float(existing.get("lease_ttl_s", self._lease_ttl_for_subsystem(name)))
+            lease_elapsed_s = round(max(0.0, time.monotonic() - t0_mono), 3)
+            lease_remaining_s = round(max(0.0, lease_ttl_s - lease_elapsed_s), 3)
+            return SubsystemReceipt(
+                name=name,
+                ok=False,
+                status="in_flight_timeout",
+                ran_utc=_utc_iso(now_ts),
+                duration_ms=0.0,
+                cadence_sec=cadence,
+                summary={
+                    "reason": "previous_execution_still_running",
+                    "lease_ttl_s": round(lease_ttl_s, 3),
+                    "lease_elapsed_s": lease_elapsed_s,
+                    "lease_remaining_s": lease_remaining_s,
+                    "evicted": False,
+                    "evicted_count": self._evicted_lease_count.get(name, 0),
+                },
+                error="previous_execution_still_running",
+            )
 
     def _start_isolated_subsystem(
         self,
@@ -1813,16 +1939,17 @@ class AutopilotDaemonSupervisor:
         evicted_count = self._evicted_lease_count.get(name, 0)
         if evicted_count > 0:
             summary_dict.setdefault("recovered_after_lease_evictions", evicted_count)
-        if summary_dict.get("ok") is False:
+        summary_status = str(summary_dict.get("status") or "").strip().lower()
+        if summary_dict.get("ok") is False or summary_status in {"degraded", "error", "failed"}:
             err_msg = str(
                 summary_dict.get("error")
                 or summary_dict.get("skip_reason")
-                or "subsystem_reported_failure"
+                or (f"subsystem_reported_{summary_status}" if summary_status else "subsystem_reported_failure")
             )
             receipt = SubsystemReceipt(
                 name=name,
                 ok=False,
-                status=str(summary_dict.get("status") or "error"),
+                status=summary_status or "error",
                 ran_utc=_utc_iso(now_ts),
                 duration_ms=elapsed_ms,
                 cadence_sec=cadence,

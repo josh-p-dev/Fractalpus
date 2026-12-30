@@ -3,21 +3,64 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from typing import Any
 
 from fractalpus.commands import CommandSpec
 from fractalpus.resource_lease import (
+    FencingTokenStoreError,
     InvalidResourceNameError,
     LeaseContentionError,
+    LeaseError,
     LeaseFencingError,
     LeaseOwnershipError,
     ResourceLeaseManager,
     acquire_leases,
+    is_pid_alive,
     lease_audit_entries,
     lease_status,
     release_leases,
 )
+
+
+def _default_cli_owner_pid(explicit_pid: int | None, *, ttl_only: bool = False) -> int:
+    """Resolve persistent holder PID for CLI operations.
+
+    When ``--owner-pid`` is omitted, binds to the invoking parent process PID
+    (``os.getppid()``) so the lease survives the short-lived CLI process exit
+    without immediate dead-PID reclamation. Falls back to TTL-only (``0``) if
+    the parent PID is unavailable or ``--ttl-only`` is requested.
+    """
+    if ttl_only:
+        return 0
+    if explicit_pid is not None:
+        return int(explicit_pid)
+    ppid = os.getppid()
+    if ppid > 0 and is_pid_alive(ppid):
+        return ppid
+    return 0
+
+
+def _parse_fencing_tokens_arg(raw_items: list[str] | None) -> dict[str, int]:
+    tokens: dict[str, int] = {}
+    if not raw_items:
+        return tokens
+    for entry in raw_items:
+        for part in entry.split(","):
+            piece = part.strip()
+            if not piece:
+                continue
+            if "=" not in piece:
+                raise ValueError(f"Invalid --fencing-tokens entry {piece!r}; expected resource=token.")
+            res_name, tok_str = piece.split("=", 1)
+            res_name = res_name.strip()
+            try:
+                tok = int(tok_str.strip())
+            except ValueError as exc:
+                raise ValueError(f"Invalid fencing token {tok_str!r} for resource {res_name!r}.") from exc
+            tokens[res_name] = tok
+    return tokens
 
 
 def _emit(payload: dict[str, Any] | list[Any], *, as_json: bool, text: str) -> None:
@@ -34,7 +77,17 @@ def register_parser(subparsers: Any) -> Any:
     p_acq = lease_sub.add_parser("acquire", help="Acquire one or more exclusive resource leases")
     p_acq.add_argument("resource", nargs="+", help="Safe resource name(s) to lease")
     p_acq.add_argument("--ttl", type=float, default=300.0, help="Lease TTL in seconds (default: 300)")
-    p_acq.add_argument("--owner-pid", type=int, default=None, help="Optional owner PID (default: current PID)")
+    p_acq.add_argument(
+        "--owner-pid",
+        type=int,
+        default=None,
+        help="Optional persistent owner PID (default: invoking parent PID)",
+    )
+    p_acq.add_argument(
+        "--ttl-only",
+        action="store_true",
+        help="Acquire a TTL-backed lease with no dead-PID reclamation (owner_pid=0)",
+    )
     p_acq.add_argument("--owner-cid", default="", help="Optional owner conversation/client ID")
     p_acq.add_argument("--owner-repo", default="", help="Optional owner repository identifier")
     p_acq.add_argument("--lease-dir", default=None, help="Directory storing lease files")
@@ -43,11 +96,23 @@ def register_parser(subparsers: Any) -> Any:
 
     p_rel = lease_sub.add_parser("release", help="Release one or more held resource leases")
     p_rel.add_argument("resource", nargs="+", help="Safe resource name(s) to release")
-    p_rel.add_argument("--fencing-token", type=int, default=None, help="Optional fencing token to verify")
+    p_rel.add_argument("--fencing-token", type=int, default=None, help="Fencing token required for non-forced release")
+    p_rel.add_argument(
+        "--fencing-tokens",
+        action="append",
+        default=None,
+        help="Per-resource fencing tokens for batch release (resource=token, repeatable or comma-separated)",
+    )
     p_rel.add_argument("--owner-pid", type=int, default=None, help="Optional owner PID to verify")
     p_rel.add_argument("--owner-cid", default=None, help="Optional owner conversation/client ID to verify")
     p_rel.add_argument("--lease-dir", default=None, help="Directory storing lease files")
-    p_rel.add_argument("--force", action="store_true", help="Force release regardless of owner")
+    p_rel.add_argument(
+        "--force",
+        "--force-admin",
+        dest="force",
+        action="store_true",
+        help="Force admin release regardless of owner or fencing token",
+    )
     p_rel.add_argument("--json", action="store_true", help="Emit JSON output")
     p_rel.set_defaults(func=cmd_lease)
 
@@ -121,11 +186,15 @@ def cmd_lease(args: Any) -> int:
         if action == "acquire":
             raw_resources = args.resource
             resources = [raw_resources] if isinstance(raw_resources, str) else list(raw_resources)
+            effective_pid = _default_cli_owner_pid(
+                getattr(args, "owner_pid", None),
+                ttl_only=bool(getattr(args, "ttl_only", False)),
+            )
             if len(resources) == 1:
                 lease = manager.acquire(
                     resources[0],
                     ttl_seconds=args.ttl,
-                    owner_pid=getattr(args, "owner_pid", None),
+                    owner_pid=effective_pid,
                     owner_cid=args.owner_cid,
                     owner_repo=getattr(args, "owner_repo", ""),
                 )
@@ -142,7 +211,7 @@ def cmd_lease(args: Any) -> int:
                     resources,
                     lease_dir=lease_dir,
                     ttl_seconds=args.ttl,
-                    owner_pid=getattr(args, "owner_pid", None),
+                    owner_pid=effective_pid,
                     owner_cid=args.owner_cid,
                     owner_repo=getattr(args, "owner_repo", ""),
                 )
@@ -161,12 +230,19 @@ def cmd_lease(args: Any) -> int:
         if action == "release":
             raw_resources = args.resource
             resources = [raw_resources] if isinstance(raw_resources, str) else list(raw_resources)
+            rel_pid = getattr(args, "owner_pid", None)
+            if rel_pid is None and getattr(args, "owner_cid", None) is None and not bool(args.force):
+                rel_pid = _default_cli_owner_pid(None)
             if len(resources) == 1:
+                token = getattr(args, "fencing_token", None)
+                if token is None:
+                    parsed = _parse_fencing_tokens_arg(getattr(args, "fencing_tokens", None))
+                    token = parsed.get(resources[0]) or parsed.get(resources[0].lower())
                 released = manager.release(
                     resources[0],
-                    owner_pid=getattr(args, "owner_pid", None),
+                    owner_pid=rel_pid,
                     owner_cid=args.owner_cid,
-                    fencing_token=getattr(args, "fencing_token", None),
+                    fencing_token=token,
                     force=bool(args.force),
                 )
                 _emit(
@@ -179,13 +255,15 @@ def cmd_lease(args: Any) -> int:
                     ),
                 )
             else:
-                token = getattr(args, "fencing_token", None)
-                tokens = {r: token for r in resources} if token is not None else None
+                tokens = _parse_fencing_tokens_arg(getattr(args, "fencing_tokens", None))
+                single_tok = getattr(args, "fencing_token", None)
+                if single_tok is not None and not tokens:
+                    tokens = {r: single_tok for r in resources}
                 results = release_leases(
                     resources,
                     lease_dir=lease_dir,
-                    fencing_tokens=tokens,
-                    owner_pid=getattr(args, "owner_pid", None),
+                    fencing_tokens=tokens or None,
+                    owner_pid=rel_pid,
                     owner_cid=args.owner_cid,
                     force=bool(args.force),
                 )
@@ -197,11 +275,14 @@ def cmd_lease(args: Any) -> int:
             return 0
 
         if action in {"renew", "heartbeat"}:
+            ren_pid = getattr(args, "owner_pid", None)
+            if ren_pid is None and getattr(args, "owner_cid", None) is None:
+                ren_pid = _default_cli_owner_pid(None)
             updated = manager.renew(
                 args.resource,
                 fencing_token=args.fencing_token,
                 ttl_seconds=getattr(args, "ttl", None),
-                owner_pid=getattr(args, "owner_pid", None),
+                owner_pid=ren_pid,
                 owner_cid=getattr(args, "owner_cid", None),
             )
             _emit(
@@ -308,8 +389,10 @@ def cmd_lease(args: Any) -> int:
         return 2
 
     except (
+        FencingTokenStoreError,
         InvalidResourceNameError,
         LeaseContentionError,
+        LeaseError,
         LeaseFencingError,
         LeaseOwnershipError,
         ValueError,

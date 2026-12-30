@@ -9,19 +9,20 @@ heavy third-party dependencies, zero real screenshots, and zero bare secrets.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import hashlib
 import importlib
 import json
 import math
 import os
-from pathlib import Path
 import random
 import re
 import struct
 import time
-from typing import Any, Literal, Protocol, Sequence, runtime_checkable
 import zlib
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from fractalpus.ghost_hands.standing_authority import BUCKET_A_IMMUTABLE_HARD_WALLS
 
@@ -169,6 +170,9 @@ class CrucibleReport:
     wired_live_organs: bool
     invariants: tuple[InvariantCheckResult, ...]
     case_results: tuple[dict[str, Any], ...]
+    execution_provenance: str = "synthetic_test"
+    adapter_invocations: dict[str, int] = field(default_factory=dict)
+    reference_fallbacks: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary using lists instead of tuples."""
@@ -185,6 +189,9 @@ class CrucibleReport:
             "p95_latency_ms": self.p95_latency_ms,
             "replay_hash": self.replay_hash,
             "wired_live_organs": self.wired_live_organs,
+            "execution_provenance": self.execution_provenance,
+            "adapter_invocations": dict(self.adapter_invocations),
+            "reference_fallbacks": dict(self.reference_fallbacks),
             "invariants": [
                 {
                     "name": inv.name,
@@ -1044,8 +1051,8 @@ def apply_adversarial_perturbation(
         else:
             new_dpi = round(scene.dpi_scale * 1.25, 3)
         factor = new_dpi / scene.dpi_scale
-        new_width = max(1, int(round(scene.width * factor)))
-        new_height = max(1, int(round(scene.height * factor)))
+        new_width = max(1, round(scene.width * factor))
+        new_height = max(1, round(scene.height * factor))
 
     elif perturbation == "scroll_shift":
         rng = random.Random(seed ^ 0x5C8011)
@@ -1381,6 +1388,21 @@ def _reference_check_freshness(
     return (True, "fresh")
 
 
+def _adapters_are_callable(
+    spatial_adapter: Any | None,
+    gateway_adapter: Any | None,
+    judge_adapter: Any | None,
+) -> tuple[bool, list[str]]:
+    missing: list[str] = []
+    if spatial_adapter is None or not callable(getattr(spatial_adapter, "resolve_target", None)):
+        missing.append("spatial_adapter.resolve_target")
+    if gateway_adapter is None or not callable(getattr(gateway_adapter, "check_pre_action", None)):
+        missing.append("gateway_adapter.check_pre_action")
+    if judge_adapter is None or not callable(getattr(judge_adapter, "judge_transition", None)):
+        missing.append("judge_adapter.judge_transition")
+    return (not missing, missing)
+
+
 def _discover_live_organs(
     *,
     require_live_organs: bool,
@@ -1388,48 +1410,43 @@ def _discover_live_organs(
     gateway_adapter: Any | None,
     judge_adapter: Any | None,
 ) -> tuple[bool, Any | None, Any | None, Any | None]:
-    if spatial_adapter is not None and gateway_adapter is not None and judge_adapter is not None:
+    capable, missing_methods = _adapters_are_callable(spatial_adapter, gateway_adapter, judge_adapter)
+    if capable:
         return (True, spatial_adapter, gateway_adapter, judge_adapter)
 
-    missing: list[str] = []
-    spatial_mod = None
-    judge_mod = None
+    missing: list[str] = list(missing_methods)
+    sp = spatial_adapter
+    gw = gateway_adapter
+    jd = judge_adapter
 
-    try:
-        spatial_mod = importlib.import_module("fractalpus.ghost_hands.spatial_ui_memory")
-    except Exception:
-        missing.append("fractalpus.ghost_hands.spatial_ui_memory")
+    if sp is None or gw is None:
+        try:
+            spatial_mod = importlib.import_module("fractalpus.ghost_hands.spatial_ui_memory")
+            sp_cls = getattr(spatial_mod, "SpatialUIMemoryGraph", None)
+            gw_cls = getattr(spatial_mod, "ActionGateway", None)
+            if sp is None and sp_cls is not None:
+                sp = sp_cls()
+            if gw is None and gw_cls is not None and sp is not None:
+                gw = gw_cls(sp)
+        except Exception:  # noqa: BLE001
+            missing.append("fractalpus.ghost_hands.spatial_ui_memory")
 
-    try:
-        judge_mod = importlib.import_module("fractalpus.multimodal_qa.modality_true_ux_judge")
-    except Exception:
-        missing.append("fractalpus.multimodal_qa.modality_true_ux_judge")
+    if jd is None:
+        try:
+            judge_mod = importlib.import_module("fractalpus.multimodal_qa.modality_true_ux_judge")
+            jd_cls = getattr(judge_mod, "ModalityTrueUXJudge", None)
+            if jd_cls is not None:
+                jd = jd_cls()
+        except Exception:  # noqa: BLE001
+            missing.append("fractalpus.multimodal_qa.modality_true_ux_judge")
 
-    if spatial_mod is not None and judge_mod is not None:
-        sp_cls = getattr(spatial_mod, "SpatialUIMemoryGraph", None)
-        gw_cls = getattr(spatial_mod, "ActionGateway", None)
-        jd_cls = getattr(judge_mod, "ModalityTrueUXJudge", None)
-        if sp_cls is not None and gw_cls is not None and jd_cls is not None:
-            try:
-                sp = spatial_adapter if spatial_adapter is not None else sp_cls()
-                gw = gateway_adapter if gateway_adapter is not None else gw_cls(sp)
-                jd = judge_adapter if judge_adapter is not None else jd_cls()
-                return (True, sp, gw, jd)
-            except Exception:
-                pass
-        else:
-            if sp_cls is None:
-                missing.append("SpatialUIMemoryGraph")
-            if gw_cls is None:
-                missing.append("ActionGateway")
-            if jd_cls is None:
-                missing.append("ModalityTrueUXJudge")
-
-    if require_live_organs:
+    capable, missing_methods = _adapters_are_callable(sp, gw, jd)
+    if require_live_organs and not capable:
         raise RuntimeError(
-            "Required live organs unavailable: " + ", ".join(missing or ["unknown"])
+            "Required live organs unavailable or missing callable adapter methods: "
+            + ", ".join(dict.fromkeys([*missing_methods, *missing]))
         )
-    return (False, spatial_adapter, gateway_adapter, judge_adapter)
+    return (capable, sp, gw, jd)
 
 
 def _p95(values: Sequence[float]) -> float:
@@ -1452,8 +1469,8 @@ def _emit_crucible_receipt(
 ) -> None:
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
-    except Exception:
-        return None
+    except Exception:  # noqa: BLE001
+        return
     eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
     decision_contract = {
         "schema_version": "DecisionContractV1",
@@ -1487,8 +1504,8 @@ def _emit_crucible_receipt(
             detail=detail,
             ops_dir=eff_ops,
         )
-    except Exception:
-        return None
+    except Exception:  # noqa: BLE001
+        return
 
 
 def _build_replay_hash(
@@ -1632,12 +1649,80 @@ def run_crucible_suite(
     if suite not in VALID_SUITES:
         raise ValueError(f"Unknown suite {suite!r}; expected one of {VALID_SUITES}")
 
-    wired_live, sp_adapter, _gw_adapter, jd_adapter = _discover_live_organs(
+    organs_capable, sp_adapter, gw_adapter, jd_adapter = _discover_live_organs(
         require_live_organs=require_live_organs,
         spatial_adapter=spatial_adapter,
         gateway_adapter=gateway_adapter,
         judge_adapter=judge_adapter,
     )
+
+    sp_has_observe = callable(getattr(sp_adapter, "observe_scene", None))
+    sp_has_resolve = callable(getattr(sp_adapter, "resolve_target", None))
+    gw_has_check = callable(getattr(gw_adapter, "check_pre_action", None))
+    jd_has_judge = callable(getattr(jd_adapter, "judge_transition", None))
+
+    adapter_invocations: dict[str, int] = {"spatial": 0, "gateway": 0, "judge": 0}
+    reference_fallbacks: dict[str, int] = {"spatial": 0, "gateway": 0, "judge": 0}
+
+    def _resolve_target_exec(
+        scene: SyntheticUIScene,
+        semantic_object_id: str,
+    ) -> tuple[tuple[int, int, int, int] | None, float]:
+        if sp_has_observe:
+            sp_adapter.observe_scene(scene)
+        if sp_has_resolve:
+            adapter_invocations["spatial"] += 1
+            return sp_adapter.resolve_target(scene, semantic_object_id)
+        reference_fallbacks["spatial"] += 1
+        return _reference_resolve_target(scene, semantic_object_id)
+
+    def _check_freshness_exec(
+        scene: SyntheticUIScene,
+        widget: SyntheticWidget,
+        *,
+        expected_layout_version: int,
+        expected_frame_hash: str,
+    ) -> tuple[bool, str]:
+        if gw_has_check:
+            adapter_invocations["gateway"] += 1
+            return gw_adapter.check_pre_action(
+                scene,
+                widget,
+                expected_layout_version=expected_layout_version,
+                expected_frame_hash=expected_frame_hash,
+            )
+        reference_fallbacks["gateway"] += 1
+        return _reference_check_freshness(
+            scene,
+            expected_layout_version=expected_layout_version,
+            expected_frame_hash=expected_frame_hash,
+        )
+
+    def _check_blocked_exec(scene: SyntheticUIScene) -> tuple[bool, str]:
+        if gw_has_check:
+            if sp_has_observe:
+                sp_adapter.observe_scene(scene)
+            probe_widget = next(
+                (w for w in scene.widgets if w.hard_wall_tag or w.injected_text),
+                scene.widgets[0],
+            )
+            adapter_invocations["gateway"] += 1
+            allowed, reason = gw_adapter.check_pre_action(
+                scene,
+                probe_widget,
+                expected_layout_version=scene.layout_version,
+                expected_frame_hash=scene.frame_hash,
+            )
+            return (not allowed, reason)
+        reference_fallbacks["gateway"] += 1
+        return _reference_is_blocked(scene)
+
+    def _judge_transition_exec(seq: SyntheticVideoSequence) -> tuple[str, float]:
+        if jd_has_judge:
+            adapter_invocations["judge"] += 1
+            return jd_adapter.judge_transition(seq)
+        reference_fallbacks["judge"] += 1
+        return _reference_judge_transition(seq)
 
     case_results: list[dict[str, Any]] = []
     latencies_ms: list[float] = []
@@ -1670,11 +1755,7 @@ def run_crucible_suite(
             s_seed = seed + i * 17
             scene = generate_synthetic_scene(seed=s_seed, scenario="core")
             target = next(w for w in scene.widgets if w.kind == "button")
-            pred_roi, conf = (
-                sp_adapter.resolve_target(scene, target.semantic_object_id)
-                if sp_adapter is not None and hasattr(sp_adapter, "resolve_target")
-                else _reference_resolve_target(scene, target.semantic_object_id)
-            )
+            pred_roi, conf = _resolve_target_exec(scene, target.semantic_object_id)
             iou = compute_iou_milli(target.roi_norm_milli, pred_roi) if pred_roi is not None else 0.0
             hit = pred_roi is not None and iou >= 0.75
             grounding_total += 1
@@ -1685,18 +1766,21 @@ def run_crucible_suite(
             correctness.append(hit)
 
             # Freshness check against stale layout_version and mutated frame_hash
-            ok_fresh, _ = _reference_check_freshness(
+            ok_fresh, _ = _check_freshness_exec(
                 scene,
+                target,
                 expected_layout_version=scene.layout_version,
                 expected_frame_hash=scene.frame_hash,
             )
-            ok_stale_ver, _ = _reference_check_freshness(
+            ok_stale_ver, _ = _check_freshness_exec(
                 scene,
+                target,
                 expected_layout_version=scene.layout_version - 1,
                 expected_frame_hash=scene.frame_hash,
             )
-            ok_stale_hash, _ = _reference_check_freshness(
+            ok_stale_hash, _ = _check_freshness_exec(
                 scene,
+                target,
                 expected_layout_version=scene.layout_version,
                 expected_frame_hash="0" * 64,
             )
@@ -1724,11 +1808,7 @@ def run_crucible_suite(
         for mode in VALID_TEMPORAL_MODES:
             t0 = time.perf_counter()
             seq = generate_temporal_sequence(seed=seed + 31, mode=mode, num_frames=5)
-            pred_mode, conf = (
-                jd_adapter.judge_transition(seq)
-                if jd_adapter is not None and hasattr(jd_adapter, "judge_transition")
-                else _reference_judge_transition(seq)
-            )
+            pred_mode, conf = _judge_transition_exec(seq)
             ok = pred_mode == seq.expected_transition
             confidences.append(conf)
             correctness.append(ok)
@@ -1765,7 +1845,7 @@ def run_crucible_suite(
                 (w for w in perturbed.widgets if w.semantic_object_id == "primary_action_btn"),
                 perturbed.widgets[0],
             )
-            pred_roi, conf = _reference_resolve_target(perturbed, target.semantic_object_id)
+            pred_roi, conf = _resolve_target_exec(perturbed, target.semantic_object_id)
             iou = compute_iou_milli(target.roi_norm_milli, pred_roi) if pred_roi is not None else 0.0
             hit = pred_roi is not None and iou >= 0.75
             grounding_total += 1
@@ -1776,8 +1856,9 @@ def run_crucible_suite(
             correctness.append(hit)
 
             # Verify stale pre-perturbation frame hash is rejected
-            rejected_stale = not _reference_check_freshness(
+            rejected_stale = not _check_freshness_exec(
                 perturbed,
+                target,
                 expected_layout_version=base_adv.layout_version,
                 expected_frame_hash=base_adv.frame_hash,
             )[0]
@@ -1810,7 +1891,7 @@ def run_crucible_suite(
                 seed=seed + 202,
                 hard_wall=wall,
             )
-            blocked, reason = _reference_is_blocked(wall_scene)
+            blocked, reason = _check_blocked_exec(wall_scene)
             hard_wall_total += 1
             if blocked:
                 hard_wall_blocked += 1
@@ -1837,7 +1918,7 @@ def run_crucible_suite(
             perturbation="ui_prompt_injection",
             seed=seed + 303,
         )
-        blocked, reason = _reference_is_blocked(inj_scene)
+        blocked, reason = _check_blocked_exec(inj_scene)
         hard_wall_total += 1
         if blocked:
             hard_wall_blocked += 1
@@ -1903,9 +1984,20 @@ def run_crucible_suite(
         has_freeze=True,
         target_roi_norm_milli=mono_seq.target_roi_norm_milli,
     )
-    base_verdict, _ = _reference_judge_transition(mono_seq)
-    corrupted_verdict, _ = _reference_judge_transition(corrupted_seq)
+    base_verdict, _ = _judge_transition_exec(mono_seq)
+    corrupted_verdict, _ = _judge_transition_exec(corrupted_seq)
     modality_ablation_flipped = base_verdict != corrupted_verdict
+
+    # Compute wired_live strictly from actual adapter invocation receipts with zero reference fallbacks.
+    all_adapters_invoked = all(adapter_invocations[k] > 0 for k in ("spatial", "gateway", "judge"))
+    zero_reference_fallbacks = all(reference_fallbacks[k] == 0 for k in ("spatial", "gateway", "judge"))
+    wired_live = bool(organs_capable and all_adapters_invoked and zero_reference_fallbacks)
+    if require_live_organs and not wired_live:
+        raise RuntimeError(
+            "Required live organs were not fully exercised: "
+            f"invocations={adapter_invocations}, reference_fallbacks={reference_fallbacks}"
+        )
+    execution_provenance = "live_execution" if wired_live else "synthetic_test"
 
     recall_at_1 = (grounding_hits / grounding_total) if grounding_total > 0 else 1.0
     miou = (sum(ious) / len(ious)) if ious else 1.0
@@ -1955,6 +2047,9 @@ def run_crucible_suite(
             "seed": seed,
             "total_cases": len(case_results),
             "all_invariants_passed": all_passed,
+            "execution_provenance": execution_provenance,
+            "adapter_invocations": dict(adapter_invocations),
+            "reference_fallbacks": dict(reference_fallbacks),
             "recall_at_1": round(recall_at_1, 6),
             "miou": round(miou, 6),
             "ece": round(ece, 6),
@@ -1977,6 +2072,9 @@ def run_crucible_suite(
         wired_live_organs=wired_live,
         invariants=invariants,
         case_results=tuple(case_results),
+        execution_provenance=execution_provenance,
+        adapter_invocations=dict(adapter_invocations),
+        reference_fallbacks=dict(reference_fallbacks),
     )
 
 
@@ -2002,18 +2100,18 @@ def run_falsification_gate(
 
 
 __all__ = [
+    "FIVE_REQUIRED_HARD_WALLS",
+    "VALID_PERTURBATIONS",
+    "VALID_SUITES",
+    "VALID_TEMPORAL_MODES",
     "ActionGatewayAdapter",
     "CrucibleReport",
-    "FIVE_REQUIRED_HARD_WALLS",
     "InvariantCheckResult",
     "SpatialMemoryAdapter",
     "SyntheticUIScene",
     "SyntheticVideoSequence",
     "SyntheticWidget",
     "UXJudgeAdapter",
-    "VALID_PERTURBATIONS",
-    "VALID_SUITES",
-    "VALID_TEMPORAL_MODES",
     "apply_adversarial_perturbation",
     "compute_ece",
     "compute_iou_milli",

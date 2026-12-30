@@ -52,6 +52,7 @@ Workspace {
     "world_state_delta_s0",
     "cutover_oracle_s0",
     "worktree_diff_s0",
+    "seat_fabric_s0",
   ],
   toolchain: "0.0.23",
 }

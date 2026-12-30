@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -571,23 +572,27 @@ _WARNING_SEVERITIES: frozenset[str] = frozenset(
 )
 
 
+_SIBLING_LOADER_LOCK = threading.Lock()
+
+
 def _load_sibling_loader() -> Any:
     """Load `scripts/_sibling_loader.py` without mutating `sys.path`."""
-    existing = sys.modules.get("_sibling_loader")
-    if existing is not None:
-        return existing
-    loader_path = SCRIPTS_DIR / "_sibling_loader.py"
-    spec = importlib.util.spec_from_file_location("_sibling_loader", loader_path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Unable to load _sibling_loader from {loader_path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["_sibling_loader"] = mod
-    try:
-        spec.loader.exec_module(mod)
-    except Exception:
-        sys.modules.pop("_sibling_loader", None)
-        raise
-    return mod
+    with _SIBLING_LOADER_LOCK:
+        existing = sys.modules.get("_sibling_loader")
+        if existing is not None:
+            return existing
+        loader_path = SCRIPTS_DIR / "_sibling_loader.py"
+        spec = importlib.util.spec_from_file_location("_sibling_loader", loader_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Unable to load _sibling_loader from {loader_path}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["_sibling_loader"] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except Exception:
+            sys.modules.pop("_sibling_loader", None)
+            raise
+        return mod
 
 
 def _load_emit_summary() -> Any:

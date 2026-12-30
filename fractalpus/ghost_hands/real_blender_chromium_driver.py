@@ -451,7 +451,7 @@ def build_xdotool_command(
         text = str(step.get("text") or "")
         if not text:
             raise ValueError("key_type step requires non-empty 'text'")
-        return ["xdotool", "type", "--clearmodifiers", "--delay", "12", text]
+        return ["xdotool", "type", "--clearmodifiers", "--delay", "12", "--", text]
 
     raise ValueError(f"Unsupported hardware-input action for xdotool: {action!r}")
 

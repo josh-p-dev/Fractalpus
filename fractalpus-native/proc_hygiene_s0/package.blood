@@ -1,0 +1,6 @@
+Package {
+    name: "proc_hygiene_s0"
+    version: "0.1.0"
+    entry: "proc_hygiene_s0.main"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+}

@@ -1,0 +1,314 @@
+namespace proc_hygiene_s0
+
+@derive(std.Json)
+pub struct ValidatePidResponse {
+    pub ok: bool
+    pub valid: bool
+    pub pid: u64
+    pub reason: str
+}
+
+@derive(std.Json)
+pub struct ProcessNode {
+    pub pid: i64
+    pub ppid: i64
+    pub state: str
+    pub open_handles: u64
+    pub lock_stale: bool
+    pub expected_alive: bool
+}
+
+@derive(std.Json)
+pub struct TreeInput {
+    pub self_pid: u64
+    pub parent_pid: u64
+    pub processes: Vec<ProcessNode>
+}
+
+@derive(std.Json)
+pub struct TreeAnalysisResponse {
+    pub ok: bool
+    pub total_processes: u64
+    pub valid_pids: Vec<u64>
+    pub invalid_pids: Vec<i64>
+    pub zombies: Vec<u64>
+    pub orphans: Vec<u64>
+    pub cycles: Vec<u64>
+    pub stale_locks: Vec<u64>
+    pub handle_leaks: Vec<u64>
+    pub kill_candidates: Vec<u64>
+    pub protected_pids: Vec<u64>
+    pub hygiene_clean: bool
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool
+    pub error: str
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> needs {} {
+    let bytes = std.bytes.of_str(s)
+    if (bytes.len() == 0) {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if (b < 48u8 || b > 57u8) {
+            return .None
+        }
+        let digit = (b - 48u8).to_u64()
+        if (acc > (18446744073709551615u64 - digit) / 10u64) {
+            return .None
+        }
+        acc = acc * 10u64 + digit
+    }
+    .Some(acc)
+}
+
+priv fn is_negative_integer(s: str) -> bool needs {} {
+    let bytes = std.bytes.of_str(s)
+    if (bytes.len() < 2 || bytes[0] != 45u8) {
+        return false
+    }
+    for i in 1u64..bytes.len() {
+        let b = bytes[i]
+        if (b < 48u8 || b > 57u8) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn validate_pid_struct(raw: str, self_pid: u64, parent_pid: u64) -> ValidatePidResponse needs {} {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        return ValidatePidResponse { ok: true, valid: false, pid: 0, reason: "non_numeric" }
+    }
+    if (is_negative_integer(trimmed)) {
+        return ValidatePidResponse { ok: true, valid: false, pid: 0, reason: "non_positive" }
+    }
+    let parsed_opt = parse_u64_strict(trimmed)
+    if (parsed_opt is .Some(pid)) {
+        if (pid == 0) {
+            ValidatePidResponse { ok: true, valid: false, pid: 0, reason: "non_positive" }
+        } else if (pid <= 4) {
+            ValidatePidResponse { ok: true, valid: false, pid, reason: "system_pid" }
+        } else if (self_pid > 0 && pid == self_pid) {
+            ValidatePidResponse { ok: true, valid: false, pid, reason: "self_pid" }
+        } else if (parent_pid > 0 && pid == parent_pid) {
+            ValidatePidResponse { ok: true, valid: false, pid, reason: "parent_pid" }
+        } else {
+            ValidatePidResponse { ok: true, valid: true, pid, reason: "ok" }
+        }
+    } else {
+        ValidatePidResponse { ok: true, valid: false, pid: 0, reason: "non_numeric" }
+    }
+}
+
+pub fn validate_pid(raw: str, self_pid: u64, parent_pid: u64) -> str needs {} {
+    std.json.encode(validate_pid_struct(raw, self_pid, parent_pid))
+}
+
+priv fn push_unique_u64(mut target: Vec<u64>, mut seen: std.SecureMap<u64, bool>, val: u64) needs {} {
+    if (!seen.contains(val)) {
+        seen.insert(val, true)
+        target.push(val)
+    }
+}
+
+priv fn is_in_cycle(start_pid: u64, processes: [ProcessNode], pid_to_idx: std.SecureMap<u64, u64>) -> bool needs { std.sys.Random } {
+    let visited: std.SecureMap<u64, bool> = std.SecureMap.new() catch {
+        std.sys.IoError { .. } => return false
+    }
+    let curr_pid = start_pid
+    while (true) {
+        let idx = pid_to_idx.get(curr_pid) catch {
+            std.NotFound { .. } => return false
+        }
+        let ppid = processes[idx].ppid
+        if (ppid <= 0) {
+            return false
+        }
+        let next_pid = ppid.to_u64()
+        if (next_pid == start_pid) {
+            return true
+        }
+        if (visited.contains(next_pid)) {
+            return false
+        }
+        visited.insert(next_pid, true)
+        curr_pid = next_pid
+    }
+    false
+}
+
+pub fn analyze_tree_struct(input: TreeInput) -> TreeAnalysisResponse needs { std.sys.Random } {
+    let total_processes = input.processes.len()
+    let valid_pids: Vec<u64> = []
+    let invalid_pids: Vec<i64> = []
+    let zombies: Vec<u64> = []
+    let orphans: Vec<u64> = []
+    let cycles: Vec<u64> = []
+    let stale_locks: Vec<u64> = []
+    let handle_leaks: Vec<u64> = []
+    let kill_candidates: Vec<u64> = []
+    let protected_pids: Vec<u64> = []
+
+    let protected_map: std.SecureMap<u64, bool> = std.SecureMap.new() catch {
+        std.sys.IoError { .. } => {
+            return TreeAnalysisResponse {
+                ok: false,
+                total_processes,
+                valid_pids,
+                invalid_pids,
+                zombies,
+                orphans,
+                cycles,
+                stale_locks,
+                handle_leaks,
+                kill_candidates,
+                protected_pids,
+                hygiene_clean: false,
+            }
+        }
+    }
+    let pid_to_idx: std.SecureMap<u64, u64> = std.SecureMap.new() catch {
+        std.sys.IoError { .. } => {
+            return TreeAnalysisResponse {
+                ok: false,
+                total_processes,
+                valid_pids,
+                invalid_pids,
+                zombies,
+                orphans,
+                cycles,
+                stale_locks,
+                handle_leaks,
+                kill_candidates,
+                protected_pids,
+                hygiene_clean: false,
+            }
+        }
+    }
+    let kill_seen: std.SecureMap<u64, bool> = std.SecureMap.new() catch {
+        std.sys.IoError { .. } => {
+            return TreeAnalysisResponse {
+                ok: false,
+                total_processes,
+                valid_pids,
+                invalid_pids,
+                zombies,
+                orphans,
+                cycles,
+                stale_locks,
+                handle_leaks,
+                kill_candidates,
+                protected_pids,
+                hygiene_clean: false,
+            }
+        }
+    }
+
+    if (input.self_pid > 0) {
+        protected_map.insert(input.self_pid, true)
+        protected_pids.push(input.self_pid)
+    }
+    if (input.parent_pid > 0 && !protected_map.contains(input.parent_pid)) {
+        protected_map.insert(input.parent_pid, true)
+        protected_pids.push(input.parent_pid)
+    }
+
+    for i in 0u64..input.processes.len() {
+        let p = input.processes[i]
+        if (p.pid <= 0 || p.pid == 1) {
+            invalid_pids.push(p.pid)
+        } else {
+            let pid_u = p.pid.to_u64()
+            valid_pids.push(pid_u)
+            if (!pid_to_idx.contains(pid_u)) {
+                pid_to_idx.insert(pid_u, i)
+            }
+        }
+    }
+
+    let procs_view = input.processes.view_of()
+    for i in 0u64..input.processes.len() {
+        let p = input.processes[i]
+        if (p.pid <= 0 || p.pid == 1) {
+            continue
+        }
+        let pid_u = p.pid.to_u64()
+        let is_zombie = p.state == "zombie"
+        if (is_zombie) {
+            zombies.push(pid_u)
+        }
+
+        let is_orphan = p.state == "orphan"
+        if (!is_orphan && p.ppid > 0 && p.state != "dead") {
+            let ppid_u = p.ppid.to_u64()
+            if (!pid_to_idx.contains(ppid_u) && ppid_u != input.self_pid && ppid_u != input.parent_pid) {
+                is_orphan = true
+            }
+        }
+        if (is_orphan) {
+            orphans.push(pid_u)
+        }
+
+        let in_cycle = is_in_cycle(pid_u, procs_view, pid_to_idx)
+        if (in_cycle) {
+            cycles.push(pid_u)
+        }
+
+        let is_stale_lock = p.lock_stale || (p.expected_alive && p.state == "dead")
+        if (is_stale_lock) {
+            stale_locks.push(pid_u)
+        }
+
+        let is_handle_leak = p.open_handles > 0 && (p.state == "dead" || p.state == "zombie" || p.lock_stale)
+        if (is_handle_leak) {
+            handle_leaks.push(pid_u)
+        }
+
+        if (is_zombie || is_orphan || in_cycle || is_handle_leak) {
+            if (pid_u > 1 && !protected_map.contains(pid_u)) {
+                push_unique_u64(mut kill_candidates, mut kill_seen, pid_u)
+            }
+        }
+    }
+
+    let hygiene_clean = invalid_pids.is_empty()
+        && zombies.is_empty()
+        && orphans.is_empty()
+        && cycles.is_empty()
+        && stale_locks.is_empty()
+        && handle_leaks.is_empty()
+
+    TreeAnalysisResponse {
+        ok: true,
+        total_processes,
+        valid_pids,
+        invalid_pids,
+        zombies,
+        orphans,
+        cycles,
+        stale_locks,
+        handle_leaks,
+        kill_candidates,
+        protected_pids,
+        hygiene_clean,
+    }
+}
+
+pub fn analyze_tree_json(input_json: str) -> str needs { std.sys.Random } {
+    let req = std.json.decode<TreeInput>(input_json) catch {
+        std.json.Bad { .. } => {
+            return std.json.encode(ErrorResponse {
+                ok: false,
+                error: "invalid_json",
+            })
+        }
+    }
+    std.json.encode(analyze_tree_struct(req))
+}

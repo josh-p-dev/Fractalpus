@@ -823,6 +823,7 @@ def write_sha256sums(
     output_path: Path | str,
     *,
     use_installed_names: bool = False,
+    include_dual_entries: bool = False,
 ) -> Path:
     pairs: dict[str, str] = {}
 
@@ -835,18 +836,65 @@ def write_sha256sums(
             pairs[filename] = digest
     else:
         for entry in entries:
-            raw_name = entry.installed_name if use_installed_names else entry.asset_name
-            filename = _validate_safe_filename(raw_name)
-            digest = _validate_sha256_hex(entry.sha256, context=f"checksum for {filename}")
-            if filename in pairs and not hmac.compare_digest(pairs[filename], digest):
-                raise ValueError(f"Conflicting duplicate checksum for {filename!r}")
-            pairs[filename] = digest
+            if include_dual_entries:
+                raw_names: tuple[str, ...] = (entry.asset_name, entry.installed_name)
+            else:
+                raw_names = (entry.installed_name if use_installed_names else entry.asset_name,)
+            for raw_name in raw_names:
+                filename = _validate_safe_filename(raw_name)
+                digest = _validate_sha256_hex(entry.sha256, context=f"checksum for {filename}")
+                if filename in pairs and not hmac.compare_digest(pairs[filename], digest):
+                    raise ValueError(f"Conflicting duplicate checksum for {filename!r}")
+                pairs[filename] = digest
 
     if not pairs:
         raise ValueError("Cannot write SHA256SUMS with empty entries")
 
     lines = [f"{pairs[name]}  {name}\n" for name in sorted(pairs)]
     return _atomic_write_text(output_path, "".join(lines))
+
+
+def refresh_dual_sha256sums(
+    directory: Path | str,
+    *,
+    target: str,
+    platform_name: str,
+    sha256: str,
+    include_prefixed_file: bool = True,
+) -> dict[str, Any]:
+    validated_target = _validate_target(target)
+    validated_platform = _validate_platform(platform_name)
+    digest = _validate_sha256_hex(sha256, context="sha256")
+    asset_name = asset_name_for(validated_target, validated_platform)
+    installed_name = installed_binary_name(validated_target, validated_platform)
+
+    root = Path(directory)
+    target_paths: list[Path] = [root / MAIN_RELEASE_SHA256SUMS_FILENAME]
+    if include_prefixed_file:
+        target_paths.append(root / SHA256SUMS_FILENAME)
+
+    updated_files: list[str] = []
+    for sums_path in target_paths:
+        merged_pairs: dict[str, str] = {}
+        if sums_path.is_file():
+            try:
+                existing = parse_sha256sums(sums_path)
+            except (OSError, ValueError):
+                existing = {}
+            merged_pairs.update(existing)
+        merged_pairs[asset_name] = digest
+        merged_pairs[installed_name] = digest
+        write_sha256sums(merged_pairs, sums_path)
+        updated_files.append(str(sums_path))
+
+    return {
+        "ok": True,
+        "directory": str(directory),
+        "asset_name": asset_name,
+        "installed_name": installed_name,
+        "sha256": digest,
+        "updated_files": updated_files,
+    }
 
 
 def _parse_sha256sums_text(text: str) -> dict[str, str]:
@@ -1377,8 +1425,19 @@ def verify_manifest_directory(
                     break
         target = entry.target if entry is not None else None
         plat = entry.platform if entry is not None else None
+        candidate_path = root / filename
+        if not candidate_path.is_file() and entry is not None:
+            paired_name = (
+                entry.installed_name
+                if filename == entry.asset_name
+                else (entry.asset_name if filename == entry.installed_name else None)
+            )
+            if paired_name is not None:
+                paired_path = root / paired_name
+                if paired_path.is_file():
+                    candidate_path = paired_path
         results[filename] = verify_binary_sha256(
-            root / filename,
+            candidate_path,
             expected_sha256=sums[filename],
             sha256sums_path=sums_path,
             manifest_path=manifest_path if manifest is not None else None,

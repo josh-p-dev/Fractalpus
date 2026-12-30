@@ -211,7 +211,7 @@ def _append_rsi_deopt_event(
     root = _resolve_repo_root(store_dir, repo_root)
     events_path = root / ".ops" / "rsi" / "events.jsonl"
     idempotency_key = hashlib.sha256(
-        f"{skill_id}|{deopt_code}|{failed_assertion}|{falsifying_receipt}".encode("utf-8")
+        f"{skill_id}|{deopt_code}|{failed_assertion}|{falsifying_receipt}".encode()
     ).hexdigest()
     payload = {
         "skill_id": skill_id,
@@ -295,6 +295,36 @@ def _discover_versions(skill_path: Path) -> list[int]:
     return sorted(set(versions))
 
 
+def _read_skill_health_state(
+    skill_dir: Path,
+    *,
+    degraded: bool = False,
+    enabled: bool = True,
+    rollback_disabled: bool = False,
+) -> str:
+    """Resolve a skill's health_state from ``health.json`` with manifest flag fallbacks."""
+    file_state = ""
+    health_path = skill_dir / "health.json"
+    if health_path.is_file():
+        try:
+            loaded = json.loads(health_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            loaded = None
+        if isinstance(loaded, dict):
+            for key in ("health_state", "status", "health", "state"):
+                val = loaded.get(key)
+                if isinstance(val, str) and val.strip():
+                    file_state = val.strip().lower()
+                    break
+    if file_state and file_state != "unknown":
+        return file_state
+    if degraded or rollback_disabled:
+        return "degraded"
+    if not enabled:
+        return "disabled"
+    return file_state or "unknown"
+
+
 def _resolve_placeholder(
     expr: str,
     inputs: dict[str, Any],
@@ -352,7 +382,7 @@ def _normalize_legacy_manifest_dict(
     Returns ``(normalized_dict, signed_missing_step_index)``.
     """
     if not isinstance(raw, dict):
-        raise ValueError("SmartScriptManifest must be a dict")
+        raise ValueError("SmartScriptManifest must be a dict")  # noqa: TRY004
     raw_steps = raw.get("steps")
     is_unsigned_legacy = not str(raw.get("manifest_sha256") or "").strip()
 
@@ -533,8 +563,14 @@ class SmartScriptStore:
                             "step_count": len(manifest.steps),
                         }
                     )
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
                     summary["error"] = f"{type(exc).__name__}: {exc}"
+                summary["health_state"] = _read_skill_health_state(
+                    entry,
+                    degraded=bool(summary.get("degraded", False)),
+                    enabled=bool(summary.get("enabled", True)),
+                    rollback_disabled=bool(summary.get("rollback_disabled", False)),
+                )
                 results.append(summary)
 
         if self.include_builtin:
@@ -550,6 +586,12 @@ class SmartScriptStore:
                         "enabled": True,
                         "rollback_disabled": False,
                         "degraded": False,
+                        "health_state": _read_skill_health_state(
+                            self.skill_dir(skill_id),
+                            degraded=False,
+                            enabled=True,
+                            rollback_disabled=False,
+                        ),
                         "provenance": "live_execution",
                         "step_count": len(getattr(spec, "steps", ())),
                         "store_path": str(self.skill_dir(skill_id)),
@@ -581,7 +623,10 @@ class SmartScriptStore:
             ):
                 return False
             try:
-                from fractalpus.smartscripts.fleet_ops import get_fleet_catalog, materialize_fleet_skill
+                from fractalpus.smartscripts.fleet_ops import (
+                    get_fleet_catalog,
+                    materialize_fleet_skill,
+                )
             except ImportError:
                 return False
             if skill_id not in get_fleet_catalog():
@@ -609,9 +654,13 @@ class SmartScriptStore:
     ) -> tuple[SmartScriptManifest, Path, Path]:
         """Load ``(manifest, manifest_path, script_path)`` for ``skill_id``."""
         sdir = self.resolve_skill_dir(skill_id)
-        if self.include_builtin and (version is None or version == 1):
-            if sdir == self.skill_dir(skill_id) and self.ensure_builtin(skill_id):
-                sdir = self.resolve_skill_dir(skill_id)
+        if (
+            self.include_builtin
+            and (version is None or version == 1)
+            and sdir == self.skill_dir(skill_id)
+            and self.ensure_builtin(skill_id)
+        ):
+            sdir = self.resolve_skill_dir(skill_id)
         resolved_version = self.get_active_version(skill_id) if version is None else int(version)
         manifest_path = sdir / f"v{resolved_version}.manifest.json"
         if not manifest_path.is_file():

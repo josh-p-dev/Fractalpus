@@ -1721,6 +1721,96 @@ def _render_cone_block(
     return rendered
 
 
+def _try_native_cone_assembly(
+    *,
+    repo_root: Path,
+    scar_hits: Sequence[dict[str, Any]],
+    pheromone_hits: Sequence[dict[str, Any]],
+    eval_ts: float,
+    max_chars: int,
+    top_k: int,
+    timeout_s: float,
+) -> tuple[str | None, bool, str | None, str | None, str | None]:
+    """Attempt native Blood S0 cone-block assembly via ``fractalpus.memory.native_cone_bridge``.
+
+    Returns ``(block, used_native, backend, fallback_reason, binary_sha256)``.
+    Fail-closed: returns ``(None, False, ...)`` whenever the native binary is
+    unavailable, errors, or produces empty/invalid output so callers fall back
+    to ``_render_cone_block``.
+    """
+    if max_chars <= 0 or not (scar_hits or pheromone_hits):
+        return None, False, None, None, None
+    try:
+        from fractalpus.memory.native_cone_bridge import (
+            assemble_memory_cone,
+            resolve_memory_cone_native_bin,
+        )
+    except (ImportError, OSError, ValueError, TypeError) as exc:
+        return None, False, None, f"bridge_import_error:{type(exc).__name__}", None
+
+    native_bin = resolve_memory_cone_native_bin(repo_root=repo_root)
+    if native_bin is None:
+        return None, False, None, None, None
+
+    bridge_scars = [
+        {
+            "record_id": str(h.get("record_id", "")),
+            "summary": str(h.get("summary", "")),
+            "score": float(h.get("score", 0.0)),
+            "trust_tier": ScarTrustTier.RECEIPT_VERIFIED.value,
+            "active": True,
+        }
+        for h in scar_hits
+    ]
+    bridge_pheromones = [
+        {
+            "key": str(h.get("pheromone_id") or h.get("scope") or ""),
+            "scope": str(h.get("scope", "")),
+            "kind": str(h.get("kind", "attract")),
+            "summary": str(h.get("summary", "")),
+            "strength": float(h.get("effective_strength", 0.0)),
+            "deposited_at": float(eval_ts),
+        }
+        for h in pheromone_hits
+    ]
+
+    try:
+        res = assemble_memory_cone(
+            owned_globs=(),
+            scars=bridge_scars,
+            pheromones=bridge_pheromones,
+            now_ts=eval_ts,
+            decay_rate=0.0,
+            max_chars=max_chars,
+            top_k=max(1, int(top_k)),
+            repo_root=repo_root,
+            native_bin=native_bin,
+            timeout_s=timeout_s,
+            prefer_native=True,
+        )
+    except (OSError, ValueError, TypeError, RuntimeError) as exc:
+        return None, False, None, f"bridge_error:{type(exc).__name__}", None
+
+    if res.get("used_native") is True and isinstance(res.get("block"), str) and res["block"].strip():
+        rendered = sanitize_public_text(res["block"])
+        if len(rendered) > max_chars:
+            rendered = _trim_word_boundary(rendered, max_chars)
+        return (
+            rendered,
+            True,
+            str(res.get("backend") or "native_blood_s0"),
+            None,
+            res.get("binary_sha256"),
+        )
+    return (
+        None,
+        False,
+        None,
+        str(res.get("fallback_reason")) if res.get("fallback_reason") is not None else None,
+        res.get("binary_sha256"),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Capability Ledger Recording
 # ---------------------------------------------------------------------------
@@ -2362,14 +2452,50 @@ def inject_cone_memory(
     kept_repels = [h for h in ordered_pheromones if h["kind"] == "repel"]
     kept_others = [h for h in ordered_pheromones if h["kind"] != "repel"]
 
-    # 3. Render compact high-SNR block
-    block = _render_cone_block(
-        repel_hits=kept_repels,
-        scar_hits=scar_hits,
-        ppr_hits=ppr_hits,
-        other_ph_hits=kept_others,
-        max_chars=effective_max_chars,
+    # 3. Render compact high-SNR block (native Blood S0 bridge first when eligible, fail-closed Python fallback)
+    block = ""
+    env_opted_out = (
+        os.environ.get("FRACTALPUS_DISABLE_NATIVE_BLOOD", "").strip().lower()
+        in _NATIVE_OPT_OUT_TRUTHY
     )
+    if (
+        use_native
+        and not env_opted_out
+        and not ppr_hits
+        and (scar_hits or ordered_pheromones)
+    ):
+        (
+            native_block,
+            bridge_native_used,
+            bridge_engine,
+            bridge_fallback_reason,
+            bridge_sha,
+        ) = _try_native_cone_assembly(
+            repo_root=root,
+            scar_hits=scar_hits,
+            pheromone_hits=ordered_pheromones,
+            eval_ts=eval_ts,
+            max_chars=effective_max_chars,
+            top_k=top_k,
+            timeout_s=native_timeout_s,
+        )
+        if bridge_native_used and native_block:
+            block = native_block
+            native_used = True
+            engine = bridge_engine or "native_blood_s0"
+            fallback_reason = None
+            binary_sha256 = bridge_sha or binary_sha256
+        elif bridge_fallback_reason and fallback_reason is None:
+            fallback_reason = bridge_fallback_reason
+
+    if not block:
+        block = _render_cone_block(
+            repel_hits=kept_repels,
+            scar_hits=scar_hits,
+            ppr_hits=ppr_hits,
+            other_ph_hits=kept_others,
+            max_chars=effective_max_chars,
+        )
     effective = bool(block)
     query_ms = (time.perf_counter() - t0) * 1000.0
 

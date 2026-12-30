@@ -111,24 +111,25 @@ def _normalize_version(raw: str | None) -> str | None:
 
 
 def _parse_toml_fallback(text: str) -> dict[str, Any]:
-    """Minimal stdlib-only TOML parser for Python 3.10 covering project metadata."""
+    """Minimal stdlib-only TOML parser for Python 3.10 covering project and build-system metadata."""
     data: dict[str, Any] = {"project": {"scripts": {}, "dependencies": []}}
     section = ""
-    in_deps_array = False
-    deps_buf: list[str] = []
+    in_array_target: tuple[str, str] | None = None
+    array_buf: list[str] = []
 
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        if in_deps_array:
-            deps_buf.append(line)
+        if in_array_target is not None:
+            array_buf.append(line)
             if "]" in line:
-                in_deps_array = False
-                joined = " ".join(deps_buf)
+                sec_key, item_key = in_array_target
+                in_array_target = None
+                joined = " ".join(array_buf)
                 body = joined.split("[", 1)[1].rsplit("]", 1)[0]
-                data["project"]["dependencies"] = re.findall(r'["\']([^"\']+)["\']', body)
-                deps_buf = []
+                data.setdefault(sec_key, {})[item_key] = re.findall(r'["\']([^"\']+)["\']', body)
+                array_buf = []
             continue
         sec_match = re.match(r"^\[([^\]]+)\]\s*$", line)
         if sec_match:
@@ -149,12 +150,25 @@ def _parse_toml_fallback(text: str) -> dict[str, Any]:
                     body = val.split("[", 1)[1].rsplit("]", 1)[0]
                     data["project"]["dependencies"] = re.findall(r'["\']([^"\']+)["\']', body)
                 else:
-                    in_deps_array = True
-                    deps_buf = [val]
+                    in_array_target = ("project", "dependencies")
+                    array_buf = [val]
         elif section == "project.scripts":
             m = re.match(r'^["\']([^"\']+)["\']', val)
             if m:
                 data["project"]["scripts"][key] = m.group(1)
+        elif section == "build-system":
+            bs = data.setdefault("build-system", {})
+            if key == "build-backend":
+                m = re.match(r'^["\']([^"\']+)["\']', val)
+                if m:
+                    bs["build-backend"] = m.group(1)
+            elif key == "backend-path":
+                if "]" in val:
+                    body = val.split("[", 1)[1].rsplit("]", 1)[0]
+                    bs["backend-path"] = re.findall(r'["\']([^"\']+)["\']', body)
+                else:
+                    in_array_target = ("build-system", "backend-path")
+                    array_buf = [val]
     return data
 
 
@@ -467,6 +481,95 @@ def _collect_package_check_files(repo_root: Path, pkg_dir: Path) -> list[Path]:
     return list(selected.keys())
 
 
+def _check_build_backend(repo_root: Path) -> tuple[list[str], dict[str, Any]]:
+    """Validate PEP 517 ``[build-system].build-backend`` in an isolated subprocess."""
+    errors: list[str] = []
+    evidence: dict[str, Any] = {}
+    has_backend_file = (repo_root / "fractalpus" / "_build_backend.py").is_file()
+    pyproject, py_err = _load_pyproject(repo_root)
+    if py_err is not None or pyproject is None:
+        if has_backend_file:
+            errors.append(py_err or "Missing pyproject.toml while fractalpus/_build_backend.py exists")
+        return errors, evidence
+
+    raw_bs = pyproject.get("build-system")
+    bs = raw_bs if isinstance(raw_bs, dict) else {}
+    has_backend_key = "build-backend" in bs
+    raw_backend = bs.get("build-backend")
+
+    if not has_backend_key and not has_backend_file:
+        return errors, evidence
+
+    if not has_backend_key:
+        errors.append(
+            "pyproject.toml missing [build-system].build-backend while fractalpus/_build_backend.py exists"
+        )
+        return errors, evidence
+
+    if not isinstance(raw_backend, str) or not raw_backend.strip():
+        errors.append("pyproject.toml [build-system].build-backend must be a non-empty string")
+        return errors, evidence
+
+    backend_spec = raw_backend.strip()
+    raw_bp = bs.get("backend-path", [])
+    if not isinstance(raw_bp, list) or not all(isinstance(item, str) for item in raw_bp):
+        errors.append("pyproject.toml [build-system].backend-path must be a list of strings")
+        return errors, evidence
+
+    backend_paths = [str((repo_root / item).resolve()) for item in raw_bp]
+    evidence["build_backend"] = backend_spec
+    evidence["backend_path"] = list(raw_bp)
+
+    probe_code = (
+        "import importlib, json, os, sys, traceback\n"
+        "repo_root, backend_spec, bp_json = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+        "backend_paths = json.loads(bp_json)\n"
+        "norm_root = os.path.normcase(os.path.abspath(repo_root))\n"
+        "sys.path[:] = [p for p in sys.path if p != '' and os.path.normcase(os.path.abspath(p)) != norm_root]\n"
+        "for bp in reversed(backend_paths):\n"
+        "    if bp not in sys.path:\n"
+        "        sys.path.insert(0, bp)\n"
+        "mod_name, _, obj_path = backend_spec.partition(':')\n"
+        "if not mod_name:\n"
+        "    print('Empty build-backend module name', file=sys.stderr)\n"
+        "    raise SystemExit(2)\n"
+        "try:\n"
+        "    obj = importlib.import_module(mod_name)\n"
+        "    if obj_path:\n"
+        "        for attr in obj_path.split('.'):\n"
+        "            obj = getattr(obj, attr)\n"
+        "except Exception:\n"
+        "    traceback.print_exc(limit=3)\n"
+        "    raise SystemExit(3)\n"
+        "missing = [h for h in ('build_wheel', 'build_sdist') if not callable(getattr(obj, h, None))]\n"
+        "if missing:\n"
+        "    print(f'build-backend {backend_spec!r} missing callable PEP 517 hook(s): {missing}', file=sys.stderr)\n"
+        "    raise SystemExit(4)\n"
+    )
+    try:
+        probe = subprocess.run(
+            [sys.executable, "-B", "-c", probe_code, str(repo_root), backend_spec, json.dumps(backend_paths)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        errors.append(f"PEP 517 build-backend probe failed to execute: {exc}")
+        return errors, evidence
+
+    evidence["build_backend_probe_rc"] = probe.returncode
+    if probe.returncode != 0:
+        err_lines = [ln for ln in (probe.stderr or probe.stdout).strip().splitlines() if ln.strip()]
+        err_tail = err_lines[-1] if err_lines else "unknown error"
+        errors.append(
+            f"PEP 517 build-backend {backend_spec!r} validation failed (exit {probe.returncode}): {err_tail}"
+        )
+    return errors, evidence
+
+
 def _check_package_importability_and_layout(repo_root: Path) -> ParityCheckResult:
     t0 = time.perf_counter()
     errors: list[str] = []
@@ -494,32 +597,78 @@ def _check_package_importability_and_layout(repo_root: Path) -> ParityCheckResul
         if syntax_errors:
             errors.append(f"Package syntax/read errors: {syntax_errors[:5]}")
 
-    # Check live importability in a clean isolated subprocess when no syntax errors exist
-    # and the repo has a full entrypoint file (avoid polluting current sys.modules).
+    # Check live importability and isolated command discovery in a clean subprocess
+    # (removing repo_root and "" from sys.path after importing fractalpus to simulate
+    # an installed wheel where repo-root scripts/ is NOT on sys.path).
     cli_py = pkg_dir / "cli.py"
     if not errors and cli_py.is_file() and (pkg_dir / "__init__.py").is_file():
-        import_probe = subprocess.run(
-            [
-                sys.executable,
-                "-B",
-                "-c",
-                "import sys; sys.path.insert(0, sys.argv[1]); import fractalpus, fractalpus.cli",
-                str(repo_root),
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-            check=False,
+        probe_script = (
+            "import importlib, os, sys, traceback\n"
+            "repo_root = sys.argv[1]\n"
+            "sys.path.insert(0, repo_root)\n"
+            "try:\n"
+            "    import fractalpus, fractalpus.cli\n"
+            "except Exception:\n"
+            "    traceback.print_exc(limit=3)\n"
+            "    raise SystemExit(1)\n"
+            "norm_root = os.path.normcase(os.path.abspath(repo_root))\n"
+            "sys.path[:] = [p for p in sys.path if p != '' and os.path.normcase(os.path.abspath(p)) != norm_root]\n"
+            "if os.path.isfile(os.path.join(repo_root, 'fractalpus', 'commands', '__init__.py')):\n"
+            "    try:\n"
+            "        cmd_pkg = importlib.import_module('fractalpus.commands')\n"
+            "        if hasattr(cmd_pkg, 'discover_commands'):\n"
+            "            cmd_pkg.discover_commands()\n"
+            "        if hasattr(cmd_pkg, 'get_discovery_errors'):\n"
+            "            disc_errors = cmd_pkg.get_discovery_errors()\n"
+            "            if disc_errors:\n"
+            "                first = disc_errors[0]\n"
+            "                print(f'Command discovery errors ({len(disc_errors)}): {first}', file=sys.stderr)\n"
+            "                raise SystemExit(2)\n"
+            "    except SystemExit:\n"
+            "        raise\n"
+            "    except Exception:\n"
+            "        traceback.print_exc(limit=4)\n"
+            "        raise SystemExit(3)\n"
+            "explicit_modules = [\n"
+            "    ('fractalpus/commands/intervention_credit_cmd.py', 'fractalpus.commands.intervention_credit_cmd'),\n"
+            "    ('fractalpus/routing/canonical_router.py', 'fractalpus.routing.canonical_router'),\n"
+            "    ('fractalpus/commands/cli_cells/cascade_router_cell.py', 'fractalpus.commands.cli_cells.cascade_router_cell'),\n"
+            "]\n"
+            "for rel_path, mod_name in explicit_modules:\n"
+            "    if os.path.isfile(os.path.join(repo_root, *rel_path.split('/'))):\n"
+            "        try:\n"
+            "            importlib.import_module(mod_name)\n"
+            "        except Exception:\n"
+            "            print(f'Isolated import failed for {mod_name}:', file=sys.stderr)\n"
+            "            traceback.print_exc(limit=4)\n"
+            "            raise SystemExit(4)\n"
         )
-        evidence["import_probe_rc"] = import_probe.returncode
-        if import_probe.returncode != 0:
-            err_tail = (import_probe.stderr or import_probe.stdout).strip().splitlines()[-1:]
-            errors.append(
-                f"Package importability probe failed (exit {import_probe.returncode}): "
-                f"{err_tail[0] if err_tail else 'unknown error'}"
+        try:
+            import_probe = subprocess.run(
+                [sys.executable, "-B", "-c", probe_script, str(repo_root)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+                check=False,
             )
+            evidence["import_probe_rc"] = import_probe.returncode
+            if import_probe.returncode != 0:
+                err_lines = [
+                    ln for ln in (import_probe.stderr or import_probe.stdout).strip().splitlines() if ln.strip()
+                ]
+                err_tail = " | ".join(err_lines[-3:]) if err_lines else "unknown error"
+                errors.append(
+                    f"Package importability probe failed (exit {import_probe.returncode}): {err_tail}"
+                )
+        except (OSError, subprocess.SubprocessError) as exc:
+            errors.append(f"Package importability probe failed to execute: {exc}")
+
+    # Validate PEP 517 build-backend declaration and callable hooks when applicable.
+    bb_errors, bb_evidence = _check_build_backend(repo_root)
+    evidence.update(bb_evidence)
+    errors.extend(bb_errors)
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     ok = not errors
@@ -564,8 +713,14 @@ def _check_zero_secrets_and_ops_leaks(repo_root: Path) -> ParityCheckResult:
                     reason = _is_forbidden_path(rel, allow_test_fixtures=True)
                     if reason is not None:
                         tracked_leaks.append(f"{rel} ({reason})")
+            else:
+                err_tail = (proc.stderr or proc.stdout).strip()
+                errors.append(
+                    f"Unable to inspect git ls-files (exit {proc.returncode}): "
+                    f"{err_tail or 'unknown git error'}"
+                )
         except (OSError, subprocess.SubprocessError) as exc:
-            warnings.append(f"Unable to inspect git ls-files: {exc}")
+            errors.append(f"Unable to inspect git ls-files: {exc}")
 
     packaged_leaks: list[str] = []
     packaged_count = 0
@@ -575,12 +730,16 @@ def _check_zero_secrets_and_ops_leaks(repo_root: Path) -> ParityCheckResult:
 
             plugin_files = bb._iter_plugin_files(repo_root)
             packaged_count = len(plugin_files)
+            if packaged_count == 0:
+                errors.append(
+                    "Package payload inspection returned 0 files from _build_backend._iter_plugin_files"
+                )
             for rel, _abs_path in plugin_files:
                 reason = _is_forbidden_path(rel)
                 if reason is not None:
                     packaged_leaks.append(f"{rel} ({reason})")
-        except (ImportError, OSError, ValueError, RuntimeError) as exc:
-            warnings.append(f"Unable to inspect _build_backend payload: {exc}")
+        except (ImportError, OSError, ValueError, RuntimeError, AttributeError) as exc:
+            errors.append(f"Unable to inspect _build_backend payload: {exc}")
 
     evidence["tracked_leaks"] = tracked_leaks
     evidence["packaged_file_count"] = packaged_count

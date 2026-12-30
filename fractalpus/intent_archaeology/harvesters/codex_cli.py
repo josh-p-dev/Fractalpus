@@ -3,15 +3,19 @@
 Scans ``~/.codex/sessions/**/*.jsonl`` and ``~/.codex/history.jsonl`` (or
 custom roots passed for testing), strictly verifies workspace ``cwd`` matches
 ``repo_root``, and extracts ONLY direct human user turns.
+
+Uses an incremental ``(mtime_ns, size)`` index cache and parallel cache-miss
+parsing via ``ThreadPoolExecutor`` for fast rescans on large developer machines.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 import json
 import os
-from pathlib import Path
 import re
+from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
 from fractalpus.intent_archaeology.harvesters import (
@@ -22,6 +26,14 @@ from fractalpus.intent_archaeology.harvesters import (
     make_prompt_id,
     normalize_timestamp_utc,
     path_belongs_to_repo,
+)
+from fractalpus.intent_archaeology.harvesters._index_cache import (
+    CachedFileEntry,
+    HarvesterProgressReporter,
+    canonical_file_key,
+    load_index_cache,
+    resolve_cache_path,
+    save_index_cache,
 )
 
 _ENV_CONTEXT_CWD_RE = re.compile(r"<cwd>\s*([^<\r\n]+?)\s*</cwd>", re.IGNORECASE)
@@ -132,23 +144,22 @@ def _harvest_codex_session_file(
     session_file: Path,
     resolved_root: Path,
 ) -> tuple[bool, list[HarvestedPromptV1]]:
+    records: list[dict[str, Any]] = []
     try:
         mtime = session_file.stat().st_mtime
-        lines = session_file.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+        with session_file.open("r", encoding="utf-8-sig", errors="replace") as fh:
+            for line in fh:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    records.append(obj)
     except OSError:
         return False, []
-
-    records: list[dict[str, Any]] = []
-    for line in lines:
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            obj = json.loads(stripped)
-        except ValueError:
-            continue
-        if isinstance(obj, dict):
-            records.append(obj)
 
     cwds = _extract_session_cwds(records)
     if not cwds or not any(path_belongs_to_repo(c, resolved_root) for c in cwds):
@@ -226,74 +237,114 @@ def _harvest_codex_history_file(
     resolved_root: Path,
 ) -> tuple[int, int, list[HarvestedPromptV1]]:
     """Harvest entries from ``~/.codex/history.jsonl`` strictly scoped to ``resolved_root``."""
-    try:
-        mtime = history_file.stat().st_mtime
-        lines = history_file.read_text(encoding="utf-8-sig", errors="replace").splitlines()
-    except OSError:
-        return 0, 0, []
-
     found: list[HarvestedPromptV1] = []
     matched_sessions: set[str] = set()
     skipped_sessions: set[str] = set()
 
-    for idx, line in enumerate(lines):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            rec = json.loads(stripped)
-        except ValueError:
-            continue
-        if not isinstance(rec, dict):
-            continue
+    try:
+        mtime = history_file.stat().st_mtime
+        with history_file.open("r", encoding="utf-8-sig", errors="replace") as fh:
+            for idx, line in enumerate(fh):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    rec = json.loads(stripped)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
 
-        cwd = rec.get("cwd") or rec.get("workspace") or rec.get("repo_root") or rec.get("project")
-        sid = str(rec.get("session_id") or rec.get("sessionId") or f"history-{idx}")
-        if not isinstance(cwd, str) or not path_belongs_to_repo(cwd, resolved_root):
-            skipped_sessions.add(sid)
-            continue
+                cwd = rec.get("cwd") or rec.get("workspace") or rec.get("repo_root") or rec.get("project")
+                sid = str(rec.get("session_id") or rec.get("sessionId") or f"history-{idx}")
+                if not isinstance(cwd, str) or not path_belongs_to_repo(cwd, resolved_root):
+                    skipped_sessions.add(sid)
+                    continue
 
-        text = str(rec.get("text") or rec.get("prompt") or rec.get("message") or "").strip()
-        if not text or _is_injected_codex_context(text) or is_automated_or_boilerplate_prompt(text):
-            continue
+                text = str(rec.get("text") or rec.get("prompt") or rec.get("message") or "").strip()
+                if not text or _is_injected_codex_context(text) or is_automated_or_boilerplate_prompt(text):
+                    continue
 
-        matched_sessions.add(sid)
-        ts = normalize_timestamp_utc(
-            rec.get("ts") or rec.get("timestamp") or rec.get("timestamp_utc"),
-            fallback_mtime=mtime,
-        )
-        pid = make_prompt_id("codex_cli", sid, ts, text)
-        found.append(
-            HarvestedPromptV1(
-                prompt_id=pid,
-                source_harness="codex_cli",
-                session_id=sid,
-                timestamp_utc=ts,
-                text=text,
-                char_len=len(text),
-                redactions_applied=0,
-                repo_root=resolved_root.as_posix(),
-                source_file=history_file.as_posix(),
-            )
-        )
+                matched_sessions.add(sid)
+                ts = normalize_timestamp_utc(
+                    rec.get("ts") or rec.get("timestamp") or rec.get("timestamp_utc"),
+                    fallback_mtime=mtime,
+                )
+                pid = make_prompt_id("codex_cli", sid, ts, text)
+                found.append(
+                    HarvestedPromptV1(
+                        prompt_id=pid,
+                        source_harness="codex_cli",
+                        session_id=sid,
+                        timestamp_utc=ts,
+                        text=text,
+                        char_len=len(text),
+                        redactions_applied=0,
+                        repo_root=resolved_root.as_posix(),
+                        source_file=history_file.as_posix(),
+                    )
+                )
+    except OSError:
+        return 0, 0, []
 
     return len(matched_sessions), len(skipped_sessions), found
+
+
+def _parse_codex_candidate(
+    kind: str,
+    file_path: Path,
+    resolved_root: Path,
+    *,
+    mtime_ns: int,
+    size: int,
+) -> CachedFileEntry:
+    if kind == "history":
+        m_cnt, s_cnt, h_prompts = _harvest_codex_history_file(file_path, resolved_root)
+        return CachedFileEntry(
+            mtime_ns=mtime_ns,
+            size=size,
+            matched=m_cnt > 0,
+            matching_sessions=m_cnt,
+            skipped_sessions=s_cnt,
+            prompts=tuple(h_prompts),
+        )
+    matched, found = _harvest_codex_session_file(file_path, resolved_root)
+    return CachedFileEntry(
+        mtime_ns=mtime_ns,
+        size=size,
+        matched=matched,
+        matching_sessions=1 if matched else 0,
+        skipped_sessions=0 if matched else 1,
+        prompts=tuple(found),
+    )
 
 
 def harvest_codex_cli(
     repo_root: str | Path,
     *,
     roots: Sequence[Path] | None = None,
+    use_cache: bool = True,
+    cache_path: Path | None = None,
 ) -> HarvesterScanResult:
     """Harvest repo-scoped human prompts from Codex CLI sessions and history."""
     resolved_root = Path(repo_root).resolve()
     scan_roots = [Path(r).expanduser() for r in (roots if roots is not None else default_codex_roots())]
 
-    prompts: list[HarvestedPromptV1] = []
-    files_scanned = 0
-    matching_sessions = 0
-    skipped_other_repo_sessions = 0
+    effective_cache_path = resolve_cache_path(
+        resolved_root,
+        "codex_cli",
+        use_cache=use_cache,
+        cache_path=cache_path,
+        custom_roots=roots,
+    )
+    cache_entries = load_index_cache(
+        effective_cache_path,
+        harness="codex_cli",
+        resolved_repo_root=resolved_root,
+    )
 
+    # Collect all candidate files in deterministic sorted order first.
+    candidates: list[tuple[str, Path, str, int, int]] = []
     for root_dir in scan_roots:
         if not root_dir.is_dir():
             continue
@@ -303,26 +354,97 @@ def harvest_codex_cli(
             for session_file in sorted(sessions_dir.rglob("*.jsonl")):
                 if not session_file.is_file():
                     continue
-                files_scanned += 1
-                matched, found = _harvest_codex_session_file(session_file, resolved_root)
-                if matched:
-                    matching_sessions += 1
-                    prompts.extend(found)
-                else:
-                    skipped_other_repo_sessions += 1
+                try:
+                    st = session_file.stat()
+                except OSError:
+                    continue
+                candidates.append(("session", session_file, canonical_file_key(session_file), st.st_mtime_ns, st.st_size))
 
         history_file = root_dir / "history.jsonl"
         if history_file.is_file():
-            files_scanned += 1
-            m_cnt, s_cnt, h_prompts = _harvest_codex_history_file(history_file, resolved_root)
-            matching_sessions += m_cnt
-            skipped_other_repo_sessions += s_cnt
-            prompts.extend(h_prompts)
+            try:
+                st = history_file.stat()
+            except OSError:
+                continue
+            candidates.append(("history", history_file, canonical_file_key(history_file), st.st_mtime_ns, st.st_size))
+
+    # Partition into cache hits vs cache misses.
+    results_by_index: list[CachedFileEntry | None] = [None] * len(candidates)
+    misses: list[tuple[int, str, Path, str, int, int]] = []
+    live_keys: set[str] = set()
+    progress = HarvesterProgressReporter("codex_cli", len(candidates))
+
+    for idx, (kind, file_path, fkey, mtime_ns, size) in enumerate(candidates):
+        live_keys.add(fkey)
+        cached = cache_entries.get(fkey)
+        if cached is not None and cached.mtime_ns == mtime_ns and cached.size == size:
+            results_by_index[idx] = cached
+            progress.record(is_hit=True, matched=cached.matched)
+        else:
+            misses.append((idx, kind, file_path, fkey, mtime_ns, size))
+
+    # Parse cache misses concurrently (default OS thread count; zero invented caps).
+    cache_dirty = False
+    if len(misses) == 1:
+        idx, kind, file_path, fkey, mtime_ns, size = misses[0]
+        entry = _parse_codex_candidate(kind, file_path, resolved_root, mtime_ns=mtime_ns, size=size)
+        results_by_index[idx] = entry
+        cache_entries[fkey] = entry
+        cache_dirty = True
+        progress.record(is_hit=False, matched=entry.matched)
+    elif len(misses) > 1:
+        with ThreadPoolExecutor() as executor:
+            futures = [
+                (
+                    idx,
+                    fkey,
+                    executor.submit(
+                        _parse_codex_candidate,
+                        kind,
+                        file_path,
+                        resolved_root,
+                        mtime_ns=mtime_ns,
+                        size=size,
+                    ),
+                )
+                for idx, kind, file_path, fkey, mtime_ns, size in misses
+            ]
+            for idx, fkey, fut in futures:
+                entry = fut.result()
+                results_by_index[idx] = entry
+                cache_entries[fkey] = entry
+                cache_dirty = True
+                progress.record(is_hit=False, matched=entry.matched)
+
+    progress.finish()
+
+    # Save updated cache if any miss occurred or stale entries need pruning.
+    has_stale = any(k not in live_keys and not Path(k).is_file() for k in cache_entries)
+    if effective_cache_path is not None and (cache_dirty or has_stale):
+        save_index_cache(
+            effective_cache_path,
+            cache_entries,
+            harness="codex_cli",
+            resolved_repo_root=resolved_root,
+            live_keys=live_keys,
+        )
+
+    # Assemble deterministic output in sorted file order.
+    prompts: list[HarvestedPromptV1] = []
+    matching_sessions = 0
+    skipped_other_repo_sessions = 0
+    for entry in results_by_index:
+        if entry is None:
+            continue
+        matching_sessions += entry.matching_sessions
+        skipped_other_repo_sessions += entry.skipped_sessions
+        if entry.prompts:
+            prompts.extend(entry.prompts)
 
     return HarvesterScanResult(
         harness="codex_cli",
         prompts=tuple(prompts),
-        files_scanned=files_scanned,
+        files_scanned=len(candidates),
         matching_sessions=matching_sessions,
         skipped_other_repo_sessions=skipped_other_repo_sessions,
         roots_scanned=tuple(r.as_posix() for r in scan_roots),

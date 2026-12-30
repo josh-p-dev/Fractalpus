@@ -12,6 +12,8 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 SCHEMA_VERSION = "smartscript.v2"
 ENV_RUNNER_BIN = "FRACTALPUS_SMARTSCRIPT_RUNNER_BIN"
 
@@ -408,6 +410,7 @@ def _python_execute_dag(
                     capture_output=True,
                     text=True,
                     check=False,
+                    **windows_silent_subprocess_kwargs(),
                 )
                 step_ok = proc.returncode == 0
                 if not step_ok and overall_ok:
@@ -483,6 +486,7 @@ def _invoke_native_binary(
             capture_output=True,
             text=True,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except OSError as exc:
         return None, f"Failed to execute native binary '{binary}': {exc}"

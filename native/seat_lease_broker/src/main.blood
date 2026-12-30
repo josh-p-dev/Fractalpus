@@ -1,5 +1,6 @@
 namespace seat_lease_broker
 
+// Consumes SeatLeaseBroker from lease_broker.blood (same seat_lease_broker namespace).
 const VERSION: str = "seat_lease_broker 0.1.0 (blood v0.0.23)"
 
 priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {

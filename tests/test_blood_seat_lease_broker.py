@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 import sys
@@ -11,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+import fractalpus.commands as commands_registry
 from fractalpus.ghost_hands.seat_lease_bridge import (
     BACKEND_BLOOD_S0,
     BACKEND_PYTHON_FALLBACK,
@@ -276,3 +278,68 @@ def test_cli_live_entrypoint_roundtrip() -> None:
     assert bench_payload["ok"] is True
     assert bench_payload["iterations"] == 10
     assert bench_payload["total_ops"] == 30
+
+
+def test_commands_dispatcher_live_entrypoint(capsys: pytest.CaptureFixture[str]) -> None:
+    """Invoke gh-lease-broker directly through the fractalpus.commands registry."""
+    commands_registry.discover_commands()
+    spec = commands_registry.get_command_spec("gh-lease-broker")
+    assert spec is not None
+    assert spec.register_parser is not None
+
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    spec.register_parser(subparsers)
+
+    status_args = parser.parse_args(
+        ["gh-lease-broker", "status", "--json", "--force-fallback"]
+    )
+    rc = status_args.func(status_args)
+    assert rc == 0
+    status_out = json.loads(capsys.readouterr().out)
+    assert status_out["ok"] is True
+    assert status_out["backend"] == BACKEND_PYTHON_FALLBACK
+    assert "active_count" in status_out
+
+    acq_args = parser.parse_args(
+        [
+            "gh-lease-broker",
+            "acquire",
+            "--agent-id",
+            "cmd-test-agent",
+            "--seat-id",
+            "cmd-seat-1",
+            "--hwnd",
+            "0xC0DE",
+            "--profile-dir",
+            "/profiles/cmd-test",
+            "--ttl-ms",
+            "5000",
+            "--now-ms",
+            "2000",
+            "--json",
+            "--force-fallback",
+        ]
+    )
+    assert acq_args.func(acq_args) == 0
+    acq_out = json.loads(capsys.readouterr().out)
+    assert acq_out["ok"] is True
+    assert acq_out["status"] == "GRANTED"
+    token = acq_out["lease"]["lease_token"]
+
+    rel_args = parser.parse_args(
+        [
+            "gh-lease-broker",
+            "release",
+            "--lease-token",
+            token,
+            "--agent-id",
+            "cmd-test-agent",
+            "--json",
+            "--force-fallback",
+        ]
+    )
+    assert rel_args.func(rel_args) == 0
+    rel_out = json.loads(capsys.readouterr().out)
+    assert rel_out["ok"] is True
+    assert rel_out["status"] == "RELEASED"

@@ -6,7 +6,7 @@ import json
 import subprocess
 from pathlib import Path
 
-from fractalpus import cli
+from fractalpus import cli, commands
 from fractalpus.ghost_hands.real_seat_image_builder import (
     SEAT_IMAGE_SPECS,
     audit_dockerfiles,
@@ -148,3 +148,19 @@ def test_cli_dispatch_audit_and_health_gate(capsys) -> None:
     gate_payload = json.loads(capsys.readouterr().out)
     assert gate_payload["ok"] is True
     assert gate_payload["verification_level"] == "unit_verified"
+
+
+def test_commands_live_entrypoint_gh_real_images(capsys) -> None:
+    spec = commands.get_command_spec("gh-real-images")
+    assert spec is not None
+    assert spec.name == "gh-real-images"
+    assert spec.dispatch is not None
+
+    rc = commands.dispatch_passthrough("gh-real-images", ["--audit", "--json"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["verification_level"] == "unit_verified"
+    assert payload["violations"] == []
+    seats = {entry["seat_type"] for entry in payload["results"]}
+    assert {"browser", "blender", "audio"}.issubset(seats)

@@ -325,6 +325,57 @@ class TickLatencyGuard:
                 cooldown_remaining_s=0.0,
             )
 
+    def run_fast_prefilter(
+        self,
+        subsystem: str,
+        payload: dict[str, Any],
+        *,
+        prefer_native: bool = True,
+        binary_path: str | Path | None = None,
+        budget_ms: float | None = None,
+    ) -> TickExecutionResult:
+        """Dispatch a supported autopilot fast-tick prefilter through ``run_tick``."""
+        from fractalpus.autopilot.heartbeat_cells import fast_ticks
+
+        if subsystem == "heartbeat":
+            fn: Callable[..., dict[str, Any]] = fast_ticks.fast_heartbeat_check
+            kwargs: dict[str, Any] = {
+                "elapsed_ms": payload.get("elapsed_ms", 0.0),
+                "budget_ms": payload.get("budget_ms", DEFAULT_BUDGET_MS),
+                "stale_threshold_ms": payload.get(
+                    "stale_threshold_ms", DEFAULT_STALE_THRESHOLD_MS
+                ),
+                "consecutive_failures": payload.get("consecutive_failures", 0),
+                "failure_threshold": payload.get(
+                    "failure_threshold", DEFAULT_FAILURE_THRESHOLD
+                ),
+                "active_lanes": payload.get("active_lanes", 0),
+                "stalled_lanes": payload.get("stalled_lanes", 0),
+                "prefer_native": prefer_native,
+                "binary_path": binary_path,
+            }
+        elif subsystem == "disk_worktree_watchdog":
+            fn = fast_ticks.fast_disk_worktree_check
+            kwargs = {
+                "free_gb": payload.get("free_gb", 0.0),
+                "worktrees": payload.get("worktrees", []),
+                "min_free_gb": payload.get("min_free_gb", 10.0),
+                "prefer_native": prefer_native,
+                "binary_path": binary_path,
+            }
+        elif subsystem == "smartscript_crystallizer":
+            fn = fast_ticks.fast_smartscript_crystallizer_prefilter
+            kwargs = {
+                "candidates": payload.get("candidates", []),
+                "min_repeats": payload.get("min_repeats", 2),
+                "prefer_native": prefer_native,
+                "binary_path": binary_path,
+            }
+        else:
+            raise ValueError(f"Unsupported fast prefilter subsystem: {subsystem!r}")
+
+        return self.run_tick(subsystem, lambda: fn(**kwargs), budget_ms=budget_ms)
+
     def record_observed_latency(
         self,
         subsystem: str,

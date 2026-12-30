@@ -1,0 +1,5 @@
+Package {
+    name: "autopilot_fast_ticks"
+    version: "0.1.0"
+    entry: "autopilot_fast_ticks.main"
+}

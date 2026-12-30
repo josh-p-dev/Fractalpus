@@ -110,6 +110,96 @@ build_rsi_scorecard_banner = _pcp_cell.build_rsi_scorecard_banner
 
 _VITALS_BANNER_CACHE: tuple[Path, float, str] | None = None
 
+_CONSENT_ORGAN_META_STDLIB: tuple[tuple[str, str, str], ...] = (
+    ("openrouter_s2_floor", "OpenRouter :floor Swarm Brain", "~2c/1M input tokens (OpenRouter pay-as-you-go)"),
+    ("hosted_jev_s1", "Hosted Jev Classifier", "~4c/1M input tokens ($0 output; hosted TypeSafe API)"),
+    ("peer_reviewer_codex", "Codex/Astra Peer Sniper", "Existing Codex CLI / API quota"),
+    ("native_blood_hooks", "Native Blood Hooks", "$0 local execution"),
+    ("brownfield_intent_recovery", "Brownfield Intent Recovery", "$0 local extraction"),
+    ("cross_project_federation", "Local Cross-Repo Sharing/Federation", "$0 local-only exchange"),
+)
+_DECIDED_CONSENT_STATES: frozenset[str] = frozenset({"granted", "declined", "deferred"})
+
+
+def _read_pending_consent_onboarding_notice(ws_root: Path, ops_dir: Path) -> str:
+    """Pure-stdlib (<3ms) Seam 4 check emitting ``[CONSENT_ONBOARDING_DUE]`` once until decided."""
+    marker_path = ops_dir / "PENDING_CONSENT_ONBOARDING.json"
+    user_cfg_override = os.environ.get("FRACTALPUS_USER_CONFIG", "").strip()
+    user_cfg_path = Path(user_cfg_override).expanduser() if user_cfg_override else (Path.home() / ".fractalpus" / "config.json")
+
+    def _safe_load_dict(path: Path) -> dict[str, Any]:
+        if not path.is_file():
+            return {}
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8-sig"))
+            return obj if isinstance(obj, dict) else {}
+        except (OSError, ValueError, TypeError):
+            return {}
+
+    user_cfg = _safe_load_dict(user_cfg_path)
+    section = user_cfg.get("consent_onboarding") if isinstance(user_cfg.get("consent_onboarding"), dict) else {}
+    raw_decisions = section.get("decisions") if isinstance(section.get("decisions"), dict) else {}
+    decided_ids: set[str] = set()
+    for oid, rec in raw_decisions.items():
+        if isinstance(oid, str) and isinstance(rec, dict):
+            st = str(rec.get("state") or "").strip().lower()
+            if st in _DECIDED_CONSENT_STATES:
+                decided_ids.add(oid)
+
+    repo_cfg = _safe_load_dict(ops_dir / "fractalpus.json")
+    r_au = repo_cfg.get("auto_upgrade") if isinstance(repo_cfg.get("auto_upgrade"), dict) else {}
+    u_au = user_cfg.get("auto_upgrade") if isinstance(user_cfg.get("auto_upgrade"), dict) else {}
+    au_enabled = bool(r_au.get("enabled") is True or u_au.get("enabled") is True)
+    au_decided = bool(
+        au_enabled
+        or section.get("auto_upgrade_decided") is True
+        or r_au.get("decided") is True
+        or u_au.get("decided") is True
+    )
+    au_unasked = not au_decided
+
+    marker = _safe_load_dict(marker_path)
+    unasked_lines: list[str] = []
+    if marker and isinstance(marker.get("unasked_organs"), list):
+        for item in marker["unasked_organs"]:
+            if not isinstance(item, dict):
+                continue
+            oid = str(item.get("organ_id") or "").strip()
+            if not oid or oid in decided_ids:
+                continue
+            name = str(item.get("display_name") or oid).strip()
+            cost = str(item.get("cost_summary") or "").strip()
+            sig = str(item.get("detected_signal") or "").strip()
+            sig_part = f" | {sig}" if sig else ""
+            unasked_lines.append(f"  - {name} [{oid}]: {cost}{sig_part}")
+        if marker.get("auto_upgrade_unasked") is True and au_unasked:
+            unasked_lines.append(
+                "  - Auto-Upgrade [auto_upgrade]: $0 background check (keeps Fractalpus & .ops/CAPABILITY_PLAYBOOK.md synced)"
+            )
+    else:
+        for oid, label, cost in _CONSENT_ORGAN_META_STDLIB:
+            if oid in decided_ids:
+                continue
+            det = ""
+            if oid == "openrouter_s2_floor" and str(os.environ.get("OPENROUTER_API_KEY", "")).strip():
+                det = " | OPENROUTER_API_KEY detected"
+            elif oid == "hosted_jev_s1" and str(os.environ.get("JEV_API_KEY", "")).strip():
+                det = " | JEV_API_KEY detected"
+            unasked_lines.append(f"  - {label} [{oid}]: {cost}{det}")
+        if au_unasked:
+            unasked_lines.append(
+                "  - Auto-Upgrade [auto_upgrade]: $0 background check (currently off; offer opt-in)"
+            )
+
+    if not unasked_lines:
+        return ""
+    return (
+        f"[CONSENT_ONBOARDING_DUE] {len(unasked_lines)} unasked Fractalpus capability(ies) ready — "
+        "offer a 1-reply 'unlock all' switchboard (run `fractalpus consent-onboarding unlock-all` on yes, "
+        "or `record --organ <id> --state declined|deferred` to stop asking forever):\n"
+        + "\n".join(unasked_lines)
+    )
+
 
 def _read_jsonl_tail_rows(path: Path, *, max_bytes: int = 32768) -> list[dict[str, Any]]:
     """Read tail JSON object rows from a JSONL file in pure stdlib."""
@@ -429,6 +519,12 @@ def _build_session_injection_with_pending(
                     header_bits.append(_au_notice)
         except Exception as exc:  # noqa: BLE001
             _record_degraded_organ("session_auto_upgrade", exc, context="session_start", ops_dir=ops_dir)
+        try:
+            _co_notice = _read_pending_consent_onboarding_notice(ws_root, ops_dir)
+            if _co_notice:
+                header_bits.append(_co_notice)
+        except Exception as exc:  # noqa: BLE001
+            _record_degraded_organ("consent_onboarding_due", exc, context="session_start", ops_dir=ops_dir)
     compounding_heartbeat = build_compounding_heartbeat() if is_coordinator else ""
     if is_coordinator:
         try:

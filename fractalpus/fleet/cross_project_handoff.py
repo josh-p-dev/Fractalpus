@@ -269,6 +269,125 @@ class HandoffReceipt:
         )
 
 
+@dataclass
+class HandoffPackage:
+    """Schema-versioned, airlock-verified cross-project handoff package."""
+
+    package_id: str
+    source_repo: str
+    source_visibility: str
+    target_repo: str
+    target_visibility: str
+    release_tag: str
+    expected_version: str
+    artifacts: list[str] = field(default_factory=list)
+    context_payload: dict[str, Any] = field(default_factory=dict)
+    envelope_id: str = ""
+    correlation_id: str = ""
+    created_at: str = field(default_factory=_utc_now_iso)
+    content_sha256: str = ""
+    schema_version: str = SCHEMA_VERSION
+
+    def to_dict(self, *, include_digest: bool = True) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "schema_version": self.schema_version,
+            "package_id": self.package_id,
+            "source_repo": self.source_repo,
+            "source_visibility": self.source_visibility,
+            "target_repo": self.target_repo,
+            "target_visibility": self.target_visibility,
+            "release_tag": self.release_tag,
+            "expected_version": self.expected_version,
+            "artifacts": list(self.artifacts),
+            "context_payload": dict(self.context_payload),
+            "envelope_id": self.envelope_id,
+            "correlation_id": self.correlation_id,
+            "created_at": self.created_at,
+        }
+        if include_digest:
+            data["content_sha256"] = self.content_sha256 or compute_canonical_sha256(data)
+        return data
+
+    def to_json(self, *, indent: int = 2) -> str:
+        return json.dumps(self.to_dict(), sort_keys=True, indent=indent, ensure_ascii=False) + "\n"
+
+    def with_computed_digest(self) -> HandoffPackage:
+        digest = compute_canonical_sha256(self.to_dict(include_digest=False))
+        return dataclasses.replace(self, content_sha256=digest)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> HandoffPackage:
+        required = (
+            "package_id",
+            "source_repo",
+            "source_visibility",
+            "target_repo",
+            "target_visibility",
+            "release_tag",
+            "expected_version",
+        )
+        missing = [k for k in required if k not in data]
+        if missing:
+            raise HandoffIntegrityError(
+                [
+                    AirlockViolation(
+                        rule_id="MISSING_FIELD",
+                        field_path=k,
+                        category="integrity",
+                        message=f"Missing required package field '{k}'",
+                        redacted_excerpt=f"<MISSING:{k}>",
+                    )
+                    for k in missing
+                ]
+            )
+        return cls(
+            schema_version=str(data.get("schema_version", "")),
+            package_id=str(data["package_id"]),
+            source_repo=str(data["source_repo"]),
+            source_visibility=str(data["source_visibility"]),
+            target_repo=str(data["target_repo"]),
+            target_visibility=str(data["target_visibility"]),
+            release_tag=str(data["release_tag"]),
+            expected_version=str(data["expected_version"]),
+            artifacts=list(data.get("artifacts", [])),
+            context_payload=dict(data.get("context_payload", {})),
+            envelope_id=str(data.get("envelope_id", "")),
+            correlation_id=str(data.get("correlation_id", "")),
+            created_at=str(data.get("created_at", "")),
+            content_sha256=str(data.get("content_sha256", "")),
+        )
+
+    @classmethod
+    def from_json(cls, raw: str) -> HandoffPackage:
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise HandoffIntegrityError(
+                [
+                    AirlockViolation(
+                        rule_id="INVALID_JSON",
+                        field_path="",
+                        category="integrity",
+                        message=f"Malformed handoff package JSON: {exc}",
+                        redacted_excerpt="<INVALID_JSON>",
+                    )
+                ]
+            ) from exc
+        if not isinstance(data, Mapping):
+            raise HandoffIntegrityError(
+                [
+                    AirlockViolation(
+                        rule_id="INVALID_PAYLOAD_TYPE",
+                        field_path="",
+                        category="integrity",
+                        message="Handoff package JSON must be an object",
+                        redacted_excerpt="<INVALID_PAYLOAD_TYPE>",
+                    )
+                ]
+            )
+        return cls.from_dict(data)
+
+
 # Rule tuple: (rule_id, category, compiled_regex, message)
 _SCAN_RULES: tuple[tuple[str, str, re.Pattern[str], str], ...] = (
     # Secrets / API keys / tokens
@@ -342,6 +461,40 @@ _SCAN_RULES: tuple[tuple[str, str, re.Pattern[str], str], ...] = (
         re.compile(r"(?<![A-Za-z0-9_])\.env(?:\.(?:local|production|staging|development))?(?![A-Za-z0-9_])", re.IGNORECASE),
         "Forbidden .env secret file reference detected",
     ),
+    (
+        "AIRGAP_OPS_CAPTURES",
+        "airgap",
+        re.compile(
+            r"(?:^|[\s'\"`\\/;,:=(\[])\.ops[\\/]+captures(?:[\\/]|$|[\s'\"`),;])",
+            re.IGNORECASE,
+        ),
+        "Forbidden .ops/captures/ private capture path detected",
+    ),
+    (
+        "AIRGAP_CUL_CAPTURE",
+        "airgap",
+        re.compile(r"\.cul-capture\.(?:png|mp4)\b", re.IGNORECASE),
+        "Forbidden local capture media (*.cul-capture.png/*.cul-capture.mp4) detected",
+    ),
+)
+
+# Additional rules enforced whenever a payload targets public visibility.
+_PUBLIC_SCAN_RULES: tuple[tuple[str, str, re.Pattern[str], str], ...] = (
+    (
+        "PUBLIC_AIRGAP_OPS_PATH",
+        "airgap",
+        re.compile(
+            r"(?:^|[\s'\"`\\/;,:=(\[])\.ops(?:[\\/]|$|[\s'\"`),;])",
+            re.IGNORECASE,
+        ),
+        "Internal .ops/ path forbidden in public handoff payload",
+    ),
+    (
+        "PUBLIC_AIRGAP_INTERNAL_ONLY",
+        "airgap",
+        re.compile(r"\binternal[-_]?only\b", re.IGNORECASE),
+        "Internal-only artifact reference forbidden in public handoff payload",
+    ),
 )
 
 _HIGH_ENTROPY_ASSIGN_RE = re.compile(
@@ -349,10 +502,17 @@ _HIGH_ENTROPY_ASSIGN_RE = re.compile(
 )
 
 
-def _scan_string(value: str, field_path: str, violations: list[AirlockViolation]) -> None:
+def _scan_string(
+    value: str,
+    field_path: str,
+    violations: list[AirlockViolation],
+    *,
+    is_public_target: bool = False,
+) -> None:
     if not value:
         return
-    for rule_id, category, pattern, message in _SCAN_RULES:
+    rules = _SCAN_RULES + _PUBLIC_SCAN_RULES if is_public_target else _SCAN_RULES
+    for rule_id, category, pattern, message in rules:
         match = pattern.search(value)
         if match:
             violations.append(
@@ -379,48 +539,63 @@ def _scan_string(value: str, field_path: str, violations: list[AirlockViolation]
             break
 
 
-def _scan_recursive(obj: Any, field_path: str, violations: list[AirlockViolation]) -> None:
+def _scan_recursive(
+    obj: Any,
+    field_path: str,
+    violations: list[AirlockViolation],
+    *,
+    is_public_target: bool = False,
+) -> None:
     if isinstance(obj, str):
-        _scan_string(obj, field_path, violations)
+        _scan_string(obj, field_path, violations, is_public_target=is_public_target)
     elif dataclasses.is_dataclass(obj) and not isinstance(obj, type):
         for f in dataclasses.fields(obj):
             sub_path = f"{field_path}.{f.name}" if field_path else f.name
-            _scan_recursive(getattr(obj, f.name), sub_path, violations)
+            _scan_recursive(getattr(obj, f.name), sub_path, violations, is_public_target=is_public_target)
     elif isinstance(obj, Mapping):
         for k, v in obj.items():
             key_str = str(k)
             key_path = f"{field_path}[key:{key_str}]" if field_path else f"[key:{key_str}]"
             if isinstance(k, str):
-                _scan_string(k, key_path, violations)
+                _scan_string(k, key_path, violations, is_public_target=is_public_target)
             val_path = f"{field_path}.{key_str}" if field_path else key_str
-            _scan_recursive(v, val_path, violations)
+            _scan_recursive(v, val_path, violations, is_public_target=is_public_target)
     elif isinstance(obj, (list, tuple)):
         for idx, item in enumerate(obj):
-            _scan_recursive(item, f"{field_path}[{idx}]", violations)
+            _scan_recursive(item, f"{field_path}[{idx}]", violations, is_public_target=is_public_target)
     elif isinstance(obj, (set, frozenset)):
         for idx, item in enumerate(sorted(obj, key=str)):
-            _scan_recursive(item, f"{field_path}{{{idx}}}", violations)
+            _scan_recursive(item, f"{field_path}{{{idx}}}", violations, is_public_target=is_public_target)
 
 
-def scan_payload_for_airlock_violations(payload: Any) -> list[AirlockViolation]:
+def scan_payload_for_airlock_violations(
+    payload: Any,
+    *,
+    target_visibility: str | None = None,
+) -> list[AirlockViolation]:
     """Recursively scan any payload for Bucket-A airlock violations."""
     violations: list[AirlockViolation] = []
-    _scan_recursive(payload, "", violations)
 
-    # Check private -> public airgap rule for TaskHandoffEnvelope or matching dict
+    # Check private -> public airgap rule for envelope, package, or matching dict
     source_vis: str | None = None
-    target_vis: str | None = None
-    if isinstance(payload, TaskHandoffEnvelope):
+    inferred_target_vis: str | None = None
+    if isinstance(payload, (TaskHandoffEnvelope, HandoffPackage)):
         source_vis = payload.source_visibility
-        target_vis = payload.target_visibility
+        inferred_target_vis = payload.target_visibility
     elif isinstance(payload, Mapping):
         sv = payload.get("source_visibility")
         tv = payload.get("target_visibility")
-        if isinstance(sv, str) and isinstance(tv, str):
+        if isinstance(sv, str):
             source_vis = sv
-            target_vis = tv
+        if isinstance(tv, str):
+            inferred_target_vis = tv
 
-    if source_vis == "private" and target_vis == "public":
+    effective_target_vis = target_visibility if target_visibility is not None else inferred_target_vis
+    is_public_target = effective_target_vis == "public"
+
+    _scan_recursive(payload, "", violations, is_public_target=is_public_target)
+
+    if source_vis == "private" and effective_target_vis == "public":
         violations.append(
             AirlockViolation(
                 rule_id="AIRGAP_PRIVATE_TO_PUBLIC",
@@ -435,13 +610,13 @@ def scan_payload_for_airlock_violations(payload: Any) -> list[AirlockViolation]:
 
 
 class BucketAAirlockScanner:
-    """Fail-closed scanner for cross-project handoff envelopes and receipts."""
+    """Fail-closed scanner for cross-project handoff envelopes, packages, and receipts."""
 
-    def scan(self, payload: Any) -> list[AirlockViolation]:
-        return scan_payload_for_airlock_violations(payload)
+    def scan(self, payload: Any, *, target_visibility: str | None = None) -> list[AirlockViolation]:
+        return scan_payload_for_airlock_violations(payload, target_visibility=target_visibility)
 
-    def assert_clean(self, payload: Any) -> None:
-        violations = self.scan(payload)
+    def assert_clean(self, payload: Any, *, target_visibility: str | None = None) -> None:
+        violations = self.scan(payload, target_visibility=target_visibility)
         if violations:
             raise BucketAAirlockError(violations)
 
@@ -539,6 +714,162 @@ def _verify_receipt_integrity(
                 )
             ]
         )
+
+
+def _verify_package_integrity(
+    package: HandoffPackage,
+    raw_data: Mapping[str, Any],
+    *,
+    expected_version: str | None = None,
+    expected_release_tag: str | None = None,
+) -> None:
+    if package.schema_version != SCHEMA_VERSION:
+        raise HandoffIntegrityError(
+            [
+                AirlockViolation(
+                    rule_id="SCHEMA_VERSION_MISMATCH",
+                    field_path="schema_version",
+                    category="integrity",
+                    message=f"Unsupported schema_version '{package.schema_version}' (expected '{SCHEMA_VERSION}')",
+                    redacted_excerpt=package.schema_version,
+                )
+            ]
+        )
+    expected_digest = compute_canonical_sha256(raw_data)
+    if not package.content_sha256 or package.content_sha256 != expected_digest:
+        raise HandoffIntegrityError(
+            [
+                AirlockViolation(
+                    rule_id="DIGEST_MISMATCH",
+                    field_path="content_sha256",
+                    category="integrity",
+                    message="Canonical SHA-256 digest mismatch on handoff package",
+                    redacted_excerpt="<DIGEST_MISMATCH>",
+                )
+            ]
+        )
+    if expected_version is not None and package.expected_version != expected_version:
+        raise HandoffIntegrityError(
+            [
+                AirlockViolation(
+                    rule_id="VERSION_MISMATCH",
+                    field_path="expected_version",
+                    category="integrity",
+                    message=f"Package expected_version '{package.expected_version}' != '{expected_version}'",
+                    redacted_excerpt="<VERSION_MISMATCH>",
+                )
+            ]
+        )
+    if expected_release_tag is not None and package.release_tag != expected_release_tag:
+        raise HandoffIntegrityError(
+            [
+                AirlockViolation(
+                    rule_id="RELEASE_TAG_MISMATCH",
+                    field_path="release_tag",
+                    category="integrity",
+                    message=f"Package release_tag '{package.release_tag}' != '{expected_release_tag}'",
+                    redacted_excerpt="<RELEASE_TAG_MISMATCH>",
+                )
+            ]
+        )
+
+
+def package_handoff(
+    *,
+    source_repo: str,
+    target_repo: str,
+    release_tag: str,
+    expected_version: str,
+    source_visibility: str = "private",
+    target_visibility: str = "private",
+    artifacts: Iterable[str] | None = None,
+    context_payload: Mapping[str, Any] | None = None,
+    package_id: str | None = None,
+    envelope_id: str = "",
+    correlation_id: str = "",
+    output_path: str | Path | None = None,
+    scanner: BucketAAirlockScanner | None = None,
+) -> HandoffPackage:
+    """Build, airlock-scan fail-closed, digest, and optionally persist a ``HandoffPackage``."""
+    if source_visibility not in VALID_VISIBILITIES:
+        raise ValueError(f"Invalid source_visibility: {source_visibility!r}")
+    if target_visibility not in VALID_VISIBILITIES:
+        raise ValueError(f"Invalid target_visibility: {target_visibility!r}")
+
+    resolved_package_id = validate_safe_token(
+        package_id or f"pkg-{uuid.uuid4().hex[:12]}",
+        "package_id",
+    )
+    if envelope_id:
+        validate_safe_token(envelope_id, "envelope_id")
+    if correlation_id:
+        validate_safe_token(correlation_id, "correlation_id")
+
+    pkg = HandoffPackage(
+        schema_version=SCHEMA_VERSION,
+        package_id=resolved_package_id,
+        source_repo=source_repo,
+        source_visibility=source_visibility,
+        target_repo=target_repo,
+        target_visibility=target_visibility,
+        release_tag=release_tag,
+        expected_version=expected_version,
+        artifacts=list(artifacts or ()),
+        context_payload=dict(context_payload or {}),
+        envelope_id=envelope_id,
+        correlation_id=correlation_id,
+    ).with_computed_digest()
+
+    active_scanner = scanner or BucketAAirlockScanner()
+    active_scanner.assert_clean(pkg, target_visibility=target_visibility)
+
+    if output_path is not None:
+        _atomic_write_json(Path(output_path), pkg.to_dict())
+    return pkg
+
+
+def verify_handoff_package(
+    package_or_path: str | Path | HandoffPackage | Mapping[str, Any],
+    *,
+    expected_version: str | None = None,
+    expected_release_tag: str | None = None,
+    scanner: BucketAAirlockScanner | None = None,
+) -> HandoffPackage:
+    """Verify package schema, SHA-256 digest, version/tag expectations, and airlock cleanliness."""
+    if isinstance(package_or_path, HandoffPackage):
+        pkg = package_or_path
+        raw_data: Mapping[str, Any] = pkg.to_dict()
+    elif isinstance(package_or_path, Mapping):
+        raw_data = package_or_path
+        pkg = HandoffPackage.from_dict(raw_data)
+    else:
+        path = Path(package_or_path)
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise HandoffIntegrityError(
+                [
+                    AirlockViolation(
+                        rule_id="PACKAGE_UNREADABLE",
+                        field_path="",
+                        category="integrity",
+                        message=f"Could not read handoff package: {exc}",
+                        redacted_excerpt="<PACKAGE_UNREADABLE>",
+                    )
+                ]
+            ) from exc
+        pkg = HandoffPackage.from_json(raw_text)
+        raw_data = json.loads(raw_text)
+
+    _verify_package_integrity(
+        pkg,
+        raw_data,
+        expected_version=expected_version,
+        expected_release_tag=expected_release_tag,
+    )
+    active_scanner = scanner or BucketAAirlockScanner()
+    active_scanner.assert_clean(pkg, target_visibility=pkg.target_visibility)
+    return pkg
 
 
 class CrossProjectHandoffRelay:
@@ -694,3 +1025,51 @@ class CrossProjectHandoffRelay:
         _verify_receipt_integrity(receipt, raw_data, expected_correlation_id=expected_correlation_id)
         self.scanner.assert_clean(receipt)
         return receipt
+
+    def package_handoff(
+        self,
+        *,
+        source_repo: str,
+        target_repo: str,
+        release_tag: str,
+        expected_version: str,
+        source_visibility: str = "private",
+        target_visibility: str = "private",
+        artifacts: Iterable[str] | None = None,
+        context_payload: Mapping[str, Any] | None = None,
+        package_id: str | None = None,
+        envelope_id: str = "",
+        correlation_id: str = "",
+        output_path: str | Path | None = None,
+    ) -> HandoffPackage:
+        """Build, airlock-scan fail-closed, digest, and optionally persist a ``HandoffPackage``."""
+        return package_handoff(
+            source_repo=source_repo,
+            target_repo=target_repo,
+            release_tag=release_tag,
+            expected_version=expected_version,
+            source_visibility=source_visibility,
+            target_visibility=target_visibility,
+            artifacts=artifacts,
+            context_payload=context_payload,
+            package_id=package_id,
+            envelope_id=envelope_id,
+            correlation_id=correlation_id,
+            output_path=output_path,
+            scanner=self.scanner,
+        )
+
+    def verify_handoff_package(
+        self,
+        package_or_path: str | Path | HandoffPackage | Mapping[str, Any],
+        *,
+        expected_version: str | None = None,
+        expected_release_tag: str | None = None,
+    ) -> HandoffPackage:
+        """Verify package integrity and airlock cleanliness using this relay's scanner."""
+        return verify_handoff_package(
+            package_or_path,
+            expected_version=expected_version,
+            expected_release_tag=expected_release_tag,
+            scanner=self.scanner,
+        )

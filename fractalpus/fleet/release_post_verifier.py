@@ -17,10 +17,12 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 SCHEMA_VERSION = "1.0.0"
 DEFAULT_GITHUB_API_BASE = "https://api.github.com"
@@ -58,6 +60,43 @@ class ReleaseVerificationReceipt:
     canary_output: str = ""
     canary_stderr: str = ""
     venv_path: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    def to_json(self, *, indent: int | None = 2) -> str:
+        return json.dumps(self.to_dict(), indent=indent, sort_keys=True)
+
+
+@dataclasses.dataclass
+class RepoConvergenceResult:
+    """Per-repository live parity and version convergence verification result."""
+
+    repo_name: str
+    expected_version: str
+    actual_version: str
+    parity_ok: bool
+    version_matched: bool
+    converged: bool
+    rollback_triggered: bool
+    rollback_ok: bool | None = None
+    error: str = ""
+    details: dict[str, Any] = dataclasses.field(default_factory=dict)
+
+
+@dataclasses.dataclass
+class FleetConvergenceReceipt:
+    """Structured receipt emitted by post-release fleet convergence verification."""
+
+    schema_version: str
+    release_tag: str
+    expected_version: str
+    converged: bool
+    rollback_triggered: bool
+    mismatched_repos: list[str]
+    repo_results: list[RepoConvergenceResult]
+    timestamp_utc: str
+    duration_ms: float
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -284,6 +323,7 @@ class ReleasePostVerifier:
                 text=True,
                 timeout=install_timeout_s,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             if create_proc.returncode != 0:
                 install_exit_code = create_proc.returncode
@@ -304,6 +344,7 @@ class ReleasePostVerifier:
                     text=True,
                     timeout=install_timeout_s,
                     check=False,
+                    **windows_silent_subprocess_kwargs(),
                 )
                 install_duration_ms = (time.perf_counter() - install_start) * 1000.0
                 install_exit_code = install_proc.returncode
@@ -328,6 +369,7 @@ class ReleasePostVerifier:
                         text=True,
                         timeout=canary_timeout_s,
                         check=False,
+                        **windows_silent_subprocess_kwargs(),
                     )
                     canary_duration_ms = (time.perf_counter() - canary_start) * 1000.0
                     canary_exit_code = canary_proc.returncode
@@ -530,6 +572,212 @@ class ReleasePostVerifier:
             )
         finally:
             shutil.rmtree(dl_dir, ignore_errors=True)
+
+    def verify_fleet_convergence(
+        self,
+        repos: Sequence[Any],
+        *,
+        expected_version: str,
+        release_tag: str = "",
+        probe_fn: Callable[[Any], Mapping[str, Any] | str] | None = None,
+        rollback_fn: Callable[[Any, str], Any] | None = None,
+    ) -> FleetConvergenceReceipt:
+        """Verify live version convergence and parity across enrolled downstream repos.
+
+        When any repository reports a version mismatch or parity failure, marks
+        ``converged=False`` and ``rollback_triggered=True``, records the repo in
+        ``mismatched_repos``, and invokes ``rollback_fn(repo, reason)`` if supplied.
+        """
+        started = time.perf_counter()
+        repo_results: list[RepoConvergenceResult] = []
+        mismatched_repos: list[str] = []
+        any_rollback_triggered = False
+
+        for repo in repos:
+            repo_name = _extract_repo_name(repo)
+            actual_version = ""
+            parity_ok = False
+            error = ""
+            details: dict[str, Any] = {}
+
+            try:
+                raw_probe = probe_fn(repo) if probe_fn is not None else _default_probe_repo(repo)
+            except Exception as exc:  # noqa: BLE001 - isolate probe_fn failures per repo
+                error = f"Probe failed for {repo_name}: {exc}"
+            else:
+                if isinstance(raw_probe, str):
+                    actual_version = raw_probe.strip()
+                    parity_ok = True
+                elif isinstance(raw_probe, Mapping):
+                    actual_version = str(
+                        raw_probe.get("version") or raw_probe.get("actual_version") or ""
+                    ).strip()
+                    parity_ok = bool(raw_probe.get("parity_ok", True))
+                    error = str(raw_probe.get("error", ""))
+                    details = dict(raw_probe)
+                else:
+                    actual_version = str(raw_probe).strip()
+                    parity_ok = bool(actual_version)
+
+            version_matched = actual_version == expected_version
+            repo_converged = version_matched and parity_ok
+            rollback_triggered = False
+            rollback_ok: bool | None = None
+
+            if not repo_converged:
+                mismatched_repos.append(repo_name)
+                reasons: list[str] = []
+                if not version_matched:
+                    reasons.append(
+                        f"version mismatch (expected {expected_version!r}, got {actual_version!r})"
+                    )
+                if not parity_ok:
+                    reasons.append("parity check failed")
+                if error:
+                    reasons.append(error)
+                reason = "; ".join(reasons)
+                if not error:
+                    error = reason
+
+                rollback_triggered = True
+                any_rollback_triggered = True
+                if rollback_fn is not None:
+                    try:
+                        rb_outcome = rollback_fn(repo, reason)
+                    except Exception as exc:  # noqa: BLE001 - record rollback_fn failures in receipt
+                        rollback_ok = False
+                        error = f"{error}; rollback failed: {exc}"
+                    else:
+                        if isinstance(rb_outcome, bool):
+                            rollback_ok = rb_outcome
+                        elif isinstance(rb_outcome, Mapping):
+                            rollback_ok = bool(
+                                rb_outcome.get("ok", rb_outcome.get("rollback_ok", True))
+                            )
+                        elif rb_outcome is None:
+                            rollback_ok = True
+                        else:
+                            rollback_ok = bool(rb_outcome)
+
+            repo_results.append(
+                RepoConvergenceResult(
+                    repo_name=repo_name,
+                    expected_version=expected_version,
+                    actual_version=actual_version,
+                    parity_ok=parity_ok,
+                    version_matched=version_matched,
+                    converged=repo_converged,
+                    rollback_triggered=rollback_triggered,
+                    rollback_ok=rollback_ok,
+                    error=error,
+                    details=details,
+                )
+            )
+
+        all_converged = not mismatched_repos
+        return FleetConvergenceReceipt(
+            schema_version=SCHEMA_VERSION,
+            release_tag=release_tag,
+            expected_version=expected_version,
+            converged=all_converged,
+            rollback_triggered=any_rollback_triggered,
+            mismatched_repos=mismatched_repos,
+            repo_results=repo_results,
+            timestamp_utc=_utc_now_iso(),
+            duration_ms=(time.perf_counter() - started) * 1000.0,
+        )
+
+
+def _extract_repo_name(repo: Any) -> str:
+    if isinstance(repo, str):
+        return repo
+    if isinstance(repo, Mapping):
+        for key in ("name", "repo_name", "repo", "path"):
+            val = repo.get(key)
+            if val:
+                return str(val)
+        return str(repo)
+    for attr in ("name", "repo_name", "repo", "path"):
+        val = getattr(repo, attr, None)
+        if val:
+            return str(val)
+    return str(repo)
+
+
+def _default_probe_repo(repo: Any) -> dict[str, Any]:
+    probe_cmd: Any = None
+    repo_path: str | Path | None = None
+    if isinstance(repo, Mapping):
+        probe_cmd = repo.get("probe_command")
+        repo_path = repo.get("path")
+    elif not isinstance(repo, str):
+        probe_cmd = getattr(repo, "probe_command", None)
+        repo_path = getattr(repo, "path", None)
+
+    if isinstance(probe_cmd, str):
+        cmd = shlex.split(probe_cmd)
+    elif isinstance(probe_cmd, Sequence) and not isinstance(probe_cmd, (bytes, bytearray)):
+        cmd = [str(part) for part in probe_cmd]
+    else:
+        cmd = [sys.executable, "-m", "fractalpus", "status", "--json"]
+
+    cwd = str(repo_path) if repo_path else None
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"version": "", "parity_ok": False, "error": str(exc)}
+
+    stdout = proc.stdout.strip()
+    if stdout:
+        try:
+            payload = json.loads(stdout)
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, Mapping):
+            version = str(payload.get("version") or payload.get("actual_version") or "").strip()
+            parity_ok = bool(payload.get("parity_ok", proc.returncode == 0))
+            return {
+                **dict(payload),
+                "version": version,
+                "parity_ok": parity_ok,
+                "exit_code": proc.returncode,
+            }
+
+    return {
+        "version": stdout if proc.returncode == 0 else "",
+        "parity_ok": proc.returncode == 0,
+        "exit_code": proc.returncode,
+        "stderr": proc.stderr.strip(),
+        "error": "" if proc.returncode == 0 else f"Probe exited with status {proc.returncode}",
+    }
+
+
+def verify_fleet_convergence(
+    repos: Sequence[Any],
+    *,
+    expected_version: str,
+    release_tag: str = "",
+    probe_fn: Callable[[Any], Mapping[str, Any] | str] | None = None,
+    rollback_fn: Callable[[Any, str], Any] | None = None,
+    verifier: ReleasePostVerifier | None = None,
+) -> FleetConvergenceReceipt:
+    """Convenience wrapper around :meth:`ReleasePostVerifier.verify_fleet_convergence`."""
+    active_verifier = verifier if verifier is not None else ReleasePostVerifier()
+    return active_verifier.verify_fleet_convergence(
+        repos,
+        expected_version=expected_version,
+        release_tag=release_tag,
+        probe_fn=probe_fn,
+        rollback_fn=rollback_fn,
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:

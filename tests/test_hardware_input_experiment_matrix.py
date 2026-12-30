@@ -172,3 +172,29 @@ def test_run_experiment_matrix_dry_writes_signed_receipt(tmp_path: Path) -> None
     } <= set(on_disk["winner_recommendations"])
     assert "experiments" in on_disk
     assert len(on_disk["experiments"]) == 3
+
+
+def test_hw_experiments_cli_command_entrypoint(tmp_path: Path, capsys) -> None:
+    """Verify fractalpus hw-experiments is registered and produces a signed dry receipt."""
+    import argparse
+
+    from fractalpus.commands import get_command_spec
+
+    spec = get_command_spec("hw-experiments")
+    assert spec is not None
+    assert spec.register_parser is not None
+    assert spec.handler is not None
+
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = parser.add_subparsers(dest="command")
+    spec.register_parser(subparsers)
+
+    args = parser.parse_args(["hw-experiments", "--dry", "--output-dir", str(tmp_path), "--json"])
+    rc = spec.handler(args)
+    assert rc == 0
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["mode"] == "dry"
+    assert len(payload["experiments"]) == 3
+    assert (tmp_path / "hw_experiment_matrix_receipt.json").exists()

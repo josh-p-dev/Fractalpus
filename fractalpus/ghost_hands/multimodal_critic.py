@@ -18,7 +18,7 @@ import re
 import struct
 import wave
 import zlib
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -54,18 +54,22 @@ __all__ = [
     "DirectorTakeInput",
     "DirectorTakeRecord",
     "FrameDiffMetrics",
+    "FrameSequenceMetrics",
     "MultiTakeDirectorCriticResult",
     "MultimodalCriticReport",
     "analyze_frame_pair",
+    "analyze_frame_sequence",
     "analyze_wav_audio",
     "build_s2_critic_request",
     "compute_png_shannon_entropy",
+    "detect_splash_or_overlay_occlusion",
     "detect_tkinter_standin",
     "evaluate_multimodal_av",
     "reject_hollow_payload",
     "run_adversarial_anti_hollowing_critic",
     "run_multitake_director_critic_loop",
     "validate_capture_path_local",
+    "verify_mp4_or_frame_sequence",
 ]
 
 HOLLOW_WINDOW_CLASSES: frozenset[str] = frozenset(
@@ -85,8 +89,46 @@ _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _SILENCE_THRESHOLD_DBFS = -60.0
 _SILENCE_FLOOR_DBFS = -120.0
+_SILENCE_RMS_LINEAR_THRESHOLD = 0.01
 _CLIP_THRESHOLD_LINEAR = 0.999
 _HOLLOW_ONLY_KEYS = frozenset({"ok", "status", "message", "verdict"})
+_AUDIO_FORENSIC_BANDS_HZ: tuple[float, ...] = (
+    60.0,
+    150.0,
+    350.0,
+    750.0,
+    1500.0,
+    3200.0,
+    6400.0,
+)
+_MIN_ACTIVE_FREQUENCY_BANDS = 3
+_MIN_DYNAMIC_RANGE_DB = 3.0
+_OVERLAY_OCCLUSION_META_KEYS: tuple[str, ...] = (
+    "splash_screen",
+    "splash_occluded",
+    "file_view_overlay",
+    "file_view_occluded",
+    "modal_overlay",
+    "overlay_occluded",
+    "blender_file_view",
+)
+_OVERLAY_OCCLUSION_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    (
+        "SPLASH_SCREEN_OCCLUSION",
+        re.compile(r"\bsplash[_\s-]?screen\b", re.IGNORECASE),
+        "splash_screen",
+    ),
+    (
+        "FILE_VIEW_OVERLAY_OCCLUSION",
+        re.compile(r"\b(?:file[_\s-]?view[_\s-]?overlay|blender[_\s-]?file[_\s-]?view|file[_\s-]?browser[_\s-]?overlay)\b", re.IGNORECASE),
+        "file_view_overlay",
+    ),
+    (
+        "MODAL_OVERLAY_OCCLUSION",
+        re.compile(r"\bmodal[_\s-]?overlay\b", re.IGNORECASE),
+        "modal_overlay",
+    ),
+)
 
 
 class AntiHollowingError(ValueError):
@@ -140,6 +182,8 @@ class AudioForensicsMetrics:
     zero_crossing_rate: float
     is_silent: bool
     clipping_detected: bool
+    active_frequency_bands: int = 0
+    dynamic_range_db: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -154,6 +198,44 @@ class AudioForensicsMetrics:
             "zero_crossing_rate": float(self.zero_crossing_rate),
             "is_silent": bool(self.is_silent),
             "clipping_detected": bool(self.clipping_detected),
+            "active_frequency_bands": int(self.active_frequency_bands),
+            "dynamic_range_db": float(self.dynamic_range_db),
+        }
+
+
+@dataclasses.dataclass
+class FrameSequenceMetrics:
+    """Deterministic multi-frame PNG sequence forensics metrics."""
+
+    frame_count: int
+    frame_sha256s: tuple[str, ...]
+    changed_pair_count: int
+    total_pair_count: int
+    max_diff_ratio: float
+    mean_diff_ratio: float
+    min_entropy_bits: float
+    is_single_frame: bool
+    is_static: bool
+    has_blank_frame: bool
+    has_overlay_occlusion: bool
+    overlay_defects: tuple[str, ...] = ()
+    overlay_reasons: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "frame_count": int(self.frame_count),
+            "frame_sha256s": list(self.frame_sha256s),
+            "changed_pair_count": int(self.changed_pair_count),
+            "total_pair_count": int(self.total_pair_count),
+            "max_diff_ratio": float(self.max_diff_ratio),
+            "mean_diff_ratio": float(self.mean_diff_ratio),
+            "min_entropy_bits": float(self.min_entropy_bits),
+            "is_single_frame": bool(self.is_single_frame),
+            "is_static": bool(self.is_static),
+            "has_blank_frame": bool(self.has_blank_frame),
+            "has_overlay_occlusion": bool(self.has_overlay_occlusion),
+            "overlay_defects": list(self.overlay_defects),
+            "overlay_reasons": list(self.overlay_reasons),
         }
 
 
@@ -558,17 +640,26 @@ def analyze_wav_audio(
 
     # Zero-crossing rate computed along channel 0
     ch0_count = len(samples) // channels
+    ch0_samples = [samples[i * channels] for i in range(ch0_count)]
     crossings = 0
     if ch0_count > 1:
-        prev = samples[0]
+        prev = ch0_samples[0]
         for i in range(1, ch0_count):
-            curr = samples[i * channels]
+            curr = ch0_samples[i]
             if (prev < 0.0 <= curr) or (prev >= 0.0 > curr):
                 crossings += 1
             prev = curr
         zcr = crossings / float(ch0_count - 1)
     else:
         zcr = 0.0
+
+    is_silent = rms_dbfs <= _SILENCE_THRESHOLD_DBFS or rms_linear <= _SILENCE_RMS_LINEAR_THRESHOLD
+    active_bands = (
+        0
+        if is_silent
+        else _compute_active_frequency_bands(ch0_samples, sample_rate, rms_linear)
+    )
+    dynamic_range_db = 0.0 if is_silent else _compute_dynamic_range_db(ch0_samples, sample_rate)
 
     return AudioForensicsMetrics(
         audio_sha256=audio_sha256,
@@ -580,9 +671,95 @@ def analyze_wav_audio(
         rms_dbfs=round(rms_dbfs, 4),
         peak_dbfs=round(peak_dbfs, 4),
         zero_crossing_rate=round(zcr, 6),
-        is_silent=(rms_dbfs <= _SILENCE_THRESHOLD_DBFS),
+        is_silent=is_silent,
         clipping_detected=(peak_linear >= _CLIP_THRESHOLD_LINEAR),
+        active_frequency_bands=active_bands,
+        dynamic_range_db=round(dynamic_range_db, 4),
     )
+
+
+def _compute_active_frequency_bands(
+    ch0_samples: Sequence[float],
+    sample_rate: int,
+    rms_linear: float,
+) -> int:
+    """Count active multi-octave bands via Hann-windowed Goertzel DFT (pure stdlib)."""
+    n_total = len(ch0_samples)
+    if n_total < 16 or sample_rate <= 0 or rms_linear <= 0.0:
+        return 0
+
+    max_n = 16384
+    if n_total > max_n:
+        stride = max(1, n_total // max_n)
+        buf = ch0_samples[::stride][:max_n]
+        eff_rate = sample_rate / float(stride)
+    else:
+        buf = ch0_samples
+        eff_rate = float(sample_rate)
+
+    n = len(buf)
+    if n < 16:
+        return 0
+
+    # Apply Hann window once to suppress spectral leakage from single-tone sines
+    denom = float(n - 1)
+    windowed = [
+        buf[i] * (0.5 - 0.5 * math.cos(2.0 * math.pi * i / denom))
+        for i in range(n)
+    ]
+    # Hann coherent gain is 0.5 -> divide magnitude by (n * 0.25) to recover sine amplitude
+    norm = max(1.0, n * 0.25)
+    threshold = max(0.015, rms_linear * 0.08)
+    nyquist = eff_rate * 0.5
+    active = 0
+
+    for freq_hz in _AUDIO_FORENSIC_BANDS_HZ:
+        if freq_hz >= nyquist:
+            continue
+        omega = 2.0 * math.pi * freq_hz / eff_rate
+        coeff = 2.0 * math.cos(omega)
+        s_prev = 0.0
+        s_prev2 = 0.0
+        for x in windowed:
+            s = x + coeff * s_prev - s_prev2
+            s_prev2 = s_prev
+            s_prev = s
+        power = s_prev2 * s_prev2 + s_prev * s_prev - coeff * s_prev * s_prev2
+        mag = math.sqrt(max(0.0, power)) / norm
+        if mag >= threshold:
+            active += 1
+
+    return active
+
+
+def _compute_dynamic_range_db(
+    ch0_samples: Sequence[float],
+    sample_rate: int,
+) -> float:
+    """Compute windowed RMS dynamic range (dB) across sub-frames (pure stdlib)."""
+    n = len(ch0_samples)
+    if n < 16 or sample_rate <= 0:
+        return 0.0
+
+    num_windows = min(20, max(8, n // max(1, int(sample_rate * 0.025))))
+    win_len = n // num_windows
+    if win_len < 4:
+        return 0.0
+
+    window_dbs: list[float] = []
+    for w in range(num_windows):
+        start = w * win_len
+        end = start + win_len
+        sq = 0.0
+        for s in ch0_samples[start:end]:
+            sq += s * s
+        w_rms = math.sqrt(sq / float(win_len))
+        w_db = 20.0 * math.log10(w_rms) if w_rms > 1e-6 else _SILENCE_FLOOR_DBFS
+        window_dbs.append(w_db)
+
+    if len(window_dbs) < 2:
+        return 0.0
+    return max(0.0, max(window_dbs) - min(window_dbs))
 
 
 def reject_hollow_payload(payload: Mapping[str, Any]) -> None:
@@ -985,6 +1162,296 @@ def compute_png_shannon_entropy(
     return 0.0 if entropy <= 0.0 else round(entropy, 6)
 
 
+def _check_overlay_metadata(
+    meta: Mapping[str, Any] | str | None,
+) -> tuple[bool, str | None, str | None]:
+    if meta is None:
+        return False, None, None
+    if isinstance(meta, str):
+        for code, pattern, label in _OVERLAY_OCCLUSION_PATTERNS:
+            if pattern.search(meta):
+                return True, code, f"Explicit overlay occlusion label detected: '{label}'"
+        return False, None, None
+    if not isinstance(meta, Mapping):
+        return False, None, None
+
+    for key in _OVERLAY_OCCLUSION_META_KEYS:
+        val = meta.get(key)
+        if val is True:
+            if "file_view" in key or "file_browser" in key:
+                return True, "FILE_VIEW_OVERLAY_OCCLUSION", f"Metadata flag '{key}' is True."
+            if "modal" in key:
+                return True, "MODAL_OVERLAY_OCCLUSION", f"Metadata flag '{key}' is True."
+            return True, "SPLASH_SCREEN_OCCLUSION", f"Metadata flag '{key}' is True."
+
+    for key in (
+        "overlay",
+        "overlay_type",
+        "window_title",
+        "title",
+        "active_dialog",
+        "dialog",
+        "label",
+        "scene_state",
+        "ui_state",
+        "notes",
+    ):
+        val = meta.get(key)
+        if isinstance(val, str):
+            detected, code, reason = _check_overlay_metadata(val)
+            if detected:
+                return detected, code, reason
+
+    for nested_key in _NESTED_WINDOW_META_KEYS:
+        nested = meta.get(nested_key)
+        if isinstance(nested, (Mapping, str)):
+            detected, code, reason = _check_overlay_metadata(nested)
+            if detected:
+                return detected, code, reason
+
+    return False, None, None
+
+
+def _check_png_grey_overlay_heuristic(raw_bytes: bytes) -> tuple[bool, str | None, str | None]:
+    """Deterministic pixel heuristic for blank-grey / dark-grey Blender splash/File-View occlusion."""
+    width, height, channels, pixels = _decode_png_rgb_or_rgba(raw_bytes)
+    total_pixels = width * height
+    if total_pixels <= 0 or not pixels:
+        return False, None, None
+
+    grey_ui_pixels = 0
+    lum_sum = 0.0
+    lum_sq_sum = 0.0
+    rgb_ch = 1 if channels == 2 else min(channels, 3)
+
+    for idx in range(total_pixels):
+        base = idx * channels
+        if rgb_ch == 1:
+            r = g = b = pixels[base]
+        else:
+            r = pixels[base]
+            g = pixels[base + 1]
+            b = pixels[base + 2]
+        lum = (r + g + b) / 3.0
+        lum_sum += lum
+        lum_sq_sum += lum * lum
+        if (max(r, g, b) - min(r, g, b)) <= 12 and 25.0 <= lum <= 115.0:
+            grey_ui_pixels += 1
+
+    grey_ratio = grey_ui_pixels / float(total_pixels)
+    mean_lum = lum_sum / float(total_pixels)
+    variance = max(0.0, (lum_sq_sum / float(total_pixels)) - (mean_lum * mean_lum))
+    std_dev = math.sqrt(variance)
+
+    if grey_ratio >= 0.85 and std_dev < 12.0:
+        return (
+            True,
+            "BLANK_GREY_FRAME",
+            (
+                f"Uniform dark-grey/splash/File-View occlusion detected "
+                f"(grey_ratio={grey_ratio:.3f}, lum_std={std_dev:.2f})."
+            ),
+        )
+    return False, None, None
+
+
+def detect_splash_or_overlay_occlusion(
+    frame: str | Path | bytes | None = None,
+    *,
+    window_meta: Mapping[str, Any] | str | None = None,
+    payload: Mapping[str, Any] | None = None,
+    repo_root: str | Path | None = None,
+    enforce_privacy_rail: bool = True,
+) -> tuple[bool, str | None, str | None]:
+    """Detect splash-screen, File-View-overlay, or blank-grey viewport occlusion."""
+    for meta in (window_meta, payload):
+        detected, code, reason = _check_overlay_metadata(meta)
+        if detected:
+            return detected, code, reason
+
+    if frame is not None:
+        if isinstance(frame, (bytes, bytearray)):
+            raw_bytes = bytes(frame)
+        else:
+            resolved = (
+                validate_capture_path_local(frame, repo_root=repo_root)
+                if enforce_privacy_rail
+                else Path(frame)
+            )
+            raw_bytes = resolved.read_bytes()
+        return _check_png_grey_overlay_heuristic(raw_bytes)
+
+    return False, None, None
+
+
+def analyze_frame_sequence(
+    frames: Sequence[str | Path | bytes],
+    *,
+    repo_root: str | Path | None = None,
+    enforce_privacy_rail: bool = True,
+    min_entropy_bits: float = 0.05,
+) -> FrameSequenceMetrics:
+    """Analyze a sequence of PNG frames for single-frame, static, blank, or occluded renders."""
+    frame_list = list(frames)
+    if not frame_list:
+        return FrameSequenceMetrics(
+            frame_count=0,
+            frame_sha256s=(),
+            changed_pair_count=0,
+            total_pair_count=0,
+            max_diff_ratio=0.0,
+            mean_diff_ratio=0.0,
+            min_entropy_bits=0.0,
+            is_single_frame=True,
+            is_static=True,
+            has_blank_frame=False,
+            has_overlay_occlusion=False,
+        )
+
+    raw_frames: list[bytes] = []
+    sha256s: list[str] = []
+    entropies: list[float] = []
+    has_blank = False
+    overlay_defects: list[str] = []
+    overlay_reasons: list[str] = []
+
+    for item in frame_list:
+        if isinstance(item, (bytes, bytearray)):
+            raw = bytes(item)
+        else:
+            resolved = (
+                validate_capture_path_local(item, repo_root=repo_root)
+                if enforce_privacy_rail
+                else Path(item)
+            )
+            raw = resolved.read_bytes()
+        raw_frames.append(raw)
+        sha256s.append(hashlib.sha256(raw).hexdigest())
+
+        width, height, channels, pixels = _decode_png_rgb_or_rgba(raw)
+        total_pixels = width * height
+        counts = [0] * 256
+        rgb_ch = 1 if channels == 2 else min(channels, 3)
+        first_rgb = tuple(pixels[c] for c in range(min(channels, 3))) if pixels else ()
+        all_uniform = True
+        for idx in range(total_pixels):
+            base = idx * channels
+            for c in range(rgb_ch):
+                counts[pixels[base + c]] += 1
+            if all_uniform:
+                for c in range(len(first_rgb)):
+                    if pixels[base + c] != first_rgb[c]:
+                        all_uniform = False
+                        break
+        if all_uniform:
+            has_blank = True
+
+        total_samples = total_pixels * rgb_ch
+        ent = 0.0
+        if total_samples > 0:
+            inv_total = 1.0 / float(total_samples)
+            for count in counts:
+                if count > 0:
+                    p = count * inv_total
+                    ent -= p * math.log2(p)
+        entropies.append(0.0 if ent <= 0.0 else round(ent, 6))
+
+        occ, occ_code, occ_reason = _check_png_grey_overlay_heuristic(raw)
+        if occ and occ_code:
+            overlay_defects.append(occ_code)
+            if occ_reason:
+                overlay_reasons.append(occ_reason)
+
+    is_single = len(raw_frames) < 2
+    diff_ratios: list[float] = []
+    changed_pairs = 0
+    for i in range(1, len(raw_frames)):
+        diff, _ = _analyze_png_bytes_pair(raw_frames[i - 1], raw_frames[i])
+        diff_ratios.append(diff.diff_ratio)
+        if not diff.is_frozen:
+            changed_pairs += 1
+
+    max_diff = max(diff_ratios) if diff_ratios else 0.0
+    mean_diff = (sum(diff_ratios) / len(diff_ratios)) if diff_ratios else 0.0
+    is_static = is_single or changed_pairs == 0
+    min_ent = min(entropies) if entropies else 0.0
+    if min_ent < min_entropy_bits:
+        has_blank = has_blank or (min_ent == 0.0)
+
+    return FrameSequenceMetrics(
+        frame_count=len(raw_frames),
+        frame_sha256s=tuple(sha256s),
+        changed_pair_count=changed_pairs,
+        total_pair_count=len(diff_ratios),
+        max_diff_ratio=round(max_diff, 6),
+        mean_diff_ratio=round(mean_diff, 6),
+        min_entropy_bits=round(min_ent, 6),
+        is_single_frame=is_single,
+        is_static=is_static,
+        has_blank_frame=has_blank,
+        has_overlay_occlusion=bool(overlay_defects),
+        overlay_defects=tuple(dict.fromkeys(overlay_defects)),
+        overlay_reasons=tuple(dict.fromkeys(overlay_reasons)),
+    )
+
+
+def _validate_mp4_artifact(
+    mp4_path: str | Path,
+    *,
+    repo_root: str | Path | None = None,
+    enforce_privacy_rail: bool = True,
+) -> tuple[bool, str | None, str | None, str | None]:
+    """Pure-stdlib structural check for an MP4 (ISO BMFF `ftyp` box + non-empty payload)."""
+    resolved = (
+        validate_capture_path_local(mp4_path, repo_root=repo_root)
+        if enforce_privacy_rail
+        else Path(mp4_path)
+    )
+    if not resolved.is_file():
+        return False, "INVALID_MP4_ARTIFACT", f"MP4 artifact not found: {resolved}", None
+    raw = resolved.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    if len(raw) < 16 or raw[4:8] != b"ftyp":
+        return (
+            False,
+            "INVALID_MP4_ARTIFACT",
+            f"MP4 artifact '{resolved.name}' lacks a valid ISO BMFF 'ftyp' header.",
+            digest,
+        )
+    return True, None, None, digest
+
+
+def verify_mp4_or_frame_sequence(
+    *,
+    frames: Sequence[str | Path | bytes] | None = None,
+    mp4_path: str | Path | None = None,
+    audio_clip: str | Path | None = None,
+    window_meta: Mapping[str, Any] | str | None = None,
+    payload: Mapping[str, Any] | None = None,
+    require_audio: bool = False,
+    require_audio_richness: bool | None = None,
+    min_entropy_bits: float = 0.05,
+    reject_clipping: bool = True,
+    enforce_privacy_rail: bool = True,
+    repo_root: str | Path | None = None,
+) -> AdversarialCriticVerdict:
+    """Verify a multi-frame PNG sequence and/or MP4 artifact (plus optional WAV audio)."""
+    return run_adversarial_anti_hollowing_critic(
+        frames=frames,
+        mp4_path=mp4_path,
+        audio_clip=audio_clip,
+        window_meta=window_meta,
+        payload=payload,
+        min_entropy_bits=min_entropy_bits,
+        reject_clipping=reject_clipping,
+        require_visual_mutation=True,
+        require_audio=require_audio,
+        require_audio_richness=require_audio_richness,
+        enforce_privacy_rail=enforce_privacy_rail,
+        repo_root=repo_root,
+    )
+
+
 @dataclasses.dataclass
 class AdversarialCriticVerdict:
     """Fail-closed verdict from the Cross-Family Adversarial Anti-Hollowing Critic."""
@@ -1001,6 +1468,7 @@ class AdversarialCriticVerdict:
     stage1_jev: dict[str, Any]
     stage2_s2: dict[str, Any]
     evidence_hashes: dict[str, str]
+    frame_sequence: FrameSequenceMetrics | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1009,6 +1477,9 @@ class AdversarialCriticVerdict:
             "defects": [str(d) for d in self.defects],
             "reasons": [str(r) for r in self.reasons],
             "frame_diff": self.frame_diff.to_dict() if self.frame_diff is not None else None,
+            "frame_sequence": (
+                self.frame_sequence.to_dict() if self.frame_sequence is not None else None
+            ),
             "after_entropy_bits": (
                 float(self.after_entropy_bits)
                 if self.after_entropy_bits is not None
@@ -1029,6 +1500,8 @@ def run_adversarial_anti_hollowing_critic(
     *,
     before_frame: str | Path | None = None,
     after_frame: str | Path | None = None,
+    frames: Sequence[str | Path | bytes] | None = None,
+    mp4_path: str | Path | None = None,
     audio_clip: str | Path | None = None,
     window_meta: Mapping[str, Any] | str | None = None,
     payload: Mapping[str, Any] | None = None,
@@ -1037,6 +1510,9 @@ def run_adversarial_anti_hollowing_critic(
     reject_clipping: bool = True,
     require_visual_mutation: bool = False,
     require_audio: bool = False,
+    require_audio_richness: bool | None = None,
+    min_active_frequency_bands: int = _MIN_ACTIVE_FREQUENCY_BANDS,
+    min_dynamic_range_db: float = _MIN_DYNAMIC_RANGE_DB,
     enforce_privacy_rail: bool = True,
     repo_root: str | Path | None = None,
 ) -> AdversarialCriticVerdict:
@@ -1053,10 +1529,26 @@ def run_adversarial_anti_hollowing_critic(
         defects.append("TKINTER_STANDIN_DETECTED")
         reasons.append(tk_reason or "Tkinter/hollow stand-in window class detected")
 
-    # 2. Visual frame-diff & Shannon entropy forensics
+    # 1b. Explicit splash-screen / File-View / modal overlay metadata check
+    occ_meta, occ_code, occ_reason = detect_splash_or_overlay_occlusion(
+        None,
+        window_meta=window_meta,
+        payload=payload,
+        repo_root=repo_root,
+        enforce_privacy_rail=enforce_privacy_rail,
+    )
+    if occ_meta and occ_code:
+        defects.append(occ_code)
+        reasons.append(occ_reason or "Splash-screen or File-View overlay occlusion detected.")
+
+    # 2. Visual frame-diff, sequence, MP4 & Shannon entropy forensics
     frame_diff: FrameDiffMetrics | None = None
+    frame_sequence: FrameSequenceMetrics | None = None
     after_entropy_bits: float | None = None
+    has_visual_evidence = False
+
     if before_frame is not None and after_frame is not None:
+        has_visual_evidence = True
         frame_diff = analyze_frame_pair(
             before_frame,
             after_frame,
@@ -1082,12 +1574,69 @@ def run_adversarial_anti_hollowing_critic(
                 f"After-frame Shannon entropy {after_entropy_bits:.6f} bits is below "
                 f"minimum threshold {min_entropy_bits:.6f} bits."
             )
-    elif require_visual_mutation:
+        occ_px, occ_px_code, occ_px_reason = detect_splash_or_overlay_occlusion(
+            after_frame,
+            repo_root=repo_root,
+            enforce_privacy_rail=enforce_privacy_rail,
+        )
+        if occ_px and occ_px_code:
+            defects.append(occ_px_code)
+            reasons.append(occ_px_reason or "Blank-grey/overlay occlusion detected in after frame.")
+
+    if frames is not None:
+        has_visual_evidence = True
+        frame_sequence = analyze_frame_sequence(
+            frames,
+            repo_root=repo_root,
+            enforce_privacy_rail=enforce_privacy_rail,
+            min_entropy_bits=min_entropy_bits,
+        )
+        for idx, digest in enumerate(frame_sequence.frame_sha256s):
+            evidence_hashes[f"frame_{idx}_sha256"] = digest
+        if frame_sequence.is_single_frame:
+            defects.append("SINGLE_FRAME_SEQUENCE")
+            reasons.append(
+                f"Frame sequence has only {frame_sequence.frame_count} frame(s); "
+                "at least 2 distinct frames are required."
+            )
+        elif frame_sequence.is_static:
+            defects.append("STATIC_FRAME_SEQUENCE")
+            reasons.append("All consecutive frames in sequence are identical (static render).")
+        if frame_sequence.has_blank_frame:
+            defects.append("FLAT_COLOR_FRAME")
+            reasons.append("One or more frames in sequence are blank/solid-color.")
+        if frame_sequence.frame_count > 0 and frame_sequence.min_entropy_bits < min_entropy_bits:
+            defects.append("LOW_ENTROPY_RENDER")
+            reasons.append(
+                f"Minimum frame sequence entropy {frame_sequence.min_entropy_bits:.6f} bits "
+                f"is below threshold {min_entropy_bits:.6f} bits."
+            )
+        if frame_sequence.has_overlay_occlusion:
+            defects.extend(frame_sequence.overlay_defects)
+            reasons.extend(frame_sequence.overlay_reasons)
+
+    if mp4_path is not None:
+        has_visual_evidence = True
+        mp4_ok, mp4_code, mp4_reason, mp4_sha = _validate_mp4_artifact(
+            mp4_path,
+            repo_root=repo_root,
+            enforce_privacy_rail=enforce_privacy_rail,
+        )
+        if mp4_sha:
+            evidence_hashes["mp4_sha256"] = mp4_sha
+        if not mp4_ok and mp4_code:
+            defects.append(mp4_code)
+            reasons.append(mp4_reason or "Invalid or empty MP4 artifact.")
+
+    if require_visual_mutation and not has_visual_evidence:
         defects.append("MISSING_VISUAL_FRAMES")
         reasons.append("Visual mutation required but before_frame/after_frame not provided.")
 
     # 3. Audio forensics
     audio_forensics: AudioForensicsMetrics | None = None
+    effective_require_richness = (
+        bool(require_audio) if require_audio_richness is None else bool(require_audio_richness)
+    )
     if audio_clip is not None:
         audio_forensics = analyze_wav_audio(
             audio_clip,
@@ -1095,16 +1644,30 @@ def run_adversarial_anti_hollowing_critic(
             enforce_privacy_rail=enforce_privacy_rail,
         )
         evidence_hashes["audio_clip_sha256"] = audio_forensics.audio_sha256
-        if audio_forensics.is_silent:
+        if audio_forensics.is_silent or audio_forensics.rms_linear <= _SILENCE_RMS_LINEAR_THRESHOLD:
             defects.append("SILENT_AUDIO_CLIP")
             reasons.append(
-                f"Audio clip is silent (rms_dbfs={audio_forensics.rms_dbfs:.2f})."
+                f"Audio clip is silent (rms_linear={audio_forensics.rms_linear:.6f}, "
+                f"rms_dbfs={audio_forensics.rms_dbfs:.2f})."
             )
         if reject_clipping and audio_forensics.clipping_detected:
             defects.append("CLIPPED_AUDIO_CLIP")
             reasons.append(
                 f"Audio clip exhibits digital clipping (peak_dbfs={audio_forensics.peak_dbfs:.2f})."
             )
+        if effective_require_richness and not audio_forensics.is_silent:
+            if audio_forensics.active_frequency_bands < min_active_frequency_bands:
+                defects.append("FLAT_SINGLE_TONE_AUDIO")
+                reasons.append(
+                    f"Audio clip has only {audio_forensics.active_frequency_bands} active "
+                    f"frequency band(s) (minimum {min_active_frequency_bands} required)."
+                )
+            if audio_forensics.dynamic_range_db < min_dynamic_range_db:
+                defects.append("LOW_DYNAMIC_RANGE_AUDIO")
+                reasons.append(
+                    f"Audio clip dynamic range {audio_forensics.dynamic_range_db:.2f} dB "
+                    f"is below minimum {min_dynamic_range_db:.2f} dB."
+                )
     elif require_audio:
         defects.append("MISSING_AUDIO_CLIP")
         reasons.append("Audio verification required but audio_clip not provided.")
@@ -1169,6 +1732,7 @@ def run_adversarial_anti_hollowing_critic(
         stage1_jev=stage1_jev,
         stage2_s2=stage2_s2,
         evidence_hashes=evidence_hashes,
+        frame_sequence=frame_sequence,
     )
 
 

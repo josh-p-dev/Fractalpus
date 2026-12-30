@@ -47,6 +47,7 @@ from fractalpus.ghost_hands.app_crucible import (
     resolve_crucible_capture_dir,
 )
 from fractalpus.ghost_hands.delta_verifier import DeltaVerifier
+from fractalpus.ghost_hands.heavy_app_discovery import discover_all_heavy_apps
 from fractalpus.ghost_hands.privacy_rail import PrivatePathViolationError
 
 __all__ = [
@@ -703,77 +704,22 @@ class HeavyAppBinaryInfo:
         }
 
 
-def _candidate_paths_for_app(app_id: str) -> list[Path]:
-    app = app_id.lower()
-    candidates: list[Path] = []
-    if sys.platform == "win32":
-        pf = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
-        pf86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
-        local_app = Path(os.environ.get("LOCALAPPDATA", ""))
-        if app == "chrome":
-            candidates.extend(
-                [
-                    pf / "Google" / "Chrome" / "Application" / "chrome.exe",
-                    pf86 / "Google" / "Chrome" / "Application" / "chrome.exe",
-                    local_app / "Google" / "Chrome" / "Application" / "chrome.exe",
-                ]
-            )
-        elif app == "blender":
-            bf = pf / "Blender Foundation"
-            if bf.is_dir():
-                for child in sorted(bf.iterdir(), reverse=True):
-                    candidates.append(child / "blender.exe")
-            candidates.append(pf / "Blender" / "blender.exe")
-        elif app == "reaper":
-            candidates.extend(
-                [
-                    pf / "REAPER (x64)" / "reaper.exe",
-                    pf86 / "REAPER" / "reaper.exe",
-                    pf / "REAPER" / "reaper.exe",
-                ]
-            )
-    elif sys.platform == "darwin":
-        if app == "chrome":
-            candidates.append(Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"))
-        elif app == "blender":
-            candidates.append(Path("/Applications/Blender.app/Contents/MacOS/Blender"))
-        elif app == "reaper":
-            candidates.append(Path("/Applications/REAPER.app/Contents/MacOS/REAPER"))
-    return candidates
-
-
 def detect_heavy_app_binaries(
     apps: Sequence[str] = SUPPORTED_HEAVY_APPS,
     *,
     which_fn: Callable[[str], str | None] = shutil.which,
 ) -> dict[str, HeavyAppBinaryInfo]:
     """Honestly detect installed Chrome, Blender, and REAPER binaries on host."""
-    which_aliases: dict[str, tuple[str, ...]] = {
-        "chrome": ("chrome", "google-chrome", "chromium", "chrome.exe"),
-        "blender": ("blender", "blender.exe"),
-        "reaper": ("reaper", "reaper.exe"),
-    }
-    results: dict[str, HeavyAppBinaryInfo] = {}
-    for raw_app in apps:
-        app_id = raw_app.strip().lower()
-        found: str | None = None
-        for alias in which_aliases.get(app_id, (app_id,)):
-            hit = which_fn(alias)
-            if hit:
-                found = str(Path(hit).resolve())
-                break
-        if found is None:
-            for cand in _candidate_paths_for_app(app_id):
-                if cand.is_file():
-                    found = str(cand.resolve())
-                    break
-        results[app_id] = HeavyAppBinaryInfo(
-            app_id=app_id,
-            installed=found is not None,
-            binary_path=found,
-            status="INSTALLED" if found is not None else "MISSING_BINARY",
+    discovered = discover_all_heavy_apps(apps, which_fn=which_fn)
+    return {
+        app_id: HeavyAppBinaryInfo(
+            app_id=info.app_id,
+            installed=info.installed,
+            binary_path=info.binary_path,
+            status=info.status,
         )
-    return results
+        for app_id, info in discovered.items()
+    }
 
 
 # ---------------------------------------------------------------------------

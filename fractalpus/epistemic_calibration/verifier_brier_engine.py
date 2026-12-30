@@ -12,14 +12,16 @@ and imposes no invented slot/concurrency caps.
 
 from __future__ import annotations
 
-from collections import defaultdict
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import json
 import math
-from pathlib import Path
-from typing import Any, Mapping, Sequence
+import statistics
 import uuid
+from collections import defaultdict, deque
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 from fractalpus.effective_work import (
     DECISION_CONTRACT_SCHEMA,
@@ -63,9 +65,11 @@ __all__ = [
     "VALID_OUTCOME_TYPES",
     "VALID_VERDICTS",
     "IsotonicCalibrator",
+    "OnlineVerifierBrierTracker",
     "PlattCalibrator",
     "ReliabilityBin",
     "TemperatureCalibrator",
+    "VerifierBrierDriftSnapshot",
     "VerifierCalibrationReport",
     "VerifierPrediction",
     "append_prediction",
@@ -1494,12 +1498,290 @@ def recalibrate_verifiers(
     }
 
 
+@dataclass(frozen=True)
+class VerifierBrierDriftSnapshot:
+    """Online rolling Brier-score and drift down-weighting snapshot for one verifier."""
+
+    verifier_id: str
+    observation_count: int
+    rolling_brier: float
+    baseline_brier: float
+    peer_median_brier: float
+    brier_drift: float
+    drift_detected: bool
+    drift_multiplier: float
+    quorum_weight: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "verifier_id": self.verifier_id,
+            "observation_count": self.observation_count,
+            "rolling_brier": self.rolling_brier,
+            "baseline_brier": self.baseline_brier,
+            "peer_median_brier": self.peer_median_brier,
+            "brier_drift": self.brier_drift,
+            "drift_detected": self.drift_detected,
+            "drift_multiplier": self.drift_multiplier,
+            "quorum_weight": self.quorum_weight,
+        }
+
+
+@dataclass
+class _OnlineVerifierState:
+    observation_count: int = 0
+    ewma_brier: float = _BASELINE_BRIER
+    window: deque[float] | None = None
+    initial_sq_errs: list[float] = field(default_factory=list)
+
+    @property
+    def rolling_brier(self) -> float:
+        if self.window is not None and self.window:
+            return sum(self.window) / len(self.window)
+        return self.ewma_brier
+
+    @property
+    def initial_baseline(self) -> float:
+        if not self.initial_sq_errs:
+            return _BASELINE_BRIER
+        return sum(self.initial_sq_errs) / len(self.initial_sq_errs)
+
+
+class OnlineVerifierBrierTracker:
+    """Online rolling Brier-score tracker with smooth drift down-weighting.
+
+    Tracks arbitrary dynamically observed ``verifier_id``s with no hard cap on
+    verifier count. Computes EWMA or fixed-window rolling Brier scores, detects
+    degradation relative to the baseline/peer median, and smoothly decays quorum
+    weights via ``exp(-drift_sensitivity * brier_drift)``.
+    """
+
+    def __init__(
+        self,
+        *,
+        ewma_decay: float = 0.9,
+        window_size: int | None = None,
+        baseline_brier: float = _BASELINE_BRIER,
+        drift_threshold: float = 0.05,
+        drift_sensitivity: float = 6.0,
+        min_weight: float = _MIN_QUORUM_WEIGHT,
+        prior_strength: float = DEFAULT_PRIOR_STRENGTH,
+        prior_weight: float = DEFAULT_PRIOR_WEIGHT,
+    ) -> None:
+        if (
+            isinstance(ewma_decay, bool)
+            or not isinstance(ewma_decay, (int, float))
+            or not math.isfinite(float(ewma_decay))
+            or not (0.0 < float(ewma_decay) < 1.0)
+        ):
+            raise ValueError(
+                f"ewma_decay must be a finite number in (0.0, 1.0), got {ewma_decay!r}."
+            )
+        if window_size is not None and (
+            isinstance(window_size, bool) or not isinstance(window_size, int) or window_size < 1
+        ):
+            raise ValueError(
+                f"window_size must be a positive integer or None, got {window_size!r}."
+            )
+        if (
+            isinstance(baseline_brier, bool)
+            or not isinstance(baseline_brier, (int, float))
+            or not math.isfinite(float(baseline_brier))
+            or not (0.0 < float(baseline_brier) <= 1.0)
+        ):
+            raise ValueError(
+                f"baseline_brier must be a finite number in (0.0, 1.0], got {baseline_brier!r}."
+            )
+        if (
+            isinstance(min_weight, bool)
+            or not isinstance(min_weight, (int, float))
+            or not math.isfinite(float(min_weight))
+            or not (0.0 < float(min_weight) <= 1.0)
+        ):
+            raise ValueError(
+                f"min_weight must be a finite number in (0.0, 1.0], got {min_weight!r}."
+            )
+
+        self.ewma_decay: float = float(ewma_decay)
+        self.window_size: int | None = window_size
+        self.baseline_brier: float = float(baseline_brier)
+        self.drift_threshold: float = _validate_nonneg_finite(drift_threshold, "drift_threshold")
+        self.drift_sensitivity: float = _validate_nonneg_finite(
+            drift_sensitivity, "drift_sensitivity"
+        )
+        self.min_weight: float = float(min_weight)
+        self.prior_strength: float = _validate_nonneg_finite(prior_strength, "prior_strength")
+        self.prior_weight: float = min(
+            1.0,
+            max(self.min_weight, _validate_probability(prior_weight, "prior_weight")),
+        )
+        self._states: dict[str, _OnlineVerifierState] = {}
+
+    def _peer_median_brier(self) -> float:
+        active = [
+            st.rolling_brier for st in self._states.values() if st.observation_count >= 1
+        ]
+        if not active:
+            return self.baseline_brier
+        return float(statistics.median(active))
+
+    def _record_observation(
+        self, verifier_id: str, predicted_prob: float, outcome: float
+    ) -> str:
+        if not isinstance(verifier_id, str) or not verifier_id.strip():
+            raise ValueError("verifier_id must be a non-empty string.")
+        vid = verifier_id.strip()
+        p = _validate_probability(predicted_prob, "predicted_prob")
+        y = _validate_outcome_int(outcome, "outcome")
+        sq_err = (p - y) ** 2
+
+        state = self._states.get(vid)
+        if state is None:
+            state = _OnlineVerifierState(
+                observation_count=0,
+                ewma_brier=sq_err,
+                window=deque(maxlen=self.window_size) if self.window_size is not None else None,
+            )
+            self._states[vid] = state
+
+        if state.observation_count == 0:
+            state.ewma_brier = sq_err
+        else:
+            state.ewma_brier = (
+                self.ewma_decay * state.ewma_brier + (1.0 - self.ewma_decay) * sq_err
+            )
+        state.observation_count += 1
+        if state.window is not None:
+            state.window.append(sq_err)
+        if len(state.initial_sq_errs) < 5:
+            state.initial_sq_errs.append(sq_err)
+        return vid
+
+    def _build_snapshot(self, vid: str) -> VerifierBrierDriftSnapshot:
+        state = self._states.get(vid)
+        peer_median = self._peer_median_brier()
+        if state is None or state.observation_count == 0:
+            return VerifierBrierDriftSnapshot(
+                verifier_id=vid,
+                observation_count=0,
+                rolling_brier=self.baseline_brier,
+                baseline_brier=self.baseline_brier,
+                peer_median_brier=peer_median,
+                brier_drift=0.0,
+                drift_detected=False,
+                drift_multiplier=1.0,
+                quorum_weight=self.prior_weight,
+            )
+
+        rolling = state.rolling_brier
+        active_count = sum(1 for st in self._states.values() if st.observation_count >= 1)
+        if active_count > 1:
+            reference_brier = min(self.baseline_brier, peer_median)
+        else:
+            reference_brier = min(self.baseline_brier, state.initial_baseline)
+
+        brier_drift = max(0.0, rolling - reference_brier)
+        drift_detected = brier_drift > self.drift_threshold
+        drift_multiplier = math.exp(-self.drift_sensitivity * brier_drift)
+
+        brier_skill = max(0.0, 1.0 - (rolling / _BASELINE_BRIER))
+        n = state.observation_count
+        denom = n + self.prior_strength
+        shrunk = (
+            (n * brier_skill + self.prior_strength * self.prior_weight) / denom
+            if denom > 0.0
+            else self.prior_weight
+        )
+        quorum_weight = min(1.0, max(self.min_weight, shrunk * drift_multiplier))
+
+        return VerifierBrierDriftSnapshot(
+            verifier_id=vid,
+            observation_count=n,
+            rolling_brier=rolling,
+            baseline_brier=self.baseline_brier,
+            peer_median_brier=peer_median,
+            brier_drift=brier_drift,
+            drift_detected=drift_detected,
+            drift_multiplier=drift_multiplier,
+            quorum_weight=quorum_weight,
+        )
+
+    def update(
+        self,
+        verifier_id: str,
+        predicted_prob: float,
+        outcome: float,
+    ) -> VerifierBrierDriftSnapshot:
+        """Record a single (predicted_prob, outcome) observation and return updated snapshot."""
+        vid = self._record_observation(verifier_id, predicted_prob, outcome)
+        return self._build_snapshot(vid)
+
+    def update_batch(
+        self,
+        verifier_probs: Mapping[str, float],
+        outcome: float,
+    ) -> dict[str, VerifierBrierDriftSnapshot]:
+        """Record observations for multiple verifiers against a shared ground-truth outcome."""
+        if not isinstance(verifier_probs, Mapping):
+            raise TypeError("verifier_probs must be a mapping of verifier_id -> predicted_prob.")
+        y = _validate_outcome_int(outcome, "outcome")
+        updated_vids: list[str] = []
+        for vid, prob in verifier_probs.items():
+            updated_vids.append(self._record_observation(vid, prob, y))
+        return {vid: self._build_snapshot(vid) for vid in updated_vids}
+
+    def get_snapshot(self, verifier_id: str) -> VerifierBrierDriftSnapshot:
+        """Return the current drift snapshot for ``verifier_id`` (or prior snapshot if unseen)."""
+        if not isinstance(verifier_id, str) or not verifier_id.strip():
+            raise ValueError("verifier_id must be a non-empty string.")
+        return self._build_snapshot(verifier_id.strip())
+
+    def get_weights(
+        self,
+        verifier_ids: Sequence[str] | None = None,
+        *,
+        normalize: bool = False,
+    ) -> dict[str, float]:
+        """Return quorum weights for tracked or specified verifiers."""
+        ids = sorted(self._states) if verifier_ids is None else list(verifier_ids)
+        raw = {self.get_snapshot(vid).verifier_id: self.get_snapshot(vid).quorum_weight for vid in ids}
+        if normalize:
+            return _normalize_weights(raw)
+        return raw
+
+    def summary(self) -> dict[str, Any]:
+        """Return a serializable summary of all tracked verifiers and drift status."""
+        snapshots = {vid: self._build_snapshot(vid) for vid in sorted(self._states)}
+        weights = {vid: snap.quorum_weight for vid, snap in snapshots.items()}
+        drifting = [vid for vid, snap in snapshots.items() if snap.drift_detected]
+        total_obs = sum(snap.observation_count for snap in snapshots.values())
+        return {
+            "verifier_count": len(snapshots),
+            "total_observations": total_obs,
+            "peer_median_brier": self._peer_median_brier(),
+            "drifting_verifiers": drifting,
+            "weights": weights,
+            "normalized_weights": _normalize_weights(weights),
+            "snapshots": {vid: snap.to_dict() for vid, snap in snapshots.items()},
+            "config": {
+                "ewma_decay": self.ewma_decay,
+                "window_size": self.window_size,
+                "baseline_brier": self.baseline_brier,
+                "drift_threshold": self.drift_threshold,
+                "drift_sensitivity": self.drift_sensitivity,
+                "min_weight": self.min_weight,
+                "prior_strength": self.prior_strength,
+                "prior_weight": self.prior_weight,
+            },
+        }
+
+
 def weighted_verifier_vote(
     votes: Mapping[str, float] | Sequence[VerifierPrediction | Mapping[str, Any]],
     weights: Mapping[str, float],
     *,
     block_threshold: float = 0.5,
     conformal_crc: Any | None = None,
+    brier_tracker: OnlineVerifierBrierTracker | None = None,
     domain: str = "verifier_vote",
     record_activation: bool = False,
     ops_dir: str | Path | None = None,
@@ -1526,12 +1808,23 @@ def weighted_verifier_vote(
     if not vote_probs:
         raise ValueError("votes must be non-empty.")
 
+    tracker_weights: dict[str, float] | None = (
+        brier_tracker.get_weights(list(vote_probs)) if brier_tracker is not None else None
+    )
+
     contributions: dict[str, dict[str, float]] = {}
     total_weight = 0.0
     weighted_sum = 0.0
     for vid, p_bug in vote_probs.items():
-        raw_w = weights.get(vid, DEFAULT_PRIOR_WEIGHT)
-        w = _validate_nonneg_finite(raw_w, f"weights[{vid!r}]")
+        if tracker_weights is not None:
+            tw = tracker_weights[vid]
+            if vid in weights:
+                w = _validate_nonneg_finite(weights[vid], f"weights[{vid!r}]") * tw
+            else:
+                w = tw
+        else:
+            raw_w = weights.get(vid, DEFAULT_PRIOR_WEIGHT)
+            w = _validate_nonneg_finite(raw_w, f"weights[{vid!r}]")
         total_weight += w
         contrib = w * p_bug
         weighted_sum += contrib
@@ -1557,6 +1850,10 @@ def weighted_verifier_vote(
         "voters": sorted(vote_probs),
         "contributions": contributions,
     }
+    if brier_tracker is not None:
+        result["brier_drift_snapshots"] = {
+            vid: brier_tracker.get_snapshot(vid).to_dict() for vid in sorted(vote_probs)
+        }
     if conformal_crc is not None:
         decision = conformal_crc.calibrate_jev_outcome(
             weighted_p_pass,

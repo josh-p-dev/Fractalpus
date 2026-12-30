@@ -2,17 +2,22 @@
 from __future__ import annotations
 
 import datetime as _dt
+import os
+import pathlib
+import subprocess
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from .drift_helpers import (
-    ALL_FINDING_KINDS,
-    SEVERITY_ORDER,
+from fractalpus.board_cells import _common as _board_common  # noqa: F401
+from fractalpus.board_cells.drift_helpers import (
     _CYCLE_RELATION_KINDS,
     _DORMANT_MATURITY_STAGES,
     _MEGA_EPIC_LEAF_LEVELS,
     _MEGA_EPIC_NON_CONTAINER_TYPES,
     _MEGA_EPIC_OBJECTIVE_RE,
     _MEGA_EPIC_OUTCOME_RE,
+    ALL_FINDING_KINDS,
+    SEVERITY_ORDER,
     _collect_issue_relations,
     _find_relation_cycles,
     _issue_has_parent_epic,
@@ -23,8 +28,18 @@ from .drift_helpers import (
     _pr_mentions_issue,
     parse_maturity_stage,
 )
-from .lifecycle import is_container_issue
-from .subissues import _extract_issue_parent_number, _extract_issue_subissues
+from fractalpus.board_cells.glob_overlap import globs_may_overlap, normalize_owned_glob
+from fractalpus.board_cells.lifecycle import is_container_issue
+from fractalpus.board_cells.subissues import (
+    _extract_issue_parent_number,
+    _extract_issue_subissues,
+)
+
+try:
+    from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+except ImportError:  # pragma: no cover - defensive fallback
+    def windows_silent_subprocess_kwargs() -> dict[str, Any]:
+        return {}
 
 
 def analyze_board_drift(
@@ -414,4 +429,168 @@ def analyze_board_drift(
         },
         "findings": findings,
         "strict_failed": strict_failed,
+    }
+
+
+def _normalize_posix_path(raw: str) -> str:
+    """Normalize a repo-relative path or glob to POSIX form."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        return normalize_owned_glob(text)
+    except ValueError:
+        posix = text.replace("\\", "/")
+        while posix.startswith("./"):
+            posix = posix[2:]
+        return posix.strip("/")
+
+
+def _has_wildcard(path: str) -> bool:
+    return any(ch in path for ch in "*?[")
+
+
+def list_ref_files(
+    repo_root: str | pathlib.Path,
+    *,
+    ref: str = "origin/main",
+    runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+) -> tuple[frozenset[str], str | None]:
+    """List tracked repository files at ``ref`` via ``git ls-tree``."""
+    argv = ["git", "-C", str(repo_root), "ls-tree", "-r", "--name-only", ref]
+    try:
+        if runner is not None:
+            proc = runner(argv)
+        else:
+            proc = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                check=False,
+                shell=False,
+                **windows_silent_subprocess_kwargs(),
+            )
+    except OSError as exc:
+        return frozenset(), str(exc)
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"git ls-tree exited with code {proc.returncode}").strip()
+        return frozenset(), err
+
+    normalized = frozenset(
+        norm
+        for line in (proc.stdout or "").splitlines()
+        if (norm := _normalize_posix_path(line))
+    )
+    return normalized, None
+
+
+def _collect_string_paths(raw: Any) -> list[str]:
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if isinstance(item, str):
+            norm = _normalize_posix_path(item)
+            if norm:
+                out.append(norm)
+    return out
+
+
+def analyze_epic_code_drift(
+    sub_issues: Sequence[Mapping[str, Any]],
+    *,
+    repo_root: str | pathlib.Path | None = None,
+    ref: str = "origin/main",
+    existing_files: Sequence[str] | frozenset[str] | None = None,
+    runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any]:
+    """Detect Epic-to-code drift between planned sub-issue file paths/globs and a git ref."""
+    if existing_files is not None:
+        existing_set = frozenset(
+            norm
+            for item in existing_files
+            if isinstance(item, str) and (norm := _normalize_posix_path(item))
+        )
+        ref_error: str | None = None
+    else:
+        existing_set, ref_error = list_ref_files(repo_root or ".", ref=ref, runner=runner)
+
+    findings: list[dict[str, Any]] = []
+    files_checked = 0
+
+    if ref_error is not None:
+        return {
+            "ok": False,
+            "has_drift": False,
+            "ref": ref,
+            "ref_error": ref_error,
+            "files_checked": 0,
+            "drifted_count": 0,
+            "findings": findings,
+        }
+
+    existing_lower = frozenset(p.lower() for p in existing_set)
+    is_windows = os.name == "nt"
+
+    for idx, sub in enumerate(sub_issues):
+        if not isinstance(sub, Mapping):
+            continue
+        if sub.get("allow_new_files"):
+            continue
+
+        skip_paths = {
+            p.lower()
+            for p in (
+                _collect_string_paths(sub.get("new_files"))
+                + _collect_string_paths(sub.get("create_files"))
+            )
+        }
+        title = str(sub.get("title") or "").strip()
+
+        seen_targets: set[str] = set()
+        candidates = (
+            _collect_string_paths(sub.get("disjoint_files"))
+            + _collect_string_paths(sub.get("owned_globs"))
+        )
+        for norm_path in candidates:
+            key = norm_path.lower()
+            if key in skip_paths or key in seen_targets:
+                continue
+            seen_targets.add(key)
+            files_checked += 1
+
+            if _has_wildcard(norm_path):
+                matched = any(globs_may_overlap(norm_path, fpath) for fpath in existing_set)
+                if not matched:
+                    findings.append({
+                        "severity": "P1",
+                        "kind": "stale_glob_pattern",
+                        "sub_issue_index": idx,
+                        "sub_issue_title": title,
+                        "path": norm_path,
+                        "ref": ref,
+                        "reason": f"Glob pattern {norm_path!r} matched 0 files at ref {ref!r}.",
+                    })
+            else:
+                exists = norm_path in existing_set or (is_windows and key in existing_lower)
+                if not exists:
+                    findings.append({
+                        "severity": "P1",
+                        "kind": "missing_target_file",
+                        "sub_issue_index": idx,
+                        "sub_issue_title": title,
+                        "path": norm_path,
+                        "ref": ref,
+                        "reason": f"Target file {norm_path!r} does not exist at ref {ref!r}.",
+                    })
+
+    return {
+        "ok": len(findings) == 0 and ref_error is None,
+        "has_drift": len(findings) > 0,
+        "ref": ref,
+        "ref_error": ref_error,
+        "files_checked": files_checked,
+        "drifted_count": len(findings),
+        "findings": findings,
     }

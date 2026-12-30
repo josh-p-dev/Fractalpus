@@ -18,6 +18,11 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import (
+    resolve_windowless_executable,
+    windows_silent_subprocess_kwargs,
+)
+
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _BINARY_ENV_VAR = "FRACTALPUS_FAST_TICKS_BIN"
 _SUBPROCESS_TIMEOUT_S = 5.0
@@ -71,12 +76,13 @@ def _invoke_native(
 
     try:
         proc = subprocess.run(
-            [str(resolved), subcommand],
+            [resolve_windowless_executable(resolved), subcommand],
             input=json.dumps(payload),
             capture_output=True,
             text=True,
             timeout=_SUBPROCESS_TIMEOUT_S,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return None

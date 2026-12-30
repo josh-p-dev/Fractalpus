@@ -7,25 +7,31 @@ directory so working-directory imports can never mask a stale or editable instal
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import errno
 import hashlib
 import json
+import math
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 from fractalpus.local_self_upgrade import discover_local_python_interpreters
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 SCHEMA_VERSION: str = "1.0"
 REPO_RECEIPT_REL_PATH: Path = Path(".ops") / "live_release_activation_receipt.json"
 PLUGIN_RECEIPT_NAME: str = ".activation_receipt.json"
-
-_NO_WINDOW_FLAGS: int = (
-    getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+STAGE_TIMING_KEYS: tuple[str, ...] = (
+    "download_ms",
+    "wheel_install_ms",
+    "plugin_sync_ms",
+    "canary_ms",
+    "total_ms",
 )
 _PLUGIN_JSON_CANDIDATES: tuple[Path, ...] = (
     Path("plugin.json"),
@@ -219,8 +225,8 @@ def probe_python_site_packages_version(
             text=True,
             timeout=timeout,
             shell=False,
-            creationflags=_NO_WINDOW_FLAGS,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except subprocess.TimeoutExpired:
         result["error"] = f"probe timed out after {timeout}s"
@@ -361,6 +367,39 @@ def read_plugin_json_version(plugin_dir: Path) -> str:
     return ""
 
 
+def normalize_stage_timings(
+    timings: dict[str, Any] | None = None,
+) -> dict[str, float]:
+    """Normalize upgrade stage timings into non-negative floats rounded to 2 decimals.
+
+    When ``total_ms`` is omitted or ``None``, it is computed as the sum of the
+    four stage keys (``download_ms``, ``wheel_install_ms``, ``plugin_sync_ms``,
+    ``canary_ms``).
+    """
+    raw = timings if isinstance(timings, dict) else {}
+
+    def _clean_ms(value: Any) -> float:
+        if value is None or isinstance(value, bool):
+            return 0.0
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        if parsed < 0.0 or math.isnan(parsed):
+            return 0.0
+        return round(parsed, 2)
+
+    normalized: dict[str, float] = {
+        key: _clean_ms(raw.get(key)) for key in STAGE_TIMING_KEYS if key != "total_ms"
+    }
+    raw_total = raw.get("total_ms")
+    if raw_total is None:
+        normalized["total_ms"] = round(sum(normalized.values()), 2)
+    else:
+        normalized["total_ms"] = _clean_ms(raw_total)
+    return normalized
+
+
 def build_activation_receipt(
     *,
     activated_version: str,
@@ -371,6 +410,7 @@ def build_activation_receipt(
     recycled_mcp_pids: list[int],
     activated_utc: str | None = None,
     source: str = "upgrade",
+    stage_timings: dict[str, Any] | None = None,
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a normalized live-release activation receipt dictionary."""
@@ -388,6 +428,7 @@ def build_activation_receipt(
         except (TypeError, ValueError):
             continue
 
+    normalized_timings = normalize_stage_timings(stage_timings)
     receipt: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "activated_version": str(activated_version or "").strip(),
@@ -398,6 +439,12 @@ def build_activation_receipt(
         "recycled_mcp_pids": clean_pids,
         "activated_utc": clean_utc,
         "source": str(source or "upgrade").strip() or "upgrade",
+        "stage_timings": normalized_timings,
+        "download_ms": normalized_timings["download_ms"],
+        "wheel_install_ms": normalized_timings["wheel_install_ms"],
+        "plugin_sync_ms": normalized_timings["plugin_sync_ms"],
+        "canary_ms": normalized_timings["canary_ms"],
+        "total_ms": normalized_timings["total_ms"],
     }
     if extra:
         for key, value in extra.items():

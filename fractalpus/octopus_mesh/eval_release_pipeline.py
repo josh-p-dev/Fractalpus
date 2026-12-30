@@ -30,10 +30,11 @@ from fractalpus.outcome_labels import (
 __all__ = (
     "arm_eval_release_pipeline_session_start",
     "run_arena_eval",
-    "run_transfer_gate",
-    "run_polyglot_onboard",
-    "run_release_intelligence",
     "run_live_probes_pipeline",
+    "run_polyglot_onboard",
+    "run_promotion_eval_release_pipeline",
+    "run_release_intelligence",
+    "run_transfer_gate",
 )
 
 _EVAL_RELEASE_ORGAN_ID = "fractalpus.octopus_mesh.eval_release_pipeline"
@@ -218,6 +219,7 @@ def arm_eval_release_pipeline_session_start(
     execution_id = _new_execution_id("eval_release_arm")
     pipelines = {
         "run_arena_eval": callable(run_arena_eval),
+        "run_promotion_eval_release_pipeline": callable(run_promotion_eval_release_pipeline),
         "run_transfer_gate": callable(run_transfer_gate),
         "run_polyglot_onboard": callable(run_polyglot_onboard),
         "run_release_intelligence": callable(run_release_intelligence),
@@ -779,6 +781,23 @@ def run_arena_eval(
         if tmp_ctx is not None:
             tmp_ctx.cleanup()
 
+    promotion_gate_result: dict[str, Any] | None = None
+    if isinstance(spec.get("promotion_candidate"), Mapping):
+        promo_opts = spec.get("promotion_options")
+        promotion_gate_result = run_promotion_eval_release_pipeline(
+            spec["promotion_candidate"],
+            repo_root=ledger_root,
+            options=promo_opts if isinstance(promo_opts, Mapping) else None,
+        )
+        promo_lbl = (
+            OutcomeLabel.SOUND
+            if promotion_gate_result.get("ok") is True
+            else OutcomeLabel.UNSOUND
+        )
+        organs_invoked.append("octopus_promote_gate")
+        organ_labels.append(promo_lbl)
+        ledger_events.extend(promotion_gate_result.get("ledger_events") or [])
+
     agg_label = reduce_outcome_labels(organ_labels)
     ok = agg_label is not OutcomeLabel.UNSOUND
     if bool(spec.get("emit_pipeline_receipt")):
@@ -802,16 +821,172 @@ def run_arena_eval(
                 "ok": ok,
             },
         )
+    result_payload: dict[str, Any] = {
+        "ok": ok,
+        "execution_id": execution_id,
+        "arena_result": arena_result,
+        "arena_v2_result": arena_v2_result,
+        "arena_v2_ring_pareto_bai_result": arena_v2_ring_pareto_bai_result,
+        "research_swarm_result": research_swarm_result,
+        "outcome_label": agg_label.value,
+        "organs_invoked": organs_invoked,
+        "ledger_events": ledger_events,
+    }
+    if promotion_gate_result is not None:
+        result_payload["promotion_gate_result"] = promotion_gate_result
+    return _to_json_safe(result_payload)
+
+
+# ---------------------------------------------------------------------------
+# 1b. Holdout & Safety-Invariant Promotion Eval-Release Pipeline
+# ---------------------------------------------------------------------------
+
+
+def run_promotion_eval_release_pipeline(
+    candidate_spec: Mapping[str, Any],
+    repo_root: str | Path | None = None,
+    *,
+    options: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run the Octopus Brain holdout & safety-invariant promotion gate pipeline.
+
+    Evaluates a candidate policy/tool/prompt against paired holdout scores and
+    safety invariants via ``fractalpus.octopus_brain.promote_gate``, persists
+    an auditable promotion receipt + JSONL ledger entry, and emits mesh organ
+    lifecycle telemetry.
+    """
+    spec = dict(candidate_spec or {})
+    opts = dict(options or {})
+    candidate_raw = spec.get("candidate")
+    candidate: Mapping[str, Any] = (
+        candidate_raw if isinstance(candidate_raw, Mapping) else spec
+    )
+    holdout_ev = spec.get("holdout_evidence")
+    if not isinstance(holdout_ev, Mapping):
+        cand_ev = candidate.get("holdout_evidence")
+        holdout_ev = cand_ev if isinstance(cand_ev, Mapping) else {}
+
+    holdout_baseline = spec.get("holdout_baseline")
+    if holdout_baseline is None:
+        holdout_baseline = candidate.get("holdout_baseline")
+    if holdout_baseline is None:
+        holdout_baseline = holdout_ev.get("baseline")
+    if holdout_baseline is None:
+        holdout_baseline = holdout_ev.get("baseline_scores")
+
+    holdout_candidate = spec.get("holdout_candidate")
+    if holdout_candidate is None:
+        holdout_candidate = candidate.get("holdout_candidate")
+    if holdout_candidate is None:
+        holdout_candidate = holdout_ev.get("candidate")
+    if holdout_candidate is None:
+        holdout_candidate = holdout_ev.get("candidate_scores")
+
+    safety_invariants = spec.get("safety_invariants")
+    if safety_invariants is None:
+        safety_invariants = candidate.get("safety_invariants")
+
+    min_samples = int(spec.get("min_samples", opts.get("min_samples", 5)))
+    alpha = float(spec.get("alpha", opts.get("alpha", 0.05)))
+    min_mean_delta = float(spec.get("min_mean_delta", opts.get("min_mean_delta", 0.0)))
+    candidate_kind = str(spec.get("candidate_kind", opts.get("candidate_kind", "policy")))
+
+    ledger_root = _resolve_repo_root(repo_root)
+    can_credit = work_allowed(ledger_root, opts or spec)
+    execution_id = _new_execution_id("promotion_eval")
+
+    try:
+        from fractalpus.octopus_brain.promote_gate import (
+            evaluate_holdout_promotion_gate,
+        )
+
+        gate_result = evaluate_holdout_promotion_gate(
+            candidate,
+            ledger_root,
+            holdout_baseline=holdout_baseline,
+            holdout_candidate=holdout_candidate,
+            safety_invariants=safety_invariants,
+            min_samples=min_samples,
+            alpha=alpha,
+            min_mean_delta=min_mean_delta,
+            candidate_kind=candidate_kind,
+            execution_id=execution_id,
+            emit_telemetry=bool(opts.get("emit_telemetry", True)),
+            persist_receipt=True,
+        )
+        promoted = bool(gate_result.get("promoted"))
+    except Exception as exc:  # noqa: BLE001
+        promoted = False
+        gate_result = {
+            "ok": False,
+            "promoted": False,
+            "decision": "REJECT",
+            "status": "rejected",
+            "error": f"{type(exc).__name__}: {exc}",
+            "reject_reasons": [f"{type(exc).__name__}: {exc}"],
+        }
+
+    decision = "PROMOTE" if promoted else "REJECT"
+    status = "promoted" if promoted else "rejected"
+    lbl = OutcomeLabel.SOUND if promoted else OutcomeLabel.UNSOUND
+    candidate_id = str(
+        gate_result.get("candidate_id")
+        or candidate.get("candidate_id")
+        or candidate.get("id")
+        or candidate.get("name")
+        or ""
+    )
+
+    ledger_events = _emit_organ_lifecycle(
+        ledger_root,
+        pipeline_exec_id=execution_id,
+        capability_id="octopus_promote_gate",
+        outcome_label=lbl,
+        effective=can_credit and promoted,
+        provenance={
+            "candidate_id": candidate_id,
+            "decision": decision,
+            "receipt_sha256": gate_result.get("receipt_sha256"),
+        },
+    )
+
+    if bool(opts.get("emit_pipeline_receipt") or spec.get("emit_pipeline_receipt")):
+        _emit_mesh_decision_effect(
+            _EVAL_RELEASE_ORGAN_ID,
+            consumer_id=_EVAL_RELEASE_CONSUMER_ID,
+            activation_mechanism=_EVAL_RELEASE_ACTIVATION,
+            before="pending:run_promotion_eval_release_pipeline",
+            after=f"completed:run_promotion_eval_release_pipeline:{decision}",
+            receipt_id=execution_id,
+            phase="session_start",
+            effective=can_credit and promoted,
+            crashed=False,
+            provenance=_spec_provenance(opts or spec),
+            repo_root=ledger_root,
+            execution_id=f"{execution_id}:decision_effect",
+            detail={
+                "pipeline": "run_promotion_eval_release_pipeline",
+                "candidate_id": candidate_id,
+                "decision": decision,
+                "outcome_label": lbl.value,
+                "ok": promoted,
+            },
+        )
+
     return _to_json_safe(
         {
-            "ok": ok,
+            "ok": promoted,
+            "decision": decision,
+            "status": status,
             "execution_id": execution_id,
-            "arena_result": arena_result,
-            "arena_v2_result": arena_v2_result,
-            "arena_v2_ring_pareto_bai_result": arena_v2_ring_pareto_bai_result,
-            "research_swarm_result": research_swarm_result,
-            "outcome_label": agg_label.value,
-            "organs_invoked": organs_invoked,
+            "candidate_id": candidate_id,
+            "promotion_gate_result": gate_result,
+            "receipt_path": gate_result.get("receipt_path"),
+            "ledger_path": gate_result.get("ledger_path"),
+            "receipt_sha256": gate_result.get("receipt_sha256"),
+            "reject_reasons": list(gate_result.get("reject_reasons") or []),
+            "outcome_label": lbl.value,
+            "organs_invoked": ["octopus_promote_gate"],
             "ledger_events": ledger_events,
         }
     )

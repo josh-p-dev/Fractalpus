@@ -1,0 +1,89 @@
+{
+  "schema": "smartscript.v2",
+  "id": "visual-mass-sieve",
+  "name": "Adaptive Mass Optical & Text Sieve",
+  "version": "1.0.0",
+  "cost_tier": "s1-micro",
+  "enabled": true,
+  "description": "Adaptive mass optical and text sieve featuring 50-item pilot calibration, >=240px contact-sheet cell width guard, prevalence-gated PG(2,2) Fano-7 / PG(2,3) Singer-13 ECOC pooling (< 0.05) vs direct packed batches (>= 0.05), and Wave-1 isolated causal deletion with Split-CRC gating.",
+  "tags": [
+    "ghost_hands",
+    "jev",
+    "s1",
+    "ecoc",
+    "optical-sieve",
+    "contact-sheet",
+    "mass-sieve"
+  ],
+  "deopt_policy": {
+    "on_cell_width_violation": "bail_to_high_res_single_item_vision",
+    "on_prevalence_drift": "recalibrate_pilot_and_switch_ecoc_or_direct_batch",
+    "on_high_clutter": "bail_to_s1_isolated_crop_or_s2_vision",
+    "on_ambiguous_score": "escalate_to_wave1_isolated_s1_then_s2_review",
+    "emit_receipt": true,
+    "allow_silent_heuristic_ok": false
+  },
+  "stages": [
+    {
+      "id": "pilot_calibration",
+      "tier": "S0_S1",
+      "kind": "pilot_calibration",
+      "entrypoint": "fractalpus.ghost_hands.optical_sieve:run_pilot_calibration",
+      "depends_on": [],
+      "description": "Run 50-item pilot calibration to estimate target prevalence, clutter, and baseline score distribution before choosing pooling strategy."
+    },
+    {
+      "id": "visual_metacog_route",
+      "tier": "S1",
+      "kind": "jev_s1_metacog_router",
+      "entrypoint": "fractalpus.ghost_hands.optical_sieve:VisualMetacognitionRouter",
+      "depends_on": ["pilot_calibration"],
+      "description": "Enforce >=240px contact-sheet cell width guard and route items to PG(2,2) Fano-7 / PG(2,3) Singer-13 ECOC (< 0.05 prevalence) or direct packed batches (>= 0.05 prevalence)."
+    },
+    {
+      "id": "mass_wave0_sieve",
+      "tier": "S1",
+      "kind": "jev_s1_mass_sieve",
+      "entrypoint": "fractalpus.ghost_hands.optical_sieve:MassOpticalSieve",
+      "depends_on": ["visual_metacog_route"],
+      "description": "Execute Wave-0 mass optical/text sieve over contact-sheet ECOC pools or direct packed batches with deopt receipts on violations."
+    },
+    {
+      "id": "wave1_isolated_verify",
+      "tier": "S1",
+      "kind": "isolated_causal_verifier",
+      "entrypoint": "fractalpus.ghost_hands.optical_sieve:IsolatedCausalVerifier",
+      "depends_on": ["mass_wave0_sieve"],
+      "description": "Run Wave-1 isolated causal deletion verification on Wave-0 candidates and ambiguous items."
+    },
+    {
+      "id": "split_crc_gate",
+      "tier": "S0",
+      "kind": "deterministic_blood",
+      "entrypoint": "fractalpus.ghost_hands.optical_sieve:split_crc_threshold",
+      "depends_on": ["pilot_calibration", "wave1_isolated_verify"],
+      "description": "Apply Split-CRC risk-controlled threshold gating and emit final audited selection receipt."
+    }
+  ],
+  "steps": [
+    {
+      "id": "check_optical_sieve_import",
+      "title": "Verify optical_sieve module readiness and schema symbols",
+      "command": [
+        "python",
+        "-c",
+        "import fractalpus.ghost_hands.optical_sieve as s; print({'module': s.__name__, 'ready': True})"
+      ]
+    },
+    {
+      "id": "verify_pack_json",
+      "title": "Validate visual-mass-sieve pack JSON syntax",
+      "command": [
+        "python",
+        "-m",
+        "json.tool",
+        "smartscripts/packs/visual-mass-sieve.smartscript.json"
+      ]
+    }
+  ]
+}

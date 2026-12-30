@@ -31,9 +31,24 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from fractalpus.smartscripts.healer import _health_lock
+from fractalpus.vitals.common import SEMVER_3_0_0
 
 COMPILER_ABI_V2 = "smartscripts.v2"
-DEFAULT_CURRENT_VERSION = "3.0.0"
+
+
+def _default_current_version() -> str:
+    try:
+        from fractalpus import __version__ as _pkg_version
+
+        ver = str(_pkg_version).strip()
+        if ver:
+            return ver
+    except Exception:
+        pass
+    return SEMVER_3_0_0
+
+
+DEFAULT_CURRENT_VERSION = _default_current_version()
 DEFAULT_SHADOW_THRESHOLD = 0.62
 
 # Graduation thresholds

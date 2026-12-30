@@ -26,6 +26,7 @@ __all__ = [
     "format_hunt_report",
     "hunt_candidates",
     "main",
+    "synthesize_from_scan",
 ]
 
 _PS_NOISE_VERBS: frozenset[str] = frozenset(
@@ -113,6 +114,43 @@ def _is_forbidden_or_secret(command_text: str) -> bool:
     return recorder._redact_text(command_text) != command_text
 
 
+def _read_json_any_encoding(path: Path) -> Any:
+    """Read a JSON file handling UTF-8, UTF-8-SIG, UTF-16, and UTF-32 BOMs."""
+    if not path.is_file():
+        raise ValueError(f"Input JSON file not found: {path}")
+    raw = path.read_bytes()
+    if not raw or not raw.strip():
+        raise ValueError(f"Input JSON file is empty: {path}")
+    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        encoding = "utf-32"
+    elif raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encoding = "utf-16"
+    else:
+        encoding = "utf-8-sig"
+    try:
+        text = raw.decode(encoding)
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Failed to decode {path} as {encoding}: {exc}") from exc
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in {path}: {exc}") from exc
+
+
+def _build_dag_nodes(commands: Sequence[str]) -> list[dict[str, Any]]:
+    nodes: list[dict[str, Any]] = []
+    for idx, cmd in enumerate(commands):
+        nodes.append(
+            {
+                "id": f"step_{idx}",
+                "kind": "det",
+                "depends_on": [f"step_{idx - 1}"] if idx > 0 else [],
+                "spec": {"command": cmd, "ref": cmd},
+            }
+        )
+    return nodes
+
+
 def _read_trace_events(trace_path: Path) -> tuple[list[dict[str, Any]], int]:
     events: list[dict[str, Any]] = []
     with trace_path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -153,6 +191,146 @@ def _check_shadowing(
         return []
 
 
+def synthesize_from_scan(
+    scan_path: str | Path,
+    *,
+    repo_root: str | Path | None = None,
+    min_occurrences: int = 2,
+    reusable_only: bool = False,
+    max_candidates: int = 50,
+    output_path: str | Path | None = None,
+    store_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Synthesize validated ``smartscript.v2`` candidates from a hunt scan JSON.
+
+    Reads scan JSON files containing ``clusters`` (``frequency``, ``harnesses``,
+    ``pattern_key``, ``sample_commands``, ``suggested_params``), including
+    UTF-16LE BOM files produced by PowerShell redirection. Filters noise and
+    forbidden/secret commands. When ``output_path`` is provided, writes output
+    atomically only after synthesis succeeds so a 0-byte file is never created.
+    """
+    if min_occurrences < 1:
+        raise ValueError(f"min_occurrences must be >= 1, got {min_occurrences}")
+    if max_candidates < 1:
+        raise ValueError(f"max_candidates must be >= 1, got {max_candidates}")
+
+    resolved_scan = Path(scan_path).resolve()
+    payload = _read_json_any_encoding(resolved_scan)
+    clusters = payload.get("clusters") if isinstance(payload, dict) else None
+    if not isinstance(clusters, list):
+        raise ValueError(f"Scan JSON must be an object containing a 'clusters' list: {resolved_scan}")  # noqa: TRY004
+    resolved_store = Path(store_dir).resolve() if store_dir is not None else None
+    noise_filtered = 0
+    rejected_forbidden = 0
+    candidates: list[dict[str, Any]] = []
+
+    for cluster in clusters:
+        if not isinstance(cluster, dict):
+            noise_filtered += 1
+            continue
+        pattern_key = str(cluster.get("pattern_key") or "").strip()
+        try:
+            frequency = int(cluster.get("frequency") or 0)
+        except (TypeError, ValueError):
+            frequency = 0
+        if not pattern_key or frequency < min_occurrences:
+            noise_filtered += 1
+            continue
+        reusable_upstream = bool(cluster.get("reusable_upstream"))
+        if reusable_only and not reusable_upstream:
+            continue
+
+        raw_samples = cluster.get("sample_commands")
+        if not isinstance(raw_samples, list) or not raw_samples:
+            noise_filtered += 1
+            continue
+
+        cleaned_commands: list[str] = []
+        seen_cmds: set[str] = set()
+        cluster_had_forbidden = False
+        for raw_cmd in raw_samples:
+            cmd = str(raw_cmd or "").strip()
+            if not cmd:
+                continue
+            if _is_forbidden_or_secret(cmd):
+                cluster_had_forbidden = True
+                continue
+            if _is_noise_step({"command_skeleton": cmd}):
+                noise_filtered += 1
+                continue
+            if cmd not in seen_cmds:
+                seen_cmds.add(cmd)
+                cleaned_commands.append(cmd)
+
+        if not cleaned_commands:
+            if cluster_had_forbidden:
+                rejected_forbidden += 1
+            else:
+                noise_filtered += 1
+            continue
+
+        harnesses_raw = cluster.get("harnesses")
+        harnesses = [str(h) for h in harnesses_raw if str(h).strip()] if isinstance(harnesses_raw, list) else []
+        params_raw = cluster.get("suggested_params")
+        suggested_params = [str(p) for p in params_raw if str(p).strip()] if isinstance(params_raw, list) else []
+
+        short_hash = miner._sha256_text(f"{pattern_key}||{'||'.join(cleaned_commands)}")[:8]
+        candidate_id = f"cand-{short_hash}"
+        slug = miner._slugify(pattern_key, max_len=36)
+        skill_id = f"{slug}-{short_hash}"
+        score = round(
+            frequency * (1.5 if reusable_upstream else 1.0) * len(cleaned_commands) * max(1, len(harnesses)),
+            3,
+        )
+        nodes = _build_dag_nodes(cleaned_commands)
+        cand: dict[str, Any] = {
+            "candidate_id": candidate_id,
+            "skill_id": skill_id,
+            "schema_version": "smartscript.v2",
+            "pattern_key": pattern_key,
+            "frequency": frequency,
+            "occurrences": frequency,
+            "distinct_sessions": max(1, len(harnesses)),
+            "harnesses": harnesses,
+            "suggested_params": suggested_params,
+            "reusable_upstream": reusable_upstream,
+            "steps": cleaned_commands,
+            "signatures": cleaned_commands,
+            "nodes": nodes,
+            "pass_rate": 1.0,
+            "score": score,
+            "approve_command": f"fractalpus script hunt --approve {candidate_id}",
+        }
+        shadow = _check_shadowing(cand, resolved_store)
+        if shadow:
+            cand["shadow_warning"] = shadow
+        candidates.append(cand)
+
+    candidates.sort(key=lambda c: (-c["score"], -c["frequency"], c["candidate_id"]))
+    candidates = candidates[:max_candidates]
+
+    report: dict[str, Any] = {
+        "status": "ok",
+        "mode": "scan_synth",
+        "scan_path": str(resolved_scan),
+        "clusters_seen": len(clusters),
+        "candidates": candidates,
+        "candidate_count": len(candidates),
+        "noise_filtered": noise_filtered,
+        "rejected_forbidden": rejected_forbidden,
+        "created_utc": _utc_now(),
+        "read_only": output_path is None,
+        "writes_performed": 0,
+    }
+    if output_path is not None:
+        resolved_out = Path(output_path).resolve()
+        miner._atomic_write_json(resolved_out, report)
+        report["output_path"] = str(resolved_out)
+        report["read_only"] = False
+        report["writes_performed"] = 1
+    return report
+
+
 def hunt_candidates(
     *,
     trace_path: str | Path | None = None,
@@ -162,6 +340,7 @@ def hunt_candidates(
     max_steps: int = 5,
     store_dir: str | Path | None = None,
     max_freedom: float = 0.65,
+    output_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Scan trace JSONL read-only and return ranked SmartScript workflow candidates."""
     root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
@@ -172,7 +351,7 @@ def hunt_candidates(
         raise ValueError(f"min_occurrences must be >= 1, got {min_occurrences}")
 
     if not resolved_trace.is_file():
-        return {
+        empty_report: dict[str, Any] = {
             "status": "ok",
             "trace_path": str(resolved_trace),
             "trace_exists": False,
@@ -181,9 +360,15 @@ def hunt_candidates(
             "noise_filtered": 0,
             "rejected_forbidden": 0,
             "sessions_seen": 0,
-            "read_only": True,
+            "read_only": output_path is None,
             "writes_performed": 0,
         }
+        if output_path is not None:
+            resolved_out = Path(output_path).resolve()
+            miner._atomic_write_json(resolved_out, empty_report)
+            empty_report["output_path"] = str(resolved_out)
+            empty_report["writes_performed"] = 1
+        return empty_report
 
     events, events_read = _read_trace_events(resolved_trace)
     by_session: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -243,7 +428,7 @@ def hunt_candidates(
         candidates.append(cand)
 
     candidates.sort(key=lambda c: (-c["score"], -c["occurrences"], -len(c["steps"]), c["candidate_id"]))
-    return {
+    report: dict[str, Any] = {
         "status": "ok",
         "trace_path": str(resolved_trace),
         "trace_exists": True,
@@ -252,9 +437,16 @@ def hunt_candidates(
         "noise_filtered": noise_filtered,
         "rejected_forbidden": rejected_forbidden,
         "sessions_seen": len(by_session),
-        "read_only": True,
+        "read_only": output_path is None,
         "writes_performed": 0,
     }
+    if output_path is not None:
+        resolved_out = Path(output_path).resolve()
+        miner._atomic_write_json(resolved_out, report)
+        report["output_path"] = str(resolved_out)
+        report["read_only"] = False
+        report["writes_performed"] = 1
+    return report
 
 
 def approve_candidate(
@@ -298,17 +490,7 @@ def approve_candidate(
     if violations:
         raise ValueError(f"Immutable rail violation for {target_id}: {', '.join(violations)}")
 
-    nodes: list[dict[str, Any]] = []
-    for idx, cmd in enumerate(cand["steps"]):
-        node_id = f"step_{idx}"
-        nodes.append(
-            {
-                "id": node_id,
-                "kind": "det",
-                "depends_on": [f"step_{idx - 1}"] if idx > 0 else [],
-                "spec": {"command": cmd, "ref": cmd},
-            }
-        )
+    nodes = _build_dag_nodes(cand["steps"])
 
     manifest: dict[str, Any] = {
         "schema_version": "smartscript.v2",
@@ -377,12 +559,16 @@ def format_hunt_report(report: Mapping[str, Any]) -> str:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Hunt recurring SmartScript workflows from trace logs.")
     parser.add_argument("--trace", dest="trace_path", default=None, help="Path to cognitive_traces.jsonl")
+    parser.add_argument("--scan", dest="scan_path", default=None, help="Path to hunt scan JSON containing clusters")
     parser.add_argument("--repo-root", dest="repo_root", default=None, help="Repository root for default paths")
     parser.add_argument("--min-count", dest="min_count", type=int, default=2, help="Minimum occurrences")
     parser.add_argument("--min-steps", dest="min_steps", type=int, default=2, help="Minimum motif step count")
     parser.add_argument("--max-steps", dest="max_steps", type=int, default=5, help="Maximum motif step count")
+    parser.add_argument("--max-candidates", dest="max_candidates", type=int, default=50, help="Maximum synthesized candidates")
+    parser.add_argument("--reusable-only", dest="reusable_only", action="store_true", help="Only synthesize reusable_upstream scan clusters")
     parser.add_argument("--approve", dest="approve", default=None, help="Approve candidate_id into a manifest")
     parser.add_argument("--output-dir", dest="output_dir", default=None, help="Output directory for approved manifest")
+    parser.add_argument("--output", dest="output_path", default=None, help="Atomic JSON output file path")
     parser.add_argument("--store-dir", dest="store_dir", default=None, help="Optional SmartScripts store for shadowing check")
     parser.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output")
     return parser
@@ -396,6 +582,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         return int(exc.code) if isinstance(exc.code, int) else 2
 
     try:
+        if args.scan_path:
+            report = synthesize_from_scan(
+                args.scan_path,
+                repo_root=args.repo_root,
+                min_occurrences=args.min_count,
+                reusable_only=args.reusable_only,
+                max_candidates=args.max_candidates,
+                output_path=args.output_path,
+                store_dir=args.store_dir,
+            )
+            if args.as_json:
+                print(json.dumps(report, indent=2, sort_keys=True))
+            else:
+                print(format_hunt_report(report))
+            return 0
+
         if args.approve:
             result = approve_candidate(
                 args.approve,
@@ -420,13 +622,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             min_steps=args.min_steps,
             max_steps=args.max_steps,
             store_dir=args.store_dir,
+            output_path=args.output_path,
         )
         if args.as_json:
             print(json.dumps(report, indent=2, sort_keys=True))
         else:
             print(format_hunt_report(report))
         return 0
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         if args.as_json:
             print(json.dumps({"status": "error", "error": str(exc)}))
         else:

@@ -1,0 +1,221 @@
+namespace doctrine_gate_s0
+
+priv fn test_health_smoke() -> bool {
+    let h = doctrine_gate_s0.health_receipt()
+    h.ok && h.package == "doctrine_gate_s0" && h.engine == "pure_blood_s0" && !h.unsafe_used
+}
+
+test "health receipt reports pure blood s0 posture" {
+    assert(test_health_smoke())
+}
+
+test "evaluate classifies active, expired, missing reason/expiry, and inactive rules" {
+    let req = EvaluateRequest {
+        now_epoch_s: 1000
+        rules: [
+            RuleInput {
+                doctrine_id: "doc-1"
+                slug: "require-tests"
+                title: "Require tests"
+                status: "active"
+                severity: "high"
+                reason: "Prevent regressions"
+                expires_epoch_s: 2000
+                has_expiry: true
+                constituent_channel: "ci"
+                polarity: "require"
+                scope_key: "tests"
+            }
+            RuleInput {
+                doctrine_id: "doc-2"
+                slug: "expired-rule"
+                title: "Expired rule"
+                status: "active"
+                severity: "low"
+                reason: "Old rule"
+                expires_epoch_s: 1000
+                has_expiry: true
+                constituent_channel: "ci"
+                polarity: "forbid"
+                scope_key: "legacy"
+            }
+            RuleInput {
+                doctrine_id: "doc-3"
+                slug: "no-reason"
+                title: "No reason"
+                status: "candidate"
+                severity: "medium"
+                reason: "   "
+                expires_epoch_s: 0
+                has_expiry: false
+                constituent_channel: "ci"
+                polarity: "require"
+                scope_key: "misc"
+            }
+            RuleInput {
+                doctrine_id: "doc-4"
+                slug: "archived-rule"
+                title: "Archived"
+                status: "archived"
+                severity: "low"
+                reason: "No longer active"
+                expires_epoch_s: 0
+                has_expiry: false
+                constituent_channel: "ci"
+                polarity: "forbid"
+                scope_key: "old"
+            }
+        ]
+    }
+
+    let r = evaluate_rules(req)
+    assert(r.ok)
+    assert(r.engine == "pure_blood_s0")
+    assert(r.total_rules == 4)
+    assert(r.active_count == 1)
+    assert(r.expired_count == 1)
+    assert(r.missing_reason_expiry_count == 1)
+    assert(r.contradiction_count == 0)
+    assert(r.active_ids.len() == 1)
+    assert(r.active_ids[0] == "doc-1")
+    assert(r.expired_ids.len() == 1)
+    assert(r.expired_ids[0] == "doc-2")
+    assert(r.missing_reason_expiry_ids.len() == 1)
+    assert(r.missing_reason_expiry_ids[0] == "doc-3")
+    assert(r.inactive_ids.len() == 1)
+    assert(r.inactive_ids[0] == "doc-4")
+    assert(r.pruned_rules.len() == 2)
+    assert(r.pruned_rules[0].reason == "expired")
+    assert(r.pruned_rules[1].reason == "missing_reason_and_expiry")
+}
+
+test "evaluate detects duplicate doctrine_id and conflicting polarity" {
+    let req = EvaluateRequest {
+        now_epoch_s: 1000
+        rules: [
+            RuleInput {
+                doctrine_id: "doc-a"
+                slug: "a1"
+                title: "A1"
+                status: "active"
+                severity: "high"
+                reason: "Reason A"
+                expires_epoch_s: 0
+                has_expiry: false
+                constituent_channel: "ci"
+                polarity: "require"
+                scope_key: "deploy"
+            }
+            RuleInput {
+                doctrine_id: "doc-a"
+                slug: "a2"
+                title: "A2"
+                status: "active"
+                severity: "high"
+                reason: "Reason A dup"
+                expires_epoch_s: 0
+                has_expiry: false
+                constituent_channel: "ci"
+                polarity: "require"
+                scope_key: "other"
+            }
+            RuleInput {
+                doctrine_id: "doc-b"
+                slug: "b1"
+                title: "B1"
+                status: "candidate"
+                severity: "high"
+                reason: "Reason B"
+                expires_epoch_s: 0
+                has_expiry: false
+                constituent_channel: "ci"
+                polarity: "forbid"
+                scope_key: "deploy"
+            }
+        ]
+    }
+
+    let r = evaluate_rules(req)
+    assert(r.ok)
+    assert(r.active_count == 3)
+    assert(r.contradiction_count == 2)
+    assert(r.contradictions[0].reason == "duplicate_doctrine_id")
+    assert(r.contradictions[1].reason == "conflicting_polarity")
+    assert(r.contradictions[1].scope_key == "deploy")
+}
+
+test "capture_validate accepts valid candidates and rejects invalid ones" {
+    let req = CaptureValidateRequest {
+        now_epoch_s: 500
+        existing_rules: [
+            RuleInput {
+                doctrine_id: "existing-1"
+                slug: "e1"
+                title: "E1"
+                status: "active"
+                severity: "high"
+                reason: "Existing reason"
+                expires_epoch_s: 0
+                has_expiry: false
+                constituent_channel: "ci"
+                polarity: "require"
+                scope_key: "auth"
+            }
+        ]
+        candidates: [
+            CandidateInput {
+                index: 0
+                doctrine_id: "cand-ok"
+                reason: "Good reason"
+                expires_epoch_s: 900
+                has_expiry: true
+                polarity: "require"
+                scope_key: "logging"
+                has_generator_reasoning: true
+                flattening_modes_count: 2
+                has_constituent_channel: true
+                forbidden_fields_count: 0
+            }
+            CandidateInput {
+                index: 1
+                doctrine_id: "cand-bad-armor"
+                reason: "Some reason"
+                expires_epoch_s: 0
+                has_expiry: false
+                polarity: "forbid"
+                scope_key: "auth"
+                has_generator_reasoning: false
+                flattening_modes_count: 0
+                has_constituent_channel: false
+                forbidden_fields_count: 1
+            }
+            CandidateInput {
+                index: 2
+                doctrine_id: "existing-1"
+                reason: " "
+                expires_epoch_s: 400
+                has_expiry: true
+                polarity: "require"
+                scope_key: "auth"
+                has_generator_reasoning: true
+                flattening_modes_count: 1
+                has_constituent_channel: true
+                forbidden_fields_count: 0
+            }
+        ]
+    }
+
+    let r = capture_validate(req)
+    assert(r.ok)
+    assert(r.engine == "pure_blood_s0")
+    assert(r.valid_indices.len() == 1)
+    assert(r.valid_indices[0] == 0)
+    assert(r.rejected_indices.len() == 2)
+    assert(r.rejected_indices[0] == 1)
+    assert(r.rejected_indices[1] == 2)
+    assert(r.expired_indices.len() == 1)
+    assert(r.expired_indices[0] == 2)
+    assert(r.contradictions.len() == 2)
+    assert(r.contradictions[0].reason == "conflicting_polarity")
+    assert(r.contradictions[1].reason == "duplicate_doctrine_id")
+}

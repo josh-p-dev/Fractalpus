@@ -1,12 +1,16 @@
 """Supervisor cell: stall."""
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 from typing import Callable
+from typing import Sequence
 import collections
 import json
 import os
 import pathlib
+import threading
+import time
 
 from fractalpus.supervisor.common import (
     DEFAULT_LOOP_THRESHOLD,
@@ -36,6 +40,13 @@ from fractalpus.supervisor.liveness import (
     _collect_candidate_shifts_dirs,
     _read_tail_text,
     find_child_transcript_paths,
+)
+from fractalpus.supervisor.native_daemon_watchdog import (
+    CrashRescueReceipt,
+    ProcessInspector,
+    SingletonPidLock,
+    ZeroPollCrashRescueWatchdog,
+    rescue_wedged_or_dead_daemon,
 )
 
 class SignatureRingBuffer:
@@ -911,3 +922,222 @@ def attempt_one_for_one_restart(
         receipt_id=str(evt.get("event_id") or f"{EVENT_RESTART_TRIGGERED}:{slot}:{new_cid}"),
     )
     return evt
+
+
+class ZeroPollStallDetector:
+    """Event-driven progress/stall tracker using `threading.Event` and observer callbacks."""
+
+    def __init__(
+        self,
+        slot: str,
+        cid: str,
+        *,
+        stall_seconds: float = DEFAULT_STALL_SECONDS,
+        last_progress_ts: float | None = None,
+        on_stall: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        self.slot = str(slot)
+        self.cid = str(cid)
+        self.stall_seconds = float(stall_seconds)
+        self.last_progress_ts = time.time() if last_progress_ts is None else float(last_progress_ts)
+        self.last_detail: str = ""
+        self.last_event_kind: str = ""
+        self.last_event_ts: float | None = None
+        self._event = threading.Event()
+        self._lock = threading.Lock()
+        self._observers: list[Callable[[dict[str, Any]], None]] = []
+        if on_stall is not None:
+            self.register_observer(on_stall)
+
+    def register_observer(self, callback: Callable[[dict[str, Any]], None]) -> None:
+        with self._lock:
+            self._observers.append(callback)
+
+    def notify_progress(self, now_ts: float | None = None, *, detail: str = "") -> None:
+        ts = time.time() if now_ts is None else float(now_ts)
+        with self._lock:
+            self.last_progress_ts = ts
+            self.last_detail = str(detail)
+        self._event.set()
+
+    def notify_event(self, event_kind: str = "check", *, now_ts: float | None = None) -> None:
+        ts = time.time() if now_ts is None else float(now_ts)
+        with self._lock:
+            self.last_event_kind = str(event_kind)
+            self.last_event_ts = ts
+        self._event.set()
+
+    def wait_for_event(self, timeout_s: float | None = None) -> bool:
+        signaled = self._event.wait(timeout=timeout_s)
+        if signaled:
+            self._event.clear()
+            return True
+        return False
+
+    def check_stall(
+        self,
+        *,
+        conv_state: str = "IDLE",
+        now_ts: float | None = None,
+        liveness: dict[str, Any] | None = None,
+        subtree_snapshot: dict[str, Any] | None = None,
+        nonblocking: bool = False,
+    ) -> dict[str, Any] | None:
+        now = time.time() if now_ts is None else float(now_ts)
+        with self._lock:
+            last_ts = self.last_progress_ts
+        subtree_busy = isinstance(liveness, dict) and (
+            bool(liveness.get("children_busy")) or bool(liveness.get("swarm_busy"))
+        )
+        if subtree_busy:
+            evt = evaluate_stall_subtree(
+                self.slot,
+                self.cid,
+                conv_state=conv_state,
+                last_subtree_progress_ts=last_ts,
+                now_ts=now,
+                stall_seconds=self.stall_seconds,
+                liveness=liveness,
+                subtree_snapshot=subtree_snapshot,
+                nonblocking=nonblocking,
+            )
+        else:
+            evt = evaluate_stall_idle(
+                self.slot,
+                self.cid,
+                conv_state=conv_state,
+                last_progress_ts=last_ts,
+                now_ts=now,
+                stall_seconds=self.stall_seconds,
+                liveness=liveness,
+                nonblocking=nonblocking,
+            )
+        if evt is not None:
+            with self._lock:
+                observers = list(self._observers)
+            for callback in observers:
+                callback(evt)
+        return evt
+
+
+def evaluate_and_rescue_stalled_daemon(
+    slot: str,
+    cid: str,
+    *,
+    daemon_name: str,
+    audit_log: pathlib.Path,
+    conv_state: str = "IDLE",
+    last_progress_ts: float = 0.0,
+    now_ts: float | None = None,
+    stall_seconds: float = DEFAULT_STALL_SECONDS,
+    liveness: dict[str, Any] | None = None,
+    subtree_snapshot: dict[str, Any] | None = None,
+    target_pid: int | None = None,
+    pid_lock: SingletonPidLock | None = None,
+    inspector: ProcessInspector | None = None,
+    repo_root: pathlib.Path | None = None,
+    protected_worktrees: Sequence[pathlib.Path | str] = (),
+    restart_argv: Sequence[str] | None = None,
+    popen_factory: Callable[..., Any] | None = None,
+    watchdog: ZeroPollCrashRescueWatchdog | None = None,
+    entry: dict[str, Any] | None = None,
+    restart_budget: RestartBudget | None = None,
+    restart_fn: Callable[[dict[str, Any], str], str] | None = None,
+    force_dead_check: bool = False,
+    nonblocking: bool = False,
+) -> dict[str, Any]:
+    """Evaluate stall or dead-daemon state and trigger crash-rescue and optional one-for-one restart."""
+    now = time.time() if now_ts is None else float(now_ts)
+    subtree_busy = isinstance(liveness, dict) and (
+        bool(liveness.get("children_busy")) or bool(liveness.get("swarm_busy"))
+    )
+    if subtree_busy:
+        stall_event = evaluate_stall_subtree(
+            slot,
+            cid,
+            conv_state=conv_state,
+            last_subtree_progress_ts=last_progress_ts,
+            now_ts=now,
+            stall_seconds=stall_seconds,
+            liveness=liveness,
+            subtree_snapshot=subtree_snapshot,
+            nonblocking=nonblocking,
+        )
+    else:
+        stall_event = evaluate_stall_idle(
+            slot,
+            cid,
+            conv_state=conv_state,
+            last_progress_ts=last_progress_ts,
+            now_ts=now,
+            stall_seconds=stall_seconds,
+            liveness=liveness,
+            nonblocking=nonblocking,
+        )
+
+    effective_pid = target_pid
+    if effective_pid is None and pid_lock is not None:
+        read_pid_fn = getattr(pid_lock, "read_pid", None)
+        if callable(read_pid_fn):
+            try:
+                effective_pid = read_pid_fn()
+            except Exception:
+                effective_pid = None
+
+    dead_detected = bool(force_dead_check)
+    if not dead_detected and effective_pid is not None and inspector is not None:
+        is_alive_fn = getattr(inspector, "is_alive", None)
+        if callable(is_alive_fn):
+            try:
+                dead_detected = not bool(is_alive_fn(effective_pid))
+            except Exception:
+                dead_detected = False
+
+    rescue_receipt: CrashRescueReceipt | None = None
+    restart_event: dict[str, Any] | None = None
+
+    if stall_event is not None or dead_detected:
+        reason = (
+            str(stall_event.get("detail") or stall_event.get("event") or "stall_detected")
+            if stall_event is not None
+            else "dead_daemon_detected"
+        )
+        if watchdog is not None:
+            watchdog.notify_event(
+                "stall_rescue",
+                target_pid=effective_pid,
+                wedged=bool(stall_event is not None),
+                reason=reason,
+                restart_argv=restart_argv,
+                popen_factory=popen_factory,
+            )
+            receipts = watchdog.drain_and_rescue()
+            rescue_receipt = receipts[-1] if receipts else None
+        else:
+            rescue_receipt = rescue_wedged_or_dead_daemon(
+                daemon_name,
+                Path(audit_log),
+                target_pid=effective_pid,
+                pid_lock=pid_lock,
+                inspector=inspector,
+                repo_root=repo_root,
+                protected_worktrees=protected_worktrees,
+                wedged=bool(stall_event is not None),
+                reason=reason,
+                restart_argv=restart_argv,
+                popen_factory=popen_factory,
+            )
+        if entry is not None and restart_budget is not None and restart_fn is not None:
+            restart_event = attempt_one_for_one_restart(
+                entry,
+                reason=reason,
+                budget=restart_budget,
+                restart_fn=restart_fn,
+            )
+
+    return {
+        "stalled": bool(stall_event is not None),
+        "stall_event": stall_event,
+        "rescue_receipt": rescue_receipt,
+        "restart_event": restart_event,
+    }

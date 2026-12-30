@@ -10,10 +10,13 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Literal, Sequence
+from typing import Any, Literal
+
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 from .uncertainty_gate import SpeculationArmV1, SpeculationPlanV1
 
@@ -46,6 +49,7 @@ def _run_git(
         input=input_bytes,
         capture_output=True,
         check=False,
+        **windows_silent_subprocess_kwargs(),
     )
     if check and proc.returncode != 0:
         stderr = proc.stderr.decode("utf-8", errors="replace").strip()
@@ -155,7 +159,7 @@ def read_system_pressure() -> dict[str, Any]:
             "cpu_pct": cpu_pct,
             "source": "psutil",
         }
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
 
     if os.name == "nt":
@@ -168,7 +172,7 @@ def read_system_pressure() -> dict[str, Any]:
                     "cpu_pct": round(cpu, 2) if cpu is not None else None,
                     "source": "windows_ctypes",
                 }
-        except Exception:
+        except Exception:  # noqa: BLE001, S110
             pass
     else:
         try:
@@ -180,7 +184,7 @@ def read_system_pressure() -> dict[str, Any]:
                     "cpu_pct": round(cpu, 2) if cpu is not None else None,
                     "source": "proc_meminfo",
                 }
-        except Exception:
+        except Exception:  # noqa: BLE001, S110
             pass
 
     return {
@@ -325,7 +329,7 @@ class SpeculativeWorktreeRace:
     def worktrees(self) -> dict[str, Path]:
         return {arm.arm_id: path for arm, _branch, path in self._created_worktrees}
 
-    def __enter__(self) -> SpeculativeWorktreeRace:
+    def __enter__(self) -> SpeculativeWorktreeRace:  # noqa: PYI034
         self.worktree_base.mkdir(parents=True, exist_ok=True)
         seen_tokens: set[str] = set()
         try:
@@ -351,9 +355,9 @@ class SpeculativeWorktreeRace:
 
     def __exit__(
         self,
-        exc_type: Any,
-        exc_val: Any,
-        exc_tb: Any,
+        exc_type: object,
+        exc_val: object,
+        exc_tb: object,
     ) -> Literal[False]:
         self.cleanup()
         return False
@@ -441,7 +445,7 @@ class SpeculativeWorktreeRace:
         except TimeoutError as exc:
             status = "timeout"
             error = f"{type(exc).__name__}: {exc}"
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             status = "error"
             error = f"{type(exc).__name__}: {exc}"
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -454,7 +458,7 @@ class SpeculativeWorktreeRace:
             diff_patch, files_changed, insertions, deletions = self._capture_diff(
                 worktree_path
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             if error is None:
                 error = f"{type(exc).__name__}: {exc}"
                 status = "error"

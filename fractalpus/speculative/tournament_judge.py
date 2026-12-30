@@ -13,24 +13,25 @@ Pure Python 3.10+ stdlib + ``fractalpus.intel.openrouter_client``.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
 import fnmatch
 import hashlib
 import hmac
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
 import time
-from typing import Any
 import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 from fractalpus.intel.openrouter_client import OpenRouterClient
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 DEFAULT_TOURNAMENT_OPENROUTER_MODEL = "deepseek/deepseek-v4.1-flash-1214:floor"
 DEFAULT_TOURNAMENT_HMAC_KEY = b"fractalpus-tournament-receipt-v1"
@@ -207,7 +208,7 @@ def _estimate_diff_stats(
     dels = max(0, int(deletions or 0))
     if ins == 0 and dels == 0 and diff_patch:
         for line in diff_patch.splitlines():
-            if line.startswith("+++") or line.startswith("---"):
+            if line.startswith(("+++", "---")):
                 continue
             if line.startswith("+"):
                 ins += 1
@@ -236,6 +237,7 @@ def _run_pytest_gate(
             text=True,
             timeout=_SUBPROCESS_TIMEOUT_SECONDS,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         duration_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         stdout = proc.stdout or ""
@@ -321,6 +323,7 @@ def _run_ruff_gate(
                 text=True,
                 timeout=_SUBPROCESS_TIMEOUT_SECONDS,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             duration_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
@@ -436,7 +439,7 @@ def verify_receipt_hmac(
 
     try:
         expected = sign_receipt_hmac(data, key=key)
-    except Exception:
+    except Exception:  # noqa: BLE001
         return False
     return hmac.compare_digest(signature.strip().lower(), expected.lower())
 
@@ -732,7 +735,7 @@ def judge_candidates(
         if custom_fn is not None:
             try:
                 custom_verdict = custom_fn(s0_passing, s0_receipts)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 adversarial_critique = {
                     "status": "OFFLINE_FALLBACK",
                     "mode": "custom_judge",

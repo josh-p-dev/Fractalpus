@@ -1,0 +1,193 @@
+namespace stack_detect_s0
+
+test "detect empty repo" {
+    provide { std.sys.Host } {
+        let resp = detect_stacks(DetectRequest {
+            op: "detect"
+            rel_files: .Some([])
+            top_dirs: .Some([])
+            package_json_has_ts: .Some(false)
+            package_json_has_build: .Some(false)
+            package_json_has_test: .Some(false)
+            package_json_has_lint: .Some(false)
+            pyproject_has_ruff: .Some(false)
+            pyproject_has_mypy: .Some(false)
+        })
+        assert(resp.ok)
+        assert(resp.backend == "blood_s0")
+        assert(resp.version == "0.1.0")
+        assert(resp.total_files == 0)
+        assert(resp.stacks.len() == 0)
+    }
+}
+
+test "detect python stack with uv, ruff, and mypy" {
+    provide { std.sys.Host } {
+        let resp = detect_stacks(DetectRequest {
+            op: "detect"
+            rel_files: .Some(["pyproject.toml", "uv.lock", "src/app.py", "tests/test_app.py"])
+            top_dirs: .Some(["src", "tests"])
+            package_json_has_ts: .None
+            package_json_has_build: .None
+            package_json_has_test: .None
+            package_json_has_lint: .None
+            pyproject_has_ruff: .Some(true)
+            pyproject_has_mypy: .Some(true)
+        })
+        assert(resp.ok)
+        assert(resp.total_files == 4)
+        assert(resp.stacks.len() == 1)
+        let py = resp.stacks[0]
+        assert(py.stack_id == "python")
+        assert(py.display_name == "Python")
+        assert(py.priority == 10)
+        assert(py.confidence == 0.95)
+        assert(py.build_commands[0] == "uv sync")
+        assert(py.lint_commands[0] == "ruff check .")
+        assert(py.verify_commands.len() == 3)
+    }
+}
+
+test "detect typescript stack with pnpm and scripts" {
+    provide { std.sys.Host } {
+        let resp = detect_stacks(DetectRequest {
+            op: "detect"
+            rel_files: .Some(["package.json", "tsconfig.json", "pnpm-lock.yaml", "src/index.ts"])
+            top_dirs: .Some(["src"])
+            package_json_has_ts: .Some(true)
+            package_json_has_build: .Some(true)
+            package_json_has_test: .Some(true)
+            package_json_has_lint: .Some(true)
+            pyproject_has_ruff: .None
+            pyproject_has_mypy: .None
+        })
+        assert(resp.ok)
+        assert(resp.stacks.len() == 1)
+        let ts = resp.stacks[0]
+        assert(ts.stack_id == "typescript")
+        assert(ts.priority == 20)
+        assert(ts.confidence == 0.95)
+        assert(ts.build_commands[0] == "pnpm build")
+        assert(ts.test_commands[0] == "pnpm test")
+        assert(ts.lint_commands[0] == "pnpm lint")
+    }
+}
+
+test "detect blood, rust, and go stacks individually" {
+    provide { std.sys.Host } {
+        let bl_resp = detect_stacks(DetectRequest {
+            op: "detect"
+            rel_files: .Some(["fractalpus-native/stack_detect_s0/package.blood", "fractalpus-native/stack_detect_s0/src/main.blood"])
+            top_dirs: .Some(["fractalpus-native"])
+            package_json_has_ts: .None
+            package_json_has_build: .None
+            package_json_has_test: .None
+            package_json_has_lint: .None
+            pyproject_has_ruff: .None
+            pyproject_has_mypy: .None
+        })
+        assert(bl_resp.stacks.len() == 1)
+        assert(bl_resp.stacks[0].stack_id == "blood")
+        assert(bl_resp.stacks[0].priority == 22)
+        assert(bl_resp.stacks[0].confidence == 0.98)
+
+        let rs_resp = detect_stacks(DetectRequest {
+            op: "detect"
+            rel_files: .Some(["Cargo.toml", "src/lib.rs"])
+            top_dirs: .Some(["src"])
+            package_json_has_ts: .None
+            package_json_has_build: .None
+            package_json_has_test: .None
+            package_json_has_lint: .None
+            pyproject_has_ruff: .None
+            pyproject_has_mypy: .None
+        })
+        assert(rs_resp.stacks.len() == 1)
+        assert(rs_resp.stacks[0].stack_id == "rust")
+        assert(rs_resp.stacks[0].priority == 25)
+        assert(rs_resp.stacks[0].confidence == 0.97)
+
+        let go_resp = detect_stacks(DetectRequest {
+            op: "detect"
+            rel_files: .Some(["go.mod", "cmd/server/main.go"])
+            top_dirs: .Some(["cmd"])
+            package_json_has_ts: .None
+            package_json_has_build: .None
+            package_json_has_test: .None
+            package_json_has_lint: .None
+            pyproject_has_ruff: .None
+            pyproject_has_mypy: .None
+        })
+        assert(go_resp.stacks.len() == 1)
+        assert(go_resp.stacks[0].stack_id == "go")
+        assert(go_resp.stacks[0].priority == 30)
+        assert(go_resp.stacks[0].confidence == 0.97)
+    }
+}
+
+test "detect mixed polyglot repo in strict priority order" {
+    provide { std.sys.Host } {
+        let resp = detect_stacks(DetectRequest {
+            op: "detect"
+            rel_files: .Some([
+                "go.mod",
+                "Cargo.toml",
+                "workspace.blood",
+                "package.json",
+                "pyproject.toml",
+                "src/main.py",
+                "src/index.ts",
+                "src/main.rs",
+                "cmd/app/main.go",
+                "fractalpus-native/crate/src/main.blood",
+            ])
+            top_dirs: .Some(["src", "cmd", "fractalpus-native"])
+            package_json_has_ts: .Some(true)
+            package_json_has_build: .Some(false)
+            package_json_has_test: .Some(false)
+            package_json_has_lint: .Some(false)
+            pyproject_has_ruff: .Some(false)
+            pyproject_has_mypy: .Some(false)
+        })
+        assert(resp.ok)
+        assert(resp.total_files == 10)
+        assert(resp.stacks.len() == 5)
+        assert(resp.stacks[0].stack_id == "python")
+        assert(resp.stacks[1].stack_id == "typescript")
+        assert(resp.stacks[2].stack_id == "blood")
+        assert(resp.stacks[3].stack_id == "rust")
+        assert(resp.stacks[4].stack_id == "go")
+    }
+}
+
+priv fn test_cli_entrypoint_smoke() -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    run_cli_args(["--version"]) == 0u8
+}
+
+test "cli version, self_test, and detect via --input" {
+    provide { std.sys.Host } {
+        assert(test_cli_entrypoint_smoke())
+        let ver_code = run_cli_args(["--version"])
+        assert(ver_code == 0u8)
+
+        let st_path = ".tmp_stack_detect_self_test.json"
+        let det_path = ".tmp_stack_detect_req.json"
+        try {
+            std.sys.Fs.write(st_path, std.bytes.of_str("{\"op\":\"self_test\"}"))?
+            let st_code = run_cli_args(["--input", st_path.clone()])
+            assert(st_code == 0u8)
+
+            std.sys.Fs.write(
+                det_path,
+                std.bytes.of_str("{\"op\":\"detect\",\"rel_files\":[\"pyproject.toml\",\"Cargo.toml\"],\"top_dirs\":[]}")
+            )?
+            let det_code = run_cli_args(["--input", det_path.clone()])
+            assert(det_code == 0u8)
+
+            std.sys.Fs.remove(st_path)?
+            std.sys.Fs.remove(det_path)?
+        } catch {
+            std.sys.IoError { .. } => assert(false)
+        }
+    }
+}

@@ -8,9 +8,19 @@ the detector.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
+
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
+BLOOD_S0_POLYGLOT_STACK_IDS: frozenset[str] = frozenset(
+    {"python", "typescript", "blood", "rust", "go"}
+)
 
 
 @dataclass(frozen=True)
@@ -129,7 +139,7 @@ def register_stack_adapter(
             priority=priority,
         )
         _ADAPTER_REGISTRY[stack_id] = adapter
-        setattr(fn, "__stack_adapter__", adapter)
+        fn.__stack_adapter__ = adapter
         return fn
 
     return _decorator
@@ -180,30 +190,228 @@ def _has_recorded_stack_discovery(ops_dir: Path, detected_ids: list[str]) -> boo
     return False
 
 
+def resolve_stack_detect_s0_binary(repo_root: str | Path | None = None) -> Path | None:
+    """Locate the compiled Pure-Blood S0 ``stack_detect_s0`` binary if present."""
+    env_bin = os.environ.get("FRACTALPUS_STACK_DETECT_S0_BIN", "").strip()
+    if env_bin:
+        candidate = Path(env_bin)
+        if candidate.is_file():
+            return candidate
+
+    roots: list[Path] = []
+    if repo_root is not None:
+        roots.append(Path(repo_root).resolve())
+    pkg_root = Path(__file__).resolve().parents[2]
+    if pkg_root not in roots:
+        roots.append(pkg_root)
+
+    exe_names = (
+        ("stack_detect_s0.exe", "stack_detect_s0")
+        if os.name == "nt"
+        else ("stack_detect_s0", "stack_detect_s0.exe")
+    )
+    for root in roots:
+        crate_dir = root / "fractalpus-native" / "stack_detect_s0"
+        for rel_parent in (
+            crate_dir / "target" / "release",
+            crate_dir / "target" / "debug",
+            crate_dir,
+        ):
+            for exe_name in exe_names:
+                candidate = rel_parent / exe_name
+                if candidate.is_file():
+                    return candidate
+    return None
+
+
+def run_blood_stack_detect_s0(
+    snapshot: RepoSnapshot,
+    *,
+    repo_root: str | Path | None = None,
+    allow_blood_s0: bool = True,
+) -> tuple[dict[str, StackDetection] | None, dict[str, Any]]:
+    """Invoke the compiled Blood S0 stack detector with graceful Python fallback."""
+    t0 = time.perf_counter()
+    if not allow_blood_s0:
+        return None, {
+            "backend": "python_fallback",
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "binary_path": None,
+            "detected_stacks": [],
+            "fallback_reason": "disabled",
+        }
+
+    bin_path = resolve_stack_detect_s0_binary(repo_root or snapshot.repo_root)
+    if bin_path is None:
+        return None, {
+            "backend": "python_fallback",
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "binary_path": None,
+            "detected_stacks": [],
+            "fallback_reason": "binary_not_found",
+        }
+
+    pkg_files = snapshot.find_files_named("package.json")
+    pkg = _parse_package_json(snapshot, pkg_files[0]) if pkg_files else {}
+    deps = _extract_pkg_dependencies(pkg)
+    raw_scripts = pkg.get("scripts")
+    scripts = raw_scripts if isinstance(raw_scripts, dict) else {}
+
+    pyprojects = snapshot.find_files_named("pyproject.toml")
+    pyproject_text = snapshot.read_manifest(pyprojects[0]) if pyprojects else ""
+
+    payload = {
+        "op": "detect",
+        "rel_files": list(snapshot.rel_files),
+        "top_dirs": list(snapshot.top_dirs),
+        "package_json_has_ts": "typescript" in deps,
+        "package_json_has_build": "build" in scripts,
+        "package_json_has_test": "test" in scripts,
+        "package_json_has_lint": "lint" in scripts,
+        "pyproject_has_ruff": "ruff" in pyproject_text,
+        "pyproject_has_mypy": "mypy" in pyproject_text,
+    }
+
+    try:
+        proc = subprocess.run(
+            [str(bin_path)],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10.0,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        return None, {
+            "backend": "python_fallback",
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "binary_path": str(bin_path),
+            "detected_stacks": [],
+            "fallback_reason": "timeout",
+        }
+    except OSError as exc:
+        return None, {
+            "backend": "python_fallback",
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "binary_path": str(bin_path),
+            "detected_stacks": [],
+            "fallback_reason": f"os_error:{exc.__class__.__name__}",
+        }
+
+    if proc.returncode != 0:
+        return None, {
+            "backend": "python_fallback",
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "binary_path": str(bin_path),
+            "detected_stacks": [],
+            "fallback_reason": f"exit_code:{proc.returncode}",
+        }
+
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None, {
+            "backend": "python_fallback",
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "binary_path": str(bin_path),
+            "detected_stacks": [],
+            "fallback_reason": "invalid_json",
+        }
+
+    if not isinstance(data, dict) or not data.get("ok") or not isinstance(data.get("stacks"), list):
+        return None, {
+            "backend": "python_fallback",
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "binary_path": str(bin_path),
+            "detected_stacks": [],
+            "fallback_reason": "invalid_response_schema",
+        }
+
+    by_id: dict[str, StackDetection] = {}
+    detected_ids: list[str] = []
+    for item in data["stacks"]:
+        if not isinstance(item, dict):
+            continue
+        stack_id = str(item.get("stack_id", "")).strip()
+        if not stack_id:
+            continue
+        det = StackDetection(
+            stack_id=stack_id,
+            display_name=str(item.get("display_name", stack_id)),
+            confidence=float(item.get("confidence", 0.0)),
+            evidence_files=[str(x) for x in item.get("evidence_files", [])],
+            build_commands=[str(x) for x in item.get("build_commands", [])],
+            test_commands=[str(x) for x in item.get("test_commands", [])],
+            verify_commands=[str(x) for x in item.get("verify_commands", [])],
+            lint_commands=[str(x) for x in item.get("lint_commands", [])],
+            risk_globs=[str(x) for x in item.get("risk_globs", [])],
+            owned_globs=[str(x) for x in item.get("owned_globs", [])],
+            domain_cartridges=[str(x) for x in item.get("domain_cartridges", [])],
+            smartscripts=[str(x) for x in item.get("smartscripts", [])],
+            recommended_specialists=[str(x) for x in item.get("recommended_specialists", [])],
+        )
+        by_id[stack_id] = det
+        detected_ids.append(stack_id)
+
+    receipt = {
+        "backend": "blood_s0",
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        "binary_path": str(bin_path),
+        "detected_stacks": detected_ids,
+        "fallback_reason": None,
+    }
+    return by_id, receipt
+
+
 def detect_registered_stacks(
-    snapshot: RepoSnapshot, *, ops_dir: Path | None = None,
+    snapshot: RepoSnapshot,
+    *,
+    ops_dir: Path | None = None,
+    receipt_out: dict[str, Any] | None = None,
+    allow_blood_s0: bool = True,
 ) -> list[StackDetection]:
     """Dispatch the discovered registry once against the session's shared snapshot."""
-    detections = []
+    s0_map, s0_receipt = run_blood_stack_detect_s0(
+        snapshot, allow_blood_s0=allow_blood_s0
+    )
+    detections: list[StackDetection] = []
     for adapter in discover_adapters():
-        match = adapter.detect(snapshot)
+        if s0_map is not None and adapter.stack_id in BLOOD_S0_POLYGLOT_STACK_IDS:
+            match = s0_map.get(adapter.stack_id)
+        else:
+            match = adapter.detect(snapshot)
         if match is not None:
             detections.append(match)
 
-    if ops_dir is not None:
-        detected_ids = [match.stack_id for match in detections]
-        if not _has_recorded_stack_discovery(ops_dir, detected_ids):
-            from fractalpus.autophagy.runtime import record_consumer_decision
+    detected_ids = [match.stack_id for match in detections]
+    if receipt_out is not None:
+        receipt_out.clear()
+        receipt_out.update(
+            {
+                "backend": s0_receipt.get("backend", "python_fallback"),
+                "elapsed_ms": s0_receipt.get("elapsed_ms", 0.0),
+                "binary_path": s0_receipt.get("binary_path"),
+                "s0_stacks": list(s0_receipt.get("detected_stacks", [])),
+                "detected_stacks": detected_ids,
+                "fallback_reason": s0_receipt.get("fallback_reason"),
+            }
+        )
 
-            record_consumer_decision(
-                ops_dir,
-                producer=__name__,
-                consumer="fractalpus.stack_profiler.detector.profile_repo",
-                phase="session_start",
-                event="stack_adapter_registry_discovered",
-                before=[],
-                after=detected_ids,
-            )
+    if ops_dir is not None and not _has_recorded_stack_discovery(ops_dir, detected_ids):
+        from fractalpus.autophagy.runtime import record_consumer_decision
+
+        record_consumer_decision(
+            ops_dir,
+            producer=__name__,
+            consumer="fractalpus.stack_profiler.detector.profile_repo",
+            phase="session_start",
+            event="stack_adapter_registry_discovered",
+            before=[],
+            after=detected_ids,
+        )
     return detections
 
 

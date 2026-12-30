@@ -1,0 +1,598 @@
+namespace stack_detect_s0
+
+@derive(std.Json)
+pub struct OpOnlyRequest {
+    pub op: str
+}
+
+@derive(std.Json)
+pub struct SelfTestResponse {
+    pub ok: bool
+    pub backend: str
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool
+    pub backend: str
+    pub error: str
+    pub error_code: str
+}
+
+@derive(std.Json)
+pub struct DetectRequest {
+    pub op: str
+    pub rel_files: Option<Vec<str>>
+    pub top_dirs: Option<Vec<str>>
+    pub package_json_has_ts: Option<bool>
+    pub package_json_has_build: Option<bool>
+    pub package_json_has_test: Option<bool>
+    pub package_json_has_lint: Option<bool>
+    pub pyproject_has_ruff: Option<bool>
+    pub pyproject_has_mypy: Option<bool>
+}
+
+@derive(std.Json)
+pub struct StackDetection {
+    pub stack_id: str
+    pub display_name: str
+    pub priority: u64
+    pub confidence: f64
+    pub evidence_files: Vec<str>
+    pub build_commands: Vec<str>
+    pub test_commands: Vec<str>
+    pub verify_commands: Vec<str>
+    pub lint_commands: Vec<str>
+    pub risk_globs: Vec<str>
+    pub owned_globs: Vec<str>
+    pub domain_cartridges: Vec<str>
+    pub smartscripts: Vec<str>
+    pub recommended_specialists: Vec<str>
+}
+
+@derive(std.Json)
+pub struct DetectResponse {
+    pub ok: bool
+    pub backend: str
+    pub version: str
+    pub total_files: u64
+    pub stacks: Vec<StackDetection>
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = bytes[i]
+        if (b >= 65u8 && b <= 90u8) {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    match (try out.to_str()) {
+        .Ok(res) => res
+        .Err(_) => s.clone()
+    }
+}
+
+priv fn normalize_rel_path(raw: str) -> str {
+    let trimmed = raw.trim()
+    let bytes = std.bytes.of_str(trimmed)
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = bytes[i]
+        if (b == 92u8) {
+            out.push_byte(47u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let cleaned = match (try out.to_str()) {
+        .Ok(s) => s
+        .Err(_) => trimmed
+    }
+    let cbytes = std.bytes.of_str(cleaned)
+    let clen = cbytes.len()
+    let start: u64 = 0
+    loop {
+        if (start + 1 < clen && cbytes[start] == 46u8 && cbytes[start + 1] == 47u8) {
+            start += 2
+        } else if (start < clen && cbytes[start] == 47u8) {
+            start += 1
+        } else {
+            break
+        }
+    }
+    if (start == 0) {
+        cleaned
+    } else {
+        let sliced = std.bytes.Bytes.with_capacity(clen - start)
+        for i in start..clen {
+            sliced.push_byte(cbytes[i])
+        }
+        match (try sliced.to_str()) {
+            .Ok(s) => s
+            .Err(_) => cleaned
+        }
+    }
+}
+
+priv fn basename_lower(path: str) -> str {
+    let bytes = std.bytes.of_str(path)
+    let n = bytes.len()
+    let last_slash: u64 = 0
+    let found_slash = false
+    for i in 0..n {
+        if (bytes[i] == 47u8) {
+            last_slash = i
+            found_slash = true
+        }
+    }
+    let start: u64 = if (found_slash) { last_slash + 1 } else { 0 }
+    let out = std.bytes.Bytes.with_capacity(n - start)
+    for i in start..n {
+        let b = bytes[i]
+        if (b >= 65u8 && b <= 90u8) {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    match (try out.to_str()) {
+        .Ok(s) => s
+        .Err(_) => ascii_lower(path)
+    }
+}
+
+priv fn ends_with_ci(path: str, suffix_lower: str) -> bool {
+    let p = ascii_lower(path)
+    p.ends_with(suffix_lower)
+}
+
+priv fn has_exact_file(files: [str], target: str) -> bool {
+    let norm_target = normalize_rel_path(target)
+    for i in 0..files.len() {
+        if (files[i] == norm_target) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_files_named(files: [str], name_lower: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..files.len() {
+        if (basename_lower(files[i]) == name_lower) {
+            out.push(files[i].clone())
+        }
+    }
+    out
+}
+
+priv fn files_matching_ext(files: [str], ext_lower: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..files.len() {
+        if (ends_with_ci(files[i], ext_lower)) {
+            out.push(files[i].clone())
+        }
+    }
+    out
+}
+
+priv fn vec_contains(items: [str], val: str) -> bool {
+    for i in 0..items.len() {
+        if (items[i] == val) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_unique(mut dst: Vec<str>, val: str) {
+    if (!vec_contains(dst.view_of(), val)) {
+        dst.push(val.clone())
+    }
+}
+
+priv fn push_unique_limit(mut dst: Vec<str>, src: [str], max_from_src: u64, max_total: u64) {
+    let added: u64 = 0
+    for i in 0..src.len() {
+        if (added >= max_from_src || dst.len() >= max_total) {
+            break
+        }
+        let item = src[i]
+        if (!vec_contains(dst.view_of(), item)) {
+            dst.push(item.clone())
+        }
+        added += 1
+    }
+}
+
+priv fn detect_js_pm(files: [str]) -> str {
+    if (has_exact_file(files, "pnpm-lock.yaml")) {
+        "pnpm"
+    } else if (has_exact_file(files, "bun.lockb") || has_exact_file(files, "bun.lock")) {
+        "bun"
+    } else if (has_exact_file(files, "yarn.lock")) {
+        "yarn"
+    } else {
+        "npm"
+    }
+}
+
+priv fn detect_python(
+    files: [str],
+    pyproject_has_ruff: bool,
+    pyproject_has_mypy: bool,
+) -> Option<StackDetection> {
+    let pyprojects = find_files_named(files, "pyproject.toml")
+    let setups = find_files_named(files, "setup.py")
+    let reqs = find_files_named(files, "requirements.txt")
+    let py_files = files_matching_ext(files, ".py")
+    let py_count = py_files.len()
+
+    let manifests: Vec<str> = Vec.new()
+    for i in 0..pyprojects.len() {
+        manifests.push(pyprojects[i].clone())
+    }
+    for i in 0..setups.len() {
+        manifests.push(setups[i].clone())
+    }
+    for i in 0..reqs.len() {
+        manifests.push(reqs[i].clone())
+    }
+
+    if (manifests.len() == 0 && py_count == 0) {
+        return .None
+    }
+
+    let evidence: Vec<str> = Vec.new()
+    if (manifests.len() > 0) {
+        push_unique_limit(mut evidence, manifests.view_of(), 5, 5)
+    } else {
+        push_unique_limit(mut evidence, py_files.view_of(), 3, 3)
+    }
+
+    let has_ruff = pyproject_has_ruff
+        || has_exact_file(files, "ruff.toml")
+        || has_exact_file(files, ".ruff.toml")
+    let has_uv = has_exact_file(files, "uv.lock") || find_files_named(files, "uv.lock").len() > 0
+
+    let build_cmds: Vec<str> = if (has_uv) {
+        ["uv sync"]
+    } else if (pyprojects.len() > 0) {
+        ["python -m pip install -e ."]
+    } else {
+        ["python -m py_compile"]
+    }
+    let test_cmds: Vec<str> = ["pytest -q"]
+    let lint_cmds: Vec<str> = if (has_ruff) {
+        ["ruff check ."]
+    } else {
+        ["python -m compileall -q ."]
+    }
+
+    let verify_cmds: Vec<str> = Vec.new()
+    push_unique(mut verify_cmds, "pytest -q")
+    if (pyproject_has_mypy) {
+        push_unique(mut verify_cmds, "mypy .")
+    }
+    for i in 0..lint_cmds.len() {
+        push_unique(mut verify_cmds, lint_cmds[i])
+    }
+
+    let confidence: f64 = if (manifests.len() > 0) {
+        0.95
+    } else if (py_count >= 2) {
+        0.75
+    } else {
+        0.55
+    }
+
+    .Some(StackDetection {
+        stack_id: "python"
+        display_name: "Python"
+        priority: 10
+        confidence: confidence
+        evidence_files: evidence
+        build_commands: build_cmds
+        test_commands: test_cmds
+        verify_commands: verify_cmds
+        lint_commands: lint_cmds
+        risk_globs: ["pyproject.toml", "setup.py", "requirements*.txt", "uv.lock", "poetry.lock"]
+        owned_globs: ["**/*.py", "tests/**/*.py"]
+        domain_cartridges: ["python-backend", "pytest-quality"]
+        smartscripts: ["py-test-smoke", "py-lint-check"]
+        recommended_specialists: ["python-systems-builder", "pytest-verifier"]
+    })
+}
+
+priv fn detect_typescript(
+    files: [str],
+    package_json_has_ts: bool,
+    package_json_has_build: bool,
+    package_json_has_test: bool,
+    package_json_has_lint: bool,
+) -> Option<StackDetection> {
+    let tsconfigs = find_files_named(files, "tsconfig.json")
+    let pkg_files = find_files_named(files, "package.json")
+    let ts_files = files_matching_ext(files, ".ts")
+    let tsx_files = files_matching_ext(files, ".tsx")
+    let js_files = files_matching_ext(files, ".js")
+    let jsx_files = files_matching_ext(files, ".jsx")
+    let mjs_files = files_matching_ext(files, ".mjs")
+
+    let ts_count = ts_files.len() + tsx_files.len()
+    let js_count = js_files.len() + jsx_files.len() + mjs_files.len()
+
+    if (tsconfigs.len() == 0 && pkg_files.len() == 0 && (ts_count + js_count) == 0) {
+        return .None
+    }
+
+    let evidence: Vec<str> = Vec.new()
+    push_unique_limit(mut evidence, tsconfigs.view_of(), 3, 6)
+    push_unique_limit(mut evidence, pkg_files.view_of(), 3, 6)
+    if (evidence.len() == 0) {
+        push_unique_limit(mut evidence, ts_files.view_of(), 3, 3)
+        if (evidence.len() < 3) {
+            push_unique_limit(mut evidence, js_files.view_of(), 3, 3)
+        }
+    }
+
+    let pm = detect_js_pm(files)
+    let run_prefix = if (pm == "npm") { "npm run" } else { pm.clone() }
+    let has_ts = tsconfigs.len() > 0 || ts_count > 0 || package_json_has_ts
+
+    let build_cmds: Vec<str> = if (package_json_has_build) {
+        ["${run_prefix} build"]
+    } else if (has_ts) {
+        ["npx tsc --noEmit"]
+    } else {
+        ["${run_prefix} build"]
+    }
+
+    let test_cmds: Vec<str> = if (package_json_has_test) {
+        ["${run_prefix} test"]
+    } else {
+        ["${pm} test"]
+    }
+
+    let lint_cmds: Vec<str> = if (package_json_has_lint) {
+        ["${run_prefix} lint"]
+    } else if (has_ts) {
+        ["npx tsc --noEmit"]
+    } else {
+        Vec.new()
+    }
+
+    let verify_cmds: Vec<str> = Vec.new()
+    if (has_ts) {
+        push_unique(mut verify_cmds, "npx tsc --noEmit")
+    }
+    for i in 0..test_cmds.len() {
+        push_unique(mut verify_cmds, test_cmds[i])
+    }
+    for i in 0..lint_cmds.len() {
+        push_unique(mut verify_cmds, lint_cmds[i])
+    }
+
+    let confidence: f64 = if (tsconfigs.len() > 0 || pkg_files.len() > 0) {
+        0.95
+    } else {
+        0.65
+    }
+
+    .Some(StackDetection {
+        stack_id: "typescript"
+        display_name: "TypeScript / JavaScript"
+        priority: 20
+        confidence: confidence
+        evidence_files: evidence
+        build_commands: build_cmds
+        test_commands: test_cmds
+        verify_commands: verify_cmds
+        lint_commands: lint_cmds
+        risk_globs: [
+            "package.json",
+            "tsconfig.json",
+            "pnpm-lock.yaml",
+            "package-lock.json",
+            "yarn.lock",
+            "bun.lockb",
+        ]
+        owned_globs: ["src/**/*.ts", "src/**/*.tsx", "src/**/*.js", "tests/**/*.ts"]
+        domain_cartridges: ["ts-node", "frontend-web"]
+        smartscripts: ["ts-typecheck", "js-test-suite"]
+        recommended_specialists: ["typescript-builder", "frontend-verifier"]
+    })
+}
+
+priv fn detect_blood(files: [str], top_dirs: [str]) -> Option<StackDetection> {
+    let workspaces = find_files_named(files, "workspace.blood")
+    let packages = find_files_named(files, "package.blood")
+    let blood_files = files_matching_ext(files, ".blood")
+
+    let native_entries: Vec<str> = Vec.new()
+    for i in 0..files.len() {
+        let p = files[i]
+        if (p.starts_with("fractalpus-native/") || p.contains("/fractalpus-native/")) {
+            native_entries.push(p.clone())
+        }
+    }
+
+    let has_native_dir = vec_contains(top_dirs, "fractalpus-native") || native_entries.len() > 0
+    let has_manifests = workspaces.len() > 0 || packages.len() > 0
+    let has_blood_files = blood_files.len() > 0
+
+    if (!has_manifests && !has_native_dir && !has_blood_files) {
+        return .None
+    }
+
+    let evidence: Vec<str> = Vec.new()
+    push_unique_limit(mut evidence, workspaces.view_of(), 5, 5)
+    push_unique_limit(mut evidence, packages.view_of(), 5, 5)
+    if (native_entries.len() > 0) {
+        push_unique_limit(mut evidence, native_entries.view_of(), 3, 5)
+    } else if (has_native_dir && evidence.len() < 5) {
+        push_unique(mut evidence, "fractalpus-native/")
+    }
+    push_unique_limit(mut evidence, blood_files.view_of(), 5, 5)
+
+    let confidence: f64 = if (has_manifests || has_native_dir) { 0.98 } else { 0.85 }
+
+    .Some(StackDetection {
+        stack_id: "blood"
+        display_name: "Blood"
+        priority: 22
+        confidence: confidence
+        evidence_files: evidence
+        build_commands: ["blood check"]
+        test_commands: ["blood test"]
+        verify_commands: ["blood check", "blood lint", "blood test"]
+        lint_commands: ["blood lint"]
+        risk_globs: ["workspace.blood", "package.blood", "**/package.blood", "fractalpus-native/**"]
+        owned_globs: ["**/*.blood", "fractalpus-native/**/*.blood"]
+        domain_cartridges: ["blood-systems"]
+        smartscripts: ["blood-check-test"]
+        recommended_specialists: ["blood-worker"]
+    })
+}
+
+priv fn detect_rust(files: [str]) -> Option<StackDetection> {
+    let cargos = find_files_named(files, "cargo.toml")
+    let rs_files = files_matching_ext(files, ".rs")
+    if (cargos.len() == 0 && rs_files.len() == 0) {
+        return .None
+    }
+
+    let evidence: Vec<str> = Vec.new()
+    if (cargos.len() > 0) {
+        push_unique_limit(mut evidence, cargos.view_of(), 5, 5)
+    } else {
+        push_unique_limit(mut evidence, rs_files.view_of(), 3, 3)
+    }
+
+    let confidence: f64 = if (cargos.len() > 0) { 0.97 } else { 0.7 }
+
+    .Some(StackDetection {
+        stack_id: "rust"
+        display_name: "Rust"
+        priority: 25
+        confidence: confidence
+        evidence_files: evidence
+        build_commands: ["cargo build"]
+        test_commands: ["cargo test"]
+        verify_commands: ["cargo check", "cargo test", "cargo clippy --all-targets"]
+        lint_commands: ["cargo clippy --all-targets", "cargo fmt --check"]
+        risk_globs: ["Cargo.toml", "Cargo.lock", "**/Cargo.toml", "build.rs"]
+        owned_globs: ["src/**/*.rs", "**/src/**/*.rs", "tests/**/*.rs"]
+        domain_cartridges: ["rust-systems", "cargo-workspace"]
+        smartscripts: ["cargo-verify", "cargo-clippy-gate"]
+        recommended_specialists: ["rust-systems-builder", "cargo-verifier"]
+    })
+}
+
+priv fn detect_go(files: [str]) -> Option<StackDetection> {
+    let gomods = find_files_named(files, "go.mod")
+    let go_files = files_matching_ext(files, ".go")
+    if (gomods.len() == 0 && go_files.len() == 0) {
+        return .None
+    }
+
+    let evidence: Vec<str> = Vec.new()
+    if (gomods.len() > 0) {
+        push_unique_limit(mut evidence, gomods.view_of(), 5, 5)
+    } else {
+        push_unique_limit(mut evidence, go_files.view_of(), 3, 3)
+    }
+
+    let confidence: f64 = if (gomods.len() > 0) { 0.97 } else { 0.7 }
+
+    .Some(StackDetection {
+        stack_id: "go"
+        display_name: "Go"
+        priority: 30
+        confidence: confidence
+        evidence_files: evidence
+        build_commands: ["go build ./..."]
+        test_commands: ["go test ./..."]
+        verify_commands: ["go vet ./...", "go test -race ./..."]
+        lint_commands: ["go vet ./..."]
+        risk_globs: ["go.mod", "go.sum", "**/go.mod"]
+        owned_globs: ["**/*.go", "cmd/**/*.go", "internal/**/*.go"]
+        domain_cartridges: ["go-services"]
+        smartscripts: ["go-test-race", "go-vet-gate"]
+        recommended_specialists: ["go-services-builder", "go-concurrency-verifier"]
+    })
+}
+
+pub fn detect_stacks(req: DetectRequest) -> DetectResponse {
+    let raw_files: Vec<str> = match (req.rel_files) {
+        .Some(v) => v
+        .None => Vec.new()
+    }
+    let norm_files: Vec<str> = Vec.with_capacity(raw_files.len())
+    for i in 0..raw_files.len() {
+        norm_files.push(normalize_rel_path(raw_files[i]))
+    }
+
+    let top_dirs: Vec<str> = match (req.top_dirs) {
+        .Some(v) => v
+        .None => Vec.new()
+    }
+
+    let pkg_ts = match (req.package_json_has_ts) {
+        .Some(b) => b
+        .None => false
+    }
+    let pkg_build = match (req.package_json_has_build) {
+        .Some(b) => b
+        .None => false
+    }
+    let pkg_test = match (req.package_json_has_test) {
+        .Some(b) => b
+        .None => false
+    }
+    let pkg_lint = match (req.package_json_has_lint) {
+        .Some(b) => b
+        .None => false
+    }
+    let py_ruff = match (req.pyproject_has_ruff) {
+        .Some(b) => b
+        .None => false
+    }
+    let py_mypy = match (req.pyproject_has_mypy) {
+        .Some(b) => b
+        .None => false
+    }
+
+    let stacks: Vec<StackDetection> = Vec.new()
+
+    if (detect_python(norm_files.view_of(), py_ruff, py_mypy) is .Some(py_det)) {
+        stacks.push(py_det)
+    }
+    if (detect_typescript(norm_files.view_of(), pkg_ts, pkg_build, pkg_test, pkg_lint) is .Some(ts_det)) {
+        stacks.push(ts_det)
+    }
+    if (detect_blood(norm_files.view_of(), top_dirs.view_of()) is .Some(bl_det)) {
+        stacks.push(bl_det)
+    }
+    if (detect_rust(norm_files.view_of()) is .Some(rs_det)) {
+        stacks.push(rs_det)
+    }
+    if (detect_go(norm_files.view_of()) is .Some(go_det)) {
+        stacks.push(go_det)
+    }
+
+    DetectResponse {
+        ok: true
+        backend: "blood_s0"
+        version: "0.1.0"
+        total_files: norm_files.len()
+        stacks: stacks
+    }
+}

@@ -754,7 +754,10 @@ priv fn write_confined_atomic(
             if std.path.host_flavor() is .Windows {
                 match lstat_kind_safe(target_path) {
                     .Some(k) => if k is .File {
-                        let _ = try std.sys.Fs.remove(target_path)
+                        match try std.sys.Fs.remove(target_path) {
+                            .Ok(_) => (),
+                            .Err(_) => (),
+                        }
                         match try std.sys.Fs.rename(tmp_path, target_path) {
                             .Ok(_) => {
                                 tmp_created = false

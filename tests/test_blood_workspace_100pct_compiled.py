@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NATIVE_DIR = REPO_ROOT / "fractalpus-native"
-LIFECYCLE_EXE = NATIVE_DIR / "target" / "release" / "fractalpus_lifecycle.exe"
+_EXE_SUFFIX = ".exe" if os.name == "nt" else ""
+LIFECYCLE_EXE = NATIVE_DIR / "target" / "release" / f"fractalpus_lifecycle{_EXE_SUFFIX}"
 
 
 def _run(
@@ -37,11 +41,15 @@ def test_blood_status_reports_zero_source_only_crates() -> None:
     payload = json.loads(proc.stdout)
     summary = payload["summary"]
     assert summary["total_crates"] > 0
+    if shutil.which("blood") is None and summary["compiled_crates"] == 0:
+        pytest.skip("Blood toolchain not installed on Python-only CI runner")
     assert summary["source_only_crates"] == 0
     assert summary["compiled_crates"] == summary["total_crates"]
 
 
 def test_lifecycle_binary_self_test_and_version() -> None:
+    if not LIFECYCLE_EXE.is_file() and shutil.which("blood") is None:
+        pytest.skip("Blood toolchain not installed on Python-only CI runner")
     assert LIFECYCLE_EXE.is_file(), f"Missing lifecycle binary: {LIFECYCLE_EXE}"
 
     ver = _run([str(LIFECYCLE_EXE), "--version"])

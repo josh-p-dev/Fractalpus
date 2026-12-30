@@ -12,7 +12,10 @@ from typing import Any
 
 import pytest
 
-yaml = pytest.importorskip("yaml")
+try:
+    import yaml
+except ImportError:  # pragma: no cover - minimal stdlib-only CI runner
+    yaml = None
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ACTION_YML = REPO_ROOT / "action.yml"
@@ -46,6 +49,7 @@ BOT_MARKER = "<!-- fractalpus-bot:v1 -->"
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:
+    assert yaml is not None, "PyYAML is required to parse YAML files"
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     assert isinstance(data, dict), f"Expected YAML mapping in {path}"
     return data
@@ -130,6 +134,7 @@ def _run_bot_cli(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(yaml is None, reason="PyYAML not installed")
 def test_action_yml_schema_and_marketplace_metadata() -> None:
     assert ACTION_YML.is_file(), "action.yml must exist at repository root"
     action = _load_yaml(ACTION_YML)
@@ -159,6 +164,7 @@ def test_action_yml_schema_and_marketplace_metadata() -> None:
     assert EXPECTED_OUTPUTS.issubset(outputs)
 
 
+@pytest.mark.skipif(yaml is None, reason="PyYAML not installed")
 def test_action_yml_no_direct_comment_shell_interpolation() -> None:
     action = _load_yaml(ACTION_YML)
     steps = action["runs"]["steps"]
@@ -182,6 +188,7 @@ def test_action_yml_no_direct_comment_shell_interpolation() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(yaml is None, reason="PyYAML not installed")
 def test_e2e_workflow_triggers_and_self_test() -> None:
     assert E2E_WORKFLOW_YML.is_file(), "fractalpus-action-e2e.yml must exist"
     workflow = _load_yaml(E2E_WORKFLOW_YML)
@@ -496,6 +503,7 @@ def test_cli_e2e_blocks_and_redacts_secret_token(tmp_path: Path) -> None:
         assert synthetic_secret not in value
 
 
+@pytest.mark.skipif(yaml is None, reason="PyYAML not installed")
 def test_cli_output_keys_match_action_yml() -> None:
     action = _load_yaml(ACTION_YML)
     action_output_keys = set(action["outputs"].keys())

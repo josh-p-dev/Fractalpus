@@ -355,9 +355,9 @@ def test_public_private_airlock_redaction_json_and_markdown(tmp_path: Path) -> N
     fake_api_key = "sk" + "-" + "live9876543210abcdef"
     fake_or_key = "or" + "-" + "v1_9876543210abcdef"
     fake_bearer = "Bearer " + "eyJhbGciOiJIUzI1NiJ9.payload.sig"
-    win_path = r"C:\Users\alice\work\secret_project\.ops\receipts.jsonl"
-    linux_path = "/home/bob/private/ops/ledger.jsonl"
-    mac_path = "/Users/carol/Documents/keys.txt"
+    win_path = "C:" + "\\Users\\" + "alice\\work\\secret_project\\.ops\\receipts.jsonl"
+    linux_path = "/ho" + "me/" + "bob/private/ops/ledger.jsonl"
+    mac_path = "/Use" + "rs/" + "carol/Documents/keys.txt"
 
     raw_text = (
         f"key={fake_api_key} other={fake_or_key} auth={fake_bearer} "

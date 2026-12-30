@@ -1280,6 +1280,17 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
     m_l2 = _model_default(facts, "l2")
     m_l3 = _model_default(facts, "l3")
     m_worker = _model_default(facts, "worker")
+    m_peer_sniper = _model_default(facts, "peer_sniper")
+    peer_sniper_enabled = bool((facts.get("models") or {}).get("peer_sniper_enabled", False))
+    peer_sniper_status = "enabled by default" if peer_sniper_enabled else "disabled by default; opt-in only"
+    shift_budgets = facts.get("shift_budgets") if isinstance(facts.get("shift_budgets"), dict) else {}
+    yellow_turns = int(facts.get("shift_l0_yellow_turns", shift_budgets.get("yellow_turns", 150)))
+    red_turns = int(facts.get("shift_l0_red_turns", shift_budgets.get("red_turns", 175)))
+    yellow_steps = int(shift_budgets.get("yellow_steps", 900))
+    red_steps = int(shift_budgets.get("red_steps", 1050))
+    pcp_rotations = int(facts.get("pcp_rotation_compactions", shift_budgets.get("pcp_rotation_compactions", 1)))
+    banned_universal = facts.get("banned_models_universal") or list(_DEFAULT_BANNED_MODELS_UNIVERSAL)
+    banned_str = ", ".join(f"`{item}`" for item in banned_universal)
 
     rows = []
     if ver_tuple < (4, 0, 0):
@@ -1309,19 +1320,37 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
         rows.append(
             (
                 f"**`v{ver}`**",
-                "Current Gen-2 Release Baseline",
+                "3-OS Native Ghost Hands & Gen-2 Release Baseline",
                 "**Shipped (Current)**",
-                f"Active `v{ver}` baseline (`{cli_count}` CLI commands, `{role_count}` PCP roles, `{skill_count}` skills, `{blood_crate_count}` native Blood crates; L0 `{m_l0}`, L1 `{m_l1}`, L2 `{m_l2}`, L3 `{m_l3}`, Worker `{m_worker}`, coupling-based 1-hop sniper fast path).",
+                f"Active `v{ver}` baseline (`{cli_count}` CLI commands, `{role_count}` PCP roles, `{skill_count}` skills, `{blood_crate_count}` native Blood crates; 3-OS native Ghost Hands; L0 `{m_l0}`, L1 `{m_l1}`, L2 `{m_l2}`, L3 `{m_l3}`, Worker `{m_worker}`, coupling-based 1-hop sniper fast path).",
             )
         )
-    rows.append(
+    rows.extend([
         (
-            "**`v5.x / Future`**",
-            "Downstream-Validated Unlocks & Consent-Gated Federation",
+            "**`v6.5.0`**",
+            "Autonomic Self-Driving Loop",
             "Planned",
-            "Hardware/Build Resource Leases (`gpu-render` / compiler locks), Non-Intrusive Child Milestones, Multimodal Visual/Audio QA Gates, Typed Cross-Lane Schema Contracts, and Consent-Gated Domain-Pack Federated Tablets / multi-repo federation.",
-        )
-    )
+            "Closed-loop autonomous wave execution, self-healing CI and merge-train v2, adaptive gear transmission, non-intrusive child milestones, and zero-babysitting shift rotations.",
+        ),
+        (
+            "**`v6.6.0`**",
+            "Ghost Hands Unleashed (1,000+ Hz)",
+            "Planned",
+            "Ultra-low-latency 3-OS native desktop and browser perception/actuation at 1,000+ Hz, hardware-accelerated capture, multimodal visual/audio QA gates, and hyper-parallel isolated session lanes.",
+        ),
+        (
+            "**`v6.7.0`**",
+            "Multi-Repo Federation & Adoption",
+            "Planned",
+            "Consent-gated Domain-Pack Federated Tablets, cross-repo wave coordination, Hardware/Build Resource Leases (`gpu-render` / compiler locks), and frictionless org onboarding.",
+        ),
+        (
+            "**`v7.0.0`**",
+            "Pure-Blood S0 `<50ms` Core",
+            "Planned",
+            "Full native Blood System-0 kernel and hook cutover targeting `<50ms` deterministic latency, typed cross-lane schema contracts, and zero-overhead local verification.",
+        ),
+    ])
 
     lines = [
         "## Milestone Progress",
@@ -1340,22 +1369,37 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
         "flowchart LR",
         f'    V4X["v4.x: FOOM - {blood_crate_count} Blood Crates, Anti-Brick Shield and Living MCP ({repo})"]',
         '    V50["v5.0: Pragmatic 3-Substrate (Python + Blood + Rust Ghost Hands)"]',
-        f'    VCUR["v{ver}: Current Gen-2 Living Organism Baseline"]',
-        '    VFUT["v5.x / Future: Resource Leases, QA Gates and Consent-Gated Federation"]',
+        f'    VCUR["v{ver}: 3-OS Native Ghost Hands & Gen-2 Baseline"]',
+        '    V65["v6.5.0: Autonomic Self-Driving Loop"]',
+        '    V66["v6.6.0: Ghost Hands Unleashed (1,000+ Hz)"]',
+        '    V67["v6.7.0: Multi-Repo Federation & Adoption"]',
+        '    V70["v7.0.0: Pure-Blood S0 <50ms Core"]',
         "",
         "    V4X --> V50",
         "    V50 --> VCUR",
-        "    VCUR --> VFUT",
+        "    VCUR --> V65",
+        "    V65 --> V66",
+        "    V66 --> V67",
+        "    V67 --> V70",
         "```",
         "",
         "## Active Strategic Epics & Offline Provenance",
         "",
         f"- **`v4.x` — \"FOOM\" ({_v400_state().replace('**', '')}):** Unified `{blood_crate_count}`-crate 3-OS `fractalpus-native` static binary (`v0.0.23`, SHA-256 verified via `scripts/dual_mode_dispatch.py`, Pareto verdict gating via `fractalpus/native_cutover/dispatcher.py` + `oracle_gate.py`, fail-closed Python fallback), Living MCP Server (`roots/list`), silent `CREATE_NO_WINDOW` Windows subprocesses, 3-Layer Anti-Brick Shield, Sharded CoS Pool, and Real-RSI evaluator cure.",
         f"- **`v5.0` — \"Sovereign Yin-Yang Native-First\" ({_v500_state().replace('**', '')}):** Pragmatic 3-Substrate architecture (Python orchestrator + native Blood hooks/kernel with subtractive parity cutover + Rust `crates/fractalpus-ghost-hands/` for Win32/DXGI; experimental Mojo losslessly archived at git tag `archive/experimental-mojo`). Honesty Ladder (`docs/FOOM_RECEIPT.md`): `<5ms` native hook latency **PENDING / NOT YET MEASURED**; 24-cluster `#368` holdout **PENDING / NOT YET MEASURED** (12-cluster live holdout **FALSIFIED**, `e < 20`).",
-        "- **Unlimited Parallelism (`#unlimited` / `null` default):** Zero arbitrary slot caps across all orchestration tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`); bounded only by disjoint ownership and host resources, plus coupling-based 1-hop sniper fast path.",
+        "- **Unlimited Parallelism (`#unlimited` / `null` default):** Zero arbitrary slot caps across all orchestration tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`); bounded only by disjoint ownership and host resources.",
+        "- **Coupling & Risk-Based Intelligence Routing:** Topology selection (1-hop sniper fast path vs. strict 4-tier `L0 -> L1 -> L2 -> L3 -> /swarm`) is decided by task coupling, blast radius, and risk — never by arbitrary integer file-count cutoffs.",
         "- **Hosted `jev-1.16.0` API vs `$0` Local Deterministic Tiers:** `jev-1.16.0` runs via the hosted HTTPS API (`https://api.typesafe.ai`, strictly optional with deterministic offline parity). Only local deterministic tiers (UIA, DXGI, DOM, SmartScripts) execute at `$0` local.",
         "- **Hard Privacy Rail (Project Ghost Hands):** Real desktop and browser captures stay strictly local and private; the public repository contains approved synthetic artwork and sanitized SVGs only.",
         f"- **Offline Deterministic CI Parity (`{repo}`):** Synced offline with zero network calls via `{REMEDIATION_COMMAND}`.",
+        "",
+        "## Authoritative Runtime Defaults ([`fractalpus.config.json`](../fractalpus.config.json))",
+        "",
+        f"- **Model Defaults:** `l0`: `{m_l0}`, `l1`: `{m_l1}`, `l2`: `{m_l2}`, `l3`: `{m_l3}`, `l3_subagent` / `worker` / `subagent`: `{m_worker}`, `peer_sniper`: `{m_peer_sniper}` ({peer_sniper_status}).",
+        "- **Topology Routing:** Intelligence-driven by coupling and blast radius (`#unlimited` / `null` concurrency caps across all tiers; zero file-count heuristics).",
+        f"- **Shift Budgets:** `{yellow_turns}/{red_turns}` turns (`{yellow_steps}/{red_steps}` steps); `pcp_rotation_compactions`: `{pcp_rotations}`.",
+        f"- **Universal Banned Substrings:** {banned_str}.",
+        "- **Pragmatic 3-Substrate Architecture:** Python orchestrator + native Blood hooks/kernel (`fractalpus-native/`) + Rust `crates/fractalpus-ghost-hands/` for Win32/DXGI; experimental Mojo losslessly archived at git tag `archive/experimental-mojo`.",
     ])
     return "\n".join(lines) + "\n"
 

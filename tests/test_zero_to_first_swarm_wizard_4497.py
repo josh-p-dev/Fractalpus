@@ -17,8 +17,14 @@ from fractalpus.onboarding.living_arch_map import (
     render_living_architecture_md,
     scan_repo_architecture,
 )
+from fractalpus.onboarding.starter_config import (
+    build_starter_config,
+    sanitize_github_repo_slug,
+)
 from fractalpus.onboarding.zero_to_swarm_wizard import (
+    QuickstartResult,
     detect_github_repo,
+    format_quickstart_summary,
     run_zero_to_swarm_wizard,
 )
 
@@ -491,3 +497,223 @@ def test_detect_github_repo_explicit_override(tmp_path: Path) -> None:
     assert detect_github_repo(repo, override="  custom-org/custom-repo.git  ") == (
         "custom-org/custom-repo"
     )
+
+
+@pytest.mark.parametrize(
+    ("remote_url", "expected"),
+    [
+        ("https://user:FAKE@example.com/acme/project.git", ""),
+        ("https://user:FAKE@github.com/acme/project.git", "acme/project"),
+        ("https://github.com/acme/project.git?token=FAKE", "acme/project"),
+        ("git@github.com:acme/project.git", "acme/project"),
+        ("ssh://git@github.com:2222/acme/project.git", "acme/project"),
+        ("https://user:FAKE@gitlab.example/acme/project.git", ""),
+    ],
+)
+def test_detect_github_repo_sanitizes_credential_bearing_origins(
+    tmp_path: Path,
+    remote_url: str,
+    expected: str,
+) -> None:
+    """B3B-16: Credential-bearing and non-GitHub origins are stripped or rejected."""
+    repo = tmp_path / "cred_repo"
+    repo.mkdir()
+    _write_text(repo / "README.md", "hello\n")
+    _git_init_and_commit(repo, remote_url=remote_url)
+
+    assert sanitize_github_repo_slug(remote_url) == expected
+    assert detect_github_repo(repo) == expected
+
+
+def test_build_starter_config_and_summary_scrub_credentials() -> None:
+    """B3B-16: build_starter_config and format_quickstart_summary never leak credentials."""
+    dirty_origin = "https://user:FAKE@example.com/acme/project.git"
+    cfg = build_starter_config(github_repo=dirty_origin)
+    assert cfg["github"]["repo"] == ""
+    assert "FAKE" not in json.dumps(cfg)
+
+    result = QuickstartResult(
+        ok=True,
+        repo_root="/tmp/repo",
+        profile="balanced",
+        github_repo=dirty_origin,
+        non_interactive=True,
+        elapsed_ms=1.0,
+        written_files=(),
+        api_keys={},
+        activated_organs=(),
+        arch_map_path="",
+        arch_fingerprint="",
+        doctor_ok=None,
+        doctor_summary="skipped",
+        first_swarm_hint="next",
+        warnings=(),
+    )
+    summary = format_quickstart_summary(result)
+    assert "FAKE" not in summary
+    assert "(not bound)" in summary
+
+
+def test_quickstart_cli_non_interactive_strips_credential_origin(tmp_path: Path) -> None:
+    """B3B-16: Live CLI quickstart never leaks credentials from git origin."""
+    repo = tmp_path / "cli_cred_repo"
+    repo.mkdir()
+    _write_text(repo / "README.md", "hello\n")
+    _git_init_and_commit(repo, remote_url="https://user:FAKE@example.com/acme/project.git")
+    user_cfg = tmp_path / "user_config" / "config.json"
+
+    proc = _run_cli(
+        [
+            "quickstart",
+            "--non-interactive",
+            "--profile",
+            "balanced",
+            "--repo-root",
+            str(repo),
+            "--user-config",
+            str(user_cfg),
+            "--skip-doctor",
+            "--json",
+        ]
+    )
+
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    payload = json.loads(proc.stdout)
+    assert payload["github_repo"] == ""
+    _assert_sentinel_absent("FAKE", [repo], proc.stdout, proc.stderr)
+
+
+def test_quickstart_interactive_strips_credential_origin(tmp_path: Path) -> None:
+    """B3B-16: Interactive wizard accepting detected origin never leaks credentials."""
+    repo = tmp_path / "interactive_cred_repo"
+    repo.mkdir()
+    _write_text(repo / "README.md", "hello\n")
+    _git_init_and_commit(repo, remote_url="https://user:FAKE@example.com/acme/project.git")
+    user_cfg = tmp_path / "interactive_cred_cfg.json"
+    answers = iter(["balanced", "y"])
+    outputs: list[str] = []
+
+    result = run_zero_to_swarm_wizard(
+        repo,
+        non_interactive=False,
+        user_config_path=user_cfg,
+        skip_doctor=True,
+        input_fn=lambda _prompt: next(answers, ""),
+        output_fn=outputs.append,
+        env={},
+    )
+
+    assert result.ok is True
+    assert result.github_repo == ""
+    _assert_sentinel_absent(
+        "FAKE",
+        [repo / "AGENTS.md", repo / ".ops" / "fractalpus.json"],
+        "\n".join(outputs),
+    )
+
+
+@pytest.mark.parametrize("profile", ["balanced", "high"])
+def test_quickstart_preserves_existing_repo_opt_outs(tmp_path: Path, profile: str) -> None:
+    """B3B-15: Quickstart preserves existing user_opt_outs and custom keys by default."""
+    repo = tmp_path / f"opt_out_repo_{profile}"
+    repo.mkdir()
+    _write_text(repo / "README.md", "hello\n")
+    existing_cfg = {
+        "schema_version": "1.0",
+        "org_name": "ExistingOrg",
+        "user_opt_outs": ["native_hooks", "adhoc_interceptor"],
+        "native_hooks": {"enabled": False},
+        "adhoc_interceptor": {"mode": "off"},
+        "custom_keep": {"sentinel": "keep-me"},
+    }
+    cfg_path = repo / ".ops" / "fractalpus.json"
+    _write_text(cfg_path, json.dumps(existing_cfg, indent=2) + "\n")
+    _git_init_and_commit(repo)
+    user_cfg = tmp_path / f"opt_out_user_{profile}.json"
+
+    result = run_zero_to_swarm_wizard(
+        repo,
+        non_interactive=True,
+        profile=profile,
+        user_config_path=user_cfg,
+        skip_doctor=True,
+        env={},
+    )
+
+    assert result.ok is True
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert cfg["user_opt_outs"] == ["native_hooks", "adhoc_interceptor"]
+    assert cfg["native_hooks"]["enabled"] is False
+    assert cfg["adhoc_interceptor"]["mode"] == "off"
+    assert cfg["smartscripts"]["adhoc_interceptor"]["mode"] == "off"
+    assert cfg["custom_keep"] == {"sentinel": "keep-me"}
+
+
+def test_quickstart_scrubs_existing_credential_github_repo(tmp_path: Path) -> None:
+    """B3B-15/B3B-16: Re-running quickstart scrubs credential-bearing existing github.repo."""
+    repo = tmp_path / "scrub_existing_repo"
+    repo.mkdir()
+    _write_text(repo / "README.md", "hello\n")
+    existing_cfg = {
+        "schema_version": "1.0",
+        "org_name": "ExistingOrg",
+        "github": {
+            "repo": "https://user:FAKE@example.com/acme/project.git",
+            "enforce_issue_binding": True,
+        },
+        "custom_keep": {"sentinel": "keep-me"},
+    }
+    cfg_path = repo / ".ops" / "fractalpus.json"
+    _write_text(cfg_path, json.dumps(existing_cfg, indent=2) + "\n")
+    _git_init_and_commit(repo)
+    user_cfg = tmp_path / "scrub_existing_user.json"
+
+    result = run_zero_to_swarm_wizard(
+        repo,
+        non_interactive=True,
+        profile="balanced",
+        user_config_path=user_cfg,
+        skip_doctor=True,
+        env={},
+    )
+
+    assert result.ok is True
+    cfg_text = cfg_path.read_text(encoding="utf-8")
+    cfg = json.loads(cfg_text)
+    assert cfg["github"]["repo"] == ""
+    assert "FAKE" not in cfg_text
+    assert cfg["custom_keep"] == {"sentinel": "keep-me"}
+
+
+def test_quickstart_reset_config_discards_existing_opt_outs(tmp_path: Path) -> None:
+    """B3B-15: reset_config=True replaces existing config instead of merging it."""
+    repo = tmp_path / "reset_opt_out_repo"
+    repo.mkdir()
+    _write_text(repo / "README.md", "hello\n")
+    existing_cfg = {
+        "schema_version": "1.0",
+        "org_name": "ExistingOrg",
+        "user_opt_outs": ["native_hooks", "adhoc_interceptor"],
+        "native_hooks": {"enabled": False},
+        "adhoc_interceptor": {"mode": "off"},
+        "custom_keep": {"sentinel": "keep-me"},
+    }
+    cfg_path = repo / ".ops" / "fractalpus.json"
+    _write_text(cfg_path, json.dumps(existing_cfg, indent=2) + "\n")
+    _git_init_and_commit(repo)
+    user_cfg = tmp_path / "reset_opt_out_user.json"
+
+    result = run_zero_to_swarm_wizard(
+        repo,
+        non_interactive=True,
+        profile="balanced",
+        user_config_path=user_cfg,
+        skip_doctor=True,
+        reset_config=True,
+        env={},
+    )
+
+    assert result.ok is True
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert "custom_keep" not in cfg
+    assert cfg.get("user_opt_outs") != ["native_hooks", "adhoc_interceptor"]

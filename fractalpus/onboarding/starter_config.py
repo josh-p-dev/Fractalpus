@@ -9,9 +9,57 @@ for advanced subsystems.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+
+_GITHUB_HTTPS_RE = re.compile(
+    r"^https?://(?:[^@/]+@)?github\.com/([A-Za-z0-9][A-Za-z0-9._-]*)/([A-Za-z0-9][A-Za-z0-9._-]*?)(?:\.git)?/?(?:[?#].*)?$",
+    re.IGNORECASE,
+)
+_GITHUB_SCP_RE = re.compile(
+    r"^git@github\.com:([A-Za-z0-9][A-Za-z0-9._-]*)/([A-Za-z0-9][A-Za-z0-9._-]*?)(?:\.git)?/?$",
+    re.IGNORECASE,
+)
+_GITHUB_SSH_RE = re.compile(
+    r"^ssh://(?:[^@/]+@)?github\.com(?::\d+)?/([A-Za-z0-9][A-Za-z0-9._-]*)/([A-Za-z0-9][A-Za-z0-9._-]*?)(?:\.git)?/?(?:[?#].*)?$",
+    re.IGNORECASE,
+)
+_GITHUB_SLUG_RE = re.compile(
+    r"^([A-Za-z0-9][A-Za-z0-9._-]*)/([A-Za-z0-9][A-Za-z0-9._-]*?)(?:\.git)?$",
+)
+
+
+def sanitize_github_repo_slug(raw: str | None) -> str:
+    """Return a validated ``OWNER/REPO`` slug or ``""`` for invalid/unsafe inputs."""
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+
+    for pattern in (_GITHUB_HTTPS_RE, _GITHUB_SCP_RE, _GITHUB_SSH_RE):
+        match = pattern.match(cleaned)
+        if match:
+            owner, repo = match.group(1), match.group(2)
+            if owner in {".", ".."} or repo in {".", ".."}:
+                return ""
+            return f"{owner}/{repo}"
+
+    if any(tok in cleaned for tok in ("://", "@", ":", "?", "#")) or any(
+        ch.isspace() for ch in cleaned
+    ):
+        return ""
+
+    bare = cleaned.strip("/")
+    match = _GITHUB_SLUG_RE.match(bare)
+    if not match:
+        return ""
+    owner, repo = match.group(1), match.group(2)
+    if owner in {".", ".."} or repo in {".", ".."}:
+        return ""
+    return f"{owner}/{repo}"
 
 STARTER_CONFIG_TOP_LEVEL_KEYS: tuple[str, ...] = (
     "schema_version",
@@ -64,7 +112,7 @@ def build_starter_config(
         "models": resolved_models,
         "topology": resolved_topology,
         "github": {
-            "repo": str(github_repo),
+            "repo": sanitize_github_repo_slug(github_repo),
             "enforce_issue_binding": bool(enforce_issue_binding),
         },
     }
@@ -123,5 +171,6 @@ __all__ = [
     "STARTER_CONFIG_TOP_LEVEL_KEYS",
     "build_starter_config",
     "render_starter_config",
+    "sanitize_github_repo_slug",
     "write_starter_config",
 ]

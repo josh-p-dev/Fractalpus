@@ -44,7 +44,11 @@ from fractalpus.onboarding.living_arch_map import (
     DEFAULT_ARCH_MAP_REL,
     write_living_architecture_map,
 )
-from fractalpus.onboarding.starter_config import build_starter_config
+from fractalpus.onboarding.starter_config import (
+    build_starter_config,
+    sanitize_github_repo_slug,
+)
+from fractalpus.onboarding_cells.profile_activation import has_explicit_user_opt_out
 
 API_KEY_ENV_VARS: tuple[str, ...] = (
     "OPENROUTER_API_KEY",
@@ -57,19 +61,6 @@ _MANAGED_END = "<!-- FRACTALPUS:MANAGED:END -->"
 _MANAGED_BLOCK_RE = re.compile(
     re.escape(_MANAGED_START) + r".*?" + re.escape(_MANAGED_END),
     re.DOTALL,
-)
-
-_GITHUB_HTTPS_RE = re.compile(
-    r"^https?://(?:[^@/]+@)?github\.com/([^/\s]+)/([^/\s]+?)(?:\.git)?/?$",
-    re.IGNORECASE,
-)
-_GITHUB_SCP_RE = re.compile(
-    r"^git@github\.com:([^/\s]+)/([^/\s]+?)(?:\.git)?/?$",
-    re.IGNORECASE,
-)
-_GITHUB_SSH_RE = re.compile(
-    r"^ssh://(?:[^@/]+@)?github\.com(?::\d+)?/([^/\s]+)/([^/\s]+?)(?:\.git)?/?$",
-    re.IGNORECASE,
 )
 
 _DEFAULT_OPS_GITIGNORE = """# Runtime captures, secrets, and ephemeral local state
@@ -128,17 +119,8 @@ class QuickstartResult:
 
 
 def _parse_github_slug(raw: str) -> str:
-    """Extract ``OWNER/REPO`` from a GitHub URL or slug string."""
-    cleaned = raw.strip()
-    if not cleaned:
-        return ""
-    for pattern in (_GITHUB_HTTPS_RE, _GITHUB_SCP_RE, _GITHUB_SSH_RE):
-        match = pattern.match(cleaned)
-        if match:
-            owner, repo = match.group(1), match.group(2)
-            return f"{owner}/{repo}"
-    cleaned = cleaned.removesuffix(".git")
-    return cleaned.strip("/")
+    """Extract a validated ``OWNER/REPO`` slug from a GitHub URL or slug string."""
+    return sanitize_github_repo_slug(raw)
 
 
 def detect_github_repo(repo_root: Path | str, *, override: str | None = None) -> str:
@@ -163,11 +145,7 @@ def detect_github_repo(repo_root: Path | str, *, override: str | None = None) ->
     url = (proc.stdout or "").strip()
     if not url:
         return ""
-    parsed = _parse_github_slug(url)
-    # Only return OWNER/REPO if it looks like a GitHub remote or valid two-part slug.
-    if "/" in parsed and " " not in parsed:
-        return parsed
-    return ""
+    return _parse_github_slug(url)
 
 
 def check_api_key_presence(
@@ -261,7 +239,8 @@ def _build_managed_agents_block(
     if not tier_lines:
         tier_lines.append("- *(configured in `.ops/fractalpus.json`)*")
 
-    gh_line = f"`{github_repo}`" if github_repo else "*(not bound yet)*"
+    clean_gh = sanitize_github_repo_slug(github_repo)
+    gh_line = f"`{clean_gh}`" if clean_gh else "*(not bound yet)*"
     body_lines = [
         _MANAGED_START,
         f"> **Org OS:** `{org_name}` powered by **Fractalpus** (profile: `{profile}`)",
@@ -371,7 +350,7 @@ def format_quickstart_summary(result: QuickstartResult) -> str:
         f"Fractalpus Quickstart — {status_label} ({result.elapsed_ms:.1f} ms)",
         f"  Repository : {result.repo_root}",
         f"  Profile    : {result.profile}",
-        f"  GitHub repo: {result.github_repo or '(not bound)'}",
+        f"  GitHub repo: {sanitize_github_repo_slug(result.github_repo) or '(not bound)'}",
         f"  Mode       : {'non-interactive' if result.non_interactive else 'interactive'}",
     ]
 
@@ -403,6 +382,17 @@ def format_quickstart_summary(result: QuickstartResult) -> str:
     return "\n".join(lines)
 
 
+def _load_existing_repo_config(cfg_path: Path) -> dict[str, Any]:
+    """Load an existing ``.ops/fractalpus.json`` dict, returning ``{}`` if absent or invalid."""
+    if not cfg_path.is_file():
+        return {}
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
 def run_zero_to_swarm_wizard(
     repo_root: Path | str,
     *,
@@ -415,6 +405,7 @@ def run_zero_to_swarm_wizard(
     output_fn: Callable[[str], Any] | None = None,
     env: Mapping[str, str] | None = None,
     org_name: str | None = None,
+    reset_config: bool = False,
 ) -> QuickstartResult:
     """Run the <60s Zero-to-First-Swarm onboarding wizard on ``repo_root``."""
     t0 = time.perf_counter()
@@ -467,14 +458,64 @@ def run_zero_to_swarm_wizard(
     resolved_org = str(org_name or root.name or "Fractalpus").strip() or "Fractalpus"
     api_keys = check_api_key_presence(env=eff_env)
 
-    # 1. Build starter config and apply selected autonomy profile.
-    cfg = build_starter_config(
+    # 1. Load existing config (unless reset_config=True), merge starter defaults, and apply profile.
+    cfg_path = root / ".ops" / "fractalpus.json"
+    existing_cfg = {} if reset_config else _load_existing_repo_config(cfg_path)
+    starter = build_starter_config(
         org_name=resolved_org,
         github_repo=resolved_github,
         enforce_issue_binding=bool(resolved_github),
     )
+    if existing_cfg:
+        cfg: dict[str, Any] = dict(existing_cfg)
+        cfg.setdefault("schema_version", starter["schema_version"])
+        if org_name is not None and str(org_name).strip():
+            cfg["org_name"] = resolved_org
+        else:
+            cfg.setdefault("org_name", starter["org_name"])
+        for sec_key in ("models", "topology"):
+            merged_sec = dict(starter[sec_key])
+            existing_sec = existing_cfg.get(sec_key)
+            if isinstance(existing_sec, Mapping):
+                merged_sec.update(existing_sec)
+            cfg[sec_key] = merged_sec
+        existing_gh = existing_cfg.get("github")
+        github_sec = dict(existing_gh) if isinstance(existing_gh, Mapping) else {}
+        if resolved_github:
+            github_sec["repo"] = resolved_github
+            github_sec["enforce_issue_binding"] = True
+        else:
+            github_sec["repo"] = sanitize_github_repo_slug(str(github_sec.get("repo") or ""))
+            github_sec.setdefault("enforce_issue_binding", bool(github_sec["repo"]))
+        cfg["github"] = github_sec
+    else:
+        cfg = starter
+
     selection = resolve_autonomy_selection(chosen_profile)
     cfg = apply_autonomy_selection(cfg, selection, user_config_path=eff_user_cfg)
+
+    if existing_cfg:
+        for opt_key in ("user_opt_outs", "consent_opt_outs"):
+            if opt_key in existing_cfg:
+                cfg[opt_key] = existing_cfg[opt_key]
+        for cap in ("native_hooks", "auto_upgrade", "autopilot", "release_train", "ghost_hands"):
+            if has_explicit_user_opt_out(cfg, cap, user_config_path=eff_user_cfg):
+                cap_sec = cfg.get(cap)
+                updated_cap = dict(cap_sec) if isinstance(cap_sec, Mapping) else {}
+                updated_cap["enabled"] = False
+                cfg[cap] = updated_cap
+        if has_explicit_user_opt_out(cfg, "adhoc_interceptor", user_config_path=eff_user_cfg):
+            existing_adhoc = existing_cfg.get("adhoc_interceptor")
+            preserved_adhoc = (
+                dict(existing_adhoc)
+                if isinstance(existing_adhoc, Mapping)
+                else {"mode": "off"}
+            )
+            cfg["adhoc_interceptor"] = preserved_adhoc
+            ss_sec = cfg.get("smartscripts")
+            updated_ss = dict(ss_sec) if isinstance(ss_sec, Mapping) else {}
+            updated_ss["adhoc_interceptor"] = dict(preserved_adhoc)
+            cfg["smartscripts"] = updated_ss
 
     # 2. Discover installed subsystems & consent state without touching global config when overridden.
     activated_organs: list[str] = []
@@ -500,7 +541,6 @@ def run_zero_to_swarm_wizard(
     ops_dir = root / ".ops"
     ops_dir.mkdir(parents=True, exist_ok=True)
 
-    cfg_path = ops_dir / "fractalpus.json"
     _atomic_write_json(cfg_path, cfg)
     written_files.append(".ops/fractalpus.json")
 

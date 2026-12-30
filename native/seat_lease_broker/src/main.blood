@@ -1,0 +1,200 @@
+namespace seat_lease_broker
+
+// Consumes SeatLeaseBroker from lease_broker.blood (same seat_lease_broker namespace).
+const VERSION: str = "seat_lease_broker 0.1.0 (blood v0.0.23)"
+
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+priv fn cursor_str_or_empty(cur: std.json.Cursor, field: str) -> str {
+    let fallback: str = ""
+    let v = cur.field(field) catch { std.json.Bad { .. } => return fallback }
+    return v.as_str() catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn cursor_u64_or_zero(cur: std.json.Cursor, field: str) -> u64 {
+    let v = cur.field(field) catch { std.json.Bad { .. } => return 0 }
+    return v.as_u64() catch { std.json.Bad { .. } => 0 }
+}
+
+priv fn run_self_test() -> u8 needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+    let broker = SeatLeaseBroker.new()?
+
+    let g1 = broker.acquire_lease("seat-1", "0x1001", "prof-alpha", "agent-a", 1000, 100)
+    let .Some(lease1) = g1.lease else {
+        write_line("{\"status\":\"FAIL\",\"step\":\"acquire_1\"}")?
+        return 1
+    }
+
+    // Conflict on profile must reject atomically with zero partial writes on seat-2 / 0x2002.
+    let c1 = broker.acquire_lease("seat-2", "0x2002", "prof-alpha", "agent-b", 1000, 200)
+    if c1.status != "LEASE_CONFLICT" || c1.conflict_resource_kind != "profile" {
+        write_line("{\"status\":\"FAIL\",\"step\":\"conflict_atomic\"}")?
+        return 1
+    }
+
+    // Because c1 failed atomically, seat-2 and 0x2002 must still be free.
+    let g2 = broker.acquire_lease("seat-2", "0x2002", "prof-beta", "agent-b", 1000, 300)
+    if g2.status != "GRANTED" {
+        write_line("{\"status\":\"FAIL\",\"step\":\"no_partial_write\"}")?
+        return 1
+    }
+
+    let r1 = broker.renew_lease(lease1.lease_token, "agent-a", 1000, 500)
+    if r1.status != "RENEWED" {
+        write_line("{\"status\":\"FAIL\",\"step\":\"renew\"}")?
+        return 1
+    }
+
+    let rel1 = broker.release_lease(lease1.lease_token, "agent-a")
+    if rel1.status != "RELEASED" {
+        write_line("{\"status\":\"FAIL\",\"step\":\"release\"}")?
+        return 1
+    }
+
+    // lease2 expires at 1300; status at 1300 purges it.
+    let st = broker.status(1300)
+    if st.active_count != 0 || st.total_granted != 2 || st.total_conflicts != 1 || st.total_renewed != 1 || st.total_released != 1 || st.total_expired != 1 {
+        write_line("{\"status\":\"FAIL\",\"step\":\"status\"}")?
+        return 1
+    }
+
+    write_line(std.json.encode(st))?
+    return 0
+}
+
+priv fn dispatch_line(mut broker: SeatLeaseBroker, line: str) -> str {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+    let op = cursor_str_or_empty(cur, "op")
+    match op {
+        "ping" => {
+            return "{\"ok\":true,\"status\":\"PONG\"}"
+        }
+        "acquire_lease" => {
+            let res = broker.acquire_lease(
+                cursor_str_or_empty(cur, "seat_id"),
+                cursor_str_or_empty(cur, "hwnd"),
+                cursor_str_or_empty(cur, "profile_dir"),
+                cursor_str_or_empty(cur, "agent_id"),
+                cursor_u64_or_zero(cur, "ttl_ms"),
+                cursor_u64_or_zero(cur, "now_ms"),
+            )
+            if res.ok {
+                let .Some(lease) = res.lease else {
+                    return "{\"ok\":false,\"status\":\"ERROR\",\"error\":\"missing_lease\"}"
+                }
+                let lease_json = std.json.encode(lease)
+                return "{\"ok\":true,\"status\":\"GRANTED\",\"lease\":$lease_json}"
+            }
+            if res.status == "LEASE_CONFLICT" {
+                let kind_json = std.json.encode(res.conflict_resource_kind)
+                let id_json = std.json.encode(res.conflict_resource_id)
+                let holder_json = std.json.encode(res.holder_agent_id)
+                return "{\"ok\":false,\"status\":\"LEASE_CONFLICT\",\"conflict_resource_kind\":$kind_json,\"conflict_resource_id\":$id_json,\"holder_agent_id\":$holder_json,\"expires_at_ms\":${res.expires_at_ms},\"generation\":${res.generation}}"
+            }
+            let st_json = std.json.encode(res.status)
+            return "{\"ok\":false,\"status\":$st_json}"
+        }
+        "renew_lease" => {
+            let res = broker.renew_lease(
+                cursor_str_or_empty(cur, "lease_token"),
+                cursor_str_or_empty(cur, "agent_id"),
+                cursor_u64_or_zero(cur, "ttl_ms"),
+                cursor_u64_or_zero(cur, "now_ms"),
+            )
+            if res.ok {
+                let .Some(lease) = res.lease else {
+                    return "{\"ok\":false,\"status\":\"ERROR\",\"error\":\"missing_lease\"}"
+                }
+                let lease_json = std.json.encode(lease)
+                return "{\"ok\":true,\"status\":\"RENEWED\",\"lease\":$lease_json}"
+            }
+            let st_json = std.json.encode(res.status)
+            return "{\"ok\":false,\"status\":$st_json}"
+        }
+        "release_lease" => {
+            let res = broker.release_lease(
+                cursor_str_or_empty(cur, "lease_token"),
+                cursor_str_or_empty(cur, "agent_id"),
+            )
+            if res.ok {
+                let tok_json = std.json.encode(res.lease_token)
+                return "{\"ok\":true,\"status\":\"RELEASED\",\"lease_token\":$tok_json}"
+            }
+            let st_json = std.json.encode(res.status)
+            return "{\"ok\":false,\"status\":$st_json}"
+        }
+        "list_leases" => {
+            let res = broker.list_leases(cursor_u64_or_zero(cur, "now_ms"))
+            return std.json.encode(res)
+        }
+        "status" => {
+            let res = broker.status(cursor_u64_or_zero(cur, "now_ms"))
+            return std.json.encode(res)
+        }
+        _ => {
+            return "{\"ok\":false,\"status\":\"ERROR\",\"error\":\"unknown_op\"}"
+        }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() > 0 {
+            if args[0] == "--version" {
+                write_line(VERSION)?
+                return 0
+            }
+            if args[0] == "--self-test" {
+                return run_self_test()?
+            }
+            if args[0] != "--serve" {
+                write_line("{\"ok\":false,\"status\":\"ERROR\",\"error\":\"unknown_arg\"}")?
+                return 1
+            }
+        }
+
+        let broker = SeatLeaseBroker.new()?
+        let buf = std.bytes.Bytes.new()
+        let pending: str = ""
+        while true {
+            buf.clear()
+            let n = std.sys.Stdio.read_in(mut buf)?
+            if n == 0 {
+                let tail = pending.trim()
+                if !tail.is_empty() {
+                    let out = dispatch_line(mut broker, tail)
+                    if !out.is_empty() {
+                        write_line(out)?
+                    }
+                }
+                break
+            }
+            let chunk = buf.to_str()?
+            pending.push(chunk)
+            let parts: Vec<str> = []
+            for p in pending.split("\n") {
+                parts.push(p.clone())
+            }
+            let count = parts.len()
+            if count > 1 {
+                let i: u64 = 0
+                while i + 1 < count {
+                    let out = dispatch_line(mut broker, parts[i])
+                    if !out.is_empty() {
+                        write_line(out)?
+                    }
+                    i += 1
+                }
+                pending = parts[count - 1].clone()
+            }
+        }
+        return 0
+    }
+}

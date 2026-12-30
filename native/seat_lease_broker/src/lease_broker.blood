@@ -1,0 +1,364 @@
+namespace seat_lease_broker
+
+/// Unified lease record binding any non-empty subset of `(seat_id, hwnd, profile_dir)`
+/// to a single owning `agent_id`.
+@derive(std.Json)
+pub struct LeaseRecord {
+    pub lease_token: str
+    pub generation: u64
+    pub seat_id: str
+    pub hwnd: str
+    pub profile_dir: str
+    pub agent_id: str
+    pub acquired_at_ms: u64
+    pub expires_at_ms: u64
+}
+
+/// Response returned by `acquire_lease`.
+@derive(std.Json)
+pub struct AcquireResult {
+    pub ok: bool
+    pub status: str
+    pub lease: Option<LeaseRecord>
+    pub conflict_resource_kind: str
+    pub conflict_resource_id: str
+    pub holder_agent_id: str
+    pub expires_at_ms: u64
+    pub generation: u64
+}
+
+/// Response returned by `renew_lease`.
+@derive(std.Json)
+pub struct RenewResult {
+    pub ok: bool
+    pub status: str
+    pub lease: Option<LeaseRecord>
+}
+
+/// Response returned by `release_lease`.
+@derive(std.Json)
+pub struct ReleaseResult {
+    pub ok: bool
+    pub status: str
+    pub lease_token: str
+}
+
+/// Response returned by `list_leases`.
+@derive(std.Json)
+pub struct ListLeasesResult {
+    pub ok: bool
+    pub status: str
+    pub active_count: u64
+    pub leases: Vec<LeaseRecord>
+}
+
+/// Response returned by `status`.
+@derive(std.Json)
+pub struct StatusResult {
+    pub ok: bool
+    pub status: str
+    pub active_count: u64
+    pub total_granted: u64
+    pub total_conflicts: u64
+    pub total_renewed: u64
+    pub total_released: u64
+    pub total_expired: u64
+}
+
+/// In-memory S0 Multi-Seat Disjoint Lease Broker.
+/// Uses `std.SecureMap` for HashDoS-safe untrusted keys, zero `std.Unsafe`,
+/// and no arbitrary seat/window/profile caps.
+pub struct SeatLeaseBroker {
+    priv leases_by_token: std.SecureMap<str, LeaseRecord>
+    priv seat_index: std.SecureMap<str, str>
+    priv hwnd_index: std.SecureMap<str, str>
+    priv profile_index: std.SecureMap<str, str>
+    priv generation: u64
+    priv total_granted: u64
+    priv total_conflicts: u64
+    priv total_renewed: u64
+    priv total_released: u64
+    priv total_expired: u64
+}
+
+priv fn make_lease_token(gen: u64, now_ms: u64, agent_id: str) -> str {
+    return "slb-$gen-$now_ms-$agent_id"
+}
+
+priv fn remove_record_indexes(mut broker: SeatLeaseBroker, rec: LeaseRecord) {
+    if rec.seat_id != "" {
+        let _ = broker.seat_index.remove(rec.seat_id)
+    }
+    if rec.hwnd != "" {
+        let _ = broker.hwnd_index.remove(rec.hwnd)
+    }
+    if rec.profile_dir != "" {
+        let _ = broker.profile_index.remove(rec.profile_dir)
+    }
+}
+
+priv fn make_conflict(
+    mut broker: SeatLeaseBroker,
+    resource_kind: str,
+    resource_id: str,
+    holder_token: str,
+) -> AcquireResult {
+    broker.total_conflicts += 1
+    if broker.leases_by_token.get_cloned(holder_token) is .Some(holder) {
+        return AcquireResult {
+            ok: false
+            status: "LEASE_CONFLICT"
+            lease: .None
+            conflict_resource_kind: resource_kind.clone()
+            conflict_resource_id: resource_id.clone()
+            holder_agent_id: holder.agent_id
+            expires_at_ms: holder.expires_at_ms
+            generation: holder.generation
+        }
+    }
+    return AcquireResult {
+        ok: false
+        status: "LEASE_CONFLICT"
+        lease: .None
+        conflict_resource_kind: resource_kind.clone()
+        conflict_resource_id: resource_id.clone()
+        holder_agent_id: ""
+        expires_at_ms: 0
+        generation: 0
+    }
+}
+
+pub fn SeatLeaseBroker.new() -> SeatLeaseBroker needs { std.sys.Random } fails { std.sys.IoError } {
+    return SeatLeaseBroker {
+        leases_by_token: std.SecureMap.new<str, LeaseRecord>()?
+        seat_index: std.SecureMap.new<str, str>()?
+        hwnd_index: std.SecureMap.new<str, str>()?
+        profile_index: std.SecureMap.new<str, str>()?
+        generation: 0
+        total_granted: 0
+        total_conflicts: 0
+        total_renewed: 0
+        total_released: 0
+        total_expired: 0
+    }
+}
+
+/// Purge all leases whose `expires_at_ms <= now_ms`.
+pub fn SeatLeaseBroker.purge_expired(mut broker: SeatLeaseBroker, now_ms: u64) {
+    let expired_tokens: Vec<str> = []
+    broker.leases_by_token.for_each { tok, rec =>
+        if rec.expires_at_ms <= now_ms {
+            expired_tokens.push(tok.clone())
+        }
+    }
+    for tok in expired_tokens {
+        if broker.leases_by_token.remove(tok) is .Some(rec) {
+            remove_record_indexes(mut broker, rec)
+            broker.total_expired += 1
+        }
+    }
+}
+
+/// Atomically acquire a unified lease across any non-empty subset of
+/// `(seat_id, hwnd, profile_dir)`. Performs all-or-nothing conflict detection
+/// with zero partial writes on conflict.
+pub fn SeatLeaseBroker.acquire_lease(
+    mut broker: SeatLeaseBroker,
+    seat_id: str,
+    hwnd: str,
+    profile_dir: str,
+    agent_id: str,
+    ttl_ms: u64,
+    now_ms: u64,
+) -> AcquireResult {
+    if seat_id == "" && hwnd == "" && profile_dir == "" {
+        return AcquireResult {
+            ok: false
+            status: "EMPTY_RESOURCES"
+            lease: .None
+            conflict_resource_kind: ""
+            conflict_resource_id: ""
+            holder_agent_id: ""
+            expires_at_ms: 0
+            generation: 0
+        }
+    }
+
+    broker.purge_expired(now_ms)
+
+    // Phase 1: check ALL requested non-empty resources before any mutation.
+    if seat_id != "" {
+        if broker.seat_index.get_cloned(seat_id) is .Some(holder_token) {
+            return make_conflict(mut broker, "seat", seat_id, holder_token)
+        }
+    }
+    if hwnd != "" {
+        if broker.hwnd_index.get_cloned(hwnd) is .Some(holder_token) {
+            return make_conflict(mut broker, "hwnd", hwnd, holder_token)
+        }
+    }
+    if profile_dir != "" {
+        if broker.profile_index.get_cloned(profile_dir) is .Some(holder_token) {
+            return make_conflict(mut broker, "profile", profile_dir, holder_token)
+        }
+    }
+
+    // Phase 2: commit unified lease and all requested resource indexes.
+    broker.generation += 1
+    let gen = broker.generation
+    let expires = now_ms + ttl_ms
+    let token = make_lease_token(gen, now_ms, agent_id)
+    let rec = LeaseRecord {
+        lease_token: token.clone()
+        generation: gen
+        seat_id: seat_id.clone()
+        hwnd: hwnd.clone()
+        profile_dir: profile_dir.clone()
+        agent_id: agent_id.clone()
+        acquired_at_ms: now_ms
+        expires_at_ms: expires
+    }
+    broker.leases_by_token.insert(token.clone(), rec.clone())
+    if seat_id != "" {
+        broker.seat_index.insert(seat_id.clone(), token.clone())
+    }
+    if hwnd != "" {
+        broker.hwnd_index.insert(hwnd.clone(), token.clone())
+    }
+    if profile_dir != "" {
+        broker.profile_index.insert(profile_dir.clone(), token.clone())
+    }
+    broker.total_granted += 1
+
+    return AcquireResult {
+        ok: true
+        status: "GRANTED"
+        lease: .Some(rec)
+        conflict_resource_kind: ""
+        conflict_resource_id: ""
+        holder_agent_id: ""
+        expires_at_ms: 0
+        generation: 0
+    }
+}
+
+/// Renew an active lease owned by `agent_id`, setting `expires_at_ms = now_ms + ttl_ms`.
+pub fn SeatLeaseBroker.renew_lease(
+    mut broker: SeatLeaseBroker,
+    lease_token: str,
+    agent_id: str,
+    ttl_ms: u64,
+    now_ms: u64,
+) -> RenewResult {
+    let .Some(existing) = broker.leases_by_token.get_cloned(lease_token) else {
+        return RenewResult {
+            ok: false
+            status: "NOT_FOUND"
+            lease: .None
+        }
+    }
+
+    if existing.agent_id != agent_id {
+        return RenewResult {
+            ok: false
+            status: "TOKEN_MISMATCH"
+            lease: .None
+        }
+    }
+
+    if existing.expires_at_ms <= now_ms {
+        if broker.leases_by_token.remove(lease_token) is .Some(expired_rec) {
+            remove_record_indexes(mut broker, expired_rec)
+            broker.total_expired += 1
+        }
+        return RenewResult {
+            ok: false
+            status: "EXPIRED"
+            lease: .None
+        }
+    }
+
+    broker.generation += 1
+    let updated = LeaseRecord {
+        lease_token: existing.lease_token.clone()
+        generation: broker.generation
+        seat_id: existing.seat_id
+        hwnd: existing.hwnd
+        profile_dir: existing.profile_dir
+        agent_id: existing.agent_id
+        acquired_at_ms: existing.acquired_at_ms
+        expires_at_ms: now_ms + ttl_ms
+    }
+    broker.leases_by_token.insert(existing.lease_token, updated.clone())
+    broker.total_renewed += 1
+
+    return RenewResult {
+        ok: true
+        status: "RENEWED"
+        lease: .Some(updated)
+    }
+}
+
+/// Release a lease and all of its bound resources if owned by `agent_id`.
+pub fn SeatLeaseBroker.release_lease(
+    mut broker: SeatLeaseBroker,
+    lease_token: str,
+    agent_id: str,
+) -> ReleaseResult {
+    let .Some(existing) = broker.leases_by_token.get_cloned(lease_token) else {
+        return ReleaseResult {
+            ok: false
+            status: "NOT_FOUND"
+            lease_token: ""
+        }
+    }
+
+    if existing.agent_id != agent_id {
+        return ReleaseResult {
+            ok: false
+            status: "TOKEN_MISMATCH"
+            lease_token: ""
+        }
+    }
+
+    if broker.leases_by_token.remove(lease_token) is .Some(removed_rec) {
+        remove_record_indexes(mut broker, removed_rec)
+        broker.total_released += 1
+    }
+
+    return ReleaseResult {
+        ok: true
+        status: "RELEASED"
+        lease_token: lease_token.clone()
+    }
+}
+
+/// Purge expired leases and return all active leases.
+pub fn SeatLeaseBroker.list_leases(mut broker: SeatLeaseBroker, now_ms: u64) -> ListLeasesResult {
+    broker.purge_expired(now_ms)
+    let leases: Vec<LeaseRecord> = []
+    broker.leases_by_token.for_each { _tok, rec =>
+        leases.push(rec.clone())
+    }
+    return ListLeasesResult {
+        ok: true
+        status: "OK"
+        active_count: leases.len()
+        leases: leases
+    }
+}
+
+/// Purge expired leases and return broker summary counters.
+pub fn SeatLeaseBroker.status(mut broker: SeatLeaseBroker, now_ms: u64) -> StatusResult {
+    broker.purge_expired(now_ms)
+    return StatusResult {
+        ok: true
+        status: "OK"
+        active_count: broker.leases_by_token.len()
+        total_granted: broker.total_granted
+        total_conflicts: broker.total_conflicts
+        total_renewed: broker.total_renewed
+        total_released: broker.total_released
+        total_expired: broker.total_expired
+    }
+}

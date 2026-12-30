@@ -1164,3 +1164,56 @@ def test_oracle_gate_distinguishes_receipt_written_from_verdict_verified(
     )
     after_verify_names = {(e.get("detail") or {}).get("event") for e in after_verify}
     assert "native_cutover.oracle_gate.verdict_verified" in after_verify_names
+
+
+def test_dispatcher_ledger_cache_invalidation_uses_real_import_fallback_and_passes_wiring_check(
+    isolated_ops: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """emit_native_dispatch_ledger imports capability_discovery when absent and invalidates _LEDGER_CACHE."""
+    from fractalpus.native_cutover.dispatcher import emit_native_dispatch_ledger
+
+    ledger_path = isolated_ops / "capability_ledger.jsonl"
+    resolved_key = str(ledger_path.resolve())
+
+    monkeypatch.delitem(sys.modules, "fractalpus.capability_discovery", raising=False)
+    assert "fractalpus.capability_discovery" not in sys.modules
+
+    emit_native_dispatch_ledger(
+        ledger_path,
+        domain="hooks",
+        used_native=True,
+        elapsed_ms=2.5,
+    )
+
+    cap_mod = sys.modules.get("fractalpus.capability_discovery")
+    assert cap_mod is not None, "Expected real importlib fallback to load fractalpus.capability_discovery"
+    cache = getattr(cap_mod, "_LEDGER_CACHE", None)
+    assert isinstance(cache, dict)
+
+    cache[resolved_key] = (0, 0, [])
+    emit_native_dispatch_ledger(
+        ledger_path,
+        domain="hooks",
+        used_native=True,
+        elapsed_ms=1.5,
+    )
+    assert resolved_key not in cache
+
+    proc = subprocess.run(
+        [sys.executable, "-B", str(REPO_ROOT / "scripts" / "check_organ_wiring.py"), "--json"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=180,
+    )
+    assert proc.returncode == 0, f"check_organ_wiring.py failed: {proc.stderr or proc.stdout}"
+    payload = json.loads(proc.stdout)
+    dispatcher_findings = [
+        f
+        for f in payload.get("findings", [])
+        if str(f.get("file", "")).replace("\\", "/").endswith("fractalpus/native_cutover/dispatcher.py")
+    ]
+    assert dispatcher_findings == [], f"Unexpected dispatcher wiring findings: {dispatcher_findings}"
+

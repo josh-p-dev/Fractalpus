@@ -1,0 +1,181 @@
+namespace world_state_merkle
+
+test "fnv1a_known_vectors_and_empty_root" {
+    assert(fnv1a_64_hex("") == "cbf29ce484222325")
+    let idx = MerkleIndex.new()
+    assert(idx.len() == 0)
+    assert(idx.root() == fnv1a_64_hex("empty"))
+}
+
+test "determinism_across_reordered_seats_and_tiles" {
+    let a = MerkleIndex.new()
+    let _ = a.upsert_seat(
+        "seat-b",
+        "uia-b",
+        "vis-b",
+        [TileDelta { tile_id: "t2", hash: "h2" }, TileDelta { tile_id: "t0", hash: "h0" }],
+        true,
+    )
+    let _ = a.upsert_seat(
+        "seat-a",
+        "uia-a",
+        "vis-a",
+        [TileDelta { tile_id: "t1", hash: "h1" }, TileDelta { tile_id: "t0", hash: "h0" }],
+        true,
+    )
+
+    let b = MerkleIndex.new()
+    let _ = b.upsert_seat(
+        "seat-a",
+        "uia-a",
+        "vis-a",
+        [TileDelta { tile_id: "t0", hash: "h0" }, TileDelta { tile_id: "t1", hash: "h1" }],
+        true,
+    )
+    let _ = b.upsert_seat(
+        "seat-b",
+        "uia-b",
+        "vis-b",
+        [TileDelta { tile_id: "t0", hash: "h0" }, TileDelta { tile_id: "t2", hash: "h2" }],
+        true,
+    )
+
+    assert(a.root() == b.root())
+    assert(a.root().len() == 16)
+}
+
+test "incremental_dirty_tile_invalidation" {
+    let idx = MerkleIndex.new()
+    let r1 = idx.upsert_seat(
+        "seat-1",
+        "uia-1",
+        "vis-1",
+        [TileDelta { tile_id: "t0", hash: "aaa" }, TileDelta { tile_id: "t1", hash: "bbb" }],
+        false,
+    )
+    assert(r1.changed)
+    assert(r1.dirty_tile_count == 2)
+
+    // Same tile hash produces zero dirty tiles and identical root.
+    let r2 = idx.upsert_seat(
+        "seat-1",
+        "",
+        "",
+        [TileDelta { tile_id: "t0", hash: "aaa" }],
+        false,
+    )
+    assert(!r2.changed)
+    assert(r2.dirty_tile_count == 0)
+    assert(r2.root_hash == r1.root_hash)
+
+    // Mutating one tile marks only 1 dirty tile and changes the root.
+    let r3 = idx.upsert_seat(
+        "seat-1",
+        "",
+        "",
+        [TileDelta { tile_id: "t1", hash: "ccc" }],
+        false,
+    )
+    assert(r3.changed)
+    assert(r3.dirty_tile_count == 1)
+    assert(r3.root_hash != r1.root_hash)
+    assert(r3.previous_seat_hash == r1.seat_hash)
+}
+
+test "diff_tracks_added_removed_changed_and_dirty_tiles" {
+    let before = MerkleIndex.new()
+    let _ = before.upsert_seat(
+        "seat-a",
+        "u1",
+        "v1",
+        [TileDelta { tile_id: "t0", hash: "h0" }, TileDelta { tile_id: "t1", hash: "h1" }],
+        true,
+    )
+    let _ = before.upsert_seat(
+        "seat-b",
+        "u2",
+        "v2",
+        [TileDelta { tile_id: "t0", hash: "hb" }],
+        true,
+    )
+    let _ = before.upsert_seat(
+        "seat-old",
+        "uo",
+        "vo",
+        [TileDelta { tile_id: "t9", hash: "ho" }],
+        true,
+    )
+
+    let after = MerkleIndex.new()
+    let _ = after.upsert_seat(
+        "seat-a",
+        "u1",
+        "v1",
+        [TileDelta { tile_id: "t0", hash: "h0" }, TileDelta { tile_id: "t1", hash: "h1_new" }],
+        true,
+    )
+    let _ = after.upsert_seat(
+        "seat-b",
+        "u2",
+        "v2",
+        [TileDelta { tile_id: "t0", hash: "hb" }],
+        true,
+    )
+    let _ = after.upsert_seat(
+        "seat-new",
+        "un",
+        "vn",
+        [TileDelta { tile_id: "t0", hash: "hn0" }, TileDelta { tile_id: "t1", hash: "hn1" }],
+        true,
+    )
+
+    let d = diff_indices(mut before, mut after)
+    assert(d.before_root != d.after_root)
+    assert(d.changed_seats.len() == 1)
+    assert(d.changed_seats[0] == "seat-a")
+    assert(d.added_seats.len() == 1)
+    assert(d.added_seats[0] == "seat-new")
+    assert(d.removed_seats.len() == 1)
+    assert(d.removed_seats[0] == "seat-old")
+    // 1 mutated tile on seat-a + 2 added tiles on seat-new + 1 removed tile on seat-old
+    assert(d.dirty_tile_count == 4)
+}
+
+test "query_merkle_proof_verifies_for_odd_and_missing_seats" {
+    let idx = MerkleIndex.new()
+    let s: u64 = 0
+    while s < 5 {
+        let _ = idx.upsert_seat(
+            "seat-$s",
+            "uia-$s",
+            "vis-$s",
+            [TileDelta { tile_id: "t0", hash: "h-$s" }],
+            true,
+        )
+        s += 1
+    }
+
+    let root = idx.root()
+    let q_idx: u64 = 0
+    while q_idx < 5 {
+        let q = idx.query("seat-$q_idx")
+        assert(q.found)
+        assert(q.root_hash == root)
+        assert(verify_merkle_proof(q.seat_hash, q.proof, root))
+        q_idx += 1
+    }
+
+    let missing = idx.query("seat-missing")
+    assert(!missing.found)
+    assert(missing.root_hash == root)
+    assert(missing.proof.len() == 0)
+}
+
+test "scale_over_100_seats_and_fast_reads" {
+    let b = run_benchmark(128, 4, 200)
+    assert(b.seat_count == 128)
+    assert(b.tiles_per_seat == 4)
+    assert(b.query_iterations == 200)
+    assert(b.root_hash.len() == 16)
+    assert(b.under_0_1ms)
+}

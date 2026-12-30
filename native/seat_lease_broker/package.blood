@@ -1,0 +1,5 @@
+Package {
+    name: "seat_lease_broker"
+    version: "0.1.0"
+    entry: "seat_lease_broker.main"
+}

@@ -253,3 +253,68 @@ def test_native_python_parity_and_p95_latency() -> None:
     p95_idx = math.ceil(0.95 * len(elapsed_samples)) - 1
     p95_ms = elapsed_samples[max(0, min(p95_idx, len(elapsed_samples) - 1))]
     assert p95_ms < 5.0, f"expected p95 native_elapsed_ms < 5.0, got {p95_ms:.3f}"
+
+
+def test_memory_cone_injector_wires_native_cone_bridge_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify memory_cone_injector delegates to native_cone_bridge and fails closed."""
+    from fractalpus.memory_cone_injector import inject_cone_memory
+
+    ops_dir = tmp_path / ".ops"
+    ph_dir = ops_dir / "pheromones"
+    ph_dir.mkdir(parents=True)
+    (ph_dir / "test.pheromones.json").write_text(
+        '{"entries":[{"key":"fractalpus/memory/native_cone_bridge.py","kind":"repel",'
+        '"strength":1.0,"deposited_at":1000.0,"reason":"hot lock"}]}',
+        encoding="utf-8",
+    )
+
+    fake_bin = tmp_path / "memory_cone.exe"
+    fake_bin.write_bytes(b"fake")
+    monkeypatch.setenv("FRACTALPUS_MEMORY_CONE_BIN", str(fake_bin))
+
+    def _fake_ok_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=args[0],
+            returncode=0,
+            stdout=(
+                '{"ok":true,"schema_version":"1.0","backend":"native_blood_s0",'
+                '"native_elapsed_ms":0.25,'
+                '"block":"[Cone Memory & Pheromones]\\n[repel:fractalpus/memory/native_cone_bridge.py] hot lock",'
+                '"memory_cone_digest":"0123456789abcdef",'
+                '"ranked_scars":[],"ranked_pheromones":[]}'
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_ok_run)
+    res_native = inject_cone_memory(
+        tmp_path,
+        owned_globs=["fractalpus/memory/**/*.py"],
+        as_of=1001.0,
+        ops_dir=ops_dir,
+        record_ledger=False,
+    )
+    assert res_native.native_used is True
+    assert res_native.engine == NATIVE_BACKEND
+    assert "[repel:fractalpus/memory/native_cone_bridge.py] hot lock" in res_native.block
+
+    # Corrupt output must fail closed to Python renderer with identical content.
+    def _fake_bad_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=args[0], returncode=0, stdout="not-json", stderr=""
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_bad_run)
+    res_fb = inject_cone_memory(
+        tmp_path,
+        owned_globs=["fractalpus/memory/**/*.py"],
+        as_of=1001.0,
+        ops_dir=ops_dir,
+        record_ledger=False,
+    )
+    assert res_fb.native_used is False
+    assert res_fb.engine == FALLBACK_BACKEND
+    assert res_fb.fallback_reason == "malformed_json"
+    assert "[repel:fractalpus/memory/native_cone_bridge.py] hot lock" in res_fb.block

@@ -391,7 +391,7 @@ Key nested v3 surfaces:
 `fractalpus btw` · `fractalpus bus` · `fractalpus capabilities` · `fractalpus capsule` · `fractalpus cartridge` · `fractalpus cascade` · `fractalpus catalog` · `fractalpus causal-replay`
 `fractalpus ci` · `fractalpus ci-local` · `fractalpus ci-triage` · `fractalpus ci-watcher` · `fractalpus commute` · `fractalpus compose` · `fractalpus config` · `fractalpus connect`
 `fractalpus consent-onboarding` · `fractalpus contradiction-scan` · `fractalpus contribute` · `fractalpus cost` · `fractalpus crosscheck` · `fractalpus crucible-gen4` · `fractalpus crucible-gen4-live`
-`fractalpus cul-benchmark` · `fractalpus cul-hybrid` · `fractalpus cul-policy` · `fractalpus cul-verify-effect` · `fractalpus daemon-watchdog` · `fractalpus deliverable-qa` · `fractalpus demo`
+`fractalpus daemon-watchdog` · `fractalpus deliverable-qa` · `fractalpus demo`
 `fractalpus depot` · `fractalpus discover` · `fractalpus distill-mind` · `fractalpus do` · `fractalpus doctor` · `fractalpus doctrine` · `fractalpus dogfood` · `fractalpus epistemic`
 `fractalpus epistemic-cal` · `fractalpus eval` · `fractalpus exorcise` · `fractalpus experiment-scientist` · `fractalpus fault-taxonomy` · `fractalpus feature-bench` · `fractalpus federate`
 `fractalpus fleet` · `fractalpus gear` · `fractalpus genius-capsule` · `fractalpus gh-browser-farm` · `fractalpus gh-cerebellum` · `fractalpus gh-gauntlet` · `fractalpus gh-portal`

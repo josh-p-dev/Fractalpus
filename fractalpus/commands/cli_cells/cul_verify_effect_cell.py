@@ -1,4 +1,4 @@
-"""Self-registering CLI cell for ``fractalpus cul-verify-effect``."""
+"""Self-registering CLI cell for ``fractalpus ghost-hands verify-effect``."""
 
 from __future__ import annotations
 
@@ -122,7 +122,7 @@ def cmd_cul_verify_effect(args: argparse.Namespace) -> int:
 
 
 def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None = None) -> None:
-    """Register ``fractalpus cul-verify-effect`` subparser."""
+    """Register ``fractalpus ghost-hands verify-effect`` subparser."""
     skip = set(skip_cmds or ())
     if "cul-verify-effect" in skip:
         return

@@ -1,4 +1,4 @@
-"""Self-registering CLI cell for ``fractalpus cul-policy``."""
+"""Self-registering CLI cell for ``fractalpus ghost-hands policy``."""
 
 from __future__ import annotations
 
@@ -218,7 +218,7 @@ def _add_context_flags(parser: argparse.ArgumentParser) -> None:
 
 
 def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None = None) -> None:
-    """Register ``fractalpus cul-policy`` subparser."""
+    """Register ``fractalpus ghost-hands policy`` subparser."""
     skip = set(skip_cmds or ())
     if "cul-policy" in skip:
         return

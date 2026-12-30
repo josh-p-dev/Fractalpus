@@ -871,6 +871,34 @@ def _dispatch_smartscripts_cli(forwarded: list[str]) -> int:
         return _cmd_promote(rest)
     if subcmd == "compose":
         return _cmd_compose(rest)
+    if subcmd == "organs":
+        from fractalpus.smartscripts.cross_app_composer import (
+            CrossAppSmartScriptComposer,
+        )
+        from fractalpus.smartscripts.ghost_hands_motor_nodes import HardwareMotorNode
+        from fractalpus.smartscripts.hybrid_workflows import HybridWorkflowReceipt
+        from fractalpus.smartscripts.s2_providers.antigravity_headless import (
+            AntigravityHeadlessProvider,
+        )
+        from fractalpus.smartscripts.s2_providers.codex_astra import CodexAstraProvider
+        from fractalpus.smartscripts.s2_providers.openrouter_floor import (
+            OpenRouterFloorProvider,
+        )
+
+        print(
+            json.dumps(
+                {
+                    "cross_app_composer": CrossAppSmartScriptComposer.__name__,
+                    "ghost_hands_motor_nodes": HardwareMotorNode.__name__,
+                    "hybrid_workflows": HybridWorkflowReceipt.__name__,
+                    "s2_antigravity_headless": AntigravityHeadlessProvider.__name__,
+                    "s2_codex_astra": CodexAstraProvider.__name__,
+                    "s2_openrouter_floor": OpenRouterFloorProvider.__name__,
+                },
+                indent=2,
+            )
+        )
+        return 0
     return _dispatch_smartscripts(args)
 
 

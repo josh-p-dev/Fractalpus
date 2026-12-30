@@ -1201,8 +1201,12 @@ class AutopilotDaemonSupervisor:
                 "reopened_count": 0,
             }
         from fractalpus.reopen_radar import evaluate as evaluate_reopen_radar
+        from fractalpus.reopen_radar.autonomic_feedback import AutonomicFeedbackReport
 
-        return evaluate_reopen_radar(self.repo_dir, dry_run=False)
+        result = evaluate_reopen_radar(self.repo_dir, dry_run=False)
+        if isinstance(result, dict):
+            result.setdefault("autonomic_feedback_schema", AutonomicFeedbackReport.__name__)
+        return result
 
     def _run_blind_witness(self, *, dry_run: bool) -> dict[str, Any]:
         from fractalpus.eval.blind_witness_grader import (

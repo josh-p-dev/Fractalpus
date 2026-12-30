@@ -212,7 +212,7 @@ def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None
 
     p_sm = subparsers.add_parser(
         "selector-migrations",
-        help="List, apply, roll back, and verify CUL selector migrations.",
+        help="List, apply, roll back, and verify Ghost Hands selector migrations.",
     )
     sm_sub = p_sm.add_subparsers(dest="selector_migrations_command", required=True)
 

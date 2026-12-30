@@ -728,6 +728,63 @@ def _cul_run_native(args: argparse.Namespace, command: str) -> int:
     return int(proc.returncode)
 
 
+def _ghost_hands_organ_catalog() -> list[dict[str, Any]]:
+    """Return availability catalog for extended Ghost Hands organ modules."""
+    from fractalpus.ghost_hands.crucible_leaderboard import LeaderboardEntry
+    from fractalpus.ghost_hands.crucibles.creative_canvas_mission import (
+        ParallelChromeCDPMissionReceipt,
+    )
+    from fractalpus.ghost_hands.crucibles.productivity_mission import (
+        ProductivityMissionConfig,
+    )
+    from fractalpus.ghost_hands.crucibles.superlinear_100x_crucible import (
+        SuperlinearCrucibleConfig,
+    )
+    from fractalpus.ghost_hands.crucibles.visual_drift_recovery import (
+        VisualDriftCrucibleReceipt,
+    )
+    from fractalpus.ghost_hands.hardware_seat_broker import SeatPlane
+    from fractalpus.ghost_hands.optical_sieve import ContactSheetBuilder
+    from fractalpus.ghost_hands.parallel_asset_browser import AssetRequest
+    from fractalpus.ghost_hands.selector_migrator import SelectorDriftFinding
+    from fractalpus.ghost_hands.shared_world_state import SharedWorldStateFabric
+    from fractalpus.ghost_hands.smartscript_compiler import (
+        GhostHandsSmartScriptCompiler,
+    )
+    from fractalpus.ghost_hands.speculative_executor import ConflictDecision
+    from fractalpus.ghost_hands.studio_pipeline import PipelineCycleError
+    from fractalpus.ghost_hands.tier_b_ux import TierBApprovalPrompt
+    from fractalpus.ghost_hands.universal_apps import UniversalAppRegistry
+    from fractalpus.ghost_hands.window_isolation_guard import WindowIsolationError
+
+    symbols: tuple[tuple[str, Any], ...] = (
+        ("crucible_leaderboard", LeaderboardEntry),
+        ("crucibles.creative_canvas_mission", ParallelChromeCDPMissionReceipt),
+        ("crucibles.productivity_mission", ProductivityMissionConfig),
+        ("crucibles.superlinear_100x_crucible", SuperlinearCrucibleConfig),
+        ("crucibles.visual_drift_recovery", VisualDriftCrucibleReceipt),
+        ("hardware_seat_broker", SeatPlane),
+        ("optical_sieve", ContactSheetBuilder),
+        ("parallel_asset_browser", AssetRequest),
+        ("selector_migrator", SelectorDriftFinding),
+        ("shared_world_state", SharedWorldStateFabric),
+        ("smartscript_compiler", GhostHandsSmartScriptCompiler),
+        ("speculative_executor", ConflictDecision),
+        ("studio_pipeline", PipelineCycleError),
+        ("tier_b_ux", TierBApprovalPrompt),
+        ("universal_apps", UniversalAppRegistry),
+        ("window_isolation_guard", WindowIsolationError),
+    )
+    return [
+        {
+            "module": f"fractalpus.ghost_hands.{mod_name}",
+            "symbol": getattr(sym, "__name__", str(sym)),
+            "available": True,
+        }
+        for mod_name, sym in symbols
+    ]
+
+
 def cmd_cul_status(args: argparse.Namespace) -> int:
     return _cul_run_native(args, "status")
 

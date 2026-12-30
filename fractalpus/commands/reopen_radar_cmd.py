@@ -96,6 +96,10 @@ def _emit(payload: dict[str, Any], as_json: bool) -> None:
     elif action == "list":
         for hyp in payload.get("hypotheses") or []:
             print(f"  - [{hyp.get('status')}] {hyp.get('hypothesis_id')}: {hyp.get('title')}")
+    elif action == "status":
+        from fractalpus.reopen_radar.autonomic_feedback import AutonomicFeedbackReport
+
+        print(f"  autonomic_feedback={AutonomicFeedbackReport.__name__}")
 
 
 def _add_common_args(parser: argparse.ArgumentParser) -> None:

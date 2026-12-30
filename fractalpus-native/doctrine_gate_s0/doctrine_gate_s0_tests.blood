@@ -1,11 +1,12 @@
 namespace doctrine_gate_s0
 
-test "health receipt reports pure blood s0 posture" {
+priv fn test_health_smoke() -> bool {
     let h = doctrine_gate_s0.health_receipt()
-    assert(h.ok)
-    assert(h.package == "doctrine_gate_s0")
-    assert(h.engine == "pure_blood_s0")
-    assert(!h.unsafe_used)
+    h.ok && h.package == "doctrine_gate_s0" && h.engine == "pure_blood_s0" && !h.unsafe_used
+}
+
+test "health receipt reports pure blood s0 posture" {
+    assert(test_health_smoke())
 }
 
 test "evaluate classifies active, expired, missing reason/expiry, and inactive rules" {

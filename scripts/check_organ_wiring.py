@@ -2772,10 +2772,149 @@ def _emit_gate_ledger_receipt(
         return
 
 
+def _is_rs_test_or_entry(rel_path: str) -> bool:
+    norm = _norm_path(rel_path)
+    parts = [p.lower() for p in Path(norm).parts]
+    if any(p in {"tests", "test", "benches", "examples", "target", "fixtures"} for p in parts):
+        return True
+    name = Path(norm).name.lower()
+    return name in {"main.rs", "lib.rs", "mod.rs", "build.rs"} or name.endswith("_test.rs")
+
+
+def _check_rs_file_wiring(root: Path, rel_path: str) -> dict[str, Any]:
+    """Check whether a changed Rust production module is referenced by its crate."""
+    norm = _norm_path(rel_path)
+    file_path = root / norm
+    stem = file_path.stem
+    organ_id = f"rust:{norm}"
+    if _is_rs_test_or_entry(norm):
+        return {
+            "organ_id": organ_id,
+            "layer": "rust",
+            "file": norm,
+            "wired": True,
+            "consumed": True,
+            "exempt": True,
+        }
+    # Find enclosing Cargo.toml directory as crate root.
+    crate_root = file_path.parent
+    while crate_root != root and crate_root != crate_root.parent:
+        if (crate_root / "Cargo.toml").is_file():
+            break
+        crate_root = crate_root.parent
+    if not (crate_root / "Cargo.toml").is_file():
+        crate_root = file_path.parent
+    # Search sibling/crate .rs files for `mod <stem>;`, `pub mod <stem>`, or `::stem`.
+    mod_re = re.compile(rf"\b(?:pub(?:\([^)]*\))?\s+)?mod\s+{re.escape(stem)}\b")
+    use_re = re.compile(rf"\b(?:crate|super|self)::{re.escape(stem)}\b")
+    wired = False
+    consumed = False
+    for rs_file in _iter_files_pruned(crate_root, suffix=".rs"):
+        try:
+            rs_rel = rs_file.relative_to(root).as_posix()
+        except ValueError:
+            continue
+        if rs_rel == norm or _is_test_rel_path(rs_rel):
+            continue
+        try:
+            src = rs_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if mod_re.search(src):
+            wired = True
+        if use_re.search(src) or re.search(rf"\b{re.escape(stem)}::", src):
+            consumed = True
+        if wired and consumed:
+            break
+    if wired and not consumed:
+        # Check if parent module re-exports it via `pub mod <stem>`.
+        pub_mod_re = re.compile(rf"\bpub\s+mod\s+{re.escape(stem)}\b")
+        parent_mod = file_path.parent / "mod.rs"
+        parent_lib = file_path.parent / "lib.rs"
+        for candidate in (parent_mod, parent_lib):
+            if candidate.is_file():
+                try:
+                    if pub_mod_re.search(candidate.read_text(encoding="utf-8", errors="ignore")):
+                        consumed = True
+                        break
+                except OSError:
+                    continue
+    return {
+        "organ_id": organ_id,
+        "layer": "rust",
+        "file": norm,
+        "wired": wired,
+        "consumed": consumed,
+        "exempt": False,
+    }
+
+
+def _check_blood_file_wiring(root: Path, rel_path: str) -> dict[str, Any]:
+    """Check whether a changed non-entry .blood file is referenced by another non-test .blood file."""
+    norm = _norm_path(rel_path)
+    file_path = root / norm
+    stem = file_path.stem
+    name = file_path.name.lower()
+    organ_id = f"blood_file:{norm}"
+    if name in {"main.blood", "lib.blood", "package.blood", "workspace.blood", "mod.blood"}:
+        return {
+            "organ_id": organ_id,
+            "layer": "blood_native",
+            "file": norm,
+            "wired": True,
+            "consumed": True,
+            "exempt": True,
+        }
+    scan_root = root / "fractalpus-native" if norm.startswith("fractalpus-native/") else file_path.parent
+    pat = re.compile(rf"\b{re.escape(stem)}\b")
+    wired = False
+    for bfile in _iter_files_pruned(scan_root, suffix=".blood", excluded_dirs=_EXCLUDED_BLOOD_DIRS):
+        try:
+            brel = bfile.relative_to(root).as_posix()
+        except ValueError:
+            continue
+        if brel == norm or _is_test_rel_path(brel):
+            continue
+        try:
+            if pat.search(bfile.read_text(encoding="utf-8", errors="ignore")):
+                wired = True
+                break
+        except OSError:
+            continue
+    return {
+        "organ_id": organ_id,
+        "layer": "blood_native",
+        "file": norm,
+        "wired": wired,
+        "consumed": wired,
+        "exempt": False,
+    }
+
+
+def _normalize_changed_files(root: Path, files: Sequence[str]) -> dict[str, str]:
+    """Normalize explicit --changed-files paths to repo-relative POSIX paths."""
+    result: dict[str, str] = {}
+    for raw in files:
+        if not raw or not raw.strip():
+            continue
+        cand = Path(raw.strip())
+        if cand.is_absolute():
+            try:
+                rel = cand.resolve().relative_to(root).as_posix()
+            except (OSError, ValueError):
+                continue
+        else:
+            rel = _norm_path(raw.strip())
+        if rel:
+            result[rel] = "M"
+    return result
+
+
 def audit_organ_wiring(
     repo_root: Path,
     *,
     diff_base: str | None = None,
+    changed_files: Sequence[str] | None = None,
     full_audit: bool = False,
     today: date | None = None,
     emit_ledger: bool = True,
@@ -2784,12 +2923,16 @@ def audit_organ_wiring(
     t0 = time.perf_counter()
     root = Path(repo_root).resolve()
     today_date = today or datetime.now(timezone.utc).date()
-    mode = "full_audit" if full_audit or not diff_base else "diff_gate"
+    use_diff = (not full_audit) and (bool(diff_base) or changed_files is not None)
+    mode = "diff_gate" if use_diff else "full_audit"
 
     changed_status: dict[str, str] = {}
     diff_error: str | None = None
-    if mode == "diff_gate" and diff_base:
-        changed_status, diff_error = _git_changed_files(root, diff_base)
+    if mode == "diff_gate":
+        if changed_files is not None:
+            changed_status = _normalize_changed_files(root, changed_files)
+        elif diff_base:
+            changed_status, diff_error = _git_changed_files(root, diff_base)
 
     target_hint: set[str] | None = None
     full_ep_targets: set[str] = set()
@@ -3142,6 +3285,84 @@ def audit_organ_wiring(
                     }
                 )
 
+    # Per-file check for changed .rs and standalone .blood production modules in diff_gate mode.
+    if mode == "diff_gate":
+        for rel in sorted(changed_status):
+            if rel.endswith(".rs") and not _is_test_rel_path(rel) and (root / rel).is_file():
+                rs_res = _check_rs_file_wiring(root, rel)
+                if rs_res["exempt"]:
+                    exemptions.append({"organ_id": rs_res["organ_id"], "file": rel, "reason": "rust_entry_or_test"})
+                    continue
+                classification = "UNREALIZED_POTENTIAL" if rs_res["wired"] else "INTEGRATION_GAP"
+                organs_report.append(
+                    {
+                        "organ_id": rs_res["organ_id"],
+                        "layer": "rust",
+                        "file": rel,
+                        "wired": rs_res["wired"],
+                        "consumed": rs_res["consumed"],
+                        "invoked": 0,
+                        "classification": classification,
+                        "compost_eligible": False,
+                    }
+                )
+                if not rs_res["wired"]:
+                    findings.append(
+                        {
+                            "rule": "unwired_rust_module",
+                            "file": rel,
+                            "line": 1,
+                            "organ_id": rs_res["organ_id"],
+                            "classification": "INTEGRATION_GAP",
+                            "message": f"Rust module {rel!r} is not declared via mod/pub mod in its crate.",
+                            "remediation": "Declare `mod <name>;` / `pub mod <name>;` and consume it from crate lib.rs/main.rs.",
+                        }
+                    )
+                elif not rs_res["consumed"]:
+                    findings.append(
+                        {
+                            "rule": "static_import_theater",
+                            "file": rel,
+                            "line": 1,
+                            "organ_id": rs_res["organ_id"],
+                            "classification": "INTEGRATION_GAP",
+                            "message": f"Rust module {rel!r} is declared but never used or re-exported in its crate.",
+                            "remediation": "Use or `pub mod` re-export the module from its crate entrypoint.",
+                        }
+                    )
+            elif (
+                rel.endswith(".blood")
+                and not _is_test_rel_path(rel)
+                and (root / rel).is_file()
+            ):
+                b_res = _check_blood_file_wiring(root, rel)
+                if b_res["exempt"]:
+                    continue
+                if not b_res["wired"]:
+                    organs_report.append(
+                        {
+                            "organ_id": b_res["organ_id"],
+                            "layer": "blood_native",
+                            "file": rel,
+                            "wired": False,
+                            "consumed": False,
+                            "invoked": 0,
+                            "classification": "INTEGRATION_GAP",
+                            "compost_eligible": False,
+                        }
+                    )
+                    findings.append(
+                        {
+                            "rule": "unwired_blood_module",
+                            "file": rel,
+                            "line": 1,
+                            "organ_id": b_res["organ_id"],
+                            "classification": "INTEGRATION_GAP",
+                            "message": f"Blood module {rel!r} is not referenced by any non-test .blood consumer.",
+                            "remediation": "Import or dispatch this module from main.blood, lib.blood, or a live crate consumer.",
+                        }
+                    )
+
     # RULE 2 + RULE 4 across in-scope Python files
     extra_parse_errors: list[dict[str, str]] = []
     if py_graph.get("rule24_computed"):
@@ -3247,6 +3468,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--repo-root", default=".", help="Repository root path.")
     parser.add_argument("--diff-base", default=None, help="Git ref for diff-scoped PR gate.")
+    parser.add_argument(
+        "--changed-files",
+        nargs="*",
+        default=None,
+        help="Explicit list of changed repo-relative paths (.py/.blood/.rs) for fast per-file wiring gate.",
+    )
     parser.add_argument("--full-audit", action="store_true", help="Run repo-wide organ wiring census.")
     parser.add_argument("--strict", action="store_true", help="Exit 1 on any finding or parse error.")
     parser.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output.")
@@ -3259,6 +3486,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     report = audit_organ_wiring(
         Path(args.repo_root),
         diff_base=args.diff_base,
+        changed_files=args.changed_files,
         full_audit=args.full_audit,
         today=today_val,
         emit_ledger=not args.no_ledger,
@@ -3267,7 +3495,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(report, indent=2))
     else:
         print(_format_text(report))
-    if args.strict and not report["passed"]:
+    if (args.strict or report.get("mode") == "diff_gate") and not report["passed"]:
         return 1
     return 0
 

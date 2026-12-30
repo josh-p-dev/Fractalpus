@@ -4,12 +4,10 @@ from __future__ import annotations
 
 import ctypes
 import os
-import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
 from fractalpus import subprocess_utils
-from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 from ._common import (
     ACTIVE_SUBPROCESS_NAMES,

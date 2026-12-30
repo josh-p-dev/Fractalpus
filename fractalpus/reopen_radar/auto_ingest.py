@@ -21,6 +21,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
 
+from fractalpus.reopen_radar.autonomic_feedback import run_autonomic_feedback
 from fractalpus.reopen_radar.registry import ReopenRadarRegistry
 
 MAX_DELIVERABLE_READ_BYTES = 8192
@@ -354,6 +355,19 @@ def auto_ingest_closeout_memory(
         result["reopen_radar_registered"] = registered
     except Exception as exc:  # noqa: BLE001
         result["reopen_radar_error"] = f"{type(exc).__name__}: {exc}"
+
+    # 4. Run read-only autonomic feedback summary (fail-open, zero extra mutations).
+    try:
+        fb_report = run_autonomic_feedback(
+            root,
+            read_only=True,
+            store_path=target_ops / "reopen_radar.jsonl",
+            graveyard_path=gy_path,
+        )
+        result["autonomic_feedback_trend"] = fb_report.compounding_metrics.compounding_trend
+        result["autonomic_feedback_clusters"] = fb_report.recurring_clusters_found
+    except Exception as exc:  # noqa: BLE001
+        result["autonomic_feedback_error"] = f"{type(exc).__name__}: {exc}"
 
     return result
 

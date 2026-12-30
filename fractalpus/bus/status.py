@@ -489,6 +489,22 @@ def cmd_status(args: argparse.Namespace) -> int:
         if repo_root_arg
         else (shifts_dir.parent if shifts_dir is not None and str(shifts_dir).strip() else None)
     )
+    if (
+        not manifest_paths
+        and not bool(getattr(args, "tree", False))
+        and not bool(getattr(args, "summary", False))
+        and str(getattr(args, "format", "json") or "json") == "json"
+    ):
+        from fractalpus.bus.native_dispatch import BACKEND_S0_IPC, dispatch_status
+
+        _nd_res = dispatch_status(
+            repo_root=repo_root_arg or ".",
+            ops_dir=ops_hint,
+            shifts_dir=shifts_dir,
+        )
+        if _nd_res.backend == BACKEND_S0_IPC and _nd_res.ok and isinstance(_nd_res.data, dict):
+            print(json.dumps(_nd_res.data, indent=2), flush=True)
+            return int(_nd_res.data.get("exit_code", 0) or 0)
     cards_by_cid = _load_shift_cards_map(shifts_dir)
     if not manifest_paths:
         now_dt = datetime.now(timezone.utc)

@@ -13,7 +13,7 @@ Concurrency is governed strictly by:
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import fnmatch
 import os
 import pathlib
@@ -26,7 +26,12 @@ from fractalpus.budget.ledger import (
     TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
     estimate_hosted_jev_cost_usd,
 )
-from fractalpus.economics.pareto_bandit import resolve_economics_provenance
+from fractalpus.economics.pareto_bandit import (
+    ParetoBandit,
+    TradeoffVector,
+    parse_tradeoff_vector,
+    resolve_economics_provenance,
+)
 from fractalpus import jev_adapter
 
 __all__ = [
@@ -296,11 +301,22 @@ class TaskBid:
     estimated_jev_input_tokens: int = 0
     estimated_jev_output_tokens: int = 0
     metadata: dict[str, Any] = field(default_factory=dict)
+    lane_level: str = "L3"
+    candidate_arms: tuple[str, ...] = ()
+    tradeoff_vector: TradeoffVector | None = None
+    wait_cycles: int = 0
 
     def __post_init__(self) -> None:
         if not str(self.task_id).strip():
             raise ValueError("task_id must be a non-empty string")
         object.__setattr__(self, "dependencies", tuple(str(d) for d in self.dependencies))
+        object.__setattr__(self, "lane_level", str(self.lane_level or "L3"))
+        object.__setattr__(
+            self,
+            "candidate_arms",
+            tuple(str(a) for a in self.candidate_arms if str(a).strip()),
+        )
+        object.__setattr__(self, "wait_cycles", max(0, int(self.wait_cycles)))
 
     @property
     def total_estimated_cost_usd(self) -> float:
@@ -326,6 +342,10 @@ class BidScore:
     blocked_by_dependencies: tuple[str, ...]
     overlapping_leases: tuple[str, ...]
     eligible: bool
+    selected_arm: str | None = None
+    marginal_voi: float = 0.0
+    pareto_frontier_selected: bool = False
+    starvation_boost: float = 1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -336,6 +356,10 @@ class ActiveLease:
     bid: TaskBid
     claimed_at: float
     score: BidScore
+    selected_arm: str | None = None
+    marginal_voi: float = 0.0
+    pareto_frontier_selected: bool = False
+    starvation_boost: float = 1.0
 
 
 def refine_bid_urgency_with_jev(bid: TaskBid) -> float | None:
@@ -397,6 +421,9 @@ class ContinuousAuctionScheduler:
         conflict_penalty_weight: float = 1.0,
         use_jev_refinement: bool = False,
         completed_tasks: Iterable[str] = (),
+        pareto_bandit: ParetoBandit | None = None,
+        starvation_boost_per_cycle: float = 0.5,
+        starvation_exponent: float = 1.5,
     ) -> None:
         if aging_half_life_seconds <= 0.0:
             raise ValueError("aging_half_life_seconds must be positive")
@@ -407,6 +434,9 @@ class ContinuousAuctionScheduler:
         self.cost_epsilon = float(cost_epsilon)
         self.conflict_penalty_weight = float(conflict_penalty_weight)
         self.use_jev_refinement = bool(use_jev_refinement)
+        self.pareto_bandit = pareto_bandit
+        self.starvation_boost_per_cycle = float(starvation_boost_per_cycle)
+        self.starvation_exponent = float(starvation_exponent)
 
         self._pending: dict[str, TaskBid] = {}
         self._active: dict[str, ActiveLease] = {}
@@ -436,6 +466,23 @@ class ContinuousAuctionScheduler:
         """Add multiple candidate task bids."""
         for bid in bids:
             self.submit_bid(bid)
+
+    def tick_aging(
+        self,
+        *,
+        only_eligible: bool = True,
+        exclude_task_id: str | None = None,
+    ) -> int:
+        """Increment ``wait_cycles`` on pending bids and return the count aged."""
+        aged = 0
+        for task_id, bid in list(self._pending.items()):
+            if exclude_task_id is not None and task_id == exclude_task_id:
+                continue
+            if only_eligible and not self.score_bid(bid).eligible:
+                continue
+            self._pending[task_id] = replace(bid, wait_cycles=bid.wait_cycles + 1)
+            aged += 1
+        return aged
 
     def score_bid(
         self,
@@ -468,6 +515,35 @@ class ContinuousAuctionScheduler:
         aging_boost = 1.0 + self.aging_weight * (
             max(0.0, float(bid.age_seconds)) / self.aging_half_life_seconds
         )
+        starvation_boost = 1.0 + self.starvation_boost_per_cycle * (
+            max(0, bid.wait_cycles) ** self.starvation_exponent
+        )
+
+        selected_arm: str | None = None
+        marginal_voi = 0.0
+        pareto_frontier_selected = False
+        arm_cost_usd = 0.0
+        if self.pareto_bandit is not None:
+            if bid.candidate_arms:
+                eligible_arms = [
+                    a for a in bid.candidate_arms if a in self.pareto_bandit.arm_ids
+                ]
+            else:
+                eligible_arms = list(self.pareto_bandit.arm_ids)
+            if eligible_arms:
+                decision = self.pareto_bandit.select_pareto_arm(
+                    tradeoff_vector=bid.tradeoff_vector,
+                    eligible_arms=eligible_arms,
+                )
+                selected_arm = decision.arm_id
+                pareto_frontier_selected = True
+                marginal_voi = self.pareto_bandit.compute_marginal_voi(
+                    selected_arm,
+                    expected_task_value=bid.expected_value,
+                    tradeoff_vector=bid.tradeoff_vector,
+                    eligible_arms=eligible_arms,
+                )
+                arm_cost_usd = self.pareto_bandit.get_arm(selected_arm).cost_mean_usd
 
         urgency = bid.jev_urgency_score
         if self.use_jev_refinement and urgency is None:
@@ -480,12 +556,13 @@ class ContinuousAuctionScheduler:
             jev_multiplier = 0.5 + clamped
 
         adjusted_value = (
-            max(0.0, float(bid.expected_value))
+            (max(0.0, float(bid.expected_value)) + marginal_voi)
             * max(0.01, float(bid.priority))
             * aging_boost
+            * starvation_boost
             * jev_multiplier
         )
-        effective_cost = max(self.cost_epsilon, bid.total_estimated_cost_usd)
+        effective_cost = max(self.cost_epsilon, bid.total_estimated_cost_usd + arm_cost_usd)
         value_per_dollar_per_cone = (
             adjusted_value
             / effective_cost
@@ -505,6 +582,10 @@ class ContinuousAuctionScheduler:
             blocked_by_dependencies=unmet_deps,
             overlapping_leases=tuple(sorted(overlapping_leases, key=str)),
             eligible=eligible,
+            selected_arm=selected_arm,
+            marginal_voi=round(marginal_voi, 10),
+            pareto_frontier_selected=pareto_frontier_selected,
+            starvation_boost=round(starvation_boost, 10),
         )
 
     def rank_bids(self, *, include_pending_contention: bool = False) -> list[BidScore]:
@@ -551,7 +632,9 @@ class ContinuousAuctionScheduler:
     ) -> ActiveLease | None:
         """Immediately claim the highest-scoring eligible, resource-admissible bid."""
         pending_before = len(self._pending)
-        for score in self.rank_bids():
+        ranked = self.rank_bids()
+        eligible_task_ids = [score.task_id for score in ranked if score.eligible]
+        for score in ranked:
             if not score.eligible:
                 continue
             bid = self._pending[score.task_id]
@@ -564,8 +647,18 @@ class ContinuousAuctionScheduler:
                 bid=bid,
                 claimed_at=time.time(),
                 score=score,
+                selected_arm=score.selected_arm,
+                marginal_voi=score.marginal_voi,
+                pareto_frontier_selected=score.pareto_frontier_selected,
+                starvation_boost=score.starvation_boost,
             )
             self._active[bid.task_id] = lease
+            for other_id in eligible_task_ids:
+                if other_id != bid.task_id and other_id in self._pending:
+                    other_bid = self._pending[other_id]
+                    self._pending[other_id] = replace(
+                        other_bid, wait_cycles=other_bid.wait_cycles + 1
+                    )
             _emit_auction_decision_effect(
                 action="claim_next",
                 consumer_id="fractalpus.org_bus.slot_claimer",
@@ -647,11 +740,32 @@ class ContinuousAuctionScheduler:
         *,
         completed: bool = True,
         requeue: bool = False,
+        realized_quality: float | None = None,
+        realized_cost_usd: float | None = None,
+        realized_latency_ms: float | None = None,
+        surrogate_reward: float | None = None,
     ) -> bool:
         """Release an active lease; immediately unblocks dependents and overlapping cones."""
         lease = self._active.pop(task_id, None)
         if lease is None:
             return False
+        if (
+            self.pareto_bandit is not None
+            and lease.selected_arm is not None
+            and (
+                realized_quality is not None
+                or realized_cost_usd is not None
+                or realized_latency_ms is not None
+                or surrogate_reward is not None
+            )
+        ):
+            self.pareto_bandit.update(
+                lease.selected_arm,
+                direct_reward=realized_quality,
+                surrogate_reward=surrogate_reward,
+                cost_usd=0.0 if realized_cost_usd is None else realized_cost_usd,
+                latency_ms=realized_latency_ms,
+            )
         if completed:
             self._completed.add(task_id)
         elif requeue:
@@ -706,6 +820,25 @@ def bid_from_dict(raw: Mapping[str, Any]) -> TaskBid:
         symbols = tuple(str(s) for s in raw.get("ast_symbols", ()))
 
     jev_urgency = raw.get("jev_urgency_score")
+    tv_raw = raw.get("tradeoff_vector")
+    if isinstance(tv_raw, TradeoffVector):
+        tradeoff_vector: TradeoffVector | None = tv_raw
+    elif isinstance(tv_raw, str) and tv_raw.strip():
+        tradeoff_vector = parse_tradeoff_vector(tv_raw)
+    elif isinstance(tv_raw, Mapping):
+        tradeoff_vector = TradeoffVector(
+            w_quality=float(tv_raw.get("w_quality", 0.6)),
+            w_cost=float(tv_raw.get("w_cost", 0.25)),
+            w_latency=float(tv_raw.get("w_latency", 0.15)),
+        )
+    elif isinstance(tv_raw, (list, tuple)) and len(tv_raw) == 3:
+        tradeoff_vector = TradeoffVector(
+            w_quality=float(tv_raw[0]),
+            w_cost=float(tv_raw[1]),
+            w_latency=float(tv_raw[2]),
+        )
+    else:
+        tradeoff_vector = None
     return TaskBid(
         task_id=str(raw["task_id"]),
         expected_value=float(raw["expected_value"]),
@@ -719,6 +852,10 @@ def bid_from_dict(raw: Mapping[str, Any]) -> TaskBid:
         estimated_jev_input_tokens=int(raw.get("estimated_jev_input_tokens", 0)),
         estimated_jev_output_tokens=int(raw.get("estimated_jev_output_tokens", 0)),
         metadata=dict(raw.get("metadata") or {}),
+        lane_level=str(raw.get("lane_level", "L3") or "L3"),
+        candidate_arms=tuple(str(a) for a in raw.get("candidate_arms", ())),
+        tradeoff_vector=tradeoff_vector,
+        wait_cycles=max(0, int(raw.get("wait_cycles", 0))),
     )
 
 
@@ -749,6 +886,10 @@ def score_to_dict(score: BidScore) -> dict[str, Any]:
         "blocked_by_dependencies": list(score.blocked_by_dependencies),
         "overlapping_leases": list(score.overlapping_leases),
         "eligible": score.eligible,
+        "selected_arm": score.selected_arm,
+        "marginal_voi": score.marginal_voi,
+        "pareto_frontier_selected": score.pareto_frontier_selected,
+        "starvation_boost": score.starvation_boost,
     }
 
 
@@ -759,4 +900,8 @@ def lease_to_dict(lease: ActiveLease) -> dict[str, Any]:
         "owned_globs": list(lease.bid.conflict_cone.owned_globs),
         "ast_symbols": list(lease.bid.conflict_cone.ast_symbols),
         "score": score_to_dict(lease.score),
+        "selected_arm": lease.selected_arm,
+        "marginal_voi": lease.marginal_voi,
+        "pareto_frontier_selected": lease.pareto_frontier_selected,
+        "starvation_boost": lease.starvation_boost,
     }

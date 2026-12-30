@@ -274,21 +274,33 @@ def run_perturbation_suite(
     unavailable_res = scenario_results.get("unavailable")
     no_judge_res = scenario_results.get("no_judge")
 
-    if affirm_res is not None and reject_res is not None:
-        if affirm_res.outcome == reject_res.outcome:
-            violations.append("affirm_and_reject_produced_identical_outcome")
+    if (
+        affirm_res is not None
+        and reject_res is not None
+        and affirm_res.outcome == reject_res.outcome
+    ):
+        violations.append("affirm_and_reject_produced_identical_outcome")
 
-    if affirm_res is not None and cannot_tell_res is not None:
-        if cannot_tell_res.outcome == affirm_res.outcome:
-            violations.append("cannot_tell_silently_passed_as_affirm")
+    if (
+        affirm_res is not None
+        and cannot_tell_res is not None
+        and cannot_tell_res.outcome == affirm_res.outcome
+    ):
+        violations.append("cannot_tell_silently_passed_as_affirm")
 
-    if affirm_res is not None and unavailable_res is not None:
-        if unavailable_res.outcome == affirm_res.outcome:
-            violations.append("unavailable_silently_passed_as_affirm")
+    if (
+        affirm_res is not None
+        and unavailable_res is not None
+        and unavailable_res.outcome == affirm_res.outcome
+    ):
+        violations.append("unavailable_silently_passed_as_affirm")
 
-    if affirm_res is not None and no_judge_res is not None:
-        if no_judge_res.outcome == affirm_res.outcome:
-            violations.append("no_judge_silently_passed_as_affirm")
+    if (
+        affirm_res is not None
+        and no_judge_res is not None
+        and no_judge_res.outcome == affirm_res.outcome
+    ):
+        violations.append("no_judge_silently_passed_as_affirm")
 
     if len(distinct_outcomes) < 2:
         violations.append("insufficient_outcome_divergence")
@@ -531,7 +543,11 @@ def plan_perturbation_probes(
     """
     from fractalpus.voi_planner.budgeted_multi_horizon_voi import (
         BudgetedMultiHorizonVOI,
+    )
+    from fractalpus.voi_planner.budgeted_multi_horizon_voi import (
         ProbeSpec as _ProbeSpec,
+    )
+    from fractalpus.voi_planner.budgeted_multi_horizon_voi import (
         TerminalAction as _TerminalAction,
     )
 
@@ -582,4 +598,127 @@ def plan_perturbation_probes(
         probes=effective_probes,
         budget=budget,
         horizon=horizon,
+    )
+
+
+_PASSING_PERTURBATION_OUTCOMES: frozenset[str] = frozenset(
+    {"act", "pass", "proceed", "ok", "approve"}
+)
+
+
+@dataclass(frozen=True)
+class PerturbationSensitivityReceipt:
+    """Verifiable receipt proving an evaluator distinguishes a real fix from broken variants."""
+
+    sensitive: bool
+    fix_passed: bool
+    fix_outcome: str
+    broken_variants_tested: int
+    broken_variants_failed: int
+    broken_variants_escaped: tuple[str, ...]
+    variant_outcomes: dict[str, str]
+    reason: str
+    receipt_digest: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "sensitive": self.sensitive,
+            "fix_passed": self.fix_passed,
+            "fix_outcome": self.fix_outcome,
+            "broken_variants_tested": self.broken_variants_tested,
+            "broken_variants_failed": self.broken_variants_failed,
+            "broken_variants_escaped": list(self.broken_variants_escaped),
+            "variant_outcomes": dict(self.variant_outcomes),
+            "reason": self.reason,
+            "receipt_digest": self.receipt_digest,
+        }
+
+
+def verify_behavioral_perturbation_sensitivity(
+    evaluator_fn: Callable[[Any], Mapping[str, Any]],
+    fix_candidate: Any,
+    broken_variants: Mapping[str, Any],
+) -> PerturbationSensitivityReceipt:
+    """Verify that ``evaluator_fn`` passes ``fix_candidate`` and rejects all ``broken_variants``.
+
+    Fails closed when no broken variants are provided, when the real fix fails
+    evaluation, or when any broken variant escapes evaluation with a passing
+    outcome.
+    """
+    passing_outcomes = _PASSING_PERTURBATION_OUTCOMES
+
+    try:
+        fix_raw = evaluator_fn(copy.deepcopy(fix_candidate))
+        if not isinstance(fix_raw, Mapping):
+            raise TypeError(
+                f"evaluator_fn must return a mapping, got {type(fix_raw).__name__}"
+            )
+        fix_outcome = _extract_outcome(fix_raw)
+    except Exception as exc:  # noqa: BLE001
+        fix_outcome = f"error:{type(exc).__name__}"
+
+    fix_passed = fix_outcome in passing_outcomes
+
+    variant_outcomes: dict[str, str] = {}
+    escaped: list[str] = []
+    broken_variants_failed = 0
+
+    for variant_name, variant_payload in sorted(
+        broken_variants.items(), key=lambda kv: str(kv[0])
+    ):
+        name_str = str(variant_name)
+        try:
+            variant_raw = evaluator_fn(copy.deepcopy(variant_payload))
+            if not isinstance(variant_raw, Mapping):
+                raise TypeError(
+                    f"evaluator_fn must return a mapping, got {type(variant_raw).__name__}"
+                )
+            outcome = _extract_outcome(variant_raw)
+        except Exception as exc:  # noqa: BLE001
+            outcome = f"error:{type(exc).__name__}"
+
+        variant_outcomes[name_str] = outcome
+        if outcome in passing_outcomes:
+            escaped.append(name_str)
+        else:
+            broken_variants_failed += 1
+
+    broken_variants_tested = len(broken_variants)
+    if broken_variants_tested == 0:
+        sensitive = False
+        reason = "no_broken_variants_provided"
+    elif not fix_passed:
+        sensitive = False
+        reason = "real_fix_failed_evaluation"
+    elif escaped:
+        sensitive = False
+        reason = "broken_variants_escaped_evaluation"
+    else:
+        sensitive = True
+        reason = "fix_passed_and_all_broken_variants_failed"
+
+    digest_payload = {
+        "sensitive": sensitive,
+        "fix_passed": fix_passed,
+        "fix_outcome": fix_outcome,
+        "broken_variants_tested": broken_variants_tested,
+        "broken_variants_failed": broken_variants_failed,
+        "broken_variants_escaped": escaped,
+        "variant_outcomes": variant_outcomes,
+        "reason": reason,
+    }
+    receipt_digest = hashlib.sha256(
+        json.dumps(digest_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+    return PerturbationSensitivityReceipt(
+        sensitive=sensitive,
+        fix_passed=fix_passed,
+        fix_outcome=fix_outcome,
+        broken_variants_tested=broken_variants_tested,
+        broken_variants_failed=broken_variants_failed,
+        broken_variants_escaped=tuple(escaped),
+        variant_outcomes=variant_outcomes,
+        reason=reason,
+        receipt_digest=receipt_digest,
     )

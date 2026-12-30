@@ -27,6 +27,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 SCHEMA_VERSION = "HandoffVerificationV1"
 
 _INACTIVE_STATUSES: frozenset[str] = frozenset(
@@ -460,6 +462,7 @@ def _default_git_status(repo_root: pathlib.Path) -> tuple[int, str, str]:
             text=True,
             timeout=15,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         return proc.returncode, proc.stdout, proc.stderr
     except (OSError, subprocess.SubprocessError) as exc:

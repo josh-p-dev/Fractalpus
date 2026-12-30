@@ -503,6 +503,7 @@ priv fn run_cli(args: [str]) -> u8 needs { AuditedCrypto, std.sys.Clock, std.sys
         "cutover-oracle-s0" | "cutover_oracle_s0" => cutover_oracle_s0.run_cli_args(tail.view_of()),
         "worktree-diff-s0" | "worktree_diff_s0" => worktree_diff_s0.run_cli(tail.view_of()),
         "budget-ledger-s0" | "budget_ledger_s0" => budget_ledger_s0.run_cli_args(tail.view_of()),
+        "hook-policy-s0" | "hook_policy_s0" => hook_policy_s0.run_cli_args(tail.view_of()),
         "humanizer" => fractalpus_humanizer.run_cli_args(tail.view_of()),
         "podcast" => fractalpus_podcast.run_cli_args(tail.view_of()),
         "intel" => fractalpus_intel.run_cli_args(tail.view_of()),

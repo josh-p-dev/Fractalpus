@@ -72,16 +72,20 @@ test "orphan_reap states and guards" {
     assert(std.text.contains(out_elig, "\"skip_reason\":\"eligible\""))
 }
 
+priv fn test_hook_policy_s0_cli_entrypoint() fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        assert(run_cli_args(["--version"]) == 0u8)
+        assert(run_cli_args(["health"]) == 0u8)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert(std.text.contains(out, "hook_policy_s0 0.1.0"))
+        assert(std.text.contains(out, "\"crate\":\"hook_policy_s0\""))
+        assert(std.text.contains(out, "\"plan_contract_eval\""))
+        assert(std.text.contains(out, "\"orphan_reap_eval\""))
+    }
+}
+
 test "cli version and health" {
     provide { std.sys.Host } {
-        provide { std.sys.Stdio.Capture } {
-            assert(run_cli_args(["--version"]) == 0u8)
-            assert(run_cli_args(["health"]) == 0u8)
-            let out = std.sys.Stdio.Capture.stdout_text()?
-            assert(std.text.contains(out, "hook_policy_s0 0.1.0"))
-            assert(std.text.contains(out, "\"crate\":\"hook_policy_s0\""))
-            assert(std.text.contains(out, "\"plan_contract_eval\""))
-            assert(std.text.contains(out, "\"orphan_reap_eval\""))
-        }
+        test_hook_policy_s0_cli_entrypoint()?
     }
 }

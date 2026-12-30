@@ -11,17 +11,17 @@ Pure Python 3.10+ stdlib + internal ``fractalpus.capsules`` imports.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 import copy
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
 import os
-from pathlib import Path
 import re
 import tempfile
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from fractalpus.capsules.airlock import (
@@ -38,27 +38,35 @@ from fractalpus.capsules.genius_capsule_v1 import (
     GeniusCapsuleError,
     GeniusCapsuleV1,
     canonical_json_bytes,
+)
+from fractalpus.capsules.genius_capsule_v1 import (
     verify_capsule as _verify_executable_capsule,
 )
 
 __all__ = [
     "DEFAULT_KEYRING_ENV_VAR",
     "DEFAULT_SIGNING_KEY_ENV_VAR",
+    "SHIFT_HANDOFF_SCHEMA_VERSION",
     "CapsuleImportReceipt",
     "CapsuleVerificationError",
     "HandoffCapsuleV1",
+    "ShiftHandoffState",
     "export_capsule",
+    "export_shift_handoff_capsule",
     "import_capsule",
+    "import_shift_handoff_capsule",
     "inspect_handoff_capsule",
     "is_handoff_capsule_dict",
     "load_capsule",
     "resolve_signing_key",
     "save_capsule",
     "verify_capsule",
+    "verify_shift_handoff_capsule",
 ]
 
 DEFAULT_SIGNING_KEY_ENV_VAR = "FRACTALPUS_CAPSULE_SIGNING_KEY"
 DEFAULT_KEYRING_ENV_VAR = "FRACTALPUS_CAPSULE_KEYRING_JSON"
+SHIFT_HANDOFF_SCHEMA_VERSION = "shift_handoff.v1"
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _SHA256_PREFIX_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -237,6 +245,99 @@ def is_handoff_capsule_dict(data: Mapping[str, Any]) -> bool:
 
 
 @dataclass(frozen=True)
+class ShiftHandoffState:
+    """Schema-validated, lossless Shift N -> Parent -> Shift N+1 handoff state."""
+
+    shift_index: int
+    verified_ground_truth: dict[str, Any]
+    active_runway: dict[str, Any]
+    exact_cids: dict[str, Any]
+    rotation_chain: tuple[str, ...] = ()
+    schema_version: str = SHIFT_HANDOFF_SCHEMA_VERSION
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this shift handoff state to a deterministic JSON-compatible dict."""
+        return {
+            "schema_version": self.schema_version,
+            "shift_index": self.shift_index,
+            "verified_ground_truth": copy.deepcopy(self.verified_ground_truth),
+            "active_runway": copy.deepcopy(self.active_runway),
+            "exact_cids": copy.deepcopy(self.exact_cids),
+            "rotation_chain": list(self.rotation_chain),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ShiftHandoffState:
+        """Strictly parse and validate a ``ShiftHandoffState`` from a mapping."""
+        if not isinstance(data, Mapping):
+            raise CapsuleValidationError("shift_handoff must be a JSON object")
+
+        schema_version = data.get("schema_version")
+        if schema_version != SHIFT_HANDOFF_SCHEMA_VERSION:
+            raise CapsuleValidationError(
+                f"Unsupported shift_handoff schema_version {schema_version!r}; "
+                f"expected {SHIFT_HANDOFF_SCHEMA_VERSION!r}"
+            )
+
+        if "shift_index" not in data:
+            raise CapsuleValidationError("shift_handoff missing required field 'shift_index'")
+        shift_index = data["shift_index"]
+        if isinstance(shift_index, bool) or not isinstance(shift_index, int) or shift_index < 0:
+            raise CapsuleValidationError(
+                "shift_handoff.shift_index must be a non-negative integer"
+            )
+
+        for field_name in ("verified_ground_truth", "active_runway", "exact_cids"):
+            if field_name not in data:
+                raise CapsuleValidationError(
+                    f"shift_handoff missing required field {field_name!r}"
+                )
+            if not isinstance(data[field_name], Mapping):
+                raise CapsuleValidationError(
+                    f"shift_handoff.{field_name} must be a JSON object"
+                )
+
+        raw_chain = data.get("rotation_chain", ())
+        if isinstance(raw_chain, (str, bytes, bytearray)) or not isinstance(
+            raw_chain, Sequence
+        ):
+            raise CapsuleValidationError(
+                "shift_handoff.rotation_chain must be a sequence of non-empty strings"
+            )
+        chain: list[str] = []
+        for idx, item in enumerate(raw_chain):
+            if not isinstance(item, str) or not item.strip():
+                raise CapsuleValidationError(
+                    f"shift_handoff.rotation_chain[{idx}] must be a non-empty string"
+                )
+            chain.append(item)
+
+        state = cls(
+            shift_index=shift_index,
+            verified_ground_truth=copy.deepcopy(dict(data["verified_ground_truth"])),
+            active_runway=copy.deepcopy(dict(data["active_runway"])),
+            exact_cids=copy.deepcopy(dict(data["exact_cids"])),
+            rotation_chain=tuple(chain),
+            schema_version=SHIFT_HANDOFF_SCHEMA_VERSION,
+        )
+        # Verify canonical JSON serializability (rejects NaN/Inf/non-JSON types).
+        canonical_json_bytes(state.to_dict())
+        return state
+
+
+def _normalize_shift_handoff(
+    shift_handoff: ShiftHandoffState | Mapping[str, Any],
+) -> ShiftHandoffState:
+    if isinstance(shift_handoff, ShiftHandoffState):
+        return ShiftHandoffState.from_dict(shift_handoff.to_dict())
+    if isinstance(shift_handoff, Mapping):
+        return ShiftHandoffState.from_dict(shift_handoff)
+    raise CapsuleValidationError(
+        "shift_handoff must be a ShiftHandoffState or mapping"
+    )
+
+
+@dataclass(frozen=True)
 class HandoffCapsuleV1:
     """Cryptographically signed, tamper-evident cross-project co-swarm handoff capsule.
 
@@ -260,10 +361,11 @@ class HandoffCapsuleV1:
     signature_algorithm: str = SIGNATURE_ALGORITHM
     signature_hmac_sha256: str | None = None
     airlock_attestation: dict[str, Any] | None = None
+    shift_handoff: dict[str, Any] | None = None
 
     def canonical_payload_dict(self) -> dict[str, Any]:
         """Return canonical payload + provenance dict hashed into ``payload_sha256``."""
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "source_project": self.source_project,
             "target_project": self.target_project,
@@ -273,6 +375,9 @@ class HandoffCapsuleV1:
             "calibration_priors": copy.deepcopy(self.calibration_priors),
             "smartscripts": [copy.deepcopy(s) for s in self.smartscripts],
         }
+        if self.shift_handoff is not None:
+            payload["shift_handoff"] = copy.deepcopy(self.shift_handoff)
+        return payload
 
     def signing_payload_dict(self) -> dict[str, Any]:
         """Return canonical envelope dict covered by ``signature_hmac_sha256``."""
@@ -347,6 +452,11 @@ class HandoffCapsuleV1:
         if airlock_raw is not None and not isinstance(airlock_raw, Mapping):
             raise CapsuleValidationError("airlock_attestation must be a JSON object or null")
 
+        shift_handoff_raw = data.get("shift_handoff")
+        shift_handoff_dict: dict[str, Any] | None = None
+        if shift_handoff_raw is not None:
+            shift_handoff_dict = ShiftHandoffState.from_dict(shift_handoff_raw).to_dict()
+
         return cls(
             schema_version=str(data["schema_version"]),
             capsule_id=str(data["capsule_id"]),
@@ -364,6 +474,7 @@ class HandoffCapsuleV1:
             airlock_attestation=(
                 copy.deepcopy(dict(airlock_raw)) if airlock_raw is not None else None
             ),
+            shift_handoff=shift_handoff_dict,
         )
 
 
@@ -438,6 +549,7 @@ def export_capsule(
     scars: Sequence[Mapping[str, Any]] = (),
     calibration_priors: Mapping[str, Any] | None = None,
     smartscripts: Sequence[Mapping[str, Any]] = (),
+    shift_handoff: ShiftHandoffState | Mapping[str, Any] | None = None,
     key_id: str = "default",
     signing_key: bytes | str | None = None,
     keyring: Mapping[str, bytes | str] | None = None,
@@ -445,7 +557,7 @@ def export_capsule(
     keyring_env: str = DEFAULT_KEYRING_ENV_VAR,
     created_at_utc: str | datetime | None = None,
     expires_at_utc: str | datetime | None = None,
-    ttl_seconds: int | float | None = None,
+    ttl_seconds: float | None = None,
     capsule_id: str | None = None,
     redact: bool = False,
     extra_airlock_patterns: Sequence[str] = (),
@@ -507,14 +619,20 @@ def export_capsule(
             raise CapsuleValidationError("ttl_seconds must be a positive number")
         expires_str = _format_utc(created_dt + timedelta(seconds=float(ttl_seconds)))
 
+    shift_handoff_dict: dict[str, Any] | None = None
+    if shift_handoff is not None:
+        shift_handoff_dict = _normalize_shift_handoff(shift_handoff).to_dict()
+
     # Enforce System-0 secret & machine-local path airlock BEFORE signing or writing.
-    raw_content = {
+    raw_content: dict[str, Any] = {
         "source_project": src_proj,
         "target_project": dst_proj,
         "scars": scars_list,
         "calibration_priors": priors_dict,
         "smartscripts": scripts_list,
     }
+    if shift_handoff_dict is not None:
+        raw_content["shift_handoff"] = shift_handoff_dict
     clean_content, initial_report = enforce_capsule_airlock(
         raw_content,
         redact=redact,
@@ -527,6 +645,12 @@ def export_capsule(
     if not final_report.clean:
         raise CapsuleAirlockError(final_report)
 
+    clean_shift_handoff: dict[str, Any] | None = None
+    if "shift_handoff" in clean_content:
+        clean_shift_handoff = ShiftHandoffState.from_dict(
+            clean_content["shift_handoff"]
+        ).to_dict()
+
     key_bytes = resolve_signing_key(
         key_id=kid,
         signing_key=signing_key,
@@ -535,7 +659,7 @@ def export_capsule(
         keyring_env=keyring_env,
     )
 
-    canonical_payload = {
+    canonical_payload: dict[str, Any] = {
         "schema_version": GENIUS_CAPSULE_SCHEMA_VERSION,
         "source_project": clean_content["source_project"],
         "target_project": clean_content["target_project"],
@@ -545,6 +669,8 @@ def export_capsule(
         "calibration_priors": clean_content["calibration_priors"],
         "smartscripts": clean_content["smartscripts"],
     }
+    if clean_shift_handoff is not None:
+        canonical_payload["shift_handoff"] = clean_shift_handoff
     payload_sha256 = _sha256_hex(canonical_json_bytes(canonical_payload))
     eff_capsule_id = (
         str(capsule_id).strip()
@@ -574,6 +700,7 @@ def export_capsule(
         signature_algorithm=SIGNATURE_ALGORITHM,
         signature_hmac_sha256=None,
         airlock_attestation=airlock_attestation,
+        shift_handoff=clean_shift_handoff,
     )
     sig_hex = (
         hmac.new(key_bytes, unsigned.signing_payload_bytes(), hashlib.sha256)
@@ -595,6 +722,7 @@ def export_capsule(
         signature_algorithm=unsigned.signature_algorithm,
         signature_hmac_sha256=sig_hex,
         airlock_attestation=unsigned.airlock_attestation,
+        shift_handoff=unsigned.shift_handoff,
     )
 
     if output_path is not None:
@@ -659,6 +787,11 @@ def _verify_handoff_capsule(
         reasons.append("capsule_id must be non-empty")
     if not cap.key_id.strip():
         reasons.append("key_id must be non-empty")
+    if cap.shift_handoff is not None:
+        try:
+            ShiftHandoffState.from_dict(cap.shift_handoff)
+        except CapsuleValidationError as exc:
+            reasons.append(f"Invalid shift_handoff: {exc}")
 
     # 2. Issued-at & TTL/expiry checks
     now_dt = _parse_iso_utc(now_utc, "now_utc") if now_utc is not None else _utc_now()
@@ -681,13 +814,15 @@ def _verify_handoff_capsule(
             reasons.append(str(exc))
 
     # 3. System-0 Airlock audit (fail-closed EVEN IF signature is valid!)
-    airlock_target = {
+    airlock_target: dict[str, Any] = {
         "source_project": cap.source_project,
         "target_project": cap.target_project,
         "scars": list(cap.scars),
         "calibration_priors": cap.calibration_priors,
         "smartscripts": list(cap.smartscripts),
     }
+    if cap.shift_handoff is not None:
+        airlock_target["shift_handoff"] = cap.shift_handoff
     airlock_report: AirlockAuditReport = audit_capsule_airlock(
         airlock_target,
         extra_patterns=extra_airlock_patterns,
@@ -881,13 +1016,15 @@ def import_capsule(
         )
 
     # 1. Fail-closed System-0 Airlock FIRST (zero files written if unclean, even if signed!)
-    airlock_target = {
+    airlock_target: dict[str, Any] = {
         "source_project": cap.source_project,
         "target_project": cap.target_project,
         "scars": list(cap.scars),
         "calibration_priors": cap.calibration_priors,
         "smartscripts": list(cap.smartscripts),
     }
+    if cap.shift_handoff is not None:
+        airlock_target["shift_handoff"] = cap.shift_handoff
     airlock_report = audit_capsule_airlock(
         airlock_target,
         extra_patterns=extra_airlock_patterns,
@@ -980,16 +1117,17 @@ def inspect_handoff_capsule(
     else:
         cap = HandoffCapsuleV1.from_dict(capsule)
 
-    airlock_report = audit_capsule_airlock(
-        {
-            "source_project": cap.source_project,
-            "target_project": cap.target_project,
-            "scars": list(cap.scars),
-            "calibration_priors": cap.calibration_priors,
-            "smartscripts": list(cap.smartscripts),
-        }
-    )
-    return {
+    airlock_target: dict[str, Any] = {
+        "source_project": cap.source_project,
+        "target_project": cap.target_project,
+        "scars": list(cap.scars),
+        "calibration_priors": cap.calibration_priors,
+        "smartscripts": list(cap.smartscripts),
+    }
+    if cap.shift_handoff is not None:
+        airlock_target["shift_handoff"] = cap.shift_handoff
+    airlock_report = audit_capsule_airlock(airlock_target)
+    summary: dict[str, Any] = {
         "schema_version": cap.schema_version,
         "capsule_id": cap.capsule_id,
         "source_project": cap.source_project,
@@ -1006,3 +1144,243 @@ def inspect_handoff_capsule(
         "airlock_clean": airlock_report.clean,
         "airlock_findings_count": airlock_report.findings_count,
     }
+    if cap.shift_handoff is not None:
+        summary["shift_handoff_schema_version"] = cap.shift_handoff.get("schema_version")
+        summary["shift_index"] = cap.shift_handoff.get("shift_index")
+    return summary
+
+
+def export_shift_handoff_capsule(
+    shift_handoff: ShiftHandoffState | Mapping[str, Any],
+    *,
+    source_project: str = "fractalpus",
+    target_project: str = "fractalpus",
+    scars: Sequence[Mapping[str, Any]] = (),
+    calibration_priors: Mapping[str, Any] | None = None,
+    smartscripts: Sequence[Mapping[str, Any]] = (),
+    key_id: str = "default",
+    signing_key: bytes | str | None = None,
+    keyring: Mapping[str, bytes | str] | None = None,
+    signing_key_env: str = DEFAULT_SIGNING_KEY_ENV_VAR,
+    keyring_env: str = DEFAULT_KEYRING_ENV_VAR,
+    created_at_utc: str | datetime | None = None,
+    expires_at_utc: str | datetime | None = None,
+    ttl_seconds: float | None = None,
+    capsule_id: str | None = None,
+    redact: bool = False,
+    extra_airlock_patterns: Sequence[str] = (),
+    output_path: str | Path | None = None,
+) -> HandoffCapsuleV1:
+    """Validate a ``ShiftHandoffState``, enforce fail-closed airlock, and export a signed capsule."""
+    validated_state = _normalize_shift_handoff(shift_handoff)
+    return export_capsule(
+        source_project=source_project,
+        target_project=target_project,
+        scars=scars,
+        calibration_priors=calibration_priors,
+        smartscripts=smartscripts,
+        shift_handoff=validated_state,
+        key_id=key_id,
+        signing_key=signing_key,
+        keyring=keyring,
+        signing_key_env=signing_key_env,
+        keyring_env=keyring_env,
+        created_at_utc=created_at_utc,
+        expires_at_utc=expires_at_utc,
+        ttl_seconds=ttl_seconds,
+        capsule_id=capsule_id,
+        redact=redact,
+        extra_airlock_patterns=extra_airlock_patterns,
+        output_path=output_path,
+    )
+
+
+def verify_shift_handoff_capsule(
+    capsule: HandoffCapsuleV1 | Mapping[str, Any] | str | Path,
+    *,
+    signing_key: bytes | str | None = None,
+    keyring: Mapping[str, bytes | str] | None = None,
+    signing_key_env: str = DEFAULT_SIGNING_KEY_ENV_VAR,
+    keyring_env: str = DEFAULT_KEYRING_ENV_VAR,
+    require_signature: bool = True,
+    now_utc: str | datetime | None = None,
+    forbidden_patterns: Sequence[str] = (),
+    extra_airlock_patterns: Sequence[str] = (),
+    raise_on_error: bool = False,
+) -> CapsuleVerificationResult:
+    """Verify a ``HandoffCapsuleV1`` and require a schema-valid ``shift_handoff`` payload."""
+    merged_patterns = tuple(forbidden_patterns) + tuple(extra_airlock_patterns)
+
+    target: Any = capsule
+    if isinstance(capsule, (str, Path)):
+        try:
+            target = load_capsule(capsule)
+        except CapsuleValidationError as exc:
+            result = CapsuleVerificationResult(
+                valid=False,
+                status="load_error",
+                reasons=(str(exc),),
+                violations=(),
+                capsule_id="",
+                merkle_root="",
+                arrival_tablet_bytes=0,
+                signature_valid=False,
+                hygiene_clean=False,
+            )
+            if raise_on_error:
+                raise CapsuleVerificationError(str(exc), reasons=result.reasons) from exc
+            return result
+
+    if isinstance(target, HandoffCapsuleV1):
+        cap: HandoffCapsuleV1 | None = target
+    elif isinstance(target, Mapping) and is_handoff_capsule_dict(target):
+        try:
+            cap = HandoffCapsuleV1.from_dict(target)
+        except CapsuleValidationError as exc:
+            result = CapsuleVerificationResult(
+                valid=False,
+                status="invalid_schema",
+                reasons=(str(exc),),
+                violations=(),
+                capsule_id="",
+                merkle_root="",
+                arrival_tablet_bytes=0,
+                signature_valid=False,
+                hygiene_clean=False,
+            )
+            if raise_on_error:
+                raise CapsuleVerificationError(str(exc), reasons=result.reasons) from exc
+            return result
+    else:
+        result = CapsuleVerificationResult(
+            valid=False,
+            status="invalid_type",
+            reasons=("verify_shift_handoff_capsule requires a HandoffCapsuleV1 payload",),
+            violations=(),
+            capsule_id="",
+            merkle_root="",
+            arrival_tablet_bytes=0,
+            signature_valid=False,
+            hygiene_clean=False,
+        )
+        if raise_on_error:
+            raise CapsuleVerificationError(result.reasons[0], reasons=result.reasons)
+        return result
+
+    base_result = _verify_handoff_capsule(
+        cap,
+        signing_key=signing_key,
+        keyring=keyring,
+        signing_key_env=signing_key_env,
+        keyring_env=keyring_env,
+        require_signature=require_signature,
+        now_utc=now_utc,
+        extra_airlock_patterns=merged_patterns,
+    )
+
+    extra_reasons: list[str] = []
+    if cap.shift_handoff is None:
+        extra_reasons.append("Missing required shift_handoff payload")
+    else:
+        try:
+            ShiftHandoffState.from_dict(cap.shift_handoff)
+        except CapsuleValidationError as exc:
+            extra_reasons.append(f"Invalid shift_handoff: {exc}")
+
+    if extra_reasons:
+        reasons = tuple(list(base_result.reasons) + extra_reasons)
+        status = (
+            base_result.status
+            if not base_result.valid
+            else "invalid_schema"
+        )
+        result = CapsuleVerificationResult(
+            valid=False,
+            status=status,
+            reasons=reasons,
+            violations=base_result.violations,
+            capsule_id=base_result.capsule_id,
+            merkle_root=base_result.merkle_root,
+            arrival_tablet_bytes=base_result.arrival_tablet_bytes,
+            signature_valid=base_result.signature_valid,
+            hygiene_clean=base_result.hygiene_clean,
+        )
+    else:
+        result = base_result
+
+    if raise_on_error and not result.valid:
+        if not result.hygiene_clean:
+            airlock_target: dict[str, Any] = {
+                "source_project": cap.source_project,
+                "target_project": cap.target_project,
+                "scars": list(cap.scars),
+                "calibration_priors": cap.calibration_priors,
+                "smartscripts": list(cap.smartscripts),
+            }
+            if cap.shift_handoff is not None:
+                airlock_target["shift_handoff"] = cap.shift_handoff
+            report = audit_capsule_airlock(airlock_target, extra_patterns=merged_patterns)
+            if not report.clean:
+                raise CapsuleAirlockError(report)
+        raise CapsuleVerificationError(
+            f"Shift handoff capsule verification failed ({result.status}): "
+            f"{'; '.join(result.reasons)}",
+            reasons=result.reasons,
+            capsule_id=result.capsule_id,
+        )
+    return result
+
+
+def import_shift_handoff_capsule(
+    source: HandoffCapsuleV1 | Mapping[str, Any] | str | Path,
+    *,
+    target_dir: str | Path,
+    signing_key: bytes | str | None = None,
+    keyring: Mapping[str, bytes | str] | None = None,
+    signing_key_env: str = DEFAULT_SIGNING_KEY_ENV_VAR,
+    keyring_env: str = DEFAULT_KEYRING_ENV_VAR,
+    expected_target_project: str | None = None,
+    now_utc: str | datetime | None = None,
+    require_signature: bool = True,
+    extra_airlock_patterns: Sequence[str] = (),
+) -> tuple[CapsuleImportReceipt, ShiftHandoffState]:
+    """Verify and import a shift handoff capsule, writing ``shift_handoff.json`` into ``imported_dir``."""
+    if isinstance(source, (str, Path)):
+        loaded = load_capsule(source)
+        if not isinstance(loaded, HandoffCapsuleV1):
+            raise CapsuleVerificationError(
+                "import_shift_handoff_capsule requires a HandoffCapsuleV1 payload"
+            )
+        cap = loaded
+    elif isinstance(source, HandoffCapsuleV1):
+        cap = source
+    elif isinstance(source, Mapping):
+        cap = HandoffCapsuleV1.from_dict(source)
+    else:
+        raise CapsuleVerificationError(
+            "source must be a HandoffCapsuleV1, mapping, or file path"
+        )
+
+    if cap.shift_handoff is None:
+        raise CapsuleVerificationError(
+            "Shift handoff capsule import rejected: missing required shift_handoff payload",
+            reasons=("Missing required shift_handoff payload",),
+            capsule_id=cap.capsule_id,
+        )
+    state = ShiftHandoffState.from_dict(cap.shift_handoff)
+
+    receipt = import_capsule(
+        cap,
+        target_dir=target_dir,
+        signing_key=signing_key,
+        keyring=keyring,
+        signing_key_env=signing_key_env,
+        keyring_env=keyring_env,
+        expected_target_project=expected_target_project,
+        now_utc=now_utc,
+        require_signature=require_signature,
+        extra_airlock_patterns=extra_airlock_patterns,
+    )
+    shift_handoff_path = Path(receipt.imported_dir) / "shift_handoff.json"
+    _atomic_write_json(shift_handoff_path, state.to_dict())
+    return receipt, state

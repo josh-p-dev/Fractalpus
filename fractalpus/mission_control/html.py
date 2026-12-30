@@ -193,6 +193,46 @@ def render_dashboard_html(
     font-size: 11px;
     color: var(--muted);
   }}
+  .pip-strip {{
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 8px;
+    margin-top: 6px;
+  }}
+  .pip-tile {{
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-size: 11px;
+    font-family: var(--mono);
+  }}
+  .pip-tile.paused {{
+    border-color: rgba(251, 191, 36, 0.55);
+  }}
+  .metric-grid {{
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 6px;
+    margin-bottom: 6px;
+  }}
+  .metric-box {{
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px;
+    font-family: var(--mono);
+  }}
+  .metric-box strong {{
+    display: block;
+    font-size: 15px;
+    color: var(--green);
+  }}
+  .metric-box span {{
+    font-size: 10px;
+    color: var(--muted);
+    text-transform: uppercase;
+  }}
 </style>
 </head>
 <body>
@@ -210,6 +250,11 @@ def render_dashboard_html(
     <h2>Live Fleet Hierarchy (L0→L3) <span class="badge" id="swarm-count">0</span></h2>
     <div class="tier-grid" id="swarm-tiers"></div>
     <div class="list" id="swarm-list"></div>
+  </section>
+
+  <section class="card" id="card-substrates">
+    <h2>3-Substrate Topology <span class="badge" id="substrates-badge">--</span></h2>
+    <div class="list" id="substrates-list"></div>
   </section>
 
   <section class="card" id="card-cost">
@@ -315,6 +360,48 @@ def render_dashboard_html(
     }}
   }}
 
+  function renderSubstrates(substrates) {{
+    const list = document.getElementById("substrates-list");
+    const badge = document.getElementById("substrates-badge");
+    clear(list);
+    const s = substrates || {{}};
+    const ag = s.antigravity || {{}};
+    const ca = s.codex_astra || {{}};
+    const orq = s.openrouter_squad || {{}};
+    const observedCount = (ag.observed ? 1 : 0) + (ca.observed ? 1 : 0) + (orq.observed ? 1 : 0);
+    badge.textContent = observedCount + "/3 live";
+    badge.className = "badge " + (observedCount > 0 ? "ok" : "warn");
+
+    const agCounts = ag.counts || {{}};
+    list.appendChild(
+      makeItem(
+        "Antigravity (L0->L3)",
+        ag.observed ? (ag.total_agents || 0) + " agents" : "unobserved",
+        ag.observed ? "ok" : "warn",
+        "L0:" + (agCounts.L0 || 0) + " L1:" + (agCounts.L1 || 0) + " L2:" + (agCounts.L2 || 0) + " L3:" + (agCounts.L3 || 0)
+      )
+    );
+
+    list.appendChild(
+      makeItem(
+        "Codex Astra Sniper Pool",
+        ca.observed ? (ca.active_count || 0) + " active / " + (ca.recent_count || 0) + " recent" : "unobserved",
+        ca.observed ? "ok" : "warn",
+        (ca.snipers || []).slice(0, 3).map((x) => x.id + "[" + (x.status || "?") + (x.verdict ? ":" + x.verdict : "") + "]").join(", ") || "No snipers recorded."
+      )
+    );
+
+    const models = (orq.models || []).slice(0, 3).join(", ");
+    list.appendChild(
+      makeItem(
+        "OpenRouter :floor Squad",
+        orq.observed ? (orq.run_count || 0) + " runs / " + (orq.mind_count || 0) + " minds" : "unobserved",
+        orq.observed ? "ok" : "warn",
+        "cache_hit_rate=" + (orq.cache_hit_rate || 0) + " | spend_usd=" + (orq.spend_usd || 0) + (models ? " | " + models : "")
+      )
+    );
+  }}
+
   function renderCost(cost) {{
     const body = document.getElementById("cost-body");
     const badge = document.getElementById("cost-badge");
@@ -329,10 +416,34 @@ def render_dashboard_html(
     badge.textContent = "live";
     badge.className = "badge ok";
     const totals = c.totals || {{}};
+    const featured = [
+      ["usd_saved", totals.usd_saved],
+      ["cache_hit_rate", totals.cache_hit_rate],
+      ["jev_calls", totals.jev_calls],
+      ["s0_blood_zero_cost_calls", totals.s0_blood_zero_cost_calls],
+    ].filter((pair) => pair[1] !== undefined && pair[1] !== null);
+    if (featured.length) {{
+      const grid = el("div", "metric-grid");
+      featured.forEach((pair) => {{
+        const box = el("div", "metric-box");
+        box.appendChild(el("strong", "", String(pair[1])));
+        box.appendChild(el("span", "", pair[0]));
+        grid.appendChild(box);
+      }});
+      body.appendChild(grid);
+    }}
+    const jevChain = c.jev_chain !== undefined ? c.jev_chain : totals.jev_chain;
+    if (jevChain !== undefined && jevChain !== null) {{
+      const chainText = typeof jevChain === "object"
+        ? (jevChain.status || (jevChain.valid ? "valid" : "unknown"))
+        : String(jevChain);
+      body.appendChild(makeKV("jev_chain", chainText));
+    }}
     Object.keys(totals).forEach((k) => {{
+      if (k === "usd_saved" || k === "cache_hit_rate" || k === "jev_calls" || k === "s0_blood_zero_cost_calls" || k === "jev_chain") return;
       body.appendChild(makeKV(k, JSON.stringify(totals[k])));
     }});
-    if (!Object.keys(totals).length) {{
+    if (!Object.keys(totals).length && !featured.length) {{
       body.appendChild(el("div", "empty", "No cost records accumulated yet."));
     }}
   }}
@@ -424,7 +535,30 @@ def render_dashboard_html(
     badge.className = "badge " + (g.kill_switch ? "err" : (g.enabled ? "ok" : "warn"));
     body.appendChild(makeKV("enabled", g.enabled === null || g.enabled === undefined ? "unknown" : String(g.enabled)));
     body.appendChild(makeKV("kill_switch", String(Boolean(g.kill_switch))));
+    body.appendChild(makeKV("active_lease_count", String(g.active_lease_count || 0)));
     body.appendChild(makeKV("local_capture_count", String(g.local_capture_count || 0)));
+    const leases = g.leases || [];
+    if (leases.length) {{
+      const strip = el("div", "pip-strip");
+      leases.forEach((lease) => {{
+        const tile = el("div", "pip-tile" + (lease.tier_b_paused ? " paused" : ""));
+        const head = el("div", "item-title");
+        head.appendChild(el("span", "", lease.lease_id || "lease"));
+        const ctrlText = lease.tier_b_paused ? "TIER-B PAUSED" : (lease.take_control_status || "autonomous");
+        head.appendChild(el("span", "badge " + (lease.tier_b_paused ? "warn" : "ok"), ctrlText));
+        tile.appendChild(head);
+        tile.appendChild(el("div", "item-sub", "surface: " + (lease.surface || "browser")));
+        if (lease.hdesk_name) tile.appendChild(el("div", "item-sub", "hdesk: " + lease.hdesk_name));
+        if (lease.tab_group_id) tile.appendChild(el("div", "item-sub", "tab_group: " + lease.tab_group_id));
+        if (lease.watch_url_safe && lease.watch_url) {{
+          tile.appendChild(el("div", "item-sub", "watch: " + lease.watch_url));
+        }}
+        strip.appendChild(tile);
+      }});
+      body.appendChild(strip);
+    }} else {{
+      body.appendChild(el("div", "empty", "No active PiP Mosaic leases."));
+    }}
   }}
 
   function renderWorktrees(wt) {{
@@ -453,6 +587,7 @@ def render_dashboard_html(
     if (!snap) return;
     document.getElementById("updated-at").textContent = snap.generated_utc || "";
     renderSwarm(snap.swarm);
+    renderSubstrates(snap.substrates);
     renderCost(snap.cost);
     renderPRs(snap.prs_ci);
     renderHandoffs(snap.handoffs, snap.decisions);

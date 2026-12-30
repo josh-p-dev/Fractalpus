@@ -9,6 +9,7 @@ from fractalpus.mission_control.data import (
     collect_prs_and_ci,
     collect_smartscripts_catalog,
     collect_snapshot,
+    collect_substrates_status,
     collect_swarm_status,
     collect_worktrees_status,
 )
@@ -30,6 +31,7 @@ __all__ = [
     "collect_prs_and_ci",
     "collect_smartscripts_catalog",
     "collect_snapshot",
+    "collect_substrates_status",
     "collect_swarm_status",
     "collect_worktrees_status",
     "create_cockpit_server",

@@ -17,6 +17,7 @@ from fractalpus.mission_control.data import (
     collect_cost_status,
     collect_handoffs_status,
     collect_snapshot,
+    collect_substrates_status,
     collect_swarm_status,
 )
 from fractalpus.mission_control.html import render_dashboard_html
@@ -153,6 +154,9 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/swarm":
                 self._send_json(HTTPStatus.OK, collect_swarm_status(self.server.repo_root))
+                return
+            if path == "/api/substrates":
+                self._send_json(HTTPStatus.OK, collect_substrates_status(self.server.repo_root))
                 return
             if path == "/api/cost":
                 self._send_json(HTTPStatus.OK, collect_cost_status(self.server.repo_root))

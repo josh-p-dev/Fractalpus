@@ -12,6 +12,8 @@ import hashlib
 import json
 import os
 import re
+import subprocess
+import sys
 import tempfile
 import types
 from dataclasses import MISSING, fields, is_dataclass
@@ -20,10 +22,107 @@ from typing import Any, Literal, NoReturn, Union, get_args, get_origin, get_type
 
 from fractalpus.merkle_provenance.ledger import record_provenance_decision
 from fractalpus.octopus_ledger import resolve_ledger_path
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 SCHEMA_PREFLIGHT_EVENT = "schema_contracts.preflight"
+CONTRACT_VERIFY_S0_ENV_VAR = "FRACTALPUS_CONTRACT_VERIFY_S0_BIN"
+_CONTRACT_VERIFY_S0_TIMEOUT_SEC = 5.0
 
 Kind = Literal["json", "abi", "dataclass"]
+
+
+def find_contract_verify_s0_binary() -> Path | None:
+    """Locate the Pure-Blood S0 ``contract_verify_s0`` binary, or None if unavailable/disabled."""
+    if CONTRACT_VERIFY_S0_ENV_VAR in os.environ:
+        raw_env = os.environ.get(CONTRACT_VERIFY_S0_ENV_VAR, "").strip()
+        if not raw_env:
+            return None
+        candidate = Path(raw_env).expanduser()
+        return candidate if candidate.is_file() else None
+
+    exe_names = (
+        ("contract_verify_s0.exe", "contract_verify_s0")
+        if sys.platform == "win32"
+        else ("contract_verify_s0",)
+    )
+    repo_root = Path(__file__).resolve().parents[2]
+    roots: list[Path] = [repo_root]
+    cwd = Path.cwd()
+    if cwd != repo_root:
+        roots.append(cwd)
+
+    rel_dirs = (
+        Path("fractalpus-native") / "contract_verify_s0",
+        Path("fractalpus-native") / "contract_verify_s0" / "target",
+        Path("fractalpus-native") / "contract_verify_s0" / "target" / "release",
+        Path("fractalpus-native") / "contract_verify_s0" / "target" / "debug",
+    )
+    for root in roots:
+        for rel_dir in rel_dirs:
+            for name in exe_names:
+                candidate = root / rel_dir / name
+                if candidate.is_file():
+                    return candidate
+    return None
+
+
+def _invoke_contract_verify_s0(cmd: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Invoke ``contract_verify_s0 <cmd>`` with JSON stdin and parse JSON stdout.
+
+    Returns ``None`` if the binary is unavailable, exits non-zero, times out,
+    or emits invalid JSON.
+    """
+    binary = find_contract_verify_s0_binary()
+    if binary is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [str(binary), cmd],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+            timeout=_CONTRACT_VERIFY_S0_TIMEOUT_SEC,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        parsed = json.loads(proc.stdout)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(parsed, dict) or parsed.get("ok") is not True:
+        return None
+    return parsed
+
+
+def verify_contract_envelope_s0(
+    name: str,
+    producer: str,
+    consumer: str,
+    kind: Kind,
+    expected_sha256: str,
+    published_sha256: str | None,
+    local_sha256: str,
+    has_published: bool,
+) -> dict[str, Any] | None:
+    """Verify a contract envelope via the Pure-Blood S0 ``contract_verify_s0`` binary."""
+    return _invoke_contract_verify_s0(
+        "verify-schema",
+        {
+            "name": name,
+            "producer": producer,
+            "consumer": consumer,
+            "kind": kind,
+            "expected_sha256": expected_sha256,
+            "published_sha256": published_sha256 or "",
+            "local_sha256": local_sha256,
+            "has_published": has_published,
+        },
+    )
 
 
 class ContractMismatch(ValueError):
@@ -98,7 +197,7 @@ def _snapshot(name: str, producer: str, kind: Kind, schema: Any) -> bytes:
         _check_json(schema)
     else:
         raise ValueError("invalid contract kind or empty schema")
-    envelope = dict(version=1, name=name, producer=producer, kind=kind, schema=schema)
+    envelope = {"version": 1, "name": name, "producer": producer, "kind": kind, "schema": schema}
     return _canonical_json(envelope).encode()
 
 
@@ -217,6 +316,57 @@ def validate_contract(
         published = hashlib.sha256(path.read_bytes()).hexdigest()
     except FileNotFoundError:
         published = None
+    s0_resp = verify_contract_envelope_s0(
+        name=name,
+        producer=producer,
+        consumer=consumer,
+        kind=kind,
+        expected_sha256=expected_sha256,
+        published_sha256=published,
+        local_sha256=local,
+        has_published=published is not None,
+    )
+    if s0_resp is not None:
+        if s0_resp.get("valid") is False:
+            code = s0_resp.get("code", "")
+            reason = str(s0_resp.get("reason") or "contract verification failed")
+            if code in (
+                "INVALID_NAME",
+                "INVALID_PRODUCER",
+                "INVALID_CONSUMER",
+                "INVALID_KIND",
+                "INVALID_PIN",
+            ):
+                raise ValueError(reason)
+            if code in (
+                "MISSING_SNAPSHOT",
+                "SNAPSHOT_PIN_MISMATCH",
+                "CONSUMER_SCHEMA_DRIFT",
+            ):
+                actual = s0_resp.get("actual_sha256") or None
+                _block(
+                    Path(root),
+                    name,
+                    producer,
+                    consumer,
+                    reason,
+                    expected_sha256,
+                    actual,
+                )
+        elif s0_resp.get("valid") is True:
+            record_provenance_decision(
+                __name__,
+                surface="pre_tool_use",
+                event=SCHEMA_PREFLIGHT_EVENT,
+                consumer=consumer,
+                before="pending",
+                after="accepted",
+                contract=name,
+                expected_sha256=expected_sha256,
+                actual_sha256=local,
+                s0_verified=True,
+            )
+            return local
     if published != expected_sha256:
         reason = "missing snapshot" if published is None else "snapshot pin mismatch"
         _block(Path(root), name, producer, consumer, reason, expected_sha256, published)

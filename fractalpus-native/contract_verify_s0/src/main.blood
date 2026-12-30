@@ -1,0 +1,104 @@
+namespace contract_verify_s0
+
+@derive(std.Json)
+priv struct SelfTestResponse {
+    pub ok: bool
+    pub crate: str
+    pub version: str
+}
+
+priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut buf)?
+    let text = buf.to_str() catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+priv fn write_json_result(out: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$out\n")?
+    if (std.text.contains(out, "\"ok\":true")) { 0u8 } else { 1u8 }
+}
+
+priv fn write_stdin_error() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.json.encode(ErrorResponse {
+        ok: false,
+        error: "stdin_read_error",
+    })
+    std.sys.Stdio.write_out("$out\n")?
+    1u8
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.is_empty()) {
+        std.sys.Stdio.write_out("usage: contract_verify_s0 <--version|self-test|health|verify-schema|verify-conservation|verify-equivalence|verify-monotonicity>\n")?
+        return 0u8
+    }
+
+    let cmd = args[0]
+    if (cmd == "--version" || cmd == "-V" || cmd == "version") {
+        std.sys.Stdio.write_out("contract_verify_s0 0.1.0\n")?
+        return 0u8
+    }
+
+    if (cmd == "self-test" || cmd == "health") {
+        let out = std.json.encode(SelfTestResponse {
+            ok: true,
+            crate: "contract_verify_s0",
+            version: "0.1.0",
+        })
+        std.sys.Stdio.write_out("$out\n")?
+        return 0u8
+    }
+
+    if (cmd == "verify-schema") {
+        let raw_opt = read_stdin_text()?
+        if (raw_opt is .Some(raw_json)) {
+            return write_json_result(verify_schema_json(raw_json))?
+        }
+        return write_stdin_error()?
+    }
+
+    if (cmd == "verify-conservation") {
+        let raw_opt = read_stdin_text()?
+        if (raw_opt is .Some(raw_json)) {
+            return write_json_result(verify_conservation_json(raw_json))?
+        }
+        return write_stdin_error()?
+    }
+
+    if (cmd == "verify-equivalence") {
+        let raw_opt = read_stdin_text()?
+        if (raw_opt is .Some(raw_json)) {
+            return write_json_result(verify_equivalence_json(raw_json))?
+        }
+        return write_stdin_error()?
+    }
+
+    if (cmd == "verify-monotonicity") {
+        let raw_opt = read_stdin_text()?
+        if (raw_opt is .Some(raw_json)) {
+            return write_json_result(verify_monotonicity_json(raw_json))?
+        }
+        return write_stdin_error()?
+    }
+
+    std.sys.Stdio.eprintln("contract_verify_s0: unknown command '$cmd'")
+    2u8
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

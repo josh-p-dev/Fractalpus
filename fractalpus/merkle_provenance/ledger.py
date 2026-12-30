@@ -42,6 +42,9 @@ VALID_ACTION_TYPES: frozenset[str] = frozenset(
         "git_commit",
         "test_verdict",
         "pr_merge",
+        "pr_gate_receipt",
+        "s0_cutover_proof",
+        "release_train_artifact",
         "custom",
     }
 )
@@ -203,6 +206,7 @@ def canonical_json_bytes(obj: Any) -> bytes:
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
+        allow_nan=False,
     ).encode("utf-8")
 
 
@@ -432,6 +436,28 @@ class ConsistencyProof:
             old_root=str(data["old_root"]),
             new_root=str(data["new_root"]),
             proof_hashes=tuple(str(h) for h in data.get("proof_hashes", [])),
+        )
+
+
+@dataclass(frozen=True)
+class ChainCheckpoint:
+    """Immutable snapshot of ledger chain state for incremental verification."""
+
+    tree_size: int
+    merkle_root: str
+    last_entry_hash: str
+    byte_offset: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ChainCheckpoint:
+        return cls(
+            tree_size=int(data["tree_size"]),
+            merkle_root=str(data["merkle_root"]),
+            last_entry_hash=str(data["last_entry_hash"]),
+            byte_offset=int(data["byte_offset"]),
         )
 
 
@@ -957,6 +983,102 @@ class MerkleProvenanceLedger:
         if metadata:
             payload["metadata"] = dict(metadata)
         return self.record_action("pr_merge", actor, payload)
+
+    def record_pr_gate_receipt(
+        self,
+        actor: str,
+        pr_number: int,
+        head_sha: str,
+        gate_name: str,
+        passed: bool,
+        *,
+        checks: Sequence[Mapping[str, Any]] | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        fsync: bool = True,
+    ) -> LedgerEntry:
+        """Record a PR gate verification receipt."""
+        payload: dict[str, Any] = {
+            "pr_number": int(pr_number),
+            "head_sha": head_sha,
+            "gate_name": gate_name,
+            "passed": bool(passed),
+        }
+        if checks is not None:
+            payload["checks"] = [dict(c) for c in checks]
+        if metadata:
+            payload["metadata"] = dict(metadata)
+        return self.record_action("pr_gate_receipt", actor, payload, fsync=fsync)
+
+    def record_s0_cutover_proof(
+        self,
+        actor: str,
+        cutover_id: str,
+        binary_sha256: str,
+        status: str,
+        *,
+        contract_version: str = "1.0",
+        metadata: Mapping[str, Any] | None = None,
+        fsync: bool = True,
+    ) -> LedgerEntry:
+        """Record an S0 cutover proof attestation."""
+        payload: dict[str, Any] = {
+            "cutover_id": cutover_id,
+            "binary_sha256": binary_sha256,
+            "status": status,
+            "contract_version": contract_version,
+        }
+        if metadata:
+            payload["metadata"] = dict(metadata)
+        return self.record_action("s0_cutover_proof", actor, payload, fsync=fsync)
+
+    def record_release_train_artifact(
+        self,
+        actor: str,
+        release_tag: str,
+        artifact_name: str,
+        artifact_sha256: str,
+        *,
+        pr_numbers: Sequence[int] | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        fsync: bool = True,
+    ) -> LedgerEntry:
+        """Record a release train artifact digest."""
+        payload: dict[str, Any] = {
+            "release_tag": release_tag,
+            "artifact_name": artifact_name,
+            "artifact_sha256": artifact_sha256,
+        }
+        if pr_numbers is not None:
+            payload["pr_numbers"] = [int(n) for n in pr_numbers]
+        if metadata:
+            payload["metadata"] = dict(metadata)
+        return self.record_action("release_train_artifact", actor, payload, fsync=fsync)
+
+    def snapshot_checkpoint(self) -> ChainCheckpoint:
+        """Capture a consistent snapshot checkpoint under the cross-process lock."""
+        with _cross_process_lock(self._lock_path):
+            if not self.path.exists():
+                return ChainCheckpoint(
+                    tree_size=0,
+                    merkle_root=EMPTY_TREE_ROOT,
+                    last_entry_hash=GENESIS_HASH,
+                    byte_offset=0,
+                )
+            byte_offset = self.path.stat().st_size
+            entries = self.read_entries()
+            tree_size = len(entries)
+            merkle_root = (
+                compute_merkle_root([e.leaf_hash for e in entries])
+                if entries
+                else EMPTY_TREE_ROOT
+            )
+            last_entry_hash = entries[-1].entry_hash if entries else GENESIS_HASH
+            return ChainCheckpoint(
+                tree_size=tree_size,
+                merkle_root=merkle_root,
+                last_entry_hash=last_entry_hash,
+                byte_offset=byte_offset,
+            )
 
     def sign_checkpoint(self, key_bytes: bytes) -> CheckpointSignature:
         """Sign the current ledger checkpoint with HMAC-SHA256."""

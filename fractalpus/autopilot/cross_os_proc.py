@@ -26,6 +26,8 @@ from typing import Any
 
 from fractalpus.subprocess_utils import (
     WIN32_DETACHED_PROCESS,
+    analyze_process_tree_hygiene,
+    validate_exact_numeric_pid,
     windows_silent_subprocess_kwargs,
 )
 
@@ -1107,6 +1109,77 @@ class SupervisorSelfHealer:
         }
 
 
+def verify_exact_pid_kill_target(
+    raw_pid: Any,
+    *,
+    self_pid: int | None = None,
+    parent_pid: int | None = None,
+    prefer_native: bool = True,
+) -> dict[str, Any]:
+    """Verify an exact numeric PID kill target, rejecting wildcards, names, system/self/parent PIDs."""
+    eff_self = os.getpid() if self_pid is None else int(self_pid)
+    eff_parent = os.getppid() if parent_pid is None else int(parent_pid)
+    result = validate_exact_numeric_pid(
+        raw_pid,
+        self_pid=eff_self,
+        parent_pid=eff_parent,
+        prefer_native=prefer_native,
+    )
+    allowed = bool(result.get("valid", False))
+    return {
+        "ok": True,
+        "allowed": allowed,
+        "valid": allowed,
+        "pid": int(result.get("pid", 0)),
+        "reason": str(result.get("reason", "unknown")),
+        "engine": str(result.get("engine", "python_fallback")),
+    }
+
+
+def sweep_process_tree_hygiene(
+    processes: Sequence[Mapping[str, Any]],
+    *,
+    self_pid: int | None = None,
+    parent_pid: int | None = None,
+    prefer_native: bool = True,
+) -> dict[str, Any]:
+    """Run a process-tree hygiene sweep for zombies, orphans, cycles, stale locks, and handle leaks.
+
+    Every kill candidate is additionally checked through :func:`verify_exact_pid_kill_target`
+    so protected, system, self, parent, or non-numeric targets are never approved for termination.
+    """
+    eff_self = os.getpid() if self_pid is None else int(self_pid)
+    eff_parent = os.getppid() if parent_pid is None else int(parent_pid)
+    analysis = analyze_process_tree_hygiene(
+        processes,
+        self_pid=eff_self,
+        parent_pid=eff_parent,
+        prefer_native=prefer_native,
+    )
+    verified_kill_candidates: list[int] = []
+    rejected_kill_candidates: list[dict[str, Any]] = []
+    for candidate_pid in analysis.get("kill_candidates", []):
+        check = verify_exact_pid_kill_target(
+            candidate_pid,
+            self_pid=eff_self,
+            parent_pid=eff_parent,
+            prefer_native=prefer_native,
+        )
+        if check["allowed"]:
+            verified_kill_candidates.append(int(check["pid"]))
+        else:
+            rejected_kill_candidates.append(
+                {
+                    "pid": candidate_pid,
+                    "reason": check["reason"],
+                }
+            )
+    report = dict(analysis)
+    report["verified_kill_candidates"] = verified_kill_candidates
+    report["rejected_kill_candidates"] = rejected_kill_candidates
+    return report
+
+
 __all__ = [
     "DEFAULT_AUTOPILOT_MARKERS",
     "DEFAULT_CREATE_TIME_TOLERANCE_SEC",
@@ -1130,7 +1203,9 @@ __all__ = [
     "is_pid_alive",
     "reclaim_stale_lockfile",
     "spawn_detached_process",
+    "sweep_process_tree_hygiene",
     "utc_iso",
+    "verify_exact_pid_kill_target",
     "verify_process_ownership",
     "win32_job_independent",
 ]

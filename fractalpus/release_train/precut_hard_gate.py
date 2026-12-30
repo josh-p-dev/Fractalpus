@@ -18,11 +18,16 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fractalpus.benchmarks.continuous_e2e_suite import (
+    BenchmarkReceipt,
+    RegressionTolerances,
+    run_continuous_e2e_benchmark_gate,
+)
 from fractalpus.doctor_repair.atomic_durability import (
     SHADOW_SUFFIX,
     is_nul_corrupted,
@@ -423,6 +428,47 @@ def _run_nul_byte_canary_check(
         )
 
 
+def _run_continuous_e2e_benchmark_check(
+    repo_root: Path,
+    *,
+    benchmark_current: BenchmarkReceipt | Mapping[str, Any] | str | Path | None,
+    benchmark_baseline: BenchmarkReceipt | Mapping[str, Any] | str | Path | None,
+    benchmark_tolerances: RegressionTolerances | None,
+    require_live_benchmark: bool,
+) -> PrecutCheckResult:
+    start_ns = time.perf_counter_ns()
+    name = "continuous_e2e_benchmark"
+    try:
+        report = run_continuous_e2e_benchmark_gate(
+            benchmark_current,
+            benchmark_baseline,
+            tolerances=benchmark_tolerances,
+            repo_root=repo_root,
+            require_live=require_live_benchmark,
+        )
+        return PrecutCheckResult(
+            name=name,
+            passed=report.passed,
+            status="pass" if report.passed else "block",
+            elapsed_ms=_elapsed_ms(start_ns),
+            summary=report.summary,
+            details=report.to_dict(),
+            remediation=list(report.remediation),
+        )
+    except Exception as exc:  # noqa: BLE001
+        return PrecutCheckResult(
+            name=name,
+            passed=False,
+            status="block",
+            elapsed_ms=_elapsed_ms(start_ns),
+            summary=f"continuous E2E benchmark check failed closed: {type(exc).__name__}: {exc}",
+            details={"error_type": type(exc).__name__, "error": str(exc)},
+            remediation=[
+                "Fix the continuous E2E benchmark gate error and re-run the pre-cut gate.",
+            ],
+        )
+
+
 def _invalid_repo_root_report(repo_root: str, elapsed_ms: float) -> PrecutHardGateReport:
     error_msg = f"repo_root does not exist or is not a directory: {repo_root}"
     details = {"error": error_msg, "repo_root": repo_root}
@@ -488,8 +534,12 @@ def run_precut_hard_gate(
     native_manifest: str | Path | None = None,
     lockfile_path: str | Path | None = None,
     scan_roots: Sequence[str | Path] | None = None,
+    benchmark_current: BenchmarkReceipt | Mapping[str, Any] | str | Path | None = None,
+    benchmark_baseline: BenchmarkReceipt | Mapping[str, Any] | str | Path | None = None,
+    benchmark_tolerances: RegressionTolerances | None = None,
+    require_live_benchmark: bool = False,
 ) -> PrecutHardGateReport:
-    """Execute all three release train pre-cut hard gate checks fail-closed."""
+    """Execute all release train pre-cut hard gate checks fail-closed."""
     start_ns = time.perf_counter_ns()
     root_path = Path(repo_root).resolve()
 
@@ -520,6 +570,18 @@ def run_precut_hard_gate(
         "packaging_parity": parity_check,
         "nul_byte_canary": nul_check,
     }
+    if (
+        benchmark_current is not None
+        or benchmark_baseline is not None
+        or require_live_benchmark
+    ):
+        checks["continuous_e2e_benchmark"] = _run_continuous_e2e_benchmark_check(
+            root_path,
+            benchmark_current=benchmark_current,
+            benchmark_baseline=benchmark_baseline,
+            benchmark_tolerances=benchmark_tolerances,
+            require_live_benchmark=require_live_benchmark,
+        )
     failed_checks = [name for name, res in checks.items() if not res.passed]
     passed = len(failed_checks) == 0
     remediation = _dedupe_preserve_order(
@@ -553,6 +615,10 @@ class PrecutHardGate:
         native_manifest: str | Path | None = None,
         lockfile_path: str | Path | None = None,
         scan_roots: Sequence[str | Path] | None = None,
+        benchmark_current: BenchmarkReceipt | Mapping[str, Any] | str | Path | None = None,
+        benchmark_baseline: BenchmarkReceipt | Mapping[str, Any] | str | Path | None = None,
+        benchmark_tolerances: RegressionTolerances | None = None,
+        require_live_benchmark: bool = False,
     ) -> None:
         self.repo_root = repo_root
         self.commands_dir = commands_dir
@@ -563,6 +629,10 @@ class PrecutHardGate:
         self.native_manifest = native_manifest
         self.lockfile_path = lockfile_path
         self.scan_roots = list(scan_roots) if scan_roots is not None else None
+        self.benchmark_current = benchmark_current
+        self.benchmark_baseline = benchmark_baseline
+        self.benchmark_tolerances = benchmark_tolerances
+        self.require_live_benchmark = require_live_benchmark
 
     def run(
         self,
@@ -576,6 +646,10 @@ class PrecutHardGate:
         native_manifest: str | Path | None = None,
         lockfile_path: str | Path | None = None,
         scan_roots: Sequence[str | Path] | None = None,
+        benchmark_current: BenchmarkReceipt | Mapping[str, Any] | str | Path | None = None,
+        benchmark_baseline: BenchmarkReceipt | Mapping[str, Any] | str | Path | None = None,
+        benchmark_tolerances: RegressionTolerances | None = None,
+        require_live_benchmark: bool | None = None,
     ) -> PrecutHardGateReport:
         """Run all pre-cut hard gate checks using configured defaults or overrides."""
         return run_precut_hard_gate(
@@ -592,6 +666,22 @@ class PrecutHardGate:
             ),
             lockfile_path=lockfile_path if lockfile_path is not None else self.lockfile_path,
             scan_roots=scan_roots if scan_roots is not None else self.scan_roots,
+            benchmark_current=(
+                benchmark_current if benchmark_current is not None else self.benchmark_current
+            ),
+            benchmark_baseline=(
+                benchmark_baseline if benchmark_baseline is not None else self.benchmark_baseline
+            ),
+            benchmark_tolerances=(
+                benchmark_tolerances
+                if benchmark_tolerances is not None
+                else self.benchmark_tolerances
+            ),
+            require_live_benchmark=(
+                self.require_live_benchmark
+                if require_live_benchmark is None
+                else require_live_benchmark
+            ),
         )
 
 
@@ -601,7 +691,12 @@ def format_precut_gate_report(report: PrecutHardGateReport) -> str:
         f"precut-hard-gate: {report.verdict.upper()} (elapsed={report.elapsed_ms:.1f}ms)",
         f"repo_root: {report.repo_root}",
     ]
-    for name in ("wheel_import_purity", "packaging_parity", "nul_byte_canary"):
+    for name in (
+        "wheel_import_purity",
+        "packaging_parity",
+        "nul_byte_canary",
+        "continuous_e2e_benchmark",
+    ):
         check = report.checks.get(name)
         if check is None:
             continue

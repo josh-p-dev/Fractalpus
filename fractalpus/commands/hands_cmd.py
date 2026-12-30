@@ -2321,6 +2321,10 @@ def _register_hands_subparser(
 
     register_prove_live_subparser(hands_sub)
 
+    from fractalpus.commands.hands_studio_cmd import register_studio_subparser
+
+    register_studio_subparser(hands_sub)
+
     # Mount extended Ghost Hands subcommands (visual-gate, review-ux, topology,
     # operator, probe, replay, auth, kill-switch, etc.) from register_extended_hands_parser
     # without colliding with core subcommands already registered above.

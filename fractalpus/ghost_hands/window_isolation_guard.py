@@ -762,6 +762,15 @@ class IsolatedDesktopSession:
 # WindowIsolationGuard
 # ---------------------------------------------------------------------------
 
+from fractalpus.ghost_hands.win_hdesk_studio_bridge import (
+    CanonLaw1ViolationError,
+    FocusStealAuditResult,
+    HumanTakeoverActiveError,
+    HumanYieldPreemptionGate,
+    StudioBridgeReceipt,
+    WinHdeskStudioBridge,
+)
+
 
 class WindowIsolationGuard:
     """High-level guard combining isolated HDESK, Job Object, and leak detection."""
@@ -773,13 +782,23 @@ class WindowIsolationGuard:
         dry_run: bool = False,
         fail_on_leak: bool = True,
         snapshot_fn: Callable[[], Desktop1Snapshot] | None = None,
+        studio_bridge: WinHdeskStudioBridge | None = None,
+        yield_gate: HumanYieldPreemptionGate | None = None,
     ) -> None:
         self.session = IsolatedDesktopSession(name=name, dry_run=dry_run)
+        self.studio_bridge = studio_bridge or WinHdeskStudioBridge(
+            hdesk_name=self.session.desktop_name,
+            dry_run=dry_run,
+            yield_gate=yield_gate,
+        )
+        self.yield_gate = self.studio_bridge.yield_gate
         self.fail_on_leak = bool(fail_on_leak)
         self._snapshot_fn = snapshot_fn
         self.before_snapshot: Desktop1Snapshot = Desktop1Snapshot()
         self.after_snapshot: Desktop1Snapshot | None = None
         self.last_leak_report: DesktopLeakReport | None = None
+        self.last_focus_audit: FocusStealAuditResult | None = None
+        self.last_bridge_receipt: StudioBridgeReceipt | None = None
 
     @property
     def desktop_name(self) -> str:
@@ -792,6 +811,7 @@ class WindowIsolationGuard:
     def __enter__(self) -> Self:
         self.before_snapshot = snapshot_desktop1_windows(enumerator=self._snapshot_fn)
         self.session.provision()
+        self.studio_bridge.acquire_lease()
         return self
 
     def launch(
@@ -803,6 +823,11 @@ class WindowIsolationGuard:
         hide_window: bool = False,
     ) -> IsolatedProcessHandle:
         """Spawn a child process strictly inside the isolated HDESK & Job Object."""
+        self.studio_bridge.validate_action(
+            args,
+            action_kind="process_launch",
+            surface="desktop",
+        )
         return self.session.spawn_process(
             args,
             cwd=cwd,
@@ -824,6 +849,13 @@ class WindowIsolationGuard:
             suspect_title_substrings=suspect_title_substrings,
         )
         self.last_leak_report = report
+        self.last_focus_audit = self.studio_bridge.audit_desktop1_invariance(
+            self.before_snapshot,
+            self.after_snapshot,
+            tracked_pids=self.tracked_pids,
+            suspect_title_substrings=suspect_title_substrings,
+            leak_report=report,
+        )
         return report
 
     def probe_window(
@@ -845,7 +877,10 @@ class WindowIsolationGuard:
         try:
             report = self.check_leaks()
         finally:
-            self.session.close()
+            try:
+                self.session.close()
+            finally:
+                self.last_bridge_receipt = self.studio_bridge.close()
         if exc_type is None and self.fail_on_leak and report is not None and report.has_leak:
             raise DesktopLeakError(
                 f"Detected Desktop-1 leak from tracked PIDs {sorted(report.tracked_pids)}: "
@@ -867,13 +902,19 @@ __all__ = [
     "JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE",
     "SMTO_ABORTIFHUNG",
     "WM_NULL",
+    "CanonLaw1ViolationError",
     "Desktop1Snapshot",
     "DesktopLeakError",
     "DesktopLeakReport",
+    "FocusStealAuditResult",
+    "HumanTakeoverActiveError",
+    "HumanYieldPreemptionGate",
     "HungWindowError",
     "IsolatedDesktopProvisionError",
     "IsolatedDesktopSession",
     "IsolatedProcessHandle",
+    "StudioBridgeReceipt",
+    "WinHdeskStudioBridge",
     "WindowHealthResult",
     "WindowIsolationError",
     "WindowIsolationGuard",

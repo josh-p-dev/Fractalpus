@@ -1710,11 +1710,34 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ steps.version.outputs.tag }}
           HAS_NOTES: ${{ steps.notes.outputs.has_notes }}
+          REPOSITORY: ${{ github.repository }}
         run: |
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" dist/* --clobber
-          elif [ "$HAS_NOTES" = "true" ]; then
-            gh release create "$RELEASE_TAG" dist/* --title "Fractalpus $RELEASE_TAG" --notes-file release_notes.md
           else
-            gh release create "$RELEASE_TAG" dist/* --title "Fractalpus $RELEASE_TAG" --generate-notes
+            if [ "$HAS_NOTES" != "true" ]; then
+              gh api "repos/${REPOSITORY}/releases/generate-notes" \
+                -f "tag_name=${RELEASE_TAG}" \
+                --jq .body > release_notes.md
+            fi
+            python -B - <<'PY'
+          import importlib.util
+          import pathlib
+
+          notes_path = pathlib.Path("release_notes.md")
+          if notes_path.is_file():
+              spec = importlib.util.spec_from_file_location(
+                  "github_mention_guard",
+                  str(pathlib.Path("hooks/guards/github_mention_guard.py").resolve()),
+              )
+              mod = importlib.util.module_from_spec(spec)
+              assert spec is not None and spec.loader is not None
+              spec.loader.exec_module(mod)
+              raw = notes_path.read_text(encoding="utf-8")
+              cleaned = mod.sanitize_release_notes(raw)
+              if cleaned != raw:
+                  notes_path.write_text(cleaned, encoding="utf-8", newline="\n")
+                  print("OK: sanitized bare internal role mentions from release_notes.md")
+          PY
+            gh release create "$RELEASE_TAG" dist/* --title "Fractalpus $RELEASE_TAG" --notes-file release_notes.md
           fi

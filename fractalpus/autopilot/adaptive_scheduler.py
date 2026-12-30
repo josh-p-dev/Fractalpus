@@ -1,0 +1,609 @@
+"""Adaptive event-driven scheduler & <2% idle CPU budget guard (Issue #4780).
+
+Provides:
+- Adaptive idle backoff (default ``2.0s -> 5.0s -> 15.0s``) with optional
+  bounded relative jitter.
+- True OS/threading event-driven sleep via ``threading.Event`` for sub-50ms
+  immediate wake on IPC/notify, optional lightweight filesystem-change watch
+  hook, optional signal wake helper, and clean cooperative shutdown.
+- Live stdlib-only process RSS & rolling CPU% self-throttling guard that
+  dynamically stretches sleep intervals when pressure exceeds budget (zero
+  invented worker/slot caps).
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import random
+import signal
+import sys
+import threading
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import TracebackType
+from typing import Any, Self
+
+DEFAULT_BACKOFF_SCHEDULE: tuple[float, ...] = (2.0, 5.0, 15.0)
+MAX_JITTER_RATIO: float = 0.5
+
+
+def get_process_rss_mb(pid: int | None = None) -> float | None:
+    """Measure live resident set size (RSS) in MiB using stdlib only.
+
+    Returns ``None`` if the OS does not expose RSS information for ``pid``.
+    """
+    target_pid = int(pid) if pid is not None else os.getpid()
+    if target_pid <= 0:
+        return None
+
+    if os.name == "nt":
+        return _get_windows_rss_mb(target_pid)
+
+    return _get_posix_rss_mb(target_pid)
+
+
+def _get_windows_rss_mb(pid: int) -> float | None:
+    """Query Win32 ``GetProcessMemoryInfo`` WorkingSetSize via ``ctypes``."""
+    try:
+        class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("cb", ctypes.c_ulong),
+                ("PageFaultCount", ctypes.c_ulong),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        psapi = ctypes.windll.psapi  # type: ignore[attr-defined]
+
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        psapi.GetProcessMemoryInfo.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+        ]
+        psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+
+        process_query_limited = 0x1000
+        process_vm_read = 0x0010
+        handle = None
+        if pid == os.getpid():
+            handle = kernel32.GetCurrentProcess()
+            close_handle = False
+        else:
+            handle = kernel32.OpenProcess(process_query_limited | process_vm_read, False, pid)
+            close_handle = True
+
+        if not handle:
+            return None
+
+        try:
+            counters = _PROCESS_MEMORY_COUNTERS()
+            counters.cb = ctypes.sizeof(counters)
+            if not psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+                return None
+            return round(float(counters.WorkingSetSize) / (1024.0 * 1024.0), 3)
+        finally:
+            if close_handle:
+                kernel32.CloseHandle(handle)
+    except (OSError, ValueError, AttributeError, ctypes.ArgumentError):
+        return None
+
+
+def _get_posix_rss_mb(pid: int) -> float | None:
+    """Query POSIX RSS from ``/proc/<pid>/statm`` or ``resource.getrusage``."""
+    statm_path = Path(f"/proc/{pid}/statm")
+    if statm_path.is_file():
+        try:
+            parts = statm_path.read_text(encoding="ascii").strip().split()
+            if len(parts) >= 2:
+                rss_pages = int(parts[1])
+                page_size = os.sysconf("SC_PAGE_SIZE")
+                return round(float(rss_pages * page_size) / (1024.0 * 1024.0), 3)
+        except (OSError, ValueError):
+            pass
+
+    if pid == os.getpid():
+        try:
+            import resource
+
+            ru_maxrss = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+            # macOS reports bytes; Linux reports KiB.
+            divisor = (1024.0 * 1024.0) if sys.platform == "darwin" else 1024.0
+            return round(ru_maxrss / divisor, 3)
+        except (ImportError, OSError, ValueError):
+            return None
+
+    return None
+
+
+@dataclass(frozen=True)
+class AdaptiveSchedulerConfig:
+    """Configuration for :class:`AdaptiveScheduler`."""
+
+    backoff_schedule: tuple[float, ...] = DEFAULT_BACKOFF_SCHEDULE
+    jitter_ratio: float = 0.0
+    cpu_budget_pct: float = 2.0
+    rss_soft_limit_mb: float | None = 512.0
+    max_throttle_factor: float = 4.0
+    watch_paths: tuple[Path, ...] = field(default_factory=tuple)
+    watch_poll_interval: float = 0.05
+
+    def __post_init__(self) -> None:
+        schedule = tuple(float(v) for v in self.backoff_schedule)
+        if not schedule or any(v <= 0.0 for v in schedule):
+            raise ValueError("backoff_schedule must be a non-empty sequence of positive floats")
+        object.__setattr__(self, "backoff_schedule", schedule)
+
+        clamped_jitter = min(max(float(self.jitter_ratio), 0.0), MAX_JITTER_RATIO)
+        object.__setattr__(self, "jitter_ratio", clamped_jitter)
+
+        if self.cpu_budget_pct <= 0.0:
+            raise ValueError("cpu_budget_pct must be > 0.0")
+        if self.rss_soft_limit_mb is not None and self.rss_soft_limit_mb <= 0.0:
+            raise ValueError("rss_soft_limit_mb must be > 0.0 or None")
+        if self.max_throttle_factor < 1.0:
+            raise ValueError("max_throttle_factor must be >= 1.0")
+        if self.watch_poll_interval <= 0.0:
+            raise ValueError("watch_poll_interval must be > 0.0")
+
+        normalized_paths = tuple(Path(p) for p in self.watch_paths)
+        object.__setattr__(self, "watch_paths", normalized_paths)
+
+
+@dataclass(frozen=True)
+class WakeEvent:
+    """Outcome returned by :meth:`AdaptiveScheduler.wait`."""
+
+    reason: str
+    woken: bool
+    stopped: bool
+    slept_seconds: float
+    interval_seconds: float
+    changed_paths: tuple[str, ...] = ()
+
+
+def _stat_signature(path: Path) -> tuple[bool, int | None, int | None]:
+    """Return a lightweight ``(exists, mtime_ns, size)`` signature for ``path``."""
+    try:
+        st = path.stat()
+    except OSError:
+        return (False, None, None)
+    return (True, int(st.st_mtime_ns), int(st.st_size))
+
+
+class AdaptiveScheduler:
+    """Event-driven idle scheduler with adaptive backoff and CPU/RSS self-throttle."""
+
+    def __init__(
+        self,
+        config: AdaptiveSchedulerConfig | None = None,
+        *,
+        backoff_schedule: Sequence[float] | None = None,
+        jitter_ratio: float | None = None,
+        cpu_budget_pct: float | None = None,
+        rss_soft_limit_mb: float | None = None,
+        max_throttle_factor: float | None = None,
+        watch_paths: Sequence[Path | str] | None = None,
+        watch_poll_interval: float | None = None,
+        wall_clock: Callable[[], float] = time.monotonic,
+        cpu_clock: Callable[[], float] = time.process_time,
+        rss_sampler: Callable[[], float | None] = get_process_rss_mb,
+        rng: random.Random | None = None,
+    ) -> None:
+        base = config or AdaptiveSchedulerConfig()
+        self.config = AdaptiveSchedulerConfig(
+            backoff_schedule=(
+                tuple(float(v) for v in backoff_schedule)
+                if backoff_schedule is not None
+                else base.backoff_schedule
+            ),
+            jitter_ratio=base.jitter_ratio if jitter_ratio is None else jitter_ratio,
+            cpu_budget_pct=base.cpu_budget_pct if cpu_budget_pct is None else cpu_budget_pct,
+            rss_soft_limit_mb=(
+                base.rss_soft_limit_mb if rss_soft_limit_mb is None else rss_soft_limit_mb
+            ),
+            max_throttle_factor=(
+                base.max_throttle_factor if max_throttle_factor is None else max_throttle_factor
+            ),
+            watch_paths=(
+                tuple(Path(p) for p in watch_paths)
+                if watch_paths is not None
+                else base.watch_paths
+            ),
+            watch_poll_interval=(
+                base.watch_poll_interval if watch_poll_interval is None else watch_poll_interval
+            ),
+        )
+
+        self._wall_clock = wall_clock
+        self._cpu_clock = cpu_clock
+        self._rss_sampler = rss_sampler
+        self._rng = rng if rng is not None else random.Random()
+
+        self._lock = threading.Lock()
+        self._wake_event = threading.Event()
+        self._stopped = False
+        self._idle_streak = 0
+        self._wake_count = 0
+        self._last_wake_reason: str | None = None
+        self._pending_reason: str | None = None
+
+        self._watch_paths: list[Path] = list(self.config.watch_paths)
+        self._watch_baseline: dict[str, tuple[bool, int | None, int | None]] = {
+            str(p): _stat_signature(p) for p in self._watch_paths
+        }
+
+        self._last_wall = self._wall_clock()
+        self._last_cpu = self._cpu_clock()
+        self._cpu_pct: float = 0.0
+        self._rss_mb: float | None = None
+        self._throttle_factor: float = 1.0
+        self._throttled: bool = False
+        self._installed_signals: dict[int, Any] = {}
+
+    @property
+    def current_interval(self) -> float:
+        """Current unthrottled backoff interval in seconds."""
+        with self._lock:
+            return self._compute_base_interval_locked()
+
+    @property
+    def idle_streak(self) -> int:
+        with self._lock:
+            return self._idle_streak
+
+    @property
+    def wake_count(self) -> int:
+        with self._lock:
+            return self._wake_count
+
+    @property
+    def last_wake_reason(self) -> str | None:
+        with self._lock:
+            return self._last_wake_reason
+
+    @property
+    def is_stopped(self) -> bool:
+        with self._lock:
+            return self._stopped
+
+    def _compute_base_interval_locked(self) -> float:
+        schedule = self.config.backoff_schedule
+        if self._idle_streak <= 0:
+            return schedule[0]
+        idx = min(self._idle_streak, len(schedule) - 1)
+        return schedule[idx]
+
+    def _apply_jitter(self, interval: float) -> float:
+        ratio = self.config.jitter_ratio
+        if ratio <= 0.0:
+            return interval
+        factor = 1.0 + self._rng.uniform(-ratio, ratio)
+        return max(0.0, interval * factor)
+
+    def _sample_resources_locked(self) -> tuple[float, float | None, bool, float]:
+        now_wall = self._wall_clock()
+        now_cpu = self._cpu_clock()
+        wall_delta = now_wall - self._last_wall
+        cpu_delta = now_cpu - self._last_cpu
+
+        if wall_delta > 0.0:
+            self._cpu_pct = max(0.0, (cpu_delta / wall_delta) * 100.0)
+            self._last_wall = now_wall
+            self._last_cpu = now_cpu
+
+        self._rss_mb = self._rss_sampler()
+
+        factor = 1.0
+        if self._cpu_pct > self.config.cpu_budget_pct:
+            cpu_ratio = self._cpu_pct / self.config.cpu_budget_pct
+            factor = max(factor, cpu_ratio)
+
+        limit_mb = self.config.rss_soft_limit_mb
+        if limit_mb is not None and self._rss_mb is not None and self._rss_mb > limit_mb:
+            rss_ratio = self._rss_mb / limit_mb
+            factor = max(factor, rss_ratio)
+
+        if factor > 1.0:
+            self._throttle_factor = min(factor, self.config.max_throttle_factor)
+            self._throttled = True
+        else:
+            self._throttle_factor = 1.0
+            self._throttled = False
+
+        return self._cpu_pct, self._rss_mb, self._throttled, self._throttle_factor
+
+    def sample_resources(self) -> dict[str, Any]:
+        """Refresh rolling CPU% and RSS telemetry and update throttle state."""
+        with self._lock:
+            cpu_pct, rss_mb, throttled, throttle_factor = self._sample_resources_locked()
+            base_interval = self._compute_base_interval_locked()
+            return {
+                "cpu_pct": round(cpu_pct, 4),
+                "rss_mb": rss_mb,
+                "throttled": throttled,
+                "throttle_factor": round(throttle_factor, 4),
+                "effective_interval": round(base_interval * throttle_factor, 6),
+            }
+
+    def record_activity(self) -> float:
+        """Reset idle backoff to the base interval after productive work."""
+        with self._lock:
+            self._idle_streak = 0
+            return self._compute_base_interval_locked()
+
+    def on_work(self) -> float:
+        """Alias for :meth:`record_activity`."""
+        return self.record_activity()
+
+    def record_idle(self) -> float:
+        """Advance idle streak one step along the backoff schedule."""
+        with self._lock:
+            self._idle_streak += 1
+            return self._compute_base_interval_locked()
+
+    def record_tick(self, *, had_work: bool) -> float:
+        """Update backoff state based on whether the last tick had work."""
+        return self.record_activity() if had_work else self.record_idle()
+
+    def step(self, *, had_work: bool) -> float:
+        """Alias for :meth:`record_tick`."""
+        return self.record_tick(had_work=had_work)
+
+    def notify(self, reason: str = "ipc") -> None:
+        """Immediately wake a sleeping :meth:`wait` call."""
+        with self._lock:
+            self._pending_reason = reason
+            self._last_wake_reason = reason
+            self._wake_count += 1
+        self._wake_event.set()
+
+    def wake(self, reason: str = "wake") -> None:
+        """Alias for :meth:`notify` with default reason ``'wake'``."""
+        self.notify(reason=reason)
+
+    def stop(self, reason: str = "stop") -> None:
+        """Cooperatively stop the scheduler and wake any blocked :meth:`wait`."""
+        with self._lock:
+            self._stopped = True
+            self._pending_reason = reason
+            self._last_wake_reason = reason
+            self._wake_count += 1
+        self._wake_event.set()
+
+    def close(self) -> None:
+        """Stop the scheduler and restore any installed signal handlers."""
+        self.stop(reason="close")
+        self.restore_signal_handlers()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def register_watch_path(self, path: Path | str) -> Path:
+        """Add ``path`` to the lightweight filesystem-change watch set."""
+        p = Path(path)
+        key = str(p)
+        with self._lock:
+            if p not in self._watch_paths:
+                self._watch_paths.append(p)
+            self._watch_baseline[key] = _stat_signature(p)
+        return p
+
+    def unregister_watch_path(self, path: Path | str) -> bool:
+        """Remove ``path`` from the filesystem-change watch set."""
+        p = Path(path)
+        key = str(p)
+        with self._lock:
+            try:
+                self._watch_paths.remove(p)
+            except ValueError:
+                return False
+            self._watch_baseline.pop(key, None)
+            return True
+
+    def _check_watch_paths(self) -> tuple[str, ...]:
+        with self._lock:
+            paths = list(self._watch_paths)
+            baseline = dict(self._watch_baseline)
+
+        if not paths:
+            return ()
+
+        changed: list[str] = []
+        updates: dict[str, tuple[bool, int | None, int | None]] = {}
+        for path in paths:
+            key = str(path)
+            sig = _stat_signature(path)
+            prev = baseline.get(key)
+            if prev is not None and sig != prev:
+                changed.append(key)
+            updates[key] = sig
+
+        with self._lock:
+            self._watch_baseline.update(updates)
+
+        return tuple(changed)
+
+    def handle_signal(self, signum: int, _frame: Any = None) -> None:
+        """Signal handler that safely triggers an immediate wake."""
+        self.wake(reason=f"signal:{signum}")
+
+    def install_signal_wake(self, signals: Sequence[int] | None = None) -> tuple[int, ...]:
+        """Install :meth:`handle_signal` for the given OS signals."""
+        if signals is None:
+            candidates = [signal.SIGINT, signal.SIGTERM]
+            if hasattr(signal, "SIGBREAK"):
+                candidates.append(signal.SIGBREAK)  # type: ignore[attr-defined]
+            signals = tuple(candidates)
+
+        installed: list[int] = []
+        for sig in signals:
+            prev = signal.getsignal(sig)
+            signal.signal(sig, self.handle_signal)
+            self._installed_signals[sig] = prev
+            installed.append(sig)
+        return tuple(installed)
+
+    def restore_signal_handlers(self) -> None:
+        """Restore signal handlers previously replaced by :meth:`install_signal_wake`."""
+        for sig, prev in list(self._installed_signals.items()):
+            try:
+                signal.signal(sig, prev)
+            except (OSError, ValueError):
+                pass
+        self._installed_signals.clear()
+
+    def _effective_interval_seconds(self) -> float:
+        with self._lock:
+            self._sample_resources_locked()
+            base_interval = self._compute_base_interval_locked()
+            effective = base_interval * self._throttle_factor
+        return self._apply_jitter(effective)
+
+    def wait(self, timeout: float | None = None) -> WakeEvent:
+        """Sleep on ``threading.Event`` until notified, stopped, fs-change, or timeout.
+
+        When no ``watch_paths`` are registered, this executes a single pure
+        ``threading.Event.wait(timeout)`` call with zero polling.
+        """
+        start = self._wall_clock()
+        if timeout is None:
+            target_timeout = self._effective_interval_seconds()
+        else:
+            target_timeout = max(0.0, float(timeout))
+
+        with self._lock:
+            if self._stopped:
+                reason = self._pending_reason or "stop"
+                return WakeEvent(
+                    reason=reason,
+                    woken=True,
+                    stopped=True,
+                    slept_seconds=0.0,
+                    interval_seconds=target_timeout,
+                )
+            has_watches = bool(self._watch_paths)
+
+        if not has_watches:
+            woken = self._wake_event.wait(timeout=target_timeout)
+            elapsed = max(0.0, self._wall_clock() - start)
+            if woken:
+                with self._lock:
+                    reason = self._pending_reason or "wake"
+                    stopped = self._stopped
+                    if not stopped:
+                        self._pending_reason = None
+                        self._wake_event.clear()
+                return WakeEvent(
+                    reason=reason,
+                    woken=True,
+                    stopped=stopped,
+                    slept_seconds=elapsed,
+                    interval_seconds=target_timeout,
+                )
+            with self._lock:
+                self._last_wake_reason = "timeout"
+            return WakeEvent(
+                reason="timeout",
+                woken=False,
+                stopped=False,
+                slept_seconds=elapsed,
+                interval_seconds=target_timeout,
+            )
+
+        deadline = start + target_timeout
+        poll_step = self.config.watch_poll_interval
+        while True:
+            changed = self._check_watch_paths()
+            if changed:
+                elapsed = max(0.0, self._wall_clock() - start)
+                with self._lock:
+                    self._last_wake_reason = "fs_change"
+                    self._wake_count += 1
+                    stopped = self._stopped
+                return WakeEvent(
+                    reason="fs_change",
+                    woken=True,
+                    stopped=stopped,
+                    slept_seconds=elapsed,
+                    interval_seconds=target_timeout,
+                    changed_paths=changed,
+                )
+
+            remaining = deadline - self._wall_clock()
+            if remaining <= 0.0:
+                elapsed = max(0.0, self._wall_clock() - start)
+                with self._lock:
+                    self._last_wake_reason = "timeout"
+                return WakeEvent(
+                    reason="timeout",
+                    woken=False,
+                    stopped=False,
+                    slept_seconds=elapsed,
+                    interval_seconds=target_timeout,
+                )
+
+            woken = self._wake_event.wait(timeout=min(poll_step, remaining))
+            if woken:
+                elapsed = max(0.0, self._wall_clock() - start)
+                with self._lock:
+                    reason = self._pending_reason or "wake"
+                    stopped = self._stopped
+                    if not stopped:
+                        self._pending_reason = None
+                        self._wake_event.clear()
+                return WakeEvent(
+                    reason=reason,
+                    woken=True,
+                    stopped=stopped,
+                    slept_seconds=elapsed,
+                    interval_seconds=target_timeout,
+                )
+
+    def sleep(self, timeout: float | None = None) -> WakeEvent:
+        """Alias for :meth:`wait`."""
+        return self.wait(timeout=timeout)
+
+    def snapshot(self) -> dict[str, Any]:
+        """Return structured telemetry for observability and tests."""
+        with self._lock:
+            base_interval = self._compute_base_interval_locked()
+            effective = base_interval * self._throttle_factor
+            return {
+                "current_interval": round(base_interval, 6),
+                "effective_interval": round(effective, 6),
+                "idle_streak": self._idle_streak,
+                "wake_count": self._wake_count,
+                "last_wake_reason": self._last_wake_reason,
+                "is_stopped": self._stopped,
+                "cpu_pct": round(self._cpu_pct, 4),
+                "rss_mb": self._rss_mb,
+                "throttled": self._throttled,
+                "throttle_factor": round(self._throttle_factor, 4),
+                "backoff_schedule": self.config.backoff_schedule,
+                "cpu_budget_pct": self.config.cpu_budget_pct,
+                "rss_soft_limit_mb": self.config.rss_soft_limit_mb,
+                "max_throttle_factor": self.config.max_throttle_factor,
+                "watch_paths": tuple(str(p) for p in self._watch_paths),
+            }

@@ -212,3 +212,48 @@ def test_monotonic_ratchet_gate_modes_and_runner_wiring(tmp_path: Path) -> None:
     )
     assert plan["ok"] is False
     assert plan["reason"] == REASON_MONOTONIC_RATCHET_FAILED
+
+
+def test_monotonic_ratchet_gate_utc_key_expiration_and_recent_spike(tmp_path: Path) -> None:
+    # Old entries using the real "utc" key expire cleanly outside degraded_window_seconds.
+    stale_log = tmp_path / "stale_utc_degraded_organs.jsonl"
+    stale_log.write_text(
+        "\n".join(
+            json.dumps(
+                {"utc": "2020-01-01T00:00:00Z", "organ": "stale_utc_organ", "error": f"old {i}"}
+            )
+            for i in range(5)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    res_stale = run_monotonic_ratchet_gate(
+        tmp_path,
+        degraded_organs_path=stale_log,
+        degraded_window_seconds=3600,
+    )
+    assert res_stale.ok is True
+    assert res_stale.passed is True
+    assert res_stale.failures == []
+    assert res_stale.checks["degraded_organs"]["spiking_organs"] == {}
+
+    # Recent >=3 spike using the real "utc" key still fails closed.
+    recent_log = tmp_path / "recent_utc_degraded_organs.jsonl"
+    now_iso = _utc_now_iso()
+    recent_log.write_text(
+        "\n".join(
+            json.dumps({"utc": now_iso, "organ": "recent_utc_organ", "error": f"boom {i}"})
+            for i in range(3)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    res_recent = run_monotonic_ratchet_gate(
+        tmp_path,
+        degraded_organs_path=recent_log,
+        degraded_window_seconds=3600,
+    )
+    assert res_recent.ok is False
+    assert res_recent.passed is False
+    assert "degraded_organs_spike" in res_recent.failures
+    assert res_recent.checks["degraded_organs"]["spiking_organs"] == {"recent_utc_organ": 3}

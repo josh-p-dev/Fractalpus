@@ -197,7 +197,11 @@ def run_monotonic_ratchet_gate(
             if not isinstance(entry, dict):
                 continue
             ts_val = _parse_entry_timestamp(
-                entry.get("timestamp") or entry.get("ts") or entry.get("created_at")
+                entry.get("utc")
+                or entry.get("timestamp")
+                or entry.get("timestamp_utc")
+                or entry.get("ts")
+                or entry.get("created_at")
             )
             if (
                 ts_val is not None

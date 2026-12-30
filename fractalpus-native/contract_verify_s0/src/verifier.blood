@@ -1,0 +1,1031 @@
+namespace contract_verify_s0
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool
+    pub error: str
+}
+
+// --- Schema Verification Types ---
+
+@derive(std.Json)
+pub struct VerifySchemaInput {
+    pub name: str
+    pub producer: str
+    pub consumer: str
+    pub kind: str
+    pub expected_sha256: str
+    pub published_sha256: str
+    pub local_sha256: str
+    pub has_published: bool
+}
+
+@derive(std.Json)
+pub struct VerifySchemaResponse {
+    pub ok: bool
+    pub valid: bool
+    pub status: str
+    pub code: str
+    pub reason: str
+    pub contract: str
+    pub producer_lane: str
+    pub consumer_lane: str
+    pub expected_sha256: str
+    pub actual_sha256: str
+}
+
+// --- Conservation Verification Types ---
+
+@derive(std.Json)
+pub struct VerifyConservationInput {
+    pub total_min: i64
+    pub total_max: i64
+    pub weights: Vec<i64>
+    pub denominator: i64
+    pub max_dust: i64
+    pub allow_over_allocation: bool
+    pub rounding_mode: str
+}
+
+@derive(std.Json)
+pub struct VerifyConservationResponse {
+    pub ok: bool
+    pub status: str
+    pub rounding_mode: str
+    pub bounded_exhaustive: bool
+    pub checked_points: u64
+    pub reason: str
+    pub has_counterexample: bool
+    pub ce_total: i64
+    pub ce_parts_sum: i64
+    pub ce_dust: i64
+    pub ce_parts: Vec<i64>
+}
+
+// --- Equivalence Verification Types ---
+
+@derive(std.Json)
+pub struct VerifyEquivalenceInput {
+    pub lhs: str
+    pub rhs: str
+    pub relation: str
+    pub a_min: i64
+    pub a_max: i64
+    pub b_min: i64
+    pub b_max: i64
+    pub d_min: i64
+    pub d_max: i64
+    pub lhs_rounding: str
+    pub rhs_rounding: str
+}
+
+@derive(std.Json)
+pub struct VerifyEquivalenceResponse {
+    pub ok: bool
+    pub status: str
+    pub bounded_exhaustive: bool
+    pub checked_points: u64
+    pub reason: str
+    pub has_counterexample: bool
+    pub ce_a: i64
+    pub ce_b: i64
+    pub ce_d: i64
+    pub ce_lhs: i64
+    pub ce_rhs: i64
+}
+
+// --- Monotonicity Verification Types ---
+
+@derive(std.Json)
+pub struct VerifyMonotonicityInput {
+    pub operation: str
+    pub x_min: i64
+    pub x_max: i64
+    pub b_min: i64
+    pub b_max: i64
+    pub d_min: i64
+    pub d_max: i64
+    pub rounding_mode: str
+}
+
+@derive(std.Json)
+pub struct VerifyMonotonicityResponse {
+    pub ok: bool
+    pub status: str
+    pub bounded_exhaustive: bool
+    pub checked_points: u64
+    pub reason: str
+    pub has_counterexample: bool
+    pub ce_x1: i64
+    pub ce_x2: i64
+    pub ce_b: i64
+    pub ce_d: i64
+    pub ce_y1: i64
+    pub ce_y2: i64
+}
+
+// --- ASCII Validation Helpers ---
+
+priv fn is_lower_alnum(c: u8) -> bool needs {} {
+    (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+}
+
+priv fn is_name_rest_char(c: u8) -> bool needs {} {
+    is_lower_alnum(c) || c == 95u8 || c == 46u8 || c == 45u8
+}
+
+priv fn is_lower_hex(c: u8) -> bool needs {} {
+    (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+}
+
+priv fn is_valid_contract_name(name: str) -> bool needs {} {
+    let n = name.len()
+    if (n < 1u64 || n > 120u64) {
+        return false
+    }
+    if (!is_lower_alnum(name.byte(0u64))) {
+        return false
+    }
+    let i = 1u64
+    while (i < n) {
+        if (!is_name_rest_char(name.byte(i))) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn is_valid_sha256_hex(s: str) -> bool needs {} {
+    if (s.len() != 64u64) {
+        return false
+    }
+    let i = 0u64
+    while (i < 64u64) {
+        if (!is_lower_hex(s.byte(i))) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn schema_reject(input: VerifySchemaInput, code: str, reason: str, actual: str) -> str needs {} {
+    std.json.encode(VerifySchemaResponse {
+        ok: true,
+        valid: false,
+        status: "REJECTED",
+        code: code.clone(),
+        reason: reason.clone(),
+        contract: input.name.clone(),
+        producer_lane: input.producer.clone(),
+        consumer_lane: input.consumer.clone(),
+        expected_sha256: input.expected_sha256.clone(),
+        actual_sha256: actual.clone(),
+    })
+}
+
+pub fn verify_schema_json(raw_json: str) -> str needs {} {
+    let input = std.json.decode<VerifySchemaInput>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return std.json.encode(ErrorResponse {
+                ok: false,
+                error: "invalid_json",
+            })
+        }
+    }
+
+    if (!is_valid_contract_name(input.name)) {
+        return schema_reject(input, "INVALID_NAME", "invalid contract name", input.local_sha256)
+    }
+
+    let prod_trimmed = input.producer.trim()
+    if (input.producer.is_empty() || input.producer != prod_trimmed) {
+        return schema_reject(input, "INVALID_PRODUCER", "invalid producer", input.local_sha256)
+    }
+
+    let cons_trimmed = input.consumer.trim()
+    if (input.consumer.is_empty() || input.consumer != cons_trimmed || input.consumer == input.producer) {
+        return schema_reject(input, "INVALID_CONSUMER", "expected a distinct consumer lane", input.local_sha256)
+    }
+
+    if (input.kind != "json" && input.kind != "abi" && input.kind != "dataclass") {
+        return schema_reject(input, "INVALID_KIND", "invalid contract kind or empty schema", input.local_sha256)
+    }
+
+    if (!is_valid_sha256_hex(input.expected_sha256)) {
+        return schema_reject(input, "INVALID_PIN", "invalid SHA-256 pin", input.local_sha256)
+    }
+
+    if (!input.has_published) {
+        return schema_reject(input, "MISSING_SNAPSHOT", "missing snapshot", "")
+    }
+
+    if (input.published_sha256 != input.expected_sha256) {
+        return schema_reject(input, "SNAPSHOT_PIN_MISMATCH", "snapshot pin mismatch", input.published_sha256)
+    }
+
+    if (input.local_sha256 != input.expected_sha256) {
+        return schema_reject(input, "CONSUMER_SCHEMA_DRIFT", "consumer schema drift", input.local_sha256)
+    }
+
+    std.json.encode(VerifySchemaResponse {
+        ok: true,
+        valid: true,
+        status: "ACCEPTED",
+        code: "",
+        reason: "",
+        contract: input.name,
+        producer_lane: input.producer,
+        consumer_lane: input.consumer,
+        expected_sha256: input.expected_sha256,
+        actual_sha256: input.local_sha256,
+    })
+}
+
+// --- Exact Integer Rounding (matching Python // Euclidean floor for d > 0) ---
+
+priv fn floor_div_pos(num: i64, d: i64) -> i64 needs {} {
+    let q = num / d
+    let r = num % d
+    if (r < 0i64) {
+        q - 1i64
+    } else {
+        q
+    }
+}
+
+priv fn ceil_div_pos(num: i64, d: i64) -> i64 needs {} {
+    let q = num / d
+    let r = num % d
+    if (r > 0i64) {
+        q + 1i64
+    } else {
+        q
+    }
+}
+
+priv fn abs_i64_safe(x: i64) -> Option<i64> needs {} {
+    if (x == -9223372036854775807i64 - 1i64) {
+        return .None
+    }
+    if (x < 0i64) { .Some(-x) } else { .Some(x) }
+}
+
+priv fn mul_i64_safe(a: i64, b: i64) -> Option<i64> needs {} {
+    if (a == 0i64 || b == 0i64) {
+        return .Some(0i64)
+    }
+    let aa_opt = abs_i64_safe(a)
+    let ab_opt = abs_i64_safe(b)
+    if (aa_opt is .Some(aa)) {
+        if (ab_opt is .Some(ab)) {
+            let max_i64 = 9223372036854775807i64
+            if (aa > max_i64 / ab) {
+                return .None
+            }
+            return .Some(a * b)
+        }
+    }
+    .None
+}
+
+priv fn add_i64_safe(a: i64, b: i64) -> Option<i64> needs {} {
+    let max_i64 = 9223372036854775807i64
+    let min_i64 = -9223372036854775807i64 - 1i64
+    if (b > 0i64 && a > max_i64 - b) {
+        return .None
+    }
+    if (b < 0i64 && a < min_i64 - b) {
+        return .None
+    }
+    .Some(a + b)
+}
+
+pub fn round_div_safe(num: i64, d: i64, mode: str) -> Option<i64> needs {} {
+    if (d <= 0i64) {
+        return .None
+    }
+    if (mode == "FLOOR") {
+        return .Some(floor_div_pos(num, d))
+    }
+    if (mode == "CEIL") {
+        return .Some(ceil_div_pos(num, d))
+    }
+    if (mode == "TRUNC") {
+        return .Some(num / d)
+    }
+    if (mode == "HALF_UP") {
+        // Check overflow for 2 * num + d
+        let two_num_opt = mul_i64_safe(2i64, num)
+        if (two_num_opt is .Some(two_num)) {
+            let sum_opt = add_i64_safe(two_num, d)
+            if (sum_opt is .Some(sum)) {
+                let two_d_opt = mul_i64_safe(2i64, d)
+                if (two_d_opt is .Some(two_d)) {
+                    return .Some(floor_div_pos(sum, two_d))
+                }
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+// --- Conservation Verification ---
+
+priv struct ConservationCheckResult {
+    pub overflow: bool
+    pub violated: bool
+    pub parts_sum: i64
+    pub dust: i64
+    pub parts: Vec<i64>
+}
+
+priv fn check_conservation_point(
+    total: i64,
+    weights: Vec<i64>,
+    d: i64,
+    max_dust: i64,
+    allow_over: bool,
+    mode: str,
+) -> ConservationCheckResult needs {} {
+    let parts = Vec.new()
+    let sum = 0i64
+    let i = 0u64
+    while (i < weights.len()) {
+        let num_opt = mul_i64_safe(total, weights[i])
+        if (num_opt is .Some(num)) {
+            let p_opt = round_div_safe(num, d, mode)
+            if (p_opt is .Some(p)) {
+                let new_sum_opt = add_i64_safe(sum, p)
+                if (new_sum_opt is .Some(new_sum)) {
+                    parts.push(p)
+                    sum = new_sum
+                } else {
+                    return ConservationCheckResult {
+                        overflow: true,
+                        violated: false,
+                        parts_sum: 0i64,
+                        dust: 0i64,
+                        parts: Vec.new(),
+                    }
+                }
+            } else {
+                return ConservationCheckResult {
+                    overflow: true,
+                    violated: false,
+                    parts_sum: 0i64,
+                    dust: 0i64,
+                    parts: Vec.new(),
+                }
+            }
+        } else {
+            return ConservationCheckResult {
+                overflow: true,
+                violated: false,
+                parts_sum: 0i64,
+                dust: 0i64,
+                parts: Vec.new(),
+            }
+        }
+        i = i + 1u64
+    }
+
+    let dust = total - sum
+    let violated = if (allow_over) {
+        let abs_dust = if (dust < 0i64) { -dust } else { dust }
+        abs_dust > max_dust
+    } else {
+        sum > total || dust > max_dust
+    }
+
+    ConservationCheckResult {
+        overflow: false,
+        violated,
+        parts_sum: sum,
+        dust,
+        parts,
+    }
+}
+
+pub fn verify_conservation_json(raw_json: str) -> str needs {} {
+    let input = std.json.decode<VerifyConservationInput>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return std.json.encode(ErrorResponse {
+                ok: false,
+                error: "invalid_json",
+            })
+        }
+    }
+
+    if (input.denominator <= 0i64 || input.total_min > input.total_max) {
+        return std.json.encode(VerifyConservationResponse {
+            ok: true,
+            status: "UNKNOWN",
+            rounding_mode: input.rounding_mode,
+            bounded_exhaustive: false,
+            checked_points: 0u64,
+            reason: "invalid_bounds_or_denominator",
+            has_counterexample: false,
+            ce_total: 0i64,
+            ce_parts_sum: 0i64,
+            ce_dust: 0i64,
+            ce_parts: Vec.new(),
+        })
+    }
+
+    if (input.rounding_mode != "FLOOR" && input.rounding_mode != "CEIL" && input.rounding_mode != "HALF_UP" && input.rounding_mode != "TRUNC") {
+        return std.json.encode(VerifyConservationResponse {
+            ok: true,
+            status: "UNKNOWN",
+            rounding_mode: input.rounding_mode,
+            bounded_exhaustive: false,
+            checked_points: 0u64,
+            reason: "unsupported_rounding_mode",
+            has_counterexample: false,
+            ce_total: 0i64,
+            ce_parts_sum: 0i64,
+            ce_dust: 0i64,
+            ce_parts: Vec.new(),
+        })
+    }
+
+    let span = input.total_max - input.total_min
+    let is_exhaustive = span <= 10000i64
+
+    if (is_exhaustive) {
+        let checked = 0u64
+        let t = input.total_min
+        while (t <= input.total_max) {
+            let res = check_conservation_point(
+                t,
+                input.weights,
+                input.denominator,
+                input.max_dust,
+                input.allow_over_allocation,
+                input.rounding_mode,
+            )
+            checked = checked + 1u64
+            if (res.overflow) {
+                return std.json.encode(VerifyConservationResponse {
+                    ok: true,
+                    status: "UNKNOWN",
+                    rounding_mode: input.rounding_mode,
+                    bounded_exhaustive: false,
+                    checked_points: checked,
+                    reason: "i64_overflow_fallback",
+                    has_counterexample: false,
+                    ce_total: 0i64,
+                    ce_parts_sum: 0i64,
+                    ce_dust: 0i64,
+                    ce_parts: Vec.new(),
+                })
+            }
+            if (res.violated) {
+                return std.json.encode(VerifyConservationResponse {
+                    ok: true,
+                    status: "COUNTEREXAMPLE",
+                    rounding_mode: input.rounding_mode,
+                    bounded_exhaustive: true,
+                    checked_points: checked,
+                    reason: "conservation_violated",
+                    has_counterexample: true,
+                    ce_total: t,
+                    ce_parts_sum: res.parts_sum,
+                    ce_dust: res.dust,
+                    ce_parts: res.parts,
+                })
+            }
+            if (t == input.total_max) {
+                break
+            }
+            t = t + 1i64
+        }
+        return std.json.encode(VerifyConservationResponse {
+            ok: true,
+            status: "PROVED",
+            rounding_mode: input.rounding_mode,
+            bounded_exhaustive: true,
+            checked_points: checked,
+            reason: "",
+            has_counterexample: false,
+            ce_total: 0i64,
+            ce_parts_sum: 0i64,
+            ce_dust: 0i64,
+            ce_parts: Vec.new(),
+        })
+    }
+
+    // Non-exhaustive: check boundary points first
+    let boundaries = [input.total_min, input.total_max]
+    let checked = 0u64
+    let bi = 0u64
+    while (bi < boundaries.len()) {
+        let bt = boundaries[bi]
+        let res = check_conservation_point(
+            bt,
+            input.weights,
+            input.denominator,
+            input.max_dust,
+            input.allow_over_allocation,
+            input.rounding_mode,
+        )
+        checked = checked + 1u64
+        if (res.overflow) {
+            return std.json.encode(VerifyConservationResponse {
+                ok: true,
+                status: "UNKNOWN",
+                rounding_mode: input.rounding_mode,
+                bounded_exhaustive: false,
+                checked_points: checked,
+                reason: "i64_overflow_fallback",
+                has_counterexample: false,
+                ce_total: 0i64,
+                ce_parts_sum: 0i64,
+                ce_dust: 0i64,
+                ce_parts: Vec.new(),
+            })
+        }
+        if (res.violated) {
+            return std.json.encode(VerifyConservationResponse {
+                ok: true,
+                status: "COUNTEREXAMPLE",
+                rounding_mode: input.rounding_mode,
+                bounded_exhaustive: false,
+                checked_points: checked,
+                reason: "conservation_violated",
+                has_counterexample: true,
+                ce_total: bt,
+                ce_parts_sum: res.parts_sum,
+                ce_dust: res.dust,
+                ce_parts: res.parts,
+            })
+        }
+        bi = bi + 1u64
+    }
+
+    std.json.encode(VerifyConservationResponse {
+        ok: true,
+        status: "UNKNOWN",
+        rounding_mode: input.rounding_mode,
+        bounded_exhaustive: false,
+        checked_points: checked,
+        reason: "non_exhaustive_s0_range",
+        has_counterexample: false,
+        ce_total: 0i64,
+        ce_parts_sum: 0i64,
+        ce_dust: 0i64,
+        ce_parts: Vec.new(),
+    })
+}
+
+// --- Equivalence & Formulation Evaluation ---
+
+priv fn eval_formulation_safe(name: str, a: i64, b: i64, d: i64, mode: str) -> Option<i64> needs {} {
+    if (d <= 0i64) {
+        return .None
+    }
+    if (name == "mul_then_div") {
+        let p_opt = mul_i64_safe(a, b)
+        if (p_opt is .Some(p)) {
+            return round_div_safe(p, d, mode)
+        }
+        return .None
+    }
+    if (name == "div_then_mul") {
+        let q_opt = round_div_safe(a, d, mode)
+        if (q_opt is .Some(q)) {
+            return mul_i64_safe(q, b)
+        }
+        return .None
+    }
+    if (name == "div_b_then_mul") {
+        let q_opt = round_div_safe(b, d, mode)
+        if (q_opt is .Some(q)) {
+            return mul_i64_safe(a, q)
+        }
+        return .None
+    }
+    if (name == "mul_then_floor") {
+        let p_opt = mul_i64_safe(a, b)
+        if (p_opt is .Some(p)) {
+            return round_div_safe(p, d, "FLOOR")
+        }
+        return .None
+    }
+    if (name == "mul_then_ceil") {
+        let p_opt = mul_i64_safe(a, b)
+        if (p_opt is .Some(p)) {
+            return round_div_safe(p, d, "CEIL")
+        }
+        return .None
+    }
+    if (name == "mul_then_half_up") {
+        let p_opt = mul_i64_safe(a, b)
+        if (p_opt is .Some(p)) {
+            return round_div_safe(p, d, "HALF_UP")
+        }
+        return .None
+    }
+    if (name == "mul_then_trunc") {
+        let p_opt = mul_i64_safe(a, b)
+        if (p_opt is .Some(p)) {
+            return round_div_safe(p, d, "TRUNC")
+        }
+        return .None
+    }
+    if (name == "naive_half_up") {
+        let p_opt = mul_i64_safe(a, b)
+        if (p_opt is .Some(p)) {
+            let half = d / 2i64
+            let num_opt = add_i64_safe(p, half)
+            if (num_opt is .Some(num)) {
+                return .Some(floor_div_pos(num, d))
+            }
+        }
+        return .None
+    }
+    if (name == "scale_down_then_up") {
+        let p_opt = mul_i64_safe(a, b)
+        if (p_opt is .Some(p)) {
+            let scaled_opt = round_div_safe(p, d, mode)
+            if (scaled_opt is .Some(scaled)) {
+                return mul_i64_safe(scaled, d)
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn eval_relation(lhs: i64, rhs: i64, rel: str) -> bool needs {} {
+    if (rel == "==") { return lhs == rhs }
+    if (rel == "<=") { return lhs <= rhs }
+    if (rel == ">=") { return lhs >= rhs }
+    if (rel == "<") { return lhs < rhs }
+    if (rel == ">") { return lhs > rhs }
+    false
+}
+
+priv fn is_valid_relation(rel: str) -> bool needs {} {
+    rel == "==" || rel == "<=" || rel == ">=" || rel == "<" || rel == ">"
+}
+
+pub fn verify_equivalence_json(raw_json: str) -> str needs {} {
+    let input = std.json.decode<VerifyEquivalenceInput>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return std.json.encode(ErrorResponse {
+                ok: false,
+                error: "invalid_json",
+            })
+        }
+    }
+
+    if (!is_valid_relation(input.relation)) {
+        return std.json.encode(VerifyEquivalenceResponse {
+            ok: true,
+            status: "UNKNOWN",
+            bounded_exhaustive: false,
+            checked_points: 0u64,
+            reason: "unsupported_relation",
+            has_counterexample: false,
+            ce_a: 0i64,
+            ce_b: 0i64,
+            ce_d: 0i64,
+            ce_lhs: 0i64,
+            ce_rhs: 0i64,
+        })
+    }
+
+    if (input.a_min > input.a_max || input.b_min > input.b_max || input.d_min > input.d_max || input.d_min <= 0i64) {
+        return std.json.encode(VerifyEquivalenceResponse {
+            ok: true,
+            status: "UNKNOWN",
+            bounded_exhaustive: false,
+            checked_points: 0u64,
+            reason: "invalid_bounds_or_denominator",
+            has_counterexample: false,
+            ce_a: 0i64,
+            ce_b: 0i64,
+            ce_d: 0i64,
+            ce_lhs: 0i64,
+            ce_rhs: 0i64,
+        })
+    }
+
+    let a_cnt = (input.a_max - input.a_min + 1i64).to_u64()
+    let b_cnt = (input.b_max - input.b_min + 1i64).to_u64()
+    let d_cnt = (input.d_max - input.d_min + 1i64).to_u64()
+    let is_exhaustive = if (a_cnt > 0u64 && b_cnt > 0u64 && d_cnt > 0u64 && a_cnt <= 25000u64 / b_cnt) {
+        let ab = a_cnt * b_cnt
+        ab <= 25000u64 / d_cnt
+    } else {
+        false
+    }
+
+    if (is_exhaustive) {
+        let checked = 0u64
+        let a = input.a_min
+        while (a <= input.a_max) {
+            let b = input.b_min
+            while (b <= input.b_max) {
+                let d = input.d_min
+                while (d <= input.d_max) {
+                    let lv_opt = eval_formulation_safe(input.lhs, a, b, d, input.lhs_rounding)
+                    let rv_opt = eval_formulation_safe(input.rhs, a, b, d, input.rhs_rounding)
+                    checked = checked + 1u64
+                    if (lv_opt is .Some(lv)) {
+                        if (rv_opt is .Some(rv)) {
+                            if (!eval_relation(lv, rv, input.relation)) {
+                                return std.json.encode(VerifyEquivalenceResponse {
+                                    ok: true,
+                                    status: "COUNTEREXAMPLE",
+                                    bounded_exhaustive: true,
+                                    checked_points: checked,
+                                    reason: "equivalence_violated",
+                                    has_counterexample: true,
+                                    ce_a: a,
+                                    ce_b: b,
+                                    ce_d: d,
+                                    ce_lhs: lv,
+                                    ce_rhs: rv,
+                                })
+                            }
+                        } else {
+                            return std.json.encode(VerifyEquivalenceResponse {
+                                ok: true,
+                                status: "UNKNOWN",
+                                bounded_exhaustive: false,
+                                checked_points: checked,
+                                reason: "i64_overflow_or_unknown_formulation",
+                                has_counterexample: false,
+                                ce_a: 0i64,
+                                ce_b: 0i64,
+                                ce_d: 0i64,
+                                ce_lhs: 0i64,
+                                ce_rhs: 0i64,
+                            })
+                        }
+                    } else {
+                        return std.json.encode(VerifyEquivalenceResponse {
+                            ok: true,
+                            status: "UNKNOWN",
+                            bounded_exhaustive: false,
+                            checked_points: checked,
+                            reason: "i64_overflow_or_unknown_formulation",
+                            has_counterexample: false,
+                            ce_a: 0i64,
+                            ce_b: 0i64,
+                            ce_d: 0i64,
+                            ce_lhs: 0i64,
+                            ce_rhs: 0i64,
+                        })
+                    }
+                    if (d == input.d_max) { break }
+                    d = d + 1i64
+                }
+                if (b == input.b_max) { break }
+                b = b + 1i64
+            }
+            if (a == input.a_max) { break }
+            a = a + 1i64
+        }
+        return std.json.encode(VerifyEquivalenceResponse {
+            ok: true,
+            status: "PROVED",
+            bounded_exhaustive: true,
+            checked_points: checked,
+            reason: "",
+            has_counterexample: false,
+            ce_a: 0i64,
+            ce_b: 0i64,
+            ce_d: 0i64,
+            ce_lhs: 0i64,
+            ce_rhs: 0i64,
+        })
+    }
+
+    // Non-exhaustive: check boundary corners
+    let a_vals = [input.a_min, input.a_max]
+    let b_vals = [input.b_min, input.b_max]
+    let d_vals = [input.d_min, input.d_max]
+    let checked = 0u64
+    let ai = 0u64
+    while (ai < 2u64) {
+        let bi = 0u64
+        while (bi < 2u64) {
+            let di = 0u64
+            while (di < 2u64) {
+                let a = a_vals[ai]
+                let b = b_vals[bi]
+                let d = d_vals[di]
+                let lv_opt = eval_formulation_safe(input.lhs, a, b, d, input.lhs_rounding)
+                let rv_opt = eval_formulation_safe(input.rhs, a, b, d, input.rhs_rounding)
+                checked = checked + 1u64
+                if (lv_opt is .Some(lv)) {
+                    if (rv_opt is .Some(rv)) {
+                        if (!eval_relation(lv, rv, input.relation)) {
+                            return std.json.encode(VerifyEquivalenceResponse {
+                                ok: true,
+                                status: "COUNTEREXAMPLE",
+                                bounded_exhaustive: false,
+                                checked_points: checked,
+                                reason: "equivalence_violated",
+                                has_counterexample: true,
+                                ce_a: a,
+                                ce_b: b,
+                                ce_d: d,
+                                ce_lhs: lv,
+                                ce_rhs: rv,
+                            })
+                        }
+                    }
+                }
+                di = di + 1u64
+            }
+            bi = bi + 1u64
+        }
+        ai = ai + 1u64
+    }
+
+    std.json.encode(VerifyEquivalenceResponse {
+        ok: true,
+        status: "UNKNOWN",
+        bounded_exhaustive: false,
+        checked_points: checked,
+        reason: "non_exhaustive_s0_range",
+        has_counterexample: false,
+        ce_a: 0i64,
+        ce_b: 0i64,
+        ce_d: 0i64,
+        ce_lhs: 0i64,
+        ce_rhs: 0i64,
+    })
+}
+
+// --- Monotonicity Verification ---
+
+pub fn verify_monotonicity_json(raw_json: str) -> str needs {} {
+    let input = std.json.decode<VerifyMonotonicityInput>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return std.json.encode(ErrorResponse {
+                ok: false,
+                error: "invalid_json",
+            })
+        }
+    }
+
+    if (input.x_min > input.x_max || input.b_min > input.b_max || input.d_min > input.d_max || input.d_min <= 0i64) {
+        return std.json.encode(VerifyMonotonicityResponse {
+            ok: true,
+            status: "UNKNOWN",
+            bounded_exhaustive: false,
+            checked_points: 0u64,
+            reason: "invalid_bounds_or_denominator",
+            has_counterexample: false,
+            ce_x1: 0i64,
+            ce_x2: 0i64,
+            ce_b: 0i64,
+            ce_d: 0i64,
+            ce_y1: 0i64,
+            ce_y2: 0i64,
+        })
+    }
+
+    let x_steps = if (input.x_max - input.x_min < 1i64) { 1u64 } else { (input.x_max - input.x_min).to_u64() }
+    let b_cnt = (input.b_max - input.b_min + 1i64).to_u64()
+    let d_cnt = (input.d_max - input.d_min + 1i64).to_u64()
+    let is_exhaustive = if (b_cnt > 0u64 && d_cnt > 0u64 && x_steps <= 50000u64 / b_cnt) {
+        let xb = x_steps * b_cnt
+        xb <= 50000u64 / d_cnt
+    } else {
+        false
+    }
+
+    if (is_exhaustive) {
+        let checked = 0u64
+        let b = input.b_min
+        while (b <= input.b_max) {
+            let d = input.d_min
+            while (d <= input.d_max) {
+                if (input.x_min == input.x_max) {
+                    let y_opt = eval_formulation_safe(input.operation, input.x_min, b, d, input.rounding_mode)
+                    checked = checked + 1u64
+                    if (y_opt is .None) {
+                        return std.json.encode(VerifyMonotonicityResponse {
+                            ok: true,
+                            status: "UNKNOWN",
+                            bounded_exhaustive: false,
+                            checked_points: checked,
+                            reason: "i64_overflow_or_unknown_operation",
+                            has_counterexample: false,
+                            ce_x1: 0i64,
+                            ce_x2: 0i64,
+                            ce_b: 0i64,
+                            ce_d: 0i64,
+                            ce_y1: 0i64,
+                            ce_y2: 0i64,
+                        })
+                    }
+                } else {
+                    let x = input.x_min
+                    let prev_opt = eval_formulation_safe(input.operation, x, b, d, input.rounding_mode)
+                    if (prev_opt is .Some(prev)) {
+                        let prev_y = prev
+                        let prev_x = x
+                        while (x < input.x_max) {
+                            let next_x = x + 1i64
+                            let next_opt = eval_formulation_safe(input.operation, next_x, b, d, input.rounding_mode)
+                            checked = checked + 1u64
+                            if (next_opt is .Some(next_y)) {
+                                if (next_y < prev_y) {
+                                    return std.json.encode(VerifyMonotonicityResponse {
+                                        ok: true,
+                                        status: "COUNTEREXAMPLE",
+                                        bounded_exhaustive: true,
+                                        checked_points: checked,
+                                        reason: "monotonicity_violated",
+                                        has_counterexample: true,
+                                        ce_x1: prev_x,
+                                        ce_x2: next_x,
+                                        ce_b: b,
+                                        ce_d: d,
+                                        ce_y1: prev_y,
+                                        ce_y2: next_y,
+                                    })
+                                }
+                                prev_y = next_y
+                                prev_x = next_x
+                            } else {
+                                return std.json.encode(VerifyMonotonicityResponse {
+                                    ok: true,
+                                    status: "UNKNOWN",
+                                    bounded_exhaustive: false,
+                                    checked_points: checked,
+                                    reason: "i64_overflow_or_unknown_operation",
+                                    has_counterexample: false,
+                                    ce_x1: 0i64,
+                                    ce_x2: 0i64,
+                                    ce_b: 0i64,
+                                    ce_d: 0i64,
+                                    ce_y1: 0i64,
+                                    ce_y2: 0i64,
+                                })
+                            }
+                            x = next_x
+                        }
+                    } else {
+                        return std.json.encode(VerifyMonotonicityResponse {
+                            ok: true,
+                            status: "UNKNOWN",
+                            bounded_exhaustive: false,
+                            checked_points: checked,
+                            reason: "i64_overflow_or_unknown_operation",
+                            has_counterexample: false,
+                            ce_x1: 0i64,
+                            ce_x2: 0i64,
+                            ce_b: 0i64,
+                            ce_d: 0i64,
+                            ce_y1: 0i64,
+                            ce_y2: 0i64,
+                        })
+                    }
+                }
+                if (d == input.d_max) { break }
+                d = d + 1i64
+            }
+            if (b == input.b_max) { break }
+            b = b + 1i64
+        }
+        return std.json.encode(VerifyMonotonicityResponse {
+            ok: true,
+            status: "PROVED",
+            bounded_exhaustive: true,
+            checked_points: checked,
+            reason: "",
+            has_counterexample: false,
+            ce_x1: 0i64,
+            ce_x2: 0i64,
+            ce_b: 0i64,
+            ce_d: 0i64,
+            ce_y1: 0i64,
+            ce_y2: 0i64,
+        })
+    }
+
+    std.json.encode(VerifyMonotonicityResponse {
+        ok: true,
+        status: "UNKNOWN",
+        bounded_exhaustive: false,
+        checked_points: 0u64,
+        reason: "non_exhaustive_s0_range",
+        has_counterexample: false,
+        ce_x1: 0i64,
+        ce_x2: 0i64,
+        ce_b: 0i64,
+        ce_d: 0i64,
+        ce_y1: 0i64,
+        ce_y2: 0i64,
+    })
+}

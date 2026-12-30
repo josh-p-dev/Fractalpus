@@ -12,17 +12,27 @@ Z3 integer division ``/`` across negative, zero, and positive numerators.
 from __future__ import annotations
 
 import importlib
+import json
+import os
+import subprocess
+import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Any, Literal
 
-BackendName = Literal["auto", "z3", "python_fallback"]
-ResolvedBackend = Literal["z3", "python_fallback"]
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
+CONTRACT_VERIFY_S0_ENV_VAR = "FRACTALPUS_CONTRACT_VERIFY_S0_BIN"
+_CONTRACT_VERIFY_S0_TIMEOUT_SEC = 5.0
+
+BackendName = Literal["auto", "blood_s0", "z3", "python_fallback"]
+ResolvedBackend = Literal["blood_s0", "z3", "python_fallback"]
 VerdictStatus = Literal["PROVED", "COUNTEREXAMPLE", "UNKNOWN"]
 RelationOp = Literal["==", "<=", ">=", "<", ">"]
 
-_VALID_BACKENDS: frozenset[str] = frozenset({"auto", "z3", "python_fallback"})
+_VALID_BACKENDS: frozenset[str] = frozenset({"auto", "blood_s0", "z3", "python_fallback"})
 _VALID_RELATIONS: frozenset[str] = frozenset({"==", "<=", ">=", "<", ">"})
 
 _NAMED_FORMULATIONS: frozenset[str] = frozenset(
@@ -79,12 +89,15 @@ _EQUIVALENCE_EXHAUSTIVE_TRIPLES = 25_000
 _MONOTONICITY_EXHAUSTIVE_STEPS = 50_000
 
 __all__ = [
+    "CONTRACT_VERIFY_S0_ENV_VAR",
     "BackendName",
     "FixedPointVerdict",
     "RelationOp",
     "ResolvedBackend",
     "RoundingMode",
     "VerdictStatus",
+    "blood_s0_available",
+    "find_contract_verify_s0_binary",
     "int_div_round",
     "mul_div",
     "normalize_rounding_mode",
@@ -147,10 +160,83 @@ def normalize_rounding_mode(rounding_mode: RoundingMode | str) -> RoundingMode:
     )
 
 
+def find_contract_verify_s0_binary() -> Path | None:
+    """Locate the Pure-Blood S0 ``contract_verify_s0`` binary, or None if unavailable/disabled."""
+    if CONTRACT_VERIFY_S0_ENV_VAR in os.environ:
+        raw_env = os.environ.get(CONTRACT_VERIFY_S0_ENV_VAR, "").strip()
+        if not raw_env:
+            return None
+        candidate = Path(raw_env).expanduser()
+        return candidate if candidate.is_file() else None
+
+    exe_names = (
+        ("contract_verify_s0.exe", "contract_verify_s0")
+        if sys.platform == "win32"
+        else ("contract_verify_s0",)
+    )
+    repo_root = Path(__file__).resolve().parents[2]
+    roots: list[Path] = [repo_root]
+    cwd = Path.cwd()
+    if cwd != repo_root:
+        roots.append(cwd)
+
+    rel_dirs = (
+        Path("fractalpus-native") / "contract_verify_s0",
+        Path("fractalpus-native") / "contract_verify_s0" / "target",
+        Path("fractalpus-native") / "contract_verify_s0" / "target" / "release",
+        Path("fractalpus-native") / "contract_verify_s0" / "target" / "debug",
+    )
+    for root in roots:
+        for rel_dir in rel_dirs:
+            for name in exe_names:
+                candidate = root / rel_dir / name
+                if candidate.is_file():
+                    return candidate
+    return None
+
+
+def _invoke_contract_verify_s0(cmd: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Invoke ``contract_verify_s0 <cmd>`` with JSON stdin and parse JSON stdout.
+
+    Returns ``None`` if the binary is unavailable, exits non-zero, times out,
+    or emits invalid JSON.
+    """
+    binary = find_contract_verify_s0_binary()
+    if binary is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [str(binary), cmd],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+            timeout=_CONTRACT_VERIFY_S0_TIMEOUT_SEC,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        parsed = json.loads(proc.stdout)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(parsed, dict) or parsed.get("ok") is not True:
+        return None
+    return parsed
+
+
+def blood_s0_available() -> bool:
+    """Return True when the compiled Pure-Blood S0 ``contract_verify_s0`` binary is available."""
+    return find_contract_verify_s0_binary() is not None
+
+
 def _import_z3() -> Any | None:
     try:
         return importlib.import_module("z3")
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
 
 
@@ -163,10 +249,18 @@ def resolve_backend(backend: BackendName = "auto") -> ResolvedBackend:
     """Resolve verification backend selection to a concrete backend name."""
     if not isinstance(backend, str) or backend not in _VALID_BACKENDS:
         raise ValueError(
-            f"invalid backend {backend!r}; expected one of: auto, z3, python_fallback"
+            f"invalid backend {backend!r}; expected one of: auto, blood_s0, z3, python_fallback"
         )
     if backend == "python_fallback":
         return "python_fallback"
+    if backend == "blood_s0":
+        if blood_s0_available():
+            return "blood_s0"
+        raise RuntimeError(
+            "blood_s0 backend requested but contract_verify_s0 binary is unavailable"
+        )
+    if backend == "auto" and blood_s0_available():
+        return "blood_s0"
     z3_mod = _import_z3()
     if z3_mod is not None:
         return "z3"
@@ -179,7 +273,7 @@ def resolve_backend(backend: BackendName = "auto") -> ResolvedBackend:
 
 def _require_int(value: Any, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{name} must be an integer, got {type(value).__name__}")
+        raise ValueError(f"{name} must be an integer, got {type(value).__name__}")  # noqa: TRY004
     return value
 
 
@@ -331,7 +425,7 @@ class _UnsupportedSymbolicBranchError(TypeError):
 class _GuardedSymbolicBool:
     """Proxy wrapping a Z3 BoolRef that forbids Python truthiness and coercion."""
 
-    __slots__ = ("raw", "_z3_mod")
+    __slots__ = ("_z3_mod", "raw")
 
     def __init__(self, raw: Any, z3_mod: Any) -> None:
         self.raw = raw
@@ -385,13 +479,13 @@ class _GuardedSymbolicBool:
     def __invert__(self) -> _GuardedSymbolicBool:
         return _GuardedSymbolicBool(self._z3_mod.Not(self.raw), self._z3_mod)
 
-    def __eq__(self, other: Any) -> _GuardedSymbolicBool:  # type: ignore[override]
+    def __eq__(self, other: object) -> _GuardedSymbolicBool:  # type: ignore[override]
         rhs = self._unwrap_bool(other)
         if rhs is NotImplemented:
             return NotImplemented
         return _GuardedSymbolicBool(self.raw == rhs, self._z3_mod)
 
-    def __ne__(self, other: Any) -> _GuardedSymbolicBool:  # type: ignore[override]
+    def __ne__(self, other: object) -> _GuardedSymbolicBool:  # type: ignore[override]
         rhs = self._unwrap_bool(other)
         if rhs is NotImplemented:
             return NotImplemented
@@ -404,7 +498,7 @@ class _GuardedSymbolicBool:
 class _GuardedSymbolicInt:
     """Proxy wrapping a Z3 integer expression that forbids Python branching and coercion."""
 
-    __slots__ = ("raw", "_z3_mod")
+    __slots__ = ("_z3_mod", "raw")
 
     def __init__(self, raw: Any, z3_mod: Any) -> None:
         self.raw = raw
@@ -525,13 +619,13 @@ class _GuardedSymbolicInt:
             self._z3_mod.If(self.raw >= 0, self.raw, -self.raw), self._z3_mod
         )
 
-    def __eq__(self, other: Any) -> _GuardedSymbolicBool:  # type: ignore[override]
+    def __eq__(self, other: object) -> _GuardedSymbolicBool:  # type: ignore[override]
         rhs = self._unwrap_int(other)
         if rhs is NotImplemented:
             return NotImplemented
         return _GuardedSymbolicBool(self.raw == rhs, self._z3_mod)
 
-    def __ne__(self, other: Any) -> _GuardedSymbolicBool:  # type: ignore[override]
+    def __ne__(self, other: object) -> _GuardedSymbolicBool:  # type: ignore[override]
         rhs = self._unwrap_int(other)
         if rhs is NotImplemented:
             return NotImplemented
@@ -809,6 +903,60 @@ def verify_conservation_invariant(
         "allow_over_allocation": bool(allow_over_allocation),
     }
 
+    if resolved_backend == "blood_s0":
+        s0_resp = _invoke_contract_verify_s0(
+            "verify-conservation",
+            {
+                "total_min": t_min,
+                "total_max": t_max,
+                "weights": list(resolved_weights),
+                "denominator": denom,
+                "max_dust": dust_limit,
+                "allow_over_allocation": bool(allow_over_allocation),
+                "rounding_mode": mode.value,
+            },
+        )
+        if s0_resp is not None and s0_resp.get("status") in ("PROVED", "COUNTEREXAMPLE"):
+            status = str(s0_resp["status"])
+            ce: dict[str, int] | None = None
+            if s0_resp.get("has_counterexample"):
+                ce = {
+                    "total": int(s0_resp["ce_total"]),
+                    "parts_sum": int(s0_resp["ce_parts_sum"]),
+                    "dust": int(s0_resp["ce_dust"]),
+                }
+                for idx, part in enumerate(s0_resp.get("ce_parts", [])):
+                    ce[f"part_{idx}"] = int(part)
+            merged_details = {
+                **base_details,
+                "bounded_exhaustive": bool(s0_resp.get("bounded_exhaustive", False)),
+                "checked_points": int(s0_resp.get("checked_points", 0)),
+            }
+            return FixedPointVerdict(
+                status=status,  # type: ignore[arg-type]
+                backend="blood_s0",
+                counterexample=ce,
+                rounding_mode=mode.value,
+                details=merged_details,
+            )
+        if backend == "blood_s0":
+            return FixedPointVerdict(
+                status="UNKNOWN",
+                backend="blood_s0",
+                counterexample=None,
+                rounding_mode=mode.value,
+                details={
+                    **base_details,
+                    "reason": (
+                        s0_resp.get("reason", "s0_unknown")
+                        if isinstance(s0_resp, dict)
+                        else "s0_invocation_failed"
+                    ),
+                    "bounded_exhaustive": False,
+                },
+            )
+        resolved_backend = "z3" if _import_z3() is not None else "python_fallback"
+
     if resolved_backend == "z3":
         z3_mod = importlib.import_module("z3")
         solver = z3_mod.Solver()
@@ -1000,6 +1148,61 @@ def verify_mul_div_equivalence(
         "rhs_rounding": eff_rhs_mode.value,
     }
 
+    if resolved_backend == "blood_s0":
+        if isinstance(lhs, str) and isinstance(rhs, str):
+            s0_resp = _invoke_contract_verify_s0(
+                "verify-equivalence",
+                {
+                    "lhs": lhs,
+                    "rhs": rhs,
+                    "relation": rel,
+                    "a_min": a_min,
+                    "a_max": a_max,
+                    "b_min": b_min,
+                    "b_max": b_max,
+                    "d_min": d_min,
+                    "d_max": d_max,
+                    "lhs_rounding": eff_lhs_mode.value,
+                    "rhs_rounding": eff_rhs_mode.value,
+                },
+            )
+            if s0_resp is not None and s0_resp.get("status") in ("PROVED", "COUNTEREXAMPLE"):
+                status = str(s0_resp["status"])
+                ce: dict[str, int] | None = None
+                if s0_resp.get("has_counterexample"):
+                    ce = {
+                        "a": int(s0_resp["ce_a"]),
+                        "b": int(s0_resp["ce_b"]),
+                        "d": int(s0_resp["ce_d"]),
+                        "lhs": int(s0_resp["ce_lhs"]),
+                        "rhs": int(s0_resp["ce_rhs"]),
+                    }
+                merged_details = {
+                    **base_details,
+                    "bounded_exhaustive": bool(s0_resp.get("bounded_exhaustive", False)),
+                    "checked_points": int(s0_resp.get("checked_points", 0)),
+                }
+                return FixedPointVerdict(
+                    status=status,  # type: ignore[arg-type]
+                    backend="blood_s0",
+                    counterexample=ce,
+                    rounding_mode=mode_label,
+                    details=merged_details,
+                )
+        if backend == "blood_s0":
+            return FixedPointVerdict(
+                status="UNKNOWN",
+                backend="blood_s0",
+                counterexample=None,
+                rounding_mode=mode_label,
+                details={
+                    **base_details,
+                    "reason": "s0_unsupported_or_unknown",
+                    "bounded_exhaustive": False,
+                },
+            )
+        resolved_backend = "z3" if _import_z3() is not None else "python_fallback"
+
     if resolved_backend == "z3":
         z3_mod = importlib.import_module("z3")
         solver = z3_mod.Solver()
@@ -1079,7 +1282,7 @@ def verify_mul_div_equivalence(
                 rhs_val = _eval_python_formulation(
                     rhs, a_val, b_val, d_val, eff_rhs_mode
                 )
-            except Exception:
+            except Exception:  # noqa: BLE001
                 lhs_val = _z3_int_val(model, lhs_expr)
                 rhs_val = _z3_int_val(model, rhs_expr)
             return FixedPointVerdict(
@@ -1222,6 +1425,59 @@ def verify_monotonicity(
         "d_range": [d_min, d_max],
     }
 
+    if resolved_backend == "blood_s0":
+        if isinstance(operation, str):
+            s0_resp = _invoke_contract_verify_s0(
+                "verify-monotonicity",
+                {
+                    "operation": operation,
+                    "x_min": x_min,
+                    "x_max": x_max,
+                    "b_min": b_min,
+                    "b_max": b_max,
+                    "d_min": d_min,
+                    "d_max": d_max,
+                    "rounding_mode": mode.value,
+                },
+            )
+            if s0_resp is not None and s0_resp.get("status") in ("PROVED", "COUNTEREXAMPLE"):
+                status = str(s0_resp["status"])
+                ce: dict[str, int] | None = None
+                if s0_resp.get("has_counterexample"):
+                    ce = {
+                        "x1": int(s0_resp["ce_x1"]),
+                        "x2": int(s0_resp["ce_x2"]),
+                        "b": int(s0_resp["ce_b"]),
+                        "d": int(s0_resp["ce_d"]),
+                        "y1": int(s0_resp["ce_y1"]),
+                        "y2": int(s0_resp["ce_y2"]),
+                    }
+                merged_details = {
+                    **base_details,
+                    "bounded_exhaustive": bool(s0_resp.get("bounded_exhaustive", False)),
+                    "checked_points": int(s0_resp.get("checked_points", 0)),
+                }
+                return FixedPointVerdict(
+                    status=status,  # type: ignore[arg-type]
+                    backend="blood_s0",
+                    counterexample=ce,
+                    rounding_mode=mode.value,
+                    details=merged_details,
+                )
+        if backend == "blood_s0":
+            return FixedPointVerdict(
+                status="UNKNOWN",
+                backend="blood_s0",
+                counterexample=None,
+                rounding_mode=mode.value,
+                details={
+                    **base_details,
+                    "reason": "s0_unsupported_or_unknown",
+                    "bounded_exhaustive": False,
+                },
+            )
+        resolved_backend = "z3" if _import_z3() is not None else "python_fallback"
+
     if resolved_backend == "z3":
         z3_mod = importlib.import_module("z3")
         solver = z3_mod.Solver()
@@ -1296,7 +1552,7 @@ def verify_monotonicity(
             try:
                 y1_val = _eval_python_formulation(operation, x1_val, b_val, d_val, mode)
                 y2_val = _eval_python_formulation(operation, x2_val, b_val, d_val, mode)
-            except Exception:
+            except Exception:  # noqa: BLE001
                 y1_val = _z3_int_val(model, y1_expr)
                 y2_val = _z3_int_val(model, y2_expr)
             return FixedPointVerdict(

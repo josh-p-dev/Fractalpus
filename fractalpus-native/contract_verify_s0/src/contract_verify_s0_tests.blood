@@ -1,0 +1,92 @@
+namespace contract_verify_s0
+
+test "round_div_safe covers all 4 rounding modes including negative numerators" {
+    // FLOOR (matches Python // for d > 0)
+    assert(round_div_safe(7i64, 2i64, "FLOOR") is .Some(3i64))
+    assert(round_div_safe(-7i64, 2i64, "FLOOR") is .Some(-4i64))
+    assert(round_div_safe(-6i64, 2i64, "FLOOR") is .Some(-3i64))
+
+    // CEIL
+    assert(round_div_safe(7i64, 2i64, "CEIL") is .Some(4i64))
+    assert(round_div_safe(-7i64, 2i64, "CEIL") is .Some(-3i64))
+    assert(round_div_safe(6i64, 2i64, "CEIL") is .Some(3i64))
+
+    // HALF_UP: floor((2*num + d) / (2*d))
+    assert(round_div_safe(5i64, 2i64, "HALF_UP") is .Some(3i64))
+    assert(round_div_safe(-5i64, 2i64, "HALF_UP") is .Some(-2i64))
+    assert(round_div_safe(1i64, 2i64, "HALF_UP") is .Some(1i64))
+    assert(round_div_safe(-1i64, 2i64, "HALF_UP") is .Some(0i64))
+
+    // TRUNC
+    assert(round_div_safe(7i64, 2i64, "TRUNC") is .Some(3i64))
+    assert(round_div_safe(-7i64, 2i64, "TRUNC") is .Some(-3i64))
+}
+
+test "verify_schema_json accepts valid contract and rejects invalid cases" {
+    let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let bad_pin = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+    let ok_in = "{\"name\":\"orders.v1_a-b\",\"producer\":\"lane-a\",\"consumer\":\"lane-b\",\"kind\":\"json\",\"expected_sha256\":\"$pin\",\"published_sha256\":\"$pin\",\"local_sha256\":\"$pin\",\"has_published\":true}"
+    let ok_res = verify_schema_json(ok_in)
+    assert(std.text.contains(ok_res, "\"valid\":true"))
+    assert(std.text.contains(ok_res, "\"status\":\"ACCEPTED\""))
+
+    let miss_in = "{\"name\":\"orders.v1\",\"producer\":\"lane-a\",\"consumer\":\"lane-b\",\"kind\":\"abi\",\"expected_sha256\":\"$pin\",\"published_sha256\":\"\",\"local_sha256\":\"$pin\",\"has_published\":false}"
+    assert(std.text.contains(verify_schema_json(miss_in), "\"code\":\"MISSING_SNAPSHOT\""))
+
+    let drift_in = "{\"name\":\"orders.v1\",\"producer\":\"lane-a\",\"consumer\":\"lane-b\",\"kind\":\"dataclass\",\"expected_sha256\":\"$pin\",\"published_sha256\":\"$pin\",\"local_sha256\":\"$bad_pin\",\"has_published\":true}"
+    assert(std.text.contains(verify_schema_json(drift_in), "\"code\":\"CONSUMER_SCHEMA_DRIFT\""))
+
+    let same_lane_in = "{\"name\":\"orders.v1\",\"producer\":\"lane-a\",\"consumer\":\"lane-a\",\"kind\":\"json\",\"expected_sha256\":\"$pin\",\"published_sha256\":\"$pin\",\"local_sha256\":\"$pin\",\"has_published\":true}"
+    assert(std.text.contains(verify_schema_json(same_lane_in), "\"code\":\"INVALID_CONSUMER\""))
+
+    let bad_name_in = "{\"name\":\"BadName\",\"producer\":\"lane-a\",\"consumer\":\"lane-b\",\"kind\":\"json\",\"expected_sha256\":\"$pin\",\"published_sha256\":\"$pin\",\"local_sha256\":\"$pin\",\"has_published\":true}"
+    assert(std.text.contains(verify_schema_json(bad_name_in), "\"code\":\"INVALID_NAME\""))
+}
+
+test "verify_conservation_json proves FLOOR and catches HALF_UP over-allocation" {
+    let floor_in = "{\"total_min\":0,\"total_max\":100,\"weights\":[1,1,1],\"denominator\":3,\"max_dust\":2,\"allow_over_allocation\":false,\"rounding_mode\":\"FLOOR\"}"
+    let floor_res = verify_conservation_json(floor_in)
+    assert(std.text.contains(floor_res, "\"status\":\"PROVED\""))
+    assert(std.text.contains(floor_res, "\"bounded_exhaustive\":true"))
+
+    let half_up_in = "{\"total_min\":1,\"total_max\":10,\"weights\":[1,1],\"denominator\":2,\"max_dust\":2,\"allow_over_allocation\":false,\"rounding_mode\":\"HALF_UP\"}"
+    let ce_res = verify_conservation_json(half_up_in)
+    assert(std.text.contains(ce_res, "\"status\":\"COUNTEREXAMPLE\""))
+    assert(std.text.contains(ce_res, "\"has_counterexample\":true"))
+}
+
+test "verify_equivalence_json proves floor identity and finds counterexample" {
+    let eq_in = "{\"lhs\":\"mul_then_floor\",\"rhs\":\"mul_then_div\",\"relation\":\"==\",\"a_min\":0,\"a_max\":10,\"b_min\":0,\"b_max\":5,\"d_min\":1,\"d_max\":4,\"lhs_rounding\":\"FLOOR\",\"rhs_rounding\":\"FLOOR\"}"
+    let eq_res = verify_equivalence_json(eq_in)
+    assert(std.text.contains(eq_res, "\"status\":\"PROVED\""))
+
+    let neq_in = "{\"lhs\":\"mul_then_div\",\"rhs\":\"div_then_mul\",\"relation\":\"==\",\"a_min\":1,\"a_max\":5,\"b_min\":2,\"b_max\":3,\"d_min\":2,\"d_max\":2,\"lhs_rounding\":\"FLOOR\",\"rhs_rounding\":\"FLOOR\"}"
+    let neq_res = verify_equivalence_json(neq_in)
+    assert(std.text.contains(neq_res, "\"status\":\"COUNTEREXAMPLE\""))
+}
+
+test "verify_monotonicity_json proves monotone mul_then_floor and detects non-monotone negative b" {
+    let mono_in = "{\"operation\":\"mul_then_floor\",\"x_min\":0,\"x_max\":20,\"b_min\":0,\"b_max\":5,\"d_min\":1,\"d_max\":5,\"rounding_mode\":\"FLOOR\"}"
+    let mono_res = verify_monotonicity_json(mono_in)
+    assert(std.text.contains(mono_res, "\"status\":\"PROVED\""))
+
+    let non_mono_in = "{\"operation\":\"mul_then_floor\",\"x_min\":0,\"x_max\":5,\"b_min\":-1,\"b_max\":-1,\"d_min\":2,\"d_max\":2,\"rounding_mode\":\"FLOOR\"}"
+    let non_mono_res = verify_monotonicity_json(non_mono_in)
+    assert(std.text.contains(non_mono_res, "\"status\":\"COUNTEREXAMPLE\""))
+}
+
+priv fn test_run_cli_args_entrypoint() needs { std.sys.Stdio } {
+    let v_args = ["--version"]
+    assert(run_cli_args(v_args) == 0u8)
+    let s_args = ["self-test"]
+    assert(run_cli_args(s_args) == 0u8)
+    let bad_args = ["nonexistent-cmd"]
+    assert(run_cli_args(bad_args) == 2u8)
+}
+
+test "run_cli_args handles version, self-test, and unknown command" {
+    provide { std.sys.Host } {
+        test_run_cli_args_entrypoint()
+    }
+}

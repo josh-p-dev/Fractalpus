@@ -1,0 +1,6 @@
+build/
+target/
+.blood_db*
+.blood-db*
+contract_verify_s0.exe
+contract_verify_s0

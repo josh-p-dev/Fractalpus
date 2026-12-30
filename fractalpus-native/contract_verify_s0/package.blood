@@ -1,0 +1,6 @@
+Package {
+    name: "contract_verify_s0"
+    version: "0.1.0"
+    entry: "contract_verify_s0.main"
+    caps: [.Clock, .Env, .Stdio]
+}

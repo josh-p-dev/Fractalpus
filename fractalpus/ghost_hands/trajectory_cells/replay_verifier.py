@@ -51,9 +51,28 @@ def _condition_satisfied(condition: Mapping[str, Any], result: Mapping[str, Any]
     return all(merged.get(k) == v for k, v in condition.items())
 
 
-def _post_state_matches(expected: Any, result: Mapping[str, Any]) -> bool:
-    if not isinstance(expected, Mapping) or not expected:
+def _has_verified_post_state(step: Mapping[str, Any]) -> bool:
+    if step.get("requires_post_state_verification"):
+        return False
+    expected = step.get("expected_post_state")
+    if isinstance(expected, Mapping) and expected and not expected.get("unverified_post_state"):
         return True
+    verified_delta = step.get("verified_delta")
+    if (
+        isinstance(verified_delta, Mapping)
+        and verified_delta
+        and not verified_delta.get("unverified_post_state")
+    ):
+        return True
+    receipt = step.get("verification_receipt")
+    return bool(
+        (isinstance(receipt, Mapping) and receipt) or step.get("post_state_verified") is True
+    )
+
+
+def _post_state_matches(expected: Any, result: Mapping[str, Any]) -> bool:
+    if not isinstance(expected, Mapping) or not expected or expected.get("unverified_post_state"):
+        return False
     actual = result.get("post_state") or result.get("verified_delta") or {}
     if not isinstance(actual, Mapping):
         return False
@@ -396,14 +415,25 @@ def verify_compiled_pack(
             deterministic_cost_usd += step_cost
 
         last_result = result
-        matched = _post_state_matches(step_spec.get("expected_post_state"), result)
-        if matched and result.get("ok", True):
-            matched_steps += 1
-        elif not matched:
+        expected_post_state = step_spec.get("expected_post_state")
+        if step_spec.get("requires_post_state_verification") or not (
+            isinstance(expected_post_state, Mapping) and expected_post_state
+        ):
+            matched = False
             mismatches[node_id] = {
-                "expected": step_spec.get("expected_post_state"),
+                "expected": expected_post_state,
                 "actual": result.get("post_state") or result.get("verified_delta"),
+                "reason": "missing_expected_post_state",
             }
+        else:
+            matched = _post_state_matches(expected_post_state, result)
+            if matched and result.get("ok", True):
+                matched_steps += 1
+            elif not matched:
+                mismatches[node_id] = {
+                    "expected": expected_post_state,
+                    "actual": result.get("post_state") or result.get("verified_delta"),
+                }
 
         step_receipts.append(
             ReplayStepReceipt(
@@ -472,8 +502,26 @@ class ReplayVerifierCell(TrajectoryCell):
     priority = 40
 
     def apply(self, context: CellContext) -> CellContext:
+        if not context.steps:
+            ready = False
+            reason = "no_steps"
+            unverified_step_indices: list[int] = []
+        else:
+            unverified_step_indices = []
+            for idx, step in enumerate(context.steps):
+                if not isinstance(step, Mapping) or not _has_verified_post_state(step):
+                    step_idx = int(step.get("index", idx)) if isinstance(step, Mapping) else idx
+                    unverified_step_indices.append(step_idx)
+            if unverified_step_indices:
+                ready = False
+                reason = "missing_expected_post_state"
+            else:
+                ready = True
+                reason = "ok"
         context.metadata["replay_verifier"] = {
-            "ready": True,
+            "ready": ready,
+            "reason": reason,
+            "unverified_step_indices": unverified_step_indices,
             "step_count": len(context.steps),
             "parameter_count": len(context.parameters),
             "loop_count": len(context.loop_specs),

@@ -258,3 +258,27 @@ def test_organism_hud_cli_spec_and_json_and_plain_modes(
     assert out_plain.strip()
     assert len(out_plain.splitlines()) <= 22
     assert "4.12.7" in out_plain
+
+
+def test_organism_hud_live_command_discovery_and_dispatch(
+    tmp_path: Path, capsys
+) -> None:
+    import fractalpus.commands as commands_pkg
+
+    _populate_healthy_workspace(tmp_path, version="4.12.8")
+
+    specs = commands_pkg.discover_commands()
+    assert "organism-hud" in specs
+
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = parser.add_subparsers(dest="command")
+    specs["organism-hud"].register_parser(subparsers)
+
+    args = parser.parse_args(["organism-hud", "--repo-root", str(tmp_path), "--json"])
+    rc = args.func(args)
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["schema_version"] == SCHEMA_VERSION
+    assert payload["release_version"]["version"] == "4.12.8"
+    assert payload["organ_activation_audit"]["status"] == "ok"
+

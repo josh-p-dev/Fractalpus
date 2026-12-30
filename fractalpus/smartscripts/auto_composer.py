@@ -1760,12 +1760,13 @@ def compose_multimodal_s0_s1_s2_dag(
     serialized_attachments = [att.to_dict() for att in attachments]
 
     capture_spec: dict[str, Any] = {
+        "action": "capture_ui_state",
         "command": "echo capture_ui_state",
         "description": f"Capture UI/environment state for: {clean_intent}",
         "effect_class": "read",
         "taint": "untrusted_external",
         "deopt_policy": {
-            "on_selector_drift": "escalate_vision_s1",
+            "on_selector_drift": "escalate_jev_s1",
             "fallback_tier": "jev_s1_then_s2",
             "max_retries": 2,
             "vision_escalate": True,

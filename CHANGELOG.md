@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v5.9.5] - 2026-12-30
+
+Patch release delivering Ghost Hands 1,340+ Hz DXGI/WGC capture & 69,583 Hz overlapped IPC input, full-power packed `jev-1.16.0` visual metacognition & mass optical sieve, subscription-first ephemeral S2 SmartScript providers, unified hash-chained `jev_receipts.jsonl`, 51.5x faster `recover-intent` harvesters, and live config-driven `RoutingEconomy` candidate arms.
+
+### Added
+- **`#4623` (`#4667`):** Zero-copy DXGI dirty-tile capture (1,340.8 Hz 4K), WGC `CreateForWindow` per-HWND capture (Proof P1), WASAPI loopback, and Rust Felzenszwalb-Huttenlocher 2D EDT Hausdorff (`ghost-hands`).
+- **`#4621` (`#4671`):** 69,583 Hz Ghost Hands overlapped named-pipe / SHM `input_batch`, persistent workers, and 14.2 µs hardware preemption (`ghost-hands`).
+- **`#4638` (`#4665`):** Subscription-first ephemeral multimodal S2 providers (`antigravity_headless`, `codex_astra`, `custom_cli`, `openrouter_floor`) for SmartScripts.
+- **`#4640` (`#4673`):** Full-power packed `jev-1.16.0` + `PG(2,2)`/`PG(2,3)` ECOC + Visual Metacognition + Mass Optical Sieve (`ghost-hands` / `visual-mass-sieve.smartscript.json`).
+
+### Fixed
+- **`#4670` (`#4672`):** Unified cross-process locking and SHA-256 hash-chaining across all `jev_receipts.jsonl` writers.
+- **`#4668` (`#4674`):** 51.5x faster incremental mtime/size-indexed and parallel `recover-intent` Claude/Codex harvesters.
+- **`#4669` (`#4675`):** Config-driven and level-filtered `RoutingEconomy` candidate arms (`applied=True` live).
+
 ## [v5.9.4] - 2026-12-30
 
 Patch release completing 100% of Epic `#4592`: core org-loop starter SmartScripts, hands-free release-train asset verification & telemetry, `<50ms` `@cos` yield fast-path, and Crucible R2 fast/wheel-safe hardening.

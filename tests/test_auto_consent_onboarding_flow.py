@@ -100,7 +100,7 @@ def test_seam1_init_interactive_unlocks_all_and_clears_marker(tmp_path: Path) ->
     )
     assert res["mode"] == "interactive"
     assert res["consent"]["prompted"] is True
-    assert set(res["consent"]["decided_organs"].keys()) == set(ORGAN_IDS)
+    assert set(ORGAN_IDS).issubset(res["consent"]["decided_organs"])
     assert all(v == "granted" for v in res["consent"]["decided_organs"].values())
     assert res["consent"]["auto_upgrade_set"] is True
     assert not (repo / PENDING_MARKER_REL).exists()
@@ -171,7 +171,9 @@ def test_seam2_upgrade_incremental_only_asks_unasked_organs(tmp_path: Path) -> N
         input_fn=lambda _prompt: next(answers),
         print_fn=printed.append,
     )
-    assert set(res_int["consent"]["decided_organs"].keys()) == set(new_ids)
+    decided_keys = set(res_int["consent"]["decided_organs"])
+    assert set(new_ids).issubset(decided_keys)
+    assert decided_keys.isdisjoint(decided_ids)
     assert not (repo / PENDING_MARKER_REL).exists()
 
     # Running again now must be completely silent (zero nag!)

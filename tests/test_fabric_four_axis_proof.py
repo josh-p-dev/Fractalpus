@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 
 import pytest
 
+import fractalpus.commands as commands_registry
 from fractalpus import cli
 from fractalpus.ghost_hands.fabric_four_axis_proof import (
     ConfidenceInterval,
@@ -314,3 +316,58 @@ def test_cli_gh_four_axis_benchmark_alias_and_evaluate(
     assert rc_eval == 0
     eval_out = json.loads(capsys.readouterr().out)
     assert eval_out["passed"] is True
+
+
+def test_commands_registry_live_entrypoint_discovers_and_dispatches_gh_four_axis(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    registry = commands_registry.discover_commands()
+    assert "gh-four-axis" in registry
+
+    spec = commands_registry.get_command_spec("gh-four-axis")
+    assert spec is not None
+    assert spec.name == "gh-four-axis"
+    assert spec.register_parser is not None
+    assert spec.handler is not None
+
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    registered = commands_registry.register_all_commands(subparsers)
+    assert "gh-four-axis" in registered
+
+    receipt_path = tmp_path / "entrypoint_receipt.json"
+    prove_args = parser.parse_args(
+        [
+            "gh-four-axis",
+            "prove",
+            "--tiers",
+            "1,8",
+            "--ops-per-seat",
+            "4",
+            "--receipt-path",
+            str(receipt_path),
+            "--json",
+        ]
+    )
+    rc_prove = prove_args.func(prove_args)
+    assert rc_prove == 0
+    prove_out = json.loads(capsys.readouterr().out)
+    assert prove_out["passed"] is True
+    assert prove_out["verification_level"] == "unit_verified"
+    assert receipt_path.is_file()
+
+    verify_args = parser.parse_args(
+        [
+            "gh-four-axis",
+            "verify",
+            "--receipt-path",
+            str(receipt_path),
+            "--json",
+        ]
+    )
+    rc_verify = verify_args.func(verify_args)
+    assert rc_verify == 0
+    verify_out = json.loads(capsys.readouterr().out)
+    assert verify_out["passed"] is True
+    assert verify_out["signature_valid"] is True

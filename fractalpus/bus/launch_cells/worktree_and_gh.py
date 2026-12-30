@@ -1,0 +1,249 @@
+"""Worktree pool resolution, cold-start shift cards, and Ghost Hands lane leases."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import pathlib
+import re
+import shlex
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from fractalpus.bus.launch_cells import launch_facade as _lf
+
+
+def _resolve_lane_worktree_pool(
+    repo_root: str | pathlib.Path | None,
+    *,
+    slot: str = "default",
+    worker_id: str = "",
+    execution_id: str = "",
+    disabled: bool = False,
+) -> dict[str, Any] | None:
+    """Allocate only for spillover or an explicitly configured pool."""
+    if disabled or not repo_root:
+        return None
+    from fractalpus.bus.worktree_pool import resolve_worktree_pool_plan
+    from fractalpus.infra.volume_pool import POOL_ROOT_OVERRIDE_ENV
+
+    # A coordinator's cache overrides must not pin children to its volume.
+    env = os.environ.copy()
+    for key in ("CARGO_TARGET_DIR", "BLOOD_CACHE_DIR"):
+        env.pop(key, None)
+    plan = resolve_worktree_pool_plan(
+        repo_root, slot=slot, worker_id=worker_id or uuid.uuid4().hex,
+        execution_id=execution_id, env=env, record_telemetry=False,
+    )
+    if plan.get("spilled_over") or env.get(POOL_ROOT_OVERRIDE_ENV, "").strip():
+        return plan
+    return None
+
+
+def _write_cold_start_shift_card(
+    ob: Any,
+    *,
+    conversation_id: str,
+    level: str,
+    role: str,
+    slot: str = "",
+    title: str = "",
+    parent_conversation_id: str = "",
+    workspace_root: pathlib.Path | str | None = None,
+    shifts_dir: str = "",
+    no_central_index: bool = False,
+) -> list[pathlib.Path]:
+    """Write a minimal shift card to `<shifts_dir>/active/<cid>.json` immediately after CreateConversation.
+
+    Ensures Turn 0 hooks (`resolve_caller_level`) read the accurate level/role even
+    before full PCP card minting, hash rendering, and routing receipts complete.
+    Fail-open so a card write warning never aborts an already-created conversation.
+    """
+    cid = str(conversation_id or "").strip()
+    if not cid:
+        return []
+    targets: list[pathlib.Path] = []
+    if shifts_dir:
+        targets.append(pathlib.Path(shifts_dir))
+    if not no_central_index:
+        ws = pathlib.Path(workspace_root) if workspace_root else pathlib.Path.cwd()
+        targets.append(ws / ".ops" / "shifts")
+        try:
+            resolve_sd = getattr(getattr(ob, "pcp_engine", None), "resolve_shifts_dir", None)
+            if callable(resolve_sd):
+                resolved = resolve_sd(ws_root=ws, explicit_shifts_dir=shifts_dir or None)
+                if resolved is not None:
+                    targets.append(pathlib.Path(resolved))
+        except Exception:
+            pass
+    card: dict[str, Any] = {
+        "schema_version": "1.0",
+        "conversation_id": cid,
+        "level": str(level or "").strip().upper(),
+        "role": str(role or "").strip().lower(),
+        "slot": str(slot or "").strip(),
+        "title": str(title or "").strip(),
+        "parent_conversation_id": str(parent_conversation_id or "").strip(),
+        "status": "active",
+        "cold_start": True,
+        "launch_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    if workspace_root:
+        card["workspace_root"] = str(workspace_root)
+    written: list[pathlib.Path] = []
+    seen: set[str] = set()
+    atomic_write = getattr(ob, "_atomic_write_json", None)
+    for sd in targets:
+        try:
+            key = os.path.normcase(os.path.abspath(str(sd)))
+        except OSError:
+            key = str(sd)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if sd.name.lower() == "active":
+                out_path = sd / f"{cid}.json"
+            else:
+                try:
+                    from fractalpus.bus.self_cleaning_lease import (
+                        active_shift_card_path,
+                    )
+
+                    out_path = active_shift_card_path(sd, cid)
+                except Exception:
+                    out_path = sd / "active" / f"{cid}.json"
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            if callable(atomic_write):
+                atomic_write(out_path, card)
+            else:
+                tmp = out_path.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(card, indent=2) + "\n", encoding="utf-8")
+                tmp.replace(out_path)
+            written.append(out_path)
+        except Exception:
+            pass
+    return written
+
+
+def _worker_setup(plan: dict[str, Any]) -> str:
+    # CreateConversation transports text only. Scope setup to each worker shell.
+    path = plan["worktree_path"]
+    ps_path = path.replace("'", "''")
+    sh_path = shlex.quote(path)
+    exports = plan["shell_exports"]
+    return (
+        "Use this workspace and environment for every command. Run the setup for your shell first.\n"
+        f"```powershell\nSet-Location -LiteralPath '{ps_path}' -ErrorAction Stop\n{exports['powershell']}\n```\n"
+        f"```bash\ncd -- {sh_path} || exit 1\n{exports['bash']}\n```\n"
+    )
+
+
+def _format_lane_pool_brief_section(plan: dict[str, Any] | None) -> str:
+    """Format a concise Markdown worktree/cache pool section for a lane brief."""
+    if not isinstance(plan, dict) or not plan:
+        return ""
+    try:
+        from fractalpus.bus.worktree_pool import format_pool_brief_section
+
+        rendered = format_pool_brief_section(plan)
+        if isinstance(rendered, str) and rendered.strip():
+            return rendered.strip()
+    except ImportError:
+        pass
+    except Exception:
+        pass
+
+    env_vars = plan.get("env_vars") if isinstance(plan.get("env_vars"), dict) else {}
+    selected_volume = str(plan.get("selected_volume") or "").strip()
+    worktree_path = str(plan.get("worktree_path") or plan.get("worktree_root") or "").strip()
+    cargo_target = str(plan.get("shared_cargo_target_dir") or env_vars.get("CARGO_TARGET_DIR") or "").strip()
+    blood_cache = str(plan.get("blood_cache_dir") or env_vars.get("BLOOD_CACHE_DIR") or "").strip()
+    blood_db = str(plan.get("blood_db_path") or env_vars.get("BLOOD_DB_PATH") or "").strip()
+
+    lines = ["## Worktree & Shared Cache Pool"]
+    if selected_volume:
+        lines.append(f"- `selected_volume`: `{selected_volume}`")
+    if worktree_path:
+        lines.append(f"- `worktree_path`: `{worktree_path}`")
+    if cargo_target:
+        lines.append(f"- `CARGO_TARGET_DIR`: `{cargo_target}`")
+    if blood_cache:
+        lines.append(f"- `BLOOD_CACHE_DIR`: `{blood_cache}`")
+    if blood_db:
+        lines.append(f"- `blood_db_path`: `{blood_db}`")
+    if len(lines) == 1:
+        return ""
+    return "\n".join(lines)
+
+
+def allocate_ghost_hands_lane_lease(
+    slot: str,
+    *,
+    surface: str = "hybrid",
+    lane_id: str = "",
+) -> dict[str, str]:
+    """Allocate deterministic, isolated per-lane Ghost Hands lease identifiers."""
+    eff_slot = str(slot or "lane")
+    eff_surface = str(surface or "hybrid")
+    eff_lane = str(lane_id or eff_slot or "default")
+    safe_slot = re.sub(r"[^a-zA-Z0-9_-]+", "-", eff_slot).strip("-").lower()[:24] or "lane"
+    digest = hashlib.sha256(f"{eff_slot}:{eff_lane}:{eff_surface}".encode()).hexdigest()[:8]
+    return {
+        "ghost_hands_lease_id": f"gh-{safe_slot}-{digest}",
+        "hdesk_name": f"Fractalpus_GH_{safe_slot}_{digest}",
+        "tab_group_id": f"gh-tab-{safe_slot}-{digest}",
+        "surface": eff_surface,
+    }
+
+
+def enrich_lane_with_ghost_hands_context(
+    *,
+    prompt_text: str,
+    title: str = "",
+    tags: list[str] | tuple[str, ...] = (),
+    slot: str = "lane",
+    lane_id: str = "",
+) -> tuple[str, dict[str, Any]]:
+    """Classify Ghost Hands intent for a lane and attach an isolated lease section if matched."""
+    try:
+        from fractalpus.do_router import classify_ghost_hands_intent
+
+        tag_text = " ".join(str(t) for t in (tags or ()) if str(t).strip())
+        combined = "\n".join(
+            part
+            for part in (str(title or "").strip(), tag_text, str(prompt_text or "")[:800])
+            if part
+        )
+        if not combined.strip():
+            return "", {}
+        reflex = classify_ghost_hands_intent(combined, use_s1=False)
+        if not isinstance(reflex, dict) or not reflex.get("matched"):
+            return "", {}
+        surface = str(reflex.get("surface") or "hybrid")
+        reason = str(reflex.get("reason") or "")
+        preview_recommended = bool(reflex.get("preview_recommended", True))
+        lease = _lf().allocate_ghost_hands_lane_lease(slot, surface=surface, lane_id=lane_id)
+        gh_meta: dict[str, Any] = {
+            "ghost_hands_auto_routed": True,
+            "ghost_hands_surface": surface,
+            "ghost_hands_reason": reason,
+            "ghost_hands_preview_recommended": preview_recommended,
+            **lease,
+        }
+        lines = [
+            "### Ghost Hands Auto-Route & Isolated Lane Lease",
+            f"- surface={surface}, preview_recommended={preview_recommended}, reason={reason}",
+            (
+                f"- lease_id={lease['ghost_hands_lease_id']}, "
+                f"hdesk_name={lease['hdesk_name']}, "
+                f"tab_group_id={lease['tab_group_id']}"
+            ),
+        ]
+        hint = str(reflex.get("hint") or "").strip()
+        if hint:
+            lines.append(f"- {hint}")
+        return "\n".join(lines), gh_meta
+    except Exception:
+        return "", {}

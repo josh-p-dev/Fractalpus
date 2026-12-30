@@ -1,0 +1,321 @@
+"""Pre-dispatch binding, budget reservation, and RPC dispatch for ``cmd_launch_one``."""
+from __future__ import annotations
+
+import argparse
+import copy
+import pathlib
+import sys
+from collections.abc import Callable
+from datetime import datetime, timezone
+from typing import Any
+
+from fractalpus.bus.launch_cells import launch_facade as _lf
+
+
+def dispatch_launch_one_lane(
+    args: argparse.Namespace,
+    *,
+    ob: Any,
+    ctx: dict[str, Any],
+    reg_path: pathlib.Path | None,
+    reservation_token: str,
+    effective_repo_root_one: pathlib.Path,
+    budget_ops_dir: pathlib.Path,
+) -> dict[str, Any]:
+    """Run parallel pre-dispatch stages, bind context, reserve budget, dispatch RPC, commit rec."""
+    lf = _lf()
+    proj_id = ctx["proj_id"]
+    out_dir = ctx["out_dir"]
+    brief_text = ctx["brief_text"]
+    tags = ctx["tags"]
+    owned_globs = ctx["owned_globs"]
+    norm_bus_lvl = ctx["norm_bus_lvl"]
+    pcp_level = ctx["pcp_level"]
+    pcp_role = ctx["pcp_role"]
+    is_coord_one = ctx["is_coord_one"]
+    is_sniper = ctx["is_sniper"]
+    sniper_files = ctx["sniper_files"]
+    epic_val = ctx["epic_val"]
+    raw_issue = ctx["raw_issue"]
+    is_no_gh = ctx["is_no_gh"]
+    parent_issue_val = ctx["parent_issue_val"]
+    resolved_model = ctx["resolved_model"]
+    launch_dispatch_policy = ctx["launch_dispatch_policy"]
+    l0_goal_meta = ctx["l0_goal_meta"]
+    raw_goal_arg = ctx["raw_goal_arg"]
+    pcp_parent = ctx["pcp_parent"]
+    resolved_cwd = ctx["resolved_cwd"]
+    lane_pool_plan = ctx["lane_pool_plan"]
+    worktree_pool_meta = ctx["worktree_pool_meta"]
+    handoff_from_cid = ctx["handoff_from_cid"]
+    handoff_synthesis_summary = ctx["handoff_synthesis_summary"]
+
+    budget_ledger = ob.get_budget_ledger(budget_ops_dir)
+    budget_handle: Any | None = None
+    budget_receipt: dict[str, Any] | None = None
+    pre_dispatch_binding: dict[str, Any] = {}
+    pre_effective_overlay: Any = None
+    pre_auto_overlay_id = ""
+    pre_spec_one: dict[str, Any] = {}
+    dispatched_prompt = brief_text
+    try:
+        try:
+            task_family_pre = ob.normalize_task_family(epic_val)
+            spec_fn_one = getattr(ob, "_record_launch_specialization", None)
+            pre_stages_one: dict[str, Callable[[], Any]] = {}
+
+            def _stage_bridge() -> Any:
+                bridge = ob._make_stigmergic_bridge(
+                    budget_ops_dir,
+                    repo_id=proj_id or "fractalpus",
+                    use_jev=(not is_coord_one) and (not bool(getattr(args, "no_jev", False))),
+                )
+                if bridge is None:
+                    return None
+                try:
+                    return bridge.pre_launch_route_and_claim(
+                        {
+                            "slot": args.slot,
+                            "level": pcp_level,
+                            "role": pcp_role,
+                            "model": resolved_model,
+                            "owned_globs": owned_globs,
+                            "tags": tags,
+                        },
+                        task_key=str(args.slot),
+                    )
+                except BaseException as exc:
+                    if ob._is_budget_or_leakage_error(exc):
+                        raise
+                    print(
+                        f"[stigmergic-bridge] warn: pre_launch_route_and_claim failed ({exc})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return None
+
+            pre_stages_one["bridge"] = _stage_bridge
+
+            skip_auto_spec_one = (
+                is_coord_one
+                and not getattr(args, "squad_id", "")
+                and not getattr(args, "overlay", None)
+            )
+            if callable(spec_fn_one) and not skip_auto_spec_one:
+                def _stage_spec() -> dict[str, Any]:
+                    try:
+                        return (
+                            spec_fn_one(
+                                ops_dir=budget_ops_dir,
+                                conversation_id=str(args.slot),
+                                task_text=brief_text,
+                                task_family=task_family_pre,
+                                level=pcp_level,
+                                role=pcp_role,
+                                tags=tags,
+                                delivered_prompt_sha256="",
+                                use_jev="auto" if not bool(getattr(args, "no_jev", False)) else False,
+                                owned_globs=owned_globs,
+                                repo_root=effective_repo_root_one,
+                            )
+                            or {}
+                        )
+                    except TypeError:
+                        return {}
+
+                pre_stages_one["specialization"] = _stage_spec
+
+            pre_res_one, _pre_tel_one = lf._run_pre_dispatch_stages_parallel(
+                pre_stages_one,
+                fatal_predicate=ob._is_budget_or_leakage_error,
+            )
+            bridge_result = pre_res_one.get("bridge")
+            raw_spec_one = pre_res_one.get("specialization")
+            pre_spec_one = raw_spec_one if isinstance(raw_spec_one, dict) else {}
+            dispatched_prompt, pre_dispatch_binding, pre_effective_overlay, pre_auto_overlay_id = (
+                lf._bind_pre_dispatch_context(
+                    ob,
+                    prompt_text=brief_text,
+                    slot=args.slot,
+                    level=pcp_level,
+                    role=pcp_role,
+                    norm_bus_lvl=norm_bus_lvl,
+                    task_family=str(pre_spec_one.get("task_family") or task_family_pre),
+                    tags=tags,
+                    title=str(getattr(args, "title", "") or ""),
+                    owned_globs=owned_globs,
+                    resolved_cwd=effective_repo_root_one,
+                    ops_dir=budget_ops_dir,
+                    explicit_overlay=getattr(args, "overlay", None),
+                    no_auto_overlay=bool(getattr(args, "no_auto_overlay", False)),
+                    architect_cones_summary=None,
+                    bridge_result=bridge_result,
+                    specialist_memory_projection=str(pre_spec_one.get("specialist_memory_projection") or ""),
+                    selected_overlay_ids=list(pre_spec_one.get("overlay_ids") or ()),
+                    squad_id=str(pre_spec_one.get("squad_id") or getattr(args, "squad_id", "") or ""),
+                    hat_ids=list(pre_spec_one.get("hat_ids") or getattr(args, "hat_ids", ()) or ()),
+                    specialist_id=str(pre_spec_one.get("specialist_id") or getattr(args, "specialist_id", "") or ""),
+                )
+            )
+            if norm_bus_lvl == "l0":
+                dispatched_prompt, _ = lf.apply_l0_goal_prompt(
+                    dispatched_prompt,
+                    level=pcp_level,
+                    allow_l0=True,
+                    cwd=effective_repo_root_one,
+                    explicit_goal=raw_goal_arg if raw_goal_arg is not False else None,
+                    title=str(getattr(args, "title", "") or ""),
+                    configured_l0_model=resolved_model,
+                )
+            brief_text = dispatched_prompt
+            active_ledger, budget_handle = ob.budget_reserve_launch(
+                args.slot,
+                ops_runtime_dir=budget_ops_dir,
+                ledger=budget_ledger,
+            )
+            if active_ledger is not None and active_ledger is not budget_ledger:
+                budget_ledger = active_ledger
+            conv, used_model = lf._dispatch_lane(
+                ob,
+                lane_pool_plan,
+                cold_start_card={
+                    "level": pcp_level,
+                    "role": pcp_role,
+                    "slot": str(args.slot),
+                    "title": str(args.title),
+                    "parent_conversation_id": str(pcp_parent),
+                    "workspace_root": resolved_cwd,
+                    "shifts_dir": str(getattr(args, "shifts_dir", "") or ""),
+                    "no_central_index": bool(getattr(args, "no_central_index", False)),
+                },
+                project_id=proj_id,
+                title=args.title,
+                model=resolved_model,
+                tags=tags,
+                prompt_text=dispatched_prompt,
+                allow_l0=(bool(args.allow_l0_model) or norm_bus_lvl == "l0"),
+                cwd=resolved_cwd,
+                level=pcp_level,
+                is_sniper=is_sniper,
+                explicit_goal=(
+                    raw_goal_arg
+                    if (norm_bus_lvl == "l0" and raw_goal_arg is not False)
+                    else None
+                ),
+            )
+            cid = conv.get("id")
+            if not cid:
+                raise RuntimeError(f"CreateConversation returned no id: {conv}")
+        except BaseException as exc:
+            failed_cid = str(getattr(exc, "conversation_id", "") or "").strip()
+            b_res_id = str(getattr(budget_handle, "reservation_id", "") or "").strip() if budget_handle is not None else ""
+            if failed_cid:
+                if reg_path is not None and reservation_token:
+                    quarantine_rec: dict[str, Any] = {
+                        "status": "failed_post_create",
+                        "slot": args.slot,
+                        "title": args.title,
+                        "conversation_id": failed_cid,
+                        "error": str(exc),
+                        "launch_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    }
+                    if b_res_id:
+                        quarantine_rec["budget_reservation_id"] = b_res_id
+                    try:
+                        ob._commit_reservation_record_locked(
+                            reg_path,
+                            proj_id=proj_id,
+                            slot=args.slot,
+                            reservation_token=reservation_token,
+                            rec=quarantine_rec,
+                        )
+                    except Exception:
+                        pass
+            else:
+                ob.budget_finalize_launch(budget_ledger, budget_handle, ok=False, reason=str(exc))
+                if reg_path is not None and reservation_token:
+                    ob._remove_reservation_by_token_locked(reg_path, reservation_token)
+            lf._emit_bus_decision_effect(
+                action="cmd_launch_one",
+                consumer_id="org_bus.single_launch_consumer",
+                activation_mechanism="fractalpus.bus.launch:cmd_launch_one",
+                before=f"slot:{args.slot}:pending",
+                after=f"failed:{type(exc).__name__}",
+                receipt_id=f"launch_one:{failed_cid or args.slot}:failed",
+                effective=False,
+                ops_dir=budget_ops_dir,
+                detail={"slot": str(args.slot), "level": pcp_level, "role": pcp_role, "error": str(exc)},
+            )
+            raise
+        b_res_id = str(getattr(budget_handle, "reservation_id", "") or "").strip() if budget_handle is not None else ""
+        budget_receipt = {"reservation_id": b_res_id} if b_res_id else None
+    finally:
+        if budget_ledger is not None:
+            try:
+                budget_ledger.close()
+            except Exception:
+                pass
+
+    launch_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rec: dict[str, Any] = {
+        "status": "launched",
+        "slot": args.slot,
+        "level": pcp_level,
+        "title": args.title,
+        "model": used_model or resolved_model,
+        "requested_model": resolved_model,
+        "effective_model_arg": used_model,
+        "tags": tags,
+        "conversation_id": cid,
+        "output_dir": str(out_dir),
+        "done_sentinel": str(out_dir / "DONE.json"),
+        "deliverable_path": str(out_dir / "deliverable.md"),
+        "launch_utc": launch_utc,
+    }
+    if launch_dispatch_policy:
+        rec["dispatch_policy"] = launch_dispatch_policy
+    if worktree_pool_meta:
+        rec["worktree_pool"] = copy.deepcopy(worktree_pool_meta)
+    if budget_receipt and budget_receipt.get("reservation_id"):
+        rec["budget_reservation_id"] = budget_receipt["reservation_id"]
+    if pcp_parent:
+        rec["parent_conversation_id"] = pcp_parent
+    if owned_globs:
+        rec["owned_globs"] = owned_globs
+    if raw_issue:
+        rec["ticket_issue"] = raw_issue
+    if is_sniper:
+        rec["sniper"] = True
+        rec["sniper_files"] = sniper_files
+    if parent_issue_val:
+        rec["parent_issue"] = parent_issue_val
+    if is_no_gh:
+        rec["no_gh_issue"] = True
+    if l0_goal_meta:
+        rec["goal_mode"] = True
+        rec["l0_goal_line_1"] = l0_goal_meta["line_1"]
+    if handoff_from_cid:
+        rec["handoff_from_cid"] = handoff_from_cid
+    if handoff_synthesis_summary:
+        rec["handoff_synthesis"] = dict(handoff_synthesis_summary)
+    if reg_path is not None:
+        ob._commit_reservation_record_locked(
+            reg_path,
+            proj_id=proj_id,
+            slot=args.slot,
+            reservation_token=reservation_token,
+            rec=rec,
+        )
+
+    return {
+        "cid": cid,
+        "used_model": used_model,
+        "launch_utc": launch_utc,
+        "rec": rec,
+        "brief_text": brief_text,
+        "dispatched_prompt": dispatched_prompt,
+        "pre_dispatch_binding": pre_dispatch_binding,
+        "pre_effective_overlay": pre_effective_overlay,
+        "pre_auto_overlay_id": pre_auto_overlay_id,
+        "pre_spec_one": pre_spec_one,
+    }

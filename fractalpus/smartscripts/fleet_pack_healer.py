@@ -17,11 +17,12 @@ from __future__ import annotations
 import shutil
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.ci.autonomous_ci_healer import discover_crystallized_ci_smartscripts
 from fractalpus.smartscripts._primitives import _utc_now_iso
 from fractalpus.smartscripts.deopt_auto_healer import (
     CAUSE_DIRTY_DONE_JSON,
@@ -140,6 +141,7 @@ class FleetHealReport:
     provenance: str = PROVENANCE_LIVE
     duration_ms: float = 0.0
     skipped_fast_path: bool = False
+    crystallized_ci_skills: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -156,6 +158,7 @@ class FleetHealReport:
             "provenance": self.provenance,
             "duration_ms": self.duration_ms,
             "skipped_fast_path": self.skipped_fast_path,
+            "crystallized_ci_skills": list(self.crystallized_ci_skills),
         }
 
 
@@ -482,6 +485,7 @@ def heal_fleet_smartscripts(
         else (PROVENANCE_DRY_RUN if dry_run else PROVENANCE_LIVE)
     )
 
+    crystallized_ci_skills = list(discover_crystallized_ci_smartscripts(resolved_store))
     degraded_before = detect_degraded_smartscripts(resolved_store)
     if not degraded_before:
         duration_ms = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -499,6 +503,7 @@ def heal_fleet_smartscripts(
             provenance=resolved_provenance,
             duration_ms=duration_ms,
             skipped_fast_path=True,
+            crystallized_ci_skills=crystallized_ci_skills,
         )
 
     candidate_worktrees = (
@@ -659,6 +664,7 @@ def heal_fleet_smartscripts(
                 "degraded_after": list(degraded_after),
                 "dry_run": dry_run,
                 "duration_ms": duration_ms,
+                "crystallized_ci_skills": list(crystallized_ci_skills),
             },
         )
         receipt_path = str(receipt_file)
@@ -677,6 +683,7 @@ def heal_fleet_smartscripts(
         provenance=resolved_provenance,
         duration_ms=duration_ms,
         skipped_fast_path=False,
+        crystallized_ci_skills=crystallized_ci_skills,
     )
 
 

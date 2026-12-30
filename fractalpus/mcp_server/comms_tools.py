@@ -71,6 +71,15 @@ def _require_non_empty_str(args: dict[str, Any], field_name: str) -> str:
     return value.strip()
 
 
+def _optional_str(args: dict[str, Any], field_name: str, *, default: str = "") -> str:
+    value = args.get(field_name)
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise MCPToolError(f"Field '{field_name}' must be a string when provided.")
+    return value
+
+
 def _validate_enum(
     args: dict[str, Any],
     field_name: str,
@@ -102,13 +111,23 @@ def _handle_bus_send(
     kind = _validate_enum(args, "kind", BUS_MESSAGE_KINDS, required=True)
     priority = _validate_enum(args, "priority", BUS_PRIORITIES, required=False)
 
+    message = _optional_str(args, "message")
+    sender_cid = _optional_str(args, "sender_cid")
+    sender_role = _optional_str(args, "sender_role")
+    sender_slot = _optional_str(args, "sender_slot")
+    correlation_id = _optional_str(args, "correlation_id")
+    idempotency_key = _optional_str(args, "idempotency_key")
+
     payload = args.get("payload")
     if payload is not None and not isinstance(payload, dict):
         raise MCPToolError("Field 'payload' must be a JSON object when provided.")
 
     ttl_s = args.get("ttl_s")
-    if ttl_s is not None and (isinstance(ttl_s, bool) or not isinstance(ttl_s, int)):
-        raise MCPToolError("Field 'ttl_s' must be an integer when provided.")
+    if ttl_s is not None:
+        if isinstance(ttl_s, bool) or not isinstance(ttl_s, int):
+            raise MCPToolError("Field 'ttl_s' must be an integer when provided.")
+        if ttl_s <= 0:
+            raise MCPToolError("Field 'ttl_s' must be a positive integer when provided.")
 
     wave_complete = args.get("wave_complete")
     if wave_complete is not None and not isinstance(wave_complete, bool):
@@ -121,22 +140,25 @@ def _handle_bus_send(
     except ImportError as exc:
         raise MCPToolError(f"fractalpus.comms.router is not available: {exc}") from exc
 
-    return send_comms_message(
-        to=to,
-        kind=kind,
-        priority=priority,
-        message=args.get("message") or "",
-        payload=payload,
-        sender_cid=args.get("sender_cid") or "",
-        sender_role=args.get("sender_role") or "",
-        sender_slot=args.get("sender_slot") or "",
-        correlation_id=args.get("correlation_id") or "",
-        idempotency_key=args.get("idempotency_key") or "",
-        ttl_s=ttl_s,
-        wave_complete=bool(args.get("wave_complete", False)),
-        ops_dir=ops_dir,
-        transport=transport,
-    )
+    try:
+        return send_comms_message(
+            to=to,
+            kind=kind,
+            priority=priority,
+            message=message,
+            payload=payload,
+            sender_cid=sender_cid,
+            sender_role=sender_role,
+            sender_slot=sender_slot,
+            correlation_id=correlation_id,
+            idempotency_key=idempotency_key,
+            ttl_s=ttl_s,
+            wave_complete=bool(args.get("wave_complete", False)),
+            ops_dir=ops_dir,
+            transport=transport,
+        )
+    except (ValueError, OSError, json.JSONDecodeError, RuntimeError) as exc:
+        raise MCPToolError(f"bus_send failed: {exc}") from exc
 
 
 def _handle_bus_directory(
@@ -149,9 +171,10 @@ def _handle_bus_directory(
     action = _validate_enum(args, "action", DIRECTORY_ACTIONS, required=True)
 
     owned_globs = args.get("owned_globs")
-    if owned_globs is not None:
-        if not isinstance(owned_globs, list) or not all(isinstance(g, str) for g in owned_globs):
-            raise MCPToolError("Field 'owned_globs' must be an array of strings when provided.")
+    if owned_globs is not None and (
+        not isinstance(owned_globs, list) or not all(isinstance(g, str) for g in owned_globs)
+    ):
+        raise MCPToolError("Field 'owned_globs' must be an array of strings when provided.")
 
     ops_dir = _resolve_ops_dir(args, repo_root)
 
@@ -168,31 +191,47 @@ def _handle_bus_directory(
         raise MCPToolError(f"fractalpus.comms.directory is not available: {exc}") from exc
 
     if action == "list":
-        return {"action": "list", "directory": load_directory(ops_dir=ops_dir)}
+        try:
+            directory = load_directory(ops_dir=ops_dir)
+        except (ValueError, OSError, json.JSONDecodeError, RuntimeError) as exc:
+            raise MCPToolError(f"bus_directory list failed: {exc}") from exc
+        return {"action": "list", "directory": directory}
     if action == "resolve":
         address = _require_non_empty_str(args, "address")
+        sender_cid = _optional_str(args, "sender_cid")
+        try:
+            targets = resolve_address(
+                address,
+                sender_cid=sender_cid,
+                ops_dir=ops_dir,
+            )
+        except (ValueError, OSError, json.JSONDecodeError, RuntimeError) as exc:
+            raise MCPToolError(f"bus_directory resolve failed: {exc}") from exc
         return {
             "action": "resolve",
             "address": address,
-            "targets": resolve_address(
-                address,
-                sender_cid=args.get("sender_cid") or "",
-                ops_dir=ops_dir,
-            ),
+            "targets": targets,
         }
     if action == "register":
         role_key = _require_non_empty_str(args, "role_key")
         conversation_id = _require_non_empty_str(args, "conversation_id")
-        entry = register_entry(
-            role_key=role_key,
-            conversation_id=conversation_id,
-            slot=args.get("slot") or "",
-            role=args.get("role") or "",
-            level=args.get("level") or "",
-            parent_cid=args.get("parent_cid") or "",
-            owned_globs=owned_globs,
-            ops_dir=ops_dir,
-        )
+        slot = _optional_str(args, "slot")
+        role = _optional_str(args, "role")
+        level = _optional_str(args, "level")
+        parent_cid = _optional_str(args, "parent_cid")
+        try:
+            entry = register_entry(
+                role_key=role_key,
+                conversation_id=conversation_id,
+                slot=slot,
+                role=role,
+                level=level,
+                parent_cid=parent_cid,
+                owned_globs=owned_globs,
+                ops_dir=ops_dir,
+            )
+        except (ValueError, OSError, json.JSONDecodeError, RuntimeError) as exc:
+            raise MCPToolError(f"bus_directory register failed: {exc}") from exc
         return {"action": "register", "entry": entry}
     if action == "unregister":
         raw_role_key = args.get("role_key")
@@ -206,22 +245,32 @@ def _handle_bus_directory(
             raise MCPToolError(
                 "Field 'role_key' or 'conversation_id' is required and must be a non-empty string."
             )
-        result = unregister_entry(key_or_cid, ops_dir=ops_dir)
+        try:
+            result = unregister_entry(key_or_cid, ops_dir=ops_dir)
+        except (ValueError, OSError, json.JSONDecodeError, RuntimeError) as exc:
+            raise MCPToolError(f"bus_directory unregister failed: {exc}") from exc
         return {"action": "unregister", "key_or_cid": key_or_cid, "result": result}
     if action == "subscribe":
         topic = _require_non_empty_str(args, "topic")
         subscriber = _require_non_empty_str(args, "subscriber")
-        result = subscribe_topic(topic=topic, subscriber=subscriber, ops_dir=ops_dir)
+        try:
+            result = subscribe_topic(topic=topic, subscriber=subscriber, ops_dir=ops_dir)
+        except (ValueError, OSError, json.JSONDecodeError, RuntimeError) as exc:
+            raise MCPToolError(f"bus_directory subscribe failed: {exc}") from exc
         return {"action": "subscribe", "topic": topic, "subscriber": subscriber, "result": result}
     if action == "rebind":
         role_key = _require_non_empty_str(args, "role_key")
         new_cid = _require_non_empty_str(args, "new_cid")
-        result = rebind_logical_role(
-            role_key=role_key,
-            new_cid=new_cid,
-            old_cid=args.get("old_cid"),
-            ops_dir=ops_dir,
-        )
+        old_cid = _optional_str(args, "old_cid") if args.get("old_cid") is not None else None
+        try:
+            result = rebind_logical_role(
+                role_key=role_key,
+                new_cid=new_cid,
+                old_cid=old_cid,
+                ops_dir=ops_dir,
+            )
+        except (ValueError, OSError, json.JSONDecodeError, RuntimeError) as exc:
+            raise MCPToolError(f"bus_directory rebind failed: {exc}") from exc
         return {"action": "rebind", "role_key": role_key, "new_cid": new_cid, "result": result}
 
     raise MCPToolError(f"Unsupported directory action: {action!r}.")
@@ -251,15 +300,13 @@ def _handle_bus_inbox(
     action = _validate_enum(args, "action", INBOX_ACTIONS, required=True)
 
     recipient = args.get("recipient")
-    if recipient is not None:
-        if isinstance(recipient, str):
-            pass
-        elif isinstance(recipient, list) and all(isinstance(r, str) for r in recipient):
-            pass
-        else:
-            raise MCPToolError(
-                "Field 'recipient' must be a string or an array of strings when provided."
-            )
+    if recipient is not None and not (
+        isinstance(recipient, str)
+        or (isinstance(recipient, list) and all(isinstance(r, str) for r in recipient))
+    ):
+        raise MCPToolError(
+            "Field 'recipient' must be a string or an array of strings when provided."
+        )
 
     ack = args.get("ack", True)
     if not isinstance(ack, bool):
@@ -278,21 +325,33 @@ def _handle_bus_inbox(
 
     if action == "list":
         recipient_keys = _resolve_recipient_keys(recipient, args.get("cid"))
-        messages = list_inbox(recipient_keys, ops_dir=ops_dir)
+        try:
+            messages = list_inbox(recipient_keys, ops_dir=ops_dir)
+        except (ValueError, OSError, json.JSONDecodeError, RuntimeError) as exc:
+            raise MCPToolError(f"bus_inbox list failed: {exc}") from exc
         return {"action": "list", "messages": messages}
     if action == "drain":
         recipient_keys = _resolve_recipient_keys(recipient, args.get("cid"))
-        messages = drain_inbox(recipient_keys, ops_dir=ops_dir, ack=ack)
+        try:
+            messages = drain_inbox(recipient_keys, ops_dir=ops_dir, ack=ack)
+        except (ValueError, OSError, json.JSONDecodeError, RuntimeError) as exc:
+            raise MCPToolError(f"bus_inbox drain failed: {exc}") from exc
         return {"action": "drain", "ack": ack, "messages": messages}
     if action == "session_start_drain":
         cid = _require_non_empty_str(args, "cid")
-        result = drain_inbox_for_session_start(
-            cid,
-            role=args.get("role") or "",
-            slot=args.get("slot") or "",
-            level=args.get("level") or "",
-            ops_dir=ops_dir,
-        )
+        role = _optional_str(args, "role")
+        slot = _optional_str(args, "slot")
+        level = _optional_str(args, "level")
+        try:
+            result = drain_inbox_for_session_start(
+                cid,
+                role=role,
+                slot=slot,
+                level=level,
+                ops_dir=ops_dir,
+            )
+        except (ValueError, OSError, json.JSONDecodeError, RuntimeError) as exc:
+            raise MCPToolError(f"bus_inbox session_start_drain failed: {exc}") from exc
         return {"action": "session_start_drain", "result": result}
 
     raise MCPToolError(f"Unsupported inbox action: {action!r}.")
@@ -481,6 +540,9 @@ def call_comms_tool(
     transport: Any = None,
 ) -> dict[str, Any]:
     """Invoke a comms MCP tool by name with fail-closed validation and JSON-safe output."""
+    if not isinstance(name, str) or not name.strip():
+        raise MCPToolError("Tool name must be a non-empty string.")
+
     spec = _COMMS_TOOL_MAP.get(name)
     if spec is None:
         raise MCPToolError(f"Unknown comms MCP tool: '{name}'.")

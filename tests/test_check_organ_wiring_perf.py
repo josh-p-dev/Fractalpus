@@ -537,3 +537,236 @@ def test_windows_case_insensitive_py_extension_discovery(tmp_path: Path, monkeyp
     monkeypatch.setattr(cow.sys, "platform", "win32")
     found = cow._iter_files_pruned(repo / "scripts", suffix=".py")
     assert any(p.name == "probe.PY" for p in found)
+
+
+def test_reexport_facade_symbol_level_consumption_positive_and_negative(tmp_path: Path) -> None:
+    cow = _load_gate_module()
+    repo = tmp_path / "repo"
+    _write(repo / "fractalpus" / "__init__.py", "")
+    _write(repo / "fractalpus" / "pkg" / "__init__.py", "")
+    _write(repo / "fractalpus" / "pkg" / "live_cell.py", "def live_fn() -> int:\n    return 1\n")
+    _write(repo / "fractalpus" / "pkg" / "dead_cell.py", "def dead_fn() -> int:\n    return 2\n")
+    _write(
+        repo / "fractalpus" / "pkg" / "facade.py",
+        "from fractalpus.pkg.live_cell import live_fn as live_fn\n"
+        "from fractalpus.pkg.dead_cell import dead_fn as dead_fn\n"
+        '__all__ = ["live_fn", "dead_fn"]\n',
+    )
+    _write(
+        repo / "scripts" / "init_org.py",
+        "from fractalpus.pkg.facade import live_fn\n"
+        "def main() -> int:\n"
+        "    return live_fn()\n",
+    )
+
+    # Full audit mode
+    rep = cow.audit_organ_wiring(repo, full_audit=True, emit_ledger=False)
+    by_organ = {o["organ_id"]: o for o in rep["organs"]}
+    assert by_organ["fractalpus.pkg.live_cell"]["consumed"] is True
+    assert by_organ["fractalpus.pkg.dead_cell"]["consumed"] is False
+    assert any(
+        f["rule"] == "static_import_theater" and f["organ_id"] == "fractalpus.pkg.dead_cell"
+        for f in rep["findings"]
+    )
+    assert not any(
+        f["organ_id"] == "fractalpus.pkg.live_cell" for f in rep["findings"]
+    )
+
+    # Diff-gate mode parity
+    g_live = cow._build_python_graph(
+        repo, target_organs_hint={"fractalpus.pkg.live_cell"}, compute_rule24=False
+    )
+    assert cow._has_real_downstream_consumption("fractalpus.pkg.live_cell", g_live) is True
+    g_dead = cow._build_python_graph(
+        repo, target_organs_hint={"fractalpus.pkg.dead_cell"}, compute_rule24=False
+    )
+    assert cow._has_real_downstream_consumption("fractalpus.pkg.dead_cell", g_dead) is False
+
+
+def test_reexport_facade_multihop_and_module_attr_access(tmp_path: Path) -> None:
+    cow = _load_gate_module()
+    repo = tmp_path / "repo"
+    _write(repo / "fractalpus" / "__init__.py", "")
+    _write(repo / "fractalpus" / "cells" / "__init__.py", "")
+    _write(repo / "fractalpus" / "cells" / "alpha.py", "def compute() -> int:\n    return 10\n")
+    _write(repo / "fractalpus" / "cells" / "beta.py", "def unused() -> int:\n    return 20\n")
+    _write(
+        repo / "fractalpus" / "mid_facade.py",
+        "from fractalpus.cells.alpha import compute\n"
+        "from fractalpus.cells.beta import unused\n"
+        '__all__ = ["compute", "unused"]\n',
+    )
+    _write(
+        repo / "fractalpus" / "top_facade.py",
+        "from fractalpus.mid_facade import compute, unused\n"
+        '__all__ = ["compute", "unused"]\n',
+    )
+    _write(
+        repo / "scripts" / "init_org.py",
+        "from fractalpus import top_facade\n"
+        "def main() -> int:\n"
+        "    return top_facade.compute()\n",
+    )
+
+    rep = cow.audit_organ_wiring(repo, full_audit=True, emit_ledger=False)
+    by_organ = {o["organ_id"]: o for o in rep["organs"]}
+    assert by_organ["fractalpus.cells.alpha"]["consumed"] is True
+    assert by_organ["fractalpus.cells.beta"]["consumed"] is False
+
+
+def test_enclosing_scope_try_variable_consumption_controls(tmp_path: Path) -> None:
+    cow = _load_gate_module()
+
+    def _run_case(name: str, body: str) -> bool:
+        repo = tmp_path / name
+        _write(repo / "fractalpus" / "__init__.py", "")
+        _write(repo / "fractalpus" / "worker.py", "def fn() -> int:\n    return 7\n")
+        _write(repo / "scripts" / "init_org.py", body)
+        rep = cow.audit_organ_wiring(repo, full_audit=True, emit_ledger=False)
+        by_organ = {o["organ_id"]: o for o in rep["organs"]}
+        return by_organ["fractalpus.worker"]["consumed"]
+
+    # Negative: assigned inside silent try, never read anywhere.
+    assert (
+        _run_case(
+            "silent_unread",
+            "from fractalpus.worker import fn\n"
+            "def main():\n"
+            "    try:\n"
+            "        x = fn()\n"
+            "    except Exception:\n"
+            "        pass\n",
+        )
+        is False
+    )
+
+    # Negative: assigned inside silent swallowed try, read after try.
+    assert (
+        _run_case(
+            "silent_swallowed_return",
+            "from fractalpus.worker import fn\n"
+            "def main():\n"
+            "    try:\n"
+            "        x = fn()\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "    return x\n",
+        )
+        is False
+    )
+
+    # Positive: assigned inside non-silent try (re-raises), read after try.
+    assert (
+        _run_case(
+            "nonsilent_try_return",
+            "from fractalpus.worker import fn\n"
+            "def main():\n"
+            "    try:\n"
+            "        x = fn()\n"
+            "    except Exception:\n"
+            "        raise\n"
+            "    return x\n",
+        )
+        is True
+    )
+
+
+def test_pkgutil_importlib_dynamic_package_discovery_positive_and_negative(tmp_path: Path) -> None:
+    cow = _load_gate_module()
+
+    # Positive: both pkgutil.iter_modules and importlib.import_module present.
+    pos = tmp_path / "pos"
+    _write(pos / "fractalpus" / "__init__.py", "")
+    _write(
+        pos / "fractalpus" / "plugins" / "__init__.py",
+        "import importlib\n"
+        "import pkgutil\n"
+        "def load_all():\n"
+        "    mods = []\n"
+        "    for info in pkgutil.iter_modules([__file__]):\n"
+        "        mods.append(importlib.import_module(f'{__name__}.{info.name}'))\n"
+        "    return mods\n",
+    )
+    _write(pos / "fractalpus" / "plugins" / "alpha_cell.py", "VAL = 1\n")
+    _write(
+        pos / "scripts" / "init_org.py",
+        "from fractalpus.plugins import load_all\n"
+        "def main():\n"
+        "    return load_all()\n",
+    )
+    rep_pos = cow.audit_organ_wiring(pos, full_audit=True, emit_ledger=False)
+    by_organ_pos = {o["organ_id"]: o for o in rep_pos["organs"]}
+    assert by_organ_pos["fractalpus.plugins.alpha_cell"]["wired"] is True
+
+    # Diff-gate mode parity for positive case.
+    g_pos = cow._build_python_graph(
+        pos, target_organs_hint={"fractalpus.plugins.alpha_cell"}, compute_rule24=False
+    )
+    assert g_pos["reachable_from"].get("fractalpus.plugins.alpha_cell")
+
+    # Negative: pkgutil.iter_modules WITHOUT importlib.import_module must NOT link orphan sibling.
+    neg = tmp_path / "neg"
+    _write(neg / "fractalpus" / "__init__.py", "")
+    _write(
+        neg / "fractalpus" / "plugins" / "__init__.py",
+        "import pkgutil\n"
+        "def list_names():\n"
+        "    return [info.name for info in pkgutil.iter_modules([__file__])]\n",
+    )
+    _write(neg / "fractalpus" / "plugins" / "orphan_cell.py", "VAL = 2\n")
+    _write(
+        neg / "scripts" / "init_org.py",
+        "from fractalpus.plugins import list_names\n"
+        "def main():\n"
+        "    return list_names()\n",
+    )
+    rep_neg = cow.audit_organ_wiring(neg, full_audit=True, emit_ledger=False)
+    by_organ_neg = {o["organ_id"]: o for o in rep_neg["organs"]}
+    assert by_organ_neg["fractalpus.plugins.orphan_cell"]["wired"] is False
+    assert any(
+        f["rule"] == "unwired_organ" and f["organ_id"] == "fractalpus.plugins.orphan_cell"
+        for f in rep_neg["findings"]
+    )
+
+
+def test_aliased_reexport_consumption_positive_and_negative(tmp_path: Path) -> None:
+    """``from facade import orig as alias; alias()`` attributes consumption to ``orig``, not ``alias``."""
+    cow = _load_gate_module()
+    repo = tmp_path / "repo"
+    _write(repo / "fractalpus" / "__init__.py", "")
+    _write(repo / "fractalpus" / "live_cell.py", "def live_fn(x: int) -> int:\n    return x + 1\n")
+    _write(repo / "fractalpus" / "dead_cell.py", "def dead_fn() -> int:\n    return 0\n")
+    _write(
+        repo / "fractalpus" / "facade.py",
+        "from fractalpus.live_cell import live_fn\n"
+        "from fractalpus.dead_cell import dead_fn\n"
+        "__all__ = ['live_fn', 'dead_fn']\n",
+    )
+    # Aliasing live_fn as dead_fn MUST credit live_cell and MUST NOT falsely credit dead_cell.
+    _write(
+        repo / "scripts" / "init_org.py",
+        "from fractalpus.facade import live_fn as dead_fn, dead_fn as unused_alias\n"
+        "def run() -> int:\n"
+        "    return dead_fn(7)\n",
+    )
+
+    rep = cow.audit_organ_wiring(repo, full_audit=True, emit_ledger=False)
+    by_organ = {o["organ_id"]: o for o in rep["organs"]}
+    assert by_organ["fractalpus.live_cell"]["consumed"] is True
+    assert by_organ["fractalpus.dead_cell"]["consumed"] is False
+    assert any(
+        f["rule"] == "static_import_theater" and f["organ_id"] == "fractalpus.dead_cell"
+        for f in rep["findings"]
+    )
+
+    # Diff-gate mode parity.
+    g_live = cow._build_python_graph(
+        repo, target_organs_hint={"fractalpus.live_cell"}, compute_rule24=False
+    )
+    assert g_live["reachable_from"].get("fractalpus.live_cell") == ["scripts.init_org"]
+    assert cow._has_real_downstream_consumption("fractalpus.live_cell", g_live) is True
+    g_dead = cow._build_python_graph(
+        repo, target_organs_hint={"fractalpus.dead_cell"}, compute_rule24=False
+    )
+    assert g_dead["reachable_from"].get("fractalpus.dead_cell") == ["scripts.init_org"]
+    assert cow._has_real_downstream_consumption("fractalpus.dead_cell", g_dead) is False

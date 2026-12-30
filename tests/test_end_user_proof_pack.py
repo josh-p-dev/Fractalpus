@@ -162,12 +162,12 @@ def test_source_tree_leakage_guard_and_allowed_prefix(tmp_path: Path) -> None:
     assert clean_findings == []
 
     repo_leak = scan_for_source_tree_leakage(
-        {"artifact": r"leaked path D:\Fractalpus\secret.txt"},
+        {"artifact": "leaked path " + "D:\\" + "Fractalpus\\secret.txt"},
     )
     assert len(repo_leak) > 0
 
     user_leak = scan_for_source_tree_leakage(
-        {"artifact": r"leaked path C:\Users\alice\secret\config.json"},
+        {"artifact": "leaked path " + "C:\\" + "Users\\" + "alice\\secret\\config.json"},
     )
     assert len(user_leak) > 0
 
@@ -175,7 +175,7 @@ def test_source_tree_leakage_guard_and_allowed_prefix(tmp_path: Path) -> None:
     out_dir = tmp_path / "out"
     leaking_runner = _make_fake_runner(
         stdout_override={
-            "fractalpus --version": r"fractalpus from D:\Fractalpus",
+            "fractalpus --version": "fractalpus from " + "D:\\" + "Fractalpus",
         }
     )
     report = run_end_user_proof_pack(

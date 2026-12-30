@@ -1,5 +1,15 @@
 """Universal durable skill preferences, multi-round onboarding schemas, and NL config parser."""
 
+from fractalpus.skill_prefs.emergent_interview import (
+    EmergentInterviewPlan,
+    InterviewQuestion,
+    InterviewRound,
+    ProjectContext,
+    build_parameterized_execution_spec,
+    generate_emergent_interview,
+    inspect_project_context,
+    render_ask_question_payload,
+)
 from fractalpus.skill_prefs.nl_parser import parse_nl_overrides
 from fractalpus.skill_prefs.schemas import (
     LENGTH_PRESET_BOUNDS,
@@ -32,16 +42,24 @@ __all__ = [
     "SCHEMA_VERSION",
     "SKILL_SCHEMAS",
     "SUPPORTED_SKILLS",
+    "EmergentInterviewPlan",
+    "InterviewQuestion",
+    "InterviewRound",
+    "ProjectContext",
     "SecretValueError",
     "build_onboarding_plan",
+    "build_parameterized_execution_spec",
     "default_hosts_for_count",
     "ensure_ops_git_exclude",
+    "generate_emergent_interview",
     "get_schema_question_keys",
     "get_skill_defaults",
     "get_skill_schema",
+    "inspect_project_context",
     "list_all_skill_configs",
     "load_prefs_file",
     "parse_nl_overrides",
+    "render_ask_question_payload",
     "reset_skill_config",
     "resolve_global_prefs_path",
     "resolve_repo_prefs_path",

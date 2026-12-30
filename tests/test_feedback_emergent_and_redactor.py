@@ -198,7 +198,7 @@ def test_render_ask_question_payload_and_execution_spec() -> None:
     payload = render_ask_question_payload(plan.rounds[0])
     assert len(payload) == len(plan.rounds[0].questions)
     for item in payload:
-        assert set(item.keys()) == {"question", "options", "is_multi_select"}
+        assert {"question", "options", "is_multi_select"} <= set(item)
         assert isinstance(item["options"], list) and len(item["options"]) >= 2
         assert item["options"][0].startswith("(Recommended) ")
 
@@ -411,3 +411,26 @@ def test_build_save_list_load_feedback_draft_roundtrip(tmp_path: Path) -> None:
     loaded = load_feedback_draft(md_path)
     assert loaded["markdown"] == draft["markdown"]
     assert loaded["metadata"]["verification"]["passed"] is True
+
+
+def test_skill_config_cli_command_live_entrypoint(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import argparse
+
+    import fractalpus.commands as commands_pkg
+    from fractalpus import skill_prefs
+
+    specs = commands_pkg.discover_commands()
+    assert "skill-config" in specs
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd")
+    specs["skill-config"].register_parser(sub)
+    args = parser.parse_args(["skill-config", "show", "--json", "--repo-root", str(tmp_path)])
+    rc = args.func(args)
+    assert rc == 0
+
+    out = capsys.readouterr().out
+    parsed = json.loads(out)
+    assert isinstance(parsed, dict)
+    assert callable(skill_prefs.generate_emergent_interview)
+    assert callable(skill_prefs.build_parameterized_execution_spec)

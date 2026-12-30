@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fractalpus.feedback.collector import collect_runtime_metadata
+from fractalpus.feedback.redactor import CONSENT_PHRASE, verify_redacted
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _RECOMMENDED_PREFIX = "(Recommended) "
@@ -705,7 +707,7 @@ def build_parameterized_execution_spec(
         }
         target_outputs = default_outputs.get(normalized, ["execution_summary"])
 
-    return {
+    spec: dict[str, Any] = {
         "skill_name": normalized,
         "depth": depth,
         "gearing": gearing,
@@ -716,6 +718,16 @@ def build_parameterized_execution_spec(
         "context_summary": context.to_dict(),
         "raw_answers": dict(answers),
     }
+
+    if normalized in {"feedback", "fractalpus-feedback"}:
+        effective_tier = redaction_tier if redaction_tier in {"standard", "strict", "paranoid"} else "standard"
+        verification = verify_redacted(json.dumps(answers, sort_keys=True), tier=effective_tier)
+        spec["consent_phrase"] = CONSENT_PHRASE
+        spec["redaction_preflight_passed"] = verification.passed
+        if context.fractalpus_version == "unknown":
+            spec["runtime_metadata"] = collect_runtime_metadata(Path.cwd())
+
+    return spec
 
 
 def render_ask_question_payload(round_obj: InterviewRound) -> list[dict[str, Any]]:

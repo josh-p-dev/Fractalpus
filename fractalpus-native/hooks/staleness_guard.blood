@@ -950,6 +950,8 @@ priv fn sg_read_text_classified(path: str) -> SgReadTextResult needs { std.sys.F
     }
 }
 
+// Note: Blood's std.sys.Fs.write_atomic encapsulates temp-file write + atomic rename
+// and does not expose a separate path-level sync/fsync primitive.
 priv fn sg_write_state_atomic(state_path: str, json: str) -> SgWriteResult needs { std.sys.Fs } {
     let data = std.bytes.of_str(json)
     loop (attempt: u64 = 0) {
@@ -1076,6 +1078,16 @@ priv enum SgMirrorReadResult {
     Corrupt,
 }
 
+priv fn sg_is_all_nul_bytes(raw: str) -> bool {
+    let n = raw.len()
+    if n == 0u64 { return false }
+    loop (i: u64 = 0) {
+        if i >= n { break true }
+        if raw.byte(i) != 0 { break false }
+        continue(sg_sat_add_u64(i, 1))
+    }
+}
+
 priv fn sg_read_valid_state_classified(
     state_path: str,
     cid_key: str,
@@ -1085,6 +1097,9 @@ priv fn sg_read_valid_state_classified(
         .TransientBusy => { return .TransientBusy }
         .Failed => { return .Corrupt }
         .Ok(s) => s
+    }
+    if sg_is_all_nul_bytes(raw_state) {
+        return .Ok(sg_empty_persisted_state())
     }
     let .Some(parsed) = parse_json_opt(raw_state) else { return .Corrupt }
     let out = sg_empty_persisted_state()
@@ -1129,24 +1144,28 @@ priv fn sg_sync_mirror_state(
             release_inbox_lock(move held)
             return .Failed
         }
-        .Ok(raw) => match parse_json_opt(raw) {
-            .Some(m) => {
-                let all_ok = for key in m.keys_view() {
-                    if m.get_view_str(key) is .Some(ev) {
-                        if !sg_valid_state_entry(ev) { break false }
+        .Ok(raw) => if sg_is_all_nul_bytes(raw) {
+            .None
+        } else {
+            match parse_json_opt(raw) {
+                .Some(m) => {
+                    let all_ok = for key in m.keys_view() {
+                        if m.get_view_str(key) is .Some(ev) {
+                            if !sg_valid_state_entry(ev) { break false }
+                        }
+                    } else {
+                        true
                     }
-                } else {
-                    true
+                    if !all_ok {
+                        release_inbox_lock(move held)
+                        return .Failed
+                    }
+                    .Some(m)
                 }
-                if !all_ok {
+                .None => {
                     release_inbox_lock(move held)
                     return .Failed
                 }
-                .Some(m)
-            }
-            .None => {
-                release_inbox_lock(move held)
-                return .Failed
             }
         }
     }
@@ -1234,13 +1253,15 @@ priv fn sg_update_state_body_full(
                 sg_clone_persisted(mirror_seed),
             )
         }
-        let .Some(parsed_state) = parse_json_opt(raw_state) else {
-            return (
-                SgEvalResult { zone: "red", reasons: ["shift state corrupt"], level: eff_level.clone() },
-                sg_clone_persisted(mirror_seed),
-            )
+        if !sg_is_all_nul_bytes(raw_state) {
+            let .Some(parsed_state) = parse_json_opt(raw_state) else {
+                return (
+                    SgEvalResult { zone: "red", reasons: ["shift state corrupt"], level: eff_level.clone() },
+                    sg_clone_persisted(mirror_seed),
+                )
+            }
+            existing_root = .Some(parsed_state)
         }
-        existing_root = .Some(parsed_state)
     }
 
     let prev = sg_empty_persisted_state()

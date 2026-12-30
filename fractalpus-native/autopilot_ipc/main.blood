@@ -1,0 +1,348 @@
+namespace autopilot_ipc
+
+@derive(Eq, Show, std.Json)
+priv struct SelfTestReceipt {
+    pub ok: bool,
+    pub backend: str,
+    pub status: str,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct BenchReceipt {
+    pub ok: bool,
+    pub backend: str,
+    pub iterations: u64,
+    pub frames_verified: u64,
+    pub total_us: u64,
+    pub avg_us: u64,
+    pub sub_ms: bool,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CliErrorReceipt {
+    pub ok: bool,
+    pub backend: str,
+    pub error: str,
+}
+
+priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+    let out = "$line\n"
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout_write_failed"),
+    }
+}
+
+priv fn write_cli_error(err_code: str) needs { std.sys.Stdio } {
+    write_stdout_line(std.json.encode(CliErrorReceipt {
+        ok: false,
+        backend: "blood_native",
+        error: err_code.clone(),
+    }))
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn mono_now_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+priv fn elapsed_us(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns > start_ns {
+        (end_ns - start_ns) / 1000u64
+    } else {
+        0u64
+    }
+}
+
+pub fn run_bench(iterations: u64, batch_limit: u64) -> BenchReceipt needs { std.sys.Clock } {
+    let eff_batch = if batch_limit == 0u64 { 1u64 } else { batch_limit }
+    let start_ns = mono_now_ns()
+    let verified: u64 = 0u64
+
+    for i in 0u64..iterations {
+        let now_ms = 1_000_000u64 + (i * 10u64)
+        let last_ms = if i == 0u64 { 0u64 } else { now_ms - 10u64 }
+        let _tick = compute_tick(
+            TickInput {
+                now_ms: now_ms,
+                last_tick_ms: last_ms,
+                interval_ms: 10u64,
+                pending: eff_batch + 4u64,
+                batch_limit: eff_batch,
+            },
+            0u64,
+        )
+        let enc = encode_frame(i, now_ms, "worker-bench", "active", "hb_ok")
+        match (enc) {
+            .Ok(e) => {
+                let dec = decode_frame(e.frame)
+                if dec.is_ok() {
+                    verified += 1u64
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+
+    let end_ns = mono_now_ns()
+    let total_us = elapsed_us(start_ns, end_ns)
+    let avg_us = if iterations > 0u64 { total_us / iterations } else { 0u64 }
+    BenchReceipt {
+        ok: true,
+        backend: "blood_native",
+        iterations: iterations,
+        frames_verified: verified,
+        total_us: total_us,
+        avg_us: avg_us,
+        sub_ms: avg_us < 1000u64,
+    }
+}
+
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    if args.len() == 0u64 {
+        write_cli_error("missing_subcommand")
+        return 1u8
+    }
+
+    let cmd = args[0]
+
+    if cmd == "self-test" {
+        write_stdout_line(std.json.encode(SelfTestReceipt {
+            ok: true,
+            backend: "blood_native",
+            status: "ready",
+        }))
+        return 0u8
+    }
+
+    if cmd == "tick" {
+        let now_ms: Option<u64> = .None
+        let last_tick_ms: Option<u64> = .None
+        let interval_ms: Option<u64> = .None
+        let pending: Option<u64> = .None
+        let batch_limit: Option<u64> = .None
+
+        let i: u64 = 1u64
+        while i < args.len() {
+            let flag = args[i]
+            if i + 1u64 < args.len() {
+                let val = args[i + 1u64]
+                if flag == "--now-ms" {
+                    now_ms = parse_u64_strict(val)
+                    i += 2u64
+                    continue
+                } else if flag == "--last-tick-ms" {
+                    last_tick_ms = parse_u64_strict(val)
+                    i += 2u64
+                    continue
+                } else if flag == "--interval-ms" {
+                    interval_ms = parse_u64_strict(val)
+                    i += 2u64
+                    continue
+                } else if flag == "--pending" {
+                    pending = parse_u64_strict(val)
+                    i += 2u64
+                    continue
+                } else if flag == "--batch-limit" {
+                    batch_limit = parse_u64_strict(val)
+                    i += 2u64
+                    continue
+                }
+            }
+            i += 1u64
+        }
+
+        let .Some(n) = now_ms else {
+            write_cli_error("missing_required_tick_args")
+            return 1u8
+        }
+        let .Some(lt) = last_tick_ms else {
+            write_cli_error("missing_required_tick_args")
+            return 1u8
+        }
+        let .Some(iv) = interval_ms else {
+            write_cli_error("missing_required_tick_args")
+            return 1u8
+        }
+        let .Some(p) = pending else {
+            write_cli_error("missing_required_tick_args")
+            return 1u8
+        }
+        let .Some(bl) = batch_limit else {
+            write_cli_error("missing_required_tick_args")
+            return 1u8
+        }
+
+        let t0 = mono_now_ns()
+        let res = compute_tick(
+            TickInput {
+                now_ms: n,
+                last_tick_ms: lt,
+                interval_ms: iv,
+                pending: p,
+                batch_limit: bl,
+            },
+            0u64,
+        )
+        let t1 = mono_now_ns()
+        let final_res = TickResult {
+            ok: res.ok,
+            backend: res.backend,
+            due: res.due,
+            elapsed_ms: res.elapsed_ms,
+            dispatched_count: res.dispatched_count,
+            remaining: res.remaining,
+            next_tick_ms: res.next_tick_ms,
+            batch_limit: res.batch_limit,
+            tick_latency_us: elapsed_us(t0, t1),
+        }
+        write_stdout_line(std.json.encode(final_res))
+        return 0u8
+    }
+
+    if cmd == "frame-encode" {
+        let seq: Option<u64> = .None
+        let ts_ms: Option<u64> = .None
+        let worker_id: Option<str> = .None
+        let state: Option<str> = .None
+        let payload: Option<str> = .None
+
+        let i: u64 = 1u64
+        while i < args.len() {
+            let flag = args[i]
+            if i + 1u64 < args.len() {
+                let val = args[i + 1u64]
+                if flag == "--seq" {
+                    seq = parse_u64_strict(val)
+                    i += 2u64
+                    continue
+                } else if flag == "--ts-ms" {
+                    ts_ms = parse_u64_strict(val)
+                    i += 2u64
+                    continue
+                } else if flag == "--worker-id" {
+                    worker_id = .Some(val.clone())
+                    i += 2u64
+                    continue
+                } else if flag == "--state" {
+                    state = .Some(val.clone())
+                    i += 2u64
+                    continue
+                } else if flag == "--payload" {
+                    payload = .Some(val.clone())
+                    i += 2u64
+                    continue
+                }
+            }
+            i += 1u64
+        }
+
+        let .Some(s) = seq else {
+            write_cli_error("missing_required_frame_encode_args")
+            return 1u8
+        }
+        let .Some(t) = ts_ms else {
+            write_cli_error("missing_required_frame_encode_args")
+            return 1u8
+        }
+        let .Some(wid) = worker_id else {
+            write_cli_error("missing_required_frame_encode_args")
+            return 1u8
+        }
+        let .Some(st) = state else {
+            write_cli_error("missing_required_frame_encode_args")
+            return 1u8
+        }
+        let .Some(pl) = payload else {
+            write_cli_error("missing_required_frame_encode_args")
+            return 1u8
+        }
+
+        match (encode_frame(s, t, wid, st, pl)) {
+            .Ok(res) => write_stdout_line(std.json.encode(res)),
+            .Err(err) => write_stdout_line(std.json.encode(err)),
+        }
+        return 0u8
+    }
+
+    if cmd == "frame-decode" {
+        let frame: Option<str> = .None
+
+        let i: u64 = 1u64
+        while i < args.len() {
+            let flag = args[i]
+            if i + 1u64 < args.len() && flag == "--frame" {
+                frame = .Some(args[i + 1u64].clone())
+                i += 2u64
+                continue
+            }
+            i += 1u64
+        }
+
+        let .Some(f) = frame else {
+            write_cli_error("missing_required_frame_decode_args")
+            return 1u8
+        }
+
+        match (decode_frame(f)) {
+            .Ok(res) => write_stdout_line(std.json.encode(res)),
+            .Err(err) => write_stdout_line(std.json.encode(err)),
+        }
+        return 0u8
+    }
+
+    if cmd == "bench" {
+        let iterations: Option<u64> = .None
+        let batch_limit: Option<u64> = .None
+
+        let i: u64 = 1u64
+        while i < args.len() {
+            let flag = args[i]
+            if i + 1u64 < args.len() {
+                let val = args[i + 1u64]
+                if flag == "--iterations" {
+                    iterations = parse_u64_strict(val)
+                    i += 2u64
+                    continue
+                } else if flag == "--batch-limit" {
+                    batch_limit = parse_u64_strict(val)
+                    i += 2u64
+                    continue
+                }
+            }
+            i += 1u64
+        }
+
+        let .Some(iters) = iterations else {
+            write_cli_error("missing_required_bench_args")
+            return 1u8
+        }
+        let .Some(bl) = batch_limit else {
+            write_cli_error("missing_required_bench_args")
+            return 1u8
+        }
+
+        let receipt = run_bench(iters, bl)
+        write_stdout_line(std.json.encode(receipt))
+        return 0u8
+    }
+
+    write_cli_error("unknown_subcommand")
+    1u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args.view_of())
+    }
+}

@@ -2849,6 +2849,64 @@ def _check_rs_file_wiring(root: Path, rel_path: str) -> dict[str, Any]:
     }
 
 
+_BLOOD_COMMENT_OR_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
+_BLOOD_TOP_LEVEL_DEF_RE = re.compile(
+    r"(?m)^(?:(pub|priv)\s+)?(?:fn|struct|enum|type|const)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+_BLOOD_GENERIC_SYMBOLS = frozenset(
+    {"main", "init", "new", "default", "clone", "drop", "from", "into", "get", "set"}
+)
+_BLOOD_MANIFEST_NAMES = frozenset({"package.blood", "workspace.blood"})
+
+
+def _strip_blood_comments(src: str) -> str:
+    """Strip Blood // and /* ... */ comments while preserving string literals."""
+
+    def _repl(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        if tok.startswith('"'):
+            return tok
+        newlines = tok.count("\n")
+        return "\n" * newlines if newlines else " "
+
+    return _BLOOD_COMMENT_OR_STR_RE.sub(_repl, src)
+
+
+def _extract_blood_defined_symbols(src: str) -> tuple[set[str], set[str]]:
+    """Return ``(pkg_symbols, pub_symbols)`` defined at top level in a .blood file."""
+    cleaned = _strip_blood_comments(src)
+    pkg_symbols: set[str] = set()
+    pub_symbols: set[str] = set()
+    for match in _BLOOD_TOP_LEVEL_DEF_RE.finditer(cleaned):
+        vis = match.group(1) or ""
+        sym = match.group(2)
+        if len(sym) < 3 or sym in _BLOOD_GENERIC_SYMBOLS or sym.startswith("test_"):
+            continue
+        pkg_symbols.add(sym)
+        if vis != "priv":
+            pub_symbols.add(sym)
+    return pkg_symbols, pub_symbols
+
+
+def _find_blood_package_root(file_path: Path, root: Path) -> Path | None:
+    """Locate the nearest enclosing directory containing ``package.blood`` up to ``root``."""
+    cur = file_path.parent
+    while True:
+        if (cur / "package.blood").is_file():
+            return cur
+        if cur == root or cur == cur.parent:
+            return None
+        cur = cur.parent
+
+
+def _is_within_dir(path: Path, directory: Path) -> bool:
+    try:
+        path.relative_to(directory)
+        return True
+    except ValueError:
+        return False
+
+
 def _check_blood_file_wiring(root: Path, rel_path: str) -> dict[str, Any]:
     """Check whether a changed non-entry .blood file is referenced by another non-test .blood file."""
     norm = _norm_path(rel_path)
@@ -2865,7 +2923,29 @@ def _check_blood_file_wiring(root: Path, rel_path: str) -> dict[str, Any]:
             "consumed": True,
             "exempt": True,
         }
-    scan_root = root / "fractalpus-native" if norm.startswith("fractalpus-native/") else file_path.parent
+    pkg_root = _find_blood_package_root(file_path, root)
+    if norm.startswith("fractalpus-native/"):
+        scan_root = root / "fractalpus-native"
+    else:
+        scan_root = pkg_root if pkg_root is not None else file_path.parent
+
+    pkg_sym_pat: re.Pattern[str] | None = None
+    pub_sym_pat: re.Pattern[str] | None = None
+    if pkg_root is not None:
+        try:
+            self_src = file_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            self_src = ""
+        pkg_symbols, pub_symbols = _extract_blood_defined_symbols(self_src)
+        if pkg_symbols:
+            pkg_sym_pat = re.compile(
+                r"\b(?:" + "|".join(re.escape(s) for s in sorted(pkg_symbols)) + r")\b"
+            )
+        if pub_symbols:
+            pub_sym_pat = re.compile(
+                r"\b(?:" + "|".join(re.escape(s) for s in sorted(pub_symbols)) + r")\b"
+            )
+
     pat = re.compile(rf"\b{re.escape(stem)}\b")
     wired = False
     for bfile in _iter_files_pruned(scan_root, suffix=".blood", excluded_dirs=_EXCLUDED_BLOOD_DIRS):
@@ -2876,11 +2956,20 @@ def _check_blood_file_wiring(root: Path, rel_path: str) -> dict[str, Any]:
         if brel == norm or _is_test_rel_path(brel):
             continue
         try:
-            if pat.search(bfile.read_text(encoding="utf-8", errors="ignore")):
-                wired = True
-                break
+            clean_src = _strip_blood_comments(bfile.read_text(encoding="utf-8", errors="ignore"))
         except OSError:
             continue
+        if pat.search(clean_src):
+            wired = True
+            break
+        if pkg_root is not None and bfile.name.lower() not in _BLOOD_MANIFEST_NAMES:
+            if _is_within_dir(bfile, pkg_root):
+                if pkg_sym_pat is not None and pkg_sym_pat.search(clean_src):
+                    wired = True
+                    break
+            elif pub_sym_pat is not None and pub_sym_pat.search(clean_src):
+                wired = True
+                break
     return {
         "organ_id": organ_id,
         "layer": "blood_native",

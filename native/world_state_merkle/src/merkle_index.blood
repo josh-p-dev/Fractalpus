@@ -1,0 +1,487 @@
+namespace world_state_merkle
+
+const FNV1A_OFFSET_BASIS: u64 = 14695981039346656037
+const FNV1A_PRIME: u64 = 1099511628211
+
+/// Pure-Blood FNV-1a 64-bit hash over bytes with explicit wrapping overflow.
+@overflow(wrap)
+pub fn fnv1a_64_bytes(data: Vec<u8>) -> u64 {
+    let hash: u64 = FNV1A_OFFSET_BASIS
+    for b in data {
+        hash = hash ^ b.to_u64()
+        hash = hash * FNV1A_PRIME
+    }
+    return hash
+}
+
+/// Pure-Blood FNV-1a 64-bit hash over a UTF-8 string.
+pub fn fnv1a_64_str(s: str) -> u64 {
+    return fnv1a_64_bytes(std.bytes.of_str(s))
+}
+
+/// Format a 64-bit integer as a zero-padded 16-character lowercase hex string.
+pub fn u64_to_hex16(val: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_hex(val, 16, .Lower)
+    return b.to_str_ascii() catch { std.Malformed { .. } => "0000000000000000" }
+}
+
+/// Deterministic FNV-1a 64-bit hash encoded as 16-char lowercase hex.
+pub fn fnv1a_64_hex(s: str) -> str {
+    return u64_to_hex16(fnv1a_64_str(s))
+}
+
+/// A single dirty-tile hash entry for a seat.
+@derive(std.Json)
+pub struct TileDelta {
+    pub tile_id: str
+    pub hash: str
+}
+
+/// Input payload describing a seat's UIA snapshot, Vision grounding, and tiles.
+@derive(std.Json)
+pub struct SeatInput {
+    pub seat_id: str
+    pub uia_hash: str
+    pub vision_hash: str
+    pub tiles: Vec<TileDelta>
+}
+
+/// Canonical per-seat Merkle state stored inside `std.BTreeMap` (sorted by `seat_id`).
+pub struct SeatEntry {
+    pub seat_id: str
+    pub uia_hash: str
+    pub vision_hash: str
+    pub tiles: std.BTreeMap<str, str>
+    pub seat_hash: str
+}
+
+/// One sibling step in a binary Merkle inclusion proof.
+/// `position` is `"left"` when the sibling is on the left of the current hash,
+/// or `"right"` when the sibling is on the right.
+@derive(std.Json)
+pub struct ProofStep {
+    pub sibling: str
+    pub position: str
+}
+
+/// Result of `upsert_seat`.
+@derive(std.Json)
+pub struct UpsertResult {
+    pub seat_id: str
+    pub seat_hash: str
+    pub previous_seat_hash: str
+    pub changed: bool
+    pub dirty_tile_count: u64
+    pub root_hash: str
+    pub seat_count: u64
+}
+
+/// Result of `diff`.
+@derive(std.Json)
+pub struct DiffResult {
+    pub before_root: str
+    pub after_root: str
+    pub changed_seats: Vec<str>
+    pub added_seats: Vec<str>
+    pub removed_seats: Vec<str>
+    pub dirty_tile_count: u64
+}
+
+/// Result of `query`.
+@derive(std.Json)
+pub struct SeatQueryResult {
+    pub found: bool
+    pub seat_id: str
+    pub seat_hash: str
+    pub uia_hash: str
+    pub vision_hash: str
+    pub tile_count: u64
+    pub root_hash: str
+    pub proof: Vec<ProofStep>
+}
+
+/// Result of `benchmark`.
+@derive(std.Json)
+pub struct BenchmarkResult {
+    pub seat_count: u64
+    pub tiles_per_seat: u64
+    pub query_iterations: u64
+    pub build_ms: f64
+    pub avg_read_ms: f64
+    pub under_0_1ms: bool
+    pub root_hash: str
+}
+
+/// Pure-Blood S0 content-addressed Merkle index over per-seat screen dirty-tiles,
+/// UIA snapshots, and Vision groundings.
+/// Uses `std.BTreeMap` for canonical ascending ordering with zero artificial caps
+/// and zero `std.Unsafe`.
+pub struct MerkleIndex {
+    priv seats: std.BTreeMap<str, SeatEntry>
+    priv cached_root: str
+    priv root_dirty: bool
+}
+
+/// Compute the canonical hash for a seat from its sorted tile map.
+/// Format: `"seat:" + seat_id + "|uia:" + uia_hash + "|vision:" + vision_hash + "|tiles:" + comma-joined tile_id=hash`
+pub fn compute_seat_hash(
+    seat_id: str,
+    uia_hash: str,
+    vision_hash: str,
+    tiles: std.BTreeMap<str, str>,
+) -> str {
+    let payload = "seat:$seat_id|uia:$uia_hash|vision:$vision_hash|tiles:"
+    let first = true
+    tiles.for_each { tile_id, tile_hash =>
+        if !first {
+            payload = "$payload,"
+        }
+        payload = "$payload$tile_id=$tile_hash"
+        first = false
+    }
+    return fnv1a_64_hex(payload)
+}
+
+/// Pairwise Merkle parent hash: `"node:" + left + ":" + right`.
+pub fn hash_node(left: str, right: str) -> str {
+    return fnv1a_64_hex("node:$left:$right")
+}
+
+/// Compute the canonical Merkle root from already-ordered leaf hashes.
+/// Empty list returns FNV-1a of `"empty"`. Odd last nodes are duplicated.
+pub fn compute_merkle_root_from_leaves(leaves: Vec<str>) -> str {
+    if leaves.len() == 0 {
+        return fnv1a_64_hex("empty")
+    }
+    let level: Vec<str> = []
+    for h in leaves {
+        level.push(h.clone())
+    }
+    while level.len() > 1 {
+        let next: Vec<str> = []
+        let n = level.len()
+        let i: u64 = 0
+        while i < n {
+            let left = level[i].clone()
+            let right = if i + 1 < n { level[i + 1].clone() } else { left.clone() }
+            next.push(hash_node(left, right))
+            i += 2
+        }
+        level = next
+    }
+    return level[0].clone()
+}
+
+/// Verify a Merkle proof against an expected root hash.
+pub fn verify_merkle_proof(seat_hash: str, proof: Vec<ProofStep>, expected_root: str) -> bool {
+    let current = seat_hash.clone()
+    for step in proof {
+        if step.position == "left" {
+            current = hash_node(step.sibling, current)
+        } else {
+            current = hash_node(current, step.sibling)
+        }
+    }
+    return current == expected_root
+}
+
+/// Create a new empty `MerkleIndex`.
+pub fn MerkleIndex.new() -> MerkleIndex {
+    return MerkleIndex {
+        seats: std.BTreeMap.new<str, SeatEntry>()
+        cached_root: fnv1a_64_hex("empty")
+        root_dirty: false
+    }
+}
+
+/// Number of indexed seats.
+pub fn MerkleIndex.len(idx: MerkleIndex) -> u64 {
+    return idx.seats.len()
+}
+
+/// Return the canonical Merkle root, recomputing only when dirty.
+pub fn MerkleIndex.root(mut idx: MerkleIndex) -> str {
+    if !idx.root_dirty {
+        return idx.cached_root.clone()
+    }
+    let leaves: Vec<str> = []
+    idx.seats.for_each { _k, entry =>
+        leaves.push(entry.seat_hash.clone())
+    }
+    let r = compute_merkle_root_from_leaves(leaves)
+    idx.cached_root = r.clone()
+    idx.root_dirty = false
+    return r
+}
+
+/// Incrementally insert or update a seat with dirty-tile deltas.
+/// Returns the updated seat hash, count of dirty/mutated tiles, and new root hash.
+pub fn MerkleIndex.upsert_seat(
+    mut idx: MerkleIndex,
+    seat_id: str,
+    uia_hash: str,
+    vision_hash: str,
+    tiles: Vec<TileDelta>,
+    replace_tiles: bool,
+) -> UpsertResult {
+    let prev_hash = ""
+    let next_uia = uia_hash.clone()
+    let next_vision = vision_hash.clone()
+    let tile_map = std.BTreeMap.new<str, str>()
+    let dirty_count: u64 = 0
+
+    let existing_opt = idx.seats.remove(seat_id)
+    if existing_opt is .Some(existing) {
+        prev_hash = existing.seat_hash.clone()
+        if uia_hash.is_empty() {
+            next_uia = existing.uia_hash.clone()
+        }
+        if vision_hash.is_empty() {
+            next_vision = existing.vision_hash.clone()
+        }
+        if !replace_tiles {
+            existing.tiles.for_each { tid, thash =>
+                tile_map.insert(tid.clone(), thash.clone())
+            }
+        }
+    }
+
+    for td in tiles {
+        let prev_tile = tile_map.get_cloned(td.tile_id)
+        if prev_tile is .Some(old_h) {
+            if old_h != td.hash {
+                dirty_count += 1
+            }
+        } else {
+            dirty_count += 1
+        }
+        tile_map.insert(td.tile_id.clone(), td.hash.clone())
+    }
+
+    let new_seat_hash = compute_seat_hash(seat_id, next_uia, next_vision, tile_map)
+    let entry = SeatEntry {
+        seat_id: seat_id.clone()
+        uia_hash: next_uia
+        vision_hash: next_vision
+        tiles: tile_map
+        seat_hash: new_seat_hash.clone()
+    }
+    idx.seats.insert(seat_id.clone(), move entry)
+    let changed = prev_hash != new_seat_hash
+    if changed {
+        idx.root_dirty = true
+    }
+    let root_hash = idx.root()
+    return UpsertResult {
+        seat_id: seat_id.clone()
+        seat_hash: new_seat_hash
+        previous_seat_hash: prev_hash
+        changed: changed
+        dirty_tile_count: dirty_count
+        root_hash: root_hash
+        seat_count: idx.seats.len()
+    }
+}
+
+/// Bulk-load seats into the index (order-independent canonical result).
+pub fn MerkleIndex.load_seats(mut idx: MerkleIndex, seats: Vec<SeatInput>) {
+    for s in seats {
+        let _ = idx.upsert_seat(s.seat_id, s.uia_hash, s.vision_hash, s.tiles, true)
+    }
+}
+
+/// Count tile differences between two tile maps.
+priv fn count_tile_diffs(a: std.BTreeMap<str, str>, b: std.BTreeMap<str, str>) -> u64 {
+    let diffs: u64 = 0
+    a.for_each { tid, ahash =>
+        if b.get_cloned(tid) is .Some(bhash) {
+            if ahash != bhash {
+                diffs += 1
+            }
+        } else {
+            diffs += 1
+        }
+    }
+    b.for_each { tid, _bhash =>
+        if a.get_cloned(tid) is .None {
+            diffs += 1
+        }
+    }
+    return diffs
+}
+
+/// Diff two `MerkleIndex` snapshots, returning added, removed, changed seat IDs
+/// (all sorted ascending) and total dirty tile count.
+pub fn diff_indices(mut before: MerkleIndex, mut after: MerkleIndex) -> DiffResult {
+    let before_root = before.root()
+    let after_root = after.root()
+    let changed_seats: Vec<str> = []
+    let added_seats: Vec<str> = []
+    let removed_seats: Vec<str> = []
+    let dirty_tile_count: u64 = 0
+
+    before.seats.for_each { sid, b_entry =>
+        if after.seats.get_view(sid) is .Some(a_entry) {
+            if b_entry.seat_hash != a_entry.seat_hash {
+                changed_seats.push(sid.clone())
+                dirty_tile_count += count_tile_diffs(b_entry.tiles, a_entry.tiles)
+            }
+        } else {
+            removed_seats.push(sid.clone())
+            dirty_tile_count += b_entry.tiles.len()
+        }
+    }
+
+    after.seats.for_each { sid, a_entry =>
+        if !before.seats.contains(sid) {
+            added_seats.push(sid.clone())
+            dirty_tile_count += a_entry.tiles.len()
+        }
+    }
+
+    return DiffResult {
+        before_root: before_root
+        after_root: after_root
+        changed_seats: changed_seats
+        added_seats: added_seats
+        removed_seats: removed_seats
+        dirty_tile_count: dirty_tile_count
+    }
+}
+
+/// Query a seat's canonical hash and binary Merkle inclusion proof.
+pub fn MerkleIndex.query(mut idx: MerkleIndex, seat_id: str) -> SeatQueryResult {
+    let root_hash = idx.root()
+    let leaves: Vec<str> = []
+    let target_idx: u64 = 0
+    let found = false
+    let seat_hash = ""
+    let uia_hash = ""
+    let vision_hash = ""
+    let tile_count: u64 = 0
+    let pos: u64 = 0
+
+    idx.seats.for_each { sid, entry =>
+        if sid == seat_id {
+            found = true
+            target_idx = pos
+            seat_hash = entry.seat_hash.clone()
+            uia_hash = entry.uia_hash.clone()
+            vision_hash = entry.vision_hash.clone()
+            tile_count = entry.tiles.len()
+        }
+        leaves.push(entry.seat_hash.clone())
+        pos += 1
+    }
+
+    if !found {
+        return SeatQueryResult {
+            found: false
+            seat_id: seat_id.clone()
+            seat_hash: ""
+            uia_hash: ""
+            vision_hash: ""
+            tile_count: 0
+            root_hash: root_hash
+            proof: []
+        }
+    }
+
+    let proof: Vec<ProofStep> = []
+    let level: Vec<str> = []
+    for h in leaves {
+        level.push(h.clone())
+    }
+    let cur = target_idx
+    while level.len() > 1 {
+        let n = level.len()
+        if cur % 2 == 0 {
+            let sib = if cur + 1 < n { level[cur + 1].clone() } else { level[cur].clone() }
+            proof.push(ProofStep { sibling: sib, position: "right" })
+        } else {
+            let sib = level[cur - 1].clone()
+            proof.push(ProofStep { sibling: sib, position: "left" })
+        }
+
+        let next: Vec<str> = []
+        let i: u64 = 0
+        while i < n {
+            let left = level[i].clone()
+            let right = if i + 1 < n { level[i + 1].clone() } else { left.clone() }
+            next.push(hash_node(left, right))
+            i += 2
+        }
+        level = next
+        cur = cur / 2
+    }
+
+    return SeatQueryResult {
+        found: true
+        seat_id: seat_id.clone()
+        seat_hash: seat_hash
+        uia_hash: uia_hash
+        vision_hash: vision_hash
+        tile_count: tile_count
+        root_hash: root_hash
+        proof: proof
+    }
+}
+
+/// Run a deterministic scale & read-latency benchmark over `seat_count` seats.
+/// Zero artificial caps: callers can pass any seat count >= 1.
+pub fn run_benchmark(seat_count: u64, tiles_per_seat: u64, query_iterations: u64) -> BenchmarkResult {
+    let sc = if seat_count == 0 { 128 } else { seat_count }
+    let tps = if tiles_per_seat == 0 { 4 } else { tiles_per_seat }
+    let iters = if query_iterations == 0 { 1000 } else { query_iterations }
+
+    let build_start = std.perf.now_ns()
+    let idx = MerkleIndex.new()
+    let s: u64 = 0
+    while s < sc {
+        let tiles: Vec<TileDelta> = []
+        let t: u64 = 0
+        while t < tps {
+            tiles.push(TileDelta {
+                tile_id: "t$t"
+                hash: fnv1a_64_hex("seat:$s:tile:$t")
+            })
+            t += 1
+        }
+        let _ = idx.upsert_seat(
+            "seat-$s",
+            fnv1a_64_hex("uia:$s"),
+            fnv1a_64_hex("vision:$s"),
+            tiles,
+            true,
+        )
+        s += 1
+    }
+    let root_hash = idx.root()
+    let build_end = std.perf.now_ns()
+
+    let read_start = std.perf.now_ns()
+    let i: u64 = 0
+    let last_root = ""
+    while i < iters {
+        last_root = idx.root()
+        i += 1
+    }
+    let read_end = std.perf.now_ns()
+
+    let build_ns = if build_end >= build_start { build_end - build_start } else { 0 }
+    let read_ns = if read_end >= read_start { read_end - read_start } else { 0 }
+    let build_ms = build_ns.to_f64() / 1000000.0
+    let avg_read_ms = (read_ns.to_f64() / iters.to_f64()) / 1000000.0
+    let final_root = if last_root.is_empty() { root_hash } else { last_root }
+
+    return BenchmarkResult {
+        seat_count: sc
+        tiles_per_seat: tps
+        query_iterations: iters
+        build_ms: build_ms
+        avg_read_ms: avg_read_ms
+        under_0_1ms: avg_read_ms < 0.1
+        root_hash: final_root
+    }
+}

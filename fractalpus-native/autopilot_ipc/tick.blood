@@ -1,0 +1,57 @@
+namespace autopilot_ipc
+
+@derive(Copy, Eq, Show)
+pub struct TickInput {
+    pub now_ms: u64,
+    pub last_tick_ms: u64,
+    pub interval_ms: u64,
+    pub pending: u64,
+    pub batch_limit: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TickResult {
+    pub ok: bool,
+    pub backend: str,
+    pub due: bool,
+    pub elapsed_ms: u64,
+    pub dispatched_count: u64,
+    pub remaining: u64,
+    pub next_tick_ms: u64,
+    pub batch_limit: u64,
+    pub tick_latency_us: u64,
+}
+
+pub fn compute_tick(input: TickInput, tick_latency_us: u64) -> TickResult {
+    let eff_interval = if input.interval_ms == 0u64 { 1u64 } else { input.interval_ms }
+    let eff_batch = if input.batch_limit == 0u64 { 1u64 } else { input.batch_limit }
+    let elapsed_ms = if input.now_ms >= input.last_tick_ms {
+        input.now_ms - input.last_tick_ms
+    } else {
+        0u64
+    }
+    let due = (input.last_tick_ms == 0u64) || (elapsed_ms >= eff_interval)
+    let dispatched_count = if due {
+        if input.pending < eff_batch { input.pending } else { eff_batch }
+    } else {
+        0u64
+    }
+    let remaining = input.pending - dispatched_count
+    let next_tick_ms = if due {
+        input.now_ms + eff_interval
+    } else {
+        input.last_tick_ms + eff_interval
+    }
+
+    TickResult {
+        ok: true,
+        backend: "blood_native",
+        due: due,
+        elapsed_ms: elapsed_ms,
+        dispatched_count: dispatched_count,
+        remaining: remaining,
+        next_tick_ms: next_tick_ms,
+        batch_limit: eff_batch,
+        tick_latency_us: tick_latency_us,
+    }
+}

@@ -11,6 +11,7 @@ Workspace {
     "bus_comms",
     "bus_dispatch",
     "autopilot",
+    "autopilot_ipc",
     "smartscripts",
     "smartscripts/packs",
     "smartscripts/miner",

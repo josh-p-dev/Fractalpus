@@ -12,6 +12,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fractalpus.ghost_hands.blood_ring_shm_bridge import (
+    DirtyTileRect,
+    SharedMemoryRingCursor,
+    SharedMemoryTileRing,
+)
 from fractalpus.ghost_hands.visual_cells.capture_constants import (
     _CAPTURE_IMAGE_SUFFIXES,
     DEFAULT_CAPTURE_TTL_HOURS,
@@ -355,6 +360,7 @@ class TemporalAVRingBuffer:
         max_audio_chunks: int = 240,
         max_bytes: int = DEFAULT_RING_BUFFER_MAX_BYTES,
         window_seconds: float | None = 30.0,
+        shm_ring: SharedMemoryTileRing | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._max_frames = max(0, int(max_frames))
@@ -364,6 +370,152 @@ class TemporalAVRingBuffer:
         self._frames: deque[TemporalFrameEntry] = deque()
         self._audio_chunks: deque[TemporalAudioChunk] = deque()
         self._total_bytes = 0
+        self._shm_ring: SharedMemoryTileRing | None = shm_ring
+        self._shm_cursors: dict[str, SharedMemoryRingCursor] = {}
+
+    def attach_shm_ring(
+        self,
+        ring: SharedMemoryTileRing | None = None,
+        *,
+        capacity: int | None = None,
+        path: Path | str | None = None,
+    ) -> SharedMemoryTileRing:
+        """Attach an existing ``SharedMemoryTileRing`` or create a new one."""
+        with self._lock:
+            new_ring = (
+                ring
+                if ring is not None
+                else SharedMemoryTileRing(path=path, capacity=capacity)
+            )
+            if self._shm_ring is not None and self._shm_ring is not new_ring:
+                self._shm_cursors.clear()
+            self._shm_ring = new_ring
+            return new_ring
+
+    def _publish_dirty_tiles_locked(
+        self,
+        *,
+        entry: TemporalFrameEntry,
+        seat_id: str,
+        timestamp_us: int,
+    ) -> None:
+        if self._shm_ring is None:
+            return
+        if not entry.dirty_tiles:
+            rect = DirtyTileRect(
+                x=0,
+                y=0,
+                w=0,
+                h=0,
+                seat_id=seat_id,
+                delta_digest=entry.sha256,
+                payload_bytes=len(entry.frame_bytes),
+                timestamp_us=timestamp_us,
+            )
+            self._shm_ring.push(
+                seat_id=rect.seat_id,
+                tile_x=int(rect.x),
+                tile_y=int(rect.y),
+                tile_w=int(rect.w),
+                tile_h=int(rect.h),
+                delta_digest=rect.delta_digest,
+                payload_bytes=int(rect.payload_bytes),
+                timestamp_us=int(rect.timestamp_us) if rect.timestamp_us is not None else timestamp_us,
+                perception_only=True,
+            )
+            return
+
+        for tile in entry.dirty_tiles:
+            if isinstance(tile, DirtyTileRect):
+                self._shm_ring.push(
+                    seat_id=tile.seat_id or seat_id,
+                    tile_x=int(tile.x),
+                    tile_y=int(tile.y),
+                    tile_w=int(tile.w),
+                    tile_h=int(tile.h),
+                    delta_digest=tile.delta_digest or entry.sha256,
+                    payload_bytes=int(tile.payload_bytes),
+                    timestamp_us=(
+                        int(tile.timestamp_us) if tile.timestamp_us is not None else timestamp_us
+                    ),
+                    perception_only=bool(getattr(tile, "perception_only", True)),
+                )
+            elif isinstance(tile, dict):
+                raw_ts = tile.get("timestamp_us")
+                self._shm_ring.push(
+                    seat_id=str(tile.get("seat_id") or seat_id),
+                    tile_x=int(tile.get("tile_x", tile.get("x", 0))),
+                    tile_y=int(tile.get("tile_y", tile.get("y", 0))),
+                    tile_w=int(tile.get("tile_w", tile.get("w", 0))),
+                    tile_h=int(tile.get("tile_h", tile.get("h", 0))),
+                    delta_digest=str(tile.get("delta_digest") or entry.sha256),
+                    payload_bytes=int(tile.get("payload_bytes", len(entry.frame_bytes))),
+                    timestamp_us=int(raw_ts) if raw_ts is not None else timestamp_us,
+                    perception_only=bool(tile.get("perception_only", True)),
+                )
+            elif isinstance(tile, (tuple, list)) and len(tile) == 4:
+                self._shm_ring.push(
+                    seat_id=seat_id,
+                    tile_x=int(tile[0]),
+                    tile_y=int(tile[1]),
+                    tile_w=int(tile[2]),
+                    tile_h=int(tile[3]),
+                    delta_digest=entry.sha256,
+                    payload_bytes=len(entry.frame_bytes),
+                    timestamp_us=timestamp_us,
+                    perception_only=True,
+                )
+
+    def create_shm_cursor(
+        self,
+        reader_id: str,
+        *,
+        start_at: str = "tail",
+        recovery_policy: str = "oldest_valid",
+    ) -> SharedMemoryRingCursor:
+        """Create and register a named shared-memory ring cursor."""
+        with self._lock:
+            if self._shm_ring is None:
+                self.attach_shm_ring()
+            assert self._shm_ring is not None
+            cursor = self._shm_ring.create_cursor(
+                reader_id=reader_id,
+                start_at=start_at,
+                recovery_policy=recovery_policy,
+            )
+            self._shm_cursors[reader_id] = cursor
+            return cursor
+
+    def poll_shm_dirty_tiles(
+        self,
+        reader_id: str,
+        *,
+        max_items: int | None = None,
+    ) -> dict[str, Any]:
+        """Poll dirty-tile perception deltas for ``reader_id`` with backpressure status."""
+        with self._lock:
+            cursor = self._shm_cursors.get(reader_id)
+            if cursor is None:
+                cursor = self.create_shm_cursor(reader_id, start_at="tail")
+            batch = cursor.read_batch(max_items=max_items)
+            assert self._shm_ring is not None
+            result = dict(batch)
+            result["reader_id"] = reader_id
+            result["backpressure"] = self._shm_ring.backpressure_status()
+            return result
+
+    def shared_world_state_snapshot(self) -> dict[str, Any]:
+        """Return a summary snapshot of attached shared-memory world state and readers."""
+        with self._lock:
+            return {
+                "shm_attached": self._shm_ring is not None,
+                "backpressure": (
+                    self._shm_ring.backpressure_status() if self._shm_ring is not None else None
+                ),
+                "active_readers": sorted(self._shm_cursors.keys()),
+                "frame_count": len(self._frames),
+                "total_bytes": self._total_bytes,
+            }
 
     def _evict_locked(self, now_ts: float | None = None) -> None:
         if self._window_seconds is not None:
@@ -412,6 +564,7 @@ class TemporalAVRingBuffer:
         delta_metadata: dict[str, Any] | None = None,
         video_bytes: bytes | None = None,
         video_mime_type: str = "video/mp4",
+        seat_id: str = "seat-0",
     ) -> TemporalFrameEntry:
         """Append a visual frame (and optional video clip) and enforce ring capacity."""
         ts = float(timestamp_s) if timestamp_s is not None else time.time()
@@ -429,6 +582,12 @@ class TemporalAVRingBuffer:
             self._frames.append(entry)
             self._total_bytes += entry.size_bytes
             self._evict_locked(now_ts=ts)
+            if self._shm_ring is not None:
+                self._publish_dirty_tiles_locked(
+                    entry=entry,
+                    seat_id=seat_id,
+                    timestamp_us=int(ts * 1_000_000),
+                )
         return entry
 
     def push_audio(
@@ -506,6 +665,10 @@ class TemporalAVRingBuffer:
                 "max_audio_chunks": self._max_audio_chunks,
                 "max_bytes": self._max_bytes,
                 "window_seconds": self._window_seconds,
+                "shm_attached": self._shm_ring is not None,
+                "shm_backpressure": (
+                    self._shm_ring.backpressure_status() if self._shm_ring is not None else None
+                ),
             }
 
     def export_s2_multimodal_blocks(

@@ -21,6 +21,7 @@ from .git_history import (
 )
 from .parity_hook import run_pre_tag_parity_gate
 from .policy import ReleaseTrainPolicy, load_policy
+from .post_cut_hook import run_post_cut_verification
 from .receipts import (
     record_clean_micro_release,
     write_latest_notification,
@@ -470,6 +471,13 @@ def run_release(
     push_tag: bool = False,
     verify_assets: bool | None = None,
     published_assets: Sequence[dict[str, Any] | str] | None = None,
+    run_post_cut_verify: bool | None = None,
+    post_cut_wheel_path: Path | str | None = None,
+    post_cut_checksum_file: Path | str | None = None,
+    post_cut_expected_sha256: str | None = None,
+    post_cut_verifier: Any | None = None,
+    post_cut_canary_cmd: Sequence[str] | None = None,
+    post_cut_no_deps: bool = False,
 ) -> dict[str, Any]:
     """Plan and optionally execute a micro-release train tag, writing a receipt."""
     root = Path(repo_root).resolve()
@@ -544,6 +552,34 @@ def run_release(
         else:
             tag_error = (proc.stderr or proc.stdout).strip()
 
+    post_cut_verification: dict[str, Any] | None = None
+    should_run_post_cut = (
+        execute
+        and tag_created
+        and (run_post_cut_verify is None or run_post_cut_verify)
+    ) or (
+        post_cut_wheel_path is not None
+        and run_post_cut_verify is not False
+    )
+    if should_run_post_cut:
+        post_cut_tag = str(plan["next_tag"] or plan["latest_tag"] or "local")
+        post_cut_github_repo = active_policy.github_repo or resolve_github_repo(
+            root,
+            remote=active_policy.remote,
+        )
+        post_cut_verification = run_post_cut_verification(
+            repo_root=root,
+            release_tag=post_cut_tag,
+            github_repo=post_cut_github_repo,
+            local_wheel_path=post_cut_wheel_path,
+            checksum_file=post_cut_checksum_file,
+            expected_sha256=post_cut_expected_sha256,
+            verifier=post_cut_verifier,
+            canary_cmd=post_cut_canary_cmd,
+            no_deps=post_cut_no_deps,
+            receipt_dir=active_policy.receipt_dir,
+        )
+
     result: dict[str, Any] = {
         **plan,
         "execute": execute,
@@ -553,6 +589,7 @@ def run_release(
         "tag_pushed": tag_pushed,
         "tag_error": tag_error,
         "asset_verification": asset_verification,
+        "post_cut_verification": post_cut_verification,
         "release_train_state": release_state,
         "timestamp": (
             now if now is not None else datetime.datetime.now(datetime.timezone.utc)

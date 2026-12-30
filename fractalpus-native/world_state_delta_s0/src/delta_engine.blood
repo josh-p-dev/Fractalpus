@@ -394,7 +394,8 @@ pub fn diff_tiles(prev_tiles: [TileHashInput], curr_tiles: [TileHashInput]) -> D
     let unchanged_count: u64 = 0u64
     for i in 0u64..curr_ids.len() {
         let tid = curr_ids[i]
-        let curr_h: str = (try { .Some(curr_map.get(tid)?) } catch { NotFound { .. } => .None }) ?? ""
+        let curr_h_opt: Option<str> = try { .Some(curr_map.get(tid)?) } catch { NotFound { .. } => .None }
+        let curr_h: str = curr_h_opt ?? ""
         let prev_h_opt: Option<str> = try {
             .Some(prev_map.get(tid)?)
         } catch {
@@ -430,7 +431,8 @@ pub fn diff_tiles(prev_tiles: [TileHashInput], curr_tiles: [TileHashInput]) -> D
     let dirty_part = ""
     for i in 0u64..dirty_tiles.len() {
         let tid = dirty_tiles[i]
-        let h: str = (try { .Some(curr_map.get(tid)?) } catch { NotFound { .. } => .None }) ?? ""
+        let h_opt: Option<str> = try { .Some(curr_map.get(tid)?) } catch { NotFound { .. } => .None }
+        let h: str = h_opt ?? ""
         if (i > 0u64) {
             dirty_part = "${dirty_part},${tid}=${h}"
         } else {
@@ -646,7 +648,8 @@ pub fn upsert_seat(
                 sort_strs(mut new_ids)
                 for j in 0u64..new_ids.len() {
                     let tid = new_ids[j]
-                    let nh: str = (try { .Some(new_map.get(tid)?) } catch { NotFound { .. } => .None }) ?? ""
+                    let nh_opt: Option<str> = try { .Some(new_map.get(tid)?) } catch { NotFound { .. } => .None }
+                    let nh: str = nh_opt ?? ""
                     let oh_opt: Option<str> = try { .Some(tile_map.get(tid)?) } catch { NotFound { .. } => .None }
                     if (oh_opt is .Some(oh)) {
                         if (oh != nh) {
@@ -684,7 +687,8 @@ pub fn upsert_seat(
                 sort_strs(mut all_ids)
                 for j in 0u64..all_ids.len() {
                     let tid = all_ids[j]
-                    let h: str = (try { .Some(tile_map.get(tid)?) } catch { NotFound { .. } => .None }) ?? ""
+                    let h_opt: Option<str> = try { .Some(tile_map.get(tid)?) } catch { NotFound { .. } => .None }
+                    let h: str = h_opt ?? ""
                     merged_tiles.push(TileHashInput { tile_id: tid.clone(), hash: h })
                 }
             }

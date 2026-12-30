@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=P41-4 telemetry and superlinear scaling verification harness invoked via CLI/tests; runtime seam wiring kept out of P41-4 to preserve disjoint file ownership expiry=2027-06-30
 """Live <50ms Shared World-State Fabric network-effect telemetry aggregator (issue #4932).
 
 Aggregates dirty-tile cache hits (``VisualDeltaCache``), hosted ``jev-1.16.0``

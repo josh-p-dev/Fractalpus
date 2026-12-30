@@ -514,5 +514,19 @@ def cmd_close(args: argparse.Namespace) -> int:
     if args.comment:
         _run_gh(["issue", "comment", str(args.issue), "-R", repo, "--body-file", "-"], stdin_text=args.comment)
     _run_gh(["issue", "close", str(args.issue), "-R", repo])
-    print(json.dumps({"repo": repo, "issue": args.issue, "closed": True, "removed": rem_lbs}))
+    result: dict[str, Any] = {
+        "repo": repo,
+        "issue": args.issue,
+        "closed": True,
+        "removed": rem_lbs,
+    }
+    try:
+        from .roadmap_track_layer import check_and_emit_runway_alert
+
+        alert = check_and_emit_runway_alert(repo, run_gh_fn=_run_gh)
+        if alert is not None:
+            result["board_low_runway"] = alert
+    except (ImportError, OSError, ValueError, TypeError, RuntimeError):
+        result.setdefault("board_low_runway", None)
+    print(json.dumps(result))
     return 0

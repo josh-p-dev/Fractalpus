@@ -965,9 +965,80 @@ def _run_live_release_gate(
     )
 
 
+def _synthesize_local_main_failure_detail(result: dict[str, Any]) -> str:
+    failed_steps = result.get("failed_steps")
+    if isinstance(failed_steps, list):
+        cleaned = [str(step).strip() for step in failed_steps if str(step).strip()]
+        if cleaned:
+            return "; ".join(cleaned)
+
+    parts: list[str] = []
+    upgrade_res = result.get("upgrade_result")
+    if isinstance(upgrade_res, dict) and not upgrade_res.get("ok", True):
+        err = str(upgrade_res.get("error") or upgrade_res.get("reason") or "ok=False").strip()
+        parts.append(f"upgrade_result: {err}")
+
+    shadow = result.get("shadow_eviction")
+    if isinstance(shadow, dict) and not shadow.get("ok", True):
+        err = str(shadow.get("error") or "shadow eviction failed").strip()
+        parts.append(f"shadow_eviction: {err}")
+
+    wheel = result.get("wheel_sync")
+    if isinstance(wheel, dict) and not wheel.get("ok", True):
+        err = str(wheel.get("error") or "").strip()
+        if not err:
+            wh_parts: list[str] = []
+            for item in wheel.get("results") or []:
+                if isinstance(item, dict) and not item.get("ok"):
+                    interp = str(item.get("python") or item.get("interpreter") or "python").strip()
+                    i_err = str(
+                        item.get("error")
+                        or item.get("stderr")
+                        or item.get("reason")
+                        or "install failed"
+                    ).strip()
+                    wh_parts.append(f"{interp}: {i_err}")
+            err = "; ".join(wh_parts) or "wheel sync failed"
+        parts.append(f"wheel_sync: {err}")
+
+    native = result.get("native_sync")
+    if (
+        isinstance(native, dict)
+        and not native.get("ok", True)
+        and native.get("skipped") not in ("dry_run", "skip_native")
+    ):
+        err = str(native.get("error") or native.get("skipped") or "native sync failed").strip()
+        parts.append(f"native_sync: {err}")
+
+    write_errors = result.get("write_errors")
+    if write_errors:
+        if isinstance(write_errors, dict):
+            we_err = ", ".join(f"{k}: {v}" for k, v in write_errors.items())
+        elif isinstance(write_errors, list):
+            we_err = ", ".join(str(x) for x in write_errors)
+        else:
+            we_err = str(write_errors)
+        parts.append(f"write_errors: {we_err}")
+
+    gate = result.get("live_release_gate")
+    if isinstance(gate, dict) and not gate.get("ok", True):
+        gate_errors = [str(e).strip() for e in (gate.get("errors") or []) if str(e).strip()]
+        parts.append(f"live_release_gate: {'; '.join(gate_errors) or 'failed'}")
+
+    if parts:
+        return "; ".join(parts)
+
+    raw_rc = result.get("rc", result.get("exit_code"))
+    if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) and raw_rc != 0:
+        return f"exit_code={raw_rc}"
+    return "unknown failure"
+
+
 def _format_local_main_line(result: dict[str, Any]) -> str:
     status = "ok" if result.get("ok") else "failed"
     detail = str(result.get("error") or result.get("reason") or "").strip()
+    if not result.get("ok") and not detail:
+        detail = _synthesize_local_main_failure_detail(result)
     suffix = f" ({detail})" if detail else ""
     return f"  local_main: [{status}]{suffix}"
 

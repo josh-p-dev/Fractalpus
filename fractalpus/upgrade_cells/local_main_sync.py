@@ -333,12 +333,14 @@ def run_local_main_with_full_sync(
     else:
         shadow_eviction = evict_shadow_plugin_dirs_resilient(p_dir)
         if not shadow_eviction.get("ok", True):
+            err_msg = str(shadow_eviction.get("error") or "shadow eviction failed")
             return {
                 "ok": False,
                 "rc": 1,
                 "exit_code": 1,
                 "shadow_eviction": shadow_eviction,
-                "error": str(shadow_eviction.get("error") or "shadow eviction failed"),
+                "failed_steps": [f"shadow_eviction: {err_msg}"],
+                "error": err_msg,
                 "receipt_paths": {},
             }
 
@@ -378,12 +380,14 @@ def run_local_main_with_full_sync(
                 None,
             )
             if failed_call is not None:
+                err_msg = str(exc) or "shadow_eviction_failed"
                 return {
                     "ok": False,
                     "rc": 1,
                     "exit_code": 1,
                     "shadow_eviction": failed_call,
-                    "error": str(exc) or "shadow_eviction_failed",
+                    "failed_steps": [f"shadow_eviction: {err_msg}"],
+                    "error": err_msg,
                     "receipt_paths": {},
                 }
             raise
@@ -490,6 +494,21 @@ def run_local_main_with_full_sync(
                         )
                 wheel_sync["results"] = install_results
                 wheel_sync["ok"] = all(bool(r.get("ok")) for r in install_results)
+                if not wheel_sync["ok"]:
+                    failed_parts: list[str] = []
+                    for item in install_results:
+                        if isinstance(item, dict) and not item.get("ok"):
+                            interp = str(
+                                item.get("python") or item.get("interpreter") or "python"
+                            ).strip()
+                            err = str(
+                                item.get("error")
+                                or item.get("stderr")
+                                or item.get("reason")
+                                or "install failed"
+                            ).strip()
+                            failed_parts.append(f"{interp}: {err}")
+                    wheel_sync["error"] = "; ".join(failed_parts) or "wheel install failed"
                 wheel_sync["wheel_name"] = wheel_info.get("wheel_name", "")
                 wheel_sync["wheel_sha256"] = wheel_info.get("wheel_sha256", "")
                 python_site_packages = probe_all_local_pythons(repo_root=root, prober=None)
@@ -579,11 +598,58 @@ def run_local_main_with_full_sync(
             commit_sha=target_sha,
         )
 
+    failed_steps: list[str] = []
+    if rc != 0:
+        up_err = ""
+        if isinstance(upgrade_result, dict):
+            up_err = str(upgrade_result.get("error") or upgrade_result.get("reason") or "").strip()
+        failed_steps.append(
+            f"upgrade_result: {up_err} (exit_code={rc})" if up_err else f"upgrade_result: exit_code={rc}"
+        )
+    elif not upgrade_ok:
+        up_err = ""
+        if isinstance(upgrade_result, dict):
+            up_err = str(upgrade_result.get("error") or upgrade_result.get("reason") or "").strip()
+        failed_steps.append(f"upgrade_result: {up_err or 'ok=False'}")
+    if not shadow_ok:
+        sh_err = str(shadow_eviction.get("error") or "shadow eviction failed").strip()
+        failed_steps.append(f"shadow_eviction: {sh_err}")
+    if not wheel_ok:
+        wh_err = str(wheel_sync.get("error") or "").strip()
+        if not wh_err:
+            wh_parts: list[str] = []
+            for item in wheel_sync.get("results") or []:
+                if isinstance(item, dict) and not item.get("ok"):
+                    interp = str(item.get("python") or item.get("interpreter") or "python").strip()
+                    err = str(
+                        item.get("error")
+                        or item.get("stderr")
+                        or item.get("reason")
+                        or "install failed"
+                    ).strip()
+                    wh_parts.append(f"{interp}: {err}")
+            wh_err = "; ".join(wh_parts) or "wheel sync failed"
+        failed_steps.append(f"wheel_sync: {wh_err}")
+    if not native_ok:
+        nat_err = str(
+            native_sync.get("error") or native_sync.get("skipped") or "native sync failed"
+        ).strip()
+        failed_steps.append(f"native_sync: {nat_err}")
+    if write_errors:
+        if isinstance(write_errors, dict):
+            we_err = ", ".join(f"{k}: {v}" for k, v in write_errors.items())
+        elif isinstance(write_errors, list):
+            we_err = ", ".join(str(x) for x in write_errors)
+        else:
+            we_err = str(write_errors)
+        failed_steps.append(f"write_errors: {we_err}")
+
     rc_out = 0 if overall_ok else (rc if rc != 0 else 1)
     result: dict[str, Any] = {
         "ok": overall_ok,
         "rc": rc_out,
         "exit_code": rc_out,
+        "failed_steps": failed_steps,
         "shadow_eviction": shadow_eviction,
         "wheel_sync": wheel_sync,
         "native_sync": native_sync,
@@ -592,6 +658,8 @@ def run_local_main_with_full_sync(
         "receipt": receipt,
         "receipt_paths": receipt_paths,
     }
+    if not overall_ok:
+        result["error"] = "; ".join(failed_steps) or "local_main sync failed"
     if upgrade_result is not None:
         result["upgrade_result"] = upgrade_result
     if upgrade_output is not None:

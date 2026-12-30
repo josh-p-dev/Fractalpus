@@ -20,13 +20,19 @@ Covers:
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
-import smartscript_depot
+
+_HAS_SSDEPOT = importlib.util.find_spec("smartscript_depot") is not None
+_requires_ssdepot = pytest.mark.skipif(
+    not _HAS_SSDEPOT,
+    reason="optional smartscript-depot not installed",
+)
 
 from fractalpus.budget.ledger import (
     HOSTED_JEV_MODEL_ID,
@@ -316,11 +322,15 @@ def _simulate_ssdepot_absent(monkeypatch: pytest.MonkeyPatch) -> None:
 # ---------------------------------------------------------------------------
 
 
+@_requires_ssdepot
 def test_is_ssdepot_available_live() -> None:
     assert is_ssdepot_available() is True
 
 
+@_requires_ssdepot
 def test_build_and_compile_triad_algebra_live(tmp_path: Path) -> None:
+    import smartscript_depot
+
     _, _, _, manifest = _build_nested_triad_packs(tmp_path)
 
     expr = build_triad_depot_expr(manifest, include_fence=True)
@@ -341,6 +351,7 @@ def test_build_and_compile_triad_algebra_live(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+@_requires_ssdepot
 def test_triad_s0_early_exit_calls_ssdepot(tmp_path: Path) -> None:
     parent, _, _, _ = _build_nested_triad_packs(tmp_path)
     jev_calls = 0
@@ -377,6 +388,7 @@ def test_triad_s0_early_exit_calls_ssdepot(tmp_path: Path) -> None:
     assert isinstance(d["algebra_expr"], dict)
 
 
+@_requires_ssdepot
 @pytest.mark.parametrize("tri_state", ["act", "hold"])
 def test_triad_s1_early_exit_calls_ssdepot(tmp_path: Path, tri_state: str) -> None:
     parent, _, _, _ = _build_nested_triad_packs(tmp_path)
@@ -402,6 +414,7 @@ def test_triad_s1_early_exit_calls_ssdepot(tmp_path: Path, tri_state: str) -> No
     assert s2.calls == []
 
 
+@_requires_ssdepot
 def test_triad_s1_escalate_triggers_s2_with_ssdepot(tmp_path: Path) -> None:
     parent, _, _, _ = _build_nested_triad_packs(tmp_path)
     s2 = _RecordingS2Client()
@@ -495,7 +508,10 @@ def test_triad_fail_closed_guards_under_ssdepot(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+@_requires_ssdepot
 def test_build_plan_depot_expr_sequential_and_parallel() -> None:
+    import smartscript_depot
+
     seq_expr = build_plan_depot_expr(_sequential_plan())
     assert seq_expr["op"] == "pipe"
     assert smartscript_depot.compile_expr(seq_expr) is not None
@@ -506,6 +522,7 @@ def test_build_plan_depot_expr_sequential_and_parallel() -> None:
     assert smartscript_depot.compile_expr(par_expr) is not None
 
 
+@_requires_ssdepot
 def test_validate_manifest_via_ssdepot_live() -> None:
     expr = build_plan_depot_expr(_sequential_plan())
     manifest = {
@@ -523,6 +540,7 @@ def test_validate_manifest_via_ssdepot_live() -> None:
     assert isinstance(res["errors"], list)
 
 
+@_requires_ssdepot
 def test_execute_plan_via_ssdepot_live() -> None:
     plan = _parallel_plan()
     registry = {
@@ -536,6 +554,7 @@ def test_execute_plan_via_ssdepot_live() -> None:
     assert res["ok"] is True
 
 
+@_requires_ssdepot
 def test_compose_goal_execute_attaches_ssdepot_provenance() -> None:
     res = compose_goal(
         "verify unit tests and prepare PR merge",
@@ -548,7 +567,10 @@ def test_compose_goal_execute_attaches_ssdepot_provenance() -> None:
         assert res["execution_receipt"]["calls_ssdepot"] is True
 
 
+@_requires_ssdepot
 def test_compose_multimodal_dag_embeds_expr_and_validates() -> None:
+    import smartscript_depot
+
     res = compose_multimodal_s0_s1_s2_dag(
         "click export button and verify dialog",
         offline=True,
@@ -559,7 +581,10 @@ def test_compose_multimodal_dag_embeds_expr_and_validates() -> None:
     assert smartscript_depot.compile_expr(res["manifest"]["expr"]) is not None
 
 
+@_requires_ssdepot
 def test_crystallize_and_load_preserves_expr(tmp_path: Path) -> None:
+    import smartscript_depot
+
     plan = _sequential_plan()
     crystallize_composition(
         plan,

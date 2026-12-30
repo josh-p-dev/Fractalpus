@@ -1,0 +1,423 @@
+/// Pure-Blood S0 SmartScript Matcher & Index Query Engine.
+/// Zero `std.Unsafe`, zero invented caps.
+namespace smartscript_match_s0
+
+@derive(std.Json)
+pub struct IndexEntry {
+    pub capability_id: str
+    pub name: str
+    pub intent: str
+    pub tags: Vec<str>
+}
+
+@derive(std.Json)
+pub struct CommandEntry {
+    pub capability_id: str
+    pub name: str
+    pub intent: str
+    pub tags: Vec<str>
+    pub motifs: Vec<str>
+    pub replacement_command: str
+}
+
+@derive(std.Json)
+pub struct OpOnlyRequest {
+    pub op: str
+}
+
+@derive(std.Json)
+pub struct QueryIndexRequest {
+    pub op: str
+    pub intent: str
+    pub required_tags: Vec<str>
+    pub entries: Vec<IndexEntry>
+}
+
+@derive(std.Json)
+pub struct MatchCommandRequest {
+    pub op: str
+    pub command: str
+    pub entries: Vec<CommandEntry>
+}
+
+@derive(std.Json)
+pub struct SelfTestResponse {
+    pub ok: bool
+    pub op: str
+    pub engine: str
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool
+    pub engine: str
+    pub error: str
+    pub error_code: str
+}
+
+@derive(std.Json)
+pub struct IndexMatch {
+    pub capability_id: str
+    pub score: f64
+}
+
+@derive(std.Json)
+pub struct QueryIndexResponse {
+    pub ok: bool
+    pub op: str
+    pub engine: str
+    pub matches: Vec<IndexMatch>
+    pub elapsed_us: u64
+    pub latency_ms: f64
+    pub tokens_saved: u64
+    pub usd_cost: f64
+}
+
+@derive(std.Json)
+pub struct MatchCommandResponse {
+    pub ok: bool
+    pub op: str
+    pub matched: bool
+    pub bypassed: bool
+    pub bypass_reason: str
+    pub capability_id: str
+    pub rule_id: str
+    pub replacement_command: str
+    pub score: f64
+    pub engine: str
+    pub elapsed_us: u64
+    pub latency_ms: f64
+    pub tokens_saved: u64
+    pub usd_cost: f64
+}
+
+pub fn to_lower_ascii(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if (b >= 65u8 && b <= 90u8) {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? s.clone()
+}
+
+pub fn contains_substr(haystack: str, needle: str) -> bool {
+    let h = std.bytes.of_str(haystack)
+    let n = std.bytes.of_str(needle)
+    let h_len = h.len()
+    let n_len = n.len()
+    if (n_len == 0u64) {
+        return true
+    }
+    if (n_len > h_len) {
+        return false
+    }
+    let limit = h_len - n_len + 1u64
+    let i: u64 = 0u64
+    while (i < limit) {
+        let ok = true
+        let j: u64 = 0u64
+        while (j < n_len) {
+            if (h.byte(i + j) != n.byte(j)) {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if (ok) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn push_unique(mut items: Vec<str>, tok: str) {
+    for i in 0u64..items.len() {
+        if (items[i] == tok) {
+            return
+        }
+    }
+    items.push(tok.clone())
+}
+
+/// Tokenize ASCII alphanumeric runs, lowercased and deduplicated.
+pub fn tokenize_ascii(s: str) -> Vec<str> {
+    let raw = std.bytes.of_str(s)
+    let tokens: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if (is_ascii_alnum(b)) {
+            let lb = if (b >= 65u8 && b <= 90u8) { b + 32u8 } else { b }
+            cur.push_byte(lb)
+        } else {
+            if (cur.len() > 0u64) {
+                let t = std.bytes.Bytes.into_str(move cur) ?? ""
+                if (!t.is_empty()) {
+                    push_unique(mut tokens, t)
+                }
+                cur = std.bytes.Bytes.new()
+            }
+        }
+    }
+    if (cur.len() > 0u64) {
+        let t = std.bytes.Bytes.into_str(move cur) ?? ""
+        if (!t.is_empty()) {
+            push_unique(mut tokens, t)
+        }
+    }
+    tokens
+}
+
+priv fn token_overlap_count(a: [str], b: [str]) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..a.len() {
+        for j in 0u64..b.len() {
+            if (a[i] == b[j]) {
+                count += 1u64
+                break
+            }
+        }
+    }
+    count
+}
+
+priv fn has_all_required_tags(entry_tags: [str], required_tags: [str]) -> bool {
+    for i in 0u64..required_tags.len() {
+        let req = to_lower_ascii(required_tags[i])
+        let found = for j in 0u64..entry_tags.len() {
+            if (to_lower_ascii(entry_tags[j]) == req) {
+                break true
+            }
+        } else {
+            false
+        }
+        if (!found) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sort_index_matches(mut items: Vec<IndexMatch>) {
+    let n = items.len()
+    let i: u64 = 1u64
+    while (i < n) {
+        let key_id = items[i].capability_id.clone()
+        let key_score = items[i].score
+        let j = i
+        while (j > 0u64) {
+            let prev_score = items[j - 1u64].score
+            let prev_id = items[j - 1u64].capability_id
+            let should_swap = (key_score > prev_score) || (key_score == prev_score && key_id < prev_id)
+            if (!should_swap) {
+                break
+            }
+            items[j] = IndexMatch {
+                capability_id: prev_id.clone()
+                score: prev_score
+            }
+            j -= 1u64
+        }
+        items[j] = IndexMatch {
+            capability_id: key_id
+            score: key_score
+        }
+        i += 1u64
+    }
+}
+
+priv fn join_strs(items: [str], sep: str) -> str {
+    let out = ""
+    for i in 0u64..items.len() {
+        if (i > 0u64) {
+            out = "${out}${sep}${items[i]}"
+        } else {
+            out = "${items[i]}"
+        }
+    }
+    out
+}
+
+pub fn is_allow_adhoc_bypass(command: str) -> bool {
+    let lc = to_lower_ascii(command)
+    contains_substr(lc, "--allow-adhoc")
+        || contains_substr(lc, "# allow-adhoc")
+        || contains_substr(lc, "#allow-adhoc")
+        || contains_substr(lc, "# fractalpus:allow-adhoc")
+        || contains_substr(lc, "#fractalpus:allow-adhoc")
+}
+
+pub fn query_index(
+    intent: str,
+    required_tags: [str],
+    entries: [IndexEntry],
+) -> QueryIndexResponse {
+    let intent_lc = to_lower_ascii(intent)
+    let empty_intent = intent_lc.is_empty()
+    let intent_tokens = tokenize_ascii(intent_lc)
+    let matches: Vec<IndexMatch> = []
+
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if (!has_all_required_tags(e.tags.view_of(), required_tags)) {
+            continue
+        }
+        if (empty_intent) {
+            matches.push(IndexMatch {
+                capability_id: e.capability_id.clone()
+                score: 0.0
+            })
+        } else {
+            let entry_intent_lc = to_lower_ascii(e.intent)
+            let tags_joined = join_strs(e.tags.view_of(), " ")
+            let haystack = to_lower_ascii("${e.intent} ${e.name} ${e.capability_id} ${tags_joined}")
+            let score: f64 = 0.0
+            if (contains_substr(haystack, intent_lc)) {
+                score += 10.0
+            }
+            if (contains_substr(entry_intent_lc, intent_lc)) {
+                score += 5.0
+            }
+            if (intent_tokens.len() > 0u64) {
+                let hay_tokens = tokenize_ascii(haystack)
+                let overlap = token_overlap_count(intent_tokens.view_of(), hay_tokens.view_of())
+                if (overlap > 0u64) {
+                    score += (overlap.to_f64() / intent_tokens.len().to_f64()) * 5.0
+                }
+            }
+            if (score > 0.0) {
+                matches.push(IndexMatch {
+                    capability_id: e.capability_id.clone()
+                    score: score
+                })
+            }
+        }
+    }
+
+    sort_index_matches(mut matches)
+    let tokens_saved: u64 = if (matches.len() > 0u64) { 1200u64 } else { 0u64 }
+
+    QueryIndexResponse {
+        ok: true
+        op: "query_index"
+        engine: "blood_s0"
+        matches: matches
+        elapsed_us: 0u64
+        latency_ms: 0.0
+        tokens_saved: tokens_saved
+        usd_cost: 0.0
+    }
+}
+
+pub fn match_command(
+    command: str,
+    entries: [CommandEntry],
+) -> MatchCommandResponse {
+    if (is_allow_adhoc_bypass(command)) {
+        return MatchCommandResponse {
+            ok: true
+            op: "match_command"
+            matched: false
+            bypassed: true
+            bypass_reason: "explicit_allow_adhoc"
+            capability_id: ""
+            rule_id: ""
+            replacement_command: ""
+            score: 0.0
+            engine: "blood_s0"
+            elapsed_us: 0u64
+            latency_ms: 0.0
+            tokens_saved: 0u64
+            usd_cost: 0.0
+        }
+    }
+
+    let cmd_lc = to_lower_ascii(command)
+    let cmd_tokens = tokenize_ascii(cmd_lc)
+
+    let best_score: f64 = 0.0
+    let best_cap = ""
+    let best_repl = ""
+
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let score: f64 = 0.0
+        let motif_matched = false
+
+        for m in 0u64..e.motifs.len() {
+            let motif_lc = to_lower_ascii(e.motifs[m])
+            if (!motif_lc.is_empty() && contains_substr(cmd_lc, motif_lc)) {
+                motif_matched = true
+                score += 20.0
+                break
+            }
+        }
+
+        if (!motif_matched && cmd_tokens.len() > 0u64) {
+            let motifs_joined = join_strs(e.motifs.view_of(), " ")
+            let tags_joined = join_strs(e.tags.view_of(), " ")
+            let entry_hay = to_lower_ascii("${motifs_joined} ${e.intent} ${tags_joined}")
+            let entry_tokens = tokenize_ascii(entry_hay)
+            if (entry_tokens.len() > 0u64) {
+                let overlap = token_overlap_count(cmd_tokens.view_of(), entry_tokens.view_of())
+                let ratio = overlap.to_f64() / cmd_tokens.len().to_f64()
+                if (overlap >= 2u64 && ratio >= 0.5) {
+                    score = 10.0 + ratio * 10.0
+                }
+            }
+        }
+
+        if (score > best_score || (score == best_score && score >= 10.0 && e.capability_id < best_cap)) {
+            best_score = score
+            best_cap = e.capability_id.clone()
+            best_repl = e.replacement_command.clone()
+        }
+    }
+
+    if (best_score >= 10.0) {
+        MatchCommandResponse {
+            ok: true
+            op: "match_command"
+            matched: true
+            bypassed: false
+            bypass_reason: ""
+            capability_id: best_cap.clone()
+            rule_id: best_cap
+            replacement_command: best_repl
+            score: best_score
+            engine: "blood_s0"
+            elapsed_us: 0u64
+            latency_ms: 0.0
+            tokens_saved: 1200u64
+            usd_cost: 0.0
+        }
+    } else {
+        MatchCommandResponse {
+            ok: true
+            op: "match_command"
+            matched: false
+            bypassed: false
+            bypass_reason: ""
+            capability_id: ""
+            rule_id: ""
+            replacement_command: ""
+            score: 0.0
+            engine: "blood_s0"
+            elapsed_us: 0u64
+            latency_ms: 0.0
+            tokens_saved: 0u64
+            usd_cost: 0.0
+        }
+    }
+}

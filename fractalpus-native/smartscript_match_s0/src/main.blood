@@ -1,0 +1,119 @@
+namespace smartscript_match_s0
+
+priv fn read_input_json(input_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (!input_path.is_empty()) {
+        let text = std.sys.Fs.read_text(input_path) catch {
+            std.sys.IoError { .. } => return .None
+            std.Malformed { .. } => return .None
+        }
+        .Some(text)
+    } else {
+        let buf = std.bytes.Bytes.new()
+        while (true) {
+            let n = std.sys.Stdio.read_in(mut buf)?
+            if (n == 0u64) {
+                break
+            }
+        }
+        let text = buf.to_str() catch {
+            std.Malformed { .. } => return .None
+        }
+        .Some(text)
+    }
+}
+
+priv fn write_err(code: str, msg: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.json.encode(ErrorResponse {
+        ok: false
+        engine: "blood_s0"
+        error: msg.clone()
+        error_code: code.clone()
+    })
+    std.sys.Stdio.write_out(out)?
+    std.sys.Stdio.write_out("\n")?
+    1u8
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() > 0u64) {
+        let first = args[0u64]
+        if (first == "--version" || first == "-V" || first == "version") {
+            std.sys.Stdio.write_out("smartscript_match_s0 0.1.0\n")?
+            return 0u8
+        }
+    }
+
+    let input_path = ""
+    let i: u64 = 0u64
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "--input" && i + 1u64 < args.len()) {
+            input_path = args[i + 1u64].clone()
+            i += 1u64
+        }
+        i += 1u64
+    }
+
+    let raw_opt = read_input_json(input_path)?
+    if (raw_opt is .Some(raw_json)) {
+        let op_req = std.json.decode<OpOnlyRequest>(raw_json) catch {
+            std.json.Bad { .. } => return write_err("INVALID_JSON", "failed to decode op from JSON")?
+        }
+
+        if (op_req.op == "self_test") {
+            let out = std.json.encode(SelfTestResponse {
+                ok: true
+                op: "self_test"
+                engine: "blood_s0"
+                version: "0.1.0"
+            })
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            0u8
+        } else if (op_req.op == "query_index") {
+            let req = std.json.decode<QueryIndexRequest>(raw_json) catch {
+                std.json.Bad { .. } => return write_err("INVALID_JSON", "failed to decode query_index request")?
+            }
+            let resp = query_index(
+                req.intent,
+                req.required_tags.view_of(),
+                req.entries.view_of(),
+            )
+            let out = std.json.encode(resp)
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            if (resp.ok) { 0u8 } else { 1u8 }
+        } else if (op_req.op == "match_command") {
+            let req = std.json.decode<MatchCommandRequest>(raw_json) catch {
+                std.json.Bad { .. } => return write_err("INVALID_JSON", "failed to decode match_command request")?
+            }
+            let resp = match_command(
+                req.command,
+                req.entries.view_of(),
+            )
+            let out = std.json.encode(resp)
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            if (resp.ok) { 0u8 } else { 1u8 }
+        } else {
+            write_err("UNKNOWN_OP", "unknown op: ${op_req.op}")?
+        }
+    } else {
+        write_err("IO_ERROR", "failed to read input")?
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

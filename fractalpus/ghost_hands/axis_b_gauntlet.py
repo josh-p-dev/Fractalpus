@@ -29,6 +29,7 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
@@ -320,6 +321,21 @@ def _probe_culd_hdesk(
         candidates.append(Path(culd_bin))
     candidates.extend(
         [
+            effective_repo_root / "crates" / "fractalpus-ghost-hands" / "target" / "release" / "ghost-handsd.exe",
+            effective_repo_root / "crates" / "fractalpus-ghost-hands" / "target" / "debug" / "ghost-handsd.exe",
+            effective_repo_root / "crates" / "fractalpus-ghost-hands" / "target" / "release" / "ghost-handsd",
+            effective_repo_root / "crates" / "fractalpus-ghost-hands" / "target" / "debug" / "ghost-handsd",
+            effective_repo_root / "target" / "release" / "ghost-handsd.exe",
+            effective_repo_root / "target" / "debug" / "ghost-handsd.exe",
+            effective_repo_root / "target" / "release" / "ghost-handsd",
+            effective_repo_root / "target" / "debug" / "ghost-handsd",
+        ]
+    )
+    which_ghost_handsd = shutil.which("ghost-handsd")
+    if which_ghost_handsd:
+        candidates.append(Path(which_ghost_handsd))
+    candidates.extend(
+        [
             effective_repo_root / "crates" / "fractalpus-cul" / "target" / "release" / "culd.exe",
             effective_repo_root / "crates" / "fractalpus-cul" / "target" / "debug" / "culd.exe",
             effective_repo_root / "crates" / "fractalpus-cul" / "target" / "release" / "culd",
@@ -350,10 +366,14 @@ def _probe_culd_hdesk(
     port = _find_free_port()
     proc: subprocess.Popen[bytes] | None = None
     try:
+        popen_kwargs: dict[str, Any] = {}
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = 0x08000000
         proc = subprocess.Popen(
             [str(resolved_bin), "--bind", f"127.0.0.1:{port}"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            **popen_kwargs,
         )
         deadline = time.monotonic() + 3.0
         last_err = ""
@@ -1678,7 +1698,7 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--culd-bin",
         default=None,
-        help="Optional explicit path to culd/culd.exe binary for Multi-HDESK probe.",
+        help="Optional explicit path to ghost-handsd/ghost-handsd.exe (or legacy culd) binary for Multi-HDESK probe.",
     )
     parser.add_argument(
         "--live-jev",

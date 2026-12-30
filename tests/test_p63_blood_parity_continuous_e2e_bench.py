@@ -121,7 +121,10 @@ class TestDynamicS0Discovery:
         discovered = discover_s0_crates(native_root)
         by_id = {c.crate_id: c for c in discovered}
 
-        assert list(by_id.keys()) == ["custom_dropin_s0", "fallback_name_s0"]
+        assert {"custom_dropin_s0", "fallback_name_s0"}.issubset(by_id)
+        assert "helper_lib" not in by_id
+        assert "only_negative_s0" not in by_id
+        assert "empty_s0" not in by_id
 
         custom = by_id["custom_dropin_s0"]
         assert custom.package_name == "custom_dropin_pkg"

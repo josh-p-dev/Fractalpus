@@ -444,6 +444,36 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             except Exception:
                 pass
 
+    # Seam 2: Sync .ops/CAPABILITY_PLAYBOOK.md & run incremental consent onboarding for unasked organs
+    consent_seam_result: dict[str, Any] | None = None
+    if not args.dry_run and not mig_has_err_fn(mig_report) and lockfile_error is None:
+        try:
+            from fractalpus.onboarding_cells.auto_consent_flow import run_auto_consent_seam
+
+            prev_ver = str(plugin_report.get("version_before") or "")
+            new_ver = str(
+                plugin_report.get("version_after")
+                or get_ver_fn(plugin_root)
+                or ""
+            )
+            non_inter = bool(
+                getattr(args, "yes", False)
+                or getattr(args, "non_interactive", False)
+                or getattr(args, "json", False)
+            )
+            no_consent = bool(getattr(args, "no_consent", False))
+            consent_seam_result = run_auto_consent_seam(
+                repo_dir,
+                seam="upgrade",
+                non_interactive=non_inter,
+                no_consent=no_consent,
+                previous_version=prev_ver,
+                installed_version=new_ver,
+                print_fn=print,
+            )
+        except Exception:
+            consent_seam_result = None
+
     prefix = "[dry-run] " if args.dry_run else ""
     actions: list[str] = []
     if plugin_report.get("changed"):
@@ -488,6 +518,8 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         payload["mcp_recycled"] = plugin_report["mcp_recycled"]
     if lockfile_error is not None:
         payload["error"] = f"lockfile update failed: {lockfile_error}"
+    if consent_seam_result is not None:
+        payload["consent_onboarding"] = consent_seam_result
 
     has_error = lockfile_error is not None or mig_has_err_fn(mig_report)
 
@@ -610,6 +642,9 @@ def register_parser(subparsers: Any, skip_cmds: set[str] | None = None) -> None:
         action="store_true",
         help="Recycle stale fractalpus mcp serve processes by exact PID before plugin swap.",
     )
+    p_upgrade.add_argument("-y", "--yes", action="store_true", default=False, help="Non-interactive mode: never block on stdin; defer consent onboarding marker for first live session.")
+    p_upgrade.add_argument("--non-interactive", dest="non_interactive", action="store_true", default=False, help="Run non-interactively without prompting for consent; write pending marker instead.")
+    p_upgrade.add_argument("--no-consent", dest="no_consent", action="store_true", default=False, help="Skip interactive consent switchboard prompt during upgrade.")
     p_upgrade.add_argument("--json", action="store_true", help="Output JSON.")
     p_upgrade.set_defaults(func=cmd_upgrade)
 

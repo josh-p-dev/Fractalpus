@@ -716,6 +716,42 @@ def cmd_init(args: argparse.Namespace) -> int:
         if "fractalpus architect plan" not in contention_summary:
             print("Hint: run 'fractalpus architect plan <path>' to decompose contention bottlenecks.")
 
+    # 4. Seam 1: Always sync .ops/CAPABILITY_PLAYBOOK.md & run/defer consent onboarding
+    try:
+        from fractalpus.commands.cli_cells._shared import get_plugin_version
+        from fractalpus.onboarding_cells.auto_consent_flow import run_auto_consent_seam
+
+        installed_ver = ""
+        try:
+            installed_ver = str(get_plugin_version(plugin_root) or "")
+        except Exception:
+            installed_ver = ""
+        au_explicit = getattr(args, "auto_upgrade", None) is not None
+        non_inter = bool(
+            getattr(args, "yes", False) or getattr(args, "non_interactive", False)
+        )
+        no_consent = bool(getattr(args, "no_consent", False))
+        consent_seam = run_auto_consent_seam(
+            repo_dir,
+            seam="init",
+            non_interactive=non_inter,
+            no_consent=no_consent,
+            auto_upgrade_explicit=au_explicit,
+            installed_version=installed_ver,
+            print_fn=print,
+        )
+        pb_res = consent_seam.get("playbook") or {}
+        if pb_res.get("written"):
+            print(f"wrote {pb_res.get('path') or (ops_dir / 'CAPABILITY_PLAYBOOK.md')}")
+        marker_res = consent_seam.get("marker") or {}
+        if marker_res.get("written"):
+            print(
+                f"info: consent onboarding deferred ({marker_res.get('unasked_count', 0)} unasked organ(s)); "
+                "recorded .ops/PENDING_CONSENT_ONBOARDING.json for your first live session."
+            )
+    except Exception as exc:
+        print(f"[WARN] auto-consent/playbook onboarding skipped: {exc}", file=sys.stderr)
+
     print(f"Fractalpus initialized in {repo_dir}")
     return 0
 
@@ -737,6 +773,8 @@ def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None
     p_init.add_argument("--ops-runtime-dir", dest="ops_runtime_dir", help="Write machine-local paths.ops_runtime_dir into .ops/fractalpus.local.json.")
     p_init.add_argument("--interactive", action="store_true", help="Run interactive setup prompts (EOF falls back to defaults).")
     p_init.add_argument("-y", "--yes", action="store_true", default=False, help="Non-interactive mode: accept autonomy and toggle defaults without prompting.")
+    p_init.add_argument("--non-interactive", dest="non_interactive", action="store_true", default=False, help="Run non-interactively without prompting on stdin; defer consent switchboard to first live session.")
+    p_init.add_argument("--no-consent", dest="no_consent", action="store_true", default=False, help="Skip interactive consent switchboard prompt during init.")
     p_init.add_argument(
         "--autonomy",
         choices=tuple(AUTONOMY_PROFILES.keys()),

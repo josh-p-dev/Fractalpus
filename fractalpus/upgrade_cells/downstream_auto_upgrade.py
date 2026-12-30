@@ -1048,6 +1048,33 @@ def run_downstream_auto_upgrade(
                 receipt["upgraded_to"] = actual_installed
                 receipt["installed_version"] = actual_installed
                 receipt["error"] = ""
+                # Seam 3: sync .ops/CAPABILITY_PLAYBOOK.md & write pending consent marker on successful auto-upgrade
+                if root is not None and root.is_dir():
+                    try:
+                        from fractalpus.onboarding_cells.auto_consent_flow import (
+                            sync_playbook_safe,
+                            write_pending_consent_marker,
+                        )
+
+                        pb_res = sync_playbook_safe(root)
+                        marker_res = write_pending_consent_marker(
+                            root,
+                            reason="auto_upgrade",
+                            installed_version=actual_installed,
+                            previous_version=inst_ver,
+                            user_config_path=user_config_path,
+                        )
+                        receipt["playbook_sync"] = {
+                            "written": bool(pb_res.get("written", False)),
+                            "in_sync": bool(pb_res.get("in_sync", False)),
+                        }
+                        receipt["consent_marker"] = {
+                            "written": bool(marker_res.get("written", False)),
+                            "unasked_count": int(marker_res.get("unasked_count", 0)),
+                            "auto_upgrade_unasked": bool(marker_res.get("auto_upgrade_unasked", False)),
+                        }
+                    except Exception:  # noqa: BLE001
+                        pass
         else:
             receipt["status"] = "failed"
             receipt["error"] = str(up_res.get("error") or "upgrade_failed")

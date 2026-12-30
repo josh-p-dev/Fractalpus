@@ -1,0 +1,58 @@
+{
+  "schema": "smartscript.v2",
+  "id": "parallel-asset-acquire",
+  "name": "Ghost Hands Parallel Asset Acquisition (License & Tier-B Gated)",
+  "standalone_outside_harness": true,
+  "runtime": {
+    "provider": "ghost_hands",
+    "mode": "parallel_browser",
+    "offline_fallback": "http_threadpool",
+    "allowed_licenses": [
+      "CC0",
+      "Public Domain",
+      "CC-BY-4.0",
+      "MIT"
+    ],
+    "tier_b_gate_policy": "auto_pause_no_bypass"
+  },
+  "stages": [
+    {
+      "id": "stage_1_plan_requests",
+      "tier": "S0",
+      "kind": "request_manifest_plan",
+      "entrypoint": "fractalpus.ghost_hands.parallel_asset_browser:default_fantasy_duel_requests",
+      "depends_on": [],
+      "description": "Build the structured parallel asset request batch with target filenames, asset kinds, and candidate source URLs."
+    },
+    {
+      "id": "stage_2_license_gate",
+      "tier": "S0",
+      "kind": "deterministic_license_filter",
+      "entrypoint": "fractalpus.ghost_hands.parallel_asset_browser:evaluate_license",
+      "depends_on": [
+        "stage_1_plan_requests"
+      ],
+      "description": "Fail-closed license evaluation accepting CC0, Public Domain, CC-BY-4.0, and MIT while rejecting proprietary or empty licenses."
+    },
+    {
+      "id": "stage_3_tier_b_gate_detect",
+      "tier": "S0",
+      "kind": "tier_b_safety_rail",
+      "entrypoint": "fractalpus.ghost_hands.parallel_asset_browser:detect_tier_b_gate",
+      "depends_on": [
+        "stage_2_license_gate"
+      ],
+      "description": "Detect CAPTCHA, Turnstile, login, MFA, paywall, and HTTP 401/402/403 challenges and pause per-item without bypassing."
+    },
+    {
+      "id": "stage_4_parallel_acquire",
+      "tier": "S0+ghost_hands",
+      "kind": "parallel_asset_download_and_manifest",
+      "entrypoint": "fractalpus.ghost_hands.parallel_asset_browser:run_parallel_asset_acquire",
+      "depends_on": [
+        "stage_3_tier_b_gate_detect"
+      ],
+      "description": "Acquire approved assets in parallel with SHA-256 verification, cache-hit deduplication, and provenance output in assets_manifest.json."
+    }
+  ]
+}

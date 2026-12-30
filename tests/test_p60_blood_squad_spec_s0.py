@@ -28,6 +28,13 @@ from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+def _require_s0_binary() -> Path:
+    binary = resolve_squad_spec_s0_binary(repo_root=REPO_ROOT)
+    if binary is None:
+        pytest.skip("squad_spec_s0 binary not built in Python-only CI")
+    return binary
+
+
 def _run_s0_cli(
     binary: Path,
     args: list[str],
@@ -55,9 +62,13 @@ def _run_s0_cli(
 def test_resolve_squad_spec_s0_binary_discovery_and_env_override(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Disable sentinels force fallback (return None)
+    for sentinel in ("disabled", "0", "none", "DISABLED"):
+        monkeypatch.setenv("FRACTALPUS_SQUAD_SPEC_S0_BIN", sentinel)
+        assert resolve_squad_spec_s0_binary(repo_root=REPO_ROOT) is None
+
     monkeypatch.delenv("FRACTALPUS_SQUAD_SPEC_S0_BIN", raising=False)
-    binary = resolve_squad_spec_s0_binary(repo_root=REPO_ROOT)
-    assert binary is not None
+    binary = _require_s0_binary()
     assert binary.is_file()
     assert binary.name in {"squad_spec_s0.exe", "squad_spec_s0"}
 
@@ -65,15 +76,9 @@ def test_resolve_squad_spec_s0_binary_discovery_and_env_override(
     monkeypatch.setenv("FRACTALPUS_SQUAD_SPEC_S0_BIN", str(binary))
     assert resolve_squad_spec_s0_binary(repo_root=REPO_ROOT) == binary.resolve()
 
-    # Disable sentinels force fallback (return None)
-    for sentinel in ("disabled", "0", "none", "DISABLED"):
-        monkeypatch.setenv("FRACTALPUS_SQUAD_SPEC_S0_BIN", sentinel)
-        assert resolve_squad_spec_s0_binary(repo_root=REPO_ROOT) is None
-
 
 def test_s0_cli_version_and_subcommands_direct() -> None:
-    binary = resolve_squad_spec_s0_binary(repo_root=REPO_ROOT)
-    assert binary is not None, "Expected compiled squad_spec_s0 binary in repo"
+    binary = _require_s0_binary()
 
     # --version
     ver = _run_s0_cli(binary, ["--version"])
@@ -185,8 +190,7 @@ def test_s0_cli_version_and_subcommands_direct() -> None:
 
 @pytest.mark.parametrize("subcommand", ["score_catalog", "resolve_task", "select_roster"])
 def test_s0_cli_invalid_json_returns_structured_error(subcommand: str) -> None:
-    binary = resolve_squad_spec_s0_binary(repo_root=REPO_ROOT)
-    assert binary is not None
+    binary = _require_s0_binary()
 
     proc = _run_s0_cli(binary, [subcommand], stdin_text="{not-valid-json")
     assert proc.returncode != 0
@@ -325,18 +329,12 @@ def test_score_catalog_with_s0_reports_blood_s0_and_matches_fallback(
         "repo_root": REPO_ROOT,
     }
 
-    monkeypatch.delenv("FRACTALPUS_SQUAD_SPEC_S0_BIN", raising=False)
-    s0_id, s0_score, s0_backend = score_catalog_with_s0(**query)
-    assert s0_backend == "blood_s0"
-    assert s0_score > 0.0
-
     monkeypatch.setenv("FRACTALPUS_SQUAD_SPEC_S0_BIN", "disabled")
     py_id, py_score, py_backend = score_catalog_with_s0(**query)
     assert py_backend == "python_fallback"
-    assert s0_id == py_id
-    assert s0_score == pytest.approx(py_score)
+    assert py_score > 0.0
 
-    # Unmatched input falls back to polyglot-swe-squad with score 1.0 on both backends
+    # Unmatched input falls back to polyglot-swe-squad with score 1.0
     empty_query = {
         "extensions": set(),
         "filenames": set(),
@@ -347,17 +345,23 @@ def test_score_catalog_with_s0_reports_blood_s0_and_matches_fallback(
         "task_family_norm": "",
         "repo_root": REPO_ROOT,
     }
-    monkeypatch.delenv("FRACTALPUS_SQUAD_SPEC_S0_BIN", raising=False)
-    s0_fb_id, s0_fb_score, s0_fb_backend = score_catalog_with_s0(**empty_query)
-    assert s0_fb_backend == "blood_s0"
-    assert s0_fb_id == "polyglot-swe-squad"
-    assert s0_fb_score == pytest.approx(1.0)
-
-    monkeypatch.setenv("FRACTALPUS_SQUAD_SPEC_S0_BIN", "disabled")
     py_fb_id, py_fb_score, py_fb_backend = score_catalog_with_s0(**empty_query)
     assert py_fb_backend == "python_fallback"
-    assert py_fb_id == s0_fb_id
-    assert py_fb_score == pytest.approx(s0_fb_score)
+    assert py_fb_id == "polyglot-swe-squad"
+    assert py_fb_score == pytest.approx(1.0)
+
+    monkeypatch.delenv("FRACTALPUS_SQUAD_SPEC_S0_BIN", raising=False)
+    _require_s0_binary()
+
+    s0_id, s0_score, s0_backend = score_catalog_with_s0(**query)
+    assert s0_backend == "blood_s0"
+    assert s0_id == py_id
+    assert s0_score == pytest.approx(py_score)
+
+    s0_fb_id, s0_fb_score, s0_fb_backend = score_catalog_with_s0(**empty_query)
+    assert s0_fb_backend == "blood_s0"
+    assert s0_fb_id == py_fb_id
+    assert s0_fb_score == pytest.approx(py_fb_score)
 
 
 # ---------------------------------------------------------------------------
@@ -536,15 +540,6 @@ def test_select_complementary_roster_parity_and_chemistry_mechanics(
     ]
     required_skills = ["python", "api", "testing"]
 
-    monkeypatch.delenv("FRACTALPUS_SQUAD_SPEC_S0_BIN", raising=False)
-    s0_out = select_complementary_roster(
-        candidates,
-        required_skills=required_skills,
-        repo_root=REPO_ROOT,
-    )
-    assert s0_out["ok"] is True
-    assert s0_out["backend"] == "blood_s0"
-
     monkeypatch.setenv("FRACTALPUS_SQUAD_SPEC_S0_BIN", "disabled")
     py_out = select_complementary_roster(
         candidates,
@@ -554,19 +549,30 @@ def test_select_complementary_roster_parity_and_chemistry_mechanics(
     assert py_out["ok"] is True
     assert py_out["backend"] == "python_fallback"
 
+    selected_ids = [item["member_id"] for item in py_out["selected"]]
+    assert "builder-py" in selected_ids
+    assert "verifier-qa" in selected_ids
+    assert "builder-py-conflict" not in selected_ids
+    assert "redundant-clone" not in selected_ids
+    assert py_out["role_diversity_count"] == 2
+    assert py_out["required_skill_coverage"] == pytest.approx(1.0)
+
+    monkeypatch.delenv("FRACTALPUS_SQUAD_SPEC_S0_BIN", raising=False)
+    _require_s0_binary()
+
+    s0_out = select_complementary_roster(
+        candidates,
+        required_skills=required_skills,
+        repo_root=REPO_ROOT,
+    )
+    assert s0_out["ok"] is True
+    assert s0_out["backend"] == "blood_s0"
+
     # Exact behavioral parity
     assert s0_out["selected"] == py_out["selected"]
     assert s0_out["total_chemistry_score"] == pytest.approx(py_out["total_chemistry_score"])
     assert s0_out["role_diversity_count"] == py_out["role_diversity_count"]
     assert s0_out["required_skill_coverage"] == pytest.approx(py_out["required_skill_coverage"])
-
-    selected_ids = [item["member_id"] for item in s0_out["selected"]]
-    assert "builder-py" in selected_ids
-    assert "verifier-qa" in selected_ids
-    assert "builder-py-conflict" not in selected_ids
-    assert "redundant-clone" not in selected_ids
-    assert s0_out["role_diversity_count"] == 2
-    assert s0_out["required_skill_coverage"] == pytest.approx(1.0)
 
 
 def test_select_complementary_roster_unbounded_dynamic_size(
@@ -587,14 +593,6 @@ def test_select_complementary_roster_unbounded_dynamic_size(
     ]
     required_skills = [f"skill_{i:02d}" for i in range(12)]
 
-    monkeypatch.delenv("FRACTALPUS_SQUAD_SPEC_S0_BIN", raising=False)
-    s0_out = select_complementary_roster(
-        candidates,
-        required_skills=required_skills,
-        repo_root=REPO_ROOT,
-    )
-    assert s0_out["backend"] == "blood_s0"
-
     monkeypatch.setenv("FRACTALPUS_SQUAD_SPEC_S0_BIN", "disabled")
     py_out = select_complementary_roster(
         candidates,
@@ -602,8 +600,17 @@ def test_select_complementary_roster_unbounded_dynamic_size(
         repo_root=REPO_ROOT,
     )
     assert py_out["backend"] == "python_fallback"
+    assert len(py_out["selected"]) == 12
+    assert py_out["required_skill_coverage"] == pytest.approx(1.0)
+    assert py_out["role_diversity_count"] == 4
 
-    assert len(s0_out["selected"]) == 12
+    monkeypatch.delenv("FRACTALPUS_SQUAD_SPEC_S0_BIN", raising=False)
+    _require_s0_binary()
+
+    s0_out = select_complementary_roster(
+        candidates,
+        required_skills=required_skills,
+        repo_root=REPO_ROOT,
+    )
+    assert s0_out["backend"] == "blood_s0"
     assert s0_out["selected"] == py_out["selected"]
-    assert s0_out["required_skill_coverage"] == pytest.approx(1.0)
-    assert s0_out["role_diversity_count"] == 4

@@ -8,6 +8,11 @@ and test suites.
 
 from __future__ import annotations
 
+import math
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
 from fractalpus.budget.ledger import (
     HOSTED_JEV_ENDPOINT,
     HOSTED_JEV_MODEL_ID,
@@ -115,8 +120,291 @@ from fractalpus.routing.bandit_cells.thompson_core import (
 from fractalpus.specialization.bai_racing import NormalMixtureBAIRacer
 
 
+@dataclass(frozen=True)
+class EmpiricalOutcomeReceipt:
+    """Empirical routing outcome receipt for closed-loop bandit updates."""
+
+    gear: str
+    pass_at_1: bool
+    level: str = "L2"
+    role: str = "builder"
+    complexity_bucket: str = "medium"
+    repo_stack: str = "unknown"
+    verified_cost_usd: float | None = None
+    latency_ms: float | None = None
+    duration_s: float | None = None
+    quality_score: float | None = None
+    receipt_id: str = ""
+    pr_number: int | None = None
+    sha: str = ""
+    source: str = "empirical_receipt"
+
+    def effective_latency_s(self) -> float | None:
+        if self.duration_s is not None and math.isfinite(self.duration_s) and self.duration_s >= 0.0:
+            return float(self.duration_s)
+        if self.latency_ms is not None and math.isfinite(self.latency_ms) and self.latency_ms >= 0.0:
+            return float(self.latency_ms) / 1000.0
+        return None
+
+    def effective_quality_score(self) -> float:
+        if self.quality_score is not None and math.isfinite(self.quality_score):
+            return max(0.0, min(1.0, float(self.quality_score)))
+        return 1.0 if self.pass_at_1 else 0.0
+
+    def dedup_key(self) -> str:
+        rid = str(self.receipt_id or "").strip()
+        if rid:
+            return f"receipt:{rid}"
+        sha_norm = str(self.sha or "").strip().lower()
+        if self.pr_number is not None or sha_norm:
+            return f"pr:{self.pr_number or 0}:{sha_norm}"
+        canonical = {
+            "gear": str(self.gear or "").strip().lower(),
+            "pass_at_1": bool(self.pass_at_1),
+            "level": str(self.level or "L2"),
+            "role": str(self.role or "builder"),
+            "complexity_bucket": str(self.complexity_bucket or "medium"),
+            "repo_stack": str(self.repo_stack or "unknown"),
+            "verified_cost_usd": self.verified_cost_usd,
+            "latency_ms": self.latency_ms,
+            "duration_s": self.duration_s,
+            "quality_score": self.quality_score,
+            "source": str(self.source or "empirical_receipt"),
+        }
+        return f"sha256:{_sha256_canonical(canonical)}"
+
+    @classmethod
+    def from_mapping(cls, payload: Mapping[str, Any]) -> EmpiricalOutcomeReceipt:
+        raw_gear = payload.get("gear") if payload.get("gear") is not None else payload.get("tier", "")
+        gear = str(raw_gear or "").strip().lower()
+        pass_at_1 = bool(payload.get("pass_at_1", False))
+        raw_cost = (
+            payload.get("verified_cost_usd")
+            if payload.get("verified_cost_usd") is not None
+            else payload.get("cost_usd")
+        )
+        raw_duration = (
+            payload.get("duration_s")
+            if payload.get("duration_s") is not None
+            else payload.get("latency_s")
+        )
+        raw_pr = payload.get("pr_number")
+        pr_number: int | None = None
+        if raw_pr is not None and str(raw_pr).strip() != "":
+            pr_number = int(raw_pr)
+        return cls(
+            gear=gear,
+            pass_at_1=pass_at_1,
+            level=str(payload.get("level") or "L2"),
+            role=str(payload.get("role") or "builder"),
+            complexity_bucket=str(payload.get("complexity_bucket") or "medium"),
+            repo_stack=str(payload.get("repo_stack") or "unknown"),
+            verified_cost_usd=_safe_float(raw_cost),
+            latency_ms=_safe_float(payload.get("latency_ms")),
+            duration_s=_safe_float(raw_duration),
+            quality_score=_safe_float(payload.get("quality_score")),
+            receipt_id=str(payload.get("receipt_id") or ""),
+            pr_number=pr_number,
+            sha=str(payload.get("sha") or ""),
+            source=str(payload.get("source") or "empirical_receipt"),
+        )
+
+
+@dataclass(frozen=True)
+class ParetoPosteriorSnapshot:
+    """Pareto-ranked posterior summary for a single gear in a resolved context."""
+
+    gear: str
+    observations: int
+    mean_pass_at_1: float
+    mean_quality_score: float
+    mean_latency_s: float
+    mean_verified_cost_usd: float
+    pareto_optimal: bool
+    pareto_rank: int
+    context_key: str
+
+
 class ContextualThompsonBandit(_ContextualThompsonBanditCore):
     """Contextual Thompson Sampling bandit facade preserving module identity."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._ingested_receipt_keys: set[str] = set()
+        self._empirical_receipts: dict[str, EmpiricalOutcomeReceipt] = {}
+        self._quality_stats: dict[tuple[BanditContextKey, str], list[float]] = {}
+
+    def ingest_empirical_receipt(
+        self, receipt: EmpiricalOutcomeReceipt | Mapping[str, Any]
+    ) -> bool:
+        r = (
+            receipt
+            if isinstance(receipt, EmpiricalOutcomeReceipt)
+            else EmpiricalOutcomeReceipt.from_mapping(receipt)
+        )
+        key = r.dedup_key()
+        if key in self._ingested_receipt_keys:
+            return False
+        gear = str(r.gear or "").strip().lower()
+        self.observe(
+            BanditObservation(
+                gear=gear,
+                level=r.level,
+                role=r.role,
+                complexity_bucket=r.complexity_bucket,
+                repo_stack=r.repo_stack,
+                pass_at_1=r.pass_at_1,
+                cost_usd=r.verified_cost_usd,
+                latency_s=r.effective_latency_s(),
+                conversation_id=key,
+                source=r.source,
+            )
+        )
+        self._ingested_receipt_keys.add(key)
+        self._empirical_receipts[key] = r
+        ctx = BanditContextKey(
+            level=_norm_token(r.level, "*"),
+            role=_norm_token(r.role, "*"),
+            complexity_bucket=normalize_complexity_bucket(r.complexity_bucket),
+            repo_stack=_norm_token(r.repo_stack, "unknown"),
+        )
+        q_score = r.effective_quality_score()
+        for ctx_key in ctx.backoff_chain():
+            stats = self._quality_stats.setdefault((ctx_key, gear), [0.0, 0.0])
+            stats[0] += 1.0
+            stats[1] += q_score
+        return True
+
+    def ingest_empirical_receipts(
+        self, receipts: Iterable[EmpiricalOutcomeReceipt | Mapping[str, Any]]
+    ) -> dict[str, int]:
+        ingested = 0
+        deduplicated = 0
+        for item in receipts:
+            if self.ingest_empirical_receipt(item):
+                ingested += 1
+            else:
+                deduplicated += 1
+        return {
+            "ingested": ingested,
+            "deduplicated": deduplicated,
+            "total_ingested_receipts": len(self._ingested_receipt_keys),
+        }
+
+    def pareto_posterior_snapshot(
+        self,
+        *,
+        level: str = "L2",
+        role: str = "builder",
+        complexity_bucket: str = "medium",
+        repo_stack: str = "unknown",
+        gears: Sequence[str] | None = None,
+    ) -> tuple[ParetoPosteriorSnapshot, ...]:
+        ctx = BanditContextKey(
+            level=_norm_token(level, "*"),
+            role=_norm_token(role, "*"),
+            complexity_bucket=normalize_complexity_bucket(complexity_bucket),
+            repo_stack=_norm_token(repo_stack, "unknown"),
+        )
+        resolved_key = ctx
+        for candidate_key in ctx.backoff_chain():
+            bucket = self._posteriors.get(candidate_key)
+            if bucket and any(p.observations > 0 for p in bucket.values()):
+                resolved_key = candidate_key
+                break
+
+        target_gears = (
+            tuple(str(g).strip().lower() for g in gears)
+            if gears is not None
+            else self.default_gears
+        )
+        bucket = self._posteriors.get(resolved_key, {})
+        prior_denom = self.prior_alpha + self.prior_beta
+        prior_pass = self.prior_alpha / prior_denom if prior_denom > 0.0 else 0.5
+
+        raw_rows: list[dict[str, Any]] = []
+        for gear in target_gears:
+            post = bucket.get(gear)
+            prior_cost, prior_latency = self._gear_prior(gear)
+            if post is not None:
+                observations = post.observations
+                mean_pass_at_1 = post.mean_pass_prob
+                mean_verified_cost_usd = (
+                    post.mean_cost_usd if post.cost_count > 0 else prior_cost
+                )
+                mean_latency_s = (
+                    post.mean_latency_s if post.latency_count > 0 else prior_latency
+                )
+            else:
+                observations = 0
+                mean_pass_at_1 = prior_pass
+                mean_verified_cost_usd = prior_cost
+                mean_latency_s = prior_latency
+
+            q_stat = self._quality_stats.get((resolved_key, gear))
+            mean_quality_score = (
+                q_stat[1] / q_stat[0]
+                if q_stat is not None and q_stat[0] > 0.0
+                else mean_pass_at_1
+            )
+            raw_rows.append(
+                {
+                    "gear": gear,
+                    "observations": observations,
+                    "mean_pass_at_1": mean_pass_at_1,
+                    "mean_quality_score": mean_quality_score,
+                    "mean_latency_s": mean_latency_s,
+                    "mean_verified_cost_usd": mean_verified_cost_usd,
+                }
+            )
+
+        snapshots: list[ParetoPosteriorSnapshot] = []
+        context_key_str = resolved_key.as_str()
+        for idx, row in enumerate(raw_rows):
+            dominated = False
+            for jdx, other in enumerate(raw_rows):
+                if idx == jdx:
+                    continue
+                if (
+                    other["mean_pass_at_1"] >= row["mean_pass_at_1"]
+                    and other["mean_quality_score"] >= row["mean_quality_score"]
+                    and other["mean_latency_s"] <= row["mean_latency_s"]
+                    and other["mean_verified_cost_usd"] <= row["mean_verified_cost_usd"]
+                    and (
+                        other["mean_pass_at_1"] > row["mean_pass_at_1"]
+                        or other["mean_quality_score"] > row["mean_quality_score"]
+                        or other["mean_latency_s"] < row["mean_latency_s"]
+                        or other["mean_verified_cost_usd"] < row["mean_verified_cost_usd"]
+                    )
+                ):
+                    dominated = True
+                    break
+            pareto_optimal = not dominated
+            snapshots.append(
+                ParetoPosteriorSnapshot(
+                    gear=row["gear"],
+                    observations=row["observations"],
+                    mean_pass_at_1=row["mean_pass_at_1"],
+                    mean_quality_score=row["mean_quality_score"],
+                    mean_latency_s=row["mean_latency_s"],
+                    mean_verified_cost_usd=row["mean_verified_cost_usd"],
+                    pareto_optimal=pareto_optimal,
+                    pareto_rank=1 if pareto_optimal else 2,
+                    context_key=context_key_str,
+                )
+            )
+
+        snapshots.sort(
+            key=lambda s: (
+                s.pareto_rank,
+                -s.mean_quality_score,
+                -s.mean_pass_at_1,
+                s.mean_verified_cost_usd,
+                s.mean_latency_s,
+                s.gear,
+            )
+        )
+        return tuple(snapshots)
 
 __all__ = [
     "BANDIT_GEARS",
@@ -156,10 +444,12 @@ __all__ = [
     "BanditSelection",
     "ContextualThompsonBandit",
     "DiscountedLinUCB",
+    "EmpiricalOutcomeReceipt",
     "GearPosterior",
     "HarnessKind",
     "LagrangianBudgetDual",
     "NormalMixtureBAIRacer",
+    "ParetoPosteriorSnapshot",
     "RoutingDecision",
     "RoutingDecisionReceiptV1",
     "RoutingEconomy",

@@ -14,13 +14,16 @@ All existing imports from ``fractalpus.routing.*`` remain 100% compatible.
 from __future__ import annotations
 
 import ast
+import hashlib
+import json
 import logging
+import os
+import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
-
-logger = logging.getLogger(__name__)
 
 from fractalpus.routing._model_slugs import MODEL_SLUG_JEV_1_16_0
 from fractalpus.routing.intervention_credit import (
@@ -39,8 +42,241 @@ from fractalpus.routing.thompson_bandit import (
     BanditObservation,
     BanditSelection,
     ContextualThompsonBandit,
+    EmpiricalOutcomeReceipt,
+    ParetoPosteriorSnapshot,
     normalize_complexity_bucket,
 )
+
+logger = logging.getLogger(__name__)
+
+PROMPT_CACHE_SCHEMA_VERSION: str = "1.0"
+MODEL_SLUG_DEEPSEEK_FLOOR: str = "deepseek/deepseek-v4.1-flash-1214:floor"
+
+
+@dataclass(frozen=True)
+class DistilledPromptCacheEntry:
+    """Content-addressed SHA-256 distilled prompt cache entry."""
+
+    cache_key: str
+    model_slug: str
+    system_prompt_hash: str
+    user_prompt_hash: str
+    schema_version: str
+    payload: dict[str, Any]
+    hits: int = 0
+    created_utc: str = ""
+
+
+@dataclass(frozen=True)
+class PromptCacheStats:
+    """Telemetry summary for ``DistilledPromptCache``."""
+
+    hits: int
+    misses: int
+    stores: int
+    entries: int
+    hit_rate: float
+
+
+class DistilledPromptCache:
+    """Content-addressed SHA-256 prompt cache with optional atomic JSON persistence."""
+
+    def __init__(
+        self,
+        *,
+        cache_path: str | Path | None = None,
+        schema_version: str = PROMPT_CACHE_SCHEMA_VERSION,
+    ) -> None:
+        self.cache_path: Path | None = Path(cache_path) if cache_path is not None else None
+        self.schema_version: str = str(schema_version).strip() or PROMPT_CACHE_SCHEMA_VERSION
+        self._entries: dict[str, DistilledPromptCacheEntry] = {}
+        self._hits: int = 0
+        self._misses: int = 0
+        self._stores: int = 0
+        if self.cache_path is not None and self.cache_path.is_file():
+            self._load_from_disk()
+
+    @staticmethod
+    def hash_text(text: str) -> str:
+        """Return the SHA-256 hex digest of UTF-8 *text*."""
+        return hashlib.sha256(str(text).encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def compute_cache_key(
+        *,
+        model_slug: str,
+        system_prompt: str,
+        user_prompt: str,
+        schema_version: str = PROMPT_CACHE_SCHEMA_VERSION,
+    ) -> tuple[str, str, str]:
+        """Compute ``(cache_key, system_prompt_hash, user_prompt_hash)`` via canonical JSON."""
+        sys_h = DistilledPromptCache.hash_text(system_prompt)
+        usr_h = DistilledPromptCache.hash_text(user_prompt)
+        canonical = json.dumps(
+            {
+                "model_slug": str(model_slug).strip(),
+                "schema_version": str(schema_version).strip(),
+                "system_prompt_hash": sys_h,
+                "user_prompt_hash": usr_h,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        cache_key = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        return cache_key, sys_h, usr_h
+
+    def get(
+        self,
+        *,
+        model_slug: str,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> DistilledPromptCacheEntry | None:
+        """Look up an entry by content-addressed key, updating hit/miss counters."""
+        cache_key, _, _ = self.compute_cache_key(
+            model_slug=model_slug,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            schema_version=self.schema_version,
+        )
+        entry = self._entries.get(cache_key)
+        if entry is None:
+            self._misses += 1
+            return None
+        self._hits += 1
+        updated = DistilledPromptCacheEntry(
+            cache_key=entry.cache_key,
+            model_slug=entry.model_slug,
+            system_prompt_hash=entry.system_prompt_hash,
+            user_prompt_hash=entry.user_prompt_hash,
+            schema_version=entry.schema_version,
+            payload=dict(entry.payload),
+            hits=entry.hits + 1,
+            created_utc=entry.created_utc,
+        )
+        self._entries[cache_key] = updated
+        return updated
+
+    def put(
+        self,
+        *,
+        model_slug: str,
+        system_prompt: str,
+        user_prompt: str,
+        payload: Mapping[str, Any],
+    ) -> DistilledPromptCacheEntry:
+        """Store *payload* under its content-addressed key and persist if configured."""
+        cache_key, sys_h, usr_h = self.compute_cache_key(
+            model_slug=model_slug,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            schema_version=self.schema_version,
+        )
+        entry = DistilledPromptCacheEntry(
+            cache_key=cache_key,
+            model_slug=str(model_slug).strip(),
+            system_prompt_hash=sys_h,
+            user_prompt_hash=usr_h,
+            schema_version=self.schema_version,
+            payload=dict(payload),
+            hits=0,
+            created_utc=datetime.now(timezone.utc).isoformat(),
+        )
+        self._entries[cache_key] = entry
+        self._stores += 1
+        if self.cache_path is not None:
+            self._save_to_disk()
+        return entry
+
+    def stats(self) -> PromptCacheStats:
+        """Return cache hit/miss/store statistics."""
+        total = self._hits + self._misses
+        hit_rate = (self._hits / total) if total > 0 else 0.0
+        return PromptCacheStats(
+            hits=self._hits,
+            misses=self._misses,
+            stores=self._stores,
+            entries=len(self._entries),
+            hit_rate=hit_rate,
+        )
+
+    def _load_from_disk(self) -> None:
+        if self.cache_path is None:
+            return
+        try:
+            raw = json.loads(self.cache_path.read_text(encoding="utf-8"))
+        except Exception:
+            logger.debug("Failed to load prompt cache from %s", self.cache_path, exc_info=True)
+            return
+        if not isinstance(raw, Mapping):
+            return
+        entries_raw = raw.get("entries")
+        if not isinstance(entries_raw, Mapping):
+            return
+        for key, item in entries_raw.items():
+            if not isinstance(item, Mapping):
+                continue
+            if str(item.get("schema_version") or "").strip() != self.schema_version:
+                continue
+            payload = item.get("payload")
+            if not isinstance(payload, Mapping):
+                continue
+            cache_key = str(item.get("cache_key") or key).strip()
+            if not cache_key:
+                continue
+            self._entries[cache_key] = DistilledPromptCacheEntry(
+                cache_key=cache_key,
+                model_slug=str(item.get("model_slug") or "").strip(),
+                system_prompt_hash=str(item.get("system_prompt_hash") or "").strip(),
+                user_prompt_hash=str(item.get("user_prompt_hash") or "").strip(),
+                schema_version=self.schema_version,
+                payload=dict(payload),
+                hits=int(item.get("hits") or 0),
+                created_utc=str(item.get("created_utc") or ""),
+            )
+
+    def _save_to_disk(self) -> None:
+        if self.cache_path is None:
+            return
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        serialized = {
+            "schema_version": self.schema_version,
+            "entries": {
+                key: {
+                    "cache_key": entry.cache_key,
+                    "model_slug": entry.model_slug,
+                    "system_prompt_hash": entry.system_prompt_hash,
+                    "user_prompt_hash": entry.user_prompt_hash,
+                    "schema_version": entry.schema_version,
+                    "payload": entry.payload,
+                    "hits": entry.hits,
+                    "created_utc": entry.created_utc,
+                }
+                for key, entry in self._entries.items()
+            },
+        }
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(self.cache_path.parent),
+                prefix=f".{self.cache_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = tmp_file.name
+                json.dump(serialized, tmp_file, sort_keys=True, indent=2)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            os.replace(tmp_path, self.cache_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
 
 @runtime_checkable
@@ -128,6 +364,90 @@ class CanonicalRouteResult:
     s1_advisor_used: bool
     s2_gear: str | None
     layers_engaged: tuple[str, ...]
+    pareto_posteriors: tuple[ParetoPosteriorSnapshot, ...] = ()
+    prompt_cache_hit: bool = False
+    prompt_cache_key: str | None = None
+
+
+class _CachingSemanticAdvisorAdapter:
+    """Lightweight prompt-cache adapter wrapping an S1/S2 semantic advisor."""
+
+    def __init__(
+        self,
+        advisor: SemanticRouteAdvisor,
+        prompt_cache: DistilledPromptCache,
+    ) -> None:
+        self._advisor = advisor
+        self._prompt_cache = prompt_cache
+        self.model_slug: str = str(
+            getattr(advisor, "model_slug", MODEL_SLUG_JEV_1_16_0) or MODEL_SLUG_JEV_1_16_0
+        )
+        self.prompt_cache_hit: bool = False
+        self.prompt_cache_key: str | None = None
+
+    def score_substrates(
+        self,
+        task: ArbitrageTaskSignal,
+        capacities: Sequence[SubstrateCapacitySignal],
+    ) -> Mapping[str, float] | None:
+        system_prompt = "canonical_router.s1_s2_semantic_advisor"
+        user_prompt = json.dumps(
+            {
+                "task": {
+                    "task_id": getattr(task, "task_id", ""),
+                    "semantic_class": getattr(task, "semantic_class", ""),
+                    "complexity_bucket": getattr(task, "complexity_bucket", ""),
+                    "repo_stack": getattr(task, "repo_stack", ""),
+                    "estimated_input_tokens": getattr(task, "estimated_input_tokens", 0),
+                    "estimated_output_tokens": getattr(task, "estimated_output_tokens", 0),
+                    "requires_high_reasoning": getattr(task, "requires_high_reasoning", False),
+                    "latency_sensitive": getattr(task, "latency_sensitive", False),
+                },
+                "capacities": [
+                    {
+                        "substrate_id": getattr(cap, "substrate_id", ""),
+                        "headroom": getattr(cap, "headroom", None),
+                    }
+                    for cap in capacities
+                ],
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        cached = self._prompt_cache.get(
+            model_slug=self.model_slug,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+        )
+        if cached is not None:
+            self.prompt_cache_hit = True
+            self.prompt_cache_key = cached.cache_key
+            scores = cached.payload.get("scores")
+            if isinstance(scores, Mapping):
+                return {str(k): float(v) for k, v in scores.items()}
+            return None
+
+        self.prompt_cache_hit = False
+        cache_key, _, _ = self._prompt_cache.compute_cache_key(
+            model_slug=self.model_slug,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            schema_version=self._prompt_cache.schema_version,
+        )
+        self.prompt_cache_key = cache_key
+
+        scores = self._advisor.score_substrates(task, capacities)
+        if isinstance(scores, Mapping):
+            normalized_scores = {str(k): float(v) for k, v in scores.items()}
+            stored = self._prompt_cache.put(
+                model_slug=self.model_slug,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                payload={"scores": normalized_scores},
+            )
+            self.prompt_cache_key = stored.cache_key
+            return normalized_scores
+        return scores
 
 
 class CanonicalRouter:
@@ -141,6 +461,7 @@ class CanonicalRouter:
         s0_layer: S0SubstrateLayer | None = None,
         s1_advisor: SemanticRouteAdvisor | None = None,
         trust_store: dict[str, WarningTrustState] | None = None,
+        prompt_cache: DistilledPromptCache | None = None,
     ) -> None:
         self.bandit: ContextualThompsonBandit = bandit or ContextualThompsonBandit()
         self.arbitrage_router: SubscriptionArbitrageRouter = (
@@ -151,6 +472,7 @@ class CanonicalRouter:
         self.s0_layer: S0SubstrateLayer = s0_layer or DefaultS0SubstrateLayer()
         self.s1_advisor: SemanticRouteAdvisor | None = s1_advisor
         self._trust_store: dict[str, WarningTrustState] | None = trust_store
+        self.prompt_cache: DistilledPromptCache = prompt_cache or DistilledPromptCache()
 
     def route(self, request: CanonicalRouteRequest) -> CanonicalRouteResult:
         """Route *request* sequentially through S0 -> S1 -> S2."""
@@ -162,10 +484,16 @@ class CanonicalRouter:
             capacities = list(self.s0_layer.assess_capacities())
 
         active_advisor = request.advisor if request.advisor is not None else self.s1_advisor
+        caching_adapter: _CachingSemanticAdvisorAdapter | None = None
+        advisor_for_route: SemanticRouteAdvisor | None = None
+        if active_advisor is not None:
+            caching_adapter = _CachingSemanticAdvisorAdapter(active_advisor, self.prompt_cache)
+            advisor_for_route = caching_adapter
+
         decision = self.arbitrage_router.route(
             request.task,
             capacities,
-            advisor=active_advisor,
+            advisor=advisor_for_route,
         )
         s1_advisor_used = decision.intelligence_source == "semantic_advisor"
         if s1_advisor_used:
@@ -176,11 +504,20 @@ class CanonicalRouter:
             if request.role is not None and str(request.role).strip()
             else str(request.task.semantic_class or "general_engineering")
         )
+        level = str(request.level or "L2")
+        complexity_bucket = normalize_complexity_bucket(request.task.complexity_bucket)
+        repo_stack = str(request.task.repo_stack or "unknown")
         bandit_selection = self.bandit.select(
-            level=str(request.level or "L2"),
+            level=level,
             role=role,
-            complexity_bucket=normalize_complexity_bucket(request.task.complexity_bucket),
-            repo_stack=str(request.task.repo_stack or "unknown"),
+            complexity_bucket=complexity_bucket,
+            repo_stack=repo_stack,
+        )
+        pareto_posteriors = self.bandit.pareto_posterior_snapshot(
+            level=level,
+            role=role,
+            complexity_bucket=complexity_bucket,
+            repo_stack=repo_stack,
         )
         layers.append("S2")
 
@@ -191,6 +528,13 @@ class CanonicalRouter:
             s1_advisor_used=s1_advisor_used,
             s2_gear=bandit_selection.selected_gear if bandit_selection is not None else None,
             layers_engaged=tuple(layers),
+            pareto_posteriors=pareto_posteriors,
+            prompt_cache_hit=(
+                caching_adapter.prompt_cache_hit if caching_adapter is not None else False
+            ),
+            prompt_cache_key=(
+                caching_adapter.prompt_cache_key if caching_adapter is not None else None
+            ),
         )
 
     def record_outcome(
@@ -200,6 +544,40 @@ class CanonicalRouter:
     ) -> None:
         """Record execution outcome through the composed arbitrage router."""
         self.arbitrage_router.record_outcome(result.decision, outcome)
+
+    def ingest_empirical_receipt(
+        self,
+        receipt: EmpiricalOutcomeReceipt | Mapping[str, Any],
+    ) -> bool:
+        """Ingest a single empirical outcome receipt into ``self.bandit``."""
+        return self.bandit.ingest_empirical_receipt(receipt)
+
+    def ingest_empirical_receipts(
+        self,
+        receipts: Iterable[EmpiricalOutcomeReceipt | Mapping[str, Any]],
+    ) -> dict[str, int]:
+        """Ingest an iterable of empirical outcome receipts into ``self.bandit``."""
+        return self.bandit.ingest_empirical_receipts(receipts)
+
+    def pareto_posteriors(
+        self,
+        *,
+        level: str = "L2",
+        role: str = "builder",
+        complexity_bucket: str = "medium",
+        repo_stack: str = "unknown",
+    ) -> tuple[ParetoPosteriorSnapshot, ...]:
+        """Return Pareto posterior snapshots from ``self.bandit`` for the given context."""
+        return self.bandit.pareto_posterior_snapshot(
+            level=level,
+            role=role,
+            complexity_bucket=complexity_bucket,
+            repo_stack=repo_stack,
+        )
+
+    def prompt_cache_stats(self) -> PromptCacheStats:
+        """Return statistics for ``self.prompt_cache``."""
+        return self.prompt_cache.stats()
 
     def apply_intervention_credit(
         self,
@@ -218,6 +596,7 @@ def build_default_router(
     s0_layer: S0SubstrateLayer | None = None,
     s1_advisor: SemanticRouteAdvisor | None = None,
     trust_store: dict[str, WarningTrustState] | None = None,
+    prompt_cache: DistilledPromptCache | None = None,
 ) -> CanonicalRouter:
     """Construct a default ``CanonicalRouter`` with unified S0/S1/S2 wiring."""
     resolved_bandit = bandit or ContextualThompsonBandit()
@@ -228,6 +607,7 @@ def build_default_router(
         s0_layer=s0_layer or DefaultS0SubstrateLayer(),
         s1_advisor=s1_advisor,
         trust_store=trust_store,
+        prompt_cache=prompt_cache,
     )
 
 
@@ -338,6 +718,7 @@ def evaluate_semantic_coupling_route(
     shared_contracts: bool = False,
     is_disjoint: bool = True,
     jev_advisor: Any | None = None,
+    prompt_cache: DistilledPromptCache | None = None,
 ) -> TopologyRouteResult:
     """Route a task to ``sniper_fast_lane`` or ``four_tier_with_council`` by semantic coupling.
 
@@ -372,17 +753,56 @@ def evaluate_semantic_coupling_route(
 
     if jev_advisor is not None:
         try:
-            verdict = jev_advisor(
-                target_paths=norm_paths,
-                subsystems=subsystems,
-                touches_control_plane=touches_cp,
-                cross_edges=cross_edges,
-                coupling_score=coupling_score,
-                touches_architecture=touches_architecture,
-                shared_contracts=shared_contracts,
-                is_disjoint=is_disjoint,
-                model=MODEL_SLUG_JEV_1_16_0,
-            )
+            verdict: Any = None
+            cache_system_prompt = "canonical_router.evaluate_semantic_coupling_route"
+            cache_user_prompt = ""
+            if prompt_cache is not None:
+                cache_user_prompt = json.dumps(
+                    {
+                        "target_paths": list(norm_paths),
+                        "subsystems": list(subsystems),
+                        "touches_control_plane": touches_cp,
+                        "cross_edges": cross_edges,
+                        "coupling_score": coupling_score,
+                        "touches_architecture": touches_architecture,
+                        "shared_contracts": shared_contracts,
+                        "is_disjoint": is_disjoint,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                cached_entry = prompt_cache.get(
+                    model_slug=MODEL_SLUG_JEV_1_16_0,
+                    system_prompt=cache_system_prompt,
+                    user_prompt=cache_user_prompt,
+                )
+                if cached_entry is not None:
+                    verdict = cached_entry.payload
+
+            if verdict is None:
+                verdict = jev_advisor(
+                    target_paths=norm_paths,
+                    subsystems=subsystems,
+                    touches_control_plane=touches_cp,
+                    cross_edges=cross_edges,
+                    coupling_score=coupling_score,
+                    touches_architecture=touches_architecture,
+                    shared_contracts=shared_contracts,
+                    is_disjoint=is_disjoint,
+                    model=MODEL_SLUG_JEV_1_16_0,
+                )
+                if (
+                    prompt_cache is not None
+                    and isinstance(verdict, Mapping)
+                    and verdict.get("topology")
+                    in ("sniper_fast_lane", "four_tier_with_council")
+                ):
+                    prompt_cache.put(
+                        model_slug=MODEL_SLUG_JEV_1_16_0,
+                        system_prompt=cache_system_prompt,
+                        user_prompt=cache_user_prompt,
+                        payload=dict(verdict),
+                    )
             if isinstance(verdict, Mapping) and verdict.get("topology") in (
                 "sniper_fast_lane",
                 "four_tier_with_council",
@@ -466,10 +886,15 @@ def evaluate_semantic_coupling_route(
 
 
 __all__ = [
+    "MODEL_SLUG_DEEPSEEK_FLOOR",
+    "PROMPT_CACHE_SCHEMA_VERSION",
     "CanonicalRouteRequest",
     "CanonicalRouteResult",
     "CanonicalRouter",
     "DefaultS0SubstrateLayer",
+    "DistilledPromptCache",
+    "DistilledPromptCacheEntry",
+    "PromptCacheStats",
     "S0SubstrateLayer",
     "S1SemanticAdvisorLayer",
     "S2BanditCreditLayer",

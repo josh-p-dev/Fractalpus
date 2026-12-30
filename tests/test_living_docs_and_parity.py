@@ -584,9 +584,10 @@ def test_long_architecture_snapshot_additive_module_count_advisory_and_strict(
     assert len(snapshot_lines) == 1
     assert len(snapshot_lines[0]) > 600
 
-    # Add 5 new fractalpus/*.py modules so the count past char 600 increases monotonically.
+    # Add 5 new bundled skills so the count past char 600 increases monotonically
+    # (exact .py module counts are normalized as volatile advisories in s0_facts).
     for idx in range(5):
-        _write(repo / "fractalpus" / f"extra_mod_{idx}.py", f"VALUE = {idx}\n")
+        _write(repo / "skills" / f"extra_skill_{idx}" / "SKILL.md", f"# Extra Skill {idx}\n")
 
     default_res = parity_mod.check_release_parity(repo, strict=False)
     assert default_res["exit_code"] == 0, default_res["mismatches"]
@@ -619,11 +620,11 @@ def test_long_architecture_snapshot_regression_and_tail_prose_drift_fail_closed(
     parity_mod = _load_script_module("check_release_parity")
     repo = _build_parity_clean_synthetic_repo(tmp_path)
     for idx in range(5):
-        _write(repo / "fractalpus" / f"mod_{idx}.py", f"VALUE = {idx}\n")
+        _write(repo / "skills" / f"skill_{idx}" / "SKILL.md", f"# Skill {idx}\n")
     assert sync_mod.sync_living_docs(repo, write=True)["exit_code"] == 0
 
-    # 1. Regression: remove a module so live_count < doc_count.
-    (repo / "fractalpus" / "mod_0.py").unlink()
+    # 1. Regression: remove a bundled skill so live_count < doc_count.
+    (repo / "skills" / "skill_0" / "SKILL.md").unlink()
     for strict_flag in (False, True):
         reg_res = parity_mod.check_release_parity(repo, strict=strict_flag)
         assert reg_res["exit_code"] == 1
@@ -633,10 +634,10 @@ def test_long_architecture_snapshot_regression_and_tail_prose_drift_fail_closed(
             for item in reg_res["mismatches"]
         )
 
-    # Restore and re-sync, then mutate non-numeric prose past char 600 alongside an additive module.
-    _write(repo / "fractalpus" / "mod_0.py", "VALUE = 0\n")
+    # Restore and re-sync, then mutate non-numeric prose past char 600 alongside an additive skill.
+    _write(repo / "skills" / "skill_0" / "SKILL.md", "# Skill 0\n")
     assert sync_mod.sync_living_docs(repo, write=True)["exit_code"] == 0
-    _write(repo / "fractalpus" / "mod_extra.py", "VALUE = 99\n")
+    _write(repo / "skills" / "skill_extra" / "SKILL.md", "# Skill Extra\n")
     arch_path = repo / "docs" / "ARCHITECTURE.md"
     arch_text = arch_path.read_text(encoding="utf-8")
     assert "Deterministically synced via" in arch_text
@@ -694,11 +695,22 @@ def test_multiline_autogen_block_line1_additive_line2_non_numeric_fails_closed(
 def test_llms_additive_capability_counts_advisory_and_config_drift_fails_closed(
     tmp_path: Path,
 ) -> None:
-    """llms.txt additive cli/skill/script counts become advisory in PR mode; config drift still fails."""
+    """llms.txt additive cli/skill/snapshot counts become advisory in PR mode; config drift still fails."""
     parity_mod = _load_script_module("check_release_parity")
     repo = _build_parity_clean_synthetic_repo(tmp_path)
 
-    # Add 1 CLI command, 1 bundled skill, and 1 script.
+    # Exclude cli_commands_index from the synthetic manifest because inserting a new command
+    # name adds non-numeric text inside that block (tracked separately from count-only drift).
+    manifest_path = repo / "docs" / "LIVING_DOCS_MANIFEST.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    for doc in manifest["docs"]:
+        doc["autogen_blocks"] = [
+            b for b in doc.get("autogen_blocks", []) if b.get("id") != "cli_commands_index"
+        ]
+    _write(manifest_path, json.dumps(manifest, indent=2) + "\n")
+
+    # Add 1 CLI command, 1 bundled skill, and 1 script (script count is normalized as
+    # volatile advisory in s0_facts._VOLATILE_MODULE_COUNT_SPEC_IDS).
     _write(
         repo / "fractalpus" / "commands" / "extra_cmd.py",
         "def CommandSpec(**kw):\n    return kw\nCOMMAND = CommandSpec(name='extra')\n",
@@ -715,7 +727,7 @@ def test_llms_additive_capability_counts_advisory_and_config_drift_fails_closed(
     assert {
         "living_doc.version_replacement.top_level_cli_heading",
         "living_doc.llms.bundled_skills_heading",
-        "living_doc.llms.live_scripts_count",
+        "living_doc.autogen.llms_live_snapshot",
     }.issubset(llms_advisory_labels)
 
     strict_res = parity_mod.check_release_parity(repo, strict=True)
@@ -726,7 +738,7 @@ def test_llms_additive_capability_counts_advisory_and_config_drift_fails_closed(
     assert {
         "living_doc.version_replacement.top_level_cli_heading",
         "living_doc.llms.bundled_skills_heading",
-        "living_doc.llms.live_scripts_count",
+        "living_doc.autogen.llms_live_snapshot",
     }.issubset(llms_strict_labels)
 
     # Mutating pcp_rotation_compactions (even monotonically 1 -> 2) MUST still fail in default mode.

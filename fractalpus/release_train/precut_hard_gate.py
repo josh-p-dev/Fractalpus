@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=precut_hard_gate is invoked by release_train CLI commands and pre-cut orchestration; runner seam wiring tracked separately expiry=2027-06-30
 """Release Train Hard Pre-Cut Gate.
 
 Composes three fail-closed verification sub-gates before cutting a release:

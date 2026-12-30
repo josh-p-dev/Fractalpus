@@ -19,13 +19,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fractalpus.autopilot.fast_boot_watchdog import scan_boot_stalls
-from fractalpus.bus.native_dispatch import BACKEND_NATIVE, dispatch_status
-from fractalpus.bus.s0_ipc_client import DEFAULT_STATE_FILENAME, S0IpcResult
-from fractalpus.crucibles.multi_project_stress import (
-    BUS_COMMAND_SPEC as MULTI_PROJECT_STRESS_SPEC,
-)
-from fractalpus.do_cells.triad_autocompose_cell import lookup_crystallized_smartscript
 from fractalpus.effective_work import (
     PROVENANCE_LIVE,
     anchor_ops_dir,
@@ -35,61 +28,215 @@ from fractalpus.effective_work import (
     observed_savings,
     rotate_ledger_if_needed,
 )
-from fractalpus.federation.bridge import list_imported_scars
-from fractalpus.federation.compounding_crucible import CompoundingCrucibleReceipt
-from fractalpus.federation.consent import check_repo_consent
-from fractalpus.fleet.cross_project_handoff import (
-    SCHEMA_VERSION as HANDOFF_SCHEMA_VERSION,
-)
-from fractalpus.fleet.cross_project_handoff import validate_safe_token
-from fractalpus.fleet.self_healer import classify_ci_failure
-from fractalpus.ghost_hands.crucible_leaderboard import (
-    VERIFICATION_TIER_LIVE,
-    compute_percentiles,
-    provenance_to_verification_tier,
-)
-from fractalpus.ghost_hands.crucibles.creative_canvas_mission import (
-    compute_dynamic_concurrency,
-)
-from fractalpus.ghost_hands.crucibles.productivity_mission import DEFAULT_JEV_MODEL
-from fractalpus.ghost_hands.crucibles.superlinear_100x_crucible import (
-    SuperlinearCrucibleConfig,
-)
-from fractalpus.ghost_hands.crucibles.visual_drift_recovery import (
-    Rect,
-    resolve_captures_dir,
-)
-from fractalpus.ghost_hands.hardware_seat_broker import (
-    SeatPlane,
-    build_ghost_handsd_bench_command,
-)
-from fractalpus.ghost_hands.optical_sieve import (
-    DEFAULT_PILOT_SIZE,
-    estimate_mass_sieve_cost,
-)
-from fractalpus.ghost_hands.parallel_asset_browser import evaluate_license
-from fractalpus.ghost_hands.selector_migrator import VOID_HTML_TAGS
-from fractalpus.ghost_hands.shared_world_state import FabricMetrics
-from fractalpus.ghost_hands.smartscript_compiler import DEFAULT_STEP_BUDGET_MS
-from fractalpus.ghost_hands.speculative_executor import (
-    ENV_DETECTOR_BIN,
-    ConflictDecision,
-)
-from fractalpus.ghost_hands.studio_pipeline import frame_to_ms
-from fractalpus.ghost_hands.tier_b_ux import sanitize_human_text
-from fractalpus.ghost_hands.universal_apps import NATIVE_BIN_NAME, classify_executable
-from fractalpus.ghost_hands.window_isolation_guard import SW_HIDE
-from fractalpus.reopen_radar.autonomic_feedback import scrub_private_text
-from fractalpus.smartscripts.cross_app_composer import ExecutionLane
-from fractalpus.smartscripts.ghost_hands_motor_nodes import DeoptPolicy
-from fractalpus.smartscripts.hybrid_workflows import DEFAULT_HYBRID_PACK_ID
-from fractalpus.smartscripts.s2_providers.antigravity_headless import (
-    AntigravityHeadlessProvider,
-)
-from fractalpus.smartscripts.s2_providers.codex_astra import CodexAstraProvider
-from fractalpus.smartscripts.s2_providers.openrouter_floor import (
-    OpenRouterFloorProvider,
-)
+
+try:
+    from fractalpus.autopilot.fast_boot_watchdog import scan_boot_stalls
+except ImportError:
+    scan_boot_stalls = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.bus.native_dispatch import BACKEND_NATIVE, dispatch_status
+except ImportError:
+    BACKEND_NATIVE = None  # type: ignore[assignment]
+    dispatch_status = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.bus.s0_ipc_client import DEFAULT_STATE_FILENAME, S0IpcResult
+except ImportError:
+    DEFAULT_STATE_FILENAME = None  # type: ignore[assignment]
+    S0IpcResult = None  # type: ignore[assignment,misc]
+
+try:
+    from fractalpus.crucibles.multi_project_stress import (
+        BUS_COMMAND_SPEC as MULTI_PROJECT_STRESS_SPEC,
+    )
+except ImportError:
+    MULTI_PROJECT_STRESS_SPEC = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.do_cells.triad_autocompose_cell import (
+        lookup_crystallized_smartscript,
+    )
+except ImportError:
+    lookup_crystallized_smartscript = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.federation.bridge import list_imported_scars
+except ImportError:
+    list_imported_scars = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.federation.compounding_crucible import CompoundingCrucibleReceipt
+except ImportError:
+    CompoundingCrucibleReceipt = None  # type: ignore[assignment,misc]
+
+try:
+    from fractalpus.federation.consent import check_repo_consent
+except ImportError:
+    check_repo_consent = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.fleet.cross_project_handoff import (
+        SCHEMA_VERSION as HANDOFF_SCHEMA_VERSION,
+    )
+    from fractalpus.fleet.cross_project_handoff import validate_safe_token
+except ImportError:
+    HANDOFF_SCHEMA_VERSION = None  # type: ignore[assignment]
+    validate_safe_token = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.fleet.self_healer import classify_ci_failure
+except ImportError:
+    classify_ci_failure = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.ghost_hands.crucible_leaderboard import (
+        VERIFICATION_TIER_LIVE,
+        compute_percentiles,
+        provenance_to_verification_tier,
+    )
+except ImportError:
+    VERIFICATION_TIER_LIVE = None  # type: ignore[assignment]
+    compute_percentiles = None  # type: ignore[assignment]
+    provenance_to_verification_tier = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.ghost_hands.crucibles.creative_canvas_mission import (
+        compute_dynamic_concurrency,
+    )
+except ImportError:
+    compute_dynamic_concurrency = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.ghost_hands.crucibles.productivity_mission import DEFAULT_JEV_MODEL
+except ImportError:
+    DEFAULT_JEV_MODEL = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.ghost_hands.crucibles.superlinear_100x_crucible import (
+        SuperlinearCrucibleConfig,
+    )
+except ImportError:
+    SuperlinearCrucibleConfig = None  # type: ignore[assignment,misc]
+
+try:
+    from fractalpus.ghost_hands.crucibles.visual_drift_recovery import (
+        Rect,
+        resolve_captures_dir,
+    )
+except ImportError:
+    Rect = None  # type: ignore[assignment,misc]
+    resolve_captures_dir = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.ghost_hands.hardware_seat_broker import (
+        SeatPlane,
+        build_ghost_handsd_bench_command,
+    )
+except ImportError:
+    SeatPlane = None  # type: ignore[assignment,misc]
+    build_ghost_handsd_bench_command = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.ghost_hands.optical_sieve import (
+        DEFAULT_PILOT_SIZE,
+        estimate_mass_sieve_cost,
+    )
+except ImportError:
+    DEFAULT_PILOT_SIZE = None  # type: ignore[assignment]
+    estimate_mass_sieve_cost = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.ghost_hands.parallel_asset_browser import evaluate_license
+except ImportError:
+    evaluate_license = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.ghost_hands.selector_migrator import VOID_HTML_TAGS
+except ImportError:
+    VOID_HTML_TAGS = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.ghost_hands.shared_world_state import FabricMetrics
+except ImportError:
+    FabricMetrics = None  # type: ignore[assignment,misc]
+
+try:
+    from fractalpus.ghost_hands.smartscript_compiler import DEFAULT_STEP_BUDGET_MS
+except ImportError:
+    DEFAULT_STEP_BUDGET_MS = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.ghost_hands.speculative_executor import (
+        ENV_DETECTOR_BIN,
+        ConflictDecision,
+    )
+except ImportError:
+    ENV_DETECTOR_BIN = None  # type: ignore[assignment]
+    ConflictDecision = None  # type: ignore[assignment,misc]
+
+try:
+    from fractalpus.ghost_hands.studio_pipeline import frame_to_ms
+except ImportError:
+    frame_to_ms = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.ghost_hands.tier_b_ux import sanitize_human_text
+except ImportError:
+    sanitize_human_text = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.ghost_hands.universal_apps import (
+        NATIVE_BIN_NAME,
+        classify_executable,
+    )
+except ImportError:
+    NATIVE_BIN_NAME = None  # type: ignore[assignment]
+    classify_executable = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.ghost_hands.window_isolation_guard import SW_HIDE
+except ImportError:
+    SW_HIDE = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.reopen_radar.autonomic_feedback import scrub_private_text
+except ImportError:
+    scrub_private_text = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.smartscripts.cross_app_composer import ExecutionLane
+except ImportError:
+    ExecutionLane = None  # type: ignore[assignment,misc]
+
+try:
+    from fractalpus.smartscripts.ghost_hands_motor_nodes import DeoptPolicy
+except ImportError:
+    DeoptPolicy = None  # type: ignore[assignment,misc]
+
+try:
+    from fractalpus.smartscripts.hybrid_workflows import DEFAULT_HYBRID_PACK_ID
+except ImportError:
+    DEFAULT_HYBRID_PACK_ID = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.smartscripts.s2_providers.antigravity_headless import (
+        AntigravityHeadlessProvider,
+    )
+except ImportError:
+    AntigravityHeadlessProvider = None  # type: ignore[assignment,misc]
+
+try:
+    from fractalpus.smartscripts.s2_providers.codex_astra import CodexAstraProvider
+except ImportError:
+    CodexAstraProvider = None  # type: ignore[assignment,misc]
+
+try:
+    from fractalpus.smartscripts.s2_providers.openrouter_floor import (
+        OpenRouterFloorProvider,
+    )
+except ImportError:
+    OpenRouterFloorProvider = None  # type: ignore[assignment,misc]
 
 
 def _module_to_relpath(module_name: str) -> str:
@@ -99,37 +246,62 @@ def _module_to_relpath(module_name: str) -> str:
 
 def _build_organ_probes() -> dict[str, tuple[str, Any]]:
     """Build probe entries keyed by dotted module name for all 33 bridged organs."""
+    absent = "absent_on_branch"
     return {
-        "fractalpus.autopilot.fast_boot_watchdog": ("scan_boot_stalls", scan_boot_stalls),
+        "fractalpus.autopilot.fast_boot_watchdog": (
+            "scan_boot_stalls",
+            scan_boot_stalls if scan_boot_stalls is not None else absent,
+        ),
         "fractalpus.bus.native_dispatch": (
             "dispatch_status",
-            {"backend": BACKEND_NATIVE, "callable": callable(dispatch_status)},
+            {"backend": BACKEND_NATIVE, "callable": callable(dispatch_status)}
+            if dispatch_status is not None
+            else absent,
         ),
         "fractalpus.bus.s0_ipc_client": (
             "S0IpcResult",
-            {"state_file": DEFAULT_STATE_FILENAME, "type": S0IpcResult.__name__},
+            {"state_file": DEFAULT_STATE_FILENAME, "type": S0IpcResult.__name__}
+            if S0IpcResult is not None
+            else absent,
         ),
         "fractalpus.crucibles.multi_project_stress": (
             "BUS_COMMAND_SPEC",
-            type(MULTI_PROJECT_STRESS_SPEC).__name__,
+            type(MULTI_PROJECT_STRESS_SPEC).__name__
+            if MULTI_PROJECT_STRESS_SPEC is not None
+            else absent,
         ),
         "fractalpus.do_cells.triad_autocompose_cell": (
             "lookup_crystallized_smartscript",
-            lookup_crystallized_smartscript,
+            lookup_crystallized_smartscript
+            if lookup_crystallized_smartscript is not None
+            else absent,
         ),
-        "fractalpus.federation.bridge": ("list_imported_scars", list_imported_scars),
+        "fractalpus.federation.bridge": (
+            "list_imported_scars",
+            list_imported_scars if list_imported_scars is not None else absent,
+        ),
         "fractalpus.federation.compounding_crucible": (
             "CompoundingCrucibleReceipt",
-            CompoundingCrucibleReceipt.__name__,
+            CompoundingCrucibleReceipt.__name__
+            if CompoundingCrucibleReceipt is not None
+            else absent,
         ),
-        "fractalpus.federation.consent": ("check_repo_consent", check_repo_consent),
+        "fractalpus.federation.consent": (
+            "check_repo_consent",
+            check_repo_consent if check_repo_consent is not None else absent,
+        ),
         "fractalpus.fleet.cross_project_handoff": (
             "validate_safe_token",
-            {"schema": HANDOFF_SCHEMA_VERSION, "valid": bool(validate_safe_token("bridge-ok"))},
+            {
+                "schema": HANDOFF_SCHEMA_VERSION,
+                "valid": bool(validate_safe_token("bridge-ok")),
+            }
+            if validate_safe_token is not None
+            else absent,
         ),
         "fractalpus.fleet.self_healer": (
             "classify_ci_failure",
-            classify_ci_failure("timeout"),
+            classify_ci_failure("timeout") if classify_ci_failure is not None else absent,
         ),
         "fractalpus.ghost_hands.crucible_leaderboard": (
             "provenance_to_verification_tier",
@@ -137,95 +309,128 @@ def _build_organ_probes() -> dict[str, tuple[str, Any]]:
                 "live_tier": VERIFICATION_TIER_LIVE,
                 "mapper": callable(provenance_to_verification_tier),
                 "percentiles": compute_percentiles([1.0, 2.0, 3.0]),
-            },
+            }
+            if compute_percentiles is not None
+            and provenance_to_verification_tier is not None
+            else absent,
         ),
         "fractalpus.ghost_hands.crucibles.creative_canvas_mission": (
             "compute_dynamic_concurrency",
-            compute_dynamic_concurrency(4),
+            compute_dynamic_concurrency(4)
+            if compute_dynamic_concurrency is not None
+            else absent,
         ),
         "fractalpus.ghost_hands.crucibles.productivity_mission": (
             "DEFAULT_JEV_MODEL",
-            DEFAULT_JEV_MODEL,
+            DEFAULT_JEV_MODEL if DEFAULT_JEV_MODEL is not None else absent,
         ),
         "fractalpus.ghost_hands.crucibles.superlinear_100x_crucible": (
             "SuperlinearCrucibleConfig",
-            SuperlinearCrucibleConfig.__name__,
+            SuperlinearCrucibleConfig.__name__
+            if SuperlinearCrucibleConfig is not None
+            else absent,
         ),
         "fractalpus.ghost_hands.crucibles.visual_drift_recovery": (
             "Rect/resolve_captures_dir",
-            {"rect": Rect.__name__, "resolver": callable(resolve_captures_dir)},
+            {"rect": Rect.__name__, "resolver": callable(resolve_captures_dir)}
+            if Rect is not None and resolve_captures_dir is not None
+            else absent,
         ),
         "fractalpus.ghost_hands.hardware_seat_broker": (
             "SeatPlane/build_ghost_handsd_bench_command",
-            {"plane": SeatPlane.__name__, "builder": callable(build_ghost_handsd_bench_command)},
+            {
+                "plane": SeatPlane.__name__,
+                "builder": callable(build_ghost_handsd_bench_command),
+            }
+            if SeatPlane is not None and build_ghost_handsd_bench_command is not None
+            else absent,
         ),
         "fractalpus.ghost_hands.optical_sieve": (
             "estimate_mass_sieve_cost",
-            {"pilot_size": DEFAULT_PILOT_SIZE, "estimator": callable(estimate_mass_sieve_cost)},
+            {
+                "pilot_size": DEFAULT_PILOT_SIZE,
+                "estimator": callable(estimate_mass_sieve_cost),
+            }
+            if estimate_mass_sieve_cost is not None
+            else absent,
         ),
         "fractalpus.ghost_hands.parallel_asset_browser": (
             "evaluate_license",
-            callable(evaluate_license),
+            callable(evaluate_license) if evaluate_license is not None else absent,
         ),
         "fractalpus.ghost_hands.selector_migrator": (
             "VOID_HTML_TAGS",
-            len(VOID_HTML_TAGS),
+            len(VOID_HTML_TAGS) if VOID_HTML_TAGS is not None else absent,
         ),
         "fractalpus.ghost_hands.shared_world_state": (
             "FabricMetrics",
-            FabricMetrics.__name__,
+            FabricMetrics.__name__ if FabricMetrics is not None else absent,
         ),
         "fractalpus.ghost_hands.smartscript_compiler": (
             "DEFAULT_STEP_BUDGET_MS",
-            DEFAULT_STEP_BUDGET_MS,
+            DEFAULT_STEP_BUDGET_MS if DEFAULT_STEP_BUDGET_MS is not None else absent,
         ),
         "fractalpus.ghost_hands.speculative_executor": (
             "ENV_DETECTOR_BIN/ConflictDecision",
-            {"env": ENV_DETECTOR_BIN, "decision": ConflictDecision.__name__},
+            {"env": ENV_DETECTOR_BIN, "decision": ConflictDecision.__name__}
+            if ConflictDecision is not None
+            else absent,
         ),
         "fractalpus.ghost_hands.studio_pipeline": (
             "frame_to_ms",
-            frame_to_ms(24, 24),
+            frame_to_ms(24, 24) if frame_to_ms is not None else absent,
         ),
         "fractalpus.ghost_hands.tier_b_ux": (
             "sanitize_human_text",
-            sanitize_human_text("bridge ok"),
+            sanitize_human_text("bridge ok")
+            if sanitize_human_text is not None
+            else absent,
         ),
         "fractalpus.ghost_hands.universal_apps": (
             "classify_executable",
-            {"bin": NATIVE_BIN_NAME, "classifier": callable(classify_executable)},
+            {"bin": NATIVE_BIN_NAME, "classifier": callable(classify_executable)}
+            if classify_executable is not None
+            else absent,
         ),
         "fractalpus.ghost_hands.window_isolation_guard": (
             "SW_HIDE",
-            int(SW_HIDE),
+            int(SW_HIDE) if SW_HIDE is not None else absent,
         ),
         "fractalpus.reopen_radar.autonomic_feedback": (
             "scrub_private_text",
-            scrub_private_text("bridge ok"),
+            scrub_private_text("bridge ok")
+            if scrub_private_text is not None
+            else absent,
         ),
         "fractalpus.smartscripts.cross_app_composer": (
             "ExecutionLane",
-            ExecutionLane.__name__,
+            ExecutionLane.__name__ if ExecutionLane is not None else absent,
         ),
         "fractalpus.smartscripts.ghost_hands_motor_nodes": (
             "DeoptPolicy",
-            DeoptPolicy.__name__,
+            DeoptPolicy.__name__ if DeoptPolicy is not None else absent,
         ),
         "fractalpus.smartscripts.hybrid_workflows": (
             "DEFAULT_HYBRID_PACK_ID",
-            DEFAULT_HYBRID_PACK_ID,
+            DEFAULT_HYBRID_PACK_ID if DEFAULT_HYBRID_PACK_ID is not None else absent,
         ),
         "fractalpus.smartscripts.s2_providers.antigravity_headless": (
             "AntigravityHeadlessProvider",
-            AntigravityHeadlessProvider.__name__,
+            AntigravityHeadlessProvider.__name__
+            if AntigravityHeadlessProvider is not None
+            else absent,
         ),
         "fractalpus.smartscripts.s2_providers.codex_astra": (
             "CodexAstraProvider",
-            CodexAstraProvider.__name__,
+            CodexAstraProvider.__name__
+            if CodexAstraProvider is not None
+            else absent,
         ),
         "fractalpus.smartscripts.s2_providers.openrouter_floor": (
             "OpenRouterFloorProvider",
-            OpenRouterFloorProvider.__name__,
+            OpenRouterFloorProvider.__name__
+            if OpenRouterFloorProvider is not None
+            else absent,
         ),
     }
 

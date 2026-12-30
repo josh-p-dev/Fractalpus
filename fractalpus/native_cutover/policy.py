@@ -8,15 +8,17 @@ manifest graphs.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
-import os
 
 EXIT_NOT_YET_LINKED: int = 78
 NATIVE_BIN_ENV: str = "FRACTALPUS_NATIVE_BIN"
 NATIVE_DISABLE_ENV: str = "FRACTALPUS_DISABLE_NATIVE_BLOOD"
 NATIVE_FIRST_ENV: str = "FRACTALPUS_NATIVE_FIRST"
 DEFAULT_OPT_OUT_TRUTHY: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+DEFAULT_OPT_OUT_FALSY: frozenset[str] = frozenset({"0", "false", "no", "off"})
+DEFAULT_ON_CUTOVER_TARGETS: frozenset[str] = frozenset({"bus", "autopilot", "hooks"})
 
 
 @dataclass(frozen=True)
@@ -53,12 +55,25 @@ def is_native_blood_disabled(
 
 
 def is_native_first_enabled(env: Mapping[str, str] | None = None) -> bool:
-    """Return ``True`` when native-first routing is enabled and not disabled."""
+    """Return ``True`` when native-first routing is enabled (default-ON unless opted out)."""
     if is_native_blood_disabled(env=env):
         return False
     env_map = os.environ if env is None else env
     raw = env_map.get(NATIVE_FIRST_ENV, "")
-    return isinstance(raw, str) and raw.strip().lower() in DEFAULT_OPT_OUT_TRUTHY
+    return not (isinstance(raw, str) and raw.strip().lower() in DEFAULT_OPT_OUT_FALSY)
+
+
+def is_native_target_default_on(
+    target: str,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return ``True`` when a Pure-Blood S0 cutover target defaults to native-first."""
+    if not is_native_first_enabled(env=env):
+        return False
+    norm = str(target).strip().lower().replace("-", "_")
+    if norm == "bus_comms":
+        norm = "bus"
+    return norm in DEFAULT_ON_CUTOVER_TARGETS
 
 
 def evaluate_native_dispatch_gate(
@@ -186,16 +201,19 @@ def classify_native_dispatch_effect(
 
 
 __all__ = (
+    "DEFAULT_ON_CUTOVER_TARGETS",
+    "DEFAULT_OPT_OUT_FALSY",
+    "DEFAULT_OPT_OUT_TRUTHY",
     "EXIT_NOT_YET_LINKED",
     "NATIVE_BIN_ENV",
     "NATIVE_DISABLE_ENV",
     "NATIVE_FIRST_ENV",
-    "DEFAULT_OPT_OUT_TRUTHY",
     "NativeGateDecision",
     "NativeProcessOutcome",
+    "classify_native_dispatch_effect",
+    "classify_native_process_outcome",
+    "evaluate_native_dispatch_gate",
     "is_native_blood_disabled",
     "is_native_first_enabled",
-    "evaluate_native_dispatch_gate",
-    "classify_native_process_outcome",
-    "classify_native_dispatch_effect",
+    "is_native_target_default_on",
 )

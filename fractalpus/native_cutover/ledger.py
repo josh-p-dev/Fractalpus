@@ -88,6 +88,9 @@ def record_native_invocation(
         else float(DEFAULT_PYTHON_BASELINE_MS.get(target.strip().lower(), 60.0))
     )
     is_native = bool(used_native)
+    exec_mode = "native" if is_native else "python_fallback"
+    fallback_used = not is_native
+    reason_str = "" if is_native else str(fallback_reason or "fallback_to_python")
     elapsed_val = float(elapsed_ms)
     saved_ms = round(max(0.0, baseline_ms - elapsed_val), 3) if is_native else 0.0
 
@@ -99,6 +102,9 @@ def record_native_invocation(
         "target": target,
         "phase": phase,
         "used_native": is_native,
+        "execution_mode": exec_mode,
+        "fallback_used": fallback_used,
+        "fallback_reason": reason_str,
         "binary_sha256": sha_str,
     }
     evt1: dict[str, Any] = {
@@ -113,6 +119,9 @@ def record_native_invocation(
         "detail": detail1,
         "metadata": dict(detail1),
         "used_native": is_native,
+        "execution_mode": exec_mode,
+        "fallback_used": fallback_used,
+        "fallback_reason": reason_str,
         "provenance": PROVENANCE_LIVE,
     }
 
@@ -122,6 +131,9 @@ def record_native_invocation(
             "target": target,
             "phase": phase,
             "used_native": is_native,
+            "execution_mode": exec_mode,
+            "fallback_used": False,
+            "fallback_reason": "",
             "native_ms": round(elapsed_val, 3),
             "python_baseline_ms": round(baseline_ms, 3),
             "saved_ms": saved_ms,
@@ -133,10 +145,12 @@ def record_native_invocation(
             "target": target,
             "phase": phase,
             "used_native": is_native,
+            "execution_mode": exec_mode,
+            "fallback_used": True,
             "elapsed_ms": round(elapsed_val, 3),
             "python_baseline_ms": round(baseline_ms, 3),
             "saved_ms": 0.0,
-            "fallback_reason": str(fallback_reason or "fallback_to_python"),
+            "fallback_reason": reason_str,
             "binary_sha256": sha_str,
         }
 
@@ -152,6 +166,9 @@ def record_native_invocation(
         "detail": detail2,
         "metadata": dict(detail2),
         "used_native": is_native,
+        "execution_mode": exec_mode,
+        "fallback_used": fallback_used,
+        "fallback_reason": reason_str,
         "provenance": PROVENANCE_LIVE,
     }
 
@@ -178,6 +195,9 @@ def record_native_invocation(
         "execution_id": exec_id,
         "capability_id": cap_id,
         "used_native": is_native,
+        "execution_mode": exec_mode,
+        "fallback_used": fallback_used,
+        "fallback_reason": reason_str,
         "ledger_path": str(resolved_ledger_path),
         "events": [evt1, evt2],
     }
@@ -277,6 +297,9 @@ def summarize_native_ledger(
             "invoked": 0,
             "effective": 0,
             "degraded": 0,
+            "native_count": 0,
+            "python_fallback_count": 0,
+            "fallback_reasons": {},
             "total_saved_ms": 0.0,
             "by_target": {},
             "records_parsed": 0,
@@ -298,6 +321,9 @@ def summarize_native_ledger(
             "invoked": 0,
             "effective": 0,
             "degraded": 0,
+            "native_count": 0,
+            "python_fallback_count": 0,
+            "fallback_reasons": {},
             "total_saved_ms": 0.0,
             "by_target": {},
             "records_parsed": 0,
@@ -382,8 +408,11 @@ def summarize_native_ledger(
             reasons: dict[str, int] = bucket["fallback_reasons"]
             reasons[reason] = reasons.get(reason, 0) + 1
 
+    fallback_reasons_all: dict[str, int] = {}
     for bucket in by_target.values():
         bucket["saved_ms"] = round(bucket["saved_ms"], 3)
+        for reason_key, count in bucket.get("fallback_reasons", {}).items():
+            fallback_reasons_all[reason_key] = fallback_reasons_all.get(reason_key, 0) + count
 
     _emit_ledger_decision_effect(
         resolved_ledger_path=resolved_ledger_path,
@@ -402,6 +431,9 @@ def summarize_native_ledger(
         "invoked": invoked,
         "effective": effective,
         "degraded": degraded,
+        "native_count": effective,
+        "python_fallback_count": degraded,
+        "fallback_reasons": fallback_reasons_all,
         "total_saved_ms": round(total_saved_ms, 3),
         "by_target": by_target,
         "records_parsed": records_parsed,

@@ -386,6 +386,16 @@
     "ci_triage_v2": true,
     "cerebellum_daemon": true
   },
+  "native_cutover": {
+    "enabled": true,
+    "default_on": true,
+    "fail_closed_fallback": true,
+    "targets": {
+      "bus": true,
+      "autopilot": true,
+      "hooks": true
+    }
+  },
   "stigmergic_board": {
     "enabled": true,
     "path": ".ops/stigmergic_board.jsonl",

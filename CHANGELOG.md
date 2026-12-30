@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v5.9.2] - 2026-12-30
+
+Patch release landing Wave 10B hardening, live `routing_economy` telemetry, zero-`scripts` wheel parity, and autopilot/watchdog/bus reliability cures.
+
+### Added
+- **`#4596` (`#4636`):** Live `routing_economy` cold-start state initialization and living organs telemetry in `fractalpus status`.
+
+### Fixed
+- **Wave 10B Epics (`#4589`, `#4590`, `#4591`):**
+  - **`#4647` / `#4651` (`#4591`):** Harden SmartScripts publish locking, shadow staging, inherited rollback, PS 5.1 CLI, GC noise, UTF-16/0-byte synth, compat range, and `merge-closeout` `skip_local_pull`.
+  - **`#4646` (B3B-10..14):** Enforce crucible isolation, candidate honesty, and real validators.
+  - **`#4632` (B3B-15..16):** Sanitize credential-bearing origins and preserve repo opt-outs during onboarding.
+  - **`#4642` (`#4599`):** Enforce fail-closed SHA-256 verification, rollback snapshot safety, and isolated canary probes in `fractalpus upgrade`.
+- **Zero-`scripts` Wheel Fix (`#4616` / `#4641`):** Eliminate `scripts.*` imports in routing (removing `cascade_router_cell` `RuntimeWarning`) and fail-close the parity mirror.
+- **Autopilot, Watchdog & Bus Reliability Cures:**
+  - **`#4618` (`#4637`):** Add PID-reuse repo guard, OS lock mutex, stale-lease eviction, and worktree probe cache in autopilot.
+  - **`#4619` (`#4649`):** Pin HEAD, refresh CI pre-merge, and harden `shifts/active` safety in merge-train and watchdog.
+  - **`#4620` (`#4633`):** Fix bus `rotate` parser parity, `--no-retire`, `shifts/active` discovery, and L0 budget lookup (B2-15/16/17).
+  - **`#4516` (`#4648`):** Fail honestly on malformed audio and non-object JSON in `podcast-tts`.
+- **Onboarding, Fleet & Living Docs:**
+  - **`#4506` (`#4644`):** Harden auto-consent flow against B1-01..04.
+  - **`#4509` (`#4650`):** Enforce post-rollback fencing verification and preserve unrelated `failed_repos` in fleet.
+  - **`#4598` (`#4635`):** Overhaul living `ROADMAP.md` generator with Gen-2 epics and remove file-count cutoff.
+
 ## [v5.9.1] - 2026-12-30
 
 Patch release hardening `fractalpus doctor`, `local_self_upgrade`, and Ghost Hands Astra R2 P0/P1 safety walls.

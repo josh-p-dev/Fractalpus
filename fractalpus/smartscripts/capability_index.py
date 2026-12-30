@@ -1,0 +1,483 @@
+"""Capability index for promoting and querying verified ``smartscript.v2`` artifacts.
+
+Pure Python 3.10+ stdlib with atomic persistence, SHA-256 integrity verification,
+versioning with ``previous_versions`` metadata, and intent/tag lookup.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import tempfile
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+CAPABILITY_INDEX_SCHEMA = "fractalpus.capability_index.v1"
+SMARTSCRIPT_V2_SCHEMA = "smartscript.v2"
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class CapabilityIndexError(RuntimeError):
+    """Base error for capability index operations."""
+
+
+class CapabilityIntegrityError(CapabilityIndexError):
+    """Raised when a smartscript artifact fails SHA-256 integrity verification."""
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _canonical_json_bytes(pack: Mapping[str, Any]) -> bytes:
+    try:
+        encoded = json.dumps(
+            dict(pack),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+    except (TypeError, ValueError) as exc:
+        raise CapabilityIndexError(f"SmartScript artifact is not JSON-serializable: {exc}") from exc
+    return encoded.encode("utf-8")
+
+
+def compute_artifact_sha256(pack: Mapping[str, Any]) -> str:
+    """Compute canonical SHA-256 hex digest for a ``smartscript.v2`` artifact mapping."""
+    if not isinstance(pack, Mapping):
+        raise CapabilityIndexError("SmartScript artifact must be a mapping")
+    return hashlib.sha256(_canonical_json_bytes(pack)).hexdigest()
+
+
+def _normalize_tags(tags: Sequence[str] | None) -> tuple[str, ...]:
+    if not tags:
+        return ()
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for raw in tags:
+        tag = str(raw).strip()
+        if not tag:
+            continue
+        key = tag.lower()
+        if key not in seen:
+            seen.add(key)
+            normalized.append(tag)
+    return tuple(normalized)
+
+
+def _tokenize(text: str) -> set[str]:
+    if not text:
+        return set()
+    return set(_TOKEN_RE.findall(text.lower()))
+
+
+def _resolve_capability_id(pack: Mapping[str, Any], explicit_id: str | None) -> str:
+    if explicit_id is not None:
+        cleaned = str(explicit_id).strip()
+        if cleaned:
+            return cleaned
+        raise CapabilityIndexError("capability_id must be a non-empty string")
+
+    for key in ("capability_id", "id", "skill_id", "name"):
+        candidate = pack.get(key)
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    raise CapabilityIndexError(
+        "Unable to determine capability_id; supply capability_id or include it in pack"
+    )
+
+
+def _validate_smartscript_v2(pack: Mapping[str, Any]) -> None:
+    if not isinstance(pack, Mapping):
+        raise CapabilityIndexError("SmartScript artifact must be a mapping")
+    schema_version = pack.get("schema_version")
+    if schema_version != SMARTSCRIPT_V2_SCHEMA:
+        raise CapabilityIndexError(
+            f"Unsupported schema_version {schema_version!r}; expected {SMARTSCRIPT_V2_SCHEMA!r}"
+        )
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(serialized)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+@dataclass
+class CapabilityEntry:
+    """Indexed metadata record for a promoted ``smartscript.v2`` capability."""
+
+    capability_id: str
+    name: str
+    intent: str
+    schema_version: str
+    version: int
+    sha256: str
+    artifact_path: str | None = None
+    tags: tuple[str, ...] = ()
+    promoted_utc: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.capability_id = str(self.capability_id).strip()
+        self.name = str(self.name).strip() or self.capability_id
+        self.intent = str(self.intent)
+        self.schema_version = str(self.schema_version)
+        self.version = int(self.version)
+        self.sha256 = str(self.sha256).strip().lower()
+        self.artifact_path = str(self.artifact_path) if self.artifact_path is not None else None
+        self.tags = _normalize_tags(self.tags)
+        if not self.promoted_utc:
+            self.promoted_utc = _utc_now_iso()
+        self.metadata = dict(self.metadata) if self.metadata is not None else {}
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "capability_id": self.capability_id,
+            "name": self.name,
+            "intent": self.intent,
+            "schema_version": self.schema_version,
+            "version": self.version,
+            "sha256": self.sha256,
+            "artifact_path": self.artifact_path,
+            "tags": list(self.tags),
+            "promoted_utc": self.promoted_utc,
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CapabilityEntry:
+        if not isinstance(data, Mapping):
+            raise CapabilityIndexError("CapabilityEntry data must be a mapping")
+        raw_tags = data.get("tags", ())
+        tags_seq: Sequence[str] = (
+            tuple(str(t) for t in raw_tags)
+            if isinstance(raw_tags, (list, tuple, set, frozenset))
+            else ()
+        )
+        raw_meta = data.get("metadata", {})
+        meta_dict = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
+        return cls(
+            capability_id=str(data["capability_id"]),
+            name=str(data.get("name") or data["capability_id"]),
+            intent=str(data.get("intent", "")),
+            schema_version=str(data.get("schema_version", SMARTSCRIPT_V2_SCHEMA)),
+            version=int(data.get("version", 1)),
+            sha256=str(data["sha256"]),
+            artifact_path=(
+                str(data["artifact_path"]) if data.get("artifact_path") is not None else None
+            ),
+            tags=tags_seq,
+            promoted_utc=str(data.get("promoted_utc", "")),
+            metadata=meta_dict,
+        )
+
+
+class CapabilityIndex:
+    """Persistent index of verified ``smartscript.v2`` capabilities."""
+
+    def __init__(self, index_path: Path | str) -> None:
+        self.index_path: Path = (
+            index_path if isinstance(index_path, Path) else Path(str(index_path))
+        )
+        self._entries: dict[str, CapabilityEntry] = {}
+        self.updated_utc: str = ""
+
+    def load(self) -> CapabilityIndex:
+        """Load index entries from ``self.index_path`` if it exists."""
+        self._entries.clear()
+        if not self.index_path.exists():
+            self.updated_utc = ""
+            return self
+        try:
+            raw = json.loads(self.index_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise CapabilityIndexError(
+                f"Failed to load capability index {self.index_path}: {exc}"
+            ) from exc
+
+        if not isinstance(raw, Mapping):
+            raise CapabilityIndexError("Capability index root must be a JSON object")
+
+        schema = raw.get("schema_version")
+        if schema != CAPABILITY_INDEX_SCHEMA:
+            raise CapabilityIndexError(
+                f"Unsupported capability index schema {schema!r}; "
+                f"expected {CAPABILITY_INDEX_SCHEMA!r}"
+            )
+
+        self.updated_utc = str(raw.get("updated_utc", ""))
+        raw_entries = raw.get("entries", {})
+        if isinstance(raw_entries, Mapping):
+            for key, item in raw_entries.items():
+                entry = CapabilityEntry.from_dict(item)
+                self._entries[str(key)] = entry
+        elif isinstance(raw_entries, list):
+            for item in raw_entries:
+                entry = CapabilityEntry.from_dict(item)
+                self._entries[entry.capability_id] = entry
+        else:
+            raise CapabilityIndexError("Capability index 'entries' must be a mapping or list")
+        return self
+
+    def save(self) -> Path:
+        """Atomically persist the capability index to ``self.index_path``."""
+        self.updated_utc = _utc_now_iso()
+        payload = {
+            "schema_version": CAPABILITY_INDEX_SCHEMA,
+            "updated_utc": self.updated_utc,
+            "entries": {
+                cid: self._entries[cid].to_dict() for cid in sorted(self._entries.keys())
+            },
+        }
+        _atomic_write_json(self.index_path, payload)
+        return self.index_path
+
+    def promote(
+        self,
+        pack: Mapping[str, Any],
+        *,
+        capability_id: str | None = None,
+        intent: str = "",
+        artifact_path: Path | str | None = None,
+        tags: Sequence[str] = (),
+        metadata: Mapping[str, Any] | None = None,
+        version: int | None = None,
+    ) -> CapabilityEntry:
+        """Validate, hash, version, and persist a ``smartscript.v2`` artifact."""
+        _validate_smartscript_v2(pack)
+        resolved_id = _resolve_capability_id(pack, capability_id)
+        digest = compute_artifact_sha256(pack)
+
+        artifact_path_str: str | None = None
+        if artifact_path is not None:
+            resolved_path = (
+                artifact_path if isinstance(artifact_path, Path) else Path(str(artifact_path))
+            )
+            artifact_path_str = str(resolved_path)
+            if resolved_path.is_file():
+                try:
+                    disk_pack = json.loads(resolved_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as exc:
+                    raise CapabilityIntegrityError(
+                        f"Failed to read artifact file {resolved_path}: {exc}"
+                    ) from exc
+                if not isinstance(disk_pack, Mapping):
+                    raise CapabilityIntegrityError(
+                        f"Artifact file {resolved_path} does not contain a JSON object"
+                    )
+                disk_digest = compute_artifact_sha256(disk_pack)
+                if disk_digest != digest:
+                    raise CapabilityIntegrityError(
+                        f"Artifact SHA-256 mismatch for {resolved_id!r}: "
+                        f"in-memory={digest}, on-disk={disk_digest}"
+                    )
+
+        existing = self._entries.get(resolved_id)
+        if version is not None:
+            next_version = int(version)
+            if next_version < 1:
+                raise CapabilityIndexError(f"version must be >= 1, got {next_version}")
+        elif existing is not None:
+            next_version = existing.version + 1
+        else:
+            next_version = 1
+
+        entry_metadata: dict[str, Any] = dict(metadata) if metadata is not None else {}
+        previous_versions: list[dict[str, Any]] = []
+        if existing is not None:
+            prior = existing.metadata.get("previous_versions", [])
+            if isinstance(prior, list):
+                previous_versions.extend(dict(item) for item in prior if isinstance(item, Mapping))
+            previous_versions.append(
+                {
+                    "version": existing.version,
+                    "sha256": existing.sha256,
+                    "promoted_utc": existing.promoted_utc,
+                    "artifact_path": existing.artifact_path,
+                }
+            )
+        if previous_versions:
+            entry_metadata["previous_versions"] = previous_versions
+
+        resolved_intent = intent.strip() or str(
+            pack.get("intent") or pack.get("description") or ""
+        ).strip()
+        resolved_name = str(pack.get("name") or pack.get("title") or resolved_id).strip()
+
+        raw_pack_tags = pack.get("tags", ())
+        combined_tags: list[str] = []
+        if isinstance(raw_pack_tags, (list, tuple, set, frozenset)):
+            combined_tags.extend(str(t) for t in raw_pack_tags)
+        combined_tags.extend(str(t) for t in tags)
+
+        entry = CapabilityEntry(
+            capability_id=resolved_id,
+            name=resolved_name,
+            intent=resolved_intent,
+            schema_version=SMARTSCRIPT_V2_SCHEMA,
+            version=next_version,
+            sha256=digest,
+            artifact_path=artifact_path_str,
+            tags=_normalize_tags(combined_tags),
+            promoted_utc=_utc_now_iso(),
+            metadata=entry_metadata,
+        )
+        self._entries[resolved_id] = entry
+        self.save()
+        return entry
+
+    def get(self, capability_id: str) -> CapabilityEntry | None:
+        """Return the entry for ``capability_id`` or ``None`` if absent."""
+        return self._entries.get(str(capability_id).strip())
+
+    def list_entries(self) -> list[CapabilityEntry]:
+        """Return all indexed capability entries sorted by ``capability_id``."""
+        return [self._entries[cid] for cid in sorted(self._entries.keys())]
+
+    def verify_entry(
+        self,
+        capability_id: str,
+        pack: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Verify SHA-256 integrity of an indexed capability entry."""
+        entry = self.get(capability_id)
+        if entry is None:
+            return False
+        if not _SHA256_HEX_RE.match(entry.sha256):
+            return False
+
+        if pack is not None:
+            try:
+                _validate_smartscript_v2(pack)
+                return compute_artifact_sha256(pack) == entry.sha256
+            except CapabilityIndexError:
+                return False
+
+        if entry.artifact_path is not None:
+            artifact_file = Path(entry.artifact_path)
+            if not artifact_file.is_file():
+                return False
+            try:
+                disk_pack = json.loads(artifact_file.read_text(encoding="utf-8"))
+                if not isinstance(disk_pack, Mapping):
+                    return False
+                _validate_smartscript_v2(disk_pack)
+                return compute_artifact_sha256(disk_pack) == entry.sha256
+            except (OSError, json.JSONDecodeError, CapabilityIndexError):
+                return False
+
+        return True
+
+    def query(
+        self,
+        *,
+        intent: str = "",
+        tags: Sequence[str] = (),
+        verify: bool = True,
+    ) -> list[CapabilityEntry]:
+        """Query capabilities by optional ``intent`` ranking and required ``tags``."""
+        required_tags = {t.strip().lower() for t in tags if str(t).strip()}
+        intent_norm = intent.strip().lower()
+        intent_tokens = _tokenize(intent_norm)
+
+        scored: list[tuple[float, str, CapabilityEntry]] = []
+        for entry in self.list_entries():
+            if verify and not self.verify_entry(entry.capability_id):
+                continue
+
+            if required_tags:
+                entry_tags = {t.lower() for t in entry.tags}
+                if not required_tags.issubset(entry_tags):
+                    continue
+
+            if not intent_norm:
+                scored.append((0.0, entry.capability_id, entry))
+                continue
+
+            haystack = " ".join(
+                (entry.intent, entry.name, entry.capability_id, " ".join(entry.tags))
+            ).lower()
+            score = 0.0
+            if intent_norm in haystack:
+                score += 10.0
+            if intent_norm in entry.intent.lower():
+                score += 5.0
+            if intent_tokens:
+                entry_tokens = _tokenize(haystack)
+                overlap = len(intent_tokens & entry_tokens)
+                if overlap > 0:
+                    score += (overlap / len(intent_tokens)) * 5.0
+
+            if score > 0.0:
+                scored.append((score, entry.capability_id, entry))
+
+        if intent_norm:
+            scored.sort(key=lambda item: (-item[0], item[1]))
+        return [item[2] for item in scored]
+
+
+def load_capability_index(index_path: Path | str) -> CapabilityIndex:
+    """Load and return a :class:`CapabilityIndex` from ``index_path``."""
+    return CapabilityIndex(index_path).load()
+
+
+def promote_smartscript(
+    index_path: Path | str,
+    pack: Mapping[str, Any],
+    **kwargs: Any,
+) -> CapabilityEntry:
+    """Load ``index_path``, promote ``pack``, persist atomically, and return the entry."""
+    index = load_capability_index(index_path)
+    return index.promote(pack, **kwargs)
+
+
+def query_capabilities(
+    index_path: Path | str,
+    **kwargs: Any,
+) -> list[CapabilityEntry]:
+    """Load ``index_path`` and query matching capability entries."""
+    index = load_capability_index(index_path)
+    return index.query(**kwargs)
+
+
+__all__ = [
+    "CAPABILITY_INDEX_SCHEMA",
+    "SMARTSCRIPT_V2_SCHEMA",
+    "CapabilityEntry",
+    "CapabilityIndex",
+    "CapabilityIndexError",
+    "CapabilityIntegrityError",
+    "compute_artifact_sha256",
+    "load_capability_index",
+    "promote_smartscript",
+    "query_capabilities",
+]

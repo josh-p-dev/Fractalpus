@@ -194,7 +194,7 @@ def _make_stub_portable(probe_script: pathlib.Path) -> types.SimpleNamespace:
             proc.kill()
 
     return types.SimpleNamespace(
-        DEFAULT_MODEL="gemini-4-neon-medium",
+        DEFAULT_MODEL="test-model",
         DEFAULT_EFFORT="low",
         jev_gates=None,
         build_codex_argv=build_codex_argv,
@@ -219,7 +219,7 @@ def _run_probe_prompt(
         mode="audit",
         cwd=cwd,
         prompt=prompt,
-        model="gemini-4-neon-medium",
+        model="test-model",
         effort="low",
         output_path=output_path,
         timeout_s=30,

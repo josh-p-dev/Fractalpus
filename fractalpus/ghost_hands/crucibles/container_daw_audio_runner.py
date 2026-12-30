@@ -615,6 +615,268 @@ def _synthesize_daw_wav(
         wf.writeframes(bytes(pcm))
 
 
+_CONTAINER_DAW_HARNESS_SCRIPT = r"""
+import argparse, math, os, struct, subprocess, sys, time, wave, zlib
+from pathlib import Path
+
+def encode_png(w, h, rgb):
+    def chunk(tag, payload):
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+    stride = w * 3
+    raw = bytearray()
+    for y in range(h):
+        raw.append(0)
+        raw.extend(rgb[y * stride:(y + 1) * stride])
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b"")
+
+def capture_xwd_to_png(xwd_path, png_path):
+    data = Path(xwd_path).read_bytes()
+    header_size, file_version, pixmap_format, pixmap_depth, width, height = struct.unpack(">IIIIII", data[:24])
+    bytes_per_line = struct.unpack(">I", data[48:52])[0]
+    ncolors = struct.unpack(">I", data[76:80])[0]
+    pixel_offset = header_size + ncolors * 12
+    rgb = bytearray(width * height * 3)
+    for y in range(height):
+        row_start = pixel_offset + y * bytes_per_line
+        out_start = y * width * 3
+        for x in range(width):
+            px = row_start + x * 4
+            b, g, r = data[px], data[px + 1], data[px + 2]
+            oi = out_start + x * 3
+            rgb[oi], rgb[oi + 1], rgb[oi + 2] = r, g, b
+    Path(png_path).write_bytes(encode_png(width, height, bytes(rgb)))
+
+GUI_CODE = r'''
+import math, struct, sys, tkinter as tk, wave
+from pathlib import Path
+
+out_wav = Path(sys.argv[1])
+duration_s = float(sys.argv[2])
+sample_rate = 44100
+
+root = tk.Tk()
+root.title("Fractalpus Multi-Track DAW")
+root.geometry("1280x720+0+0")
+cv = tk.Canvas(root, width=1280, height=720, bg="#141820", highlightthickness=0)
+cv.pack()
+
+# Top header & status banner
+cv.create_rectangle(0, 0, 1280, 64, fill="#1c222e", outline="")
+cv.create_text(24, 32, anchor="w", text="FRACTALPUS MULTI-TRACK PIANO-ROLL / MIXER DAW", fill="#e6edf3", font=("DejaVu Sans", 14, "bold"))
+status_bg = cv.create_rectangle(900, 14, 1240, 50, fill="#2d3748", outline="#4a5568", width=2)
+status_txt = cv.create_text(1070, 32, text="READY", fill="#cbd5e1", font=("DejaVu Sans", 12, "bold"))
+
+# Piano-roll grid (4 tracks x 8 steps)
+tracks = ["Bass", "Strings/Pad", "Brass/Lead", "Percussion"]
+track_colors = ["#3b82f6", "#10b981", "#f59e0b", "#ef4444"]
+grid_x0, grid_y0, cell_w, cell_h = 160, 96, 86, 88
+active_notes = set()
+note_rects = {}
+
+for r, name in enumerate(tracks):
+    y0 = grid_y0 + r * (cell_h + 12)
+    cv.create_rectangle(20, y0, 148, y0 + cell_h, fill="#1f2937", outline="#374151")
+    cv.create_text(84, y0 + cell_h // 2, text=name, fill="#f3f4f6", font=("DejaVu Sans", 11, "bold"))
+    for c in range(8):
+        x0 = grid_x0 + c * (cell_w + 6)
+        rid = cv.create_rectangle(x0, y0, x0 + cell_w, y0 + cell_h, fill="#1e2430", outline="#334155")
+        note_rects[(r, c)] = (rid, x0, y0, x0 + cell_w, y0 + cell_h)
+
+# Mixer faders on right side
+fader_levels = [0.5, 0.5, 0.5, 0.5]
+fader_knobs = []
+fader_xs = [930, 1005, 1080, 1155]
+for i, fx in enumerate(fader_xs):
+    cv.create_rectangle(fx - 14, 120, fx + 14, 480, fill="#1f2937", outline="#475569")
+    ky = int(480 - fader_levels[i] * 340)
+    kid = cv.create_rectangle(fx - 22, ky - 12, fx + 22, ky + 12, fill=track_colors[i], outline="#ffffff", width=2)
+    fader_knobs.append(kid)
+
+# Export WAV button centered at (1020, 610)
+export_bg = cv.create_rectangle(900, 570, 1140, 650, fill="#2563eb", outline="#93c5fd", width=3)
+export_txt = cv.create_text(1020, 610, text="EXPORT WAV", fill="#ffffff", font=("DejaVu Sans", 14, "bold"))
+
+def export_wav():
+    total_frames = max(1, round(duration_s * sample_rate))
+    left = [0.0] * total_frames
+    right = [0.0] * total_frames
+    bass_freqs = (65.41, 51.91, 77.78, 58.27)
+    pad_chords = (
+        (261.63, 311.13, 392.00),
+        (207.65, 261.63, 311.13),
+        (311.13, 392.00, 466.16),
+        (233.08, 293.66, 349.23),
+    )
+    lead_freqs = (523.25, 466.16, 392.00, 466.16, 523.25, 622.25, 587.33, 523.25)
+    bar_len = total_frames / 4.0
+    beat_len = total_frames / 8.0
+    g_bass = 0.22 + 0.14 * fader_levels[0]
+    g_pad = 0.20 + 0.12 * fader_levels[1]
+    g_lead = 0.18 + 0.12 * fader_levels[2]
+    g_perc = 0.16 + 0.12 * fader_levels[3]
+    note_boost = 1.0 + 0.02 * min(16, len(active_notes))
+
+    for i in range(total_frames):
+        t = i / sample_rate
+        bar = min(3, int(i / bar_len))
+        beat = min(7, int(i / beat_len))
+        bar_pos = (i - bar * bar_len) / bar_len
+        beat_pos = (i - beat * beat_len) / beat_len
+
+        env_pad = min(1.0, bar_pos * 8.0) * min(1.0, (1.0 - bar_pos) * 6.0)
+        env_lead = min(1.0, beat_pos * 18.0) * math.exp(-beat_pos * 2.8)
+        env_perc = math.exp(-beat_pos * 22.0)
+
+        fb = bass_freqs[bar]
+        bass = g_bass * (math.sin(2.0 * math.pi * fb * t) + 0.35 * math.sin(4.0 * math.pi * fb * t))
+
+        pad = 0.0
+        for fc in pad_chords[bar]:
+            pad += math.sin(2.0 * math.pi * fc * t)
+        pad = (pad / 3.0) * g_pad * env_pad
+
+        fl = lead_freqs[beat]
+        lead = g_lead * env_lead * (
+            math.sin(2.0 * math.pi * fl * t)
+            + 0.30 * math.sin(4.0 * math.pi * fl * t)
+            + 0.12 * math.sin(6.0 * math.pi * fl * t)
+        )
+
+        kick_freq = 120.0 * math.exp(-beat_pos * 16.0) + 46.0
+        perc = g_perc * env_perc * math.sin(2.0 * math.pi * kick_freq * t)
+
+        left[i] = (bass * 0.95 + pad * 1.05 + lead * 0.78 + perc * 0.92) * note_boost
+        right[i] = (bass * 0.95 + pad * 0.78 + lead * 1.05 + perc * 0.92) * note_boost
+
+    target_peak = 10.0 ** (-2.0 / 20.0)
+    max_abs = max((max(abs(left[i]), abs(right[i])) for i in range(total_frames)), default=1.0)
+    gain = (target_peak / max_abs) if max_abs > 1e-9 else 1.0
+    pcm = bytearray(total_frames * 4)
+    for i in range(total_frames):
+        sl = max(-32767, min(32767, round(left[i] * gain * 32767.0)))
+        sr = max(-32767, min(32767, round(right[i] * gain * 32767.0)))
+        struct.pack_into("<hh", pcm, i * 4, sl, sr)
+
+    tmp_wav = out_wav.with_suffix(".wav.tmp")
+    with wave.open(str(tmp_wav), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(bytes(pcm))
+    tmp_wav.replace(out_wav)
+
+def on_click(e):
+    for (r, c), (rid, x0, y0, x1, y1) in note_rects.items():
+        if x0 <= e.x <= x1 and y0 <= e.y <= y1:
+            if (r, c) in active_notes:
+                active_notes.remove((r, c))
+                cv.itemconfig(rid, fill="#1e2430")
+            else:
+                active_notes.add((r, c))
+                cv.itemconfig(rid, fill=track_colors[r])
+            return
+    for i, fx in enumerate(fader_xs):
+        if abs(e.x - fx) <= 28 and 120 <= e.y <= 480:
+            lvl = max(0.05, min(1.0, (480.0 - e.y) / 360.0))
+            fader_levels[i] = lvl
+            ky = int(480 - lvl * 340)
+            cv.coords(fader_knobs[i], fx - 22, ky - 12, fx + 22, ky + 12)
+            return
+    if 900 <= e.x <= 1140 and 570 <= e.y <= 650:
+        cv.itemconfig(export_bg, fill="#16a34a", outline="#bbf7d0")
+        cv.itemconfig(status_bg, fill="#15803d", outline="#86efac")
+        cv.itemconfig(status_txt, text="EXPORTED", fill="#ffffff")
+        root.update_idletasks()
+        root.update()
+        export_wav()
+
+cv.bind("<Button-1>", on_click)
+cv.bind("<B1-Motion>", on_click)
+root.mainloop()
+'''
+
+def smooth_move(env, x0, y0, x1, y1, steps=6):
+    for i in range(1, steps + 1):
+        frac = i / float(steps)
+        tx = int(x0 + (x1 - x0) * frac)
+        ty = int(y0 + (y1 - y0) * frac)
+        subprocess.run(["xdotool", "mousemove", str(tx), str(ty)], env=env, check=False)
+        time.sleep(0.02)
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--display", type=int, default=99)
+    ap.add_argument("--duration-s", type=float, default=6.0)
+    ap.add_argument("--out", required=True)
+    args = ap.parse_args()
+
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    wav_path = out_dir / "daw_score.wav"
+    pre_path = out_dir / "daw_pre.png"
+    post_path = out_dir / "daw_post.png"
+
+    fb_dir = Path(f"/tmp/fb{args.display}")
+    fb_dir.mkdir(parents=True, exist_ok=True)
+    disp = f":{args.display}"
+    xvfb = subprocess.Popen(["Xvfb", disp, "-screen", "0", "1280x720x24", "-fbdir", str(fb_dir)])
+    time.sleep(0.8)
+    env = dict(os.environ, DISPLAY=disp)
+    gui = subprocess.Popen([sys.executable, "-c", GUI_CODE, str(wav_path), str(args.duration_s)], env=env)
+    time.sleep(0.9)
+    xwd_file = fb_dir / "Xvfb_screen0"
+
+    try:
+        capture_xwd_to_png(xwd_file, pre_path)
+        cx, cy = 100, 100
+        subprocess.run(["xdotool", "mousemove", str(cx), str(cy)], env=env, check=False)
+        # Click piano-roll notes across tracks
+        note_targets = [
+            (203, 140), (387, 140),
+            (295, 240), (479, 240),
+            (203, 340), (571, 340),
+            (387, 440), (663, 440),
+        ]
+        for tx, ty in note_targets:
+            smooth_move(env, cx, cy, tx, ty, steps=4)
+            subprocess.run(["xdotool", "click", "1"], env=env, check=False)
+            cx, cy = tx, ty
+            time.sleep(0.03)
+        # Drag mixer faders
+        for fx, ty in [(930, 210), (1005, 250), (1080, 195), (1155, 230)]:
+            smooth_move(env, cx, cy, fx, 310, steps=4)
+            subprocess.run(["xdotool", "mousedown", "1"], env=env, check=False)
+            smooth_move(env, fx, 310, fx, ty, steps=4)
+            subprocess.run(["xdotool", "mouseup", "1"], env=env, check=False)
+            cx, cy = fx, ty
+            time.sleep(0.03)
+        # Move to Export WAV button at (1020, 610) and click
+        smooth_move(env, cx, cy, 1020, 610, steps=6)
+        subprocess.run(["xdotool", "click", "1"], env=env, check=False)
+
+        deadline = time.time() + max(15.0, args.duration_s * 3.0)
+        while time.time() < deadline:
+            if wav_path.is_file() and wav_path.stat().st_size > 44:
+                break
+            time.sleep(0.1)
+        time.sleep(0.2)
+        capture_xwd_to_png(xwd_file, post_path)
+    finally:
+        gui.terminate()
+        xvfb.terminate()
+        try:
+            gui.wait(timeout=3)
+            xvfb.wait(timeout=3)
+        except Exception:
+            pass
+
+if __name__ == "__main__":
+    main()
+"""
+
+
 def _run_live_docker_daw(
     *,
     out_dir: Path,
@@ -627,30 +889,28 @@ def _run_live_docker_daw(
     pre_host = out_dir / "daw_pre.png"
     post_host = out_dir / "daw_post.png"
 
-    inner_cmd = (
-        f"set -e; "
-        f"export DISPLAY=:{display}; "
-        f"mkdir -p /tmp/fb{display}; "
-        f"Xvfb :{display} -screen 0 1280x720x24 -fbdir /tmp/fb{display} >/tmp/xvfb.log 2>&1 & "
-        f"XVFB_PID=$!; trap 'kill $XVFB_PID 2>/dev/null || true' EXIT; "
-        f"sleep 1; "
-        f"xdotool mousemove 640 360; "
-        f"python3 -c \"import pathlib; pathlib.Path('/workspace/output/daw_pre.png').exists() or None\"; "
-        f"test -f /tmp/fb{display}/Xvfb_screen0"
-    )
     cmd = [
         "docker",
         "run",
         "--rm",
+        "--entrypoint",
+        "python3",
         "-v",
         f"{out_dir.resolve()}:/workspace/output",
+        "-e",
+        f"DISPLAY=:{display}",
         image,
-        "sh",
         "-c",
-        inner_cmd,
+        _CONTAINER_DAW_HARNESS_SCRIPT,
+        "--display",
+        str(display),
+        "--duration-s",
+        str(duration_s),
+        "--out",
+        "/workspace/output",
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=max(30.0, duration_s + 20.0), check=False)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=max(45.0, duration_s + 30.0), check=False)
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
         return False, f"docker live run failed: {exc}"
     if proc.returncode != 0:

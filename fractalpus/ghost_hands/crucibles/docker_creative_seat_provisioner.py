@@ -315,7 +315,7 @@ def preflight_creative_seats(
     if live_probe and docker_available and images_present.get(base_image, False):
         try:
             rc, stdout, stderr = _run_docker(
-                ["run", "--rm", base_image, "--probe"],
+                ["run", "--rm", base_image, "probe"],
                 timeout_s=30.0,
             )
             live_probe_executed = True

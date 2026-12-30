@@ -195,6 +195,13 @@ from fractalpus.ghost_hands.dogfood_reporter import (
     summarize_triage_queue,
     write_draft_or_blocked,
 )
+from fractalpus.ghost_hands.trajectory_compiler_v2 import (
+    CompiledSmartScriptV2,
+    ReplayParityReceipt,
+    TrajectoryCompilerV2,
+    compile_trajectory_v2,
+    verify_trajectory_replay_v2,
+)
 
 __all__ = [
     # errors
@@ -357,6 +364,12 @@ __all__ = [
     "perturb_future_frames_with_noise",
     "run_crucible_suite",
     "run_falsification_gate",
+    # trajectory compiler v2
+    "CompiledSmartScriptV2",
+    "ReplayParityReceipt",
+    "TrajectoryCompilerV2",
+    "compile_trajectory_v2",
+    "verify_trajectory_replay_v2",
     # runtime coordinator
     "GhostHandsRuntime",
     "create_runtime",

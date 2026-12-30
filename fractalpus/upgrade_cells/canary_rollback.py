@@ -460,7 +460,7 @@ def restore_install_backup(
     backup_dir: Path | str,
     live_dir: Path | str,
 ) -> dict[str, Any]:
-    """Restore *live_dir* from staged *backup_dir* without deleting *backup_dir* on failure."""
+    """Restore *live_dir* from staged *backup_dir* without deleting *backup_dir* or *live_dir* on failure."""
     backup = Path(backup_dir)
     live = Path(live_dir)
     if not backup.is_dir():
@@ -468,6 +468,7 @@ def restore_install_backup(
             "ok": False,
             "live_dir": str(live),
             "backup_dir": str(backup),
+            "backup_preserved_path": "",
             "error": f"backup_dir_missing:{backup}",
         }
     if _paths_overlap(live, backup):
@@ -475,44 +476,69 @@ def restore_install_backup(
             "ok": False,
             "live_dir": str(live),
             "backup_dir": str(backup),
+            "backup_preserved_path": str(backup),
             "error": "backup_dir_overlaps_live_dir",
         }
 
-    tmp_old = live.parent / f".{live.name}.rollback_old.{os.getpid()}"
+    token = f"{os.getpid()}.{os.urandom(4).hex()}"
+    tmp_new = live.parent / f".{live.name}.rollback_new.{token}"
+    tmp_old = live.parent / f".{live.name}.rollback_old.{token}"
+
     try:
         live.parent.mkdir(parents=True, exist_ok=True)
-        if tmp_old.exists():
-            shutil.rmtree(tmp_old, ignore_errors=True)
-        if live.exists():
-            try:
-                os.replace(str(live), str(tmp_old))
-                shutil.copytree(backup, live, symlinks=True)
-                shutil.rmtree(tmp_old, ignore_errors=True)
-                return {
-                    "ok": True,
-                    "live_dir": str(live),
-                    "backup_dir": str(backup),
-                    "error": "",
-                }
-            except OSError:
-                # Fallback: clear and copytree in-place.
-                if not live.exists() and tmp_old.exists():
-                    os.replace(str(tmp_old), str(live))
-                shutil.rmtree(live, ignore_errors=True)
-        shutil.copytree(backup, live, symlinks=True)
-        return {
-            "ok": True,
-            "live_dir": str(live),
-            "backup_dir": str(backup),
-            "error": "",
-        }
+        shutil.copytree(backup, tmp_new, symlinks=True)
     except Exception as exc:  # noqa: BLE001
+        if tmp_new.exists():
+            shutil.rmtree(tmp_new, ignore_errors=True)
         return {
             "ok": False,
             "live_dir": str(live),
             "backup_dir": str(backup),
+            "backup_preserved_path": str(backup),
             "error": f"restore_failed:{type(exc).__name__}: {exc}",
         }
+
+    if live.exists():
+        try:
+            os.replace(str(live), str(tmp_old))
+        except OSError as exc:
+            if tmp_new.exists():
+                shutil.rmtree(tmp_new, ignore_errors=True)
+            return {
+                "ok": False,
+                "live_dir": str(live),
+                "backup_dir": str(backup),
+                "backup_preserved_path": str(backup),
+                "error": f"restore_failed_locked:{type(exc).__name__}: {exc}",
+            }
+
+    try:
+        os.replace(str(tmp_new), str(live))
+    except OSError as exc:
+        if tmp_old.exists() and not live.exists():
+            try:
+                os.replace(str(tmp_old), str(live))
+            except OSError:
+                pass
+        if tmp_new.exists():
+            shutil.rmtree(tmp_new, ignore_errors=True)
+        return {
+            "ok": False,
+            "live_dir": str(live),
+            "backup_dir": str(backup),
+            "backup_preserved_path": str(backup),
+            "error": f"restore_failed:{type(exc).__name__}: {exc}",
+        }
+
+    if tmp_old.exists():
+        shutil.rmtree(tmp_old, ignore_errors=True)
+    return {
+        "ok": True,
+        "live_dir": str(live),
+        "backup_dir": str(backup),
+        "backup_preserved_path": "",
+        "error": "",
+    }
 
 
 def write_upgrade_receipt(receipt_path: Path | str, receipt: dict[str, Any]) -> None:
@@ -565,14 +591,16 @@ def apply_upgrade_with_canary_rollback(
     target_version: str = "",
     receipt_path: Path | str | None = None,
     rollback_on_failure: bool = True,
+    on_rollback: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
     """Snapshot, apply upgrade, run 5-point canary, and auto-rollback on any failure."""
     live = Path(live_dir)
     created_temp_backup = False
+    can_delete_temp_backup = False
     if backup_dir is not None:
         bkp = Path(backup_dir)
     else:
-        bkp = live.parent / f".{live.name}.backup.{os.getpid()}"
+        bkp = live.parent / f".{live.name}.backup.{os.getpid()}.{os.urandom(4).hex()}"
         created_temp_backup = True
 
     receipt: dict[str, Any] = {
@@ -594,6 +622,7 @@ def apply_upgrade_with_canary_rollback(
                 "failed_probes": [],
                 "rolled_back": False,
                 "rollback_ok": False,
+                "backup_preserved_path": "",
                 "restored_version": prior_version,
                 "error": backup_res["error"],
                 "exit_code": 1,
@@ -602,6 +631,37 @@ def apply_upgrade_with_canary_rollback(
         if receipt_path is not None:
             write_upgrade_receipt(receipt_path, receipt)
         return receipt
+
+    def _run_rollback() -> dict[str, Any]:
+        nonlocal can_delete_temp_backup
+        rb_res = restore_install_backup(bkp, live)
+        hook_error = ""
+        if on_rollback is not None:
+            try:
+                on_rollback()
+            except Exception as exc:  # noqa: BLE001
+                hook_error = f"rollback_hook_failed:{type(exc).__name__}: {exc}"
+        if rb_res.get("ok") is True and not hook_error:
+            can_delete_temp_backup = True
+            return {
+                "rolled_back": True,
+                "rollback_ok": True,
+                "status": "rolled_back",
+                "backup_preserved_path": "",
+                "restored_version": prior_version,
+                "rollback_error": "",
+            }
+        can_delete_temp_backup = False
+        rb_error = str(rb_res.get("error") or "")
+        combined_error = "; ".join(part for part in (rb_error, hook_error) if part)
+        return {
+            "rolled_back": False,
+            "rollback_ok": False,
+            "status": "rollback_failed",
+            "backup_preserved_path": str(rb_res.get("backup_preserved_path") or bkp),
+            "restored_version": "",
+            "rollback_error": combined_error,
+        }
 
     try:
         apply_error = ""
@@ -615,60 +675,186 @@ def apply_upgrade_with_canary_rollback(
             apply_error = f"{type(exc).__name__}: {exc}"
 
         if apply_error:
-            rb_ok = False
             if rollback_on_failure:
-                rb_res = restore_install_backup(bkp, live)
-                rb_ok = bool(rb_res.get("ok"))
-            receipt.update(
-                {
-                    "ok": False,
-                    "status": "rolled_back" if rollback_on_failure else "failed",
-                    "canary_ok": False,
-                    "canary_score": "0/5",
-                    "failed_probes": [],
-                    "rolled_back": rollback_on_failure,
-                    "rollback_ok": rb_ok,
-                    "restored_version": prior_version if rb_ok else "",
-                    "error": apply_error,
-                    "exit_code": 1,
-                }
-            )
+                rb = _run_rollback()
+                error_msg = apply_error
+                if rb["rollback_error"]:
+                    error_msg = f"{apply_error} ({rb['rollback_error']})"
+                receipt.update(
+                    {
+                        "ok": False,
+                        "status": rb["status"],
+                        "canary_ok": False,
+                        "canary_score": "0/5",
+                        "failed_probes": [],
+                        "rolled_back": rb["rolled_back"],
+                        "rollback_ok": rb["rollback_ok"],
+                        "backup_preserved_path": rb["backup_preserved_path"],
+                        "restored_version": rb["restored_version"],
+                        "error": error_msg,
+                        "exit_code": 1,
+                    }
+                )
+            else:
+                can_delete_temp_backup = False
+                receipt.update(
+                    {
+                        "ok": False,
+                        "status": "failed",
+                        "canary_ok": False,
+                        "canary_score": "0/5",
+                        "failed_probes": [],
+                        "rolled_back": False,
+                        "rollback_ok": False,
+                        "backup_preserved_path": str(bkp),
+                        "restored_version": "",
+                        "error": apply_error,
+                        "exit_code": 1,
+                    }
+                )
             if receipt_path is not None:
                 write_upgrade_receipt(receipt_path, receipt)
             return receipt
 
-        if canary_fn is not None:
-            canary_res = canary_fn()
-        else:
-            canary_res = run_five_point_canary(probes=probes, target_dir=live)
+        canary_error = ""
+        canary_res: Any = None
+        passed_count = 0
+        total_count = len(DEFAULT_CANARY_PROBES)
+        canary_score = f"0/{total_count}"
+        failed_probes: list[str] = []
+        canary_probes: dict[str, Any] = {}
+        canary_ok = False
 
-        passed_count = int(canary_res.get("passed_count", 0))
-        total_count = int(canary_res.get("total_count", len(DEFAULT_CANARY_PROBES)))
-        canary_score = str(canary_res.get("score") or f"{passed_count}/{total_count}")
-        failed_probes = list(canary_res.get("failed_probes") or [])
-        canary_ok = bool(canary_res.get("ok")) and passed_count == total_count
+        try:
+            if canary_fn is not None:
+                canary_res = canary_fn()
+            else:
+                canary_res = run_five_point_canary(probes=probes, target_dir=live)
+
+            if not isinstance(canary_res, Mapping):
+                canary_error = (
+                    f"canary_invalid_result:expected_mapping_got_{type(canary_res).__name__}"
+                )
+            else:
+                if "total_count" in canary_res:
+                    raw_total = canary_res["total_count"]
+                    if isinstance(raw_total, bool) or not isinstance(raw_total, int) or raw_total < 1:
+                        canary_error = "canary_invalid_result:invalid_total_count"
+                    else:
+                        total_count = raw_total
+                else:
+                    total_count = len(DEFAULT_CANARY_PROBES)
+
+                if not canary_error:
+                    if "passed_count" in canary_res:
+                        raw_passed = canary_res["passed_count"]
+                        if (
+                            isinstance(raw_passed, bool)
+                            or not isinstance(raw_passed, int)
+                            or raw_passed < 0
+                        ):
+                            canary_error = "canary_invalid_result:invalid_passed_count"
+                        else:
+                            passed_count = raw_passed
+                    else:
+                        passed_count = 0
+
+                if not canary_error:
+                    canary_score = str(canary_res.get("score") or f"{passed_count}/{total_count}")
+                    raw_failed = canary_res.get("failed_probes")
+                    if raw_failed is not None:
+                        failed_probes = list(raw_failed)
+                    raw_probes = canary_res.get("probes")
+                    if isinstance(raw_probes, Mapping):
+                        canary_probes = dict(raw_probes)
+                    canary_ok = canary_res.get("ok") is True and passed_count == total_count
+        except Exception as exc:  # noqa: BLE001
+            canary_error = f"canary_exception:{type(exc).__name__}: {exc}"
+
+        if canary_error:
+            if rollback_on_failure:
+                rb = _run_rollback()
+                error_msg = canary_error
+                if rb["rollback_error"]:
+                    error_msg = f"{canary_error} ({rb['rollback_error']})"
+                receipt.update(
+                    {
+                        "ok": False,
+                        "status": rb["status"],
+                        "canary_ok": False,
+                        "canary_score": f"0/{total_count}",
+                        "failed_probes": [],
+                        "rolled_back": rb["rolled_back"],
+                        "rollback_ok": rb["rollback_ok"],
+                        "backup_preserved_path": rb["backup_preserved_path"],
+                        "restored_version": rb["restored_version"],
+                        "error": error_msg,
+                        "exit_code": 1,
+                    }
+                )
+            else:
+                can_delete_temp_backup = False
+                receipt.update(
+                    {
+                        "ok": False,
+                        "status": "canary_failed",
+                        "canary_ok": False,
+                        "canary_score": f"0/{total_count}",
+                        "failed_probes": [],
+                        "rolled_back": False,
+                        "rollback_ok": False,
+                        "backup_preserved_path": str(bkp),
+                        "restored_version": "",
+                        "error": canary_error,
+                        "exit_code": 1,
+                    }
+                )
+            if receipt_path is not None:
+                write_upgrade_receipt(receipt_path, receipt)
+            return receipt
 
         if not canary_ok:
-            rb_ok = False
             if rollback_on_failure:
-                rb_res = restore_install_backup(bkp, live)
-                rb_ok = bool(rb_res.get("ok"))
-            receipt.update(
-                {
-                    "ok": False,
-                    "status": "rolled_back" if rollback_on_failure else "canary_failed",
-                    "canary_ok": False,
-                    "canary_score": canary_score,
-                    "failed_probes": failed_probes,
-                    "probes": canary_res.get("probes", {}),
-                    "rolled_back": rollback_on_failure,
-                    "rollback_ok": rb_ok,
-                    "restored_version": prior_version if rb_ok else "",
-                    "error": f"canary_failed:{','.join(failed_probes)}",
-                    "exit_code": 1,
-                }
-            )
+                rb = _run_rollback()
+                error_msg = f"canary_failed:{','.join(failed_probes)}"
+                if rb["rollback_error"]:
+                    error_msg = f"{error_msg} ({rb['rollback_error']})"
+                receipt.update(
+                    {
+                        "ok": False,
+                        "status": rb["status"],
+                        "canary_ok": False,
+                        "canary_score": canary_score,
+                        "failed_probes": failed_probes,
+                        "probes": canary_probes,
+                        "rolled_back": rb["rolled_back"],
+                        "rollback_ok": rb["rollback_ok"],
+                        "backup_preserved_path": rb["backup_preserved_path"],
+                        "restored_version": rb["restored_version"],
+                        "error": error_msg,
+                        "exit_code": 1,
+                    }
+                )
+            else:
+                can_delete_temp_backup = False
+                receipt.update(
+                    {
+                        "ok": False,
+                        "status": "canary_failed",
+                        "canary_ok": False,
+                        "canary_score": canary_score,
+                        "failed_probes": failed_probes,
+                        "probes": canary_probes,
+                        "rolled_back": False,
+                        "rollback_ok": False,
+                        "backup_preserved_path": str(bkp),
+                        "restored_version": "",
+                        "error": f"canary_failed:{','.join(failed_probes)}",
+                        "exit_code": 1,
+                    }
+                )
         else:
+            can_delete_temp_backup = True
             receipt.update(
                 {
                     "ok": True,
@@ -676,9 +862,10 @@ def apply_upgrade_with_canary_rollback(
                     "canary_ok": True,
                     "canary_score": canary_score,
                     "failed_probes": [],
-                    "probes": canary_res.get("probes", {}),
+                    "probes": canary_probes,
                     "rolled_back": False,
                     "rollback_ok": False,
+                    "backup_preserved_path": "",
                     "installed_version": target_version,
                     "error": "",
                     "exit_code": 0,
@@ -689,7 +876,7 @@ def apply_upgrade_with_canary_rollback(
             write_upgrade_receipt(receipt_path, receipt)
         return receipt
     finally:
-        if created_temp_backup and bkp.exists():
+        if created_temp_backup and can_delete_temp_backup and bkp.exists():
             shutil.rmtree(bkp, ignore_errors=True)
 
 

@@ -20,17 +20,22 @@ Design invariants:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
 import hashlib
 import hmac
 import inspect
 import json
 import math
-from pathlib import Path
+import os
+import threading
 import time
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Literal
 
+from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 from fractalpus.ghost_hands.gta1_grounding_judge import (
     RoiNormMilli,
     verify_redacted_regions_black,
@@ -122,6 +127,12 @@ __all__ = [
     "heal_atlas_anchor",
     "AtlasDecoyStressResult",
     "stress_test_atlas_decoys",
+    "compute_grounding_cache_key",
+    "compute_cc0_asset_sha256",
+    "SharedGroundingEntry",
+    "SharedCC0AssetEntry",
+    "SharedCacheReuseReceipt",
+    "SharedGroundingAssetCache",
 ]
 
 
@@ -379,7 +390,7 @@ class SpatialElementAnchor:
             _require_int(self.ttl_ms, "ttl_ms", min_value=1),
         )
         if not isinstance(self.metadata, Mapping):
-            raise ValueError(
+            raise TypeError(
                 f"metadata must be a mapping, got {type(self.metadata).__name__}"
             )
         meta_copy = dict(self.metadata)
@@ -2671,4 +2682,778 @@ def stress_test_atlas_decoys(
         hardened=(false_accepts == 0),
         decoy_results=tuple(results),
     )
+
+
+# ---------------------------------------------------------------------------
+# Content-addressed shared jev-1.16.0 UI grounding & CC0 asset cache
+# ---------------------------------------------------------------------------
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _require_non_negative_finite_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(
+            f"{name} must be a finite float >= 0, got {type(value).__name__}: {value!r}"
+        )
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0.0:
+        raise ValueError(f"{name} must be finite and >= 0, got {value!r}")
+    return fval
+
+
+def _validate_sha256_hex(value: Any, name: str = "sha256") -> str:
+    text = _require_non_empty_str(value, name).strip().lower()
+    if len(text) != 64 or any(ch not in "0123456789abcdef" for ch in text):
+        raise ValueError(f"{name} must be a 64-char lowercase hex SHA-256 digest, got {value!r}")
+    return text
+
+
+def _atomic_write_json(target_path: Path, payload: Mapping[str, Any]) -> None:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.parent / f".{target_path.name}.{uuid.uuid4().hex}.tmp"
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    try:
+        tmp_path.write_text(encoded, encoding="utf-8")
+        os.replace(tmp_path, target_path)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def compute_grounding_cache_key(
+    *,
+    app_surface: str,
+    query: str,
+    visual_fingerprint: str,
+    model_slug: str = MODEL_SLUG_JEV_1_16_0,
+    layout_fingerprint: str = "",
+) -> str:
+    """Compute a deterministic SHA-256 hex cache key over canonical grounding inputs."""
+    surface = _require_non_empty_str(app_surface, "app_surface").strip()
+    q = _require_non_empty_str(query, "query").strip()
+    vfp = _require_non_empty_str(visual_fingerprint, "visual_fingerprint").strip()
+    mslug = _require_non_empty_str(model_slug, "model_slug").strip()
+    if not isinstance(layout_fingerprint, str):
+        raise TypeError(
+            f"layout_fingerprint must be a str, got {type(layout_fingerprint).__name__}"
+        )
+    lfp = layout_fingerprint.strip()
+    _reject_raw_image_payload(
+        {
+            "app_surface": surface,
+            "query": q,
+            "visual_fingerprint": vfp,
+            "layout_fingerprint": lfp,
+            "model_slug": mslug,
+        },
+        path="compute_grounding_cache_key",
+    )
+    canonical = json.dumps(
+        {
+            "app_surface": surface,
+            "layout_fingerprint": lfp,
+            "model_slug": mslug,
+            "query": q,
+            "visual_fingerprint": vfp,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def compute_cc0_asset_sha256(
+    data_or_path: bytes | bytearray | memoryview | str | Path,
+) -> str:
+    """Compute the lowercase 64-char SHA-256 hex digest for raw asset bytes or a file path."""
+    hasher = hashlib.sha256()
+    if isinstance(data_or_path, (bytes, bytearray, memoryview)):
+        hasher.update(data_or_path)
+        return hasher.hexdigest()
+    if isinstance(data_or_path, (str, Path)):
+        path = Path(data_or_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"CC0 asset file does not exist: {path}")
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                hasher.update(chunk)
+        return hasher.hexdigest()
+    raise TypeError(
+        "data_or_path must be bytes, bytearray, memoryview, str, or Path, "
+        f"got {type(data_or_path).__name__}"
+    )
+
+
+@dataclass(frozen=True)
+class SharedGroundingEntry:
+    """Content-addressed shared UI grounding record (metadata/coordinates only, no raw images)."""
+
+    cache_key: str
+    app_surface: str
+    query: str
+    visual_fingerprint: str
+    layout_fingerprint: str
+    model_slug: str
+    matches: tuple[dict[str, Any], ...]
+    origin_seat_id: str
+    origin_container_id: str
+    origin_cost_usd: float
+    origin_latency_ms: float
+    created_utc: str
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "cache_key", _validate_sha256_hex(self.cache_key, "cache_key")
+        )
+        object.__setattr__(
+            self, "app_surface", _require_non_empty_str(self.app_surface, "app_surface")
+        )
+        object.__setattr__(
+            self, "query", _require_non_empty_str(self.query, "query")
+        )
+        object.__setattr__(
+            self,
+            "visual_fingerprint",
+            _require_non_empty_str(self.visual_fingerprint, "visual_fingerprint"),
+        )
+        if not isinstance(self.layout_fingerprint, str):
+            raise TypeError(
+                f"layout_fingerprint must be a str, got {type(self.layout_fingerprint).__name__}"
+            )
+        object.__setattr__(
+            self, "model_slug", _require_non_empty_str(self.model_slug, "model_slug")
+        )
+        if not isinstance(self.matches, (list, tuple)):
+            raise TypeError(
+                f"matches must be a sequence of mappings, got {type(self.matches).__name__}"
+            )
+        normalized_matches: list[dict[str, Any]] = []
+        for idx, item in enumerate(self.matches):
+            if not isinstance(item, Mapping):
+                raise TypeError(
+                    f"matches[{idx}] must be a mapping, got {type(item).__name__}"
+                )
+            item_copy = dict(item)
+            _reject_raw_image_payload(item_copy, path=f"SharedGroundingEntry.matches[{idx}]")
+            normalized_matches.append(item_copy)
+        object.__setattr__(self, "matches", tuple(normalized_matches))
+        object.__setattr__(
+            self,
+            "origin_seat_id",
+            _require_non_empty_str(self.origin_seat_id, "origin_seat_id"),
+        )
+        object.__setattr__(
+            self,
+            "origin_container_id",
+            _require_non_empty_str(self.origin_container_id, "origin_container_id"),
+        )
+        object.__setattr__(
+            self,
+            "origin_cost_usd",
+            _require_non_negative_finite_float(self.origin_cost_usd, "origin_cost_usd"),
+        )
+        object.__setattr__(
+            self,
+            "origin_latency_ms",
+            _require_non_negative_finite_float(
+                self.origin_latency_ms, "origin_latency_ms"
+            ),
+        )
+        object.__setattr__(
+            self, "created_utc", _require_non_empty_str(self.created_utc, "created_utc")
+        )
+        if not isinstance(self.metadata, Mapping):
+            raise TypeError(
+                f"metadata must be a mapping, got {type(self.metadata).__name__}"
+            )
+        meta_copy = dict(self.metadata)
+        _reject_raw_image_payload(meta_copy, path="SharedGroundingEntry.metadata")
+        _reject_raw_image_payload(
+            {
+                "app_surface": self.app_surface,
+                "query": self.query,
+                "visual_fingerprint": self.visual_fingerprint,
+                "layout_fingerprint": self.layout_fingerprint,
+            },
+            path="SharedGroundingEntry.fields",
+        )
+        object.__setattr__(self, "metadata", meta_copy)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "cache_key": self.cache_key,
+            "app_surface": self.app_surface,
+            "query": self.query,
+            "visual_fingerprint": self.visual_fingerprint,
+            "layout_fingerprint": self.layout_fingerprint,
+            "model_slug": self.model_slug,
+            "matches": [dict(m) for m in self.matches],
+            "origin_seat_id": self.origin_seat_id,
+            "origin_container_id": self.origin_container_id,
+            "origin_cost_usd": self.origin_cost_usd,
+            "origin_latency_ms": self.origin_latency_ms,
+            "created_utc": self.created_utc,
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SharedGroundingEntry:
+        if not isinstance(data, Mapping):
+            raise TypeError(f"data must be a mapping, got {type(data).__name__}")
+        return cls(
+            cache_key=data["cache_key"],
+            app_surface=data["app_surface"],
+            query=data["query"],
+            visual_fingerprint=data["visual_fingerprint"],
+            layout_fingerprint=data.get("layout_fingerprint", ""),
+            model_slug=data.get("model_slug", MODEL_SLUG_JEV_1_16_0),
+            matches=tuple(data.get("matches", ())),
+            origin_seat_id=data["origin_seat_id"],
+            origin_container_id=data["origin_container_id"],
+            origin_cost_usd=data.get("origin_cost_usd", 0.0),
+            origin_latency_ms=data.get("origin_latency_ms", 0.0),
+            created_utc=data["created_utc"],
+            metadata=dict(data.get("metadata", {})),
+        )
+
+
+@dataclass(frozen=True)
+class SharedCC0AssetEntry:
+    """Content-addressed shared CC0 asset metadata record."""
+
+    sha256: str
+    asset_name: str
+    license_spdx: str
+    source_url: str
+    shared_path: str
+    byte_size: int
+    tags: tuple[str, ...]
+    origin_seat_id: str
+    origin_container_id: str
+    origin_download_cost_usd: float
+    origin_download_latency_ms: float
+    created_utc: str
+    provenance: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "sha256", _validate_sha256_hex(self.sha256, "sha256"))
+        object.__setattr__(
+            self, "asset_name", _require_non_empty_str(self.asset_name, "asset_name")
+        )
+        object.__setattr__(
+            self,
+            "license_spdx",
+            _require_non_empty_str(self.license_spdx, "license_spdx"),
+        )
+        if not isinstance(self.source_url, str):
+            raise TypeError(
+                f"source_url must be a str, got {type(self.source_url).__name__}"
+            )
+        object.__setattr__(
+            self, "shared_path", _require_non_empty_str(self.shared_path, "shared_path")
+        )
+        object.__setattr__(
+            self, "byte_size", _require_int(self.byte_size, "byte_size", min_value=0)
+        )
+        if not isinstance(self.tags, (list, tuple)):
+            raise TypeError(
+                f"tags must be a sequence of strings, got {type(self.tags).__name__}"
+            )
+        normalized_tags = tuple(
+            _require_non_empty_str(tag, f"tags[{idx}]")
+            for idx, tag in enumerate(self.tags)
+        )
+        object.__setattr__(self, "tags", normalized_tags)
+        object.__setattr__(
+            self,
+            "origin_seat_id",
+            _require_non_empty_str(self.origin_seat_id, "origin_seat_id"),
+        )
+        object.__setattr__(
+            self,
+            "origin_container_id",
+            _require_non_empty_str(self.origin_container_id, "origin_container_id"),
+        )
+        object.__setattr__(
+            self,
+            "origin_download_cost_usd",
+            _require_non_negative_finite_float(
+                self.origin_download_cost_usd, "origin_download_cost_usd"
+            ),
+        )
+        object.__setattr__(
+            self,
+            "origin_download_latency_ms",
+            _require_non_negative_finite_float(
+                self.origin_download_latency_ms, "origin_download_latency_ms"
+            ),
+        )
+        object.__setattr__(
+            self, "created_utc", _require_non_empty_str(self.created_utc, "created_utc")
+        )
+        if not isinstance(self.provenance, Mapping):
+            raise TypeError(
+                f"provenance must be a mapping, got {type(self.provenance).__name__}"
+            )
+        prov_copy = dict(self.provenance)
+        _reject_raw_image_payload(prov_copy, path="SharedCC0AssetEntry.provenance")
+        _reject_raw_image_payload(
+            {
+                "asset_name": self.asset_name,
+                "license_spdx": self.license_spdx,
+                "source_url": self.source_url,
+                "shared_path": self.shared_path,
+                "tags": list(self.tags),
+            },
+            path="SharedCC0AssetEntry.fields",
+        )
+        object.__setattr__(self, "provenance", prov_copy)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "sha256": self.sha256,
+            "asset_name": self.asset_name,
+            "license_spdx": self.license_spdx,
+            "source_url": self.source_url,
+            "shared_path": self.shared_path,
+            "byte_size": self.byte_size,
+            "tags": list(self.tags),
+            "origin_seat_id": self.origin_seat_id,
+            "origin_container_id": self.origin_container_id,
+            "origin_download_cost_usd": self.origin_download_cost_usd,
+            "origin_download_latency_ms": self.origin_download_latency_ms,
+            "created_utc": self.created_utc,
+            "provenance": dict(self.provenance),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SharedCC0AssetEntry:
+        if not isinstance(data, Mapping):
+            raise TypeError(f"data must be a mapping, got {type(data).__name__}")
+        return cls(
+            sha256=data["sha256"],
+            asset_name=data["asset_name"],
+            license_spdx=data["license_spdx"],
+            source_url=data.get("source_url", ""),
+            shared_path=data["shared_path"],
+            byte_size=data["byte_size"],
+            tags=tuple(data.get("tags", ())),
+            origin_seat_id=data["origin_seat_id"],
+            origin_container_id=data["origin_container_id"],
+            origin_download_cost_usd=data.get("origin_download_cost_usd", 0.0),
+            origin_download_latency_ms=data.get("origin_download_latency_ms", 0.0),
+            created_utc=data["created_utc"],
+            provenance=dict(data.get("provenance", {})),
+        )
+
+
+@dataclass(frozen=True)
+class SharedCacheReuseReceipt:
+    """Verifiable receipt emitted on every shared grounding or CC0 asset cache lookup."""
+
+    receipt_id: str
+    kind: Literal["grounding", "cc0_asset"]
+    cache_key: str
+    cache_hit: bool
+    source: str
+    origin_seat_id: str | None
+    origin_container_id: str | None
+    consumer_seat_id: str
+    consumer_container_id: str
+    latency_ms: float
+    cost_usd: float
+    saved_usd: float
+    saved_latency_ms: float
+    model_slug: str | None
+    timestamp_utc: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "receipt_id", _require_non_empty_str(self.receipt_id, "receipt_id")
+        )
+        if self.kind not in ("grounding", "cc0_asset"):
+            raise ValueError(
+                f"kind must be 'grounding' or 'cc0_asset', got {self.kind!r}"
+            )
+        object.__setattr__(
+            self, "cache_key", _validate_sha256_hex(self.cache_key, "cache_key")
+        )
+        if not isinstance(self.cache_hit, bool):
+            raise TypeError(f"cache_hit must be a bool, got {self.cache_hit!r}")
+        if self.source not in (
+            "shared_grounding_cache",
+            "shared_cc0_asset_cache",
+            "miss",
+        ):
+            raise ValueError(f"invalid source {self.source!r}")
+        object.__setattr__(
+            self,
+            "consumer_seat_id",
+            _require_non_empty_str(self.consumer_seat_id, "consumer_seat_id"),
+        )
+        object.__setattr__(
+            self,
+            "consumer_container_id",
+            _require_non_empty_str(self.consumer_container_id, "consumer_container_id"),
+        )
+        object.__setattr__(
+            self,
+            "latency_ms",
+            _require_non_negative_finite_float(self.latency_ms, "latency_ms"),
+        )
+        object.__setattr__(
+            self,
+            "cost_usd",
+            _require_non_negative_finite_float(self.cost_usd, "cost_usd"),
+        )
+        object.__setattr__(
+            self,
+            "saved_usd",
+            _require_non_negative_finite_float(self.saved_usd, "saved_usd"),
+        )
+        object.__setattr__(
+            self,
+            "saved_latency_ms",
+            _require_non_negative_finite_float(
+                self.saved_latency_ms, "saved_latency_ms"
+            ),
+        )
+        object.__setattr__(
+            self,
+            "timestamp_utc",
+            _require_non_empty_str(self.timestamp_utc, "timestamp_utc"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "receipt_id": self.receipt_id,
+            "kind": self.kind,
+            "cache_key": self.cache_key,
+            "cache_hit": self.cache_hit,
+            "source": self.source,
+            "origin_seat_id": self.origin_seat_id,
+            "origin_container_id": self.origin_container_id,
+            "consumer_seat_id": self.consumer_seat_id,
+            "consumer_container_id": self.consumer_container_id,
+            "latency_ms": self.latency_ms,
+            "cost_usd": self.cost_usd,
+            "saved_usd": self.saved_usd,
+            "saved_latency_ms": self.saved_latency_ms,
+            "model_slug": self.model_slug,
+            "timestamp_utc": self.timestamp_utc,
+        }
+
+
+class SharedGroundingAssetCache:
+    """Thread-safe, disk-backed content-addressed cache for UI groundings and CC0 assets.
+
+    Provides cross-container and host live visibility: writes persist atomically
+    under ``<root_dir>/groundings/<cache_key>.json`` and
+    ``<root_dir>/cc0_assets/<sha256>.json``, and reads check memory first then
+    disk on miss (populating memory on hit) so separate cache instances sharing
+    ``root_dir`` observe writes immediately at sub-millisecond / $0 cost.
+    """
+
+    def __init__(
+        self,
+        root_dir: str | Path,
+        *,
+        seat_id: str = "host",
+        container_id: str = "host",
+    ) -> None:
+        self.root_dir = Path(root_dir)
+        self.seat_id = _require_non_empty_str(seat_id, "seat_id")
+        self.container_id = _require_non_empty_str(container_id, "container_id")
+        self._groundings_dir = self.root_dir / "groundings"
+        self._cc0_assets_dir = self.root_dir / "cc0_assets"
+        self._groundings_dir.mkdir(parents=True, exist_ok=True)
+        self._cc0_assets_dir.mkdir(parents=True, exist_ok=True)
+
+        self._lock = threading.RLock()
+        self._groundings: dict[str, SharedGroundingEntry] = {}
+        self._cc0_assets: dict[str, SharedCC0AssetEntry] = {}
+        self._receipts: list[SharedCacheReuseReceipt] = []
+        self._grounding_hits = 0
+        self._grounding_misses = 0
+        self._cc0_asset_hits = 0
+        self._cc0_asset_misses = 0
+        self._total_saved_usd = 0.0
+        self._total_saved_latency_ms = 0.0
+
+    def _grounding_path(self, cache_key: str) -> Path:
+        return self._groundings_dir / f"{cache_key}.json"
+
+    def _cc0_asset_path(self, sha256: str) -> Path:
+        return self._cc0_assets_dir / f"{sha256}.json"
+
+    def put_grounding(
+        self,
+        *,
+        app_surface: str,
+        query: str,
+        visual_fingerprint: str,
+        matches: Sequence[Mapping[str, Any]],
+        layout_fingerprint: str = "",
+        model_slug: str = MODEL_SLUG_JEV_1_16_0,
+        origin_seat_id: str | None = None,
+        origin_container_id: str | None = None,
+        origin_cost_usd: float = 0.0,
+        origin_latency_ms: float = 0.0,
+        metadata: Mapping[str, Any] | None = None,
+        created_utc: str | None = None,
+    ) -> SharedGroundingEntry:
+        """Store a UI grounding result in memory and atomically on disk."""
+        cache_key = compute_grounding_cache_key(
+            app_surface=app_surface,
+            query=query,
+            visual_fingerprint=visual_fingerprint,
+            model_slug=model_slug,
+            layout_fingerprint=layout_fingerprint,
+        )
+        entry = SharedGroundingEntry(
+            cache_key=cache_key,
+            app_surface=app_surface,
+            query=query,
+            visual_fingerprint=visual_fingerprint,
+            layout_fingerprint=layout_fingerprint,
+            model_slug=model_slug,
+            matches=tuple(dict(m) for m in matches),
+            origin_seat_id=origin_seat_id or self.seat_id,
+            origin_container_id=origin_container_id or self.container_id,
+            origin_cost_usd=origin_cost_usd,
+            origin_latency_ms=origin_latency_ms,
+            created_utc=created_utc or _utc_now_iso(),
+            metadata=dict(metadata) if metadata is not None else {},
+        )
+        with self._lock:
+            _atomic_write_json(self._grounding_path(cache_key), entry.to_dict())
+            self._groundings[cache_key] = entry
+        return entry
+
+    def get_grounding(
+        self,
+        *,
+        app_surface: str,
+        query: str,
+        visual_fingerprint: str,
+        layout_fingerprint: str = "",
+        model_slug: str = MODEL_SLUG_JEV_1_16_0,
+        seat_id: str | None = None,
+        container_id: str | None = None,
+    ) -> tuple[SharedGroundingEntry | None, SharedCacheReuseReceipt]:
+        """Look up a UI grounding entry (memory first, then disk) and emit a reuse receipt."""
+        t0 = time.perf_counter()
+        cache_key = compute_grounding_cache_key(
+            app_surface=app_surface,
+            query=query,
+            visual_fingerprint=visual_fingerprint,
+            model_slug=model_slug,
+            layout_fingerprint=layout_fingerprint,
+        )
+        consumer_seat = seat_id or self.seat_id
+        consumer_container = container_id or self.container_id
+
+        with self._lock:
+            entry = self._groundings.get(cache_key)
+            if entry is None:
+                disk_path = self._grounding_path(cache_key)
+                if disk_path.is_file():
+                    raw = json.loads(disk_path.read_text(encoding="utf-8"))
+                    entry = SharedGroundingEntry.from_dict(raw)
+                    self._groundings[cache_key] = entry
+
+            latency_ms = max(0.0, (time.perf_counter() - t0) * 1000.0)
+            if entry is not None:
+                saved_usd = entry.origin_cost_usd
+                saved_latency_ms = max(0.0, entry.origin_latency_ms - latency_ms)
+                receipt = SharedCacheReuseReceipt(
+                    receipt_id=f"rcpt_{uuid.uuid4().hex}",
+                    kind="grounding",
+                    cache_key=cache_key,
+                    cache_hit=True,
+                    source="shared_grounding_cache",
+                    origin_seat_id=entry.origin_seat_id,
+                    origin_container_id=entry.origin_container_id,
+                    consumer_seat_id=consumer_seat,
+                    consumer_container_id=consumer_container,
+                    latency_ms=latency_ms,
+                    cost_usd=0.0,
+                    saved_usd=saved_usd,
+                    saved_latency_ms=saved_latency_ms,
+                    model_slug=entry.model_slug,
+                    timestamp_utc=_utc_now_iso(),
+                )
+                self._grounding_hits += 1
+                self._total_saved_usd += saved_usd
+                self._total_saved_latency_ms += saved_latency_ms
+            else:
+                receipt = SharedCacheReuseReceipt(
+                    receipt_id=f"rcpt_{uuid.uuid4().hex}",
+                    kind="grounding",
+                    cache_key=cache_key,
+                    cache_hit=False,
+                    source="miss",
+                    origin_seat_id=None,
+                    origin_container_id=None,
+                    consumer_seat_id=consumer_seat,
+                    consumer_container_id=consumer_container,
+                    latency_ms=latency_ms,
+                    cost_usd=0.0,
+                    saved_usd=0.0,
+                    saved_latency_ms=0.0,
+                    model_slug=model_slug,
+                    timestamp_utc=_utc_now_iso(),
+                )
+                self._grounding_misses += 1
+
+            self._receipts.append(receipt)
+            return entry, receipt
+
+    def put_cc0_asset(
+        self,
+        *,
+        sha256: str,
+        asset_name: str,
+        license_spdx: str,
+        source_url: str,
+        shared_path: str | Path,
+        byte_size: int,
+        tags: Sequence[str] = (),
+        origin_seat_id: str | None = None,
+        origin_container_id: str | None = None,
+        origin_download_cost_usd: float = 0.0,
+        origin_download_latency_ms: float = 0.0,
+        provenance: Mapping[str, Any] | None = None,
+        created_utc: str | None = None,
+    ) -> SharedCC0AssetEntry:
+        """Store a CC0 asset metadata record in memory and atomically on disk."""
+        entry = SharedCC0AssetEntry(
+            sha256=sha256,
+            asset_name=asset_name,
+            license_spdx=license_spdx,
+            source_url=source_url,
+            shared_path=str(shared_path),
+            byte_size=byte_size,
+            tags=tuple(tags),
+            origin_seat_id=origin_seat_id or self.seat_id,
+            origin_container_id=origin_container_id or self.container_id,
+            origin_download_cost_usd=origin_download_cost_usd,
+            origin_download_latency_ms=origin_download_latency_ms,
+            created_utc=created_utc or _utc_now_iso(),
+            provenance=dict(provenance) if provenance is not None else {},
+        )
+        with self._lock:
+            _atomic_write_json(self._cc0_asset_path(entry.sha256), entry.to_dict())
+            self._cc0_assets[entry.sha256] = entry
+        return entry
+
+    def get_cc0_asset(
+        self,
+        sha256: str,
+        *,
+        seat_id: str | None = None,
+        container_id: str | None = None,
+    ) -> tuple[SharedCC0AssetEntry | None, SharedCacheReuseReceipt]:
+        """Look up a CC0 asset metadata record (memory first, then disk) and emit a reuse receipt."""
+        t0 = time.perf_counter()
+        digest = _validate_sha256_hex(sha256, "sha256")
+        consumer_seat = seat_id or self.seat_id
+        consumer_container = container_id or self.container_id
+
+        with self._lock:
+            entry = self._cc0_assets.get(digest)
+            if entry is None:
+                disk_path = self._cc0_asset_path(digest)
+                if disk_path.is_file():
+                    raw = json.loads(disk_path.read_text(encoding="utf-8"))
+                    entry = SharedCC0AssetEntry.from_dict(raw)
+                    self._cc0_assets[digest] = entry
+
+            latency_ms = max(0.0, (time.perf_counter() - t0) * 1000.0)
+            if entry is not None:
+                saved_usd = entry.origin_download_cost_usd
+                saved_latency_ms = max(
+                    0.0, entry.origin_download_latency_ms - latency_ms
+                )
+                receipt = SharedCacheReuseReceipt(
+                    receipt_id=f"rcpt_{uuid.uuid4().hex}",
+                    kind="cc0_asset",
+                    cache_key=digest,
+                    cache_hit=True,
+                    source="shared_cc0_asset_cache",
+                    origin_seat_id=entry.origin_seat_id,
+                    origin_container_id=entry.origin_container_id,
+                    consumer_seat_id=consumer_seat,
+                    consumer_container_id=consumer_container,
+                    latency_ms=latency_ms,
+                    cost_usd=0.0,
+                    saved_usd=saved_usd,
+                    saved_latency_ms=saved_latency_ms,
+                    model_slug=None,
+                    timestamp_utc=_utc_now_iso(),
+                )
+                self._cc0_asset_hits += 1
+                self._total_saved_usd += saved_usd
+                self._total_saved_latency_ms += saved_latency_ms
+            else:
+                receipt = SharedCacheReuseReceipt(
+                    receipt_id=f"rcpt_{uuid.uuid4().hex}",
+                    kind="cc0_asset",
+                    cache_key=digest,
+                    cache_hit=False,
+                    source="miss",
+                    origin_seat_id=None,
+                    origin_container_id=None,
+                    consumer_seat_id=consumer_seat,
+                    consumer_container_id=consumer_container,
+                    latency_ms=latency_ms,
+                    cost_usd=0.0,
+                    saved_usd=0.0,
+                    saved_latency_ms=0.0,
+                    model_slug=None,
+                    timestamp_utc=_utc_now_iso(),
+                )
+                self._cc0_asset_misses += 1
+
+            self._receipts.append(receipt)
+            return entry, receipt
+
+    def telemetry_snapshot(self) -> dict[str, Any]:
+        """Return a thread-safe telemetry snapshot of cache reuse and savings."""
+        with self._lock:
+            total_hits = self._grounding_hits + self._cc0_asset_hits
+            total_misses = self._grounding_misses + self._cc0_asset_misses
+            total_lookups = total_hits + total_misses
+            hit_rate = (total_hits / float(total_lookups)) if total_lookups else 0.0
+            return {
+                "root_dir": str(self.root_dir),
+                "seat_id": self.seat_id,
+                "container_id": self.container_id,
+                "grounding_hits": self._grounding_hits,
+                "grounding_misses": self._grounding_misses,
+                "cc0_asset_hits": self._cc0_asset_hits,
+                "cc0_asset_misses": self._cc0_asset_misses,
+                "total_hits": total_hits,
+                "total_misses": total_misses,
+                "total_lookups": total_lookups,
+                "hit_rate": hit_rate,
+                "total_saved_usd": self._total_saved_usd,
+                "total_saved_latency_ms": self._total_saved_latency_ms,
+                "cached_grounding_count": len(self._groundings),
+                "cached_cc0_asset_count": len(self._cc0_assets),
+                "total_receipts": len(self._receipts),
+            }
+
+    def export_receipts(self) -> list[dict[str, Any]]:
+        """Export all recorded reuse receipts as JSON-serializable dicts."""
+        with self._lock:
+            return [r.to_dict() for r in self._receipts]
 

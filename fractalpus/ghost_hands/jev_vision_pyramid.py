@@ -41,7 +41,9 @@ from fractalpus.budget.ledger import (
     TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
     estimate_hosted_jev_cost_usd,
 )
+from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 from fractalpus.ghost_hands.errors import BudgetExhaustedError, KillSwitchError
+from fractalpus.ghost_hands.spatial_ui_memory import SharedGroundingAssetCache
 
 MAX_BODY_BYTES: int = 32 * 1024 * 1024
 DEFAULT_INPUT_USD_PER_MTOK: float = TYPESAFE_STD_2027_INPUT_USD_PER_1M
@@ -1509,6 +1511,9 @@ class JevVisualPyramid:
         mask_rects: Sequence[Any] | None = None,
         wire_format: str | None = None,
         jpeg_quality: int = DEFAULT_WIRE_JPEG_QUALITY,
+        shared_grounding_cache: SharedGroundingAssetCache | Any | None = None,
+        seat_id: str = "host",
+        container_id: str = "host",
     ) -> None:
         self.model = model
         self.base_url = base_url
@@ -1533,6 +1538,9 @@ class JevVisualPyramid:
         self.mask_rects = mask_rects
         self.wire_format = wire_format
         self.jpeg_quality = max(1, min(95, int(jpeg_quality)))
+        self.shared_grounding_cache = shared_grounding_cache
+        self.seat_id = seat_id
+        self.container_id = container_id
         self._packed_vision_lock = threading.RLock()
         self._packed_vision_cache: dict[str, PackedVisionQuestionResult] = {}
 
@@ -1752,10 +1760,44 @@ class JevVisualPyramid:
         sensitive_regions: Sequence[tuple[int, int, int, int]] | None = None,
         wire_format: str | None = None,
         jpeg_quality: int | None = None,
+        shared_grounding_cache: SharedGroundingAssetCache | Any | None = None,
+        seat_id: str | None = None,
+        container_id: str | None = None,
+        visual_fingerprint: str | None = None,
     ) -> VisualPyramidResult:
         start_time = time.monotonic()
+        active_shared_cache = (
+            shared_grounding_cache
+            if shared_grounding_cache is not None
+            else self.shared_grounding_cache
+        )
+        active_seat_id = seat_id or self.seat_id
+        active_container_id = container_id or self.container_id
+        app_surface = f"{app_origin}{route_pattern}"
+        layout_fp = viewport_hash or ""
+        active_model_slug = self.model or MODEL_SLUG_JEV_1_16_0
+        active_visual_fp: str | None = visual_fingerprint
 
         def _finish(result: VisualPyramidResult) -> VisualPyramidResult:
+            if (
+                active_shared_cache is not None
+                and active_visual_fp is not None
+                and not result.abstained
+                and result.matches
+                and result.requests_made > 0
+            ):
+                active_shared_cache.put_grounding(
+                    app_surface=app_surface,
+                    query=query,
+                    visual_fingerprint=active_visual_fp,
+                    layout_fingerprint=layout_fp,
+                    model_slug=result.answered_model or active_model_slug,
+                    matches=[m.to_dict() for m in result.matches],
+                    origin_cost_usd=result.estimated_cost_usd,
+                    origin_latency_ms=result.latency_ms,
+                    origin_seat_id=active_seat_id,
+                    origin_container_id=active_container_id,
+                )
             _emit_organ_decision_effect(
                 action="JevVisualPyramid._run_pipeline",
                 consumer_id="cul.modality_router.vision_consumer",
@@ -1824,6 +1866,64 @@ class JevVisualPyramid:
             raw_png, _redacted_count = redact_png_regions(
                 raw_png, sensitive_regions, force_stdlib=force_stdlib
             )
+        if active_shared_cache is not None:
+            active_visual_fp = visual_fingerprint or hashlib.sha256(raw_png).hexdigest()
+            entry, receipt = active_shared_cache.get_grounding(
+                app_surface=app_surface,
+                query=query,
+                visual_fingerprint=active_visual_fp,
+                layout_fingerprint=layout_fp,
+                model_slug=active_model_slug,
+                seat_id=active_seat_id,
+                container_id=active_container_id,
+            )
+            if entry is not None:
+                cached_matches: list[VisualMatch] = []
+                for m in entry.matches:
+                    if isinstance(m, VisualMatch):
+                        cached_matches.append(m)
+                    elif isinstance(m, dict):
+                        bbox_px_raw = m.get("bbox_px", (0, 0, 0, 0))
+                        bbox_norm_raw = m.get("bbox_norm", (0.0, 0.0, 0.0, 0.0))
+                        cached_matches.append(
+                            VisualMatch(
+                                query=str(m.get("query", query)),
+                                bbox_px=(
+                                    int(bbox_px_raw[0]),
+                                    int(bbox_px_raw[1]),
+                                    int(bbox_px_raw[2]),
+                                    int(bbox_px_raw[3]),
+                                ),
+                                bbox_norm=(
+                                    float(bbox_norm_raw[0]),
+                                    float(bbox_norm_raw[1]),
+                                    float(bbox_norm_raw[2]),
+                                    float(bbox_norm_raw[3]),
+                                ),
+                                confidence=float(m.get("confidence", 0.0)),
+                                noul=float(m.get("noul", 0.0)),
+                                tile_id=str(m.get("tile_id", "shared_cache")),
+                                severity=m.get("severity"),
+                                label=m.get("label"),
+                            )
+                        )
+                return _finish(
+                    VisualPyramidResult(
+                        matches=cached_matches,
+                        abstained=False,
+                        abstain_reason=None,
+                        tiles_total=0,
+                        tiles_pruned=0,
+                        prune_ratio=1.0,
+                        requests_made=0,
+                        latency_ms=receipt.latency_ms,
+                        estimated_cost_usd=0.0,
+                        answered_model=entry.model_slug or MODEL_SLUG_JEV_1_16_0,
+                        cache_written=False,
+                        vision_receipts=[receipt.to_dict()],
+                        cost_usd_est=0.0,
+                    )
+                )
         if prev_image is not None:
             skip, skip_reason, skip_meta = should_short_circuit_frames(
                 prev_image,
@@ -2418,6 +2518,10 @@ class JevVisualPyramid:
         sensitive_regions: Sequence[tuple[int, int, int, int]] | None = None,
         wire_format: str | None = None,
         jpeg_quality: int | None = None,
+        shared_grounding_cache: SharedGroundingAssetCache | Any | None = None,
+        seat_id: str | None = None,
+        container_id: str | None = None,
+        visual_fingerprint: str | None = None,
     ) -> VisualPyramidResult:
         """Locate ``query`` inside ``image_path`` using the 3-stage visual pyramid."""
         return self._run_pipeline(
@@ -2444,6 +2548,10 @@ class JevVisualPyramid:
             sensitive_regions=sensitive_regions,
             wire_format=wire_format,
             jpeg_quality=jpeg_quality,
+            shared_grounding_cache=shared_grounding_cache,
+            seat_id=seat_id,
+            container_id=container_id,
+            visual_fingerprint=visual_fingerprint,
         )
 
     def locate(

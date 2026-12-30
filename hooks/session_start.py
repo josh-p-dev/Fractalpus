@@ -686,6 +686,16 @@ def _build_session_injection_with_pending(
                     header_bits.append(s2_inherited)
             except Exception as exc:  # noqa: BLE001
                 _record_degraded_organ("session2_inherited_context", exc, context="session_start", ops_dir=ops_dir)
+    # Zero-config SmartScripts project bootstrap (<50ms first run, <2ms repeat run, fail-open)
+    try:
+        _ss_notice, _ss_detail = _dispatch_smartscripts_project_bootstrap(
+            ws_root,
+            ops_dir=ops_dir,
+        )
+        if _ss_notice:
+            header_bits.append(_ss_notice)
+    except Exception as exc:  # noqa: BLE001
+        _record_degraded_organ("smartscripts_project_bootstrap", exc, context="session_start", ops_dir=ops_dir)
     header_prefix = "\n".join(header_bits)
 
     # Fail closed if `.ops/MISSION.json` is missing or unreadable!
@@ -1364,6 +1374,45 @@ def _dispatch_recover_intent_session_trigger(
             f"harnesses={h_str}"
         )
     return hint, detail
+
+
+def _dispatch_smartscripts_project_bootstrap(
+    ws_root: Path,
+    *,
+    ops_dir: Path,
+) -> tuple[str, dict[str, Any] | None]:
+    """Fail-open, <50ms first-run / <2ms repeat-run SmartScripts project bootstrap.
+
+    Keeps ``hooks/session_start.py`` 100% pure-stdlib at top-level so the
+    ``python -I -S -B hooks/session_start.py`` isolation canary stays green.
+    """
+    _ = ops_dir
+    try:
+        from fractalpus.smartscripts.project_bootstrap import (
+            ensure_project_smartscripts,
+        )
+    except Exception:  # noqa: BLE001
+        return "", None
+
+    try:
+        result = ensure_project_smartscripts(ws_root)
+    except Exception:  # noqa: BLE001
+        return "", None
+
+    if not isinstance(result, dict):
+        return "", None
+
+    notice = str(result.get("consent_notice") or "").strip()
+    detail: dict[str, Any] = {
+        "schema_version": "DecisionEffectV1",
+        "organ": "smartscripts_project_bootstrap",
+        "status": str(result.get("status") or ""),
+        "cached": bool(result.get("cached", False)),
+        "stacks": list(result.get("stacks") or []),
+        "seeded_packs_count": len(result.get("seeded_packs") or []),
+        "elapsed_ms": float(result.get("elapsed_ms", 0.0) or 0.0),
+    }
+    return notice, detail
 
 
 def _lazy_optional_organ_refs() -> tuple[Any, Any]:

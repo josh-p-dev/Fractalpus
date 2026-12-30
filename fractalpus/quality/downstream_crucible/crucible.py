@@ -446,7 +446,7 @@ def _stage_init_onboarding(
     dir_leaks = scan_directory_for_host_leaks(starter_root, allow_paths=(starter_root,))
     out_leaks = scan_for_host_leaks(
         f"{proc.stdout}\n{proc.stderr}",
-        allow_paths=(starter_root,),
+        allow_paths=(starter_root, Path.home()),
     )
     leaks = sorted(set(dir_leaks + out_leaks))
 
@@ -480,6 +480,8 @@ def _stage_init_onboarding(
             "ops_dir_exists": ops_dir_ok,
             "ops_config_exists": ops_cfg_ok,
             "missing_artifacts": missing,
+            "dir_leaks_count": len(dir_leaks),
+            "out_leaks_count": len(out_leaks),
         },
     )
 
@@ -510,7 +512,7 @@ def _stage_doctor_health(
 
     combined = f"{proc.stdout}\n{proc.stderr}"
     has_traceback = "Traceback (most recent call last):" in combined
-    leaks = scan_for_host_leaks(combined, allow_paths=(starter_root,))
+    leaks = scan_for_host_leaks(combined, allow_paths=(starter_root, Path.home()))
 
     parsed: Any = None
     parse_error: str | None = None

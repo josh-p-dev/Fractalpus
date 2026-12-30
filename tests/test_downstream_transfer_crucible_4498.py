@@ -251,6 +251,24 @@ def test_scan_for_host_leaks_never_allowlists_forbidden_tokens() -> None:
     assert any("fractalpus" in f.lower() for f in findings)
 
 
+def test_scan_for_host_leaks_allows_exact_host_home_but_rejects_foreign_and_prefix_collision() -> None:
+    host_home = Path.home()
+    own_path = str(host_home / ".gemini" / "config" / "plugins")
+    assert scan_for_host_leaks(f"plugins_dir={own_path}", allow_paths=(host_home,)) == []
+
+    # Prefix-colliding neighbor user must still fail closed.
+    neighbor = f"{host_home}2/secret"
+    neighbor_findings = scan_for_host_leaks(f"path={neighbor}", allow_paths=(host_home,))
+    assert len(neighbor_findings) >= 1
+
+    # Foreign user home path and forbidden Fractalpus token must still fail closed.
+    foreign = "/" + "home" + "/other_user/repo"
+    bad = f"own={own_path} foreign={foreign} internal=scripts/org_bus.py"
+    findings = scan_for_host_leaks(bad, allow_paths=(host_home,))
+    assert any("other_user" in f for f in findings)
+    assert any("org_bus.py" in f for f in findings)
+
+
 def test_unsupported_stack_raises_value_error() -> None:
     with pytest.raises(ValueError):
         run_stack_crucible("cobol")

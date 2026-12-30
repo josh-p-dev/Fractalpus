@@ -175,7 +175,12 @@ def scan_for_host_leaks(
     for raw in allow_paths:
         variants.extend(_expand_path_variants(raw))
     for variant in sorted(set(variants), key=len, reverse=True):
-        scrubbed = scrubbed.replace(variant, "")
+        escaped = re.escape(variant)
+        scrubbed = re.sub(
+            rf"{escaped}(?=$|[\\/\s\"'<>|:,;)])",
+            "",
+            scrubbed,
+        )
 
     for pattern in _HOME_PATH_PATTERNS:
         for match in pattern.finditer(scrubbed):

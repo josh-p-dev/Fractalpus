@@ -69,6 +69,29 @@ WALL_REASON_ALIASES: dict[str, str] = {
 
 _NORMALIZE_SEP_RE = re.compile(r"[\s\-]+")
 
+_DISALLOWED_APPROVAL_ACTORS: frozenset[str] = frozenset(
+    {"", "bypass", "auto", "system", "system_timeout", "unknown"}
+)
+
+_CACHE_MTIME_SAFETY_NS = 100_000_000
+_REPLACE_MAX_ATTEMPTS = 10
+_REPLACE_RETRY_SLEEP_S = 0.005
+
+
+def is_approved_handoff_record(record: dict[str, Any] | None) -> bool:
+    """Return ``True`` only for handoff records resumed with a valid human/non-bypass actor."""
+    if not isinstance(record, dict):
+        return False
+    if record.get("status") != "resumed":
+        return False
+    receipt = record.get("audit_receipt")
+    if not isinstance(receipt, dict):
+        return False
+    if receipt.get("action") != "resume":
+        return False
+    actor = str(receipt.get("actor") or "").strip().lower()
+    return actor not in _DISALLOWED_APPROVAL_ACTORS
+
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -121,7 +144,10 @@ class HandoffQueue:
         else:
             self._store_path = Path(store_path)
         self._lock = threading.RLock()
+        self._condition = threading.Condition(self._lock)
         self._events: dict[str, threading.Event] = {}
+        self._cache_stat: tuple[int, int] | None = None
+        self._cache_records: list[dict[str, Any]] | None = None
 
     @property
     def store_path(self) -> Path:
@@ -138,15 +164,32 @@ class HandoffQueue:
 
     def _load_records_locked(self) -> list[dict[str, Any]]:
         if not self._store_path.is_file():
+            self._cache_stat = None
+            self._cache_records = None
             self._sync_events_locked([])
             return []
         try:
+            st = self._store_path.stat()
+            stat_key = (st.st_mtime_ns, st.st_size)
+            if (
+                self._cache_records is not None
+                and self._cache_stat == stat_key
+                and abs(time.time_ns() - st.st_mtime_ns) >= _CACHE_MTIME_SAFETY_NS
+            ):
+                records = copy.deepcopy(self._cache_records)
+                self._sync_events_locked(records)
+                return records
+
             raw = self._store_path.read_text(encoding="utf-8")
             if not raw.strip():
+                self._cache_stat = stat_key
+                self._cache_records = []
                 self._sync_events_locked([])
                 return []
             parsed = json.loads(raw)
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            self._cache_stat = None
+            self._cache_records = None
             self._sync_events_locked([])
             return []
 
@@ -157,6 +200,8 @@ class HandoffQueue:
         else:
             records = []
 
+        self._cache_records = copy.deepcopy(records)
+        self._cache_stat = stat_key
         self._sync_events_locked(records)
         return records
 
@@ -182,25 +227,51 @@ class HandoffQueue:
                 tmp_file.write(encoded)
                 tmp_file.flush()
                 os.fsync(tmp_file.fileno())
-            os.replace(tmp_path, self._store_path)
+            for attempt in range(_REPLACE_MAX_ATTEMPTS):
+                try:
+                    os.replace(tmp_path, self._store_path)
+                    break
+                except PermissionError:
+                    if attempt + 1 >= _REPLACE_MAX_ATTEMPTS:
+                        raise
+                    time.sleep(_REPLACE_RETRY_SLEEP_S)
         except Exception:
             if tmp_path is not None:
                 with contextlib.suppress(OSError):
                     tmp_path.unlink()
             raise
 
-    def _sync_events_locked(self, records: list[dict[str, Any]]) -> None:
+        self._cache_records = copy.deepcopy(records)
+        try:
+            st = self._store_path.stat()
+            self._cache_stat = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            self._cache_stat = None
+        self._sync_events_locked(records, notify=True)
+
+    def _sync_events_locked(
+        self,
+        records: list[dict[str, Any]],
+        *,
+        notify: bool = False,
+    ) -> None:
         paused_surfaces = {
             str(record["surface_id"])
             for record in records
             if record.get("status") == "pending" and record.get("surface_id")
         }
+        changed = False
         for surface_id in paused_surfaces:
             event = self._get_or_create_event_locked(surface_id)
-            event.clear()
+            if event.is_set():
+                event.clear()
+                changed = True
         for surface_id, event in list(self._events.items()):
-            if surface_id not in paused_surfaces:
+            if surface_id not in paused_surfaces and not event.is_set():
                 event.set()
+                changed = True
+        if changed or notify:
+            self._condition.notify_all()
 
     def pause_surface(
         self,
@@ -209,6 +280,8 @@ class HandoffQueue:
         *,
         step_narration: str = "",
         notes: str = "",
+        action_summary: str = "",
+        capture_ref: str = "",
         notifier: Callable[..., Any] | None = None,
     ) -> dict[str, Any]:
         """Pause a single surface on an immutable Tier-B wall and record the handoff."""
@@ -229,12 +302,15 @@ class HandoffQueue:
             "notes": str(notes),
             "audit_receipt": None,
         }
+        if str(action_summary):
+            record["action_summary"] = str(action_summary)
+        if str(capture_ref):
+            record["capture_ref"] = str(capture_ref)
 
         with self._lock:
             records = self._load_records_locked()
             records.append(record)
             self._save_records_locked(records)
-            self._sync_events_locked(records)
 
         if notifier is not None:
             with contextlib.suppress(Exception):
@@ -339,7 +415,6 @@ class HandoffQueue:
                 detail_key: str(detail_value),
             }
             self._save_records_locked(records)
-            self._sync_events_locked(records)
             return copy.deepcopy(target)
 
     def is_surface_paused(self, surface_id: str) -> bool:
@@ -356,21 +431,21 @@ class HandoffQueue:
         surface_id: str,
         timeout: float | None = None,
         *,
-        poll_interval: float = 0.05,
+        poll_interval: float = 0.005,
     ) -> bool:
         """Block until ``surface_id`` has no pending handoffs, or ``timeout`` expires.
 
-        Uses the per-surface :class:`threading.Event` for immediate in-process
-        wakeups while periodically reloading from disk at ``poll_interval`` so
-        external CLI resolutions also unblock this thread promptly.
+        Uses :attr:`_condition` for immediate in-process wakeups while
+        periodically reloading from disk at ``poll_interval`` so external CLI
+        resolutions also unblock this thread promptly.
 
         Returns ``True`` if the surface is unblocked, or ``False`` on timeout.
         """
-        eff_poll = max(0.005, float(poll_interval))
+        eff_poll = max(0.001, float(poll_interval))
         deadline = None if timeout is None else time.monotonic() + float(timeout)
 
-        while True:
-            with self._lock:
+        with self._condition:
+            while True:
                 records = self._load_records_locked()
                 paused = any(
                     record.get("surface_id") == surface_id and record.get("status") == "pending"
@@ -378,12 +453,65 @@ class HandoffQueue:
                 )
                 if not paused:
                     return True
-                event = self._get_or_create_event_locked(surface_id)
 
-            if deadline is None:
-                event.wait(timeout=eff_poll)
-            else:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return False
-                event.wait(timeout=min(eff_poll, remaining))
+                if deadline is None:
+                    self._condition.wait(timeout=eff_poll)
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    self._condition.wait(timeout=min(eff_poll, remaining))
+
+    def wait_for_handoff(
+        self,
+        handoff_id: str,
+        timeout: float | None = None,
+        *,
+        poll_interval: float = 0.005,
+        fail_closed_on_timeout: bool = False,
+    ) -> dict[str, Any] | None:
+        """Block until ``handoff_id`` leaves ``pending`` status, or ``timeout`` expires.
+
+        Returns a deep copy of the terminal record (``"resumed"`` or
+        ``"aborted"``). If the record does not exist, returns ``None``
+        immediately. On timeout, if ``fail_closed_on_timeout`` is ``True``,
+        attempts to atomically abort the handoff as ``system_timeout`` and
+        returns the resulting record (or the concurrently resolved record if a
+        resolution raced with the timeout). Otherwise returns ``None``.
+        """
+        eff_poll = max(0.001, float(poll_interval))
+        deadline = None if timeout is None else time.monotonic() + float(timeout)
+
+        with self._condition:
+            while True:
+                records = self._load_records_locked()
+                target: dict[str, Any] | None = None
+                for record in records:
+                    if record.get("handoff_id") == handoff_id:
+                        target = record
+                        break
+                if target is None:
+                    return None
+                if target.get("status") != "pending":
+                    return copy.deepcopy(target)
+
+                if deadline is None:
+                    self._condition.wait(timeout=eff_poll)
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._condition.wait(timeout=min(eff_poll, remaining))
+
+        if not fail_closed_on_timeout:
+            return None
+        try:
+            return self.abort_handoff(
+                handoff_id,
+                actor="system_timeout",
+                reason="timeout_fail_closed",
+            )
+        except KeyError:
+            return None
+        except ValueError:
+            return self.get_handoff(handoff_id)

@@ -23,7 +23,9 @@ from fractalpus.local_self_upgrade import (
     _atomic_copy_file,
     _atomic_write_bytes,
     _native_binary_name,
+    _read_cached_wheel_info,
     _read_repo_version,
+    _read_tail_lines,
     _run_git,
     build_wheel_once,
     discover_local_python_interpreters,
@@ -265,10 +267,7 @@ def _read_latest_recycled_mcp_pids(repo_root: Path) -> list[int]:
     receipt_file = repo_root / _RECEIPT_REL_PATH
     if not receipt_file.is_file():
         return []
-    try:
-        lines = receipt_file.read_text(encoding="utf-8-sig", errors="replace").splitlines()
-    except OSError:
-        return []
+    lines = _read_tail_lines(receipt_file)
     for line in reversed(lines):
         stripped = line.strip()
         if not stripped:
@@ -463,15 +462,32 @@ def run_local_main_with_full_sync(
         if stale_interpreters:
             wheel_sync["attempted"] = True
             try:
-                all_interpreters = discover_local_python_interpreters(repo_root=root)
-                build_exe = all_interpreters[0] if all_interpreters else stale_interpreters[0]
-                with tempfile.TemporaryDirectory(prefix="fractalpus-mg15-whl-") as wheel_dir:
-                    wheel_info = build_wheel_once(root, wheel_dir, python_exe=build_exe)
+                cached_wheel = (
+                    _read_cached_wheel_info(
+                        root,
+                        merge_commit_sha=target_sha,
+                        version=target_version,
+                    )
+                    if target_sha
+                    else None
+                )
+                if cached_wheel is not None:
                     install_results = install_wheel_across_interpreters(
-                        wheel_info["wheel_path"],
+                        cached_wheel["wheel_path"],
                         stale_interpreters,
                         expected_version=target_version,
                     )
+                    wheel_info = cached_wheel
+                else:
+                    all_interpreters = discover_local_python_interpreters(repo_root=root)
+                    build_exe = all_interpreters[0] if all_interpreters else stale_interpreters[0]
+                    with tempfile.TemporaryDirectory(prefix="fractalpus-mg15-whl-") as wheel_dir:
+                        wheel_info = build_wheel_once(root, wheel_dir, python_exe=build_exe)
+                        install_results = install_wheel_across_interpreters(
+                            wheel_info["wheel_path"],
+                            stale_interpreters,
+                            expected_version=target_version,
+                        )
                 wheel_sync["results"] = install_results
                 wheel_sync["ok"] = all(bool(r.get("ok")) for r in install_results)
                 wheel_sync["wheel_name"] = wheel_info.get("wheel_name", "")

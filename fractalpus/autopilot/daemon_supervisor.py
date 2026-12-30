@@ -946,6 +946,31 @@ class AutopilotDaemonSupervisor:
                 logging.getLogger(__name__).debug("merge log parse skipped: %s", exc)
         return latest
 
+    def _ensure_job_guard(self) -> Any:
+        """Lazily create a Windows Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE."""
+        guard = getattr(self, "_job_guard", None)
+        if guard is not None and not getattr(guard, "closed", False):
+            return guard
+        try:
+            from fractalpus.runtime.host_smoothness_governor import JobObjectGuard
+
+            guard = JobObjectGuard()
+            self._job_guard = guard
+            return guard
+        except Exception as exc:  # noqa: BLE001 - graceful fallback on unsupported platforms
+            logging.getLogger(__name__).debug("JobObjectGuard unavailable: %s", exc)
+            return None
+
+    def _close_job_guard(self) -> None:
+        """Close the supervisor Job Object so all assigned child/grandchild processes exit."""
+        guard = getattr(self, "_job_guard", None)
+        self._job_guard = None
+        if guard is not None:
+            try:
+                guard.close()
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger(__name__).debug("JobObjectGuard close error: %s", exc)
+
     def _run_killable_subprocess(
         self,
         cmd: Sequence[str],
@@ -954,6 +979,18 @@ class AutopilotDaemonSupervisor:
     ) -> dict[str, Any]:
         """Run a lock-acquiring subsystem command in a killable child subprocess."""
         posix_kwargs: dict[str, Any] = {"start_new_session": True} if os.name != "nt" else {}
+        win_kwargs = windows_silent_subprocess_kwargs()
+        if os.name == "nt":
+            try:
+                from fractalpus.runtime.host_smoothness_governor import (
+                    BELOW_NORMAL_PRIORITY_CLASS,
+                )
+
+                win_kwargs["creationflags"] = (
+                    int(win_kwargs.get("creationflags", 0)) | BELOW_NORMAL_PRIORITY_CLASS
+                )
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger(__name__).debug("BELOW_NORMAL_PRIORITY_CLASS unavailable: %s", exc)
         proc = subprocess.Popen(
             list(cmd),
             cwd=str(cwd or self.repo_dir),
@@ -962,9 +999,20 @@ class AutopilotDaemonSupervisor:
             text=True,
             encoding="utf-8",
             errors="replace",
-            **windows_silent_subprocess_kwargs(),
+            **win_kwargs,
             **posix_kwargs,
         )
+        if os.name == "nt":
+            job_guard = self._ensure_job_guard()
+            if job_guard is not None:
+                try:
+                    proc_handle = getattr(proc, "_handle", None)
+                    if proc_handle is not None:
+                        job_guard.assign_process_handle(int(proc_handle))
+                    else:
+                        job_guard.assign_pid(proc.pid)
+                except Exception as exc:  # noqa: BLE001 - best-effort if process already exited
+                    logging.getLogger(__name__).debug("JobObject assignment skipped for PID %s: %s", proc.pid, exc)
         state = getattr(_CURRENT_IN_FLIGHT_STATE, "state", None)
         if isinstance(state, dict):
             with self._in_flight_lock:
@@ -1635,6 +1683,7 @@ class AutopilotDaemonSupervisor:
             proc = existing.get("process")
             if proc is not None:
                 _terminate_process_tree(proc)
+        self._close_job_guard()
 
     def evict_expired_in_flight(self, name: str | None = None) -> list[str]:
         """Evict expired monotonic in-flight leases and return evicted subsystem names."""

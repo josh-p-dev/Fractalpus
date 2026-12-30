@@ -21,6 +21,10 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from fractalpus.autopilot.adaptive_scheduler import (
+    DEFAULT_BACKOFF_SCHEDULE,
+    AdaptiveScheduler,
+)
 from fractalpus.autopilot.cross_os_proc import (
     atomic_write_lockfile,
     build_pid_lock_payload,
@@ -174,18 +178,53 @@ def get_process_rss_mb(pid: int | None = None) -> float | None:
 
 
 def _try_blood_s0_tick(repo_dir: Path, entry: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Optional safe dispatch into native Blood S0 tick fast-path; returns None for Python fallback."""
-    try:
-        from fractalpus import blood_s0  # type: ignore[attr-defined]
+    """Optional fail-closed dispatch into native Blood hub/tick fast-path.
 
-        fn = getattr(blood_s0, "run_fast_autopilot_tick", None)
-        if callable(fn):
-            res = fn(str(repo_dir), dict(entry))
-            if isinstance(res, dict):
+    Returns ``None`` when no native binary is available or ``used_native`` is
+    ``False``, allowing ``_default_tick`` to fall back cleanly to Python.
+    """
+    try:
+        from fractalpus.autopilot.native_hub_bridge import (
+            resolve_autopilot_hub_bin,
+            run_hub_tick,
+        )
+
+        if resolve_autopilot_hub_bin(repo_root=repo_dir) is not None:
+            res = run_hub_tick(
+                repos=[
+                    {
+                        "repo_id": str(repo_dir),
+                        "repo_path": str(repo_dir),
+                        "interval_seconds": float(entry.get("interval") or 5.0),
+                        "dry_run": bool(entry.get("dry_run", False)),
+                    }
+                ],
+                use_native=True,
+                repo_root=repo_dir,
+            )
+            if isinstance(res, dict) and res.get("used_native") is True:
                 return res
     except (ImportError, OSError, ValueError, RuntimeError) as exc:
-        LOGGER.debug("Blood S0 fast-path unavailable for %s: %s", repo_dir, exc)
-        return None
+        LOGGER.debug("Blood native hub bridge unavailable for %s: %s", repo_dir, exc)
+
+    try:
+        from fractalpus.autopilot.native_tick_bridge import (
+            resolve_autopilot_native_bin,
+            run_native_autopilot_tick,
+        )
+
+        if resolve_autopilot_native_bin(repo_root=repo_dir) is not None:
+            res = run_native_autopilot_tick(
+                repo_root=repo_dir,
+                shifts_dir=entry.get("shifts_dir"),
+                dry_run=bool(entry.get("dry_run", False)),
+                use_native=True,
+            )
+            if isinstance(res, dict) and res.get("used_native") is True:
+                return res
+    except (ImportError, OSError, ValueError, RuntimeError) as exc:
+        LOGGER.debug("Blood native tick bridge unavailable for %s: %s", repo_dir, exc)
+
     return None
 
 
@@ -425,7 +464,7 @@ def start_hub_daemon(
     *,
     state_path: Path | str | None = None,
     hub_dir: Path | str | None = None,
-    poll_interval: float = 0.25,
+    poll_interval: float = DEFAULT_BACKOFF_SCHEDULE[0],
     wait_timeout: float = 0.5,
 ) -> dict[str, Any]:
     """Ensure the single detached multi-repo hub daemon process is running."""
@@ -581,12 +620,24 @@ class MultiRepoAutopilotHub:
         *,
         state_path: Path | str | None = None,
         hub_dir: Path | str | None = None,
-        poll_interval: float = 0.25,
+        poll_interval: float = DEFAULT_BACKOFF_SCHEDULE[0],
         tick_fn: Callable[[Path, Mapping[str, Any]], dict[str, Any]] | None = None,
+        use_adaptive_scheduler: bool = True,
+        adaptive_scheduler: AdaptiveScheduler | None = None,
     ) -> None:
         self.paths = resolve_hub_paths(state_path=state_path, hub_dir=hub_dir)
         self.poll_interval = max(0.05, float(poll_interval))
         self._tick_fn = tick_fn
+        self.use_adaptive_scheduler = bool(use_adaptive_scheduler)
+        if adaptive_scheduler is not None:
+            self._scheduler: AdaptiveScheduler | None = adaptive_scheduler
+        elif self.use_adaptive_scheduler:
+            self._scheduler = AdaptiveScheduler(
+                backoff_schedule=DEFAULT_BACKOFF_SCHEDULE,
+            )
+        else:
+            self._scheduler = None
+        self.scheduler = self._scheduler
         self._stop_event = threading.Event()
         self._next_due: dict[str, float] = {}
         self._supervisors: dict[str, Any] = {}
@@ -761,8 +812,12 @@ class MultiRepoAutopilotHub:
             )
 
         if receipts:
+            if self._scheduler is not None:
+                self._scheduler.record_activity()
             # Post-tick memory hygiene
             gc.collect()
+        elif self._scheduler is not None:
+            self._scheduler.record_idle()
         return receipts
 
     def run_forever(self, *, max_cycles: int | None = None) -> dict[str, Any]:
@@ -777,6 +832,8 @@ class MultiRepoAutopilotHub:
 
         def _handle_stop(_signum: int, _frame: Any) -> None:
             self._stop_event.set()
+            if self._scheduler is not None:
+                self._scheduler.stop(reason="signal")
 
         for sig_name in ("SIGTERM", "SIGINT"):
             sig = getattr(signal, sig_name, None)
@@ -790,18 +847,33 @@ class MultiRepoAutopilotHub:
         try:
             while not self._stop_event.is_set():
                 if self.paths["stop"].is_file():
+                    if self._scheduler is not None:
+                        self._scheduler.stop(reason="stop_file")
                     break
                 self.run_once()
                 cycles += 1
                 if max_cycles is not None and cycles >= max_cycles:
                     break
-                self._stop_event.wait(timeout=self.poll_interval)
+                if self.use_adaptive_scheduler and self._scheduler is not None:
+                    wake = self._scheduler.wait()
+                    if wake.stopped:
+                        break
+                else:
+                    self._stop_event.wait(timeout=self.poll_interval)
         finally:
             self._release_lock()
 
-        return {
+        result: dict[str, Any] = {
             "ok": True,
             "status": "stopped",
             "hub_pid": self._hub_pid,
             "cycles": cycles,
+            "use_adaptive_scheduler": self.use_adaptive_scheduler,
         }
+        if self._scheduler is not None:
+            snap = self._scheduler.snapshot()
+            result["current_interval"] = snap.get("current_interval")
+            result["idle_streak"] = snap.get("idle_streak")
+            result["throttled"] = snap.get("throttled")
+            result["scheduler"] = snap
+        return result

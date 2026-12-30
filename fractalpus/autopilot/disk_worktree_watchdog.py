@@ -8,18 +8,87 @@ worktrees, protected branches, or active worktree paths, and never uses
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
+DEFAULT_MIN_AGE_SECONDS: float = 1800.0
+_RETIRED_SHIFT_STATUSES: frozenset[str] = frozenset(
+    {"retired", "archived", "completed", "closed", "done"}
+)
+
 
 def _normalize_path(path: str | Path) -> str:
     return os.path.normcase(os.path.realpath(str(path)))
+
+
+def collect_active_shift_worktree_info(
+    repo_root: str | Path,
+    shifts_dir: str | Path | None = None,
+) -> tuple[set[str], set[str]]:
+    """Collect normalized worktree paths and branch names from non-retired shift cards."""
+    root = Path(repo_root).resolve()
+    candidate_dirs: list[Path] = []
+    if shifts_dir is not None:
+        candidate_dirs.append(Path(shifts_dir).expanduser())
+    default_shifts = root / ".ops" / "shifts"
+    if default_shifts not in candidate_dirs:
+        candidate_dirs.append(default_shifts)
+
+    active_paths: set[str] = set()
+    active_branches: set[str] = set()
+    worktrees_root = root / ".worktrees"
+
+    for sdir in candidate_dirs:
+        if not sdir.is_dir():
+            continue
+        card_files: list[Path] = []
+        try:
+            for entry in sdir.iterdir():
+                if entry.name == "archive":
+                    continue
+                if entry.is_file() and entry.suffix == ".json":
+                    card_files.append(entry)
+                elif entry.is_dir():
+                    card_json = entry / "card.json"
+                    if card_json.is_file():
+                        card_files.append(card_json)
+        except OSError:
+            continue
+
+        for card_path in card_files:
+            try:
+                data = json.loads(card_path.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, ValueError, TypeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            status = str(data.get("status") or "active").strip().lower()
+            if status in _RETIRED_SHIFT_STATUSES:
+                continue
+            for key in ("worktree", "worktree_path", "cwd", "workspace"):
+                val = data.get(key)
+                if isinstance(val, str) and val.strip():
+                    active_paths.add(_normalize_path(val.strip()))
+            slot = data.get("slot")
+            if isinstance(slot, str) and slot.strip():
+                slot_wt = worktrees_root / slot.strip()
+                active_paths.add(_normalize_path(slot_wt))
+            branch = data.get("branch")
+            if isinstance(branch, str) and branch.strip():
+                b = branch.strip()
+                if b.startswith("refs/heads/"):
+                    b = b[len("refs/heads/") :]
+                active_branches.add(b)
+
+    return active_paths, active_branches
 
 
 @dataclass
@@ -34,6 +103,8 @@ class WorktreeRecord:
     is_merged: bool
     exists: bool
     protected_reason: str | None = None
+    is_locked: bool = False
+    age_seconds: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -92,6 +163,8 @@ class DiskWorktreeWatchdog:
         critical_free_gb: float = 5.0,
         protected_branches: Iterable[str] = ("main", "master"),
         active_worktree_paths: Iterable[str | Path] = (),
+        min_age_seconds: float = DEFAULT_MIN_AGE_SECONDS,
+        shifts_dir: str | Path | None = None,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
         self.warn_free_gb = float(warn_free_gb)
@@ -100,6 +173,8 @@ class DiskWorktreeWatchdog:
         self.active_worktree_paths = frozenset(
             _normalize_path(p) for p in active_worktree_paths if str(p).strip()
         )
+        self.min_age_seconds = max(0.0, float(min_age_seconds))
+        self.shifts_dir = Path(shifts_dir).expanduser() if shifts_dir is not None else None
 
     def _run_git(
         self,
@@ -158,6 +233,26 @@ class DiskWorktreeWatchdog:
         proc = self._run_git(["merge-base", "--is-ancestor", head, base_ref])
         return proc.returncode == 0
 
+    def _resolve_ref(self, ref: str) -> str:
+        proc = self._run_git(["rev-parse", "--verify", ref])
+        if proc.returncode != 0:
+            return ""
+        return proc.stdout.strip()
+
+    def _worktree_age_seconds(self, wt_path: Path, now_ts: float) -> float:
+        """Return seconds since the newest mtime of wt_path or wt_path/.git (fail-closed -> 0.0)."""
+        newest_mtime: float | None = None
+        for candidate in (wt_path, wt_path / ".git"):
+            try:
+                st = candidate.stat()
+                if newest_mtime is None or st.st_mtime > newest_mtime:
+                    newest_mtime = st.st_mtime
+            except OSError:
+                continue
+        if newest_mtime is None:
+            return 0.0
+        return max(0.0, now_ts - newest_mtime)
+
     def list_worktrees(self, *, base_ref: str = "HEAD") -> list[WorktreeRecord]:
         """Parse ``git worktree list --porcelain`` and classify each worktree."""
         proc = self._run_git(["worktree", "list", "--porcelain"])
@@ -187,8 +282,18 @@ class DiskWorktreeWatchdog:
                 current["branch"] = ref
             elif line == "detached":
                 current["branch"] = ""
+            elif line == "locked" or line.startswith("locked "):
+                current["locked"] = "1"
         if current:
             raw_entries.append(current)
+
+        shift_active_paths, shift_active_branches = collect_active_shift_worktree_info(
+            self.repo_root,
+            shifts_dir=self.shifts_dir,
+        )
+        all_active_paths = self.active_worktree_paths | shift_active_paths
+        base_head = self._resolve_ref(base_ref)
+        now_ts = time.time()
 
         records: list[WorktreeRecord] = []
         for idx, entry in enumerate(raw_entries):
@@ -199,16 +304,22 @@ class DiskWorktreeWatchdog:
             head = entry.get("head", "")
             branch = entry.get("branch", "")
             is_main = idx == 0
+            is_locked = entry.get("locked") == "1"
             exists = wt_path.exists()
             is_dirty = self._is_worktree_dirty(wt_path) if exists else False
             is_merged = self._is_commit_merged(head, base_ref)
+            age_seconds = self._worktree_age_seconds(wt_path, now_ts) if exists else None
 
             protected_reason: str | None = None
             if is_main:
                 protected_reason = "main_worktree"
+            elif is_locked:
+                protected_reason = "locked_worktree"
             elif branch and branch in self.protected_branches:
                 protected_reason = f"protected_branch:{branch}"
-            elif _normalize_path(wt_path_str) in self.active_worktree_paths:
+            elif _normalize_path(wt_path_str) in all_active_paths or (
+                branch and branch in shift_active_branches
+            ):
                 protected_reason = "active_worktree"
             elif not exists:
                 protected_reason = "missing_directory"
@@ -216,6 +327,14 @@ class DiskWorktreeWatchdog:
                 protected_reason = "dirty_worktree"
             elif not is_merged:
                 protected_reason = "unmerged_worktree"
+            elif (
+                self.min_age_seconds > 0.0
+                and age_seconds is not None
+                and age_seconds < self.min_age_seconds
+            ):
+                protected_reason = "recent_worktree"
+            elif branch and base_head and head == base_head:
+                protected_reason = "fresh_branch_no_commits"
 
             records.append(
                 WorktreeRecord(
@@ -227,6 +346,8 @@ class DiskWorktreeWatchdog:
                     is_merged=is_merged,
                     exists=exists,
                     protected_reason=protected_reason,
+                    is_locked=is_locked,
+                    age_seconds=age_seconds,
                 )
             )
         return records
@@ -289,8 +410,10 @@ class DiskWorktreeWatchdog:
 
 
 __all__ = [
+    "DEFAULT_MIN_AGE_SECONDS",
     "DiskHeadroomSnapshot",
     "DiskWorktreeWatchdog",
     "WatchdogSweepReceipt",
     "WorktreeRecord",
+    "collect_active_shift_worktree_info",
 ]

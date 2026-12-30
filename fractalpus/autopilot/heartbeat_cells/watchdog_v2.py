@@ -300,6 +300,7 @@ class HeartbeatWatchdogV2:
         *,
         base_backoff_sec: float = 1.0,
         max_backoff_sec: float = 60.0,
+        max_heartbeat_stale_sec: float = 180.0,
         pid_alive_fn: Callable[[int], bool] | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
@@ -311,6 +312,7 @@ class HeartbeatWatchdogV2:
         self.log_path = self.ops_dir / "autopilot.log"
         self.base_backoff_sec = max(0.1, float(base_backoff_sec))
         self.max_backoff_sec = max(self.base_backoff_sec, float(max_backoff_sec))
+        self.max_heartbeat_stale_sec = max(0.0, float(max_heartbeat_stale_sec))
         self._pid_alive = pid_alive_fn or is_pid_alive_os
         self._clock = clock or time.time
 
@@ -332,18 +334,38 @@ class HeartbeatWatchdogV2:
         exponent = max(0, min(int(consecutive_restarts), 10))
         return round(min(self.max_backoff_sec, self.base_backoff_sec * (2**exponent)), 3)
 
+    def _heartbeat_age_sec(self, now: float) -> float | None:
+        if not self.status_path.is_file():
+            return None
+        try:
+            raw = json.loads(self.status_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return None
+        if not isinstance(raw, dict):
+            return None
+        last_tick_epoch = _parse_iso_epoch(raw.get("last_tick_utc"))
+        if last_tick_epoch is None:
+            return None
+        return round(max(0.0, now - last_tick_epoch), 3)
+
     def check_and_heal(
         self,
         *,
         spawn_fn: Callable[[], dict[str, Any]] | None = None,
         force: bool = False,
     ) -> dict[str, Any]:
-        """Verify daemon health, clean stale PID files, and auto-restart with bounded backoff."""
+        """Verify daemon health (PID + heartbeat freshness), clean stale PID files, and auto-restart."""
         now = self._clock()
         pid_check = clean_stale_pid_file(self.pid_path, pid_alive_fn=self._pid_alive)
         state = self._load_state()
+        heartbeat_age_sec = self._heartbeat_age_sec(now)
+        heartbeat_stale = (
+            self.max_heartbeat_stale_sec > 0.0
+            and heartbeat_age_sec is not None
+            and heartbeat_age_sec > self.max_heartbeat_stale_sec
+        )
 
-        if pid_check.get("pid") is not None:
+        if pid_check.get("pid") is not None and not heartbeat_stale:
             if state.get("consecutive_restarts", 0) != 0:
                 state["consecutive_restarts"] = 0
                 state["last_healthy_utc"] = _utc_iso(now)
@@ -354,6 +376,7 @@ class HeartbeatWatchdogV2:
                 "pid": pid_check["pid"],
                 "alive": True,
                 "stale_pid_cleaned": False,
+                "last_tick_age_sec": heartbeat_age_sec,
             }
 
         consecutive = int(state.get("consecutive_restarts", 0) or 0)
@@ -365,9 +388,11 @@ class HeartbeatWatchdogV2:
             return {
                 "ok": True,
                 "action": "backoff_wait",
-                "pid": None,
-                "alive": False,
+                "pid": pid_check.get("pid"),
+                "alive": pid_check.get("pid") is not None,
                 "stale_pid_cleaned": bool(pid_check.get("cleaned")),
+                "stale_heartbeat": heartbeat_stale,
+                "last_tick_age_sec": heartbeat_age_sec,
                 "backoff_remaining_sec": round(backoff_sec - elapsed, 3),
                 "consecutive_restarts": consecutive,
             }
@@ -406,12 +431,15 @@ class HeartbeatWatchdogV2:
         return {
             "ok": bool(spawn_result.get("ok", True)),
             "action": "restarted",
+            "reason": "stale_heartbeat" if heartbeat_stale else "dead_or_missing_pid",
             "pid": spawn_result.get("pid"),
             "alive": self._pid_alive(int(spawn_result["pid"]))
             if isinstance(spawn_result.get("pid"), int)
             else False,
             "stale_pid_cleaned": bool(pid_check.get("cleaned")),
             "cleaned_stale_pid": pid_check.get("stale_pid"),
+            "stale_heartbeat": heartbeat_stale,
+            "last_tick_age_sec": heartbeat_age_sec,
             "consecutive_restarts": consecutive + 1,
             "next_backoff_sec": new_state["last_backoff_sec"],
         }

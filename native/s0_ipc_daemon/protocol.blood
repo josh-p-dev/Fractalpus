@@ -1,0 +1,94 @@
+// Fractalpus S0 IPC Daemon Protocol Specification (Blood S0)
+// Defines the JSON-lines IPC wire contract between fractalpus.bus.s0_ipc_client
+// and native.s0_ipc_daemon (Windows Named Pipe / POSIX Unix Domain Socket).
+//
+// Framing:
+//   Each message is a single UTF-8 JSON object terminated by '\n' (LF).
+//   Authentication: per-session 64-hex-char nonce verified via constant-time
+//   comparison on every request (fail closed on mismatch or missing nonce).
+//
+// Opcodes:
+//   ping      - liveness check and uptime/request counters
+//   health    - alias of ping with transport diagnostics
+//   status    - status_view.v1 snapshot (mtime-cached)
+//   directory - load | resolve | register | unregister | rebind
+//   rebind    - atomic logical role rebind across directory and shift cards
+//   send      - durable inbox spool delivery via CommsEnvelopeV1
+//   hook_eval - deterministic S0 hook evaluator (paths, secrets, disjoint globs)
+//   shutdown  - graceful drain, wake blocking listener, remove state/socket, exit 0
+//
+// Error Codes (fail-closed):
+//   ERR_INVALID_JSON      - malformed or non-object JSON request line
+//   ERR_UNAUTHORIZED      - missing or mismatched session nonce
+//   ERR_UNKNOWN_OP        - unrecognized opcode
+//   ERR_INVALID_PARAMS    - missing or invalid request parameters
+//   ERR_INTERNAL          - unhandled server error while executing opcode
+//   ERR_SCHEMA_MISMATCH   - client-side validator rejection (triggers fallback)
+//   ERR_TRANSPORT         - pipe/socket unreachable, timeout, or broken stream
+
+module s0_ipc_protocol;
+
+const PROTOCOL_VERSION: str = "s0_ipc.v1";
+const PIPE_UNLIMITED_INSTANCES: u32 = 255;
+
+enum Opcode {
+    Ping,
+    Health,
+    Status,
+    Directory,
+    Rebind,
+    Send,
+    HookEval,
+    Shutdown,
+}
+
+enum ErrorCode {
+    InvalidJson,
+    Unauthorized,
+    UnknownOp,
+    InvalidParams,
+    Internal,
+    SchemaMismatch,
+    Transport,
+}
+
+enum HookDecision {
+    Allow,
+    Deny,
+    Warn,
+}
+
+struct RequestFrame {
+    op: str,
+    nonce: str,
+    params: Map<str, Any>,
+    id: Optional<str>,
+}
+
+struct ResponseFrame {
+    ok: bool,
+    op: str,
+    data: Any,
+    error: Optional<str>,
+    id: Optional<str>,
+}
+
+struct DaemonState {
+    pid: u64,
+    transport: str,
+    endpoint: str,
+    nonce: str,
+    repo_root: str,
+    ops_dir: str,
+    shifts_dir: Optional<str>,
+    started_at: str,
+}
+
+struct HookEvalResult {
+    ok: bool,
+    hook: str,
+    decision: HookDecision,
+    reason: str,
+    matched_rules: List<str>,
+    elapsed_ms: f64,
+}

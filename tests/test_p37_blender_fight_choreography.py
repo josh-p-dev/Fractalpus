@@ -23,6 +23,7 @@ Covers:
 from __future__ import annotations
 
 import json
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -48,11 +49,13 @@ from fractalpus.ghost_hands.real_3seat_studio_choreographer import (
     SEAT_BROWSER,
     SHARED_GROUNDING_KEY,
     STUDIO_SEATS,
+    _select_before_after_frames,
     run_real_3seat_studio_choreography,
     verify_3seat_studio_manifest,
 )
 from fractalpus.ghost_hands.real_blender_chromium_driver import (
     AntiTkinterViolationError,
+    _capture_browser_container_frame,
     _discover_downloaded_files,
     build_blender_camera_and_lighting_steps,
     build_blender_splash_dismiss_steps,
@@ -604,4 +607,81 @@ def test_fix_c_lmms_setup_dialog_dismissed_after_before_png_and_before_xtest() -
     dismiss_idx = script_block.index("{lmms_dismiss_dialog_cmd}")
     xtest_idx = script_block.index("xtest_actions.sh")
     assert before_idx < dismiss_idx < xtest_idx
+
+
+# ---------------------------------------------------------------------------
+# 7. Phase 37 live-green-lock regressions (frame selection & browser capture)
+# ---------------------------------------------------------------------------
+
+
+def test_select_before_after_frames_prefers_distinct_before_and_after(
+    tmp_path: Path,
+) -> None:
+    anim_frame = tmp_path / "anim_frame_0001.png"
+    blender_before = tmp_path / "blender_before.png"
+    blender_after = tmp_path / "blender_after.png"
+    blender_final = tmp_path / "blender_final.png"
+
+    identical_bytes = b"identical-final-and-anim-bytes"
+    anim_frame.write_bytes(identical_bytes)
+    blender_final.write_bytes(identical_bytes)
+    blender_before.write_bytes(b"blender-before-unique-bytes")
+    blender_after.write_bytes(b"blender-after-unique-bytes")
+
+    before, after, before_sha, after_sha = _select_before_after_frames(
+        [anim_frame, blender_after, blender_before, blender_final]
+    )
+
+    assert before == blender_before
+    assert after == blender_after
+    assert before_sha != after_sha
+
+
+def test_select_before_after_frames_prefers_largest_distinct_anim_frame_without_after(
+    tmp_path: Path,
+) -> None:
+    blender_before = tmp_path / "blender_before.png"
+    anim_same = tmp_path / "anim_frame_0001.png"
+    anim_small = tmp_path / "anim_frame_0002.png"
+    anim_large = tmp_path / "anim_frame_0003.png"
+
+    blender_before.write_bytes(b"before-frame-bytes")
+    anim_same.write_bytes(b"before-frame-bytes")
+    anim_small.write_bytes(b"small-diff")
+    anim_large.write_bytes(b"much-larger-distinct-anim-frame-bytes")
+
+    before, after, before_sha, after_sha = _select_before_after_frames(
+        [anim_same, anim_small, anim_large, blender_before]
+    )
+
+    assert before == blender_before
+    assert after == anim_large
+    assert before_sha != after_sha
+
+
+def test_capture_browser_container_frame_fallback_order_and_graceful_skip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded_cmds: list[list[str]] = []
+
+    def _failing_subprocess(cmd: list[str], *, timeout_s: float = 30.0) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(args=cmd, returncode=127, stdout="", stderr="command not found")
+
+    monkeypatch.setattr(
+        "fractalpus.ghost_hands.real_blender_chromium_driver._run_subprocess_checked",
+        _failing_subprocess,
+    )
+
+    result = _capture_browser_container_frame("docker", "browser-seat-1", 99, "browser_before.png")
+
+    assert result["status"] == "capture_skipped"
+    assert result["frame"] == "browser_before.png"
+    assert len(recorded_cmds) == 3
+
+    joined = [" ".join(cmd) for cmd in recorded_cmds]
+    assert "import -window root" in joined[0]
+    assert "scrot" in joined[1]
+    assert "ffmpeg -y -f x11grab" in joined[2]
+
 

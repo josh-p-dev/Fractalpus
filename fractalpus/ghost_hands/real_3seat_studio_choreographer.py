@@ -315,6 +315,43 @@ def _check_overlap(seats: Sequence[SeatRunResult]) -> bool:
     return False
 
 
+def _select_before_after_frames(seat_pngs: Sequence[Path]) -> tuple[Path, Path, str, str]:
+    """Select (before_frame, after_frame, before_sha256, after_sha256) for purity receipts."""
+    sha_cache: dict[Path, str] = {}
+
+    def _get_sha(path: Path) -> str:
+        digest = sha_cache.get(path)
+        if digest is None:
+            digest = _sha256_file(path)
+            sha_cache[path] = digest
+        return digest
+
+    before_candidates = [p for p in seat_pngs if p.stem.lower().endswith("_before")]
+    before_frame = before_candidates[0] if before_candidates else seat_pngs[0]
+    before_sha = _get_sha(before_frame)
+
+    after_candidates = [p for p in seat_pngs if p.stem.lower().endswith("_after")]
+    for candidate in after_candidates:
+        cand_sha = _get_sha(candidate)
+        if cand_sha != before_sha:
+            return before_frame, candidate, before_sha, cand_sha
+
+    anim_candidates = [p for p in seat_pngs if p.stem.lower().startswith("anim_frame_")]
+    anim_candidates.sort(key=lambda p: (p.stat().st_size, p.name), reverse=True)
+    for candidate in anim_candidates:
+        cand_sha = _get_sha(candidate)
+        if cand_sha != before_sha:
+            return before_frame, candidate, before_sha, cand_sha
+
+    for candidate in reversed(seat_pngs):
+        cand_sha = _get_sha(candidate)
+        if cand_sha != before_sha:
+            return before_frame, candidate, before_sha, cand_sha
+
+    fallback_after = after_candidates[0] if after_candidates else seat_pngs[-1]
+    return before_frame, fallback_after, before_sha, _get_sha(fallback_after)
+
+
 def _discover_seat_media(seat_dir: Path, raw_result: Any = None) -> tuple[list[str], str | None]:
     """Discover real captured .png frames and .wav audio from seat_dir and driver result."""
     png_paths: list[str] = []
@@ -716,8 +753,11 @@ def run_real_3seat_studio_choreography(
                 for p in (artifacts.get("frames") or artifacts.get("png_paths") or ())
                 if Path(str(p)).is_file()
             ]
-            real_before_sha = _sha256_file(seat_pngs[0]) if len(seat_pngs) >= 2 else None
-            real_after_sha = _sha256_file(seat_pngs[-1]) if len(seat_pngs) >= 2 else None
+            if len(seat_pngs) >= 2:
+                _, _, real_before_sha, real_after_sha = _select_before_after_frames(seat_pngs)
+            else:
+                real_before_sha = None
+                real_after_sha = None
             with chain_lock:
                 count = max(1, actions_executed)
                 for _idx in range(count):
@@ -923,8 +963,7 @@ def run_real_3seat_studio_choreography(
             if Path(str(p)).is_file()
         ]
         if len(seat_pngs) >= 2:
-            pre_sha = _sha256_file(seat_pngs[0])
-            post_sha = _sha256_file(seat_pngs[-1])
+            _, _, pre_sha, post_sha = _select_before_after_frames(seat_pngs)
             pixel_delta = 0.05 if pre_sha != post_sha else 0.0
         else:
             pre_sha = hashlib.sha256(f"{active_run_id}:{seat.seat_id}:pre".encode()).hexdigest()

@@ -331,7 +331,7 @@ def resolve_forbidden_patterns_safe(*, cwd: Path | str | None = None) -> tuple[s
     try:
         patterns = _resolve_forbidden_patterns(cwd=cwd)
         if patterns:
-            return tuple(str(p) for p in patterns)
+            return tuple(p.pattern if isinstance(p, re.Pattern) else str(p) for p in patterns)
     except (OSError, RuntimeError, TypeError, ValueError):
         pass
     return _FALLBACK_FORBIDDEN_PATTERNS

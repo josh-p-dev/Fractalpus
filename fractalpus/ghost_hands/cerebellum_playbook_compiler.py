@@ -27,6 +27,22 @@ from typing import Any
 from urllib.parse import urlsplit
 
 SCHEMA_VERSION = "CerebellumPlaybookV1"
+SMARTSCRIPT_V2_SCHEMA_VERSION = "smartscript.v2"
+
+_ALLOWED_DEOPT_STRATEGIES: frozenset[str] = frozenset(
+    {"escalate_jev_s1", "escalate_multimodal_s2", "abort_fail_closed"}
+)
+_ALLOWED_ACTION_CHANNELS: frozenset[str] = frozenset(
+    {"native_api", "post_message", "uia", "send_input"}
+)
+_ALLOWED_JEV_WIRE_TYPES: frozenset[str] = frozenset({"noul", "choice", "score", "box"})
+_ALLOWED_S2_ROLES: frozenset[str] = frozenset(
+    {"compile_dag", "synthesize_jev_pack", "temporal_critic", "heal_atlas"}
+)
+_BANNED_DEOPT_REGEX_KEYS: frozenset[str] = frozenset(
+    {"regex", "verdict_regex", "semantic_regex", "pattern", "match_regex"}
+)
+_SLUG_RE = re.compile(r"[^a-z0-9_]+")
 
 _PLACEHOLDER_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}")
 
@@ -176,6 +192,201 @@ class CerebellumPlaybookV1:
             "provenance_sha256": self.provenance_sha256,
             "created_at_utc": self.created_at_utc,
         }
+
+    def to_smartscript_v2_dag(
+        self,
+        *,
+        include_jev_s1_verify: bool = True,
+        include_multimodal_s2_heal: bool = True,
+        deopt_policy: Mapping[str, Any] | None = None,
+        default_channel: str | None = None,
+        jev_questions: Sequence[Mapping[str, Any]] | None = None,
+        s2_role: str = "heal_atlas",
+        preferred_provider: str | None = None,
+        validate: bool = False,
+    ) -> dict[str, Any]:
+        """Export this playbook as a ``smartscript.v2`` Hybrid DAG dictionary.
+
+        Emits first-class ``ghost_hands_act`` nodes with mandatory GATE-05
+        ``deopt_policy`` (zero regex semantic verdicts), plus optional packed
+        ``jev_s1`` verification and ``multimodal_s2`` healing nodes.
+        """
+        base_deopt = (
+            _validate_deopt_policy(deopt_policy)
+            if deopt_policy is not None
+            else build_deopt_policy()
+        )
+        if default_channel is not None:
+            norm_channel = str(default_channel).strip().lower()
+            if norm_channel not in _ALLOWED_ACTION_CHANNELS:
+                raise ValueError(
+                    f"Unsupported default_channel {default_channel!r}; "
+                    f"expected one of {sorted(_ALLOWED_ACTION_CHANNELS)}"
+                )
+        else:
+            norm_channel = None
+
+        norm_s2_role = str(s2_role).strip().lower()
+        if norm_s2_role not in _ALLOWED_S2_ROLES:
+            raise ValueError(
+                f"Unsupported s2_role {s2_role!r}; "
+                f"expected one of {sorted(_ALLOWED_S2_ROLES)}"
+            )
+
+        plan_id = _slug_identifier(self.playbook_id, fallback="cerebellum_playbook")
+        nodes: list[dict[str, Any]] = []
+        topo_order: list[str] = []
+        tier_b_pause_steps: list[str] = []
+        prev_node_id: str | None = None
+
+        for step in self.steps:
+            action_str = str(step.action).strip()
+            if not action_str:
+                raise ValueError(f"Playbook step {step.index} has empty action")
+            action_slug = _slug_identifier(action_str, fallback="act")
+            node_id = f"act_{step.index:03d}_{action_slug}"
+            if node_id in topo_order:
+                node_id = f"act_{step.index:03d}_{action_slug}_{len(topo_order)}"
+
+            target: dict[str, Any] = {
+                "selector": step.selector,
+                "roi_anchor": list(step.roi_anchor),
+            }
+            if step.url_template:
+                target["url_template"] = step.url_template
+
+            args: dict[str, Any] = {
+                "step_index": step.index,
+                "requires_tier_b_pause": bool(step.requires_tier_b_pause),
+            }
+            if step.value_template:
+                args["value_template"] = step.value_template
+            if step.url_template:
+                args["url_template"] = step.url_template
+
+            spec: dict[str, Any] = {
+                "action": action_str,
+                "deopt_policy": dict(base_deopt),
+                "target": target,
+                "expected_post_state": _normalize_json_value(step.expected_post_state),
+                "args": args,
+            }
+            if norm_channel is not None:
+                spec["channel"] = norm_channel
+
+            if step.requires_tier_b_pause:
+                tier_b_pause_steps.append(node_id)
+
+            depends_on = [prev_node_id] if prev_node_id is not None else []
+            nodes.append(
+                {
+                    "id": node_id,
+                    "kind": "ghost_hands_act",
+                    "depends_on": depends_on,
+                    "optional_stub": False,
+                    "spec": spec,
+                }
+            )
+            topo_order.append(node_id)
+            prev_node_id = node_id
+
+        if include_jev_s1_verify:
+            questions = (
+                _validate_jev_questions(jev_questions)
+                if jev_questions is not None
+                else [
+                    {
+                        "id": "post_state_matches",
+                        "wire_type": "noul",
+                        "prompt": (
+                            f"Verify post-action UI state matches expected playbook "
+                            f"fingerprint for {self.playbook_id}."
+                        ),
+                    },
+                    {
+                        "id": "ui_drift_action",
+                        "wire_type": "choice",
+                        "options": ["proceed", "revise", "hold", "escalate"],
+                        "prompt": (
+                            f"Classify any UI layout drift observed after executing "
+                            f"playbook {self.playbook_id}."
+                        ),
+                    },
+                ]
+            )
+            jev_node_id = f"verify_{plan_id}_s1"
+            depends_on = [prev_node_id] if prev_node_id is not None else []
+            nodes.append(
+                {
+                    "id": jev_node_id,
+                    "kind": "jev_s1",
+                    "depends_on": depends_on,
+                    "optional_stub": False,
+                    "spec": {
+                        "trigger": "on_post_action",
+                        "questions": questions,
+                        "expected_ui_fingerprint": self.expected_ui_fingerprint,
+                        "playbook_id": self.playbook_id,
+                    },
+                }
+            )
+            topo_order.append(jev_node_id)
+            prev_node_id = jev_node_id
+
+        if include_multimodal_s2_heal:
+            s2_spec: dict[str, Any] = {
+                "prompt_template": (
+                    f"Analyze any deopt bailout or UI drift for playbook "
+                    f"'{self.playbook_id}' (expected fingerprint: "
+                    f"{self.expected_ui_fingerprint}) and propose a healed "
+                    f"smartscript.v2 patch."
+                ),
+                "s2_role": norm_s2_role,
+                "output_schema": "json_object",
+                "playbook_id": self.playbook_id,
+            }
+            if preferred_provider is not None and str(preferred_provider).strip():
+                s2_spec["preferred_provider"] = str(preferred_provider).strip()
+
+            s2_node_id = f"heal_{plan_id}_s2"
+            depends_on = [prev_node_id] if prev_node_id is not None else []
+            nodes.append(
+                {
+                    "id": s2_node_id,
+                    "kind": "multimodal_s2",
+                    "depends_on": depends_on,
+                    "optional_stub": False,
+                    "spec": s2_spec,
+                }
+            )
+            topo_order.append(s2_node_id)
+
+        dag: dict[str, Any] = {
+            "schema_version": SMARTSCRIPT_V2_SCHEMA_VERSION,
+            "plan_id": plan_id,
+            "nodes": nodes,
+            "topo_order": topo_order,
+            "metadata": {
+                "source_schema_version": self.schema_version,
+                "playbook_id": self.playbook_id,
+                "source_trace_count": self.source_trace_count,
+                "source_trace_digests": list(self.source_trace_digests),
+                "parameter_names": list(self.parameter_names),
+                "expected_ui_fingerprint": self.expected_ui_fingerprint,
+                "replay_cost_usd": float(self.replay_cost_usd),
+                "provenance_sha256": self.provenance_sha256,
+                "created_at_utc": self.created_at_utc,
+                "tier_b_pause_steps": tier_b_pause_steps,
+                "deopt_policy": dict(base_deopt),
+            },
+        }
+
+        if validate:
+            from fractalpus.smartscripts.dag import lift_plan
+
+            lift_plan(dag)
+
+        return dag
 
 
 @dataclass(frozen=True)
@@ -1275,6 +1486,116 @@ def compile_playbook_from_traces(
     )
 
 
+def _slug_identifier(value: str, fallback: str = "step") -> str:
+    slug = _SLUG_RE.sub("_", str(value).strip().lower()).strip("_")
+    return slug or fallback
+
+
+def build_deopt_policy(
+    *,
+    on_selector_drift: str = "escalate_jev_s1",
+    fallback_vision: bool = True,
+    emit_deopt_bailout: bool = True,
+) -> dict[str, Any]:
+    """Build a GATE-05 compliant ``deopt_policy`` dict (zero regex verdicts)."""
+    strategy = str(on_selector_drift).strip().lower()
+    if strategy not in _ALLOWED_DEOPT_STRATEGIES:
+        raise ValueError(
+            f"Invalid on_selector_drift {on_selector_drift!r}; "
+            f"expected one of {sorted(_ALLOWED_DEOPT_STRATEGIES)}"
+        )
+    return {
+        "on_selector_drift": strategy,
+        "fallback_vision": bool(fallback_vision),
+        "emit_deopt_bailout": bool(emit_deopt_bailout),
+    }
+
+
+def _validate_deopt_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(policy, Mapping) or not policy:
+        raise ValueError("deopt_policy must be a non-empty mapping")
+    normalized = dict(policy)
+    bad_keys = sorted(k for k in normalized if str(k).strip().lower() in _BANNED_DEOPT_REGEX_KEYS)
+    if bad_keys:
+        raise ValueError(
+            f"deopt_policy must not contain regex semantic verdict keys: {bad_keys}"
+        )
+    strategy = str(normalized.get("on_selector_drift", "")).strip().lower()
+    if strategy not in _ALLOWED_DEOPT_STRATEGIES:
+        raise ValueError(
+            f"Invalid deopt_policy.on_selector_drift {normalized.get('on_selector_drift')!r}; "
+            f"expected one of {sorted(_ALLOWED_DEOPT_STRATEGIES)}"
+        )
+    normalized["on_selector_drift"] = strategy
+    normalized.setdefault("fallback_vision", True)
+    normalized.setdefault("emit_deopt_bailout", True)
+    return normalized
+
+
+def _validate_jev_questions(
+    questions: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    if isinstance(questions, (str, bytes)) or not isinstance(questions, Sequence) or not questions:
+        raise ValueError("jev_questions must be a non-empty sequence of mappings")
+    validated: list[dict[str, Any]] = []
+    for idx, q in enumerate(questions):
+        if not isinstance(q, Mapping):
+            raise TypeError(f"jev_questions[{idx}] must be a mapping")
+        q_copy = dict(q)
+        wire_type = q_copy.get("wire_type")
+        if wire_type not in _ALLOWED_JEV_WIRE_TYPES:
+            raise ValueError(
+                f"jev_questions[{idx}]: invalid wire_type {wire_type!r}; "
+                f"allowed={sorted(_ALLOWED_JEV_WIRE_TYPES)} ('json' is forbidden)"
+            )
+        validated.append(q_copy)
+    return validated
+
+
+def compile_to_smartscript_v2(
+    traces_or_playbook: CerebellumPlaybookV1 | Sequence[Mapping[str, Any]],
+    *,
+    playbook_id: str = "",
+    min_repeats: int = 3,
+    allow_loopback_hosts: Sequence[str] = (),
+    resolver: Callable[[str], Any] | None = None,
+    include_jev_s1_verify: bool = True,
+    include_multimodal_s2_heal: bool = True,
+    deopt_policy: Mapping[str, Any] | None = None,
+    default_channel: str | None = None,
+    jev_questions: Sequence[Mapping[str, Any]] | None = None,
+    s2_role: str = "heal_atlas",
+    preferred_provider: str | None = None,
+    validate: bool = False,
+) -> dict[str, Any]:
+    """Unified compiler producing a ``smartscript.v2`` DAG dict from traces or a playbook."""
+    if isinstance(traces_or_playbook, CerebellumPlaybookV1):
+        playbook = traces_or_playbook
+    else:
+        resolved_id = playbook_id.strip()
+        if not resolved_id:
+            raise PlaybookCompilationError(
+                "playbook_id must be a non-empty string when compiling from traces"
+            )
+        playbook = compile_playbook_from_traces(
+            traces_or_playbook,
+            playbook_id=resolved_id,
+            min_repeats=min_repeats,
+            allow_loopback_hosts=allow_loopback_hosts,
+            resolver=resolver,
+        )
+    return playbook.to_smartscript_v2_dag(
+        include_jev_s1_verify=include_jev_s1_verify,
+        include_multimodal_s2_heal=include_multimodal_s2_heal,
+        deopt_policy=deopt_policy,
+        default_channel=default_channel,
+        jev_questions=jev_questions,
+        s2_role=s2_role,
+        preferred_provider=preferred_provider,
+        validate=validate,
+    )
+
+
 def replay_playbook(
     playbook: CerebellumPlaybookV1,
     *,
@@ -1301,6 +1622,7 @@ def replay_playbook(
 
 __all__ = [
     "SCHEMA_VERSION",
+    "SMARTSCRIPT_V2_SCHEMA_VERSION",
     "CerebellumPlaybookCompiler",
     "CerebellumPlaybookReplayer",
     "CerebellumPlaybookV1",
@@ -1308,7 +1630,9 @@ __all__ = [
     "PlaybookIntegrityError",
     "PlaybookStep",
     "ReplayOutcome",
+    "build_deopt_policy",
     "compile_playbook_from_traces",
+    "compile_to_smartscript_v2",
     "compute_ui_fingerprint",
     "replay_playbook",
 ]

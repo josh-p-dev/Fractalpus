@@ -19,6 +19,7 @@ from typing import Any
 from fractalpus.fleet.cross_project_handoff import (
     BucketAAirlockError,
     CrossProjectHandoffRelay,
+    TaskHandoffEnvelope,
 )
 from fractalpus.fleet.fleet_manifest import (
     FleetAirgapViolationError,
@@ -37,6 +38,7 @@ from fractalpus.resource_lease import (
     LeaseOwnershipError,
     ResourceLeaseManager,
 )
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 LaneRunner = Callable[[FleetRepo, dict[str, int]], bool | dict[str, Any]]
 RollbackRunner = Callable[[FleetRepo, dict[str, int], str], bool | dict[str, Any]]
@@ -294,6 +296,7 @@ def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
                 capture_output=True,
                 check=False,
                 timeout=10.0,
+                **windows_silent_subprocess_kwargs(),
             )
         except (OSError, subprocess.SubprocessError):
             try:
@@ -335,12 +338,17 @@ def _run_supervised_subprocess(
         "stderr": subprocess.PIPE,
         "text": True,
     }
+    base_creationflags = 0
     if os.name == "nt":
-        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        base_creationflags = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
     else:
         popen_kwargs["start_new_session"] = True
 
-    proc = subprocess.Popen(cmd, **popen_kwargs)
+    proc = subprocess.Popen(
+        cmd,
+        **popen_kwargs,
+        **windows_silent_subprocess_kwargs(creationflags=base_creationflags),
+    )
     stdout_chunks: list[str] = []
     stderr_chunks: list[str] = []
 
@@ -1268,8 +1276,176 @@ def rollback_wave(
     return result
 
 
+def propagate_micro_release(
+    manifest: FleetManifest,
+    *,
+    release_tag: str,
+    expected_version: str,
+    source_repo: str = "fractalpus",
+    source_visibility: str = "private",
+    context_payload: dict[str, Any] | None = None,
+    handoff_relay: CrossProjectHandoffRelay | None = None,
+    lane_runner: LaneRunner | None = None,
+    probe_fn: Callable[[Any], dict[str, Any] | str] | None = None,
+    rollback_fn: Callable[[Any, str], bool | dict[str, Any]] | None = None,
+    state_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Propagate a micro-release across enrolled fleet repos with airlock and convergence checks.
+
+    1. Validates DAG acyclicity and airgap invariants via ``plan(manifest, strict=True)``.
+    2. For each repo in wave order, enforces strict public/private airlock validation
+       on a ``TaskHandoffEnvelope`` via ``CrossProjectHandoffRelay`` (fail-closed:
+       raises ``BucketAAirlockError`` before any propagation occurs).
+    3. Propagates each repo in wave order via ``lane_runner`` (if provided) or marks propagated.
+    4. Runs post-release live parity & version convergence verification via
+       ``ReleasePostVerifier.verify_fleet_convergence(...)``.
+    5. On version/parity mismatch, ensures rollback is triggered (via ``rollback_fn``
+       and/or ``rollback_wave``), marks ``ok=False``, ``converged=False``,
+       ``rollback_triggered=True``, and attaches ``convergence_receipt``.
+    6. Persists state atomically when ``state_path`` is provided.
+    """
+    wave_plan = plan(manifest, strict=True)
+    by_name = manifest.by_name()
+    waves: list[list[str]] = wave_plan["waves"]
+    relay = handoff_relay or CrossProjectHandoffRelay()
+    run_id = f"microrel-{uuid.uuid4().hex[:12]}"
+    started_at = _utc_now_iso()
+    base_context = dict(context_payload or {})
+
+    # Phase 1: Fail-closed Bucket-A airlock check for every repo in wave order.
+    handoff_receipts: list[dict[str, Any]] = []
+    for wave_idx, wave_repos in enumerate(waves):
+        for repo_name in wave_repos:
+            repo = by_name[repo_name]
+            envelope = TaskHandoffEnvelope(
+                handoff_id=f"{run_id}-{uuid.uuid4().hex[:8]}",
+                correlation_id=f"corr-{uuid.uuid4().hex[:12]}",
+                source_repo=source_repo,
+                source_visibility=source_visibility,
+                target_repo=repo.name,
+                target_visibility=repo.visibility,
+                task_title=f"micro-release:{release_tag}",
+                task_instructions=(
+                    f"Propagate micro-release '{release_tag}' "
+                    f"(expected version '{expected_version}') to '{repo.name}'."
+                ),
+                context_payload={
+                    **base_context,
+                    "release_tag": release_tag,
+                    "expected_version": expected_version,
+                    "wave": wave_idx,
+                },
+            ).with_computed_digest()
+            relay.scanner.assert_clean(envelope)
+            handoff_receipts.append(envelope.to_dict())
+
+    # Phase 2: Execute propagation per repo in wave order.
+    repo_results: dict[str, dict[str, Any]] = {}
+    propagated_repos: list[str] = []
+    failed_repos: list[str] = []
+    for wave_idx, wave_repos in enumerate(waves):
+        for repo_name in wave_repos:
+            repo = by_name[repo_name]
+            if lane_runner is not None:
+                try:
+                    raw = lane_runner(repo, {})
+                    details = _normalize_runner_result(raw)
+                except Exception as exc:  # noqa: BLE001
+                    details = {"ok": False, "outcome": "exception", "error": str(exc)}
+                lane_ok = bool(details.get("ok", False))
+                entry: dict[str, Any] = {
+                    "name": repo.name,
+                    "wave": wave_idx,
+                    "status": "propagated" if lane_ok else "failed",
+                    "outcome": str(details.get("outcome") or ("propagated" if lane_ok else "runner_failed")),
+                    "ok": lane_ok,
+                    "executed": True,
+                    "rolled_back": False,
+                    "rollback_completed": False,
+                    "error": "" if lane_ok else str(details.get("error") or f"runner returned ok=False for '{repo.name}'"),
+                }
+                for key, val in details.items():
+                    if key not in entry:
+                        entry[key] = val
+                repo_results[repo.name] = entry
+                if lane_ok:
+                    propagated_repos.append(repo.name)
+                else:
+                    failed_repos.append(repo.name)
+            else:
+                repo_results[repo.name] = {
+                    "name": repo.name,
+                    "wave": wave_idx,
+                    "status": "propagated",
+                    "outcome": "propagated",
+                    "ok": True,
+                    "executed": True,
+                    "rolled_back": False,
+                    "rollback_completed": False,
+                    "error": "",
+                }
+                propagated_repos.append(repo.name)
+
+    # Phase 3: Post-release live parity & version convergence verification.
+    from fractalpus.fleet.release_post_verifier import ReleasePostVerifier
+
+    enrolled_repos = [by_name[name] for wave in waves for name in wave]
+    verifier = ReleasePostVerifier()
+    convergence_receipt = verifier.verify_fleet_convergence(
+        enrolled_repos,
+        expected_version=expected_version,
+        release_tag=release_tag,
+        probe_fn=probe_fn,
+        rollback_fn=rollback_fn,
+    )
+    convergence_dict = convergence_receipt.to_dict()
+    converged = bool(convergence_receipt.converged)
+    mismatched_repos = list(convergence_receipt.mismatched_repos)
+    rollback_triggered = bool(convergence_receipt.rollback_triggered)
+    rollback_wave_receipt: dict[str, Any] | None = None
+
+    if not converged:
+        rollback_triggered = True
+        if rollback_fn is None and mismatched_repos and any(by_name[r].rollback_command for r in mismatched_repos if r in by_name):
+            rollback_wave_receipt = rollback_wave(
+                manifest,
+                state_path=state_path,
+                failed_repos=[r for r in mismatched_repos if r in by_name],
+                owner_cid=run_id,
+            )
+
+    overall_ok = converged and not failed_repos
+    result: dict[str, Any] = {
+        "ok": overall_ok,
+        "run_id": run_id,
+        "name": manifest.name,
+        "release_tag": release_tag,
+        "expected_version": expected_version,
+        "source_repo": source_repo,
+        "source_visibility": source_visibility,
+        "started_at": started_at,
+        "finished_at": _utc_now_iso(),
+        "waves": waves,
+        "repos": repo_results,
+        "propagated_repos": sorted(propagated_repos),
+        "failed_repos": sorted(failed_repos),
+        "mismatched_repos": mismatched_repos,
+        "converged": converged,
+        "rollback_triggered": rollback_triggered,
+        "convergence_receipt": convergence_dict,
+        "handoffs": handoff_receipts,
+        "state_path": str(state_path) if state_path is not None else None,
+    }
+    if rollback_wave_receipt is not None:
+        result["rollback_wave"] = rollback_wave_receipt
+
+    _write_state_atomic(state_path, result)
+    return result
+
+
 __all__ = [
     "plan",
+    "propagate_micro_release",
     "rollback_wave",
     "run_wave",
     "status",

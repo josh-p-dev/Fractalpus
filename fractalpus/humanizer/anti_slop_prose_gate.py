@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+import hashlib
 import math
 import re
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 __all__ = [
@@ -14,6 +15,8 @@ __all__ = [
     "audit_s0_leaks_only",
     "audit_source_grounding",
     "audit_taste_jev_s1",
+    "enforce_anti_slop_gate",
+    "gate_podcast_turn",
     "repair_slop_deterministic",
     "resolve_jev_model_slug",
 ]
@@ -26,7 +29,7 @@ def resolve_jev_model_slug() -> str:
 
         if isinstance(MODEL_SLUG_JEV_1_16_0, str) and MODEL_SLUG_JEV_1_16_0.strip():
             return MODEL_SLUG_JEV_1_16_0.strip()
-    except Exception:
+    except (ImportError, AttributeError, KeyError, TypeError, ValueError):
         pass
     try:
         from scripts.config_loader import resolve_jev_config
@@ -35,7 +38,7 @@ def resolve_jev_model_slug() -> str:
         model = cfg.get("model") if isinstance(cfg, Mapping) else None
         if isinstance(model, str) and model.strip():
             return model.strip()
-    except Exception:
+    except (ImportError, AttributeError, KeyError, TypeError, ValueError):
         pass
     from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
 
@@ -290,21 +293,10 @@ def audit_prose_slop(
                 and len(chapters_for_family) < max_metaphor_reuse_chapters
             ):
                 chapters_for_family.add(current_chapter_idx)
-            elif current_chapter_idx not in chapters_for_family:
-                metaphor_repetition_count += 1
-                findings.append(
-                    {
-                        "kind": "metaphor_repetition",
-                        "line_number": line_no,
-                        "chapter": current_chapter,
-                        "snippet": _snippet(raw_line),
-                        "detail": (
-                            f"Metaphor family '{family}' reused beyond allowed "
-                            f"{max_metaphor_reuse_chapters} chapter(s) via '{hit.group(0)}'."
-                        ),
-                    }
-                )
-            elif len(chapters_for_family) > max_metaphor_reuse_chapters:
+            elif (
+                current_chapter_idx not in chapters_for_family
+                or len(chapters_for_family) > max_metaphor_reuse_chapters
+            ):
                 metaphor_repetition_count += 1
                 findings.append(
                     {
@@ -541,17 +533,18 @@ def audit_taste_jev_s1(
     """S1 hosted Jev Noul taste check replacing hardcoded regex metaphor substitution."""
     model_slug = resolve_jev_model_slug()
     normalized_mode = (mode or "auto").strip().lower()
-    if deterministic or normalized_mode in {"offline", "deterministic"}:
-        if jev_fn is None:
-            return {
-                "ok": True,
-                "status": "skipped",
-                "backend": "offline_deterministic",
-                "model": model_slug,
-                "hosted_jev_invoked": False,
-                "reason": "deterministic_mode",
-                "taste_flags": [],
-            }
+    if (
+        deterministic or normalized_mode in {"offline", "deterministic"}
+    ) and jev_fn is None:
+        return {
+            "ok": True,
+            "status": "skipped",
+            "backend": "offline_deterministic",
+            "model": model_slug,
+            "hosted_jev_invoked": False,
+            "reason": "deterministic_mode",
+            "taste_flags": [],
+        }
 
     questions: list[dict[str, str]] = [
         {
@@ -591,7 +584,7 @@ def audit_taste_jev_s1(
                 "answer": payload,
                 "taste_flags": taste_flags,
             }
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return {
                 "ok": True,
                 "status": "error",
@@ -627,7 +620,7 @@ def audit_taste_jev_s1(
             "answer": answer,
             "taste_flags": taste_flags,
         }
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return {
             "ok": True,
             "status": "error",
@@ -676,6 +669,101 @@ def repair_slop_deterministic(
     if text.endswith("\n") and result:
         result += "\n"
     return result
+
+
+def _count_finding_kinds(findings: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for finding in findings:
+        kind = str(finding.get("kind", "unknown"))
+        counts[kind] = counts.get(kind, 0) + 1
+    return counts
+
+
+def enforce_anti_slop_gate(
+    text: str,
+    *,
+    auto_repair: bool = True,
+    strict_zero: bool = False,
+    max_contrast_per_3k: int = 1,
+    max_sycophant_per_3k: int = 1,
+    max_metaphor_reuse_chapters: int = 1,
+) -> dict[str, Any]:
+    """Audit text with ``audit_prose_slop``, optionally auto-repair, and return a provenance receipt."""
+    content = text or ""
+    initial_audit = audit_prose_slop(
+        content,
+        max_contrast_per_3k=max_contrast_per_3k,
+        max_sycophant_per_3k=max_sycophant_per_3k,
+        max_metaphor_reuse_chapters=max_metaphor_reuse_chapters,
+        strict_zero=strict_zero,
+    )
+    flagged_jargon_slop_count = int(initial_audit["total_slop_findings"])
+
+    if auto_repair and flagged_jargon_slop_count > 0:
+        final_text = repair_slop_deterministic(content)
+        final_audit = audit_prose_slop(
+            final_text,
+            max_contrast_per_3k=max_contrast_per_3k,
+            max_sycophant_per_3k=max_sycophant_per_3k,
+            max_metaphor_reuse_chapters=max_metaphor_reuse_chapters,
+            strict_zero=strict_zero,
+        )
+    else:
+        final_text = content
+        final_audit = initial_audit
+
+    before_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    after_sha256 = hashlib.sha256(final_text.encode("utf-8")).hexdigest()
+    remaining_slop_count = int(final_audit["total_slop_findings"])
+
+    rewrite_provenance = {
+        "rewritten": bool(final_text != content),
+        "auto_repair_enabled": bool(auto_repair),
+        "before_sha256": before_sha256,
+        "after_sha256": after_sha256,
+        "initial_finding_count": flagged_jargon_slop_count,
+        "remaining_finding_count": remaining_slop_count,
+        "resolved_finding_count": max(0, flagged_jargon_slop_count - remaining_slop_count),
+        "initial_finding_kinds": _count_finding_kinds(initial_audit["findings"]),
+        "remaining_finding_kinds": _count_finding_kinds(final_audit["findings"]),
+    }
+
+    return {
+        "schema": "AntiSlopGateReceiptV1",
+        "ok": bool(final_audit["ok"]),
+        "status": "passed" if final_audit["ok"] else "failed",
+        "flagged_jargon_slop_count": flagged_jargon_slop_count,
+        "remaining_slop_count": remaining_slop_count,
+        "rewrite_provenance": rewrite_provenance,
+        "initial_audit": initial_audit,
+        "final_audit": final_audit,
+        "reasons": list(final_audit["reasons"]),
+        "text": final_text,
+    }
+
+
+def gate_podcast_turn(
+    speaker: str,
+    text: str,
+    *,
+    auto_repair: bool = True,
+    strict_zero: bool = False,
+) -> dict[str, Any]:
+    """Gate a single podcast speaker turn and return an anti-slop receipt with ``speaker``."""
+    speaker_label = (speaker or "").strip()
+    formatted = f"{speaker_label}: {text}" if speaker_label else (text or "")
+    receipt = enforce_anti_slop_gate(
+        formatted,
+        auto_repair=auto_repair,
+        strict_zero=strict_zero,
+    )
+    if speaker_label:
+        prefix = f"{speaker_label}:"
+        out_text = str(receipt["text"])
+        if out_text.startswith(prefix):
+            receipt["text"] = out_text[len(prefix) :].lstrip()
+    receipt["speaker"] = speaker
+    return receipt
 
 
 class ProseSlopAuditor:
@@ -939,9 +1027,12 @@ def _anchor_matches_text(anchor: str, haystack: str) -> bool:
         return True
 
     # Issue/PR numbers (#3048 -> 3048)
-    if low_anc.startswith("#") and low_anc[1:].isdigit():
-        if re.search(rf"\b{re.escape(low_anc[1:])}\b", low_hay):
-            return True
+    if (
+        low_anc.startswith("#")
+        and low_anc[1:].isdigit()
+        and re.search(rf"\b{re.escape(low_anc[1:])}\b", low_hay)
+    ):
+        return True
 
     # Version numbers (v5.2.0 -> version 5.2 / 5.2.0 / 5.2)
     ver_m = re.match(r"^v(\d+\.\d+)(?:\.0)?$", low_anc)
@@ -962,14 +1053,13 @@ def _anchor_matches_text(anchor: str, haystack: str) -> bool:
 
     # Unit spacing (12ms <-> 12 ms)
     unit_m = re.match(r"^(\d+(?:\.\d+)?)\s*([a-z%]+)$", low_anc)
-    if unit_m:
-        if re.search(
+    return bool(
+        unit_m
+        and re.search(
             rf"\b{re.escape(unit_m.group(1))}\s*{re.escape(unit_m.group(2))}\b",
             low_hay,
-        ):
-            return True
-
-    return False
+        )
+    )
 
 
 def _split_script_chapters(script: str) -> list[tuple[str, str]]:

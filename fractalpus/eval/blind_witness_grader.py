@@ -14,15 +14,15 @@ Enforces strict separation between:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
 import hashlib
 import json
 import os
 import re
-from typing import Any, Literal
 import urllib.error
 import urllib.request
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
 
 from fractalpus.eval.grader_quarantine import (
     FAULT_TAXONOMY,
@@ -85,7 +85,39 @@ _CANDIDATE_DIFF_KEYS: frozenset[str] = frozenset(
     }
 )
 
-_ISOLATION_FORBIDDEN_KEYS: frozenset[str] = _BUILDER_SELF_REPORT_KEYS | _CANDIDATE_DIFF_KEYS
+_CANDIDATE_IDENTITY_LEAKAGE_KEYS: frozenset[str] = frozenset(
+    {
+        "candidate_id",
+        "candidate_label",
+        "candidate_name",
+        "author",
+        "author_id",
+        "author_name",
+        "model",
+        "model_id",
+        "model_name",
+        "model_slug",
+        "provider",
+        "vendor",
+        "label",
+        "gold_label",
+        "ground_truth",
+        "expected_verdict",
+        "expected_outcome",
+        "winner",
+        "rank",
+        "is_baseline",
+        "is_candidate",
+        "agent_id",
+        "builder_id",
+        "team",
+        "origin_model",
+    }
+)
+
+_ISOLATION_FORBIDDEN_KEYS: frozenset[str] = (
+    _BUILDER_SELF_REPORT_KEYS | _CANDIDATE_DIFF_KEYS | _CANDIDATE_IDENTITY_LEAKAGE_KEYS
+)
 
 
 class IsolationViolationError(ValueError):
@@ -251,7 +283,13 @@ def ground_expectations(spec: Mapping[str, Any] | str) -> ExpectationGround:
     if not isinstance(spec, Mapping):
         raise TypeError(f"spec must be a mapping or str, got {type(spec).__name__}")
 
-    ignored = tuple(sorted(str(k) for k in spec.keys() if str(k).lower() in _BUILDER_SELF_REPORT_KEYS))
+    ignored = tuple(
+        sorted(
+            str(k)
+            for k in spec
+            if str(k).lower() in (_BUILDER_SELF_REPORT_KEYS | _CANDIDATE_IDENTITY_LEAKAGE_KEYS)
+        )
+    )
     spec_id = str(spec.get("spec_id") or spec.get("issue_id") or spec.get("contract_id") or "unspecified").strip()
     requirements = _coerce_str_tuple(
         spec.get("requirements") or spec.get("asked") or spec.get("goal") or spec.get("body") or spec.get("description")
@@ -281,7 +319,11 @@ def strip_builder_self_praise(raw_evidence: Mapping[str, Any]) -> ObservedArtifa
         raise TypeError(f"raw_evidence must be a mapping, got {type(raw_evidence).__name__}")
 
     stripped_fields = tuple(
-        sorted(str(k) for k in raw_evidence.keys() if str(k).lower() in _BUILDER_SELF_REPORT_KEYS)
+        sorted(
+            str(k)
+            for k in raw_evidence
+            if str(k).lower() in (_BUILDER_SELF_REPORT_KEYS | _CANDIDATE_IDENTITY_LEAKAGE_KEYS)
+        )
     )
 
     changed_files = _coerce_str_tuple(raw_evidence.get("changed_files"))
@@ -489,7 +531,7 @@ def resolve_jev_s1_model() -> str:
         slug = getattr(_cfg, "MODEL_SLUG_JEV_1_16_0", None)
         if isinstance(slug, str) and slug.strip():
             return slug.strip()
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001, S110
         pass
     try:
         from fractalpus import jev_adapter as _ja
@@ -497,7 +539,7 @@ def resolve_jev_s1_model() -> str:
         slug = getattr(_ja, "DEFAULT_MODEL", None)
         if isinstance(slug, str) and slug.strip():
             return slug.strip()
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001, S110
         pass
     return ""
 
@@ -599,10 +641,10 @@ def build_isolated_witness_envelope(
     forbidden_spec_keys: list[str] = []
     if isinstance(original_spec, Mapping):
         forbidden_spec_keys = sorted(
-            str(k) for k in original_spec.keys() if str(k).lower() in _ISOLATION_FORBIDDEN_KEYS
+            str(k) for k in original_spec if str(k).lower() in _ISOLATION_FORBIDDEN_KEYS
         )
     forbidden_ev_keys = sorted(
-        str(k) for k in raw_observed_evidence.keys() if str(k).lower() in _ISOLATION_FORBIDDEN_KEYS
+        str(k) for k in raw_observed_evidence if str(k).lower() in _ISOLATION_FORBIDDEN_KEYS
     )
     all_forbidden = tuple(sorted(set(forbidden_spec_keys) | set(forbidden_ev_keys)))
 
@@ -805,7 +847,7 @@ def _default_s2_openrouter_client(witness_payload: dict[str, Any]) -> Mapping[st
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=45) as resp:  # noqa: S310
+        with urllib.request.urlopen(req, timeout=45) as resp:
             parsed = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
         raise RuntimeError(f"openrouter_s2_error:{type(exc).__name__}") from exc
@@ -1158,17 +1200,98 @@ def audit_contested_failure_subject(
     return out
 
 
+def run_blind_witness_eval_pipeline(
+    *,
+    candidate_id: str,
+    spec: Mapping[str, Any] | str,
+    evidence: Mapping[str, Any],
+    judge_fn: JudgeFn | None,
+    broken_variants: Mapping[str, Mapping[str, Any]] | None = None,
+    dag: Any | None = None,
+    run_judge_perturbation: bool = True,
+) -> dict[str, Any]:
+    """Run the end-to-end blind witness evaluation pipeline with perturbation checks and DAG provenance."""
+    from fractalpus.eval.consequential_perturbation import (
+        run_perturbation_suite,
+        verify_behavioral_perturbation_sensitivity,
+    )
+    from fractalpus.eval.faculty_evidence_dag import FacultyEvidenceDAG
+
+    base_payload: dict[str, Any] = {"spec": spec, "evidence": evidence}
+    blind_verdict = grade_blind_witness(base_payload, judge_fn)
+
+    judge_report = (
+        run_perturbation_suite(grade_blind_witness, base_payload).to_dict()
+        if run_judge_perturbation
+        else None
+    )
+
+    sensitivity_receipt = (
+        verify_behavioral_perturbation_sensitivity(
+            lambda ev: grade_blind_witness({"spec": spec, "evidence": ev}, judge_fn),
+            evidence,
+            broken_variants,
+        ).to_dict()
+        if broken_variants is not None
+        else None
+    )
+
+    if blind_verdict["decision"] != "act":
+        final_decision = blind_verdict["decision"]
+        final_reason = str(blind_verdict["reason"])
+    elif judge_report is not None and not judge_report["consequential"]:
+        final_decision = "hold"
+        final_reason = "cosmetic_grader_perturbation_failed"
+    elif sensitivity_receipt is not None and not sensitivity_receipt["sensitive"]:
+        final_decision = "hold"
+        final_reason = str(sensitivity_receipt["reason"])
+    else:
+        final_decision = "act"
+        final_reason = "verified_blind_witness_and_perturbation_pass"
+
+    active_dag = dag if dag is not None else FacultyEvidenceDAG()
+    perturbation_payload = {
+        "judge_perturbation": judge_report,
+        "behavioral_sensitivity": sensitivity_receipt,
+    }
+    provenance = active_dag.record_eval_provenance(
+        candidate_id=candidate_id,
+        candidate_payload={
+            "candidate_id": candidate_id,
+            "expectation_digest": blind_verdict["expectation_digest"],
+            "evidence_digest": blind_verdict["evidence_digest"],
+        },
+        blind_witness_verdict=blind_verdict,
+        perturbation_receipt=perturbation_payload,
+        final_decision=final_decision,
+        final_reason=final_reason,
+    )
+    integrity = active_dag.verify_integrity()
+
+    return {
+        "decision": final_decision,
+        "outcome": final_decision,
+        "reason": final_reason,
+        "candidate_id": candidate_id,
+        "blind_witness_verdict": blind_verdict,
+        "judge_perturbation_report": judge_report,
+        "perturbation_sensitivity_receipt": sensitivity_receipt,
+        "provenance": provenance,
+        "integrity": integrity,
+    }
+
+
 __all__ = [
-    "BlindWitnessVerdict",
     "DEFAULT_DEFECTIVE_GRADER_CONFIDENCE",
     "DEFAULT_OPENROUTER_FLOOR_MODEL",
+    "VALID_FAULT_CLASSIFICATIONS",
+    "BlindWitnessVerdict",
     "ExpectationGround",
     "FaultAttributionResult",
     "FaultClassification",
     "IsolatedWitnessEnvelope",
     "IsolationViolationError",
     "ObservedArtifactEvidence",
-    "VALID_FAULT_CLASSIFICATIONS",
     "audit_contested_failure",
     "audit_contested_failure_subject",
     "build_isolated_witness_envelope",
@@ -1176,5 +1299,6 @@ __all__ = [
     "grade_blind_witness",
     "ground_expectations",
     "resolve_jev_s1_model",
+    "run_blind_witness_eval_pipeline",
     "strip_builder_self_praise",
 ]

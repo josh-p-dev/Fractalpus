@@ -12,10 +12,14 @@ import subprocess
 import sys
 import wave
 from array import array
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from fractalpus.humanizer.anti_slop_prose_gate import (
+    enforce_anti_slop_gate,
+    gate_podcast_turn,
+)
 from fractalpus.podcast.kokoro_driver import discover_kokoro_runtime
 from fractalpus.quality.deliverable_qa_gate import (
     compute_source_sha256,
@@ -604,6 +608,190 @@ def plan_episode(
     return base
 
 
+def probe_execution_backend(
+    *,
+    prefer_cuda: bool = True,
+    probe_fn: Callable[[], Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Probe CUDA/CPU execution backend honestly without fabricating GPU availability."""
+    probe: Mapping[str, Any] | None = None
+    try:
+        raw = probe_fn() if probe_fn is not None else discover_kokoro_runtime(deep_import=False)
+        if isinstance(raw, Mapping):
+            probe = raw
+    except Exception:
+        probe = None
+
+    cuda_available = False
+    raw_device_name: Any = None
+    if isinstance(probe, Mapping):
+        backend_str = str(probe.get("backend") or "").lower()
+        device_str = str(probe.get("device") or "").lower()
+        cuda_available = (
+            probe.get("cuda_available") is True
+            or "cuda" in backend_str
+            or device_str.startswith("cuda")
+        )
+        raw_device_name = probe.get("cuda_device_name") or probe.get("device_name")
+
+    selected_backend = "cuda" if (prefer_cuda and cuda_available) else "cpu"
+    fallback_used = bool(prefer_cuda and not cuda_available)
+    fallback_reason = "cuda_unavailable_fallback_cpu" if fallback_used else None
+    runtime_backend = (
+        str(probe.get("backend") or ("cuda" if cuda_available else "cpu_fallback"))
+        if isinstance(probe, Mapping)
+        else "cpu_fallback"
+    )
+    return {
+        "schema": "PodcastExecutionBackendReceiptV1",
+        "requested_backend": "cuda" if prefer_cuda else "cpu",
+        "selected_backend": selected_backend,
+        "cuda_available": bool(cuda_available),
+        "cuda_device_name": str(raw_device_name) if raw_device_name else None,
+        "fallback_used": fallback_used,
+        "fallback_reason": fallback_reason,
+        "runtime_backend": runtime_backend,
+        "honest_cuda_claim": bool(selected_backend == "cuda" and cuda_available),
+    }
+
+
+def build_chapter_and_transcript_receipts(
+    cue_sheet: Mapping[str, Any],
+    manifest: Mapping[str, Any] | None = None,
+    *,
+    wpm: int = 148,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build deterministic chapter and transcript timestamp receipts from cue sheet + manifest."""
+    rate = max(60, int(wpm))
+    cue_chapters = cue_sheet.get("chapters") or []
+    manifest_chapters = (
+        manifest.get("chapters")
+        if isinstance(manifest, Mapping) and isinstance(manifest.get("chapters"), list)
+        else []
+    )
+
+    chapter_entries: list[dict[str, Any]] = []
+    transcript_entries: list[dict[str, Any]] = []
+    all_speakers: list[str] = []
+    seen_speakers: set[str] = set()
+    cursor = 0.0
+    total_words = 0
+
+    for idx, ch in enumerate(cue_chapters):
+        if not isinstance(ch, Mapping):
+            continue
+        ch_index = len(chapter_entries) + 1
+        ch_id = str(ch.get("id") or f"ch_{ch_index:02d}")
+        ch_title = str(ch.get("title") or f"Chapter {ch_index}")
+        segments = [s for s in (ch.get("segments") or []) if isinstance(s, Mapping)]
+
+        seg_word_counts = [len(str(s.get("text") or "").split()) for s in segments]
+        ch_words = sum(seg_word_counts)
+        total_words += ch_words
+
+        manifest_ch = (
+            manifest_chapters[idx]
+            if idx < len(manifest_chapters) and isinstance(manifest_chapters[idx], Mapping)
+            else None
+        )
+        raw_dur = manifest_ch.get("duration_seconds") if isinstance(manifest_ch, Mapping) else None
+        actual_dur: float | None = None
+        if raw_dur is not None:
+            try:
+                parsed = float(raw_dur)
+                if parsed > 0:
+                    actual_dur = parsed
+            except (TypeError, ValueError):
+                actual_dur = None
+
+        if actual_dur is not None:
+            ch_duration = actual_dur
+        else:
+            ch_duration = (ch_words / rate) * 60.0 if ch_words > 0 else 0.0
+
+        ch_start = round(cursor, 3)
+        ch_end = round(cursor + ch_duration, 3)
+        ch_speakers: list[str] = []
+        ch_seen_speakers: set[str] = set()
+
+        seg_cursor = cursor
+        for s_idx, (seg, wc) in enumerate(zip(segments, seg_word_counts, strict=False)):
+            speaker = str(seg.get("speaker") or "Narrator")
+            if speaker not in ch_seen_speakers:
+                ch_seen_speakers.add(speaker)
+                ch_speakers.append(speaker)
+            if speaker not in seen_speakers:
+                seen_speakers.add(speaker)
+                all_speakers.append(speaker)
+
+            if actual_dur is not None:
+                if ch_words > 0:
+                    seg_dur = ch_duration * (wc / ch_words)
+                elif segments:
+                    seg_dur = ch_duration / len(segments)
+                else:
+                    seg_dur = 0.0
+                if s_idx == len(segments) - 1:
+                    seg_end = ch_end
+                    seg_dur = max(0.0, seg_end - seg_cursor)
+                else:
+                    seg_end = round(seg_cursor + seg_dur, 3)
+            else:
+                seg_dur = (wc / rate) * 60.0 if wc > 0 else 0.0
+                seg_end = round(seg_cursor + seg_dur, 3)
+
+            seg_start = round(seg_cursor, 3)
+            seg_cursor += seg_dur
+
+            transcript_entries.append(
+                {
+                    "entry_index": len(transcript_entries) + 1,
+                    "chapter_index": ch_index,
+                    "chapter_id": ch_id,
+                    "chapter_title": ch_title,
+                    "segment_id": str(seg.get("id") or f"{ch_id}_seg_{s_idx + 1:04d}"),
+                    "speaker": speaker,
+                    "voice": str(seg.get("voice") or ""),
+                    "text": str(seg.get("text") or ""),
+                    "word_count": wc,
+                    "start_seconds": seg_start,
+                    "end_seconds": seg_end,
+                    "duration_seconds": round(seg_dur, 3),
+                    "pause_ms_after": int(seg.get("pause_ms_after") or 0),
+                }
+            )
+
+        chapter_entries.append(
+            {
+                "chapter_index": ch_index,
+                "chapter_id": ch_id,
+                "title": ch_title,
+                "start_seconds": ch_start,
+                "end_seconds": ch_end,
+                "duration_seconds": round(ch_duration, 3),
+                "segment_count": len(segments),
+                "word_count": ch_words,
+                "speakers": ch_speakers,
+            }
+        )
+        cursor += ch_duration
+
+    chapter_receipt = {
+        "schema": "PodcastChapterReceiptV1",
+        "chapter_count": len(chapter_entries),
+        "total_duration_seconds": round(cursor, 3),
+        "chapters": chapter_entries,
+    }
+    transcript_receipt = {
+        "schema": "PodcastTranscriptReceiptV1",
+        "segment_count": len(transcript_entries),
+        "total_words": total_words,
+        "speakers": all_speakers,
+        "entries": transcript_entries,
+    }
+    return chapter_receipt, transcript_receipt
+
+
 def compile_cues(
     markdown_text: str,
     *,
@@ -612,9 +800,23 @@ def compile_cues(
     max_chunk_chars: int = 420,
     wpm: int = 148,
     prefer_native: bool = True,
+    apply_anti_slop_gate: bool = True,
+    auto_repair_slop: bool = True,
+    strict_anti_slop: bool = False,
 ) -> dict[str, Any]:
     """Compile a markdown podcast script into a ``CueSheetV1`` structure."""
     voice_list = [v.strip() for v in voices if v and v.strip()] or ["af_heart", "am_michael"]
+    effective_markdown = markdown_text or ""
+    anti_slop_gate_receipt: dict[str, Any] | None = None
+    if apply_anti_slop_gate:
+        gate_res = enforce_anti_slop_gate(
+            effective_markdown,
+            auto_repair=auto_repair_slop,
+            strict_zero=strict_anti_slop,
+        )
+        effective_markdown = str(gate_res.get("text") or "")
+        anti_slop_gate_receipt = {k: v for k, v in gate_res.items() if k != "text"}
+
     if prefer_native:
         native = _try_native_podcast(
             "compile-cues",
@@ -628,14 +830,18 @@ def compile_cues(
                 "--max-chunk-chars",
                 str(max_chunk_chars),
             ],
-            stdin_text=markdown_text,
+            stdin_text=effective_markdown,
         )
         if native is not None:
-            return _normalize_cue_sheet(native, voice_list=voice_list)
+            normalized = _normalize_cue_sheet(native, voice_list=voice_list)
+            if anti_slop_gate_receipt is not None:
+                normalized["anti_slop_gate_receipt"] = anti_slop_gate_receipt
+            return normalized
 
     chapters: list[dict[str, Any]] = []
     speaker_to_voice: dict[str, str] = {}
     voice_counts: dict[str, int] = {}
+    turn_receipts: list[dict[str, Any]] = []
     current_chapter: dict[str, Any] | None = None
     total_words = 0
     total_segments = 0
@@ -650,7 +856,7 @@ def compile_cues(
             chapters.append(current_chapter)
         return current_chapter
 
-    for raw_line in (markdown_text or "").splitlines():
+    for raw_line in effective_markdown.splitlines():
         line = raw_line.strip()
         if not line:
             continue
@@ -676,6 +882,16 @@ def compile_cues(
             speaker = "Narrator"
             turn_style, spoken = _extract_turn_style(line)
 
+        if apply_anti_slop_gate:
+            turn_res = gate_podcast_turn(
+                speaker,
+                spoken,
+                auto_repair=auto_repair_slop,
+                strict_zero=strict_anti_slop,
+            )
+            spoken = str(turn_res.get("text") or "")
+            turn_receipts.append({k: v for k, v in turn_res.items() if k != "text"})
+
         if speaker not in speaker_to_voice:
             speaker_to_voice[speaker] = voice_list[len(speaker_to_voice) % len(voice_list)]
         voice = speaker_to_voice[speaker]
@@ -699,7 +915,7 @@ def compile_cues(
             ch["segments"].append(seg_entry)
 
     est_seconds = round((total_words / max(60, int(wpm))) * 60.0, 2)
-    return {
+    cue_out: dict[str, Any] = {
         "schema": "CueSheetV1",
         "backend": "python_fallback",
         "min_minutes": int(min_minutes),
@@ -714,6 +930,10 @@ def compile_cues(
         "estimated_duration_seconds": est_seconds,
         "chapters": chapters,
     }
+    if anti_slop_gate_receipt is not None:
+        anti_slop_gate_receipt["turn_receipts"] = turn_receipts
+        cue_out["anti_slop_gate_receipt"] = anti_slop_gate_receipt
+    return cue_out
 
 
 def verify_manifest(
@@ -1336,12 +1556,21 @@ def render_episode(
     max_receipt_age_seconds: float | None = 3600.0,
     deterministic_qa: bool = True,
     strict_ffmpeg: bool = False,
+    prefer_cuda: bool = True,
+    accelerator_probe_fn: Callable[[], Mapping[str, Any]] | None = None,
+    apply_anti_slop_gate: bool = True,
+    auto_repair_slop: bool = True,
+    strict_anti_slop: bool = False,
 ) -> dict[str, Any]:
     """Compile cues, synthesize via modular TTS router, loudness-master, and fail-closed verify."""
     src = Path(script_path)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     voice_list = [v.strip() for v in voices if v and v.strip()] or ["af_heart", "am_michael"]
+    execution_backend_receipt = probe_execution_backend(
+        prefer_cuda=prefer_cuda,
+        probe_fn=accelerator_probe_fn,
+    )
 
     # Read script ONCE into an immutable byte snapshot to prevent TOCTOU
     raw_script_bytes = src.read_bytes()
@@ -1492,7 +1721,25 @@ def render_episode(
         min_minutes=min_minutes,
         voices=voice_list,
         wpm=wpm,
+        apply_anti_slop_gate=apply_anti_slop_gate,
+        auto_repair_slop=auto_repair_slop,
+        strict_anti_slop=strict_anti_slop,
     )
+    anti_slop_gate_receipt = cue_sheet.get("anti_slop_gate_receipt")
+    if strict_anti_slop and isinstance(anti_slop_gate_receipt, Mapping) and not anti_slop_gate_receipt.get("ok", True):
+        blocked_receipt = {
+            "ok": False,
+            "error": "anti_slop_gate_failed",
+            "anti_slop_gate_receipt": dict(anti_slop_gate_receipt),
+            "execution_backend_receipt": execution_backend_receipt,
+            "script_path": str(src),
+            "out_dir": str(out),
+        }
+        (out / "podcast_receipt.json").write_text(
+            json.dumps(blocked_receipt, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        return blocked_receipt
     cue_path = out / "cue_sheet.json"
     cue_json = json.dumps(cue_sheet, indent=2, sort_keys=True)
     cue_path.write_text(cue_json, encoding="utf-8")
@@ -1632,6 +1879,22 @@ def render_episode(
             verification["ok"] = False
             final_qa_receipt_dict = post_render_qa_receipt.to_dict()
 
+    chapter_receipt, transcript_receipt = build_chapter_and_transcript_receipts(
+        cue_sheet,
+        manifest,
+        wpm=wpm,
+    )
+    chapter_receipt_path = out / "chapter_receipt.json"
+    chapter_receipt_path.write_text(
+        json.dumps(chapter_receipt, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    transcript_receipt_path = out / "transcript_receipt.json"
+    transcript_receipt_path.write_text(
+        json.dumps(transcript_receipt, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+
     receipt = {
         "ok": verification["ok"],
         "script_path": str(src),
@@ -1640,6 +1903,12 @@ def render_episode(
         "show_notes_path": str(show_notes_path),
         "cue_sheet_path": str(cue_path),
         "cuesheet_path": str(out / "cuesheet.json"),
+        "anti_slop_gate_receipt": anti_slop_gate_receipt,
+        "execution_backend_receipt": execution_backend_receipt,
+        "chapter_receipt": chapter_receipt,
+        "chapter_receipt_path": str(chapter_receipt_path),
+        "transcript_receipt": transcript_receipt,
+        "transcript_receipt_path": str(transcript_receipt_path),
         "tts_routing_receipt": tts_routing_receipt,
         "audio_qa": audio_qa_dict,
         "deliverable_qa_pre_render_receipt_path": (

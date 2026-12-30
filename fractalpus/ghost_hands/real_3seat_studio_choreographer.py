@@ -472,7 +472,8 @@ def _default_seat_runner(
 
     if seat_id == SEAT_BLENDER:
         _ = _probe_optional_module("fractalpus.ghost_hands.real_blender_scene_composer")
-        asset_ready_event.wait(timeout=5.0)
+        wait_timeout = 45.0 if live else 5.0
+        asset_ready_event.wait(timeout=wait_timeout)
         atlas_hit = fabric.get_atlas(POLYHAVEN_ATLAS_KEY, expected_dirty_hash="")
         ws_events.append(f"get_atlas:{POLYHAVEN_ATLAS_KEY}:ok={atlas_hit.ok}")
         grounding_hit = fabric.get_grounding(SHARED_GROUNDING_KEY, expected_dirty_hash="")
@@ -512,6 +513,8 @@ def _default_seat_runner(
 
     # SEAT_AUDIO
     _ = _probe_optional_module("fractalpus.ghost_hands.real_daw_orchestral_composer")
+    wait_timeout = 45.0 if live else 5.0
+    asset_ready_event.wait(timeout=wait_timeout)
     grounding_hit = fabric.get_grounding(SHARED_GROUNDING_KEY, expected_dirty_hash="")
     ws_events.append(f"get_grounding:{SHARED_GROUNDING_KEY}:ok={grounding_hit.ok}")
     if live:

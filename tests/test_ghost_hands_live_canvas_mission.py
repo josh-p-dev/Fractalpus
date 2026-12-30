@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import shutil
 from pathlib import Path
 
 import pytest
@@ -180,12 +181,21 @@ def test_live_parallel_chrome_cdp_mission_e2e() -> None:
     assert receipt.completed_tasks >= 3
 
     captures_root = (REPO_ROOT / ".ops" / "captures").resolve()
-    for path_str in (receipt.before_png, receipt.after_png, receipt.mp4_clip):
+    for path_str in (receipt.before_png, receipt.after_png):
         artifact_path = Path(path_str).resolve()
         assert artifact_path.is_file(), f"Missing mission artifact: {artifact_path}"
         assert artifact_path.is_relative_to(captures_root), (
             f"Artifact {artifact_path} escaped {captures_root}"
         )
+
+    if shutil.which("ffmpeg") is not None or receipt.mp4_clip:
+        mp4_path = Path(receipt.mp4_clip).resolve()
+        assert mp4_path.is_file(), f"Missing mission MP4 artifact: {mp4_path}"
+        assert mp4_path.is_relative_to(captures_root), (
+            f"Artifact {mp4_path} escaped {captures_root}"
+        )
+    else:
+        assert receipt.mp4_skipped_reason == "ffmpeg_not_found"
 
     completed_tabs = [tab for tab in receipt.tabs if tab.get("status") == "completed"]
     assert len(completed_tabs) >= 3

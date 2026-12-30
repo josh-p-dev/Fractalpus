@@ -160,6 +160,7 @@ class ParallelChromeCDPMissionReceipt:
     jev_vision: dict[str, Any]
     cleanup_ok: bool
     elapsed_ms: float
+    mp4_skipped_reason: str | None = None
     error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -177,11 +178,28 @@ class ParallelChromeCDPMissionReceipt:
             "before_png": str(self.before_png),
             "after_png": str(self.after_png),
             "mp4_clip": str(self.mp4_clip),
+            "mp4_skipped_reason": self.mp4_skipped_reason,
             "jev_vision": dict(self.jev_vision),
             "cleanup_ok": bool(self.cleanup_ok),
             "elapsed_ms": round(float(self.elapsed_ms), 3),
             "error": self.error,
         }
+
+
+def _resolve_ffmpeg_binary() -> str | None:
+    """Locate an `ffmpeg` binary via PATH or optional `imageio_ffmpeg`."""
+    hit = shutil.which("ffmpeg")
+    if hit:
+        return hit
+    try:
+        import imageio_ffmpeg  # type: ignore[import-not-found]
+
+        exe = str(imageio_ffmpeg.get_ffmpeg_exe() or "").strip()
+        if exe and Path(exe).is_file():
+            return exe
+    except Exception:  # noqa: BLE001, S110
+        pass
+    return None
 
 
 def resolve_chrome_binary() -> Path | None:
@@ -1017,39 +1035,47 @@ def run_parallel_chrome_cdp_mission(
             profile_ok = not temp_profile_dir.exists()
         cleanup_ok = bool(proc_ok and profile_ok)
 
-    # Encode watchable MP4 clip via TemporalAVRingBuffer
+    # Encode watchable MP4 clip via TemporalAVRingBuffer when ffmpeg is available
     mp4_clip_str = ""
+    mp4_skipped_reason: str | None = None
     if frame_pngs:
-        ring = TemporalAVRingBuffer(window_seconds=30.0)
-        ts_us = int(time.monotonic() * 1_000_000)
-        base_w = base_h = 0
-        for png_data in frame_pngs:
-            try:
-                rgb_bytes, w, h = _decode_png_to_rgb24(png_data)
-                if base_w == 0:
-                    base_w, base_h = w, h
-                if w == base_w and h == base_h:
-                    ring.push_video_frame(rgb_bytes, w, h, ts_us, pixel_format="rgb24")
-                    ts_us += 500_000
-            except Exception:  # noqa: BLE001, S112
-                continue
-        if ring.stats()["video_frames"] > 0:
-            try:
-                clip_rec = ring.capture_clip(
-                    seconds=30.0,
-                    include_audio=False,
-                    output_dir=validated_dir,
-                    filename=f"{run_tag}.mp4",
-                    repo_root=resolved_repo_root,
-                )
-                mp4_clip_str = str(
-                    validate_ops_capture_file(
-                        clip_rec.clip_path, repo_root=resolved_repo_root
+        ffmpeg_bin = _resolve_ffmpeg_binary()
+        if ffmpeg_bin is None:
+            mp4_skipped_reason = "ffmpeg_not_found"
+        else:
+            ring = TemporalAVRingBuffer(window_seconds=30.0)
+            ts_us = int(time.monotonic() * 1_000_000)
+            base_w = base_h = 0
+            for png_data in frame_pngs:
+                try:
+                    rgb_bytes, w, h = _decode_png_to_rgb24(png_data)
+                    if base_w == 0:
+                        base_w, base_h = w, h
+                    if w == base_w and h == base_h:
+                        ring.push_video_frame(rgb_bytes, w, h, ts_us, pixel_format="rgb24")
+                        ts_us += 500_000
+                except Exception:  # noqa: BLE001, S112
+                    continue
+            if ring.stats()["video_frames"] > 0:
+                try:
+                    clip_rec = ring.capture_clip(
+                        seconds=30.0,
+                        include_audio=False,
+                        output_dir=validated_dir,
+                        filename=f"{run_tag}.mp4",
+                        repo_root=resolved_repo_root,
                     )
-                )
-            except Exception as exc:  # noqa: BLE001
-                if error_msg is None:
-                    error_msg = f"mp4_capture_error: {type(exc).__name__}: {exc}"
+                    mp4_clip_str = str(
+                        validate_ops_capture_file(
+                            clip_rec.clip_path, repo_root=resolved_repo_root
+                        )
+                    )
+                except FileNotFoundError:
+                    mp4_clip_str = ""
+                    mp4_skipped_reason = "ffmpeg_not_found"
+                except Exception as exc:  # noqa: BLE001
+                    if error_msg is None:
+                        error_msg = f"mp4_capture_error: {type(exc).__name__}: {exc}"
 
     jev_vision_dict: dict[str, Any] = {}
     if run_jev_vision and after_png_bytes:
@@ -1085,6 +1111,7 @@ def run_parallel_chrome_cdp_mission(
         before_png=str(before_png_path) if before_png_path.is_file() else "",
         after_png=str(after_png_path) if after_png_path.is_file() else "",
         mp4_clip=mp4_clip_str,
+        mp4_skipped_reason=mp4_skipped_reason,
         jev_vision=jev_vision_dict,
         cleanup_ok=cleanup_ok,
         elapsed_ms=(time.perf_counter() - t_start) * 1000.0,

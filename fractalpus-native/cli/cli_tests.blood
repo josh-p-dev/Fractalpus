@@ -459,3 +459,19 @@ test "bus_dispatch wired entrypoint health check" {
         }
     }
 }
+
+test "stigmergy_s0 wired entrypoint health check" {
+    provide { std.sys.Host, RawSys, AuditedCrypto.Live, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
+        provide { std.sys.Stdio.Capture } {
+            try {
+                let code = run_cli(["stigmergy-s0", "health"])?
+                assert(code == 0u8)
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert(std.text.contains(out, "\"package\":\"stigmergy_s0\""))
+            } catch {
+                std.sys.IoError { .. } => assert(false)
+                std.Malformed { .. } => assert(false)
+            }
+        }
+    }
+}

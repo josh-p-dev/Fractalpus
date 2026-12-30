@@ -37,6 +37,7 @@ Package {
         Dep { name: "input_lease_arbiter", source: .Path { path: "../input_lease_arbiter" }, caps: [.Clock, .Env, .Random, .Stdio] }
         Dep { name: "memory_cone_s0", source: .Path { path: "../memory_cone_s0" }, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "disjoint_glob_s0", source: .Path { path: "../disjoint_glob_s0" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
+        Dep { name: "stigmergy_s0", source: .Path { path: "../stigmergy_s0" }, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "sys_ffi", source: .Path { path: "../sys_ffi" }, caps: [.Fs, .Process], allow_ffi: true }
     ]
 }

@@ -31,15 +31,18 @@ from fractalpus.autopilot.cross_os_proc import (
     WIN32_CREATE_NEW_PROCESS_GROUP,
     WIN32_DETACHED_PROCESS,
     CrashRestartPolicy,
+    ProcessIdentity,
     SupervisorSelfHealer,
     atomic_write_lockfile,
     build_pid_lock_payload,
     get_process_identity,
     inspect_pid_lock,
+    interprocess_file_lock,
     is_pid_alive,
     reclaim_stale_lockfile,
     spawn_detached_process,
     utc_iso,
+    verify_process_ownership,
     win32_job_independent,
 )
 from fractalpus.autopilot.heartbeat_supervisor import (
@@ -262,11 +265,31 @@ def _is_autopilot_process(pid: int) -> bool | None:
     return all(marker in cmdline for marker in DEFAULT_AUTOPILOT_MARKERS)
 
 
-def _terminate_pid(pid: int) -> bool:
+def _terminate_pid(
+    pid: int,
+    *,
+    lock_data: Mapping[str, Any] | None = None,
+    expected_repo_dir: Path | str | None = None,
+    identity_fn: Callable[[int], ProcessIdentity | None] | None = None,
+) -> bool:
     """Best-effort graceful termination of another process with PID reuse guard."""
     if pid <= 0 or pid == os.getpid():
         return False
-    if _is_autopilot_process(pid) is False:
+    if lock_data is not None or expected_repo_dir is not None:
+        ok, reason = verify_process_ownership(
+            pid,
+            lock_data,
+            expected_repo_dir=expected_repo_dir,
+            identity_fn=identity_fn or get_process_identity,
+        )
+        if not ok:
+            logging.getLogger(__name__).warning(
+                "Refusing to terminate PID %d: %s (PID ownership guard)",
+                pid,
+                reason,
+            )
+            return False
+    elif _is_autopilot_process(pid) is False:
         logging.getLogger(__name__).warning(
             "Refusing to terminate PID %d: process cmdline does not match fractalpus autopilot (PID reuse guard)",
             pid,
@@ -365,6 +388,7 @@ class AutopilotDaemonSupervisor:
         clock: Callable[[], float] = _now_ts,
         sleep_fn: Callable[[float], None] = time.sleep,
         pid_alive_checker: Callable[[int], bool] = is_pid_alive,
+        identity_fn: Callable[[int], ProcessIdentity | None] | None = None,
         force_merge_train: bool = False,
         crash_restart_policy: CrashRestartPolicy | None = None,
     ) -> None:
@@ -417,33 +441,48 @@ class AutopilotDaemonSupervisor:
         self._clock = clock
         self._sleep = sleep_fn
         self._pid_alive = pid_alive_checker
+        self._identity_fn = identity_fn
         if governor is not None:
             self.governor = governor
         else:
+            worktree_cache: dict[str, Any] = {"ts": None, "count": 0}
+
             def _fast_worktree_probe() -> int:
-                if not (self.repo_dir / ".git").exists():
-                    return 0
-                try:
-                    proc = subprocess.run(
-                        ["git", "-C", str(self.repo_dir), "worktree", "list", "--porcelain"],
-                        **windows_silent_subprocess_kwargs(),
-                        capture_output=True,
-                        text=True,
-                        timeout=15.0,
-                        check=False,
-                    )
-                    if proc.returncode == 0:
-                        return sum(1 for line in proc.stdout.splitlines() if line.startswith("worktree "))
-                except (OSError, subprocess.SubprocessError) as exc:
-                    logging.getLogger(__name__).debug("git worktree probe failed: %s", exc)
-                worktrees_dir = self.repo_dir / ".worktrees"
-                if worktrees_dir.is_dir():
+                now_ts = float(self._clock())
+                cached_ts = worktree_cache["ts"]
+                if cached_ts is not None and (now_ts - float(cached_ts)) < 15.0:
+                    return int(worktree_cache["count"])
+                count = 0
+                if (self.repo_dir / ".git").exists():
+                    count = 1
+                    probed = False
                     try:
-                        extra = sum(1 for p in worktrees_dir.iterdir() if p.is_dir())
-                        return 1 + extra
-                    except OSError:
-                        pass
-                return 1
+                        proc = subprocess.run(
+                            ["git", "-C", str(self.repo_dir), "worktree", "list", "--porcelain"],
+                            **windows_silent_subprocess_kwargs(),
+                            capture_output=True,
+                            text=True,
+                            timeout=15.0,
+                            check=False,
+                        )
+                        if proc.returncode == 0:
+                            count = sum(
+                                1 for line in proc.stdout.splitlines() if line.startswith("worktree ")
+                            )
+                            probed = True
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        logging.getLogger(__name__).debug("git worktree probe failed: %s", exc)
+                    if not probed:
+                        worktrees_dir = self.repo_dir / ".worktrees"
+                        if worktrees_dir.is_dir():
+                            try:
+                                extra = sum(1 for p in worktrees_dir.iterdir() if p.is_dir())
+                                count = 1 + extra
+                            except OSError:
+                                pass
+                worktree_cache["ts"] = now_ts
+                worktree_cache["count"] = count
+                return count
 
             self.governor = DynamicResourceGovernor(
                 repo_root=self.repo_dir,
@@ -598,6 +637,9 @@ class AutopilotDaemonSupervisor:
         except RuntimeError:
             logging.getLogger(__name__).exception("Could not start hook watchdog")
 
+    def _get_identity_fn(self) -> Callable[[int], ProcessIdentity | None]:
+        return self._identity_fn or get_process_identity
+
     # ------------------------------------------------------------------
     # PID Lock management
     # ------------------------------------------------------------------
@@ -612,32 +654,40 @@ class AutopilotDaemonSupervisor:
     def acquire_pid_lock(self) -> PIDLockInfo:
         """Acquire crash-safe PID lock; idempotent if live, recovers stale/corrupt/reused PID locks."""
         now_iso = _utc_iso(self._clock())
-        reclaim = reclaim_stale_lockfile(self.pid_path, pid_alive_fn=self._pid_alive)
-        if reclaim["status"] == "active":
-            inspection_data = (reclaim.get("inspection") or {}).get("data") or {}
-            active_pid = int(reclaim["active_pid"])
-            return PIDLockInfo(
-                pid=active_pid,
-                started_utc=str(inspection_data.get("started_utc") or now_iso),
-                path=str(self.pid_path),
-                alive=True,
-                stale_recovered=False,
-                already_running=True,
-                recovery_reason="none",
+        identity_fn = self._get_identity_fn()
+        with interprocess_file_lock(self.pid_path.with_name(f"{self.pid_path.name}.mutex")):
+            reclaim = reclaim_stale_lockfile(
+                self.pid_path,
+                pid_alive_fn=self._pid_alive,
+                identity_fn=identity_fn,
+                expected_repo_dir=self.repo_dir,
             )
+            if reclaim["status"] == "active":
+                inspection_data = (reclaim.get("inspection") or {}).get("data") or {}
+                active_pid = int(reclaim["active_pid"])
+                return PIDLockInfo(
+                    pid=active_pid,
+                    started_utc=str(inspection_data.get("started_utc") or now_iso),
+                    path=str(self.pid_path),
+                    alive=True,
+                    stale_recovered=False,
+                    already_running=True,
+                    recovery_reason="none",
+                )
 
-        stale_recovered = bool(reclaim["reclaimed"])
-        recovery_reason = str(reclaim["reason"]) if stale_recovered else "none"
-        my_pid = os.getpid()
-        self._started_utc = now_iso
-        _atomic_write_json(
-            self.pid_path,
-            build_pid_lock_payload(
-                my_pid,
-                repo_dir=self.repo_dir,
-                started_utc=self._started_utc,
-            ),
-        )
+            stale_recovered = bool(reclaim["reclaimed"])
+            recovery_reason = str(reclaim["reason"]) if stale_recovered else "none"
+            my_pid = os.getpid()
+            self._started_utc = now_iso
+            _atomic_write_json(
+                self.pid_path,
+                build_pid_lock_payload(
+                    my_pid,
+                    repo_dir=self.repo_dir,
+                    started_utc=self._started_utc,
+                    identity=identity_fn(my_pid),
+                ),
+            )
         return PIDLockInfo(
             pid=my_pid,
             started_utc=self._started_utc,
@@ -650,12 +700,18 @@ class AutopilotDaemonSupervisor:
 
     def release_pid_lock(self) -> None:
         """Remove PID lock file if owned by this process, stale, corrupt, or PID-reused."""
-        inspection = inspect_pid_lock(self.pid_path, pid_alive_fn=self._pid_alive)
-        if inspection.is_stale or (inspection.is_active and inspection.pid == os.getpid()):
-            try:
-                self.pid_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        with interprocess_file_lock(self.pid_path.with_name(f"{self.pid_path.name}.mutex")):
+            inspection = inspect_pid_lock(
+                self.pid_path,
+                pid_alive_fn=self._pid_alive,
+                identity_fn=self._get_identity_fn(),
+                expected_repo_dir=self.repo_dir,
+            )
+            if inspection.is_stale or (inspection.is_active and inspection.pid == os.getpid()):
+                try:
+                    self.pid_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def self_heal_daemon(
         self,
@@ -1524,12 +1580,11 @@ class AutopilotDaemonSupervisor:
         else:
             thread = existing.get("thread")
             if isinstance(thread, threading.Thread) and thread.is_alive():
-                # Signal cooperative cancellation, but never spawn duplicate overlapping
-                # threads while an unkillable in-process worker is still executing.
+                # Signal cooperative cancellation, then proceed to evict the expired lease
+                # so the subsystem cannot stay stuck forever in previous_execution_still_running.
                 cancel_evt = existing.get("cancel_event")
                 if isinstance(cancel_evt, threading.Event):
                     cancel_evt.set()
-                return False
         existing["evicted"] = True
         cancel_evt = existing.get("cancel_event")
         if isinstance(cancel_evt, threading.Event):
@@ -2310,27 +2365,32 @@ class AutopilotDaemonSupervisor:
         max_ticks: int | None = None,
     ) -> dict[str, Any]:
         """Start the autopilot daemon (idempotent if a live PID already holds the lock)."""
-        inspection = inspect_pid_lock(self.pid_path, pid_alive_fn=self._pid_alive)
-        if inspection.is_active and inspection.pid is not None:
-            existing = inspection.data or {}
-            return {
-                "ok": True,
-                "already_running": True,
-                "pid": int(inspection.pid),
-                "started_utc": str(existing.get("started_utc") or ""),
-                "status": "running",
-                "pid_path": str(self.pid_path),
-                "status_path": str(self.status_path),
-                "active_subsystems": list(self.active_subsystems),
-                "shifts_dir": str(self.shifts_dir),
-            }
-
-        try:
-            self.stop_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-
         if background:
+            inspection = inspect_pid_lock(
+                self.pid_path,
+                pid_alive_fn=self._pid_alive,
+                identity_fn=self._get_identity_fn(),
+                expected_repo_dir=self.repo_dir,
+            )
+            if inspection.is_active and inspection.pid is not None:
+                existing = inspection.data or {}
+                return {
+                    "ok": True,
+                    "already_running": True,
+                    "pid": int(inspection.pid),
+                    "started_utc": str(existing.get("started_utc") or ""),
+                    "status": "running",
+                    "pid_path": str(self.pid_path),
+                    "status_path": str(self.status_path),
+                    "active_subsystems": list(self.active_subsystems),
+                    "shifts_dir": str(self.shifts_dir),
+                }
+
+            try:
+                self.stop_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
             cmd = [
                 sys.executable,
                 "-m",
@@ -2401,6 +2461,11 @@ class AutopilotDaemonSupervisor:
                 "shifts_dir": str(self.shifts_dir),
             }
 
+        try:
+            self.stop_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
         ticks = self.run_forever(dry_run=dry_run, max_ticks=max_ticks)
         return {
             "ok": True,
@@ -2420,52 +2485,92 @@ class AutopilotDaemonSupervisor:
     def stop(self, timeout: float = 5.0) -> dict[str, Any]:
         """Gracefully stop a running daemon, clear PID lock, and update status to stopped."""
         now_iso = _utc_iso(self._clock())
-        existing = self._read_pid_lock()
+        identity_fn = self._get_identity_fn()
+        inspection = inspect_pid_lock(
+            self.pid_path,
+            pid_alive_fn=self._pid_alive,
+            identity_fn=identity_fn,
+            expected_repo_dir=self.repo_dir,
+        )
         stopped_pid: int | None = None
         was_running = False
+        wrote_stop = False
+        stale_pid_cleaned = False
+        refused_reason: str | None = None
 
-        _atomic_write_json(self.stop_path, {"requested_utc": now_iso, "requested_by": os.getpid()})
-
-        if existing is not None:
-            pid = int(existing["pid"])
-            stopped_pid = pid
-            if self._pid_alive(pid):
+        if inspection.is_active and inspection.pid is not None:
+            pid = int(inspection.pid)
+            ok, reason = verify_process_ownership(
+                pid,
+                inspection.data or {},
+                expected_repo_dir=self.repo_dir,
+                identity_fn=identity_fn,
+            )
+            if ok:
+                _atomic_write_json(
+                    self.stop_path, {"requested_utc": now_iso, "requested_by": os.getpid()}
+                )
+                wrote_stop = True
+                stopped_pid = pid
                 was_running = True
                 if pid != os.getpid():
-                    _terminate_pid(pid)
+                    _terminate_pid(
+                        pid,
+                        lock_data=inspection.data,
+                        expected_repo_dir=self.repo_dir,
+                        identity_fn=identity_fn,
+                    )
                     deadline = time.monotonic() + max(0.0, float(timeout))
                     while time.monotonic() < deadline and self._pid_alive(pid):
                         time.sleep(0.05)
+                with interprocess_file_lock(self.pid_path.with_name(f"{self.pid_path.name}.mutex")):
+                    try:
+                        self.pid_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            else:
+                refused_reason = reason
+                logging.getLogger(__name__).warning(
+                    "Refusing to stop PID %d: %s (PID ownership guard)",
+                    pid,
+                    reason,
+                )
+        elif inspection.is_stale:
+            with interprocess_file_lock(self.pid_path.with_name(f"{self.pid_path.name}.mutex")):
+                try:
+                    self.pid_path.unlink(missing_ok=True)
+                    stale_pid_cleaned = True
+                except OSError:
+                    pass
 
-        try:
-            self.pid_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if refused_reason is None:
+            prev_status = _read_json(self.status_path, {})
+            if not isinstance(prev_status, dict):
+                prev_status = {}
+            updated_status = {
+                "pid": stopped_pid or os.getpid(),
+                "status": "stopped",
+                "started_utc": prev_status.get("started_utc") or self._started_utc,
+                "last_tick_utc": prev_status.get("last_tick_utc") or now_iso,
+                "tick_count": int(prev_status.get("tick_count") or self._tick_count),
+                "backpressure": prev_status.get("backpressure") or self.evaluate_backpressure(),
+                "subsystems": prev_status.get("subsystems")
+                or {name: {} for name in self.active_subsystems},
+                "last_errors": list(prev_status.get("last_errors") or []),
+                "active_subsystems": list(
+                    prev_status.get("active_subsystems") or self.active_subsystems
+                ),
+                "shifts_dir": str(prev_status.get("shifts_dir") or self.shifts_dir),
+            }
+            self._write_status(updated_status)
 
-        prev_status = _read_json(self.status_path, {})
-        if not isinstance(prev_status, dict):
-            prev_status = {}
-        updated_status = {
-            "pid": stopped_pid or os.getpid(),
-            "status": "stopped",
-            "started_utc": prev_status.get("started_utc") or self._started_utc,
-            "last_tick_utc": prev_status.get("last_tick_utc") or now_iso,
-            "tick_count": int(prev_status.get("tick_count") or self._tick_count),
-            "backpressure": prev_status.get("backpressure") or self.evaluate_backpressure(),
-            "subsystems": prev_status.get("subsystems") or {name: {} for name in self.active_subsystems},
-            "last_errors": list(prev_status.get("last_errors") or []),
-            "active_subsystems": list(prev_status.get("active_subsystems") or self.active_subsystems),
-            "shifts_dir": str(prev_status.get("shifts_dir") or self.shifts_dir),
-        }
-        self._write_status(updated_status)
-
-        if not was_running or (stopped_pid is not None and not self._pid_alive(stopped_pid)):
+        if wrote_stop and (not was_running or (stopped_pid is not None and not self._pid_alive(stopped_pid))):
             try:
                 self.stop_path.unlink(missing_ok=True)
             except OSError:
                 pass
 
-        return {
+        result: dict[str, Any] = {
             "ok": True,
             "status": "stopped",
             "stopped_pid": stopped_pid,
@@ -2473,19 +2578,30 @@ class AutopilotDaemonSupervisor:
             "pid_path": str(self.pid_path),
             "status_path": str(self.status_path),
         }
+        if stale_pid_cleaned:
+            result["stale_pid_cleaned"] = True
+        if refused_reason is not None:
+            result["refused_reason"] = refused_reason
+        return result
 
     def status(self) -> dict[str, Any]:
         """Inspect live PID lock and atomic heartbeat status file."""
-        lock_data = self._read_pid_lock()
+        inspection = inspect_pid_lock(
+            self.pid_path,
+            pid_alive_fn=self._pid_alive,
+            identity_fn=self._get_identity_fn(),
+            expected_repo_dir=self.repo_dir,
+        )
+        lock_data = inspection.data
         status_data = _read_json(self.status_path, {})
         if not isinstance(status_data, dict):
             status_data = {}
 
-        lock_pid = int(lock_data["pid"]) if lock_data is not None else None
-        alive = self._pid_alive(lock_pid) if lock_pid is not None else False
+        lock_pid = int(inspection.pid) if inspection.is_active and inspection.pid is not None else None
+        alive = bool(inspection.is_active and inspection.pid is not None)
 
         effective_status = str(status_data.get("status") or ("running" if alive else "stopped"))
-        if lock_pid is not None and not alive and effective_status == "running":
+        if (lock_pid is not None or inspection.is_stale) and not alive and effective_status == "running":
             effective_status = "stopped"
 
         persisted_subsystems = status_data.get("active_subsystems")

@@ -8,8 +8,11 @@ import sys
 import time
 from pathlib import Path
 
+from fractalpus.autopilot.cross_os_proc import (
+    inspect_pid_lock,
+    reclaim_stale_lockfile,
+)
 from fractalpus.autopilot.heartbeat_cells.watchdog_v2 import (
-    clean_stale_pid_file,
     inspect_honest_autopilot_status,
     redirect_daemon_stdio_to_log,
     spawn_detached_autopilot,
@@ -45,15 +48,15 @@ def _start_detached_background(
     stop_path = ops_dir / "autopilot_daemon.stop"
     log_path = ops_dir / "autopilot.log"
 
-    pid_check = clean_stale_pid_file(pid_path)
-    if pid_check.get("pid") is not None:
-        existing_data = pid_check.get("data") or {}
+    pid_check = reclaim_stale_lockfile(pid_path, expected_repo_dir=repo_dir)
+    if pid_check.get("active_pid") is not None:
+        existing_data = (pid_check.get("inspection") or {}).get("data") or {}
         return {
             "ok": True,
             "already_running": True,
             "background": True,
             "detached": True,
-            "pid": int(pid_check["pid"]),
+            "pid": int(pid_check["active_pid"]),
             "started_utc": str(existing_data.get("started_utc") or ""),
             "status": "running",
             "pid_path": str(pid_path),
@@ -109,8 +112,8 @@ def _start_detached_background(
 
     deadline = time.monotonic() + 0.15
     while time.monotonic() < deadline:
-        lock_check = clean_stale_pid_file(pid_path)
-        if lock_check.get("pid") == proc.pid:
+        lock_check = inspect_pid_lock(pid_path, expected_repo_dir=repo_dir)
+        if lock_check.is_active and lock_check.pid == proc.pid:
             break
         if proc.poll() is not None:
             break
@@ -129,7 +132,7 @@ def _start_detached_background(
             "pid_path": str(pid_path),
             "status_path": str(status_path),
             "log_path": str(log_path),
-            "stale_pid_cleaned": bool(pid_check.get("cleaned")),
+            "stale_pid_cleaned": bool(pid_check.get("reclaimed")),
             **spawn_telemetry,
         }
 
@@ -145,7 +148,7 @@ def _start_detached_background(
         "pid_path": str(pid_path),
         "status_path": str(status_path),
         "log_path": str(log_path),
-        "stale_pid_cleaned": bool(pid_check.get("cleaned")),
+        "stale_pid_cleaned": bool(pid_check.get("reclaimed")),
         **spawn_telemetry,
     }
 
@@ -201,7 +204,7 @@ def cmd_autopilot_start(args: argparse.Namespace) -> int:
 
         if bool(getattr(args, "detached_log", False)):
             redirect_daemon_stdio_to_log(repo_dir / ".ops" / "autopilot.log")
-        clean_stale_pid_file(supervisor.pid_path)
+        reclaim_stale_lockfile(supervisor.pid_path, expected_repo_dir=repo_dir)
         result = supervisor.start(
             background=False,
             dry_run=bool(args.dry_run),

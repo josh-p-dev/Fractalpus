@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 from fractalpus.autopilot.daemon_supervisor import (
@@ -149,10 +149,11 @@ def test_live_in_process_thread_not_evicted_into_duplicate_pileup(tmp_path: Path
 
     try:
         evicted = sup.evict_expired_in_flight("stigmergic_reaper")
-        # Must NOT evict or allow a duplicate overlapping thread while still alive.
-        assert evicted == []
+        # Expired in-process leases are evicted after signaling cancellation so
+        # subsequent ticks recover instead of staying degraded permanently.
+        assert evicted == ["stigmergic_reaper"]
         assert cancel_evt.is_set() is True
-        assert "stigmergic_reaper" in sup._in_flight
+        assert "stigmergic_reaper" not in sup._in_flight
     finally:
         release_evt.set()
         t.join(timeout=2.0)

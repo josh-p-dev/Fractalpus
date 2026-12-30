@@ -57,6 +57,7 @@ from fractalpus.autopilot.subsystems.constitution_evolve import (
 )
 from fractalpus.autopilot.subsystems.doctrine_capture import run_doctrine_capture_tick
 from fractalpus.autopilot.subsystems.rsi_living import run_rsi_living_tick
+from fractalpus.autopilot.tick_organ_wiring import run_autopilot_tick_wiring
 from fractalpus.autopilot.ticks import run_autopilot_ticks
 from fractalpus.autopilot.ticks.speculative_tick import run_speculative_tick
 from fractalpus.hook_isolation_canary import run_hook_isolation_canary
@@ -88,6 +89,7 @@ SUBSYSTEM_NAMES: tuple[str, ...] = (
     "immortality",
     "disk_worktree_watchdog",
     "restart_reviver",
+    "tick_organ_wiring",
 )
 
 AUTOPILOT_PRESETS: dict[str, tuple[str, ...] | None] = {
@@ -130,6 +132,7 @@ DEFAULT_SUBSYSTEM_CADENCES: dict[str, float] = {
     "immortality": 120.0,
     "disk_worktree_watchdog": 300.0,
     "restart_reviver": 180.0,
+    "tick_organ_wiring": 120.0,
 }
 
 DEFAULT_SUBSYSTEM_TIMEOUT_SECONDS: float = 30.0
@@ -1567,6 +1570,108 @@ class AutopilotDaemonSupervisor:
 
         return _handler
 
+    def _run_tick_organ_wiring(self, *, dry_run: bool) -> dict[str, Any]:
+        if dry_run:
+            return {"dry_run": True, "status": "dry_run_fast_path"}
+        try:
+            receipt = run_autopilot_tick_wiring(self.repo_dir)
+        except Exception as exc:  # noqa: BLE001 — fail-open: never crash daemon
+            return {"status": "degraded", "error": f"{type(exc).__name__}: {exc}"}
+
+        s2_phase = (
+            receipt.get("s2_floor_arbitrage")
+            if isinstance(receipt.get("s2_floor_arbitrage"), Mapping)
+            else {}
+        )
+        dispatches = s2_phase.get("dispatches")
+        if isinstance(dispatches, list) and dispatches:
+            provenance = (
+                "live_execution"
+                if receipt.get("execution_mode") == "live"
+                else "dry_run"
+            )
+            ledger_path = self.repo_dir / ".ops" / "capability_ledger.jsonl"
+            try:
+                ledger_path.parent.mkdir(parents=True, exist_ok=True)
+                event = {
+                    "organ": "s2_deepseek_floor",
+                    "provenance": provenance,
+                    "ts_utc": _utc_iso(),
+                    "dispatch_count": len(dispatches),
+                    "execution_mode": receipt.get("execution_mode"),
+                }
+                with ledger_path.open("a", encoding="utf-8", newline="\n") as fh:
+                    fh.write(json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n")
+            except OSError:
+                pass
+
+        heal_phase = (
+            receipt.get("smartscript_auto_heal")
+            if isinstance(receipt.get("smartscript_auto_heal"), Mapping)
+            else {}
+        )
+        detected_raw = heal_phase.get("detected_skills")
+        detected_skills = {str(s) for s in detected_raw} if isinstance(detected_raw, list) else set()
+        outcomes_raw = heal_phase.get("outcomes")
+        healed_skills: set[str] = set()
+        if isinstance(outcomes_raw, list):
+            for o in outcomes_raw:
+                if isinstance(o, Mapping) and o.get("healed") and o.get("skill"):
+                    healed_skills.add(str(o["skill"]))
+
+        smartscripts_dir = self.repo_dir / ".ops" / "smartscripts"
+        refreshed_health: list[str] = []
+        if smartscripts_dir.is_dir():
+            for child in sorted(smartscripts_dir.iterdir()):
+                if not child.is_dir() or child.name.startswith("."):
+                    continue
+                health_path = child / "health.json"
+                needs_write = False
+                if not health_path.is_file():
+                    needs_write = True
+                else:
+                    try:
+                        existing = json.loads(health_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        needs_write = True
+                    else:
+                        if not isinstance(existing, Mapping):
+                            needs_write = True
+                        else:
+                            st = str(existing.get("status") or "").strip().lower()
+                            hl = str(existing.get("health") or "").strip().lower()
+                            if st in ("", "unknown") and hl in ("", "unknown"):
+                                needs_write = True
+                if needs_write:
+                    skill_status = (
+                        "degraded"
+                        if child.name in detected_skills and child.name not in healed_skills
+                        else "healthy"
+                    )
+                    try:
+                        _atomic_write_json(
+                            health_path,
+                            {
+                                "skill": child.name,
+                                "status": skill_status,
+                                "health": skill_status,
+                                "updated_utc": _utc_iso(),
+                                "source": "tick_organ_wiring",
+                            },
+                        )
+                        refreshed_health.append(child.name)
+                    except OSError:
+                        pass
+
+        return {
+            "status": "ok" if receipt.get("ok") else "degraded",
+            "execution_mode": receipt.get("execution_mode"),
+            "verification_tier": receipt.get("verification_tier"),
+            "s2_dispatch_count": len(dispatches) if isinstance(dispatches, list) else 0,
+            "smartscript_health_refreshed": refreshed_health,
+            "receipt_path": receipt.get("receipt_path"),
+        }
+
     def _subsystem_handlers(self) -> dict[str, Callable[..., dict[str, Any]]]:
         handlers: dict[str, Callable[..., dict[str, Any]]] = {
             "merge_train": self._run_merge_train,
@@ -1583,6 +1688,7 @@ class AutopilotDaemonSupervisor:
             "immortality": self._run_immortality,
             "disk_worktree_watchdog": self._run_disk_worktree_watchdog,
             "restart_reviver": self._run_restart_reviver,
+            "tick_organ_wiring": self._run_tick_organ_wiring,
             "constitution_evolve": self._wrap_discovered_subsystem(
                 "constitution_evolve", run_constitution_evolve_tick
             ),

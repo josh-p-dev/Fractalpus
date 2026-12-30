@@ -8,12 +8,17 @@ installed wheel's ``share/fractalpus/smartscripts/packs`` data directory.
 from __future__ import annotations
 
 import copy
+import hashlib
+import hmac
 import importlib.metadata
 import json
 import logging
+import os
 import site
+import subprocess
 import sys
 import sysconfig
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -21,15 +26,23 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "PACK_MANIFEST_SUFFIX",
+    "canonicalize_pack_payload",
     "clear_pack_cache",
     "discover_declarative_packs",
+    "dispatch_replay_envelope",
     "get_packs_dir",
     "get_packs_provenance",
     "load_declarative_pack",
     "load_declarative_packs_in_category",
+    "load_verified_declarative_pack",
+    "resolve_seal_s0_binary",
+    "seal_pack_manifest",
+    "verify_pack_manifest",
 ]
 
 PACK_MANIFEST_SUFFIX = ".smartscript.json"
+_HEX_LOWER = frozenset("0123456789abcdef")
+_SEAL_S0_ENV_VAR = "FRACTALPUS_SMARTSCRIPT_SEAL_S0_BIN"
 
 _CACHE: dict[Path, dict[str, Any]] = {}
 
@@ -182,3 +195,296 @@ def load_declarative_packs_in_category(category: str) -> dict[str, dict[str, Any
         pack_id: copy.deepcopy(_read_json_cached(path))
         for pack_id, path in discovered.items()
     }
+
+
+def _extract_pack_id(manifest: Mapping[str, Any]) -> str:
+    raw = manifest.get("id") or manifest.get("skill_id") or manifest.get("pack_id") or ""
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+def canonicalize_pack_payload(manifest: Mapping[str, Any]) -> str:
+    """Return deterministic canonical JSON for a pack manifest with seal fields stripped."""
+    payload = dict(manifest)
+    payload.pop("seal_sha256", None)
+    payload.pop("sha256", None)
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def resolve_seal_s0_binary(explicit_bin: Path | str | None = None) -> Path | None:
+    """Resolve the native ``smartscript_seal_s0`` binary if present."""
+    if explicit_bin is not None:
+        candidate = Path(explicit_bin)
+        if candidate.is_file():
+            return candidate
+
+    env_val = os.environ.get(_SEAL_S0_ENV_VAR, "").strip()
+    if env_val:
+        candidate = Path(env_val)
+        if candidate.is_file():
+            return candidate
+
+    repo_root = Path(__file__).resolve().parents[2]
+    crate_root = repo_root / "fractalpus-native" / "smartscript_seal_s0"
+    exe_names = (
+        ("smartscript_seal_s0.exe", "smartscript_seal_s0")
+        if os.name == "nt"
+        else ("smartscript_seal_s0", "smartscript_seal_s0.exe")
+    )
+    for rel_dir in (Path("target") / "release", Path("target") / "debug", Path(".")):
+        for exe_name in exe_names:
+            candidate = crate_root / rel_dir / exe_name
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def _invoke_seal_s0_native(
+    action: str,
+    payload: dict[str, Any],
+    binary: Path,
+) -> dict[str, Any] | None:
+    """Invoke the native ``smartscript_seal_s0`` binary and parse its JSON response."""
+    try:
+        proc = subprocess.run(
+            [str(binary), action],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.debug("smartscript_seal_s0 native invocation failed: %s", exc)
+        return None
+    raw_out = (proc.stdout or "").strip()
+    if not raw_out:
+        return None
+    try:
+        parsed = json.loads(raw_out)
+    except (json.JSONDecodeError, ValueError) as exc:
+        logger.debug("smartscript_seal_s0 native JSON parse failed: %s", exc)
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _seal_error_result(
+    *,
+    action: str,
+    pack_id: str,
+    error_code: str,
+    error: str,
+    sha256: str = "",
+    backend: str = "python_fallback",
+) -> dict[str, Any]:
+    return {
+        "schema_version": "smartscript.v2",
+        "ok": False,
+        "backend": backend,
+        "action": action,
+        "pack_id": pack_id,
+        "sha256": sha256,
+        "verified": False,
+        "replay_digest": "",
+        "error_code": error_code,
+        "error": error,
+    }
+
+
+def seal_pack_manifest(
+    manifest: Mapping[str, Any],
+    *,
+    prefer_native: bool = True,
+    native_bin: Path | str | None = None,
+) -> dict[str, Any]:
+    """Compute a deterministic SHA-256 seal for a SmartScript pack manifest."""
+    pack_id = _extract_pack_id(manifest)
+    canonical = canonicalize_pack_payload(manifest)
+    if prefer_native:
+        binary = resolve_seal_s0_binary(native_bin)
+        if binary is not None:
+            native_res = _invoke_seal_s0_native(
+                "seal",
+                {
+                    "schema_version": "smartscript.v2",
+                    "pack_id": pack_id,
+                    "canonical_payload": canonical,
+                    "expected_sha256": "",
+                    "replay_nonce": "",
+                },
+                binary,
+            )
+            if native_res is not None and isinstance(native_res.get("sha256"), str):
+                return native_res
+
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return {
+        "schema_version": "smartscript.v2",
+        "ok": True,
+        "backend": "python_fallback",
+        "action": "seal",
+        "pack_id": pack_id,
+        "sha256": digest,
+        "verified": True,
+        "replay_digest": "",
+        "error_code": "",
+        "error": "",
+    }
+
+
+def verify_pack_manifest(
+    manifest: Mapping[str, Any],
+    expected_sha256: str | None = None,
+    *,
+    prefer_native: bool = True,
+    native_bin: Path | str | None = None,
+) -> dict[str, Any]:
+    """Verify a SmartScript pack manifest against its expected SHA-256 seal (fail-closed)."""
+    pack_id = _extract_pack_id(manifest)
+    digest = expected_sha256 if expected_sha256 is not None else manifest.get("seal_sha256")
+    if not isinstance(digest, str) or not digest:
+        return _seal_error_result(
+            action="verify",
+            pack_id=pack_id,
+            error_code="MISSING_DIGEST",
+            error="expected_sha256 or manifest.seal_sha256 is required",
+        )
+    if len(digest) != 64 or any(ch not in _HEX_LOWER for ch in digest):
+        return _seal_error_result(
+            action="verify",
+            pack_id=pack_id,
+            error_code="MALFORMED_DIGEST",
+            error="expected_sha256 must be 64 lowercase hex characters",
+        )
+
+    canonical = canonicalize_pack_payload(manifest)
+    if prefer_native:
+        binary = resolve_seal_s0_binary(native_bin)
+        if binary is not None:
+            native_res = _invoke_seal_s0_native(
+                "verify",
+                {
+                    "schema_version": "smartscript.v2",
+                    "pack_id": pack_id,
+                    "canonical_payload": canonical,
+                    "expected_sha256": digest,
+                    "replay_nonce": "",
+                },
+                binary,
+            )
+            if native_res is not None:
+                return native_res
+
+    computed = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    if hmac.compare_digest(computed, digest):
+        return {
+            "schema_version": "smartscript.v2",
+            "ok": True,
+            "backend": "python_fallback",
+            "action": "verify",
+            "pack_id": pack_id,
+            "sha256": computed,
+            "verified": True,
+            "replay_digest": "",
+            "error_code": "",
+            "error": "",
+        }
+    return _seal_error_result(
+        action="verify",
+        pack_id=pack_id,
+        error_code="DIGEST_MISMATCH",
+        error="manifest payload digest does not match expected_sha256",
+        sha256=computed,
+    )
+
+
+def dispatch_replay_envelope(
+    manifest: Mapping[str, Any],
+    expected_sha256: str | None = None,
+    *,
+    replay_nonce: str = "",
+    prefer_native: bool = True,
+    native_bin: Path | str | None = None,
+) -> dict[str, Any]:
+    """Verify a pack manifest and emit a deterministic replay envelope digest (fail-closed)."""
+    pack_id = _extract_pack_id(manifest)
+    digest = expected_sha256 if expected_sha256 is not None else manifest.get("seal_sha256")
+    if not isinstance(digest, str) or not digest:
+        return _seal_error_result(
+            action="replay",
+            pack_id=pack_id,
+            error_code="MISSING_DIGEST",
+            error="expected_sha256 or manifest.seal_sha256 is required",
+        )
+    if len(digest) != 64 or any(ch not in _HEX_LOWER for ch in digest):
+        return _seal_error_result(
+            action="replay",
+            pack_id=pack_id,
+            error_code="MALFORMED_DIGEST",
+            error="expected_sha256 must be 64 lowercase hex characters",
+        )
+
+    canonical = canonicalize_pack_payload(manifest)
+    if prefer_native:
+        binary = resolve_seal_s0_binary(native_bin)
+        if binary is not None:
+            native_res = _invoke_seal_s0_native(
+                "replay",
+                {
+                    "schema_version": "smartscript.v2",
+                    "pack_id": pack_id,
+                    "canonical_payload": canonical,
+                    "expected_sha256": digest,
+                    "replay_nonce": replay_nonce,
+                },
+                binary,
+            )
+            if native_res is not None:
+                return native_res
+
+    verified_res = verify_pack_manifest(manifest, expected_sha256=digest, prefer_native=False)
+    if not (verified_res.get("ok") and verified_res.get("verified")):
+        return {
+            **verified_res,
+            "action": "replay",
+            "replay_digest": "",
+        }
+    sha256_hex = str(verified_res["sha256"])
+    replay_digest = hashlib.sha256(
+        f"{pack_id}:{sha256_hex}:{replay_nonce}".encode()
+    ).hexdigest()
+    return {
+        "schema_version": "smartscript.v2",
+        "ok": True,
+        "backend": "python_fallback",
+        "action": "replay",
+        "pack_id": pack_id,
+        "sha256": sha256_hex,
+        "verified": True,
+        "replay_digest": replay_digest,
+        "error_code": "",
+        "error": "",
+    }
+
+
+def load_verified_declarative_pack(
+    pack_id: str,
+    *,
+    expected_sha256: str,
+    category: str | None = None,
+    prefer_native: bool = True,
+    native_bin: Path | str | None = None,
+) -> dict[str, Any]:
+    """Load a declarative SmartScript pack and fail closed if its SHA-256 seal does not verify."""
+    manifest = load_declarative_pack(pack_id, category=category)
+    verification = verify_pack_manifest(
+        manifest,
+        expected_sha256=expected_sha256,
+        prefer_native=prefer_native,
+        native_bin=native_bin,
+    )
+    if not (verification.get("ok") and verification.get("verified")):
+        raise ValueError(
+            f"SmartScript pack {pack_id!r} failed seal verification "
+            f"({verification.get('error_code', 'UNKNOWN')}): {verification.get('error', '')}"
+        )
+    return manifest

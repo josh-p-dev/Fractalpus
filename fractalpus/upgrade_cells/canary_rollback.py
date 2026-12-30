@@ -684,11 +684,64 @@ def restore_install_backup(
     }
 
 
-def write_upgrade_receipt(receipt_path: Path | str, receipt: dict[str, Any]) -> None:
-    """Atomically append JSONL (if ``.jsonl``) or write JSON (if ``.json``)."""
+def _compute_receipt_sha256(receipt: Mapping[str, Any]) -> str:
+    """Compute canonical SHA-256 hex digest of *receipt*, excluding ``receipt_sha256``."""
+    payload = {k: v for k, v in receipt.items() if k != "receipt_sha256"}
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+_GENESIS_SHA256 = "0" * 64
+
+
+def write_upgrade_receipt(receipt_path: Path | str, receipt: dict[str, Any]) -> dict[str, Any]:
+    """Atomically append JSONL (if ``.jsonl``) or write JSON (if ``.json``) with hash chain."""
     path = Path(receipt_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.suffix.lower() == ".jsonl":
+    is_jsonl = path.suffix.lower() == ".jsonl"
+
+    last_seq = 0
+    prev_sha = _GENESIS_SHA256
+    if path.is_file():
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+        except OSError:
+            raw_text = ""
+        if is_jsonl:
+            non_empty = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+            if non_empty:
+                last_seq = len(non_empty)
+                for ln in reversed(non_empty):
+                    try:
+                        parsed = json.loads(ln)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(parsed, dict):
+                        seq_val = parsed.get("receipt_seq")
+                        if isinstance(seq_val, int) and not isinstance(seq_val, bool):
+                            last_seq = seq_val
+                        sha_val = parsed.get("receipt_sha256")
+                        if isinstance(sha_val, str) and sha_val:
+                            prev_sha = sha_val
+                        break
+        else:
+            try:
+                parsed = json.loads(raw_text)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, dict):
+                seq_val = parsed.get("receipt_seq")
+                if isinstance(seq_val, int) and not isinstance(seq_val, bool):
+                    last_seq = seq_val
+                sha_val = parsed.get("receipt_sha256")
+                if isinstance(sha_val, str) and sha_val:
+                    prev_sha = sha_val
+
+    receipt["receipt_seq"] = last_seq + 1
+    receipt["prev_receipt_sha256"] = prev_sha
+    receipt["receipt_sha256"] = _compute_receipt_sha256(receipt)
+
+    if is_jsonl:
         line = json.dumps(receipt, ensure_ascii=False) + "\n"
         with path.open("a", encoding="utf-8", newline="\n") as fh:
             fh.write(line)
@@ -697,7 +750,7 @@ def write_upgrade_receipt(receipt_path: Path | str, receipt: dict[str, Any]) -> 
                 os.fsync(fh.fileno())
             except OSError:
                 pass
-        return
+        return receipt
 
     payload = json.dumps(receipt, indent=2, ensure_ascii=False) + "\n"
     fd, tmp_name = tempfile.mkstemp(
@@ -721,6 +774,293 @@ def write_upgrade_receipt(receipt_path: Path | str, receipt: dict[str, Any]) -> 
         except OSError:
             pass
         raise
+    return receipt
+
+
+def verify_receipt_chain(receipt_path: Path | str) -> dict[str, Any]:
+    """Verify monotonic ``receipt_seq``, ``prev_receipt_sha256`` linkage, and SHA-256 digests."""
+    path = Path(receipt_path)
+    errors: list[str] = []
+    if not path.is_file():
+        return {
+            "ok": False,
+            "count": 0,
+            "errors": [f"receipt_file_missing:{path}"],
+            "last_seq": 0,
+            "last_sha256": "",
+        }
+
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return {
+            "ok": False,
+            "count": 0,
+            "errors": [f"receipt_file_read_error:{exc}"],
+            "last_seq": 0,
+            "last_sha256": "",
+        }
+
+    entries: list[dict[str, Any]] = []
+    if path.suffix.lower() == ".jsonl":
+        for idx, line in enumerate(raw_text.splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                errors.append(f"line_{idx}:invalid_json:{exc}")
+                continue
+            if not isinstance(parsed, dict):
+                errors.append(f"line_{idx}:not_object")
+                continue
+            entries.append(parsed)
+    else:
+        try:
+            parsed = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            return {
+                "ok": False,
+                "count": 0,
+                "errors": [f"invalid_json:{exc}"],
+                "last_seq": 0,
+                "last_sha256": "",
+            }
+        if not isinstance(parsed, dict):
+            return {
+                "ok": False,
+                "count": 0,
+                "errors": ["receipt_not_object"],
+                "last_seq": 0,
+                "last_sha256": "",
+            }
+        entries.append(parsed)
+
+    expected_seq = 1
+    expected_prev = _GENESIS_SHA256
+    last_seq = 0
+    last_sha = ""
+    for pos, entry in enumerate(entries, start=1):
+        seq = entry.get("receipt_seq")
+        if not isinstance(seq, int) or isinstance(seq, bool):
+            errors.append(f"entry_{pos}:missing_or_invalid_receipt_seq")
+        elif seq != expected_seq:
+            errors.append(f"entry_{pos}:seq_mismatch:expected_{expected_seq}_got_{seq}")
+        else:
+            last_seq = seq
+        expected_seq = (seq + 1) if isinstance(seq, int) and not isinstance(seq, bool) else pos + 1
+
+        prev_sha = entry.get("prev_receipt_sha256")
+        if not isinstance(prev_sha, str) or not hmac.compare_digest(prev_sha, expected_prev):
+            errors.append(f"entry_{pos}:prev_sha256_mismatch")
+
+        recorded_sha = entry.get("receipt_sha256")
+        recomputed = _compute_receipt_sha256(entry)
+        if not isinstance(recorded_sha, str) or not hmac.compare_digest(recorded_sha, recomputed):
+            errors.append(f"entry_{pos}:receipt_sha256_mismatch")
+        expected_prev = recorded_sha if isinstance(recorded_sha, str) else ""
+        last_sha = expected_prev
+
+    return {
+        "ok": len(errors) == 0 and len(entries) > 0,
+        "count": len(entries),
+        "errors": errors,
+        "last_seq": last_seq,
+        "last_sha256": last_sha,
+    }
+
+
+def _extract_shebang_interpreter(bin_path: Path) -> str:
+    try:
+        with bin_path.open("rb") as fh:
+            first_line = fh.readline(512)
+    except OSError:
+        return ""
+    if not first_line.startswith(b"#!"):
+        return ""
+    raw = first_line[2:].decode("utf-8", errors="ignore").strip()
+    if not raw:
+        return ""
+    # Strip trailing -s / flags if present after quoted or unquoted path.
+    if raw.startswith('"'):
+        end = raw.find('"', 1)
+        return raw[1:end] if end > 1 else raw[1:]
+    return raw.split()[0]
+
+
+def probe_install_integrity(
+    *,
+    site_packages_dirs: Sequence[Path | str] | None = None,
+    bin_dirs: Sequence[Path | str] | None = None,
+    plugins_dir: Path | str | None = None,
+    expected_version: str = "",
+    python_executable: str | None = None,
+) -> dict[str, Any]:
+    """Probe site-packages, bin dirs, and plugins dir for broken wheels, shadows, and stale bins."""
+    del expected_version
+    broken_wheels: list[dict[str, Any]] = []
+    editable_shadows: list[dict[str, Any]] = []
+    stale_binaries: list[dict[str, Any]] = []
+    issues: list[str] = []
+
+    for raw_sp in site_packages_dirs or ():
+        sp = Path(raw_sp)
+        if not sp.is_dir():
+            continue
+        dist_infos: list[Path] = []
+        egg_infos: list[Path] = []
+        editable_markers: list[Path] = []
+        try:
+            entries = sorted(sp.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for entry in entries:
+            name_lower = entry.name.lower()
+            if name_lower.startswith("~") and "fractalpus" in name_lower:
+                broken_wheels.append(
+                    {"path": str(entry), "kind": "pip_debris", "reason": "tilde_debris"}
+                )
+                issues.append(f"broken_wheel:pip_debris:{entry.name}")
+                continue
+            if entry.is_dir() and name_lower.startswith("fractalpus-") and name_lower.endswith(".dist-info"):
+                dist_infos.append(entry)
+                metadata_file = entry / "METADATA"
+                if not metadata_file.is_file():
+                    broken_wheels.append(
+                        {"path": str(entry), "kind": "dist_info", "reason": "missing_metadata"}
+                    )
+                    issues.append(f"broken_wheel:missing_metadata:{entry.name}")
+                else:
+                    try:
+                        meta_text = metadata_file.read_text(encoding="utf-8", errors="ignore")
+                    except OSError:
+                        meta_text = ""
+                    has_name = any(ln.startswith("Name:") for ln in meta_text.splitlines())
+                    has_version = any(ln.startswith("Version:") for ln in meta_text.splitlines())
+                    if not meta_text.strip() or not has_name or not has_version:
+                        broken_wheels.append(
+                            {"path": str(entry), "kind": "dist_info", "reason": "invalid_metadata"}
+                        )
+                        issues.append(f"broken_wheel:invalid_metadata:{entry.name}")
+                continue
+            if entry.is_dir() and name_lower.startswith("fractalpus") and name_lower.endswith(".egg-info"):
+                egg_infos.append(entry)
+                continue
+            if name_lower.startswith("__editable__.fractalpus") and name_lower.endswith(".pth"):
+                editable_markers.append(entry)
+            if (
+                (name_lower.endswith(".pth") and "fractalpus" in name_lower)
+                or name_lower == "fractalpus.egg-link"
+            ):
+                if name_lower == "fractalpus.egg-link":
+                    editable_markers.append(entry)
+                try:
+                    lines = entry.read_text(encoding="utf-8", errors="ignore").splitlines()
+                except OSError:
+                    continue
+                for raw_line in lines:
+                    target = raw_line.strip()
+                    if not target or target.startswith(("#", "import ")):
+                        continue
+                    target_path = Path(target)
+                    if not target_path.exists():
+                        broken_wheels.append(
+                            {
+                                "path": str(entry),
+                                "kind": "pth_or_egg_link",
+                                "reason": f"missing_target:{target}",
+                            }
+                        )
+                        issues.append(f"broken_wheel:missing_target:{entry.name}")
+                        break
+
+        if editable_markers and dist_infos:
+            for marker in editable_markers:
+                editable_shadows.append(
+                    {
+                        "path": str(marker),
+                        "kind": "editable_with_wheel",
+                        "coexisting_wheels": [d.name for d in dist_infos],
+                    }
+                )
+                issues.append(f"editable_shadow:editable_with_wheel:{marker.name}")
+        if len(dist_infos) + len(egg_infos) > 1:
+            all_meta = [d.name for d in dist_infos] + [e.name for e in egg_infos]
+            editable_shadows.append(
+                {
+                    "path": str(sp),
+                    "kind": "multiple_distributions",
+                    "distributions": all_meta,
+                }
+            )
+            issues.append(f"editable_shadow:multiple_distributions:{','.join(all_meta)}")
+
+    if plugins_dir is not None:
+        pd = Path(plugins_dir)
+        if pd.is_dir():
+            try:
+                p_entries = sorted(pd.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                p_entries = []
+            for entry in p_entries:
+                if not entry.is_dir():
+                    continue
+                if entry.name.startswith(".fractalpus.backup.") or entry.name.startswith(
+                    "fractalpus.backup."
+                ):
+                    editable_shadows.append(
+                        {"path": str(entry), "kind": "plugin_backup_shadow"}
+                    )
+                    issues.append(f"editable_shadow:plugin_backup_shadow:{entry.name}")
+
+    expected_py_norm = (
+        str(Path(python_executable).resolve(strict=False)).lower()
+        if python_executable
+        else ""
+    )
+    target_bins = ("fractalpus", "fractalpus.exe", "fractalpus-script.py")
+    for raw_bin in bin_dirs or ():
+        bd = Path(raw_bin)
+        if not bd.is_dir():
+            continue
+        for bin_name in target_bins:
+            candidate = bd / bin_name
+            if not candidate.is_file():
+                continue
+            shebang = _extract_shebang_interpreter(candidate)
+            if not shebang:
+                continue
+            interp_path = Path(shebang)
+            if not interp_path.exists():
+                stale_binaries.append(
+                    {
+                        "path": str(candidate),
+                        "interpreter": shebang,
+                        "reason": "missing_interpreter",
+                    }
+                )
+                issues.append(f"stale_binary:missing_interpreter:{candidate.name}")
+            elif expected_py_norm:
+                actual_norm = str(interp_path.resolve(strict=False)).lower()
+                if actual_norm != expected_py_norm:
+                    stale_binaries.append(
+                        {
+                            "path": str(candidate),
+                            "interpreter": shebang,
+                            "reason": "interpreter_mismatch",
+                        }
+                    )
+                    issues.append(f"stale_binary:interpreter_mismatch:{candidate.name}")
+
+    ok = not broken_wheels and not editable_shadows and not stale_binaries
+    return {
+        "ok": ok,
+        "broken_wheels": broken_wheels,
+        "editable_shadows": editable_shadows,
+        "stale_binaries": stale_binaries,
+        "issues": issues,
+    }
 
 
 def apply_upgrade_with_canary_rollback(
@@ -735,6 +1075,11 @@ def apply_upgrade_with_canary_rollback(
     receipt_path: Path | str | None = None,
     rollback_on_failure: bool = True,
     on_rollback: Callable[[], Any] | None = None,
+    site_packages_dirs: Sequence[Path | str] | None = None,
+    bin_dirs: Sequence[Path | str] | None = None,
+    plugins_dir: Path | str | None = None,
+    repo_root: Path | str | None = None,
+    auto_heal_on_dirty: bool = False,
 ) -> dict[str, Any]:
     """Snapshot, apply upgrade, run 5-point canary, and auto-rollback on any failure."""
     live = Path(live_dir)
@@ -956,6 +1301,41 @@ def apply_upgrade_with_canary_rollback(
             if receipt_path is not None:
                 write_upgrade_receipt(receipt_path, receipt)
             return receipt
+
+        if not canary_error and (
+            site_packages_dirs is not None or bin_dirs is not None or auto_heal_on_dirty
+        ):
+            integrity = probe_install_integrity(
+                site_packages_dirs=site_packages_dirs,
+                bin_dirs=bin_dirs,
+                plugins_dir=plugins_dir,
+                expected_version=target_version,
+            )
+            receipt["install_integrity"] = integrity
+            if not integrity["ok"] and auto_heal_on_dirty:
+                from fractalpus.upgrade_cells.dirty_install_healer import (
+                    heal_dirty_install,
+                )
+
+                heal_res = heal_dirty_install(
+                    repo_root=repo_root,
+                    plugins_dir=plugins_dir,
+                    site_packages_dirs=list(site_packages_dirs) if site_packages_dirs else None,
+                    bin_dirs=list(bin_dirs) if bin_dirs else None,
+                    run_doctor_check=False,
+                )
+                receipt["auto_heal"] = heal_res
+                integrity = probe_install_integrity(
+                    site_packages_dirs=site_packages_dirs,
+                    bin_dirs=bin_dirs,
+                    plugins_dir=plugins_dir,
+                    expected_version=target_version,
+                )
+                receipt["install_integrity"] = integrity
+            if not integrity["ok"]:
+                if "install_integrity" not in failed_probes:
+                    failed_probes.append("install_integrity")
+                canary_ok = False
 
         if not canary_ok:
             if rollback_on_failure:
@@ -1189,6 +1569,7 @@ __all__ = [
     "create_install_backup",
     "evaluate_active_shift_gate",
     "parse_sha256sums",
+    "probe_install_integrity",
     "prune_legacy_skills",
     "recycle_stale_mcp_before_swap",
     "resolve_plugin_backup_root",
@@ -1196,6 +1577,7 @@ __all__ = [
     "run_five_point_canary",
     "safe_extract_zip",
     "verify_artifact_sha256",
+    "verify_receipt_chain",
     "verify_release_artifacts",
     "write_upgrade_receipt",
 ]

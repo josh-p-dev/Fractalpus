@@ -28,6 +28,14 @@ if TYPE_CHECKING:
     from typing_extensions import Self
 
 from fractalpus.ghost_hands.handoff_queue import HandoffQueue
+from fractalpus.ghost_hands.mosaic_pip_v2 import (
+    InvalidTransitionError,
+    InvalidWallTypeError,
+    MosaicPipControlCenter,
+    UnknownTileError,
+    validate_loopback_origin,
+    verify_csrf_token,
+)
 
 FOCUS_STATUS_TEXT = "Focus Protected: Desktop 1 Untouched"
 DEFAULT_TAKE_CONTROL_REASON = "missing_login_or_mfa"
@@ -53,6 +61,12 @@ _RE_SURFACE_PAUSE = re.compile(r"^/surfaces/([^/]+)/pause$")
 _RE_SURFACE_TAKE_CONTROL = re.compile(r"^/surfaces/([^/]+)/take-control$")
 _RE_HANDOFF_RESUME = re.compile(r"^/handoffs/([^/]+)/resume$")
 _RE_HANDOFF_ABORT = re.compile(r"^/handoffs/([^/]+)/abort$")
+_RE_V2_TILE_MJPEG = re.compile(r"^/api/v2/mosaic/tile/([^/]+)/mjpeg$")
+_RE_V2_TILE_PAUSE = re.compile(r"^/api/v2/mosaic/tile/([^/]+)/pause$")
+_RE_V2_TILE_TAKE_CONTROL = re.compile(r"^/api/v2/mosaic/tile/([^/]+)/take-control$")
+_RE_V2_TILE_RESUME = re.compile(r"^/api/v2/mosaic/tile/([^/]+)/resume$")
+_RE_V2_TILE_COMPLETE = re.compile(r"^/api/v2/mosaic/tile/([^/]+)/complete$")
+_RE_V2_TILE_PIP = re.compile(r"^/api/v2/mosaic/tile/([^/]+)/pip$")
 
 
 def _utc_now_iso() -> str:
@@ -615,6 +629,7 @@ class WatchServer:
             repo_root=self.repo_root
         )
         self.notifier = notifier
+        self.mosaic = MosaicPipControlCenter(notifier=notifier)
         self.kill_switch_path = self.repo_root / ".ops" / "ghost_hands_kill_switch"
 
         self._lock = threading.RLock()
@@ -638,6 +653,10 @@ class WatchServer:
     @property
     def authenticated_url(self) -> str:
         return f"{self.base_url}/?token={self.token}"
+
+    @property
+    def csrf_token(self) -> str:
+        return self.mosaic.csrf_token
 
     @property
     def is_running(self) -> bool:
@@ -911,6 +930,24 @@ class WatchServer:
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized"})
                 return False
 
+            def _require_csrf(self, body: dict[str, Any]) -> bool:
+                origin = self.headers.get("Origin")
+                host = self.headers.get("Host")
+                if not validate_loopback_origin(origin, host):
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"ok": False, "error": "non_loopback_origin_or_host"},
+                    )
+                    return False
+                provided = self.headers.get("X-CSRF-Token") or body.get("csrf_token")
+                if not verify_csrf_token(watch_server.csrf_token, provided):
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"ok": False, "error": "invalid_csrf_token"},
+                    )
+                    return False
+                return True
+
             def do_GET(self) -> None:
                 parsed = urlparse(self.path)
                 path = parsed.path
@@ -929,6 +966,32 @@ class WatchServer:
                     self.send_header("Cache-Control", "no-store")
                     self.end_headers()
                     self.wfile.write(html_bytes)
+                    return
+
+                if path in {"/mosaic", "/v2/mosaic"}:
+                    html_bytes = watch_server.mosaic.build_mosaic_html(
+                        watch_server.token
+                    ).encode("utf-8")
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(html_bytes)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(html_bytes)
+                    return
+
+                if path == "/api/v2/mosaic/state":
+                    self._send_json(HTTPStatus.OK, watch_server.mosaic.get_state_snapshot())
+                    return
+
+                if path == "/api/v2/mosaic/events":
+                    self._stream_v2_mosaic_sse(query)
+                    return
+
+                m_v2_mjpeg = _RE_V2_TILE_MJPEG.match(path)
+                if m_v2_mjpeg:
+                    tile_id = unquote(m_v2_mjpeg.group(1))
+                    self._stream_v2_tile_mjpeg(tile_id, query)
                     return
 
                 if path == "/api/status":
@@ -1063,6 +1126,100 @@ class WatchServer:
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     return
 
+            def _stream_v2_tile_mjpeg(self, tile_id: str, query: dict[str, list[str]]) -> None:
+                try:
+                    watch_server.mosaic.get_tile_frame(tile_id)
+                except UnknownTileError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
+                    return
+
+                max_frames: int | None = None
+                if "max_frames" in query:
+                    try:
+                        max_frames = int(query["max_frames"][0])
+                        if max_frames < 1:
+                            raise ValueError("max_frames must be >= 1")
+                    except ValueError:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"ok": False, "error": "invalid max_frames parameter"},
+                        )
+                        return
+
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+                sent = 0
+                try:
+                    while True:
+                        t0 = time.monotonic()
+                        frame_bytes, content_type, _ = watch_server.mosaic.get_tile_frame(tile_id)
+                        header = (
+                            f"--frame\r\n"
+                            f"Content-Type: {content_type}\r\n"
+                            f"Content-Length: {len(frame_bytes)}\r\n\r\n"
+                        ).encode("ascii")
+                        self.wfile.write(header)
+                        self.wfile.write(frame_bytes)
+                        self.wfile.write(b"\r\n")
+                        self.wfile.flush()
+                        elapsed_ms = (time.monotonic() - t0) * 1000.0
+                        aimd_state = watch_server.mosaic.aimd.record_delivery(
+                            latency_ms=elapsed_ms
+                        )
+                        sent += 1
+                        if max_frames is not None and sent >= max_frames:
+                            break
+                        if not watch_server.is_running:
+                            break
+                        fps = max(0.5, float(aimd_state["current_fps"]))
+                        time.sleep(1.0 / fps)
+                except (BrokenPipeError, ConnectionResetError, OSError, UnknownTileError):
+                    return
+
+            def _stream_v2_mosaic_sse(self, query: dict[str, list[str]]) -> None:
+                max_events: int | None = None
+                if "max_events" in query:
+                    try:
+                        max_events = int(query["max_events"][0])
+                        if max_events < 1:
+                            raise ValueError("max_events must be >= 1")
+                    except ValueError:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"ok": False, "error": "invalid max_events parameter"},
+                        )
+                        return
+
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+                sent = 0
+                last_seq = -1
+                try:
+                    while True:
+                        snap = watch_server.mosaic.get_state_snapshot()
+                        seq = int(snap["event_seq"])
+                        if seq != last_seq or sent == 0:
+                            event_bytes = f"data: {json.dumps(snap)}\n\n".encode()
+                            self.wfile.write(event_bytes)
+                            self.wfile.flush()
+                            last_seq = seq
+                            sent += 1
+                            if max_events is not None and sent >= max_events:
+                                break
+                        if not watch_server.is_running:
+                            break
+                        watch_server.mosaic.wait_for_event(last_seq, timeout=0.5)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+
             def do_POST(self) -> None:
                 parsed = urlparse(self.path)
                 path = parsed.path
@@ -1080,6 +1237,143 @@ class WatchServer:
                 if path == "/kill-switch":
                     result = watch_server._engage_kill_switch()
                     self._send_json(HTTPStatus.OK, result)
+                    return
+
+                m_v2_pause = _RE_V2_TILE_PAUSE.match(path)
+                if m_v2_pause:
+                    if not self._require_csrf(body):
+                        return
+                    tile_id = unquote(m_v2_pause.group(1))
+                    wall_type = str(body.get("wall_type", ""))
+                    reason = str(body.get("reason", ""))
+                    actor = str(body.get("actor", "ghost_hands"))
+                    audio_cue = bool(body.get("audio_cue", True))
+                    auto_pip = bool(body.get("auto_pip", True))
+                    try:
+                        tile, receipt = watch_server.mosaic.trigger_tier_b_pause(
+                            tile_id,
+                            wall_type=wall_type,
+                            reason=reason,
+                            actor=actor,
+                            csrf_token_verified=True,
+                            audio_cue=audio_cue,
+                            auto_pip=auto_pip,
+                        )
+                    except InvalidWallTypeError as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                        return
+                    except UnknownTileError as exc:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
+                        return
+                    except InvalidTransitionError as exc:
+                        self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})
+                        return
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "tile": tile,
+                            "receipt": receipt.to_dict(),
+                            "focus_stolen": False,
+                            "cursor_stolen": False,
+                        },
+                    )
+                    return
+
+                m_v2_take = _RE_V2_TILE_TAKE_CONTROL.match(path)
+                if m_v2_take:
+                    if not self._require_csrf(body):
+                        return
+                    tile_id = unquote(m_v2_take.group(1))
+                    actor = str(body.get("actor", "human"))
+                    reason = str(body.get("reason", "human_take_control"))
+                    try:
+                        tile, receipt = watch_server.mosaic.take_control(
+                            tile_id,
+                            actor=actor,
+                            reason=reason,
+                            csrf_token_verified=True,
+                        )
+                    except UnknownTileError as exc:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
+                        return
+                    except InvalidTransitionError as exc:
+                        self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})
+                        return
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "tile": tile, "receipt": receipt.to_dict()},
+                    )
+                    return
+
+                m_v2_resume = _RE_V2_TILE_RESUME.match(path)
+                if m_v2_resume:
+                    if not self._require_csrf(body):
+                        return
+                    tile_id = unquote(m_v2_resume.group(1))
+                    actor = str(body.get("actor", "human"))
+                    reason = str(body.get("reason", "human_resumed"))
+                    try:
+                        tile, receipt = watch_server.mosaic.resume_tile(
+                            tile_id,
+                            actor=actor,
+                            reason=reason,
+                            csrf_token_verified=True,
+                        )
+                    except UnknownTileError as exc:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
+                        return
+                    except InvalidTransitionError as exc:
+                        self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})
+                        return
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "tile": tile, "receipt": receipt.to_dict()},
+                    )
+                    return
+
+                m_v2_complete = _RE_V2_TILE_COMPLETE.match(path)
+                if m_v2_complete:
+                    if not self._require_csrf(body):
+                        return
+                    tile_id = unquote(m_v2_complete.group(1))
+                    actor = str(body.get("actor", "ghost_hands"))
+                    reason = str(body.get("reason", "lane_completed"))
+                    try:
+                        tile, receipt = watch_server.mosaic.complete_tile(
+                            tile_id,
+                            actor=actor,
+                            reason=reason,
+                            csrf_token_verified=True,
+                        )
+                    except UnknownTileError as exc:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
+                        return
+                    except InvalidTransitionError as exc:
+                        self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})
+                        return
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "tile": tile, "receipt": receipt.to_dict()},
+                    )
+                    return
+
+                m_v2_pip = _RE_V2_TILE_PIP.match(path)
+                if m_v2_pip:
+                    if not self._require_csrf(body):
+                        return
+                    tile_id = unquote(m_v2_pip.group(1))
+                    pinned = bool(body.get("pinned", True))
+                    try:
+                        result = watch_server.mosaic.set_pip(
+                            tile_id,
+                            pinned=pinned,
+                            csrf_token_verified=True,
+                        )
+                    except UnknownTileError as exc:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
+                        return
+                    self._send_json(HTTPStatus.OK, {"ok": True, **result})
                     return
 
                 m_pause = _RE_SURFACE_PAUSE.match(path)

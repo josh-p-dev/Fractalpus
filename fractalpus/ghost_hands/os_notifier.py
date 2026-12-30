@@ -24,6 +24,9 @@ class NotificationReceipt:
     handoff_id: str
     timestamp_utc: str
     error: str = ""
+    audio_cue_requested: bool = False
+    focus_stolen: bool = False
+    cursor_stolen: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the notification receipt to a JSON-compatible dictionary."""
@@ -46,11 +49,18 @@ def _escape_applescript_string(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def _build_windows_toast_script(title: str, message: str) -> str:
+def _build_windows_toast_script(
+    title: str, message: str, *, audio_cue: bool = False
+) -> str:
     xml_title = xml_escape(title)
     xml_message = xml_escape(message)
     ps_title = _escape_ps_single_quoted(xml_title)
     ps_message = _escape_ps_single_quoted(xml_message)
+    audio_xml = (
+        '<audio src="ms-winsoundevent:Notification.Default"/>'
+        if audio_cue
+        else ""
+    )
     return (
         "$ErrorActionPreference = 'SilentlyContinue'; "
         "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, "
@@ -61,7 +71,7 @@ def _build_windows_toast_script(title: str, message: str) -> str:
         f"$m = '{ps_message}'; "
         "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument; "
         '$xml.LoadXml("<toast><visual><binding template=\'ToastGeneric\'>'
-        '<text>$t</text><text>$m</text></binding></visual></toast>"); '
+        f'<text>$t</text><text>$m</text></binding></visual>{audio_xml}</toast>"); '
         "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml); "
         "$notifier = [Windows.UI.Notifications.ToastNotificationManager]::"
         "CreateToastNotifier('Fractalpus.GhostHands'); "
@@ -112,6 +122,7 @@ def notify_tier_b_pause(
     wall_reason: str,
     *,
     step_narration: str = "",
+    audio_cue: bool = False,
     platform_name: str | None = None,
     popen_fn: Any = None,
     which_fn: Any = None,
@@ -119,8 +130,9 @@ def notify_tier_b_pause(
 ) -> NotificationReceipt:
     """Dispatch a non-blocking OS-native notification for a Tier-B pause.
 
-    Falls back to a concise single-line stderr message without raising if no
-    native backend is available or spawning fails.
+    Supports optional non-intrusive audio cues while never stealing focus or
+    cursor. Falls back to a concise single-line stderr message without raising
+    if no native backend is available or spawning fails.
     """
     timestamp_utc = _utc_now_iso()
     title, message = _format_notification_content(
@@ -146,7 +158,7 @@ def notify_tier_b_pause(
             if not ps_bin:
                 error = "missing PowerShell binary for Windows toast"
             else:
-                script = _build_windows_toast_script(title, message)
+                script = _build_windows_toast_script(title, message, audio_cue=audio_cue)
                 command = [
                     ps_bin,
                     "-NoProfile",
@@ -167,7 +179,11 @@ def notify_tier_b_pause(
             else:
                 esc_title = _escape_applescript_string(title)
                 esc_message = _escape_applescript_string(message)
-                script = f'display notification "{esc_message}" with title "{esc_title}"'
+                sound_clause = ' sound name "Glass"' if audio_cue else ""
+                script = (
+                    f'display notification "{esc_message}" '
+                    f'with title "{esc_title}"{sound_clause}'
+                )
                 command = [osa_bin, "-e", script]
                 backend = "macos_osascript"
         elif platform_key == "linux" or platform_key.startswith("linux"):
@@ -175,7 +191,10 @@ def notify_tier_b_pause(
             if not notify_bin:
                 error = "missing notify-send binary for Linux notification"
             else:
-                command = [notify_bin, "--app-name=Ghost Hands", title, message]
+                command = [notify_bin, "--app-name=Ghost Hands"]
+                if audio_cue:
+                    command.append("--hint=string:sound-name:message-new-instant")
+                command.extend([title, message])
                 backend = "linux_notify_send"
         else:
             error = f"unsupported notification platform: {platform_key or 'unknown'}"
@@ -192,6 +211,9 @@ def notify_tier_b_pause(
                 handoff_id=handoff_id,
                 timestamp_utc=timestamp_utc,
                 error="",
+                audio_cue_requested=audio_cue,
+                focus_stolen=False,
+                cursor_stolen=False,
             )
     except Exception as exc:  # noqa: BLE001
         error = f"{type(exc).__name__}: {exc}"
@@ -207,4 +229,7 @@ def notify_tier_b_pause(
         handoff_id=handoff_id,
         timestamp_utc=timestamp_utc,
         error=error,
+        audio_cue_requested=audio_cue,
+        focus_stolen=False,
+        cursor_stolen=False,
     )

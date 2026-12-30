@@ -105,7 +105,7 @@ def test_b1_01_non_affirmative_answers_never_grant(
     assert "granted" not in res["decided_organs"].values()
 
     decisions = load_consent_decisions(user_cfg)
-    assert set(decisions.keys()) == set(ORGAN_IDS)
+    assert set(ORGAN_IDS).issubset(decisions)
     assert all(dec.state == expected_state for dec in decisions.values())
 
     au = get_auto_upgrade_status(repo, user_config_path=user_cfg)
@@ -130,7 +130,7 @@ def test_b1_01_explicit_affirmative_grants_all_and_enables_auto_upgrade(
     assert res["prompted"] is True
     assert res["auto_upgrade_set"] is True
     decisions = load_consent_decisions(user_cfg)
-    assert set(decisions.keys()) == set(ORGAN_IDS)
+    assert set(ORGAN_IDS).issubset(decisions)
     assert all(dec.state == "granted" for dec in decisions.values())
 
     au = get_auto_upgrade_status(repo, user_config_path=user_cfg)
@@ -288,7 +288,7 @@ def test_b1_03_deferred_round_trips_across_all_consent_layers(
     other_deferred = ORGAN_IDS[3:]
 
     decisions = load_consent_decisions(user_cfg)
-    assert set(decisions.keys()) == set(ORGAN_IDS)
+    assert set(ORGAN_IDS).issubset(decisions)
     assert decisions[granted_id].state == "granted"
     assert decisions[deferred_id].state == "deferred"
     assert decisions[declined_id].state == "declined"

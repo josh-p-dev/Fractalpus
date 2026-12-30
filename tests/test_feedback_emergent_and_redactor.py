@@ -236,11 +236,14 @@ def test_redactor_standard_tier_redacts_secrets_paths_ips_and_preserves_semver()
     email = _synth_email()
     win_path = _synth_win_home()
     posix_path = _synth_posix_home()
+    ip_lan = ".".join(map(str, (192, 168, 1, 42)))
+    ip_int = ".".join(map(str, (10, 0, 0, 5)))
+    ip_corp = ".".join(map(str, (10, 20, 30, 40)))
 
     sample = "\n".join(
         [
             "Version: 5.20.1 should stay intact",
-            "IPv4: 192.168.1.42 and 10.0.0.5",
+            f"IPv4: {ip_lan} and {ip_int}",
             "IPv6: 2001:0db8:85a3:0000:0000:8a2e:0370:7334",
             f"Email: {email}",
             f"Win: {win_path}",
@@ -249,7 +252,7 @@ def test_redactor_standard_tier_redacts_secrets_paths_ips_and_preserves_semver()
             f"Tokens: {sk} {gh} {gkey} {aws}",
             "api_key=supersecretvalue123",
             pem,
-            "Internal: http://10.20.30.40:8080/api and build-box.local and svc.internal",
+            f"Internal: http://{ip_corp}:8080/api and build-box.local and svc.internal",
         ]
     )
 
@@ -268,7 +271,7 @@ def test_redactor_standard_tier_redacts_secrets_paths_ips_and_preserves_semver()
     assert isinstance(result, RedactionResult)
     redacted = result.redacted_text
     assert "5.20.1" in redacted
-    for secret in (gh, sk, gkey, aws, email, win_path, posix_path, "192.168.1.42", "10.0.0.5", "build-box.local", "svc.internal"):
+    for secret in (gh, sk, gkey, aws, email, win_path, posix_path, ip_lan, ip_int, ip_corp, "build-box.local", "svc.internal"):
         assert secret not in redacted
     assert "supersecretvalue123" not in redacted
     assert "PRIVATE KEY-----" not in redacted

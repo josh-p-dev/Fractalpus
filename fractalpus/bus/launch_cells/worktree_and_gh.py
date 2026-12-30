@@ -7,11 +7,13 @@ import os
 import pathlib
 import re
 import shlex
+import subprocess
 import uuid
 from datetime import datetime, timezone
 from typing import Any
 
 from fractalpus.bus.launch_cells import launch_facade as _lf
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 
 def _resolve_lane_worktree_pool(
@@ -39,6 +41,102 @@ def _resolve_lane_worktree_pool(
     if plan.get("spilled_over") or env.get(POOL_ROOT_OVERRIDE_ENV, "").strip():
         return plan
     return None
+
+
+def _run_git_for_sniper(cmd: list[str], *, run_cmd: Any = None) -> tuple[int, str, str]:
+    if run_cmd is not None:
+        res = run_cmd(cmd)
+        if isinstance(res, tuple) and len(res) == 3:
+            return int(res[0]), str(res[1] or ""), str(res[2] or "")
+        return (
+            int(getattr(res, "returncode", 1)),
+            str(getattr(res, "stdout", "") or ""),
+            str(getattr(res, "stderr", "") or ""),
+        )
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        **windows_silent_subprocess_kwargs(),
+    )
+    return int(proc.returncode), str(proc.stdout or ""), str(proc.stderr or "")
+
+
+def _provision_sniper_worktree(
+    repo_root: str | pathlib.Path | None,
+    *,
+    slot: str = "sniper",
+    base_ref: str | None = None,
+    run_cmd: Any = None,
+) -> dict[str, Any] | None:
+    """Auto-provision a clean linked git worktree for a 1-hop sniper launch.
+
+    Fails open (returns ``None``) if ``repo_root`` is not a git repository or
+    has no commits yet, so non-git directories never crash launch.
+    """
+    if not repo_root:
+        return None
+    root_path = pathlib.Path(repo_root).expanduser().resolve()
+    if not root_path.exists():
+        return None
+
+    rc, out, _ = _run_git_for_sniper(
+        ["git", "-C", str(root_path), "rev-parse", "--show-toplevel"],
+        run_cmd=run_cmd,
+    )
+    if rc != 0 or not out.strip():
+        return None
+    top_level = pathlib.Path(out.strip()).resolve()
+
+    resolved_base = str(base_ref or "").strip()
+    if not resolved_base:
+        for candidate in ("origin/main", "HEAD"):
+            c_rc, _, _ = _run_git_for_sniper(
+                ["git", "-C", str(top_level), "rev-parse", "--verify", "--quiet", candidate],
+                run_cmd=run_cmd,
+            )
+            if c_rc == 0:
+                resolved_base = candidate
+                break
+    if not resolved_base:
+        return None
+
+    safe_slot = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(slot or "sniper")).strip("-.").lower()[:48] or "sniper"
+    dest_path = top_level.parent / f"{top_level.name}-wt-sniper-{safe_slot}"
+    branch_name = f"sniper/{safe_slot}"
+    if dest_path.exists():
+        suffix = uuid.uuid4().hex[:6]
+        dest_path = top_level.parent / f"{top_level.name}-wt-sniper-{safe_slot}-{suffix}"
+        branch_name = f"sniper/{safe_slot}-{suffix}"
+
+    wt_rc, _, _ = _run_git_for_sniper(
+        ["git", "-C", str(top_level), "worktree", "add", "-B", branch_name, str(dest_path), resolved_base],
+        run_cmd=run_cmd,
+    )
+    if wt_rc != 0:
+        # Retry once with a unique suffix in case the branch is already checked out in another worktree.
+        suffix = uuid.uuid4().hex[:6]
+        dest_path = top_level.parent / f"{top_level.name}-wt-sniper-{safe_slot}-{suffix}"
+        branch_name = f"sniper/{safe_slot}-{suffix}"
+        wt_rc, _, _ = _run_git_for_sniper(
+            ["git", "-C", str(top_level), "worktree", "add", "-B", branch_name, str(dest_path), resolved_base],
+            run_cmd=run_cmd,
+        )
+        if wt_rc != 0:
+            return None
+
+    return {
+        "worktree_path": str(dest_path),
+        "branch": branch_name,
+        "base_ref": resolved_base,
+        "repo_root": str(top_level),
+        "slot": str(slot or "sniper"),
+        "auto_provisioned": True,
+        "shell_exports": {"powershell": "", "bash": ""},
+    }
 
 
 def _write_cold_start_shift_card(
@@ -132,11 +230,15 @@ def _worker_setup(plan: dict[str, Any]) -> str:
     path = plan["worktree_path"]
     ps_path = path.replace("'", "''")
     sh_path = shlex.quote(path)
-    exports = plan["shell_exports"]
+    exports = plan.get("shell_exports") or {}
+    ps_exp = str(exports.get("powershell") or "").strip()
+    sh_exp = str(exports.get("bash") or "").strip()
+    ps_body = f"Set-Location -LiteralPath '{ps_path}' -ErrorAction Stop" + (f"\n{ps_exp}" if ps_exp else "")
+    sh_body = f"cd -- {sh_path} || exit 1" + (f"\n{sh_exp}" if sh_exp else "")
     return (
         "Use this workspace and environment for every command. Run the setup for your shell first.\n"
-        f"```powershell\nSet-Location -LiteralPath '{ps_path}' -ErrorAction Stop\n{exports['powershell']}\n```\n"
-        f"```bash\ncd -- {sh_path} || exit 1\n{exports['bash']}\n```\n"
+        f"```powershell\n{ps_body}\n```\n"
+        f"```bash\n{sh_body}\n```\n"
     )
 
 
@@ -158,6 +260,7 @@ def _format_lane_pool_brief_section(plan: dict[str, Any] | None) -> str:
     env_vars = plan.get("env_vars") if isinstance(plan.get("env_vars"), dict) else {}
     selected_volume = str(plan.get("selected_volume") or "").strip()
     worktree_path = str(plan.get("worktree_path") or plan.get("worktree_root") or "").strip()
+    branch = str(plan.get("branch") or "").strip()
     cargo_target = str(plan.get("shared_cargo_target_dir") or env_vars.get("CARGO_TARGET_DIR") or "").strip()
     blood_cache = str(plan.get("blood_cache_dir") or env_vars.get("BLOOD_CACHE_DIR") or "").strip()
     blood_db = str(plan.get("blood_db_path") or env_vars.get("BLOOD_DB_PATH") or "").strip()
@@ -167,6 +270,8 @@ def _format_lane_pool_brief_section(plan: dict[str, Any] | None) -> str:
         lines.append(f"- `selected_volume`: `{selected_volume}`")
     if worktree_path:
         lines.append(f"- `worktree_path`: `{worktree_path}`")
+    if branch:
+        lines.append(f"- `branch`: `{branch}`")
     if cargo_target:
         lines.append(f"- `CARGO_TARGET_DIR`: `{cargo_target}`")
     if blood_cache:

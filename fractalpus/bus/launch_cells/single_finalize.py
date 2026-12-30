@@ -59,13 +59,19 @@ def finalize_launch_one_lane(
     resolved_cwd = ctx["resolved_cwd"]
     lane_pool_plan = ctx["lane_pool_plan"]
     worktree_pool_meta = ctx["worktree_pool_meta"]
+    sniper_worktree = ctx.get("sniper_worktree")
     handoff_from_cid = ctx["handoff_from_cid"]
     handoff_synthesis_summary = ctx["handoff_synthesis_summary"]
 
     card_out = out_dir / "pcp_card.json"
     no_central_index = bool(getattr(args, "no_central_index", False))
     effective_shifts_dir = str(args.shifts_dir or "") or (str(out_dir) if no_central_index else "")
-    worker_root = pathlib.Path(lane_pool_plan["worktree_path"]) if lane_pool_plan else resolved_cwd
+    if lane_pool_plan:
+        worker_root = pathlib.Path(lane_pool_plan["worktree_path"])
+    elif isinstance(sniper_worktree, dict) and sniper_worktree.get("worktree_path"):
+        worker_root = pathlib.Path(sniper_worktree["worktree_path"])
+    else:
+        worker_root = resolved_cwd
     card_obj, written_cards = ob.pcp_engine.mint_shift_card(
         conversation_id=cid,
         level=pcp_level,
@@ -120,6 +126,11 @@ def finalize_launch_one_lane(
     }
     if worktree_pool_meta:
         card_extra["worktree_pool"] = copy.deepcopy(worktree_pool_meta)
+    if isinstance(sniper_worktree, dict) and sniper_worktree.get("worktree_path"):
+        card_extra["worktree_path"] = str(sniper_worktree["worktree_path"])
+        if sniper_worktree.get("branch"):
+            card_extra["branch"] = str(sniper_worktree["branch"])
+        card_extra["sniper_worktree"] = copy.deepcopy(sniper_worktree)
     if pcp_parent:
         card_extra["parent_conversation_id"] = pcp_parent
     if ob.pcp_engine.normalize_level(pcp_level) != norm_bus_lvl:

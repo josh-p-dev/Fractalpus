@@ -47,6 +47,12 @@ def dispatch_launch_one_lane(
     resolved_cwd = ctx["resolved_cwd"]
     lane_pool_plan = ctx["lane_pool_plan"]
     worktree_pool_meta = ctx["worktree_pool_meta"]
+    sniper_worktree = ctx.get("sniper_worktree")
+    effective_dispatch_cwd = (
+        pathlib.Path(sniper_worktree["worktree_path"])
+        if (isinstance(sniper_worktree, dict) and sniper_worktree.get("worktree_path") and not lane_pool_plan)
+        else resolved_cwd
+    )
     handoff_from_cid = ctx["handoff_from_cid"]
     handoff_synthesis_summary = ctx["handoff_synthesis_summary"]
 
@@ -184,7 +190,7 @@ def dispatch_launch_one_lane(
                     "slot": str(args.slot),
                     "title": str(args.title),
                     "parent_conversation_id": str(pcp_parent),
-                    "workspace_root": resolved_cwd,
+                    "workspace_root": effective_dispatch_cwd,
                     "shifts_dir": str(getattr(args, "shifts_dir", "") or ""),
                     "no_central_index": bool(getattr(args, "no_central_index", False)),
                 },
@@ -194,7 +200,7 @@ def dispatch_launch_one_lane(
                 tags=tags,
                 prompt_text=dispatched_prompt,
                 allow_l0=(bool(args.allow_l0_model) or norm_bus_lvl == "l0"),
-                cwd=resolved_cwd,
+                cwd=effective_dispatch_cwd,
                 level=pcp_level,
                 is_sniper=is_sniper,
                 explicit_goal=(
@@ -276,6 +282,10 @@ def dispatch_launch_one_lane(
         rec["dispatch_policy"] = launch_dispatch_policy
     if worktree_pool_meta:
         rec["worktree_pool"] = copy.deepcopy(worktree_pool_meta)
+    if isinstance(sniper_worktree, dict) and sniper_worktree.get("worktree_path"):
+        rec["worktree_path"] = str(sniper_worktree["worktree_path"])
+        if sniper_worktree.get("branch"):
+            rec["branch"] = str(sniper_worktree["branch"])
     if budget_receipt and budget_receipt.get("reservation_id"):
         rec["budget_reservation_id"] = budget_receipt["reservation_id"]
     if pcp_parent:

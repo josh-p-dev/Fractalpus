@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=On-demand Ghost Hands studio hardware pipeline invoked via studio-hardware CLI (#4877, #5170) expiry=2027-06-30
 """End-to-End Hardware-Input Studio Workflow for Ghost Hands (#4877).
 
 Orchestrates a multi-app studio pipeline across Chrome (CC0 asset acquisition),

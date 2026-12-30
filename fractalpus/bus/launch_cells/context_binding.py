@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import pathlib
 import re
@@ -10,6 +11,133 @@ from collections.abc import Callable
 from typing import Any
 
 from fractalpus.bus.launch_cells import launch_facade as _lf
+
+
+def _build_smartscripts_cheat_card(
+    resolved_cwd: pathlib.Path | None,
+    ops_dir: pathlib.Path | None,
+    *,
+    max_skills: int = 12,
+) -> tuple[str, list[str]]:
+    """Build a compact 1-line cheat-card of healthy compiled $0 SmartScripts (fail-open)."""
+    try:
+        if max_skills <= 0:
+            return "", []
+        if ops_dir is not None:
+            sm_root = pathlib.Path(ops_dir) / "smartscripts"
+        elif resolved_cwd is not None:
+            sm_root = pathlib.Path(resolved_cwd) / ".ops" / "smartscripts"
+        else:
+            return "", []
+
+        cap_path = sm_root / "capability_index.json"
+        if not cap_path.is_file():
+            return "", []
+        cap_data = json.loads(cap_path.read_text(encoding="utf-8"))
+        if not isinstance(cap_data, dict):
+            return "", []
+
+        raw_entries = (
+            cap_data.get("skills")
+            if isinstance(cap_data.get("skills"), list)
+            else cap_data.get("scripts")
+        )
+        if not isinstance(raw_entries, list):
+            return "", []
+
+        seen_ids: set[str] = set()
+        items: list[str] = []
+        skill_ids: list[str] = []
+
+        for entry in raw_entries:
+            if len(skill_ids) >= max_skills:
+                break
+            if not isinstance(entry, dict):
+                continue
+            skill_id = str(
+                entry.get("skill_id") or entry.get("id") or entry.get("name") or ""
+            ).strip()
+            if not skill_id or skill_id in seen_ids:
+                continue
+
+            health_val = entry.get("health_state")
+            if health_val is None:
+                health_val = entry.get("health")
+            if health_val is not None and str(health_val).strip().lower() not in ("healthy", "ok"):
+                continue
+
+            try:
+                active_path = sm_root / skill_id / "active.json"
+                if not active_path.is_file():
+                    continue
+                active_data = json.loads(active_path.read_text(encoding="utf-8"))
+                if not isinstance(active_data, dict) or active_data.get("degraded") is True:
+                    continue
+                active_ver = active_data.get("active_version")
+                if active_ver is None or isinstance(active_ver, bool):
+                    continue
+
+                manifest_path = sm_root / skill_id / f"v{active_ver}.manifest.json"
+                if not manifest_path.is_file():
+                    continue
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if not isinstance(manifest, dict):
+                    continue
+                if (
+                    manifest.get("enabled") is not True
+                    or manifest.get("degraded") is True
+                    or manifest.get("rollback_disabled") is True
+                ):
+                    continue
+            except (OSError, ValueError, TypeError, KeyError):
+                continue
+
+            required_params: list[str] = []
+            optional_params: list[str] = []
+            raw_schema = manifest.get("input_schema")
+            if isinstance(raw_schema, list):
+                for param in raw_schema:
+                    if not isinstance(param, dict):
+                        continue
+                    pname = str(param.get("name") or "").strip()
+                    if not pname:
+                        continue
+                    if param.get("required") is True:
+                        required_params.append(pname)
+                    else:
+                        optional_params.append(pname)
+            elif isinstance(raw_schema, dict):
+                props = raw_schema.get("properties")
+                raw_req = raw_schema.get("required")
+                req_set = set(raw_req) if isinstance(raw_req, list) else set()
+                if isinstance(props, dict):
+                    for pname in props:
+                        pname_s = str(pname).strip()
+                        if not pname_s:
+                            continue
+                        if pname_s in req_set:
+                            required_params.append(pname_s)
+                        else:
+                            optional_params.append(pname_s)
+
+            if len(required_params) >= 4:
+                selected_params = required_params
+            else:
+                selected_params = required_params + optional_params[: 4 - len(required_params)]
+
+            if selected_params:
+                params_str = ", ".join(f"{p}=..." for p in selected_params)
+                items.append(f"{skill_id}(--input {params_str})")
+            else:
+                items.append(f"{skill_id}()")
+            seen_ids.add(skill_id)
+            skill_ids.append(skill_id)
+
+        if not items:
+            return "", []
+        return f"SmartScripts ($0): {' | '.join(items)}", skill_ids
+    except (OSError, ValueError, TypeError, KeyError):
+        return "", []
 
 
 def _bind_pre_dispatch_context(
@@ -106,6 +234,11 @@ def _bind_pre_dispatch_context(
         def _stage_cone_context() -> dict[str, Any] | None:
             return None
         parallel_stages["cone_context"] = _stage_cone_context
+
+    def _stage_smartscripts_cheat_card() -> tuple[str, list[str]]:
+        return _build_smartscripts_cheat_card(resolved_cwd, ops_dir)
+
+    parallel_stages["smartscripts_cheat_card"] = _stage_smartscripts_cheat_card
 
     stage_results, _stage_tel = _lf()._run_pre_dispatch_stages_parallel(parallel_stages)
 
@@ -280,6 +413,16 @@ def _bind_pre_dispatch_context(
         sections.append(gh_section)
     if gh_meta:
         meta.update(gh_meta)
+
+    # 7b. Compiled $0 SmartScripts cheat-card (1-line, fail-open)
+    sm_res = stage_results.get("smartscripts_cheat_card")
+    if isinstance(sm_res, tuple) and len(sm_res) == 2:
+        sm_card, sm_skill_ids = sm_res
+        if isinstance(sm_card, str) and sm_card.strip() and "SmartScripts ($0):" not in prompt_text:
+            sections.append(sm_card.strip())
+            if isinstance(sm_skill_ids, list):
+                meta["smartscripts_cheat_card_count"] = len(sm_skill_ids)
+                meta["smartscripts_cheat_card_skills"] = sm_skill_ids
 
     bound_prompt = prompt_text
     if sections:

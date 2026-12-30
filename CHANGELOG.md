@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.8.0] - 2026-12-29
+
+Major feature & release-gate milestone **Fractalpus v5.8.0 — "Ghost Hands Awakened (3-OS Parity), Living MCP, Smartscript-Depot & 26 Creative Packs, `$0` Mission Control & Cost Meter, Official `fractalpus-action`, Living RSI & Autonomous Roadmap Track-Layer"**.
+
+### Added, Changed & Fixed (Since v5.7.2)
+- **Clean-Room Release Gate Unblock (`fractalpus/live_probes.py`, `scripts/clean_room_acceptance.py`):** Fixed `organ.runtime_activation` in `fractalpus capabilities --verify-live` to pass `strict_wiring=True` on clean downstream repos (enforcing L1/L2/L3 + AST wiring without failing on 0 prior `.ops/` wave receipts), isolated `PATH` in `clean_room_acceptance.py` so host `fractalpus` shims never pollute clean-room `doctor` split-brain checks, and added instant `stderr` diagnostics on `--strict-release-gate` failures.
+- **Ghost Hands Awakened & 3-OS Parity:** Full `windows_live` + macOS/Linux parity, `#unlimited` multi-desktop (`HDESK`/Xvfb/Spaces) fleet stress & AIMD backpressure, watchable mosaic PiP v2, spatial drift healer, universal app crucible, and trajectory-to-SmartScript distillation.
+- **Living MCP & Smartscript-Depot Ecosystem v2:** Multi-IDE Living MCP installer with Resources/Prompts and `core8` profile, plus 26 creative composable SmartScripts across 6 domains packaged directly in the wheel.
+- **`$0` Mission Control v2, Cost Meter & Fleet Coordinator:** Live cross-repo wave coordinator, fenced lease broker, chained CI, and real-time `$0` Mission Control cost/telemetry dashboard.
+- **Official `fractalpus-action`, Strangler-Fig Decomposition, Living RSI & Autonomous Roadmap Track-Layer:** Shipped official GitHub Action integration, god-file cellular decomposition, verified RSI scars, auto-upgrade canary rollback, and autonomous roadmap track-layer with reopen radar.
+
 ## [5.7.2] - 2026-12-29
 
 Forward-only release tag **Fractalpus v5.7.2** — updates the final two stale `cul` assertions in `fractalpus/downstream_transfer_gate.py` (`binary_installer_fail_closed_security` and `release_workflow_windows_binaries_parity`) to verify `build-ghost-hands-windows`, `fractalpus-ghost-hands-windows-x86_64.zip`, `ghost-hands-cli-windows-x86_64.exe`, and `ghost-handsd-windows-x86_64.exe` so the full `release.yml` pre-publish transfer gate passes end-to-end.

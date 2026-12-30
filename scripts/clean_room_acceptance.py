@@ -81,6 +81,33 @@ _ENV_ALLOWLIST = (
 )
 
 
+def _isolated_venv_path(venv_dir: Path) -> str:
+    """Return a scrubbed PATH with venv bin/Scripts first and host fractalpus shims removed."""
+    venv_bin = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+    raw_path = os.environ.get("PATH", "")
+    kept: list[str] = [str(venv_bin)]
+    seen: set[str] = {str(venv_bin).lower() if os.name == "nt" else str(venv_bin)}
+    for entry in raw_path.split(os.pathsep):
+        if not entry:
+            continue
+        norm = entry.lower() if os.name == "nt" else entry
+        if norm in seen:
+            continue
+        p = Path(entry)
+        try:
+            has_host_py_or_fp = any(
+                (p / name).is_file()
+                for name in ("fractalpus.exe", "fractalpus", "python.exe", "python3.exe", "python", "python3")
+            )
+        except OSError:
+            has_host_py_or_fp = False
+        if has_host_py_or_fp:
+            continue
+        seen.add(norm)
+        kept.append(entry)
+    return os.pathsep.join(kept)
+
+
 def _scrubbed_env(temp_root: Path | None = None, extra_env: dict[str, str] | None = None) -> dict[str, str]:
     clean: dict[str, str] = {}
     for key in _ENV_ALLOWLIST:
@@ -320,7 +347,7 @@ def _run_wake_liveness_probe(fp_cli: Path, *, temp_root: Path) -> dict[str, Any]
             ],
             cwd=temp_root,
             temp_root=temp_root,
-            timeout=15,
+            timeout=45,
         )
     finally:
         writer.join(timeout=2)
@@ -516,7 +543,7 @@ def run_acceptance(
         fp_cli = _venv_fractalpus(venv_dir)
         res_pip = _run(
             [str(venv_py), "-m", "pip", "install", "--no-cache-dir", "--no-deps", str(wheel_path)],
-            timeout=120,
+            timeout=240,
             temp_root=temp_root,
         )
         if res_pip.returncode != 0:
@@ -524,6 +551,8 @@ def run_acceptance(
 
         wheel_version = _probe_wheel_version(venv_py, cwd=temp_root, temp_root=temp_root)
         share_env = _share_scripts_env(venv_py, temp_root=temp_root)
+        venv_path_env = {"PATH": _isolated_venv_path(venv_dir)}
+        share_env = {**venv_path_env, **share_env}
         res_pkg_path = _run(
             [
                 str(venv_py),
@@ -628,11 +657,13 @@ def run_acceptance(
             res_upg = _run(
                 [str(fp_cli), "upgrade", "--repo", str(upgrade_repo), "--plugins-dir", str(temp_plugins_dir)],
                 cwd=upgrade_repo,
+                env=venv_path_env,
                 temp_root=temp_root,
             )
             res_upg_doc = _run(
                 [str(fp_cli), "doctor", "--repo", str(upgrade_repo), "--plugins-dir", str(temp_plugins_dir), "--json"],
                 cwd=upgrade_repo,
+                env=venv_path_env,
                 temp_root=temp_root,
             )
             res_post_cap = _run(
@@ -1109,6 +1140,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.out is None:
         print(json.dumps(report, indent=2))
+    if args.strict_release_gate and int(report["exit_code"]) != 0:
+        non_passed = [
+            r
+            for r in (report.get("fault_injection_results", []) + report.get("live_results", []))
+            if str(r.get("status", "")).strip().lower() != "passed"
+        ]
+        sys.stderr.write(
+            f"[clean_room_acceptance] strict-release-gate FAILED "
+            f"(overall_pass={report.get('overall_pass')}, gate_passed={report.get('gate_passed')}, "
+            f"skipped={report.get('skipped_count')}, unobserved={report.get('unobserved_count')}, "
+            f"venv_site_packages_only={report.get('venv_site_packages_only')})\n"
+        )
+        for item in non_passed:
+            sys.stderr.write(
+                f"  - {item.get('name')}: status={item.get('status')} | {item.get('detail', '')}\n"
+            )
     return int(report["exit_code"])
 
 

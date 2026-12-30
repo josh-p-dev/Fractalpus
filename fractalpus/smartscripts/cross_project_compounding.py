@@ -1,0 +1,799 @@
+"""Live cross-project SmartScript v2 compounding pipeline.
+
+Provides deterministic export, sanitization, SHA-256 integrity verification,
+import, execution, and delta measurement for SmartScript v2 packs transferred
+across repositories.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import tempfile
+import time
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+TRANSFER_SCHEMA_VERSION = "smartscript.v2.transfer"
+SMARTSCRIPT_V2_SCHEMA = "smartscript.v2"
+DEFAULT_STORE_RELPATH = ".ops/smartscripts"
+REPO_ROOT_PLACEHOLDER = "<REPO_ROOT>"
+REDACTED_SECRET_PLACEHOLDER = "<REDACTED_SECRET>"
+REDACTED_PATH_PLACEHOLDER = "<LOCAL_PATH>"
+DEFAULT_BASELINE_TOKENS_PER_PACK = 2500
+DEFAULT_BASELINE_WALL_MS_PER_PACK = 1200.0
+DEFAULT_USD_PER_1K_TOKENS = 0.003
+
+_GRADUATED_STATUSES = frozenset({"graduated", "active", "verified"})
+
+_SECRET_KEY_NAMES = frozenset(
+    {
+        "api_key",
+        "apikey",
+        "token",
+        "access_token",
+        "refresh_token",
+        "auth_token",
+        "bearer_token",
+        "secret",
+        "client_secret",
+        "secret_key",
+        "password",
+        "passwd",
+        "authorization",
+        "private_key",
+        "credentials",
+        "credential",
+        "cookie",
+        "set_cookie",
+    }
+)
+
+_SECRET_KEY_SUBSTRINGS = (
+    "api_key",
+    "apikey",
+    "access_token",
+    "refresh_token",
+    "auth_token",
+    "client_secret",
+    "secret_key",
+    "private_key",
+    "password",
+    "passwd",
+    "authorization",
+)
+
+# Regex patterns constructed cleanly without literal example secrets or user paths.
+_SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("bearer_token", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*")),
+    ("basic_auth", re.compile(r"(?i)\bBasic\s+[A-Za-z0-9+/=]{8,}")),
+    ("prefixed_api_key", re.compile(r"\b(?:sk|pk|rk|ghp|gho|ghu|ghs|ghr|glpat|xoxb|xoxp|AIza)[-_]?[A-Za-z0-9_\-]{16,}\b")),
+    ("url_credentials", re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://)([^/\s:@]+:[^/\s@]+)@")),
+    ("env_secret_assignment", re.compile(r"(?i)\b([A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY)[A-Z0-9_]*)\s*=\s*([^\s\"';,]+|\"[^\"]*\"|'[^']*')")),
+    ("pem_private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----")),
+)
+
+_WINDOWS_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|*?]+")
+_POSIX_HOME_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.\-/])(?:/Users|/home|/root)/[^\s\"'<>|*?]+")
+
+
+class CompoundingError(Exception):
+    """Base error for cross-project SmartScript v2 compounding."""
+
+
+class BundleIntegrityError(CompoundingError):
+    """Raised when a transfer bundle fails schema or SHA-256 verification."""
+
+
+class SanitizationLeakError(CompoundingError):
+    """Raised when a transfer bundle contains unsanitized secrets or local paths."""
+
+
+def canonical_json_bytes(payload: Any) -> bytes:
+    """Serialize ``payload`` deterministically as UTF-8 canonical JSON bytes."""
+    return json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+
+def compute_sha256_digest(payload: Any) -> str:
+    """Return the hex SHA-256 digest of ``payload``'s canonical JSON representation."""
+    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _resolve_store_dir(repo: Path | str, store_dir: Path | str | None = None) -> Path:
+    if store_dir is not None:
+        return Path(store_dir)
+    return Path(repo) / DEFAULT_STORE_RELPATH
+
+
+def _is_secret_key(key: str) -> bool:
+    normalized = key.strip().lower().replace("-", "_")
+    if normalized in _SECRET_KEY_NAMES:
+        return True
+    if normalized.endswith(("_token", "_secret", "_password", "_apikey", "_api_key", "_private_key")):
+        return True
+    return any(sub in normalized for sub in _SECRET_KEY_SUBSTRINGS)
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(encoded)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _extract_pack_id(pack: Mapping[str, Any], fallback: str | None = None) -> str:
+    for key in ("pack_id", "skill_id", "id", "name"):
+        value = pack.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    if fallback:
+        return fallback
+    raise CompoundingError("SmartScript v2 pack is missing pack_id/skill_id")
+
+
+def _is_graduated_pack(pack: Mapping[str, Any]) -> bool:
+    if pack.get("graduated") is True:
+        return True
+    status = pack.get("status")
+    return isinstance(status, str) and status.strip().lower() in _GRADUATED_STATUSES
+
+
+def _build_repo_root_variants(repo_root: Path | str | None) -> list[str]:
+    if repo_root is None:
+        return []
+    raw = str(repo_root).strip()
+    if not raw:
+        return []
+    variants: list[str] = []
+    candidates = [
+        raw,
+        raw.replace("\\", "/"),
+        raw.replace("/", "\\"),
+    ]
+    try:
+        resolved = str(Path(repo_root).resolve())
+        candidates.extend(
+            [
+                resolved,
+                resolved.replace("\\", "/"),
+                resolved.replace("/", "\\"),
+            ]
+        )
+    except OSError:
+        pass
+    seen: set[str] = set()
+    for candidate in candidates:
+        trimmed = candidate.rstrip("/\\")
+        if trimmed and trimmed not in seen:
+            seen.add(trimmed)
+            variants.append(trimmed)
+    variants.sort(key=len, reverse=True)
+    return variants
+
+
+def _sanitize_string(
+    value: str,
+    repo_variants: Sequence[str],
+    counters: dict[str, int],
+) -> str:
+    result = value
+
+    # 1. Scrub secrets inside free-form strings.
+    for name, pattern in _SECRET_VALUE_PATTERNS:
+        if name == "url_credentials":
+            def _replace_url(match: re.Match[str]) -> str:
+                counters["secrets_redacted"] += 1
+                return f"{match.group(1)}{REDACTED_SECRET_PLACEHOLDER}@"
+
+            result = pattern.sub(_replace_url, result)
+        elif name == "env_secret_assignment":
+            def _replace_env(match: re.Match[str]) -> str:
+                assigned = match.group(2)
+                if assigned.strip("\"'") == REDACTED_SECRET_PLACEHOLDER:
+                    return match.group(0)
+                counters["secrets_redacted"] += 1
+                return f"{match.group(1)}={REDACTED_SECRET_PLACEHOLDER}"
+
+            result = pattern.sub(_replace_env, result)
+        else:
+            def _replace_secret(match: re.Match[str]) -> str:
+                counters["secrets_redacted"] += 1
+                return REDACTED_SECRET_PLACEHOLDER
+
+            result = pattern.sub(_replace_secret, result)
+
+    # 2. Replace repo_root variants (both POSIX and Windows slashes) first.
+    for variant in repo_variants:
+        if variant in result:
+            count = result.count(variant)
+            result = result.replace(variant, REPO_ROOT_PLACEHOLDER)
+            counters["paths_normalized"] += count
+
+    # 3. Normalize any remaining machine-local absolute paths.
+    def _replace_local_path(match: re.Match[str]) -> str:
+        counters["paths_normalized"] += 1
+        return REDACTED_PATH_PLACEHOLDER
+
+    result = _WINDOWS_ABS_PATH_RE.sub(_replace_local_path, result)
+    result = _POSIX_HOME_PATH_RE.sub(_replace_local_path, result)
+    return result
+
+
+def _sanitize_value(
+    value: Any,
+    repo_variants: Sequence[str],
+    counters: dict[str, int],
+    *,
+    key_name: str | None = None,
+) -> Any:
+    if key_name is not None and _is_secret_key(key_name):
+        if value is None or value == "" or value == REDACTED_SECRET_PLACEHOLDER:
+            return value
+        counters["secrets_redacted"] += 1
+        return REDACTED_SECRET_PLACEHOLDER
+
+    if isinstance(value, str):
+        return _sanitize_string(value, repo_variants, counters)
+    if isinstance(value, Mapping):
+        sanitized: dict[str, Any] = {}
+        for k, v in value.items():
+            sk = str(k)
+            sanitized[sk] = _sanitize_value(v, repo_variants, counters, key_name=sk)
+        return sanitized
+    if isinstance(value, list):
+        return [_sanitize_value(item, repo_variants, counters) for item in value]
+    if isinstance(value, tuple):
+        return [_sanitize_value(item, repo_variants, counters) for item in value]
+    return value
+
+
+def sanitize_pack_payload(
+    pack: Mapping[str, Any],
+    repo_root: Path | str | None = None,
+) -> tuple[dict[str, Any], dict[str, int]]:
+    """Return a sanitized copy of ``pack`` and redaction/normalization counters."""
+    counters = {"secrets_redacted": 0, "paths_normalized": 0}
+    repo_variants = _build_repo_root_variants(repo_root)
+    sanitized = _sanitize_value(dict(pack), repo_variants, counters)
+    return sanitized, counters
+
+
+def _scan_leaks(value: Any, path: str, leaks: list[str], *, key_name: str | None = None) -> None:
+    if (
+        key_name is not None
+        and _is_secret_key(key_name)
+        and value not in (None, "", REDACTED_SECRET_PLACEHOLDER)
+    ):
+        leaks.append(f"secret_key:{path}")
+        return
+
+    if isinstance(value, str):
+        for name, pattern in _SECRET_VALUE_PATTERNS:
+            if name == "env_secret_assignment":
+                for match in pattern.finditer(value):
+                    if match.group(2).strip("\"'") != REDACTED_SECRET_PLACEHOLDER:
+                        leaks.append(f"{name}:{path}")
+            elif name == "url_credentials":
+                for match in pattern.finditer(value):
+                    if match.group(2) != REDACTED_SECRET_PLACEHOLDER:
+                        leaks.append(f"{name}:{path}")
+            elif pattern.search(value):
+                leaks.append(f"{name}:{path}")
+
+        if _WINDOWS_ABS_PATH_RE.search(value):
+            leaks.append(f"windows_abs_path:{path}")
+        if _POSIX_HOME_PATH_RE.search(value):
+            leaks.append(f"posix_home_path:{path}")
+        return
+
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            sk = str(k)
+            child = f"{path}.{sk}" if path else sk
+            _scan_leaks(v, child, leaks, key_name=sk)
+        return
+
+    if isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            _scan_leaks(item, f"{path}[{idx}]", leaks)
+
+
+def detect_unsanitized_leaks(payload: Any) -> list[str]:
+    """Recursively scan ``payload`` for remaining secrets or machine-local paths."""
+    leaks: list[str] = []
+    _scan_leaks(payload, "$", leaks)
+    return leaks
+
+
+def load_graduated_packs(
+    source_repo: Path | str,
+    *,
+    store_dir: Path | str | None = None,
+    include_ungraduated: bool = False,
+) -> list[dict[str, Any]]:
+    """Discover and load SmartScript v2 packs from ``source_repo``."""
+    resolved_store = _resolve_store_dir(source_repo, store_dir)
+    if not resolved_store.exists():
+        return []
+
+    candidate_files: list[Path] = []
+    for entry in sorted(resolved_store.iterdir(), key=lambda p: p.name):
+        if entry.is_file() and entry.suffix == ".json":
+            candidate_files.append(entry)
+        elif entry.is_dir():
+            manifest = entry / "manifest.json"
+            if manifest.is_file():
+                candidate_files.append(manifest)
+
+    packs: list[dict[str, Any]] = []
+    for file_path in candidate_files:
+        try:
+            raw = json.loads(file_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise CompoundingError(f"Failed to read SmartScript pack {file_path}: {exc}") from exc
+        if not isinstance(raw, dict):
+            continue
+        schema = raw.get("schema_version")
+        if schema is not None and schema != SMARTSCRIPT_V2_SCHEMA:
+            continue
+        if not include_ungraduated and not _is_graduated_pack(raw):
+            continue
+        if "pack_id" not in raw and "skill_id" not in raw:
+            fallback_id = file_path.parent.name if file_path.name == "manifest.json" else file_path.stem
+            raw["pack_id"] = fallback_id
+        packs.append(raw)
+
+    packs.sort(key=lambda p: _extract_pack_id(p, fallback=""))
+    return packs
+
+
+def _bundle_without_manifest_sha(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in bundle.items() if k != "manifest_sha256"}
+
+
+def export_compounding_bundle(
+    source_repo: Path | str,
+    output_path: Path | str | None = None,
+    *,
+    packs: Sequence[Mapping[str, Any]] | None = None,
+    store_dir: Path | str | None = None,
+    source_label: str | None = None,
+    include_ungraduated: bool = False,
+) -> dict[str, Any]:
+    """Export sanitized, SHA-256-sealed SmartScript v2 packs into a transfer bundle."""
+    source_root = Path(source_repo)
+    raw_packs = (
+        list(packs)
+        if packs is not None
+        else load_graduated_packs(
+            source_root,
+            store_dir=store_dir,
+            include_ungraduated=include_ungraduated,
+        )
+    )
+
+    total_secrets = 0
+    total_paths = 0
+    exported_entries: list[dict[str, Any]] = []
+    for raw_pack in raw_packs:
+        pack_id = _extract_pack_id(raw_pack)
+        sanitized, counters = sanitize_pack_payload(raw_pack, repo_root=source_root)
+        sanitized.setdefault("schema_version", SMARTSCRIPT_V2_SCHEMA)
+        sanitized.setdefault("pack_id", pack_id)
+        pack_sha = compute_sha256_digest(sanitized)
+        total_secrets += counters["secrets_redacted"]
+        total_paths += counters["paths_normalized"]
+        exported_entries.append(
+            {
+                "pack_id": pack_id,
+                "sha256": pack_sha,
+                "sanitization": counters,
+                "pack": sanitized,
+            }
+        )
+
+    exported_entries.sort(key=lambda item: item["pack_id"])
+
+    bundle: dict[str, Any] = {
+        "schema_version": TRANSFER_SCHEMA_VERSION,
+        "created_at": _utc_now_iso(),
+        "source_label": source_label or source_root.name or "source",
+        "pack_count": len(exported_entries),
+        "sanitization_summary": {
+            "secrets_redacted": total_secrets,
+            "paths_normalized": total_paths,
+        },
+        "packs": exported_entries,
+    }
+    bundle["manifest_sha256"] = compute_sha256_digest(_bundle_without_manifest_sha(bundle))
+
+    if output_path is not None:
+        _atomic_write_json(Path(output_path), bundle)
+
+    return bundle
+
+
+def _load_bundle_input(bundle: Mapping[str, Any] | Path | str) -> dict[str, Any]:
+    if isinstance(bundle, Mapping):
+        return dict(bundle)
+    bundle_path = Path(bundle)
+    try:
+        loaded = json.loads(bundle_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise BundleIntegrityError(f"Failed to load bundle from {bundle_path}: {exc}") from exc
+    if not isinstance(loaded, dict):
+        raise BundleIntegrityError("Bundle payload must be a JSON object")
+    return loaded
+
+
+def verify_bundle_integrity(
+    bundle: Mapping[str, Any] | Path | str,
+    *,
+    check_sanitization: bool = True,
+    strict: bool = False,
+) -> dict[str, Any]:
+    """Verify transfer bundle schema, manifest SHA-256, per-pack SHA-256, and sanitization."""
+    data = _load_bundle_input(bundle)
+    errors: list[str] = []
+    leak_errors: list[str] = []
+    verified_pack_ids: list[str] = []
+
+    schema = data.get("schema_version")
+    if schema != TRANSFER_SCHEMA_VERSION:
+        errors.append(f"invalid_schema_version:{schema!r}")
+
+    recorded_manifest_sha = str(data.get("manifest_sha256") or "")
+    expected_manifest_sha = compute_sha256_digest(_bundle_without_manifest_sha(data))
+    if not recorded_manifest_sha or recorded_manifest_sha != expected_manifest_sha:
+        errors.append(
+            f"manifest_sha256_mismatch:expected={expected_manifest_sha},got={recorded_manifest_sha}"
+        )
+
+    entries = data.get("packs")
+    if not isinstance(entries, list):
+        errors.append("invalid_packs_list")
+        entries = []
+
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, Mapping):
+            errors.append(f"invalid_pack_entry:{idx}")
+            continue
+        pack_obj = entry.get("pack")
+        if not isinstance(pack_obj, Mapping):
+            errors.append(f"missing_pack_payload:{idx}")
+            continue
+        pack_id = str(entry.get("pack_id") or pack_obj.get("pack_id") or pack_obj.get("skill_id") or f"pack_{idx}")
+        recorded_sha = str(entry.get("sha256") or "")
+        computed_sha = compute_sha256_digest(pack_obj)
+        if not recorded_sha or recorded_sha != computed_sha:
+            errors.append(f"pack_sha256_mismatch:{pack_id}:expected={computed_sha},got={recorded_sha}")
+            continue
+        verified_pack_ids.append(pack_id)
+
+    if check_sanitization:
+        leaks = detect_unsanitized_leaks(data)
+        if leaks:
+            leak_errors.extend(f"unsanitized_leak:{leak}" for leak in leaks)
+
+    all_errors = errors + leak_errors
+    result = {
+        "ok": len(all_errors) == 0,
+        "errors": all_errors,
+        "pack_count": len(entries),
+        "manifest_sha256": recorded_manifest_sha or expected_manifest_sha,
+        "verified_pack_ids": verified_pack_ids,
+    }
+
+    if strict:
+        if errors:
+            raise BundleIntegrityError("; ".join(errors))
+        if leak_errors:
+            raise SanitizationLeakError("; ".join(leak_errors))
+
+    return result
+
+
+def import_compounding_bundle(
+    bundle: Mapping[str, Any] | Path | str,
+    target_repo: Path | str,
+    *,
+    store_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Verify and materialize a compounding transfer bundle into ``target_repo``."""
+    data = _load_bundle_input(bundle)
+    verification = verify_bundle_integrity(data, check_sanitization=True, strict=True)
+
+    target_root = Path(target_repo)
+    resolved_store = _resolve_store_dir(target_root, store_dir)
+    resolved_store.mkdir(parents=True, exist_ok=True)
+
+    imported_pack_ids: list[str] = []
+    for entry in data.get("packs", []):
+        pack_obj = dict(entry["pack"])
+        pack_id = _extract_pack_id(pack_obj, fallback=entry.get("pack_id"))
+        dest = resolved_store / f"{pack_id}.json"
+        _atomic_write_json(dest, pack_obj)
+        imported_pack_ids.append(pack_id)
+
+    return {
+        "ok": True,
+        "target_repo": str(target_root),
+        "store_dir": str(resolved_store),
+        "imported_count": len(imported_pack_ids),
+        "imported_pack_ids": imported_pack_ids,
+        "manifest_sha256": verification["manifest_sha256"],
+    }
+
+
+def _default_step_runner(pack: dict[str, Any], target_root: Path) -> dict[str, Any]:
+    command = pack.get("command")
+    shell_cmd = pack.get("shell")
+    action = str(pack.get("action") or "").strip().lower()
+    repo_str = str(target_root)
+
+    if isinstance(command, list) and command:
+        resolved_cmd = [str(part).replace(REPO_ROOT_PLACEHOLDER, repo_str) for part in command]
+        proc = subprocess.run(
+            resolved_cmd,
+            cwd=repo_str,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return {
+            "ok": proc.returncode == 0,
+            "returncode": proc.returncode,
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+            "tokens_used": 0,
+        }
+
+    if isinstance(command, str) and command.strip():
+        resolved_str = command.replace(REPO_ROOT_PLACEHOLDER, repo_str)
+        proc = subprocess.run(
+            resolved_str,
+            cwd=repo_str,
+            shell=True,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return {
+            "ok": proc.returncode == 0,
+            "returncode": proc.returncode,
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+            "tokens_used": 0,
+        }
+
+    if isinstance(shell_cmd, str) and shell_cmd.strip():
+        resolved_str = shell_cmd.replace(REPO_ROOT_PLACEHOLDER, repo_str)
+        proc = subprocess.run(
+            resolved_str,
+            cwd=repo_str,
+            shell=True,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return {
+            "ok": proc.returncode == 0,
+            "returncode": proc.returncode,
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+            "tokens_used": 0,
+        }
+
+    if action == "echo":
+        message = str(pack.get("message") or "").replace(REPO_ROOT_PLACEHOLDER, repo_str)
+        return {"ok": True, "returncode": 0, "stdout": message, "stderr": "", "tokens_used": 0}
+
+    return {"ok": True, "returncode": 0, "stdout": "", "stderr": "", "tokens_used": 0}
+
+
+def execute_transferred_packs(
+    target_repo: Path | str,
+    pack_ids: Sequence[str] | None = None,
+    *,
+    store_dir: Path | str | None = None,
+    step_runner: Callable[[dict[str, Any], Path], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Execute materialized SmartScript v2 packs in ``target_repo`` and record receipts."""
+    target_root = Path(target_repo)
+    resolved_store = _resolve_store_dir(target_root, store_dir)
+    runner = step_runner or _default_step_runner
+
+    if not resolved_store.exists():
+        return {
+            "ok": True,
+            "executed_count": 0,
+            "zero_dollar_hits": 0,
+            "total_wall_ms": 0.0,
+            "total_tokens": 0,
+            "receipts": [],
+        }
+
+    available: dict[str, dict[str, Any]] = {}
+    for entry in sorted(resolved_store.iterdir(), key=lambda p: p.name):
+        if entry.is_file() and entry.suffix == ".json":
+            pack = json.loads(entry.read_text(encoding="utf-8"))
+            if isinstance(pack, dict):
+                pid = _extract_pack_id(pack, fallback=entry.stem)
+                available[pid] = pack
+        elif entry.is_dir() and (entry / "manifest.json").is_file():
+            pack = json.loads((entry / "manifest.json").read_text(encoding="utf-8"))
+            if isinstance(pack, dict):
+                pid = _extract_pack_id(pack, fallback=entry.name)
+                available[pid] = pack
+
+    selected_ids = list(pack_ids) if pack_ids is not None else sorted(available.keys())
+    receipts: list[dict[str, Any]] = []
+    zero_dollar_hits = 0
+    total_wall_ms = 0.0
+    total_tokens = 0
+    all_ok = True
+
+    for pid in selected_ids:
+        if pid not in available:
+            raise CompoundingError(f"Pack not found in target store: {pid}")
+        pack = available[pid]
+        t0 = time.perf_counter()
+        outcome = runner(pack, target_root)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        ok = bool(outcome.get("ok", True))
+        tokens = int(outcome.get("tokens_used", 0))
+        is_zero_dollar = ok and tokens == 0
+        if is_zero_dollar:
+            zero_dollar_hits += 1
+        if not ok:
+            all_ok = False
+        total_wall_ms += elapsed_ms
+        total_tokens += tokens
+        receipts.append(
+            {
+                "pack_id": pid,
+                "ok": ok,
+                "zero_dollar_hit": is_zero_dollar,
+                "wall_ms": round(elapsed_ms, 4),
+                "tokens_used": tokens,
+                "outcome": outcome,
+            }
+        )
+
+    return {
+        "ok": all_ok,
+        "executed_count": len(receipts),
+        "zero_dollar_hits": zero_dollar_hits,
+        "total_wall_ms": round(total_wall_ms, 4),
+        "total_tokens": total_tokens,
+        "receipts": receipts,
+    }
+
+
+def measure_compounding_delta(
+    baseline: Mapping[str, Any],
+    execution_result: Mapping[str, Any],
+    *,
+    usd_per_1k_tokens: float = DEFAULT_USD_PER_1K_TOKENS,
+) -> dict[str, Any]:
+    """Compute compounding savings and speedup relative to ``baseline``."""
+    executed_count = int(execution_result.get("executed_count", 0))
+    zero_dollar_hits = int(execution_result.get("zero_dollar_hits", 0))
+
+    baseline_total = int(baseline.get("total_count", executed_count))
+    baseline_hits = int(baseline.get("zero_dollar_hits", 0))
+    ratio_before = (
+        float(baseline["zero_dollar_hit_ratio"])
+        if "zero_dollar_hit_ratio" in baseline
+        else (baseline_hits / baseline_total if baseline_total > 0 else 0.0)
+    )
+    ratio_after = zero_dollar_hits / executed_count if executed_count > 0 else 0.0
+
+    baseline_wall_ms = float(
+        baseline.get("wall_ms", executed_count * DEFAULT_BASELINE_WALL_MS_PER_PACK)
+    )
+    compounded_wall_ms = float(execution_result.get("total_wall_ms", 0.0))
+    wall_ms_saved = baseline_wall_ms - compounded_wall_ms
+    speedup_factor = (
+        baseline_wall_ms / compounded_wall_ms
+        if compounded_wall_ms > 0.0
+        else (float("inf") if baseline_wall_ms > 0.0 else 1.0)
+    )
+
+    baseline_tokens = int(
+        baseline.get("tokens", executed_count * DEFAULT_BASELINE_TOKENS_PER_PACK)
+    )
+    compounded_tokens = int(execution_result.get("total_tokens", 0))
+    tokens_saved = baseline_tokens - compounded_tokens
+    cost_usd_saved = (tokens_saved / 1000.0) * usd_per_1k_tokens
+
+    return {
+        "zero_dollar_hit_ratio_before": round(ratio_before, 6),
+        "zero_dollar_hit_ratio_after": round(ratio_after, 6),
+        "zero_dollar_hit_delta": round(ratio_after - ratio_before, 6),
+        "baseline_wall_ms": round(baseline_wall_ms, 4),
+        "compounded_wall_ms": round(compounded_wall_ms, 4),
+        "wall_ms_saved": round(wall_ms_saved, 4),
+        "speedup_factor": round(speedup_factor, 4) if speedup_factor != float("inf") else speedup_factor,
+        "baseline_tokens": baseline_tokens,
+        "compounded_tokens": compounded_tokens,
+        "tokens_saved": tokens_saved,
+        "cost_usd_saved": round(cost_usd_saved, 6),
+    }
+
+
+def run_cross_project_compounding(
+    source_repo: Path | str,
+    target_repo: Path | str,
+    *,
+    bundle_path: Path | str | None = None,
+    source_store_dir: Path | str | None = None,
+    target_store_dir: Path | str | None = None,
+    step_runner: Callable[[dict[str, Any], Path], dict[str, Any]] | None = None,
+    baseline_metrics: Mapping[str, Any] | None = None,
+    report_path: Path | str | None = None,
+    include_ungraduated: bool = False,
+) -> dict[str, Any]:
+    """Run export -> verify -> import -> execute -> measure_compounding_delta end-to-end."""
+    bundle = export_compounding_bundle(
+        source_repo,
+        output_path=bundle_path,
+        store_dir=source_store_dir,
+        include_ungraduated=include_ungraduated,
+    )
+    verification = verify_bundle_integrity(bundle, check_sanitization=True, strict=True)
+    import_result = import_compounding_bundle(
+        bundle,
+        target_repo,
+        store_dir=target_store_dir,
+    )
+    execution_result = execute_transferred_packs(
+        target_repo,
+        pack_ids=import_result["imported_pack_ids"],
+        store_dir=target_store_dir,
+        step_runner=step_runner,
+    )
+    effective_baseline = dict(baseline_metrics) if baseline_metrics is not None else {
+        "total_count": execution_result["executed_count"],
+        "zero_dollar_hits": 0,
+        "wall_ms": execution_result["executed_count"] * DEFAULT_BASELINE_WALL_MS_PER_PACK,
+        "tokens": execution_result["executed_count"] * DEFAULT_BASELINE_TOKENS_PER_PACK,
+    }
+    delta = measure_compounding_delta(effective_baseline, execution_result)
+
+    report = {
+        "ok": bool(verification["ok"] and import_result["ok"] and execution_result["ok"]),
+        "bundle": bundle,
+        "verification": verification,
+        "import": import_result,
+        "execution": execution_result,
+        "delta": delta,
+    }
+
+    if report_path is not None:
+        _atomic_write_json(Path(report_path), report)
+
+    return report

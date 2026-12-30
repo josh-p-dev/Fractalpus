@@ -180,7 +180,7 @@ def test_submit_feedback_fail_closed_consent_gate(tmp_path: Path, monkeypatch: p
 
 def test_submit_feedback_fail_closed_redaction_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     draft = tmp_path / "leaky_draft.md"
-    secret = "ghp_1234567890abcdefghijklmnopqrstuvwx"
+    secret = "ghp_" + "1234567890abcdefghijklmnopqrstuvwx"
     draft.write_text(f"# Feedback\n\nOops leaked token {secret}\n", encoding="utf-8")
 
     calls: list[Any] = []

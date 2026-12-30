@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import io
 import json
+import struct
+import zlib
 from pathlib import Path
 from typing import Any
 
 import pytest
-from PIL import Image
 
 from fractalpus.ghost_hands.app_crucible import (
     CRUCIBLE_SCENARIO_IDS,
@@ -34,10 +34,19 @@ from fractalpus.ghost_hands.prove_live import (
 
 
 def _make_png(color: tuple[int, int, int], size: tuple[int, int] = (64, 48)) -> bytes:
-    buf = io.BytesIO()
-    img = Image.new("RGB", size, color)
-    img.save(buf, format="PNG")
-    return buf.getvalue()
+    """Encode a solid-color RGB PNG using only Python stdlib (no Pillow required)."""
+    width, height = size
+    r, g, b = (int(c) & 0xFF for c in color)
+
+    def _chunk(chunk_type: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    row = b"\x00" + bytes((r, g, b)) * width
+    raw = row * height
+    idat = zlib.compress(raw)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
 
 
 class _StaticFocusProbe:

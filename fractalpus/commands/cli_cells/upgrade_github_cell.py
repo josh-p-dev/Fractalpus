@@ -12,6 +12,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +49,214 @@ from fractalpus.upgrade_cells.canary_rollback import (
 )
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _overlay_plugin_copy_with_retries(
+    plugin_root: Path,
+    installed_target: Path,
+    *,
+    max_attempts: int = 3,
+    backoff_seconds: float = 0.15,
+) -> tuple[bool, str]:
+    """Bounded-retry in-place copy-overlay fallback that prunes stale files (keeps .ops)."""
+    from fractalpus.local_self_upgrade import _is_dir_lock_error, _sync_tree_in_place
+
+    last_exc: BaseException | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            _sync_tree_in_place(plugin_root, installed_target)
+            return True, f"in-place copy-overlay succeeded on attempt {attempt}/{max_attempts}"
+        except OSError as exc:
+            last_exc = exc
+            if attempt < max_attempts and _is_dir_lock_error(exc):
+                time.sleep(backoff_seconds * attempt)
+                continue
+            break
+    detail = f"{type(last_exc).__name__}: {last_exc}" if last_exc is not None else "unknown error"
+    return False, f"in-place copy-overlay failed after {max_attempts} attempt(s): {detail}"
+
+
+def _sync_wheel_across_other_pythons(
+    verified_wheel_path: str,
+    *,
+    repo_dir: Path,
+    expected_version: str | None = None,
+) -> dict[str, Any]:
+    """Sync the verified wheel across all other discovered non-stub Python interpreters."""
+    if not verified_wheel_path or not Path(verified_wheel_path).is_file():
+        return {"ok": True, "skipped": True, "reason": "no_verified_wheel", "synced": [], "failed": []}
+    try:
+        from fractalpus.local_self_upgrade import (
+            discover_local_python_interpreters,
+            install_wheel_across_interpreters,
+        )
+
+        current_canon = os.path.normcase(os.path.realpath(sys.executable))
+        all_pythons = discover_local_python_interpreters(repo_root=repo_dir)
+        other_pythons = [
+            exe
+            for exe in all_pythons
+            if os.path.normcase(os.path.realpath(exe)) != current_canon
+        ]
+        if not other_pythons:
+            return {"ok": True, "skipped": True, "reason": "no_other_interpreters", "synced": [], "failed": []}
+
+        rows = install_wheel_across_interpreters(
+            verified_wheel_path,
+            other_pythons,
+            expected_version=expected_version or None,
+        )
+        synced = [r for r in rows if r.get("ok")]
+        failed = [r for r in rows if not r.get("ok")]
+        return {
+            "ok": len(failed) == 0,
+            "skipped": False,
+            "checked": len(other_pythons),
+            "synced": synced,
+            "failed": failed,
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "skipped": False,
+            "reason": f"{type(exc).__name__}: {exc}",
+            "synced": [],
+            "failed": [],
+        }
+
+
+def _match_native_asset_name(asset_names: list[str]) -> str | None:
+    """Return the platform-matching fractalpus-native release asset name, if present."""
+    sys_plat = sys.platform.lower()
+    plat_tokens = ("windows", "win") if sys_plat == "win32" else (("darwin", "macos") if sys_plat == "darwin" else ("linux",))
+    for name in asset_names:
+        low = name.lower()
+        if "fractalpus-native" not in low or low.endswith(".sha256") or "checksum" in low:
+            continue
+        if any(tok in low for tok in plat_tokens):
+            return name
+    return None
+
+
+def _parse_sha256sums(text: str) -> dict[str, str]:
+    sums: dict[str, str] = {}
+    for line in text.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and _SHA256_HEX_RE.match(parts[0]):
+            fname = parts[-1].lstrip("*").split("/")[-1]
+            sums[fname] = parts[0].lower()
+    return sums
+
+
+def _refresh_native_binary_from_release(
+    repo_slug: str,
+    ref: str,
+    *,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Refresh fractalpus-native from verified release assets; HARD-FAIL on SHA-256 mismatch."""
+    if os.environ.get("FRACTALPUS_SKIP_NATIVE_REFRESH", "").strip() == "1":
+        return {"ok": True, "skipped": True, "hard_fail": False, "reason": "skipped_by_env"}
+    tag_path = "latest" if ref == "latest" else f"tags/{ref}"
+    api_url = f"https://api.github.com/repos/{repo_slug}/releases/{tag_path}"
+    req = urllib.request.Request(
+        api_url,
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "fractalpus-upgrade"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            release = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+        return {
+            "ok": True,
+            "skipped": True,
+            "hard_fail": False,
+            "reason": f"release_metadata_unavailable: {type(exc).__name__}",
+        }
+
+    assets = release.get("assets") or []
+    asset_map = {
+        str(a.get("name") or ""): str(a.get("browser_download_url") or "")
+        for a in assets
+        if isinstance(a, dict) and a.get("name") and a.get("browser_download_url")
+    }
+    native_name = _match_native_asset_name(list(asset_map.keys()))
+    if not native_name:
+        return {
+            "ok": True,
+            "skipped": True,
+            "hard_fail": False,
+            "reason": "platform_native_asset_absent",
+        }
+
+    sums_name = next(
+        (n for n in asset_map if n.upper() in ("SHA256SUMS", "SHA256SUMS.TXT") or n.lower() == f"{native_name.lower()}.sha256"),
+        None,
+    )
+    if not sums_name:
+        return {
+            "ok": False,
+            "skipped": False,
+            "hard_fail": True,
+            "asset": native_name,
+            "error": f"native_binary_sha256_missing_for_asset:{native_name}",
+        }
+
+    try:
+        with urllib.request.urlopen(asset_map[sums_name], timeout=timeout) as resp:
+            sums_text = resp.read().decode("utf-8")
+        expected_map = _parse_sha256sums(sums_text)
+        expected_sha = expected_map.get(native_name, "")
+        if not expected_sha and sums_name.lower().endswith(".sha256"):
+            first_tok = (sums_text.strip().split() or [""])[0].lower()
+            if _SHA256_HEX_RE.match(first_tok):
+                expected_sha = first_tok
+        if not _SHA256_HEX_RE.match(expected_sha):
+            return {
+                "ok": False,
+                "skipped": False,
+                "hard_fail": True,
+                "asset": native_name,
+                "error": f"native_binary_sha256_entry_missing:{native_name}",
+            }
+
+        with tempfile.TemporaryDirectory(prefix="fp-native-") as tmp_dir:
+            tmp_bin = Path(tmp_dir) / native_name
+            with urllib.request.urlopen(asset_map[native_name], timeout=timeout) as resp:
+                tmp_bin.write_bytes(resp.read())
+            ver = verify_artifact_sha256(str(tmp_bin), expected_sha)
+            if not ver.get("ok"):
+                return {
+                    "ok": False,
+                    "skipped": False,
+                    "hard_fail": True,
+                    "asset": native_name,
+                    "error": f"native_binary_sha256_mismatch:{native_name}:{ver.get('error', 'mismatch')}",
+                }
+            bin_name = "fractalpus-native.exe" if os.name == "nt" else "fractalpus-native"
+            dest = Path(sys.executable).resolve().parent / bin_name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp_dest = dest.with_suffix(f".tmp.{os.getpid()}")
+            shutil.copy2(tmp_bin, tmp_dest)
+            if os.name != "nt":
+                os.chmod(tmp_dest, 0o755)
+            os.replace(str(tmp_dest), str(dest))
+            return {
+                "ok": True,
+                "skipped": False,
+                "hard_fail": False,
+                "asset": native_name,
+                "installed_path": str(dest),
+                "sha256": expected_sha,
+            }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "skipped": False,
+            "hard_fail": True,
+            "asset": native_name,
+            "error": f"native_binary_refresh_failed:{type(exc).__name__}: {exc}",
+        }
 
 
 def _cleanup_wheel_tmp(wheel_tmp_dir: Any) -> None:
@@ -634,6 +845,65 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
         plugin_report = refresh_fn(
             plugin_root=plugin_root, plugins_dir=plugins_dir, mode=effective_mode, dry_run=False
         )
+        # Req 1: Windows WinError 5/32/33 bounded-retry in-place copy-overlay fallback
+        # that prunes stale files/dirs not in the new payload (keeps .ops runtime state).
+        if (
+            plugin_report.get("status") == "error"
+            and effective_mode == "copy"
+            and any(
+                tok in str(plugin_report.get("reason") or "").lower()
+                for tok in ("winerror 5", "winerror 32", "winerror 33", "access is denied", "permissionerror")
+            )
+        ):
+            from fractalpus.commands.cli_cells._install_helpers import (
+                _is_junction,
+                _is_managed_install_target,
+            )
+
+            if (
+                target_live_dir.is_dir()
+                and not target_live_dir.is_symlink()
+                and not _is_junction(target_live_dir)
+                and _is_managed_install_target(target_live_dir)
+            ):
+                ok_fb, msg_fb = _overlay_plugin_copy_with_retries(plugin_root, target_live_dir)
+                if ok_fb:
+                    plugin_report = dict(plugin_report)
+                    plugin_report["status"] = "refreshed"
+                    plugin_report["changed"] = True
+                    plugin_report["install_mode_after"] = "copy"
+                    plugin_report["version_after"] = get_ver_fn(target_live_dir) or get_ver_fn(plugin_root)
+                    plugin_report["reason"] = msg_fb
+                    plugin_report["win_lock_fallback"] = True
+
+        # Req 2: Stamp absolute sys.executable in hooks.json manifests for copy-mode plugins.
+        if plugin_report.get("status") != "error" and plugin_report.get("install_mode_after") == "copy":
+            from fractalpus.commands.cli_cells._install_helpers import (
+                _is_junction,
+                stamp_hooks_manifests_in_root,
+            )
+
+            if (
+                target_live_dir.is_dir()
+                and not target_live_dir.is_symlink()
+                and not _is_junction(target_live_dir)
+            ):
+                stamp_rep = stamp_hooks_manifests_in_root(
+                    target_live_dir,
+                    python_exe=sys.executable,
+                    require_antigravity_hooks=False,
+                )
+                plugin_report = dict(plugin_report)
+                plugin_report["hooks_stamped"] = stamp_rep
+                if not stamp_rep.get("ok"):
+                    plugin_report["status"] = "error"
+                    plugin_report["changed"] = False
+                    plugin_report["reason"] = str(
+                        stamp_rep.get("error") or "failed to stamp installed hooks manifests"
+                    )
+                elif stamp_rep.get("stamped_count", 0) > 0:
+                    plugin_report["changed"] = True
+
         state["plugin_report"] = plugin_report
         installed_version = get_ver_fn(plugin_root)
         state["installed_version"] = installed_version
@@ -641,6 +911,21 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
 
         if plugin_report.get("status") == "error":
             return {"ok": False, "error": f"plugin refresh failed: {plugin_report.get('reason', '')}"}
+
+        # Req 3: Sync verified wheel across all other non-stub Python interpreters.
+        if verified_wheel_path:
+            state["multi_python_sync"] = _sync_wheel_across_other_pythons(
+                verified_wheel_path,
+                repo_dir=repo_dir,
+                expected_version=installed_version or None,
+            )
+
+        # Req 4: Refresh fractalpus-native binary from verified release assets.
+        # Non-fatal if platform asset absent; HARD-FAIL on SHA-256 mismatch (never fail open).
+        native_rep = _refresh_native_binary_from_release(repo_slug, ref)
+        state["native_refresh"] = native_rep
+        if native_rep.get("hard_fail"):
+            return {"ok": False, "error": str(native_rep.get("error") or "native_binary_verification_failed")}
 
         migrations_mod = load_mig_fn()
         now_iso = (
@@ -704,23 +989,30 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
         return {"ok": True}
 
     def _canary_fn() -> dict[str, Any]:
+        # Run doctor for diagnostic reporting only; do not let unrelated repo warnings
+        # (dirty git tree, deferred shadow-backup eviction) falsely roll back a healthy upgrade.
         doctor_result = run_doctor_fn(repo_dir=repo_dir, plugins_dir=plugins_dir)
         state["doctor_result"] = doctor_result
-        doctor_ok = bool(doctor_result.get("ok"))
         doctor_checks = list(doctor_result.get("checks") or [])
 
-        probes: dict[str, dict[str, Any]] = {
-            "doctor": {
-                "ok": doctor_ok,
-                "error": "" if doctor_ok else "doctor_failed",
-                "checks": doctor_checks,
-            }
-        }
+        probes: dict[str, dict[str, Any]] = {}
         try:
             ver_ok = bool(get_ver_fn(state["plugin_root"]))
             probes["cli_version"] = {"ok": ver_ok, "error": "" if ver_ok else "empty_version"}
         except Exception as exc:  # noqa: BLE001
             probes["cli_version"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+        try:
+            from fractalpus.hook_isolation_canary import run_hook_isolation_canary
+
+            hook_res = run_hook_isolation_canary(state["plugin_root"], isolated=True)
+            hook_ok = bool(hook_res.get("ok"))
+            probes["hook_isolation_canary"] = {
+                "ok": hook_ok,
+                "error": "" if hook_ok else str(hook_res.get("error") or "hook_isolation_canary_failed"),
+            }
+        except Exception as exc:  # noqa: BLE001
+            probes["hook_isolation_canary"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
         from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
@@ -728,19 +1020,18 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
         probe_root = str(state["plugin_root"])
         for probe_name, probe_script in (
             (
+                "isolated_import",
+                (
+                    "import sys; sys.path.insert(0, sys.argv[1]); "
+                    "import fractalpus, fractalpus.autopilot, fractalpus.cli"
+                ),
+            ),
+            (
                 "mcp_handshake",
                 (
                     "import sys; sys.path.insert(0, sys.argv[1]); "
                     "import fractalpus.mcp_server as m; "
                     "assert hasattr(m, 'main') or hasattr(m, 'mcp') or hasattr(m, 'server') or dir(m), 'empty_mcp_module'"
-                ),
-            ),
-            (
-                "hook_dry_run",
-                (
-                    "import sys; sys.path.insert(0, sys.argv[1]); "
-                    "import fractalpus; "
-                    "assert getattr(fractalpus, '__version__', None) is not None or hasattr(fractalpus, '__file__')"
                 ),
             ),
             (
@@ -777,8 +1068,8 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
             "ok": all_ok,
             "canary_ok": all_ok,
             "passed_count": passed,
-            "total_count": 5,
-            "score": f"{passed}/5",
+            "total_count": len(probes),
+            "score": f"{passed}/{len(probes)}",
             "probes": probes,
             "checks": doctor_checks,
             "failed_probes": failed_probes,

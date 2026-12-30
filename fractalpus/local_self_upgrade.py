@@ -295,17 +295,30 @@ def _atomic_copy_file(src: Path, dest: Path, *, make_executable: bool = False) -
                 pass
 
 
-def _run_git(repo_root: Path, *git_args: str, timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *git_args],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        shell=False,
-        creationflags=_NO_WINDOW_FLAGS,
-        check=False,
-    )
+def _run_git(
+    repo_root: Path,
+    *git_args: str,
+    timeout: float = 60.0,
+    retries: int = 1,
+) -> subprocess.CompletedProcess[str]:
+    """Run a git subprocess with a 60s default timeout and 1 retry on TimeoutExpired."""
+    attempts = max(1, int(retries) + 1)
+    for attempt in range(attempts):
+        try:
+            return subprocess.run(
+                ["git", *git_args],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                shell=False,
+                creationflags=_NO_WINDOW_FLAGS,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            if attempt + 1 >= attempts:
+                raise
+    raise AssertionError("unreachable")
 
 
 def _read_repo_version(repo_root: Path) -> str:

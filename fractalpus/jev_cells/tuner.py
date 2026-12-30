@@ -34,6 +34,20 @@ from fractalpus.jev_cells.craft_advisor import (
     lint_jev_pack,
     permute_choice_options,
 )
+from fractalpus.jev_cells.tuner.node_eval_harness import (
+    autofix_pack_jaggedness,
+    evaluate_pack_blinded,
+    lint_pack_jaggedness,
+)
+from fractalpus.jev_cells.tuner.outcome_collector import (
+    OutcomeCollector,
+    compute_brier_score,
+    compute_ece,
+)
+from fractalpus.jev_cells.tuner.promotion_manager import (
+    PromotionManager,
+    compute_pack_hash,
+)
 
 DEFAULT_TUNING_RELDIR: Path = Path(".ops") / "jev_tuning"
 RECEIPT_SCHEMA_VERSION: str = "jev_tuning_receipt.v1"
@@ -510,11 +524,12 @@ def check_choice_permutation_stability(
 def _score_threshold(outcomes: Sequence[LabeledOutcome], threshold: float) -> dict[str, Any]:
     tp = fp = tn = fn = 0
     missed_prevented = 0
-    brier_sum = 0.0
+    probs: list[float] = []
+    actuals: list[bool] = []
     for o in outcomes:
         p = max(0.0, min(1.0, o.predicted_prob))
-        actual = 1.0 if o.actual_label else 0.0
-        brier_sum += (p - actual) ** 2
+        probs.append(p)
+        actuals.append(bool(o.actual_label))
         pred = p >= threshold
         if pred and o.actual_label:
             tp += 1
@@ -531,7 +546,8 @@ def _score_threshold(outcomes: Sequence[LabeledOutcome], threshold: float) -> di
     f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
     # Penalize missed SS-31 prevented-failure cases strongly.
     utility = f1 - (0.15 * missed_prevented)
-    brier = brier_sum / len(outcomes) if outcomes else 0.0
+    brier = compute_brier_score(probs, actuals)
+    ece = compute_ece(probs, actuals)
     return {
         "threshold": round(threshold, 4),
         "precision": round(precision, 4),
@@ -540,6 +556,7 @@ def _score_threshold(outcomes: Sequence[LabeledOutcome], threshold: float) -> di
         "missed_prevented_failures": missed_prevented,
         "utility": round(utility, 4),
         "brier": round(brier, 4),
+        "ece": round(ece, 4),
     }
 
 
@@ -624,13 +641,17 @@ def tune_node(
     receipt_path = storage_dir / f"{node_id}.receipt.json"
     version = _read_existing_version(receipt_path) + 1
 
-    # 1. jev-craft jaggedness lint.
+    # 1. jev-craft jaggedness lint + 9-mode pack jaggedness lint/autofix.
     pack = {
         "model": str(node_def.get("model", HOSTED_JEV_MODEL_ID)),
         "questions": {str(q.get("id", f"q{i}")): q for i, q in enumerate(questions)},
     }
     lint_report = lint_jev_pack(pack)
     lint_ok = int(lint_report.get("error_count", 0)) == 0
+    jaggedness_lint = lint_pack_jaggedness(pack)
+    jaggedness_autofix = (
+        autofix_pack_jaggedness(pack) if jaggedness_lint.modes_detected else None
+    )
 
     # 2. Cyclic Choice option permutation stability.
     perm_checks = [
@@ -654,8 +675,26 @@ def tune_node(
             "skipped": True,
         }
 
-    # 4. Empirical threshold calibration.
+    # 4. Empirical threshold calibration & in-memory outcome reconciliation.
     cal_report = calibrate_threshold(outcomes, current_threshold=current_threshold)
+    collector = OutcomeCollector(ledger_path=None)
+    for idx, outcome in enumerate(outcomes):
+        decision_id = f"{node_id}:{outcome.case_id or idx}:{idx}"
+        predicted_label = "PASS" if outcome.predicted_prob >= current_threshold else "FAIL"
+        collector.record_decision(
+            decision_id,
+            outcome.node_id or node_id,
+            outcome.predicted_prob,
+            predicted_label,
+            metadata=outcome.metadata,
+        )
+        collector.resolve_outcome(
+            decision_id,
+            "PASS" if outcome.actual_label else "FAIL",
+            ground_truth_positive=bool(outcome.actual_label),
+            source="labeled_outcome",
+        )
+    outcome_reconciliation = collector.auto_reconcile()
 
     promoted = bool(
         promote
@@ -669,6 +708,48 @@ def tune_node(
     if promoted and tuned_snapshot.get("questions"):
         tuned_snapshot["questions"][0]["threshold"] = cal_report["recommended_threshold"]
 
+    # 5. Blinded holdout + target-absent evaluation & shadow-canary promotion gate.
+    holdout_examples = [
+        {
+            "case_id": o.case_id,
+            "expected": bool(o.actual_label),
+            "expected_label": "PASS" if o.actual_label else "FAIL",
+            "predicted_prob": o.predicted_prob,
+        }
+        for o in outcomes
+    ]
+    active_pert_cases: Sequence[PerturbationCase | Mapping[str, Any]] = (
+        perturbation_cases if perturbation_cases is not None else default_perturbation_cases()
+    )
+    target_absent_probes = [
+        {
+            "case_id": (
+                c.case_id
+                if isinstance(c, PerturbationCase)
+                else str(c.get("case_id", c.get("variant", "")))
+            ),
+            "variant": "CANNOT_TELL",
+            "target_absent": True,
+            "state": dict(
+                c.state if isinstance(c, PerturbationCase) else (c.get("state") or {})
+            ),
+        }
+        for c in active_pert_cases
+        if (c.variant if isinstance(c, PerturbationCase) else str(c.get("variant", "")))
+        == "CANNOT_TELL"
+    ]
+    blinded_eval = evaluate_pack_blinded(
+        tuned_snapshot,
+        previous_snapshot,
+        holdout_examples,
+        target_absent_probes,
+    )
+    promotion_manager = PromotionManager(previous_snapshot, ledger_path=None)
+    promotion_decision = promotion_manager.evaluate_and_promote(
+        tuned_snapshot,
+        blinded_eval,
+    )
+
     raw_receipt: dict[str, Any] = {
         "schema_version": RECEIPT_SCHEMA_VERSION,
         "node_id": node_id,
@@ -680,14 +761,24 @@ def tune_node(
         "permutation_checks": perm_checks,
         "perturbation": pert_report,
         "calibration": cal_report,
+        "outcome_reconciliation": outcome_reconciliation.to_dict(),
+        "jaggedness_lint": jaggedness_lint.to_dict(),
+        "blinded_eval": blinded_eval.to_dict(),
+        "promotion_gate": promotion_decision.to_dict(),
         "previous_snapshot": previous_snapshot,
         "tuned_snapshot": tuned_snapshot,
         "previous_hash": canonical_digest(previous_snapshot),
         "tuned_hash": canonical_digest(tuned_snapshot),
+        "previous_pack_hash": compute_pack_hash(previous_snapshot),
+        "tuned_pack_hash": compute_pack_hash(tuned_snapshot),
     }
+    if jaggedness_autofix is not None:
+        raw_receipt["jaggedness_autofix"] = jaggedness_autofix.to_dict()
     clean_receipt: dict[str, Any] = scrub_structure(raw_receipt)[0]
     clean_receipt["previous_hash"] = canonical_digest(clean_receipt["previous_snapshot"])
     clean_receipt["tuned_hash"] = canonical_digest(clean_receipt["tuned_snapshot"])
+    clean_receipt["previous_pack_hash"] = compute_pack_hash(clean_receipt["previous_snapshot"])
+    clean_receipt["tuned_pack_hash"] = compute_pack_hash(clean_receipt["tuned_snapshot"])
     clean_receipt["receipt_hash"] = canonical_digest(clean_receipt)
 
     safe_write_json(receipt_path, clean_receipt, repo_root=write_repo_root, scrub=True)

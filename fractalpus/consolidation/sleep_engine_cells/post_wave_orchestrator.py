@@ -13,6 +13,11 @@ import threading
 import time
 import uuid
 
+from fractalpus.consolidation.counterfactual_shapley_credit import (
+    ExecutionStep,
+    compute_interventional_shapley,
+    recommend_skip_candidates,
+)
 from fractalpus.eval.consequential_perturbation import canonical_semantic_state_digest
 from fractalpus.eval.consequential_perturbation import score_intervention_outcome
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
@@ -335,6 +340,75 @@ def run_post_wave_consolidation(
                 "compost_ids": [],
             }
 
+    post_wave_steps = [
+        ExecutionStep(
+            step_id="trajectory_distillation",
+            organ_id="consolidation.post_wave.stage1",
+            cost_ms=max(0.0, float(stage1.get("elapsed_ms") or 0.0)),
+            critical_protected=int(stage1.get("activated_count", 0) or 0) > 0,
+        ),
+        ExecutionStep(
+            step_id="routing_calibration",
+            organ_id="consolidation.post_wave.stage2",
+            cost_ms=max(0.0, float(stage2.get("elapsed_ms") or 0.0)),
+            critical_protected=bool(stage2.get("written") and int(stage2.get("samples_ingested", 0) or 0) > 0),
+        ),
+        ExecutionStep(
+            step_id="worktree_and_blood_prune",
+            organ_id="consolidation.post_wave.stage3",
+            cost_ms=max(0.0, float(stage3.get("elapsed_ms") or 0.0)),
+            critical_protected=len(stage3.get("pruned_worktrees") or []) > 0,
+        ),
+        ExecutionStep(
+            step_id="evolution_firewall",
+            organ_id="consolidation.post_wave.stage4",
+            cost_ms=max(0.0, float(stage4.get("elapsed_ms") or 0.0)),
+            critical_protected=int(stage4.get("evaluated_count", 0) or 0) > 0,
+        ),
+    ]
+    stage_values = {
+        "trajectory_distillation": (
+            1.0
+            if int(stage1.get("activated_count", 0) or 0) > 0
+            else (-0.1 if stage1.get("status") == "error" else 0.0)
+        ),
+        "routing_calibration": (
+            1.0
+            if (stage2.get("written") and int(stage2.get("samples_ingested", 0) or 0) > 0)
+            else (-0.1 if stage2.get("status") == "error" else 0.0)
+        ),
+        "worktree_and_blood_prune": (
+            1.0
+            if len(stage3.get("pruned_worktrees") or []) > 0
+            else (-0.1 if stage3.get("status") == "error" else 0.0)
+        ),
+        "evolution_firewall": (
+            1.0
+            if int(stage4.get("evaluated_count", 0) or 0) > 0
+            else (-0.1 if stage4.get("status") == "error" else 0.0)
+        ),
+    }
+
+    def _post_wave_value_oracle(coalition: frozenset[str]) -> float:
+        return sum(stage_values.get(sid, 0.0) for sid in coalition)
+
+    shapley_receipt = compute_interventional_shapley(
+        post_wave_steps,
+        _post_wave_value_oracle,
+    )
+    skip_report = recommend_skip_candidates(
+        shapley_receipt,
+        post_wave_steps,
+        emit_receipt=bool(not dry_run and not repo_error),
+    )
+    shapley_credit_dict: dict[str, Any] = {
+        "method": shapley_receipt.method,
+        "grand_coalition_value": shapley_receipt.grand_coalition_value,
+        "efficiency_gap": shapley_receipt.efficiency_gap,
+        "attributions": {sid: attr.to_dict() for sid, attr in shapley_receipt.attributions.items()},
+        "skip_report": skip_report.to_dict(),
+    }
+
     post_wave_semantic_digest = _facade("canonical_semantic_state_digest", canonical_semantic_state_digest)(
         {
             "wave_id": str(wave_id),
@@ -373,6 +447,7 @@ def run_post_wave_consolidation(
         "wave_autophagy": wave_autophagy,
         "semantic_state_digest": post_wave_semantic_digest,
         "intervention_credit": post_wave_intervention_credit,
+        "shapley_credit": shapley_credit_dict,
         "legible_scoreboard_line": post_wave_scoreboard,
     }
     if repo_error:

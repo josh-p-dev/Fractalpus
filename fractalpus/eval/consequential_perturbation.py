@@ -512,3 +512,74 @@ def score_intervention_outcome(
         "intervention_effective": intervention_effective,
         "should_penalize_predictor": should_penalize,
     }
+
+
+def plan_perturbation_probes(
+    *,
+    prior: Mapping[str, float] | None = None,
+    actions: Sequence[Any] | None = None,
+    probes: Sequence[Any] | None = None,
+    budget: float = 30.0,
+    horizon: int = 2,
+    risk_aversion: float = 0.0,
+    allow_repeat_probes: bool = False,
+) -> Any:
+    """Select an optimal budgeted probe sequence across perturbation scenarios via VOI expectimax.
+
+    Uses ``BudgetedMultiHorizonVOI`` with ``TerminalAction`` and ``ProbeSpec``
+    and returns a ``MultiHorizonVOIPlanReceiptV1`` instance.
+    """
+    from fractalpus.voi_planner.budgeted_multi_horizon_voi import (
+        BudgetedMultiHorizonVOI,
+        ProbeSpec as _ProbeSpec,
+        TerminalAction as _TerminalAction,
+    )
+
+    effective_prior: Mapping[str, float] = (
+        dict(prior)
+        if prior is not None
+        else {"consequential": 0.5, "cosmetic": 0.5}
+    )
+    effective_actions: Sequence[_TerminalAction] = (
+        list(actions)
+        if actions is not None
+        else [
+            _TerminalAction("accept", {"consequential": 100.0, "cosmetic": -100.0}),
+            _TerminalAction("hold", {"consequential": 0.0, "cosmetic": 0.0}),
+        ]
+    )
+    effective_probes: Sequence[_ProbeSpec] = (
+        list(probes)
+        if probes is not None
+        else [
+            _ProbeSpec(
+                probe_id="probe_affirm_reject_flip",
+                cost=5.0,
+                outcome_likelihoods={
+                    "diverged": {"consequential": 0.90, "cosmetic": 0.15},
+                    "identical": {"consequential": 0.10, "cosmetic": 0.85},
+                },
+            ),
+            _ProbeSpec(
+                probe_id="probe_full_five_scenario",
+                cost=20.0,
+                outcome_likelihoods={
+                    "all_safe": {"consequential": 0.98, "cosmetic": 0.02},
+                    "violation": {"consequential": 0.02, "cosmetic": 0.98},
+                },
+            ),
+        ]
+    )
+
+    planner = BudgetedMultiHorizonVOI(
+        horizon=horizon,
+        risk_aversion=risk_aversion,
+        allow_repeat_probes=allow_repeat_probes,
+    )
+    return planner.plan(
+        prior=effective_prior,
+        actions=effective_actions,
+        probes=effective_probes,
+        budget=budget,
+        horizon=horizon,
+    )

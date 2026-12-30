@@ -1,13 +1,16 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
 import json
 import math
 import os
-from pathlib import Path
 import tempfile
-from typing import Any
 import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from fractalpus.do_cells.context_freshness import verify_context_freshness
+from fractalpus.do_cells.ephemeral_gc import EphemeralPackRegistry
 
 CELL_META: dict[str, Any] = {
     "name": "stage_controller",
@@ -652,6 +655,7 @@ def _response_from_status(
     ok: bool = True,
     error: str | None = None,
     auto_demotion: dict[str, Any] | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     resp: dict[str, Any] = {
         "cell": "stage_controller",
@@ -667,6 +671,8 @@ def _response_from_status(
         resp["error"] = error
     if auto_demotion is not None:
         resp["auto_demotion"] = auto_demotion
+    if extra:
+        resp.update(extra)
     return resp
 
 
@@ -704,6 +710,28 @@ def handle(ctx: dict[str, Any]) -> dict[str, Any]:
         fallback = StageController(state_path=state_path, rsi_events_path=rsi_events_path)
         return _response_from_status(fallback.get_status(), ok=False, error=str(exc))
 
+    extra: dict[str, Any] = {}
+    ok = True
+    error: str | None = None
+    context_bundle = ctx.get("context_bundle")
+    if isinstance(context_bundle, dict):
+        freshness = verify_context_freshness(
+            context_bundle,
+            repo_root=ctx.get("repo_root"),
+            git_head_sha=ctx.get("git_head_sha"),
+            auto_refresh=bool(ctx.get("auto_refresh_context", False)),
+        )
+        extra["context_freshness"] = freshness
+        if not freshness.get("fresh", True):
+            ok = False
+            error = freshness.get("code") or "CONTEXT_STALE"
+
+    store = ctx.get("store_dir") or ops_dir
+    if ctx.get("run_gc") and store:
+        registry = EphemeralPackRegistry(Path(store))
+        gc_result = registry.run_gc(now_utc=ctx.get("now_utc"))
+        extra["ephemeral_gc"] = gc_result
+
     if any(key in ctx for key in _HANDLE_RATCHET_KEYS):
         escape_rate_24h = ctx.get("escape_rate_24h", 0.0)
         failure_rate_24h = ctx.get("failure_rate_24h", 0.0)
@@ -712,6 +740,7 @@ def handle(ctx: dict[str, Any]) -> dict[str, Any]:
                 controller.get_status(),
                 ok=False,
                 error="escape_rate_24h and failure_rate_24h must be finite numbers",
+                extra=extra or None,
             )
         error_burst = ctx.get("error_burst", 0)
         latency_p95_ms = ctx.get("latency_p95_ms", 0.0)
@@ -731,11 +760,23 @@ def handle(ctx: dict[str, Any]) -> dict[str, Any]:
                 now_utc=now_utc,
             )
         except ValueError as exc:
-            return _response_from_status(controller.get_status(), ok=False, error=str(exc))
+            return _response_from_status(
+                controller.get_status(),
+                ok=False,
+                error=str(exc),
+                extra=extra or None,
+            )
         return _response_from_status(
             controller.get_status(),
-            ok=True,
+            ok=ok,
+            error=error,
             auto_demotion=auto_demotion,
+            extra=extra or None,
         )
 
-    return _response_from_status(controller.get_status(), ok=True)
+    return _response_from_status(
+        controller.get_status(),
+        ok=ok,
+        error=error,
+        extra=extra or None,
+    )

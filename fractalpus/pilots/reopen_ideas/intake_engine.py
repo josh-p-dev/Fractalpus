@@ -28,6 +28,7 @@ import tokenize
 from typing import Any
 
 from fractalpus.budget.ledger import OPENROUTER_DEEPSEEK_V41_1214_MODEL
+from fractalpus.pilots.unhollow.unhollow_engine import scan_unhollow
 from fractalpus.reopen_radar import (
     DEFAULT_STORE_REL,
     VALID_OPERATORS,
@@ -1126,6 +1127,7 @@ def status_summary(
     repo_root: Path,
     *,
     store_path: str | Path | None = None,
+    include_unhollow: bool = False,
 ) -> dict[str, Any]:
     """Return status summary of ingested Reopen Ideas in the Reopen Radar store."""
     root = Path(repo_root).resolve()
@@ -1139,16 +1141,23 @@ def status_summary(
         sk = str(hyp.metadata.get("source_kind", ""))
         if sk in by_source:
             by_source[sk] += 1
-    base.update(
-        {
-            "ok": True,
-            "action": "status",
-            "repo_root": str(root),
-            "store_rel": DEFAULT_STORE_REL,
-            "intake_count": len(intake_items),
-            "intake_by_source": by_source,
+    update: dict[str, Any] = {
+        "ok": True,
+        "action": "status",
+        "repo_root": str(root),
+        "store_rel": DEFAULT_STORE_REL,
+        "intake_count": len(intake_items),
+        "intake_by_source": by_source,
+    }
+    if include_unhollow:
+        unhollow_report = scan_unhollow(root)
+        update["unhollow_summary"] = {
+            "scanned_files": unhollow_report.scanned_files,
+            "hollow_stubs": len(unhollow_report.hollow_stubs),
+            "zero_caller_modules": len(unhollow_report.zero_caller_modules),
+            "duplicate_implementations": len(unhollow_report.duplicate_implementations),
         }
-    )
+    base.update(update)
     return base
 
 

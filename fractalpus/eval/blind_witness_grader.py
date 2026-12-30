@@ -555,9 +555,10 @@ class FaultAttributionResult:
     s1_model: str | None
     s2_model: str | None
     triage_path: str
+    quorum_receipt: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "classification": self.classification,
             "decision": self.decision,
             "outcome": self.decision,
@@ -573,6 +574,9 @@ class FaultAttributionResult:
             "s2_model": self.s2_model,
             "triage_path": self.triage_path,
         }
+        if self.quorum_receipt is not None:
+            payload["quorum_receipt"] = dict(self.quorum_receipt)
+        return payload
 
 
 def build_isolated_witness_envelope(
@@ -840,6 +844,49 @@ def _should_use_live_clients(allow_live_clients: bool | str) -> bool:
     return has_jev or has_or
 
 
+def fuse_witness_observations(
+    observations: Sequence[tuple[str, float] | Any | Mapping[str, Any]],
+    *,
+    stratum: str = "blind_witness",
+    alpha: float = 0.1,
+    fusion: Any | None = None,
+) -> Any:
+    """Fuse witness verifier probabilities via decorrelated conformal quorum fusion."""
+    # Imported inside the function to break the circular import via
+    # epistemic_calibration -> evolve_calibration -> eval_firewall -> blind_witness_grader.
+    from fractalpus.epistemic_calibration.conformal_quorum_fusion import (
+        CorrelatedConformalQuorumFusion,
+        VerifierObservation,
+    )
+
+    parsed: list[VerifierObservation] = []
+    for item in observations:
+        if isinstance(item, VerifierObservation):
+            parsed.append(item)
+        elif isinstance(item, Mapping):
+            parsed.append(
+                VerifierObservation(
+                    verifier_id=str(item["verifier_id"]),
+                    probability=float(item["probability"]),
+                    stratum=str(item.get("stratum") or stratum),
+                    metadata=dict(item.get("metadata") or {}),
+                )
+            )
+        else:
+            vid, prob = item
+            parsed.append(
+                VerifierObservation(
+                    verifier_id=str(vid),
+                    probability=float(prob),
+                    stratum=stratum,
+                )
+            )
+    active_fusion = (
+        fusion if fusion is not None else CorrelatedConformalQuorumFusion(alpha=alpha)
+    )
+    return active_fusion.fuse(parsed, stratum=stratum, alpha=alpha)
+
+
 def audit_contested_failure(
     *,
     original_spec: Mapping[str, Any] | str,
@@ -943,6 +990,9 @@ def audit_contested_failure(
     reason = "indeterminate"
     s1_model: str | None = None
     s2_model: str | None = None
+    s1_cls: str | None = None
+    s1_conf: float = 0.0
+    quorum_receipt_dict: dict[str, Any] | None = None
     triage_steps: list[str] = []
 
     if active_s1 is not None:
@@ -951,6 +1001,7 @@ def audit_contested_failure(
             s1_raw = active_s1(witness_payload)
             s1_model = str(s1_raw.get("model") or resolve_jev_s1_model() or "jev-s1") if isinstance(s1_raw, Mapping) else None
             classification, confidence, reason = _parse_triage_response(s1_raw)
+            s1_cls, s1_conf = classification, confidence
         except Exception as exc:  # noqa: BLE001
             classification = "indeterminate"
             confidence = 0.0
@@ -968,9 +1019,24 @@ def audit_contested_failure(
             s2_raw = active_s2(witness_payload)
             s2_model = str(s2_raw.get("model") or DEFAULT_OPENROUTER_FLOOR_MODEL) if isinstance(s2_raw, Mapping) else None
             s2_cls, s2_conf, s2_reason = _parse_triage_response(s2_raw)
+            if s1_cls in VALID_FAULT_CLASSIFICATIONS and s2_cls in VALID_FAULT_CLASSIFICATIONS:
+                s1_vid = f"s1:{s1_model or 'jev-s1'}"
+                s2_vid = f"s2:{s2_model or DEFAULT_OPENROUTER_FLOOR_MODEL}"
+                q_receipt = fuse_witness_observations(
+                    [
+                        (s1_vid, s1_conf if s2_cls == s1_cls else (1.0 - s1_conf)),
+                        (s2_vid, s2_conf),
+                    ],
+                    stratum="blind_witness_fault_attribution",
+                )
+                quorum_receipt_dict = q_receipt.to_dict()
             if s2_cls in VALID_FAULT_CLASSIFICATIONS:
                 classification = s2_cls
-                confidence = s2_conf
+                confidence = (
+                    round(quorum_receipt_dict["fused_probability"], 6)
+                    if quorum_receipt_dict is not None and s1_cls == s2_cls
+                    else s2_conf
+                )
                 reason = s2_reason
             elif classification == "indeterminate":
                 reason = s2_reason
@@ -1036,6 +1102,7 @@ def audit_contested_failure(
         s1_model=s1_model,
         s2_model=s2_model,
         triage_path=triage_path,
+        quorum_receipt=quorum_receipt_dict,
     )
 
 
@@ -1105,6 +1172,7 @@ __all__ = [
     "audit_contested_failure",
     "audit_contested_failure_subject",
     "build_isolated_witness_envelope",
+    "fuse_witness_observations",
     "grade_blind_witness",
     "ground_expectations",
     "resolve_jev_s1_model",

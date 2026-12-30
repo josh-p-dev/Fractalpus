@@ -41,6 +41,7 @@ from fractalpus.eval.blind_witness_grader import (
     build_isolated_witness_envelope,
     grade_blind_witness,
 )
+from fractalpus.native.parity_oracle import normalize_hook_decision
 from fractalpus.quality.deliverable_qa_gate import (
     DeliverableQAReceiptV1,
     _canonical_receipt_digest,
@@ -442,6 +443,7 @@ def _run_smoke_command(
     return {
         "command": display_cmd,
         "exit_code": returncode,
+        "normalized_decision": normalize_hook_decision(stdout_txt, returncode),
         "timed_out": False,
         "timeout_s": timeout_s,
         "elapsed_ms": int((time.monotonic() - t0) * 1000),
@@ -808,6 +810,30 @@ def run_truth_check_gauntlet(
         stage_receipt_digests=digests_map,
         errors=all_errors,
     )
+    from fractalpus.pilots.truth_check.honesty_ladder import evaluate_honesty_ladder
+
+    honesty_verdict = evaluate_honesty_ladder(
+        {
+            "status": "done" if ok else "failed",
+            "claimed_tier": "live_verified" if ok else "none",
+        },
+        truth_check_receipt=receipt,
+    )
+    if ok and not honesty_verdict.ok:
+        all_errors = list(dict.fromkeys([*all_errors, *honesty_verdict.violations]))
+        ok = False
+        receipt = TruthCheckReceiptV1(
+            ok=False,
+            verdict="failed_live_truth",
+            repo_root=str(resolved_repo),
+            head_sha=resolved_head,
+            artifact_path=str(resolved_artifact),
+            artifact_sha256=artifact_sha256,
+            kind=str(kind),
+            stages=stages_map,
+            stage_receipt_digests=digests_map,
+            errors=all_errors,
+        )
     if out_path is not None and not any(e.startswith("OUTPUT_PATH_COLLIDES_WITH_ARTIFACT") for e in all_errors):
         write_truth_check_receipt(receipt, out_path)
     _emit_ledger_best_effort(ok, all_errors, resolved_head)

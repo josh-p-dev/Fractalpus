@@ -720,6 +720,87 @@ class StigmergicBoard:
         for ph in hits:
             grouped[ph.kind].append(ph.to_dict(now=ts))
 
+        replay_summary: dict[str, Any] = {
+            "episode_count": 0,
+            "motifs": [],
+            "ranked_episodes": [],
+            "skipped_privacy_count": 0,
+        }
+        thermo_summary: dict[str, Any] | None = None
+        if hits:
+            from fractalpus.stigmergic_board.hippocampal_replay_index import (
+                HippocampalReplayIndex,
+                PrivacyAirlockError,
+                ReplayEpisode,
+            )
+            from fractalpus.stigmergic_board.swarm_thermodynamics import (
+                CandidateArm,
+                SwarmThermodynamicsController,
+            )
+
+            replay_index = HippocampalReplayIndex(now_fn=lambda: ts, state_path=None)
+            skipped_privacy = 0
+            by_scope: dict[str, list[float]] = {}
+            for ph in hits:
+                eff = ph.effective_strength(ts)
+                bucket = by_scope.setdefault(ph.scope, [0.0, 0.0, 0.0])
+                if ph.kind == "attract":
+                    bucket[0] += eff
+                elif ph.kind == "repel":
+                    bucket[1] += eff
+                else:
+                    bucket[2] += eff
+                is_repel = ph.kind == "repel"
+                episode = ReplayEpisode(
+                    episode_id=f"board:{ph.pheromone_id}",
+                    motif_key=ph.scope,
+                    summary=ph.summary,
+                    outcome="failure" if is_repel else "routine",
+                    expected_prob=0.85 if is_repel else 0.5,
+                    observed_outcome=0.0 if is_repel else max(0.0, min(1.0, ph.strength)),
+                    timestamp_epoch=ph.created_at,
+                    source="stigmergic_board",
+                    tags=ph.tags,
+                    metadata={
+                        "kind": ph.kind,
+                        "pheromone_id": ph.pheromone_id,
+                        "strength": ph.strength,
+                    },
+                )
+                try:
+                    replay_index.ingest_episode(episode)
+                except PrivacyAirlockError:
+                    skipped_privacy += 1
+            replay_result = replay_index.run_sleep_replay(top_k=20, min_support=1, now_epoch=ts)
+            replay_summary = {
+                "schema_version": replay_result["schema_version"],
+                "episode_count": replay_result["episode_count"],
+                "motifs": replay_result["motifs"],
+                "ranked_episodes": replay_result["ranked_episodes"],
+                "provenance_digest": replay_result["provenance_digest"],
+                "skipped_privacy_count": skipped_privacy,
+            }
+
+            controller = SwarmThermodynamicsController(board=self)
+            candidates = [
+                CandidateArm(
+                    arm_id=scope_key,
+                    scope=scope_key,
+                    pheromone_strength=vals[0] + 0.5 * vals[2],
+                    energy_cost=0.0,
+                    repel_strength=vals[1],
+                    safe=True,
+                )
+                for scope_key, vals in sorted(by_scope.items())
+            ]
+            try:
+                route_receipt = controller.route(candidates)
+                thermo_summary = route_receipt.to_dict()
+                thermo_summary["evaporation_rate"] = controller.evaporation_rate()
+                thermo_summary["reinforcement_rate"] = controller.reinforcement_rate()
+            except ValueError:
+                thermo_summary = None
+
         base_digest: dict[str, Any] = {
             "prefix": normalize_scope(prefix) if prefix else "",
             "count": len(hits),
@@ -728,6 +809,8 @@ class StigmergicBoard:
             "pricing_basis": HOSTED_JEV_PRICING_BASIS,
             "estimated_cost_usd": estimate_hosted_jev_cost_usd(0, 0),
             "grouped": grouped,
+            "replay_summary": replay_summary,
+            "thermodynamics": thermo_summary,
         }
 
         api_key = os.environ.get("JEV_API_KEY", "").strip()

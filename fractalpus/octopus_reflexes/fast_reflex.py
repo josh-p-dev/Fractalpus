@@ -474,6 +474,9 @@ def run_fast_edit_reflex(
     command: str | None = None,
     pre_tool_use: bool = False,
     wave_id: str | None = None,
+    run_proof_check: bool = False,
+    capture_failure: bool = False,
+    failure_source: str | None = None,
 ) -> FastReflexResult:
     """Run mandatory checks. Explicit scans and PostToolUse also run full advisories."""
     t_total = time.perf_counter()
@@ -607,6 +610,36 @@ def run_fast_edit_reflex(
             ledger_events.extend(receipt["events"])
         else:
             ledger_warnings.append(f"{organ}: {receipt['warning']}")
+
+    if not pre_tool_use and (run_proof_check or capture_failure):
+        from fractalpus.octopus_reflexes.runner import OctopusReflexRunner
+
+        reflex_runner = OctopusReflexRunner(root, ledger_path=target_ledger)
+        if run_proof_check:
+            proof_res = reflex_runner.run_pre_pr_proof(
+                changed_files=list(paths),
+                diff_text=diff_text,
+                execution_id=exec_id,
+            )
+            ledger_events.extend(proof_res.ledger_events)
+            if not proof_res.passed:
+                blocked = True
+                for failure in proof_res.failures:
+                    reason = f"[PROOF] {failure}"
+                    if reason not in block_reasons:
+                        block_reasons.append(reason)
+        if capture_failure and (blocked or failure_source):
+            immune_res = reflex_runner.run_failure_immune(
+                failure_source=failure_source or "fast_edit_reflex",
+                command=command,
+                exit_code=1 if blocked else 0,
+                stderr="\n".join(block_reasons),
+                changed_files=list(paths),
+                execution_id=exec_id,
+            )
+            ledger_events.extend(immune_res.ledger_events)
+            if immune_res.root_cause_summary:
+                advisories.append(f"immune_reflex: {immune_res.root_cause_summary}")
 
     return FastReflexResult(
         passed=not blocked,

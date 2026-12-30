@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+import hashlib
 import json
 import math
 import random
@@ -36,6 +37,12 @@ from fractalpus.intel.openrouter_client import (
     OPENROUTER_TITLE,
     redact_egress_text,
     resolve_openrouter_key,
+)
+from fractalpus.pivot_controller import (
+    PivotController,
+    PivotEvent,
+    PivotEventKind,
+    PivotSeverity,
 )
 
 _VALID_ROUTING_MODES = frozenset({"standard", "fast", "batch", "tee"})
@@ -612,6 +619,7 @@ def run_ephemeral_mind(
     turns_used = 0
     tool_trace: list[dict[str, Any]] = []
     lessons: list[str] = []
+    pivot_ctrl = PivotController(max_replan_passes=max(1, spec.max_retries))
 
     try:
         api_key = spec.api_key
@@ -791,6 +799,27 @@ def run_ephemeral_mind(
             if expensive_success:
                 lessons.append("expensive_success:candidate_for_s0_or_context_compression")
 
+            if spec.output_schema is not None and not schema_ok:
+                ev_digest = hashlib.sha256(
+                    f"{mind_id}:{','.join(lessons)}".encode("utf-8")
+                ).hexdigest()
+                pivot_ctrl.request_pivot(
+                    PivotEvent(
+                        kind=PivotEventKind.CONTRACT_BREACH,
+                        severity=PivotSeverity.HIGH,
+                        source_id=mind_id,
+                        evidence_hash=ev_digest,
+                        reason="output_schema_validation_failed",
+                    )
+                )
+                pivot_ctrl.escalate("output_schema_validation_failed")
+
+            pivot_decision = pivot_ctrl.execute_or_pivot(lambda _out=parsed_output: _out)
+            effective_ok = schema_ok and pivot_decision.used_baseline
+            if not pivot_decision.used_baseline and pivot_decision.escalation_reason:
+                lessons.append(f"pivot_escalated:{pivot_decision.escalation_reason}")
+            final_output = pivot_decision.result if pivot_decision.used_baseline else parsed_output
+
             est_cost = float(
                 estimate_openrouter_cost_usd(total_in, total_out, model=resolved_model) or 0.0
             )
@@ -800,15 +829,15 @@ def run_ephemeral_mind(
                 cartridge_id=spec.cartridge.cartridge_id,
                 turns_used=turns_used,
                 dissolved=True,
-                output=parsed_output,
+                output=final_output,
                 output_schema_ok=schema_ok,
                 tokens_in=total_in,
                 tokens_out=total_out,
                 estimated_cost_usd=round(est_cost, 10),
                 latency_ms=latency_ms,
                 lessons_extracted=tuple(dict.fromkeys(lessons)),
-                ok=schema_ok,
-                error=None if schema_ok else "output_schema_validation_failed",
+                ok=effective_ok,
+                error=None if effective_ok else "output_schema_validation_failed",
                 tool_calls_executed=tuple(tool_trace),
                 retries_used=total_retries,
                 expensive_success=expensive_success,

@@ -36,6 +36,11 @@ from fractalpus.capsules.genius_capsule_v1 import (
     save_genius_capsule,
     verify_capsule,
 )
+from fractalpus.contracts.schema_contracts import freeze_contract
+from fractalpus.pilots.specialize.specialist_forge import (
+    SpecialistSpec,
+    validate_disjoint_globs,
+)
 from fractalpus.smartscripts.dag import PLAN_SCHEMA_VERSION
 from fractalpus.tablets_federated.scrubber import (
     scan_tablet_hygiene,
@@ -762,6 +767,33 @@ def pack_handoff_capsule(
         }
         for idx, item in enumerate(raw_artifacts["specialist_deltas"])
     ] or [{"role": "handoff_importer", "why": "cross-repo reuse", "how": "verified GeniusCapsuleV1 unpack"}]
+    specialist_specs: list[SpecialistSpec] = []
+    for idx, item in enumerate(raw_artifacts["specialist_deltas"]):
+        raw_globs = item.get("write_globs")
+        if isinstance(raw_globs, (list, tuple)) and raw_globs:
+            write_globs = tuple(str(g).strip() for g in raw_globs if str(g).strip())
+            if write_globs:
+                spec_id = str(item.get("specialist_id") or item.get("role") or f"specialist-{idx}")
+                specialist_specs.append(
+                    SpecialistSpec(
+                        specialist_id=spec_id,
+                        role=str(item.get("role") or spec_id),
+                        domain=str(item.get("domain") or domain_pack),
+                        objective=str(item.get("why") or "handoff specialist delta"),
+                        write_globs=write_globs,
+                    )
+                )
+    disjoint_overlaps = validate_disjoint_globs(specialist_specs, raise_on_violation=False)
+    contract_sha256 = freeze_contract(
+        "handoff-capsule-v1",
+        "fractalpus.pilots.handoff_capsule.packager",
+        "json",
+        {
+            "format_version": HANDOFF_CAPSULE_FORMAT_VERSION,
+            "categories": list(_ARTIFACT_CATEGORIES),
+            "artifact_hashes": dict(artifact_hashes),
+        },
+    )
     squad_cartridge: dict[str, Any] = {
         "squad_id": f"handoff-{_safe_slug(title, 'capsule').lower()[:48]}",
         "format_version": HANDOFF_CAPSULE_FORMAT_VERSION,
@@ -770,6 +802,8 @@ def pack_handoff_capsule(
             "counts": counts,
             "artifact_hashes": artifact_hashes,
             "artifacts": raw_artifacts,
+            "disjoint_overlap_count": len(disjoint_overlaps),
+            "disjoint_overlaps": [ov.to_dict() for ov in disjoint_overlaps],
         },
     }
     verifier_spec: dict[str, Any] = {
@@ -777,6 +811,7 @@ def pack_handoff_capsule(
         "command": ["fractalpus", "handoff-capsule", "verify", "--capsule", "<capsule_path>"],
         "expected_exit_code": 0,
         "artifact_hashes": dict(artifact_hashes),
+        "contract_sha256": contract_sha256,
     }
 
     try:

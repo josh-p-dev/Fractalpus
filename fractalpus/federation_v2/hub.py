@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.federation_v2.sanitizer import (
-    assert_bucket_a_clean,
     collect_auto_forbidden_identifiers,
 )
 from fractalpus.federation_v2.types import (
@@ -387,8 +386,10 @@ def publish_item(
     )
 
     all_forbidden = _collect_all_forbidden(repo, forbidden_identifiers)
-    # Run Bucket-A sanitizer on the FULL item before touching/creating anything in hub.
-    assert_bucket_a_clean(
+    # Run unified Bucket-A airlock on the FULL item before touching/creating anything in hub.
+    from fractalpus.federation.airlock import assert_bucket_a_airlock
+
+    assert_bucket_a_airlock(
         federated.to_dict(),
         stage="publish",
         forbidden_identifiers=all_forbidden,
@@ -504,8 +505,10 @@ def pull_items(
                 continue
 
             item_dict = item.to_dict()
+            from fractalpus.federation.airlock import assert_bucket_a_airlock
+
             try:
-                assert_bucket_a_clean(
+                assert_bucket_a_airlock(
                     item_dict,
                     stage="pull",
                     forbidden_identifiers=all_forbidden,

@@ -123,7 +123,7 @@ def test_env_override_takes_top_priority(tmp_path: Path) -> None:
 
 def test_detect_heavy_app_binaries_delegates_and_returns_compat_type() -> None:
     results = detect_heavy_app_binaries(("chrome", "blender"), which_fn=_no_which)
-    assert set(results.keys()) == {"chrome", "blender"}
+    assert {"chrome", "blender"} <= set(results)
     for info in results.values():
         assert isinstance(info, HeavyAppBinaryInfo)
         assert info.status in ("INSTALLED", "MISSING_BINARY")

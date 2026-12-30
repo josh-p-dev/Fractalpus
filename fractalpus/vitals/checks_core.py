@@ -543,24 +543,32 @@ def _check_backlog_queue(
 
 _COMPILED_GUARDS_CACHE_NAME = "vitals_compiled_code_guards.json"
 _COMPILED_GUARDS_MEM_CACHE: dict[str, tuple[tuple[tuple[str, int, int], ...], dict[str, Any]]] = {}
-_COMPILED_GUARDS_FINGERPRINT_RELPATHS: tuple[str, ...] = (
-    ".ops/graveyard.jsonl",
-    ".ops/compiled_guards.json",
-    ".ops/compiled_guards.jsonl",
-    ".ops/guard_registry.json",
-    ".ops/antibody_registry.json",
-    ".ops/fractalpus.json",
-    "fractalpus.config.json",
-    "scripts/rsi_propose.py",
-    "fractalpus/rsi_propose_cells/guard_compiler.py",
-)
+def _iter_compiled_guards_fingerprint_paths(repo_root: Path) -> list[Path]:
+    """Dynamically discover compiled-guard input files under ``repo_root``."""
+    paths: list[Path] = [
+        repo_root / "fractalpus.config.json",
+        repo_root / "scripts" / "rsi_propose.py",
+    ]
+    ops_dir = repo_root / ".ops"
+    if ops_dir.is_dir():
+        paths.extend(
+            sorted(
+                p
+                for p in ops_dir.iterdir()
+                if p.is_file() and p.suffix in {".json", ".jsonl"}
+            )
+        )
+    cells_dir = repo_root / "fractalpus" / "rsi_propose_cells"
+    if cells_dir.is_dir():
+        paths.extend(sorted(cells_dir.glob("*.py")))
+    return paths
 
 
 def _compiled_guards_fingerprint(repo_root: Path) -> list[list[Any]]:
     """Compute (relpath, mtime_ns, size) fingerprint for compiled-guard inputs."""
     fp: list[list[Any]] = []
-    for rel in _COMPILED_GUARDS_FINGERPRINT_RELPATHS:
-        p = repo_root / rel
+    for p in _iter_compiled_guards_fingerprint_paths(repo_root):
+        rel = p.relative_to(repo_root).as_posix()
         try:
             st = p.stat()
             fp.append([rel, int(st.st_mtime_ns), int(st.st_size)])

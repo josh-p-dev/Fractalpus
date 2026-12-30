@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import CommandSpec
@@ -43,6 +43,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
             repo_root=repo_root,
             surfaces=surfaces,
             mode=args.mode,
+            stage_timeout_s=float(getattr(args, "stage_timeout", 30.0)),
+            call_timeout_s=float(getattr(args, "call_timeout", 10.0)),
+            heartbeat_interval_s=float(getattr(args, "heartbeat_interval", 5.0)),
+            progress_stream=sys.stderr,
         )
     except ValueError as exc:
         if args.json:
@@ -148,6 +152,24 @@ def register_parser(subparsers: Any) -> argparse.ArgumentParser:
         default="auto",
         choices=("auto", "offline", "live"),
         help="Judgment mode: auto (default), offline, or live",
+    )
+    p_run.add_argument(
+        "--stage-timeout",
+        type=float,
+        default=30.0,
+        help="Max wall-clock seconds per remote stage before graceful S0 fallback (default: 30.0)",
+    )
+    p_run.add_argument(
+        "--call-timeout",
+        type=float,
+        default=10.0,
+        help="Max wall-clock seconds per individual S1/S2 call (default: 10.0)",
+    )
+    p_run.add_argument(
+        "--heartbeat-interval",
+        type=float,
+        default=5.0,
+        help="Seconds between stderr progress heartbeats (default: 5.0)",
     )
     p_run.add_argument("--out", default=None, help="Output report path (default: .ops/contradiction_report.json)")
     p_run.add_argument("--no-write", action="store_true", help="Do not persist the JSON report")

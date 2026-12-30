@@ -21,6 +21,11 @@ from fractalpus.cascade.s2_floor_router import (
     route_s2_floor,
     route_smartscript_escalation,
 )
+from fractalpus.commands import (
+    discover_commands,
+    get_command_spec,
+    register_all_commands,
+)
 from fractalpus.commands.s2_floor_status_cmd import (
     COMMAND_SPEC,
     cmd_s2_floor_status,
@@ -193,3 +198,42 @@ def test_s2_floor_cli_spec_and_probe_compress_json(
 
     status = get_s2_floor_status(repo_root=tmp_path)
     assert isinstance(status, dict)
+
+
+def test_s2_floor_live_entrypoint_via_commands_registry(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    registry = discover_commands()
+    assert "s2-floor" in registry
+    spec = get_command_spec("s2-floor")
+    assert spec is not None
+    assert spec.name == "s2-floor"
+    assert spec.group == "cascade"
+    assert spec.handler is cmd_s2_floor_status
+
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers(dest="command")
+    registered = register_all_commands(subparsers)
+    assert "s2-floor" in registered
+
+    args = parser.parse_args(
+        [
+            "s2-floor",
+            "--repo",
+            str(tmp_path),
+            "--json",
+            "--probe-compress",
+            "live registry probe log",
+            "--dry-run",
+        ]
+    )
+    rc = args.func(args)
+    assert rc == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["repo_root"] == str(tmp_path.resolve())
+    assert payload["config"]["provider_sort"] == "price"
+    assert str(payload["config"]["model"]).endswith(":floor")
+    assert isinstance(payload["status"], dict)
+    assert isinstance(payload["probe_compress"], dict)
+

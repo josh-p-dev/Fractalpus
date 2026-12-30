@@ -1,0 +1,101 @@
+namespace skill_route_s0
+
+test "parse_nl_json extracts podcast overrides, duration, tone, tts, and persistence" {
+    let raw = "{\"skill\":\"podcast\",\"prompt\":\"Make a 3-host 20-30 min skeptical deep-dive about PR #42 using local kokoro with pit-crew metaphors and save as default globally\"}"
+    let res = parse_nl_json(raw)
+    assert(std.text.contains(res, "\"ok\":true"))
+    assert(std.text.contains(res, "\"skill\":\"podcast\""))
+    assert(std.text.contains(res, "\"host_count\":3"))
+    assert(std.text.contains(res, "\"min_minutes\":20"))
+    assert(std.text.contains(res, "\"max_minutes\":30"))
+    assert(std.text.contains(res, "\"length_preset\":\"custom\""))
+    assert(std.text.contains(res, "\"tone\":\"skeptical_deep_dive\""))
+    assert(std.text.contains(res, "\"tts_provider\":\"kokoro_local\""))
+    assert(std.text.contains(res, "\"metaphor_pack\":\"pit_crew\""))
+    assert(std.text.contains(res, "\"persist_requested\":true"))
+    assert(std.text.contains(res, "\"persist_scope\":\"global\""))
+}
+
+test "parse_nl_json handles explicit host names and solo voice memo" {
+    let raw1 = "{\"skill\":\"podcast\",\"prompt\":\"Hosted by Alice, Bob, and Charlie covering recent commits\"}"
+    let r1 = parse_nl_json(raw1)
+    assert(std.text.contains(r1, "\"hosts\":[\"Alice\",\"Bob\",\"Charlie\"]"))
+    assert(std.text.contains(r1, "\"host_count\":3"))
+    assert(std.text.contains(r1, "\"scope\":\"recent_git\""))
+
+    let raw2 = "{\"skill\":\"podcast\",\"prompt\":\"Solo voice memo 4 min brutal honesty script only\"}"
+    let r2 = parse_nl_json(raw2)
+    assert(std.text.contains(r2, "\"host_count\":1"))
+    assert(std.text.contains(r2, "\"length_preset\":\"quick_memo\""))
+    assert(std.text.contains(r2, "\"tone\":\"brutal_honesty\""))
+    assert(std.text.contains(r2, "\"tts_provider\":\"script_only\""))
+}
+
+test "parse_nl_json handles generic skills and reconfigure" {
+    let r_init = parse_nl_json("{\"skill\":\"init-org\",\"prompt\":\"Set ultra-aggro and reconfigure\"}")
+    assert(std.text.contains(r_init, "\"autonomy_profile\":\"ultra-aggro\""))
+    assert(std.text.contains(r_init, "\"reconfigure_requested\":true"))
+
+    let r_status = parse_nl_json("{\"skill\":\"status\",\"prompt\":\"Give me json output\"}")
+    assert(std.text.contains(r_status, "\"detail_level\":\"json_only\""))
+
+    let r_up = parse_nl_json("{\"skill\":\"upgrade\",\"prompt\":\"Use local main for this repo\"}")
+    assert(std.text.contains(r_up, "\"upgrade_source\":\"local_main\""))
+    assert(std.text.contains(r_up, "\"persist_scope\":\"repo\""))
+
+    let r_cul = parse_nl_json("{\"skill\":\"cul\",\"prompt\":\"Run browser-only mode\"}")
+    assert(std.text.contains(r_cul, "\"desktop_isolation\":\"browser_only\""))
+}
+
+test "resolve_policy_json computes precedence and onboarding_required" {
+    let raw1 = "{\"skill\":\"podcast\",\"default_keys\":[\"host_count\",\"tone\"],\"global_keys\":[\"host_count\"],\"repo_keys\":[\"tone\"],\"explicit_keys\":[],\"global_onboarded\":false,\"repo_onboarded\":true,\"schema_question_keys\":[\"host_count\",\"tone\",\"scope\"]}"
+    let r1 = resolve_policy_json(raw1)
+    let p1 = std.json.decode<ResolvePolicyResponse>(r1) catch {
+        std.json.Bad { .. } => {
+            assert(false)
+            return
+        }
+    }
+    assert(p1.ok)
+    assert(p1.onboarded)
+    assert(p1.route_policy == "ready")
+    assert(p1.missing_onboarding_keys.len() == 0u64)
+    assert(p1.sources.len() == 2u64)
+    assert(p1.sources[0].key == "host_count")
+    assert(p1.sources[0].source == "global")
+    assert(p1.sources[1].key == "tone")
+    assert(p1.sources[1].source == "repo")
+
+    let raw2 = "{\"skill\":\"podcast\",\"default_keys\":[\"host_count\",\"tone\"],\"global_keys\":[],\"repo_keys\":[],\"explicit_keys\":[\"host_count\"],\"global_onboarded\":false,\"repo_onboarded\":false,\"schema_question_keys\":[\"host_count\",\"tone\",\"scope\"]}"
+    let r2 = resolve_policy_json(raw2)
+    let p2 = std.json.decode<ResolvePolicyResponse>(r2) catch {
+        std.json.Bad { .. } => {
+            assert(false)
+            return
+        }
+    }
+    assert(p2.ok)
+    assert(!p2.onboarded)
+    assert(p2.route_policy == "onboarding_required")
+    assert(p2.missing_onboarding_keys.len() == 2u64)
+    assert(p2.missing_onboarding_keys[0] == "tone")
+    assert(p2.missing_onboarding_keys[1] == "scope")
+}
+
+test "check_secrets_json detects secret prefixes without literal tokens" {
+    let clean = check_secrets_json("{\"values\":[\"hello world\",\"host_count=2\"]}")
+    assert(std.text.contains(clean, "\"has_secret\":false"))
+    assert(std.text.contains(clean, "\"matched_label\":\"\""))
+
+    let sk_p = "sk-"
+    let dyn_sk = "${sk_p}12345678"
+    let r_sk = check_secrets_json("{\"values\":[\"$dyn_sk\"]}")
+    assert(std.text.contains(r_sk, "\"has_secret\":true"))
+    assert(std.text.contains(r_sk, "\"matched_label\":\"sk-\""))
+
+    let pem_p = "-----BEGIN "
+    let dyn_pem = "${pem_p}RSA PRIVATE KEY-----"
+    let r_pem = check_secrets_json("{\"values\":[\"$dyn_pem\"]}")
+    assert(std.text.contains(r_pem, "\"has_secret\":true"))
+    assert(std.text.contains(r_pem, "\"matched_label\":\"PRIVATE KEY\""))
+}

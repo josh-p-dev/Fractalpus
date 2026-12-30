@@ -5,11 +5,85 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
+import sys
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 from fractalpus.skill_prefs.schemas import LENGTH_PRESET_BOUNDS, default_hosts_for_count
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
+SKILL_ROUTE_S0_ENV_VAR = "FRACTALPUS_SKILL_ROUTE_S0_BIN"
+_SKILL_ROUTE_S0_TIMEOUT_SEC = 5.0
+
+
+def find_skill_route_s0_binary() -> Path | None:
+    """Locate the Pure-Blood S0 ``skill_route_s0`` binary, or None if unavailable/disabled."""
+    if SKILL_ROUTE_S0_ENV_VAR in os.environ:
+        raw_env = os.environ.get(SKILL_ROUTE_S0_ENV_VAR, "").strip()
+        if not raw_env:
+            return None
+        candidate = Path(raw_env).expanduser()
+        return candidate if candidate.is_file() else None
+
+    exe_names = (
+        ("skill_route_s0.exe", "skill_route_s0")
+        if sys.platform == "win32"
+        else ("skill_route_s0",)
+    )
+    repo_root = Path(__file__).resolve().parents[2]
+    roots: list[Path] = [repo_root]
+    cwd = Path.cwd()
+    if cwd != repo_root:
+        roots.append(cwd)
+
+    rel_dirs = (
+        Path("fractalpus-native") / "skill_route_s0" / "target",
+        Path("fractalpus-native") / "skill_route_s0" / "target" / "release",
+        Path("fractalpus-native") / "skill_route_s0" / "target" / "debug",
+    )
+    for root in roots:
+        for rel_dir in rel_dirs:
+            for name in exe_names:
+                candidate = root / rel_dir / name
+                if candidate.is_file():
+                    return candidate
+    return None
+
+
+def _invoke_skill_route_s0(cmd: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Invoke ``skill_route_s0 <cmd>`` with JSON stdin and parse JSON stdout.
+
+    Returns ``None`` if the binary is unavailable, exits non-zero, times out,
+    or emits invalid JSON.
+    """
+    binary = find_skill_route_s0_binary()
+    if binary is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [str(binary), cmd],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+            timeout=_SKILL_ROUTE_S0_TIMEOUT_SEC,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        parsed = json.loads(proc.stdout)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(parsed, dict) or parsed.get("ok") is not True:
+        return None
+    return parsed
 
 _WORD_TO_INT: dict[str, int] = {
     "one": 1,
@@ -324,15 +398,8 @@ def _try_s2_openrouter_parse(skill: str, prompt: str) -> dict[str, Any] | None:
         return None
 
 
-def parse_nl_overrides(
-    skill: str,
-    prompt: str,
-    *,
-    use_s2: bool = False,
-) -> dict[str, Any]:
-    """Compile a natural-language user prompt into typed skill config overrides."""
-    skill_key = skill.strip().lower()
-    text = (prompt or "").strip()
+def _parse_nl_overrides_python(skill_key: str, text: str) -> dict[str, Any]:
+    """Pure-Python deterministic S0 NL parser fallback."""
     matched: list[str] = []
 
     if skill_key == "podcast":
@@ -359,6 +426,88 @@ def parse_nl_overrides(
     if reconfigure_requested:
         matched.append("reconfigure_requested=True")
 
+    return {
+        "skill": skill_key,
+        "overrides": overrides,
+        "persist_requested": persist_requested,
+        "persist_scope": persist_scope,
+        "reconfigure_requested": reconfigure_requested,
+        "matched_signals": matched,
+        "backend": "python_fallback",
+    }
+
+
+def _normalize_native_parse_result(
+    skill_key: str,
+    native_data: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Validate and normalize ``skill_route_s0 parse-nl`` JSON output."""
+    raw_overrides = native_data.get("overrides")
+    if not isinstance(raw_overrides, dict):
+        return None
+
+    overrides: dict[str, Any] = dict(raw_overrides)
+    if skill_key == "podcast":
+        if "host_count" in overrides and "hosts" not in overrides:
+            try:
+                overrides["hosts"] = default_hosts_for_count(int(overrides["host_count"]))
+            except (TypeError, ValueError):
+                pass
+        elif (
+            "hosts" in overrides
+            and "host_count" not in overrides
+            and isinstance(overrides["hosts"], list)
+        ):
+            overrides["host_count"] = len(overrides["hosts"])
+
+    raw_scope = native_data.get("persist_scope")
+    persist_scope: str | None
+    if isinstance(raw_scope, str) and raw_scope.strip() in ("global", "repo"):
+        persist_scope = raw_scope.strip()
+    else:
+        persist_scope = None
+
+    persist_requested = bool(native_data.get("persist_requested", False))
+    if persist_scope == "global":
+        persist_requested = True
+    if persist_requested and persist_scope is None:
+        persist_scope = "repo"
+
+    reconfigure_requested = bool(native_data.get("reconfigure_requested", False))
+    raw_signals = native_data.get("matched_signals")
+    matched = [str(item) for item in raw_signals] if isinstance(raw_signals, list) else []
+
+    return {
+        "skill": skill_key,
+        "overrides": overrides,
+        "persist_requested": persist_requested,
+        "persist_scope": persist_scope,
+        "reconfigure_requested": reconfigure_requested,
+        "matched_signals": matched,
+        "backend": "blood_native",
+    }
+
+
+def parse_nl_overrides(
+    skill: str,
+    prompt: str,
+    *,
+    use_s2: bool = False,
+) -> dict[str, Any]:
+    """Compile a natural-language user prompt into typed skill config overrides."""
+    skill_key = skill.strip().lower()
+    text = (prompt or "").strip()
+
+    result: dict[str, Any] | None = None
+    native_data = _invoke_skill_route_s0("parse-nl", {"skill": skill_key, "prompt": text})
+    if native_data is not None:
+        result = _normalize_native_parse_result(skill_key, native_data)
+
+    if result is None:
+        result = _parse_nl_overrides_python(skill_key, text)
+
+    overrides = result["overrides"]
+    matched = result["matched_signals"]
     parser_tier = "S0"
     if use_s2:
         s2_result = _try_s2_openrouter_parse(skill_key, text)
@@ -370,11 +519,12 @@ def parse_nl_overrides(
             matched.append("s2_merged=True")
 
     return {
-        "skill": skill_key,
+        "skill": result["skill"],
         "overrides": overrides,
-        "persist_requested": persist_requested,
-        "persist_scope": persist_scope,
-        "reconfigure_requested": reconfigure_requested,
+        "persist_requested": result["persist_requested"],
+        "persist_scope": result["persist_scope"],
+        "reconfigure_requested": result["reconfigure_requested"],
         "parser_tier": parser_tier,
         "matched_signals": matched,
+        "backend": result["backend"],
     }

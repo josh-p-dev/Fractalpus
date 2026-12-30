@@ -1007,32 +1007,12 @@ def cmd_cul_validate_trace(args: argparse.Namespace) -> int:
     return 0 if all_ok else 1
 
 
-def cmd_cul_web_rag(args: argparse.Namespace) -> int:
-    cli = get_cli_module()
-    return cli._dispatch_script_main(
-        "cul_web_rag",
-        list(getattr(args, "cul_extra_args", []) or []),
-        prog_label="fractalpus hands web-rag",
-        pass_argv=True,
-    )
-
-
 def cmd_cul_scout(args: argparse.Namespace) -> int:
     cli = get_cli_module()
     return cli._dispatch_script_main(
         "ghost_hands_research_scout",
         list(getattr(args, "cul_extra_args", []) or []),
         prog_label="fractalpus hands scout",
-        pass_argv=True,
-    )
-
-
-def cmd_cul_multitab(args: argparse.Namespace) -> int:
-    cli = get_cli_module()
-    return cli._dispatch_script_main(
-        "cul_multitab_cli",
-        list(getattr(args, "cul_extra_args", []) or []),
-        prog_label="fractalpus hands multitab",
         pass_argv=True,
     )
 
@@ -1259,14 +1239,12 @@ def cmd_cul_digest(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 _CUL_PASSTHROUGH_DISPATCH = {
-    "web-rag": cmd_cul_web_rag,
     "scout": cmd_cul_scout,
-    "multitab": cmd_cul_multitab,
 }
 
 
 def dispatch_cul_passthrough(argv: list[str]) -> int | None:
-    """Dispatch Ghost Hands passthrough subcommands (``web-rag``, ``scout``, ``multitab``).
+    """Dispatch Ghost Hands passthrough subcommands (``scout``).
 
     Accepts either ``["hands", "<subcmd>", ...]`` or ``["ghost-hands", "<subcmd>", ...]`` or ``["<subcmd>", ...]`` and
     returns the integer exit code when handled, or ``None`` otherwise.
@@ -1541,17 +1519,9 @@ def register_extended_hands_parser(
     p_cul_vtrace.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_cul_vtrace.set_defaults(func=cmd_cul_validate_trace)
 
-    p_cul_webrag = cul_sub.add_parser("web-rag", add_help=False, help="Forward commands to scripts/cul_web_rag.py.")
-    p_cul_webrag.add_argument("cul_extra_args", nargs=argparse.REMAINDER)
-    p_cul_webrag.set_defaults(func=cmd_cul_web_rag)
-
     p_cul_scout = cul_sub.add_parser("scout", add_help=False, help="Forward commands to scripts/ghost_hands_research_scout.py.")
     p_cul_scout.add_argument("cul_extra_args", nargs=argparse.REMAINDER)
     p_cul_scout.set_defaults(func=cmd_cul_scout)
-
-    p_cul_multitab = cul_sub.add_parser("multitab", add_help=False, help="Forward commands to scripts/cul_multitab_cli.py.")
-    p_cul_multitab.add_argument("cul_extra_args", nargs=argparse.REMAINDER)
-    p_cul_multitab.set_defaults(func=cmd_cul_multitab)
 
     p_cul_defect = cul_sub.add_parser("defect", help="Inspect Ghost Hands defect ticket schema via fractalpus.ghost_hands.defect_ticket.")
     p_cul_defect.add_argument("--json", action="store_true", help="Emit JSON output.")
@@ -2595,9 +2565,7 @@ BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
     "cmd_cul_counterfactual",
     "cmd_cul_ab_diff",
     "cmd_cul_validate_trace",
-    "cmd_cul_web_rag",
     "cmd_cul_scout",
-    "cmd_cul_multitab",
     "cmd_cul_defect",
     "cmd_cul_visual_gate",
     "cmd_cul_cdp",

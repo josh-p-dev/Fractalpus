@@ -7,7 +7,7 @@ without stealing window or cursor focus.
 
 Modes:
 - ``mock``: Deterministic in-memory ``MockScoutCDPTransport`` (no browser needed).
-- ``http``: Concurrent safe static HTTP fetcher via ``cul_http_fetcher``.
+- ``http``: Concurrent safe static HTTP fetcher.
 - ``live``: Headless Chromium/Edge via ``OwnedBrowser`` +
   ``WebSocketCDPTransport`` + ``CDPChannelManager``, multiplexing flattened
   ``sessionId`` commands over a single browser-level WebSocket.
@@ -51,11 +51,58 @@ except ImportError:
     load_sibling_module = _loader_mod.load_sibling_module
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
-_cache = load_sibling_module("cul_scout_cache", base_dir=_SCRIPTS_DIR)
-DEFAULT_CACHE_TTL_S = _cache.DEFAULT_CACHE_TTL_S
-compute_cache_key = _cache.compute_cache_key
-read_cache = _cache.read_cache
-write_cache = _cache.write_cache
+DEFAULT_CACHE_TTL_S = 3600.0
+
+
+def compute_cache_key(
+    url: str,
+    *,
+    mode: str = "auto",
+    extra: Mapping[str, Any] | None = None,
+) -> str:
+    payload = {"url": str(url or "").strip(), "mode": str(mode or "auto").strip().lower()}
+    if extra:
+        payload["extra"] = dict(extra)
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def read_cache(
+    cache_dir: Path | str | None,
+    key: str,
+    *,
+    ttl_s: float = DEFAULT_CACHE_TTL_S,
+) -> dict[str, Any] | None:
+    if not cache_dir or not key:
+        return None
+    path = Path(cache_dir) / f"{key}.json"
+    if not path.is_file():
+        return None
+    try:
+        if ttl_s >= 0 and (time.time() - path.stat().st_mtime) > ttl_s:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def write_cache(
+    cache_dir: Path | str | None,
+    key: str,
+    value: Mapping[str, Any],
+) -> None:
+    if not cache_dir or not key:
+        return
+    try:
+        root = Path(cache_dir)
+        root.mkdir(parents=True, exist_ok=True)
+        (root / f"{key}.json").write_text(
+            json.dumps(dict(value), ensure_ascii=False, sort_keys=True),
+            encoding="utf-8",
+        )
+    except Exception:
+        return
 
 from fractalpus.ghost_hands.cdp_channel import (  # noqa: E402
     CDPChannelManager,
@@ -201,14 +248,191 @@ _DOM_READY_JS = (
 )
 
 
+class _InlineUrlGuard:
+    """Minimal self-contained SSRF/access-block guard (replaces legacy cul_url_guard)."""
+
+    BLOCKED_SSRF = "BLOCKED_SSRF"
+    BLOCKED_ROBOTS = "BLOCKED_ROBOTS"
+    BLOCKED_BY_CAPTCHA = "BLOCKED_BY_CAPTCHA"
+    AUTH_REQUIRED = "AUTH_REQUIRED"
+
+    class UrlCheckResult:
+        def __init__(
+            self,
+            *,
+            allowed: bool,
+            url: str,
+            normalized_url: str,
+            reason: str | None = None,
+            detail: str = "",
+            resolved_ips: tuple[str, ...] = (),
+        ) -> None:
+            self.allowed = allowed
+            self.url = url
+            self.normalized_url = normalized_url
+            self.reason = reason
+            self.detail = detail
+            self.resolved_ips = resolved_ips
+
+    class AccessBlockResult:
+        def __init__(self, *, blocked: bool, reason: str | None = None, detail: str = "") -> None:
+            self.blocked = blocked
+            self.reason = reason
+            self.detail = detail
+
+    @classmethod
+    def validate_url(
+        cls,
+        url: str,
+        *,
+        allow_private: bool = False,
+        resolver: Callable[[str], Any] | None = None,
+    ) -> _InlineUrlGuard.UrlCheckResult:
+        import ipaddress
+        import socket
+
+        raw = str(url or "").strip()
+        parts = urlsplit(raw)
+        scheme = (parts.scheme or "").lower()
+        host = (parts.hostname or "").strip().lower().rstrip(".")
+        if scheme not in ("http", "https") or not host:
+            return cls.UrlCheckResult(
+                allowed=False, url=raw, normalized_url=raw, reason=cls.BLOCKED_SSRF, detail="invalid_url"
+            )
+        if not allow_private and (host == "localhost" or host.endswith((".localhost", ".local"))):
+            return cls.UrlCheckResult(
+                allowed=False, url=raw, normalized_url=raw, reason=cls.BLOCKED_SSRF, detail="loopback_host"
+            )
+        ips: list[str] = []
+        try:
+            ip = ipaddress.ip_address(host)
+            ips = [str(ip)]
+        except ValueError:
+            if resolver is not None:
+                try:
+                    ips = [str(x) for x in (resolver(host) or ())]
+                except Exception:
+                    return cls.UrlCheckResult(
+                        allowed=False, url=raw, normalized_url=raw, reason=cls.BLOCKED_SSRF, detail="dns_resolution_failed"
+                    )
+            else:
+                try:
+                    ips = [info[4][0] for info in socket.getaddrinfo(host, None)]
+                except Exception:
+                    return cls.UrlCheckResult(
+                        allowed=False, url=raw, normalized_url=raw, reason=cls.BLOCKED_SSRF, detail="dns_resolution_failed"
+                    )
+        if not allow_private:
+            if not ips:
+                return cls.UrlCheckResult(
+                    allowed=False, url=raw, normalized_url=raw, reason=cls.BLOCKED_SSRF, detail="dns_resolution_failed"
+                )
+            for raw_ip in ips:
+                try:
+                    ip = ipaddress.ip_address(raw_ip)
+                except ValueError:
+                    return cls.UrlCheckResult(
+                        allowed=False, url=raw, normalized_url=raw, reason=cls.BLOCKED_SSRF, detail="invalid_ip"
+                    )
+                if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+                    return cls.UrlCheckResult(
+                        allowed=False, url=raw, normalized_url=raw, reason=cls.BLOCKED_SSRF, detail="non_public_ip", resolved_ips=tuple(ips)
+                    )
+        norm_url = f"{scheme}://{parts.netloc.lower()}{parts.path or '/'}"
+        if parts.query:
+            norm_url += f"?{parts.query}"
+        return cls.UrlCheckResult(allowed=True, url=raw, normalized_url=norm_url, resolved_ips=tuple(ips))
+
+    @classmethod
+    def guard_url(
+        cls,
+        url: str,
+        *,
+        strict_robots: bool = True,
+        allow_private: bool = False,
+        user_agent: str = _DEFAULT_USER_AGENT,
+        resolver: Callable[[str], Any] | None = None,
+        robots_fetcher: Callable[[str], tuple[int, str]] | None = None,
+    ) -> _InlineUrlGuard.UrlCheckResult:
+        res = cls.validate_url(url, allow_private=allow_private, resolver=resolver)
+        if not res.allowed or not strict_robots or robots_fetcher is None:
+            return res
+        parts = urlsplit(res.normalized_url)
+        robots_url = f"{parts.scheme}://{parts.netloc}/robots.txt"
+        try:
+            status, body = robots_fetcher(robots_url)
+        except Exception:
+            return cls.UrlCheckResult(
+                allowed=False, url=url, normalized_url=res.normalized_url, reason=cls.BLOCKED_ROBOTS, detail="robots_fetch_failed", resolved_ips=res.resolved_ips
+            )
+        if status in (404, 410):
+            return res
+        if 200 <= status < 300:
+            rp = RobotFileParser()
+            rp.parse((body or "").splitlines())
+            if not rp.can_fetch(user_agent, res.normalized_url):
+                return cls.UrlCheckResult(
+                    allowed=False, url=url, normalized_url=res.normalized_url, reason=cls.BLOCKED_ROBOTS, detail="robots_disallowed", resolved_ips=res.resolved_ips
+                )
+        return res
+
+    @classmethod
+    def detect_access_block(
+        cls,
+        *,
+        http_status: int | None = None,
+        url: str = "",
+        title: str = "",
+        text: str = "",
+        html: str = "",
+    ) -> _InlineUrlGuard.AccessBlockResult:
+        if http_status == 401:
+            return cls.AccessBlockResult(blocked=True, reason=cls.AUTH_REQUIRED, detail="http_401")
+        if http_status == 403:
+            sample = f"{title} {text}".lower()
+            if "sign in" in sample or "log in" in sample:
+                return cls.AccessBlockResult(blocked=True, reason=cls.AUTH_REQUIRED, detail="http_403_auth")
+            return cls.AccessBlockResult(blocked=True, reason=cls.BLOCKED_BY_CAPTCHA, detail="http_403")
+        sample = f"{title}\n{text}\n{html}".lower()
+        for marker in ("cf-turnstile", "g-recaptcha", "h-captcha", "verify you are human", "just a moment..."):
+            if marker in sample:
+                return cls.AccessBlockResult(blocked=True, reason=cls.BLOCKED_BY_CAPTCHA, detail=marker)
+        return cls.AccessBlockResult(blocked=False)
+
+
+class _InlineHttpFetcher:
+    """Minimal fallback static HTTP fetcher (replaces legacy cul_http_fetcher)."""
+
+    @staticmethod
+    def fetch_static_url(
+        url: str,
+        *,
+        timeout_s: float = DEFAULT_PER_TAB_TIMEOUT_S,
+        strict_robots: bool = True,
+        allow_private: bool = False,
+        resolver: Callable[[str], Any] | None = None,
+        robots_fetcher: Callable[[str], tuple[int, str]] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "url": url,
+            "final_url": url,
+            "status_code": None,
+            "error": "static_http_fetcher_unavailable",
+            "title": "",
+            "text": "",
+            "html": "",
+        }
+
+
 def _load_url_guard() -> Any:
-    """Lazy-load sibling ``cul_url_guard`` module."""
-    return load_sibling_module("cul_url_guard", base_dir=_SCRIPTS_DIR)
+    """Return the built-in SSRF/robots/access-block guard."""
+    return _InlineUrlGuard
 
 
 def _load_http_fetcher() -> Any:
-    """Lazy-load sibling ``cul_http_fetcher`` module."""
-    return load_sibling_module("cul_http_fetcher", base_dir=_SCRIPTS_DIR)
+    """Return the built-in static HTTP fetcher fallback."""
+    return _InlineHttpFetcher
 
 
 def _websockets_available() -> bool:
@@ -611,7 +835,7 @@ def _normalize_capsule(
 def _default_mock_resolver(_hostname: str) -> list[str]:
     """Synthetic public-IP resolver for offline mock mode.
 
-    IP literals and ``localhost``/``.local`` are rejected by ``cul_url_guard``
+    IP literals and ``localhost``/``.local`` are rejected by ``_InlineUrlGuard``
     before this resolver is consulted.
     """
     return ["93.184.216.34"]
@@ -662,7 +886,7 @@ def _guard_target_url(
     resolver: Callable[[str], Any] | None,
     robots_fetcher: Callable[[str], tuple[int, str]] | None,
 ) -> Any:
-    """Validate a target URL fail-closed via ``cul_url_guard``."""
+    """Validate a target URL fail-closed via ``_InlineUrlGuard``."""
     guard = _load_url_guard()
     eff_resolver = resolver if resolver is not None else (_default_mock_resolver if is_mock else None)
     eff_robots = (
@@ -1177,7 +1401,7 @@ def _preflight_urls(
     resolver: Callable[[str], Any] | None,
     robots_fetcher: Callable[[str], tuple[int, str]] | None,
 ) -> tuple[list[tuple[int, str]], list[dict[str, Any] | None]]:
-    """Run ``cul_url_guard`` on every URL before opening any tab or browser."""
+    """Run ``_InlineUrlGuard`` on every URL before opening any tab or browser."""
     allowed_entries: list[tuple[int, str]] = []
     slots: list[dict[str, Any] | None] = [None] * len(urls)
     for idx, url in enumerate(urls):

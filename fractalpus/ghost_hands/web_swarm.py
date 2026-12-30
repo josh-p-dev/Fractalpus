@@ -238,18 +238,6 @@ def _load_jev_classify_capsule() -> Callable[..., dict[str, Any]] | None:
     if _JEV_LOAD_ATTEMPTED:
         return _JEV_CLASSIFY_FN
     _JEV_LOAD_ATTEMPTED = True
-    parser_path = Path(__file__).resolve().parents[2] / "scripts" / "cul_jev_parser.py"
-    if not parser_path.is_file():
-        return None
-    try:
-        spec = importlib.util.spec_from_file_location("fractalpus._cul_jev_parser", parser_path)
-        if spec and spec.loader:
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            if callable(fn := getattr(module, "classify_capsule", None)):
-                _JEV_CLASSIFY_FN = fn
-    except Exception as exc:
-        logger.warning("Failed to load Jev parser from %s: %s", parser_path, exc)
     return _JEV_CLASSIFY_FN
 
 

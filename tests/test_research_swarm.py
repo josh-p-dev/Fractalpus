@@ -750,34 +750,6 @@ def test_w1_05_cul_scripts_default_to_auto_and_drop_clamp_hyper_parallel_concurr
     assert inspect.signature(scout.scout_urls).parameters["mode"].default == "auto"
     assert inspect.signature(scout.scout_sources_hyper_parallel).parameters["mode"].default == "auto"
 
-    cache = _load("cul_scout_cache")
-    assert inspect.signature(cache.compute_url_cache_key).parameters["mode"].default == "auto"
-    assert inspect.signature(cache.compute_cache_key).parameters["mode"].default == "auto"
-
-    jev_parser = _load("cul_jev_parser")
-    assert inspect.signature(jev_parser.classify_capsule).parameters["live"].default is None
-    assert inspect.signature(jev_parser.parse_capsules).parameters["live"].default is None
-
-    router = _load("cul_web_rag_router")
-    assert inspect.signature(router.route_url).parameters["scout_mode"].default == "auto"
-    assert inspect.signature(router.route_url).parameters["jev_live"].default is None
-    assert inspect.signature(router.route_urls_batch).parameters["jev_live"].default is None
-    assert inspect.signature(router.score_capsules_with_jev_or_bm25).parameters["jev_live"].default is None
-
-    web_rag = _load("cul_web_rag")
-    assert inspect.signature(web_rag.run_web_rag).parameters["scout_mode"].default == "auto"
-    assert inspect.signature(web_rag.run_web_rag).parameters["jev_live"].default is None
-    assert inspect.signature(web_rag.run_sota_prior_art_research).parameters["scout_mode"].default == "auto"
-    assert inspect.signature(web_rag.run_sota_prior_art_research).parameters["jev_live"].default is None
-
-    r7 = _load("cul_r7_reports")
-    assert inspect.signature(r7.build_review_ux_report).parameters["mode"].default == "auto"
-    assert inspect.signature(r7.build_check_frames_report).parameters["mode"].default == "auto"
-    assert inspect.signature(r7.build_compare_report).parameters["mode"].default == "auto"
-    assert inspect.signature(r7.build_digest_report).parameters["mode"].default == "auto"
-    assert inspect.signature(r7.build_digest_report).parameters["jev_live"].default is None
-    assert inspect.signature(r7.build_prior_art_pyramid_dossier).parameters["scout_mode"].default == "auto"
-
 
 def test_w1_05_allow_public_https_default_true_and_ssrf_remains_fail_closed() -> None:
     import inspect

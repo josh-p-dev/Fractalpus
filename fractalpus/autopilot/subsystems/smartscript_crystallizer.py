@@ -97,7 +97,8 @@ def _sha256_text(text: str) -> str:
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     """Write JSON payload atomically using a sibling temp file + ``os.replace``."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.parent.is_dir():
+        path.parent.mkdir(parents=True, exist_ok=True)
     serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{path.name}.",
@@ -477,6 +478,187 @@ def _resolve_enrolled_repos(repo_root: Path, config: Mapping[str, Any]) -> list[
     return [repo_root]
 
 
+def _load_ssdepot_backend() -> tuple[Any, Any]:
+    """Dynamically resolve ``(ssdepot_v040_adapter, smartscript_depot)``."""
+    adapter: Any = None
+    depot_mod: Any = None
+    try:
+        from fractalpus.bridges import ssdepot_v040_adapter as _adapter
+
+        adapter = _adapter
+    except ImportError:
+        adapter = None
+    try:
+        import smartscript_depot as _depot_mod
+
+        depot_mod = _depot_mod
+    except ImportError:
+        depot_mod = None
+    return (adapter, depot_mod)
+
+
+def _is_depot_available() -> bool:
+    adapter, depot_mod = _load_ssdepot_backend()
+    if adapter is not None and hasattr(adapter, "is_depot_available"):
+        try:
+            return bool(adapter.is_depot_available())
+        except Exception:  # noqa: BLE001, S110
+            pass
+    return (
+        depot_mod is not None
+        and hasattr(depot_mod, "PackRegistry")
+        and hasattr(depot_mod, "Depot")
+        and hasattr(depot_mod, "verify_manifest_static")
+    )
+
+
+def _get_depot_version() -> str | None:
+    if not _is_depot_available():
+        return None
+    _adapter, depot_mod = _load_ssdepot_backend()
+    if depot_mod is not None:
+        ver = getattr(depot_mod, "__version__", None)
+        if isinstance(ver, str) and ver.strip():
+            return ver.strip()
+    return None
+
+
+def _create_depot_and_registry(
+    roots: Sequence[tuple[str, Path]],
+) -> tuple[Any, Any, list[str]]:
+    """Create a ``PackRegistry`` and ``Depot`` and register the given roots.
+
+    Returns ``(registry, depot, registered_root_paths)`` or ``(None, None, [])``
+    when ``smartscript_depot`` is unavailable.
+    """
+    if not _is_depot_available():
+        return (None, None, [])
+
+    adapter, depot_mod = _load_ssdepot_backend()
+    registry: Any = None
+    depot: Any = None
+    registered_roots: list[str] = []
+
+    if adapter is not None and hasattr(adapter, "create_pack_registry"):
+        try:
+            registry = adapter.create_pack_registry(
+                include_defaults=False,
+                discover_plugins=False,
+            )
+        except TypeError:
+            registry = adapter.create_pack_registry()
+        except Exception:  # noqa: BLE001
+            registry = None
+
+    if registry is None and depot_mod is not None and hasattr(depot_mod, "PackRegistry"):
+        registry = depot_mod.PackRegistry(include_defaults=False, discover_plugins=False)
+
+    if registry is None:
+        return (None, None, [])
+
+    for namespace, root_dir in roots:
+        try:
+            registry.register_root(namespace, root_dir)
+            root_str = str(root_dir)
+            if root_str not in registered_roots:
+                registered_roots.append(root_str)
+        except Exception:  # noqa: BLE001, S112
+            continue
+
+    if adapter is not None and hasattr(adapter, "create_depot"):
+        try:
+            depot = adapter.create_depot(
+                registry=registry,
+                verify=False,
+                discover_plugins=False,
+            )
+        except TypeError:
+            depot = adapter.create_depot(registry=registry)
+        except Exception:  # noqa: BLE001
+            depot = None
+
+    if depot is None and depot_mod is not None and hasattr(depot_mod, "Depot"):
+        depot = depot_mod.Depot(registry=registry, verify=False, discover_plugins=False)
+
+    return (registry, depot, registered_roots)
+
+
+def _verify_manifest_static_receipt(
+    manifest: Mapping[str, Any],
+    *,
+    pack_id: str,
+) -> dict[str, Any] | None:
+    """Run static verification on ``manifest`` and return a normalized certificate receipt."""
+    if not _is_depot_available():
+        return None
+
+    adapter, depot_mod = _load_ssdepot_backend()
+    report: Any = None
+    cert: Any = None
+
+    if adapter is not None and hasattr(adapter, "verify_manifest_certificate"):
+        try:
+            res = adapter.verify_manifest_certificate(manifest)
+            if isinstance(res, Mapping):
+                out = dict(res)
+                out.setdefault("pack_id", pack_id)
+                out.setdefault("manifest_id", pack_id)
+                return out
+            report = res
+        except Exception:  # noqa: BLE001
+            report = None
+
+    if (
+        report is None
+        and depot_mod is not None
+        and hasattr(depot_mod, "verify_manifest_static")
+        and hasattr(depot_mod, "VerificationPolicy")
+    ):
+        try:
+            report = depot_mod.verify_manifest_static(
+                manifest,
+                policy=depot_mod.VerificationPolicy(initial_taint=()),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "pack_id": pack_id,
+                "manifest_id": pack_id,
+                "verified": False,
+                "verdict": "ERROR",
+                "certificate_sha256": None,
+                "manifest_sha256": None,
+                "schema_version": None,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+
+    if report is None:
+        return None
+
+    cert = getattr(report, "certificate", None)
+    if cert is not None and hasattr(cert, "to_dict"):
+        cert_dict = dict(cert.to_dict())
+        return {
+            "pack_id": pack_id,
+            "manifest_id": cert_dict.get("manifest_id") or pack_id,
+            "verified": bool(cert_dict.get("verified", getattr(report, "ok", False))),
+            "verdict": str(cert_dict.get("verdict", "")),
+            "certificate_sha256": cert_dict.get("certificate_sha256"),
+            "manifest_sha256": cert_dict.get("manifest_sha256"),
+            "schema_version": cert_dict.get("schema_version"),
+        }
+
+    ok = bool(getattr(report, "ok", False))
+    return {
+        "pack_id": pack_id,
+        "manifest_id": pack_id,
+        "verified": ok,
+        "verdict": "ALIGNED" if ok else "REJECTED",
+        "certificate_sha256": getattr(cert, "certificate_sha256", None) if cert is not None else None,
+        "manifest_sha256": getattr(cert, "manifest_sha256", None) if cert is not None else None,
+        "schema_version": getattr(cert, "schema_version", None) if cert is not None else None,
+    }
+
+
 def _process_repo(
     repo_root: Path,
     config: Mapping[str, Any],
@@ -535,6 +717,9 @@ def _process_repo(
     activated_packs: list[str] = []
     federated_packs: list[str] = []
     federation_blocked: list[dict[str, Any]] = []
+    proof_certificates: list[dict[str, Any]] = []
+    registry_roots: list[str] = []
+    depot_available = _is_depot_available()
 
     # 1. Atomic Motif Graduation via mine_and_graduate()
     if new_entries and not budget_hit and time.monotonic() < deadline:
@@ -620,10 +805,12 @@ def _process_repo(
                             "sha256": script_sha,
                             "manifest_path": str(manifest_path),
                             "script_path": str(script_path),
+                            "_manifest_payload": manifest_payload,
                         }
                     )
 
             for item in graduated_items:
+                manifest_payload_cached = item.pop("_manifest_payload", None)
                 skill_id = item["skill_id"]
                 script_sha = item["script_sha256"]
                 manifest_path_str = item["manifest_path"]
@@ -643,12 +830,41 @@ def _process_repo(
                                 "timestamp_utc": _utc_iso(),
                             },
                         )
+                manifest_payload: dict[str, Any] | None = (
+                    dict(manifest_payload_cached)
+                    if isinstance(manifest_payload_cached, Mapping)
+                    else None
+                )
+                if manifest_payload is None and manifest_path_str and Path(manifest_path_str).is_file():
+                    try:
+                        loaded = json.loads(Path(manifest_path_str).read_text(encoding="utf-8"))
+                        if isinstance(loaded, Mapping):
+                            manifest_payload = dict(loaded)
+                    except (OSError, json.JSONDecodeError, ValueError):
+                        manifest_payload = None
+
+                if depot_available and manifest_payload is not None:
+                    cert_receipt = _verify_manifest_static_receipt(
+                        manifest_payload,
+                        pack_id=skill_id,
+                    )
+                    if cert_receipt is not None:
+                        proof_certificates.append(cert_receipt)
+
                 if federation_opt_in and not dry_run:
-                    clean, violations = passes_bucket_a_scrub(item)
+                    clean, violations = passes_bucket_a_scrub(
+                        manifest_payload if manifest_payload is not None else item
+                    )
                     if clean and manifest_path_str and Path(manifest_path_str).is_file():
                         depot_packs_dir.mkdir(parents=True, exist_ok=True)
-                        dest = depot_packs_dir / Path(manifest_path_str).name
-                        shutil.copy2(manifest_path_str, dest)
+                        if manifest_payload is not None:
+                            _atomic_write_json(
+                                depot_packs_dir / f"{skill_id}.smartscript.json",
+                                manifest_payload,
+                            )
+                        else:
+                            dest = depot_packs_dir / Path(manifest_path_str).name
+                            shutil.copy2(manifest_path_str, dest)
                         federated_packs.append(skill_id)
                     else:
                         federation_blocked.append(
@@ -696,6 +912,10 @@ def _process_repo(
                         "timestamp_utc": _utc_iso(),
                     },
                 )
+        if depot_available:
+            cert_receipt = _verify_manifest_static_receipt(payload, pack_id=slug)
+            if cert_receipt is not None:
+                proof_certificates.append(cert_receipt)
         if federation_opt_in and not dry_run:
             clean, violations = passes_bucket_a_scrub(payload)
             if clean:
@@ -704,6 +924,20 @@ def _process_repo(
                 federated_packs.append(slug)
             else:
                 federation_blocked.append({"pack_id": slug, "violations": violations})
+
+    if depot_available:
+        roots_to_register: list[tuple[str, Path]] = [
+            ("compositions", compositions_dir),
+            ("depot_packs", depot_packs_dir),
+            ("store", store_dir),
+        ]
+        registry, _depot, reg_roots = _create_depot_and_registry(roots_to_register)
+        registry_roots.extend(reg_roots)
+        if registry is not None and federation_opt_in and time.monotonic() < deadline:
+            try:
+                registry.list_packs()
+            except Exception:  # noqa: BLE001, S110
+                pass
 
     if not dry_run and cursor_advanced:
         save_crystallizer_cursor(cursor_path, cursor_state)
@@ -718,6 +952,8 @@ def _process_repo(
         "activated_packs": activated_packs,
         "federated_packs": federated_packs,
         "federation_blocked": federation_blocked,
+        "proof_certificates": proof_certificates,
+        "registry_roots": registry_roots,
     }
 
 
@@ -748,6 +984,10 @@ def run_smartscript_crystallizer_tick(
     activated_packs: list[str] = []
     federated_packs: list[str] = []
     federation_blocked: list[dict[str, Any]] = []
+    proof_certificates: list[dict[str, Any]] = []
+    registry_roots: list[str] = []
+    calls_ssdepot = _is_depot_available()
+    depot_version = _get_depot_version()
 
     try:
         for repo in repos:
@@ -765,9 +1005,17 @@ def run_smartscript_crystallizer_tick(
             activated_packs.extend(res["activated_packs"])
             federated_packs.extend(res["federated_packs"])
             federation_blocked.extend(res["federation_blocked"])
+            proof_certificates.extend(res.get("proof_certificates", []))
+            for root_str in res.get("registry_roots", []):
+                if root_str not in registry_roots:
+                    registry_roots.append(root_str)
 
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 3)
         status = "budget_exhausted" if budget_hit else ("idle" if new_bytes_read == 0 else "ok")
+        static_proof_verified = bool(
+            calls_ssdepot
+            and all(bool(c.get("verified")) for c in proof_certificates)
+        )
         return {
             "status": status,
             "subsystem": SUBSYSTEM_NAME,
@@ -784,8 +1032,19 @@ def run_smartscript_crystallizer_tick(
             "federation_blocked": federation_blocked,
             "new_bytes_read": new_bytes_read,
             "cursor_advanced": cursor_advanced,
+            "calls_ssdepot": calls_ssdepot,
+            "depot_version": depot_version,
+            "proof_certificates": proof_certificates,
+            "proof_certificate": proof_certificates[-1] if proof_certificates else None,
+            "static_proof_verified": static_proof_verified,
+            "registry_roots": registry_roots,
         }
     except Exception as exc:  # noqa: BLE001
+        static_proof_verified = bool(
+            calls_ssdepot
+            and proof_certificates
+            and all(bool(c.get("verified")) for c in proof_certificates)
+        )
         return {
             "status": "error",
             "error": f"{type(exc).__name__}: {exc}",
@@ -803,6 +1062,12 @@ def run_smartscript_crystallizer_tick(
             "federation_blocked": federation_blocked,
             "new_bytes_read": new_bytes_read,
             "cursor_advanced": cursor_advanced,
+            "calls_ssdepot": calls_ssdepot,
+            "depot_version": depot_version,
+            "proof_certificates": proof_certificates,
+            "proof_certificate": proof_certificates[-1] if proof_certificates else None,
+            "static_proof_verified": static_proof_verified,
+            "registry_roots": registry_roots,
         }
 
 

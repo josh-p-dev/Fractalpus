@@ -1,0 +1,5 @@
+Package {
+    name: "world_state_s0"
+    version: "0.1.0"
+    entry: "world_state_s0.main"
+}

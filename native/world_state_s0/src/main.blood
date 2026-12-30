@@ -1,0 +1,215 @@
+namespace world_state_s0
+
+const VERSION: str = "world_state_s0 0.1.0 (blood v0.0.23)"
+
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+priv fn cursor_str_or_empty(cur: std.json.Cursor, field: str) -> str {
+    let v = cur.field(field) catch { std.json.Bad { .. } => return "" }
+    return v.as_str() catch { std.json.Bad { .. } => "" }
+}
+
+priv fn cursor_u64_or_zero(cur: std.json.Cursor, field: str) -> u64 {
+    let v = cur.field(field) catch { std.json.Bad { .. } => return 0 }
+    return v.as_u64() catch { std.json.Bad { .. } => 0 }
+}
+
+priv fn run_self_test() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let ws = WorldState.new()
+    let g1 = ws.acquire_lease("hwnd", "0x1001", "agent-a", 1000, 100)
+    if g1.status != "GRANTED" {
+        write_line("{\"status\":\"FAIL\",\"step\":\"acquire_1\"}")?
+        return 1
+    }
+    let c1 = ws.acquire_lease("hwnd", "0x1001", "agent-b", 1000, 500)
+    if c1.status != "LEASE_CONFLICT" {
+        write_line("{\"status\":\"FAIL\",\"step\":\"conflict\"}")?
+        return 1
+    }
+    let r1 = ws.renew_lease("hwnd", "0x1001", "agent-a", g1.lease_token, 1000, 600)
+    if r1.status != "RENEWED" {
+        write_line("{\"status\":\"FAIL\",\"step\":\"renew\"}")?
+        return 1
+    }
+    let _ = ws.put_atlas("ui:main", "uia_tree", "{\"ok\":true}", "hash-1", "agent-a", 500, 100)
+    let h1 = ws.get_atlas("ui:main", "hash-1", 200)
+    if h1.status != "HIT" {
+        write_line("{\"status\":\"FAIL\",\"step\":\"atlas_hit\"}")?
+        return 1
+    }
+    let inv = ws.invalidate_atlas("hash-1")
+    if inv.removed_count != 1 {
+        write_line("{\"status\":\"FAIL\",\"step\":\"atlas_invalidate\"}")?
+        return 1
+    }
+    let rel = ws.release_lease("hwnd", "0x1001", "agent-a", g1.lease_token)
+    if rel.status != "RELEASED" {
+        write_line("{\"status\":\"FAIL\",\"step\":\"release\"}")?
+        return 1
+    }
+    let m = ws.metrics()
+    write_line(std.json.encode(m))?
+    return 0
+}
+
+priv fn encode_lease_record(
+    resource_kind: str,
+    resource_id: str,
+    agent_id: str,
+    lease_token: str,
+    generation: u64,
+    acquired_at_ms: u64,
+    expires_at_ms: u64,
+) -> str {
+    let rec = LeaseRecord {
+        resource_kind: resource_kind.clone()
+        resource_id: resource_id.clone()
+        agent_id: agent_id.clone()
+        lease_token: lease_token.clone()
+        generation: generation
+        acquired_at_ms: acquired_at_ms
+        expires_at_ms: expires_at_ms
+    }
+    return std.json.encode(rec)
+}
+
+priv fn dispatch_line(mut ws: WorldState, line: str) -> str {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of()) catch {
+        std.json.Bad { .. } => return "{\"status\":\"ERROR\",\"error\":\"invalid_json\"}"
+    }
+    let op = cursor_str_or_empty(cur, "op")
+    match op {
+        "acquire_lease" => {
+            let res = ws.acquire_lease(
+                cursor_str_or_empty(cur, "resource_kind"),
+                cursor_str_or_empty(cur, "resource_id"),
+                cursor_str_or_empty(cur, "agent_id"),
+                cursor_u64_or_zero(cur, "ttl_ms"),
+                cursor_u64_or_zero(cur, "now_ms"),
+            )
+            if res.status == "GRANTED" {
+                let lease_json = encode_lease_record(
+                    res.resource_kind,
+                    res.resource_id,
+                    res.holder_agent_id,
+                    res.lease_token,
+                    res.generation,
+                    res.acquired_at_ms,
+                    res.expires_at_ms,
+                )
+                return "{\"ok\":true,\"status\":\"GRANTED\",\"lease\":$lease_json}"
+            }
+            let holder = std.json.encode(res.holder_agent_id)
+            return "{\"ok\":false,\"status\":\"LEASE_CONFLICT\",\"holder_agent_id\":$holder,\"expires_at_ms\":${res.expires_at_ms},\"generation\":${res.generation}}"
+        }
+        "renew_lease" => {
+            let res = ws.renew_lease(
+                cursor_str_or_empty(cur, "resource_kind"),
+                cursor_str_or_empty(cur, "resource_id"),
+                cursor_str_or_empty(cur, "agent_id"),
+                cursor_str_or_empty(cur, "lease_token"),
+                cursor_u64_or_zero(cur, "ttl_ms"),
+                cursor_u64_or_zero(cur, "now_ms"),
+            )
+            if res.status == "RENEWED" {
+                let lease_json = encode_lease_record(
+                    res.resource_kind,
+                    res.resource_id,
+                    res.holder_agent_id,
+                    res.lease_token,
+                    res.generation,
+                    0,
+                    res.expires_at_ms,
+                )
+                return "{\"ok\":true,\"status\":\"RENEWED\",\"lease\":$lease_json}"
+            }
+            let st = std.json.encode(res.status)
+            let holder = std.json.encode(res.holder_agent_id)
+            return "{\"ok\":false,\"status\":$st,\"holder_agent_id\":$holder,\"expires_at_ms\":${res.expires_at_ms},\"generation\":${res.generation}}"
+        }
+        "release_lease" => {
+            let res = ws.release_lease(
+                cursor_str_or_empty(cur, "resource_kind"),
+                cursor_str_or_empty(cur, "resource_id"),
+                cursor_str_or_empty(cur, "agent_id"),
+                cursor_str_or_empty(cur, "lease_token"),
+            )
+            if res.status == "RELEASED" {
+                return "{\"ok\":true,\"status\":\"RELEASED\"}"
+            }
+            let st = std.json.encode(res.status)
+            return "{\"ok\":false,\"status\":$st}"
+        }
+        "put_atlas" => {
+            let entry = ws.put_atlas(
+                cursor_str_or_empty(cur, "key"),
+                cursor_str_or_empty(cur, "kind"),
+                cursor_str_or_empty(cur, "payload_json"),
+                cursor_str_or_empty(cur, "dirty_hash"),
+                cursor_str_or_empty(cur, "author_agent_id"),
+                cursor_u64_or_zero(cur, "ttl_ms"),
+                cursor_u64_or_zero(cur, "now_ms"),
+            )
+            let entry_json = std.json.encode(entry)
+            return "{\"ok\":true,\"status\":\"STORED\",\"entry\":$entry_json}"
+        }
+        "get_atlas" => {
+            let res = ws.get_atlas(
+                cursor_str_or_empty(cur, "key"),
+                cursor_str_or_empty(cur, "expected_dirty_hash"),
+                cursor_u64_or_zero(cur, "now_ms"),
+            )
+            if res.found {
+                let .Some(entry) = res.entry else {
+                    return "{\"ok\":false,\"status\":\"NOT_FOUND\"}"
+                }
+                let entry_json = std.json.encode(entry)
+                return "{\"ok\":true,\"status\":\"HIT\",\"entry\":$entry_json,\"age_ms\":${res.age_ms}}"
+            }
+            let st = std.json.encode(res.status)
+            return "{\"ok\":false,\"status\":$st}"
+        }
+        "invalidate_atlas" => {
+            let res = ws.invalidate_atlas(cursor_str_or_empty(cur, "key_or_dirty_hash"))
+            return "{\"ok\":true,\"status\":\"INVALIDATED\",\"removed_count\":${res.removed_count}}"
+        }
+        "metrics" => {
+            let m_json = std.json.encode(ws.metrics())
+            return "{\"ok\":true,\"metrics\":$m_json}"
+        }
+        _ => {
+            return "{\"ok\":false,\"status\":\"ERROR\",\"error\":\"unknown_op\"}"
+        }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() > 0 {
+            if args[0] == "--version" {
+                write_line(VERSION)?
+                return 0
+            }
+            if args[0] == "--self-test" {
+                return run_self_test()?
+            }
+        }
+
+        let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+        let ws = WorldState.new()
+        for line in input.lines() {
+            let out = dispatch_line(mut ws, line)
+            if !out.is_empty() {
+                write_line(out)?
+            }
+        }
+        return 0
+    }
+}

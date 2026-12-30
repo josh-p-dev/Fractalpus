@@ -1,0 +1,420 @@
+namespace world_state_s0
+
+/// Lease record stored inside the Resource Lease Broker.
+/// Uses `std.SecureMap` in `WorldState` for HashDoS-safe untrusted keys.
+@derive(std.Json)
+pub struct LeaseRecord {
+    pub resource_kind: str
+    pub resource_id: str
+    pub agent_id: str
+    pub lease_token: str
+    pub generation: u64
+    pub acquired_at_ms: u64
+    pub expires_at_ms: u64
+}
+
+/// Response returned by `acquire_lease`.
+@derive(std.Json)
+pub struct LeaseAcquireResult {
+    pub status: str
+    pub resource_kind: str
+    pub resource_id: str
+    pub lease_token: str
+    pub holder_agent_id: str
+    pub generation: u64
+    pub acquired_at_ms: u64
+    pub expires_at_ms: u64
+}
+
+/// Response returned by `renew_lease` and `release_lease`.
+@derive(std.Json)
+pub struct LeaseOpResult {
+    pub status: str
+    pub resource_kind: str
+    pub resource_id: str
+    pub holder_agent_id: str
+    pub lease_token: str
+    pub generation: u64
+    pub expires_at_ms: u64
+}
+
+/// Entry stored inside the Delta-Invalidated Shared World-State Atlas.
+@derive(std.Json)
+pub struct AtlasEntry {
+    pub key: str
+    pub kind: str
+    pub payload_json: str
+    pub dirty_hash: str
+    pub author_agent_id: str
+    pub generation: u64
+    pub updated_at_ms: u64
+    pub ttl_ms: u64
+}
+
+/// Response returned by `get_atlas`.
+@derive(std.Json)
+pub struct AtlasGetResult {
+    pub status: str
+    pub key: str
+    pub found: bool
+    pub age_ms: u64
+    pub expected_dirty_hash: str
+    pub actual_dirty_hash: str
+    pub entry: Option<AtlasEntry>
+}
+
+/// Response returned by `invalidate_atlas`.
+@derive(std.Json)
+pub struct AtlasInvalidateResult {
+    pub status: str
+    pub target: str
+    pub removed_count: u64
+}
+
+/// Snapshot metrics for the shared world-state fabric.
+@derive(std.Json)
+pub struct WorldStateMetrics {
+    pub active_leases: u64
+    pub leases_granted: u64
+    pub lease_conflicts: u64
+    pub atlas_entries: u64
+    pub atlas_hits: u64
+    pub atlas_misses: u64
+    pub atlas_hit_rate: f64
+    pub generation: u64
+}
+
+/// In-memory S0 Shared Multi-Agent World-State Fabric.
+/// Enforces `std.SecureMap` on all untrusted keys and zero `std.Unsafe`.
+pub struct WorldState {
+    priv leases: std.SecureMap<str, LeaseRecord>
+    priv atlas: std.SecureMap<str, AtlasEntry>
+    priv generation: u64
+    priv leases_granted: u64
+    priv lease_conflicts: u64
+    priv atlas_hits: u64
+    priv atlas_misses: u64
+}
+
+priv fn lease_key(resource_kind: str, resource_id: str) -> str {
+    return "$resource_kind:$resource_id"
+}
+
+priv fn make_lease_token(resource_kind: str, resource_id: str, agent_id: str, gen: u64) -> str {
+    return "tok-$gen-$resource_kind-$resource_id-$agent_id"
+}
+
+pub fn WorldState.new() -> WorldState {
+    return WorldState {
+        leases: std.SecureMap.new<str, LeaseRecord>()
+        atlas: std.SecureMap.new<str, AtlasEntry>()
+        generation: 0
+        leases_granted: 0
+        lease_conflicts: 0
+        atlas_hits: 0
+        atlas_misses: 0
+    }
+}
+
+/// Acquire or re-acquire a lease on `(resource_kind, resource_id)`.
+/// Returns `GRANTED` if free, already owned by `agent_id`, or expired (`now_ms >= expires_at_ms`).
+/// Otherwise returns `LEASE_CONFLICT` with the current holder details.
+pub fn WorldState.acquire_lease(
+    mut ws: WorldState,
+    resource_kind: str,
+    resource_id: str,
+    agent_id: str,
+    ttl_ms: u64,
+    now_ms: u64,
+) -> LeaseAcquireResult {
+    let key = lease_key(resource_kind, resource_id)
+    if ws.leases.get_cloned(key) is .Some(existing) {
+        let is_expired = now_ms >= existing.expires_at_ms
+        let is_same_owner = existing.agent_id == agent_id
+        if !is_expired && !is_same_owner {
+            ws.lease_conflicts += 1
+            return LeaseAcquireResult {
+                status: "LEASE_CONFLICT"
+                resource_kind: resource_kind.clone()
+                resource_id: resource_id.clone()
+                lease_token: ""
+                holder_agent_id: existing.agent_id
+                generation: existing.generation
+                acquired_at_ms: existing.acquired_at_ms
+                expires_at_ms: existing.expires_at_ms
+            }
+        }
+    }
+
+    ws.generation += 1
+    let gen = ws.generation
+    let expires = now_ms + ttl_ms
+    let token = make_lease_token(resource_kind, resource_id, agent_id, gen)
+    let rec = LeaseRecord {
+        resource_kind: resource_kind.clone()
+        resource_id: resource_id.clone()
+        agent_id: agent_id.clone()
+        lease_token: token.clone()
+        generation: gen
+        acquired_at_ms: now_ms
+        expires_at_ms: expires
+    }
+    ws.leases.insert(move key, move rec)
+    ws.leases_granted += 1
+    return LeaseAcquireResult {
+        status: "GRANTED"
+        resource_kind: resource_kind.clone()
+        resource_id: resource_id.clone()
+        lease_token: token
+        holder_agent_id: agent_id.clone()
+        generation: gen
+        acquired_at_ms: now_ms
+        expires_at_ms: expires
+    }
+}
+
+/// Renew an existing lease if owned by `agent_id`, token matches, and not yet expired.
+pub fn WorldState.renew_lease(
+    mut ws: WorldState,
+    resource_kind: str,
+    resource_id: str,
+    agent_id: str,
+    lease_token: str,
+    ttl_ms: u64,
+    now_ms: u64,
+) -> LeaseOpResult {
+    let key = lease_key(resource_kind, resource_id)
+    let .Some(existing) = ws.leases.get_cloned(key) else {
+        return LeaseOpResult {
+            status: "NOT_FOUND"
+            resource_kind: resource_kind.clone()
+            resource_id: resource_id.clone()
+            holder_agent_id: ""
+            lease_token: ""
+            generation: 0
+            expires_at_ms: 0
+        }
+    }
+
+    if existing.agent_id != agent_id || existing.lease_token != lease_token {
+        ws.lease_conflicts += 1
+        return LeaseOpResult {
+            status: "LEASE_CONFLICT"
+            resource_kind: resource_kind.clone()
+            resource_id: resource_id.clone()
+            holder_agent_id: existing.agent_id
+            lease_token: ""
+            generation: existing.generation
+            expires_at_ms: existing.expires_at_ms
+        }
+    }
+
+    if now_ms >= existing.expires_at_ms {
+        let _ = ws.leases.remove(key)
+        return LeaseOpResult {
+            status: "EXPIRED"
+            resource_kind: resource_kind.clone()
+            resource_id: resource_id.clone()
+            holder_agent_id: existing.agent_id
+            lease_token: ""
+            generation: existing.generation
+            expires_at_ms: existing.expires_at_ms
+        }
+    }
+
+    ws.generation += 1
+    let gen = ws.generation
+    let expires = now_ms + ttl_ms
+    let updated = LeaseRecord {
+        resource_kind: existing.resource_kind
+        resource_id: existing.resource_id
+        agent_id: existing.agent_id.clone()
+        lease_token: existing.lease_token.clone()
+        generation: gen
+        acquired_at_ms: existing.acquired_at_ms
+        expires_at_ms: expires
+    }
+    ws.leases.insert(move key, move updated)
+    return LeaseOpResult {
+        status: "RENEWED"
+        resource_kind: resource_kind.clone()
+        resource_id: resource_id.clone()
+        holder_agent_id: existing.agent_id
+        lease_token: existing.lease_token
+        generation: gen
+        expires_at_ms: expires
+    }
+}
+
+/// Release a lease if held by `agent_id` with matching `lease_token`.
+pub fn WorldState.release_lease(
+    mut ws: WorldState,
+    resource_kind: str,
+    resource_id: str,
+    agent_id: str,
+    lease_token: str,
+) -> LeaseOpResult {
+    let key = lease_key(resource_kind, resource_id)
+    let .Some(existing) = ws.leases.get_cloned(key) else {
+        return LeaseOpResult {
+            status: "NOT_FOUND"
+            resource_kind: resource_kind.clone()
+            resource_id: resource_id.clone()
+            holder_agent_id: ""
+            lease_token: ""
+            generation: 0
+            expires_at_ms: 0
+        }
+    }
+
+    if existing.agent_id != agent_id || existing.lease_token != lease_token {
+        ws.lease_conflicts += 1
+        return LeaseOpResult {
+            status: "LEASE_CONFLICT"
+            resource_kind: resource_kind.clone()
+            resource_id: resource_id.clone()
+            holder_agent_id: existing.agent_id
+            lease_token: ""
+            generation: existing.generation
+            expires_at_ms: existing.expires_at_ms
+        }
+    }
+
+    let _ = ws.leases.remove(key)
+    return LeaseOpResult {
+        status: "RELEASED"
+        resource_kind: resource_kind.clone()
+        resource_id: resource_id.clone()
+        holder_agent_id: existing.agent_id
+        lease_token: existing.lease_token
+        generation: existing.generation
+        expires_at_ms: existing.expires_at_ms
+    }
+}
+
+/// Store or overwrite an entry in the Delta-Invalidated Shared World-State Atlas.
+/// Always increments the monotonic `generation`.
+pub fn WorldState.put_atlas(
+    mut ws: WorldState,
+    key: str,
+    kind: str,
+    payload_json: str,
+    dirty_hash: str,
+    author_agent_id: str,
+    ttl_ms: u64,
+    now_ms: u64,
+) -> AtlasEntry {
+    ws.generation += 1
+    let entry = AtlasEntry {
+        key: key.clone()
+        kind: kind.clone()
+        payload_json: payload_json.clone()
+        dirty_hash: dirty_hash.clone()
+        author_agent_id: author_agent_id.clone()
+        generation: ws.generation
+        updated_at_ms: now_ms
+        ttl_ms: ttl_ms
+    }
+    ws.atlas.insert(key.clone(), entry.clone())
+    return entry
+}
+
+/// Fetch an entry from the atlas, checking TTL (`now_ms - updated_at_ms <= ttl_ms`)
+/// and optional `expected_dirty_hash`.
+pub fn WorldState.get_atlas(
+    mut ws: WorldState,
+    key: str,
+    expected_dirty_hash: str,
+    now_ms: u64,
+) -> AtlasGetResult {
+    let .Some(entry) = ws.atlas.get_cloned(key) else {
+        ws.atlas_misses += 1
+        return AtlasGetResult {
+            status: "NOT_FOUND"
+            key: key.clone()
+            found: false
+            age_ms: 0
+            expected_dirty_hash: expected_dirty_hash.clone()
+            actual_dirty_hash: ""
+            entry: .None
+        }
+    }
+
+    let age_ms = if now_ms >= entry.updated_at_ms { now_ms - entry.updated_at_ms } else { 0 }
+    if age_ms > entry.ttl_ms {
+        ws.atlas_misses += 1
+        return AtlasGetResult {
+            status: "EXPIRED"
+            key: key.clone()
+            found: false
+            age_ms: age_ms
+            expected_dirty_hash: expected_dirty_hash.clone()
+            actual_dirty_hash: entry.dirty_hash
+            entry: .None
+        }
+    }
+
+    if expected_dirty_hash != "" && expected_dirty_hash != entry.dirty_hash {
+        ws.atlas_misses += 1
+        return AtlasGetResult {
+            status: "DIRTY_HASH_MISMATCH"
+            key: key.clone()
+            found: false
+            age_ms: age_ms
+            expected_dirty_hash: expected_dirty_hash.clone()
+            actual_dirty_hash: entry.dirty_hash
+            entry: .None
+        }
+    }
+
+    ws.atlas_hits += 1
+    return AtlasGetResult {
+        status: "HIT"
+        key: key.clone()
+        found: true
+        age_ms: age_ms
+        expected_dirty_hash: expected_dirty_hash.clone()
+        actual_dirty_hash: entry.dirty_hash.clone()
+        entry: .Some(entry)
+    }
+}
+
+/// Remove the atlas entry matching `key_or_dirty_hash` as key, or all entries
+/// whose `dirty_hash` equals `key_or_dirty_hash`. Returns `removed_count`.
+pub fn WorldState.invalidate_atlas(mut ws: WorldState, key_or_dirty_hash: str) -> AtlasInvalidateResult {
+    let to_remove: Vec<str> = []
+    ws.atlas.for_each { k, v =>
+        if k == key_or_dirty_hash || v.dirty_hash == key_or_dirty_hash {
+            to_remove.push(k.clone())
+        }
+    }
+
+    let removed_count: u64 = 0
+    for k in to_remove {
+        if ws.atlas.remove(k) is .Some(_) {
+            removed_count += 1
+        }
+    }
+
+    return AtlasInvalidateResult {
+        status: "INVALIDATED"
+        target: key_or_dirty_hash.clone()
+        removed_count: removed_count
+    }
+}
+
+/// Compute snapshot metrics for the lease broker and atlas.
+pub fn WorldState.metrics(ws: WorldState) -> WorldStateMetrics {
+    let total = ws.atlas_hits + ws.atlas_misses
+    let hit_rate = if total == 0 { 0.0 } else { ws.atlas_hits.to_f64() / total.to_f64() }
+    return WorldStateMetrics {
+        active_leases: ws.leases.len()
+        leases_granted: ws.leases_granted
+        lease_conflicts: ws.lease_conflicts
+        atlas_entries: ws.atlas.len()
+        atlas_hits: ws.atlas_hits
+        atlas_misses: ws.atlas_misses
+        atlas_hit_rate: hit_rate
+        generation: ws.generation
+    }
+}

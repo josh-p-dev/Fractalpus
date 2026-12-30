@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import shutil
@@ -11,7 +12,13 @@ from typing import Any
 
 import pytest
 
+import fractalpus.commands
 from fractalpus.cli import main as cli_main
+from fractalpus.commands import (
+    discover_commands,
+    get_command_spec,
+    register_all_commands,
+)
 from fractalpus.commands.packaging_parity_cmd import COMMAND_SPEC, cmd_packaging_parity
 from fractalpus.release_train.packaging_parity_auditor import (
     PackagingParityReport,
@@ -428,6 +435,72 @@ def test_cli_live_entrypoint_json_and_plain_output(
     out_fail_plain = capsys.readouterr().out
     assert rc_fail_plain == 1
     assert "routing_telemetry_cell.py" in out_fail_plain
+
+
+def test_commands_registry_live_entrypoint_dispatch(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Invoke packaging-parity via the live fractalpus.commands registry entrypoint."""
+    env = _build_synthetic_repo(tmp_path, version="1.2.3")
+
+    registry = discover_commands()
+    assert "packaging-parity" in registry
+    spec = get_command_spec("packaging-parity")
+    assert spec is not None
+    assert spec.name == "packaging-parity"
+    assert spec.handler is cmd_packaging_parity
+    assert spec.register_parser is not None
+    assert fractalpus.commands.get_command_spec("packaging-parity") is spec
+
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    registered = register_all_commands(subparsers)
+    assert "packaging-parity" in registered
+
+    base_args = [
+        "packaging-parity",
+        "--repo-root",
+        str(env["repo_root"]),
+        "--wheel",
+        str(env["wheel_path"]),
+        "--plugin-dir",
+        str(env["plugin_dir"]),
+        "--native-manifest",
+        str(env["native_manifest"]),
+        "--lockfile",
+        str(env["lockfile_path"]),
+        "--json",
+    ]
+
+    # Clean synced -> exit 0 via live registry parser + handler
+    ns_ok = parser.parse_args(base_args)
+    rc_ok = ns_ok.func(ns_ok)
+    out_ok = capsys.readouterr().out
+    assert rc_ok == 0
+    payload_ok = json.loads(out_ok)
+    assert payload_ok["ok"] is True
+    assert payload_ok["expected_version"] == "1.2.3"
+
+    # Drifted wheel -> fail-closed non-zero via live registry parser + handler
+    _build_wheel(
+        env["wheel_path"],
+        env["repo_root"],
+        version="1.2.3",
+        include_files=[
+            "fractalpus/__init__.py",
+            "fractalpus/bus_cells/__init__.py",
+        ],
+    )
+    ns_fail = parser.parse_args(base_args)
+    rc_fail = ns_fail.func(ns_fail)
+    out_fail = capsys.readouterr().out
+    assert rc_fail == 1
+    payload_fail = json.loads(out_fail)
+    assert payload_fail["ok"] is False
+    assert payload_fail["missing_files"]["wheel"] == [
+        "fractalpus/bus_cells/routing_telemetry_cell.py"
+    ]
 
 
 def test_wheel_clean_room_import_catches_scripts_dependency(tmp_path: Path) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 
 import pytest
@@ -9,7 +10,10 @@ import pytest
 from fractalpus.commands import depot_crucible_cmd
 from fractalpus.smartscripts.depot_v040_crucible import run_depot_v040_e2e_crucible
 
+_HAS_SSDEPOT = importlib.util.find_spec("smartscript_depot") is not None
 
+
+@pytest.mark.skipif(not _HAS_SSDEPOT, reason="optional smartscript-depot not installed")
 def test_depot_v040_e2e_crucible_live() -> None:
     receipt = run_depot_v040_e2e_crucible(sterile_temp=True)
 
@@ -42,7 +46,7 @@ def test_depot_crucible_cli_json(capsys: pytest.CaptureFixture[str]) -> None:
     payload = json.loads(captured.out)
     assert payload["schema_version"] == "depot_v040_crucible_receipt.v1"
     assert payload["ok"] is True
-    assert payload["calls_ssdepot"] is True
+    assert payload["calls_ssdepot"] is _HAS_SSDEPOT
 
 
 def test_depot_v040_crucible_sterile_fallback_when_depot_absent() -> None:

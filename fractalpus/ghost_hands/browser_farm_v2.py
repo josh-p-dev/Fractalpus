@@ -37,6 +37,7 @@ from fractalpus.ghost_hands.browser_executor import (
     TIER01_PER_TAB_RAM_MB,
     TIER2_PER_TAB_RAM_MB,
     LoopbackHttpTransport,
+    detect_immutable_wall,
     extract_title_and_text,
 )
 from fractalpus.ghost_hands.browser_executor import (
@@ -357,6 +358,9 @@ class TabHandoffState:
                 if http_status in (401, 403):
                     return f"Challenge/auth wall detected in HTTP {http_status} response ({marker}).", rule_id
                 return f"Challenge/auth wall detected on {url} ({marker}); human handoff required.", rule_id
+        wall = detect_immutable_wall(text=body, url=url, status_code=http_status)
+        if wall is not None:
+            return f"Immutable hard wall detected on {url} ({wall}); human handoff required.", wall
         return None
 
     def pause_tab(
@@ -583,6 +587,13 @@ class LoopbackHTTPFarmBackend:
         self.closed_swarm_targets.append(target_id)
 
     def _sync_fetch(self, url: str) -> tuple[int, str, dict[str, str]]:
+        parsed = urlparse((url or "").strip())
+        if parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
+            from fractalpus.ghost_hands.real_browser_bridge import CanonLawViolationError
+
+            raise CanonLawViolationError(
+                f"LoopbackHTTPFarmBackend only permits loopback hosts, got {parsed.hostname!r}"
+            )
         res = self._transport._sync_fetch(
             url, headers={"User-Agent": "Fractalpus-BrowserFarmV2/1.0"},
             timeout_seconds=self._timeout_s, validate=False,
@@ -606,11 +617,13 @@ class RealBrowserBridgeBackend:
         self, *, mode: str = "attach_user", allow_live_browser_attach: bool = False,
         cdp_url: str | None = None, profile_dir: str | None = None,
         tab_group_name: str = DEFAULT_SWARM_TAB_GROUP_NAME, tab_group_color: str = DEFAULT_SWARM_TAB_GROUP_COLOR,
+        tab_group_id: str | None = None, focus_theft_guard: bool = True,
         allowed_origins: Sequence[str] = (), allow_public_https: bool = True, timeout_s: float = 15.0,
     ) -> None:
         self._mode, self._allow_live_browser_attach = mode, bool(allow_live_browser_attach)
         self._cdp_url, self._profile_dir = cdp_url, profile_dir
         self._tab_group_name, self._tab_group_color = tab_group_name, tab_group_color
+        self._tab_group_id, self._focus_theft_guard = tab_group_id, bool(focus_theft_guard)
         self._allowed_origins, self._allow_public_https = tuple(allowed_origins), bool(allow_public_https)
         self._timeout_s = float(timeout_s)
         self._browser: Any = None
@@ -730,9 +743,9 @@ class RealBrowserBridgeBackend:
         session = self._ensure_session()
         if getattr(session, "channel", None) is None or not getattr(session, "swarm_tabs", None):
             async with self._get_bootstrap_lock():
-                handle = await session.open_swarm_tab(url=job.url, background=True, timeout=self._timeout_s)
+                handle = await session.open_swarm_tab(url=job.url, background=bool(self._focus_theft_guard), timeout=self._timeout_s)
         else:
-            handle = await session.open_swarm_tab(url=job.url, background=True, timeout=self._timeout_s)
+            handle = await session.open_swarm_tab(url=job.url, background=bool(self._focus_theft_guard), timeout=self._timeout_s)
         self._handles[handle.target_id] = handle
         channel = getattr(session, "channel", None)
         title = body = ""
@@ -799,6 +812,9 @@ class RealBrowserBridgeBackend:
                     "text: (document.body && document.body.innerText) ? document.body.innerText.slice(0, 4000) : '', "
                     "responseStatus: typeof nav.responseStatus === 'number' ? nav.responseStatus : null});})()"
                 )
+                for forbidden in (".click(", ".value=", "dispatchEvent(", "submit("):
+                    if forbidden in eval_expr:
+                        raise BridgeError(f"Non-read-only Runtime.evaluate expression rejected: contains {forbidden!r}")
                 deadline, perf_status = time.monotonic() + min(self._timeout_s, 5.0), None
                 while True:
                     eval_resp = await channel.send_command(
@@ -1111,6 +1127,10 @@ class SeatProfilePartition:
     download_dir: Path
     cookie_jar_path: Path
     cache_dir: Path
+    lease_id: str = ""
+    tab_group_id: str = ""
+    tab_group_name: str = DEFAULT_SWARM_TAB_GROUP_NAME
+    focus_theft_guard: bool = True
 
     def build_chrome_launch_args(
         self,
@@ -1126,7 +1146,11 @@ class SeatProfilePartition:
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-default-apps",
+            "--disable-sync",
+            "--disable-notifications",
         ]
+        if self.focus_theft_guard:
+            args.extend(["--silent-launch", "--disable-infobars"])
         if headless:
             args.append("--headless=new")
         if remote_debugging_port is not None:
@@ -1145,6 +1169,10 @@ class SeatProfilePartition:
             "download_dir": str(self.download_dir),
             "cookie_jar_path": str(self.cookie_jar_path),
             "cache_dir": str(self.cache_dir),
+            "lease_id": self.lease_id,
+            "tab_group_id": self.tab_group_id,
+            "tab_group_name": self.tab_group_name,
+            "focus_theft_guard": self.focus_theft_guard,
         }
 
 
@@ -1169,15 +1197,31 @@ class PrivateProfilePartitionManager:
             self._owns_base_root = False
         self.governor = governor if governor is not None else DynamicFarmGovernor()
         self._active_partitions: dict[str, SeatProfilePartition] = {}
+        self._active_tab_group_leases: dict[str, str] = {}
 
-    def allocate_seat(self, seat_id: str) -> SeatProfilePartition:
+    def allocate_seat(
+        self,
+        seat_id: str,
+        *,
+        tab_group_id: str | None = None,
+        tab_group_name: str | None = None,
+        focus_theft_guard: bool = True,
+    ) -> SeatProfilePartition:
         """Deterministically allocate an isolated Chromium partition for *seat_id*."""
         raw_id = str(seat_id)
         sanitized = _SEAT_ID_SANITIZE_RE.sub("-", raw_id).strip("-_")[:32] or "seat"
         partition_hash = hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:16]
         session_partition_id = f"seat-{sanitized}-{partition_hash}"
+        lease_id = f"gh-lease-{uuid.uuid4().hex[:12]}"
+        resolved_tab_group_id = tab_group_id or f"gh-tab-{sanitized}-{partition_hash[:8]}"
+        resolved_tab_group_name = tab_group_name or DEFAULT_SWARM_TAB_GROUP_NAME
 
         with self._lock:
+            existing_seat = self._active_tab_group_leases.get(resolved_tab_group_id)
+            if existing_seat is not None and existing_seat != raw_id:
+                raise BridgeError(
+                    f"Disjoint tab_group_id collision: {resolved_tab_group_id!r} is already leased by seat {existing_seat!r}"
+                )
             root_dir = self.base_root / session_partition_id
             user_data_dir = root_dir / "user_data"
             download_dir = root_dir / "downloads"
@@ -1200,6 +1244,11 @@ class PrivateProfilePartitionManager:
                 "profile": {
                     "name": session_partition_id,
                 },
+                "fractalpus": {
+                    "lease_id": lease_id,
+                    "tab_group_id": resolved_tab_group_id,
+                    "focus_theft_guard": bool(focus_theft_guard),
+                },
             }
             prefs_path = default_profile_dir / "Preferences"
             tmp_path = default_profile_dir / "Preferences.tmp"
@@ -1216,8 +1265,13 @@ class PrivateProfilePartitionManager:
                 download_dir=download_dir,
                 cookie_jar_path=cookie_jar_path,
                 cache_dir=cache_dir,
+                lease_id=lease_id,
+                tab_group_id=resolved_tab_group_id,
+                tab_group_name=resolved_tab_group_name,
+                focus_theft_guard=bool(focus_theft_guard),
             )
             self._active_partitions[raw_id] = partition
+            self._active_tab_group_leases[resolved_tab_group_id] = raw_id
             return partition
 
     def get_seat(self, seat_id: str) -> SeatProfilePartition | None:
@@ -1238,6 +1292,8 @@ class PrivateProfilePartitionManager:
             partition = self._active_partitions.pop(str(seat_id), None)
             if partition is None:
                 return False
+            if partition.tab_group_id and self._active_tab_group_leases.get(partition.tab_group_id) == str(seat_id):
+                self._active_tab_group_leases.pop(partition.tab_group_id, None)
             shutil.rmtree(partition.root_dir, ignore_errors=True)
             return True
 

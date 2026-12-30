@@ -10,13 +10,13 @@ renders/validates ``.ops/LIVING_ARCHITECTURE.md`` with a valid Mermaid diagram.
 from __future__ import annotations
 
 import ast
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 import posixpath
 import re
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -72,6 +72,51 @@ _GO_FUNC_MAIN_RE = re.compile(r"""^\s*func\s+main\s*\(""", re.MULTILINE)
 _GO_IMPORT_SINGLE_RE = re.compile(r"""^\s*import\s+(?:[A-Za-z_.]+\s+)?"([^"]+)"\s*$""", re.MULTILINE)
 _GO_IMPORT_BLOCK_RE = re.compile(r"""^\s*import\s*\((.*?)\)""", re.MULTILINE | re.DOTALL)
 _GO_IMPORT_LINE_RE = re.compile(r"""^\s*(?:[A-Za-z_.]+\s+)?"([^"]+)"\s*$""", re.MULTILINE)
+
+_BLOOD_MANIFEST_NAME_RE = re.compile(
+    r"""^\s*(?:name\s*=\s*["']([^"']+)["']|package\s+["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?)""",
+    re.MULTILINE,
+)
+_BLOOD_IMPORT_RE = re.compile(
+    r"""^\s*(import|use)\s+["']?([A-Za-z0-9_./:-]+)["']?""",
+    re.MULTILINE,
+)
+
+STALE_TEMPLATE_MARKERS: tuple[str, ...] = (
+    "TODO:",
+    "FIXME: template",
+    "PLACEHOLDER",
+    "<repo-name>",
+    "your-project-here",
+    "{{repo_name}}",
+    "Error: no test specified",
+)
+
+_BACKTICK_SPAN_RE = re.compile(r"`([^`\n]+)`")
+_KNOWN_PATH_EXTS: frozenset[str] = frozenset(
+    {
+        ".py",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".rs",
+        ".go",
+        ".blood",
+        ".toml",
+        ".json",
+        ".yml",
+        ".yaml",
+        ".md",
+        ".txt",
+        ".sh",
+        ".ps1",
+        ".cfg",
+        ".ini",
+    }
+)
 
 _MAX_MERMAID_MODULE_NODES = 40
 _MAX_MERMAID_EDGES = 80
@@ -130,6 +175,9 @@ class ArchitectureMap:
     tests: tuple[str, ...]
     ci_workflows: tuple[str, ...]
     fingerprint: str
+    build_commands: tuple[str, ...] = ()
+    test_commands: tuple[str, ...] = ()
+    boundaries: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -142,6 +190,9 @@ class ArchitectureMap:
             "tests": list(self.tests),
             "ci_workflows": list(self.ci_workflows),
             "fingerprint": self.fingerprint,
+            "build_commands": list(self.build_commands),
+            "test_commands": list(self.test_commands),
+            "boundaries": list(self.boundaries),
         }
 
 
@@ -812,19 +863,75 @@ def _analyze_go_files(
         )
 
 
+def _resolve_blood_specifier(
+    source_rel: str,
+    spec: str,
+    blood_index: dict[str, str],
+    known_blood: set[str],
+) -> str | None:
+    cleaned = spec.strip().rstrip(";")
+    if not cleaned:
+        return None
+    if cleaned.startswith("."):
+        source_dir = _dir_of(source_rel)
+        joined = posixpath.normpath(posixpath.join(source_dir, cleaned))
+        for cand in (joined, f"{joined}.blood", posixpath.join(joined, "mod.blood")):
+            if cand in known_blood:
+                return cand
+        return None
+    if cleaned in known_blood:
+        return cleaned
+    if f"{cleaned}.blood" in known_blood:
+        return f"{cleaned}.blood"
+    norm_key = cleaned.replace("::", ".").replace("/", ".")
+    if norm_key in blood_index:
+        return blood_index[norm_key]
+    parts = norm_key.split(".")
+    for i in range(len(parts) - 1, 0, -1):
+        prefix = ".".join(parts[:i])
+        if prefix in blood_index:
+            return blood_index[prefix]
+    return None
+
+
 def _analyze_blood_files(
+    root: Path,
     all_files: list[str],
     blood_files: list[str],
     packages: set[str],
     modules: list[ModuleInfo],
+    edges: set[tuple[str, str, str]],
 ) -> None:
-    if not blood_files:
-        return
     manifest_names = {"package.blood", "workspace.blood"}
-    for rel in all_files:
-        if posixpath.basename(rel) in manifest_names:
+    manifest_files = [f for f in all_files if posixpath.basename(f) in manifest_names]
+    if not blood_files and not manifest_files:
+        return
+
+    for rel in manifest_files:
+        text = _safe_read_text(root / rel)
+        pkg_name = ""
+        if text:
+            m = _BLOOD_MANIFEST_NAME_RE.search(text)
+            if m:
+                pkg_name = (m.group(1) or m.group(2) or "").strip()
+        if pkg_name:
+            packages.add(pkg_name)
+        else:
             d = _dir_of(rel)
             packages.add(d if d != "." else "(root)")
+
+    known_blood = set(blood_files)
+    blood_index: dict[str, str] = {}
+    for rel in blood_files:
+        if posixpath.basename(rel) in manifest_names:
+            continue
+        stem = rel.removesuffix(".blood")
+        mod_key = stem.replace("/", ".")
+        blood_index[mod_key] = rel
+        if mod_key.startswith("src.") and len(mod_key) > 4:
+            blood_index.setdefault(mod_key[4:], rel)
+        base_stem = posixpath.basename(stem)
+        blood_index.setdefault(base_stem, rel)
 
     for rel in blood_files:
         base_name = posixpath.basename(rel)
@@ -833,6 +940,17 @@ def _analyze_blood_files(
             packages.add(pkg if pkg != "." else "(root)")
         is_test = base_name.startswith("test_") or base_name.endswith("_test.blood") or _is_under_dir(rel, "tests")
         is_entrypoint = base_name == "main.blood"
+
+        if base_name not in manifest_names:
+            text = _safe_read_text(root / rel)
+            if text is not None:
+                for match in _BLOOD_IMPORT_RE.finditer(text):
+                    kind = match.group(1)
+                    spec = match.group(2)
+                    target = _resolve_blood_specifier(rel, spec, blood_index, known_blood)
+                    if target and target != rel:
+                        edges.add((rel, target, kind))
+
         modules.append(
             ModuleInfo(
                 path=rel,
@@ -845,6 +963,237 @@ def _analyze_blood_files(
         )
 
 
+def discover_build_and_test_commands(
+    root: Path,
+    all_files: list[str],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Statically discover build and test commands across Python, Rust, Node/TS, and Blood."""
+    build_cmds: list[str] = []
+    test_cmds: list[str] = []
+    file_set = set(all_files)
+    basenames = {posixpath.basename(f) for f in all_files}
+
+    # Python
+    has_pyproject = "pyproject.toml" in file_set
+    has_setup_py = "setup.py" in file_set
+    has_py_tests = any(
+        f.endswith(".py")
+        and (
+            posixpath.basename(f).startswith("test_")
+            or posixpath.basename(f).endswith("_test.py")
+            or _is_under_dir(f, "tests")
+        )
+        for f in all_files
+    )
+    if has_pyproject:
+        pyproject_text = _safe_read_text(root / "pyproject.toml") or ""
+        if "[build-system]" in pyproject_text:
+            build_cmds.append("python -m build")
+        if "pytest" in pyproject_text.lower() or has_py_tests or "pytest.ini" in file_set or "conftest.py" in basenames:
+            test_cmds.append("pytest")
+    elif has_setup_py:
+        build_cmds.append("python -m build")
+        if has_py_tests:
+            test_cmds.append("pytest")
+    elif has_py_tests:
+        test_cmds.append("pytest")
+
+    # Rust
+    if "Cargo.toml" in basenames:
+        build_cmds.append("cargo build")
+        test_cmds.append("cargo test")
+
+    # TypeScript / Node
+    pkg_json_files = [f for f in all_files if posixpath.basename(f) == "package.json"]
+    if pkg_json_files:
+        if "pnpm-lock.yaml" in file_set:
+            pm_run = "pnpm run"
+            pm_test = "pnpm test"
+        elif "yarn.lock" in file_set:
+            pm_run = "yarn"
+            pm_test = "yarn test"
+        elif "bun.lockb" in file_set or "bun.lock" in file_set:
+            pm_run = "bun run"
+            pm_test = "bun test"
+        else:
+            pm_run = "npm run"
+            pm_test = "npm test"
+
+        has_node_build = False
+        has_node_test = False
+        ordered_pjs = sorted(pkg_json_files, key=lambda p: (p != "package.json", p))
+        for pj in ordered_pjs:
+            text = _safe_read_text(root / pj)
+            if not text:
+                continue
+            try:
+                data = json.loads(text)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            scripts = data.get("scripts")
+            if not isinstance(scripts, dict):
+                continue
+            build_script = scripts.get("build")
+            if isinstance(build_script, str) and build_script.strip() and not has_node_build:
+                build_cmds.append(f"{pm_run} build")
+                has_node_build = True
+            test_script = scripts.get("test")
+            if (
+                isinstance(test_script, str)
+                and test_script.strip()
+                and "error: no test specified" not in test_script.lower()
+                and not has_node_test
+            ):
+                test_cmds.append(pm_test)
+                has_node_test = True
+
+        if "tsconfig.json" in basenames and not has_node_build:
+            build_cmds.append("npx tsc --noEmit")
+    elif "tsconfig.json" in basenames:
+        build_cmds.append("npx tsc --noEmit")
+
+    # Blood
+    if "package.blood" in basenames or "workspace.blood" in basenames or any(f.endswith(".blood") for f in all_files):
+        build_cmds.append("blood build")
+        test_cmds.append("blood test")
+
+    return tuple(dict.fromkeys(build_cmds)), tuple(dict.fromkeys(test_cmds))
+
+
+def _discover_boundaries(all_files: list[str], modules: tuple[ModuleInfo, ...]) -> tuple[str, ...]:
+    """Return sorted top-level package/workspace directories."""
+    boundary_dirs: set[str] = set()
+    manifest_names = {
+        "pyproject.toml",
+        "setup.py",
+        "Cargo.toml",
+        "package.json",
+        "go.mod",
+        "package.blood",
+        "workspace.blood",
+    }
+    for mod in modules:
+        if "/" in mod.path:
+            top = mod.path.split("/", 1)[0]
+            if top and not top.startswith("."):
+                boundary_dirs.add(top)
+    for rel in all_files:
+        if "/" in rel and posixpath.basename(rel) in manifest_names:
+            top = rel.split("/", 1)[0]
+            if top and not top.startswith("."):
+                boundary_dirs.add(top)
+    return tuple(sorted(boundary_dirs))
+
+
+def _looks_like_repo_relative_path(token: str) -> bool:
+    """Return True if *token* looks like a repo-relative file path."""
+    cleaned = token.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        return False
+    if cleaned.startswith(("-", "/", "$", "<", "{", "#", "http://", "https://")):
+        return False
+    if "://" in cleaned or cleaned.startswith("*"):
+        return False
+    # Ignore 64-char hex fingerprints
+    if len(cleaned) == 64 and all(c in "0123456789abcdef" for c in cleaned):
+        return False
+    _, ext = posixpath.splitext(cleaned.rstrip("/"))
+    if "/" in cleaned:
+        return True
+    return ext.lower() in _KNOWN_PATH_EXTS
+
+
+def detect_stale_template_cruft(
+    markdown_text: str,
+    repo_root: Path | str | None = None,
+) -> tuple[str, ...]:
+    """Detect stale template markers and nonexistent backticked repo-relative paths."""
+    root = Path(repo_root).resolve() if repo_root is not None else None
+    found: list[str] = []
+    seen: set[str] = set()
+    in_fence = False
+
+    for line in markdown_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+
+        line_lower = line.lower()
+        for marker in STALE_TEMPLATE_MARKERS:
+            if marker.lower() in line_lower:
+                item = f"marker:{marker}"
+                if item not in seen:
+                    seen.add(item)
+                    found.append(item)
+
+        if root is not None:
+            for match in _BACKTICK_SPAN_RE.finditer(line):
+                token = match.group(1).strip()
+                if not _looks_like_repo_relative_path(token):
+                    continue
+                candidate = token.rstrip("/")
+                if not (root / candidate).exists():
+                    item = f"missing_path:{token}"
+                    if item not in seen:
+                        seen.add(item)
+                        found.append(item)
+
+    return tuple(found)
+
+
+def strip_stale_template_cruft(
+    markdown_text: str,
+    repo_root: Path | str | None = None,
+) -> tuple[str, tuple[str, ...]]:
+    """Remove lines containing stale template cruft and return ``(cleaned_md, stripped_items)``."""
+    root = Path(repo_root).resolve() if repo_root is not None else None
+    kept_lines: list[str] = []
+    stripped_items: list[str] = []
+    in_fence = False
+
+    for line in markdown_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            kept_lines.append(line)
+            continue
+        if in_fence:
+            kept_lines.append(line)
+            continue
+
+        line_lower = line.lower()
+        line_is_stale = False
+        for marker in STALE_TEMPLATE_MARKERS:
+            if marker.lower() in line_lower:
+                line_is_stale = True
+                break
+
+        if not line_is_stale and root is not None:
+            for match in _BACKTICK_SPAN_RE.finditer(line):
+                token = match.group(1).strip()
+                if not _looks_like_repo_relative_path(token):
+                    continue
+                candidate = token.rstrip("/")
+                if not (root / candidate).exists():
+                    line_is_stale = True
+                    break
+
+        if line_is_stale:
+            stripped_items.append(line.strip())
+        else:
+            kept_lines.append(line)
+
+    cleaned = "\n".join(kept_lines)
+    if markdown_text.endswith("\n") and not cleaned.endswith("\n"):
+        cleaned += "\n"
+    return cleaned, tuple(stripped_items)
+
+
 def _compute_fingerprint(
     *,
     repo_name: str,
@@ -855,6 +1204,9 @@ def _compute_fingerprint(
     entrypoints: tuple[str, ...],
     tests: tuple[str, ...],
     ci_workflows: tuple[str, ...],
+    build_commands: tuple[str, ...] = (),
+    test_commands: tuple[str, ...] = (),
+    boundaries: tuple[str, ...] = (),
 ) -> str:
     canonical = {
         "repo_name": repo_name,
@@ -865,6 +1217,9 @@ def _compute_fingerprint(
         "entrypoints": list(entrypoints),
         "tests": list(tests),
         "ci_workflows": list(ci_workflows),
+        "build_commands": list(build_commands),
+        "test_commands": list(test_commands),
+        "boundaries": list(boundaries),
     }
     payload = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -906,7 +1261,7 @@ def scan_repo_architecture(repo_root: Path | str) -> ArchitectureMap:
     _analyze_js_ts_files(root, all_files, js_ts_files, packages, modules_list, edges_set)
     _analyze_rust_files(root, all_files, rs_files, packages, modules_list, edges_set)
     _analyze_go_files(root, all_files, go_files, packages, modules_list, edges_set)
-    _analyze_blood_files(all_files, blood_files, packages, modules_list)
+    _analyze_blood_files(root, all_files, blood_files, packages, modules_list, edges_set)
 
     modules_sorted = tuple(sorted(modules_list, key=lambda m: m.path))
     edges_sorted = tuple(
@@ -918,6 +1273,8 @@ def scan_repo_architecture(repo_root: Path | str) -> ArchitectureMap:
     entrypoints_sorted = tuple(sorted({m.path for m in modules_sorted if m.is_entrypoint}))
     tests_sorted = tuple(sorted({m.path for m in modules_sorted if m.is_test}))
     ci_sorted = tuple(sorted(ci_workflows))
+    build_commands, test_commands = discover_build_and_test_commands(root, all_files)
+    boundaries = _discover_boundaries(all_files, modules_sorted)
 
     fingerprint = _compute_fingerprint(
         repo_name=repo_name,
@@ -928,6 +1285,9 @@ def scan_repo_architecture(repo_root: Path | str) -> ArchitectureMap:
         entrypoints=entrypoints_sorted,
         tests=tests_sorted,
         ci_workflows=ci_sorted,
+        build_commands=build_commands,
+        test_commands=test_commands,
+        boundaries=boundaries,
     )
 
     return ArchitectureMap(
@@ -940,6 +1300,9 @@ def scan_repo_architecture(repo_root: Path | str) -> ArchitectureMap:
         tests=tests_sorted,
         ci_workflows=ci_sorted,
         fingerprint=fingerprint,
+        build_commands=build_commands,
+        test_commands=test_commands,
+        boundaries=boundaries,
     )
 
 
@@ -1069,6 +1432,22 @@ def render_living_architecture_md(arch_map: ArchitectureMap) -> str:
     else:
         lines.append("_No GitHub Actions workflows detected._")
 
+    lines.extend(["", "## Build & Test Commands", ""])
+    if arch_map.build_commands or arch_map.test_commands:
+        for cmd in arch_map.build_commands:
+            lines.append(f"- **Build:** `{cmd}`")
+        for cmd in arch_map.test_commands:
+            lines.append(f"- **Test:** `{cmd}`")
+    else:
+        lines.append("_No build or test commands detected._")
+
+    lines.extend(["", "## Boundaries", ""])
+    if arch_map.boundaries:
+        for boundary in arch_map.boundaries:
+            lines.append(f"- `{boundary}/`")
+    else:
+        lines.append("_No top-level package or workspace boundaries detected._")
+
     lines.append("")
     return "\n".join(lines)
 
@@ -1169,13 +1548,17 @@ def check_living_architecture_map(
 
 __all__ = [
     "DEFAULT_ARCH_MAP_REL",
+    "STALE_TEMPLATE_MARKERS",
     "ArchitectureCheckResult",
     "ArchitectureMap",
     "ArchitectureWriteResult",
     "DependencyEdge",
     "ModuleInfo",
     "check_living_architecture_map",
+    "detect_stale_template_cruft",
+    "discover_build_and_test_commands",
     "render_living_architecture_md",
     "scan_repo_architecture",
+    "strip_stale_template_cruft",
     "write_living_architecture_map",
 ]

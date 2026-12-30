@@ -26,6 +26,9 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
 
+from fractalpus.ghost_hands.win_hdesk_studio_bridge import (
+    MultiSeatTelemetrySnapshot,
+)
 from fractalpus.hardware.cross_repo_headroom_broker import (
     CrossRepoHeadroomBroker,
     HeadroomArbitration,
@@ -169,6 +172,19 @@ class AdaptiveSchedulerConfig:
 
 
 @dataclass(frozen=True)
+class DesktopRebalanceDecision:
+    """Adaptive rebalancing decision derived from live HDESK/WGC/WASAPI telemetry."""
+
+    active_seats: int
+    human_priority_yielding: bool
+    backpressure_level: str
+    pacing_multiplier: float
+    recommended_wgc_fps_scale: float
+    defer_background_seats: bool
+    reason: str
+
+
+@dataclass(frozen=True)
 class WakeEvent:
     """Outcome returned by :meth:`AdaptiveScheduler.wait`."""
 
@@ -209,6 +225,7 @@ class AdaptiveScheduler:
         rng: random.Random | None = None,
         headroom_broker: CrossRepoHeadroomBroker | None = None,
         repo_id: str | None = None,
+        desktop_telemetry_sampler: Callable[[], MultiSeatTelemetrySnapshot | None] | None = None,
     ) -> None:
         base = config or AdaptiveSchedulerConfig()
         self.config = AdaptiveSchedulerConfig(
@@ -242,6 +259,8 @@ class AdaptiveScheduler:
         self._headroom_broker = headroom_broker
         self._repo_id = repo_id or str(Path.cwd())
         self._last_headroom: HeadroomArbitration | None = None
+        self._desktop_telemetry_sampler = desktop_telemetry_sampler
+        self._last_desktop_decision: DesktopRebalanceDecision | None = None
 
         self._lock = threading.Lock()
         self._wake_event = threading.Event()
@@ -304,6 +323,97 @@ class AdaptiveScheduler:
         factor = 1.0 + self._rng.uniform(-ratio, ratio)
         return max(0.0, interval * factor)
 
+    def compute_desktop_rebalance(
+        self,
+        snapshot: MultiSeatTelemetrySnapshot,
+    ) -> DesktopRebalanceDecision:
+        """Compute a headroom-driven rebalance decision from multi-seat telemetry."""
+        if snapshot.human_desktop_priority_active:
+            pacing = min(self.config.max_throttle_factor, max(2.0, self.config.max_throttle_factor))
+            return DesktopRebalanceDecision(
+                active_seats=snapshot.active_seats,
+                human_priority_yielding=True,
+                backpressure_level="human_yield",
+                pacing_multiplier=round(max(1.0, pacing), 4),
+                recommended_wgc_fps_scale=0.25,
+                defer_background_seats=True,
+                reason=f"human_desktop_priority_active (takeovers={snapshot.human_takeover_count})",
+            )
+
+        pressure = 0.0
+        reasons: list[str] = []
+
+        if snapshot.total_dropped_frames > 0:
+            pressure += min(1.5, 0.25 + 0.05 * snapshot.total_dropped_frames)
+            reasons.append(f"dropped_frames={snapshot.total_dropped_frames}")
+
+        if snapshot.avg_dirty_tile_ratio > 0.5:
+            pressure += (snapshot.avg_dirty_tile_ratio - 0.5) * 1.5
+            reasons.append(f"dirty_tile_ratio={snapshot.avg_dirty_tile_ratio:.2f}")
+
+        limit_mb = self.config.rss_soft_limit_mb
+        over_cpu = self._cpu_pct > self.config.cpu_budget_pct
+        over_rss = limit_mb is not None and self._rss_mb is not None and self._rss_mb > limit_mb
+        if snapshot.active_wasapi_streams > 0 and (over_cpu or over_rss or pressure > 0.0):
+            pressure += 0.15 * min(snapshot.active_wasapi_streams, 8)
+            reasons.append(f"active_wasapi_streams={snapshot.active_wasapi_streams}")
+
+        if pressure <= 0.0:
+            return DesktopRebalanceDecision(
+                active_seats=snapshot.active_seats,
+                human_priority_yielding=False,
+                backpressure_level="nominal",
+                pacing_multiplier=1.0,
+                recommended_wgc_fps_scale=1.0,
+                defer_background_seats=False,
+                reason="nominal",
+            )
+
+        pacing_multiplier = round(min(self.config.max_throttle_factor, 1.0 + pressure), 4)
+        recommended_wgc_fps_scale = round(max(0.2, min(1.0, 1.0 / pacing_multiplier)), 4)
+        backpressure_level = "high" if pacing_multiplier >= 2.0 else "elevated"
+        defer_background_seats = backpressure_level == "high"
+        return DesktopRebalanceDecision(
+            active_seats=snapshot.active_seats,
+            human_priority_yielding=False,
+            backpressure_level=backpressure_level,
+            pacing_multiplier=pacing_multiplier,
+            recommended_wgc_fps_scale=recommended_wgc_fps_scale,
+            defer_background_seats=defer_background_seats,
+            reason="; ".join(reasons),
+        )
+
+    def ingest_desktop_telemetry(
+        self,
+        snapshot: MultiSeatTelemetrySnapshot,
+    ) -> DesktopRebalanceDecision:
+        """Thread-safely ingest live multi-seat telemetry and update throttle state."""
+        with self._lock:
+            decision = self.compute_desktop_rebalance(snapshot)
+            self._last_desktop_decision = decision
+            if decision.pacing_multiplier > 1.0:
+                self._throttle_factor = min(
+                    max(self._throttle_factor, decision.pacing_multiplier),
+                    self.config.max_throttle_factor,
+                )
+                self._throttled = True
+            else:
+                limit_mb = self.config.rss_soft_limit_mb
+                over_cpu = self._cpu_pct > self.config.cpu_budget_pct
+                over_rss = (
+                    limit_mb is not None
+                    and self._rss_mb is not None
+                    and self._rss_mb > limit_mb
+                )
+                headroom_throttling = (
+                    self._last_headroom is not None
+                    and self._last_headroom.pacing_multiplier > 1.0
+                )
+                if not over_cpu and not over_rss and not headroom_throttling:
+                    self._throttle_factor = 1.0
+                    self._throttled = False
+            return decision
+
     def _sample_resources_locked(self) -> tuple[float, float | None, bool, float]:
         now_wall = self._wall_clock()
         now_cpu = self._cpu_clock()
@@ -336,6 +446,13 @@ class AdaptiveScheduler:
             self._last_headroom = arb
             factor = max(factor, arb.pacing_multiplier)
 
+        if self._desktop_telemetry_sampler is not None:
+            snap = self._desktop_telemetry_sampler()
+            if snap is not None:
+                decision = self.compute_desktop_rebalance(snap)
+                self._last_desktop_decision = decision
+                factor = max(factor, decision.pacing_multiplier)
+
         if factor > 1.0:
             self._throttle_factor = min(factor, self.config.max_throttle_factor)
             self._throttled = True
@@ -351,6 +468,7 @@ class AdaptiveScheduler:
             cpu_pct, rss_mb, throttled, throttle_factor = self._sample_resources_locked()
             base_interval = self._compute_base_interval_locked()
             last_headroom = self._last_headroom
+            last_desktop = self._last_desktop_decision
             return {
                 "cpu_pct": round(cpu_pct, 4),
                 "rss_mb": rss_mb,
@@ -365,6 +483,21 @@ class AdaptiveScheduler:
                 ),
                 "cross_repo_pacing_multiplier": (
                     last_headroom.pacing_multiplier if last_headroom is not None else None
+                ),
+                "desktop_active_seats": (
+                    last_desktop.active_seats if last_desktop is not None else 0
+                ),
+                "desktop_human_priority_yielding": (
+                    last_desktop.human_priority_yielding if last_desktop is not None else False
+                ),
+                "desktop_backpressure_level": (
+                    last_desktop.backpressure_level if last_desktop is not None else "nominal"
+                ),
+                "desktop_pacing_multiplier": (
+                    last_desktop.pacing_multiplier if last_desktop is not None else 1.0
+                ),
+                "desktop_recommended_wgc_fps_scale": (
+                    last_desktop.recommended_wgc_fps_scale if last_desktop is not None else 1.0
                 ),
             }
 
@@ -620,6 +753,7 @@ class AdaptiveScheduler:
             base_interval = self._compute_base_interval_locked()
             effective = base_interval * self._throttle_factor
             last_headroom = self._last_headroom
+            last_desktop = self._last_desktop_decision
             return {
                 "current_interval": round(base_interval, 6),
                 "effective_interval": round(effective, 6),
@@ -644,5 +778,20 @@ class AdaptiveScheduler:
                 ),
                 "cross_repo_pacing_multiplier": (
                     last_headroom.pacing_multiplier if last_headroom is not None else None
+                ),
+                "desktop_active_seats": (
+                    last_desktop.active_seats if last_desktop is not None else 0
+                ),
+                "desktop_human_priority_yielding": (
+                    last_desktop.human_priority_yielding if last_desktop is not None else False
+                ),
+                "desktop_backpressure_level": (
+                    last_desktop.backpressure_level if last_desktop is not None else "nominal"
+                ),
+                "desktop_pacing_multiplier": (
+                    last_desktop.pacing_multiplier if last_desktop is not None else 1.0
+                ),
+                "desktop_recommended_wgc_fps_scale": (
+                    last_desktop.recommended_wgc_fps_scale if last_desktop is not None else 1.0
                 ),
             }

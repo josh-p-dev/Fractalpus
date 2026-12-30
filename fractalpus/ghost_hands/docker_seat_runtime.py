@@ -7,9 +7,11 @@ Dynamic seat capacity is computed strictly from live host RAM and CPU headroom.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -19,7 +21,252 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from fractalpus.vitals.common import windows_silent_subprocess_kwargs
+
 logger = logging.getLogger(__name__)
+
+CHROMIUM_LOCAL_DOWNLOAD_DIR = "/tmp/gh_downloads"
+CHROMIUM_MOUNT_DOWNLOAD_DIR = "/downloads"
+INCOMPLETE_DOWNLOAD_SUFFIXES: tuple[str, ...] = (".crdownload", ".part", ".tmp")
+INCOMPLETE_DOWNLOAD_PREFIXES: tuple[str, ...] = (
+    ".org.chromium.Chromium.",
+    ".com.google.Chrome.",
+    ".~",
+)
+_HTML_ERROR_MARKERS: tuple[str, ...] = (
+    "<!doctype",
+    "<html",
+    "<head",
+    "<body",
+    "<title",
+    "404 not found",
+    "403 forbidden",
+    "500 internal server error",
+)
+
+
+def is_incomplete_chromium_download(filename: str) -> bool:
+    """Return True if *filename* looks like an in-progress Chromium temp download."""
+    name = Path(filename).name
+    if any(name.startswith(prefix) for prefix in INCOMPLETE_DOWNLOAD_PREFIXES):
+        return True
+    lower = name.lower()
+    return any(lower.endswith(suffix) for suffix in INCOMPLETE_DOWNLOAD_SUFFIXES)
+
+
+def verify_asset_magic_bytes(path: Path) -> dict[str, Any]:
+    """Verify that *path* is a non-empty real asset and not an HTML error page."""
+    target = Path(path)
+    if not target.exists() or not target.is_file():
+        return {
+            "valid": False,
+            "magic_verified": False,
+            "detected_format": None,
+            "size_bytes": 0,
+            "reason": "file_missing",
+        }
+    size_bytes = target.stat().st_size
+    if size_bytes <= 0:
+        return {
+            "valid": False,
+            "magic_verified": False,
+            "detected_format": None,
+            "size_bytes": 0,
+            "reason": "file_empty",
+        }
+
+    with target.open("rb") as fh:
+        header = fh.read(512)
+
+    text_head = header.decode("utf-8", errors="ignore").lstrip().lower()
+    for marker in _HTML_ERROR_MARKERS:
+        if marker in text_head[:256]:
+            return {
+                "valid": False,
+                "magic_verified": False,
+                "detected_format": "html",
+                "size_bytes": size_bytes,
+                "reason": f"html_error_page:{marker}",
+            }
+
+    detected: str | None = None
+    if header.startswith(b"\xff\xd8\xff"):
+        detected = "jpeg"
+    elif header.startswith(b"\x89PNG\r\n\x1a\n"):
+        detected = "png"
+    elif header.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+        detected = "zip"
+    elif header.startswith(b"BLENDER"):
+        detected = "blend"
+    elif header.startswith((b"#?RADIANCE", b"#?RGBE")):
+        detected = "hdr"
+    elif header.startswith(b"\x76\x2f\x31\x01"):
+        detected = "exr"
+    elif header.startswith((b"GIF87a", b"GIF89a")):
+        detected = "gif"
+    elif header.startswith(b"RIFF") and len(header) >= 12 and header[8:12] == b"WEBP":
+        detected = "webp"
+    elif header.startswith(b"RIFF") and len(header) >= 12 and header[8:12] == b"WAVE":
+        detected = "wav"
+    elif len(header) >= 8 and header[4:8] == b"ftyp":
+        detected = "mp4"
+    elif header.startswith(b"glTF"):
+        detected = "gltf"
+    elif header.lstrip().startswith(b"{"):
+        try:
+            payload = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(payload, dict) and "asset" in payload:
+                detected = "gltf"
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            detected = None
+
+    if detected is None:
+        return {
+            "valid": False,
+            "magic_verified": False,
+            "detected_format": None,
+            "size_bytes": size_bytes,
+            "reason": "unrecognized_magic_bytes",
+        }
+    return {
+        "valid": True,
+        "magic_verified": True,
+        "detected_format": detected,
+        "size_bytes": size_bytes,
+        "reason": "ok",
+    }
+
+
+def build_chromium_atomic_download_mounts(host_download_dir: Path) -> list[str]:
+    """Build Docker bind-mount spec targeting ``/downloads`` (never ``/tmp/gh_downloads``)."""
+    return [f"{Path(host_download_dir)}:{CHROMIUM_MOUNT_DOWNLOAD_DIR}"]
+
+
+def build_chromium_local_download_setup_script(
+    local_dir: str = CHROMIUM_LOCAL_DOWNLOAD_DIR,
+    mount_dir: str = CHROMIUM_MOUNT_DOWNLOAD_DIR,
+) -> str:
+    """Return a shell script configuring Chromium to download on Linux overlayfs/tmpfs."""
+    q_local = shlex.quote(local_dir)
+    q_mount = shlex.quote(mount_dir)
+    return "\n".join(
+        [
+            "#!/usr/bin/env sh",
+            "set -eu",
+            f"mkdir -p {q_local} {q_mount}",
+            "if [ -e /root/Downloads ] && [ ! -L /root/Downloads ]; then rm -rf /root/Downloads; fi",
+            f"ln -sfn {q_local} /root/Downloads",
+            "python3 - <<'PY'",
+            "import json",
+            "from pathlib import Path",
+            f"local_dir = {local_dir!r}",
+            "for prefs_path in (",
+            "    Path('/root/.config/chromium/Default/Preferences'),",
+            "    Path('/root/.config/google-chrome/Default/Preferences'),",
+            "):",
+            "    prefs_path.parent.mkdir(parents=True, exist_ok=True)",
+            "    data = {}",
+            "    if prefs_path.exists():",
+            "        try:",
+            "            data = json.loads(prefs_path.read_text(encoding='utf-8'))",
+            "        except Exception:",
+            "            data = {}",
+            "    data.setdefault('download', {})",
+            "    data['download']['default_directory'] = local_dir",
+            "    data['download']['prompt_for_download'] = False",
+            "    data.setdefault('savefile', {})",
+            "    data['savefile']['default_directory'] = local_dir",
+            "    prefs_path.write_text(json.dumps(data, indent=2), encoding='utf-8')",
+            "PY",
+        ]
+    ) + "\n"
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _safe_copy_to_mount(src: Path, dst: Path) -> str:
+    """Copy *src* to *dst* via temp file + ``os.replace``, falling back to SHA256-verified copy."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dst = dst.parent / f".{dst.name}.{uuid.uuid4().hex[:8]}.tmp"
+    src_sha = _sha256_file(src)
+    try:
+        shutil.copy2(src, tmp_dst)
+        os.replace(tmp_dst, dst)
+    except OSError:
+        if tmp_dst.exists():
+            try:
+                tmp_dst.unlink()
+            except OSError:
+                pass
+        shutil.copy2(src, dst)
+    dst_sha = _sha256_file(dst)
+    if dst_sha != src_sha:
+        raise OSError(f"SHA256 mismatch after copying {src} to {dst}: {src_sha} != {dst_sha}")
+    return dst_sha
+
+
+def finalize_staged_downloads(
+    staging_dir: Path,
+    target_mount_dir: Path,
+    *,
+    baseline_names: set[str] | None = None,
+    timeout_s: float = 30.0,
+    poll_interval_s: float = 0.25,
+) -> list[dict[str, Any]]:
+    """Wait for staged downloads to stabilize, verify magic bytes, and copy to *target_mount_dir*."""
+    staging = Path(staging_dir)
+    target_dir = Path(target_mount_dir)
+    baseline = set(baseline_names) if baseline_names is not None else set()
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    prev_sizes: dict[str, int] | None = None
+
+    while True:
+        entries = list(staging.iterdir()) if staging.exists() else []
+        incomplete = [p for p in entries if p.is_file() and is_incomplete_chromium_download(p.name)]
+        candidates = sorted(
+            (
+                p
+                for p in entries
+                if p.is_file()
+                and p.name not in baseline
+                and not is_incomplete_chromium_download(p.name)
+            ),
+            key=lambda p: p.name,
+        )
+        curr_sizes = {p.name: p.stat().st_size for p in candidates}
+        if not incomplete and candidates and prev_sizes == curr_sizes and all(s > 0 for s in curr_sizes.values()):
+            break
+        if time.monotonic() >= deadline:
+            break
+        prev_sizes = curr_sizes
+        time.sleep(max(0.01, float(poll_interval_s)))
+
+    receipts: list[dict[str, Any]] = []
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for src in candidates:
+        check = verify_asset_magic_bytes(src)
+        if not check["valid"]:
+            logger.debug("Skipping invalid staged download %s: %s", src, check["reason"])
+            continue
+        dst = target_dir / src.name
+        sha256 = _safe_copy_to_mount(src, dst)
+        receipts.append(
+            {
+                "path": str(dst),
+                "name": src.name,
+                "size_bytes": check["size_bytes"],
+                "sha256": sha256,
+                "detected_format": check["detected_format"],
+                "magic_verified": check["magic_verified"],
+            }
+        )
+    return receipts
 
 
 def compute_dynamic_seat_capacity(
@@ -143,6 +390,7 @@ def _probe_gpu() -> tuple[bool, str | None]:
             text=True,
             timeout=10.0,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if proc.returncode == 0 and proc.stdout.strip():
             return (True, proc.stdout.strip().splitlines()[0].strip())
@@ -191,6 +439,7 @@ class DockerSeatRuntime:
             text=True,
             timeout=timeout_s,
             check=check,
+            **windows_silent_subprocess_kwargs(),
         )
 
     def _collect_telemetry(self) -> tuple[HostResourceTelemetry, bool, dict[str, Any]]:
@@ -321,6 +570,40 @@ class DockerSeatRuntime:
                 logger.debug("Failed to remove orphan container %s: %s", name, exc)
         return removed
 
+    def stage_chromium_download_config(
+        self,
+        *,
+        local_dir: str = CHROMIUM_LOCAL_DOWNLOAD_DIR,
+        mount_dir: str = CHROMIUM_MOUNT_DOWNLOAD_DIR,
+    ) -> dict[str, Any]:
+        """Return the Chromium atomic local-download setup configuration and script."""
+        return {
+            "local_dir": local_dir,
+            "mount_dir": mount_dir,
+            "setup_script": build_chromium_local_download_setup_script(
+                local_dir=local_dir,
+                mount_dir=mount_dir,
+            ),
+        }
+
+    def transfer_finalized_downloads(
+        self,
+        staging_dir: Path,
+        target_mount_dir: Path,
+        *,
+        baseline_names: set[str] | None = None,
+        timeout_s: float = 30.0,
+        poll_interval_s: float = 0.25,
+    ) -> list[dict[str, Any]]:
+        """Finalize verified downloads from container staging into the host mount directory."""
+        return finalize_staged_downloads(
+            staging_dir,
+            target_mount_dir,
+            baseline_names=baseline_names,
+            timeout_s=timeout_s,
+            poll_interval_s=poll_interval_s,
+        )
+
     def run_tier(
         self,
         seat_count: int,
@@ -330,6 +613,7 @@ class DockerSeatRuntime:
         width: int = 320,
         height: int = 240,
         timeout_s: float = 300.0,
+        host_download_dir: Path | None = None,
     ) -> dict[str, Any]:
         """Run an isolated hardware-input seat tier inside an ephemeral Docker container."""
         if int(seat_count) < 1:
@@ -375,18 +659,25 @@ class DockerSeatRuntime:
                 "--label",
                 self.CONTAINER_LABEL,
                 "--shm-size=1g",
-                self.image_tag,
-                "run-seats",
-                "--count",
-                str(int(seat_count)),
-                "--base-display",
-                str(int(base_display)),
-                "--width",
-                str(int(width)),
-                "--height",
-                str(int(height)),
-                "--json",
             ]
+            if host_download_dir is not None:
+                for mount_spec in build_chromium_atomic_download_mounts(host_download_dir):
+                    cmd.extend(["-v", mount_spec])
+            cmd.extend(
+                [
+                    self.image_tag,
+                    "run-seats",
+                    "--count",
+                    str(int(seat_count)),
+                    "--base-display",
+                    str(int(base_display)),
+                    "--width",
+                    str(int(width)),
+                    "--height",
+                    str(int(height)),
+                    "--json",
+                ]
+            )
             proc = self._run_docker(cmd, timeout_s=timeout_s, check=False)
             proc_returncode = proc.returncode
             proc_stderr = proc.stderr

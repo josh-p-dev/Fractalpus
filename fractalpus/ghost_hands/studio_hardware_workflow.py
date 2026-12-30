@@ -194,6 +194,16 @@ def _steps_for_app(app_id: str, backend: str) -> list[StudioWorkflowStep]:
     if app_id == "blender":
         return [
             StudioWorkflowStep(
+                step_id="blender_dismiss_modal_focus_viewport",
+                app_id="blender",
+                description="Dismiss any modal/File-View overlay with Escape and focus Blender 3D viewport",
+                action_kind="key_press",
+                input_backend=backend,
+                start_xy=(640, 360),
+                end_xy=(640, 360),
+                keystroke_label="Escape",
+            ),
+            StudioWorkflowStep(
                 step_id="blender_viewport_orbit",
                 app_id="blender",
                 description="Orbit Blender 3D viewport via hardware mouse drag",

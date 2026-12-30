@@ -54,6 +54,9 @@ from fractalpus.ghost_hands.docker_seat_runtime import (
     get_host_cursor_pos,
 )
 from fractalpus.ghost_hands.input_purity_gate import INPUT_PURITY_EXIT_CODE
+from fractalpus.ghost_hands.live_multiseat_crucible import (
+    verify_3seat_studio_capture_dir,
+)
 from fractalpus.ghost_hands.purity_auditor import (
     audit_capture_bundle,
     seal_receipt_chain,
@@ -457,6 +460,19 @@ def _default_seat_runner(
                 "frames": png_paths,
                 "png_paths": png_paths,
             }
+            driver_passed = bool(res.get("passed", True)) if isinstance(res, Mapping) else bool(res)
+            temp_leftovers = [
+                str(p)
+                for p in seat_dir.rglob("*")
+                if p.is_file()
+                and (
+                    p.name.startswith(".org.chromium.Chromium.")
+                    or p.name.endswith(".crdownload")
+                )
+            ]
+            if temp_leftovers:
+                artifacts["temp_download_leftovers"] = temp_leftovers
+            seat_passed = driver_passed and not temp_leftovers
         else:
             asset_payload = {
                 "asset_id": "polyhaven_cc0_texture",
@@ -466,6 +482,7 @@ def _default_seat_runner(
             wm_class = "chromium"
             actions = 1
             artifacts = {"mode": "dry_run", "output_dir": str(seat_dir)}
+            seat_passed = True
 
         atlas_payload_json = json.dumps(asset_payload, sort_keys=True, default=str)
         atlas_dirty_hash = hashlib.sha256(atlas_payload_json.encode("utf-8")).hexdigest()[:16]
@@ -498,10 +515,11 @@ def _default_seat_runner(
         asset_ready_event.set()
         return {
             "image": _SEAT_DEFAULT_IMAGES[SEAT_BROWSER],
-            "passed": True,
+            "passed": seat_passed,
             "wm_class": wm_class,
             "actions_executed": actions,
             "backend": "xdotool_xtest",
+            "isolation_mode": "docker_xvfb_isolated",
             "artifacts": artifacts,
             "jev_receipt": {"model_slug": MODEL_SLUG_JEV_1_16_0, "source": "shared_cache_writer"},
             "world_state_events": ws_events,
@@ -529,6 +547,11 @@ def _default_seat_runner(
                 expected_effect="Blender 3D viewport updated with scene composition and PolyHaven CC0 texture",
                 cache_hit=bool(grounding_hit.ok),
             )
+            driver_passed = bool(res.get("passed", True)) if isinstance(res, Mapping) else bool(res)
+            has_real_frames = any(
+                Path(p).is_file() and Path(p).stat().st_size > 0 for p in png_paths
+            )
+            seat_passed = driver_passed and has_real_frames
         else:
             artifacts = {
                 "mode": "dry_run",
@@ -537,12 +560,14 @@ def _default_seat_runner(
             }
             actions = 1
             jev_receipt = {"model_slug": MODEL_SLUG_JEV_1_16_0, "cache_hit": bool(grounding_hit.ok)}
+            seat_passed = True
         return {
             "image": _SEAT_DEFAULT_IMAGES[SEAT_BLENDER],
-            "passed": True,
+            "passed": seat_passed,
             "wm_class": "blender",
             "actions_executed": actions,
             "backend": "xdotool_xtest",
+            "isolation_mode": "docker_xvfb_isolated",
             "artifacts": artifacts,
             "jev_receipt": jev_receipt,
             "world_state_events": ws_events,
@@ -565,15 +590,30 @@ def _default_seat_runner(
         if wav_path is not None:
             artifacts["wav_path"] = wav_path
         actions = 4
+        driver_passed = bool(res.get("passed", True)) if isinstance(res, Mapping) else bool(res)
+        wav_verif = res.get("orchestral_wav_verification") if isinstance(res, Mapping) else None
+        wav_verif_ok = (
+            bool(wav_verif.get("passed", False))
+            if isinstance(wav_verif, Mapping)
+            else True
+        )
+        has_real_wav = (
+            wav_path is not None
+            and Path(wav_path).is_file()
+            and Path(wav_path).stat().st_size > 44
+        )
+        seat_passed = driver_passed and wav_verif_ok and has_real_wav
     else:
         artifacts = {"mode": "dry_run", "output_dir": str(seat_dir)}
         actions = 1
+        seat_passed = True
     return {
         "image": _SEAT_DEFAULT_IMAGES[SEAT_AUDIO],
-        "passed": True,
+        "passed": seat_passed,
         "wm_class": "lmms",
         "actions_executed": actions,
         "backend": "xdotool_xtest",
+        "isolation_mode": "docker_xvfb_isolated",
         "artifacts": artifacts,
         "jev_receipt": {"model_slug": MODEL_SLUG_JEV_1_16_0, "cache_hit": bool(grounding_hit.ok)},
         "world_state_events": ws_events,
@@ -615,6 +655,9 @@ def _collect_media_inputs(
                     detected_fps = fps_val
             except (TypeError, ValueError):
                 pass
+    anim_frames = [p for p in frames if p.stem.lower().startswith("anim_frame_")]
+    if anim_frames:
+        frames = sorted(anim_frames, key=lambda p: p.name)
     return frames, wav_path, video_path, detected_fps
 
 
@@ -645,6 +688,7 @@ def run_real_3seat_studio_choreography(
     purity_chain = PurityReceiptChain()
     chain_lock = threading.Lock()
     all_violations: list[str] = []
+    isolation_signals: dict[str, dict[str, Any]] = {}
 
     def _invoke_seat(seat_id: str) -> SeatRunResult:
         started = time.monotonic()
@@ -725,6 +769,20 @@ def run_real_3seat_studio_choreography(
                 backend = str(raw.get("backend", backend))
                 command = raw.get("command")
                 payload = raw.get("payload")
+                with chain_lock:
+                    isolation_signals[seat_id] = {
+                        "explicit_backend": "backend" in raw,
+                        "backend": backend,
+                        "isolation_mode": raw.get("isolation_mode"),
+                        "agent_host_input_injected": bool(
+                            raw.get("agent_host_input_injected", False)
+                            or raw.get("desktop_1_cursor_steal", False)
+                        ),
+                        "host_focus_stolen": bool(
+                            raw.get("host_focus_stolen", False)
+                            or raw.get("desktop_1_focus_steal", False)
+                        ),
+                    }
             else:
                 passed = bool(raw)
 
@@ -837,18 +895,62 @@ def run_real_3seat_studio_choreography(
     cursor_after = cursor_fn()
     if cursor_before is None and cursor_after is None:
         delta: tuple[int, int] | None = None
-        zero_interference = True
     elif cursor_before is not None and cursor_after is not None:
         delta = (cursor_after[0] - cursor_before[0], cursor_after[1] - cursor_before[1])
-        zero_interference = delta == (0, 0)
     else:
         delta = None
-        zero_interference = False
+
+    _host_backends = {"win32_sendinput", "macos_cgevent", "ghost_hands_cli_sendinput", "host_desktop"}
+    _isolated_backends = {"xdotool_xtest", "x11_xtest", "xtest", "docker_xvfb_isolated"}
+    explicit_host_backend = any(
+        sig.get("backend") in _host_backends or sig.get("isolation_mode") == "host_desktop"
+        for sig in isolation_signals.values()
+    )
+    explicit_isolated = (
+        live
+        or seat_runners is None
+        or any(
+            sig.get("isolation_mode") == "docker_xvfb_isolated"
+            or (sig.get("explicit_backend") and sig.get("backend") in _isolated_backends)
+            for sig in isolation_signals.values()
+        )
+    )
+    isolation_mode = (
+        "docker_xvfb_isolated"
+        if (explicit_isolated and not explicit_host_backend)
+        else "host_desktop"
+    )
+    agent_host_input_injected = any(
+        bool(sig.get("agent_host_input_injected", False))
+        for sig in isolation_signals.values()
+    ) or explicit_host_backend
+    host_focus_stolen = any(
+        bool(sig.get("host_focus_stolen", False))
+        for sig in isolation_signals.values()
+    )
+    human_cursor_moved_px = list(delta) if delta is not None else [0, 0]
+
+    if isolation_mode == "docker_xvfb_isolated":
+        zero_interference = (not agent_host_input_injected) and (not host_focus_stolen)
+    else:
+        if cursor_before is None and cursor_after is None:
+            cursor_clean = True
+        elif delta is not None:
+            cursor_clean = delta == (0, 0)
+            if not cursor_clean:
+                agent_host_input_injected = True
+        else:
+            cursor_clean = False
+        zero_interference = cursor_clean and (not agent_host_input_injected) and (not host_focus_stolen)
 
     host_cursor_proof = {
         "before": list(cursor_before) if cursor_before is not None else None,
         "after": list(cursor_after) if cursor_after is not None else None,
         "delta": list(delta) if delta is not None else None,
+        "human_cursor_moved_px": human_cursor_moved_px,
+        "isolation_mode": isolation_mode,
+        "agent_host_input_injected": agent_host_input_injected,
+        "host_focus_stolen": host_focus_stolen,
         "zero_interference": zero_interference,
     }
 
@@ -903,7 +1005,12 @@ def run_real_3seat_studio_choreography(
                 mux_frames_dir.mkdir(parents=True, exist_ok=True)
                 for idx, frame_path in enumerate(frames, start=1):
                     shutil.copy2(frame_path, mux_frames_dir / f"frame_{idx:04d}.png")
-                mux_fps = detected_fps if detected_fps is not None else (24 if len(frames) >= 12 else 1)
+                if detected_fps is not None:
+                    mux_fps = detected_fps
+                elif len(frames) >= 12:
+                    mux_fps = max(1, min(4, len(frames) // 4))
+                else:
+                    mux_fps = 1
                 mux_res = active_mux(
                     audio_path=wav_path,
                     output_dir=validated_dir,
@@ -956,14 +1063,23 @@ def run_real_3seat_studio_choreography(
     # Write sealed audit receipts for purity_auditor when live frames exist or bundle has no receipts yet
     raw_audit_entries: list[dict[str, Any]] = []
     base_ts_ms = int(time.time() * 1000)
+    mux_mp4_path: str | None = None
+    if av_mux_proof.get("status") == "ok" and av_mux_proof.get("path"):
+        cand_mp4 = Path(str(av_mux_proof["path"]))
+        if cand_mp4.is_file():
+            mux_mp4_path = str(cand_mp4)
     for idx, seat in enumerate(ordered_seats):
         seat_pngs = [
             Path(str(p))
             for p in (seat.artifacts.get("frames") or seat.artifacts.get("png_paths") or ())
             if Path(str(p)).is_file()
         ]
+        before_frame_path: str | None = None
+        after_frame_path: str | None = None
         if len(seat_pngs) >= 2:
-            _, _, pre_sha, post_sha = _select_before_after_frames(seat_pngs)
+            bf, af, pre_sha, post_sha = _select_before_after_frames(seat_pngs)
+            before_frame_path = str(bf)
+            after_frame_path = str(af)
             pixel_delta = 0.05 if pre_sha != post_sha else 0.0
         else:
             pre_sha = hashlib.sha256(f"{active_run_id}:{seat.seat_id}:pre".encode()).hexdigest()
@@ -973,6 +1089,19 @@ def run_real_3seat_studio_choreography(
                 else pre_sha
             )
             pixel_delta = 0.05 if seat.purity_passed else 0.0
+        seat_anim_frames = [
+            str(p) for p in seat_pngs if p.stem.lower().startswith("anim_frame_")
+        ]
+        raw_seat_wav = (
+            seat.artifacts.get("wav_path")
+            or seat.artifacts.get("audio_wav")
+            or seat.artifacts.get("output_wav")
+        )
+        audio_clip_path = (
+            str(Path(str(raw_seat_wav)))
+            if raw_seat_wav and Path(str(raw_seat_wav)).is_file()
+            else None
+        )
         hw_events = [
             {
                 "backend": "x11_xtest",
@@ -1006,19 +1135,45 @@ def run_real_3seat_studio_choreography(
                 "hardware_telemetry": hw_telemetry,
             },
         )
-        raw_audit_entries.append(
-            {
-                "seat_id": seat.seat_id,
-                "before_sha256": pre_sha,
-                "pre_capture_sha256": pre_sha,
-                "after_sha256": post_sha,
-                "post_capture_sha256": post_sha,
-                "pixel_delta": pixel_delta,
-                "hardware_telemetry": hw_telemetry,
-                "shortcut_bypass_detected": not seat.purity_passed,
-                "hardware_input_events": hw_events,
-            }
-        )
+        audit_entry: dict[str, Any] = {
+            "seat_id": seat.seat_id,
+            "before_sha256": pre_sha,
+            "pre_capture_sha256": pre_sha,
+            "after_sha256": post_sha,
+            "post_capture_sha256": post_sha,
+            "pixel_delta": pixel_delta,
+            "hardware_telemetry": hw_telemetry,
+            "shortcut_bypass_detected": not seat.purity_passed,
+            "hardware_input_events": hw_events,
+        }
+        if (
+            before_frame_path is not None
+            and after_frame_path is not None
+            and (
+                live
+                or (
+                    Path(before_frame_path).stat().st_size >= 67
+                    and Path(after_frame_path).stat().st_size >= 67
+                )
+            )
+        ):
+            audit_entry["before_frame"] = before_frame_path
+            audit_entry["after_frame"] = after_frame_path
+            audit_entry["pre_capture_path"] = before_frame_path
+            audit_entry["post_capture_path"] = after_frame_path
+        if seat_anim_frames and (
+            live or all(Path(p).stat().st_size >= 67 for p in seat_anim_frames)
+        ):
+            audit_entry["anim_frames"] = seat_anim_frames
+        if audio_clip_path is not None and (
+            live or Path(audio_clip_path).stat().st_size > 44
+        ):
+            audit_entry["audio_clip_path"] = audio_clip_path
+        if mux_mp4_path is not None and (
+            live or Path(mux_mp4_path).stat().st_size > 64
+        ):
+            audit_entry["mp4_path"] = mux_mp4_path
+        raw_audit_entries.append(audit_entry)
     sealed_audit_entries = seal_receipt_chain(raw_audit_entries)
     audit_receipts_path = validated_dir / "purity_receipts.json"
     audit_receipts_path.write_text(
@@ -1042,9 +1197,16 @@ def run_real_3seat_studio_choreography(
     if not purity_audit_ok:
         all_violations.append("PURITY_AUDIT_FAILED: purity_audit.ok must be True")
 
+    if agent_host_input_injected or host_focus_stolen:
+        all_violations.append(
+            f"HOST_ISOLATION_VIOLATION: agent_host_input_injected={agent_host_input_injected} "
+            f"host_focus_stolen={host_focus_stolen}"
+        )
+
     all_passed = (
         all(seat.passed and seat.purity_passed for seat in ordered_seats)
         and purity_audit_ok
+        and zero_interference
         and not all_violations
     )
     exit_code = 0 if all_passed else INPUT_PURITY_EXIT_CODE
@@ -1087,6 +1249,12 @@ def run_real_3seat_studio_choreography(
 
     manifest_path = validated_dir / MANIFEST_FILENAME
     manifest_path.write_text(json.dumps(manifest.to_dict(), indent=2, sort_keys=True), encoding="utf-8")
+    if live:
+        capture_verification = verify_3seat_studio_capture_dir(validated_dir)
+        (validated_dir / "capture_verification_receipt.json").write_text(
+            json.dumps(capture_verification, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
     return manifest, manifest_path
 
 

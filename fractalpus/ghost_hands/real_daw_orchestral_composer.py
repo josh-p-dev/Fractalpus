@@ -224,18 +224,21 @@ def build_lmms_config_xml(
     working_dir: str = "/root/Documents/lmms/",
     audio_iface: str = "pulseaudio",
     sf2_dir: str = "/usr/share/sounds/sf2",
+    default_sf2: str = DEFAULT_GM_SOUNDFONT_PATHS[0],
+    pulse_device: str = "studio_out",
     show_splash: bool = False,
 ) -> str:
-    """Build a minimal ``.lmmsrc.xml`` so LMMS boots straight into its GUI workspace."""
+    """Build a ``.lmmsrc.xml`` so LMMS 1.2.2 skips first-run setup and uses PulseAudio."""
     splash_val = "1" if show_splash else "0"
     lmms_ver = ".".join(map(str, (1, 2, 2)))
     return (
         '<?xml version="1.0"?>\n'
         f"<lmms version={quoteattr(lmms_ver)}>\n"
-        f"  <app showsplash={quoteattr(splash_val)} displaydbfs=\"0\"/>\n"
-        f"  <mixer audioiface={quoteattr(audio_iface)} framesperaudiobuffer=\"256\" hqaudio=\"0\"/>\n"
-        '  <audiopulseaudio device="" channels="2"/>\n'
-        f"  <paths workingdir={quoteattr(working_dir)} sf2dir={quoteattr(sf2_dir)}/>\n"
+        f'  <app showsplash={quoteattr(splash_val)} displaydbfs="0" openlastproject="0" nommpz="0" disablebackup="1"/>\n'
+        '  <general tooltips="0" oneinstrumenttrackwindow="0"/>\n'
+        f'  <mixer audioiface={quoteattr(audio_iface)} framesperaudiobuffer="256" hqaudio="0" mididev=""/>\n'
+        f'  <audiopulseaudio device={quoteattr(pulse_device)} channels="2"/>\n'
+        f"  <paths workingdir={quoteattr(working_dir)} sf2dir={quoteattr(sf2_dir)} defaultsf2={quoteattr(default_sf2)}/>\n"
         "</lmms>\n"
     )
 
@@ -273,6 +276,7 @@ def render_lmms_mmp_xml(score: OrchestralScoreSpec) -> str:
     bar_ticks = ticks_per_beat * ts_num
 
     for track in score.tracks:
+        sf2_src = (track.sf2_path or "").strip() or DEFAULT_GM_SOUNDFONT_PATHS[0]
         vol = max(0, min(200, round(float(track.mixer_volume) * 100)))
         pan = max(-100, min(100, round(float(track.pan) * 100)))
         max_end_ticks = max(
@@ -297,7 +301,7 @@ def render_lmms_mmp_xml(score: OrchestralScoreSpec) -> str:
                     f'chorusLevel="2" chorusNum="3" chorusOn="0" chorusSpeed="0.3" gain="1" '
                     f'patch="{int(track.gm_program)}" reverbDamping="0" reverbLevel="0.9" '
                     f'reverbOn="0" reverbRoomSize="0.2" reverbWidth="0.5" '
-                    f"src={quoteattr(track.sf2_path)}/>"
+                    f"src={quoteattr(sf2_src)}/>"
                 ),
                 "          </instrument>",
                 '          <eldata ftype="0" fcut="14000" fwet="0" fres="0.5"/>',

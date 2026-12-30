@@ -43,6 +43,7 @@ from fractalpus.ghost_hands.errors import (
     TerminalUIError,
 )
 from fractalpus.ghost_hands.pool_scheduler import probe_live_host_headroom
+from fractalpus.ghost_hands.real_browser_bridge import CanonLawViolationError
 from fractalpus.ghost_hands.standing_authority import (
     IMMUTABLE_HARD_WALLS,
     StandingAuthorityEnvelope,
@@ -109,6 +110,88 @@ _RECONNECTABLE_ERROR_MARKERS: tuple[str, ...] = (
     "broken pipe",
     "eof",
 )
+
+
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+_CDP_DOM_MUTATION_PATTERNS: tuple[str, ...] = (
+    ".click(",
+    ".submit(",
+    ".focus(",
+    ".value =",
+    ".value=",
+    "dispatchEvent(",
+    "innerHTML =",
+    "innerHTML=",
+    "outerHTML =",
+    "outerHTML=",
+    "setAttribute(",
+    "removeAttribute(",
+    "appendChild(",
+    "removeChild(",
+)
+
+_BANNED_MUTATION_MECHANISMS: frozenset[str] = frozenset({
+    "cdp_runtime_evaluate",
+    "runtime_evaluate",
+    "js_injection",
+    "urllib_bypass",
+    "curl_bypass",
+    "api_download_bypass",
+    "wm_settext",
+    "osc_bypass",
+})
+
+_ALLOWED_HARDWARE_MECHANISMS: frozenset[str] = frozenset({
+    "os_hardware_mouse",
+    "os_hardware_keyboard",
+    "hardware_click",
+    "hardware_type",
+    "hardware_scroll",
+    "hardware_drag",
+    "send_input",
+    "cgevent",
+    "xdotool",
+    "ydotool",
+    "ghost_hands_hardware",
+})
+
+
+def assert_read_only_cdp_expression(expression: str) -> None:
+    """Assert that a CDP ``Runtime.evaluate`` JS expression performs no DOM mutation.
+
+    Raises :class:`CanonLawViolationError` if any mutation pattern is found.
+    Pure read-only perception expressions (e.g. ``document.title``,
+    ``document.documentElement.outerHTML``, ``location.href``,
+    ``getBoundingClientRect()``, ``performance.getEntriesByType(...)``) are allowed.
+    """
+    expr = expression or ""
+    for pattern in _CDP_DOM_MUTATION_PATTERNS:
+        if pattern in expr:
+            raise CanonLawViolationError(
+                f"Canon Law 1 violation: CDP Runtime.evaluate expression contains banned DOM mutation pattern {pattern!r}."
+            )
+
+
+def enforce_canon_law_1_browser_action(action: str, *, mechanism: str, url: str = "") -> None:
+    """Enforce Canon Law 1 hardware-input browser action policy.
+
+    Rejects banned mutation mechanisms with :class:`CanonLawViolationError` and
+    permits OS hardware-level input mechanisms.
+    """
+    mech = (mechanism or "").strip().lower()
+    if mech in _BANNED_MUTATION_MECHANISMS:
+        target = f" on {url!r}" if url else ""
+        raise CanonLawViolationError(
+            f"Canon Law 1 violation: mechanism {mechanism!r} is banned for browser action {action!r}{target}."
+        )
+    if mech in _ALLOWED_HARDWARE_MECHANISMS:
+        return
+    if mech:
+        target = f" on {url!r}" if url else ""
+        raise CanonLawViolationError(
+            f"Canon Law 1 violation: mechanism {mechanism!r} is not an approved OS hardware input mechanism for browser action {action!r}{target}."
+        )
 
 
 def _truthy_env(name: str) -> bool:
@@ -460,6 +543,9 @@ class BrowserExecutorConfig:
     per_tab_ram_mb: float = TIER01_PER_TAB_RAM_MB
     fail_on_immutable_wall: bool = False
     timeout_seconds: float = 30.0
+    profile_dir: Path | str | None = None
+    tab_group_id: str | None = None
+    focus_theft_guard: bool = True
 
 
 @runtime_checkable
@@ -535,6 +621,13 @@ class LoopbackHttpTransport:
         timeout_seconds: float = 30.0,
         validate: bool = True,
     ) -> dict[str, Any]:
+        parsed = urlparse((url or "").strip())
+        host = (parsed.hostname or "").lower()
+        if host not in _LOOPBACK_HOSTS:
+            raise CanonLawViolationError(
+                "LoopbackHttpTransport is strictly scoped to loopback/test servers; "
+                "use real browser hardware UI clicks for external URLs."
+            )
         if validate:
             validate_navigation_url(
                 url,
@@ -620,9 +713,17 @@ class CDPLiveTransport:
 
     name: str = "cdp_live_auto"
 
-    def __init__(self, *, mode: str = "auto") -> None:
+    def __init__(
+        self,
+        *,
+        mode: str = "auto",
+        hardware_dispatcher: Any | None = None,
+        enforce_hardware_input: bool = False,
+    ) -> None:
         normalized = (mode or "auto").strip().lower()
         self.mode = "auto" if normalized == "auto_dual" else normalized
+        self.hardware_dispatcher = hardware_dispatcher
+        self.enforce_hardware_input = bool(enforce_hardware_input)
         self._session: Any = None
         self._transport: Any = None
         self._channel: Any = None
@@ -733,11 +834,52 @@ class CDPLiveTransport:
                 "body": "",
                 "error": f"missing_selector: action {action!r} requires a selector",
             }
+        if self.enforce_hardware_input and self.hardware_dispatcher is None:
+            raise CanonLawViolationError(
+                f"Canon Law 1 violation: enforce_hardware_input=True requires a hardware_dispatcher for browser action {act!r}."
+            )
         channel = await self._ensure_channel()
         tab = await channel.create_tab(url="about:blank", timeout=timeout_seconds)
         try:
             nav_resp = await channel.navigate(tab.session_id, url, timeout=timeout_seconds)
             sel_json = json.dumps(selector)
+            if self.hardware_dispatcher is not None:
+                rect_expr = (
+                    f"(function(){{var el=document.querySelector({sel_json});"
+                    "if(!el)return null;"
+                    "var r=el.getBoundingClientRect();"
+                    "return {x:r.left+r.width/2,y:r.top+r.height/2,width:r.width,height:r.height};})()"
+                )
+                assert_read_only_cdp_expression(rect_expr)
+                rect = await channel.evaluate(
+                    tab.session_id,
+                    rect_expr,
+                    return_by_value=True,
+                    timeout=timeout_seconds,
+                )
+                if not rect or not isinstance(rect, Mapping):
+                    return {
+                        "url": url,
+                        "status_code": None,
+                        "headers": {},
+                        "body": "",
+                        "error": f"selector_not_found: {selector!r}",
+                    }
+                disp_res = self.hardware_dispatcher(
+                    action=act,
+                    x=float(rect.get("x", 0.0)),
+                    y=float(rect.get("y", 0.0)),
+                    value=value,
+                    url=url,
+                )
+                if inspect.isawaitable(disp_res):
+                    await disp_res
+                res = await self._extract_page_snapshot(channel, tab.session_id, url, nav_resp, timeout_seconds)
+                res["action_executed"] = action
+                res["selector"] = selector
+                res["value"] = value
+                res["hardware_input"] = True
+                return res
             if act == "click":
                 click_res = await channel.evaluate(
                     tab.session_id,
@@ -1205,6 +1347,10 @@ class BrowserExecutor:
             url=task.url,
             status=TAB_STATUS_RUNNING,
             transport_name=getattr(self.transport, "name", type(self.transport).__name__),
+            metadata={
+                "tab_group_id": self.config.tab_group_id,
+                "focus_theft_guard": self.config.focus_theft_guard,
+            },
         )
 
         # 1. Fail-closed kill switch
@@ -1789,10 +1935,12 @@ __all__ = [
     "TIER2_PER_TAB_RAM_MB",
     "TabExecutionResult",
     "TierPolicy",
+    "assert_read_only_cdp_expression",
     "check_kill_switch",
     "detect_challenge_wall",
     "detect_immutable_wall",
     "emit_cul_decision_effect",
+    "enforce_canon_law_1_browser_action",
     "extract_title_and_text",
     "fence_untrusted_web_content",
     "is_kill_switch_engaged",

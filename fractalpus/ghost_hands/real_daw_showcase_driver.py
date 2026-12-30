@@ -658,16 +658,29 @@ def run_real_daw_docker_seat(
     rec_duration = max(1, round(float(duration_s)))
 
     # Boot Xvfb + Openbox + PulseAudio virtual null sink, pre-seed LMMS workingdir
-    # & .lmmsrc.xml (avoiding first-run modal dialog), launch real DAW with our
-    # original 3-track orchestral .mmp project, wait up to 15s (30 x 0.5s) for
-    # WM_CLASS, capture before/after PNGs via x11grab, execute Canon Law 1 XTest
-    # actions, and record live PulseAudio monitor output.
+    # & .lmmsrc.xml (avoiding first-run modal dialog), auto-detect fallback .sf2 if
+    # FluidR3_GM.sf2 is missing, launch real DAW with our original 3-track orchestral
+    # .mmp project, wait up to 15s (30 x 0.5s) for WM_CLASS, capture before/after
+    # PNGs via x11grab, dismiss any Setup LMMS / secondary modal via genuine XTest,
+    # execute Canon Law 1 XTest actions, and record live PulseAudio monitor output.
     lmms_preseed_cmd = (
         "mkdir -p /root/Documents/lmms/projects /root/Documents/lmms/samples; "
         "cp /workspace/out/lmmsrc.xml /root/.lmmsrc.xml; "
         'if [ -n "${HOME:-}" ] && [ "$HOME" != "/root" ]; then '
         'mkdir -p "$HOME/Documents/lmms/projects" "$HOME/Documents/lmms/samples"; '
         'cp /workspace/out/lmmsrc.xml "$HOME/.lmmsrc.xml"; '
+        "fi; "
+        "if [ ! -f /usr/share/sounds/sf2/FluidR3_GM.sf2 ]; then "
+        "fallback_sf2=$(find /usr/share/sounds/sf2 /usr/share/soundfonts "
+        "-maxdepth 2 -type f -name '*.sf2' 2>/dev/null | head -n 1); "
+        'if [ -n "$fallback_sf2" ]; then '
+        'sed -i "s|/usr/share/sounds/sf2/FluidR3_GM.sf2|$fallback_sf2|g" '
+        "/workspace/out/original_orchestral_score.mmp /root/.lmmsrc.xml 2>/dev/null || true; "
+        'if [ -n "${HOME:-}" ] && [ "$HOME" != "/root" ] && [ -f "$HOME/.lmmsrc.xml" ]; then '
+        'sed -i "s|/usr/share/sounds/sf2/FluidR3_GM.sf2|$fallback_sf2|g" '
+        '"$HOME/.lmmsrc.xml" 2>/dev/null || true; '
+        "fi; "
+        "fi; "
         "fi; "
         if daw_name == "lmms"
         else ""
@@ -678,15 +691,40 @@ def run_real_daw_docker_seat(
         else daw_name
     )
     lmms_dismiss_dialog_cmd = (
+        "for attempt in $(seq 1 20); do "
         'setup_wid=$(xdotool search --onlyvisible --name "Setup LMMS" 2>/dev/null | head -n 1); '
-        'if [ -n "$setup_wid" ]; then '
+        'if [ -z "$setup_wid" ]; then break; fi; '
         'xdotool windowactivate --sync "$setup_wid" >/dev/null 2>&1 || true; '
+        "sleep 0.2; "
+        'eval "$(xdotool getwindowgeometry --shell "$setup_wid" 2>/dev/null)" || true; '
+        'if [ -n "${X:-}" ] && [ -n "${Y:-}" ] && [ -n "${WIDTH:-}" ] && [ -n "${HEIGHT:-}" ]; then '
+        "ok_x=$((X + WIDTH - 70)); "
+        "ok_y=$((Y + HEIGHT - 28)); "
+        'xdotool mousemove --sync "$ok_x" "$ok_y" click 1 >/dev/null 2>&1 || true; '
+        "fi; "
+        "sleep 0.4; "
+        'if [ -n "$(xdotool search --onlyvisible --name "Setup LMMS" 2>/dev/null | head -n 1)" ]; then '
+        "xdotool key Return >/dev/null 2>&1 || true; "
         "sleep 0.3; "
         "fi; "
-        "xdotool mousemove --sync 718 577 click 1 >/dev/null 2>&1 || true; "
-        "sleep 2; "
+        'if [ -n "$(xdotool search --onlyvisible --name "Setup LMMS" 2>/dev/null | head -n 1)" ]; then '
+        "xdotool key alt+o >/dev/null 2>&1 || true; "
+        "sleep 0.3; "
+        "fi; "
+        "done; "
+        'for modal_name in "Tip of the Day" "Working directory"; do '
+        'modal_wid=$(xdotool search --onlyvisible --name "$modal_name" 2>/dev/null | head -n 1); '
+        'if [ -n "$modal_wid" ]; then '
+        'xdotool windowactivate --sync "$modal_wid" >/dev/null 2>&1 || true; '
+        "sleep 0.2; "
         "xdotool key Return >/dev/null 2>&1 || true; "
-        "sleep 1.0; "
+        "sleep 0.3; "
+        'if [ -n "$(xdotool search --onlyvisible --name "$modal_name" 2>/dev/null | head -n 1)" ]; then '
+        "xdotool key Escape >/dev/null 2>&1 || true; "
+        "sleep 0.3; "
+        "fi; "
+        "fi; "
+        "done; "
         "wid=$(xdotool search --onlyvisible --class lmms 2>/dev/null | tail -n 1); "
         '[ -n "$wid" ] && xdotool windowactivate --sync "$wid" >/dev/null 2>&1 || true; '
         if daw_name == "lmms"
@@ -699,6 +737,7 @@ def run_real_daw_docker_seat(
         "pulseaudio --start --exit-idle-time=-1 >/dev/null 2>&1 || true; "
         "pactl load-module module-null-sink sink_name=studio_out >/dev/null 2>&1 || true; "
         "pactl set-default-sink studio_out >/dev/null 2>&1 || true; "
+        "export PULSE_SINK=studio_out; "
         f"{lmms_preseed_cmd}"
         f"{daw_launch_cmd} >/dev/null 2>&1 & "
         "wid=''; "
@@ -721,7 +760,7 @@ def run_real_daw_docker_seat(
         f"{lmms_dismiss_dialog_cmd}"
         "sh /workspace/out/xtest_actions.sh >/dev/null 2>&1 || true; "
         '[ -n "$wid" ] && xdotool windowactivate --sync "$wid" >/dev/null 2>&1 || true; '
-        "xdotool key F9 >/dev/null 2>&1 || true; "
+        "xdotool key F5 >/dev/null 2>&1 || true; "
         "sleep 0.5; "
         "xdotool key space >/dev/null 2>&1 || true; "
         f"ffmpeg -y -f pulse -i studio_out.monitor -t {rec_duration} -ac 2 -ar 44100 "
@@ -737,6 +776,8 @@ def run_real_daw_docker_seat(
         "--rm",
         "-e",
         f"DISPLAY=:{display}",
+        "-e",
+        "PULSE_SINK=studio_out",
         "-v",
         f"{out_dir}:/workspace/out",
         image,
@@ -769,21 +810,51 @@ def run_real_daw_docker_seat(
         }
 
     wm_check = verify_real_daw_wm_class(run_proc.stdout)
-    wav_quality = verify_orchestral_wav_quality(wav_path) if wav_path.exists() else None
+    captured_wav_exists = wav_path.exists()
+    wav_quality = verify_orchestral_wav_quality(wav_path) if captured_wav_exists else None
     orchestral_wav_verification = (
-        verify_orchestral_mix_wav(wav_path) if wav_path.exists() else None
+        verify_orchestral_mix_wav(wav_path) if captured_wav_exists else None
     )
     before_after_verification = (
         verify_distinct_before_after_captures(before_png_path, after_png_path)
         if before_png_path.exists() and after_png_path.exists()
         else None
     )
-    return {
+    wm_ok = bool(wm_check.get("ok"))
+    wav_ok = (
+        captured_wav_exists
+        and orchestral_wav_verification is not None
+        and orchestral_wav_verification.get("passed") is True
+    )
+    overall_passed = wm_ok and wav_ok
+
+    failure_reason: str | None = None
+    if not overall_passed:
+        if not captured_wav_exists:
+            failure_reason = (
+                f"Silent/missing WAV capture: expected live audio file {wav_path} was not created."
+            )
+        elif not wav_ok:
+            wav_failures = (
+                orchestral_wav_verification.get("failures")
+                if isinstance(orchestral_wav_verification, Mapping)
+                else None
+            )
+            diag = (
+                "; ".join(str(f) for f in wav_failures)
+                if wav_failures
+                else "orchestral WAV quality gate failed"
+            )
+            failure_reason = f"Silent/flat WAV rejected by orchestral audio quality gate: {diag}"
+        else:
+            failure_reason = "Real DAW WM_CLASS verification failed."
+
+    result: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
-        "ok": True,
-        "passed": True,
-        "exit_code": 0,
-        "verification_level": "live_verified",
+        "ok": overall_passed,
+        "passed": overall_passed,
+        "exit_code": 0 if overall_passed else AUDIO_QUALITY_GATE_EXIT_CODE,
+        "verification_level": "live_verified" if overall_passed else "failed",
         "mode": "live",
         "daw": daw_name,
         "image": image,
@@ -791,7 +862,7 @@ def run_real_daw_docker_seat(
         "output_dir": str(out_dir),
         "wm_class_verification": wm_check,
         "captured_wav_path": str(wav_path),
-        "captured_wav_exists": wav_path.exists(),
+        "captured_wav_exists": captured_wav_exists,
         "before_png_path": str(before_png_path),
         "before_png_exists": before_png_path.exists(),
         "after_png_path": str(after_png_path),
@@ -806,6 +877,9 @@ def run_real_daw_docker_seat(
         "plan": plan,
         "timestamp_utc": _utc_now_iso(),
     }
+    if failure_reason is not None:
+        result["failure_reason"] = failure_reason
+    return result
 
 
 # ---------------------------------------------------------------------------

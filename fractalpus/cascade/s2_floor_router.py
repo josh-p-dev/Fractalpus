@@ -14,15 +14,19 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
 from fractalpus.budget.ledger import (
+    OPENROUTER_DEEPSEEK_V41_1214_BATCH_MODEL,
     OPENROUTER_DEEPSEEK_V41_1214_MODEL,
+    OPENROUTER_DEEPSEEK_V41_1214_TEE_MODEL,
     OPENROUTER_ENDPOINT,
     estimate_openrouter_cost_usd,
 )
@@ -32,6 +36,83 @@ S2_FLOOR_CACHE_DIRNAME: str = "s2_floor_cache"
 ROUTING_LEDGER_FILENAME: str = "routing_ledger.jsonl"
 DEFAULT_FRONTIER_INPUT_USD_PER_1M: float = 2.50
 DEFAULT_FRONTIER_OUTPUT_USD_PER_1M: float = 10.00
+DEFAULT_RETRY_AFTER_FALLBACK_SECONDS: float = 5.0
+
+
+def parse_retry_after_seconds(value: Any, *, now: float | None = None) -> float | None:
+    """Parse an HTTP ``Retry-After`` value (numeric delay or HTTP-date) into seconds."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        secs = float(value)
+        return max(secs, 0.0)
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        try:
+            secs = float(cleaned)
+            return max(secs, 0.0)
+        except ValueError:
+            pass
+        try:
+            dt = parsedate_to_datetime(cleaned)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            current = time.time() if now is None else float(now)
+            delta = dt.timestamp() - current
+            return max(delta, 0.0)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return None
+
+
+class ProviderCooldownTracker:
+    """Thread-safe in-memory cooldown tracker for rate-limited provider/model tiers."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cooldown_until: dict[str, float] = {}
+
+    def record_rate_limit(
+        self,
+        model: str,
+        retry_after_s: float | None,
+        now: float | None = None,
+    ) -> float:
+        current = time.time() if now is None else float(now)
+        delay = (
+            float(retry_after_s)
+            if retry_after_s is not None and retry_after_s >= 0.0
+            else DEFAULT_RETRY_AFTER_FALLBACK_SECONDS
+        )
+        until = current + delay
+        with self._lock:
+            existing = self._cooldown_until.get(model, 0.0)
+            self._cooldown_until[model] = max(existing, until)
+            return self._cooldown_until[model]
+
+    def is_cooling_down(self, model: str, now: float | None = None) -> bool:
+        return self.remaining_seconds(model, now=now) > 0.0
+
+    def remaining_seconds(self, model: str, now: float | None = None) -> float:
+        current = time.time() if now is None else float(now)
+        with self._lock:
+            until = self._cooldown_until.get(model)
+            if until is None:
+                return 0.0
+            rem = until - current
+            if rem <= 0.0:
+                self._cooldown_until.pop(model, None)
+                return 0.0
+            return round(rem, 6)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._cooldown_until.clear()
+
+
+_DEFAULT_COOLDOWN_TRACKER = ProviderCooldownTracker()
 
 
 @dataclass(frozen=True)
@@ -52,6 +133,13 @@ class S2FloorRouteResult:
     latency_ms: float
     provenance: str
     error: str | None = None
+    fallback_used: bool = False
+    fallback_tier_index: int = 0
+    fallback_attempts: tuple[dict[str, Any], ...] = ()
+    rate_limited_429: bool = False
+    retry_after_s: float | None = None
+    quality_score: float | None = None
+    daily_budget_usd: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -125,6 +213,81 @@ def _is_openrouter_key_configured() -> bool:
         return False
 
 
+def _build_fallback_tiers(primary_model: str, extra: Sequence[str] | None = None) -> tuple[str, ...]:
+    candidates: list[str] = [primary_model]
+    if extra:
+        candidates.extend(str(m).strip() for m in extra if str(m).strip())
+    else:
+        candidates.extend(
+            (
+                OPENROUTER_DEEPSEEK_V41_1214_MODEL,
+                OPENROUTER_DEEPSEEK_V41_1214_BATCH_MODEL,
+                OPENROUTER_DEEPSEEK_V41_1214_TEE_MODEL,
+            )
+        )
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in candidates:
+        if item and item not in seen:
+            seen.add(item)
+            deduped.append(item)
+    return tuple(deduped)
+
+
+def _extract_header_retry_after(headers: Any) -> Any:
+    if not isinstance(headers, Mapping):
+        return None
+    for k, v in headers.items():
+        if str(k).lower() == "retry-after":
+            return v
+    return None
+
+
+def _is_rate_limit_error(
+    *,
+    status_code: Any = None,
+    http_status: Any = None,
+    error: str | None = None,
+) -> bool:
+    for code in (status_code, http_status):
+        if code is not None:
+            try:
+                if int(code) == 429:
+                    return True
+            except (TypeError, ValueError):
+                pass
+    if error:
+        low = error.lower()
+        if "429" in low or "rate limit" in low or "rate-limit" in low:
+            return True
+    return False
+
+
+def _extract_retry_after_from_mapping(raw: Mapping[str, Any]) -> float | None:
+    for key in ("retry_after", "retry_after_s"):
+        if key in raw and raw.get(key) is not None:
+            parsed = parse_retry_after_seconds(raw.get(key))
+            if parsed is not None:
+                return parsed
+    hdr_val = _extract_header_retry_after(raw.get("headers"))
+    if hdr_val is not None:
+        return parse_retry_after_seconds(hdr_val)
+    return None
+
+
+def _extract_retry_after_from_exception(exc: BaseException) -> float | None:
+    for attr in ("retry_after", "retry_after_s"):
+        val = getattr(exc, attr, None)
+        if val is not None:
+            parsed = parse_retry_after_seconds(val)
+            if parsed is not None:
+                return parsed
+    hdr_val = _extract_header_retry_after(getattr(exc, "headers", None))
+    if hdr_val is not None:
+        return parse_retry_after_seconds(hdr_val)
+    return None
+
+
 def resolve_s2_floor_config(repo_root: Path | str | None = None) -> dict[str, Any]:
     """Resolve active S2 ``:floor`` model, provider sort, endpoint, and readiness."""
     root = _resolve_repo_root(repo_root)
@@ -155,6 +318,7 @@ def resolve_s2_floor_config(repo_root: Path | str | None = None) -> dict[str, An
     # Enforce lowest-price provider sorting for :floor arbitrage.
     provider_sort = "price"
     transport_ready = _is_openrouter_key_configured()
+    fallback_tiers = _build_fallback_tiers(model)
 
     return {
         "model": model,
@@ -162,6 +326,9 @@ def resolve_s2_floor_config(repo_root: Path | str | None = None) -> dict[str, An
         "endpoint": OPENROUTER_ENDPOINT,
         "transport_ready": transport_ready,
         "mode": "configured" if transport_ready else "offline_cache_only",
+        "daily_budget_usd": None,
+        "max_tokens": None,
+        "fallback_tiers": fallback_tiers,
     }
 
 
@@ -217,6 +384,13 @@ def _append_routing_receipt(
         "ts_utc": ts_utc,
         "utc": ts_utc,
         "ok": result.ok,
+        "fallback_used": result.fallback_used,
+        "fallback_tier_index": result.fallback_tier_index,
+        "fallback_attempts": list(result.fallback_attempts),
+        "rate_limited_429": result.rate_limited_429,
+        "retry_after_s": result.retry_after_s,
+        "quality_score": result.quality_score,
+        "daily_budget_usd": result.daily_budget_usd,
     }
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
     with ledger_path.open("a", encoding="utf-8") as fh:
@@ -233,6 +407,9 @@ def route_s2_floor(
     dry_run: bool = False,
     provenance: str | None = None,
     use_cache: bool = True,
+    fallback_models: Sequence[str] | None = None,
+    quality_score: float | None = None,
+    cooldown_tracker: ProviderCooldownTracker | None = None,
 ) -> S2FloorRouteResult:
     """Route a text prompt through the S2 ``:floor`` router with SHA-256 caching."""
     t0 = time.perf_counter()
@@ -240,6 +417,8 @@ def route_s2_floor(
     cfg = resolve_s2_floor_config(root)
     model = str(cfg["model"])
     provider_sort = str(cfg["provider_sort"])
+    tiers = _build_fallback_tiers(model, fallback_models)
+    tracker = cooldown_tracker if cooldown_tracker is not None else _DEFAULT_COOLDOWN_TRACKER
     cache_key = _compute_cache_key(
         model=model,
         provider_sort=provider_sort,
@@ -277,6 +456,8 @@ def route_s2_floor(
                 latency_ms=latency_ms,
                 provenance=provenance or str(cached.get("provenance") or "cache_hit"),
                 error=None,
+                quality_score=quality_score,
+                daily_budget_usd=None,
             )
             _append_routing_receipt(ledger_path, result=result, task_kind=task_kind)
             return result
@@ -306,6 +487,8 @@ def route_s2_floor(
             latency_ms=latency_ms,
             provenance=provenance or "dry_run",
             error=None,
+            quality_score=quality_score,
+            daily_budget_usd=None,
         )
         _append_routing_receipt(ledger_path, result=result, task_kind=task_kind)
         return result
@@ -313,29 +496,316 @@ def route_s2_floor(
     # 3. Injected transport path (used in tests and custom adapters).
     if transport is not None:
         effective_provenance = provenance or "synthetic_test"
+        attempts: list[dict[str, Any]] = []
+        any_429 = False
+        last_retry_after: float | None = None
+        last_error: str | None = None
+        last_model = model
+        all_cooling = all(tracker.is_cooling_down(tier) for tier in tiers)
+        candidate_indices = (
+            [0] if all_cooling and len(tiers) == 1 else list(range(len(tiers)))
+        )
+
+        for idx in candidate_indices:
+            tier_model = tiers[idx]
+            if not all_cooling and tracker.is_cooling_down(tier_model):
+                rem = tracker.remaining_seconds(tier_model)
+                attempts.append(
+                    {
+                        "tier_index": idx,
+                        "model": tier_model,
+                        "status": "skipped_cooldown",
+                        "remaining_cooldown_s": rem,
+                    }
+                )
+                continue
+
+            last_model = tier_model
+            try:
+                raw = transport(
+                    model=tier_model,
+                    prompt=prompt,
+                    system=system,
+                    provider={"sort": provider_sort},
+                )
+                ok = bool(raw.get("ok", True))
+                error = str(raw["error"]) if raw.get("error") else None
+                is_429 = _is_rate_limit_error(
+                    status_code=raw.get("status_code"),
+                    http_status=raw.get("http_status"),
+                    error=error,
+                )
+                if not ok and is_429:
+                    any_429 = True
+                    retry_after = _extract_retry_after_from_mapping(raw)
+                    last_retry_after = retry_after
+                    tracker.record_rate_limit(tier_model, retry_after)
+                    attempts.append(
+                        {
+                            "tier_index": idx,
+                            "model": tier_model,
+                            "status": "rate_limited_429",
+                            "retry_after_s": retry_after,
+                            "error": error,
+                        }
+                    )
+                    last_error = error or "HTTP 429 rate limit"
+                    continue
+
+                text = str(raw.get("text") or "")
+                in_tok = int(
+                    raw.get("input_tokens")
+                    if raw.get("input_tokens") is not None
+                    else _estimate_tokens((system or "") + "\n" + prompt)
+                )
+                out_tok = int(
+                    raw.get("output_tokens")
+                    if raw.get("output_tokens") is not None
+                    else _estimate_tokens(text)
+                )
+                res_model = str(raw.get("model") or tier_model)
+                if raw.get("cost_usd") is not None:
+                    cost_usd = float(raw["cost_usd"])
+                else:
+                    cost_usd = float(
+                        estimate_openrouter_cost_usd(
+                            in_tok, out_tok, model=res_model, cache_hit=False
+                        )
+                        or 0.0
+                    )
+                frontier_usd = _estimate_frontier_cost_usd(in_tok, out_tok)
+                saved_usd = round(max(0.0, frontier_usd - cost_usd), 10)
+                latency_ms = round(
+                    float(raw.get("latency_ms"))
+                    if raw.get("latency_ms") is not None
+                    else (time.perf_counter() - t0) * 1000.0,
+                    3,
+                )
+                attempts.append(
+                    {
+                        "tier_index": idx,
+                        "model": res_model,
+                        "status": "ok" if ok else "error",
+                        "error": error,
+                    }
+                )
+                result = S2FloorRouteResult(
+                    ok=ok,
+                    text=text,
+                    model=res_model,
+                    provider_sort=provider_sort,
+                    cache_hit=False,
+                    cache_key=cache_key,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    cost_usd=cost_usd,
+                    frontier_baseline_usd=frontier_usd,
+                    arbitrage_saved_usd=saved_usd,
+                    latency_ms=latency_ms,
+                    provenance=effective_provenance,
+                    error=error,
+                    fallback_used=idx > 0,
+                    fallback_tier_index=idx,
+                    fallback_attempts=tuple(attempts),
+                    rate_limited_429=any_429,
+                    retry_after_s=last_retry_after,
+                    quality_score=quality_score,
+                    daily_budget_usd=None,
+                )
+                if ok and use_cache:
+                    _write_cache_entry(
+                        cache_path,
+                        {
+                            "cache_key": cache_key,
+                            "model": res_model,
+                            "provider_sort": provider_sort,
+                            "task_kind": task_kind,
+                            "text": text,
+                            "input_tokens": in_tok,
+                            "output_tokens": out_tok,
+                            "frontier_baseline_usd": frontier_usd,
+                            "provenance": effective_provenance,
+                            "ts_utc": _utc_now_iso(),
+                        },
+                    )
+                _append_routing_receipt(ledger_path, result=result, task_kind=task_kind)
+                return result
+            except (ImportError, OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError) as exc:
+                is_429 = _is_rate_limit_error(
+                    status_code=getattr(exc, "status_code", None),
+                    http_status=getattr(exc, "http_status", None),
+                    error=str(exc),
+                )
+                if is_429:
+                    any_429 = True
+                    retry_after = _extract_retry_after_from_exception(exc)
+                    last_retry_after = retry_after
+                    tracker.record_rate_limit(tier_model, retry_after)
+                    attempts.append(
+                        {
+                            "tier_index": idx,
+                            "model": tier_model,
+                            "status": "rate_limited_429",
+                            "retry_after_s": retry_after,
+                            "error": str(exc),
+                        }
+                    )
+                    last_error = str(exc)
+                    continue
+
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                attempts.append(
+                    {
+                        "tier_index": idx,
+                        "model": tier_model,
+                        "status": "exception",
+                        "error": str(exc),
+                    }
+                )
+                result = S2FloorRouteResult(
+                    ok=False,
+                    text="",
+                    model=tier_model,
+                    provider_sort=provider_sort,
+                    cache_hit=False,
+                    cache_key=cache_key,
+                    input_tokens=0,
+                    output_tokens=0,
+                    cost_usd=0.0,
+                    frontier_baseline_usd=0.0,
+                    arbitrage_saved_usd=0.0,
+                    latency_ms=latency_ms,
+                    provenance=effective_provenance,
+                    error=str(exc),
+                    fallback_used=idx > 0,
+                    fallback_tier_index=idx,
+                    fallback_attempts=tuple(attempts),
+                    rate_limited_429=any_429,
+                    retry_after_s=last_retry_after,
+                    quality_score=quality_score,
+                    daily_budget_usd=None,
+                )
+                _append_routing_receipt(ledger_path, result=result, task_kind=task_kind)
+                return result
+
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        result = S2FloorRouteResult(
+            ok=False,
+            text="",
+            model=last_model,
+            provider_sort=provider_sort,
+            cache_hit=False,
+            cache_key=cache_key,
+            input_tokens=0,
+            output_tokens=0,
+            cost_usd=0.0,
+            frontier_baseline_usd=0.0,
+            arbitrage_saved_usd=0.0,
+            latency_ms=latency_ms,
+            provenance=effective_provenance,
+            error=last_error or "All fallback tiers exhausted",
+            fallback_used=len(attempts) > 1,
+            fallback_tier_index=max(0, len(tiers) - 1),
+            fallback_attempts=tuple(attempts),
+            rate_limited_429=any_429,
+            retry_after_s=last_retry_after,
+            quality_score=quality_score,
+            daily_budget_usd=None,
+        )
+        _append_routing_receipt(ledger_path, result=result, task_kind=task_kind)
+        return result
+
+    # 4. Real OpenRouterFloorProvider path when OPENROUTER_API_KEY is configured.
+    if not bool(cfg["transport_ready"]):
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        result = S2FloorRouteResult(
+            ok=False,
+            text="",
+            model=model,
+            provider_sort=provider_sort,
+            cache_hit=False,
+            cache_key=cache_key,
+            input_tokens=0,
+            output_tokens=0,
+            cost_usd=0.0,
+            frontier_baseline_usd=0.0,
+            arbitrage_saved_usd=0.0,
+            latency_ms=latency_ms,
+            provenance=provenance or "offline_cache_only",
+            error="offline_cache_only: OPENROUTER_API_KEY not configured",
+            quality_score=quality_score,
+            daily_budget_usd=None,
+        )
+        _append_routing_receipt(ledger_path, result=result, task_kind=task_kind)
+        return result
+
+    effective_provenance = provenance or "live_execution"
+    attempts = []
+    any_429 = False
+    last_retry_after = None
+    last_error = None
+    last_model = model
+    all_cooling = all(tracker.is_cooling_down(tier) for tier in tiers)
+
+    for idx, tier_model in enumerate(tiers):
+        if not all_cooling and tracker.is_cooling_down(tier_model):
+            rem = tracker.remaining_seconds(tier_model)
+            attempts.append(
+                {
+                    "tier_index": idx,
+                    "model": tier_model,
+                    "status": "skipped_cooldown",
+                    "remaining_cooldown_s": rem,
+                }
+            )
+            continue
+
+        last_model = tier_model
         try:
-            raw = transport(
-                model=model,
+            from fractalpus.smartscripts.s2_providers.base import MultimodalS2Request
+            from fractalpus.smartscripts.s2_providers.openrouter_floor import (
+                OpenRouterFloorProvider,
+            )
+
+            provider = OpenRouterFloorProvider(model=tier_model)
+            req = MultimodalS2Request(
                 prompt=prompt,
                 system=system,
-                provider={"sort": provider_sort},
+                model=tier_model,
+                cwd=root,
             )
-            ok = bool(raw.get("ok", True))
-            text = str(raw.get("text") or "")
-            in_tok = int(
-                raw.get("input_tokens")
-                if raw.get("input_tokens") is not None
-                else _estimate_tokens((system or "") + "\n" + prompt)
+            resp = provider.invoke(req)
+            ok = resp.status == "ok"
+            is_429 = _is_rate_limit_error(
+                status_code=getattr(resp, "status_code", None),
+                http_status=getattr(resp, "http_status", None),
+                error=resp.error,
             )
-            out_tok = int(
-                raw.get("output_tokens")
-                if raw.get("output_tokens") is not None
-                else _estimate_tokens(text)
-            )
-            res_model = str(raw.get("model") or model)
-            if raw.get("cost_usd") is not None:
-                cost_usd = float(raw["cost_usd"])
-            else:
+            if not ok and is_429:
+                any_429 = True
+                retry_after = parse_retry_after_seconds(
+                    getattr(resp, "retry_after", None)
+                )
+                last_retry_after = retry_after
+                tracker.record_rate_limit(tier_model, retry_after)
+                attempts.append(
+                    {
+                        "tier_index": idx,
+                        "model": tier_model,
+                        "status": "rate_limited_429",
+                        "retry_after_s": retry_after,
+                        "error": resp.error,
+                    }
+                )
+                last_error = resp.error or "HTTP 429 rate limit"
+                continue
+
+            text = str(resp.raw_text or "")
+            in_tok = _estimate_tokens((system or "") + "\n" + prompt)
+            out_tok = _estimate_tokens(text)
+            res_model = str(resp.model or tier_model)
+            cost_usd = float(resp.cost_usd or 0.0)
+            if cost_usd == 0.0 and ok:
                 cost_usd = float(
                     estimate_openrouter_cost_usd(
                         in_tok, out_tok, model=res_model, cache_hit=False
@@ -344,13 +814,15 @@ def route_s2_floor(
                 )
             frontier_usd = _estimate_frontier_cost_usd(in_tok, out_tok)
             saved_usd = round(max(0.0, frontier_usd - cost_usd), 10)
-            latency_ms = round(
-                float(raw.get("latency_ms"))
-                if raw.get("latency_ms") is not None
-                else (time.perf_counter() - t0) * 1000.0,
-                3,
+            latency_ms = round(float(resp.latency_ms or (time.perf_counter() - t0) * 1000.0), 3)
+            attempts.append(
+                {
+                    "tier_index": idx,
+                    "model": res_model,
+                    "status": "ok" if ok else "error",
+                    "error": resp.error,
+                }
             )
-            error = str(raw["error"]) if raw.get("error") else None
             result = S2FloorRouteResult(
                 ok=ok,
                 text=text,
@@ -365,7 +837,14 @@ def route_s2_floor(
                 arbitrage_saved_usd=saved_usd,
                 latency_ms=latency_ms,
                 provenance=effective_provenance,
-                error=error,
+                error=resp.error,
+                fallback_used=idx > 0,
+                fallback_tier_index=idx,
+                fallback_attempts=tuple(attempts),
+                rate_limited_429=any_429,
+                retry_after_s=last_retry_after,
+                quality_score=quality_score,
+                daily_budget_usd=None,
             )
             if ok and use_cache:
                 _write_cache_entry(
@@ -386,11 +865,41 @@ def route_s2_floor(
             _append_routing_receipt(ledger_path, result=result, task_kind=task_kind)
             return result
         except (ImportError, OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError) as exc:
+            is_429 = _is_rate_limit_error(
+                status_code=getattr(exc, "status_code", None),
+                http_status=getattr(exc, "http_status", None),
+                error=str(exc),
+            )
+            if is_429:
+                any_429 = True
+                retry_after = _extract_retry_after_from_exception(exc)
+                last_retry_after = retry_after
+                tracker.record_rate_limit(tier_model, retry_after)
+                attempts.append(
+                    {
+                        "tier_index": idx,
+                        "model": tier_model,
+                        "status": "rate_limited_429",
+                        "retry_after_s": retry_after,
+                        "error": str(exc),
+                    }
+                )
+                last_error = str(exc)
+                continue
+
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            attempts.append(
+                {
+                    "tier_index": idx,
+                    "model": tier_model,
+                    "status": "exception",
+                    "error": str(exc),
+                }
+            )
             result = S2FloorRouteResult(
                 ok=False,
                 text="",
-                model=model,
+                model=tier_model,
                 provider_sort=provider_sort,
                 cache_hit=False,
                 cache_key=cache_key,
@@ -402,117 +911,43 @@ def route_s2_floor(
                 latency_ms=latency_ms,
                 provenance=effective_provenance,
                 error=str(exc),
+                fallback_used=idx > 0,
+                fallback_tier_index=idx,
+                fallback_attempts=tuple(attempts),
+                rate_limited_429=any_429,
+                retry_after_s=last_retry_after,
+                quality_score=quality_score,
+                daily_budget_usd=None,
             )
             _append_routing_receipt(ledger_path, result=result, task_kind=task_kind)
             return result
 
-    # 4. Real OpenRouterFloorProvider path when OPENROUTER_API_KEY is configured.
-    if not bool(cfg["transport_ready"]):
-        latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-        result = S2FloorRouteResult(
-            ok=False,
-            text="",
-            model=model,
-            provider_sort=provider_sort,
-            cache_hit=False,
-            cache_key=cache_key,
-            input_tokens=0,
-            output_tokens=0,
-            cost_usd=0.0,
-            frontier_baseline_usd=0.0,
-            arbitrage_saved_usd=0.0,
-            latency_ms=latency_ms,
-            provenance=provenance or "offline_cache_only",
-            error="offline_cache_only: OPENROUTER_API_KEY not configured",
-        )
-        _append_routing_receipt(ledger_path, result=result, task_kind=task_kind)
-        return result
-
-    effective_provenance = provenance or "live_execution"
-    try:
-        from fractalpus.smartscripts.s2_providers.base import MultimodalS2Request
-        from fractalpus.smartscripts.s2_providers.openrouter_floor import (
-            OpenRouterFloorProvider,
-        )
-
-        provider = OpenRouterFloorProvider(model=model)
-        req = MultimodalS2Request(
-            prompt=prompt,
-            system=system,
-            model=model,
-            cwd=root,
-        )
-        resp = provider.invoke(req)
-        ok = resp.status == "ok"
-        text = str(resp.raw_text or "")
-        in_tok = _estimate_tokens((system or "") + "\n" + prompt)
-        out_tok = _estimate_tokens(text)
-        res_model = str(resp.model or model)
-        cost_usd = float(resp.cost_usd or 0.0)
-        if cost_usd == 0.0 and ok:
-            cost_usd = float(
-                estimate_openrouter_cost_usd(
-                    in_tok, out_tok, model=res_model, cache_hit=False
-                )
-                or 0.0
-            )
-        frontier_usd = _estimate_frontier_cost_usd(in_tok, out_tok)
-        saved_usd = round(max(0.0, frontier_usd - cost_usd), 10)
-        latency_ms = round(float(resp.latency_ms or (time.perf_counter() - t0) * 1000.0), 3)
-        result = S2FloorRouteResult(
-            ok=ok,
-            text=text,
-            model=res_model,
-            provider_sort=provider_sort,
-            cache_hit=False,
-            cache_key=cache_key,
-            input_tokens=in_tok,
-            output_tokens=out_tok,
-            cost_usd=cost_usd,
-            frontier_baseline_usd=frontier_usd,
-            arbitrage_saved_usd=saved_usd,
-            latency_ms=latency_ms,
-            provenance=effective_provenance,
-            error=resp.error,
-        )
-        if ok and use_cache:
-            _write_cache_entry(
-                cache_path,
-                {
-                    "cache_key": cache_key,
-                    "model": res_model,
-                    "provider_sort": provider_sort,
-                    "task_kind": task_kind,
-                    "text": text,
-                    "input_tokens": in_tok,
-                    "output_tokens": out_tok,
-                    "frontier_baseline_usd": frontier_usd,
-                    "provenance": effective_provenance,
-                    "ts_utc": _utc_now_iso(),
-                },
-            )
-        _append_routing_receipt(ledger_path, result=result, task_kind=task_kind)
-        return result
-    except (ImportError, OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError) as exc:
-        latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-        result = S2FloorRouteResult(
-            ok=False,
-            text="",
-            model=model,
-            provider_sort=provider_sort,
-            cache_hit=False,
-            cache_key=cache_key,
-            input_tokens=0,
-            output_tokens=0,
-            cost_usd=0.0,
-            frontier_baseline_usd=0.0,
-            arbitrage_saved_usd=0.0,
-            latency_ms=latency_ms,
-            provenance=effective_provenance,
-            error=str(exc),
-        )
-        _append_routing_receipt(ledger_path, result=result, task_kind=task_kind)
-        return result
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    result = S2FloorRouteResult(
+        ok=False,
+        text="",
+        model=last_model,
+        provider_sort=provider_sort,
+        cache_hit=False,
+        cache_key=cache_key,
+        input_tokens=0,
+        output_tokens=0,
+        cost_usd=0.0,
+        frontier_baseline_usd=0.0,
+        arbitrage_saved_usd=0.0,
+        latency_ms=latency_ms,
+        provenance=effective_provenance,
+        error=last_error or "All fallback tiers exhausted",
+        fallback_used=len(attempts) > 1,
+        fallback_tier_index=max(0, len(tiers) - 1),
+        fallback_attempts=tuple(attempts),
+        rate_limited_429=any_429,
+        retry_after_s=last_retry_after,
+        quality_score=quality_score,
+        daily_budget_usd=None,
+    )
+    _append_routing_receipt(ledger_path, result=result, task_kind=task_kind)
+    return result
 
 
 def route_smartscript_escalation(
@@ -588,6 +1023,8 @@ def get_s2_floor_status(repo_root: Path | str | None = None) -> dict[str, Any]:
     cumulative_cost_usd = 0.0
     cumulative_arbitrage_saved_usd = 0.0
     s2_floor_requests = 0
+    fallback_count = 0
+    rate_limited_429_count = 0
 
     if ledger_path.is_file():
         try:
@@ -607,6 +1044,10 @@ def get_s2_floor_status(repo_root: Path | str | None = None) -> dict[str, Any]:
                         s2_floor_requests += 1
                         if rec.get("cache_hit"):
                             cache_hits += 1
+                        if rec.get("fallback_used"):
+                            fallback_count += 1
+                        if rec.get("rate_limited_429"):
+                            rate_limited_429_count += 1
                         cumulative_cost_usd += float(rec.get("cost_usd") or 0.0)
                         cumulative_arbitrage_saved_usd += float(
                             rec.get("arbitrage_saved_usd") or 0.0
@@ -639,11 +1080,14 @@ def get_s2_floor_status(repo_root: Path | str | None = None) -> dict[str, Any]:
         "endpoint": cfg["endpoint"],
         "transport_ready": cfg["transport_ready"],
         "mode": cfg["mode"],
+        "daily_budget_usd": None,
         "cache_dir": str(cache_dir),
         "cache_entries": cache_entries,
         "total_requests": s2_floor_requests,
         "cache_hits": cache_hits,
         "cache_hit_rate": cache_hit_rate,
+        "fallback_count": fallback_count,
+        "rate_limited_429_count": rate_limited_429_count,
         "cumulative_cost_usd": round(cumulative_cost_usd, 10),
         "cumulative_arbitrage_saved_usd": round(cumulative_arbitrage_saved_usd, 10),
         "s2_deepseek_floor_share_pct": s2_deepseek_floor_share_pct,
@@ -657,9 +1101,11 @@ __all__ = [
     "ROUTING_LEDGER_FILENAME",
     "S2_FLOOR_CACHE_DIRNAME",
     "S2_FLOOR_SYSTEM_ID",
+    "ProviderCooldownTracker",
     "S2FloorRouteResult",
     "compress_tool_log",
     "get_s2_floor_status",
+    "parse_retry_after_seconds",
     "resolve_s2_floor_config",
     "route_s2_floor",
     "route_smartscript_escalation",

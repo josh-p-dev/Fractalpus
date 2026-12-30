@@ -7,18 +7,18 @@ based on task kind, latency budget, reasoning requirement, and privacy mode.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
-from email.utils import parsedate_to_datetime
 import json
 import math
 import re
 import threading
 import time
-from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Sequence
+from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
+from typing import Any
 
 try:
     from scripts.config_loader import MODEL_SLUG_JEV_1_16_0 as _SSOT_JEV_MODEL_SLUG
@@ -189,7 +189,7 @@ def parse_retry_after(
             if dt is not None:
                 now_ts = time.time() if now_epoch is None else float(now_epoch)
                 return max(0.0, dt.timestamp() - now_ts)
-        except Exception:
+        except Exception:  # noqa: BLE001
             return None
     return None
 
@@ -438,9 +438,7 @@ class ProviderHealthTracker:
                 return True
             if st.credit_exhausted:
                 return False
-            if st.cooldown_until > 0.0 and now < st.cooldown_until:
-                return False
-            return True
+            return not (st.cooldown_until > 0.0 and now < st.cooldown_until)
 
     def ignored_providers(self) -> list[str]:
         """Return sorted provider slugs currently isolated by 402 or active 429 cooldown."""
@@ -527,7 +525,7 @@ def normalize_budget_policy(
         return {"daily_budget_usd": None, "uncapped": True, "mode": "unlimited"}
 
     if isinstance(daily_budget_usd, bool):
-        raise ValueError(
+        raise ValueError(  # noqa: TRY004
             "daily_budget_usd must be a positive finite number or uncapped token, not bool."
         )
 
@@ -549,7 +547,7 @@ def normalize_budget_policy(
                 f"Invalid daily_budget_usd value: {daily_budget_usd!r}"
             ) from exc
     else:
-        raise ValueError(
+        raise ValueError(  # noqa: TRY004
             f"Unsupported daily_budget_usd type: {type(daily_budget_usd).__name__}"
         )
 
@@ -749,6 +747,9 @@ def why_recommended_deepseek_v41_1214() -> dict[str, Any]:
     }
 
 
+_ROUTING_SUFFIX_RE = re.compile(r":(?:floor|nitro|online|exacto|extended)$")
+
+
 def fetch_endpoints_snapshot(
     model: str = RECOMMENDED_MODEL,
     *,
@@ -759,15 +760,20 @@ def fetch_endpoints_snapshot(
     """Fetch public OpenRouter Endpoints metadata (zero API key required).
 
     Uses an in-process TTL cache and returns a clean offline fallback dict on
-    network or HTTP errors.
+    network or HTTP errors. Strips OpenRouter routing suffixes (e.g. ``:floor``)
+    when constructing the ``/models/{base_model}/endpoints`` URL while
+    preserving ``model`` in the returned dict.
     """
-    cache_key = f"{base_url.rstrip('/')}|{model}"
+    base_model = _ROUTING_SUFFIX_RE.sub("", model.strip())
+    cache_key = f"{base_url.rstrip('/')}|{base_model}"
     now = time.monotonic()
     cached = _ENDPOINTS_CACHE.get(cache_key)
     if cached is not None and (now - cached[0]) < cache_ttl_s:
-        return dict(cached[1])
+        out = dict(cached[1])
+        out["model"] = model
+        return out
 
-    encoded_model = urllib.parse.quote(model, safe="/")
+    encoded_model = urllib.parse.quote(base_model, safe="/")
     url = f"{base_url.rstrip('/')}/models/{encoded_model}/endpoints"
     req = urllib.request.Request(
         url,
@@ -795,7 +801,7 @@ def fetch_endpoints_snapshot(
         }
         _ENDPOINTS_CACHE[cache_key] = (now, result)
         return dict(result)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return {
             "ok": False,
             "offline_fallback": True,

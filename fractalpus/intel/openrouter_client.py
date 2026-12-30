@@ -3,18 +3,19 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
 import hashlib
+import hmac
 import json
 import logging
 import os
-from pathlib import Path
 import re
 import sqlite3
 import tempfile
 import threading
 import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 from urllib import error as urllib_error
 from urllib import request as urllib_request
@@ -588,6 +589,30 @@ def compute_cache_key(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _compute_cache_entry_digest(
+    *,
+    cache_key: str,
+    model: str,
+    response_text: str,
+    input_tokens: int,
+    output_tokens: int,
+) -> str:
+    """Compute a deterministic SHA-256 integrity digest over canonical cache entry fields."""
+    canonical = json.dumps(
+        {
+            "cache_key": cache_key,
+            "model": model,
+            "response_text": response_text,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def _atomic_replace_with_retry(
     src: Path,
     dst: Path,
@@ -832,25 +857,74 @@ class IntelCache:
         return compute_cache_key(payload)
 
     def get(self, cache_key: str) -> dict[str, Any] | None:
-        # 1. Fast atomic SHA-256 disk entry read (serialized in-process for Windows safety)
+        # 1. Fast atomic SHA-256 disk entry read with fail-closed integrity verification
+        entry_path = self._entry_path(cache_key)
+        disk_entry_present = False
+        disk_entry: dict[str, Any] | None = None
         with self._io_lock:
-            disk_entry = _read_json_with_retry(self._entry_path(cache_key))
-        if disk_entry is not None and isinstance(disk_entry.get("response_text"), str):
+            if entry_path.is_file():
+                disk_entry_present = True
+                disk_entry = _read_json_with_retry(entry_path)
+
+        if disk_entry_present:
+            valid_entry: dict[str, Any] | None = None
+            if (
+                isinstance(disk_entry, dict)
+                and disk_entry.get("cache_key") == cache_key
+                and isinstance(disk_entry.get("response_text"), str)
+            ):
+                stored_digest = disk_entry.get("integrity_sha256")
+                if isinstance(stored_digest, str) and stored_digest:
+                    try:
+                        model_val = str(disk_entry.get("model") or "")
+                        response_text_val = disk_entry["response_text"]
+                        input_tokens_val = int(disk_entry.get("input_tokens") or 0)
+                        output_tokens_val = int(disk_entry.get("output_tokens") or 0)
+                        expected_digest = _compute_cache_entry_digest(
+                            cache_key=cache_key,
+                            model=model_val,
+                            response_text=response_text_val,
+                            input_tokens=input_tokens_val,
+                            output_tokens=output_tokens_val,
+                        )
+                        if hmac.compare_digest(stored_digest, expected_digest):
+                            valid_entry = {
+                                "model": model_val,
+                                "response_text": response_text_val,
+                                "input_tokens": input_tokens_val,
+                                "output_tokens": output_tokens_val,
+                            }
+                    except (TypeError, ValueError):
+                        valid_entry = None
+
+            if valid_entry is not None:
+                if self._use_sqlite:
+                    try:
+                        with self._connect() as conn:
+                            conn.execute(
+                                "UPDATE intel_cache SET hit_count = hit_count + 1 WHERE cache_key = ?",
+                                (cache_key,),
+                            )
+                    except sqlite3.Error:
+                        pass
+                return valid_entry
+
+            # Fail closed on corrupted or tampered disk entry
+            with self._io_lock:
+                try:
+                    entry_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             if self._use_sqlite:
                 try:
                     with self._connect() as conn:
                         conn.execute(
-                            "UPDATE intel_cache SET hit_count = hit_count + 1 WHERE cache_key = ?",
+                            "DELETE FROM intel_cache WHERE cache_key = ?",
                             (cache_key,),
                         )
                 except sqlite3.Error:
                     pass
-            return {
-                "model": str(disk_entry.get("model") or ""),
-                "response_text": str(disk_entry["response_text"]),
-                "input_tokens": int(disk_entry.get("input_tokens") or 0),
-                "output_tokens": int(disk_entry.get("output_tokens") or 0),
-            }
+            return None
 
         # 2. Fallback to SQLite index if present
         if not self._use_sqlite:
@@ -886,12 +960,22 @@ class IntelCache:
         output_tokens: int,
     ) -> None:
         safe_text = redact_egress_text(response_text)
+        model_str = str(model)
+        in_tok = int(input_tokens)
+        out_tok = int(output_tokens)
         entry_payload = {
             "cache_key": cache_key,
-            "model": str(model),
+            "model": model_str,
             "response_text": safe_text,
-            "input_tokens": int(input_tokens),
-            "output_tokens": int(output_tokens),
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "integrity_sha256": _compute_cache_entry_digest(
+                cache_key=cache_key,
+                model=model_str,
+                response_text=safe_text,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+            ),
             "created_at": time.time(),
         }
         with self._io_lock:
@@ -1129,7 +1213,7 @@ class OpenRouterClient:
             raw = resp.read().decode("utf-8")
         decoded = json.loads(raw)
         if not isinstance(decoded, dict):
-            raise ValueError("OpenRouter response was not a JSON object")
+            raise ValueError("OpenRouter response was not a JSON object")  # noqa: TRY004
         return decoded
 
     def _estimate_preflight_usd(self, messages: Sequence[Mapping[str, Any]], model: str) -> float:
@@ -1194,7 +1278,7 @@ class OpenRouterClient:
         if self.budget_ledger is not None and reservation_id is not None:
             try:
                 self.budget_ledger.rollback(reservation_id, reason=reason)
-            except Exception:
+            except Exception:  # noqa: BLE001, S110
                 pass
 
     def _settle_budget(
@@ -1269,7 +1353,7 @@ class OpenRouterClient:
         if self._telemetry_callback is not None:
             try:
                 self._telemetry_callback(event, payload)
-            except Exception:
+            except Exception:  # noqa: BLE001, S110
                 pass
 
     def _execute_completion(
@@ -2064,7 +2148,7 @@ class OpenRouterClient:
                 else:
                     try:
                         tool_output = target_fn(**parsed_args) if isinstance(parsed_args, dict) else target_fn(parsed_args)
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001
                         tool_output = {"error": f"tool_exception:{exc}"}
                 serialized = (
                     tool_output

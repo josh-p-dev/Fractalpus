@@ -3841,3 +3841,14 @@ class GhostHands:
             "outcomes_log_path": str(self._outcomes_log_path),
             "platform": sys.platform,
         }
+
+    @property
+    def primitives(self) -> Any:
+        """Return a session-bound :class:`SemanticPrimitiveLibrary` wired to this instance."""
+        cached = getattr(self, "_primitives_library", None)
+        if cached is None:
+            from fractalpus.ghost_hands.primitives import SemanticPrimitiveLibrary
+
+            cached = SemanticPrimitiveLibrary(ghost_hands=self, policy=self.policy)
+            self._primitives_library = cached
+        return cached

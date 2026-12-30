@@ -1,0 +1,134 @@
+{
+  "schema_version": "smartscript.v2",
+  "skill_id": "triad-release-and-dogfood",
+  "workflow_name": "Triad Release and Dogfood",
+  "description": "S0/S1/S2 triad meta-pack chaining release preflight, upgrade verification, and live dogfood crucible. Early-exits at $0 when deterministic S0 checks pass cleanly, triages behavioral deltas via jev-1.16.0 (act/hold/escalate), and invokes deepseek-v4.1-flash-1214:floor only on escalation.",
+  "category": "triad_ops",
+  "mutating": false,
+  "triad_meta": {
+    "is_triad_meta_pack": true,
+    "cascade_order": ["S0", "S1", "S2"],
+    "early_exit_enabled": true,
+    "s1_model": "jev-1.16.0",
+    "s2_model": "deepseek/deepseek-v4.1-flash-1214:floor"
+  },
+  "input_schema": [
+    {"name": "repo_root", "param_type": "str", "required": true},
+    {"name": "target_version", "param_type": "str", "required": false, "default": ""},
+    {"name": "previous_version", "param_type": "str", "required": false, "default": ""},
+    {"name": "dry_run", "param_type": "bool", "required": false, "default": true}
+  ],
+  "ports": {
+    "inputs": [
+      {"name": "repo_root", "type": "string", "description": "Repository root path for release verification."},
+      {"name": "target_version", "type": "string", "description": "Target release version string to validate."},
+      {"name": "previous_version", "type": "string", "description": "Baseline version string for upgrade verification."},
+      {"name": "dry_run", "type": "boolean", "description": "When true, avoid mutating external release state."}
+    ],
+    "outputs": [
+      {"name": "release_verified", "type": "boolean", "description": "Whether preflight, upgrade verification, and dogfood crucible all passed."},
+      {"name": "s1_outcome", "type": "string", "description": "Tri-state jev-1.16.0 release-readiness verdict: act, hold, or escalate."},
+      {"name": "rollback_or_hotfix_plan", "type": "object", "description": "Root-cause rollback or hotfix plan drafted by S2 on escalation."}
+    ]
+  },
+  "preconditions": [
+    {"name": "repo_root_non_empty", "field_path": "inputs.repo_root", "operator": "non_empty"}
+  ],
+  "steps": [
+    {
+      "step_index": 0,
+      "step_id": "s0_swarm_release_preflight",
+      "tier": "S0",
+      "step_kind": "sub_smartscript",
+      "modality": "cli",
+      "sub_smartscript": "swarm-release-preflight",
+      "input_bindings": {
+        "repo_root": "{{inputs.repo_root}}",
+        "target_version": "{{inputs.target_version}}",
+        "dry_run": "{{inputs.dry_run}}"
+      },
+      "output_namespace": "release_preflight",
+      "run_when": "always"
+    },
+    {
+      "step_index": 1,
+      "step_id": "s0_release_verify_upgrade",
+      "tier": "S0",
+      "step_kind": "sub_smartscript",
+      "modality": "cli",
+      "sub_smartscript": "release-verify-upgrade",
+      "input_bindings": {
+        "repo_root": "{{inputs.repo_root}}",
+        "target_version": "{{inputs.target_version}}",
+        "previous_version": "{{inputs.previous_version}}",
+        "preflight_report": "{{steps.s0_swarm_release_preflight.outputs.report}}"
+      },
+      "output_namespace": "verify_upgrade",
+      "run_when": "always"
+    },
+    {
+      "step_index": 2,
+      "step_id": "s0_live_dogfood_crucible",
+      "tier": "S0",
+      "step_kind": "sub_smartscript",
+      "modality": "cli",
+      "sub_smartscript": "live-dogfood-crucible",
+      "input_bindings": {
+        "repo_root": "{{inputs.repo_root}}",
+        "target_version": "{{inputs.target_version}}",
+        "upgrade_receipt": "{{steps.s0_release_verify_upgrade.outputs.receipt}}"
+      },
+      "output_namespace": "dogfood_crucible",
+      "run_when": "always",
+      "early_exit_on": {
+        "condition": "steps.s0_swarm_release_preflight.outputs.passed == true && steps.s0_release_verify_upgrade.outputs.passed == true && steps.s0_live_dogfood_crucible.outputs.passed == true",
+        "exit_status": "early_exit_s0_clean",
+        "cost_usd": 0.0
+      }
+    },
+    {
+      "step_index": 3,
+      "step_id": "s1_release_readiness_gate",
+      "tier": "S1",
+      "step_kind": "jev_s1_gate",
+      "modality": "jev_s1",
+      "model": "jev-1.16.0",
+      "outcomes": ["act", "hold", "escalate"],
+      "input_bindings": {
+        "preflight_summary": "{{steps.s0_swarm_release_preflight.outputs.summary}}",
+        "upgrade_summary": "{{steps.s0_release_verify_upgrade.outputs.summary}}",
+        "dogfood_summary": "{{steps.s0_live_dogfood_crucible.outputs.summary}}",
+        "target_version": "{{inputs.target_version}}"
+      },
+      "output_namespace": "s1_gate",
+      "run_when": "steps.s0_swarm_release_preflight.outputs.passed == false || steps.s0_release_verify_upgrade.outputs.passed == false || steps.s0_live_dogfood_crucible.outputs.passed == false",
+      "early_exit_on": {
+        "condition": "outputs.outcome in ['act', 'hold']",
+        "exit_status": "early_exit_s1_decided"
+      }
+    },
+    {
+      "step_index": 4,
+      "step_id": "s2_release_rollback_plan",
+      "tier": "S2",
+      "step_kind": "s2_deepseek_floor",
+      "modality": "llm_s2",
+      "model": "deepseek/deepseek-v4.1-flash-1214:floor",
+      "provider_sort": "price",
+      "input_bindings": {
+        "repo_root": "{{inputs.repo_root}}",
+        "target_version": "{{inputs.target_version}}",
+        "previous_version": "{{inputs.previous_version}}",
+        "preflight_report": "{{steps.s0_swarm_release_preflight.outputs.report}}",
+        "upgrade_report": "{{steps.s0_release_verify_upgrade.outputs.report}}",
+        "dogfood_report": "{{steps.s0_live_dogfood_crucible.outputs.report}}",
+        "s1_rationale": "{{steps.s1_release_readiness_gate.outputs.rationale}}"
+      },
+      "output_namespace": "s2_rollback",
+      "run_when": "steps.s1_release_readiness_gate.outputs.outcome == 'escalate'"
+    }
+  ],
+  "postconditions": [
+    {"name": "triad_completed", "field_path": "outputs.exit_status", "operator": "non_empty"}
+  ]
+}

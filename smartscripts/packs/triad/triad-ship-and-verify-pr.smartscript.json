@@ -1,0 +1,150 @@
+{
+  "schema_version": "smartscript.v2",
+  "skill_id": "triad-ship-and-verify-pr",
+  "workflow_name": "Triad Ship and Verify PR",
+  "description": "S0/S1/S2 triad meta-pack chaining secret airlock, test theater scan, pre-PR verification, and merge closeout. Early-exits at $0 when deterministic S0 checks pass cleanly, triages failures via jev-1.16.0 (act/hold/escalate), and invokes deepseek-v4.1-flash-1214:floor only on escalation.",
+  "category": "triad_ops",
+  "mutating": true,
+  "triad_meta": {
+    "is_triad_meta_pack": true,
+    "cascade_order": ["S0", "S1", "S2"],
+    "early_exit_enabled": true,
+    "s1_model": "jev-1.16.0",
+    "s2_model": "deepseek/deepseek-v4.1-flash-1214:floor"
+  },
+  "input_schema": [
+    {"name": "repo_root", "param_type": "str", "required": true},
+    {"name": "base_ref", "param_type": "str", "required": false, "default": "origin/main"},
+    {"name": "pr_number", "param_type": "int", "required": false, "default": 0},
+    {"name": "dry_run", "param_type": "bool", "required": false, "default": false}
+  ],
+  "ports": {
+    "inputs": [
+      {"name": "repo_root", "type": "string", "description": "Repository root path containing the PR branch."},
+      {"name": "base_ref", "type": "string", "description": "Base git ref to diff and verify against."},
+      {"name": "pr_number", "type": "integer", "description": "Pull request number for merge closeout checks."},
+      {"name": "dry_run", "type": "boolean", "description": "When true, simulate closeout mutations."}
+    ],
+    "outputs": [
+      {"name": "checks_passed", "type": "boolean", "description": "Whether all deterministic S0 PR verification checks passed."},
+      {"name": "s1_outcome", "type": "string", "description": "Tri-state jev-1.16.0 PR risk verdict: act, hold, or escalate."},
+      {"name": "remediation_plan", "type": "object", "description": "Targeted fix or CI-unblock plan produced by S2 on escalation."}
+    ]
+  },
+  "preconditions": [
+    {"name": "repo_root_non_empty", "field_path": "inputs.repo_root", "operator": "non_empty"}
+  ],
+  "steps": [
+    {
+      "step_index": 0,
+      "step_id": "s0_quality_secret_airlock",
+      "tier": "S0",
+      "step_kind": "sub_smartscript",
+      "modality": "cli",
+      "sub_smartscript": "quality-secret-airlock",
+      "input_bindings": {
+        "repo_root": "{{inputs.repo_root}}",
+        "base_ref": "{{inputs.base_ref}}"
+      },
+      "output_namespace": "secret_airlock",
+      "run_when": "always"
+    },
+    {
+      "step_index": 1,
+      "step_id": "s0_quality_test_theater_scan",
+      "tier": "S0",
+      "step_kind": "sub_smartscript",
+      "modality": "cli",
+      "sub_smartscript": "quality-test-theater-scan",
+      "input_bindings": {
+        "repo_root": "{{inputs.repo_root}}",
+        "base_ref": "{{inputs.base_ref}}",
+        "airlock_passed": "{{steps.s0_quality_secret_airlock.outputs.checks_passed}}"
+      },
+      "output_namespace": "test_theater_scan",
+      "run_when": "always"
+    },
+    {
+      "step_index": 2,
+      "step_id": "s0_pre_pr_verify",
+      "tier": "S0",
+      "step_kind": "sub_smartscript",
+      "modality": "cli",
+      "sub_smartscript": "pre-pr-verify",
+      "input_bindings": {
+        "repo_root": "{{inputs.repo_root}}",
+        "base_ref": "{{inputs.base_ref}}",
+        "dry_run": "{{inputs.dry_run}}"
+      },
+      "output_namespace": "pre_pr_verify",
+      "run_when": "always"
+    },
+    {
+      "step_index": 3,
+      "step_id": "s0_merge_closeout",
+      "tier": "S0",
+      "step_kind": "sub_smartscript",
+      "modality": "cli",
+      "sub_smartscript": "merge-closeout",
+      "input_bindings": {
+        "repo_root": "{{inputs.repo_root}}",
+        "base_ref": "{{inputs.base_ref}}",
+        "pr_number": "{{inputs.pr_number}}",
+        "checks_passed": "{{steps.s0_pre_pr_verify.outputs.checks_passed}}",
+        "dry_run": "{{inputs.dry_run}}"
+      },
+      "output_namespace": "merge_closeout",
+      "run_when": "steps.s0_quality_secret_airlock.outputs.checks_passed == true && steps.s0_pre_pr_verify.outputs.checks_passed == true",
+      "early_exit_on": {
+        "condition": "steps.s0_quality_secret_airlock.outputs.checks_passed == true && steps.s0_quality_test_theater_scan.outputs.checks_passed == true && steps.s0_pre_pr_verify.outputs.checks_passed == true && steps.s0_merge_closeout.outputs.checks_passed == true",
+        "exit_status": "early_exit_s0_clean",
+        "cost_usd": 0.0
+      }
+    },
+    {
+      "step_index": 4,
+      "step_id": "s1_pr_quality_gate",
+      "tier": "S1",
+      "step_kind": "jev_s1_gate",
+      "modality": "jev_s1",
+      "model": "jev-1.16.0",
+      "outcomes": ["act", "hold", "escalate"],
+      "input_bindings": {
+        "secret_airlock_result": "{{steps.s0_quality_secret_airlock.outputs.summary}}",
+        "test_theater_result": "{{steps.s0_quality_test_theater_scan.outputs.summary}}",
+        "pre_pr_result": "{{steps.s0_pre_pr_verify.outputs.summary}}",
+        "merge_closeout_result": "{{steps.s0_merge_closeout.outputs.summary}}",
+        "pr_number": "{{inputs.pr_number}}"
+      },
+      "output_namespace": "s1_gate",
+      "run_when": "steps.s0_quality_secret_airlock.outputs.checks_passed == false || steps.s0_quality_test_theater_scan.outputs.checks_passed == false || steps.s0_pre_pr_verify.outputs.checks_passed == false || steps.s0_merge_closeout.outputs.checks_passed == false",
+      "early_exit_on": {
+        "condition": "outputs.outcome in ['act', 'hold']",
+        "exit_status": "early_exit_s1_decided"
+      }
+    },
+    {
+      "step_index": 5,
+      "step_id": "s2_pr_remediation_plan",
+      "tier": "S2",
+      "step_kind": "s2_deepseek_floor",
+      "modality": "llm_s2",
+      "model": "deepseek/deepseek-v4.1-flash-1214:floor",
+      "provider_sort": "price",
+      "input_bindings": {
+        "repo_root": "{{inputs.repo_root}}",
+        "base_ref": "{{inputs.base_ref}}",
+        "pr_number": "{{inputs.pr_number}}",
+        "secret_airlock_report": "{{steps.s0_quality_secret_airlock.outputs.report}}",
+        "test_theater_report": "{{steps.s0_quality_test_theater_scan.outputs.report}}",
+        "pre_pr_report": "{{steps.s0_pre_pr_verify.outputs.report}}",
+        "s1_rationale": "{{steps.s1_pr_quality_gate.outputs.rationale}}"
+      },
+      "output_namespace": "s2_remediation",
+      "run_when": "steps.s1_pr_quality_gate.outputs.outcome == 'escalate'"
+    }
+  ],
+  "postconditions": [
+    {"name": "triad_completed", "field_path": "outputs.exit_status", "operator": "non_empty"}
+  ]
+}

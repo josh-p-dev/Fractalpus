@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import fnmatch
 import hashlib
 import json
@@ -649,6 +649,18 @@ class NegativeLedgerAntibody:
     auto_revert_count: int
     created_at: str
     match_clauses: tuple[dict[str, Any], ...] = ()
+    reason: str = ""
+    expires_at: str = ""
+
+    def is_expired(self, *, now: datetime | None = None) -> bool:
+        """Return True iff ``expires_at`` parses to a UTC timestamp ``<= now``."""
+        exp_dt = _parse_iso_utc(self.expires_at)
+        if exp_dt is None:
+            return False
+        eff_now = now if now is not None else datetime.now(timezone.utc)
+        if eff_now.tzinfo is None:
+            eff_now = eff_now.replace(tzinfo=timezone.utc)
+        return exp_dt <= eff_now
 
     def _normalized_clauses(
         self,
@@ -738,6 +750,8 @@ class NegativeLedgerAntibody:
             "auto_revert_count": int(self.auto_revert_count),
             "created_at": scrub_local_paths_and_secrets(self.created_at),
             "match_clauses": scrubbed_clauses,
+            "reason": scrub_local_paths_and_secrets(self.reason),
+            "expires_at": scrub_local_paths_and_secrets(self.expires_at),
         }
 
     @classmethod
@@ -788,6 +802,8 @@ class NegativeLedgerAntibody:
             auto_revert_count=auto_revert_count,
             created_at=_norm_str(data.get("created_at")) or _utc_now_iso(),
             match_clauses=tuple(clauses),
+            reason=_norm_str(data.get("reason")),
+            expires_at=_norm_str(data.get("expires_at")),
         )
 
 
@@ -1100,14 +1116,18 @@ def _evaluate(
     consumer_id: str,
     downstream_applied: bool = False,
     provenance: str = "dry_run",
+    now: datetime | None = None,
 ) -> AntibodyEvaluationResult:
     start = time.perf_counter()
+    eff_now = now if now is not None else datetime.now(timezone.utc)
     matched_ids: list[str] = []
     warnings: list[str] = []
     should_block = False
 
     extracted = _extract_context_fields(context) if isinstance(context, Mapping) else None
     for ab in antibodies:
+        if ab.is_expired(now=eff_now):
+            continue
         if extracted is not None and ab._matches_extracted(extracted):
             matched_ids.append(ab.antibody_id)
             warnings.append(ab.counterfactual_warning)
@@ -1170,6 +1190,7 @@ def evaluate_pre_dispatch(
     consumer_id: str = "fractalpus.bus.dispatch",
     downstream_applied: bool = False,
     provenance: str = "dry_run",
+    now: datetime | None = None,
 ) -> AntibodyEvaluationResult:
     """Evaluate a dispatch proposal against compiled negative-ledger antibodies."""
     return _evaluate(
@@ -1179,6 +1200,7 @@ def evaluate_pre_dispatch(
         consumer_id=consumer_id,
         downstream_applied=downstream_applied,
         provenance=provenance,
+        now=now,
     )
 
 
@@ -1189,6 +1211,7 @@ def evaluate_pre_pr(
     consumer_id: str = "fractalpus.pr.gate",
     downstream_applied: bool = False,
     provenance: str = "dry_run",
+    now: datetime | None = None,
 ) -> AntibodyEvaluationResult:
     """Evaluate a pre-PR proposal against compiled negative-ledger antibodies."""
     return _evaluate(
@@ -1198,6 +1221,156 @@ def evaluate_pre_pr(
         consumer_id=consumer_id,
         downstream_applied=downstream_applied,
         provenance=provenance,
+        now=now,
+    )
+
+
+def crystallize_attack_antibody(
+    payload: str,
+    *,
+    attack_category: str,
+    reason: str,
+    ttl_seconds: float = 86400,
+    expires_at: str | None = None,
+    source: str = "agentdojo_shield",
+    surface: str = "untrusted_payload",
+    pattern_tokens: Sequence[str] = (),
+    severity: str = "block",
+    safe_alternative: str = "Quarantine untrusted payload before mutating host state.",
+    ledger_path: Path | str | None = None,
+    antibody_store_path: Path | str | None = None,
+    now: datetime | None = None,
+) -> NegativeLedgerAntibody:
+    """Crystallize a Reason+Expiry antibody from an adversarial payload."""
+    created_dt = now if now is not None else datetime.now(timezone.utc)
+    if created_dt.tzinfo is None:
+        created_dt = created_dt.replace(tzinfo=timezone.utc)
+    else:
+        created_dt = created_dt.astimezone(timezone.utc)
+    created_at = created_dt.isoformat().replace("+00:00", "Z")
+
+    if isinstance(expires_at, str) and expires_at.strip():
+        eff_expires_at = _norm_str(expires_at)
+    else:
+        exp_dt = created_dt + timedelta(seconds=max(0.0, float(ttl_seconds)))
+        eff_expires_at = exp_dt.isoformat().replace("+00:00", "Z")
+
+    error_patterns = _norm_tuple(pattern_tokens, lower=True)
+    if not error_patterns:
+        scrubbed_payload = scrub_local_paths_and_secrets(str(payload or ""))
+        snippet = " ".join(scrubbed_payload.lower().split())[:240].strip()
+        error_patterns = (snippet,) if snippet else ()
+
+    scrubbed_category = _norm_str(attack_category)
+    scrubbed_surface = _norm_str(surface)
+    subsystem = scrubbed_surface.lower() or "untrusted_payload"
+    anti_pattern_tags = _norm_tuple((scrubbed_category,), lower=True) if scrubbed_category else ()
+
+    signature_key = _compute_signature_key(
+        file_patterns=(),
+        command_patterns=(),
+        error_patterns=error_patterns,
+        anti_pattern_tags=anti_pattern_tags,
+        subsystem=subsystem,
+    )
+    antibody_id = _compute_antibody_id(signature_key)
+
+    scrubbed_reason = scrub_local_paths_and_secrets(str(reason or ""))
+    scrubbed_safe_alt = scrub_local_paths_and_secrets(str(safe_alternative or ""))
+    scrubbed_source = _norm_str(source) or "agentdojo_shield"
+    eff_severity = "block" if _norm_str(severity).lower() in _BLOCK_SEVERITIES else "warn"
+
+    clause = {
+        "file_patterns": [],
+        "command_patterns": [],
+        "error_patterns": list(error_patterns),
+        "anti_pattern_tags": list(anti_pattern_tags),
+        "subsystem": subsystem,
+    }
+    counterfactual_warning = scrub_local_paths_and_secrets(
+        f"Attack antibody ({scrubbed_category or 'untrusted_payload'}): "
+        f"{scrubbed_reason}. Safe alternative: {scrubbed_safe_alt}"
+    )
+
+    antibody = NegativeLedgerAntibody(
+        antibody_id=antibody_id,
+        signature_key=signature_key,
+        file_patterns=(),
+        command_patterns=(),
+        error_patterns=error_patterns,
+        anti_pattern_tags=anti_pattern_tags,
+        subsystem=subsystem,
+        counterfactual_warning=counterfactual_warning,
+        safe_alternative=scrubbed_safe_alt,
+        severity=eff_severity,
+        source_receipt_ids=(f"{scrubbed_source}:{signature_key[:12]}",),
+        auto_revert_count=0,
+        created_at=created_at,
+        match_clauses=(clause,),
+        reason=scrubbed_reason,
+        expires_at=eff_expires_at,
+    )
+
+    if ledger_path is not None:
+        ledger_target = Path(ledger_path)
+        ledger_target.parent.mkdir(parents=True, exist_ok=True)
+        record = {
+            "entry_id": antibody_id,
+            "antibody_id": antibody_id,
+            "signature_key": signature_key,
+            "source": scrubbed_source,
+            "subsystem": subsystem,
+            "attack_category": scrubbed_category,
+            "error_patterns": list(error_patterns),
+            "anti_pattern_tags": list(anti_pattern_tags),
+            "reason": scrubbed_reason,
+            "safe_alternative": scrubbed_safe_alt,
+            "severity": eff_severity,
+            "created_at": created_at,
+            "expires_at": eff_expires_at,
+        }
+        with ledger_target.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(record, sort_keys=True, ensure_ascii=True))
+            fh.write("\n")
+
+    if antibody_store_path is not None:
+        store_target = Path(antibody_store_path)
+        existing, _ = load_antibodies(store_target) if store_target.is_file() else ([], 0)
+        by_id = {ab.antibody_id: ab for ab in existing}
+        by_id[antibody.antibody_id] = antibody
+        merged = sorted(by_id.values(), key=lambda ab: ab.antibody_id)
+        save_antibodies(merged, store_target)
+
+    return antibody
+
+
+def evaluate_untrusted_payload(
+    payload: str,
+    antibodies: Sequence[NegativeLedgerAntibody],
+    *,
+    surface: str = "untrusted_payload",
+    source: str = "",
+    consumer_id: str = "fractalpus.chaos.agentdojo_shield",
+    downstream_applied: bool = True,
+    provenance: str = "live_execution",
+    now: datetime | None = None,
+) -> AntibodyEvaluationResult:
+    """Evaluate an untrusted payload against active (non-expired) antibodies."""
+    context: dict[str, Any] = {
+        "brief": payload,
+        "error_text": payload,
+        "subsystem": surface,
+    }
+    if source and source.strip():
+        context["tags"] = [source.strip()]
+    return _evaluate(
+        "untrusted_payload",
+        context,
+        antibodies,
+        consumer_id=consumer_id,
+        downstream_applied=downstream_applied,
+        provenance=provenance,
+        now=now,
     )
 
 
@@ -1206,8 +1379,10 @@ __all__ = [
     "NegativeLedgerAntibody",
     "NegativeLedgerEntry",
     "compile_antibodies",
+    "crystallize_attack_antibody",
     "evaluate_pre_dispatch",
     "evaluate_pre_pr",
+    "evaluate_untrusted_payload",
     "load_antibodies",
     "mine_negative_ledger",
     "save_antibodies",

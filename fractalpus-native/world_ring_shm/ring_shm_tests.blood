@@ -1,0 +1,179 @@
+/// Unit and benchmark tests for `world_ring_shm`.
+namespace world_ring_shm.ring_shm_tests
+
+test "fnv1a_canonical_vectors" {
+    assert(world_ring_shm.ring_shm.fnv1a_64_hex("") == "cbf29ce484222325")
+    assert(world_ring_shm.ring_shm.fnv1a_64_hex("a") == "af63dc4c8601ec8c")
+    assert(world_ring_shm.ring_shm.fnv1a_64_hex("foobar") == "85944171f73967e8")
+
+    let tile_h = world_ring_shm.ring_shm.dirty_tile_hash("seat-1", 10i64, -20i64, 64u64, 32u64, "abc123")
+    let expected = world_ring_shm.ring_shm.fnv1a_64_hex("seat-1|10|-20|64|32|abc123")
+    assert(tile_h == expected)
+    assert(tile_h.len() == 16u64)
+}
+
+test "dynamic_layout_sizing" {
+    // Tiny RAM floors to MIN_RING_SLOTS (16)
+    let tiny = world_ring_shm.ring_shm.compute_layout(1024u64, 50u64)
+    assert(tiny.magic == "FPWRSHM1")
+    assert(tiny.version == 1u64)
+    assert(tiny.header_bytes == 64u64)
+    assert(tiny.slot_stride_bytes == 128u64)
+    assert(tiny.perception_only)
+    assert(tiny.capacity == 16u64)
+    assert(tiny.total_bytes == 64u64 + 16u64 * 128u64)
+
+    // 16 GiB RAM at 50 bps (0.5%) -> ~85,899,345 bytes -> ~671,088 slots
+    let ram_16g: u64 = 16u64 * 1024u64 * 1024u64 * 1024u64
+    let l16 = world_ring_shm.ring_shm.compute_layout(ram_16g, 50u64)
+    let expected_budget_16 = (ram_16g / 10000u64) * 50u64 + ((ram_16g % 10000u64) * 50u64) / 10000u64
+    assert(l16.budget_bytes == expected_budget_16)
+    assert(l16.capacity == (expected_budget_16 - 64u64) / 128u64)
+    assert(l16.capacity > 600000u64)
+
+    // 256 GiB RAM scales proportionally with no upper cap
+    let ram_256g: u64 = 256u64 * 1024u64 * 1024u64 * 1024u64
+    let l256 = world_ring_shm.ring_shm.compute_layout(ram_256g, 50u64)
+    assert(l256.capacity > l16.capacity * 15u64)
+}
+
+test "ring_wrap_around_and_offsets" {
+    let ring = world_ring_shm.ring_shm.ring_new(4u64)
+    assert(world_ring_shm.ring_shm.slot_offset_bytes(0u64, 4u64) == 64u64)
+    assert(world_ring_shm.ring_shm.slot_offset_bytes(1u64, 4u64) == 192u64)
+    assert(world_ring_shm.ring_shm.slot_offset_bytes(4u64, 4u64) == 64u64)
+
+    for i in 0u64..6u64 {
+        let r = world_ring_shm.ring_shm.ring_push(
+            mut ring,
+            "seat-${i}",
+            i.to_i64(),
+            0i64,
+            32u64,
+            32u64,
+            "d-${i}",
+            64u64,
+            1000u64 + i,
+            true,
+        )
+        assert(r.ok)
+        assert(r.epoch == i + 1u64)
+        assert(r.slot_index == i % 4u64)
+        assert(r.offset_bytes == 64u64 + (i % 4u64) * 128u64)
+        assert(r.wrapped == (i >= 4u64))
+    }
+    assert(ring.head_seq == 6u64)
+    assert(ring.tail_seq == 2u64)
+    assert(ring.epoch == 6u64)
+
+    // Slot 0 was overwritten by push i=4 (epoch 5, seat-4)
+    let .Some(s0) = world_ring_shm.ring_shm.ring_read_slot(ring, 0u64) else {
+        assert(false)
+        return
+    }
+    assert(s0.epoch == 5u64)
+    assert(s0.seat_id == "seat-4")
+
+    // Slot 1 was overwritten by push i=5 (epoch 6, seat-5)
+    let .Some(s1) = world_ring_shm.ring_shm.ring_read_slot(ring, 1u64) else {
+        assert(false)
+        return
+    }
+    assert(s1.epoch == 6u64)
+    assert(s1.seat_id == "seat-5")
+}
+
+test "canon_law_1_rejection" {
+    let ring = world_ring_shm.ring_shm.ring_new(16u64)
+    let bad = world_ring_shm.ring_shm.ring_push(
+        mut ring,
+        "seat-bad",
+        0i64,
+        0i64,
+        64u64,
+        64u64,
+        "mutate",
+        128u64,
+        42u64,
+        false,
+    )
+    assert(!bad.ok)
+    assert(bad.error == "canon_law_1_perception_only_violation")
+    assert(ring.head_seq == 0u64)
+    assert(ring.epoch == 0u64)
+}
+
+test "verify_epoch_order" {
+    // Strictly monotonic within capacity
+    let good: Vec<u64> = [10u64, 11u64, 12u64, 15u64]
+    let r1 = world_ring_shm.ring_shm.verify_epoch_order(good.view_of(), 16u64)
+    assert(r1.ok)
+    assert(r1.monotonic)
+    assert(r1.out_of_order_index == -1i64)
+    assert(!r1.wrap_overwrite)
+    assert(r1.span == 5u64)
+
+    // Out-of-order / stale epoch
+    let stale: Vec<u64> = [10u64, 12u64, 12u64, 15u64]
+    let r2 = world_ring_shm.ring_shm.verify_epoch_order(stale.view_of(), 16u64)
+    assert(!r2.ok)
+    assert(!r2.monotonic)
+    assert(r2.out_of_order_index == 2i64)
+
+    // Wrap overwrite: monotonic, but span >= capacity
+    let wrapped: Vec<u64> = [1u64, 10u64, 17u64]
+    let r3 = world_ring_shm.ring_shm.verify_epoch_order(wrapped.view_of(), 16u64)
+    assert(!r3.ok)
+    assert(r3.monotonic)
+    assert(r3.wrap_overwrite)
+    assert(r3.span == 16u64)
+}
+
+test "200_seat_benchmark" {
+    provide { std.sys.Host } {
+        let seats: u64 = 200u64
+        let ops_per_seat: u64 = 10u64
+        let total_ops = seats * ops_per_seat
+        let ring = world_ring_shm.ring_shm.ring_new(total_ops)
+        let t0 = std.sys.Clock.now()
+        for s in 0u64..seats {
+            let seat_id = "seat-${s}"
+            for o in 0u64..ops_per_seat {
+                let res = world_ring_shm.ring_shm.ring_push(
+                    mut ring,
+                    seat_id,
+                    (o * 16u64).to_i64(),
+                    (s * 16u64).to_i64(),
+                    64u64,
+                    64u64,
+                    "d-${s}-${o}",
+                    128u64,
+                    o,
+                    true,
+                )
+                assert(res.ok)
+            }
+        }
+        let t1 = std.sys.Clock.now()
+        let elapsed_ns = if t1 >= t0 { t1 - t0 } else { 0u64 }
+        let us_per_op = (elapsed_ns.to_f64() / 1000.0) / total_ops.to_f64()
+        assert(ring.head_seq == total_ops)
+        assert(ring.epoch == total_ops)
+        assert(us_per_op < 1000.0)
+    }
+}
+
+priv fn test_run_cli_entrypoint() needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let code_st = world_ring_shm.run_cli(["self-test"])
+    assert(code_st == 0u8)
+    let code_ver = world_ring_shm.run_cli(["--version"])
+    assert(code_ver == 0u8)
+}
+
+test "run_cli_self_test_and_version" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            test_run_cli_entrypoint()
+        }
+    }
+}

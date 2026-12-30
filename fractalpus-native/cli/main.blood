@@ -157,6 +157,13 @@ priv fn smoke_lifecycle() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Proce
     }
 }
 
+priv fn smoke_world_ring_shm() -> bool needs { std.sys.Clock, std.sys.Random } {
+    provide { std.sys.Stdio.Capture } {
+        let code = world_ring_shm.run_cli(["--version"])
+        code == 0u8
+    }
+}
+
 priv fn sys_ffi_self_check() -> bool needs { AuditedCrypto } {
     let digest = try sha256_bytes(std.bytes.of_str("abc"))
     match digest {
@@ -218,6 +225,7 @@ priv fn run_self_test(json: bool) -> u8 needs { AuditedCrypto, std.sys.Clock, st
     if smoke_podcast() { passed_crates.push("podcast") }
     if smoke_intel() { passed_crates.push("intel") }
     if smoke_lifecycle() { passed_crates.push("lifecycle") }
+    if smoke_world_ring_shm() { passed_crates.push("world_ring_shm") }
     if smoke_sys_ffi() { passed_crates.push("sys_ffi") }
     if smoke_cli() { passed_crates.push("cli") }
 
@@ -320,6 +328,7 @@ priv fn run_cli(args: [str]) -> u8 needs { AuditedCrypto, std.sys.Clock, std.sys
         "octopus-brain" => fractalpus_octopus_brain.run_cli_args(tail.view_of()),
         "quality-gates" => fractalpus_quality_gates.run_cli_args_with_fs(tail.view_of()),
         "wire-mesh" => wire_mesh.run_cli_args(tail.view_of()),
+        "world-ring-shm" | "world_ring_shm" => world_ring_shm.run_cli(tail),
         "humanizer" => fractalpus_humanizer.run_cli_args(tail.view_of()),
         "podcast" => fractalpus_podcast.run_cli_args(tail.view_of()),
         "intel" => fractalpus_intel.run_cli_args(tail.view_of()),

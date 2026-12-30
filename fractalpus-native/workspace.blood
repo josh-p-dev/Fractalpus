@@ -32,6 +32,7 @@ Workspace {
     "podcast",
     "intel",
     "lifecycle",
+    "world_ring_shm",
   ],
   toolchain: "0.0.23",
 }

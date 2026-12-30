@@ -1,0 +1,336 @@
+/// Lock-free perception-only World Ring Shared-Memory (SHM) substrate.
+/// Zero `std.Unsafe`, zero unaudited crypto, dynamic RAM-proportional capacity.
+namespace world_ring_shm.ring_shm
+
+pub const MAGIC: str = "FPWRSHM1"
+pub const VERSION: u64 = 1u64
+pub const HEADER_BYTES: u64 = 64u64
+pub const SLOT_STRIDE_BYTES: u64 = 128u64
+pub const PERCEPTION_ONLY: bool = true
+pub const DEFAULT_RAM_BUDGET_FRACTION_BPS: u64 = 50u64
+pub const MIN_RING_SLOTS: u64 = 16u64
+
+pub const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf29ce484222325u64
+pub const FNV1A_64_PRIME: u64 = 0x100000001b3u64
+
+/// Canonical 64-bit FNV-1a hash over a byte slice.
+@overflow(wrap)
+pub fn fnv1a_64_bytes(data: [u8]) -> u64 {
+    let h: u64 = FNV1A_64_OFFSET_BASIS
+    for i in 0u64..data.len {
+        h = (h ^ data[i].to_u64()) * FNV1A_64_PRIME
+    }
+    h
+}
+
+/// Format a u64 as a 16-character lowercase hexadecimal string.
+pub fn u64_to_hex16(v: u64) -> str {
+    let hex_digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let shift: u64 = 60u64
+    for _ in 0u64..16u64 {
+        let nibble = (v >> shift) & 0xfu64
+        out.push_byte(hex_digits.byte(nibble))
+        if shift >= 4u64 {
+            shift -= 4u64
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? "0000000000000000"
+}
+
+/// Canonical 64-bit FNV-1a returning 16-char lowercase hex.
+pub fn fnv1a_64_hex(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let h = fnv1a_64_bytes(raw.view_of())
+    u64_to_hex16(h)
+}
+
+/// Canonical dirty-tile hash:
+/// `"${seat_id}|${tile_x}|${tile_y}|${tile_w}|${tile_h}|${delta_digest}"`
+pub fn dirty_tile_hash(
+    seat_id: str,
+    tile_x: i64,
+    tile_y: i64,
+    tile_w: u64,
+    tile_h: u64,
+    delta_digest: str,
+) -> str {
+    let key = "${seat_id}|${tile_x}|${tile_y}|${tile_w}|${tile_h}|${delta_digest}"
+    fnv1a_64_hex(key)
+}
+
+/// Binary shared-memory layout descriptor.
+pub struct ShmLayout {
+    pub magic: str,
+    pub version: u64,
+    pub header_bytes: u64,
+    pub slot_stride_bytes: u64,
+    pub perception_only: bool,
+    pub available_ram_bytes: u64,
+    pub ram_budget_fraction_bps: u64,
+    pub budget_bytes: u64,
+    pub capacity: u64,
+    pub total_bytes: u64,
+}
+
+/// Compute dynamic SHM ring layout from `available_ram_bytes` (no upper hard cap).
+pub fn compute_layout(available_ram_bytes: u64, ram_budget_fraction_bps: u64) -> ShmLayout {
+    let eff_bps = if ram_budget_fraction_bps == 0u64 {
+        DEFAULT_RAM_BUDGET_FRACTION_BPS
+    } else {
+        ram_budget_fraction_bps
+    }
+    let q = available_ram_bytes / 10000u64
+    let r = available_ram_bytes % 10000u64
+    let budget = q * eff_bps + (r * eff_bps) / 10000u64
+    let raw_slots = if budget > HEADER_BYTES {
+        (budget - HEADER_BYTES) / SLOT_STRIDE_BYTES
+    } else {
+        0u64
+    }
+    let capacity = if raw_slots < MIN_RING_SLOTS {
+        MIN_RING_SLOTS
+    } else {
+        raw_slots
+    }
+    let total_bytes = HEADER_BYTES + capacity * SLOT_STRIDE_BYTES
+    ShmLayout {
+        magic: MAGIC,
+        version: VERSION,
+        header_bytes: HEADER_BYTES,
+        slot_stride_bytes: SLOT_STRIDE_BYTES,
+        perception_only: PERCEPTION_ONLY,
+        available_ram_bytes: available_ram_bytes,
+        ram_budget_fraction_bps: eff_bps,
+        budget_bytes: budget,
+        capacity: capacity,
+        total_bytes: total_bytes,
+    }
+}
+
+/// Byte offset of `slot_index` in the SHM region:
+/// `header_bytes + (slot_index % capacity) * slot_stride_bytes`.
+pub fn slot_offset_bytes(slot_index: u64, capacity: u64) -> u64 {
+    if capacity == 0u64 {
+        return HEADER_BYTES
+    }
+    HEADER_BYTES + (slot_index % capacity) * SLOT_STRIDE_BYTES
+}
+
+/// A single perception-only dirty-tile slot in the ring buffer.
+pub struct RingSlot {
+    pub slot_index: u64,
+    pub epoch: u64,
+    pub seat_id: str,
+    pub tile_x: i64,
+    pub tile_y: i64,
+    pub tile_w: u64,
+    pub tile_h: u64,
+    pub dirty_hash: str,
+    pub payload_bytes: u64,
+    pub timestamp_us: u64,
+    pub perception_only: bool,
+}
+
+priv fn empty_slot(idx: u64) -> RingSlot {
+    RingSlot {
+        slot_index: idx,
+        epoch: 0u64,
+        seat_id: "",
+        tile_x: 0i64,
+        tile_y: 0i64,
+        tile_w: 0u64,
+        tile_h: 0u64,
+        dirty_hash: "",
+        payload_bytes: 0u64,
+        timestamp_us: 0u64,
+        perception_only: true,
+    }
+}
+
+pub fn clone_slot(s: view RingSlot) -> RingSlot {
+    RingSlot {
+        slot_index: s.slot_index,
+        epoch: s.epoch,
+        seat_id: s.seat_id.clone(),
+        tile_x: s.tile_x,
+        tile_y: s.tile_y,
+        tile_w: s.tile_w,
+        tile_h: s.tile_h,
+        dirty_hash: s.dirty_hash.clone(),
+        payload_bytes: s.payload_bytes,
+        timestamp_us: s.timestamp_us,
+        perception_only: s.perception_only,
+    }
+}
+
+/// Result of pushing a dirty-tile update into the ring buffer.
+pub struct PushResult {
+    pub ok: bool,
+    pub error: str,
+    pub slot_index: u64,
+    pub epoch: u64,
+    pub offset_bytes: u64,
+    pub dirty_hash: str,
+    pub head_seq: u64,
+    pub tail_seq: u64,
+    pub wrapped: bool,
+}
+
+/// Fixed-capacity modulo wrap-around ring buffer with monotonic epochs.
+pub struct RingBuffer {
+    pub capacity: u64,
+    pub head_seq: u64,
+    pub tail_seq: u64,
+    pub epoch: u64,
+    pub occupied: Vec<bool>,
+    pub slots: Vec<RingSlot>,
+}
+
+/// Construct a new ring buffer with the given slot capacity (minimum 1).
+pub fn ring_new(capacity: u64) -> RingBuffer {
+    let cap = if capacity == 0u64 { MIN_RING_SLOTS } else { capacity }
+    let occupied: Vec<bool> = Vec.with_capacity(cap)
+    let slots: Vec<RingSlot> = Vec.with_capacity(cap)
+    for i in 0u64..cap {
+        occupied.push(false)
+        slots.push(empty_slot(i))
+    }
+    RingBuffer {
+        capacity: cap,
+        head_seq: 0u64,
+        tail_seq: 0u64,
+        epoch: 0u64,
+        occupied: move occupied,
+        slots: move slots,
+    }
+}
+
+/// Push a dirty-tile update into the ring buffer.
+/// Enforces Canon Law 1: rejects `perception_only == false`.
+pub fn ring_push(
+    mut ring: RingBuffer,
+    seat_id: str,
+    tile_x: i64,
+    tile_y: i64,
+    tile_w: u64,
+    tile_h: u64,
+    delta_digest: str,
+    payload_bytes: u64,
+    timestamp_us: u64,
+    perception_only: bool,
+) -> PushResult {
+    if !perception_only {
+        return PushResult {
+            ok: false,
+            error: "canon_law_1_perception_only_violation",
+            slot_index: 0u64,
+            epoch: ring.epoch,
+            offset_bytes: HEADER_BYTES,
+            dirty_hash: "",
+            head_seq: ring.head_seq,
+            tail_seq: ring.tail_seq,
+            wrapped: false,
+        }
+    }
+    let h = dirty_tile_hash(seat_id, tile_x, tile_y, tile_w, tile_h, delta_digest)
+    let idx = ring.head_seq % ring.capacity
+    ring.epoch += 1u64
+    let ep = ring.epoch
+    let slot = RingSlot {
+        slot_index: idx,
+        epoch: ep,
+        seat_id: seat_id.clone(),
+        tile_x: tile_x,
+        tile_y: tile_y,
+        tile_w: tile_w,
+        tile_h: tile_h,
+        dirty_hash: h.clone(),
+        payload_bytes: payload_bytes,
+        timestamp_us: timestamp_us,
+        perception_only: true,
+    }
+    ring.slots[idx] = move slot
+    ring.occupied[idx] = true
+    ring.head_seq += 1u64
+    let wrapped = ring.head_seq > ring.capacity
+    if ring.head_seq - ring.tail_seq > ring.capacity {
+        ring.tail_seq = ring.head_seq - ring.capacity
+    }
+    PushResult {
+        ok: true,
+        error: "",
+        slot_index: idx,
+        epoch: ep,
+        offset_bytes: slot_offset_bytes(idx, ring.capacity),
+        dirty_hash: move h,
+        head_seq: ring.head_seq,
+        tail_seq: ring.tail_seq,
+        wrapped: wrapped,
+    }
+}
+
+/// Read a slot by index (modulo capacity) if occupied.
+pub fn ring_read_slot(ring: view RingBuffer, slot_index: u64) -> Option<RingSlot> {
+    if ring.capacity == 0u64 {
+        return .None
+    }
+    let idx = slot_index % ring.capacity
+    if !ring.occupied[idx] {
+        return .None
+    }
+    .Some(clone_slot(ring.slots[idx]))
+}
+
+/// Result of monotonic epoch sequence verification.
+@derive(Copy)
+pub struct EpochVerifyResult {
+    pub ok: bool,
+    pub monotonic: bool,
+    pub out_of_order_index: i64,
+    pub wrap_overwrite: bool,
+    pub span: u64,
+    pub count: u64,
+    pub capacity: u64,
+}
+
+/// Verify strict monotonic increasing epochs and detect wrap overwrites.
+pub fn verify_epoch_order(epochs: [u64], capacity: u64) -> EpochVerifyResult {
+    let n = epochs.len
+    if n == 0u64 {
+        return EpochVerifyResult {
+            ok: true,
+            monotonic: true,
+            out_of_order_index: -1i64,
+            wrap_overwrite: false,
+            span: 0u64,
+            count: 0u64,
+            capacity: capacity,
+        }
+    }
+    let monotonic: bool = true
+    let out_of_order_index: i64 = -1i64
+    for i in 1u64..n {
+        if epochs[i] <= epochs[i - 1u64] {
+            monotonic = false
+            out_of_order_index = i.to_i64()
+            break
+        }
+    }
+    let span = if monotonic && n >= 2u64 {
+        epochs[n - 1u64] - epochs[0u64]
+    } else {
+        0u64
+    }
+    let wrap_overwrite = capacity > 0u64 && monotonic && span >= capacity
+    let ok = monotonic && !wrap_overwrite
+    EpochVerifyResult {
+        ok: ok,
+        monotonic: monotonic,
+        out_of_order_index: out_of_order_index,
+        wrap_overwrite: wrap_overwrite,
+        span: span,
+        count: n,
+        capacity: capacity,
+    }
+}

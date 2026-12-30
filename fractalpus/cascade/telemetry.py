@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -560,6 +560,200 @@ def _read_budget_ledger_readonly(
     return True, scopes, None
 
 
+def compute_pareto_frontier(points: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Compute the Pareto frontier over ``(cost_usd, latency_ms, quality_score)``.
+
+    Objectives:
+    - ``cost_usd``: minimize
+    - ``latency_ms``: minimize
+    - ``quality_score``: maximize
+
+    Point A dominates point B iff ``A.cost_usd <= B.cost_usd``,
+    ``A.latency_ms <= B.latency_ms``, and ``A.quality_score >= B.quality_score``
+    with at least one strict inequality.
+    """
+    normalized: list[dict[str, Any]] = []
+    for raw in points:
+        entry = dict(raw)
+        entry["cost_usd"] = _safe_nonneg_float(raw.get("cost_usd"))
+        entry["latency_ms"] = _safe_nonneg_float(raw.get("latency_ms"))
+        entry["quality_score"] = _safe_nonneg_float(raw.get("quality_score"))
+        normalized.append(entry)
+
+    frontier: list[dict[str, Any]] = []
+    dominated: list[dict[str, Any]] = []
+
+    for i, candidate in enumerate(normalized):
+        c_cost = candidate["cost_usd"]
+        c_lat = candidate["latency_ms"]
+        c_qual = candidate["quality_score"]
+        is_dominated = False
+        for j, other in enumerate(normalized):
+            if i == j:
+                continue
+            o_cost = other["cost_usd"]
+            o_lat = other["latency_ms"]
+            o_qual = other["quality_score"]
+            if (
+                o_cost <= c_cost
+                and o_lat <= c_lat
+                and o_qual >= c_qual
+                and (o_cost < c_cost or o_lat < c_lat or o_qual > c_qual)
+            ):
+                is_dominated = True
+                break
+        candidate["pareto_optimal"] = not is_dominated
+        if is_dominated:
+            dominated.append(candidate)
+        else:
+            frontier.append(candidate)
+
+    return {
+        "frontier": frontier,
+        "dominated": dominated,
+        "total_points": len(normalized),
+        "frontier_count": len(frontier),
+        "dominated_count": len(dominated),
+    }
+
+
+def summarize_verifiable_savings(
+    repo_root: Path | str | None = None,
+    *,
+    since: str = "all",
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Summarize verifiable savings receipts from ``.ops/routing_ledger.jsonl``."""
+    ref_now = _utc_now(now)
+    cutoff = _parse_cutoff(since, ref_now)
+    root = Path(repo_root).expanduser().resolve() if repo_root is not None else Path.cwd().resolve()
+    ops_dir = _resolve_ops_dir(root)
+    routing_ledger = ops_dir / "routing_ledger.jsonl"
+
+    total_requests = 0
+    cache_hits = 0
+    realized_spend_usd = 0.0
+    frontier_baseline_usd = 0.0
+    arbitrage_saved_usd = 0.0
+    fallback_429_count = 0
+
+    tier_acc: dict[str, dict[str, Any]] = {}
+
+    if routing_ledger.is_file():
+        for rec in _iter_jsonl_records(routing_ledger):
+            if not _in_window(rec, cutoff):
+                continue
+            total_requests += 1
+            if _is_cache_hit(rec):
+                cache_hits += 1
+
+            cost = _extract_first_amount(rec, _COST_KEYS)
+            baseline = _extract_first_amount(
+                rec,
+                (
+                    "frontier_baseline_usd",
+                    "baseline_cost_usd",
+                    "baseline_usd",
+                    "frontier_cost_usd",
+                ),
+            )
+            explicit_arb = _extract_first_optional_amount(
+                rec,
+                ("arbitrage_saved_usd", "arbitrage_savings_usd"),
+            )
+            if explicit_arb is not None:
+                arb_saved = explicit_arb
+            elif baseline > cost:
+                arb_saved = baseline - cost
+            else:
+                arb_saved = 0.0
+
+            is_fallback = (
+                rec.get("rate_limited_429") is True or rec.get("fallback_used") is True
+            )
+            if is_fallback:
+                fallback_429_count += 1
+
+            realized_spend_usd += cost
+            frontier_baseline_usd += baseline
+            arbitrage_saved_usd += arb_saved
+
+            tier_key = (
+                str(
+                    rec.get("model")
+                    or rec.get("answered_model")
+                    or rec.get("tier")
+                    or rec.get("route")
+                    or rec.get("source")
+                    or "unknown"
+                ).strip()
+                or "unknown"
+            )
+            bucket = tier_acc.setdefault(
+                tier_key,
+                {
+                    "calls": 0,
+                    "cost_sum": 0.0,
+                    "latency_sum": 0.0,
+                    "latency_count": 0,
+                    "quality_sum": 0.0,
+                    "quality_count": 0,
+                    "arbitrage_saved_usd": 0.0,
+                    "fallback_count": 0,
+                },
+            )
+            bucket["calls"] += 1
+            bucket["cost_sum"] += cost
+            bucket["arbitrage_saved_usd"] += arb_saved
+            if is_fallback:
+                bucket["fallback_count"] += 1
+
+            lat = _extract_latency_ms(rec)
+            if lat is not None:
+                bucket["latency_sum"] += lat
+                bucket["latency_count"] += 1
+
+            qual = _extract_first_optional_amount(rec, ("quality_score", "quality", "score"))
+            if qual is not None:
+                bucket["quality_sum"] += qual
+                bucket["quality_count"] += 1
+
+    by_tier: dict[str, dict[str, Any]] = {}
+    for key, bucket in tier_acc.items():
+        calls = int(bucket["calls"])
+        lat_count = int(bucket["latency_count"])
+        qual_count = int(bucket["quality_count"])
+        by_tier[key] = {
+            "calls": calls,
+            "avg_cost_usd": round(bucket["cost_sum"] / calls, 8) if calls > 0 else 0.0,
+            "avg_latency_ms": (
+                round(bucket["latency_sum"] / lat_count, 3) if lat_count > 0 else 0.0
+            ),
+            "avg_quality_score": (
+                round(bucket["quality_sum"] / qual_count, 6) if qual_count > 0 else 0.0
+            ),
+            "realized_spend_usd": round(bucket["cost_sum"], 8),
+            "arbitrage_saved_usd": round(bucket["arbitrage_saved_usd"], 8),
+            "fallback_count": int(bucket["fallback_count"]),
+        }
+
+    cache_hit_rate = (
+        round(min(1.0, cache_hits / total_requests), 6) if total_requests > 0 else 0.0
+    )
+
+    return {
+        "observed": total_requests > 0,
+        "total_requests": total_requests,
+        "cache_hits": cache_hits,
+        "cache_hit_rate": cache_hit_rate,
+        "realized_spend_usd": round(realized_spend_usd, 8),
+        "frontier_baseline_usd": round(frontier_baseline_usd, 8),
+        "arbitrage_saved_usd": round(arbitrage_saved_usd, 8),
+        "429_fallback_count": fallback_429_count,
+        "by_tier": by_tier,
+    }
+
+
 def collect_cascade_telemetry(
     repo_root: Path | str | None = None,
     *,
@@ -1008,6 +1202,43 @@ def collect_cascade_telemetry(
     }
 
     observed = any(bool(tier.get("observed")) for tier in tiers.values())
+    verifiable_savings = summarize_verifiable_savings(root, since=since, now=ref_now)
+    pareto_points: list[dict[str, Any]] = []
+    if verifiable_savings["by_tier"]:
+        for tier_name, stats in verifiable_savings["by_tier"].items():
+            pareto_points.append(
+                {
+                    "tier": tier_name,
+                    "source": "verifiable_savings",
+                    "calls": stats["calls"],
+                    "cost_usd": stats["avg_cost_usd"],
+                    "latency_ms": stats["avg_latency_ms"],
+                    "quality_score": stats["avg_quality_score"],
+                }
+            )
+    else:
+        for tier_name, tier_data in tiers.items():
+            if not tier_data.get("observed"):
+                continue
+            calls = int(tier_data.get("calls") or 0)
+            total_spend = float(tier_data.get("realized_spend_usd") or 0.0)
+            lat_summary = tier_data.get("latency_ms")
+            avg_lat = (
+                float(lat_summary.get("avg") or 0.0)
+                if isinstance(lat_summary, Mapping)
+                else 0.0
+            )
+            pareto_points.append(
+                {
+                    "tier": tier_name,
+                    "source": "cascade_tiers",
+                    "calls": calls,
+                    "cost_usd": round(total_spend / calls, 8) if calls > 0 else 0.0,
+                    "latency_ms": avg_lat,
+                    "quality_score": 0.0,
+                }
+            )
+    pareto_frontier = compute_pareto_frontier(pareto_points)
 
     return {
         "schema_version": CASCADE_SCHEMA_VERSION,
@@ -1015,6 +1246,8 @@ def collect_cascade_telemetry(
         "generated_at": _format_iso_utc(ref_now),
         "observed": observed,
         "tiers": tiers,
+        "verifiable_savings": verifiable_savings,
+        "pareto_frontier": pareto_frontier,
         "reconciliation": {
             "budget_ledger_observed": db_observed,
             "budget_ledger_path": budget_db_label if (db_observed or db_error) else "",
@@ -1078,4 +1311,6 @@ __all__ = [
     "CASCADE_TIERS",
     "VALID_SINCE_WINDOWS",
     "collect_cascade_telemetry",
+    "compute_pareto_frontier",
+    "summarize_verifiable_savings",
 ]

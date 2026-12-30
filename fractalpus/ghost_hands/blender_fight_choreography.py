@@ -46,6 +46,7 @@ __all__ = [
     "build_camera_setup_steps",
     "build_combat_keyframe_steps",
     "build_fight_choreography_plan",
+    "build_file_view_dismissal_steps",
     "build_pbr_lighting_and_arena_steps",
     "enforce_fight_choreography_purity",
 ]
@@ -153,6 +154,29 @@ class FightChoreographyPlan:
             "keyframes": [kf.to_dict() for kf in self.keyframes],
             "all_steps": [dict(step) for step in self.all_steps],
         }
+
+
+def build_file_view_dismissal_steps(
+    backend: str = "xdotool_xtest",
+) -> list[dict[str, Any]]:
+    """Dismiss any Blender File View or modal overlay and focus the 3D Viewport."""
+    eff_backend = _validate_driver_backend(backend)
+    return [
+        {
+            "action": "key_press",
+            "backend": eff_backend,
+            "key": "Escape",
+            "description": "Dismiss any active Blender File View or modal overlay",
+        },
+        {
+            "action": "mouse_click",
+            "backend": eff_backend,
+            "x": 640,
+            "y": 360,
+            "button": "left",
+            "description": "Focus Blender 3D viewport center after overlay dismissal",
+        },
+    ]
 
 
 def build_camera_setup_steps(
@@ -476,10 +500,11 @@ def build_fight_choreography_plan(
     keyframes = _default_keyframes(shots)
     lighting_rig = LightingRigSpec(rig_id="arena_pbr_three_point_rig")
 
+    dismiss_steps = build_file_view_dismissal_steps(backend=eff_backend)
     camera_steps = build_camera_setup_steps(backend=eff_backend)
     lighting_steps = build_pbr_lighting_and_arena_steps(backend=eff_backend)
     keyframe_steps = build_combat_keyframe_steps(shots, fps=eff_fps, backend=eff_backend)
-    all_steps = (*camera_steps, *lighting_steps, *keyframe_steps)
+    all_steps = (*dismiss_steps, *camera_steps, *lighting_steps, *keyframe_steps)
 
     enforce_fight_choreography_purity(all_steps)
 

@@ -19,6 +19,7 @@ from typing import Any, Protocol, runtime_checkable
 from fractalpus.ghost_hands.daw_orchestral_mixer import (
     DawOrchestralMixerAdapter,
     OrchestralMixerSpec,
+    verify_orchestral_mix_wav,
 )
 from fractalpus.ghost_hands.mosaic_pip_v2 import (
     MosaicPipControlCenter,
@@ -624,6 +625,8 @@ class StudioPipeline:
             start = time.perf_counter()
             try:
                 outputs = adapter.execute(stage, context)
+                if stage.stage_id == "stage_6_audio_render_and_verify":
+                    outputs = _enforce_stage_6_wav_honesty(outputs, context)
                 duration_ms = (time.perf_counter() - start) * 1000.0
                 context[stage.stage_id] = outputs
                 receipts.append(
@@ -670,6 +673,36 @@ class StudioPipeline:
         return receipts, context
 
 
+def _enforce_stage_6_wav_honesty(
+    outputs: dict[str, Any],
+    context: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Fail-closed WAV honesty enforcement for stage_6_audio_render_and_verify."""
+    wav_path = (
+        context.get("wav_path")
+        or context.get("audio_path")
+        or (outputs.get("wav_path") if isinstance(outputs, Mapping) else None)
+        or (outputs.get("audio_path") if isinstance(outputs, Mapping) else None)
+    )
+    if wav_path is None:
+        return outputs
+
+    existing = outputs.get("wav_verification") if isinstance(outputs, Mapping) else None
+    if isinstance(existing, Mapping) and existing.get("passed") is True:
+        return outputs
+
+    verification = verify_orchestral_mix_wav(wav_path)
+    if not verification["passed"]:
+        raise RuntimeError(
+            "Orchestral WAV verification failed: "
+            + "; ".join(verification.get("failures", ()))
+        )
+
+    enriched = dict(outputs) if isinstance(outputs, Mapping) else {}
+    enriched["wav_verification"] = verification
+    return enriched
+
+
 def _run_single_stage(
     stage_id: str,
     context: dict[str, Any] | None = None,
@@ -681,6 +714,8 @@ def _run_single_stage(
     ctx = dict(context or {})
     start = time.perf_counter()
     outputs = adapter.execute(stage, ctx)
+    if stage.stage_id == "stage_6_audio_render_and_verify":
+        outputs = _enforce_stage_6_wav_honesty(outputs, ctx)
     duration_ms = (time.perf_counter() - start) * 1000.0
     return StudioReceipt(
         stage_id=stage.stage_id,

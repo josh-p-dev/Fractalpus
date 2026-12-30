@@ -8,6 +8,7 @@ the inbox.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -35,6 +36,38 @@ _INBOX_LOCK = threading.Lock()
 _PAUSE_STATUSES = {"pending", "paused", "awaiting_human", "waiting_human"}
 _BLOCKED_SHIFT_STATUSES = {"blocked", "needs_human", "waiting_human", "paused"}
 _RESOLVED_STATUSES = {"resolved", "acked", "done", "closed", "cancelled", "canceled", "approved", "rejected"}
+_PRIORITY_RANK: dict[str, int] = {
+    "critical": 0,
+    "urgent": 1,
+    "high": 2,
+    "normal": 3,
+    "low": 4,
+}
+_HIGH_URGENCY_PRIORITIES = {"critical", "urgent", "high"}
+
+
+def _priority_rank(priority: Any) -> int:
+    """Return canonical numeric rank for a priority (lower is higher urgency)."""
+    norm = str(priority or "normal").strip().lower() or "normal"
+    return _PRIORITY_RANK.get(norm, _PRIORITY_RANK["normal"])
+
+
+def _note_sort_key(record: Mapping[str, Any]) -> tuple[int, str, str]:
+    """Deterministic sort key: priority rank, created_at asc, id asc."""
+    return (
+        _priority_rank(record.get("priority")),
+        str(record.get("created_at") or ""),
+        str(record.get("id") or ""),
+    )
+
+
+def _compute_note_fingerprint(note: Any, target: Any, priority: Any) -> str:
+    """Compute a deterministic fingerprint over normalized (note, target, priority)."""
+    norm_note = " ".join(str(note or "").strip().lower().split())
+    norm_target = str(target).strip().lower() if isinstance(target, str) and target.strip() else ""
+    norm_priority = str(priority or "normal").strip().lower() or "normal"
+    payload = f"{norm_note}\x1f{norm_target}\x1f{norm_priority}".encode()
+    return hashlib.sha256(payload).hexdigest()[:16]
 
 
 def _utc_now_iso() -> str:
@@ -123,35 +156,69 @@ def add_btw_note(
     target: str | None = None,
     priority: str = "normal",
     needs_reply: bool | None = None,
+    source: str | None = None,
+    author: str | None = None,
+    shift_id: str | None = None,
+    dedupe: bool = True,
 ) -> dict[str, Any]:
     """Append a new pending `/btw` note to the inbox and return its record."""
     if not isinstance(note, str) or not note.strip():
         raise ValueError("note must be a non-empty string")
 
     cleaned_note = note.strip()
+    cleaned_target = target.strip() if isinstance(target, str) and target.strip() else None
     normalized_priority = (priority or "").strip().lower() or "normal"
     if needs_reply is None:
-        inferred_needs_reply = normalized_priority == "high" or "?" in cleaned_note
+        inferred_needs_reply = (
+            normalized_priority in _HIGH_URGENCY_PRIORITIES or "?" in cleaned_note
+        )
     else:
         inferred_needs_reply = bool(needs_reply)
+
+    fingerprint = _compute_note_fingerprint(cleaned_note, cleaned_target, normalized_priority)
 
     record: dict[str, Any] = {
         "id": f"btw-{uuid.uuid4().hex[:8]}",
         "note": cleaned_note,
         "created_at": _utc_now_iso(),
         "status": "pending",
-        "target": target.strip() if isinstance(target, str) and target.strip() else None,
+        "target": cleaned_target,
         "priority": normalized_priority,
         "needs_reply": inferred_needs_reply,
         "reply": None,
         "resolved_at": None,
         "resolves_id": None,
+        "fingerprint": fingerprint,
     }
+    if isinstance(source, str) and source.strip():
+        record["source"] = source.strip()
+    if isinstance(author, str) and author.strip():
+        record["author"] = author.strip()
+    if isinstance(shift_id, str) and shift_id.strip():
+        record["shift_id"] = shift_id.strip()
 
     path = resolve_inbox_path(repo_root=repo_root, inbox_path=inbox_path)
     with _INBOX_LOCK:
+        if dedupe:
+            existing_records = _read_records_unlocked(path)
+            for existing in existing_records:
+                if str(existing.get("status", "")).strip().lower() != "pending":
+                    continue
+                existing_fp = existing.get("fingerprint") or _compute_note_fingerprint(
+                    existing.get("note"),
+                    existing.get("target"),
+                    existing.get("priority"),
+                )
+                if existing_fp == fingerprint:
+                    dup_result = dict(existing)
+                    dup_result.setdefault("fingerprint", existing_fp)
+                    dup_result["deduplicated"] = True
+                    return dup_result
         _append_record_unlocked(path, record)
-    return dict(record)
+
+    result = dict(record)
+    result["deduplicated"] = False
+    return result
 
 
 def list_btw_notes(
@@ -288,41 +355,137 @@ def drain_pending_btw_notes(
     inbox_path: str | Path | None = None,
     target: str | None = None,
     mark_acked: bool = True,
+    sort_by_priority: bool = True,
+    max_chars: int | None = None,
+    limit: int | None = None,
 ) -> list[dict[str, Any]]:
     """Return pending notes (optionally filtered by target), optionally marking them acked."""
+    if (limit is not None and limit <= 0) or (max_chars is not None and max_chars <= 0):
+        return []
+
     path = resolve_inbox_path(repo_root=repo_root, inbox_path=inbox_path)
     with _INBOX_LOCK:
         records = _read_records_unlocked(path)
-        drained: list[dict[str, Any]] = []
-        now = _utc_now_iso()
-        dirty = False
-        for record in records:
+        candidates: list[tuple[int, dict[str, Any]]] = []
+        for idx, record in enumerate(records):
             if str(record.get("status", "")).strip().lower() != "pending":
                 continue
             if target is not None and record.get("target") != target:
                 continue
-            if mark_acked:
-                record["status"] = "acked"
-                record["acked_at"] = now
-                dirty = True
+            candidates.append((idx, record))
+
+        if sort_by_priority:
+            candidates.sort(key=lambda pair: _note_sort_key(pair[1]))
+
+        selected_indices: list[int] = []
+        drained: list[dict[str, Any]] = []
+        for idx, record in candidates:
+            if limit is not None and len(drained) >= limit:
+                break
+            if max_chars is not None:
+                trial = [*drained, record]
+                if len(format_btw_checkpoint_banner(trial)) > max_chars:
+                    continue
+            selected_indices.append(idx)
             drained.append(dict(record))
-        if dirty:
+
+        if mark_acked and selected_indices:
+            now = _utc_now_iso()
+            for pos, idx in enumerate(selected_indices):
+                records[idx]["status"] = "acked"
+                records[idx]["acked_at"] = now
+                drained[pos]["status"] = "acked"
+                drained[pos]["acked_at"] = now
             _write_records_atomic_unlocked(path, records)
     return drained
 
 
-def format_btw_checkpoint_banner(notes: Sequence[Mapping[str, Any]]) -> str:
+def _format_provenance_tag(item: Mapping[str, Any]) -> str:
+    parts: list[str] = []
+    source = item.get("source")
+    if isinstance(source, str) and source.strip():
+        parts.append(f"source={source.strip()}")
+    author = item.get("author")
+    if isinstance(author, str) and author.strip():
+        parts.append(f"author={author.strip()}")
+    return f" [{', '.join(parts)}]" if parts else ""
+
+
+def _truncate_cleanly(text: str, budget: int) -> str:
+    """Truncate text to at most `budget` chars without mid-word corruption."""
+    if budget <= 0:
+        return ""
+    if len(text) <= budget:
+        return text
+    if budget <= 3:
+        return text[:budget]
+    ellipsis = "..."
+    cutoff = budget - len(ellipsis)
+    prefix = text[:cutoff]
+    if cutoff < len(text) and not text[cutoff].isspace() and " " in prefix:
+        prefix = prefix.rsplit(" ", 1)[0]
+    cleaned = prefix.rstrip()
+    if not cleaned:
+        cleaned = text[:cutoff].rstrip()
+    return f"{cleaned}{ellipsis}"
+
+
+def format_btw_checkpoint_banner(
+    notes: Sequence[Mapping[str, Any]],
+    *,
+    max_chars: int | None = None,
+) -> str:
     """Format pending `/btw` notes as a concise plain-text checkpoint banner."""
     if not notes:
         return ""
-    lines = [f"[BTW INBOX] {len(notes)} pending note(s):"]
-    for item in notes:
+    if max_chars is not None and max_chars <= 0:
+        return ""
+
+    ordered = sorted(notes, key=_note_sort_key)
+    header = f"[BTW INBOX] {len(ordered)} pending note(s):"
+    item_lines: list[str] = []
+    for item in ordered:
         note_id = str(item.get("id", "unknown"))
         priority = str(item.get("priority", "normal")).strip().lower() or "normal"
         target = item.get("target")
         target_part = f" -> {target}" if target else ""
+        provenance_part = _format_provenance_tag(item)
         text = str(item.get("note", "")).strip()
-        lines.append(f"- [{note_id}] ({priority}){target_part}: {text}")
+        item_lines.append(f"- [{note_id}] ({priority}){target_part}{provenance_part}: {text}")
+
+    full_banner = "\n".join([header, *item_lines])
+    if max_chars is None or len(full_banner) <= max_chars:
+        return full_banner
+
+    if len(header) >= max_chars:
+        return _truncate_cleanly(header, max_chars)
+
+    lines = [header]
+    used = len(header)
+    included = 0
+    for idx, line in enumerate(item_lines):
+        remaining_after = len(item_lines) - (idx + 1)
+        more_suffix = f"\n... (+{remaining_after} more)" if remaining_after > 0 else ""
+        needed = 1 + len(line)
+        if used + needed + len(more_suffix) <= max_chars:
+            lines.append(line)
+            used += needed
+            included += 1
+        elif included == 0:
+            avail = max_chars - used - 1 - len(more_suffix)
+            if avail > 0:
+                lines.append(_truncate_cleanly(line, avail))
+                included = 1
+            break
+        else:
+            break
+
+    omitted = len(item_lines) - included
+    if omitted > 0:
+        footer = f"... (+{omitted} more)"
+        if len("\n".join(lines)) + 1 + len(footer) <= max_chars:
+            lines.append(footer)
+
     return "\n".join(lines)
 
 

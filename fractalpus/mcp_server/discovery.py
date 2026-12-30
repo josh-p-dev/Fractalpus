@@ -49,11 +49,17 @@ def _invoke_tool_module_registration(mod: Any) -> bool:
         res = reg_fn()
         return True if res is None else bool(res)
 
-    candidates = [
-        getattr(mod, attr)
-        for attr in dir(mod)
-        if attr.startswith("register_") and attr.endswith("_tools") and callable(getattr(mod, attr))
-    ]
+    candidates: list[Any] = []
+    for attr in dir(mod):
+        if not (attr.startswith("register_") and attr.endswith("_tools")):
+            continue
+        try:
+            val = getattr(mod, attr)
+        except Exception as exc:  # noqa: BLE001 - guard broken descriptors
+            logger.debug("Ignoring broken attribute %s during MCP tool registration: %s", attr, exc)
+            continue
+        if callable(val):
+            candidates.append(val)
     if len(candidates) == 1:
         res = candidates[0]()
         return True if res is None else bool(res)
@@ -141,53 +147,72 @@ def discover_tool_modules(
     Only modules declaring ``MCP_AUTO_REGISTER = True`` are invoked. Broken
     optional modules are skipped and recorded in ``last_discovery_errors()``.
     """
+    errors: list[dict[str, str]] = []
     default_dir = Path(__file__).resolve().parent
-    target_dir = Path(package_dir).resolve() if package_dir is not None else default_dir
+    if package_dir is not None:
+        try:
+            target_dir = Path(package_dir).resolve()
+        except (TypeError, ValueError, OSError) as exc:
+            msg = f"Invalid tool package directory {package_dir!r}: {exc}"
+            logger.warning(msg)
+            errors.append({"module": str(package_dir), "error": msg})
+            if isinstance(record_errors, list):
+                record_errors.extend(errors)
+            return []
+    else:
+        target_dir = default_dir
     is_default_dir = target_dir == default_dir
 
-    errors: list[dict[str, str]] = []
     registered: list[str] = []
     seen_stems: set[str] = set()
 
     if is_default_dir:
         seen_stems = _register_builtin_tool_modules(registered, errors)
 
-    if not target_dir.is_dir():
-        msg = f"Tool package directory does not exist: {target_dir}"
+    py_files: list[Path] = []
+    try:
+        if not target_dir.is_dir():
+            msg = f"Tool package directory does not exist: {target_dir}"
+            logger.warning(msg)
+            errors.append({"module": str(target_dir), "error": msg})
+        else:
+            py_files = sorted(target_dir.glob("*.py"))
+    except OSError as exc:
+        msg = f"Failed to scan tool package directory {target_dir}: {exc}"
         logger.warning(msg)
         errors.append({"module": str(target_dir), "error": msg})
-    else:
-        for py_file in sorted(target_dir.glob("*.py")):
-            stem = py_file.stem
-            if stem.startswith("_") or stem in seen_stems:
-                continue
-            try:
-                mod = _load_module_from_path(
-                    py_file,
-                    is_default_dir=is_default_dir,
-                    package_name="fractalpus.mcp_server",
-                    prefix="fractalpus_mcp_tool",
-                )
-            except Exception as exc:  # noqa: BLE001 - fail-open for optional modules
-                logger.warning("Failed to import MCP tool module %s: %s", stem, exc)
-                errors.append({"module": stem, "error": str(exc)})
-                continue
 
-            if getattr(mod, "MCP_AUTO_REGISTER", False) is not True:
-                continue
+    for py_file in py_files:
+        stem = py_file.stem
+        if stem.startswith("_") or stem in seen_stems:
+            continue
+        try:
+            mod = _load_module_from_path(
+                py_file,
+                is_default_dir=is_default_dir,
+                package_name="fractalpus.mcp_server",
+                prefix="fractalpus_mcp_tool",
+            )
+        except Exception as exc:  # noqa: BLE001 - fail-open for optional modules
+            logger.warning("Failed to import MCP tool module %s: %s", stem, exc)
+            errors.append({"module": stem, "error": str(exc)})
+            continue
 
-            try:
-                if _invoke_tool_module_registration(mod):
-                    registered.append(stem)
-            except Exception as exc:  # noqa: BLE001 - fail-open registration
-                logger.warning("Failed to register MCP tool module %s: %s", stem, exc)
-                errors.append({"module": stem, "error": str(exc)})
+        if getattr(mod, "MCP_AUTO_REGISTER", False) is not True:
+            continue
+
+        try:
+            if _invoke_tool_module_registration(mod):
+                registered.append(stem)
+        except Exception as exc:  # noqa: BLE001 - fail-open registration
+            logger.warning("Failed to register MCP tool module %s: %s", stem, exc)
+            errors.append({"module": stem, "error": str(exc)})
 
     if is_default_dir:
         _LAST_DISCOVERY_ERRORS.clear()
         _LAST_DISCOVERY_ERRORS.extend(errors)
 
-    if record_errors is not None:
+    if isinstance(record_errors, list):
         record_errors.extend(errors)
 
     return registered
@@ -205,10 +230,14 @@ class Gen3OrganCell:
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
+        try:
+            priority = int(getattr(cls, "priority", 100))
+        except (TypeError, ValueError):
+            priority = 100
         cls._meta = {
             "name": getattr(cls, "organ_name", "") or cls.__name__.lower(),
             "description": getattr(cls, "description", ""),
-            "priority": int(getattr(cls, "priority", 100)),
+            "priority": priority,
             "tags": tuple(getattr(cls, "tags", ())),
         }
 
@@ -238,19 +267,35 @@ def discover_gen3_organs(
     ``handle(args, repo_root)`` are returned; broken optional modules are
     skipped fail-open and recorded via ``last_discovery_errors()``.
     """
+    errors: list[dict[str, str]] = []
     default_dir = Path(__file__).resolve().parent / "gen3_organs"
     raw_dir = organs_dir if organs_dir is not None else cells_dir
-    target_dir = Path(raw_dir).resolve() if raw_dir is not None else default_dir
+    if raw_dir is not None:
+        try:
+            target_dir = Path(raw_dir).resolve()
+        except (TypeError, ValueError, OSError) as exc:
+            msg = f"Invalid Gen-3 organs directory {raw_dir!r}: {exc}"
+            logger.warning(msg)
+            errors.append({"module": str(raw_dir), "error": msg})
+            if isinstance(record_errors, list):
+                record_errors.extend(errors)
+            return []
+    else:
+        target_dir = default_dir
     is_default_dir = target_dir == default_dir
 
-    errors: list[dict[str, str]] = []
     organs: list[dict[str, Any]] = []
     seen_stems: set[str] = set()
 
     if is_default_dir:
-        from fractalpus.mcp_server.gen3_organs import load_builtin_gen3_organs
+        try:
+            from fractalpus.mcp_server.gen3_organs import load_builtin_gen3_organs
 
-        builtin_organs = load_builtin_gen3_organs()
+            builtin_organs = load_builtin_gen3_organs()
+        except Exception as exc:  # noqa: BLE001 - fail-open for built-in organs
+            logger.warning("Failed to load built-in Gen-3 organs: %s", exc)
+            errors.append({"module": "gen3_organs", "error": str(exc)})
+            builtin_organs = []
         for entry in builtin_organs:
             organs.append(entry)
             mod_obj = entry.get("module")
@@ -258,58 +303,66 @@ def discover_gen3_organs(
             if mod_name:
                 seen_stems.add(mod_name.rsplit(".", 1)[-1])
 
-    if not target_dir.is_dir():
-        msg = f"Gen-3 organs directory does not exist: {target_dir}"
+    py_files: list[Path] = []
+    try:
+        if not target_dir.is_dir():
+            msg = f"Gen-3 organs directory does not exist: {target_dir}"
+            logger.warning(msg)
+            errors.append({"module": str(target_dir), "error": msg})
+        else:
+            py_files = sorted(target_dir.glob("*.py"))
+    except OSError as exc:
+        msg = f"Failed to scan Gen-3 organs directory {target_dir}: {exc}"
         logger.warning(msg)
         errors.append({"module": str(target_dir), "error": msg})
-    else:
-        for py_file in sorted(target_dir.glob("*.py")):
-            stem = py_file.stem
-            if stem.startswith("_") or stem in seen_stems:
-                continue
-            try:
-                mod = _load_module_from_path(
-                    py_file,
-                    is_default_dir=is_default_dir,
-                    package_name="fractalpus.mcp_server.gen3_organs",
-                    prefix="fractalpus_gen3_organ",
-                )
-            except Exception as exc:  # noqa: BLE001 - fail-open for optional organs
-                logger.warning("Failed to load Gen-3 organ %s: %s", stem, exc)
-                errors.append({"module": stem, "error": str(exc)})
-                continue
 
-            meta = getattr(mod, "ORGAN_META", None)
-            handle_fn = getattr(mod, "handle", None)
-            if not isinstance(meta, dict) or not callable(handle_fn):
-                continue
-
-            name = str(meta.get("name", stem)).strip() or stem
-            description = str(meta.get("description", ""))
-            try:
-                priority = int(meta.get("priority", 100))
-            except (TypeError, ValueError):
-                priority = 100
-            raw_tags = meta.get("tags", ())
-            tags = tuple(str(t) for t in raw_tags) if isinstance(raw_tags, (list, tuple, set)) else ()
-
-            organs.append(
-                {
-                    "name": name,
-                    "description": description,
-                    "priority": priority,
-                    "tags": tags,
-                    "module": mod,
-                    "handle": handle_fn,
-                    "meta": dict(meta),
-                }
+    for py_file in py_files:
+        stem = py_file.stem
+        if stem.startswith("_") or stem in seen_stems:
+            continue
+        try:
+            mod = _load_module_from_path(
+                py_file,
+                is_default_dir=is_default_dir,
+                package_name="fractalpus.mcp_server.gen3_organs",
+                prefix="fractalpus_gen3_organ",
             )
+        except Exception as exc:  # noqa: BLE001 - fail-open for optional organs
+            logger.warning("Failed to load Gen-3 organ %s: %s", stem, exc)
+            errors.append({"module": stem, "error": str(exc)})
+            continue
+
+        meta = getattr(mod, "ORGAN_META", None)
+        handle_fn = getattr(mod, "handle", None)
+        if not isinstance(meta, dict) or not callable(handle_fn):
+            continue
+
+        name = str(meta.get("name", stem)).strip() or stem
+        description = str(meta.get("description", ""))
+        try:
+            priority = int(meta.get("priority", 100))
+        except (TypeError, ValueError):
+            priority = 100
+        raw_tags = meta.get("tags", ())
+        tags = tuple(str(t) for t in raw_tags) if isinstance(raw_tags, (list, tuple, set)) else ()
+
+        organs.append(
+            {
+                "name": name,
+                "description": description,
+                "priority": priority,
+                "tags": tags,
+                "module": mod,
+                "handle": handle_fn,
+                "meta": dict(meta),
+            }
+        )
 
     if is_default_dir:
         _LAST_DISCOVERY_ERRORS.clear()
         _LAST_DISCOVERY_ERRORS.extend(errors)
 
-    if record_errors is not None:
+    if isinstance(record_errors, list):
         record_errors.extend(errors)
 
     organs.sort(key=lambda o: (o["priority"], o["name"]))

@@ -862,10 +862,15 @@ def _extract_fractalpus_launch_one_args(segment: str) -> list[tuple[str, str]] |
     return cli_args[2:]
 
 
-def _is_valid_launch_one_rotation_args(args: list[tuple[str, str]]) -> bool:
-    """Allow RED-zone launch-one only with valid rotation flag(s) and zero non-handoff `--brief-file`s."""
+def _is_valid_launch_one_rotation_args(
+    args: list[tuple[str, str]],
+    *,
+    caller_level: str = "L0",
+) -> bool:
+    """Allow RED-zone launch-one with valid rotation flag(s), L0 self-rotation `--level L0`, and zero non-handoff `--brief-file`s."""
     has_valid_handoff_flag = False
     brief_files: list[str] = []
+    last_level: str | None = None
     i = 0
     n = len(args)
     while i < n:
@@ -884,6 +889,8 @@ def _is_valid_launch_one_rotation_args(args: list[tuple[str, str]]) -> bool:
                     has_valid_handoff_flag = True
             elif raw_flag == "--brief-file":
                 brief_files.append(val)
+            elif raw_flag == "--level":
+                last_level = val.upper()
             i += 1
             continue
         if raw_tok in ("--handoff-file", "--handoff-from-cid", "--retire-old-cid"):
@@ -900,6 +907,13 @@ def _is_valid_launch_one_rotation_args(args: list[tuple[str, str]]) -> bool:
                 brief_files.append("")
             i += 2
             continue
+        if raw_tok == "--level":
+            if i + 1 < n:
+                last_level = args[i + 1][1].strip().upper()
+            else:
+                last_level = ""
+            i += 2
+            continue
         if raw_tok in _LAUNCH_ONE_BOOL_FLAGS:
             i += 1
             continue
@@ -914,7 +928,11 @@ def _is_valid_launch_one_rotation_args(args: list[tuple[str, str]]) -> bool:
         for b in brief_files
     ):
         return False
-    return has_valid_handoff_flag or bool(brief_files)
+    is_l0_self_rotation = (
+        str(caller_level or "").strip().upper() == "L0"
+        and last_level == "L0"
+    )
+    return has_valid_handoff_flag or bool(brief_files) or is_l0_self_rotation
 
 
 _GIT_ADD_FORBIDDEN_FLAGS = frozenset({
@@ -1148,7 +1166,7 @@ def _is_benign_output_segment(segment: str) -> bool:
     return first_exe in ("echo", "write-output")
 
 
-def _is_allowed_command_segment(segment: str) -> bool:
+def _is_allowed_command_segment(segment: str, *, caller_level: str = "L0") -> bool:
     """Validate a single command segment against safe inspection/rotation allowlist."""
     seg = segment.strip()
     if not seg or any(op in seg for op in ("<", ">", "|", "$(", "`")):
@@ -1245,9 +1263,9 @@ def _is_allowed_command_segment(segment: str) -> bool:
                 script_name = cli_args[2][1].lower()
                 if script_name in ("shift-rotate", "shift_rotate", "shift-handoff", "shift_handoff") or "shift_handoff" in script_name or "shift-handoff" in script_name:
                     return True
-            # 6. fractalpus bus launch-one (must specify --handoff-file, --handoff-from-cid, --retire-old-cid, or --brief-file <SHIFT_HANDOFF.md>)
+            # 6. fractalpus bus launch-one (must specify --handoff-file, --handoff-from-cid, --retire-old-cid, --brief-file <SHIFT_HANDOFF.md>, or --level L0 when caller is L0)
             if subcmd == "bus" and verb == "launch-one":
-                return _is_valid_launch_one_rotation_args(cli_args[2:])
+                return _is_valid_launch_one_rotation_args(cli_args[2:], caller_level=caller_level)
 
     return False
 
@@ -1293,7 +1311,7 @@ def _has_unquoted_single_ampersand(segment: str) -> bool:
     return False
 
 
-def _is_allowed_command(command: str) -> bool:
+def _is_allowed_command(command: str, *, caller_level: str = "L0") -> bool:
     """Ensure every segment of a compound command (split by &&, ;, ||, |, &, \n) is allowlisted."""
     # Reject pipelines before splitting removes the operator, even between two allowed tools.
     if not command or not command.strip() or re.search(r"(?<!\|)\|(?!\|)", command):
@@ -1308,7 +1326,7 @@ def _is_allowed_command(command: str) -> bool:
             return False
         if _has_unquoted_single_ampersand(part):
             return False
-        if _is_allowed_command_segment(part):
+        if _is_allowed_command_segment(part, caller_level=caller_level):
             has_substantive_allowed = True
         elif not _is_benign_output_segment(part):
             return False
@@ -1432,7 +1450,12 @@ def _is_send_message_tool(tool_name_lower: str) -> bool:
     return base.endswith(("_bus_send", "_send_message"))
 
 
-def _is_allowed_diagnostic_or_handoff_action(tool_name_lower: str, tool_args: dict[str, Any]) -> bool:
+def _is_allowed_diagnostic_or_handoff_action(
+    tool_name_lower: str,
+    tool_args: dict[str, Any],
+    *,
+    caller_level: str = "L0",
+) -> bool:
     """Allow diagnostics, recovery, drain, and handoff operations when RED or UNKNOWN (managed)."""
     if tool_name_lower in ("read_file", "view_file"):
         return True
@@ -1464,7 +1487,10 @@ def _is_allowed_diagnostic_or_handoff_action(tool_name_lower: str, tool_args: di
     if tool_name_lower in ("run_command", "bash", "execute_command", "powershell", "pwsh", "shell", "cmd", "terminal"):
         keys = ("CommandLine", "command", "cmd", "script", "Script")
         commands = [tool_args[key] for key in keys if key in tool_args]
-        if commands and all(isinstance(cmd, str) and _is_allowed_command(cmd) for cmd in commands):
+        if commands and all(
+            isinstance(cmd, str) and _is_allowed_command(cmd, caller_level=caller_level)
+            for cmd in commands
+        ):
             return True
     return False
 
@@ -1483,10 +1509,10 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     tool_name_lower = tool_name.lower()
 
     try:
-        level, reasons, _, _ = _evaluate_shift(payload)
+        level, reasons, caller_tier, _ = _evaluate_shift(payload)
     except (OSError, ValueError):
         # A busy or unreadable state cannot authorize product work.
-        level, reasons = "red", ["shift state unavailable"]
+        level, reasons, caller_tier = "red", ["shift state unavailable"], ""
 
     if level == "yellow":
         yellow_msg = (
@@ -1502,7 +1528,11 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
         )
 
     if level == "unknown":
-        if _is_managed_session(payload) and not _is_allowed_diagnostic_or_handoff_action(tool_name_lower, tool_args):
+        if _is_managed_session(payload) and not _is_allowed_diagnostic_or_handoff_action(
+            tool_name_lower,
+            tool_args,
+            caller_level=caller_tier,
+        ):
             reason_msg = (
                 f"[FRACTALPUS SHIFT-STALENESS WATCHDOG: UNKNOWN — FAIL-SAFE]\n"
                 f"Tool {tool_name!r} blocked in managed session: canonical conversation identity "
@@ -1520,7 +1550,7 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     if level != "red":
         return {}
 
-    if _is_allowed_diagnostic_or_handoff_action(tool_name_lower, tool_args):
+    if _is_allowed_diagnostic_or_handoff_action(tool_name_lower, tool_args, caller_level=caller_tier):
         return {}
 
     # Hard block everything else at RED
@@ -1536,8 +1566,8 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
         "fractalpus bus status/watch/inbox/rebind/retire/rotate/rotate-shift/validate/done/send/handoff, "
         "fractalpus handoff-compress, fractalpus smartscripts run shift-rotate/shift_handoff, "
         "full_session_handoff_organ, lossless_handoff_compressor, or "
-        "fractalpus bus launch-one with --handoff-file, --handoff-from-cid, --retire-old-cid, "
-        "or --brief-file <path-to-*SHIFT_HANDOFF*.md>)."
+        "fractalpus bus launch-one --level L0 (when caller is L0) or with --handoff-file, "
+        "--handoff-from-cid, --retire-old-cid, or --brief-file <path-to-*SHIFT_HANDOFF*.md>)."
     )
     return _hook_envelope.format_hook_response(
         decision="deny",

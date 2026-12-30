@@ -23,22 +23,22 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 from urllib.parse import urlparse
 
 from fractalpus.ghost_hands.cdp_channel import (
-    CDPChannelManager,
-    CDPTabSession,
-    CDPTransport,
+    _DEVTOOLS_WS_RE,
     CHROMIUM_ANTI_THROTTLING_FLAGS,
     DEFAULT_DISK_CACHE_SIZE_BYTES,
     PROFILE_LOCK_FILENAME,
+    CDPChannelManager,
+    CDPTabSession,
+    CDPTransport,
     PersistentCDPPool,
     ProfileDirectoryLock,
     TargetAllowlist,
     WebSocketCDPTransport,
     WindowsJobObject,
-    _DEVTOOLS_WS_RE,
     _normalize_origin,
     _register_browser_pid,
     _unregister_browser_pid,
@@ -47,7 +47,12 @@ from fractalpus.ghost_hands.cdp_channel import (
     redact_cdp_tokens,
     redact_cdp_value,
 )
-from fractalpus.ghost_hands.errors import BlockedOriginError, BridgeError, PermissionDeniedError
+from fractalpus.ghost_hands.errors import (
+    BlockedOriginError,
+    BridgeError,
+    PermissionDeniedError,
+)
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -375,6 +380,44 @@ def generate_user_cdp_launch_hint(
     return f'open -a "{cmd}" --args {flags}' if pk == "mac" else f"{cmd} {flags}"
 
 
+def configure_chromium_download_preferences(
+    profile_dir: Path | str,
+    *,
+    download_dir: str | None = None,
+) -> Path:
+    """Write/merge Chromium ``Default/Preferences`` for local download staging."""
+    from fractalpus.ghost_hands.docker_seat_runtime import CHROMIUM_LOCAL_DOWNLOAD_DIR
+
+    effective_dir = str(download_dir if download_dir is not None else CHROMIUM_LOCAL_DOWNLOAD_DIR)
+    prefs_path = Path(profile_dir) / "Default" / "Preferences"
+    prefs_path.parent.mkdir(parents=True, exist_ok=True)
+    prefs: dict[str, Any] = {}
+    if prefs_path.is_file():
+        try:
+            loaded = json.loads(prefs_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                prefs = loaded
+        except (OSError, json.JSONDecodeError, ValueError):
+            prefs = {}
+    download_cfg = prefs.get("download")
+    if not isinstance(download_cfg, dict):
+        download_cfg = {}
+    download_cfg["default_directory"] = effective_dir
+    download_cfg["prompt_for_download"] = False
+    prefs["download"] = download_cfg
+
+    savefile_cfg = prefs.get("savefile")
+    if not isinstance(savefile_cfg, dict):
+        savefile_cfg = {}
+    savefile_cfg["default_directory"] = effective_dir
+    prefs["savefile"] = savefile_cfg
+
+    tmp_path = prefs_path.with_name(f".{prefs_path.name}.{uuid.uuid4().hex}.tmp")
+    tmp_path.write_text(json.dumps(prefs, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(tmp_path, prefs_path)
+    return prefs_path
+
+
 class _BaseRealBrowser:
     """Shared state and CDP helpers for attached and persistent real browsers."""
 
@@ -383,6 +426,87 @@ class _BaseRealBrowser:
     browser_name: str = ""
     pid: int | None = None
     _closed: bool = False
+
+    def configure_download_staging(
+        self,
+        *,
+        download_dir: str | None = None,
+        target_mount_dir: str | None = None,
+    ) -> dict[str, Any]:
+        """Configure Chromium container-local download staging (Canon Law 1)."""
+        from fractalpus.ghost_hands.docker_seat_runtime import (
+            CHROMIUM_LOCAL_DOWNLOAD_DIR,
+            CHROMIUM_MOUNT_DOWNLOAD_DIR,
+        )
+
+        effective_download_dir = str(
+            download_dir if download_dir is not None else CHROMIUM_LOCAL_DOWNLOAD_DIR
+        )
+        effective_mount_dir = str(
+            target_mount_dir if target_mount_dir is not None else CHROMIUM_MOUNT_DOWNLOAD_DIR
+        )
+        preferences_path: str | None = None
+        profile_dir = getattr(self, "profile_dir", None)
+        if profile_dir is not None:
+            preferences_path = str(
+                configure_chromium_download_preferences(
+                    profile_dir,
+                    download_dir=effective_download_dir,
+                )
+            )
+        return {
+            "download_dir": effective_download_dir,
+            "target_mount_dir": effective_mount_dir,
+            "preferences_path": preferences_path,
+        }
+
+    def finalize_downloads(
+        self,
+        staging_dir: Path | str | None = None,
+        target_mount_dir: Path | str | None = None,
+        *,
+        baseline_names: set[str] | None = None,
+        timeout_s: float = 30.0,
+        poll_interval_s: float = 0.25,
+    ) -> list[dict[str, Any]]:
+        """Finalize staged Chromium downloads with incomplete-file rejection & magic-byte checks."""
+        from fractalpus.ghost_hands.docker_seat_runtime import (
+            CHROMIUM_LOCAL_DOWNLOAD_DIR,
+            CHROMIUM_MOUNT_DOWNLOAD_DIR,
+            finalize_staged_downloads,
+            is_incomplete_chromium_download,
+            verify_asset_magic_bytes,
+        )
+
+        effective_staging = Path(
+            staging_dir if staging_dir is not None else CHROMIUM_LOCAL_DOWNLOAD_DIR
+        )
+        effective_target = Path(
+            target_mount_dir if target_mount_dir is not None else CHROMIUM_MOUNT_DOWNLOAD_DIR
+        )
+        receipts = finalize_staged_downloads(
+            effective_staging,
+            effective_target,
+            baseline_names=baseline_names,
+            timeout_s=timeout_s,
+            poll_interval_s=poll_interval_s,
+        )
+        verified: list[dict[str, Any]] = []
+        for item in receipts:
+            name = str(item.get("name") or Path(str(item.get("path", ""))).name)
+            if is_incomplete_chromium_download(name):
+                continue
+            item_path = Path(str(item.get("path", "")))
+            if not item.get("magic_verified"):
+                check = verify_asset_magic_bytes(item_path)
+                if not check.get("valid"):
+                    raise BridgeError(
+                        f"Downloaded asset failed magic-byte verification: {name}",
+                        details={"path": str(item_path), "reason": check.get("reason")},
+                    )
+                item = {**item, "magic_verified": bool(check.get("magic_verified"))}
+            verified.append(item)
+        return verified
 
     def list_targets(self, *, timeout: float = 2.0, require_list: bool = True) -> list[dict[str, Any]]:
         normalized_http, _, _ = _validate_loopback_http_endpoint(self.http_url)
@@ -525,7 +649,7 @@ class UserBrowserSession(_BaseRealBrowser):
             raw_wid = result.get("windowId") if isinstance(result, dict) else None
             if isinstance(raw_wid, int) and not isinstance(raw_wid, bool):
                 window_id = raw_wid
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.debug("Browser.getWindowForTarget unavailable for target %s: %s", target_id, exc)
             return None
         if background and window_id is not None:
@@ -538,7 +662,7 @@ class UserBrowserSession(_BaseRealBrowser):
                         "Browser.setWindowBounds", {"windowId": window_id, "bounds": bounds}, timeout=cmd_timeout
                     )
                     break
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
                     logger.debug("Setting swarm window %s bounds %s failed: %s", window_id, bounds, exc)
         return window_id
 
@@ -617,7 +741,7 @@ class UserBrowserSession(_BaseRealBrowser):
                             await self._channel._send_browser_command(
                                 "Target.closeTarget", {"targetId": target_id}, timeout=timeout
                             )
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001
                         failed_ids.append(target_id)
                         logger.debug("Close for swarm target %s failed: %s", target_id, redact_cdp_tokens(str(exc)))
                         continue
@@ -654,7 +778,7 @@ class UserBrowserSession(_BaseRealBrowser):
                 if callable(close_fn):
                     try:
                         await close_fn()
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001
                         logger.debug("Error closing owned WebSocket CDP transport: %s", exc)
 
     def info(self) -> BridgeAttachResult:
@@ -665,10 +789,15 @@ class UserBrowserSession(_BaseRealBrowser):
             user_tabs_preserved=len(self.initial_user_target_ids),
         )
 
-    async def __aenter__(self) -> UserBrowserSession:
+    async def __aenter__(self) -> Self:
         return self
 
-    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: object,
+    ) -> None:
         await self.close()
 
 
@@ -797,6 +926,7 @@ class PersistentSwarmBrowser(_BaseRealBrowser):
         window_size: tuple[int, int] = (1280, 800),
         disk_cache_size_bytes: int = DEFAULT_DISK_CACHE_SIZE_BYTES,
         startup_timeout: float = 15.0, extra_args: Sequence[str] = (),
+        download_dir: str | Path | None = None,
     ) -> None:
         exe = executable or find_chromium_executable()
         if not exe:
@@ -806,6 +936,12 @@ class PersistentSwarmBrowser(_BaseRealBrowser):
         self.profile_dir = Path(profile_dir) if profile_dir is not None else default_swarm_profile_dir()
         self.user_data_dir = self.profile_dir
         self.profile_dir.mkdir(parents=True, exist_ok=True)
+        self.download_dir: str | None = str(download_dir) if download_dir is not None else None
+        if self.download_dir is not None:
+            configure_chromium_download_preferences(
+                self.profile_dir,
+                download_dir=self.download_dir,
+            )
         self.visible = bool(visible)
         self.offscreen = bool(offscreen)
         self._window_position = window_position
@@ -854,7 +990,7 @@ class PersistentSwarmBrowser(_BaseRealBrowser):
             for line in iter(stream.readline, ""):
                 with self._stderr_lock:
                     self._stderr_lines.append(line)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.debug("PersistentSwarmBrowser stderr reader stopped: %s", exc)
 
     def _discover_port(self) -> int | None:
@@ -874,17 +1010,17 @@ class PersistentSwarmBrowser(_BaseRealBrowser):
         lock.unlink_stale_devtools_active_port()
         args = self._build_launch_args()
         self.launch_args = tuple(args)
-        popen_kwargs: dict[str, Any] = {}
-        if sys.platform == "win32":
-            popen_kwargs["creationflags"] = _CREATE_NO_WINDOW
+        popen_extra: dict[str, Any] = {}
         if sys.platform == "win32" and not self.visible and self.offscreen and hasattr(subprocess, "STARTUPINFO"):
             startupinfo = subprocess.STARTUPINFO()
             startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
             startupinfo.wShowWindow = 4  # SW_SHOWNOACTIVATE
-            popen_kwargs["startupinfo"] = startupinfo
+            popen_extra["startupinfo"] = startupinfo
         self._proc = subprocess.Popen(
             args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace", **popen_kwargs,
+            text=True, encoding="utf-8", errors="replace",
+            **windows_silent_subprocess_kwargs(),
+            **popen_extra,
         )
         self.pid = self._proc.pid
         _register_browser_pid(self.pid, executable=self._executable)
@@ -892,7 +1028,7 @@ class PersistentSwarmBrowser(_BaseRealBrowser):
             job = WindowsJobObject()
             job.assign_process(self._proc)
             self._job_object = job
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.debug("WindowsJobObject attachment skipped/failed: %s", redact_cdp_tokens(str(exc)))
         if self._proc.stderr is not None:
             self._stderr_thread = threading.Thread(target=self._read_stderr, args=(self._proc.stderr,), daemon=True)
@@ -992,11 +1128,11 @@ class PersistentSwarmBrowser(_BaseRealBrowser):
         if self._job_object is not None:
             try:
                 self._job_object.terminate()
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 errors.append(f"job object terminate failed: {exc}")
             try:
                 self._job_object.close()
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 logger.debug("Failed closing WindowsJobObject: %s", redact_cdp_tokens(str(exc)))
             self._job_object = None
         if proc is not None and proc.poll() is None:
@@ -1007,23 +1143,23 @@ class PersistentSwarmBrowser(_BaseRealBrowser):
                 try:
                     proc.kill()
                     proc.wait(timeout=3.0)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
                     errors.append(f"kill failed: {exc}")
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 errors.append(f"terminate failed: {exc}")
         if proc is not None and proc.poll() is None:
             errors.append(f"persistent swarm browser PID {self.pid} still running after close")
         if proc is not None and proc.stderr is not None:
             try:
                 proc.stderr.close()
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 logger.debug("Failed closing persistent swarm browser stderr stream: %s", exc)
         if self.pid is not None:
             _unregister_browser_pid(self.pid)
         if self._profile_lock is not None:
             try:
                 self._profile_lock.release()
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 logger.debug("Failed releasing ProfileDirectoryLock: %s", redact_cdp_tokens(str(exc)))
             self._profile_lock = None
         if errors:
@@ -1038,10 +1174,15 @@ class PersistentSwarmBrowser(_BaseRealBrowser):
             "browser_close:closed_clean", f"close:ok:{self.pid}", detail={"pid": self.pid},
         )
 
-    def __enter__(self) -> PersistentSwarmBrowser:
+    def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: object,
+    ) -> None:
         self.close()
 
 
@@ -1381,6 +1522,7 @@ def validate_local_capture_path(
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             if proc.returncode == 0:
                 raise PermissionDeniedError(
@@ -1735,17 +1877,17 @@ class MultiProfileTabGroupBroker:
 
 __all__ = [
     "BANNED_MUTATION_MECHANISMS",
-    "BridgeAttachResult",
     "CHROMIUM_ANTI_THROTTLING_FLAGS",
-    "CanonLawViolationError",
     "DEFAULT_CDP_PORTS",
     "DEFAULT_DISK_CACHE_SIZE_BYTES",
     "DEFAULT_SWARM_TAB_GROUP_COLOR",
     "DEFAULT_SWARM_TAB_GROUP_NAME",
-    "DiscoveredCDPEndpoint",
     "HARDWARE_MUTATION_ACTIONS",
-    "MultiProfileTabGroupBroker",
     "PROFILE_LOCK_FILENAME",
+    "BridgeAttachResult",
+    "CanonLawViolationError",
+    "DiscoveredCDPEndpoint",
+    "MultiProfileTabGroupBroker",
     "PersistentCDPPool",
     "PersistentSwarmBrowser",
     "PrivateProfileLease",
@@ -1756,6 +1898,7 @@ __all__ = [
     "acquire_real_browser",
     "assert_download_sha256",
     "attach_user_browser",
+    "configure_chromium_download_preferences",
     "default_swarm_profile_dir",
     "discover_local_cdp_endpoints",
     "enforce_canon_law_1_mutation",

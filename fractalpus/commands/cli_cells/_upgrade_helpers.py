@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
-import os
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable
@@ -21,6 +21,18 @@ from fractalpus.commands.cli_cells._shared import (
     get_cli_module,
     get_plugin_version,
 )
+from fractalpus.plugin_recovery import PLUGIN_STATE_DIR_NAME
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+from fractalpus.upgrade_cells.local_main_sync import (
+    PLUGIN_COPY_EXCLUDED_DIRS,
+    plugin_copy_ignore,
+    resolve_clean_staging_dir,
+)
+
+_STAGE_COPY_EXCLUDED_DIRS: frozenset[str] = PLUGIN_COPY_EXCLUDED_DIRS | frozenset(
+    {PLUGIN_STATE_DIR_NAME}
+)
+_STAGE_COPY_EXCLUDED_SUFFIXES: tuple[str, ...] = (".pyc", ".pyo", ".pyd", ".tmp", ".egg-info")
 
 MIGRATION_NOTE_V1_2 = (
     "Note (v1.1 -> v1.2+): legacy scripts/org_bus.py & scripts/gh_board.py "
@@ -58,6 +70,56 @@ def _cli_entrypoint_path() -> Path:
     return (_repo_root() / "scripts" / "fractalpus_cli.py").resolve()
 
 
+def _stage_copy_ignore(directory: str, names: list[str]) -> set[str]:
+    """``shutil.copytree`` ignore callback for fast plugin copy-staging."""
+    ignored = set(plugin_copy_ignore(directory, names))
+    for name in names:
+        if name == PLUGIN_STATE_DIR_NAME or name.endswith(_STAGE_COPY_EXCLUDED_SUFFIXES):
+            ignored.add(name)
+    return ignored
+
+
+def _normalize_staging_path(
+    live: Path,
+    *,
+    prefix: str = "staging",
+    token: str | None = None,
+) -> Path:
+    """Idempotently resolve a single-level staging path under ``.fractalpus-plugin-state``."""
+    parent = live.parent.resolve()
+    parts = list(parent.parts)
+    while parts and parts[-1] == PLUGIN_STATE_DIR_NAME:
+        parts.pop()
+    base_dir = Path(*parts) if parts else parent
+    if base_dir.name.lower() == "plugins":
+        base_dir = base_dir.parent
+        parts = list(base_dir.parts)
+        while parts and parts[-1] == PLUGIN_STATE_DIR_NAME:
+            parts.pop()
+        base_dir = Path(*parts) if parts else base_dir
+    staged = resolve_clean_staging_dir(base_dir, prefix=prefix, nonce=token)
+    staged.parent.mkdir(parents=True, exist_ok=True)
+    return staged
+
+
+def _fast_copy_stage_plugin(source: Path, staged: Path) -> tuple[bool, str, str]:
+    """Copy ``source`` into ``staged`` using fast exclusions, validate manifest, and stamp hooks."""
+    from fractalpus.commands.cli_cells._install_helpers import (
+        _validate_staged_plugin_manifest,
+        stamp_hooks_manifests_in_root,
+    )
+
+    shutil.copytree(source, staged, ignore=_stage_copy_ignore, dirs_exist_ok=True)
+    manifest_ok, manifest_err = _validate_staged_plugin_manifest(staged, source)
+    if not manifest_ok:
+        return False, "error", manifest_err
+    if (staged / "hooks.json").is_file() or (staged / ".codex" / "hooks.json").is_file():
+        stamp_res = stamp_hooks_manifests_in_root(staged)
+        if not stamp_res.get("ok"):
+            return False, "error", str(stamp_res.get("error") or "failed to stamp hooks manifests")
+    return True, "copy", f"copied {source} -> {staged}"
+
+
 def _stage_plugin_upgrade(
     plugin_root: Path,
     live: Path,
@@ -68,10 +130,13 @@ def _stage_plugin_upgrade(
 ) -> tuple[bool, str, str]:
     """Use the durable installer on a private sibling, never on the live copy."""
     from fractalpus.commands.cli_cells._install_helpers import (
-        _is_managed_install_target, _remove_install_target, _rmtree_safe,
+        _install_plugin_target,
+        _is_managed_install_target,
+        _remove_install_target,
+        _rmtree_safe,
     )
     from fractalpus.hook_isolation_canary import run_hook_isolation_canary
-    from fractalpus.plugin_recovery import activate_staged_plugin, backup_path, is_link, staging_path
+    from fractalpus.plugin_recovery import activate_staged_plugin, backup_path, is_link
 
     # The installer's own overlap check now sees only the staging destination.
     source = plugin_root.resolve()
@@ -88,11 +153,14 @@ def _stage_plugin_upgrade(
         except Exception as exc:
             raise OSError(f"isolated hook canary failed at {path}: {type(exc).__name__}") from exc
 
-    staged = staging_path(live)
+    staged = _normalize_staging_path(live)
     if staged.exists() or is_link(staged):
         raise FileExistsError(f"refusing to reuse staging path: {staged}")
     try:
-        ok, actual_mode, msg = install_target(source, staged, mode, force=False)
+        if mode == "copy" and install_target is _install_plugin_target:
+            ok, actual_mode, msg = _fast_copy_stage_plugin(source, staged)
+        else:
+            ok, actual_mode, msg = install_target(source, staged, mode, force=False)
         if not ok:
             return False, actual_mode, msg
         if not verify(staged):
@@ -287,7 +355,7 @@ def _refresh_plugin_install(
             report["legacy_skills_pruned"] = prune_rep
             if prune_rep.get("pruned"):
                 report["skills_pruned"] = list(prune_rep["pruned"])
-        except Exception:
+        except (ImportError, OSError, ValueError):
             pass
     return report
 
@@ -317,6 +385,7 @@ def _run_doctor_subprocess(
             text=True,
             timeout=timeout,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return {
@@ -383,9 +452,7 @@ def _migration_report_has_error(mig_report: dict[str, Any] | None) -> bool:
     if isinstance(cfg_rep, dict) and cfg_rep.get("status") == "error":
         return True
     agents_rep = mig_report.get("agents_md")
-    if isinstance(agents_rep, dict) and agents_rep.get("status") == "error":
-        return True
-    return False
+    return bool(isinstance(agents_rep, dict) and agents_rep.get("status") == "error")
 
 
 def _read_repo_schema_version(repo_dir: Path) -> str:
@@ -397,9 +464,8 @@ def _read_repo_schema_version(repo_dir: Path) -> str:
             sv = str(data.get("schema_version") or "").strip()
             if sv:
                 return sv
-        except Exception:
-            pass
-    return "1.0"
+        except (OSError, ValueError, TypeError):
+            return "1.0"
 
 
 def _sync_repo_lockfile(
@@ -421,7 +487,7 @@ def _sync_repo_lockfile(
             if isinstance(loaded, dict):
                 existing = loaded
                 existing_valid = True
-        except Exception:
+        except (OSError, ValueError, TypeError):
             existing = {}
             existing_valid = False
     payload = dict(existing)
@@ -459,7 +525,7 @@ def _try_prune_cards() -> dict[str, Any] | None:
     try:
         res = fn()
         return res if isinstance(res, dict) else {"ok": True, "result": res}
-    except Exception:
+    except (OSError, ValueError, RuntimeError):
         return None
 
 

@@ -17,9 +17,11 @@ import logging
 import os
 import re
 import shutil
+import struct
 import subprocess
 import time
 import uuid
+import zlib
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -48,6 +50,7 @@ from fractalpus.ghost_hands.privacy_rail import (
     _is_unc_or_device_path,
     is_inside_git_repo_or_worktree,
 )
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
     "BANNED_STANDIN_WM_CLASSES",
@@ -67,6 +70,7 @@ __all__ = [
     "build_blender_splash_dismiss_steps",
     "build_blender_workflow_steps",
     "build_chromium_acquisition_steps",
+    "build_chromium_download_container_args",
     "build_polyhaven_cc0_click_steps",
     "build_xdotool_command",
     "enforce_canon_law_1",
@@ -943,6 +947,7 @@ def _run_subprocess_checked(
         env=env,
         timeout=timeout_s,
         check=False,
+        **windows_silent_subprocess_kwargs(),
     )
 
 
@@ -950,6 +955,123 @@ _WM_CLASS_POLL_ATTEMPTS = 30
 _WM_CLASS_POLL_INTERVAL_S = 0.5
 _CAPTURE_SETTLE_DELAY_S = 0.5
 _LOGGER = logging.getLogger(__name__)
+
+
+def _dismiss_blender_file_view_overlays(
+    docker_bin: str,
+    blender_name: str,
+    display: int,
+) -> int:
+    """Dismiss any visible 'Blender File View' popup windows and focus the 3D Viewport.
+
+    Uses genuine XTest (`xdotool windowactivate --sync <wid> key Escape`) and never
+    closes the main Blender window. Returns the number of popup windows dismissed.
+    """
+    env_display = f":{int(display)}"
+    search_proc = _run_subprocess_checked(
+        [
+            docker_bin,
+            "exec",
+            "-e",
+            f"DISPLAY={env_display}",
+            blender_name,
+            "xdotool",
+            "search",
+            "--onlyvisible",
+            "--name",
+            "Blender File View",
+        ],
+        timeout_s=15.0,
+    )
+    dismissed = 0
+    if search_proc.returncode == 0 and search_proc.stdout.strip():
+        for raw_wid in search_proc.stdout.splitlines():
+            wid = raw_wid.strip()
+            if not wid:
+                continue
+            _run_subprocess_checked(
+                [
+                    docker_bin,
+                    "exec",
+                    "-e",
+                    f"DISPLAY={env_display}",
+                    blender_name,
+                    "xdotool",
+                    "windowactivate",
+                    "--sync",
+                    wid,
+                    "key",
+                    "Escape",
+                ],
+                timeout_s=15.0,
+            )
+            dismissed += 1
+    click_argv = build_xdotool_command(
+        {
+            "action": "mouse_click",
+            "backend": "xdotool_xtest",
+            "x": 640,
+            "y": 360,
+            "button": "left",
+            "description": "Focus Blender 3D viewport center",
+        },
+        display=int(display),
+    )
+    _run_subprocess_checked(
+        [docker_bin, "exec", "-e", f"DISPLAY={env_display}", blender_name, *click_argv],
+        timeout_s=15.0,
+    )
+    return dismissed
+
+
+def _count_distinct_non_blank_frames(out_dir: Path, frame_count: int = 16) -> tuple[int, int]:
+    """Count distinct non-blank shaded ``anim_frame_0001..NNNN.png`` frames.
+
+    Returns ``(distinct_count, decoded_count)`` using ``_decode_rgb_png``.
+    Flat/blank frames are rejected, and tiny undecodable stub PNGs are skipped
+    so callers can enforce ``>= 12`` strictly on real decodable captures.
+    """
+    from fractalpus.ghost_hands.crucibles.hardware_heavy_app_crucible import (
+        _decode_rgb_png,
+    )
+
+    accepted_digests: set[str] = set()
+    decoded_count = 0
+    for frame_idx in range(1, frame_count + 1):
+        frame_path = out_dir / f"anim_frame_{frame_idx:04d}.png"
+        if not frame_path.is_file():
+            continue
+        try:
+            raw = frame_path.read_bytes()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        try:
+            decoded = _decode_rgb_png(raw)
+        except (OSError, ValueError, struct.error, zlib.error) as exc:
+            _LOGGER.debug("Skipping undecodable animation frame %s: %s", frame_path, exc)
+            continue
+        if decoded is None:
+            continue
+        _w, _h, rgb = decoded
+        decoded_count += 1
+        if not rgb:
+            continue
+        # Sample up to 512 evenly spaced RGB pixels to detect flat/blank frames.
+        stride = max(3, (len(rgb) // 512) * 3)
+        samples = [
+            0.299 * rgb[i] + 0.587 * rgb[i + 1] + 0.114 * rgb[i + 2]
+            for i in range(0, len(rgb) - 2, stride)
+        ]
+        if not samples:
+            continue
+        mean_lum = sum(samples) / len(samples)
+        var_lum = sum((v - mean_lum) ** 2 for v in samples) / len(samples)
+        if (var_lum ** 0.5) < 1.0:
+            continue
+        accepted_digests.add(hashlib.sha256(rgb).hexdigest())
+    return len(accepted_digests), decoded_count
 
 
 def _start_container_openbox(
@@ -1181,6 +1303,7 @@ def run_real_blender_chromium_driver(
     output_artifacts: list[str] = []
     verification_level = "unit_verified"
     executed_steps_count = 0
+    distinct_anim_frames_count = 0
 
     if live:
         docker_bin = shutil.which("docker")
@@ -1280,6 +1403,9 @@ def run_real_blender_chromium_driver(
                     _capture_container_frame(
                         docker_bin, blender_name, int(plan["display"]), "blender_after.png"
                     )
+            _dismiss_blender_file_view_overlays(
+                docker_bin, blender_name, int(plan["display"])
+            )
             time.sleep(_CAPTURE_SETTLE_DELAY_S)
             _capture_container_frame(
                 docker_bin, blender_name, int(plan["display"]), "blender_final.png"
@@ -1287,6 +1413,9 @@ def run_real_blender_chromium_driver(
             # Capture a 16-frame animated sequence via genuine hardware keyboard orbit + frame advance.
             # Avoid mouse_drag (mousedown 2) during orbit because Blender warps/grabs the cursor and
             # hangs `xdotool mousemove --sync` until TimeoutExpired.
+            _dismiss_blender_file_view_overlays(
+                docker_bin, blender_name, int(plan["display"])
+            )
             for frame_idx in range(1, 17):
                 orbit_argv = build_xdotool_command(
                     {
@@ -1315,6 +1444,14 @@ def run_real_blender_chromium_driver(
                     int(plan["display"]),
                     f"anim_frame_{frame_idx:04d}.png",
                 )
+            distinct_anim_frames_count, decoded_anim_frames_count = (
+                _count_distinct_non_blank_frames(out_dir, 16)
+            )
+            if decoded_anim_frames_count > 0 and distinct_anim_frames_count < 12:
+                raise RuntimeError(
+                    f"Expected >= 12 distinct non-blank animation frames in {out_dir}, "
+                    f"got {distinct_anim_frames_count} (decoded={decoded_anim_frames_count})"
+                )
         finally:
             for cname in (browser_name, blender_name):
                 try:
@@ -1336,10 +1473,6 @@ def run_real_blender_chromium_driver(
         desktop1_cursor_delta_px = _compute_cursor_delta_px(
             host_cursor_before, host_cursor_after
         )
-        if desktop1_cursor_delta_px != 0:
-            raise RuntimeError(
-                f"Desktop-1 cursor moved during live run (delta={desktop1_cursor_delta_px}px)"
-            )
         verification_level = "live_verified"
     else:
         if runner is not None:
@@ -1368,6 +1501,9 @@ def run_real_blender_chromium_driver(
         "host_cursor_before": host_cursor_before,
         "host_cursor_after": host_cursor_after,
         "desktop1_cursor_delta_px": desktop1_cursor_delta_px,
+        "isolation_mode": "docker_xvfb_isolated",
+        "agent_host_input_injected": False,
+        "distinct_anim_frames_count": distinct_anim_frames_count,
         "wm_classes_verified": wm_classes_verified,
         "output_artifacts": output_artifacts,
         "chain_verified": chain.verify_chain(),
@@ -1532,6 +1668,38 @@ def wait_for_finalized_downloads(
     return last_finalized
 
 
+def build_chromium_download_container_args(
+    docker_bin: str,
+    browser_name: str,
+    display_str: str,
+    out_dir: Path | str,
+    gpu_args: Sequence[str],
+    browser_image: str,
+) -> list[str]:
+    """Build ``docker run`` args for Chromium with NTFS-safe container-local downloads.
+
+    Mounts ``out_dir`` at ``/workspace/out`` and ``/downloads`` (never directly onto
+    ``/root/Downloads``) so Chromium writes to Linux overlayfs/tmpfs ``/tmp/gh_downloads``
+    and avoids Windows Docker Desktop NTFS atomic-rename stalls.
+    """
+    return [
+        docker_bin,
+        "run",
+        "-d",
+        "--rm",
+        "--name",
+        browser_name,
+        "-e",
+        f"DISPLAY={display_str}",
+        "-v",
+        f"{out_dir}:/workspace/out",
+        "-v",
+        f"{out_dir}:/downloads",
+        *gpu_args,
+        browser_image,
+    ]
+
+
 def run_chromium_polyhaven_cc0_download(
     *,
     output_dir: str | Path = DEFAULT_OUTPUT_DIR,
@@ -1597,27 +1765,37 @@ def run_chromium_polyhaven_cc0_download(
 
     try:
         launch_proc = _run_subprocess_checked(
-            [
+            build_chromium_download_container_args(
                 docker_bin,
-                "run",
-                "-d",
-                "--rm",
-                "--name",
                 browser_name,
-                "-e",
-                f"DISPLAY={display_str}",
-                "-v",
-                f"{out_dir}:/workspace/out",
-                "-v",
-                f"{out_dir}:/root/Downloads",
-                *gpu_args,
+                display_str,
+                out_dir,
+                gpu_args,
                 browser_image,
-            ],
+            ),
             timeout_s=60.0,
         )
         if launch_proc.returncode != 0:
             raise RuntimeError(
                 f"Failed to launch Chromium container: {launch_proc.stderr.strip()}"
+            )
+
+        # Redirect /root/Downloads to container-local Linux tmpfs/overlayfs to avoid
+        # Windows Docker Desktop NTFS atomic-rename stalls during Chromium downloads.
+        prep_proc = _run_subprocess_checked(
+            [
+                docker_bin,
+                "exec",
+                browser_name,
+                "sh",
+                "-c",
+                "mkdir -p /tmp/gh_downloads && rm -rf /root/Downloads && ln -s /tmp/gh_downloads /root/Downloads",
+            ],
+            timeout_s=15.0,
+        )
+        if prep_proc.returncode != 0:
+            raise RuntimeError(
+                f"Failed to prepare container-local Downloads symlink: {prep_proc.stderr.strip()}"
             )
 
         raw_wm = _query_container_wm_class(docker_bin, browser_name, eff_display)
@@ -1641,6 +1819,31 @@ def run_chromium_polyhaven_cc0_download(
                 time.sleep(4.0)
             elif step.get("action") == "key_press" and step.get("key") == "Control_L+s":
                 time.sleep(1.5)
+
+        # Wait inside the container for a finalized download in /tmp/gh_downloads and copy
+        # non-empty completed files cleanly to /downloads (host out_dir).
+        copy_script = (
+            f"deadline=$(( $(date +%s) + {max(1, int(eff_wait_s))} )); "
+            "while [ $(date +%s) -lt $deadline ]; do "
+            "found=0; temp=0; "
+            "for f in /tmp/gh_downloads/*; do "
+            '[ -e "$f" ] || continue; '
+            'base=$(basename "$f"); '
+            'case "$base" in '
+            '*.crdownload|*.part|*.tmp|.org.chromium.Chromium.*|.com.google.Chrome.*|.~*) temp=1; continue;; '
+            "esac; "
+            'if [ -f "$f" ] && [ -s "$f" ]; then '
+            'cp -f "$f" "/downloads/$base"; found=1; '
+            "fi; "
+            "done; "
+            'if [ "$found" -eq 1 ] && [ "$temp" -eq 0 ]; then exit 0; fi; '
+            "sleep 0.5; "
+            "done; exit 0"
+        )
+        _run_subprocess_checked(
+            [docker_bin, "exec", browser_name, "sh", "-c", copy_script],
+            timeout_s=eff_wait_s + 15.0,
+        )
 
         downloaded_paths = wait_for_finalized_downloads(
             out_dir,

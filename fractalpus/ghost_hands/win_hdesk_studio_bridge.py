@@ -483,6 +483,63 @@ class WinHdeskLease:
 
 
 @dataclass(frozen=True)
+class WgcCaptureTelemetry:
+    """Telemetry for Windows Graphics Capture (WGC) on a desktop seat."""
+
+    seat_id: str
+    fps: float = 0.0
+    dirty_tile_ratio: float = 0.0
+    frames_captured: int = 0
+    dropped_frames: int = 0
+    capture_active: bool = False
+
+
+@dataclass(frozen=True)
+class WasapiAudioTelemetry:
+    """Telemetry for isolated WASAPI audio streams on a desktop seat."""
+
+    seat_id: str
+    process_id: int | None = None
+    render_active: bool = False
+    capture_active: bool = False
+    peak_level: float = 0.0
+    sample_rate_hz: int = 48000
+    isolated_endpoint: bool = True
+
+
+@dataclass(frozen=True)
+class DesktopSeatTelemetry:
+    """Combined HDESK / WGC / WASAPI telemetry snapshot for a single seat."""
+
+    seat_id: str
+    lease_id: str
+    hdesk_name: str
+    native_hdesk_active: bool
+    portable_degraded: bool
+    wgc: WgcCaptureTelemetry
+    wasapi: WasapiAudioTelemetry
+    human_yield_active: bool
+    zero_px_invariant_held: bool
+    last_updated_ns: int
+
+
+@dataclass(frozen=True)
+class MultiSeatTelemetrySnapshot:
+    """Aggregated telemetry snapshot across active desktop seats."""
+
+    active_seats: int
+    seats: tuple[DesktopSeatTelemetry, ...]
+    total_wgc_fps: float
+    avg_dirty_tile_ratio: float
+    total_dropped_frames: int
+    active_wasapi_streams: int
+    human_desktop_priority_active: bool
+    human_takeover_count: int
+    zero_px_invariant_all_held: bool
+    captured_ns: int
+
+
+@dataclass(frozen=True)
 class StudioBridgeReceipt:
     """Deterministic close receipt summarizing bridge telemetry and cleanup."""
 
@@ -506,11 +563,13 @@ class WinHdeskStudioBridge:
         *,
         lease_id: str | None = None,
         hdesk_name: str | None = None,
+        seat_id: str | None = None,
         dry_run: bool = False,
         yield_gate: HumanYieldPreemptionGate | None = None,
     ) -> None:
         self.lease_id: str = lease_id or f"hdesk-lease-{uuid.uuid4().hex[:12]}"
         self.hdesk_name: str = hdesk_name or f"FractalpusStudio_{uuid.uuid4().hex[:10]}"
+        self.seat_id: str = seat_id if seat_id is not None else self.lease_id
         self.dry_run: bool = bool(dry_run)
         self.yield_gate: HumanYieldPreemptionGate = (
             yield_gate if yield_gate is not None else HumanYieldPreemptionGate()
@@ -519,6 +578,86 @@ class WinHdeskStudioBridge:
         self._canon_law_1_checks: int = 0
         self._zero_px_invariant_held: bool = True
         self._cleaned_up: bool = False
+        self._telemetry_lock = threading.Lock()
+        self._wgc_telemetry = WgcCaptureTelemetry(seat_id=self.seat_id)
+        self._wasapi_telemetry = WasapiAudioTelemetry(seat_id=self.seat_id)
+        self._telemetry_updated_ns: int = time.perf_counter_ns()
+
+    def record_wgc_telemetry(
+        self,
+        *,
+        fps: float = 0.0,
+        dirty_tile_ratio: float = 0.0,
+        frames_captured: int = 0,
+        dropped_frames: int = 0,
+        capture_active: bool = True,
+    ) -> WgcCaptureTelemetry:
+        """Record WGC capture telemetry for this seat (thread-safe)."""
+        clamped_fps = max(0.0, float(fps))
+        clamped_ratio = max(0.0, min(1.0, float(dirty_tile_ratio)))
+        clamped_frames = max(0, int(frames_captured))
+        clamped_dropped = max(0, int(dropped_frames))
+        telemetry = WgcCaptureTelemetry(
+            seat_id=self.seat_id,
+            fps=clamped_fps,
+            dirty_tile_ratio=clamped_ratio,
+            frames_captured=clamped_frames,
+            dropped_frames=clamped_dropped,
+            capture_active=bool(capture_active),
+        )
+        with self._telemetry_lock:
+            self._wgc_telemetry = telemetry
+            self._telemetry_updated_ns = time.perf_counter_ns()
+        return telemetry
+
+    def record_wasapi_telemetry(
+        self,
+        *,
+        process_id: int | None = None,
+        render_active: bool = False,
+        capture_active: bool = False,
+        peak_level: float = 0.0,
+        sample_rate_hz: int = 48000,
+        isolated_endpoint: bool = True,
+    ) -> WasapiAudioTelemetry:
+        """Record WASAPI audio telemetry for this seat (thread-safe)."""
+        clamped_peak = max(0.0, min(1.0, float(peak_level)))
+        valid_rate = max(1, int(sample_rate_hz))
+        telemetry = WasapiAudioTelemetry(
+            seat_id=self.seat_id,
+            process_id=int(process_id) if process_id is not None else None,
+            render_active=bool(render_active),
+            capture_active=bool(capture_active),
+            peak_level=clamped_peak,
+            sample_rate_hz=valid_rate,
+            isolated_endpoint=bool(isolated_endpoint),
+        )
+        with self._telemetry_lock:
+            self._wasapi_telemetry = telemetry
+            self._telemetry_updated_ns = time.perf_counter_ns()
+        return telemetry
+
+    def seat_telemetry(self) -> DesktopSeatTelemetry:
+        """Return a thread-safe snapshot of this seat's combined telemetry."""
+        with self._telemetry_lock:
+            wgc = self._wgc_telemetry
+            wasapi = self._wasapi_telemetry
+            last_updated_ns = self._telemetry_updated_ns
+        lease = self._lease
+        native_active = lease.native_hdesk_active if lease is not None else False
+        portable_degraded = lease.portable_degraded if lease is not None else True
+        return DesktopSeatTelemetry(
+            seat_id=self.seat_id,
+            lease_id=self.lease_id,
+            hdesk_name=self.hdesk_name,
+            native_hdesk_active=native_active,
+            portable_degraded=portable_degraded,
+            wgc=wgc,
+            wasapi=wasapi,
+            human_yield_active=self.yield_gate.is_human_takeover_active,
+            zero_px_invariant_held=self._zero_px_invariant_held,
+            last_updated_ns=last_updated_ns,
+        )
 
     @property
     def lease(self) -> WinHdeskLease | None:
@@ -646,6 +785,69 @@ class WinHdeskStudioBridge:
         self.close()
 
 
+def collect_multi_seat_telemetry(
+    bridges: Iterable[WinHdeskStudioBridge],
+) -> MultiSeatTelemetrySnapshot:
+    """Aggregate HDESK / WGC / WASAPI telemetry across multiple desktop seats."""
+    seats = tuple(bridge.seat_telemetry() for bridge in bridges)
+    active_seats = len(seats)
+    total_wgc_fps = sum(seat.wgc.fps for seat in seats)
+    avg_dirty_tile_ratio = (
+        sum(seat.wgc.dirty_tile_ratio for seat in seats) / active_seats
+        if active_seats > 0
+        else 0.0
+    )
+    total_dropped_frames = sum(seat.wgc.dropped_frames for seat in seats)
+    active_wasapi_streams = sum(
+        1 for seat in seats if seat.wasapi.render_active or seat.wasapi.capture_active
+    )
+    human_takeover_count = sum(1 for seat in seats if seat.human_yield_active)
+    human_desktop_priority_active = human_takeover_count > 0
+    zero_px_invariant_all_held = all(seat.zero_px_invariant_held for seat in seats)
+    return MultiSeatTelemetrySnapshot(
+        active_seats=active_seats,
+        seats=seats,
+        total_wgc_fps=total_wgc_fps,
+        avg_dirty_tile_ratio=avg_dirty_tile_ratio,
+        total_dropped_frames=total_dropped_frames,
+        active_wasapi_streams=active_wasapi_streams,
+        human_desktop_priority_active=human_desktop_priority_active,
+        human_takeover_count=human_takeover_count,
+        zero_px_invariant_all_held=zero_px_invariant_all_held,
+        captured_ns=time.perf_counter_ns(),
+    )
+
+
+class MultiSeatTelemetryRegistry:
+    """Thread-safe registry of desktop seat bridges for multi-seat telemetry."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._bridges: dict[str, WinHdeskStudioBridge] = {}
+
+    def register(self, bridge: WinHdeskStudioBridge) -> str:
+        """Register a bridge by its ``seat_id`` and return the ``seat_id``."""
+        with self._lock:
+            self._bridges[bridge.seat_id] = bridge
+            return bridge.seat_id
+
+    def unregister(self, seat_id_or_bridge: str | WinHdeskStudioBridge) -> bool:
+        """Unregister a bridge by ``seat_id`` or instance. Returns True if removed."""
+        seat_id = (
+            seat_id_or_bridge
+            if isinstance(seat_id_or_bridge, str)
+            else seat_id_or_bridge.seat_id
+        )
+        with self._lock:
+            return self._bridges.pop(seat_id, None) is not None
+
+    def snapshot(self) -> MultiSeatTelemetrySnapshot:
+        """Collect a multi-seat telemetry snapshot over all registered bridges."""
+        with self._lock:
+            bridges = tuple(self._bridges.values())
+        return collect_multi_seat_telemetry(bridges)
+
+
 __all__ = [
     "ACTIVE_SCAR_ID",
     "CANON_LAW_1_BANNED_PATTERNS",
@@ -655,15 +857,21 @@ __all__ = [
     "PERMITTED_PERCEPTION_ACTIONS",
     "CanonLaw1Verdict",
     "CanonLaw1ViolationError",
+    "DesktopSeatTelemetry",
     "FocusStealAuditResult",
     "FocusStealViolationError",
     "HumanTakeoverActiveError",
     "HumanYieldEvent",
     "HumanYieldPreemptionGate",
+    "MultiSeatTelemetryRegistry",
+    "MultiSeatTelemetrySnapshot",
     "StudioBridgeError",
     "StudioBridgeReceipt",
+    "WasapiAudioTelemetry",
+    "WgcCaptureTelemetry",
     "WinHdeskLease",
     "WinHdeskStudioBridge",
+    "collect_multi_seat_telemetry",
     "enforce_canon_law_1",
     "verify_zero_px_desktop1_invariance",
 ]

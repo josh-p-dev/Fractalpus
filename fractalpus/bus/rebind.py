@@ -107,6 +107,25 @@ def _is_valid_shift_card_file(path: pathlib.Path) -> tuple[bool, str]:
     return True, "ok"
 
 
+def _quarantine_corrupt_card(path: pathlib.Path) -> pathlib.Path:
+    """Move a corrupt shift card into ``path.parent / '.corrupt' / path.name``."""
+    corrupt_dir = path.parent / ".corrupt"
+    corrupt_dir.mkdir(parents=True, exist_ok=True)
+    dest = corrupt_dir / path.name
+    if dest.exists():
+        stem = path.stem
+        suffix = path.suffix
+        idx = 1
+        while True:
+            candidate = corrupt_dir / f"{stem}_{idx}{suffix}"
+            if not candidate.exists():
+                dest = candidate
+                break
+            idx += 1
+    path.replace(dest)
+    return dest
+
+
 def _rewrite_staged_path(
     raw_path: str,
     staging_dir: pathlib.Path,
@@ -176,6 +195,7 @@ def rebind_children(
     warnings: list[str] = []
     skipped_manifests: list[str] = []
     skipped_invalid_cards: list[dict[str, str]] = []
+    quarantined_corrupt_cards: list[dict[str, Any]] = []
     fenced_rotation_seq: int | None = None
     fenced_logical_role = ""
     for target_cid in (new_parent_cid, from_parent_cid):
@@ -203,6 +223,7 @@ def rebind_children(
                 "error": f"Manifest not found: {mp_check}",
                 "skipped_manifests": skipped_manifests,
                 "skipped_invalid_cards": skipped_invalid_cards,
+                "quarantined_corrupt_cards": quarantined_corrupt_cards,
             }, 2
         try:
             mp_data = json.loads(mp_check.read_text(encoding="utf-8-sig"))
@@ -222,6 +243,7 @@ def rebind_children(
                 "error": f"Failed to read manifest {mp_check}: {exc}",
                 "skipped_manifests": skipped_manifests,
                 "skipped_invalid_cards": skipped_invalid_cards,
+                "quarantined_corrupt_cards": quarantined_corrupt_cards,
             }, 2
         if not isinstance(mp_data, dict) or not isinstance(mp_data.get("conversations"), list):
             _emit_bus_decision_effect(
@@ -239,6 +261,7 @@ def rebind_children(
                 "error": f"Manifest must be a JSON object with a 'conversations' list: {mp_check}",
                 "skipped_manifests": skipped_manifests,
                 "skipped_invalid_cards": skipped_invalid_cards,
+                "quarantined_corrupt_cards": quarantined_corrupt_cards,
             }, 2
 
     # Monotonic @l0 / logical role fencing check (fail closed before touching shift cards).
@@ -334,6 +357,7 @@ def rebind_children(
             "rebound": [],
             "skipped_manifests": skipped_manifests,
             "skipped_invalid_cards": skipped_invalid_cards,
+            "quarantined_corrupt_cards": quarantined_corrupt_cards,
         }, 2
 
     def _check_done_with_active(
@@ -383,6 +407,11 @@ def rebind_children(
         if isinstance(receipt, dict):
             receipts[clean_cid] = receipt
             if receipt.get("sent") is False:
+                if receipt.get("queued") is True and (
+                    receipt.get("fallback_used") is True
+                    or receipt.get("transport") == "durable_inbox"
+                ):
+                    return receipt
                 raise RuntimeError(str(receipt.get("error") or "send failed"))
         return receipt
 
@@ -419,6 +448,31 @@ def rebind_children(
                 skipped_manifests.append(p.name)
             else:
                 skipped_invalid_cards.append({"file": p.name, "reason": reason})
+                if reason == "invalid_json":
+                    if not dry_run:
+                        try:
+                            dest = _quarantine_corrupt_card(p)
+                            quarantined_corrupt_cards.append(
+                                {
+                                    "file": p.name,
+                                    "reason": reason,
+                                    "source": str(p),
+                                    "quarantined_to": str(dest),
+                                    "quarantined": True,
+                                }
+                            )
+                        except OSError:
+                            pass
+                    else:
+                        quarantined_corrupt_cards.append(
+                            {
+                                "file": p.name,
+                                "reason": reason,
+                                "source": str(p),
+                                "quarantined_to": str(p.parent / ".corrupt" / p.name),
+                                "quarantined": False,
+                            }
+                        )
 
     rebind_kwargs: dict[str, Any] = {
         "manifest_path": manifest_path,
@@ -469,6 +523,7 @@ def rebind_children(
                         "rebound": [],
                         "skipped_manifests": skipped_manifests,
                         "skipped_invalid_cards": skipped_invalid_cards,
+                        "quarantined_corrupt_cards": quarantined_corrupt_cards,
                     }, 1
                 staged_card_paths[staged.resolve()] = card_path.resolve()
 
@@ -507,9 +562,18 @@ def rebind_children(
         result, rc = ob.org_bus_supervisor.rebind_children(**rebind_kwargs)
 
     enriched = ob._enrich_rebind_receipts(result, receipts)
+    durable_inbox_queued_count = sum(
+        1
+        for rec in receipts.values()
+        if isinstance(rec, dict)
+        and rec.get("queued") is True
+        and rec.get("transport") == "durable_inbox"
+    )
     if isinstance(enriched, dict):
         enriched["skipped_manifests"] = skipped_manifests
         enriched["skipped_invalid_cards"] = skipped_invalid_cards
+        enriched["quarantined_corrupt_cards"] = quarantined_corrupt_cards
+        enriched["durable_inbox_queued_count"] = durable_inbox_queued_count
         if fenced_logical_role:
             enriched["logical_role"] = fenced_logical_role
         if fenced_rotation_seq is not None:

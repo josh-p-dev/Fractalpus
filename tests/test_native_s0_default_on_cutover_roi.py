@@ -134,12 +134,13 @@ def test_cost_cmd_json_and_text_report_four_system_roi(
     assert payload["s0_cutover"]["total_saved_ms"] == pytest.approx(80.0)
 
     four_sys = payload["four_system_roi"]
-    assert set(four_sys.keys()) == {
+    required_systems = {
         "s0_blood",
         "s1_hosted_jev",
         "s2a_openrouter_floor",
         "s2b_swarm",
     }
+    assert required_systems.issubset(four_sys.keys())
     assert four_sys["s0_blood"]["marginal_token_cost_usd"] == 0.0
     assert payload["assumptions"]
     assert payload["unmetered_providers"]

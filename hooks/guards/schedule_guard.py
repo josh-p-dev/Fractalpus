@@ -8,7 +8,7 @@ from typing import Any
 from . import GuardContext, register_guard
 from ._responses import _deny_response
 
-_MIN_DAEMON_CRON_INTERVAL_MINUTES = 15
+_MIN_DAEMON_CRON_INTERVAL_MINUTES = 5
 
 # Canonical polling keyword / phrase list kept in exact parity with
 # `fractalpus-native/hooks/guards_extended.blood::ge_prompt_looks_like_polling`.
@@ -140,7 +140,7 @@ def _is_allowed_daemon_minute_field(minute: str, min_interval: int = _MIN_DAEMON
 
 
 def _is_valid_standing_daemon_cron(cron_expr: str) -> bool:
-    """Return True if `cron_expr` is a valid 5-field cron with >= 15-minute cadence."""
+    """Return True if `cron_expr` is a valid 5-field cron with >= 5-minute cadence."""
     fields = cron_expr.strip().split()
     if len(fields) != 5:
         return False

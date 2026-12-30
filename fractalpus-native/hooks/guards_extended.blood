@@ -223,7 +223,7 @@ priv fn ge_is_allowed_daemon_minute_field(minute: str) -> bool {
             let .Some(step) = ge_parse_u64_digits(parts[1]) else {
                 return false
             }
-            if step < 15 || step > 59 {
+            if step < 5 || step > 59 {
                 return false
             }
             let base = ge_trim(parts[0])
@@ -276,7 +276,7 @@ priv fn ge_is_allowed_daemon_minute_field(minute: str) -> bool {
                     let diff: u64 = if a > b { a - b } else { b - a }
                     let wrap: u64 = 60 - diff
                     let gap: u64 = if diff < wrap { diff } else { wrap }
-                    if gap < 15 {
+                    if gap < 5 {
                         return false
                     }
                 }
@@ -381,7 +381,7 @@ priv fn ge_check_schedule_guard(
         }
         return deny_decision(
             "schedule_cron_blocked",
-            "[SCHEDULE-GUARD] Non-daemon, high-frequency, empty-prompt, or polling cron schedule blocked at $lvl_label. Standing IsDaemon=true crons require a valid 5-field schedule with cadence >= 15 minutes and a non-empty non-polling Prompt. Use event-driven send_message + BB-5 autopilot push notifications.",
+            "[SCHEDULE-GUARD] Non-daemon, high-frequency, empty-prompt, or polling cron schedule blocked at $lvl_label. Standing IsDaemon=true crons require a valid 5-field schedule with cadence >= 5 minutes and a non-empty non-polling Prompt. Use event-driven send_message + BB-5 autopilot push notifications.",
         )
     }
     deny_decision(

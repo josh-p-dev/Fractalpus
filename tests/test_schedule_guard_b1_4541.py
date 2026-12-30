@@ -126,13 +126,12 @@ def test_one_minute_daemon_crons_with_polling_prompt_denied(cron_expr: str) -> N
     "cron_expr",
     [
         "*/2 * * * *",
-        "*/5 * * * *",
-        "*/10 * * * *",
-        "*/14 * * * *",
+        "*/3 * * * *",
+        "*/4 * * * *",
         "0-5 * * * *",
-        "0,5 * * * *",
-        "0,10,30 * * * *",
-        "55,5 * * * *",
+        "0,2 * * * *",
+        "0,4,30 * * * *",
+        "58,2 * * * *",
     ],
 )
 def test_high_frequency_daemon_crons_denied_even_with_benign_prompt(cron_expr: str) -> None:
@@ -196,6 +195,8 @@ def test_daily_daemon_cron_with_polling_prompts_denied(prompt: str) -> None:
     [
         ("0 9 * * *", "Generate daily digest summary"),
         ("0 3 * * *", "daily memory hygiene"),
+        ("*/5 * * * *", "nightly maintenance"),
+        ("*/10 * * * *", "periodic hygiene sweep"),
         ("*/15 * * * *", "Periodic cache pruning"),
         ("*/30 * * * *", "Archive completed artifacts"),
         ("0,30 * * * *", "Compact local metrics"),
@@ -238,9 +239,9 @@ def test_blood_schedule_guard_enforces_cadence_non_empty_prompt_and_polling_chec
     cron_body = _extract_blood_fn_body(blood_source, "ge_is_valid_standing_daemon_cron")
     guard_body = _extract_blood_fn_body(blood_source, "ge_check_schedule_guard")
 
-    # 15-minute minimum cadence enforced across Blood helpers and matching Python constant.
-    assert _MIN_DAEMON_CRON_INTERVAL_MINUTES == 15
-    assert "min_interval" in minute_body or "15" in minute_body or "15" in cron_body
+    # 5-minute minimum cadence enforced across Blood helpers and matching Python constant.
+    assert _MIN_DAEMON_CRON_INTERVAL_MINUTES == 5
+    assert "step < 5" in minute_body and "gap < 5" in minute_body
     assert "ge_is_allowed_daemon_minute_field" in cron_body
     assert "5" in cron_body
 

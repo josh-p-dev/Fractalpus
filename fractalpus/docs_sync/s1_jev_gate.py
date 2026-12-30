@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 import hashlib
 import importlib
 import importlib.util
 import math
-from pathlib import Path
 import sys
 import time
-from typing import Any, Callable
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+from fractalpus.budget.ledger import HOSTED_JEV_ENDPOINT
+
+URL_HTTPS_API_TYPESAFE_AI_V1_SYSTEMONE: str = HOSTED_JEV_ENDPOINT
 
 _DEFAULT_EXCERPT_CHARS = 6000
 _HEAD_EXCERPT_RATIO = 0.65
@@ -125,6 +129,12 @@ def _resolve_jev_model() -> str:
             if isinstance(model, str) and model.strip():
                 return model.strip()
     raise RuntimeError("Unable to resolve Jev model slug from scripts.config_loader")
+
+
+try:
+    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+except ImportError:
+    MODEL_SLUG_JEV_1_16_0: str = _resolve_jev_model()
 
 
 def _load_jev_adapter() -> Any:
@@ -243,6 +253,7 @@ def _base_response(
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "engine": "jev_s1",
+        "hosted_endpoint": HOSTED_JEV_ENDPOINT,
         "status": status,
         "model": model,
         "jev_call_id": jev_call_id,
@@ -269,7 +280,7 @@ def evaluate_docs_semantic_truth(
     """Evaluate documents for semantic contradictions against live S0 facts via hosted Jev S1."""
     try:
         model = _resolve_jev_model()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         if offline:
             return _base_response(
                 status="offline",
@@ -293,7 +304,7 @@ def evaluate_docs_semantic_truth(
     if ask_pack_fn is None:
         try:
             adapter = _load_jev_adapter()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return _base_response(
                 status="error",
                 model=model,
@@ -341,7 +352,7 @@ def evaluate_docs_semantic_truth(
                 model=model,
                 caller_scope="docs_sync.s1_jev_gate",
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             total_latency_ms += elapsed_ms
             return _base_response(
@@ -375,6 +386,7 @@ def evaluate_docs_semantic_truth(
                 {
                     "file": doc_path,
                     "doc_sha256": doc_sha,
+                    "hosted_endpoint": HOSTED_JEV_ENDPOINT,
                     "status": res_status,
                     "jev_call_id": call_id,
                     "latency_ms": doc_latency_ms,
@@ -417,6 +429,7 @@ def evaluate_docs_semantic_truth(
             {
                 "file": doc_path,
                 "doc_sha256": doc_sha,
+                "hosted_endpoint": HOSTED_JEV_ENDPOINT,
                 "status": "ok",
                 "jev_call_id": call_id,
                 "latency_ms": doc_latency_ms,

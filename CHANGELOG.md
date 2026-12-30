@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.9.0] - 2026-12-29
+
+3-OS Native Ghost Hands Binaries, Lean Nuclear Release Pipeline & Full `v6.0`–`v6.4` Autonomy Wave **Fractalpus v5.9.0**.
+
+### Added & Changed
+- **3-OS Native Ghost Hands Release Binaries (`#4420`):** Shipped native macOS (`arm64`, `fractalpus-ghost-hands-macos-arm64.tar.gz`) and Linux (`x86_64`, `fractalpus-ghost-hands-linux-x86_64.tar.gz`) Ghost Hands builds alongside Windows (`x86_64`, `.zip`), with SHA-256 verified artifact reuse, fail-closed `.tar.gz` extraction with executable-bit enforcement and path-traversal/link rejection, and honest SLSA v1 provenance receipts across all three operating systems.
+- **Lean Nuclear Release Pipeline:** Preserved the fast, anti-ossification `.github/workflows/release.yml` (tag/SemVer check, fast security & leak scan, behavioral zero-dep wheel/sdist inspection, isolated-venv wheel install & doctor gate, 3-OS Ghost Hands + unified native Blood binaries, SHA256SUMS + SLSA provenance) while keeping heavy meta-audits in `nightly-audits.yml`.
+- **Completed `v6.0`–`v6.4` Autonomy, Ghost Hands Gen-3 & Collective Intelligence Upgrades:** Includes cross-OS autopilot supervisor, pre-release parity mirror, hybrid browser+native Ghost Hands sessions, visual effect verifier, Tier B policy engine, benchmark crucible, selector migration, role-prompt BAI tournament, speculative execution cascade, zero-to-first-swarm onboarding wizard, and downstream transfer crucible.
+
 ## [5.8.2] - 2026-12-29
 
 Clean-room release-gate cure & consolidated Gen-2 release **Fractalpus v5.8.2 — "POSIX Clean-Room PATH Cure, 5/5 Downstream Friction Cures, Native Blood S0 Bus, Strangler-Fig Phase 2 & 4-Layer `schedule()` Guard"**.

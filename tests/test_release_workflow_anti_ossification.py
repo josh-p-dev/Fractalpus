@@ -213,9 +213,16 @@ def test_release_workflow_keeps_real_user_protecting_pillars() -> None:
     jobs = wf["jobs"]
 
     assert "build-ghost-hands-windows" in jobs
+    assert "build-ghost-hands-macos" in jobs
+    assert "build-ghost-hands-linux" in jobs
     assert "build-native-blood" in jobs
     release_job = jobs["release"]
-    assert release_job["needs"] == ["build-ghost-hands-windows", "build-native-blood"]
+    assert release_job["needs"] == [
+        "build-ghost-hands-windows",
+        "build-ghost-hands-macos",
+        "build-ghost-hands-linux",
+        "build-native-blood",
+    ]
 
     step_names = [str(s.get("name", "")) for s in release_job["steps"]]
     required_order = [
@@ -225,6 +232,8 @@ def test_release_workflow_keeps_real_user_protecting_pillars() -> None:
         "Inspect zero-dependency wheel and sdist",
         "Live isolated-venv wheel install & doctor gate",
         "Download prebuilt Windows Ghost Hands binaries",
+        "Download prebuilt macOS Ghost Hands binaries",
+        "Download prebuilt Linux Ghost Hands binaries",
         "Download prebuilt unified native Blood CLI binaries",
         "Generate and verify SHA256SUMS and SLSA provenance manifest",
         "Extract release notes from CHANGELOG.md",
@@ -246,6 +255,8 @@ def test_release_workflow_keeps_real_user_protecting_pillars() -> None:
     assert set(receipts) == {
         "fastSecurityLeakScan",
         "isolatedVenvDoctorGate",
+        "linuxGhostHandsBinaries",
+        "macosGhostHandsBinaries",
         "unifiedNativeBloodBinaries",
         "windowsGhostHandsBinaries",
         "zeroDependencyWheelAndSdist",

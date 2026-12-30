@@ -205,6 +205,452 @@ jobs:
           path: dist-win/*
           if-no-files-found: error
 
+  build-ghost-hands-macos:
+    name: Build macOS Ghost Hands Binaries (ghost-hands-cli & ghost-handsd)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout tag ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Reuse verified macOS Ghost Hands binaries if Ghost Hands crate is unchanged
+        id: ghost_hands_reuse
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python -B - <<'PY'
+          import hashlib
+          import hmac
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import tarfile
+          import tempfile
+
+          cli = "ghost-hands-cli-macos-arm64"
+          daemon = "ghost-handsd-macos-arm64"
+          archive = "fractalpus-ghost-hands-macos-arm64.tar.gz"
+          assets = (cli, daemon, archive)
+
+          def reuse():
+              # HEAD is the checked-out release, including for workflow_dispatch.
+              previous = subprocess.check_output(
+                  ["git", "describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD^"],
+                  text=True,
+              ).strip()
+              if subprocess.check_output([
+                  "git", "diff", "--name-only", f"refs/tags/{previous}..HEAD", "--", "crates/fractalpus-ghost-hands/",
+              ]):
+                  print("Ghost Hands crate changed; building from source")
+                  return False
+
+              # Keep partial downloads and the previous manifest out of dist-macos/*.
+              with tempfile.TemporaryDirectory(dir=".") as tmp:
+                  root = Path(tmp)
+                  download = ["gh", "release", "download", previous, "--dir", tmp]
+                  for name in (*assets, "SHA256SUMS.txt"):
+                      download.extend(["--pattern", name])
+                  subprocess.run(download, check=True)
+
+                  hashes = {}
+                  for line in (root / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
+                      if not line.strip():
+                          continue
+                      digest, name = line.split("  ")
+                      if name in hashes:
+                          raise ValueError(f"Duplicate checksum for {name}")
+                      hashes[name] = digest.lower()
+                  for name in assets:
+                      if name not in hashes:
+                          raise ValueError(f"Missing checksum entry for {name}")
+                      actual = hashlib.sha256((root / name).read_bytes()).hexdigest().lower()
+                      if not hmac.compare_digest(actual, hashes[name]):
+                          raise ValueError(f"SHA-256 mismatch for {name}")
+
+                  with tarfile.open(root / archive, "r:gz") as tf:
+                      members = tf.getmembers()
+                      names = sorted(m.name for m in members)
+                      if names != ["ghost-hands-cli", "ghost-handsd"]:
+                          raise ValueError(f"Unexpected Ghost Hands archive entries: {names}")
+                      for m in members:
+                          if not m.isreg():
+                              raise ValueError(f"Non-regular entry in archive: {m.name}")
+                          if (m.mode & 0o111) == 0:
+                              raise ValueError(f"Archive entry not executable: {m.name}")
+                      for member_name, asset_name in (("ghost-hands-cli", cli), ("ghost-handsd", daemon)):
+                          extracted = tf.extractfile(member_name)
+                          if extracted is None or extracted.read() != (root / asset_name).read_bytes():
+                              raise ValueError(f"Archive mismatch for {asset_name}")
+
+                  (root / cli).chmod(0o755)
+                  (root / daemon).chmod(0o755)
+
+                  smoke = subprocess.run(
+                      [str((root / cli).resolve()), "status", "--json"],
+                      check=True, capture_output=True, text=True,
+                      env={k: v for k, v in os.environ.items() if k != "GH_TOKEN"},
+                  )
+                  payload = json.loads(smoke.stdout)
+                  if not isinstance(payload, dict) or payload.get("ok") is not True:
+                      raise ValueError(f"Expected ok=true JSON object from ghost-hands-cli status --json, got {payload!r}")
+
+                  stage = root / "verified"
+                  stage.mkdir()
+                  for name in assets:
+                      (root / name).rename(stage / name)
+                  stage.rename("dist-macos")
+              print(f"Verified and reused macOS Ghost Hands artifacts from {previous}")
+              return True
+
+          try:
+              reused = reuse()
+          except Exception as exc:
+              print(f"Ghost Hands reuse unavailable; building from source ({exc})")
+              reused = False
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"reused={str(reused).lower()}\n")
+          PY
+
+      - name: Set up Rust toolchain
+        if: steps.ghost_hands_reuse.outputs.reused != 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        if: steps.ghost_hands_reuse.outputs.reused != 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            crates/fractalpus-ghost-hands/target
+          key: ${{ runner.os }}-cargo-ghost-hands-${{ hashFiles('crates/fractalpus-ghost-hands/Cargo.lock', 'crates/fractalpus-ghost-hands/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-ghost-hands-
+
+      - name: Build macOS Ghost Hands release binaries
+        if: steps.ghost_hands_reuse.outputs.reused != 'true'
+        run: cargo build --manifest-path crates/fractalpus-ghost-hands/Cargo.toml --release --no-default-features --features macos_live --bin ghost-hands-cli --bin ghost-handsd
+
+      - name: Verify & package macOS Ghost Hands binaries
+        if: steps.ghost_hands_reuse.outputs.reused != 'true'
+        shell: bash
+        run: |
+          python -B - <<'PY'
+          import gzip
+          import io
+          import json
+          import pathlib
+          import platform
+          import shutil
+          import subprocess
+          import tarfile
+
+          release_dir = pathlib.Path("crates/fractalpus-ghost-hands/target/release")
+          ghost_hands_cli = release_dir / "ghost-hands-cli"
+          ghost_handsd = release_dir / "ghost-handsd"
+          assert ghost_hands_cli.is_file(), f"Missing built binary: {ghost_hands_cli}"
+          assert ghost_handsd.is_file(), f"Missing built binary: {ghost_handsd}"
+
+          ghost_hands_cli.chmod(0o755)
+          ghost_handsd.chmod(0o755)
+
+          smoke = subprocess.run(
+              [str(ghost_hands_cli.resolve()), "status", "--json"],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          assert smoke.returncode == 0, (
+              f"ghost-hands-cli status --json exited {smoke.returncode}: "
+              f"stdout={smoke.stdout!r}, stderr={smoke.stderr!r}"
+          )
+          payload = json.loads(smoke.stdout)
+          assert isinstance(payload, dict) and payload.get("ok") is True, (
+              f"Expected ok=true JSON object from ghost-hands-cli status --json, got {payload!r}"
+          )
+
+          dist_macos = pathlib.Path("dist-macos")
+          dist_macos.mkdir(parents=True, exist_ok=True)
+          cli_dest = dist_macos / "ghost-hands-cli-macos-arm64"
+          daemon_dest = dist_macos / "ghost-handsd-macos-arm64"
+          shutil.copy2(ghost_hands_cli, cli_dest)
+          shutil.copy2(ghost_handsd, daemon_dest)
+          cli_dest.chmod(0o755)
+          daemon_dest.chmod(0o755)
+
+          tar_path = dist_macos / "fractalpus-ghost-hands-macos-arm64.tar.gz"
+          with tar_path.open("wb") as raw_fh:
+              with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, mtime=0) as gz_fh:
+                  with tarfile.open(fileobj=gz_fh, mode="w") as tf:
+                      for arcname, src in (("ghost-hands-cli", ghost_hands_cli), ("ghost-handsd", ghost_handsd)):
+                          data = src.read_bytes()
+                          info = tarfile.TarInfo(name=arcname)
+                          info.size = len(data)
+                          info.mode = 0o755
+                          info.uid = 0
+                          info.gid = 0
+                          info.uname = ""
+                          info.gname = ""
+                          info.mtime = 0
+                          info.type = tarfile.REGTYPE
+                          tf.addfile(info, io.BytesIO(data))
+
+          with tarfile.open(tar_path, "r:gz") as tf:
+              members = tf.getmembers()
+              names = sorted(m.name for m in members)
+              assert names == ["ghost-hands-cli", "ghost-handsd"], (
+                  f"Unexpected entries in {tar_path.name}: {names}"
+              )
+              for m in members:
+                  assert m.isreg(), f"Expected regular file in {tar_path.name}: {m.name}"
+                  assert (m.mode & 0o111) == 0o111, f"Expected executable mode in {tar_path.name}: {m.name} ({oct(m.mode)})"
+
+          print(f"OK: verified and packaged {tar_path.name} and standalone binaries in dist-macos/ (machine={platform.machine()})")
+          PY
+
+      - name: Upload macOS Ghost Hands binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: ghost-hands-macos-arm64
+          path: dist-macos/*
+          if-no-files-found: error
+
+  build-ghost-hands-linux:
+    name: Build Linux Ghost Hands Binaries (ghost-hands-cli & ghost-handsd)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout tag ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Reuse verified Linux Ghost Hands binaries if Ghost Hands crate is unchanged
+        id: ghost_hands_reuse
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python -B - <<'PY'
+          import hashlib
+          import hmac
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import tarfile
+          import tempfile
+
+          cli = "ghost-hands-cli-linux-x86_64"
+          daemon = "ghost-handsd-linux-x86_64"
+          archive = "fractalpus-ghost-hands-linux-x86_64.tar.gz"
+          assets = (cli, daemon, archive)
+
+          def reuse():
+              # HEAD is the checked-out release, including for workflow_dispatch.
+              previous = subprocess.check_output(
+                  ["git", "describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD^"],
+                  text=True,
+              ).strip()
+              if subprocess.check_output([
+                  "git", "diff", "--name-only", f"refs/tags/{previous}..HEAD", "--", "crates/fractalpus-ghost-hands/",
+              ]):
+                  print("Ghost Hands crate changed; building from source")
+                  return False
+
+              # Keep partial downloads and the previous manifest out of dist-linux/*.
+              with tempfile.TemporaryDirectory(dir=".") as tmp:
+                  root = Path(tmp)
+                  download = ["gh", "release", "download", previous, "--dir", tmp]
+                  for name in (*assets, "SHA256SUMS.txt"):
+                      download.extend(["--pattern", name])
+                  subprocess.run(download, check=True)
+
+                  hashes = {}
+                  for line in (root / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
+                      if not line.strip():
+                          continue
+                      digest, name = line.split("  ")
+                      if name in hashes:
+                          raise ValueError(f"Duplicate checksum for {name}")
+                      hashes[name] = digest.lower()
+                  for name in assets:
+                      if name not in hashes:
+                          raise ValueError(f"Missing checksum entry for {name}")
+                      actual = hashlib.sha256((root / name).read_bytes()).hexdigest().lower()
+                      if not hmac.compare_digest(actual, hashes[name]):
+                          raise ValueError(f"SHA-256 mismatch for {name}")
+
+                  with tarfile.open(root / archive, "r:gz") as tf:
+                      members = tf.getmembers()
+                      names = sorted(m.name for m in members)
+                      if names != ["ghost-hands-cli", "ghost-handsd"]:
+                          raise ValueError(f"Unexpected Ghost Hands archive entries: {names}")
+                      for m in members:
+                          if not m.isreg():
+                              raise ValueError(f"Non-regular entry in archive: {m.name}")
+                          if (m.mode & 0o111) == 0:
+                              raise ValueError(f"Archive entry not executable: {m.name}")
+                      for member_name, asset_name in (("ghost-hands-cli", cli), ("ghost-handsd", daemon)):
+                          extracted = tf.extractfile(member_name)
+                          if extracted is None or extracted.read() != (root / asset_name).read_bytes():
+                              raise ValueError(f"Archive mismatch for {asset_name}")
+
+                  (root / cli).chmod(0o755)
+                  (root / daemon).chmod(0o755)
+
+                  smoke = subprocess.run(
+                      [str((root / cli).resolve()), "status", "--json"],
+                      check=True, capture_output=True, text=True,
+                      env={k: v for k, v in os.environ.items() if k != "GH_TOKEN"},
+                  )
+                  payload = json.loads(smoke.stdout)
+                  if not isinstance(payload, dict) or payload.get("ok") is not True:
+                      raise ValueError(f"Expected ok=true JSON object from ghost-hands-cli status --json, got {payload!r}")
+
+                  stage = root / "verified"
+                  stage.mkdir()
+                  for name in assets:
+                      (root / name).rename(stage / name)
+                  stage.rename("dist-linux")
+              print(f"Verified and reused Linux Ghost Hands artifacts from {previous}")
+              return True
+
+          try:
+              reused = reuse()
+          except Exception as exc:
+              print(f"Ghost Hands reuse unavailable; building from source ({exc})")
+              reused = False
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"reused={str(reused).lower()}\n")
+          PY
+
+      - name: Set up Rust toolchain
+        if: steps.ghost_hands_reuse.outputs.reused != 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        if: steps.ghost_hands_reuse.outputs.reused != 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            crates/fractalpus-ghost-hands/target
+          key: ${{ runner.os }}-cargo-ghost-hands-${{ hashFiles('crates/fractalpus-ghost-hands/Cargo.lock', 'crates/fractalpus-ghost-hands/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-ghost-hands-
+
+      - name: Build Linux Ghost Hands release binaries
+        if: steps.ghost_hands_reuse.outputs.reused != 'true'
+        run: cargo build --manifest-path crates/fractalpus-ghost-hands/Cargo.toml --release --no-default-features --features linux_live --bin ghost-hands-cli --bin ghost-handsd
+
+      - name: Verify & package Linux Ghost Hands binaries
+        if: steps.ghost_hands_reuse.outputs.reused != 'true'
+        shell: bash
+        run: |
+          python -B - <<'PY'
+          import gzip
+          import io
+          import json
+          import pathlib
+          import platform
+          import shutil
+          import subprocess
+          import tarfile
+
+          release_dir = pathlib.Path("crates/fractalpus-ghost-hands/target/release")
+          ghost_hands_cli = release_dir / "ghost-hands-cli"
+          ghost_handsd = release_dir / "ghost-handsd"
+          assert ghost_hands_cli.is_file(), f"Missing built binary: {ghost_hands_cli}"
+          assert ghost_handsd.is_file(), f"Missing built binary: {ghost_handsd}"
+
+          ghost_hands_cli.chmod(0o755)
+          ghost_handsd.chmod(0o755)
+
+          smoke = subprocess.run(
+              [str(ghost_hands_cli.resolve()), "status", "--json"],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          assert smoke.returncode == 0, (
+              f"ghost-hands-cli status --json exited {smoke.returncode}: "
+              f"stdout={smoke.stdout!r}, stderr={smoke.stderr!r}"
+          )
+          payload = json.loads(smoke.stdout)
+          assert isinstance(payload, dict) and payload.get("ok") is True, (
+              f"Expected ok=true JSON object from ghost-hands-cli status --json, got {payload!r}"
+          )
+
+          dist_linux = pathlib.Path("dist-linux")
+          dist_linux.mkdir(parents=True, exist_ok=True)
+          cli_dest = dist_linux / "ghost-hands-cli-linux-x86_64"
+          daemon_dest = dist_linux / "ghost-handsd-linux-x86_64"
+          shutil.copy2(ghost_hands_cli, cli_dest)
+          shutil.copy2(ghost_handsd, daemon_dest)
+          cli_dest.chmod(0o755)
+          daemon_dest.chmod(0o755)
+
+          tar_path = dist_linux / "fractalpus-ghost-hands-linux-x86_64.tar.gz"
+          with tar_path.open("wb") as raw_fh:
+              with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, mtime=0) as gz_fh:
+                  with tarfile.open(fileobj=gz_fh, mode="w") as tf:
+                      for arcname, src in (("ghost-hands-cli", ghost_hands_cli), ("ghost-handsd", ghost_handsd)):
+                          data = src.read_bytes()
+                          info = tarfile.TarInfo(name=arcname)
+                          info.size = len(data)
+                          info.mode = 0o755
+                          info.uid = 0
+                          info.gid = 0
+                          info.uname = ""
+                          info.gname = ""
+                          info.mtime = 0
+                          info.type = tarfile.REGTYPE
+                          tf.addfile(info, io.BytesIO(data))
+
+          with tarfile.open(tar_path, "r:gz") as tf:
+              members = tf.getmembers()
+              names = sorted(m.name for m in members)
+              assert names == ["ghost-hands-cli", "ghost-handsd"], (
+                  f"Unexpected entries in {tar_path.name}: {names}"
+              )
+              for m in members:
+                  assert m.isreg(), f"Expected regular file in {tar_path.name}: {m.name}"
+                  assert (m.mode & 0o111) == 0o111, f"Expected executable mode in {tar_path.name}: {m.name} ({oct(m.mode)})"
+
+          print(f"OK: verified and packaged {tar_path.name} and standalone binaries in dist-linux/ (machine={platform.machine()})")
+          PY
+
+      - name: Upload Linux Ghost Hands binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: ghost-hands-linux-x86_64
+          path: dist-linux/*
+          if-no-files-found: error
+
   build-native-blood:
     name: Build Unified Native Blood CLI (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
@@ -654,7 +1100,7 @@ jobs:
 
   release:
     name: Build, Verify & Publish Release
-    needs: [build-ghost-hands-windows, build-native-blood]
+    needs: [build-ghost-hands-windows, build-ghost-hands-macos, build-ghost-hands-linux, build-native-blood]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -957,6 +1403,18 @@ jobs:
           name: ghost-hands-windows-x86_64
           path: dist
 
+      - name: Download prebuilt macOS Ghost Hands binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: ghost-hands-macos-arm64
+          path: dist
+
+      - name: Download prebuilt Linux Ghost Hands binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: ghost-hands-linux-x86_64
+          path: dist
+
       - name: Download prebuilt unified native Blood CLI binaries
         uses: actions/download-artifact@v4
         with:
@@ -994,6 +1452,28 @@ jobs:
               assert win_path.is_file(), f"Missing required Windows artifact in dist/: {win_path}"
               win_artifacts.append(win_path)
 
+          required_macos_names = (
+              "fractalpus-ghost-hands-macos-arm64.tar.gz",
+              "ghost-hands-cli-macos-arm64",
+              "ghost-handsd-macos-arm64",
+          )
+          macos_artifacts = []
+          for req_name in required_macos_names:
+              macos_path = dist / req_name
+              assert macos_path.is_file(), f"Missing required macOS artifact in dist/: {macos_path}"
+              macos_artifacts.append(macos_path)
+
+          required_linux_names = (
+              "fractalpus-ghost-hands-linux-x86_64.tar.gz",
+              "ghost-hands-cli-linux-x86_64",
+              "ghost-handsd-linux-x86_64",
+          )
+          linux_artifacts = []
+          for req_name in required_linux_names:
+              linux_path = dist / req_name
+              assert linux_path.is_file(), f"Missing required Linux artifact in dist/: {linux_path}"
+              linux_artifacts.append(linux_path)
+
           required_native_names = (
               "fractalpus-native-windows-x86_64.exe",
               "fractalpus-native-macos-arm64",
@@ -1011,12 +1491,19 @@ jobs:
                   *dist.glob("*.whl"),
                   *dist.glob("*.tar.gz"),
                   *win_artifacts,
+                  *macos_artifacts,
+                  *linux_artifacts,
                   *native_artifacts,
               ]
           }
           artifacts = sorted(artifact_by_name.values(), key=lambda p: p.name)
           wheels = [p for p in artifacts if p.name.endswith(".whl")]
-          sdists = [p for p in artifacts if p.name.endswith(".tar.gz")]
+          sdists = [
+              p
+              for p in artifacts
+              if p.name.endswith(".tar.gz")
+              and not p.name.startswith("fractalpus-ghost-hands-")
+          ]
           assert len(wheels) >= 1, f"Expected at least 1 wheel in dist/, found: {wheels}"
           assert len(sdists) >= 1, f"Expected at least 1 sdist in dist/, found: {sdists}"
 
@@ -1090,6 +1577,8 @@ jobs:
                       "verificationReceipts": {
                           "fastSecurityLeakScan": "PASS",
                           "isolatedVenvDoctorGate": "PASS",
+                          "linuxGhostHandsBinaries": "PASS",
+                          "macosGhostHandsBinaries": "PASS",
                           "unifiedNativeBloodBinaries": "PASS",
                           "windowsGhostHandsBinaries": "PASS",
                           "zeroDependencyWheelAndSdist": "PASS",

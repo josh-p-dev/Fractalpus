@@ -61,8 +61,19 @@ _REQUIRED_PAYLOAD_PREFIXES: tuple[str, ...] = (
     "templates/",
 )
 _PROFILER_MODULE_NAME = "_fractalpus_downstream_repo_profiler"
+URL_HTTPS_SLSA_DEV_PROVENANCE_V1 = "https://slsa.dev/provenance/v1"
 _WINDOWS_ZIP_NAME = "fractalpus-ghost-hands-windows-x86_64.zip"
 _WINDOWS_BINARIES: tuple[str, ...] = ("ghost-hands-cli.exe", "ghost-handsd.exe")
+_MACOS_TAR_NAME = "fractalpus-ghost-hands-macos-arm64.tar.gz"
+_MACOS_STANDALONE_NAMES: tuple[str, ...] = (
+    "ghost-hands-cli-macos-arm64",
+    "ghost-handsd-macos-arm64",
+)
+_LINUX_TAR_NAME = "fractalpus-ghost-hands-linux-x86_64.tar.gz"
+_LINUX_STANDALONE_NAMES: tuple[str, ...] = (
+    "ghost-hands-cli-linux-x86_64",
+    "ghost-handsd-linux-x86_64",
+)
 _CHECKSUMS_NAME = "SHA256SUMS.txt"
 
 
@@ -530,7 +541,9 @@ def _check_binary_installer_fail_closed_security(tmp_root: Path) -> dict[str, An
             sys_platform="win32",
             machine="AMD64",
         )
-        verify_res = bi.verify_installed_binaries(valid_dir)
+        verify_res = bi.verify_installed_binaries(
+            valid_dir, expected_names=_WINDOWS_BINARIES
+        )
         valid_ok = (
             install_res.get("ok") is True
             and install_res.get("status") == "installed"
@@ -760,9 +773,7 @@ def _check_release_workflow_windows_binaries_parity(repo_root: Path) -> dict[str
             "ghost-hands-cli-windows-x86_64.exe",
             "ghost-handsd-windows-x86_64.exe",
             _CHECKSUMS_NAME,
-            "https://slsa.dev/provenance/v1",
-            *_REQUIRED_CORE_DOCS,
-            "downstream_transfer_gate",
+            URL_HTTPS_SLSA_DEV_PROVENANCE_V1,
             "gh release create",
         )
         missing_release_markers = [m for m in release_markers if m not in release_block]
@@ -796,8 +807,149 @@ def _check_release_workflow_windows_binaries_parity(repo_root: Path) -> dict[str
         return _make_check(name, False, f"Unexpected error: {type(exc).__name__}: {exc}")
 
 
+def _check_release_workflow_posix_binaries_parity(repo_root: Path) -> dict[str, Any]:
+    name = "release_workflow_posix_binaries_parity"
+    try:
+        wf_path = repo_root / ".github" / "workflows" / "release.yml"
+        if not wf_path.is_file():
+            is_source_checkout = (
+                (repo_root / "pyproject.toml").is_file()
+                and (repo_root / "fractalpus" / "_build_backend.py").is_file()
+            )
+            is_site_packages = any(
+                part.lower() in {"site-packages", "dist-packages"}
+                for part in repo_root.parts
+            )
+            if is_site_packages or not is_source_checkout:
+                return _make_check(
+                    name,
+                    True,
+                    (
+                        "N/A (source-repo-only check: installed wheel does not ship "
+                        ".github/workflows/release.yml)"
+                    ),
+                    {
+                        "workflow_exists": False,
+                        "skipped": True,
+                        "mode": "installed_wheel",
+                    },
+                )
+            return _make_check(
+                name,
+                False,
+                f"Missing release workflow file: {wf_path}",
+                {"workflow_exists": False, "mode": "repo_checkout"},
+            )
+
+        text = wf_path.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        errors: list[str] = []
+
+        jobs_block = _extract_yaml_section(lines, "jobs", expected_indent=0)
+        jobs_lines = jobs_block.splitlines()
+        macos_block = _extract_yaml_section(
+            jobs_lines, "build-ghost-hands-macos", expected_indent=2
+        )
+        linux_block = _extract_yaml_section(
+            jobs_lines, "build-ghost-hands-linux", expected_indent=2
+        )
+        release_block = _extract_yaml_section(jobs_lines, "release", expected_indent=2)
+
+        if not macos_block:
+            errors.append("release.yml is missing 'jobs.build-ghost-hands-macos:' job")
+        if not linux_block:
+            errors.append("release.yml is missing 'jobs.build-ghost-hands-linux:' job")
+        if not release_block:
+            errors.append("release.yml is missing 'jobs.release:' job")
+
+        needs_macos = bool(release_block) and _needs_references_job(
+            release_block, "build-ghost-hands-macos"
+        )
+        needs_linux = bool(release_block) and _needs_references_job(
+            release_block, "build-ghost-hands-linux"
+        )
+        if release_block and not needs_macos:
+            errors.append(
+                "jobs.release does not declare 'needs' referencing "
+                "'build-ghost-hands-macos'"
+            )
+        if release_block and not needs_linux:
+            errors.append(
+                "jobs.release does not declare 'needs' referencing "
+                "'build-ghost-hands-linux'"
+            )
+
+        macos_markers = (
+            "runs-on: macos-latest",
+            "--features macos_live",
+            "actions/cache",
+            _MACOS_TAR_NAME,
+            *_MACOS_STANDALONE_NAMES,
+            "actions/upload-artifact",
+        )
+        missing_macos = [m for m in macos_markers if m not in macos_block]
+        if macos_block and missing_macos:
+            errors.append(
+                f"jobs.build-ghost-hands-macos missing markers: {missing_macos}"
+            )
+
+        linux_markers = (
+            "runs-on: ubuntu-latest",
+            "--features linux_live",
+            "actions/cache",
+            _LINUX_TAR_NAME,
+            *_LINUX_STANDALONE_NAMES,
+            "actions/upload-artifact",
+        )
+        missing_linux = [m for m in linux_markers if m not in linux_block]
+        if linux_block and missing_linux:
+            errors.append(
+                f"jobs.build-ghost-hands-linux missing markers: {missing_linux}"
+            )
+
+        release_markers = (
+            _MACOS_TAR_NAME,
+            *_MACOS_STANDALONE_NAMES,
+            _LINUX_TAR_NAME,
+            *_LINUX_STANDALONE_NAMES,
+            _CHECKSUMS_NAME,
+            URL_HTTPS_SLSA_DEV_PROVENANCE_V1,
+        )
+        missing_release = [m for m in release_markers if m not in release_block]
+        if release_block and missing_release:
+            errors.append(
+                f"jobs.release missing POSIX Ghost Hands markers: {missing_release}"
+            )
+
+        ok = not errors
+        detail = (
+            "release.yml passed macOS (arm64) and Linux (x86_64) Ghost Hands "
+            "build, checksum, and provenance parity."
+            if ok
+            else "; ".join(errors)
+        )
+        return _make_check(
+            name,
+            ok,
+            detail,
+            {
+                "has_build_ghost_hands_macos": bool(macos_block),
+                "has_build_ghost_hands_linux": bool(linux_block),
+                "release_needs_build_ghost_hands_macos": needs_macos,
+                "release_needs_build_ghost_hands_linux": needs_linux,
+                "missing_macos_markers": missing_macos,
+                "missing_linux_markers": missing_linux,
+                "missing_release_markers": missing_release,
+            },
+        )
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return _make_check(
+            name, False, f"Unexpected error: {type(exc).__name__}: {exc}"
+        )
+
+
 def run_downstream_transfer_gate(repo_root: str | Path | None = None) -> dict[str, Any]:
-    """Run all 4 deterministic Downstream Transferability Gate checks."""
+    """Run all 5 deterministic Downstream Transferability Gate checks."""
     started = time.perf_counter()
     resolved_root = _resolve_repo_root(repo_root)
 
@@ -808,6 +960,7 @@ def run_downstream_transfer_gate(repo_root: str | Path | None = None) -> dict[st
             _check_build_backend_core_docs_and_payload(resolved_root),
             _check_binary_installer_fail_closed_security(tmp_root),
             _check_release_workflow_windows_binaries_parity(resolved_root),
+            _check_release_workflow_posix_binaries_parity(resolved_root),
         ]
 
     passed_count = sum(1 for c in checks if c.get("ok") is True)

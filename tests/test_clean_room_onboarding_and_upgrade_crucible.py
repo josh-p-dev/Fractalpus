@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import shutil
@@ -10,6 +11,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import fractalpus.commands as fractalpus_commands
 from fractalpus.onboarding.clean_room_onboarding_crucible import (
     run_clean_room_onboarding_crucible,
 )
@@ -104,4 +106,28 @@ def test_run_clean_room_onboarding_crucible_keep_temp_preserves_roots() -> None:
             assert root.exists() and root.is_dir(), f"expected kept temp root to exist: {root}"
     finally:
         for root in temp_roots:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def test_commands_discovery_and_dispatch_onboarding_crucible(capsys: Any) -> None:
+    """Live fractalpus.commands discovery and dispatch runs onboarding-crucible end-to-end."""
+    specs = fractalpus_commands.discover_commands()
+    assert "onboarding-crucible" in specs
+
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = parser.add_subparsers(dest="command")
+    fractalpus_commands.register_all_commands(subparsers)
+
+    args = parser.parse_args(["onboarding-crucible", "--json"])
+    rc = args.func(args)
+    assert rc == 0
+
+    captured = capsys.readouterr()
+    receipt = json.loads(captured.out)
+    try:
+        _assert_crucible_contract(receipt, expected_cleaned_up=True)
+        for root in receipt["temp_roots"]:
+            assert not Path(root).exists(), f"dispatched command left temp root behind: {root}"
+    finally:
+        for root in receipt.get("temp_roots", ()):
             shutil.rmtree(root, ignore_errors=True)

@@ -1,0 +1,629 @@
+"""Sub-2ms native hook latency crucible and Windows/Linux/macOS parity benchmark.
+
+Measures real wall-clock latency (via ``time.perf_counter_ns()``) against:
+1. The warm loopback IPC hook daemon (``hooks/hook_daemon.py``) when reachable.
+2. The compiled native binary (``fractalpus-native hooks <subcmd>``) as a direct
+   subprocess fallback or when explicitly requested.
+
+If neither backend is available, reports ``status="unavailable"`` honestly with
+zero fabricated latency numbers.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import shutil
+import subprocess
+import sys
+import time
+from collections.abc import Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERSION = "1.0"
+DEFAULT_SLA_MS = 2.0
+
+HOOK_EVENTS: tuple[str, ...] = (
+    "PreToolUse",
+    "PostToolUse",
+    "PreInvocation",
+    "SessionStart",
+)
+
+EVENT_TO_NATIVE_SUBCMD: dict[str, str] = {
+    "PreToolUse": "pre-tool-use",
+    "PostToolUse": "post-tool-use",
+    "PreInvocation": "pre-invocation",
+    "SessionStart": "session-start",
+}
+
+# Verified against hooks/hook_daemon.py (_EVENT_ALIASES and _dispatch_event_in_process):
+# SessionStart is currently handled by fractalpus-native, not hook_daemon.
+DAEMON_SUPPORTED_EVENTS: frozenset[str] = frozenset({
+    "PreToolUse",
+    "PostToolUse",
+    "PreInvocation",
+})
+
+REQUIRED_PARITY_PLATFORMS: tuple[str, ...] = ("windows", "linux", "darwin")
+
+_PLATFORM_ALIASES: dict[str, str] = {
+    "win32": "windows",
+    "windows": "windows",
+    "nt": "windows",
+    "cygwin": "windows",
+    "msys": "windows",
+    "linux": "linux",
+    "linux2": "linux",
+    "linux3": "linux",
+    "darwin": "darwin",
+    "macos": "darwin",
+    "osx": "darwin",
+}
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def normalize_platform(platform_name: str | None = None) -> str:
+    """Normalize an OS/platform identifier to ``windows``, ``linux``, or ``darwin``."""
+    raw = str(sys.platform if platform_name is None else platform_name).strip().lower()
+    return _PLATFORM_ALIASES.get(raw, raw)
+
+
+def _native_binary_filename() -> str:
+    return "fractalpus-native.exe" if sys.platform == "win32" else "fractalpus-native"
+
+
+def discover_native_binary(repo_root: str | Path | None = None) -> Path | None:
+    """Dynamically locate the ``fractalpus-native`` binary without hardcoded paths.
+
+    Search order:
+    1. ``shutil.which("fractalpus-native")``
+    2. ``~/.local/bin/fractalpus-native[.exe]``
+    3. Repo-relative build targets under ``repo_root`` (when provided or cwd).
+    """
+    which_hit = shutil.which("fractalpus-native")
+    if which_hit:
+        candidate = Path(which_hit)
+        if candidate.is_file():
+            return candidate.resolve()
+
+    exe_name = _native_binary_filename()
+    local_bin = Path.home() / ".local" / "bin" / exe_name
+    if local_bin.is_file():
+        return local_bin.resolve()
+
+    if repo_root is not None:
+        root = Path(repo_root).resolve()
+        for rel in (
+            Path("fractalpus-native") / "target" / "release" / exe_name,
+            Path("fractalpus-native") / "build" / exe_name,
+            Path("fractalpus-native") / "target" / "debug" / exe_name,
+        ):
+            candidate = root / rel
+            if candidate.is_file():
+                return candidate.resolve()
+
+    return None
+
+
+def build_hook_event_payload(
+    event_name: str,
+    repo_root: str | Path | None = None,
+    **overrides: Any,
+) -> dict[str, Any]:
+    """Build a realistic valid JSON payload for one of the 4 supported hook events."""
+    cwd_str = str(Path(repo_root).resolve()) if repo_root is not None else "."
+    if event_name == "PreToolUse":
+        payload: dict[str, Any] = {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Read",
+            "tool_input": {"file_path": "README.md"},
+            "cwd": cwd_str,
+        }
+    elif event_name == "PostToolUse":
+        payload = {
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Read",
+            "tool_input": {"file_path": "README.md"},
+            "tool_response": {"content": "ok"},
+            "cwd": cwd_str,
+        }
+    elif event_name == "PreInvocation":
+        payload = {
+            "hook_event_name": "PreInvocation",
+            "prompt": "latency crucible probe",
+            "cwd": cwd_str,
+        }
+    elif event_name == "SessionStart":
+        payload = {
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+            "cwd": cwd_str,
+        }
+    else:
+        supported = ", ".join(HOOK_EVENTS)
+        raise ValueError(f"Unsupported hook event {event_name!r}; expected one of: {supported}")
+
+    if overrides:
+        payload.update(overrides)
+    return payload
+
+
+def _percentile(sorted_values: Sequence[float], pct: float) -> float:
+    """Compute a linearly interpolated percentile over a non-empty sorted sequence."""
+    n = len(sorted_values)
+    if n == 1:
+        return float(sorted_values[0])
+    pos = (n - 1) * (pct / 100.0)
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    if lo == hi:
+        return float(sorted_values[lo])
+    weight = pos - lo
+    return float(sorted_values[lo]) + (float(sorted_values[hi]) - float(sorted_values[lo])) * weight
+
+
+def compute_latency_stats(samples_ms: Sequence[float]) -> dict[str, Any]:
+    """Compute exact latency summary statistics for a sequence of millisecond samples."""
+    values = [float(v) for v in samples_ms]
+    if not values:
+        return {
+            "samples": 0,
+            "min_ms": None,
+            "max_ms": None,
+            "mean_ms": None,
+            "p50_ms": None,
+            "p95_ms": None,
+            "p99_ms": None,
+        }
+    ordered = sorted(values)
+    n = len(ordered)
+    mean_val = sum(ordered) / n
+    return {
+        "samples": n,
+        "min_ms": round(ordered[0], 4),
+        "max_ms": round(ordered[-1], 4),
+        "mean_ms": round(mean_val, 4),
+        "p50_ms": round(_percentile(ordered, 50.0), 4),
+        "p95_ms": round(_percentile(ordered, 95.0), 4),
+        "p99_ms": round(_percentile(ordered, 99.0), 4),
+    }
+
+
+def _load_hook_daemon() -> Any:
+    """Import ``hooks.hook_daemon`` lazily so standalone usage stays lightweight."""
+    from hooks import hook_daemon
+
+    return hook_daemon
+
+
+def _resolve_native_binary(
+    repo_root: str | Path | None = None,
+    native_bin: str | Path | None = None,
+) -> Path | None:
+    if native_bin is not None:
+        explicit = Path(native_bin)
+        return explicit.resolve() if explicit.is_file() else None
+    return discover_native_binary(repo_root=repo_root)
+
+
+def get_hook_bench_status(
+    repo_root: str | Path | None = None,
+    state_path: str | Path | None = None,
+    native_bin: str | Path | None = None,
+) -> dict[str, Any]:
+    """Report current platform, native binary discovery, and hook daemon reachability."""
+    root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
+    discovered = _resolve_native_binary(repo_root=root, native_bin=native_bin)
+    hook_daemon = _load_hook_daemon()
+    ep_path = hook_daemon.resolve_state_path(repo_root=root, state_path=state_path)
+    daemon_status = hook_daemon.ping_daemon(repo_root=root, state_path=ep_path)
+    daemon_reachable = bool(daemon_status.get("running") and daemon_status.get("ok"))
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "timestamp_utc": _utc_now_iso(),
+        "platform": normalize_platform(),
+        "repo_root": str(root),
+        "native_binary": str(discovered) if discovered is not None else None,
+        "native_binary_available": discovered is not None,
+        "daemon_reachable": daemon_reachable,
+        "daemon_state_path": str(ep_path),
+        "daemon_status": daemon_status,
+        "supported_events": list(HOOK_EVENTS),
+        "daemon_supported_events": sorted(DAEMON_SUPPORTED_EVENTS),
+    }
+
+
+def _benchmark_daemon_events(
+    *,
+    hook_daemon: Any,
+    endpoint: dict[str, Any],
+    repo_root: Path,
+    iterations: int,
+    sla_ms: float,
+) -> tuple[dict[str, dict[str, Any]], list[float], list[str]]:
+    events_out: dict[str, dict[str, Any]] = {}
+    all_samples: list[float] = []
+    diagnostics: list[str] = []
+
+    for event_name in HOOK_EVENTS:
+        if event_name not in DAEMON_SUPPORTED_EVENTS:
+            msg = f"hook_daemon does not implement {event_name} dispatch"
+            diagnostics.append(msg)
+            events_out[event_name] = {
+                "status": "unsupported",
+                "sla_passed": None,
+                "stats": compute_latency_stats([]),
+                "errors": [],
+                "note": msg,
+            }
+            continue
+
+        payload = build_hook_event_payload(event_name, repo_root=repo_root)
+        samples: list[float] = []
+        errors: list[str] = []
+
+        for _ in range(iterations):
+            t0_ns = time.perf_counter_ns()
+            try:
+                reply, _inner_rtt_ms = hook_daemon._rpc_call(
+                    endpoint,
+                    {"op": "dispatch", "event": event_name, "payload": payload},
+                    timeout_s=5.0,
+                    connect_timeout_s=0.5,
+                )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{type(exc).__name__}: {exc}")
+                continue
+            elapsed_ms = (time.perf_counter_ns() - t0_ns) / 1_000_000.0
+            if not isinstance(reply, dict) or not reply.get("ok"):
+                errors.append(f"daemon_error: {reply.get('error', 'unknown') if isinstance(reply, dict) else reply!r}")
+                continue
+            samples.append(elapsed_ms)
+
+        stats = compute_latency_stats(samples)
+        all_samples.extend(samples)
+        p95 = stats["p95_ms"]
+        event_passed = bool(stats["samples"] > 0 and p95 is not None and p95 <= sla_ms and not errors)
+        events_out[event_name] = {
+            "status": "pass" if event_passed else "fail",
+            "sla_passed": event_passed,
+            "stats": stats,
+            "errors": errors,
+        }
+        if errors:
+            diagnostics.append(f"{event_name} encountered {len(errors)} daemon error(s)")
+
+    return events_out, all_samples, diagnostics
+
+
+def _benchmark_direct_binary_events(
+    *,
+    native_path: Path,
+    repo_root: Path,
+    iterations: int,
+    sla_ms: float,
+) -> tuple[dict[str, dict[str, Any]], list[float], list[str]]:
+    events_out: dict[str, dict[str, Any]] = {}
+    all_samples: list[float] = []
+    diagnostics: list[str] = []
+
+    for event_name in HOOK_EVENTS:
+        subcmd = EVENT_TO_NATIVE_SUBCMD[event_name]
+        payload = build_hook_event_payload(event_name, repo_root=repo_root)
+        payload_bytes = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        samples: list[float] = []
+        errors: list[str] = []
+
+        for _ in range(iterations):
+            t0_ns = time.perf_counter_ns()
+            try:
+                proc = subprocess.run(
+                    [str(native_path), "hooks", subcmd],
+                    input=payload_bytes,
+                    capture_output=True,
+                    check=False,
+                    timeout=10.0,
+                )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{type(exc).__name__}: {exc}")
+                continue
+            elapsed_ms = (time.perf_counter_ns() - t0_ns) / 1_000_000.0
+            if proc.returncode != 0:
+                stderr_text = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+                errors.append(f"exit_{proc.returncode}: {stderr_text or 'non-zero exit'}")
+                continue
+            samples.append(elapsed_ms)
+
+        stats = compute_latency_stats(samples)
+        all_samples.extend(samples)
+        p95 = stats["p95_ms"]
+        event_passed = bool(stats["samples"] > 0 and p95 is not None and p95 <= sla_ms and not errors)
+        events_out[event_name] = {
+            "status": "pass" if event_passed else "fail",
+            "sla_passed": event_passed,
+            "stats": stats,
+            "errors": errors,
+        }
+        if errors:
+            diagnostics.append(f"{event_name} encountered {len(errors)} native CLI error(s)")
+
+    return events_out, all_samples, diagnostics
+
+
+def run_hook_latency_crucible(
+    repo_root: str | Path | None = None,
+    iterations: int = 10,
+    mode: str = "auto",
+    sla_ms: float = DEFAULT_SLA_MS,
+    state_path: str | Path | None = None,
+    native_bin: str | Path | None = None,
+) -> dict[str, Any]:
+    """Run the native hook latency crucible and emit a structured JSON receipt."""
+    if mode not in ("auto", "daemon", "direct_binary"):
+        raise ValueError(f"Unsupported crucible mode {mode!r}; expected 'auto', 'daemon', or 'direct_binary'")
+    if isinstance(iterations, bool) or not isinstance(iterations, int) or iterations < 1:
+        raise ValueError(f"iterations must be a positive integer, got {iterations!r}")
+    if isinstance(sla_ms, bool) or not isinstance(sla_ms, (int, float)) or float(sla_ms) <= 0:
+        raise ValueError(f"sla_ms must be a positive number, got {sla_ms!r}")
+
+    sla_val = float(sla_ms)
+    root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
+    native_path = _resolve_native_binary(repo_root=root, native_bin=native_bin)
+    hook_daemon = _load_hook_daemon()
+    ep_path = hook_daemon.resolve_state_path(repo_root=root, state_path=state_path)
+    daemon_status = hook_daemon.ping_daemon(repo_root=root, state_path=ep_path)
+    daemon_reachable = bool(daemon_status.get("running") and daemon_status.get("ok"))
+
+    if mode == "daemon":
+        effective_mode = "daemon" if daemon_reachable else "unavailable"
+    elif mode == "direct_binary":
+        effective_mode = "direct_binary" if native_path is not None else "unavailable"
+    else:
+        if daemon_reachable:
+            effective_mode = "daemon"
+        elif native_path is not None:
+            effective_mode = "direct_binary"
+        else:
+            effective_mode = "unavailable"
+
+    diagnostics: list[str] = []
+    if effective_mode == "unavailable":
+        if mode == "daemon":
+            diagnostics.append(
+                f"hook_daemon is not reachable at {ep_path} ({daemon_status.get('error', 'unavailable')})"
+            )
+        elif mode == "direct_binary":
+            diagnostics.append("fractalpus-native binary was not found")
+        else:
+            diagnostics.append(
+                f"Neither hook_daemon ({ep_path}) nor fractalpus-native binary is available"
+            )
+        empty_stats = compute_latency_stats([])
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "timestamp_utc": _utc_now_iso(),
+            "platform": normalize_platform(),
+            "mode": "unavailable",
+            "requested_mode": mode,
+            "status": "unavailable",
+            "sla_ms": sla_val,
+            "sla_passed": None,
+            "iterations": iterations,
+            "native_binary": str(native_path) if native_path is not None else None,
+            "daemon_reachable": daemon_reachable,
+            "events": {
+                ev: {
+                    "status": "unavailable",
+                    "sla_passed": None,
+                    "stats": dict(empty_stats),
+                    "errors": [],
+                }
+                for ev in HOOK_EVENTS
+            },
+            "aggregate": empty_stats,
+            "diagnostics": diagnostics,
+        }
+
+    if effective_mode == "daemon":
+        endpoint = hook_daemon.load_endpoint(ep_path)
+        if endpoint is None:
+            empty_stats = compute_latency_stats([])
+            diagnostics.append(f"hook_daemon endpoint disappeared at {ep_path}")
+            return {
+                "schema_version": SCHEMA_VERSION,
+                "timestamp_utc": _utc_now_iso(),
+                "platform": normalize_platform(),
+                "mode": "unavailable",
+                "requested_mode": mode,
+                "status": "unavailable",
+                "sla_ms": sla_val,
+                "sla_passed": None,
+                "iterations": iterations,
+                "native_binary": str(native_path) if native_path is not None else None,
+                "daemon_reachable": False,
+                "events": {
+                    ev: {
+                        "status": "unavailable",
+                        "sla_passed": None,
+                        "stats": dict(empty_stats),
+                        "errors": [],
+                    }
+                    for ev in HOOK_EVENTS
+                },
+                "aggregate": empty_stats,
+                "diagnostics": diagnostics,
+            }
+        events_out, all_samples, bench_diags = _benchmark_daemon_events(
+            hook_daemon=hook_daemon,
+            endpoint=endpoint,
+            repo_root=root,
+            iterations=iterations,
+            sla_ms=sla_val,
+        )
+        diagnostics.extend(bench_diags)
+    else:
+        assert native_path is not None
+        events_out, all_samples, bench_diags = _benchmark_direct_binary_events(
+            native_path=native_path,
+            repo_root=root,
+            iterations=iterations,
+            sla_ms=sla_val,
+        )
+        diagnostics.extend(bench_diags)
+        diagnostics.append(
+            "direct_binary mode includes per-invocation OS process spawn overhead; "
+            "run against a warm hook_daemon for sub-2ms IPC latency measurement"
+        )
+
+    aggregate = compute_latency_stats(all_samples)
+    measured_statuses = [
+        info["status"]
+        for info in events_out.values()
+        if info["status"] in ("pass", "fail")
+    ]
+    agg_p95 = aggregate["p95_ms"]
+    sla_passed = bool(
+        measured_statuses
+        and all(st == "pass" for st in measured_statuses)
+        and agg_p95 is not None
+        and agg_p95 <= sla_val
+    )
+    status = "pass" if sla_passed else "fail"
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "timestamp_utc": _utc_now_iso(),
+        "platform": normalize_platform(),
+        "mode": effective_mode,
+        "requested_mode": mode,
+        "status": status,
+        "sla_ms": sla_val,
+        "sla_passed": sla_passed,
+        "iterations": iterations,
+        "native_binary": str(native_path) if native_path is not None else None,
+        "daemon_reachable": daemon_reachable,
+        "events": events_out,
+        "aggregate": aggregate,
+        "diagnostics": diagnostics,
+    }
+
+
+def evaluate_cross_os_parity(
+    receipts: Sequence[dict[str, Any]],
+    sla_ms: float = DEFAULT_SLA_MS,
+    required_platforms: Sequence[str] = REQUIRED_PARITY_PLATFORMS,
+) -> dict[str, Any]:
+    """Evaluate cross-OS hook latency parity across required platforms."""
+    if isinstance(sla_ms, bool) or not isinstance(sla_ms, (int, float)) or float(sla_ms) <= 0:
+        raise ValueError(f"sla_ms must be a positive number, got {sla_ms!r}")
+    sla_val = float(sla_ms)
+
+    required_norm: list[str] = []
+    for plat in required_platforms:
+        norm = normalize_platform(plat)
+        if norm and norm not in required_norm:
+            required_norm.append(norm)
+
+    by_platform: dict[str, dict[str, Any]] = {}
+    for receipt in receipts:
+        if not isinstance(receipt, dict):
+            continue
+        norm_plat = normalize_platform(str(receipt.get("platform") or ""))
+        if not norm_plat:
+            continue
+        by_platform[norm_plat] = receipt
+
+    platforms_report: dict[str, dict[str, Any]] = {}
+    missing_platforms: list[str] = []
+    unavailable_platforms: list[str] = []
+    failing_platforms: list[str] = []
+    passing_platforms: list[str] = []
+
+    for plat in required_norm:
+        receipt = by_platform.get(plat)
+        if receipt is None:
+            missing_platforms.append(plat)
+            platforms_report[plat] = {
+                "status": "missing",
+                "mode": None,
+                "p95_ms": None,
+                "sla_passed": False,
+            }
+            continue
+
+        rec_status = str(receipt.get("status") or "").strip().lower()
+        mode_val = receipt.get("mode")
+        agg = receipt.get("aggregate") if isinstance(receipt.get("aggregate"), dict) else {}
+        p95_raw = agg.get("p95_ms")
+        p95_ms = float(p95_raw) if isinstance(p95_raw, (int, float)) and not isinstance(p95_raw, bool) else None
+
+        if rec_status == "unavailable" or mode_val == "unavailable" or p95_ms is None:
+            unavailable_platforms.append(plat)
+            platforms_report[plat] = {
+                "status": "unavailable",
+                "mode": mode_val,
+                "p95_ms": p95_ms,
+                "sla_passed": None,
+            }
+        elif rec_status == "pass" and p95_ms <= sla_val:
+            passing_platforms.append(plat)
+            platforms_report[plat] = {
+                "status": "pass",
+                "mode": mode_val,
+                "p95_ms": round(p95_ms, 4),
+                "sla_passed": True,
+            }
+        else:
+            failing_platforms.append(plat)
+            platforms_report[plat] = {
+                "status": "fail",
+                "mode": mode_val,
+                "p95_ms": round(p95_ms, 4),
+                "sla_passed": False,
+            }
+
+    parity_passed = bool(
+        required_norm
+        and not missing_platforms
+        and not unavailable_platforms
+        and not failing_platforms
+        and len(passing_platforms) == len(required_norm)
+    )
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "timestamp_utc": _utc_now_iso(),
+        "sla_ms": sla_val,
+        "required_platforms": required_norm,
+        "passing_platforms": passing_platforms,
+        "failing_platforms": failing_platforms,
+        "unavailable_platforms": unavailable_platforms,
+        "missing_platforms": missing_platforms,
+        "parity_passed": parity_passed,
+        "status": "pass" if parity_passed else "fail",
+        "platforms": platforms_report,
+    }
+
+
+__all__ = [
+    "DAEMON_SUPPORTED_EVENTS",
+    "DEFAULT_SLA_MS",
+    "EVENT_TO_NATIVE_SUBCMD",
+    "HOOK_EVENTS",
+    "REQUIRED_PARITY_PLATFORMS",
+    "SCHEMA_VERSION",
+    "build_hook_event_payload",
+    "compute_latency_stats",
+    "discover_native_binary",
+    "evaluate_cross_os_parity",
+    "get_hook_bench_status",
+    "normalize_platform",
+    "run_hook_latency_crucible",
+]

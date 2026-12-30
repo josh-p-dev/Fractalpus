@@ -28,18 +28,31 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
+
 __all__ = [
     "DEFAULT_APP_SPECS",
     "SUPPORTED_HEAVY_APPS",
     "AppDiscoverySpec",
     "DiscoveredAppBinary",
+    "auto_discover_installed_apps",
+    "build_control_surface_profile",
     "discover_all_heavy_apps",
     "discover_app_binary",
+    "is_tkinter_or_stub_binary",
 ]
 
 SUPPORTED_HEAVY_APPS: tuple[str, ...] = ("chrome", "blender", "reaper")
 
 _VERSION_RE = re.compile(r"(\d+(?:\.\d+)+)")
+_TKINTER_WISH_RE = re.compile(r"^wish(?:\d+(?:\.\d+)?)?$")
+_TKINTER_STUB_PATTERNS: tuple[str, ...] = (
+    "tk_standin",
+    "tkinter_stub",
+    "tkinter_standin",
+    "fake_app_standin",
+    "synthetic_stub",
+)
 
 
 @dataclass(frozen=True)
@@ -226,11 +239,28 @@ def _resolve_version(
     return version
 
 
+def is_tkinter_or_stub_binary(candidate: Path | str | None) -> bool:
+    """Return True if candidate matches Tkinter/wish or synthetic stand-in patterns."""
+    if not candidate:
+        return False
+    try:
+        path = Path(candidate)
+    except (TypeError, ValueError):
+        return False
+    stem = path.stem.strip().lower()
+    name = path.name.strip().lower()
+    if _TKINTER_WISH_RE.match(stem):
+        return True
+    return any(pattern in stem or pattern in name for pattern in _TKINTER_STUB_PATTERNS)
+
+
 def _is_valid_binary(candidate: Path | str | None) -> Path | None:
     if not candidate:
         return None
     try:
         path = Path(candidate).expanduser()
+        if is_tkinter_or_stub_binary(path):
+            return None
         if path.is_file():
             return path.resolve()
     except OSError:
@@ -586,3 +616,161 @@ def discover_all_heavy_apps(
             probe_version=probe_version,
         )
     return results
+
+
+def _iter_discovered_binaries(root: Path, *, eff_platform: str) -> list[Path]:
+    """Scan a directory tree for arbitrary executables without invented caps."""
+    discovered: list[Path] = []
+    if not root.is_dir():
+        return discovered
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        current = Path(dirpath)
+        if eff_platform != "win32":
+            # Handle macOS/POSIX .app bundles before descending into them.
+            remaining_dirs: list[str] = []
+            for dname in dirnames:
+                if dname.lower().endswith(".app"):
+                    macos_dir = current / dname / "Contents" / "MacOS"
+                    if macos_dir.is_dir():
+                        try:
+                            for entry in macos_dir.iterdir():
+                                hit = _is_valid_binary(entry)
+                                if hit is not None and os.access(hit, os.X_OK):
+                                    discovered.append(hit)
+                        except OSError:
+                            pass
+                else:
+                    remaining_dirs.append(dname)
+            dirnames[:] = remaining_dirs
+
+        for fname in filenames:
+            candidate = current / fname
+            if eff_platform == "win32":
+                if candidate.suffix.lower() != ".exe":
+                    continue
+                hit = _is_valid_binary(candidate)
+                if hit is not None:
+                    discovered.append(hit)
+            else:
+                hit = _is_valid_binary(candidate)
+                if hit is not None and os.access(hit, os.X_OK):
+                    discovered.append(hit)
+
+    return discovered
+
+
+def auto_discover_installed_apps(
+    *,
+    extra_roots: Sequence[str | os.PathLike[str]] | None = None,
+    repo_root: str | os.PathLike[str] | None = None,
+    platform: str | None = None,
+    env: Mapping[str, str] | None = None,
+    which_fn: Callable[[str], str | None] = shutil.which,
+    probe_version: bool = False,
+    include_defaults: bool = True,
+) -> dict[str, DiscoveredAppBinary]:
+    """Auto-discover installed apps across defaults, .ops/tools, and arbitrary roots."""
+    eff_platform = platform if platform is not None else sys.platform
+    results: dict[str, DiscoveredAppBinary] = (
+        discover_all_heavy_apps(
+            repo_root=repo_root,
+            platform=eff_platform,
+            env=env,
+            which_fn=which_fn,
+            probe_version=probe_version,
+        )
+        if include_defaults
+        else {}
+    )
+
+    scan_roots: list[Path] = []
+    eff_repo_root = Path(repo_root) if repo_root is not None else Path.cwd()
+    scan_roots.append(eff_repo_root / ".ops" / "tools")
+    if extra_roots is not None:
+        for raw_root in extra_roots:
+            scan_roots.append(Path(raw_root).expanduser())
+
+    searched_roots_count = 0
+    for root in scan_roots:
+        searched_roots_count += 1
+        for hit in _iter_discovered_binaries(root, eff_platform=eff_platform):
+            if is_tkinter_or_stub_binary(hit):
+                continue
+            app_id = hit.stem.strip().lower()
+            if not app_id:
+                continue
+            existing = results.get(app_id)
+            if existing is not None and existing.installed:
+                continue
+            results[app_id] = DiscoveredAppBinary(
+                app_id=app_id,
+                installed=True,
+                binary_path=str(hit),
+                discovery_source="auto_discovered",
+                version=_extract_version_from_path(hit),
+                searched_roots_count=searched_roots_count,
+                status="INSTALLED",
+            )
+
+    return results
+
+
+def build_control_surface_profile(
+    discovered: DiscoveredAppBinary,
+    *,
+    window_meta: Mapping[str, Any] | None = None,
+    vision_grounder: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Build a Canon Law 1 control surface profile for a discovered application."""
+    from fractalpus.ghost_hands.universal_apps import adapt_control_surface
+
+    meta: dict[str, Any] = dict(window_meta) if window_meta is not None else {}
+    meta.setdefault("executable_path", discovered.binary_path or "")
+    meta.setdefault("process_name", discovered.app_id)
+
+    adaptation = adapt_control_surface(meta, vision_grounder=vision_grounder)
+    adaptation_dict = adaptation.to_dict()
+    rejected = bool(getattr(adaptation, "rejected", adaptation_dict.get("rejected", False)))
+    rejection_reason = getattr(
+        adaptation,
+        "rejection_reason",
+        adaptation_dict.get("rejection_reason"),
+    )
+    hardware_input_only = bool(
+        getattr(
+            adaptation,
+            "hardware_input_only",
+            adaptation_dict.get("hardware_input_only", True),
+        )
+    )
+    hardcoded_coordinate_tables = bool(
+        getattr(
+            adaptation,
+            "hardcoded_coordinate_tables",
+            adaptation_dict.get("hardcoded_coordinate_tables", False),
+        )
+    )
+    canon_law_1_verified = bool(
+        getattr(
+            adaptation,
+            "canon_law_1_verified",
+            adaptation_dict.get(
+                "canon_law_1_verified",
+                (not rejected) and hardware_input_only and (not hardcoded_coordinate_tables),
+            ),
+        )
+    )
+
+    return {
+        "app_id": discovered.app_id,
+        "installed": bool(discovered.installed),
+        "binary_path": discovered.binary_path,
+        "vision_model": MODEL_SLUG_JEV_1_16_0,
+        "canon_law_1_verified": canon_law_1_verified,
+        "hardware_input_only": hardware_input_only,
+        "hardcoded_coordinate_tables": hardcoded_coordinate_tables,
+        "rejected": rejected,
+        "rejection_reason": rejection_reason,
+        "adaptation": adaptation_dict,
+    }

@@ -34,8 +34,13 @@ import itertools
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
+import time
 from typing import Any
+
+from fractalpus.smartscripts import blood_motif_bridge
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 PLAN_SCHEMA_VERSION = "smartscript.v2"
 
@@ -1262,6 +1267,369 @@ register_lift_adapter("step_list", _lift_legacy_v1)
 
 
 # ---------------------------------------------------------------------------
+# Blood S0 DAG Scheduler, Dependency-Hash Cache & Trajectory Crystallizer
+# ---------------------------------------------------------------------------
+
+_FNV1A_64_OFFSET = 0xCBF29CE484222325
+_FNV1A_64_PRIME = 0x100000001B3
+_FNV1A_64_MASK = (1 << 64) - 1
+_NATIVE_VALIDATION_CODES: frozenset[str] = frozenset(
+    {
+        "CYCLE_DETECTED",
+        "MISSING_DEPENDENCY",
+        "DUPLICATE_STEP_ID",
+        "EMPTY_STEP_ID",
+    }
+)
+_DEP_HASH_CACHE: dict[tuple[str, bool], dict[str, Any]] = {}
+
+
+def _fnv1a_64_hex(text: str) -> str:
+    h = _FNV1A_64_OFFSET
+    for b in text.encode("utf-8"):
+        h ^= b
+        h = (h * _FNV1A_64_PRIME) & _FNV1A_64_MASK
+    return f"{h:016x}"
+
+
+def _schedule_dag_python(
+    plan_id: str,
+    node_list: list[DagNode],
+) -> dict[str, Any]:
+    by_id: dict[str, DagNode] = {}
+    for node in node_list:
+        if node.id in by_id:
+            raise DagValidationError(f"Duplicate node id '{node.id}'")
+        by_id[node.id] = node
+
+    sorter: graphlib.TopologicalSorter[str] = graphlib.TopologicalSorter()
+    for node in node_list:
+        for dep in node.depends_on:
+            if dep not in by_id:
+                raise DagValidationError(
+                    f"Node '{node.id}' depends on unknown node '{dep}'"
+                )
+        sorter.add(node.id, *node.depends_on)
+
+    try:
+        topo_order = list(sorter.static_order())
+    except graphlib.CycleError as exc:
+        raise DagValidationError(f"DAG cycle detected: {exc}") from exc
+
+    levels: dict[str, int] = {}
+    for nid in topo_order:
+        deps = by_id[nid].depends_on
+        levels[nid] = 0 if not deps else (1 + max(levels[d] for d in deps))
+
+    max_level = max(levels.values(), default=-1)
+    waves: list[list[str]] = [[] for _ in range(max_level + 1)]
+    for nid in topo_order:
+        waves[levels[nid]].append(nid)
+
+    node_dep_hashes: dict[str, str] = {}
+    for nid in topo_order:
+        node = by_id[nid]
+        dep_parts = ",".join(f"{d}:{node_dep_hashes[d]}" for d in sorted(node.depends_on))
+        payload = f"{node.id}|{node.kind}|{canonical_json_dumps(node.spec)}|{dep_parts}"
+        node_dep_hashes[nid] = _fnv1a_64_hex(payload)
+
+    plan_parts = ",".join(f"{nid}:{node_dep_hashes[nid]}" for nid in topo_order)
+    plan_dep_hash = _fnv1a_64_hex(f"{plan_id}|{plan_parts}")
+
+    return {
+        "topo_order": topo_order,
+        "waves": waves,
+        "node_dep_hashes": node_dep_hashes,
+        "plan_dep_hash": plan_dep_hash,
+    }
+
+
+def _invoke_native_dag_topo(
+    bin_path: Path,
+    plan_id: str,
+    node_list: list[DagNode],
+    *,
+    timeout_s: float,
+) -> tuple[dict[str, Any] | None, str | None]:
+    payload_in = json.dumps(
+        {
+            "plan_id": plan_id,
+            "nodes": [
+                {
+                    "id": n.id,
+                    "kind": n.kind,
+                    "depends_on": list(n.depends_on),
+                    "spec_json": canonical_json_dumps(n.spec),
+                }
+                for n in node_list
+            ],
+        },
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    try:
+        proc = subprocess.run(
+            [str(bin_path), "topo"],
+            input=payload_in,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        return None, f"timeout:{timeout_s}s"
+    except OSError as exc:
+        return None, f"exec_error:{exc}"
+
+    stdout_text = (proc.stdout or "").strip()
+    parsed: dict[str, Any] | None = None
+    if stdout_text:
+        try:
+            raw = json.loads(stdout_text)
+            if isinstance(raw, dict):
+                parsed = raw
+        except json.JSONDecodeError:
+            parsed = None
+
+    if parsed is not None and parsed.get("ok") is False:
+        err_code = str(
+            parsed.get("error_code") or parsed.get("code") or parsed.get("error") or ""
+        ).strip()
+        if err_code in _NATIVE_VALIDATION_CODES or any(
+            code in err_code for code in _NATIVE_VALIDATION_CODES
+        ):
+            detail = parsed.get("message") or parsed.get("detail") or err_code
+            raise DagValidationError(f"Blood S0 DAG validation failed ({err_code}): {detail}")
+        return None, f"native_error:{err_code or 'unknown'}"
+
+    if proc.returncode != 0:
+        stderr_text = (proc.stderr or "").strip()
+        for code in _NATIVE_VALIDATION_CODES:
+            if code in stderr_text or code in stdout_text:
+                raise DagValidationError(
+                    f"Blood S0 DAG validation failed ({code}): {stderr_text or stdout_text}"
+                )
+        first_line = stderr_text.splitlines()[0][:160] if stderr_text else f"exit_code:{proc.returncode}"
+        return None, f"nonzero_exit:{proc.returncode}:{first_line}"
+
+    if parsed is None:
+        return None, "invalid_or_empty_json"
+
+    topo_order = parsed.get("topo_order")
+    waves = parsed.get("waves")
+    raw_node_dep_hashes = parsed.get("node_dep_hashes")
+    plan_dep_hash = parsed.get("plan_dep_hash")
+    if isinstance(raw_node_dep_hashes, dict):
+        node_dep_hashes = {str(k): str(v) for k, v in raw_node_dep_hashes.items()}
+    elif isinstance(raw_node_dep_hashes, list):
+        node_dep_hashes = {}
+        for item in raw_node_dep_hashes:
+            if isinstance(item, Mapping) and "id" in item:
+                h_val = item.get("dep_hash") if "dep_hash" in item else item.get("hash")
+                if h_val is not None:
+                    node_dep_hashes[str(item["id"])] = str(h_val)
+    else:
+        node_dep_hashes = None
+
+    if (
+        not isinstance(topo_order, list)
+        or not isinstance(waves, list)
+        or node_dep_hashes is None
+        or not isinstance(plan_dep_hash, str)
+    ):
+        return None, "incomplete_native_payload"
+
+    return (
+        {
+            "topo_order": [str(x) for x in topo_order],
+            "waves": [[str(x) for x in w] for w in waves if isinstance(w, list)],
+            "node_dep_hashes": node_dep_hashes,
+            "plan_dep_hash": plan_dep_hash,
+        },
+        None,
+    )
+
+
+def schedule_dag_s0(
+    plan_id: str,
+    nodes: Sequence[DagNode | Mapping[str, Any]],
+    *,
+    force_python: bool = False,
+    repo_root: Path | str | None = None,
+    timeout_s: float = 10.0,
+) -> dict[str, Any]:
+    """Topologically schedule a DAG and compute dependency hashes via Blood S0 or Python fallback."""
+    t0 = time.perf_counter()
+    if not isinstance(plan_id, str) or not plan_id.strip():
+        raise DagValidationError(f"plan_id must be a non-empty string, got {plan_id!r}")
+
+    node_list: list[DagNode] = [
+        item if isinstance(item, DagNode) else DagNode.from_dict(item) for item in nodes
+    ]
+
+    backend = blood_motif_bridge.BACKEND_PYTHON
+    fallback_reason: str | None = None
+    scheduled: dict[str, Any] | None = None
+
+    if not force_python:
+        bin_path, bin_source = blood_motif_bridge.resolve_smartscript_dag_s0_binary(
+            repo_root=repo_root
+        )
+        if bin_path is not None:
+            native_res, native_err = _invoke_native_dag_topo(
+                bin_path,
+                plan_id,
+                node_list,
+                timeout_s=timeout_s,
+            )
+            if native_res is not None:
+                scheduled = native_res
+                backend = blood_motif_bridge.BACKEND_BLOOD
+            else:
+                fallback_reason = native_err
+        else:
+            fallback_reason = bin_source
+
+    if scheduled is None:
+        scheduled = _schedule_dag_python(plan_id, node_list)
+        backend = blood_motif_bridge.BACKEND_PYTHON
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    return {
+        "ok": True,
+        "backend": backend,
+        "fallback_reason": fallback_reason,
+        "plan_id": plan_id,
+        "topo_order": scheduled["topo_order"],
+        "waves": scheduled["waves"],
+        "node_dep_hashes": scheduled["node_dep_hashes"],
+        "plan_dep_hash": scheduled["plan_dep_hash"],
+        "elapsed_ms": elapsed_ms,
+    }
+
+
+def compute_dependency_hashes(
+    plan: DagPlan,
+    *,
+    force_python: bool = False,
+    repo_root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Compute and cache deterministic dependency hashes for a compiled ``DagPlan``."""
+    t0 = time.perf_counter()
+    c_hash = plan.canonical_hash()
+    cache_key = (c_hash, bool(force_python))
+    cached = _DEP_HASH_CACHE.get(cache_key)
+    if cached is not None:
+        hit = copy.deepcopy(cached)
+        hit["cache_hit"] = True
+        hit["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
+        return hit
+
+    scheduled = schedule_dag_s0(
+        plan.plan_id,
+        plan.nodes,
+        force_python=force_python,
+        repo_root=repo_root,
+    )
+    entry = {
+        "ok": True,
+        "plan_id": plan.plan_id,
+        "canonical_hash": c_hash,
+        "backend": scheduled["backend"],
+        "fallback_reason": scheduled["fallback_reason"],
+        "topo_order": list(scheduled["topo_order"]),
+        "waves": [list(w) for w in scheduled["waves"]],
+        "node_dep_hashes": dict(scheduled["node_dep_hashes"]),
+        "plan_dep_hash": scheduled["plan_dep_hash"],
+        "cache_hit": False,
+        "elapsed_ms": scheduled["elapsed_ms"],
+    }
+    _DEP_HASH_CACHE[cache_key] = copy.deepcopy(entry)
+    return entry
+
+
+def crystallize_trajectory_to_dag(
+    tokens: Sequence[str],
+    *,
+    plan_id: str = "crystallized-trajectory",
+    min_ngram: int = 2,
+    max_ngram: int = 4,
+    min_support: int = 2,
+    top: int = 1,
+    force_python: bool = False,
+    repo_root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Crystallize a recurring action motif from ``tokens`` into a compiled ``DagPlan``."""
+    mined = blood_motif_bridge.crystallize_motifs_s0(
+        tokens,
+        min_ngram=min_ngram,
+        max_ngram=max_ngram,
+        min_support=min_support,
+        top=top,
+        force_python=force_python,
+        repo_root=repo_root,
+    )
+    motifs = mined["motifs"]
+    if not motifs:
+        return {
+            "ok": True,
+            "backend": mined["backend"],
+            "fallback_reason": mined["fallback_reason"],
+            "plan": None,
+            "plan_dict": None,
+            "dep_hashes": None,
+            "motifs": [],
+            "graduation_candidates": mined["graduation_candidates"],
+        }
+
+    top_motif = motifs[0]
+    ngram = list(top_motif["ngram"])
+    nodes: list[DagNode] = []
+    for idx, action in enumerate(ngram):
+        deps: tuple[str, ...] = (f"step_{idx - 1}",) if idx > 0 else ()
+        nodes.append(
+            DagNode(
+                id=f"step_{idx}",
+                kind="det",
+                depends_on=deps,
+                spec={
+                    "command": action,
+                    "action": action,
+                    "step_index": idx,
+                },
+            )
+        )
+
+    plan = compile_dag(
+        plan_id=plan_id,
+        nodes=nodes,
+        metadata={
+            "source_motif_key": top_motif["key"],
+            "motif_support": top_motif["count"],
+            "motif_score": top_motif["score"],
+        },
+    )
+    dep_hashes = compute_dependency_hashes(
+        plan,
+        force_python=force_python,
+        repo_root=repo_root,
+    )
+    return {
+        "ok": True,
+        "backend": mined["backend"],
+        "fallback_reason": mined["fallback_reason"],
+        "plan": plan,
+        "plan_dict": plan.to_dict(),
+        "dep_hashes": dep_hashes,
+        "motifs": motifs,
+        "graduation_candidates": mined["graduation_candidates"],
+    }
+
+
+# ---------------------------------------------------------------------------
 # CLI Self-Verification: --verify-ir-roundtrip
 # ---------------------------------------------------------------------------
 
@@ -1450,6 +1818,9 @@ __all__ = [
     "build_ordinal_fit_views",
     "resolve_escalate_s2_route",
     "compile_dag",
+    "schedule_dag_s0",
+    "compute_dependency_hashes",
+    "crystallize_trajectory_to_dag",
     "register_lift_adapter",
     "get_lift_adapter",
     "list_lift_adapters",

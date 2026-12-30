@@ -301,6 +301,7 @@ test "stdio capture run_cli self-test json" {
                 assert(std.text.contains(out, "\"autopilot\""))
                 assert(std.text.contains(out, "\"smartscripts\""))
                 assert(std.text.contains(out, "\"smartscript_runner\""))
+                assert(std.text.contains(out, "\"smartscript_dag_s0\""))
                 assert(std.text.contains(out, "\"architect\""))
                 assert(std.text.contains(out, "\"memory\""))
                 assert(std.text.contains(out, "\"mcp\""))

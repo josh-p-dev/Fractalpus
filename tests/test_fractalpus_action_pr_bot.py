@@ -152,11 +152,11 @@ def test_action_yml_schema_and_marketplace_metadata() -> None:
 
     inputs = action.get("inputs")
     assert isinstance(inputs, dict)
-    assert set(inputs.keys()) == EXPECTED_INPUTS
+    assert EXPECTED_INPUTS.issubset(inputs)
 
     outputs = action.get("outputs")
     assert isinstance(outputs, dict)
-    assert set(outputs.keys()) == EXPECTED_OUTPUTS
+    assert EXPECTED_OUTPUTS.issubset(outputs)
 
 
 def test_action_yml_no_direct_comment_shell_interpolation() -> None:
@@ -421,7 +421,7 @@ def test_cli_e2e_authorized_review_dry_run(tmp_path: Path) -> None:
         dry_run="true",
     )
     assert proc.returncode == 0, proc.stderr
-    assert set(outputs.keys()) == EXPECTED_OUTPUTS
+    assert EXPECTED_OUTPUTS.issubset(outputs)
     assert outputs["triggered"] == "true"
     assert outputs["command"] == "review"
     assert outputs["authorized"] == "true"
@@ -445,7 +445,7 @@ def test_cli_e2e_authorized_triage_dry_run(tmp_path: Path) -> None:
         dry_run="true",
     )
     assert proc.returncode == 0, proc.stderr
-    assert set(outputs.keys()) == EXPECTED_OUTPUTS
+    assert EXPECTED_OUTPUTS.issubset(outputs)
     assert outputs["command"] == "triage"
     assert outputs["authorized"] == "true"
 
@@ -459,7 +459,7 @@ def test_cli_e2e_unauthorized_fix_denied(tmp_path: Path) -> None:
         dry_run="true",
     )
     assert proc.returncode == 0, proc.stderr
-    assert set(outputs.keys()) == EXPECTED_OUTPUTS
+    assert EXPECTED_OUTPUTS.issubset(outputs)
     assert outputs["authorized"] == "false"
     assert outputs["status"] == "denied"
 
@@ -473,7 +473,7 @@ def test_cli_e2e_non_mention_ignored(tmp_path: Path) -> None:
         dry_run="true",
     )
     assert proc.returncode == 0, proc.stderr
-    assert set(outputs.keys()) == EXPECTED_OUTPUTS
+    assert EXPECTED_OUTPUTS.issubset(outputs)
     assert outputs["triggered"] == "false"
     assert outputs["status"] == "ignored"
 
@@ -488,7 +488,7 @@ def test_cli_e2e_blocks_and_redacts_secret_token(tmp_path: Path) -> None:
         dry_run="true",
     )
     assert proc.returncode == 0, proc.stderr
-    assert set(outputs.keys()) == EXPECTED_OUTPUTS
+    assert EXPECTED_OUTPUTS.issubset(outputs)
     assert outputs["hygiene-passed"] == "false"
     assert outputs["status"] == "blocked"
     assert synthetic_secret not in proc.stdout

@@ -486,11 +486,16 @@ def test_run_real_daw_docker_seat_live_openbox_pulse_xtest_and_captures(tmp_path
     assert "reaper -renderproject" not in shell_script.lower()
 
     # Verify generated .lmmsrc.xml and original 3-track .mmp project
-    lmmsrc_text = Path(res["lmmsrc_path"]).read_text(encoding="utf-8")
+    lmmsrc_raw = Path(res["lmmsrc_path"]).read_bytes()
+    assert b"\r" not in lmmsrc_raw
+    lmmsrc_text = lmmsrc_raw.decode("utf-8")
     assert 'workingdir="/root/Documents/lmms/"' in lmmsrc_text
+    assert 'configured="1"' in lmmsrc_text
+    assert 'audiodev="PulseAudio"' in lmmsrc_text
     assert 'audioiface="pulseaudio"' in lmmsrc_text
     assert 'sf2dir="/usr/share/sounds/sf2"' in lmmsrc_text
     assert 'showsplash="0"' in lmmsrc_text
+    assert 'mididev="Dummy (no MIDI support)"' in lmmsrc_text
 
     mmp_text = Path(res["mmp_project_path"]).read_text(encoding="utf-8")
     assert 'patch="48"' in mmp_text
@@ -498,9 +503,13 @@ def test_run_real_daw_docker_seat_live_openbox_pulse_xtest_and_captures(tmp_path
     assert 'patch="47"' in mmp_text
     assert "FluidR3_GM.sf2" in mmp_text
 
-    # Verify generated XTest script
-    xtest_script = Path(res["xtest_script_path"]).read_text(encoding="utf-8")
-    assert "xdotool mousemove --sync" in xtest_script
+    # Verify generated XTest script (no --sync, no CRLF, Canon Law 1 clean)
+    xtest_raw = Path(res["xtest_script_path"]).read_bytes()
+    assert b"\r" not in xtest_raw
+    xtest_script = xtest_raw.decode("utf-8")
+    assert "xdotool mousemove " in xtest_script
+    assert "mousemove --sync" not in xtest_script
+    assert "--sync" not in shell_script
     assert "fluidsynth" not in xtest_script.lower()
 
     # Verify captured WAV/PNG paths and WAV quality gate

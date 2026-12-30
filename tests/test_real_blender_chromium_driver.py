@@ -448,3 +448,126 @@ def test_live_driver_dismisses_shading_pie_menu_and_sleeps_before_after_capture(
             z_dismiss_found = True
             break
     assert z_dismiss_found, "Expected 'z' followed by '6' or '2' and 0.5s settle sleep"
+
+
+# ---------------------------------------------------------------------------
+# 9. Non-blocking xdotool (no --sync), modal transform Escape, and GTK Save
+#    File dialog confirmation (Alt_L+s) regressions
+# ---------------------------------------------------------------------------
+
+
+def test_build_xdotool_command_omits_sync_flag() -> None:
+    from fractalpus.ghost_hands.real_blender_chromium_driver import (
+        build_xdotool_command,
+    )
+
+    for step in (
+        {"action": "mouse_move", "backend": "xdotool_xtest", "x": 100, "y": 200},
+        {"action": "mouse_click", "backend": "xdotool_xtest", "x": 640, "y": 360, "button": "left"},
+        {
+            "action": "mouse_drag",
+            "backend": "xdotool_xtest",
+            "from_x": 100,
+            "from_y": 100,
+            "to_x": 300,
+            "to_y": 200,
+            "button": "middle",
+        },
+        {"action": "mouse_scroll", "backend": "xdotool_xtest", "x": 400, "y": 300, "delta_y": -240},
+    ):
+        argv = build_xdotool_command(step, display=99)
+        assert "--sync" not in argv, f"Unexpected --sync in {argv}"
+
+
+def test_dismiss_blender_file_view_overlays_no_sync_cancels_modal_and_survives_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    from fractalpus.ghost_hands import real_blender_chromium_driver as drv
+
+    recorded: list[list[str]] = []
+
+    def fake_run(
+        argv: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        timeout_s: float = 30.0,
+    ) -> subprocess.CompletedProcess[str]:
+        recorded.append(list(argv))
+        if "search" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout="4242\n", stderr="")
+        if "click" in argv:
+            raise subprocess.TimeoutExpired(argv, timeout_s)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(drv, "_run_subprocess_checked", fake_run)
+    dismissed = drv._dismiss_blender_file_view_overlays("docker", "blender-test", 99)
+    assert dismissed == 1
+    for cmd in recorded:
+        assert "--sync" not in cmd
+    assert any("windowactivate" in cmd and "4242" in cmd and "Escape" in cmd for cmd in recorded)
+    assert any("key" in cmd and "Escape" in cmd and "windowactivate" not in cmd for cmd in recorded)
+    assert any("640" in cmd and "360" in cmd and "click" in cmd for cmd in recorded)
+
+
+def test_polyhaven_click_steps_confirm_gtk_save_dialog_with_alt_s() -> None:
+    from fractalpus.ghost_hands.real_blender_chromium_driver import (
+        build_polyhaven_cc0_click_steps,
+    )
+
+    steps = build_polyhaven_cc0_click_steps()
+    enforce_canon_law_1(steps)
+    assert steps[-2]["action"] == "key_press"
+    assert steps[-2]["key"] == "Control_L+s"
+    assert steps[-1]["action"] == "key_press"
+    assert steps[-1]["key"] == "Alt_L+s"
+
+
+def test_polyhaven_live_focuses_save_dialog_and_handles_missing_capture_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    from fractalpus.ghost_hands import real_blender_chromium_driver as drv
+
+    out_dir = tmp_path / "browser_out"
+    out_dir.mkdir()
+    recorded: list[list[str]] = []
+    jpeg_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF" + (b"\x01" * 128)
+
+    monkeypatch.setattr(drv.shutil, "which", lambda _name: "docker")
+    monkeypatch.setattr(drv, "_probe_gpu", lambda: (False, "cpu"))
+    monkeypatch.setattr(drv.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(drv, "_query_container_wm_class", lambda *_a: 'WM_CLASS = "chromium"')
+
+    def fake_run(
+        argv: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        timeout_s: float = 30.0,
+    ) -> subprocess.CompletedProcess[str]:
+        recorded.append(list(argv))
+        joined = " ".join(argv)
+        if any(tool in argv for tool in ("import", "scrot", "ffmpeg")):
+            return subprocess.CompletedProcess(argv, 127, stdout="", stderr="")
+        if "cp -f" in joined and "/tmp/gh_downloads" in joined:
+            (out_dir / "rusty_metal_02_diff_1k.jpg").write_bytes(jpeg_bytes)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(drv, "_run_subprocess_checked", fake_run)
+    receipt = drv.run_chromium_polyhaven_cc0_download(
+        output_dir=out_dir,
+        live=True,
+        download_wait_s=2.0,
+    )
+    assert receipt["verification_level"] == "live_verified"
+    assert len(receipt["downloaded_files"]) == 1
+    assert receipt["downloaded_files"][0]["name"] == "rusty_metal_02_diff_1k.jpg"
+    assert all(c["status"] == "capture_skipped" for c in receipt["browser_captures"])
+    assert any('Save File' in " ".join(c) and "windowactivate" in " ".join(c) for c in recorded)
+    assert any("Alt_L+s" in c for c in recorded)
+    for cmd in recorded:
+        assert "--sync" not in cmd
+

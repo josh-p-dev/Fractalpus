@@ -118,6 +118,7 @@ def test_run_real_daw_docker_seat_polls_wmctrl_and_launches_lmms_allowroot(
     tmp_path: Path,
 ) -> None:
     captured_argvs: list[list[str]] = []
+    out_dir = tmp_path / "daw_out"
 
     def _fake_subprocess_run(
         argv: list[str],
@@ -126,6 +127,22 @@ def test_run_real_daw_docker_seat_polls_wmctrl_and_launches_lmms_allowroot(
         captured_argvs.append(list(argv))
         if len(argv) >= 3 and argv[1] == "image" and argv[2] == "inspect":
             return subprocess.CompletedProcess(args=argv, returncode=0, stdout="[]", stderr="")
+        # Simulate live PulseAudio WAV capture (fail-closed gate requires a real non-silent WAV).
+        sample_rate = 44100
+        duration_s = 1.5
+        n_samples = int(sample_rate * duration_s)
+        partials = ((110.0, 0.30), (440.0, 0.25), (660.0, 0.20), (3300.0, 0.12), (4400.0, 0.10))
+        frames = bytearray()
+        for i in range(n_samples):
+            t = i / sample_rate
+            env = 0.55 * (0.25 + 0.75 * abs(math.sin(math.pi * t / duration_s)))
+            sample = sum(amp * math.sin(2.0 * math.pi * freq * t) for freq, amp in partials) * env
+            frames.extend(struct.pack("<h", max(-32767, min(32767, int(sample * 32767.0)))))
+        with wave.open(str(out_dir / "lmms_orchestral_live.wav"), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            wf.writeframes(bytes(frames))
         return subprocess.CompletedProcess(
             args=argv,
             returncode=0,
@@ -137,7 +154,7 @@ def test_run_real_daw_docker_seat_polls_wmctrl_and_launches_lmms_allowroot(
     monkeypatch.setattr(rdaw.subprocess, "run", _fake_subprocess_run)
 
     result = rdaw.run_real_daw_docker_seat(
-        output_dir=tmp_path / "daw_out",
+        output_dir=out_dir,
         daw="lmms",
         display=99,
         live=True,

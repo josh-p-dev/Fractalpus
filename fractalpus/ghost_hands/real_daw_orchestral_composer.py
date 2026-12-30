@@ -240,7 +240,7 @@ def build_lmms_config_xml(
 
 
 def render_lmms_mmp_xml(score: OrchestralScoreSpec) -> str:
-    """Render an original ``OrchestralScoreSpec`` to an LMMS 1.2.2 ``.mmp`` XML project."""
+    """Render an original ``OrchestralScoreSpec`` to an LMMS ``.mmp`` XML project."""
     if score.is_original is not True:
         raise ValueError("Score must have is_original=True.")
     if score.demo_file_used is not False:

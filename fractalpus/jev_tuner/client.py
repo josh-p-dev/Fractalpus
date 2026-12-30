@@ -171,7 +171,13 @@ def _synthesize_questions(
             "instructions": instructions,
         }
         if q_type == "choice":
-            question["options"] = list(labels)
+            raw_criteria = pack.get("criteria")
+            if isinstance(raw_criteria, Mapping) and raw_criteria:
+                question["criteria"] = {
+                    str(k): str(v) for k, v in raw_criteria.items()
+                }
+            else:
+                question["criteria"] = {lbl: lbl for lbl in labels}
     else:
         question = {
             "id": qid,

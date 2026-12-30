@@ -245,6 +245,12 @@
           "end_marker": "<!-- FRACTALPUS:AUTOGEN:CONFIG_DEFAULTS:END -->",
           "generator": "config_defaults",
           "required": false
+        },
+        {
+          "id": "cli_commands_index",
+          "start_marker": "<!-- FRACTALPUS:AUTOGEN:CLI_COMMANDS:START -->",
+          "end_marker": "<!-- FRACTALPUS:AUTOGEN:CLI_COMMANDS:END -->",
+          "generator": "cli_commands_index"
         }
       ],
       "forbidden_stale_live_headings": [
@@ -340,6 +346,12 @@
           "start_marker": "<!-- FRACTALPUS:AUTOGEN:START -->",
           "end_marker": "<!-- FRACTALPUS:AUTOGEN:END -->",
           "generator": "llms_live_snapshot"
+        },
+        {
+          "id": "cli_commands_index",
+          "start_marker": "<!-- FRACTALPUS:AUTOGEN:CLI_COMMANDS:START -->",
+          "end_marker": "<!-- FRACTALPUS:AUTOGEN:CLI_COMMANDS:END -->",
+          "generator": "cli_commands_index"
         }
       ],
       "forbidden_stale_live_headings": [

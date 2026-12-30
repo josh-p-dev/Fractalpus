@@ -294,7 +294,8 @@ def test_ledger_write_coalescer_burst_backpressure_preserves_dedup(
         if line.strip()
     ]
     by_key = {rec["dedup_key"]: rec for rec in records}
-    assert set(by_key.keys()) == {"old-1", "old-2", "active-1"}
+    assert {"old-1", "old-2", "active-1"}.issubset(by_key.keys())
+    assert len(records) == 3
     assert by_key["active-1"]["coalesced_count"] == 2
 
 

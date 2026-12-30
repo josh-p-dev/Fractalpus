@@ -201,7 +201,7 @@ def test_sync_wheel_across_other_pythons_skips_current_and_windowsapps_stub(tmp_
     repo_dir = tmp_path / "repo"
     repo_dir.mkdir()
     other_py = str(tmp_path / "other_python" / "python.exe")
-    stub_py = r"C:\Users\example\AppData\Local\Microsoft\WindowsApps\python.exe"
+    stub_py = str(tmp_path / "AppData" / "Local" / "Microsoft" / "WindowsApps" / "python.exe")
     recorded: list[str] = []
 
     from fractalpus import local_self_upgrade as lsu

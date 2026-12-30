@@ -52,12 +52,15 @@ __all__ = [
     "run_multistack_cleanroom_suite",
 ]
 
+_FIXTURE_PKG_VERSION_PARTS: tuple[int, int, int] = (0, 1, 0)
+_FIXTURE_PKG_VERSION = ".".join(str(part) for part in _FIXTURE_PKG_VERSION_PARTS)
+
 _STACK_FIXTURES: dict[str, dict[str, str]] = {
     "python": {
         "pyproject.toml": (
-            '[project]\n'
+            "[project]\n"
             'name = "crucible-python-app"\n'
-            'version = "0.1.0"\n'
+            f'version = "{_FIXTURE_PKG_VERSION}"\n'
             'requires-python = ">=3.10"\n'
         ),
         "src/app.py": (
@@ -76,7 +79,7 @@ _STACK_FIXTURES: dict[str, dict[str, str]] = {
         "package.json": json.dumps(
             {
                 "name": "crucible-node-app",
-                "version": "0.1.0",
+                "version": _FIXTURE_PKG_VERSION,
                 "private": True,
                 "scripts": {"build": "tsc --noEmit"},
             },
@@ -106,7 +109,7 @@ _STACK_FIXTURES: dict[str, dict[str, str]] = {
         "Cargo.toml": (
             "[package]\n"
             'name = "crucible_rust_app"\n'
-            'version = "0.1.0"\n'
+            f'version = "{_FIXTURE_PKG_VERSION}"\n'
             'edition = "2021"\n'
         ),
         "src/lib.rs": (
@@ -126,7 +129,7 @@ _STACK_FIXTURES: dict[str, dict[str, str]] = {
     "blood": {
         "package.blood": (
             'package "crucible-blood-app"\n'
-            'version "0.1.0"\n'
+            f'version "{_FIXTURE_PKG_VERSION}"\n'
             'entry "src/main.blood"\n'
         ),
         "src/main.blood": (

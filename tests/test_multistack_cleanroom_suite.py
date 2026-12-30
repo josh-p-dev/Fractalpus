@@ -71,3 +71,20 @@ def test_multistack_crucible_cli_command_cell(capsys) -> None:
     payload = json.loads(captured.out)
     assert payload["ok"] is True
     assert "python" in payload["stacks"]
+
+
+def test_multistack_crucible_live_cli_entrypoint(capsys) -> None:
+    """Live fractalpus.commands discovery and fractalpus.cli.main invoke multistack-crucible."""
+    from fractalpus.cli import main as cli_main
+    from fractalpus.commands import discover_commands
+
+    discovered = discover_commands()
+    assert "multistack-crucible" in discovered
+
+    rc = cli_main(["multistack-crucible", "--stacks", "python", "--json"])
+    captured = capsys.readouterr()
+
+    assert rc == 0
+    payload = json.loads(captured.out)
+    assert payload["ok"] is True
+    assert "python" in payload["stacks"]

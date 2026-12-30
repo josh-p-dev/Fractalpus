@@ -315,3 +315,41 @@ def test_live_headroom_batch_budget_returns_positive_int() -> None:
     assert isinstance(budget, int)
     assert budget >= 1
     assert budget <= 4
+
+
+def test_live_commands_registry_discovers_and_executes_gh_visual_heal(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from fractalpus.commands import discover_commands, register_all_commands
+
+    registry = discover_commands()
+    assert "gh-visual-heal" in registry
+
+    pre = _make_png_bytes(80, 60, (210, 210, 210), ((10, 10, 20, 16, (30, 80, 200)),))
+    post = _make_png_bytes(80, 60, (210, 210, 210), ((10, 10, 20, 16, (220, 190, 40)),))
+    pre_path = tmp_path / "live_pre.png"
+    post_path = tmp_path / "live_post.png"
+    pre_path.write_bytes(pre)
+    post_path.write_bytes(post)
+
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = parser.add_subparsers(dest="command")
+    register_all_commands(subparsers)
+
+    args = parser.parse_args(
+        [
+            "gh-visual-heal",
+            "--pre",
+            str(pre_path),
+            "--post",
+            str(post_path),
+            "--expected-box",
+            "10,10,20,16",
+            "--json",
+        ]
+    )
+    rc = args.func(args)
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "healthy"
+    assert payload["exit_code"] == 0

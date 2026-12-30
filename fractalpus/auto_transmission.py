@@ -25,6 +25,7 @@ from typing import Any, Mapping, Sequence
 
 from ._paths import load_plugin_script
 from . import jev_adapter
+from .jev_receipt_lock import ensure_locked_receipt_writer as _ensure_locked_receipt_writer
 from .budget.ledger import HOSTED_JEV_MODEL_ID
 from .routing.thompson_bandit import (
     ContextualThompsonBandit,
@@ -661,6 +662,9 @@ def classify_task_gear(
 
     t0 = time.monotonic()
     try:
+        if emit_receipt:
+            _ensure_locked_receipt_writer(getattr(jev_adapter, "_receipts_mod", None))
+            _ensure_locked_receipt_writer(jev_adapter)
         decision = jev_adapter.ask_pack(
             state,
             questions,

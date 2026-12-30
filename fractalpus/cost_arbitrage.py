@@ -16,10 +16,13 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+from .jev_receipt_lock import compute_receipt_hash
 
 SCHEMA_VERSION = "cost_arbitrage.v1"
 VALID_SINCE_WINDOWS: tuple[str, ...] = ("24h", "7d", "all")
@@ -59,6 +62,7 @@ _SAVINGS_KEYS: tuple[str, ...] = (
 
 _INVOKED_STATES = frozenset({"invoked", "started", "start", "pending"})
 _GENESIS_PREV_SHA256 = "0" * 64
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 # Conservative per-call frontier baseline estimates (USD/call) for
 # deterministic offload savings delta calculation.
@@ -116,16 +120,62 @@ def _empty_jev_chain() -> dict[str, Any]:
         "total_chained": 0,
         "verified_links": 0,
         "broken_links": 0,
+        "concurrent_append_forks": 0,
+        "tampered_records": 0,
+        "orphan_links": 0,
+        "diagnosis": "no_chained_receipts",
         "valid": False,
         "head_sha256": "",
     }
 
 
+def _classify_chain_diagnosis(
+    *,
+    total_chained: int,
+    broken_links: int,
+    concurrent_append_forks: int,
+    tampered_records: int,
+    orphan_links: int,
+) -> str:
+    if total_chained == 0:
+        return "no_chained_receipts"
+    if broken_links == 0 and tampered_records == 0:
+        return "valid"
+    classes = [
+        name
+        for name, count in (
+            ("payload_tamper", tampered_records),
+            ("concurrent_append_forks", concurrent_append_forks),
+            ("orphan_links", orphan_links),
+        )
+        if count > 0
+    ]
+    if len(classes) == 1:
+        return classes[0]
+    if len(classes) > 1:
+        return "mixed_integrity_issues"
+    return "broken_links"
+
+
 def _verify_jev_hash_chain(path: Path) -> dict[str, Any]:
-    """Verify ``prev_receipt_sha256`` -> ``receipt_sha256`` links in ``jev_receipts.jsonl``."""
+    """Verify ``prev_receipt_sha256`` -> ``receipt_sha256`` links in ``jev_receipts.jsonl``.
+
+    Distinguishes:
+      - **concurrent_append_forks**: ``prev_receipt_sha256`` references a previously
+        seen valid ``receipt_sha256`` (or genesis) instead of the immediately
+        preceding record — typical of pre-lock concurrent writers.
+      - **tampered_records**: a 64-hex ``receipt_sha256`` does not match the
+        recomputed canonical SHA-256 of the record payload.
+      - **orphan_links**: ``prev_receipt_sha256`` references an unknown/missing hash
+        not previously seen in the ledger.
+    """
     total_chained = 0
     verified_links = 0
     broken_links = 0
+    concurrent_append_forks = 0
+    tampered_records = 0
+    orphan_links = 0
+    seen_valid_hashes: set[str] = {_GENESIS_PREV_SHA256}
     prev_expected: str | None = None
     head_sha256 = ""
 
@@ -139,23 +189,61 @@ def _verify_jev_hash_chain(path: Path) -> dict[str, Any]:
         rec_sha = rec_sha.strip()
         prev_sha = prev_sha.strip()
         total_chained += 1
+
+        payload_ok = True
+        is_canonical_receipt = bool(
+            isinstance(rec.get("schema_version"), str)
+            and rec.get("schema_version", "").strip()
+            and isinstance(rec.get("call_id"), str)
+            and rec.get("call_id", "").strip()
+        )
+        if is_canonical_receipt and _SHA256_HEX_RE.match(rec_sha):
+            try:
+                recomputed = compute_receipt_hash(rec)
+            except (TypeError, ValueError):
+                recomputed = ""
+            if recomputed != rec_sha:
+                payload_ok = False
+                tampered_records += 1
+
         expected = _GENESIS_PREV_SHA256 if prev_expected is None else prev_expected
         if prev_sha == expected:
-            verified_links += 1
+            if payload_ok:
+                verified_links += 1
+            else:
+                broken_links += 1
         else:
             broken_links += 1
+            if prev_sha in seen_valid_hashes:
+                concurrent_append_forks += 1
+            else:
+                orphan_links += 1
+
+        if payload_ok:
+            seen_valid_hashes.add(rec_sha)
         prev_expected = rec_sha
         head_sha256 = rec_sha
 
     if total_chained == 0:
         return _empty_jev_chain()
 
+    diagnosis = _classify_chain_diagnosis(
+        total_chained=total_chained,
+        broken_links=broken_links,
+        concurrent_append_forks=concurrent_append_forks,
+        tampered_records=tampered_records,
+        orphan_links=orphan_links,
+    )
     return {
         "observed": True,
         "total_chained": total_chained,
         "verified_links": verified_links,
         "broken_links": broken_links,
-        "valid": broken_links == 0,
+        "concurrent_append_forks": concurrent_append_forks,
+        "tampered_records": tampered_records,
+        "orphan_links": orphan_links,
+        "diagnosis": diagnosis,
+        "valid": broken_links == 0 and tampered_records == 0,
         "head_sha256": head_sha256,
     }
 
@@ -642,13 +730,19 @@ def format_cost_summary(report: dict[str, Any]) -> str:
             f"S1={int(totals.get('s1_events', 0))} ({s1_pct:.1f}%) | "
             f"S2={int(totals.get('s2_events', 0))} ({s2_pct:.1f}%)"
         )
-        chain_status = (
-            f"valid={jev_chain.get('valid', False)} "
-            f"({int(jev_chain.get('verified_links', 0))}/{int(jev_chain.get('total_chained', 0))} verified, "
-            f"{int(jev_chain.get('broken_links', 0))} broken)"
-            if jev_chain.get("observed")
-            else "unobserved"
-        )
+        if jev_chain.get("observed"):
+            diag = jev_chain.get("diagnosis", "unknown")
+            chain_status = (
+                f"valid={jev_chain.get('valid', False)} "
+                f"({int(jev_chain.get('verified_links', 0))}/{int(jev_chain.get('total_chained', 0))} verified, "
+                f"{int(jev_chain.get('broken_links', 0))} broken, "
+                f"forks={int(jev_chain.get('concurrent_append_forks', 0))}, "
+                f"tampered={int(jev_chain.get('tampered_records', 0))}, "
+                f"orphans={int(jev_chain.get('orphan_links', 0))}, "
+                f"diagnosis={diag})"
+            )
+        else:
+            chain_status = "unobserved"
         lines.append(
             f"Calls: jev_calls={jev_calls} | s0_blood_zero_cost_calls={blood_calls} | "
             f"jev_chain={chain_status}"

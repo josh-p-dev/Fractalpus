@@ -51,7 +51,7 @@ def _emit_bus_decision_effect(
         },
     }
     try:
-        return record_organ_activation(
+        res = record_organ_activation(
             organ_id,
             phase=f"bus:{action}",
             invoked=True,
@@ -64,6 +64,24 @@ def _emit_bus_decision_effect(
         )
     except Exception:
         return None
+    try:
+        from fractalpus.routing.decision_ledger import record_decision_contract
+
+        record_decision_contract(
+            decision_id=str(receipt_id or "").strip() or f"launch:{action}:{uuid.uuid4().hex[:8]}",
+            race_key=str((detail or {}).get("race_key") or f"bus:{action}"),
+            arm_id=str((detail or {}).get("arm_id") or (detail or {}).get("role") or consumer_id),
+            producer_id=organ_id,
+            identified_consumer=consumer_id,
+            activation_mechanism=activation_mechanism,
+            default_on=True,
+            conversation_id=str((detail or {}).get("conversation_id") or ""),
+            metadata={"action": action, "before": str(before), "after": str(after), **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except (ImportError, OSError, TypeError, ValueError):
+        return res
+    return res
 
 
 def _extract_bridge_route_summary(bridge_result: Any) -> dict[str, Any]:

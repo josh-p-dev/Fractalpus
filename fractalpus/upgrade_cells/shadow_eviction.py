@@ -34,6 +34,13 @@ _TRANSIENT_ERRNOS: frozenset[int] = frozenset(
 )
 
 
+def plugin_backups_dir(plugins_dir: Path | None = None) -> Path:
+    """Return the out-of-``plugins/`` backup/staging directory to avoid Antigravity ``WinError 32`` locks."""
+    if plugins_dir is not None:
+        return plugin_state_dir(Path(plugins_dir)) / "backups"
+    return Path.home() / ".gemini" / "config" / ".fractalpus-plugin-state" / "backups"
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 

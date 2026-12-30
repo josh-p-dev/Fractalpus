@@ -948,6 +948,8 @@ def sync_ops_lockfile_version(
                 "updated": False,
                 "path": str(lock_path),
                 "installed_version": ver,
+                "version": ver,
+                "plugin_version": ver,
             }
         if not ver:
             return {
@@ -960,6 +962,8 @@ def sync_ops_lockfile_version(
         stamp = _format_utc(_utc_now())
         payload = {
             "installed_version": ver,
+            "version": ver,
+            "plugin_version": ver,
             "updated_utc": stamp,
             "updated_at": stamp,
         }
@@ -981,6 +985,8 @@ def sync_ops_lockfile_version(
             "path": str(lock_path),
             "old_version": None,
             "installed_version": ver,
+            "version": ver,
+            "plugin_version": ver,
             "updated_utc": stamp,
         }
     if not ver:
@@ -1002,16 +1008,24 @@ def sync_ops_lockfile_version(
             "error": str(exc),
         }
     old_ver = data.get("installed_version")
-    if str(old_ver or "").strip().lstrip("vV") == ver:
+    if (
+        old_ver == ver
+        and data.get("version") == ver
+        and data.get("plugin_version") == ver
+    ):
         return {
             "ok": True,
             "present": True,
             "updated": False,
             "path": str(lock_path),
             "installed_version": ver,
+            "version": ver,
+            "plugin_version": ver,
         }
     stamp = _format_utc(_utc_now())
     data["installed_version"] = ver
+    data["version"] = ver
+    data["plugin_version"] = ver
     data["updated_utc"] = stamp
     data["updated_at"] = stamp
     try:
@@ -1031,6 +1045,8 @@ def sync_ops_lockfile_version(
         "path": str(lock_path),
         "old_version": old_ver,
         "installed_version": ver,
+        "version": ver,
+        "plugin_version": ver,
         "updated_utc": stamp,
     }
 
@@ -1330,13 +1346,26 @@ def run_downstream_auto_upgrade(
             if reason == "up_to_date" and root is not None and (root / ".ops").is_dir():
                 lock_path_repo = root / ".ops" / "fractalpus.lock.json"
                 lock_data = _read_json_dict(lock_path_repo)
-                lock_ver_str = str(lock_data.get("installed_version") or "").strip().lstrip("vV")
+                lock_installed = lock_data.get("installed_version")
+                lock_version = lock_data.get("version")
+                lock_plugin_version = lock_data.get("plugin_version")
+                lock_ver_str = str(lock_installed or "").strip().lstrip("vV")
                 lock_sv = parse_semver(lock_ver_str) if lock_ver_str else None
                 inst_sv = parse_semver(inst_ver)
+                lock_fields_drifted = (
+                    lock_installed != inst_ver
+                    or lock_version != inst_ver
+                    or lock_plugin_version != inst_ver
+                )
                 lock_stale_or_missing = (
                     (not lock_path_repo.is_file())
                     or lock_sv is None
                     or (inst_sv is not None and compare_semver(lock_sv, inst_sv) < 0)
+                    or (
+                        inst_sv is not None
+                        and compare_semver(lock_sv, inst_sv) == 0
+                        and lock_fields_drifted
+                    )
                 )
                 if lock_stale_or_missing:
                     if dry_run:

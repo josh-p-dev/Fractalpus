@@ -188,6 +188,7 @@ def test_clean_upgrade_sha256_canary_mcp_recycle_skill_prune(tmp_path: Path) -> 
         enabled=True,
         channel="stable",
         repo_root=repo_root,
+        defer_on_active_shifts=True,
     )
 
     gate_deferred = canary_rollback.evaluate_active_shift_gate(

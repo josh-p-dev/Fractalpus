@@ -14,23 +14,23 @@ automatic background upgrades (default ``enabled: false``) with:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Iterator
 import urllib.error
 import urllib.request
 import zipfile  # noqa: F401  # retained for test monkeypatch compatibility
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
 
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
@@ -48,6 +48,7 @@ DEFAULT_AUTO_UPGRADE_CONFIG: dict[str, Any] = {
     "verify_canary": True,
     "rollback_on_failure": True,
     "notify_on_upgrade": True,
+    "defer_on_active_shifts": False,
 }
 
 _SEMVER_RE = re.compile(
@@ -114,7 +115,7 @@ def _read_json_dict_strict(path: Path) -> dict[str, Any]:
     except ValueError as exc:
         raise ValueError(f"Malformed JSON in config file {path}: {exc}") from exc
     if not isinstance(data, dict):
-        raise ValueError(f"Config file must contain a JSON object: {path}")
+        raise ValueError(f"Config file must contain a JSON object: {path}")  # noqa: TRY004
     return data
 
 
@@ -165,6 +166,10 @@ def _normalize_config(raw: dict[str, Any]) -> dict[str, Any]:
     for key in ("verify_canary", "rollback_on_failure", "notify_on_upgrade"):
         if key in raw and isinstance(raw[key], bool):
             cfg[key] = raw[key]
+    if "defer_on_active_shifts" in raw:
+        cfg["defer_on_active_shifts"] = (
+            raw["defer_on_active_shifts"] if isinstance(raw["defer_on_active_shifts"], bool) else False
+        )
     return cfg
 
 
@@ -208,6 +213,7 @@ def save_auto_upgrade_config(
     interval_minutes: int | None = None,
     allow_major: bool | None = None,
     channel: str | None = None,
+    defer_on_active_shifts: bool | None = None,
     user_config_path: Path | None = None,
 ) -> dict[str, Any]:
     """Persist ``auto_upgrade`` settings to repo ``.ops/fractalpus.json`` or user config."""
@@ -228,6 +234,10 @@ def save_auto_upgrade_config(
         section["allow_major"] = bool(allow_major) if isinstance(allow_major, bool) else False
     if channel is not None and channel.strip().lower() in ("latest", "stable", "main", "local-main"):
         section["channel"] = channel.strip().lower()
+    if defer_on_active_shifts is not None:
+        section["defer_on_active_shifts"] = (
+            defer_on_active_shifts if isinstance(defer_on_active_shifts, bool) else False
+        )
     data["auto_upgrade"] = _normalize_config(section)
     _atomic_write_json(target, data)
     return {"ok": True, "path": str(target), "auto_upgrade": data["auto_upgrade"]}
@@ -357,13 +367,13 @@ def get_installed_version() -> str:
         ver = str(getattr(fractalpus, "__version__", "") or "").strip()
         if ver:
             return ver
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
     try:
         import importlib.metadata
 
         return importlib.metadata.version("fractalpus")
-    except Exception:
+    except Exception:  # noqa: BLE001
         return "0.0.0"
 
 
@@ -667,16 +677,19 @@ def _default_upgrade_runner(
     target_ref: str,
     *,
     repo_root: Path | None = None,
-    timeout: float = 150.0,
+    timeout: float = 240.0,
 ) -> dict[str, Any]:
     cmd = [
         sys.executable,
+        "-I",
+        "-B",
         "-m",
         "fractalpus",
         "upgrade",
         "--from-github",
         "--ref",
         target_ref,
+        "--auto-upgrade",
         "--json",
     ]
     if repo_root is not None:
@@ -703,6 +716,8 @@ def _default_upgrade_runner(
             "canary_checks": [],
             "rolled_back": False,
             "rollback_ok": False,
+            "rollback_reason": "",
+            "rollback_error": "",
             "backup_preserved_path": "",
             "wheel_sha256": "",
             "verified_wheel_path": "",
@@ -728,6 +743,8 @@ def _default_upgrade_runner(
             "canary_checks": [],
             "rolled_back": False,
             "rollback_ok": False,
+            "rollback_reason": "",
+            "rollback_error": "",
             "backup_preserved_path": "",
             "wheel_sha256": "",
             "verified_wheel_path": "",
@@ -742,6 +759,8 @@ def _default_upgrade_runner(
     canary_checks: list[Any] = list(raw_checks or []) if isinstance(raw_checks, list) else []
     rolled_back = parsed.get("rolled_back") is True
     rollback_ok = parsed.get("rollback_ok") is True
+    rollback_reason = str(parsed.get("rollback_reason") or "")
+    rollback_error = str(parsed.get("rollback_error") or "")
     backup_preserved_path = str(parsed.get("backup_preserved_path") or "")
     wheel_sha256 = str(parsed.get("wheel_sha256") or "")
     verified_wheel_path = str(parsed.get("verified_wheel_path") or "")
@@ -764,6 +783,8 @@ def _default_upgrade_runner(
         "canary_checks": canary_checks,
         "rolled_back": rolled_back,
         "rollback_ok": rollback_ok,
+        "rollback_reason": rollback_reason,
+        "rollback_error": rollback_error,
         "backup_preserved_path": backup_preserved_path,
         "wheel_sha256": wheel_sha256,
         "verified_wheel_path": verified_wheel_path,
@@ -807,6 +828,8 @@ def count_active_shifts(
     repo_root: Path | str | None = None,
     *,
     shifts_dirs: Sequence[Path | str] | None = None,
+    filter_stale: bool = False,
+    stale_after_sec: float = 1800.0,
 ) -> tuple[int, list[str]]:
     """Count active bus shift cards across repo ``.ops/shifts`` and configured shift dirs."""
     candidate_dirs: list[Path] = []
@@ -839,6 +862,7 @@ def count_active_shifts(
 
     active_ids: list[str] = []
     seen_ids: set[str] = set()
+    now_ts = time.time()
     for sdir in candidate_dirs:
         if not sdir.is_dir():
             continue
@@ -862,6 +886,34 @@ def count_active_shifts(
                 or card.get("active") is False
             ):
                 continue
+            if filter_stale:
+                raw_pid = card.get("pid") if card.get("pid") is not None else card.get("process_id")
+                has_live_pid = False
+                if raw_pid is not None and not isinstance(raw_pid, bool):
+                    try:
+                        pid_val = int(raw_pid)
+                    except (TypeError, ValueError):
+                        pid_val = 0
+                    if pid_val > 0:
+                        if not _pid_is_alive(pid_val):
+                            continue
+                        has_live_pid = True
+                card_ts: float | None = None
+                for ts_key in ("updated_utc", "updated_at", "last_heartbeat_utc", "created_at", "started_at"):
+                    parsed_dt = _parse_utc(card.get(ts_key))
+                    if parsed_dt is not None:
+                        card_ts = parsed_dt.timestamp()
+                        break
+                if card_ts is None:
+                    try:
+                        card_ts = card_path.stat().st_mtime
+                    except OSError:
+                        card_ts = None
+                is_fresh = card_ts is not None and (now_ts - card_ts) <= stale_after_sec
+                if not is_fresh:
+                    continue
+                if not has_live_pid and not is_fresh:
+                    continue
             shift_id = str(
                 card.get("cid")
                 or card.get("conversation_id")
@@ -881,18 +933,55 @@ def count_active_shifts(
 def sync_ops_lockfile_version(
     repo_root: Path | str,
     installed_version: str,
+    *,
+    create_if_missing: bool = False,
 ) -> dict[str, Any]:
     """Atomically sync ``.ops/fractalpus.lock.json`` ``installed_version`` when present."""
     root = Path(repo_root)
     lock_path = root / ".ops" / "fractalpus.lock.json"
     ver = str(installed_version or "").strip().lstrip("vV")
     if not lock_path.is_file():
+        if not create_if_missing:
+            return {
+                "ok": True,
+                "present": False,
+                "updated": False,
+                "path": str(lock_path),
+                "installed_version": ver,
+            }
+        if not ver:
+            return {
+                "ok": False,
+                "present": False,
+                "updated": False,
+                "path": str(lock_path),
+                "error": "empty_installed_version",
+            }
+        stamp = _format_utc(_utc_now())
+        payload = {
+            "installed_version": ver,
+            "updated_utc": stamp,
+            "updated_at": stamp,
+        }
+        try:
+            _atomic_write_json(lock_path, payload)
+        except OSError as exc:
+            return {
+                "ok": False,
+                "present": False,
+                "updated": False,
+                "path": str(lock_path),
+                "error": f"{type(exc).__name__}: {exc}",
+            }
         return {
             "ok": True,
-            "present": False,
-            "updated": False,
+            "present": True,
+            "created": True,
+            "updated": True,
             "path": str(lock_path),
+            "old_version": None,
             "installed_version": ver,
+            "updated_utc": stamp,
         }
     if not ver:
         return {
@@ -1169,8 +1258,12 @@ def run_downstream_auto_upgrade(
         receipt["skipped_reason"] = "self_repo"
         return receipt
 
-    if not force:
-        active_count, active_ids = count_active_shifts(root, shifts_dirs=shifts_dirs)
+    if not force and cfg.get("defer_on_active_shifts") is True:
+        active_count, active_ids = count_active_shifts(
+            root,
+            shifts_dirs=shifts_dirs,
+            filter_stale=True,
+        )
         if active_count > 0:
             if not force_while_active:
                 receipt["ok"] = True
@@ -1180,6 +1273,8 @@ def run_downstream_auto_upgrade(
                 receipt["active_shifts"] = active_count
                 receipt["active_shift_ids"] = active_ids
                 receipt["reason"] = f"Deferred auto-upgrade while {active_count} bus shift(s) are active"
+                if not dry_run:
+                    write_state(state_path, receipt)
                 return receipt
             receipt["forced_while_active"] = True
             receipt["active_shifts"] = active_count
@@ -1232,6 +1327,87 @@ def run_downstream_auto_upgrade(
             allow_major=bool(cfg["allow_major"]),
         )
         if not eligible:
+            if reason == "up_to_date" and root is not None and (root / ".ops").is_dir():
+                lock_path_repo = root / ".ops" / "fractalpus.lock.json"
+                lock_data = _read_json_dict(lock_path_repo)
+                lock_ver_str = str(lock_data.get("installed_version") or "").strip().lstrip("vV")
+                lock_sv = parse_semver(lock_ver_str) if lock_ver_str else None
+                inst_sv = parse_semver(inst_ver)
+                lock_stale_or_missing = (
+                    (not lock_path_repo.is_file())
+                    or lock_sv is None
+                    or (inst_sv is not None and compare_semver(lock_sv, inst_sv) < 0)
+                )
+                if lock_stale_or_missing:
+                    if dry_run:
+                        receipt["status"] = "dry_run_repo_sync_available"
+                        receipt["action"] = "repo_sync_needed"
+                        receipt["skipped_reason"] = "dry_run"
+                        receipt["repo_lock_version_before"] = lock_ver_str
+                        return receipt
+                    receipt["status"] = "repo_synced"
+                    receipt["action"] = "repo_synced"
+                    receipt["repo_lock_version_before"] = lock_ver_str
+                    receipt["installed_version"] = inst_ver
+                    try:
+                        from fractalpus import migrations
+                        from fractalpus._paths import get_plugin_root
+
+                        repo_mig = migrations.migrate_repo_config(
+                            root,
+                            get_plugin_root(),
+                            dry_run=False,
+                        )
+                        receipt["repo_upgrade"] = repo_mig
+                    except Exception as exc:  # noqa: BLE001
+                        receipt["repo_upgrade"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                    receipt["lockfile_sync"] = sync_ops_lockfile_version(
+                        root,
+                        inst_ver,
+                        create_if_missing=True,
+                    )
+                    try:
+                        from fractalpus.onboarding_cells.auto_consent_flow import (
+                            sync_playbook_safe,
+                            write_pending_consent_marker,
+                        )
+                        from fractalpus.onboarding_cells.profile_activation import (
+                            run_non_destructive_capability_migration,
+                        )
+
+                        cap_mig = run_non_destructive_capability_migration(
+                            root,
+                            dry_run=False,
+                            user_config_path=user_config_path,
+                            installed_version=inst_ver,
+                        )
+                        pb_res = sync_playbook_safe(root)
+                        marker_res = write_pending_consent_marker(
+                            root,
+                            reason="auto_upgrade_repo_sync",
+                            installed_version=inst_ver,
+                            previous_version=lock_ver_str,
+                            user_config_path=user_config_path,
+                        )
+                        receipt["capability_migration"] = {
+                            "changed": bool(cap_mig.get("changed", False)),
+                            "activated": list(cap_mig.get("activated") or []),
+                            "needs_opt_in": list(cap_mig.get("needs_opt_in") or []),
+                            "summary": str(cap_mig.get("summary") or ""),
+                        }
+                        receipt["playbook_sync"] = {
+                            "written": bool(pb_res.get("written", False)),
+                            "in_sync": bool(pb_res.get("in_sync", False)),
+                        }
+                        receipt["consent_marker"] = {
+                            "written": bool(marker_res.get("written", False)),
+                            "unasked_count": int(marker_res.get("unasked_count", 0)),
+                            "auto_upgrade_unasked": bool(marker_res.get("auto_upgrade_unasked", False)),
+                        }
+                    except Exception as exc:  # noqa: BLE001
+                        receipt["capability_migration"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                    write_state(state_path, receipt)
+                    return receipt
             receipt["status"] = "skipped"
             receipt["skipped_reason"] = reason
             if not dry_run:
@@ -1330,11 +1506,14 @@ def run_downstream_auto_upgrade(
         receipt["canary_checks"] = list(raw_checks or []) if isinstance(raw_checks, list) else []
         receipt["rolled_back"] = up_res.get("rolled_back") is True
         receipt["rollback_ok"] = up_res.get("rollback_ok") is True
+        receipt["rollback_reason"] = str(up_res.get("rollback_reason") or "")
+        receipt["rollback_error"] = str(up_res.get("rollback_error") or "")
         backup_preserved_path = str(up_res.get("backup_preserved_path") or "")
         if backup_preserved_path:
             receipt["backup_preserved_path"] = backup_preserved_path
         receipt["wheel_sha256"] = str(up_res.get("wheel_sha256") or "")
         receipt["verified_wheel_path"] = str(up_res.get("verified_wheel_path") or "")
+        receipt["wheel_sha256_verified"] = up_res.get("wheel_sha256_verified") is True
         actual_installed = str(up_res.get("installed_version") or "").strip().lstrip("vV")
         installer_wheel_ok = up_res.get("wheel_sha256_verified") is True
         installer_changed = up_res.get("changed") is True
@@ -1402,7 +1581,7 @@ def run_downstream_auto_upgrade(
                             "unasked_count": int(marker_res.get("unasked_count", 0)),
                             "auto_upgrade_unasked": bool(marker_res.get("auto_upgrade_unasked", False)),
                         }
-                    except Exception:  # noqa: BLE001
+                    except Exception:  # noqa: BLE001, S110
                         pass
         else:
             receipt["status"] = "failed"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import zipfile
@@ -49,7 +50,7 @@ def _make_fetch_ok(version: str = "1.2.3") -> Any:
 def test_auto_upgrade_defers_when_bus_shifts_active(tmp_path: Path) -> None:
     repo = tmp_path / "downstream-repo"
     (repo / ".ops" / "shifts").mkdir(parents=True)
-    save_auto_upgrade_config(enabled=True, repo_root=repo)
+    save_auto_upgrade_config(enabled=True, repo_root=repo, defer_on_active_shifts=True)
 
     # One active shift card + one retired card + one staleness file (ignored).
     (repo / ".ops" / "shifts" / "l1-active.json").write_text(
@@ -143,6 +144,7 @@ def test_auto_upgrade_pre_swap_canary_and_lock_contention(tmp_path: Path) -> Non
         fetch_fn=_make_fetch_ok("1.2.3"),
         upgrade_runner=_runner,
         staged_wheel_path=broken_whl,
+        expected_wheel_sha256=hashlib.sha256(broken_whl.read_bytes()).hexdigest(),
     )
     assert failed_res["status"] == "failed"
     assert failed_res["canary_ok"] is False

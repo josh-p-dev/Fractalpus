@@ -206,6 +206,13 @@ priv fn smoke_dirty_tile_s0() -> bool needs { std.sys.Fs, std.sys.Random } {
     }
 }
 
+priv fn smoke_input_lease_arbiter() -> bool needs { std.sys.Random } {
+    provide { std.sys.Stdio.Capture } {
+        let code = input_lease_arbiter.run_cli(["ping"])
+        code == 0u8
+    }
+}
+
 priv fn smoke_disjoint_glob_s0() -> bool needs { std.sys.Fs, std.sys.Random } {
     provide { std.sys.Stdio.Capture } {
         let code = disjoint_glob_s0.run_cli_args(["--version"])
@@ -281,6 +288,7 @@ priv fn run_self_test(json: bool) -> u8 needs { AuditedCrypto, std.sys.Clock, st
     if smoke_cli_doctor_fast() { passed_crates.push("cli_doctor_fast") }
     if smoke_bus_status_fast() { passed_crates.push("bus_status_fast") }
     if smoke_dirty_tile_s0() { passed_crates.push("dirty_tile_s0") }
+    if smoke_input_lease_arbiter() { passed_crates.push("input_lease_arbiter") }
     if smoke_disjoint_glob_s0() { passed_crates.push("disjoint_glob_s0") }
     if smoke_sys_ffi() { passed_crates.push("sys_ffi") }
     if smoke_cli() { passed_crates.push("cli") }

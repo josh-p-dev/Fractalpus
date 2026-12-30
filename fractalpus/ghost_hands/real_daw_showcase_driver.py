@@ -648,6 +648,16 @@ def run_real_daw_docker_seat(
         if daw_name == "lmms"
         else daw_name
     )
+    lmms_dismiss_dialog_cmd = (
+        "xdotool mousemove --sync 718 577 click 1 >/dev/null 2>&1 || true; "
+        "sleep 1.0; "
+        "xdotool key --clearmodifiers Return >/dev/null 2>&1 || true; "
+        "sleep 1.5; "
+        "wid=$(xdotool search --onlyvisible --class lmms 2>/dev/null | tail -n 1); "
+        '[ -n "$wid" ] && xdotool windowactivate --sync "$wid" >/dev/null 2>&1 || true; '
+        if daw_name == "lmms"
+        else ""
+    )
     container_script = (
         f"Xvfb :{display} -screen 0 1280x720x24 >/dev/null 2>&1 & "
         "sleep 1; "
@@ -672,6 +682,7 @@ def run_real_daw_docker_seat(
         "xprop -root _NET_ACTIVE_WINDOW WM_CLASS 2>/dev/null || true; "
         "fi; "
         "sleep 1; "
+        f"{lmms_dismiss_dialog_cmd}"
         f"ffmpeg -y -f x11grab -video_size 1280x720 -i :{display}.0 -frames:v 1 "
         f"/workspace/out/{daw_name}_before.png >/dev/null 2>&1 || true; "
         "sh /workspace/out/xtest_actions.sh >/dev/null 2>&1 || true; "

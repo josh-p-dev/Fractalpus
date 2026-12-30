@@ -9,6 +9,7 @@ worktrees, protected branches, or active worktree paths, and never uses
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -21,6 +22,13 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
+try:
+    from fractalpus.autopilot.heartbeat_cells.fast_ticks import (
+        fast_disk_worktree_check,
+    )
+except ImportError:  # pragma: no cover - fail-open if fast_ticks unavailable
+    fast_disk_worktree_check = None  # type: ignore[assignment]
 
 DEFAULT_MIN_AGE_SECONDS: float = 1800.0
 _RETIRED_SHIFT_STATUSES: frozenset[str] = frozenset(
@@ -114,7 +122,7 @@ def worktree_claim_lock(
         locked_os = False
         try:
             lock_path.parent.mkdir(parents=True, exist_ok=True)
-            fh = open(lock_path, "a+b")
+            fh = open(lock_path, "a+b")  # noqa: SIM115 - held across contextmanager yield
         except OSError:
             fh = None
 
@@ -555,7 +563,7 @@ class DiskWorktreeWatchdog:
                 shifts_dir=self.shifts_dir,
                 raise_on_error=True,
             )
-        except Exception:
+        except Exception:  # noqa: BLE001 - fail-closed on ownership discovery error
             ownership_error = True
             shift_active_paths = set()
             shift_active_branches = set()
@@ -577,11 +585,6 @@ class DiskWorktreeWatchdog:
             is_main = idx == 0
             is_locked = entry.get("locked") == "1"
             exists = wt_path.exists()
-            dirty_state = self._classify_worktree_dirty(wt_path) if exists else "clean"
-            is_dirty = dirty_state == "dirty"
-            ephemeral_only_dirty = dirty_state == "ephemeral_only"
-            is_merged = self._is_commit_merged(head, base_ref)
-            age_seconds = self._worktree_age_seconds(wt_path, now_ts) if exists else None
             is_active = norm_wt_path in all_active_paths or (
                 bool(branch) and branch in shift_active_branches
             )
@@ -589,8 +592,13 @@ class DiskWorktreeWatchdog:
                 norm_wt_path in shift_retired_paths
                 or (bool(branch) and branch in shift_retired_branches)
             )
+            age_seconds = self._worktree_age_seconds(wt_path, now_ts) if exists else None
 
             protected_reason: str | None = None
+            is_dirty = False
+            ephemeral_only_dirty = False
+            is_merged = False
+
             if is_main:
                 protected_reason = "main_worktree"
             elif ownership_error:
@@ -603,19 +611,25 @@ class DiskWorktreeWatchdog:
                 protected_reason = "active_worktree"
             elif not exists:
                 protected_reason = "missing_directory"
-            elif is_dirty:
-                protected_reason = "dirty_worktree"
-            elif not is_merged:
-                protected_reason = "unmerged_worktree"
-            elif (
-                not is_retired_shift
-                and self.min_age_seconds > 0.0
-                and age_seconds is not None
-                and age_seconds < self.min_age_seconds
-            ):
-                protected_reason = "recent_worktree"
-            elif branch and base_head and head == base_head:
-                protected_reason = "fresh_branch_no_commits"
+            else:
+                dirty_state = self._classify_worktree_dirty(wt_path)
+                is_dirty = dirty_state == "dirty"
+                ephemeral_only_dirty = dirty_state == "ephemeral_only"
+                if is_dirty:
+                    protected_reason = "dirty_worktree"
+                else:
+                    is_merged = self._is_commit_merged(head, base_ref)
+                    if not is_merged:
+                        protected_reason = "unmerged_worktree"
+                    elif (
+                        not is_retired_shift
+                        and self.min_age_seconds > 0.0
+                        and age_seconds is not None
+                        and age_seconds < self.min_age_seconds
+                    ):
+                        protected_reason = "recent_worktree"
+                    elif branch and base_head and head == base_head:
+                        protected_reason = "fresh_branch_no_commits"
 
             records.append(
                 WorktreeRecord(
@@ -633,6 +647,46 @@ class DiskWorktreeWatchdog:
                 )
             )
         return records
+
+    def _reverify_candidate_worktree(
+        self,
+        wt_path: str,
+        *,
+        base_ref: str,
+        active_paths: set[str],
+        active_branches: set[str],
+        base_head: str,
+    ) -> tuple[str | None, bool]:
+        """Lightweight single-worktree re-check before removal (avoids O(N^2) re-listing)."""
+        wt = Path(wt_path)
+        if not wt.exists():
+            return ("worktree_disappeared", False)
+
+        norm_wt = _normalize_path(wt_path)
+        all_active_paths = self.active_worktree_paths | active_paths
+        if norm_wt in all_active_paths:
+            return ("active_worktree", False)
+
+        branch_proc = self._run_git(["symbolic-ref", "--short", "HEAD"], cwd=wt)
+        branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else ""
+        if branch and branch in self.protected_branches:
+            return (f"protected_branch:{branch}", False)
+        if branch and branch in active_branches:
+            return ("active_worktree", False)
+
+        dirty_state = self._classify_worktree_dirty(wt)
+        if dirty_state == "dirty":
+            return ("dirty_worktree", False)
+        ephemeral_only_dirty = dirty_state == "ephemeral_only"
+
+        head_proc = self._run_git(["rev-parse", "--verify", "HEAD"], cwd=wt)
+        head = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
+        if not self._is_commit_merged(head, base_ref):
+            return ("unmerged_worktree", ephemeral_only_dirty)
+        if branch and base_head and head == base_head:
+            return ("fresh_branch_no_commits", ephemeral_only_dirty)
+
+        return (None, ephemeral_only_dirty)
 
     def sweep(
         self,
@@ -658,40 +712,76 @@ class DiskWorktreeWatchdog:
                 continue
             stale_candidates.append(rec.path)
 
+        # Safety prefilter reinforcing [scar-03ad243f92ec]: strictly preserve active/dirty/locked.
+        if fast_disk_worktree_check is not None and stale_candidates:
+            try:
+                fast_payload = [
+                    {
+                        "path": rec.path,
+                        "active": rec.protected_reason == "active_worktree",
+                        "dirty": rec.is_dirty,
+                        "locked": rec.is_locked,
+                        "pr_merged": rec.is_merged,
+                        "age_hours": (
+                            max(24.0, (rec.age_seconds or 0.0) / 3600.0)
+                            if rec.protected_reason is None
+                            else (rec.age_seconds or 0.0) / 3600.0
+                        ),
+                    }
+                    for rec in records
+                ]
+                fast_res = fast_disk_worktree_check(
+                    free_gb=disk.free_gb,
+                    worktrees=fast_payload,
+                    min_free_gb=self.warn_free_gb,
+                )
+                preserved = set(fast_res.get("preserve_paths") or ())
+                if preserved:
+                    filtered_candidates: list[str] = []
+                    for wt_path in stale_candidates:
+                        if wt_path in preserved:
+                            skipped_protected[wt_path] = "fast_tick_preserved"
+                        else:
+                            filtered_candidates.append(wt_path)
+                    stale_candidates = filtered_candidates
+            except Exception as exc:  # noqa: BLE001 - fail-open on fast_tick prefilter
+                logging.getLogger(__name__).debug("fast_disk_worktree_check skipped: %s", exc)
+
         pruned_metadata = False
         if not dry_run:
+            base_head = self._resolve_ref(base_ref) if stale_candidates else ""
             for wt_path in stale_candidates:
-                norm_wt = _normalize_path(wt_path)
                 try:
                     with worktree_claim_lock(self.repo_root):
                         try:
-                            collect_active_shift_worktree_info(
+                            active_paths, active_branches = collect_active_shift_worktree_info(
                                 self.repo_root,
                                 shifts_dir=self.shifts_dir,
                                 raise_on_error=True,
                             )
-                        except Exception as exc:
+                        except Exception as exc:  # noqa: BLE001 - fail-closed before removal
                             errors.append(
                                 f"ownership discovery failed before removing {wt_path}: {exc}"
                             )
                             skipped_protected[wt_path] = "ownership_discovery_failed"
                             continue
 
-                        fresh_records = self.list_worktrees(base_ref=base_ref)
-                        fresh_rec = next(
-                            (r for r in fresh_records if _normalize_path(r.path) == norm_wt),
-                            None,
+                        protected_reason, ephemeral_only_dirty = (
+                            self._reverify_candidate_worktree(
+                                wt_path,
+                                base_ref=base_ref,
+                                active_paths=active_paths,
+                                active_branches=active_branches,
+                                base_head=base_head,
+                            )
                         )
-                        if fresh_rec is None:
-                            skipped_protected[wt_path] = "worktree_disappeared"
-                            continue
-                        if fresh_rec.protected_reason is not None:
-                            skipped_protected[wt_path] = fresh_rec.protected_reason
+                        if protected_reason is not None:
+                            skipped_protected[wt_path] = protected_reason
                             continue
 
                         remove_args = (
                             ["worktree", "remove", "--force", wt_path]
-                            if fresh_rec.ephemeral_only_dirty
+                            if ephemeral_only_dirty
                             else ["worktree", "remove", wt_path]
                         )
                         proc = self._run_git(remove_args)

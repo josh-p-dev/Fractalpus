@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.18.0] - 2026-12-30
+
+Milestone minor release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering the Phase 40 live `v5.17.0` dogfood RSI cure (4/4), 2 new Pure-Blood S0 crates (`27` -> `29` crates in `fractalpus-native/`), multi-seat real creative studio and shared grounding (Phases 31, 35, 36, 38), and hardware arbitration, routing economy, and overnight endurance (15 merged PRs since `v5.17.0`).
+
+### Fixed — Phase 40 Live `v5.17.0` Dogfood RSI Cure (4/4)
+- **`#5252`:** Enforced dual-entry `SHA256SUMS.txt` parity and fail-safe multi-slot native mirroring.
+- **`#5250`:** Relocated plugin backup and rollback staging out of `plugins/`.
+- **`#5253`:** Eliminated Autopilot Hub tick-1 `30.0s` isolated-worker timeouts.
+- **`#5249`:** Enforced complete downstream `.ops/fractalpus.lock.json` field parity.
+
+### Added — 2 New Pure-Blood S0 Crates (`27` -> `29` crates in `fractalpus-native/`)
+- **`#5203`:** Added zero-copy `dirty_tile_s0` frame differ and per-window capture indexer.
+- **`#5226`:** Added `input_lease_arbiter` and multi-seat runtime seam.
+
+### Added & Fixed — Multi-Seat Real Creative Studio & Shared Grounding (Phases 31, 35, 36, 38)
+- **`#5212`:** Added real-time shared grounding and CC0 asset cache across containers and host.
+- **`#5228`:** Wired collaborative scene graph and choreographer.
+- **`#5235`:** Added live multi-app creative project persistence and iterative critic-driven refiner.
+- **`#5222`, `#5251`:** Shipped Phase 31 live-proof studio polish.
+
+### Added — Hardware Arbitrator, Routing Economy & Overnight Endurance
+- **`#5236`:** Added cross-repo hardware pressure broker and dynamic headroom arbitrator.
+- **`#5229`:** Added self-improving Thompson/Pareto receipts and SHA-256 prompt-cache distillation.
+- **`#5220`:** Added overnight endurance, shift verification, and NUL-state rescue.
+- **`#5219`:** Added autonomous downstream repo mission dogfood harness and public/private airlock.
+
 ## [5.17.0] - 2026-12-30
 
 Milestone minor release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering 4 new Pure-Blood S0 crates (`23` -> `27` crates in `fractalpus-native/`), live RSI hardening and the mathematical anti-shelfware BFS gate, the multi-seat real creative studio and native Windows HDESK control plane with Phase 31 live-proof runtime fixes, the real-computer workflow SmartScript v2 pack library, and Autopilot Hub self-healing CI and E2E benchmarks (20 merged PRs since `v5.16.0`).

@@ -1,0 +1,917 @@
+"""Recursive ``sub_smartscript`` & 3-System (``S0 -> S1 -> S2``) early-exit cascade engine.
+
+Reuses Fractalpus primitives:
+- ``fractalpus.budget.ledger`` (``HOSTED_JEV_MODEL_ID``, ``OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL``,
+  ``OPENROUTER_ENDPOINT``, ``estimate_hosted_jev_cost_usd``)
+- ``fractalpus.smartscripts.jev_s1_adapter`` (``JevQuestionPack``, ``ask_s1_pack``, ``decide_tri_state``)
+- ``fractalpus.smartscripts.pack_loader`` (``PACK_MANIFEST_SUFFIX``, ``get_packs_dir``)
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from fractalpus.budget.ledger import (
+    HOSTED_JEV_MODEL_ID,
+    OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL,
+    OPENROUTER_DEEPSEEK_V41_1214_INPUT_USD_PER_1M,
+    OPENROUTER_DEEPSEEK_V41_1214_OUTPUT_USD_PER_1M,
+    OPENROUTER_ENDPOINT,
+    estimate_hosted_jev_cost_usd,
+)
+from fractalpus.smartscripts.jev_s1_adapter import (
+    JevQuestionPack,
+    ask_s1_pack,
+    decide_tri_state,
+)
+from fractalpus.smartscripts.pack_loader import PACK_MANIFEST_SUFFIX, get_packs_dir
+
+__all__ = [
+    "RECEIPT_SCHEMA_VERSION",
+    "TriadCascadeReceipt",
+    "TriadComposerEngine",
+    "TriadComposerError",
+    "TriadCycleError",
+    "TriadDepthError",
+    "TriadIntegrityError",
+    "TriadPackNotFoundError",
+    "TriadStepTrace",
+    "compute_file_sha256",
+    "discover_smartscript_packs",
+    "execute_triad_smartscript",
+    "verify_pack_sha256",
+]
+
+RECEIPT_SCHEMA_VERSION: str = "triad_cascade_receipt.v1"
+
+_TEMPLATE_VAR_RE = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
+
+
+# ---------------------------------------------------------------------------
+# Exceptions
+# ---------------------------------------------------------------------------
+
+
+class TriadComposerError(Exception):
+    """Base error for recursive SmartScript composition and triad execution."""
+
+
+class TriadCycleError(TriadComposerError):
+    """Raised when a recursive ``sub_smartscript`` call introduces a cycle."""
+
+
+class TriadDepthError(TriadComposerError):
+    """Raised when recursive ``sub_smartscript`` nesting exceeds ``max_depth``."""
+
+
+class TriadIntegrityError(TriadComposerError):
+    """Raised on missing or mismatched SHA-256 pack digests (fail-closed)."""
+
+
+class TriadPackNotFoundError(TriadComposerError):
+    """Raised when a referenced SmartScript pack cannot be discovered."""
+
+
+# ---------------------------------------------------------------------------
+# Receipt & trace dataclasses
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class TriadStepTrace:
+    """Execution trace entry for a single step in a triad SmartScript run."""
+
+    step_id: str
+    tier: str
+    step_kind: str
+    sub_smartscript: str | None = None
+    status: str = "ok"
+    latency_ms: float = 0.0
+    sha256_verified: bool = False
+    sha256_actual: str | None = None
+    output_namespace: str | None = None
+    output: Any = None
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "step_id": self.step_id,
+            "tier": self.tier,
+            "step_kind": self.step_kind,
+            "sub_smartscript": self.sub_smartscript,
+            "status": self.status,
+            "latency_ms": round(float(self.latency_ms), 4),
+            "sha256_verified": bool(self.sha256_verified),
+            "sha256_actual": self.sha256_actual,
+            "output_namespace": self.output_namespace,
+            "output": self.output,
+            "error": self.error,
+        }
+
+
+@dataclass
+class TriadCascadeReceipt:
+    """Auditable receipt for a ``S0 -> S1 -> S2`` SmartScript cascade execution."""
+
+    skill_id: str
+    s0_used: bool = False
+    s1_used: bool = False
+    s2_used: bool = False
+    s1_tri_state: str | None = None
+    early_exit_tier: str = "S0"
+    total_latency_ms: float = 0.0
+    tier_latency_ms: dict[str, float] = field(
+        default_factory=lambda: {"S0": 0.0, "S1": 0.0, "S2": 0.0}
+    )
+    estimated_cost_usd: float = 0.0
+    s1_model: str | None = None
+    s2_model: str | None = None
+    sha256_verified: bool = True
+    step_traces: list[TriadStepTrace] = field(default_factory=list)
+    outputs: dict[str, Any] = field(default_factory=dict)
+    schema_version: str = RECEIPT_SCHEMA_VERSION
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "skill_id": self.skill_id,
+            "s0_used": bool(self.s0_used),
+            "s1_used": bool(self.s1_used),
+            "s2_used": bool(self.s2_used),
+            "s1_tri_state": self.s1_tri_state,
+            "early_exit_tier": self.early_exit_tier,
+            "total_latency_ms": round(float(self.total_latency_ms), 4),
+            "tier_latency_ms": {
+                k: round(float(v), 4) for k, v in self.tier_latency_ms.items()
+            },
+            "estimated_cost_usd": float(self.estimated_cost_usd),
+            "s1_model": self.s1_model,
+            "s2_model": self.s2_model,
+            "sha256_verified": bool(self.sha256_verified),
+            "step_traces": [t.to_dict() for t in self.step_traces],
+            "outputs": dict(self.outputs),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Dynamic pack discovery & SHA-256 verification
+# ---------------------------------------------------------------------------
+
+
+def _extract_manifest_skill_id(path: Path) -> str:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, Mapping):
+            raw_id = data.get("skill_id") or data.get("id")
+            if isinstance(raw_id, str) and raw_id.strip():
+                return raw_id.strip()
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        pass
+    name = path.name
+    if name.endswith(PACK_MANIFEST_SUFFIX):
+        return name[: -len(PACK_MANIFEST_SUFFIX)]
+    return path.stem
+
+
+def discover_smartscript_packs(
+    search_dirs: Sequence[Path] | None = None,
+) -> dict[str, Path]:
+    """Dynamically discover ``*.smartscript.json`` manifests with zero hardcoded registries.
+
+    Scans ``smartscripts/packs/**/*.smartscript.json`` (relative to repo root via
+    :func:`pack_loader.get_packs_dir`) plus any custom ``search_dirs``. Later entries
+    in ``search_dirs`` override earlier paths on identical ``skill_id``.
+    """
+    dirs: list[Path] = []
+    try:
+        default_dir = get_packs_dir()
+        if default_dir.is_dir():
+            dirs.append(default_dir)
+    except FileNotFoundError:
+        repo_packs = Path(__file__).resolve().parents[2] / "smartscripts" / "packs"
+        if repo_packs.is_dir():
+            dirs.append(repo_packs)
+
+    if search_dirs:
+        for raw_dir in search_dirs:
+            d = Path(raw_dir)
+            if d.is_dir():
+                dirs.append(d)
+
+    discovered: dict[str, Path] = {}
+    for base in dirs:
+        for path in sorted(base.rglob(f"*{PACK_MANIFEST_SUFFIX}")):
+            if not path.is_file():
+                continue
+            skill_id = _extract_manifest_skill_id(path)
+            discovered[skill_id] = path
+    return discovered
+
+
+def compute_file_sha256(path: Path) -> str:
+    """Compute the lowercase hex SHA-256 digest of ``path``."""
+    h = hashlib.sha256()
+    with Path(path).open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_pack_sha256(
+    path: Path,
+    expected_sha256: str | None,
+    *,
+    require_sha256: bool = False,
+) -> str:
+    """Verify ``path`` against ``expected_sha256`` with fail-closed semantics.
+
+    Raises :class:`TriadIntegrityError` if:
+    - ``expected_sha256`` is missing/empty when ``require_sha256=True``
+    - the computed digest does not match ``expected_sha256``
+    - the file does not exist or cannot be read
+    """
+    target = Path(path)
+    if not target.is_file():
+        raise TriadIntegrityError(f"SmartScript pack file not found for SHA-256 check: {target}")
+
+    try:
+        actual = compute_file_sha256(target)
+    except OSError as exc:
+        raise TriadIntegrityError(f"Failed to read SmartScript pack for SHA-256 check: {target}") from exc
+
+    expected = expected_sha256.strip().lower() if isinstance(expected_sha256, str) else ""
+    if not expected:
+        if require_sha256:
+            raise TriadIntegrityError(
+                f"Missing required expected_sha256 for SmartScript pack: {target}"
+            )
+        return actual
+
+    if not hmac.compare_digest(actual.lower(), expected):
+        raise TriadIntegrityError(
+            f"SHA-256 mismatch for {target}: expected={expected} actual={actual}"
+        )
+    return actual
+
+
+# ---------------------------------------------------------------------------
+# Input binding & template resolution helpers
+# ---------------------------------------------------------------------------
+
+
+def _lookup_dotted_path(root: Mapping[str, Any], expr: str) -> tuple[bool, Any]:
+    parts = [p.strip() for p in expr.strip().split(".") if p.strip()]
+    if not parts:
+        return False, None
+    cur: Any = root
+    for part in parts:
+        if isinstance(cur, Mapping) and part in cur:
+            cur = cur[part]
+        else:
+            return False, None
+    return True, cur
+
+
+def _resolve_binding_value(raw_value: Any, context: Mapping[str, Any]) -> Any:
+    if isinstance(raw_value, str):
+        stripped = raw_value.strip()
+        full_match = _TEMPLATE_VAR_RE.fullmatch(stripped)
+        if full_match:
+            found, resolved = _lookup_dotted_path(context, full_match.group(1))
+            return resolved if found else raw_value
+        if "{{" in raw_value and "}}" in raw_value:
+            def _sub(match: re.Match[str]) -> str:
+                found, resolved = _lookup_dotted_path(context, match.group(1))
+                return str(resolved) if found else match.group(0)
+
+            return _TEMPLATE_VAR_RE.sub(_sub, raw_value)
+        found, resolved = _lookup_dotted_path(context, stripped)
+        if found and ("." in stripped or stripped in context):
+            return resolved
+        return raw_value
+    if isinstance(raw_value, Mapping):
+        return {k: _resolve_binding_value(v, context) for k, v in raw_value.items()}
+    if isinstance(raw_value, list):
+        return [_resolve_binding_value(v, context) for v in raw_value]
+    return raw_value
+
+
+def _bind_step_inputs(
+    input_bindings: Mapping[str, Any] | None,
+    parent_inputs: Mapping[str, Any],
+    namespaces: Mapping[str, Any],
+) -> dict[str, Any]:
+    if not input_bindings:
+        return dict(parent_inputs)
+    context: dict[str, Any] = {
+        "inputs": dict(parent_inputs),
+        **namespaces,
+    }
+    for k, v in parent_inputs.items():
+        context.setdefault(k, v)
+    return {
+        str(target_key): _resolve_binding_value(expr, context)
+        for target_key, expr in input_bindings.items()
+    }
+
+
+_S1_STEP_KINDS = frozenset({"jev_s1_gate", "s1_gate", "jev_s1"})
+_S2_STEP_KINDS = frozenset({"s2_escalate", "s2_llm", "openrouter_s2"})
+
+
+def _step_tier(step: Mapping[str, Any]) -> str:
+    raw_tier = step.get("tier")
+    if isinstance(raw_tier, str) and raw_tier.strip():
+        return raw_tier.strip().upper()
+    kind = str(step.get("step_kind") or step.get("kind") or "").strip().lower()
+    if kind in _S1_STEP_KINDS:
+        return "S1"
+    if kind in _S2_STEP_KINDS:
+        return "S2"
+    return "S0"
+
+
+def _output_signals_ambiguity(
+    output: Any,
+    confidence_threshold: float,
+) -> bool:
+    if not isinstance(output, Mapping):
+        return False
+    if output.get("ambiguous") is True or output.get("needs_s1") is True:
+        return True
+    if output.get("force_s1") is True or output.get("escalate") is True:
+        return True
+    conf = output.get("confidence")
+    return bool(
+        isinstance(conf, (int, float))
+        and not isinstance(conf, bool)
+        and float(conf) < confidence_threshold
+    )
+
+
+def _default_openrouter_s2_call(
+    messages: list[dict[str, str]],
+    *,
+    model: str = OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL,
+) -> dict[str, Any]:
+    """Call OpenRouter with ``provider.sort='price'`` and ZERO ``max_tokens`` cap."""
+    api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if not api_key:
+        raise TriadComposerError(
+            "OPENROUTER_API_KEY is required for live S2 escalation when no s2_client is injected"
+        )
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "provider": {"sort": "price"},
+    }
+    req = urllib.request.Request(
+        OPENROUTER_ENDPOINT,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
+        raise TriadComposerError(f"OpenRouter S2 call failed: {exc}") from exc
+
+
+# ---------------------------------------------------------------------------
+# Triad Composer Engine
+# ---------------------------------------------------------------------------
+
+
+class TriadComposerEngine:
+    """Executes declarative SmartScripts with recursive composition & S0->S1->S2 cascade."""
+
+    def __init__(
+        self,
+        *,
+        pack_dirs: Sequence[Path] | None = None,
+        max_depth: int = 16,
+        require_sha256: bool = False,
+        jev_ask_fn: Callable[..., Any] | None = None,
+        s2_client: Callable[..., Any] | None = None,
+        python_callables: Mapping[str, Callable[..., Any]] | None = None,
+    ) -> None:
+        self.pack_dirs = tuple(Path(p) for p in pack_dirs) if pack_dirs else None
+        self.max_depth = int(max_depth)
+        self.require_sha256 = bool(require_sha256)
+        self._jev_ask_fn = jev_ask_fn
+        self._s2_client = s2_client
+        self._python_callables: dict[str, Callable[..., Any]] = dict(python_callables or {})
+
+    def _resolve_pack(
+        self,
+        pack_or_skill_id: str | Mapping[str, Any] | Path,
+        *,
+        expected_sha256: str | None = None,
+    ) -> tuple[dict[str, Any], Path | None, bool, str | None]:
+        if isinstance(pack_or_skill_id, Mapping):
+            return dict(pack_or_skill_id), None, False, None
+
+        pack_path: Path | None = None
+        if isinstance(pack_or_skill_id, Path):
+            pack_path = pack_or_skill_id
+        else:
+            ref = str(pack_or_skill_id).strip()
+            candidate = Path(ref)
+            if candidate.is_file():
+                pack_path = candidate
+            else:
+                packs = discover_smartscript_packs(self.pack_dirs)
+                pack_path = packs.get(ref)
+                if pack_path is None:
+                    raise TriadPackNotFoundError(
+                        f"SmartScript pack not found: {ref!r} "
+                        f"(discovered={sorted(packs.keys())})"
+                    )
+
+        if not pack_path.is_file():
+            raise TriadPackNotFoundError(f"SmartScript pack file not found: {pack_path}")
+
+        sha_actual: str | None = None
+        sha_verified = False
+        if expected_sha256 or self.require_sha256:
+            sha_actual = verify_pack_sha256(
+                pack_path,
+                expected_sha256,
+                require_sha256=self.require_sha256,
+            )
+            sha_verified = True
+        else:
+            sha_actual = compute_file_sha256(pack_path)
+
+        try:
+            manifest = json.loads(pack_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise TriadComposerError(f"Failed to parse SmartScript pack {pack_path}: {exc}") from exc
+        if not isinstance(manifest, dict):
+            raise TriadComposerError(f"SmartScript manifest must be a JSON object: {pack_path}")
+        return manifest, pack_path, sha_verified, sha_actual
+
+    def execute(
+        self,
+        pack_or_skill_id: str | Mapping[str, Any] | Path,
+        inputs: Mapping[str, Any] | None = None,
+    ) -> TriadCascadeReceipt:
+        return self._execute_internal(
+            pack_or_skill_id,
+            inputs=inputs,
+            call_stack=(),
+            depth=0,
+            expected_sha256=None,
+        )
+
+    def _execute_internal(
+        self,
+        pack_or_skill_id: str | Mapping[str, Any] | Path,
+        *,
+        inputs: Mapping[str, Any] | None,
+        call_stack: tuple[str, ...],
+        depth: int,
+        expected_sha256: str | None,
+    ) -> TriadCascadeReceipt:
+        t_start = time.perf_counter()
+        if depth > self.max_depth:
+            raise TriadDepthError(
+                f"Recursive sub_smartscript depth {depth} exceeded max_depth={self.max_depth} "
+                f"(stack={list(call_stack)})"
+            )
+
+        manifest, _pack_path, root_sha_verified, _root_sha = self._resolve_pack(
+            pack_or_skill_id,
+            expected_sha256=expected_sha256,
+        )
+        skill_id = str(manifest.get("skill_id") or manifest.get("id") or "unknown")
+
+        if skill_id in call_stack:
+            cycle_path = [*call_stack, skill_id]
+            raise TriadCycleError(
+                f"Cycle detected in sub_smartscript execution: {' -> '.join(cycle_path)}"
+            )
+
+        active_stack = (*call_stack, skill_id)
+        run_inputs: dict[str, Any] = dict(inputs or {})
+        triad_meta = manifest.get("triad_meta") if isinstance(manifest.get("triad_meta"), Mapping) else {}
+        early_exit_enabled = bool(triad_meta.get("early_exit_enabled", True))
+        s0_conf_threshold = float(triad_meta.get("s0_confidence_threshold", 0.80))
+        act_threshold = float(triad_meta.get("s1_act_threshold", 0.80))
+        hold_threshold = float(triad_meta.get("s1_hold_threshold", 0.40))
+
+        steps_raw = manifest.get("steps")
+        steps: list[Mapping[str, Any]] = [
+            s for s in steps_raw if isinstance(s, Mapping)
+        ] if isinstance(steps_raw, list) else []
+
+        s0_steps = [s for s in steps if _step_tier(s) == "S0"]
+        s1_steps = [s for s in steps if _step_tier(s) == "S1"]
+        s2_steps = [s for s in steps if _step_tier(s) == "S2"]
+
+        traces: list[TriadStepTrace] = []
+        namespaces: dict[str, Any] = {}
+        tier_latency: dict[str, float] = {"S0": 0.0, "S1": 0.0, "S2": 0.0}
+        estimated_cost_usd = 0.0
+        s0_used = False
+        s1_used = False
+        s2_used = False
+        s1_tri_state: str | None = None
+        s1_model: str | None = None
+        s2_model: str | None = None
+        all_sha_verified = root_sha_verified
+        s0_ambiguous = bool(run_inputs.get("force_s1", False))
+
+        # --- S0 tier ---
+        for step in s0_steps:
+            s0_used = True
+            trace, step_out, child_cost, child_receipt = self._run_step(
+                step,
+                tier="S0",
+                run_inputs=run_inputs,
+                namespaces=namespaces,
+                active_stack=active_stack,
+                depth=depth,
+            )
+            traces.append(trace)
+            tier_latency["S0"] += trace.latency_ms
+            estimated_cost_usd += child_cost
+            if trace.sha256_verified:
+                all_sha_verified = True
+            if child_receipt is not None:
+                if child_receipt.s1_used:
+                    s1_used = True
+                    s1_model = child_receipt.s1_model or HOSTED_JEV_MODEL_ID
+                    s1_tri_state = child_receipt.s1_tri_state
+                    tier_latency["S1"] += child_receipt.tier_latency_ms.get("S1", 0.0)
+                if child_receipt.s2_used:
+                    s2_used = True
+                    s2_model = child_receipt.s2_model or OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL
+                    tier_latency["S2"] += child_receipt.tier_latency_ms.get("S2", 0.0)
+            if _output_signals_ambiguity(step_out, s0_conf_threshold):
+                s0_ambiguous = True
+
+        # Early-exit at S0 if enabled and S0 resolved cleanly without ambiguity
+        if early_exit_enabled and s0_used and not s0_ambiguous and not s1_used and not s2_used:
+            total_ms = (time.perf_counter() - t_start) * 1000.0
+            return TriadCascadeReceipt(
+                skill_id=skill_id,
+                s0_used=s0_used,
+                s1_used=False,
+                s2_used=False,
+                s1_tri_state=None,
+                early_exit_tier="S0",
+                total_latency_ms=total_ms,
+                tier_latency_ms=tier_latency,
+                estimated_cost_usd=estimated_cost_usd,
+                s1_model=None,
+                s2_model=None,
+                sha256_verified=all_sha_verified,
+                step_traces=traces,
+                outputs=namespaces,
+            )
+
+        # --- S1 tier (Hosted jev-1.16.0) ---
+        need_s1 = (not s1_used or s1_tri_state is None) and (
+            bool(s1_steps) or s0_ambiguous or not s0_used
+        )
+        if need_s1:
+            if s1_steps:
+                for step in s1_steps:
+                    s1_used = True
+                    s1_model = HOSTED_JEV_MODEL_ID
+                    trace, step_out, step_cost, tri_state = self._run_s1_step(
+                        step,
+                        run_inputs=run_inputs,
+                        namespaces=namespaces,
+                        act_threshold=act_threshold,
+                        hold_threshold=hold_threshold,
+                    )
+                    traces.append(trace)
+                    tier_latency["S1"] += trace.latency_ms
+                    estimated_cost_usd += step_cost
+                    if tri_state is not None:
+                        s1_tri_state = tri_state
+            else:
+                s1_used = True
+                s1_model = HOSTED_JEV_MODEL_ID
+                synth_step: dict[str, Any] = {
+                    "id": f"{skill_id}_s1_gate",
+                    "step_kind": "jev_s1_gate",
+                    "tier": "S1",
+                    "output_namespace": "s1_gate",
+                }
+                trace, _step_out, step_cost, tri_state = self._run_s1_step(
+                    synth_step,
+                    run_inputs=run_inputs,
+                    namespaces=namespaces,
+                    act_threshold=act_threshold,
+                    hold_threshold=hold_threshold,
+                )
+                traces.append(trace)
+                tier_latency["S1"] += trace.latency_ms
+                estimated_cost_usd += step_cost
+                s1_tri_state = tri_state
+
+        if s1_used and s1_tri_state in ("act", "hold"):
+            total_ms = (time.perf_counter() - t_start) * 1000.0
+            return TriadCascadeReceipt(
+                skill_id=skill_id,
+                s0_used=s0_used,
+                s1_used=True,
+                s2_used=False,
+                s1_tri_state=s1_tri_state,
+                early_exit_tier="S1",
+                total_latency_ms=total_ms,
+                tier_latency_ms=tier_latency,
+                estimated_cost_usd=estimated_cost_usd,
+                s1_model=s1_model,
+                s2_model=None,
+                sha256_verified=all_sha_verified,
+                step_traces=traces,
+                outputs=namespaces,
+            )
+
+        # --- S2 tier (OpenRouter deepseek/deepseek-v4.1-flash-1214, sort=price, no max_tokens) ---
+        if s1_tri_state == "escalate" or bool(run_inputs.get("force_s2", False)):
+            if s2_steps:
+                for step in s2_steps:
+                    s2_used = True
+                    s2_model = OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL
+                    trace, _step_out, step_cost = self._run_s2_step(
+                        step,
+                        skill_id=skill_id,
+                        run_inputs=run_inputs,
+                        namespaces=namespaces,
+                    )
+                    traces.append(trace)
+                    tier_latency["S2"] += trace.latency_ms
+                    estimated_cost_usd += step_cost
+            else:
+                s2_used = True
+                s2_model = OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL
+                synth_s2: dict[str, Any] = {
+                    "id": f"{skill_id}_s2_escalate",
+                    "step_kind": "s2_llm",
+                    "tier": "S2",
+                    "output_namespace": "s2_result",
+                }
+                trace, _step_out, step_cost = self._run_s2_step(
+                    synth_s2,
+                    skill_id=skill_id,
+                    run_inputs=run_inputs,
+                    namespaces=namespaces,
+                )
+                traces.append(trace)
+                tier_latency["S2"] += trace.latency_ms
+                estimated_cost_usd += step_cost
+
+        early_exit_tier = "S2" if s2_used else ("S1" if s1_used else "S0")
+        total_ms = (time.perf_counter() - t_start) * 1000.0
+        return TriadCascadeReceipt(
+            skill_id=skill_id,
+            s0_used=s0_used,
+            s1_used=s1_used,
+            s2_used=s2_used,
+            s1_tri_state=s1_tri_state,
+            early_exit_tier=early_exit_tier,
+            total_latency_ms=total_ms,
+            tier_latency_ms=tier_latency,
+            estimated_cost_usd=estimated_cost_usd,
+            s1_model=s1_model,
+            s2_model=s2_model,
+            sha256_verified=all_sha_verified,
+            step_traces=traces,
+            outputs=namespaces,
+        )
+
+    def _run_step(
+        self,
+        step: Mapping[str, Any],
+        *,
+        tier: str,
+        run_inputs: Mapping[str, Any],
+        namespaces: dict[str, Any],
+        active_stack: tuple[str, ...],
+        depth: int,
+    ) -> tuple[TriadStepTrace, Any, float, TriadCascadeReceipt | None]:
+        t0 = time.perf_counter()
+        step_id = str(step.get("id") or step.get("step_id") or "step")
+        step_kind = str(step.get("step_kind") or step.get("kind") or "python_callable")
+        out_ns = step.get("output_namespace")
+        sub_ref = step.get("sub_smartscript")
+
+        if step_kind == "sub_smartscript" or sub_ref:
+            child_ref = str(sub_ref)
+            child_expected_sha = step.get("expected_sha256")
+            bound_inputs = _bind_step_inputs(
+                step.get("input_bindings") if isinstance(step.get("input_bindings"), Mapping) else None,
+                run_inputs,
+                namespaces,
+            )
+            child_receipt = self._execute_internal(
+                child_ref,
+                inputs=bound_inputs,
+                call_stack=active_stack,
+                depth=depth + 1,
+                expected_sha256=str(child_expected_sha) if isinstance(child_expected_sha, str) else None,
+            )
+            child_out = dict(child_receipt.outputs)
+            if isinstance(out_ns, str) and out_ns.strip():
+                namespaces[out_ns.strip()] = child_out
+            else:
+                namespaces[step_id] = child_out
+            latency_ms = (time.perf_counter() - t0) * 1000.0
+            trace = TriadStepTrace(
+                step_id=step_id,
+                tier=tier,
+                step_kind="sub_smartscript",
+                sub_smartscript=child_ref,
+                status="ok",
+                latency_ms=latency_ms,
+                sha256_verified=child_receipt.sha256_verified,
+                sha256_actual=None,
+                output_namespace=str(out_ns) if out_ns else step_id,
+                output=child_out,
+            )
+            return trace, child_out, child_receipt.estimated_cost_usd, child_receipt
+
+        # Python callable / deterministic S0 step
+        bound_inputs = _bind_step_inputs(
+            step.get("input_bindings") if isinstance(step.get("input_bindings"), Mapping) else None,
+            run_inputs,
+            namespaces,
+        )
+        callable_name = str(step.get("callable") or step.get("action") or step_id)
+        fn = self._python_callables.get(callable_name)
+        if fn is not None:
+            result = fn(bound_inputs)
+        elif "default_output" in step:
+            result = step["default_output"]
+        else:
+            result = {"ok": True, "step_id": step_id, "inputs": bound_inputs}
+
+        if isinstance(out_ns, str) and out_ns.strip():
+            namespaces[out_ns.strip()] = result
+        else:
+            namespaces[step_id] = result
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        trace = TriadStepTrace(
+            step_id=step_id,
+            tier=tier,
+            step_kind=step_kind,
+            status="ok",
+            latency_ms=latency_ms,
+            sha256_verified=False,
+            output_namespace=str(out_ns) if out_ns else step_id,
+            output=result,
+        )
+        return trace, result, 0.0, None
+
+    def _run_s1_step(
+        self,
+        step: Mapping[str, Any],
+        *,
+        run_inputs: Mapping[str, Any],
+        namespaces: dict[str, Any],
+        act_threshold: float,
+        hold_threshold: float,
+    ) -> tuple[TriadStepTrace, Any, float, str]:
+        t0 = time.perf_counter()
+        step_id = str(step.get("id") or step.get("step_id") or "s1_gate")
+        out_ns = str(step.get("output_namespace") or step_id)
+        questions = step.get("questions") or [
+            {
+                "id": "proceed",
+                "type": "noul",
+                "instructions": "Is the S0 result sufficient to act without S2 escalation?",
+            }
+        ]
+        state = {
+            "inputs": dict(run_inputs),
+            "outputs": dict(namespaces),
+        }
+
+        if self._jev_ask_fn is not None:
+            raw_decision = self._jev_ask_fn(state, questions)
+        else:
+            pack = JevQuestionPack(questions=list(questions), pack_id=step_id)
+            raw_decision = ask_s1_pack(pack, state=state)
+
+        explicit_tri_state = (
+            raw_decision.get("tri_state")
+            if isinstance(raw_decision, Mapping)
+            else None
+        )
+        if isinstance(explicit_tri_state, str) and explicit_tri_state in (
+            "act",
+            "hold",
+            "escalate",
+        ):
+            tri_state = explicit_tri_state
+        else:
+            tri_state = decide_tri_state(
+                raw_decision,
+                act_threshold=act_threshold,
+                hold_threshold=hold_threshold,
+            )
+        est_cost = estimate_hosted_jev_cost_usd(
+            input_tokens=max(1, len(json.dumps(state)) // 4),
+            output_tokens=0,
+        )
+        output_obj = {
+            "model": HOSTED_JEV_MODEL_ID,
+            "tri_state": tri_state,
+            "decision": raw_decision if isinstance(raw_decision, Mapping) else str(raw_decision),
+        }
+        namespaces[out_ns] = output_obj
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        trace = TriadStepTrace(
+            step_id=step_id,
+            tier="S1",
+            step_kind=str(step.get("step_kind") or "jev_s1_gate"),
+            status="ok",
+            latency_ms=latency_ms,
+            output_namespace=out_ns,
+            output=output_obj,
+        )
+        return trace, output_obj, est_cost, tri_state
+
+    def _run_s2_step(
+        self,
+        step: Mapping[str, Any],
+        *,
+        skill_id: str,
+        run_inputs: Mapping[str, Any],
+        namespaces: dict[str, Any],
+    ) -> tuple[TriadStepTrace, Any, float]:
+        t0 = time.perf_counter()
+        step_id = str(step.get("id") or step.get("step_id") or "s2_escalate")
+        out_ns = str(step.get("output_namespace") or step_id)
+        prompt = str(
+            step.get("prompt")
+            or f"Resolve escalated SmartScript {skill_id!r} with context: {json.dumps(namespaces, default=str)}"
+        )
+        messages = [{"role": "user", "content": prompt}]
+
+        if self._s2_client is not None:
+            raw_resp = self._s2_client(
+                messages=messages,
+                model=OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL,
+                provider={"sort": "price"},
+                inputs=dict(run_inputs),
+                namespaces=dict(namespaces),
+            )
+        else:
+            raw_resp = _default_openrouter_s2_call(
+                messages,
+                model=OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL,
+            )
+
+        in_tokens = max(1, len(prompt) // 4)
+        out_tokens = max(1, len(json.dumps(raw_resp, default=str)) // 4)
+        est_cost = (
+            (in_tokens / 1_000_000.0) * OPENROUTER_DEEPSEEK_V41_1214_INPUT_USD_PER_1M
+            + (out_tokens / 1_000_000.0) * OPENROUTER_DEEPSEEK_V41_1214_OUTPUT_USD_PER_1M
+        )
+        output_obj = {
+            "model": OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL,
+            "response": raw_resp,
+        }
+        namespaces[out_ns] = output_obj
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        trace = TriadStepTrace(
+            step_id=step_id,
+            tier="S2",
+            step_kind=str(step.get("step_kind") or "s2_llm"),
+            status="ok",
+            latency_ms=latency_ms,
+            output_namespace=out_ns,
+            output=output_obj,
+        )
+        return trace, output_obj, est_cost
+
+
+def execute_triad_smartscript(
+    pack_or_skill_id: str | Mapping[str, Any] | Path,
+    inputs: Mapping[str, Any] | None = None,
+    **kwargs: Any,
+) -> TriadCascadeReceipt:
+    """Convenience entrypoint creating a :class:`TriadComposerEngine` and running one pack."""
+    engine = TriadComposerEngine(**kwargs)
+    return engine.execute(pack_or_skill_id, inputs=inputs)

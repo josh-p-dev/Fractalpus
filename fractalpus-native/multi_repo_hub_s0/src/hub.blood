@@ -1,0 +1,404 @@
+namespace multi_repo_hub_s0
+
+@derive(Eq, Show, std.Json)
+pub struct HealthReceipt {
+    pub ok: bool,
+    pub crate: str,
+    pub version: str,
+    pub zero_gil: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AggregateReceipt {
+    pub ok: bool,
+    pub crate: str,
+    pub zero_gil: bool,
+    pub enrolled_repos_count: u64,
+    pub active_repos_count: u64,
+    pub degraded_repos_count: u64,
+    pub total_tick_count: u64,
+    pub total_error_count: u64,
+    pub hud_status: str,
+}
+
+pub fn health_json() -> str needs {} {
+    "{\"ok\":true,\"crate\":\"multi_repo_hub_s0\",\"version\":\"0.1.0\",\"zero_gil\":true}"
+}
+
+priv fn empty_aggregate_json() -> str needs {} {
+    std.json.encode(AggregateReceipt {
+        ok: true,
+        crate: "multi_repo_hub_s0",
+        zero_gil: true,
+        enrolled_repos_count: 0u64,
+        active_repos_count: 0u64,
+        degraded_repos_count: 0u64,
+        total_tick_count: 0u64,
+        total_error_count: 0u64,
+        hud_status: "healthy",
+    })
+}
+
+priv fn is_ws(b: u8) -> bool needs {} {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn skip_ws(bs: [u8], pos: u64) -> u64 needs {} {
+    let i = pos
+    let n = bs.len()
+    while i < n && is_ws(bs[i]) {
+        i += 1u64
+    }
+    i
+}
+
+// Reads a JSON string starting at opening quote bs[pos] == '"'.
+// Returns (decoded_key, next_pos_after_closing_quote) or ("", bs.len()) on error.
+priv fn read_json_string(bs: [u8], pos: u64) -> (str, u64) needs {} {
+    let n = bs.len()
+    if pos >= n || bs[pos] != 34u8 {
+        return ("", n)
+    }
+    let i = pos + 1u64
+    let buf = std.bytes.Bytes.new()
+    while i < n {
+        let ch = bs[i]
+        if ch == 92u8 {
+            // escape sequence
+            i += 1u64
+            if i >= n {
+                return ("", n)
+            }
+            let esc = bs[i]
+            if esc == 34u8 || esc == 92u8 || esc == 47u8 {
+                buf.push_byte(esc)
+            } else if esc == 110u8 {
+                buf.push_byte(10u8)
+            } else if esc == 114u8 {
+                buf.push_byte(13u8)
+            } else if esc == 116u8 {
+                buf.push_byte(9u8)
+            } else {
+                buf.push_byte(esc)
+            }
+            i += 1u64
+        } else if ch == 34u8 {
+            let s = buf.to_str() catch {
+                std.Malformed { .. } => return ("", n)
+            }
+            return (s, i + 1u64)
+        } else {
+            buf.push_byte(ch)
+            i += 1u64
+        }
+    }
+    ("", n)
+}
+
+// Reads an unsigned integer starting at bs[pos].
+// Returns (value, next_pos).
+priv fn read_json_u64(bs: [u8], pos: u64) -> (u64, u64) needs {} {
+    let n = bs.len()
+    let i = skip_ws(bs, pos)
+    let neg = false
+    if i < n && bs[i] == 45u8 {
+        neg = true
+        i += 1u64
+    }
+    let val: u64 = 0u64
+    while i < n && bs[i] >= 48u8 && bs[i] <= 57u8 {
+        let digit = (bs[i] - 48u8).to_u64()
+        val = val * 10u64 + digit
+        i += 1u64
+    }
+    if neg {
+        return (0u64, i)
+    }
+    (val, i)
+}
+
+// Skips any JSON value starting at bs[pos] and returns the index right after it.
+priv fn skip_json_value(bs: [u8], pos: u64) -> u64 needs {} {
+    let n = bs.len()
+    let i = skip_ws(bs, pos)
+    if i >= n {
+        return n
+    }
+    let ch = bs[i]
+    if ch == 34u8 {
+        let (_, next) = read_json_string(bs, i)
+        return next
+    }
+    if ch == 123u8 || ch == 91u8 {
+        // object or array: match braces/brackets iteratively
+        let depth: u64 = 1u64
+        i += 1u64
+        while i < n && depth > 0u64 {
+            let c = bs[i]
+            if c == 34u8 {
+                let (_, next) = read_json_string(bs, i)
+                i = next
+            } else if c == 123u8 || c == 91u8 {
+                depth += 1u64
+                i += 1u64
+            } else if c == 125u8 || c == 93u8 {
+                depth -= 1u64
+                i += 1u64
+            } else {
+                i += 1u64
+            }
+        }
+        return i
+    }
+    // primitive (number, true, false, null)
+    while i < n {
+        let c = bs[i]
+        if c == 44u8 || c == 125u8 || c == 93u8 || is_ws(c) {
+            break
+        }
+        i += 1u64
+    }
+    i
+}
+
+// Counts elements in a JSON array `[...]` starting at bs[pos] == '['.
+// Returns (element_count, next_pos_after_closing_bracket).
+priv fn count_json_array_elements(bs: [u8], pos: u64) -> (u64, u64) needs {} {
+    let n = bs.len()
+    let i = skip_ws(bs, pos)
+    if i >= n || bs[i] != 91u8 {
+        return (0u64, skip_json_value(bs, i))
+    }
+    i += 1u64
+    let count: u64 = 0u64
+    while i < n {
+        i = skip_ws(bs, i)
+        if i >= n {
+            break
+        }
+        if bs[i] == 93u8 {
+            return (count, i + 1u64)
+        }
+        if bs[i] == 44u8 {
+            i += 1u64
+            continue
+        }
+        i = skip_json_value(bs, i)
+        count += 1u64
+    }
+    (count, i)
+}
+
+// Scans a single repo object `{ ... }` starting at bs[pos] == '{'.
+// Returns (is_active, is_degraded, tick_count, error_count, next_pos).
+priv fn scan_repo_object(bs: [u8], pos: u64) -> (bool, bool, u64, u64, u64) needs {} {
+    let n = bs.len()
+    let i = skip_ws(bs, pos)
+    if i >= n || bs[i] != 123u8 {
+        let next = skip_json_value(bs, i)
+        return (false, false, 0u64, 0u64, next)
+    }
+    i += 1u64
+    let ticks: u64 = 0u64
+    let errs: u64 = 0u64
+    let has_status = false
+    let status_val = ""
+    let has_active = false
+    let active_val = false
+
+    while i < n {
+        i = skip_ws(bs, i)
+        if i >= n {
+            break
+        }
+        if bs[i] == 125u8 {
+            i += 1u64
+            break
+        }
+        if bs[i] == 44u8 {
+            i += 1u64
+            continue
+        }
+        if bs[i] != 34u8 {
+            // malformed key, bail out of object
+            return (false, true, ticks, errs, skip_json_value(bs, i))
+        }
+        let (key, after_key) = read_json_string(bs, i)
+        i = skip_ws(bs, after_key)
+        if i >= n || bs[i] != 58u8 {
+            return (false, true, ticks, errs, n)
+        }
+        i = skip_ws(bs, i + 1u64)
+        if key == "tick_count" || key == "ticks" {
+            let (v, next) = read_json_u64(bs, i)
+            ticks = v
+            i = next
+        } else if key == "error_count" || key == "errors" {
+            let (v, next) = read_json_u64(bs, i)
+            errs = v
+            i = next
+        } else if key == "last_errors" {
+            let (v, next) = count_json_array_elements(bs, i)
+            if v > errs {
+                errs = v
+            }
+            i = next
+        } else if key == "status" {
+            if i < n && bs[i] == 34u8 {
+                let (sv, next) = read_json_string(bs, i)
+                has_status = true
+                status_val = sv
+                i = next
+            } else {
+                i = skip_json_value(bs, i)
+            }
+        } else if key == "active" {
+            if i + 4u64 <= n && bs[i] == 116u8 && bs[i + 1u64] == 114u8 && bs[i + 2u64] == 117u8 && bs[i + 3u64] == 101u8 {
+                has_active = true
+                active_val = true
+                i += 4u64
+            } else if i + 5u64 <= n && bs[i] == 102u8 && bs[i + 1u64] == 97u8 && bs[i + 2u64] == 108u8 && bs[i + 3u64] == 115u8 && bs[i + 4u64] == 101u8 {
+                has_active = true
+                active_val = false
+                i += 5u64
+            } else {
+                i = skip_json_value(bs, i)
+            }
+        } else {
+            i = skip_json_value(bs, i)
+        }
+    }
+
+    let degraded = errs > 0u64
+    if has_status {
+        if status_val == "degraded" || status_val == "error" || status_val == "unhealthy" || status_val == "failed" {
+            degraded = true
+        }
+    }
+    let active = false
+    if !degraded {
+        if has_status {
+            if status_val == "active" || status_val == "healthy" || status_val == "running" {
+                active = true
+            }
+        } else if has_active {
+            active = active_val
+        } else {
+            active = true
+        }
+    }
+    (active, degraded, ticks, errs, i)
+}
+
+pub fn aggregate_registry_json(raw: str) -> str needs {} {
+    if raw.is_empty() {
+        return empty_aggregate_json()
+    }
+    let raw_bytes = std.bytes.of_str(raw)
+    let n = raw_bytes.len()
+    let i = skip_ws(raw_bytes, 0u64)
+    if i >= n || raw_bytes[i] != 123u8 {
+        return empty_aggregate_json()
+    }
+    i += 1u64
+
+    let enrolled: u64 = 0u64
+    let active_count: u64 = 0u64
+    let degraded_count: u64 = 0u64
+    let total_ticks: u64 = 0u64
+    let total_errors: u64 = 0u64
+
+    while i < n {
+        i = skip_ws(raw_bytes, i)
+        if i >= n {
+            break
+        }
+        if raw_bytes[i] == 125u8 {
+            break
+        }
+        if raw_bytes[i] == 44u8 {
+            i += 1u64
+            continue
+        }
+        if raw_bytes[i] != 34u8 {
+            return empty_aggregate_json()
+        }
+        let (top_key, after_top_key) = read_json_string(raw_bytes, i)
+        i = skip_ws(raw_bytes, after_top_key)
+        if i >= n || raw_bytes[i] != 58u8 {
+            return empty_aggregate_json()
+        }
+        i = skip_ws(raw_bytes, i + 1u64)
+        if top_key == "repos" {
+            if i >= n || raw_bytes[i] != 123u8 {
+                return empty_aggregate_json()
+            }
+            i += 1u64
+            while i < n {
+                i = skip_ws(raw_bytes, i)
+                if i >= n {
+                    break
+                }
+                if raw_bytes[i] == 125u8 {
+                    i += 1u64
+                    break
+                }
+                if raw_bytes[i] == 44u8 {
+                    i += 1u64
+                    continue
+                }
+                if raw_bytes[i] != 34u8 {
+                    return empty_aggregate_json()
+                }
+                let (_, after_repo_key) = read_json_string(raw_bytes, i)
+                i = skip_ws(raw_bytes, after_repo_key)
+                if i >= n || raw_bytes[i] != 58u8 {
+                    return empty_aggregate_json()
+                }
+                i = skip_ws(raw_bytes, i + 1u64)
+                let (is_active, is_degraded, ticks, errs, next) = scan_repo_object(raw_bytes, i)
+                enrolled += 1u64
+                if is_active {
+                    active_count += 1u64
+                }
+                if is_degraded {
+                    degraded_count += 1u64
+                }
+                total_ticks += ticks
+                total_errors += errs
+                i = next
+            }
+        } else {
+            i = skip_json_value(raw_bytes, i)
+        }
+    }
+
+    let hud_status = if degraded_count > 0u64 || total_errors > 0u64 {
+        "degraded"
+    } else {
+        "healthy"
+    }
+
+    std.json.encode(AggregateReceipt {
+        ok: true,
+        crate: "multi_repo_hub_s0",
+        zero_gil: true,
+        enrolled_repos_count: enrolled,
+        active_repos_count: active_count,
+        degraded_repos_count: degraded_count,
+        total_tick_count: total_ticks,
+        total_error_count: total_errors,
+        hud_status,
+    })
+}
+
+pub fn aggregate_registry_file(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() {
+        return empty_aggregate_json()
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return empty_aggregate_json(),
+        std.Malformed { .. } => return empty_aggregate_json(),
+    }
+    aggregate_registry_json(text)
+}

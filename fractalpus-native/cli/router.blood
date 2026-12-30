@@ -170,6 +170,14 @@ priv fn route_args(args: [str]) -> RouteResult needs {} {
                 stderr: "",
             }
         }
+        "multi-repo-hub-s0" => {
+            let body = multi_repo_hub_s0.health_json()
+            RouteResult {
+                exit_code: 0,
+                stdout: "$body\n",
+                stderr: "",
+            }
+        }
         "--help" | "-h" | "help" => {
             RouteResult {
                 exit_code: 0,

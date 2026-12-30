@@ -38,11 +38,13 @@ Package {
         Dep { name: "input_lease_arbiter", source: .Path { path: "../input_lease_arbiter" }, caps: [.Clock, .Env, .Random, .Stdio] }
         Dep { name: "memory_cone_s0", source: .Path { path: "../memory_cone_s0" }, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "disjoint_glob_s0", source: .Path { path: "../disjoint_glob_s0" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
+        Dep { name: "multi_repo_hub_s0", source: .Path { path: "../multi_repo_hub_s0" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
         Dep { name: "stigmergy_s0", source: .Path { path: "../stigmergy_s0" }, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "release_verify_s0", source: .Path { path: "../release_verify_s0" }, caps: [.Env, .Fs, .Random, .Stdio] }
         Dep { name: "bus_router_s0", source: .Path { path: "../bus_router_s0" }, caps: [.Clock, .Env, .Stdio] }
         Dep { name: "train_queue_s0", source: .Path { path: "../train_queue_s0" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
         Dep { name: "world_state_delta_s0", source: .Path { path: "../world_state_delta_s0" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
+        Dep { name: "cutover_oracle_s0", source: .Path { path: "../cutover_oracle_s0" }, caps: [.Env, .Stdio] }
         Dep { name: "worktree_diff_s0", source: .Path { path: "../worktree_diff_s0" }, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "sys_ffi", source: .Path { path: "../sys_ffi" }, caps: [.Fs, .Process], allow_ffi: true }
     ]

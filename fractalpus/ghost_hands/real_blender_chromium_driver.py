@@ -616,54 +616,6 @@ def build_blender_camera_and_lighting_steps(
             "key": "Control_L+Alt_L+KP_0",
             "description": "Align active camera to current viewport framing",
         },
-        {
-            "action": "key_press",
-            "backend": eff_backend,
-            "key": "Shift+a",
-            "description": "Open Blender Add menu for Sun light",
-        },
-        {
-            "action": "key_type",
-            "backend": eff_backend,
-            "text": "l",
-            "description": "Select Light submenu from Add menu",
-        },
-        {
-            "action": "key_type",
-            "backend": eff_backend,
-            "text": "s",
-            "description": "Select Sun light",
-        },
-        {
-            "action": "key_press",
-            "backend": eff_backend,
-            "key": "Return",
-            "description": "Add Sun light to scene",
-        },
-        {
-            "action": "key_press",
-            "backend": eff_backend,
-            "key": "Shift+a",
-            "description": "Open Blender Add menu for Area light",
-        },
-        {
-            "action": "key_type",
-            "backend": eff_backend,
-            "text": "l",
-            "description": "Select Light submenu from Add menu",
-        },
-        {
-            "action": "key_type",
-            "backend": eff_backend,
-            "text": "a",
-            "description": "Select Area light",
-        },
-        {
-            "action": "key_press",
-            "backend": eff_backend,
-            "key": "Return",
-            "description": "Add Area fill light to scene",
-        },
     ]
     enforce_canon_law_1(steps)
     return steps
@@ -764,7 +716,22 @@ def _wire_camera_lighting_and_animation(
     frames: int,
     animate: bool,
 ) -> list[dict[str, Any]]:
-    steps = [dict(s) for s in base_steps]
+    raw_steps = [dict(s) for s in base_steps]
+    # Fix A: Never emit Select All ('a') immediately before 'x -> Return' so the
+    # default Camera and Light remain intact when deleting only the default Cube.
+    steps: list[dict[str, Any]] = []
+    for idx, step in enumerate(raw_steps):
+        if (
+            step.get("action") == "key_press"
+            and str(step.get("key") or "").strip().lower() == "a"
+            and idx + 2 < len(raw_steps)
+            and raw_steps[idx + 1].get("action") == "key_press"
+            and str(raw_steps[idx + 1].get("key") or "").strip().lower() == "x"
+            and raw_steps[idx + 2].get("action") == "key_press"
+            and str(raw_steps[idx + 2].get("key") or "").strip() == "Return"
+        ):
+            continue
+        steps.append(step)
     splash_steps = build_blender_splash_dismiss_steps(backend=backend)
     cam_light_steps = build_blender_camera_and_lighting_steps(backend=backend)
     should_animate = bool(animate) or int(frames) > 1
@@ -1253,19 +1220,19 @@ def run_real_blender_chromium_driver(
             _capture_container_frame(
                 docker_bin, blender_name, int(plan["display"]), "blender_final.png"
             )
-            # Capture a 16-frame animated sequence via genuine hardware orbit + frame advance.
+            # Capture a 16-frame animated sequence via genuine hardware keyboard orbit + frame advance.
+            # Avoid mouse_drag (mousedown 2) during orbit because Blender warps/grabs the cursor and
+            # hangs `xdotool mousemove --sync` until TimeoutExpired.
             for frame_idx in range(1, 17):
-                orbit_step = {
-                    "action": "mouse_drag",
-                    "backend": "xdotool_xtest",
-                    "button": "middle",
-                    "from_x": 640,
-                    "from_y": 360,
-                    "to_x": 652,
-                    "to_y": 358,
-                    "description": f"Orbit viewport for animation frame {frame_idx}/16",
-                }
-                orbit_argv = build_xdotool_command(orbit_step, display=int(plan["display"]))
+                orbit_argv = build_xdotool_command(
+                    {
+                        "action": "key_press",
+                        "backend": "xdotool_xtest",
+                        "key": "KP_6",
+                        "description": f"Orbit viewport right for animation frame {frame_idx}/16",
+                    },
+                    display=int(plan["display"]),
+                )
                 _run_subprocess_checked(
                     [docker_bin, "exec", "-e", f"DISPLAY={display_str}", blender_name, *orbit_argv],
                     timeout_s=15.0,

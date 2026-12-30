@@ -8,16 +8,16 @@ NEVER kills, stops, or restarts any process.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from datetime import datetime, timezone
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import subprocess
 import time
-from typing import Any, Callable
+from collections.abc import Callable, Mapping
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 from fractalpus.doctor_cells._common import _sha256_file
 from fractalpus.doctor_cells.native_blood import (
@@ -199,11 +199,7 @@ def _parse_timestamp_value(raw: Any) -> tuple[float | None, str | None]:
 
 def _is_timestamp_or_duration_key(key: str) -> bool:
     low = key.lower()
-    return (
-        low in _NUMERIC_TIMESTAMP_EXACT_KEYS
-        or low.endswith("_ts")
-        or low.endswith("_at")
-    )
+    return low in _NUMERIC_TIMESTAMP_EXACT_KEYS or low.endswith(("_ts", "_at"))
 
 
 def _find_invalid_numeric_fields(
@@ -228,11 +224,10 @@ def _find_invalid_numeric_fields(
                         bad.append(path)
                 elif isinstance(val, str) and val.strip():
                     low = key.lower()
-                    if low in _NUMERIC_TIMESTAMP_EXACT_KEYS or low.endswith("_ts"):
+                    if low in _NUMERIC_TIMESTAMP_EXACT_KEYS or low.endswith("_ts") or (
+                        low.endswith("_at") or low in _HEARTBEAT_LANE_TIMESTAMP_KEYS
+                    ) and _parse_iso_ts(val) is None:
                         bad.append(path)
-                    elif low.endswith("_at") or low in _HEARTBEAT_LANE_TIMESTAMP_KEYS:
-                        if _parse_iso_ts(val) is None:
-                            bad.append(path)
             if isinstance(val, (Mapping, list)):
                 bad.extend(_find_invalid_numeric_fields(val, prefix=path))
     elif isinstance(obj, list):
@@ -346,9 +341,12 @@ def check_pid_lock_liveness(
     base["repo_dir"] = repo_dir
 
     invalid_ts_fields = _find_invalid_numeric_fields(data)
-    if "started_utc" in data and data.get("started_utc") not in (None, ""):
-        if _parse_iso_ts(data.get("started_utc")) is None:
-            invalid_ts_fields.append("started_utc")
+    if (
+        "started_utc" in data
+        and data.get("started_utc") not in (None, "")
+        and _parse_iso_ts(data.get("started_utc")) is None
+    ):
+        invalid_ts_fields.append("started_utc")
     if invalid_ts_fields:
         issues.append("pid_lock_invalid_timestamp")
 
@@ -1339,7 +1337,7 @@ def verify_workspace_parity(
             )
 
             eff_shifts_dir = Path(resolve_default_shifts_dir(root))
-        except Exception:
+        except (ImportError, OSError, AttributeError, TypeError, ValueError):
             eff_shifts_dir = root / ".ops" / "shifts"
 
     pid_lock = check_pid_lock_liveness(pid_path, pid_alive_fn=pid_alive_fn)
@@ -1532,6 +1530,267 @@ def format_verification_summary(report: Mapping[str, Any]) -> str:
     return " ".join(parts)
 
 
+def _receipt_sha256(payload: Any) -> str:
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        default=str,
+        separators=(",", ":"),
+    ).encode("utf-8", errors="replace")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def probe_autopilot_rpc_health(
+    repo_root: Path | str,
+    *,
+    probe_cmd: list[str] | tuple[str, ...] | None = None,
+    probe_fn: Callable[[Path], Any] | None = None,
+    timeout_s: float = 10.0,
+) -> dict[str, Any]:
+    """Strictly read-only RPC/CLI liveness probe for the autopilot daemon."""
+    root = Path(repo_root)
+    checked_utc = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    t0 = time.perf_counter()
+
+    ok = False
+    status = "unhealthy"
+    exit_code = 1
+    issues: list[str] = []
+    warnings: list[str] = []
+
+    if probe_fn is not None:
+        try:
+            raw = probe_fn(root)
+            if isinstance(raw, Mapping):
+                issues = _dedupe([str(x) for x in (raw.get("issues") or []) if str(x)])
+                warnings = _dedupe([str(x) for x in (raw.get("warnings") or []) if str(x)])
+                raw_ec = raw.get("exit_code")
+                if isinstance(raw_ec, int) and not isinstance(raw_ec, bool):
+                    exit_code = raw_ec
+                else:
+                    exit_code = 0 if raw.get("ok", not issues) else 1
+                raw_status = str(raw.get("status") or "").strip().lower()
+                if raw_status in ("healthy", "degraded", "unhealthy"):
+                    status = raw_status
+                elif issues or exit_code != 0:
+                    status = "unhealthy"
+                elif warnings:
+                    status = "degraded"
+                else:
+                    status = "healthy"
+                ok = bool(raw.get("ok", status != "unhealthy" and exit_code == 0))
+            elif isinstance(raw, tuple) and len(raw) >= 1:
+                exit_code = int(raw[0])
+                if exit_code == 0:
+                    ok = True
+                    status = "healthy"
+                else:
+                    ok = False
+                    status = "unhealthy"
+                    issues.append(f"rpc_probe_exit_{exit_code}")
+            elif isinstance(raw, bool):
+                ok = raw
+                exit_code = 0 if raw else 1
+                status = "healthy" if raw else "unhealthy"
+                if not raw:
+                    issues.append("rpc_probe_failed")
+            else:
+                ok = bool(raw)
+                exit_code = 0 if ok else 1
+                status = "healthy" if ok else "unhealthy"
+        except (TimeoutError, subprocess.TimeoutExpired):
+            ok = False
+            status = "unhealthy"
+            exit_code = 124
+            issues.append("rpc_probe_timeout")
+        except Exception as exc:  # noqa: BLE001
+            ok = False
+            status = "unhealthy"
+            exit_code = 1
+            issues.append(f"rpc_probe_error:{type(exc).__name__}")
+    elif probe_cmd is not None:
+        try:
+            proc = subprocess.run(
+                list(probe_cmd),
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                timeout=float(timeout_s),
+                check=False,
+                **windows_silent_subprocess_kwargs(),
+            )
+            exit_code = int(proc.returncode)
+            if exit_code == 0:
+                ok = True
+                status = "healthy"
+            else:
+                ok = False
+                status = "unhealthy"
+                issues.append(f"rpc_probe_exit_{exit_code}")
+        except subprocess.TimeoutExpired:
+            ok = False
+            status = "unhealthy"
+            exit_code = 124
+            issues.append("rpc_probe_timeout")
+        except OSError as exc:
+            ok = False
+            status = "unhealthy"
+            exit_code = 1
+            issues.append(f"rpc_probe_os_error:{type(exc).__name__}")
+    else:
+        lock = check_pid_lock_liveness(root / ".ops" / "autopilot_daemon.pid")
+        state_res = verify_state_files(root)
+        issues = _dedupe([*lock.get("issues", []), *state_res.get("issues", [])])
+        warnings = _dedupe(list(state_res.get("warnings", [])))
+        ok = not issues
+        if issues:
+            status = "unhealthy"
+            exit_code = 1
+        elif warnings:
+            status = "degraded"
+            exit_code = 0
+        else:
+            status = "healthy"
+            exit_code = 0
+
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    receipt_sha256 = _receipt_sha256(
+        {
+            "repo_root": str(root),
+            "ok": ok,
+            "status": status,
+            "exit_code": exit_code,
+            "issues": issues,
+            "warnings": warnings,
+        }
+    )
+    return {
+        "ok": ok,
+        "status": status,
+        "exit_code": exit_code,
+        "latency_ms": latency_ms,
+        "receipt_sha256": receipt_sha256,
+        "issues": issues,
+        "warnings": warnings,
+        "checked_utc": checked_utc,
+        "read_only": True,
+    }
+
+
+def detect_degraded_daemon(
+    repo_root: Path | str,
+    *,
+    pid_alive_fn: Callable[[int], bool] | None = None,
+    now_s: float | None = None,
+    max_state_age_s: float = DEFAULT_STATE_MAX_AGE_S,
+    probe_fn: Callable[[Path], Any] | None = None,
+) -> dict[str, Any]:
+    """Strictly read-only detector for degraded or unhealthy autopilot daemon state."""
+    root = Path(repo_root)
+    lock = check_pid_lock_liveness(
+        root / ".ops" / "autopilot_daemon.pid",
+        pid_alive_fn=pid_alive_fn,
+    )
+    state_res = verify_state_files(
+        root,
+        now_s=now_s,
+        max_age_s=max_state_age_s,
+    )
+    rpc_probe = (
+        probe_autopilot_rpc_health(root, probe_fn=probe_fn)
+        if probe_fn is not None
+        else None
+    )
+
+    hard_issues: list[str] = []
+    soft_warnings: list[str] = []
+    if not lock.get("ok"):
+        hard_issues.extend(lock.get("issues") or ["pid_lock_unhealthy"])
+    hard_issues.extend(state_res.get("issues") or [])
+    soft_warnings.extend(state_res.get("warnings") or [])
+
+    if rpc_probe is not None:
+        if rpc_probe["status"] == "unhealthy":
+            hard_issues.extend(rpc_probe.get("issues") or ["rpc_probe_unhealthy"])
+        elif rpc_probe["status"] == "degraded":
+            soft_warnings.extend(rpc_probe.get("warnings") or ["rpc_probe_degraded"])
+
+    hard_issues = _dedupe(hard_issues)
+    soft_warnings = _dedupe(soft_warnings)
+    reasons = _dedupe([*hard_issues, *soft_warnings])
+
+    if hard_issues:
+        severity = "unhealthy"
+        degraded = True
+        exit_code = 1
+    elif soft_warnings:
+        severity = "degraded"
+        degraded = True
+        exit_code = 1
+    else:
+        severity = "healthy"
+        degraded = False
+        exit_code = 0
+
+    receipt_sha256 = _receipt_sha256(
+        {
+            "repo_root": str(root),
+            "degraded": degraded,
+            "severity": severity,
+            "reasons": reasons,
+            "exit_code": exit_code,
+        }
+    )
+    return {
+        "degraded": degraded,
+        "severity": severity,
+        "reasons": reasons,
+        "exit_code": exit_code,
+        "receipt_sha256": receipt_sha256,
+        "read_only": True,
+    }
+
+
+def diff_health_transition(
+    previous_status: str | None,
+    current_report: Mapping[str, Any],
+    *,
+    now_utc: str = "",
+) -> dict[str, Any]:
+    """Reactively diff autopilot health status transitions with deterministic receipt."""
+    from_status = str(previous_status or "unknown").strip().lower() or "unknown"
+    raw_to = current_report.get("severity") or current_report.get("status") or "unknown"
+    to_status = str(raw_to).strip().lower() or "unknown"
+    changed = from_status != to_status
+    transition = f"{from_status}->{to_status}"
+    raw_ec = current_report.get("exit_code")
+    if isinstance(raw_ec, int) and not isinstance(raw_ec, bool):
+        exit_code = raw_ec
+    else:
+        exit_code = 0 if to_status == "healthy" else 1
+    detected_utc = now_utc or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    receipt_sha256 = _receipt_sha256(
+        {
+            "changed": changed,
+            "from_status": from_status,
+            "to_status": to_status,
+            "transition": transition,
+            "exit_code": exit_code,
+            "detected_utc": detected_utc,
+        }
+    )
+    return {
+        "changed": changed,
+        "from_status": from_status,
+        "to_status": to_status,
+        "transition": transition,
+        "exit_code": exit_code,
+        "receipt_sha256": receipt_sha256,
+        "detected_utc": detected_utc,
+        "read_only": True,
+    }
+
+
 __all__ = [
     "CONSUMER_ID",
     "DEFAULT_STATE_MAX_AGE_S",
@@ -1544,8 +1803,11 @@ __all__ = [
     "build_decision_effect",
     "check_pid_lock_liveness",
     "check_worktree_parity",
+    "detect_degraded_daemon",
+    "diff_health_transition",
     "evaluate_child_alerts",
     "format_verification_summary",
+    "probe_autopilot_rpc_health",
     "verify_locks_only",
     "verify_native_binary_parity",
     "verify_state_files",

@@ -1,0 +1,6 @@
+Package {
+    name: "multi_repo_hub_s0"
+    version: "0.1.0"
+    entry: "multi_repo_hub_s0.main"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+}

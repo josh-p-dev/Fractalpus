@@ -1,0 +1,49 @@
+namespace multi_repo_hub_s0
+
+priv fn usage_text() -> str needs {} {
+    "multi_repo_hub_s0 0.1.0\n\nUsage:\n  multi_repo_hub_s0 health\n  multi_repo_hub_s0 aggregate <path>\n  multi_repo_hub_s0 hud-rollup <path>\n  multi_repo_hub_s0 --version\n  multi_repo_hub_s0 --help\n"
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.is_empty() {
+        std.sys.Stdio.write_out(usage_text())?
+        return 0u8
+    }
+    let cmd = args[0]
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        std.sys.Stdio.write_out(usage_text())?
+        return 0u8
+    }
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        std.sys.Stdio.write_out("multi_repo_hub_s0 0.1.0\n")?
+        return 0u8
+    }
+    if cmd == "health" {
+        let out = health_json()
+        std.sys.Stdio.write_out("$out\n")?
+        return 0u8
+    }
+    if cmd == "aggregate" || cmd == "hud-rollup" {
+        let path = if args.len() > 1u64 { args[1] } else { "" }
+        let out = aggregate_registry_file(path)
+        std.sys.Stdio.write_out("$out\n")?
+        return 0u8
+    }
+    std.sys.Stdio.eprintln("multi_repo_hub_s0: unknown command '$cmd'")
+    2u8
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

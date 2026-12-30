@@ -27,6 +27,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 DEFAULT_STALE_SECONDS = 300.0
 DEFAULT_WORKTREE_TIMEOUT = 1.5
 DEFAULT_DIRTY_TIMEOUT = 0.5
@@ -281,6 +283,7 @@ def _default_command_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
         text=True,
         timeout=DEFAULT_CMD_TIMEOUT,
         check=False,
+        **windows_silent_subprocess_kwargs(),
     )
 
 
@@ -393,6 +396,7 @@ def inspect_worktrees(
             text=True,
             timeout=timeout,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return []
@@ -411,6 +415,7 @@ def inspect_worktrees(
                 text=True,
                 timeout=dirty_timeout,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             if st.returncode == 0:
                 lines = [ln for ln in st.stdout.splitlines() if ln.strip()]
@@ -456,6 +461,7 @@ def inspect_open_prs(
             text=True,
             timeout=effective_timeout,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return []

@@ -9,19 +9,20 @@ from __future__ import annotations
 
 import argparse
 import ast
-from contextlib import contextmanager
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 from fractalpus.smartscripts._primitives import TRACE_MAX_ABORTS, TraceAbortTracker
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
@@ -31,7 +32,7 @@ try:  # Opportunistic reuse when repo scripts/ package is importable.
     from scripts.sync_living_docs import (  # type: ignore[import-not-found]
         _extract_cli_subcommands_ast as _repo_extract_cli_subcommands_ast,
     )
-except Exception:  # pragma: no cover - wheel / PYTHONPATH="" fallback
+except Exception:  # noqa: BLE001 - wheel / PYTHONPATH="" fallback
     _repo_extract_cli_subcommands_ast = None
 
 if os.name == "nt":
@@ -40,23 +41,29 @@ else:  # pragma: no cover - POSIX path
     import fcntl
 
 __all__ = [
+    "BREAKER_STATES",
     "BreakerResult",
+    "CircuitBreakerPolicy",
+    "CircuitBreakerRegistry",
+    "CircuitBreakerTransition",
     "LockContentionError",
-    "fingerprint_cause",
-    "fingerprint_diff",
-    "extract_cli_subcommands",
-    "decode_log_bytes",
-    "file_lock",
-    "probe_indexless_merge_tree",
+    "SmartScriptCircuitBreaker",
     "check_g1_preflight",
     "check_g2_retry_cause",
     "check_g3_freshness_contract",
     "check_g4_author_loop",
     "check_g5_worktree_hygiene",
     "check_g6_payload_merge_gate",
+    "decode_log_bytes",
+    "extract_cli_subcommands",
+    "file_lock",
+    "fingerprint_cause",
+    "fingerprint_diff",
     "main",
+    "probe_indexless_merge_tree",
 ]
 
+BREAKER_STATES = ("closed", "open", "half_open", "demoted")
 _VALID_BREAKERS = frozenset({"G1", "G2", "G3", "G4", "G5", "G6"})
 _VALID_STATUSES = frozenset({"PASS", "TRIP", "VERIFIED_NOOP"})
 
@@ -908,6 +915,235 @@ def check_g6_payload_merge_gate(
             "branch_name": branch_name,
         },
     )
+
+
+@dataclass(frozen=True)
+class CircuitBreakerTransition:
+    """Immutable record of a SmartScript circuit-breaker state transition."""
+
+    skill_id: str
+    from_state: str
+    to_state: str
+    reason: str
+    timestamp_utc: str
+    failure_count: int
+    open_cycles: int
+    drift_detected: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "skill_id": self.skill_id,
+            "from_state": self.from_state,
+            "to_state": self.to_state,
+            "reason": self.reason,
+            "timestamp_utc": self.timestamp_utc,
+            "failure_count": self.failure_count,
+            "open_cycles": self.open_cycles,
+            "drift_detected": self.drift_detected,
+        }
+
+
+@dataclass
+class CircuitBreakerPolicy:
+    """Configurable thresholds for SmartScriptCircuitBreaker."""
+
+    failure_threshold: int = 3
+    cooldown_s: float = 30.0
+    half_open_success_threshold: int = 1
+    demotion_open_cycles: int = 2
+    demote_on_structural_drift: bool = True
+
+
+class SmartScriptCircuitBreaker:
+    """Stateful circuit breaker (`closed` -> `open` -> `half_open` -> `closed` / `demoted`)."""
+
+    def __init__(self, skill_id: str, policy: CircuitBreakerPolicy | None = None) -> None:
+        self.skill_id = str(skill_id)
+        self.policy = policy if policy is not None else CircuitBreakerPolicy()
+        self.state: str = "closed"
+        self.consecutive_failures: int = 0
+        self.open_cycles: int = 0
+        self.half_open_successes: int = 0
+        self.opened_at_s: float | None = None
+        self.last_failure_reason: str | None = None
+        self.transitions: list[CircuitBreakerTransition] = []
+
+    def _record_transition(
+        self,
+        to_state: str,
+        reason: str,
+        *,
+        now_s: float | None = None,
+        drift_detected: bool = False,
+    ) -> CircuitBreakerTransition:
+        ts = time.time() if now_s is None else float(now_s)
+        transition = CircuitBreakerTransition(
+            skill_id=self.skill_id,
+            from_state=self.state,
+            to_state=to_state,
+            reason=reason,
+            timestamp_utc=_utc_iso(ts),
+            failure_count=self.consecutive_failures,
+            open_cycles=self.open_cycles,
+            drift_detected=drift_detected,
+        )
+        self.state = to_state
+        self.transitions.append(transition)
+        return transition
+
+    def allow_execution(self, *, now_s: float | None = None) -> tuple[bool, str]:
+        if self.state == "closed":
+            return True, "closed"
+        if self.state == "demoted":
+            return False, "demoted"
+        if self.state == "open":
+            now = time.time() if now_s is None else float(now_s)
+            cooldown = max(0.0, float(self.policy.cooldown_s))
+            if self.opened_at_s is None or (now - self.opened_at_s) >= cooldown:
+                self.half_open_successes = 0
+                self._record_transition("half_open", "cooldown_elapsed", now_s=now)
+                return True, "half_open_probe"
+            return False, "open_cooldown"
+        return True, "half_open_probe"
+
+    def record_success(self, *, now_s: float | None = None) -> CircuitBreakerTransition | None:
+        if self.state == "closed":
+            self.consecutive_failures = 0
+            return None
+        if self.state == "half_open":
+            self.half_open_successes += 1
+            if self.half_open_successes >= max(1, int(self.policy.half_open_success_threshold)):
+                self.consecutive_failures = 0
+                self.open_cycles = 0
+                self.half_open_successes = 0
+                self.opened_at_s = None
+                return self._record_transition("closed", "half_open_probe_succeeded", now_s=now_s)
+            return None
+        return None
+
+    def record_failure(
+        self,
+        reason: str,
+        *,
+        structural_drift: bool = False,
+        now_s: float | None = None,
+    ) -> CircuitBreakerTransition | None:
+        if self.state == "demoted":
+            return None
+
+        now = time.time() if now_s is None else float(now_s)
+        demotion_cycles = max(1, int(self.policy.demotion_open_cycles))
+        drift_demote = bool(structural_drift and self.policy.demote_on_structural_drift)
+
+        if self.state == "half_open":
+            self.consecutive_failures += 1
+            self.open_cycles += 1
+            self.last_failure_reason = reason
+            if self.open_cycles >= demotion_cycles or drift_demote:
+                return self._record_transition(
+                    "demoted",
+                    reason,
+                    now_s=now,
+                    drift_detected=structural_drift,
+                )
+            self.opened_at_s = now
+            return self._record_transition(
+                "open",
+                reason,
+                now_s=now,
+                drift_detected=structural_drift,
+            )
+
+        if self.state == "closed":
+            self.consecutive_failures += 1
+            self.last_failure_reason = reason
+            failure_threshold = max(1, int(self.policy.failure_threshold))
+            if self.consecutive_failures >= failure_threshold or drift_demote:
+                self.open_cycles += 1
+                if self.open_cycles >= demotion_cycles or (drift_demote and self.policy.demotion_open_cycles <= 1):
+                    return self._record_transition(
+                        "demoted",
+                        reason,
+                        now_s=now,
+                        drift_detected=structural_drift,
+                    )
+                self.opened_at_s = now
+                return self._record_transition(
+                    "open",
+                    reason,
+                    now_s=now,
+                    drift_detected=structural_drift,
+                )
+            return None
+
+        # state == "open"
+        self.last_failure_reason = reason
+        if drift_demote:
+            return self._record_transition(
+                "demoted",
+                reason,
+                now_s=now,
+                drift_detected=structural_drift,
+            )
+        return None
+
+    def demote(self, reason: str, *, now_s: float | None = None) -> CircuitBreakerTransition:
+        self.last_failure_reason = reason
+        return self._record_transition("demoted", reason, now_s=now_s)
+
+    def reset(self, reason: str = "manual_reset", *, now_s: float | None = None) -> CircuitBreakerTransition:
+        self.consecutive_failures = 0
+        self.open_cycles = 0
+        self.half_open_successes = 0
+        self.opened_at_s = None
+        self.last_failure_reason = None
+        return self._record_transition("closed", reason, now_s=now_s)
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "skill_id": self.skill_id,
+            "state": self.state,
+            "consecutive_failures": self.consecutive_failures,
+            "open_cycles": self.open_cycles,
+            "half_open_successes": self.half_open_successes,
+            "opened_at_s": self.opened_at_s,
+            "last_failure_reason": self.last_failure_reason,
+            "policy": {
+                "failure_threshold": self.policy.failure_threshold,
+                "cooldown_s": self.policy.cooldown_s,
+                "half_open_success_threshold": self.policy.half_open_success_threshold,
+                "demotion_open_cycles": self.policy.demotion_open_cycles,
+                "demote_on_structural_drift": self.policy.demote_on_structural_drift,
+            },
+            "transitions": [t.to_dict() for t in self.transitions],
+        }
+
+
+class CircuitBreakerRegistry:
+    """Per-skill registry of SmartScriptCircuitBreaker instances."""
+
+    def __init__(self, default_policy: CircuitBreakerPolicy | None = None) -> None:
+        self.default_policy = default_policy if default_policy is not None else CircuitBreakerPolicy()
+        self._breakers: dict[str, SmartScriptCircuitBreaker] = {}
+
+    def get(
+        self,
+        skill_id: str,
+        *,
+        policy: CircuitBreakerPolicy | None = None,
+    ) -> SmartScriptCircuitBreaker:
+        key = str(skill_id)
+        breaker = self._breakers.get(key)
+        if breaker is None:
+            breaker = SmartScriptCircuitBreaker(
+                key,
+                policy=policy if policy is not None else self.default_policy,
+            )
+            self._breakers[key] = breaker
+        return breaker
+
+    def snapshot(self) -> dict[str, dict[str, Any]]:
+        return {skill_id: breaker.snapshot() for skill_id, breaker in sorted(self._breakers.items())}
 
 
 def _run_self_probe(selected: Sequence[str], *, repo_root: Path) -> dict[str, Any]:

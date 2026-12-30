@@ -3574,6 +3574,23 @@ def verify_deterministic_replay(
     return {"skill_id": skill_id, "execution_id": exec_id, "verified": verified, "succeeded": succeeded, "outputs_match": outputs_match, "receipt_id": receipt.receipt_id, "outputs": deepcopy(receipt.outputs), "ledger_path": str(target_ledger)}
 
 
+def ensure_default_smartscript_packs_seeded(
+    repo_root: Path | str,
+    *,
+    store_dir: Path | str | None = None,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Ensure default Fleet, stack, and real-computer SmartScript v2 packs are seeded."""
+    from fractalpus.smartscripts.fleet_starter_pack import seed_default_smartscripts
+
+    return seed_default_smartscripts(
+        repo_root,
+        store_dir=store_dir,
+        overwrite=overwrite,
+        include_real_computer_packs=True,
+    )
+
+
 # ---------------------------------------------------------------------------
 # CLI self-probe
 # ---------------------------------------------------------------------------

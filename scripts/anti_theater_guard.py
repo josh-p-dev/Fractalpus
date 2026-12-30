@@ -82,6 +82,18 @@ _REPO_PATH_LITERAL_RE = re.compile(
     r"^(?:tests/test_[^/]+\.py|scripts/[^/]+\.py|fractalpus/.+\.py)$"
 )
 
+_INVENTORY_NAME_RE = re.compile(
+    r"(?:pcp_roles|cli_commands|pcp_levels|skills|roles|commands|levels|hooks|workflows|subcommands)",
+    re.IGNORECASE,
+)
+_EXPECTED_INVENTORY_NAME_RE = re.compile(
+    r"^EXPECTED_(?:SKILLS|COMMANDS|ROLES|FILES|WORKFLOWS)\b",
+    re.IGNORECASE,
+)
+_INVENTORY_FILENAME_RE = re.compile(r"\.(?:py|md|json|ya?ml)$", re.IGNORECASE)
+_REPO_ROOT_VAR_RE = re.compile(r"^(?:repo_?root|project_?root|root|base_?dir)$", re.IGNORECASE)
+_REPO_DOC_FILES = {"readme.md", "agents.md", "changelog.md", "llms.txt"}
+
 
 def windows_silent_subprocess_kwargs() -> dict[str, Any]:
     """Return pure-stdlib subprocess kwargs that prevent console popups on Windows."""
@@ -566,45 +578,87 @@ def _check_diff_ssot_shadows(
     return findings
 
 
+def _extract_literal_collection_elts(node: ast.AST) -> list[ast.expr] | None:
+    """Return element list for literal list/tuple/set/frozenset nodes."""
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return node.elts
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "frozenset"
+        and node.args
+        and isinstance(node.args[0], (ast.List, ast.Tuple, ast.Set))
+    ):
+        return node.args[0].elts
+    return None
+
+
+def _is_int_constant(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, int)
+        and not isinstance(node.value, bool)
+    )
+
+
+def _expr_references_inventory_name(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and _INVENTORY_NAME_RE.search(sub.id):
+            return True
+        if isinstance(sub, ast.Attribute) and _INVENTORY_NAME_RE.search(sub.attr):
+            return True
+        if (
+            isinstance(sub, ast.Constant)
+            and isinstance(sub.value, str)
+            and _INVENTORY_NAME_RE.search(sub.value)
+        ):
+            return True
+    return False
+
+
+def _is_inventory_len_call(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "len"
+        and len(node.args) == 1
+        and _expr_references_inventory_name(node.args[0])
+    )
+
+
+def _is_node_touched(node: ast.AST, added_set: set[int]) -> bool:
+    start_line = getattr(node, "lineno", 0)
+    end_line = getattr(node, "end_lineno", start_line)
+    return any(ln in added_set for ln in range(start_line, end_line + 1))
+
+
 def _check_diff_hand_rolled_file_lists(
     repo_root: Path,
     rel_path: str,
     added_lines: dict[int, str],
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], set[int]]:
     norm = rel_path.replace("\\", "/")
     if not norm.endswith(".py"):
-        return []
+        return [], set()
     full_path = repo_root / norm
     if not full_path.is_file():
-        return []
+        return [], set()
     try:
         tree = ast.parse(full_path.read_text(encoding="utf-8"), filename=norm)
     except (OSError, SyntaxError, UnicodeDecodeError):
-        return []
+        return [], set()
 
     added_set = set(added_lines)
     findings: list[dict[str, Any]] = []
     seen_lines: set[int] = set()
 
     for node in ast.walk(tree):
-        elts: list[ast.expr] | None = None
-        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-            elts = node.elts
-        elif (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "frozenset"
-            and node.args
-            and isinstance(node.args[0], (ast.List, ast.Tuple, ast.Set))
-        ):
-            elts = node.args[0].elts
-
+        elts = _extract_literal_collection_elts(node)
         if not elts or len(elts) <= 6:
             continue
 
         start_line = getattr(node, "lineno", 0)
-        end_line = getattr(node, "end_lineno", start_line)
-        if not any(ln in added_set for ln in range(start_line, end_line + 1)):
+        if not _is_node_touched(node, added_set):
             continue
         if start_line in seen_lines:
             continue
@@ -631,6 +685,301 @@ def _check_diff_hand_rolled_file_lists(
                     ),
                 }
             )
+    return findings, seen_lines
+
+
+def _extract_path_div_parts(node: ast.AST) -> tuple[str | None, list[str]]:
+    """Decompose ``ROOT / 'docs' / 'a.md'`` into ``('ROOT', ['docs', 'a.md'])``."""
+    parts: list[str] = []
+    cur: ast.AST = node
+    while True:
+        if isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Div):
+            if isinstance(cur.right, ast.Constant) and isinstance(cur.right.value, str):
+                parts.append(cur.right.value)
+                cur = cur.left
+                continue
+            return None, []
+        if (
+            isinstance(cur, ast.Call)
+            and isinstance(cur.func, ast.Attribute)
+            and cur.func.attr == "joinpath"
+            and all(isinstance(a, ast.Constant) and isinstance(a.value, str) for a in cur.args)
+        ):
+            for arg in reversed(cur.args):
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                    parts.append(arg.value)
+            cur = cur.func.value
+            continue
+        break
+    parts.reverse()
+    if isinstance(cur, ast.Name):
+        return cur.id, parts
+    if isinstance(cur, ast.Attribute):
+        return cur.attr, parts
+    return None, []
+
+
+def _is_repo_doc_expr(node: ast.AST) -> bool:
+    base_name, raw_parts = _extract_path_div_parts(node)
+    if not base_name or not raw_parts:
+        return False
+    if not _REPO_ROOT_VAR_RE.match(base_name):
+        return False
+    joined = "/".join(p.strip("/\\").replace("\\", "/") for p in raw_parts if p).lower()
+    if joined in _REPO_DOC_FILES:
+        return True
+    if joined.startswith("docs/") and joined.endswith(".md"):
+        return True
+    return False
+
+
+def _check_diff_cement_exact_count_snapshot(
+    tree: ast.AST,
+    norm: str,
+    added_set: set[int],
+) -> list[dict[str, Any]]:
+    if not (norm.startswith("tests/") and norm.endswith(".py")):
+        return []
+    findings: list[dict[str, Any]] = []
+    seen_lines: set[int] = set()
+    remediation = "Assert >= 1 or required subset/membership instead of freezing exact repo counts."
+
+    for node in ast.walk(tree):
+        start_line = getattr(node, "lineno", 0)
+        if start_line in seen_lines or not _is_node_touched(node, added_set):
+            continue
+        if isinstance(node, ast.Assert) and isinstance(node.test, ast.Compare):
+            operands = [node.test.left, *node.test.comparators]
+            for left, op, right in zip(operands, node.test.ops, operands[1:]):
+                if not isinstance(op, ast.Eq):
+                    continue
+                if (_is_inventory_len_call(left) and _is_int_constant(right)) or (
+                    _is_int_constant(left) and _is_inventory_len_call(right)
+                ):
+                    seen_lines.add(start_line)
+                    findings.append(
+                        {
+                            "rule": "cement_exact_count_snapshot",
+                            "file": norm,
+                            "line": start_line,
+                            "message": (
+                                "Test asserts exact equality between len(...) of a repo-inventory "
+                                "name and an integer literal."
+                            ),
+                            "remediation": remediation,
+                        }
+                    )
+                    break
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "assertEqual"
+            and len(node.args) >= 2
+        ):
+            first, second = node.args[0], node.args[1]
+            if (_is_inventory_len_call(first) and _is_int_constant(second)) or (
+                _is_int_constant(first) and _is_inventory_len_call(second)
+            ):
+                seen_lines.add(start_line)
+                findings.append(
+                    {
+                        "rule": "cement_exact_count_snapshot",
+                        "file": norm,
+                        "line": start_line,
+                        "message": (
+                            "Test calls assertEqual comparing len(...) of a repo-inventory "
+                            "name against an integer literal."
+                        ),
+                        "remediation": remediation,
+                    }
+                )
+    return findings
+
+
+def _check_diff_cement_hardcoded_inventory_tuple(
+    tree: ast.AST,
+    norm: str,
+    added_set: set[int],
+    hand_rolled_lines: set[int],
+) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    seen_lines: set[int] = set()
+    remediation = (
+        "Derive inventory dynamically via Path.glob/rglob/pkgutil or assert required "
+        "subset membership instead of hardcoding snapshot tuples."
+    )
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and node.value is not None:
+            targets: list[ast.expr] = node.targets
+            value: ast.expr = node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets = [node.target]
+            value = node.value
+        else:
+            continue
+        elts = _extract_literal_collection_elts(value)
+        if not elts:
+            continue
+        start_line = getattr(node, "lineno", 0)
+        if start_line in seen_lines or not _is_node_touched(node, added_set):
+            continue
+        matched_name: str | None = None
+        for tgt in targets:
+            name = (
+                tgt.id
+                if isinstance(tgt, ast.Name)
+                else tgt.attr if isinstance(tgt, ast.Attribute) else None
+            )
+            if name and _EXPECTED_INVENTORY_NAME_RE.match(name):
+                matched_name = name
+                break
+        if matched_name is not None:
+            seen_lines.add(start_line)
+            findings.append(
+                {
+                    "rule": "cement_hardcoded_inventory_tuple",
+                    "file": norm,
+                    "line": start_line,
+                    "message": (
+                        f"Added hardcoded inventory collection assigned to '{matched_name}'."
+                    ),
+                    "remediation": remediation,
+                }
+            )
+
+    for node in ast.walk(tree):
+        elts = _extract_literal_collection_elts(node)
+        if not elts or len(elts) <= 6:
+            continue
+        start_line = getattr(node, "lineno", 0)
+        if start_line in seen_lines or start_line in hand_rolled_lines:
+            continue
+        if not _is_node_touched(node, added_set):
+            continue
+        matching = sum(
+            1
+            for elt in elts
+            if isinstance(elt, ast.Constant)
+            and isinstance(elt.value, str)
+            and _INVENTORY_FILENAME_RE.search(elt.value.strip())
+        )
+        if matching > 6:
+            seen_lines.add(start_line)
+            findings.append(
+                {
+                    "rule": "cement_hardcoded_inventory_tuple",
+                    "file": norm,
+                    "line": start_line,
+                    "message": (
+                        f"Added literal collection lists {matching} filename literals (>6)."
+                    ),
+                    "remediation": remediation,
+                }
+            )
+    return findings
+
+
+def _check_diff_cement_doc_prose_snapshot(
+    tree: ast.AST,
+    norm: str,
+    added_set: set[int],
+) -> list[dict[str, Any]]:
+    if not (norm.startswith("tests/") and norm.endswith(".py")):
+        return []
+    scopes: list[list[ast.stmt]] = []
+    if isinstance(tree, ast.Module):
+        scopes.append(tree.body)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            scopes.append(node.body)
+
+    findings: list[dict[str, Any]] = []
+    seen_lines: set[int] = set()
+    remediation = (
+        "Test behavioral contracts or structured metadata/temp-dir fixtures instead "
+        "of freezing real repo doc prose."
+    )
+
+    for scope_stmts in scopes:
+        scope_nodes = _iter_scope_nodes(scope_stmts)
+        if not any(_is_repo_doc_expr(n) for n in scope_nodes):
+            continue
+        for node in scope_nodes:
+            start_line = getattr(node, "lineno", 0)
+            if start_line in seen_lines or not _is_node_touched(node, added_set):
+                continue
+            if isinstance(node, ast.Assert):
+                for sub in ast.walk(node.test):
+                    if (
+                        isinstance(sub, ast.Compare)
+                        and any(isinstance(op, (ast.In, ast.NotIn)) for op in sub.ops)
+                        and isinstance(sub.left, ast.Constant)
+                        and isinstance(sub.left.value, str)
+                        and len(sub.left.value) >= 2
+                    ):
+                        seen_lines.add(start_line)
+                        findings.append(
+                            {
+                                "rule": "cement_doc_prose_snapshot",
+                                "file": norm,
+                                "line": start_line,
+                                "message": (
+                                    "Test reads real repo doc and asserts literal prose substring "
+                                    f"({sub.left.value!r})."
+                                ),
+                                "remediation": remediation,
+                            }
+                        )
+                        break
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in {"assertIn", "assertNotIn"}
+                and len(node.args) >= 2
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+                and len(node.args[0].value) >= 2
+            ):
+                seen_lines.add(start_line)
+                findings.append(
+                    {
+                        "rule": "cement_doc_prose_snapshot",
+                        "file": norm,
+                        "line": start_line,
+                        "message": (
+                            "Test reads real repo doc and asserts literal prose substring "
+                            f"({node.args[0].value!r})."
+                        ),
+                        "remediation": remediation,
+                    }
+                )
+    return findings
+
+
+def _check_diff_cement_rules(
+    repo_root: Path,
+    rel_path: str,
+    added_lines: dict[int, str],
+    hand_rolled_lines: set[int],
+) -> list[dict[str, Any]]:
+    norm = rel_path.replace("\\", "/")
+    if not norm.endswith(".py"):
+        return []
+    full_path = repo_root / norm
+    if not full_path.is_file():
+        return []
+    try:
+        tree = ast.parse(full_path.read_text(encoding="utf-8"), filename=norm)
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return []
+    added_set = set(added_lines)
+    findings: list[dict[str, Any]] = []
+    findings.extend(_check_diff_cement_exact_count_snapshot(tree, norm, added_set))
+    findings.extend(
+        _check_diff_cement_hardcoded_inventory_tuple(tree, norm, added_set, hand_rolled_lines)
+    )
+    findings.extend(_check_diff_cement_doc_prose_snapshot(tree, norm, added_set))
     return findings
 
 
@@ -672,7 +1021,9 @@ def scan_diff(repo_root: Path, diff_base: str) -> dict[str, Any]:
         if not added_lines:
             continue
         findings.extend(_check_diff_ssot_shadows(rel_path, added_lines))
-        findings.extend(_check_diff_hand_rolled_file_lists(repo_root, rel_path, added_lines))
+        hr_findings, hr_lines = _check_diff_hand_rolled_file_lists(repo_root, rel_path, added_lines)
+        findings.extend(hr_findings)
+        findings.extend(_check_diff_cement_rules(repo_root, rel_path, added_lines, hr_lines))
 
     findings.sort(key=lambda item: (item["file"], item["line"], item["rule"]))
     return {

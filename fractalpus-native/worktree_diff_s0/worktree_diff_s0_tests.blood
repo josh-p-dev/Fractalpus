@@ -1,0 +1,75 @@
+namespace worktree_diff_s0
+
+test "health version receipt" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let code = run_cli(["health"])
+            assert(code == 0u8)
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert(std.text.contains(out, "\"ok\":true"))
+            assert(std.text.contains(out, "\"crate\":\"worktree_diff_s0\""))
+            assert(std.text.contains(out, "\"version\":\"0.1.0\""))
+            assert(std.text.contains(out, "\"blood_toolchain\":\"0.0.23\""))
+        }
+    }
+}
+
+test "classify worktree safe and protected" {
+    let safe = classify_worktree_json("{\"path\":\"/wt/old\",\"is_main\":false,\"is_current\":false,\"is_locked\":false,\"is_dirty\":false,\"is_shift_bound\":false,\"is_manifest_bound\":false,\"is_active_pool\":false,\"matches_protect_glob\":false,\"age_hours\":48.0,\"stale_hours\":24.0,\"has_ambiguity\":false}")
+    assert(safe.safe_to_prune)
+    assert(!safe.protected)
+    assert(safe.reasons.len() == 0u64)
+
+    let prot = classify_worktree_json("{\"path\":\"/wt/main\",\"is_main\":true,\"is_current\":false,\"is_locked\":false,\"is_dirty\":true,\"is_shift_bound\":false,\"is_manifest_bound\":false,\"is_active_pool\":false,\"matches_protect_glob\":false,\"age_hours\":2.0,\"stale_hours\":24.0,\"has_ambiguity\":true}")
+    assert(!prot.safe_to_prune)
+    assert(prot.protected)
+    assert(prot.reasons.len() == 4u64)
+}
+
+test "classify lockfile states" {
+    let absent = classify_lockfile_json("{\"exists\":false,\"corrupt\":false,\"pid\":0,\"pid_alive\":false,\"age_seconds\":0.0,\"stale_threshold_seconds\":60.0}")
+    assert(absent.status == "absent")
+    assert(!absent.stale)
+    assert(absent.reason == "lockfile_absent")
+
+    let dead = classify_lockfile_json("{\"exists\":true,\"corrupt\":false,\"pid\":1234,\"pid_alive\":false,\"age_seconds\":10.0,\"stale_threshold_seconds\":60.0}")
+    assert(dead.status == "stale")
+    assert(dead.stale)
+    assert(dead.reason == "dead_pid")
+
+    let alive = classify_lockfile_json("{\"exists\":true,\"corrupt\":false,\"pid\":1234,\"pid_alive\":true,\"age_seconds\":10.0,\"stale_threshold_seconds\":60.0}")
+    assert(alive.status == "active")
+    assert(!alive.stale)
+    assert(alive.reason == "pid_alive")
+
+    let corrupt_recent = classify_lockfile_json("{\"exists\":true,\"corrupt\":true,\"pid\":0,\"pid_alive\":false,\"age_seconds\":5.0,\"stale_threshold_seconds\":60.0}")
+    assert(corrupt_recent.status == "active")
+    assert(!corrupt_recent.stale)
+    assert(corrupt_recent.reason == "corrupt_lock_recent_fail_closed")
+}
+
+test "parse porcelain counts" {
+    let r = parse_porcelain_text("M  a.py\n M b.py\nMM c.py\n?? d.py\nUU e.py\n!! ignored.log\n")
+    assert(r.dirty)
+    assert(r.staged_count == 2u64)
+    assert(r.modified_count == 2u64)
+    assert(r.untracked_count == 1u64)
+    assert(r.conflict_count == 1u64)
+    assert(r.total_entries == 5u64)
+
+    let clean = parse_porcelain_text("!! ignored.log\n\n")
+    assert(!clean.dirty)
+    assert(clean.total_entries == 0u64)
+}
+
+test "select gates deterministic order" {
+    let r = select_gates_text(".github/workflows/ci.yml\nREADME.md\nsrc/app.ts\nlib/main.rs\nfractalpus-native/cli/main.blood\ntools/run.py\n")
+    assert(r.file_count == 6u64)
+    assert(r.gates.len() == 6u64)
+    assert(r.gates[0] == "python")
+    assert(r.gates[1] == "blood")
+    assert(r.gates[2] == "rust")
+    assert(r.gates[3] == "ts")
+    assert(r.gates[4] == "docs")
+    assert(r.gates[5] == "workflow")
+}

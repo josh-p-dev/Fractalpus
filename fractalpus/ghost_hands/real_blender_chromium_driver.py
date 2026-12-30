@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=Invoked by studio CLI and Phase 31 showcase orchestrator (#5130) expiry=2027-06-30
 """Real-Blender + Real-Chromium Canon Law 1 XTest/uinput Hardware-Input Driver.
 
 Drives genuine Chromium and Blender GUI windows inside isolated Xvfb/Docker

@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=Invoked by studio CLI and Phase 31 showcase orchestrator (#5130) expiry=2027-06-30
 """Real DAW Showcase Driver — Canon Law 1 Hardware-Input Orchestrator.
 
 Coordinates an isolated Linux/Docker Xvfb + XTest/uinput seat running a real

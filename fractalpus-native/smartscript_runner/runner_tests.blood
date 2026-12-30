@@ -1,3 +1,5 @@
+namespace smartscript_runner
+
 priv fn make_step(id: str, kind: str, deps: Vec<str>, command: str, payload: str) -> StepSpec {
     StepSpec {
         id: id.clone()

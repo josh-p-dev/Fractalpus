@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+import fractalpus.commands
 from fractalpus.cli import build_parser
 from fractalpus.cli import main as cli_main
 from fractalpus.commands.smartscript_native_cmd import COMMAND_SPEC
@@ -258,3 +259,33 @@ def test_live_cli_entrypoint_smartscript_native(
     bench_payload = json.loads(capsys.readouterr().out)
     assert bench_payload["ok"] is True
     assert "python" in bench_payload
+
+
+def test_commands_registry_discovers_and_invokes_smartscript_native(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    by_name = fractalpus.commands.discover_commands()
+    assert "smartscript-native" in by_name
+    spec = by_name["smartscript-native"]
+    assert spec is COMMAND_SPEC
+    assert spec.group == "smartscripts"
+
+    parser = build_parser()
+    subparsers = next(
+        action for action in parser._actions if hasattr(action, "choices") and action.choices
+    )
+    assert "smartscript-native" in subparsers.choices
+
+    dag_file = tmp_path / "registry_dag.json"
+    dag_file.write_text(json.dumps(_diamond_dag()), encoding="utf-8")
+
+    args = parser.parse_args(
+        ["smartscript-native", "validate", "--input", str(dag_file), "--force-python", "--json"]
+    )
+    rc = spec.handler(args)
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["backend"] == "python_fallback"
+    assert payload["execution_order"] == ["fetch", "lint_branch", "type_branch", "merge_gate"]
+    assert payload["waves"] == [["fetch"], ["lint_branch", "type_branch"], ["merge_gate"]]

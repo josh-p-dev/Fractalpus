@@ -285,14 +285,15 @@ test "stdio capture run_cli self-test json" {
                 let out = std.sys.Stdio.Capture.stdout_text()?
                 let err = std.sys.Stdio.Capture.stderr_text()?
                 assert(std.text.contains(out, "\"ok\":true"))
-                assert(std.text.contains(out, "\"passed\":22"))
-                assert(std.text.contains(out, "\"total\":22"))
+                assert(std.text.contains(out, "\"passed\":23"))
+                assert(std.text.contains(out, "\"total\":23"))
                 assert(std.text.contains(out, "\"kernel\""))
                 assert(std.text.contains(out, "\"hooks\""))
                 assert(std.text.contains(out, "\"bus\""))
                 assert(std.text.contains(out, "\"bus_comms\""))
                 assert(std.text.contains(out, "\"autopilot\""))
                 assert(std.text.contains(out, "\"smartscripts\""))
+                assert(std.text.contains(out, "\"smartscript_runner\""))
                 assert(std.text.contains(out, "\"architect\""))
                 assert(std.text.contains(out, "\"memory\""))
                 assert(std.text.contains(out, "\"mcp\""))

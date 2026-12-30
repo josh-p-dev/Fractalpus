@@ -1,3 +1,5 @@
+namespace smartscript_runner
+
 @derive(std.Json)
 pub struct StepResult {
     pub id: str

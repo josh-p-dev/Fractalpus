@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import threading
 import time
+from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -291,3 +295,275 @@ def enforce_temporal_clip_ring_buffer(
         "remaining_bytes": remaining_bytes,
         "max_bytes": max_bytes_i,
     }
+
+
+@dataclass(frozen=True)
+class TemporalFrameEntry:
+    """Single timestamped visual frame (and optional clip) in a temporal ring buffer."""
+
+    timestamp_s: float
+    frame_bytes: bytes
+    mime_type: str = "image/jpeg"
+    sha256: str = ""
+    dirty_tiles: tuple[Any, ...] = ()
+    delta_metadata: dict[str, Any] = field(default_factory=dict)
+    video_bytes: bytes | None = None
+    video_mime_type: str = "video/mp4"
+
+    def __post_init__(self) -> None:
+        if not self.sha256:
+            object.__setattr__(self, "sha256", hashlib.sha256(self.frame_bytes).hexdigest())
+
+    @property
+    def size_bytes(self) -> int:
+        video_len = len(self.video_bytes) if self.video_bytes is not None else 0
+        return len(self.frame_bytes) + video_len
+
+
+@dataclass(frozen=True)
+class TemporalAudioChunk:
+    """Single timestamped audio chunk synchronized with temporal visual frames."""
+
+    timestamp_s: float
+    duration_s: float
+    audio_bytes: bytes
+    audio_format: str = "wav"
+
+    @property
+    def size_bytes(self) -> int:
+        return len(self.audio_bytes)
+
+
+@dataclass(frozen=True)
+class TemporalAVWindow:
+    """Immutable snapshot of synchronized temporal frames and audio chunks."""
+
+    frames: tuple[TemporalFrameEntry, ...]
+    audio_chunks: tuple[TemporalAudioChunk, ...]
+    start_timestamp_s: float | None
+    end_timestamp_s: float | None
+    total_bytes: int
+
+
+class TemporalAVRingBuffer:
+    """Thread-safe FIFO ring buffer for synchronized temporal frames and audio chunks."""
+
+    def __init__(
+        self,
+        *,
+        max_frames: int = 120,
+        max_audio_chunks: int = 240,
+        max_bytes: int = DEFAULT_RING_BUFFER_MAX_BYTES,
+        window_seconds: float | None = 30.0,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._max_frames = max(0, int(max_frames))
+        self._max_audio_chunks = max(0, int(max_audio_chunks))
+        self._max_bytes = max(0, int(max_bytes))
+        self._window_seconds = float(window_seconds) if window_seconds is not None else None
+        self._frames: deque[TemporalFrameEntry] = deque()
+        self._audio_chunks: deque[TemporalAudioChunk] = deque()
+        self._total_bytes = 0
+
+    def _evict_locked(self, now_ts: float | None = None) -> None:
+        if self._window_seconds is not None:
+            latest_ts = now_ts
+            if latest_ts is None:
+                candidates: list[float] = []
+                if self._frames:
+                    candidates.append(self._frames[-1].timestamp_s)
+                if self._audio_chunks:
+                    candidates.append(self._audio_chunks[-1].timestamp_s)
+                if candidates:
+                    latest_ts = max(candidates)
+            if latest_ts is not None:
+                cutoff = latest_ts - self._window_seconds
+                while self._frames and self._frames[0].timestamp_s < cutoff:
+                    self._total_bytes -= self._frames.popleft().size_bytes
+                while self._audio_chunks and self._audio_chunks[0].timestamp_s < cutoff:
+                    self._total_bytes -= self._audio_chunks.popleft().size_bytes
+
+        while len(self._frames) > self._max_frames:
+            self._total_bytes -= self._frames.popleft().size_bytes
+        while len(self._audio_chunks) > self._max_audio_chunks:
+            self._total_bytes -= self._audio_chunks.popleft().size_bytes
+
+        while self._total_bytes > self._max_bytes and (self._frames or self._audio_chunks):
+            if self._frames and self._audio_chunks:
+                if self._frames[0].timestamp_s <= self._audio_chunks[0].timestamp_s:
+                    self._total_bytes -= self._frames.popleft().size_bytes
+                else:
+                    self._total_bytes -= self._audio_chunks.popleft().size_bytes
+            elif self._frames:
+                self._total_bytes -= self._frames.popleft().size_bytes
+            else:
+                self._total_bytes -= self._audio_chunks.popleft().size_bytes
+
+        self._total_bytes = max(self._total_bytes, 0)
+
+    def push_frame(
+        self,
+        frame_bytes: bytes,
+        *,
+        timestamp_s: float | None = None,
+        mime_type: str = "image/jpeg",
+        sha256: str = "",
+        dirty_tiles: tuple[Any, ...] | list[Any] = (),
+        delta_metadata: dict[str, Any] | None = None,
+        video_bytes: bytes | None = None,
+        video_mime_type: str = "video/mp4",
+    ) -> TemporalFrameEntry:
+        """Append a visual frame (and optional video clip) and enforce ring capacity."""
+        ts = float(timestamp_s) if timestamp_s is not None else time.time()
+        entry = TemporalFrameEntry(
+            timestamp_s=ts,
+            frame_bytes=frame_bytes,
+            mime_type=mime_type,
+            sha256=sha256,
+            dirty_tiles=tuple(dirty_tiles),
+            delta_metadata=dict(delta_metadata) if delta_metadata is not None else {},
+            video_bytes=video_bytes,
+            video_mime_type=video_mime_type,
+        )
+        with self._lock:
+            self._frames.append(entry)
+            self._total_bytes += entry.size_bytes
+            self._evict_locked(now_ts=ts)
+        return entry
+
+    def push_audio(
+        self,
+        audio_bytes: bytes,
+        *,
+        timestamp_s: float | None = None,
+        duration_s: float = 0.0,
+        audio_format: str = "wav",
+    ) -> TemporalAudioChunk:
+        """Append a synchronized audio chunk and enforce ring capacity."""
+        ts = float(timestamp_s) if timestamp_s is not None else time.time()
+        chunk = TemporalAudioChunk(
+            timestamp_s=ts,
+            duration_s=float(duration_s),
+            audio_bytes=audio_bytes,
+            audio_format=audio_format,
+        )
+        with self._lock:
+            self._audio_chunks.append(chunk)
+            self._total_bytes += chunk.size_bytes
+            self._evict_locked(now_ts=ts)
+        return chunk
+
+    def snapshot(
+        self,
+        *,
+        window_seconds: float | None = None,
+        max_frames: int | None = None,
+        include_audio: bool = True,
+    ) -> TemporalAVWindow:
+        """Return an immutable synchronized snapshot of the ring buffer."""
+        with self._lock:
+            frames = list(self._frames)
+            audio = list(self._audio_chunks) if include_audio else []
+            effective_window = self._window_seconds if window_seconds is None else window_seconds
+            if effective_window is not None:
+                timestamps: list[float] = []
+                if frames:
+                    timestamps.append(frames[-1].timestamp_s)
+                if audio:
+                    timestamps.append(audio[-1].timestamp_s)
+                if timestamps:
+                    cutoff = max(timestamps) - float(effective_window)
+                    frames = [f for f in frames if f.timestamp_s >= cutoff]
+                    audio = [a for a in audio if a.timestamp_s >= cutoff]
+            if max_frames is not None and max_frames >= 0 and len(frames) > max_frames:
+                frames = frames[-max_frames:] if max_frames > 0 else []
+
+            all_ts = [f.timestamp_s for f in frames] + [a.timestamp_s for a in audio]
+            total_bytes = sum(f.size_bytes for f in frames) + sum(a.size_bytes for a in audio)
+            return TemporalAVWindow(
+                frames=tuple(frames),
+                audio_chunks=tuple(audio),
+                start_timestamp_s=min(all_ts) if all_ts else None,
+                end_timestamp_s=max(all_ts) if all_ts else None,
+                total_bytes=total_bytes,
+            )
+
+    def clear(self) -> None:
+        """Remove all buffered frames and audio chunks."""
+        with self._lock:
+            self._frames.clear()
+            self._audio_chunks.clear()
+            self._total_bytes = 0
+
+    def stats(self) -> dict[str, Any]:
+        """Return current buffer occupancy and configured limits."""
+        with self._lock:
+            return {
+                "frame_count": len(self._frames),
+                "audio_chunk_count": len(self._audio_chunks),
+                "total_bytes": self._total_bytes,
+                "max_frames": self._max_frames,
+                "max_audio_chunks": self._max_audio_chunks,
+                "max_bytes": self._max_bytes,
+                "window_seconds": self._window_seconds,
+            }
+
+    def export_s2_multimodal_blocks(
+        self,
+        *,
+        window_seconds: float | None = None,
+        max_frames: int | None = None,
+        include_audio: bool = True,
+        include_video: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Export buffered frames/video/audio as OpenRouter-compatible multimodal content blocks."""
+        window = self.snapshot(
+            window_seconds=window_seconds,
+            max_frames=max_frames,
+            include_audio=include_audio,
+        )
+        blocks: list[dict[str, Any]] = []
+        for frame in window.frames:
+            frame_b64 = base64.b64encode(frame.frame_bytes).decode("ascii")
+            blocks.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{frame.mime_type};base64,{frame_b64}"},
+                }
+            )
+            if include_video and frame.video_bytes:
+                video_b64 = base64.b64encode(frame.video_bytes).decode("ascii")
+                blocks.append(
+                    {
+                        "type": "video_url",
+                        "video_url": {"url": f"data:{frame.video_mime_type};base64,{video_b64}"},
+                    }
+                )
+        if include_audio:
+            for chunk in window.audio_chunks:
+                audio_b64 = base64.b64encode(chunk.audio_bytes).decode("ascii")
+                blocks.append(
+                    {
+                        "type": "input_audio",
+                        "input_audio": {
+                            "data": audio_b64,
+                            "format": chunk.audio_format,
+                        },
+                    }
+                )
+        return blocks
+
+
+_SHARED_AV_RING_BUFFERS: dict[str, TemporalAVRingBuffer] = {}
+_SHARED_AV_RING_BUFFERS_LOCK = threading.Lock()
+
+
+def get_shared_av_ring_buffer(channel: str = "default") -> TemporalAVRingBuffer:
+    """Return the shared named ``TemporalAVRingBuffer`` for multi-agent coordination."""
+    key = str(channel) if channel else "default"
+    with _SHARED_AV_RING_BUFFERS_LOCK:
+        buf = _SHARED_AV_RING_BUFFERS.get(key)
+        if buf is None:
+            buf = TemporalAVRingBuffer()
+            _SHARED_AV_RING_BUFFERS[key] = buf
+        return buf

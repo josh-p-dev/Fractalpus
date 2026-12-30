@@ -25,6 +25,7 @@ import math
 import os
 import struct
 import sys
+import threading
 import time
 import zlib
 from collections.abc import Callable, Sequence
@@ -178,6 +179,106 @@ class VisualPyramidResult:
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
             "cost_usd_est": self.cost_usd_est,
+        }
+
+
+@dataclass(frozen=True)
+class PackedVisionBoxResult:
+    """Bounding-box grounding result from a packed multi-question vision pass."""
+
+    bbox_px: tuple[int, int, int, int] | None
+    bbox_norm: tuple[float, float, float, float] | None
+    confidence: float
+    found: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "bbox_px": list(self.bbox_px) if self.bbox_px is not None else None,
+            "bbox_norm": list(self.bbox_norm) if self.bbox_norm is not None else None,
+            "confidence": float(self.confidence),
+            "found": bool(self.found),
+        }
+
+
+@dataclass(frozen=True)
+class PackedVisionNoulResult:
+    """State/goal predicate result from a packed multi-question vision pass."""
+
+    score: float
+    passed: bool
+    threshold: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "score": float(self.score),
+            "passed": bool(self.passed),
+            "threshold": float(self.threshold),
+        }
+
+
+@dataclass(frozen=True)
+class PackedVisionErrorModalResult:
+    """Unexpected dialog/modal detection result from a packed vision pass."""
+
+    detected: bool
+    score: float
+    label: str | None = None
+    reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "detected": bool(self.detected),
+            "score": float(self.score),
+            "label": self.label,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class PackedVisionMetacogResult:
+    """3-outcome metacognitive routing decision from a packed vision pass."""
+
+    confidence: float
+    decision: str
+    rationale: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "confidence": float(self.confidence),
+            "decision": self.decision,
+            "rationale": self.rationale,
+        }
+
+
+@dataclass(frozen=True)
+class PackedVisionQuestionResult:
+    """Result of a single shared-frame packed multi-question ``jev-1.16.0`` fan-out."""
+
+    frame_digest: str
+    box: PackedVisionBoxResult
+    noul: PackedVisionNoulResult
+    error_modal: PackedVisionErrorModalResult
+    metacog: PackedVisionMetacogResult
+    cache_hit: bool
+    answered_model: str | None
+    estimated_cost_usd: float
+    requests_made: int
+    latency_ms: float
+    vision_receipts: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "frame_digest": self.frame_digest,
+            "box": self.box.to_dict(),
+            "noul": self.noul.to_dict(),
+            "error_modal": self.error_modal.to_dict(),
+            "metacog": self.metacog.to_dict(),
+            "cache_hit": bool(self.cache_hit),
+            "answered_model": self.answered_model,
+            "estimated_cost_usd": float(self.estimated_cost_usd),
+            "requests_made": int(self.requests_made),
+            "latency_ms": float(self.latency_ms),
+            "vision_receipts": list(self.vision_receipts),
         }
 
 
@@ -1432,6 +1533,8 @@ class JevVisualPyramid:
         self.mask_rects = mask_rects
         self.wire_format = wire_format
         self.jpeg_quality = max(1, min(95, int(jpeg_quality)))
+        self._packed_vision_lock = threading.RLock()
+        self._packed_vision_cache: dict[str, PackedVisionQuestionResult] = {}
 
     def _check_kill_switch(self) -> None:
         if self._kill_switch_fn is not None and bool(self._kill_switch_fn()):
@@ -2782,6 +2885,379 @@ class JevVisualPyramid:
             "redacted_regions_count": redacted_count,
         }
 
+    def run_packed_vision_fanout(
+        self,
+        image: bytes | str | Path,
+        *,
+        query: str,
+        noul_predicate: str | None = None,
+        error_modal_query: str = (
+            "Is there an unexpected error dialog, crash modal, permission wall, "
+            "or blocking popup overlay visible?"
+        ),
+        metacog_context: str = "",
+        noul_threshold: float = 0.50,
+        error_modal_threshold: float = 0.50,
+        act_confidence_threshold: float = 0.65,
+        hold_confidence_threshold: float = 0.35,
+        world_state_fabric: Any | None = None,
+        cache_ttl_ms: int = 30_000,
+        author_agent_id: str = "jev_vision_pyramid",
+        budget: VisionSearchBudget | None = None,
+        force_stdlib: bool = False,
+        caller_scope: str = "cul.visual_qa",
+        parent_event_id: str | None = None,
+        conversation_id: str | None = None,
+        capture_provenance: str | None = None,
+    ) -> PackedVisionQuestionResult:
+        """Evaluate ``box``, ``noul``, ``error_modal``, and ``metacog`` on one shared frame.
+
+        Sends all four questions in a single packed hosted ``jev-1.16.0`` request and
+        caches results keyed by the frame's SHA-256 digest and question parameters in
+        both the instance cache and an optional ``SharedWorldStateFabric`` Atlas.
+        """
+        t0 = time.monotonic()
+        self._check_kill_switch()
+        raw_png = _read_png_bytes(image)
+        frame_digest = hashlib.sha256(raw_png).hexdigest()
+        active_predicate = noul_predicate or query
+        active_provenance = (
+            capture_provenance if capture_provenance is not None else self.capture_provenance
+        )
+        key_payload = json.dumps(
+            {
+                "frame_digest": frame_digest,
+                "model": self.model,
+                "query": query,
+                "noul_predicate": active_predicate,
+                "error_modal_query": error_modal_query,
+                "metacog_context": metacog_context,
+                "noul_threshold": float(noul_threshold),
+                "error_modal_threshold": float(error_modal_threshold),
+                "act_confidence_threshold": float(act_confidence_threshold),
+                "hold_confidence_threshold": float(hold_confidence_threshold),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        cache_key = f"packed_vision:{hashlib.sha256(key_payload.encode('utf-8')).hexdigest()}"
+
+        def _from_dict(data: dict[str, Any]) -> PackedVisionQuestionResult:
+            b = data.get("box", {})
+            n = data.get("noul", {})
+            e = data.get("error_modal", {})
+            m = data.get("metacog", {})
+            bbox_px = tuple(int(v) for v in b["bbox_px"]) if b.get("bbox_px") is not None else None
+            bbox_norm = (
+                tuple(float(v) for v in b["bbox_norm"]) if b.get("bbox_norm") is not None else None
+            )
+            return PackedVisionQuestionResult(
+                frame_digest=str(data.get("frame_digest", frame_digest)),
+                box=PackedVisionBoxResult(
+                    bbox_px=bbox_px,  # type: ignore[arg-type]
+                    bbox_norm=bbox_norm,  # type: ignore[arg-type]
+                    confidence=float(b.get("confidence", 0.0)),
+                    found=bool(b.get("found", False)),
+                ),
+                noul=PackedVisionNoulResult(
+                    score=float(n.get("score", 0.0)),
+                    passed=bool(n.get("passed", False)),
+                    threshold=float(n.get("threshold", noul_threshold)),
+                ),
+                error_modal=PackedVisionErrorModalResult(
+                    detected=bool(e.get("detected", False)),
+                    score=float(e.get("score", 0.0)),
+                    label=e.get("label"),
+                    reason=e.get("reason"),
+                ),
+                metacog=PackedVisionMetacogResult(
+                    confidence=float(m.get("confidence", 0.0)),
+                    decision=str(m.get("decision", "hold")),
+                    rationale=str(m.get("rationale", "")),
+                ),
+                cache_hit=True,
+                answered_model=data.get("answered_model"),
+                estimated_cost_usd=0.0,
+                requests_made=0,
+                latency_ms=round((time.monotonic() - t0) * 1000.0, 3),
+                vision_receipts=list(data.get("vision_receipts", [])),
+            )
+
+        # 1. Check SharedWorldStateFabric Atlas cache first.
+        if world_state_fabric is not None and hasattr(world_state_fabric, "get_atlas"):
+            lookup = world_state_fabric.get_atlas(cache_key)
+            if (
+                getattr(lookup, "ok", False)
+                and getattr(lookup, "entry", None) is not None
+                and getattr(lookup.entry, "dirty_hash", "") == frame_digest
+            ):
+                try:
+                    cached_data = json.loads(lookup.entry.payload_json)
+                    if isinstance(cached_data, dict):
+                        return _from_dict(cached_data)
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    pass
+
+        # 2. Check local thread-safe cache.
+        with self._packed_vision_lock:
+            local_hit = self._packed_vision_cache.get(cache_key)
+            if local_hit is not None and local_hit.frame_digest == frame_digest:
+                return PackedVisionQuestionResult(
+                    frame_digest=local_hit.frame_digest,
+                    box=local_hit.box,
+                    noul=local_hit.noul,
+                    error_modal=local_hit.error_modal,
+                    metacog=local_hit.metacog,
+                    cache_hit=True,
+                    answered_model=local_hit.answered_model,
+                    estimated_cost_usd=0.0,
+                    requests_made=0,
+                    latency_ms=round((time.monotonic() - t0) * 1000.0, 3),
+                    vision_receipts=list(local_hit.vision_receipts),
+                )
+
+        active_budget = budget if budget is not None else self.default_budget
+        img_w, img_h, _ = load_png_rgb(raw_png, force_stdlib=force_stdlib)
+        b64_img = base64.b64encode(raw_png).decode("ascii")
+        assets = {"frame_0": {"mime_type": "image/png", "data_b64": b64_img}}
+        state = {
+            "frame_digest": frame_digest,
+            "image_ref": "frame_0",
+            "width": img_w,
+            "height": img_h,
+            "metacog_context": metacog_context,
+        }
+        questions = [
+            {"id": "box", "kind": "box", "prompt": query, "image_ref": "frame_0"},
+            {"id": "noul", "kind": "noul", "prompt": active_predicate, "image_ref": "frame_0"},
+            {
+                "id": "error_modal",
+                "kind": "noul",
+                "prompt": error_modal_query,
+                "image_ref": "frame_0",
+            },
+            {
+                "id": "metacog",
+                "kind": "choice",
+                "choices": ["act", "escalate", "hold"],
+                "prompt": (
+                    f"Given target '{query}' and predicate '{active_predicate}', "
+                    "choose act, escalate, or hold."
+                ),
+                "image_ref": "frame_0",
+            },
+        ]
+
+        budget_err = self._check_budget(
+            active_budget,
+            requests_made=0,
+            tiles_processed=1,
+            estimated_cost_usd=0.0,
+            start_time=t0,
+            next_requests=1,
+            next_tiles=0,
+            next_image_sizes=((img_w, img_h),),
+        )
+        if budget_err is not None:
+            raise BudgetExhaustedError(f"Packed vision fan-out blocked by budget: {budget_err}")
+
+        resp = self._call_ask_pack(
+            state,
+            questions,
+            assets,
+            timeout_s=active_budget.max_seconds,
+            caller_scope=caller_scope,
+            parent_event_id=parent_event_id,
+            conversation_id=conversation_id,
+            capture_provenance=active_provenance,
+        )
+        answers = resp.get("answers", {}) if isinstance(resp, dict) else {}
+        prov = resp.get("_provenance", {}) if isinstance(resp, dict) else {}
+        answered_model = resp.get("model") if isinstance(resp, dict) else None
+        est_cost = float(prov.get("resolved_cost_usd", 0.0) or 0.0)
+
+        # Parse box answer
+        box_raw = answers.get("box", {}) if isinstance(answers, dict) else {}
+        bbox_px: tuple[int, int, int, int] | None = None
+        bbox_norm: tuple[float, float, float, float] | None = None
+        box_conf = 0.0
+        if isinstance(box_raw, dict):
+            box_conf = float(box_raw.get("confidence", box_raw.get("score", 0.0)) or 0.0)
+            norm_vals = box_raw.get("box") or box_raw.get("bbox_norm")
+            if isinstance(norm_vals, (list, tuple)) and len(norm_vals) == 4:
+                bbox_px, bbox_norm = project_bbox_to_full_frame(
+                    (
+                        float(norm_vals[0]),
+                        float(norm_vals[1]),
+                        float(norm_vals[2]),
+                        float(norm_vals[3]),
+                    ),
+                    (0, 0, img_w, img_h),
+                    (img_w, img_h),
+                )
+        box_res = PackedVisionBoxResult(
+            bbox_px=bbox_px,
+            bbox_norm=bbox_norm,
+            confidence=max(0.0, min(1.0, box_conf)),
+            found=bbox_px is not None and box_conf >= self.min_box_confidence,
+        )
+
+        # Parse noul answer
+        noul_raw = answers.get("noul", {}) if isinstance(answers, dict) else {}
+        noul_score = (
+            float(noul_raw.get("noul", noul_raw.get("score", 0.0)) or 0.0)
+            if isinstance(noul_raw, dict)
+            else 0.0
+        )
+        noul_score = max(0.0, min(1.0, noul_score))
+        noul_res = PackedVisionNoulResult(
+            score=noul_score,
+            passed=noul_score >= float(noul_threshold),
+            threshold=float(noul_threshold),
+        )
+
+        # Parse error_modal answer
+        err_raw = answers.get("error_modal", {}) if isinstance(answers, dict) else {}
+        err_score = (
+            float(err_raw.get("noul", err_raw.get("score", 0.0)) or 0.0)
+            if isinstance(err_raw, dict)
+            else 0.0
+        )
+        err_score = max(0.0, min(1.0, err_score))
+        err_detected = err_score >= float(error_modal_threshold)
+        err_label = err_raw.get("label") if isinstance(err_raw, dict) else None
+        err_reason = (
+            err_raw.get("reason")
+            if isinstance(err_raw, dict) and err_raw.get("reason")
+            else ("unexpected_modal_detected" if err_detected else None)
+        )
+        err_res = PackedVisionErrorModalResult(
+            detected=err_detected,
+            score=err_score,
+            label=str(err_label) if err_label is not None else None,
+            reason=str(err_reason) if err_reason is not None else None,
+        )
+
+        # Parse metacog 3-outcome decision
+        meta_raw = answers.get("metacog", {}) if isinstance(answers, dict) else {}
+        raw_decision = (
+            str(meta_raw.get("choice", meta_raw.get("decision", ""))).lower().strip()
+            if isinstance(meta_raw, dict)
+            else ""
+        )
+        meta_conf = (
+            float(meta_raw.get("confidence", box_conf if box_res.found else noul_score) or 0.0)
+            if isinstance(meta_raw, dict)
+            else max(box_conf, noul_score)
+        )
+        meta_conf = max(0.0, min(1.0, meta_conf))
+        if err_res.detected:
+            decision = "escalate"
+            rationale = f"error_modal_detected(score={err_res.score:.3f})"
+        elif raw_decision in {"act", "escalate", "hold"}:
+            decision = raw_decision
+            rationale = str(meta_raw.get("rationale") or f"model_choice({decision})")
+        elif meta_conf >= float(act_confidence_threshold) and box_res.found and noul_res.passed:
+            decision = "act"
+            rationale = f"high_confidence_target_and_predicate(conf={meta_conf:.3f})"
+        elif meta_conf < float(hold_confidence_threshold):
+            decision = "hold"
+            rationale = f"low_confidence_hold(conf={meta_conf:.3f})"
+        else:
+            decision = "escalate"
+            rationale = f"ambiguous_confidence_escalate(conf={meta_conf:.3f})"
+        metacog_res = PackedVisionMetacogResult(
+            confidence=meta_conf,
+            decision=decision,
+            rationale=rationale,
+        )
+
+        receipt = {
+            "kind": "packed_vision_fanout",
+            "frame_digest": frame_digest,
+            "answered_model": answered_model,
+            "estimated_cost_usd": est_cost,
+            "questions": ["box", "noul", "error_modal", "metacog"],
+            "execution_kind": "hosted_api",
+            "input_tokens": int(prov.get("input_tokens") or 0),
+            "output_tokens": int(prov.get("output_tokens") or 0),
+        }
+        result = PackedVisionQuestionResult(
+            frame_digest=frame_digest,
+            box=box_res,
+            noul=noul_res,
+            error_modal=err_res,
+            metacog=metacog_res,
+            cache_hit=False,
+            answered_model=answered_model,
+            estimated_cost_usd=est_cost,
+            requests_made=1,
+            latency_ms=round((time.monotonic() - t0) * 1000.0, 3),
+            vision_receipts=[receipt],
+        )
+
+        with self._packed_vision_lock:
+            self._packed_vision_cache[cache_key] = result
+        if world_state_fabric is not None and hasattr(world_state_fabric, "put_atlas"):
+            world_state_fabric.put_atlas(
+                cache_key,
+                "packed_vision_fanout",
+                json.dumps(result.to_dict(), separators=(",", ":")),
+                frame_digest,
+                author_agent_id,
+                int(cache_ttl_ms),
+            )
+        return result
+
+
+def run_packed_vision_fanout(
+    image: bytes | str | Path,
+    *,
+    query: str,
+    pyramid: JevVisualPyramid | None = None,
+    noul_predicate: str | None = None,
+    error_modal_query: str = (
+        "Is there an unexpected error dialog, crash modal, permission wall, "
+        "or blocking popup overlay visible?"
+    ),
+    metacog_context: str = "",
+    noul_threshold: float = 0.50,
+    error_modal_threshold: float = 0.50,
+    act_confidence_threshold: float = 0.65,
+    hold_confidence_threshold: float = 0.35,
+    world_state_fabric: Any | None = None,
+    cache_ttl_ms: int = 30_000,
+    author_agent_id: str = "jev_vision_pyramid",
+    budget: VisionSearchBudget | None = None,
+    force_stdlib: bool = False,
+    caller_scope: str = "cul.visual_qa",
+    parent_event_id: str | None = None,
+    conversation_id: str | None = None,
+    capture_provenance: str | None = None,
+) -> PackedVisionQuestionResult:
+    """Top-level helper for single-frame packed multi-question ``jev-1.16.0`` fan-out."""
+    active_pyramid = pyramid if pyramid is not None else JevVisualPyramid()
+    return active_pyramid.run_packed_vision_fanout(
+        image,
+        query=query,
+        noul_predicate=noul_predicate,
+        error_modal_query=error_modal_query,
+        metacog_context=metacog_context,
+        noul_threshold=noul_threshold,
+        error_modal_threshold=error_modal_threshold,
+        act_confidence_threshold=act_confidence_threshold,
+        hold_confidence_threshold=hold_confidence_threshold,
+        world_state_fabric=world_state_fabric,
+        cache_ttl_ms=cache_ttl_ms,
+        author_agent_id=author_agent_id,
+        budget=budget,
+        force_stdlib=force_stdlib,
+        caller_scope=caller_scope,
+        parent_event_id=parent_event_id,
+        conversation_id=conversation_id,
+        capture_provenance=capture_provenance,
+    )
+
 
 def ground_and_act_on_frame(
     image: bytes | str | Path,
@@ -3007,6 +3483,11 @@ __all__ = [
     "MAX_BODY_BYTES",
     "GroundedClickTarget",
     "JevVisualPyramid",
+    "PackedVisionBoxResult",
+    "PackedVisionErrorModalResult",
+    "PackedVisionMetacogResult",
+    "PackedVisionNoulResult",
+    "PackedVisionQuestionResult",
     "VisionSearchBudget",
     "VisualMatch",
     "VisualPyramidResult",
@@ -3025,6 +3506,7 @@ __all__ = [
     "project_bbox_to_full_frame",
     "project_match_to_screen",
     "redact_png_regions",
+    "run_packed_vision_fanout",
     "should_short_circuit_frames",
     "visual_match_to_dict",
 ]

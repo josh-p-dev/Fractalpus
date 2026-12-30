@@ -23,6 +23,7 @@ class SeatPlane(str, Enum):
 
     WINDOWS_ISOLATED = "windows_isolated"
     LINUX_UINPUT = "linux_uinput"
+    DOCKER_GPU_SEAT = "docker_gpu_seat"
 
 
 BANNED_INPUT_SHORTCUTS: tuple[str, ...] = (
@@ -140,6 +141,7 @@ class HardwareSeatBroker:
         self._next_display_id: dict[SeatPlane, int] = {
             SeatPlane.WINDOWS_ISOLATED: 2,
             SeatPlane.LINUX_UINPUT: 100,
+            SeatPlane.DOCKER_GPU_SEAT: 100,
         }
         self._world_state: dict[str, WorldStateEntry] = {}
         self._revision = 0
@@ -313,6 +315,10 @@ class HardwareSeatBroker:
         with self._lock:
             return list(self._dispatch_log)
 
+    def create_docker_seat_runtime(self, **kwargs: Any) -> DockerSeatRuntime:
+        """Instantiate a ``DockerSeatRuntime`` wired to this broker's plane."""
+        return DockerSeatRuntime(**kwargs)
+
 
 def build_ghost_handsd_bench_command(
     *,
@@ -358,3 +364,7 @@ def run_ghost_handsd_bench(
         timeout=timeout_s,
     )
     return json.loads(proc.stdout)
+
+
+from fractalpus.ghost_hands.docker_seat_runtime import DockerSeatRuntime
+

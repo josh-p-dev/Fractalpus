@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 SCHEMA_VERSION = "1.0"
 E_VALUE_DOMINANCE_THRESHOLD = 20.0
@@ -25,7 +26,7 @@ _BET_VARIANCE_FLOOR = 0.05
 def _require_finite_float(value: Any, name: str, *, allow_negative: bool = True) -> float:
     """Validate and convert *value* to a finite float."""
     if isinstance(value, bool):
-        raise ValueError(f"{name} must be a real number, not bool")
+        raise TypeError(f"{name} must be a real number, not bool")
     try:
         numeric = float(value)
     except (TypeError, ValueError) as exc:
@@ -113,6 +114,8 @@ class EconomicTaskRecord:
     difficulty_tier: str = ""
     passed: bool = True
     metadata: dict[str, Any] = field(default_factory=dict)
+    regression_penalty_usd: float = 0.0
+    wall_clock_seconds: float = 0.0
 
     def __post_init__(self) -> None:
         val = _require_finite_float(
@@ -130,9 +133,21 @@ class EconomicTaskRecord:
             "rework_penalty_usd",
             allow_negative=False,
         )
+        regression = _require_finite_float(
+            self.regression_penalty_usd,
+            "regression_penalty_usd",
+            allow_negative=False,
+        )
+        wall_clock = _require_finite_float(
+            self.wall_clock_seconds,
+            "wall_clock_seconds",
+            allow_negative=False,
+        )
         object.__setattr__(self, "verified_deliverable_value_usd", val)
         object.__setattr__(self, "compute_api_cost_usd", cost)
         object.__setattr__(self, "rework_penalty_usd", rework)
+        object.__setattr__(self, "regression_penalty_usd", regression)
+        object.__setattr__(self, "wall_clock_seconds", wall_clock)
         object.__setattr__(self, "passed", bool(self.passed))
         if not self.difficulty_tier or not self.difficulty_tier.strip():
             object.__setattr__(self, "difficulty_tier", classify_difficulty_tier(val))
@@ -143,11 +158,18 @@ class EconomicTaskRecord:
 
     @property
     def total_cost_usd(self) -> float:
-        return self.compute_api_cost_usd + self.rework_penalty_usd
+        return self.compute_api_cost_usd + self.rework_penalty_usd + self.regression_penalty_usd
 
     @property
     def net_economic_roi_usd(self) -> float:
-        return self.realized_value_usd - self.compute_api_cost_usd - self.rework_penalty_usd
+        return self.realized_value_usd - self.total_cost_usd
+
+    @property
+    def net_roi_per_hour_usd(self) -> float:
+        if self.wall_clock_seconds <= 0.0:
+            return 0.0
+        hours = self.wall_clock_seconds / 3600.0
+        return _safe_finite(self.net_economic_roi_usd / max(hours, DEFAULT_EPSILON), 0.0)
 
     @property
     def value_per_dollar(self) -> float:
@@ -173,12 +195,15 @@ class EconomicTaskRecord:
             "verified_deliverable_value_usd": self.verified_deliverable_value_usd,
             "compute_api_cost_usd": self.compute_api_cost_usd,
             "rework_penalty_usd": self.rework_penalty_usd,
+            "regression_penalty_usd": self.regression_penalty_usd,
+            "wall_clock_seconds": self.wall_clock_seconds,
             "difficulty_tier": self.difficulty_tier,
             "passed": self.passed,
             "metadata": dict(self.metadata),
             "realized_value_usd": self.realized_value_usd,
             "total_cost_usd": self.total_cost_usd,
             "net_economic_roi_usd": self.net_economic_roi_usd,
+            "net_roi_per_hour_usd": self.net_roi_per_hour_usd,
             "value_per_dollar": self.value_per_dollar,
             "roi_ratio": self.roi_ratio,
         }
@@ -196,6 +221,8 @@ class EconomicTaskRecord:
             difficulty_tier=str(data.get("difficulty_tier", "")),
             passed=bool(data.get("passed", True)),
             metadata=meta_copy,
+            regression_penalty_usd=data.get("regression_penalty_usd", 0.0),
+            wall_clock_seconds=data.get("wall_clock_seconds", 0.0),
         )
 
 
@@ -217,6 +244,10 @@ class TierEconomicSummary:
     roi_ratio: float
     sharpe_ratio: float
     profit_factor: float
+    total_regression_penalty_usd: float = 0.0
+    total_wall_clock_seconds: float = 0.0
+    net_roi_per_shipped_capability_usd: float = 0.0
+    net_roi_per_hour_usd: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -227,7 +258,11 @@ class TierEconomicSummary:
             "gross_verified_value_usd": self.gross_verified_value_usd,
             "total_compute_cost_usd": self.total_compute_cost_usd,
             "total_rework_penalty_usd": self.total_rework_penalty_usd,
+            "total_regression_penalty_usd": self.total_regression_penalty_usd,
+            "total_wall_clock_seconds": self.total_wall_clock_seconds,
             "net_economic_roi_usd": self.net_economic_roi_usd,
+            "net_roi_per_shipped_capability_usd": self.net_roi_per_shipped_capability_usd,
+            "net_roi_per_hour_usd": self.net_roi_per_hour_usd,
             "mean_net_roi_usd": self.mean_net_roi_usd,
             "std_net_roi_usd": self.std_net_roi_usd,
             "value_per_dollar": self.value_per_dollar,
@@ -284,6 +319,10 @@ class EconomicScoreReport:
     profit_factor: float
     tiers: dict[str, TierEconomicSummary]
     dominance: AnytimeEValueResult | None = None
+    total_regression_penalty_usd: float = 0.0
+    total_wall_clock_seconds: float = 0.0
+    net_roi_per_shipped_capability_usd: float = 0.0
+    net_roi_per_hour_usd: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -295,7 +334,11 @@ class EconomicScoreReport:
             "gross_verified_value_usd": self.gross_verified_value_usd,
             "total_compute_cost_usd": self.total_compute_cost_usd,
             "total_rework_penalty_usd": self.total_rework_penalty_usd,
+            "total_regression_penalty_usd": self.total_regression_penalty_usd,
+            "total_wall_clock_seconds": self.total_wall_clock_seconds,
             "net_economic_roi_usd": self.net_economic_roi_usd,
+            "net_roi_per_shipped_capability_usd": self.net_roi_per_shipped_capability_usd,
+            "net_roi_per_hour_usd": self.net_roi_per_hour_usd,
             "mean_net_roi_usd": self.mean_net_roi_usd,
             "std_net_roi_usd": self.std_net_roi_usd,
             "value_per_dollar": self.value_per_dollar,
@@ -522,6 +565,8 @@ def _summarize_tier(tier_id: str, records: Sequence[EconomicTaskRecord]) -> Tier
     gross_verified = sum(r.realized_value_usd for r in records)
     total_compute = sum(r.compute_api_cost_usd for r in records)
     total_rework = sum(r.rework_penalty_usd for r in records)
+    total_regression = sum(r.regression_penalty_usd for r in records)
+    total_wall_clock = sum(r.wall_clock_seconds for r in records)
     net_roi = sum(r.net_economic_roi_usd for r in records)
     mean_roi, std_roi, sharpe = compute_sharpe_ratio([r.net_economic_roi_usd for r in records])
     value_per_dollar = (
@@ -529,10 +574,18 @@ def _summarize_tier(tier_id: str, records: Sequence[EconomicTaskRecord]) -> Tier
         if gross_verified > 0.0
         else 0.0
     )
-    total_cost = total_compute + total_rework
+    total_cost = total_compute + total_rework + total_regression
     roi_ratio = (
         _safe_finite(net_roi / max(total_cost, DEFAULT_EPSILON), 0.0)
         if total_cost > 0.0 or net_roi != 0.0
+        else 0.0
+    )
+    net_roi_per_shipped = (
+        _safe_finite(net_roi / passed_count, 0.0) if passed_count > 0 else 0.0
+    )
+    net_roi_per_hour = (
+        _safe_finite(net_roi / max(total_wall_clock / 3600.0, DEFAULT_EPSILON), 0.0)
+        if total_wall_clock > 0.0
         else 0.0
     )
     profit_factor = compute_profit_factor(records)
@@ -551,6 +604,10 @@ def _summarize_tier(tier_id: str, records: Sequence[EconomicTaskRecord]) -> Tier
         roi_ratio=roi_ratio,
         sharpe_ratio=sharpe,
         profit_factor=profit_factor,
+        total_regression_penalty_usd=_safe_finite(total_regression, 0.0),
+        total_wall_clock_seconds=_safe_finite(total_wall_clock, 0.0),
+        net_roi_per_shipped_capability_usd=net_roi_per_shipped,
+        net_roi_per_hour_usd=net_roi_per_hour,
     )
 
 
@@ -655,6 +712,10 @@ def score_economic_records(
         profit_factor=overall.profit_factor,
         tiers=tiers,
         dominance=dominance,
+        total_regression_penalty_usd=overall.total_regression_penalty_usd,
+        total_wall_clock_seconds=overall.total_wall_clock_seconds,
+        net_roi_per_shipped_capability_usd=overall.net_roi_per_shipped_capability_usd,
+        net_roi_per_hour_usd=overall.net_roi_per_hour_usd,
     )
 
 

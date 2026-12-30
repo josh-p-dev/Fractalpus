@@ -1,0 +1,81 @@
+{
+  "schema_version": "1.0",
+  "canon_law": "hybrid_read_hardware_write_only",
+  "templates": [
+    {
+      "id": "browser_seat",
+      "name": "Ghost Browser Seat",
+      "category": "browser",
+      "dockerfile": "browser_seat.Dockerfile",
+      "display_stack": ["x11", "wayland"],
+      "input_backends": ["xdotool_xtest", "uinput"],
+      "gpu_passthrough": {
+        "dri_device": "/dev/dri",
+        "nvidia_visible_devices": "all",
+        "nvidia_driver_capabilities": "graphics,utility,compute"
+      },
+      "isolation": {
+        "desktop1_interference": false,
+        "virtual_display": ":99",
+        "wayland_display": "wayland-0"
+      },
+      "resource_footprint": {
+        "min_ram_mb": 1024,
+        "recommended_ram_mb": 2048,
+        "min_cpu_cores": 1
+      },
+      "default_image_tag": "fractalpus/ghost-seat-browser:latest",
+      "build_context": "."
+    },
+    {
+      "id": "blender_gui_seat",
+      "name": "Ghost Blender GUI Seat",
+      "category": "3d_creative",
+      "dockerfile": "blender_gui_seat.Dockerfile",
+      "display_stack": ["x11", "wayland"],
+      "input_backends": ["xdotool_xtest", "uinput"],
+      "gpu_passthrough": {
+        "dri_device": "/dev/dri",
+        "nvidia_visible_devices": "all",
+        "nvidia_driver_capabilities": "graphics,utility,compute"
+      },
+      "isolation": {
+        "desktop1_interference": false,
+        "virtual_display": ":99",
+        "wayland_display": "wayland-0"
+      },
+      "resource_footprint": {
+        "min_ram_mb": 2048,
+        "recommended_ram_mb": 4096,
+        "min_cpu_cores": 2
+      },
+      "default_image_tag": "fractalpus/ghost-seat-blender:latest",
+      "build_context": "."
+    },
+    {
+      "id": "audio_gui_seat",
+      "name": "Ghost Audio DAW GUI Seat",
+      "category": "audio_daw",
+      "dockerfile": "audio_gui_seat.Dockerfile",
+      "display_stack": ["x11", "wayland"],
+      "input_backends": ["xdotool_xtest", "uinput"],
+      "gpu_passthrough": {
+        "dri_device": "/dev/dri",
+        "nvidia_visible_devices": "all",
+        "nvidia_driver_capabilities": "graphics,utility,compute"
+      },
+      "isolation": {
+        "desktop1_interference": false,
+        "virtual_display": ":99",
+        "wayland_display": "wayland-0"
+      },
+      "resource_footprint": {
+        "min_ram_mb": 1024,
+        "recommended_ram_mb": 2048,
+        "min_cpu_cores": 2
+      },
+      "default_image_tag": "fractalpus/ghost-seat-audio:latest",
+      "build_context": "."
+    }
+  ]
+}

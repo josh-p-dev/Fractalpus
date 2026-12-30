@@ -1,0 +1,293 @@
+name: Ghost Hands 3-OS Live Smoke
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "crates/fractalpus-ghost-hands/**"
+      - "fractalpus/ghost_hands/**"
+      - ".github/workflows/ghost-hands-3os-smoke.yml"
+  schedule:
+    - cron: "15 8 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    name: Live Smoke (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x86_64
+            cargo_feature_args: "--features windows_live"
+            exe_ext: ".exe"
+            use_xvfb: false
+          - os: macos-latest
+            platform: macos-arm64
+            cargo_feature_args: "--no-default-features --features macos_live"
+            exe_ext: ""
+            use_xvfb: false
+          - os: ubuntu-latest
+            platform: linux-x86_64
+            cargo_feature_args: "--no-default-features --features linux_live"
+            exe_ext: ""
+            use_xvfb: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/fractalpus-ghost-hands
+
+      - name: Install Python dependencies
+        shell: bash
+        run: python -m pip install --upgrade pip && pip install pytest pyyaml
+
+      - name: Install Xvfb (Linux)
+        if: matrix.use_xvfb
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y xvfb
+
+      - name: Build ghost-hands-cli and ghost-handsd
+        shell: bash
+        run: |
+          cargo build --manifest-path crates/fractalpus-ghost-hands/Cargo.toml \
+            --bin ghost-hands-cli --bin ghost-handsd ${{ matrix.cargo_feature_args }}
+
+      - name: Run live functional smoke script
+        shell: bash
+        env:
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+          MATRIX_OS: ${{ matrix.os }}
+          EXE_EXT: ${{ matrix.exe_ext }}
+          USE_XVFB: ${{ matrix.use_xvfb }}
+        run: |
+          RUNNER="python"
+          if [ "${USE_XVFB}" = "true" ]; then
+            RUNNER="xvfb-run -a python"
+          fi
+          ${RUNNER} - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import platform
+          import socket
+          import subprocess
+          import sys
+
+          def sha256_of(path: pathlib.Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def expected_os_name() -> str:
+              sys_plat = sys.platform
+              if sys_plat.startswith("win"):
+                  return "windows"
+              if sys_plat == "darwin":
+                  return "macos"
+              return "linux"
+
+          def recv_line(sock: socket.socket) -> str:
+              buf = bytearray()
+              while True:
+                  chunk = sock.recv(1)
+                  if not chunk:
+                      break
+                  if chunk == b"\n":
+                      break
+                  buf.extend(chunk)
+              return buf.decode("utf-8", errors="replace").strip()
+
+          def send_cmd(sock: socket.socket, cmd: str) -> str:
+              sock.sendall((cmd + "\n").encode("utf-8"))
+              return recv_line(sock)
+
+          exe_ext = os.environ.get("EXE_EXT", "")
+          target_platform = os.environ["MATRIX_PLATFORM"]
+          matrix_os = os.environ["MATRIX_OS"]
+          target_dir = pathlib.Path("crates/fractalpus-ghost-hands/target/debug")
+          cli_bin = target_dir / f"ghost-hands-cli{exe_ext}"
+          daemon_bin = target_dir / f"ghost-handsd{exe_ext}"
+
+          if not cli_bin.is_file():
+              raise SystemExit(f"Missing CLI binary: {cli_bin}")
+          if not daemon_bin.is_file():
+              raise SystemExit(f"Missing daemon binary: {daemon_bin}")
+
+          binary_paths = {
+              "ghost-hands-cli": str(cli_bin),
+              "ghost-handsd": str(daemon_bin),
+          }
+          binary_sha256 = {
+              "ghost-hands-cli": sha256_of(cli_bin),
+              "ghost-handsd": sha256_of(daemon_bin),
+          }
+          binary_sizes = {
+              "ghost-hands-cli": cli_bin.stat().st_size,
+              "ghost-handsd": daemon_bin.stat().st_size,
+          }
+
+          # 1. ghost-hands-cli --version --json
+          proc = subprocess.run(
+              [str(cli_bin), "--version", "--json"],
+              capture_output=True,
+              text=True,
+              timeout=30,
+          )
+          assert proc.returncode == 0, f"cli --version failed: {proc.returncode} {proc.stderr}"
+          cli_version = json.loads(proc.stdout)
+          assert cli_version.get("binary") == "ghost-hands-cli", f"unexpected cli binary: {cli_version}"
+          assert int(cli_version.get("rpc_version", 0)) >= 1, f"unexpected rpc_version: {cli_version}"
+
+          # 2. ghost-hands-cli status --json
+          proc = subprocess.run(
+              [str(cli_bin), "status", "--json"],
+              capture_output=True,
+              text=True,
+              timeout=30,
+          )
+          assert proc.returncode == 0, f"cli status failed: {proc.returncode} {proc.stderr}"
+          cli_status = json.loads(proc.stdout)
+          assert cli_status.get("command") == "status", f"unexpected command: {cli_status}"
+          assert cli_status.get("ok") is True, f"status ok is not True: {cli_status}"
+          assert cli_status.get("abstained") is False, f"status abstained is not False: {cli_status}"
+          assert cli_status.get("platform") == expected_os_name(), (
+              f"platform mismatch: {cli_status.get('platform')} != {expected_os_name()}"
+          )
+          backends = cli_status.get("backends")
+          assert isinstance(backends, list) and len(backends) > 0, f"empty backends: {cli_status}"
+          assert isinstance(cli_status.get("kill_switch_engaged"), bool), (
+              f"kill_switch_engaged not bool: {cli_status}"
+          )
+
+          # 3. ghost-handsd --version --json
+          proc = subprocess.run(
+              [str(daemon_bin), "--version", "--json"],
+              capture_output=True,
+              text=True,
+              timeout=30,
+          )
+          assert proc.returncode == 0, f"daemon --version failed: {proc.returncode} {proc.stderr}"
+          daemon_version = json.loads(proc.stdout)
+          assert daemon_version.get("binary") == "ghost-handsd", f"unexpected daemon binary: {daemon_version}"
+
+          # 4. Spawn ghost-handsd --bind 127.0.0.1:0 and exercise TCP protocol
+          daemon_proc = subprocess.Popen(
+              [str(daemon_bin), "--bind", "127.0.0.1:0"],
+              stdout=subprocess.PIPE,
+              stderr=subprocess.PIPE,
+              text=True,
+          )
+          addr = None
+          try:
+              assert daemon_proc.stdout is not None
+              first_line = daemon_proc.stdout.readline().strip()
+              prefix = "ghost-handsd listening on "
+              assert first_line.startswith(prefix), f"unexpected daemon startup line: {first_line!r}"
+              addr = first_line[len(prefix):].strip()
+              host, port_s = addr.rsplit(":", 1)
+              port = int(port_s)
+
+              with socket.create_connection((host, port), timeout=10) as sock:
+                  sock.settimeout(10)
+                  ping_reply = send_cmd(sock, "PING")
+                  assert ping_reply == "PONG", f"unexpected PING reply: {ping_reply!r}"
+
+                  status_reply = send_cmd(sock, "STATUS")
+                  assert status_reply.startswith("OK rev="), f"unexpected STATUS reply: {status_reply!r}"
+
+                  snapshot_reply = send_cmd(sock, "SNAPSHOT")
+                  assert snapshot_reply.startswith("OK "), f"unexpected SNAPSHOT reply: {snapshot_reply!r}"
+
+                  upsert_reply = send_cmd(sock, "UPSERT_SURFACE 1 10 20 800 600 true")
+                  assert upsert_reply.startswith("OK rev="), f"unexpected UPSERT_SURFACE reply: {upsert_reply!r}"
+
+                  shutdown_reply = send_cmd(sock, "SHUTDOWN")
+                  assert shutdown_reply == "OK BYE", f"unexpected SHUTDOWN reply: {shutdown_reply!r}"
+
+              exit_code = daemon_proc.wait(timeout=15)
+              assert exit_code == 0, f"ghost-handsd exited with non-zero code: {exit_code}"
+          finally:
+              if daemon_proc.poll() is None:
+                  daemon_proc.kill()
+                  daemon_proc.wait(timeout=5)
+
+          receipt = {
+              "schema_version": "1.0",
+              "platform": target_platform,
+              "os": expected_os_name(),
+              "runner_os": matrix_os,
+              "arch": platform.machine(),
+              "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "binary_paths": binary_paths,
+              "binary_sha256": binary_sha256,
+              "binary_sizes": binary_sizes,
+              "mocked": False,
+              "skipped": False,
+              "live_binary_executed": True,
+              "cli_version": cli_version,
+              "cli_status": cli_status,
+              "daemon_version": daemon_version,
+              "daemon_lifecycle": {
+                  "addr": addr,
+                  "ping_reply": ping_reply,
+                  "status_reply": status_reply,
+                  "snapshot_reply": snapshot_reply,
+                  "upsert_surface_reply": upsert_reply,
+                  "shutdown_reply": shutdown_reply,
+                  "exit_code": exit_code,
+              },
+              "overall_ok": True,
+          }
+
+          receipt_path = pathlib.Path(f"ghost-hands-smoke-receipt-{target_platform}.json")
+          receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+          print(f"Wrote smoke receipt: {receipt_path}")
+          PY
+
+      - name: Upload smoke receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ghost-hands-smoke-receipt-${{ matrix.platform }}
+          path: ghost-hands-smoke-receipt-${{ matrix.platform }}.json
+          if-no-files-found: error
+
+      - name: Run 3-OS smoke pytest verification
+        shell: bash
+        env:
+          GHOST_HANDS_CLI_BIN: ${{ github.workspace }}/crates/fractalpus-ghost-hands/target/debug/ghost-hands-cli${{ matrix.exe_ext }}
+          GHOST_HANDS_DAEMON_BIN: ${{ github.workspace }}/crates/fractalpus-ghost-hands/target/debug/ghost-handsd${{ matrix.exe_ext }}
+          GHOST_HANDS_RECEIPT_PATH: ${{ github.workspace }}/ghost-hands-smoke-receipt-${{ matrix.platform }}.json
+          GHOST_HANDS_REQUIRE_LIVE: "1"
+          USE_XVFB: ${{ matrix.use_xvfb }}
+        run: |
+          if [ "${USE_XVFB}" = "true" ]; then
+            xvfb-run -a python -m pytest tests/test_ghost_hands_3os_smoke.py -v
+          else
+            python -m pytest tests/test_ghost_hands_3os_smoke.py -v
+          fi

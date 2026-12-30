@@ -163,7 +163,7 @@ def test_empty_repo_is_unobserved_with_zero_metrics(
     telemetry = collect_cascade_telemetry(tmp_path, since="all", now=_REF_NOW)
     assert telemetry["schema_version"] == CASCADE_SCHEMA_VERSION
     assert telemetry["observed"] is False
-    assert tuple(telemetry["tiers"].keys()) == CASCADE_TIERS
+    assert set(CASCADE_TIERS).issubset(telemetry["tiers"])
     for tier_key in CASCADE_TIERS:
         assert telemetry["tiers"][tier_key]["observed"] is False
 

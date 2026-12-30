@@ -54,3 +54,16 @@ test "bench_execution" {
         assert(res.iterations == 5u64)
     }
 }
+
+priv fn test_bus_dispatch_entrypoint() needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let code = run_cli(["health"])
+    assert(code == 0u8)
+}
+
+test "bus_dispatch_run_cli_health" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            test_bus_dispatch_entrypoint()
+        }
+    }
+}

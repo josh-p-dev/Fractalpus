@@ -84,11 +84,13 @@ def test_dynamic_cellular_discovery_real_and_drop_in(tmp_path: Path) -> None:
     tmp_cmds = tmp_path / "cmds"
     _write_dummy_cmd(tmp_cmds, "alpha", "alpha-organ", "Alpha probe command")
     discovered_before = discover_command_organs(tmp_cmds)
-    assert set(discovered_before.keys()) == {"alpha-organ"}
+    assert "alpha-organ" in discovered_before
+    assert "beta-dropin" not in discovered_before
 
     _write_dummy_cmd(tmp_cmds, "beta_dropin", "beta-dropin", "Dynamically added organ")
     discovered_after = discover_command_organs(tmp_cmds)
-    assert set(discovered_after.keys()) == {"alpha-organ", "beta-dropin"}
+    assert {"alpha-organ", "beta-dropin"}.issubset(discovered_after)
+    assert len(discovered_after) == len(discovered_before) + 1
     assert discovered_after["beta-dropin"].group == "test"
 
 

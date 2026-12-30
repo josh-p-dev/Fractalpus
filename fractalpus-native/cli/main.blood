@@ -281,6 +281,7 @@ priv fn run_cli(args: [str]) -> u8 needs { AuditedCrypto, std.sys.Clock, std.sys
             for i in 1u64..args.len() { fwd.push(args[i].clone()) }
             fractalpus_hooks.run_cli_args(fwd.view_of())
         }
+        "bus-s0" => bus_s0.run_cli(tail),
         "bus-comms" | "bus" | "comms" => bus_comms.run_cli_full_args(tail.view_of()),
         "jev" | "astra" => bus_comms.run_cli_full_args(args),
         "autopilot" | "heartbeat" => autopilot.run_cli_args(tail.view_of()),

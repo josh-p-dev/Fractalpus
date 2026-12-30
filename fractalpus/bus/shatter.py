@@ -3,22 +3,28 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
 import glob
-from graphlib import CycleError, TopologicalSorter
 import json
 import os
-from pathlib import Path
 import posixpath
 import re
 import shlex
 import subprocess
 import sys
 import tempfile
-from typing import Any, Mapping, Sequence
 import uuid
+from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
+from graphlib import CycleError, TopologicalSorter
+from pathlib import Path
+from typing import Any
 
 from fractalpus.bus import BusCommandSpec
+from fractalpus.bus.merkle_s0 import (
+    MerkleProvenanceChain,
+    shatter_graph_s0,
+    verify_lanes_disjoint_s0,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
@@ -39,7 +45,7 @@ def _emit_bus_decision_effect(
     """Emit canonical 2-event DecisionContractV1 + DecisionEffectV1 telemetry (fail-open)."""
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
-    except Exception:
+    except (ImportError, OSError, RuntimeError):
         return None
     organ_id = "fractalpus.bus.shatter"
     eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
@@ -75,7 +81,7 @@ def _emit_bus_decision_effect(
             detail={"action": action, **(detail or {})},
             ops_dir=eff_ops,
         )
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
 
 
@@ -289,9 +295,10 @@ def _dispatch_error(root: Path, report: Mapping[str, Any]) -> str:
     if report.get("disjoint_verified") is not True or int(report.get("overlap_count") or 0) > 0:
         return f"Overlapping owned_globs reported (disjoint_verified={report.get('disjoint_verified')}, overlap_count={report.get('overlap_count')})"
     exec_dag = report.get("execution_dag")
-    if isinstance(exec_dag, Mapping):
-        if exec_dag.get("disjoint_verified") is False or int(exec_dag.get("overlap_count") or 0) > 0:
-            return "ExecutionDAG reported overlapping owned_globs"
+    if isinstance(exec_dag, Mapping) and (
+        exec_dag.get("disjoint_verified") is False or int(exec_dag.get("overlap_count") or 0) > 0
+    ):
+        return "ExecutionDAG reported overlapping owned_globs"
 
     audit = report.get("stage2_cone_audit") or {}
     if audit.get("safe_for_parallel_dispatch") is not True:
@@ -643,6 +650,27 @@ def shatter_wave(
     if isinstance(exec_dag, Mapping):
         metadata["execution_dag_engine"] = str(exec_dag.get("engine") or "python_fallback")
         metadata["used_native_architect"] = bool(exec_dag.get("used_native", False))
+    s0_files: list[str] = []
+    manifest_lanes = manifest.get("conversations")
+    if isinstance(manifest_lanes, list):
+        for ln in manifest_lanes:
+            if isinstance(ln, Mapping):
+                s0_files.extend(str(f) for f in (ln.get("files") or ()) if f)
+    if not s0_files and target_files:
+        s0_files = [str(f) for f in target_files]
+    s0_graph = shatter_graph_s0(s0_files, repo_root=root if s0_files else None)
+    s0_merkle_root = str(s0_graph.get("merkle_root") or "")
+    report["merkle_root"] = s0_merkle_root
+    report["s0_provenance"] = {
+        "schema_version": s0_graph.get("schema_version"),
+        "engine": s0_graph.get("engine"),
+        "used_native": bool(s0_graph.get("used_native", False)),
+        "elapsed_ms": float(s0_graph.get("elapsed_ms") or 0.0),
+        "merkle_root": s0_merkle_root,
+        "disjoint_verified": bool(s0_graph.get("disjoint_verified", False)),
+    }
+    metadata["merkle_root"] = s0_merkle_root
+    metadata["s0_engine"] = str(s0_graph.get("engine") or "python_s0")
     report["wave_id"] = resolved_wave_id
     report["dry_run"] = dry_run
 
@@ -840,6 +868,12 @@ def _collect_cross_lane_overlaps(normalized_lanes: Sequence[Mapping[str, Any]]) 
     from fractalpus.architect.wave_partitioner import _verify_all_lanes_disjoint
 
     overlaps: list[dict[str, Any]] = []
+    # Wire Stage-0 disjointness check into live overlap verification.
+    _s0_disjoint = verify_lanes_disjoint_s0(normalized_lanes)
+    if not _s0_disjoint.get("disjoint_verified", True):
+        for s0_ov in _s0_disjoint.get("overlaps") or ():
+            if s0_ov.get("type") not in ("duplicate_slot", "file_overlap"):
+                overlaps.append(dict(s0_ov))
     seen_slots: set[str] = set()
     duplicate_slots: set[str] = set()
     file_owners: dict[str, set[str]] = {}
@@ -858,16 +892,14 @@ def _collect_cross_lane_overlaps(normalized_lanes: Sequence[Mapping[str, Any]]) 
             seen_slots.add(folded_slot)
         lane_files = list(lane.get("files") or ())
         lane_globs = list(lane.get("owned_globs") or ())
-        if not lane_files and not lane_globs:
-            if not lane.get("_invalid_errors"):
-                overlaps.append({"type": "empty_ownership", "slot": slot})
+        if not lane_files and not lane_globs and not lane.get("_invalid_errors"):
+            overlaps.append({"type": "empty_ownership", "slot": slot})
         for fpath in lane_files + lane_globs:
             f_str = str(fpath)
             if (
                 not f_str
                 or f_str == ".."
-                or f_str.startswith("../")
-                or f_str.startswith("/")
+                or f_str.startswith(("../", "/"))
                 or bool(_WIN_DRIVE_RE.match(f_str))
             ):
                 overlaps.append({"type": "invalid_path", "path": f_str, "slot": slot})
@@ -1481,6 +1513,38 @@ def run_shatter_cli(argv: Sequence[str]) -> int:
     return cmd_shatter(args)
 
 
+def shatter_wave_fast_s0(
+    repo_root: str | Path,
+    files: Sequence[str],
+    *,
+    edges: Sequence[tuple[str, str]] | None = None,
+    wave_id: str = "",
+    ops_dir: str | Path | None = None,
+    append_merkle: bool = False,
+) -> dict[str, Any]:
+    """Run the fast Stage-0 Union-Find wave shatter graph with optional Merkle chain append."""
+    root = Path(repo_root).resolve()
+    resolved_wave_id = _resolve_wave_id(root, wave_id)
+    result = shatter_graph_s0(files, edges=edges, repo_root=root)
+    result["wave_id"] = resolved_wave_id
+    if append_merkle:
+        target_ops = Path(ops_dir) if ops_dir is not None else root / ".ops"
+        chain = MerkleProvenanceChain(target_ops / "shatter_s0.merkle.jsonl")
+        receipt = chain.append(
+            "bus.shatter.s0",
+            {
+                "wave_id": resolved_wave_id,
+                "file_count": result["file_count"],
+                "lane_count": result["lane_count"],
+                "merkle_root": result["merkle_root"],
+                "disjoint_verified": result["disjoint_verified"],
+            },
+            actor="fractalpus.bus.shatter",
+        )
+        result["merkle_receipt"] = receipt
+    return result
+
+
 BUS_COMMAND_SPEC = BusCommandSpec(
     names=("shatter",),
     register=register_shatter_commands,
@@ -1497,4 +1561,5 @@ __all__ = [
     "register_shatter_commands",
     "run_shatter_cli",
     "shatter_wave",
+    "shatter_wave_fast_s0",
 ]

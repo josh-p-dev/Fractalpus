@@ -1,0 +1,6 @@
+Package {
+    name: "seat_fabric_s0"
+    version: "0.1.0"
+    entry: "seat_fabric_s0.main"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+}

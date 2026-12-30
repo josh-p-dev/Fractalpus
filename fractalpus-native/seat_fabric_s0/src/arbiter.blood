@@ -1,0 +1,785 @@
+/// Pure-Blood S0 Seat Fabric Arbiter & Temporal Ring Ordering Engine.
+/// Zero hardcoded seat ceilings, atomic all-or-nothing resource leasing,
+/// deterministic temporal-ring event ordering.
+namespace seat_fabric_s0
+
+@derive(std.Json)
+pub struct OpOnlyRequest {
+    pub op: str
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool
+    pub status: str
+    pub backend: str
+    pub error: str
+    pub error_code: str
+}
+
+@derive(std.Json)
+pub struct PingResponse {
+    pub ok: bool
+    pub status: str
+    pub backend: str
+}
+
+@derive(std.Json)
+pub struct LeaseRecord {
+    pub lease_token: str
+    pub generation: i64
+    pub seat_id: str
+    pub hwnd: str
+    pub profile_dir: str
+    pub desktop_id: str
+    pub input_channel: str
+    pub clipboard_slot: str
+    pub agent_id: str
+    pub acquired_at_ms: i64
+    pub expires_at_ms: i64
+}
+
+@derive(std.Json)
+pub struct AcquireLeaseRequest {
+    pub op: str
+    pub agent_id: str
+    pub seat_id: Option<str>
+    pub hwnd: Option<str>
+    pub profile_dir: Option<str>
+    pub desktop_id: Option<str>
+    pub input_channel: Option<str>
+    pub clipboard_slot: Option<str>
+    pub ttl_ms: i64
+    pub now_ms: i64
+}
+
+@derive(std.Json)
+pub struct AcquireGrantedResponse {
+    pub ok: bool
+    pub status: str
+    pub lease: LeaseRecord
+}
+
+@derive(std.Json)
+pub struct AcquireConflictResponse {
+    pub ok: bool
+    pub status: str
+    pub conflict_resource_kind: str
+    pub conflict_resource_id: str
+    pub holder_agent_id: str
+    pub expires_at_ms: i64
+    pub generation: i64
+}
+
+@derive(std.Json)
+pub struct RenewLeaseRequest {
+    pub op: str
+    pub lease_token: str
+    pub agent_id: str
+    pub ttl_ms: i64
+    pub now_ms: i64
+}
+
+@derive(std.Json)
+pub struct RenewStatusResponse {
+    pub ok: bool
+    pub status: str
+}
+
+@derive(std.Json)
+pub struct ReleaseLeaseRequest {
+    pub op: str
+    pub lease_token: str
+    pub agent_id: str
+}
+
+@derive(std.Json)
+pub struct ReleaseOkResponse {
+    pub ok: bool
+    pub status: str
+    pub lease_token: str
+}
+
+@derive(std.Json)
+pub struct ExpireStaleRequest {
+    pub op: str
+    pub now_ms: i64
+}
+
+@derive(std.Json)
+pub struct ExpireStaleResponse {
+    pub ok: bool
+    pub status: str
+    pub expired_count: i64
+    pub expired_tokens: Vec<str>
+    pub active_count: i64
+}
+
+@derive(std.Json)
+pub struct CheckConflictRequest {
+    pub op: str
+    pub seat_id: Option<str>
+    pub hwnd: Option<str>
+    pub profile_dir: Option<str>
+    pub desktop_id: Option<str>
+    pub input_channel: Option<str>
+    pub clipboard_slot: Option<str>
+    pub now_ms: i64
+}
+
+@derive(std.Json)
+pub struct CheckConflictAvailableResponse {
+    pub ok: bool
+    pub status: str
+    pub conflict: bool
+}
+
+@derive(std.Json)
+pub struct CheckConflictHitResponse {
+    pub ok: bool
+    pub status: str
+    pub conflict: bool
+    pub conflict_resource_kind: str
+    pub conflict_resource_id: str
+    pub holder_agent_id: str
+}
+
+@derive(std.Json)
+pub struct ListLeasesRequest {
+    pub op: str
+    pub now_ms: i64
+}
+
+@derive(std.Json)
+pub struct ListLeasesResponse {
+    pub ok: bool
+    pub status: str
+    pub active_count: i64
+    pub leases: Vec<LeaseRecord>
+}
+
+@derive(std.Json)
+pub struct StatusRequest {
+    pub op: str
+    pub now_ms: i64
+}
+
+@derive(std.Json)
+pub struct StatusResponse {
+    pub ok: bool
+    pub status: str
+    pub active_count: i64
+    pub total_granted: i64
+    pub total_conflicts: i64
+    pub total_renewed: i64
+    pub total_released: i64
+    pub total_expired: i64
+}
+
+@derive(std.Json)
+pub struct RingEvent {
+    pub event_id: str
+    pub timestamp_us: i64
+    pub seq: i64
+    pub seat_id: str
+    pub kind: str
+    pub payload_hash: str
+}
+
+@derive(std.Json)
+pub struct OrderEventsRequest {
+    pub op: str
+    pub events: Vec<RingEvent>
+    pub cutoff_us: Option<i64>
+}
+
+@derive(std.Json)
+pub struct OrderEventsResponse {
+    pub ok: bool
+    pub status: str
+    pub backend: str
+    pub ordered_events: Vec<RingEvent>
+    pub pruned_count: i64
+}
+
+pub struct ConflictInfo {
+    pub found: bool
+    pub kind: str
+    pub resource_id: str
+    pub holder_agent_id: str
+    pub expires_at_ms: i64
+    pub generation: i64
+}
+
+pub struct SeatArbiter {
+    pub leases: Vec<LeaseRecord>
+    pub next_generation: i64
+    pub total_granted: i64
+    pub total_conflicts: i64
+    pub total_renewed: i64
+    pub total_released: i64
+    pub total_expired: i64
+}
+
+priv fn opt_str(v: Option<str>) -> str {
+    if (v is .Some(s)) { s.clone() } else { "" }
+}
+
+priv fn clone_lease(l: LeaseRecord) -> LeaseRecord {
+    LeaseRecord {
+        lease_token: l.lease_token.clone()
+        generation: l.generation
+        seat_id: l.seat_id.clone()
+        hwnd: l.hwnd.clone()
+        profile_dir: l.profile_dir.clone()
+        desktop_id: l.desktop_id.clone()
+        input_channel: l.input_channel.clone()
+        clipboard_slot: l.clipboard_slot.clone()
+        agent_id: l.agent_id.clone()
+        acquired_at_ms: l.acquired_at_ms
+        expires_at_ms: l.expires_at_ms
+    }
+}
+
+priv fn clone_event(e: RingEvent) -> RingEvent {
+    RingEvent {
+        event_id: e.event_id.clone()
+        timestamp_us: e.timestamp_us
+        seq: e.seq
+        seat_id: e.seat_id.clone()
+        kind: e.kind.clone()
+        payload_hash: e.payload_hash.clone()
+    }
+}
+
+pub fn new_arbiter() -> SeatArbiter {
+    SeatArbiter {
+        leases: []
+        next_generation: 1i64
+        total_granted: 0i64
+        total_conflicts: 0i64
+        total_renewed: 0i64
+        total_released: 0i64
+        total_expired: 0i64
+    }
+}
+
+pub fn purge_expired(mut arb: SeatArbiter, now_ms: i64) -> Vec<str> {
+    let kept: Vec<LeaseRecord> = []
+    let expired_tokens: Vec<str> = []
+    let i: u64 = 0u64
+    while (i < arb.leases.len()) {
+        let l = clone_lease(arb.leases[i])
+        if (l.expires_at_ms <= now_ms) {
+            expired_tokens.push(l.lease_token)
+            arb.total_expired += 1i64
+        } else {
+            kept.push(l)
+        }
+        i += 1u64
+    }
+    arb.leases = kept
+    expired_tokens
+}
+
+priv fn find_conflict_in(
+    leases: [LeaseRecord],
+    seat_id: str,
+    hwnd: str,
+    profile_dir: str,
+    desktop_id: str,
+    input_channel: str,
+    clipboard_slot: str,
+) -> ConflictInfo {
+    let i: u64 = 0u64
+    while (i < leases.len()) {
+        let l = leases[i]
+        if (!seat_id.is_empty() && l.seat_id == seat_id) {
+            return ConflictInfo {
+                found: true
+                kind: "seat"
+                resource_id: seat_id.clone()
+                holder_agent_id: l.agent_id.clone()
+                expires_at_ms: l.expires_at_ms
+                generation: l.generation
+            }
+        }
+        if (!hwnd.is_empty() && l.hwnd == hwnd) {
+            return ConflictInfo {
+                found: true
+                kind: "hwnd"
+                resource_id: hwnd.clone()
+                holder_agent_id: l.agent_id.clone()
+                expires_at_ms: l.expires_at_ms
+                generation: l.generation
+            }
+        }
+        if (!profile_dir.is_empty() && l.profile_dir == profile_dir) {
+            return ConflictInfo {
+                found: true
+                kind: "profile"
+                resource_id: profile_dir.clone()
+                holder_agent_id: l.agent_id.clone()
+                expires_at_ms: l.expires_at_ms
+                generation: l.generation
+            }
+        }
+        if (!desktop_id.is_empty() && l.desktop_id == desktop_id) {
+            return ConflictInfo {
+                found: true
+                kind: "desktop"
+                resource_id: desktop_id.clone()
+                holder_agent_id: l.agent_id.clone()
+                expires_at_ms: l.expires_at_ms
+                generation: l.generation
+            }
+        }
+        if (!input_channel.is_empty() && l.input_channel == input_channel) {
+            return ConflictInfo {
+                found: true
+                kind: "input_channel"
+                resource_id: input_channel.clone()
+                holder_agent_id: l.agent_id.clone()
+                expires_at_ms: l.expires_at_ms
+                generation: l.generation
+            }
+        }
+        if (!clipboard_slot.is_empty() && l.clipboard_slot == clipboard_slot) {
+            return ConflictInfo {
+                found: true
+                kind: "clipboard_slot"
+                resource_id: clipboard_slot.clone()
+                holder_agent_id: l.agent_id.clone()
+                expires_at_ms: l.expires_at_ms
+                generation: l.generation
+            }
+        }
+        i += 1u64
+    }
+    ConflictInfo {
+        found: false
+        kind: ""
+        resource_id: ""
+        holder_agent_id: ""
+        expires_at_ms: 0i64
+        generation: 0i64
+    }
+}
+
+pub fn handle_acquire_lease_json(mut arb: SeatArbiter, req: AcquireLeaseRequest) -> str {
+    let seat_id = opt_str(req.seat_id)
+    let hwnd = opt_str(req.hwnd)
+    let profile_dir = opt_str(req.profile_dir)
+    let desktop_id = opt_str(req.desktop_id)
+    let input_channel = opt_str(req.input_channel)
+    let clipboard_slot = opt_str(req.clipboard_slot)
+
+    if (seat_id.is_empty() && hwnd.is_empty() && profile_dir.is_empty()
+        && desktop_id.is_empty() && input_channel.is_empty() && clipboard_slot.is_empty()) {
+        return std.json.encode(ErrorResponse {
+            ok: false
+            status: "ERROR"
+            backend: "blood_s0"
+            error: "at least one resource identifier must be non-empty"
+            error_code: "EMPTY_RESOURCES"
+        })
+    }
+
+    let _ = purge_expired(mut arb, req.now_ms)
+    let c = find_conflict_in(
+        arb.leases.view_of(),
+        seat_id.clone(),
+        hwnd.clone(),
+        profile_dir.clone(),
+        desktop_id.clone(),
+        input_channel.clone(),
+        clipboard_slot.clone(),
+    )
+    if (c.found) {
+        arb.total_conflicts += 1i64
+        return std.json.encode(AcquireConflictResponse {
+            ok: false
+            status: "LEASE_CONFLICT"
+            conflict_resource_kind: c.kind
+            conflict_resource_id: c.resource_id
+            holder_agent_id: c.holder_agent_id
+            expires_at_ms: c.expires_at_ms
+            generation: c.generation
+        })
+    }
+
+    let gen = arb.next_generation
+    arb.next_generation += 1i64
+    let token = "sf-${gen}-${req.now_ms}"
+    let ttl = if (req.ttl_ms < 0i64) { 0i64 } else { req.ttl_ms }
+    let lease = LeaseRecord {
+        lease_token: token
+        generation: gen
+        seat_id: seat_id
+        hwnd: hwnd
+        profile_dir: profile_dir
+        desktop_id: desktop_id
+        input_channel: input_channel
+        clipboard_slot: clipboard_slot
+        agent_id: req.agent_id.clone()
+        acquired_at_ms: req.now_ms
+        expires_at_ms: req.now_ms + ttl
+    }
+    arb.leases.push(clone_lease(lease))
+    arb.total_granted += 1i64
+    std.json.encode(AcquireGrantedResponse {
+        ok: true
+        status: "GRANTED"
+        lease: lease
+    })
+}
+
+pub fn handle_renew_lease_json(mut arb: SeatArbiter, req: RenewLeaseRequest) -> str {
+    let idx_found: i64 = -1i64
+    let i: u64 = 0u64
+    while (i < arb.leases.len()) {
+        if (arb.leases[i].lease_token == req.lease_token) {
+            idx_found = i.to_i64()
+            break
+        }
+        i += 1u64
+    }
+    if (idx_found < 0i64) {
+        return std.json.encode(RenewStatusResponse {
+            ok: false
+            status: "NOT_FOUND"
+        })
+    }
+
+    let idx = idx_found.to_u64()
+    let existing = clone_lease(arb.leases[idx])
+    if (existing.agent_id != req.agent_id) {
+        return std.json.encode(RenewStatusResponse {
+            ok: false
+            status: "TOKEN_MISMATCH"
+        })
+    }
+    if (existing.expires_at_ms <= req.now_ms) {
+        // Evict expired lease
+        let kept: Vec<LeaseRecord> = []
+        let j: u64 = 0u64
+        while (j < arb.leases.len()) {
+            if (j != idx) {
+                kept.push(clone_lease(arb.leases[j]))
+            }
+            j += 1u64
+        }
+        arb.leases = kept
+        arb.total_expired += 1i64
+        return std.json.encode(RenewStatusResponse {
+            ok: false
+            status: "EXPIRED"
+        })
+    }
+
+    let ttl = if (req.ttl_ms < 0i64) { 0i64 } else { req.ttl_ms }
+    let updated = LeaseRecord {
+        lease_token: existing.lease_token
+        generation: existing.generation
+        seat_id: existing.seat_id
+        hwnd: existing.hwnd
+        profile_dir: existing.profile_dir
+        desktop_id: existing.desktop_id
+        input_channel: existing.input_channel
+        clipboard_slot: existing.clipboard_slot
+        agent_id: existing.agent_id
+        acquired_at_ms: existing.acquired_at_ms
+        expires_at_ms: req.now_ms + ttl
+    }
+    arb.leases[idx] = clone_lease(updated)
+    arb.total_renewed += 1i64
+    std.json.encode(AcquireGrantedResponse {
+        ok: true
+        status: "RENEWED"
+        lease: updated
+    })
+}
+
+pub fn handle_release_lease_json(mut arb: SeatArbiter, req: ReleaseLeaseRequest) -> str {
+    let idx_found: i64 = -1i64
+    let i: u64 = 0u64
+    while (i < arb.leases.len()) {
+        if (arb.leases[i].lease_token == req.lease_token) {
+            idx_found = i.to_i64()
+            break
+        }
+        i += 1u64
+    }
+    if (idx_found < 0i64) {
+        return std.json.encode(RenewStatusResponse {
+            ok: false
+            status: "NOT_FOUND"
+        })
+    }
+
+    let idx = idx_found.to_u64()
+    if (arb.leases[idx].agent_id != req.agent_id) {
+        return std.json.encode(RenewStatusResponse {
+            ok: false
+            status: "TOKEN_MISMATCH"
+        })
+    }
+
+    let kept: Vec<LeaseRecord> = []
+    let j: u64 = 0u64
+    while (j < arb.leases.len()) {
+        if (j != idx) {
+            kept.push(clone_lease(arb.leases[j]))
+        }
+        j += 1u64
+    }
+    arb.leases = kept
+    arb.total_released += 1i64
+    std.json.encode(ReleaseOkResponse {
+        ok: true
+        status: "RELEASED"
+        lease_token: req.lease_token.clone()
+    })
+}
+
+pub fn handle_expire_stale_json(mut arb: SeatArbiter, now_ms: i64) -> str {
+    let tokens = purge_expired(mut arb, now_ms)
+    let expired_count = tokens.len().to_i64()
+    let active_count = arb.leases.len().to_i64()
+    std.json.encode(ExpireStaleResponse {
+        ok: true
+        status: "OK"
+        expired_count: expired_count
+        expired_tokens: tokens
+        active_count: active_count
+    })
+}
+
+pub fn handle_check_conflict_json(mut arb: SeatArbiter, req: CheckConflictRequest) -> str {
+    let _ = purge_expired(mut arb, req.now_ms)
+    let c = find_conflict_in(
+        arb.leases.view_of(),
+        opt_str(req.seat_id),
+        opt_str(req.hwnd),
+        opt_str(req.profile_dir),
+        opt_str(req.desktop_id),
+        opt_str(req.input_channel),
+        opt_str(req.clipboard_slot),
+    )
+    if (c.found) {
+        std.json.encode(CheckConflictHitResponse {
+            ok: true
+            status: "LEASE_CONFLICT"
+            conflict: true
+            conflict_resource_kind: c.kind
+            conflict_resource_id: c.resource_id
+            holder_agent_id: c.holder_agent_id
+        })
+    } else {
+        std.json.encode(CheckConflictAvailableResponse {
+            ok: true
+            status: "AVAILABLE"
+            conflict: false
+        })
+    }
+}
+
+pub fn handle_list_leases_json(mut arb: SeatArbiter, now_ms: i64) -> str {
+    let _ = purge_expired(mut arb, now_ms)
+    let out_leases: Vec<LeaseRecord> = []
+    let i: u64 = 0u64
+    while (i < arb.leases.len()) {
+        out_leases.push(clone_lease(arb.leases[i]))
+        i += 1u64
+    }
+    let active_count = out_leases.len().to_i64()
+    std.json.encode(ListLeasesResponse {
+        ok: true
+        status: "OK"
+        active_count: active_count
+        leases: out_leases
+    })
+}
+
+pub fn handle_status_json(mut arb: SeatArbiter, now_ms: i64) -> str {
+    let _ = purge_expired(mut arb, now_ms)
+    std.json.encode(StatusResponse {
+        ok: true
+        status: "OK"
+        active_count: arb.leases.len().to_i64()
+        total_granted: arb.total_granted
+        total_conflicts: arb.total_conflicts
+        total_renewed: arb.total_renewed
+        total_released: arb.total_released
+        total_expired: arb.total_expired
+    })
+}
+
+priv fn event_less_than(a: RingEvent, b: RingEvent) -> bool {
+    if (a.timestamp_us != b.timestamp_us) {
+        return a.timestamp_us < b.timestamp_us
+    }
+    if (a.seq != b.seq) {
+        return a.seq < b.seq
+    }
+    if (a.seat_id != b.seat_id) {
+        return a.seat_id < b.seat_id
+    }
+    a.event_id < b.event_id
+}
+
+pub fn order_events(events: [RingEvent], cutoff_us: Option<i64>) -> OrderEventsResponse {
+    let kept: Vec<RingEvent> = []
+    let pruned: i64 = 0i64
+    let i: u64 = 0u64
+    while (i < events.len()) {
+        let ev = clone_event(events[i])
+        if (cutoff_us is .Some(cutoff)) {
+            if (ev.timestamp_us < cutoff) {
+                pruned += 1i64
+            } else {
+                kept.push(ev)
+            }
+        } else {
+            kept.push(ev)
+        }
+        i += 1u64
+    }
+
+    // Deterministic insertion sort by (timestamp_us, seq, seat_id, event_id)
+    let j: u64 = 1u64
+    while (j < kept.len()) {
+        let key = clone_event(kept[j])
+        let k: i64 = j.to_i64() - 1i64
+        while (k >= 0i64 && event_less_than(key, kept[k.to_u64()])) {
+            kept[(k + 1i64).to_u64()] = clone_event(kept[k.to_u64()])
+            k -= 1i64
+        }
+        kept[(k + 1i64).to_u64()] = key
+        j += 1u64
+    }
+
+    OrderEventsResponse {
+        ok: true
+        status: "OK"
+        backend: "blood_s0"
+        ordered_events: kept
+        pruned_count: pruned
+    }
+}
+
+pub fn dispatch_json_line(mut arb: SeatArbiter, raw_json: str) -> str {
+    let op_req = std.json.decode<OpOnlyRequest>(raw_json) catch {
+        std.json.Bad { .. } => return std.json.encode(ErrorResponse {
+            ok: false
+            status: "ERROR"
+            backend: "blood_s0"
+            error: "failed to decode op from JSON"
+            error_code: "INVALID_JSON"
+        })
+    }
+
+    if (op_req.op == "ping") {
+        std.json.encode(PingResponse {
+            ok: true
+            status: "PONG"
+            backend: "blood_s0"
+        })
+    } else if (op_req.op == "acquire_lease") {
+        let req = std.json.decode<AcquireLeaseRequest>(raw_json) catch {
+            std.json.Bad { .. } => return std.json.encode(ErrorResponse {
+                ok: false
+                status: "ERROR"
+                backend: "blood_s0"
+                error: "failed to decode acquire_lease request"
+                error_code: "INVALID_JSON"
+            })
+        }
+        handle_acquire_lease_json(mut arb, req)
+    } else if (op_req.op == "renew_lease") {
+        let req = std.json.decode<RenewLeaseRequest>(raw_json) catch {
+            std.json.Bad { .. } => return std.json.encode(ErrorResponse {
+                ok: false
+                status: "ERROR"
+                backend: "blood_s0"
+                error: "failed to decode renew_lease request"
+                error_code: "INVALID_JSON"
+            })
+        }
+        handle_renew_lease_json(mut arb, req)
+    } else if (op_req.op == "release_lease") {
+        let req = std.json.decode<ReleaseLeaseRequest>(raw_json) catch {
+            std.json.Bad { .. } => return std.json.encode(ErrorResponse {
+                ok: false
+                status: "ERROR"
+                backend: "blood_s0"
+                error: "failed to decode release_lease request"
+                error_code: "INVALID_JSON"
+            })
+        }
+        handle_release_lease_json(mut arb, req)
+    } else if (op_req.op == "expire_stale_leases") {
+        let req = std.json.decode<ExpireStaleRequest>(raw_json) catch {
+            std.json.Bad { .. } => return std.json.encode(ErrorResponse {
+                ok: false
+                status: "ERROR"
+                backend: "blood_s0"
+                error: "failed to decode expire_stale_leases request"
+                error_code: "INVALID_JSON"
+            })
+        }
+        handle_expire_stale_json(mut arb, req.now_ms)
+    } else if (op_req.op == "check_conflict") {
+        let req = std.json.decode<CheckConflictRequest>(raw_json) catch {
+            std.json.Bad { .. } => return std.json.encode(ErrorResponse {
+                ok: false
+                status: "ERROR"
+                backend: "blood_s0"
+                error: "failed to decode check_conflict request"
+                error_code: "INVALID_JSON"
+            })
+        }
+        handle_check_conflict_json(mut arb, req)
+    } else if (op_req.op == "list_leases") {
+        let req = std.json.decode<ListLeasesRequest>(raw_json) catch {
+            std.json.Bad { .. } => return std.json.encode(ErrorResponse {
+                ok: false
+                status: "ERROR"
+                backend: "blood_s0"
+                error: "failed to decode list_leases request"
+                error_code: "INVALID_JSON"
+            })
+        }
+        handle_list_leases_json(mut arb, req.now_ms)
+    } else if (op_req.op == "status") {
+        let req = std.json.decode<StatusRequest>(raw_json) catch {
+            std.json.Bad { .. } => return std.json.encode(ErrorResponse {
+                ok: false
+                status: "ERROR"
+                backend: "blood_s0"
+                error: "failed to decode status request"
+                error_code: "INVALID_JSON"
+            })
+        }
+        handle_status_json(mut arb, req.now_ms)
+    } else if (op_req.op == "order_events") {
+        let req = std.json.decode<OrderEventsRequest>(raw_json) catch {
+            std.json.Bad { .. } => return std.json.encode(ErrorResponse {
+                ok: false
+                status: "ERROR"
+                backend: "blood_s0"
+                error: "failed to decode order_events request"
+                error_code: "INVALID_JSON"
+            })
+        }
+        std.json.encode(order_events(req.events.view_of(), req.cutoff_us))
+    } else {
+        std.json.encode(ErrorResponse {
+            ok: false
+            status: "ERROR"
+            backend: "blood_s0"
+            error: "unknown op: ${op_req.op}"
+            error_code: "UNKNOWN_OP"
+        })
+    }
+}

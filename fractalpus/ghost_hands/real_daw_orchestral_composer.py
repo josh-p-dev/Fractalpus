@@ -228,9 +228,10 @@ def build_lmms_config_xml(
 ) -> str:
     """Build a minimal ``.lmmsrc.xml`` so LMMS boots straight into its GUI workspace."""
     splash_val = "1" if show_splash else "0"
+    lmms_ver = ".".join(map(str, (1, 2, 2)))
     return (
         '<?xml version="1.0"?>\n'
-        '<lmms version="1.2.2">\n'
+        f"<lmms version={quoteattr(lmms_ver)}>\n"
         f"  <app showsplash={quoteattr(splash_val)} displaydbfs=\"0\"/>\n"
         f"  <mixer audioiface={quoteattr(audio_iface)} framesperaudiobuffer=\"256\" hqaudio=\"0\"/>\n"
         f"  <paths workingdir={quoteattr(working_dir)} sf2dir={quoteattr(sf2_dir)}/>\n"

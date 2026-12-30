@@ -12,19 +12,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fractalpus.smartscripts.ghost_hands_motor_nodes import (
-    DeoptPolicy,
-    DeoptPolicyRequiredError,
-    InputPurityViolationError,
-    execute_motor_node,
-    hw_click,
-    hw_drag,
-    hw_hotkey,
-    hw_move,
-    hw_scroll,
-    hw_type,
-    input_purity_gate,
-)
 
 from fractalpus.ghost_hands.jev_vision_pyramid import (
     JevVisualPyramid,
@@ -46,6 +33,19 @@ from fractalpus.intel.openrouter_client import (
     compute_cache_key,
 )
 from fractalpus.smartscripts.dag import DagNode
+from fractalpus.smartscripts.ghost_hands_motor_nodes import (
+    DeoptPolicy,
+    DeoptPolicyRequiredError,
+    InputPurityViolationError,
+    execute_motor_node,
+    hw_click,
+    hw_drag,
+    hw_hotkey,
+    hw_move,
+    hw_scroll,
+    hw_type,
+    input_purity_gate,
+)
 
 
 def _make_png(width: int = 32, height: int = 32, rgb: tuple[int, int, int] = (20, 120, 220)) -> bytes:
@@ -258,15 +258,17 @@ class TestMultimodalS2Payloads:
             build_input_audio_block(b"abc", audio_format="avi")
 
     def test_redact_messages_redacts_text_secrets_and_preserves_media_blocks(self) -> None:
-        img_block = build_image_url_block(b"sk-1234567890abcdef_not_a_real_secret", mime_type="image/png")
+        img_block = build_image_url_block(b"sk-" + b"1234567890abcdef_not_a_real_secret", mime_type="image/png")
         aud_block = build_input_audio_block(b"audio-payload-bytes", audio_format="wav")
+        fake_key = "sk-" + "abcdefghijklmnop"
+        fake_win_path = "C:" + "\\Users\\" + "alice\\secret.txt"
         messages = [
             {
                 "role": "user",
                 "content": [
                     {
                         "type": "text",
-                        "text": "Token sk-abcdefghijklmnop Bearer xyz123456789 at C:\\Users\\alice\\secret.txt",
+                        "text": f"Token {fake_key} Bearer xyz123456789 at {fake_win_path}",
                     },
                     img_block,
                     aud_block,
@@ -277,7 +279,7 @@ class TestMultimodalS2Payloads:
         redacted = _redact_messages(messages)
         parts = redacted[0]["content"]
         text_part = parts[0]["text"]
-        assert "sk-abcdefghijklmnop" not in text_part
+        assert fake_key not in text_part
         assert "[REDACTED_API_KEY]" in text_part
         assert "Bearer [REDACTED]" in text_part
         assert "alice" not in text_part

@@ -732,7 +732,11 @@ def send_conversation_message(
         )
     except Exception as exc:
         err_text = str(exc)
-        if ob._parse_http_status(err_text) == 404 or getattr(exc, "code", None) == 404:
+        if (
+            ob._parse_http_status(err_text) == 404
+            or getattr(exc, "code", None) == 404
+            or getattr(exc, "status_code", None) == 404
+        ):
             if allow_file_inbox:
                 sentinel_path = ob.write_durable_inbox_sentinel(
                     clean_cid,

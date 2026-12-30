@@ -125,9 +125,15 @@ def test_dismiss_blender_file_view_overlays_targets_only_visible_popups() -> Non
 
     def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         recorded_cmds.append(list(argv))
-        if "search" in argv:
+        if "search" in argv and "Blender Render" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout="111111\n", stderr="")
+        if "search" in argv and "Blender File View" in argv:
             return subprocess.CompletedProcess(
                 argv, 0, stdout="123456\n789012\n", stderr=""
+            )
+        if "search" in argv and "--class" in argv and "blender" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0, stdout="123456\n999999\n", stderr=""
             )
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
@@ -137,14 +143,76 @@ def test_dismiss_blender_file_view_overlays_targets_only_visible_popups() -> Non
     ):
         dismissed = _dismiss_blender_file_view_overlays("docker", "blender-seat-0", 99)
 
-    assert dismissed == 2
+    assert dismissed == 3
+    assert any("search" in cmd and "--onlyvisible" in cmd and "Blender Render" in cmd for cmd in recorded_cmds)
     assert any("search" in cmd and "--onlyvisible" in cmd and "Blender File View" in cmd for cmd in recorded_cmds)
     escape_cmds = [cmd for cmd in recorded_cmds if "windowactivate" in cmd and "Escape" in cmd]
-    assert len(escape_cmds) == 2
-    assert any("123456" in cmd for cmd in escape_cmds)
-    assert any("789012" in cmd for cmd in escape_cmds)
+    ctrl_w_cmds = [cmd for cmd in recorded_cmds if "windowactivate" in cmd and "Control_L+w" in cmd]
+    assert len(escape_cmds) == 3
+    assert len(ctrl_w_cmds) == 3
+    for wid in ("111111", "123456", "789012"):
+        assert any(wid in cmd for cmd in escape_cmds)
+        assert any(wid in cmd for cmd in ctrl_w_cmds)
+    # Main Blender window (999999) must be activated after dismissing popups
+    assert any("windowactivate" in cmd and "999999" in cmd and "key" not in cmd for cmd in recorded_cmds)
     # Must end with a viewport center click at (640, 360)
     assert any("640" in cmd and "360" in cmd and "click" in cmd for cmd in recorded_cmds)
+
+
+def test_live_driver_emits_xtest_rz_18_animation_steps(tmp_path: Path) -> None:
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    recorded_cmds: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(argv))
+        joined = " ".join(argv)
+        if "search" in joined and "wmclass" not in joined and (
+            "Blender File View" in joined or "Blender Render" in joined
+        ):
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        if "search" in joined:
+            return subprocess.CompletedProcess(argv, 0, stdout="1001\n", stderr="")
+        if "getwindowclassname" in joined or "xprop" in joined or "WM_CLASS" in joined:
+            return subprocess.CompletedProcess(
+                argv, 0, stdout='WM_CLASS(STRING) = "blender", "Blender"\n', stderr=""
+            )
+        if "import" in joined or "ffmpeg" in joined:
+            for token in reversed(argv):
+                if token.endswith(".png") and "/workspace/out/" in token:
+                    name = Path(token).name
+                    (out_dir / name).write_bytes(b"\x89PNG\r\n\x1a\nFAKEPNG")
+                    break
+        return subprocess.CompletedProcess(argv, 0, stdout="1001\n", stderr="")
+
+    with (
+        patch(
+            "fractalpus.ghost_hands.real_blender_chromium_driver._run_subprocess_checked",
+            side_effect=fake_run,
+        ),
+        patch(
+            "fractalpus.ghost_hands.real_blender_chromium_driver.get_host_cursor_pos",
+            return_value=(100, 100),
+        ),
+        patch(
+            "fractalpus.ghost_hands.real_blender_chromium_driver._query_container_wm_class",
+            side_effect=lambda _d, name, _disp: (
+                "chromium" if "browser" in name else "blender"
+            ),
+        ),
+        patch("fractalpus.ghost_hands.real_blender_chromium_driver.time.sleep", return_value=None),
+        patch("fractalpus.ghost_hands.real_blender_chromium_driver.shutil.which", return_value="docker"),
+    ):
+        run_real_blender_chromium_driver(output_dir=out_dir, live=True)
+
+    r_cmds = [c for c in recorded_cmds if "xdotool" in c and "r" == c[-1]]
+    z_cmds = [c for c in recorded_cmds if "xdotool" in c and "z" == c[-1]]
+    deg18_cmds = [c for c in recorded_cmds if "xdotool" in c and "type" in c and "18" in c]
+    ret_cmds = [c for c in recorded_cmds if "xdotool" in c and "Return" == c[-1]]
+    assert len(r_cmds) >= 16
+    assert len(z_cmds) >= 16
+    assert len(deg18_cmds) >= 16
+    assert len(ret_cmds) >= 16
 
 
 # ---------------------------------------------------------------------------
@@ -408,3 +476,59 @@ def test_run_chromium_polyhaven_cc0_download_stages_tmp_gh_downloads(tmp_path: P
         assert "curl " not in joined
         assert "urllib" not in joined
         assert "runtime.evaluate" not in joined
+
+
+# ---------------------------------------------------------------------------
+# 6. verify_3seat_studio_capture_dir distinct_frame_count gate
+# ---------------------------------------------------------------------------
+
+
+def test_verify_3seat_studio_capture_dir_distinct_frame_count_gate(tmp_path: Path) -> None:
+    import json
+
+    from fractalpus.ghost_hands.live_multiseat_crucible import (
+        verify_3seat_studio_capture_dir,
+    )
+
+    wav_path = tmp_path / "audio.wav"
+    _write_test_wav(wav_path, duration_s=5.0)
+    mp4_path = tmp_path / "showcase_final.mp4"
+    mp4_path.write_bytes(b"\x00\x00\x00\x18ftypmp42FAKE_MP4_DATA")
+
+    def _write_manifest(distinct_count: int) -> None:
+        manifest = {
+            "passed": True,
+            "purity_audit": {"ok": True, "violations": []},
+            "violations": [],
+            "seats": [
+                {"seat_id": f"seat-{i}", "passed": True, "artifacts": {"wav_path": str(wav_path)}}
+                for i in range(3)
+            ],
+            "host_cursor_proof": {"zero_interference": True},
+            "av_mux_proof": {
+                "path": str(mp4_path),
+                "result": {
+                    "duration_s": 5.0,
+                    "distinct_frame_count": distinct_count,
+                },
+            },
+        }
+        (tmp_path / "real_3seat_studio_manifest.json").write_text(
+            json.dumps(manifest), encoding="utf-8"
+        )
+
+    _write_manifest(2)
+    fail_res = verify_3seat_studio_capture_dir(tmp_path)
+    assert fail_res["checks"]["showcase_mp4_ok"] is False
+    assert fail_res["metrics"]["showcase_distinct_frame_count"] == 2
+    assert any(
+        "SHOWCASE_MP4_INSUFFICIENT_DISTINCT_FRAMES" in d for d in fail_res["defects"]
+    )
+
+    _write_manifest(16)
+    pass_res = verify_3seat_studio_capture_dir(tmp_path)
+    assert pass_res["checks"]["showcase_mp4_ok"] is True
+    assert pass_res["metrics"]["showcase_distinct_frame_count"] == 16
+    assert not any(
+        "SHOWCASE_MP4_INSUFFICIENT_DISTINCT_FRAMES" in d for d in pass_res["defects"]
+    )

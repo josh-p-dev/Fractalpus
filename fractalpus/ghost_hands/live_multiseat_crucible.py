@@ -498,6 +498,7 @@ def verify_3seat_studio_capture_dir(
     capture_dir: Path | str,
     *,
     min_duration_s: float = 4.0,
+    min_distinct_frames: int = 12,
     min_rms_linear: float = 0.01,
     min_active_frequency_bands: int = 3,
     min_dynamic_range_db: float = 3.0,
@@ -698,16 +699,36 @@ def verify_3seat_studio_capture_dir(
                 break
 
     duration_s: float | None = None
+    distinct_frame_count: int | None = None
+    mux_result = av_mux_map.get("result")
+    raw_distinct = (
+        mux_result.get("distinct_frame_count")
+        if isinstance(mux_result, Mapping) and "distinct_frame_count" in mux_result
+        else av_mux_map.get("distinct_frame_count")
+    )
+    if raw_distinct is not None:
+        try:
+            distinct_frame_count = int(raw_distinct)
+        except (TypeError, ValueError):
+            distinct_frame_count = None
+
     if mp4_path is None or not mp4_path.is_file() or mp4_path.stat().st_size == 0:
         defects.append("SHOWCASE_MP4_MISSING_OR_EMPTY")
     else:
         duration_s = _probe_mp4_duration_s(mp4_path, av_mux_map)
-        if duration_s is not None and duration_s >= min_duration_s:
-            checks["showcase_mp4_ok"] = True
-        else:
+        mp4_ok = True
+        if duration_s is None or duration_s < min_duration_s:
             defects.append(
                 f"SHOWCASE_MP4_DURATION_TOO_SHORT: duration_s={duration_s} < {min_duration_s}"
             )
+            mp4_ok = False
+        if distinct_frame_count is None or distinct_frame_count < min_distinct_frames:
+            defects.append(
+                f"SHOWCASE_MP4_INSUFFICIENT_DISTINCT_FRAMES: distinct_frame_count={distinct_frame_count} < {min_distinct_frames}"
+            )
+            mp4_ok = False
+        if mp4_ok:
+            checks["showcase_mp4_ok"] = True
 
     ok = all(checks.values()) and not defects
     return sign_receipt(
@@ -722,6 +743,7 @@ def verify_3seat_studio_capture_dir(
                 "audio_forensics": audio_metrics_dict,
                 "showcase_mp4_path": str(mp4_path) if mp4_path is not None else None,
                 "showcase_duration_s": duration_s,
+                "showcase_distinct_frame_count": distinct_frame_count,
                 "host_cursor_proof": dict(host_cursor_proof)
                 if isinstance(host_cursor_proof, Mapping)
                 else None,

@@ -960,16 +960,77 @@ def _dismiss_blender_file_view_overlays(
     blender_name: str,
     display: int,
 ) -> int:
-    """Dismiss any visible 'Blender File View' popup windows, cancel modal transforms,
-    and focus the 3D Viewport.
+    """Dismiss any visible 'Blender Render' or 'Blender File View' popup windows,
+    activate the main Blender window, cancel modal transforms, and focus the 3D Viewport.
 
-    Uses non-blocking genuine XTest (`xdotool windowactivate <wid> key Escape`
+    Uses non-blocking genuine XTest (`xdotool windowactivate <wid> key ...`
     without `--sync`, avoiding Xvfb hangs) and never closes the main Blender window.
     Returns the number of popup windows dismissed.
     """
     env_display = f":{int(display)}"
+    dismissed_wids: set[str] = set()
+    dismissed = 0
+
+    for popup_name in ("Blender Render", "Blender File View"):
+        try:
+            search_proc = _run_subprocess_checked(
+                [
+                    docker_bin,
+                    "exec",
+                    "-e",
+                    f"DISPLAY={env_display}",
+                    blender_name,
+                    "xdotool",
+                    "search",
+                    "--onlyvisible",
+                    "--name",
+                    popup_name,
+                ],
+                timeout_s=10.0,
+            )
+        except subprocess.TimeoutExpired:
+            _LOGGER.warning(
+                "Timed out searching for %s overlays in %s", popup_name, blender_name
+            )
+            search_proc = None
+
+        if search_proc is not None and search_proc.returncode == 0 and search_proc.stdout.strip():
+            for raw_wid in search_proc.stdout.splitlines():
+                wid = raw_wid.strip()
+                if not wid or wid in dismissed_wids:
+                    continue
+                dismissed_wids.add(wid)
+                for close_key in ("Escape", "Control_L+w"):
+                    try:
+                        _run_subprocess_checked(
+                            [
+                                docker_bin,
+                                "exec",
+                                "-e",
+                                f"DISPLAY={env_display}",
+                                blender_name,
+                                "xdotool",
+                                "windowactivate",
+                                wid,
+                                "key",
+                                "--clearmodifiers",
+                                close_key,
+                            ],
+                            timeout_s=10.0,
+                        )
+                    except subprocess.TimeoutExpired:
+                        _LOGGER.warning(
+                            "Timed out sending %s to %s overlay %s in %s",
+                            close_key,
+                            popup_name,
+                            wid,
+                            blender_name,
+                        )
+                dismissed += 1
+
+    # Activate the main Blender window (first visible blender class wid not in dismissed popups).
     try:
-        search_proc = _run_subprocess_checked(
+        main_search = _run_subprocess_checked(
             [
                 docker_bin,
                 "exec",
@@ -979,22 +1040,19 @@ def _dismiss_blender_file_view_overlays(
                 "xdotool",
                 "search",
                 "--onlyvisible",
-                "--name",
-                "Blender File View",
+                "--class",
+                "blender",
             ],
             timeout_s=10.0,
         )
-    except subprocess.TimeoutExpired:
-        _LOGGER.warning("Timed out searching for Blender File View overlays in %s", blender_name)
-        search_proc = None
-
-    dismissed = 0
-    if search_proc is not None and search_proc.returncode == 0 and search_proc.stdout.strip():
-        for raw_wid in search_proc.stdout.splitlines():
-            wid = raw_wid.strip()
-            if not wid:
-                continue
-            try:
+        if main_search is not None and main_search.returncode == 0 and main_search.stdout.strip():
+            main_wid: str | None = None
+            for raw_wid in main_search.stdout.splitlines():
+                cand = raw_wid.strip()
+                if cand and cand not in dismissed_wids:
+                    main_wid = cand
+                    break
+            if main_wid is not None:
                 _run_subprocess_checked(
                     [
                         docker_bin,
@@ -1004,18 +1062,12 @@ def _dismiss_blender_file_view_overlays(
                         blender_name,
                         "xdotool",
                         "windowactivate",
-                        wid,
-                        "key",
-                        "--clearmodifiers",
-                        "Escape",
+                        main_wid,
                     ],
                     timeout_s=10.0,
                 )
-                dismissed += 1
-            except subprocess.TimeoutExpired:
-                _LOGGER.warning(
-                    "Timed out dismissing Blender File View overlay %s in %s", wid, blender_name
-                )
+    except subprocess.TimeoutExpired:
+        _LOGGER.warning("Timed out activating main Blender window in %s", blender_name)
 
     # Cancel any active modal transform (grab/rotate/scale/pie menu) cleanly.
     escape_argv = build_xdotool_command(
@@ -1442,34 +1494,79 @@ def run_real_blender_chromium_driver(
             _capture_container_frame(
                 docker_bin, blender_name, int(plan["display"]), "blender_final.png"
             )
-            # Capture a 16-frame animated sequence via genuine hardware keyboard orbit + frame advance.
+            # Capture a 16-frame animated sequence via genuine XTest Blender transform + timeline animation.
             # Avoid mouse_drag (mousedown 2) during orbit because Blender warps/grabs the cursor and
             # hangs `xdotool mousemove --sync` until TimeoutExpired.
             _dismiss_blender_file_view_overlays(
                 docker_bin, blender_name, int(plan["display"])
             )
+            # Switch viewport shading cleanly to Material Preview / Rendered EEVEE.
+            for shading_step, delay_s in (
+                ({"action": "key_press", "backend": "xdotool_xtest", "key": "z"}, 0.2),
+                ({"action": "key_press", "backend": "xdotool_xtest", "key": "2"}, 0.3),
+                ({"action": "key_press", "backend": "xdotool_xtest", "key": "Escape"}, 0.0),
+            ):
+                shading_argv = build_xdotool_command(shading_step, display=int(plan["display"]))
+                _run_subprocess_checked(
+                    [docker_bin, "exec", "-e", f"DISPLAY={display_str}", blender_name, *shading_argv],
+                    timeout_s=15.0,
+                )
+                if delay_s > 0.0:
+                    time.sleep(delay_s)
+
+            # Select the 3D scene mesh objects cleanly in Object Mode so transforms animate the scene.
+            for sel_step in (
+                {"action": "key_press", "backend": "xdotool_xtest", "key": "Escape"},
+                {
+                    "action": "mouse_click",
+                    "backend": "xdotool_xtest",
+                    "x": 640,
+                    "y": 360,
+                    "button": "left",
+                },
+                {"action": "key_press", "backend": "xdotool_xtest", "key": "a"},
+            ):
+                sel_argv = build_xdotool_command(sel_step, display=int(plan["display"]))
+                _run_subprocess_checked(
+                    [docker_bin, "exec", "-e", f"DISPLAY={display_str}", blender_name, *sel_argv],
+                    timeout_s=15.0,
+                )
+
             for frame_idx in range(1, 17):
-                orbit_argv = build_xdotool_command(
-                    {
-                        "action": "key_press",
-                        "backend": "xdotool_xtest",
-                        "key": "KP_6",
-                        "description": f"Orbit viewport right for animation frame {frame_idx}/16",
-                    },
-                    display=int(plan["display"]),
+                anim_frame_steps: list[dict[str, Any]] = [
+                    {"action": "key_press", "backend": "xdotool_xtest", "key": "r"},
+                    {"action": "key_press", "backend": "xdotool_xtest", "key": "z"},
+                    {"action": "key_type", "backend": "xdotool_xtest", "text": "18"},
+                    {"action": "key_press", "backend": "xdotool_xtest", "key": "Return"},
+                ]
+                if frame_idx % 2 == 0:
+                    anim_frame_steps.extend(
+                        [
+                            {"action": "key_press", "backend": "xdotool_xtest", "key": "r"},
+                            {"action": "key_press", "backend": "xdotool_xtest", "key": "y"},
+                            {"action": "key_type", "backend": "xdotool_xtest", "text": "6"},
+                            {"action": "key_press", "backend": "xdotool_xtest", "key": "Return"},
+                        ]
+                    )
+                else:
+                    anim_frame_steps.extend(
+                        [
+                            {"action": "key_press", "backend": "xdotool_xtest", "key": "g"},
+                            {"action": "key_press", "backend": "xdotool_xtest", "key": "x"},
+                            {"action": "key_type", "backend": "xdotool_xtest", "text": "0.15"},
+                            {"action": "key_press", "backend": "xdotool_xtest", "key": "Return"},
+                        ]
+                    )
+                anim_frame_steps.append(
+                    {"action": "key_press", "backend": "xdotool_xtest", "key": "Right"}
                 )
-                _run_subprocess_checked(
-                    [docker_bin, "exec", "-e", f"DISPLAY={display_str}", blender_name, *orbit_argv],
-                    timeout_s=15.0,
-                )
-                advance_argv = build_xdotool_command(
-                    {"action": "key_press", "backend": "xdotool_xtest", "key": "Right"},
-                    display=int(plan["display"]),
-                )
-                _run_subprocess_checked(
-                    [docker_bin, "exec", "-e", f"DISPLAY={display_str}", blender_name, *advance_argv],
-                    timeout_s=15.0,
-                )
+                for anim_step in anim_frame_steps:
+                    anim_argv = build_xdotool_command(anim_step, display=int(plan["display"]))
+                    _run_subprocess_checked(
+                        [docker_bin, "exec", "-e", f"DISPLAY={display_str}", blender_name, *anim_argv],
+                        timeout_s=15.0,
+                    )
+                time.sleep(0.25)
                 _capture_container_frame(
                     docker_bin,
                     blender_name,

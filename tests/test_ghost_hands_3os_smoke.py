@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
+
+from fractalpus import downstream_transfer_gate as dtg
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ghost-hands-3os-smoke.yml"
@@ -48,17 +49,11 @@ INTERNAL_HANDLE_PATTERN = re.compile(r"(?<![A-Za-z0-9._%+-])@(cos|l0|l1|l2|l3|sk
 LISTENING_PATTERN = re.compile(r"ghost-handsd listening on (\S+):(\d+)")
 
 
-def _load_workflow() -> tuple[str, dict[str, Any]]:
+def _load_workflow() -> tuple[str, list[str]]:
     assert WORKFLOW_PATH.is_file(), f"Missing workflow file: {WORKFLOW_PATH}"
     raw = WORKFLOW_PATH.read_text(encoding="utf-8")
-    data = yaml.safe_load(raw)
-    assert isinstance(data, dict), "Workflow YAML root must be a mapping"
-    return raw, data
-
-
-def _get_on_section(data: dict[str, Any]) -> Any:
-    # PyYAML 1.1 parses bare `on:` as boolean True.
-    return data.get("on") if "on" in data else data.get(True)
+    assert "\t" not in raw, "Workflow YAML must not contain literal tab characters"
+    return raw, raw.splitlines()
 
 
 def _resolve_binary(env_var: str, exe_base: str) -> Path | None:
@@ -126,56 +121,63 @@ def _send_tcp_line(sock: socket.socket, command: str) -> str:
 
 
 def test_workflow_structure_and_triggers() -> None:
-    _, data = _load_workflow()
-    for key in ("name", "permissions", "jobs"):
-        assert key in data, f"Workflow missing top-level key {key!r}"
+    raw, lines = _load_workflow()
+    for key in ("name", "on", "permissions", "jobs"):
+        assert re.search(rf"^{re.escape(key)}:", raw, re.MULTILINE), (
+            f"Workflow missing top-level key {key!r}"
+        )
 
-    on_section = _get_on_section(data)
-    assert isinstance(on_section, dict), "Workflow `on` section must be a mapping"
+    on_block = dtg._extract_yaml_section(lines, "on", expected_indent=0)
+    assert on_block, "Workflow `on:` section must be non-empty"
+    on_lines = on_block.splitlines()
 
-    assert "pull_request" not in on_section, "Workflow must not trigger on pull_request"
-    assert "pull_request_target" not in on_section, "Workflow must not trigger on pull_request_target"
+    assert not re.search(r"^  pull_request:", on_block, re.MULTILINE), (
+        "Workflow must not trigger on pull_request"
+    )
+    assert not re.search(r"^  pull_request_target:", on_block, re.MULTILINE), (
+        "Workflow must not trigger on pull_request_target"
+    )
 
-    assert "workflow_dispatch" in on_section, "Workflow must include workflow_dispatch trigger"
+    assert re.search(r"^  workflow_dispatch:", on_block, re.MULTILINE), (
+        "Workflow must include workflow_dispatch trigger"
+    )
 
-    schedule = on_section.get("schedule")
-    assert isinstance(schedule, list) and schedule, "Workflow must define a non-empty schedule list"
-    assert any(isinstance(item, dict) and item.get("cron") for item in schedule), (
+    schedule_block = dtg._extract_yaml_section(on_lines, "schedule", expected_indent=2)
+    assert schedule_block, "Workflow must define a non-empty schedule section"
+    assert re.search(r"^\s+-\s+cron:\s+\S+", schedule_block, re.MULTILINE), (
         "Workflow schedule must contain at least one cron entry"
     )
 
-    push = on_section.get("push")
-    assert isinstance(push, dict), "Workflow must include push trigger mapping"
-    push_paths = push.get("paths")
-    assert isinstance(push_paths, list), "Workflow push trigger must scope paths"
+    push_block = dtg._extract_yaml_section(on_lines, "push", expected_indent=2)
+    assert push_block, "Workflow must include push trigger mapping"
+    paths_block = dtg._extract_yaml_section(push_block.splitlines(), "paths", expected_indent=4)
+    assert paths_block, "Workflow push trigger must scope paths"
     for required_path in REQUIRED_PUSH_PATHS:
-        assert required_path in push_paths, f"Workflow push.paths missing {required_path!r}"
+        assert required_path in paths_block, f"Workflow push.paths missing {required_path!r}"
 
 
 def test_workflow_matrix_and_required_references() -> None:
-    raw, data = _load_workflow()
-    jobs = data.get("jobs")
-    assert isinstance(jobs, dict) and jobs, "Workflow must define at least one job"
+    raw, lines = _load_workflow()
+    jobs_block = dtg._extract_yaml_section(lines, "jobs", expected_indent=0)
+    assert jobs_block, "Workflow must define at least one job"
+    jobs_lines = jobs_block.splitlines()
 
-    found_matrix = False
-    for job in jobs.values():
-        if not isinstance(job, dict):
-            continue
-        strategy = job.get("strategy")
-        if not isinstance(strategy, dict):
-            continue
-        matrix = strategy.get("matrix")
-        if not isinstance(matrix, dict):
-            continue
-        oses = list(matrix.get("os") or [])
-        for entry in matrix.get("include") or []:
-            if isinstance(entry, dict) and isinstance(entry.get("os"), str):
-                oses.append(entry["os"])
-        if oses and all(os_name in oses for os_name in REQUIRED_MATRIX_OSES):
-            assert strategy.get("fail-fast") is False, "Matrix job must set fail-fast: false"
-            found_matrix = True
-            break
-    assert found_matrix, f"Workflow must define a matrix covering {REQUIRED_MATRIX_OSES}"
+    strategy_block = dtg._extract_yaml_section(jobs_lines, "strategy", expected_indent=4)
+    assert strategy_block, "Workflow must define a job strategy section"
+    assert re.search(r"^\s+fail-fast:\s*false\b", strategy_block, re.MULTILINE), (
+        "Matrix job must set fail-fast: false"
+    )
+
+    matrix_block = dtg._extract_yaml_section(strategy_block.splitlines(), "matrix", expected_indent=6)
+    assert matrix_block, "Workflow strategy must define a matrix section"
+    matrix_lines = matrix_block.splitlines()
+    os_section = dtg._extract_yaml_section(matrix_lines, "os", expected_indent=8)
+    include_section = dtg._extract_yaml_section(matrix_lines, "include", expected_indent=8)
+    matrix_targets = f"{os_section}\n{include_section}"
+    for os_name in REQUIRED_MATRIX_OSES:
+        assert os_name in matrix_targets, (
+            f"Workflow matrix must cover {os_name!r} in os or include entries"
+        )
 
     for token in (
         "ghost-hands-cli",

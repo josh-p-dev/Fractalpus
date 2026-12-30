@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v5.11.0] - 2026-12-30
+
+Milestone minor release completing Default-ON Pure-Blood S0 & Live Federation (Epic `#4701` 4/4) and Compounding Self-Improvement & Live Telemetry (Epic `#4724` 3/3), alongside major advances in Universal Hybrid Browser + Desktop Autonomy (Epic `#4714` 3/4).
+
+### Added — Wave 13: Default-ON Pure-Blood S0 & Live Federation (Epic `#4701` 4/4 Complete)
+- **`#4702` (`#4738`):** Default-ON Pure-Blood S0 runtime cutover and 4-system live Cost ROI (`fractalpus cost`).
+- **`#4703` (`#4739`):** Sub-50ms A/V + SmartScript v2 compiler, capability index, and replay pipeline.
+- **`#4704` (`#4728`):** Live downstream multi-repo federation and auto-upgrade compounding crucible (`<60s`).
+- **`#4705` (`#4740`):** Fail-closed behavioral-delta release gate in the release train.
+
+### Added — Compounding Self-Improvement & Live Telemetry (Epic `#4724` 3/3 Complete)
+- **`#4725` (`#4757`):** Live WAL trajectory auto-miner graduating repeated workflows into SmartScripts v2.
+- **`#4726` (`#4755`):** Autonomic `reopen-radar` and epistemic scar feedback loop with wave compounding metrics.
+- **`#4727` (`#4753`):** Live release-over-release compounding scorecard (`fractalpus scorecard`).
+
+### Added — Universal Hybrid Browser + Desktop Autonomy (Epic `#4714` 3/4)
+- **`#4716` (`#4754`):** Universal parallel private Chrome CDP runner (`ghost-hands`).
+- **`#4717` (`#4758`):** Universal hybrid Browser + Desktop goal orchestrator and proof bundle CLI (`ghost-hands demo`).
+- **`#4718` (`#4759`):** Universal multimodal visual and audio verification with drift self-healing crucible (`ghost-hands`).
+
 ## [v5.10.0] - 2026-12-30
 
 Milestone minor release completing three major epics: Mega-Swarm Hardware Diet & Multi-Project Unlimited Fan-Out (Epic `#4695`), Ghost Hands Unleashed (Epic `#4600` 11/11), and Native Blood Core (Epic `#4610` 4/4).

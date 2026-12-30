@@ -1,0 +1,435 @@
+"""Append-only JSONL ledger for DecisionContractV1 -> DecisionEffectV1 tracking."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import threading
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+DECISION_LEDGER_FILENAME = "decision_ledger.jsonl"
+SCHEMA_CONTRACT = "DecisionContractV1"
+SCHEMA_EFFECT = "DecisionEffectV1"
+
+_WRITE_LOCK = threading.Lock()
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _clean_str(value: Any) -> str:
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _optional_bool(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    return None
+
+
+def _optional_finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return parsed
+
+
+def _copy_metadata(metadata: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(metadata, Mapping):
+        return {}
+    return dict(metadata)
+
+
+def resolve_decision_ledger_path(
+    ops_dir: Path | str | None = None,
+    *,
+    ledger_path: Path | str | None = None,
+) -> Path:
+    """Resolve the path to the append-only decision ledger JSONL file."""
+    if ledger_path is not None and str(ledger_path).strip():
+        return Path(ledger_path)
+    if ops_dir is not None and str(ops_dir).strip():
+        return Path(ops_dir) / DECISION_LEDGER_FILENAME
+    env_ops_dir = os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+    if env_ops_dir:
+        return Path(env_ops_dir) / DECISION_LEDGER_FILENAME
+    return Path.cwd() / ".ops" / DECISION_LEDGER_FILENAME
+
+
+def compute_behavioral_delta_score(
+    *,
+    ci_passed: bool | None = None,
+    latency_ms: float | None = None,
+    token_cost_usd: float | None = None,
+    rework_reopen: bool = False,
+    effective: bool | None = None,
+) -> float:
+    """Compute a smooth, bounded behavioral-delta score in ``[-1.0, 1.0]``."""
+    if ci_passed is True:
+        score = 1.0
+    elif ci_passed is False:
+        score = -0.75
+    elif effective is True:
+        score = 0.5
+    elif effective is False:
+        score = -0.25
+    else:
+        score = 0.0
+
+    if rework_reopen:
+        score -= 0.6
+
+    lat = _optional_finite_float(latency_ms)
+    if lat is not None and lat > 0.0:
+        score -= 0.15 * (lat / (lat + 60_000.0))
+
+    cost = _optional_finite_float(token_cost_usd)
+    if cost is not None and cost > 0.0:
+        score -= 0.15 * (cost / (cost + 1.0))
+
+    clamped = max(-1.0, min(1.0, score))
+    return round(clamped, 6)
+
+
+@dataclass(frozen=True)
+class DecisionContractV1:
+    """Immutable record emitted when a routing/BAI decision is made."""
+
+    decision_id: str
+    race_key: str = ""
+    arm_id: str = ""
+    producer_id: str = ""
+    identified_consumer: str = ""
+    activation_mechanism: str = ""
+    default_on: bool = True
+    conversation_id: str = ""
+    timestamp_utc: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+    schema_version: str = SCHEMA_CONTRACT
+    record_type: str = "contract"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "record_type": self.record_type,
+            "decision_id": self.decision_id,
+            "race_key": self.race_key,
+            "arm_id": self.arm_id,
+            "producer_id": self.producer_id,
+            "identified_consumer": self.identified_consumer,
+            "activation_mechanism": self.activation_mechanism,
+            "default_on": self.default_on,
+            "conversation_id": self.conversation_id,
+            "timestamp_utc": self.timestamp_utc,
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> DecisionContractV1:
+        decision_id = _clean_str(raw.get("decision_id"))
+        if not decision_id:
+            raise ValueError("decision_id must be non-empty")
+        return cls(
+            decision_id=decision_id,
+            race_key=_clean_str(raw.get("race_key")),
+            arm_id=_clean_str(raw.get("arm_id")),
+            producer_id=_clean_str(raw.get("producer_id")),
+            identified_consumer=_clean_str(raw.get("identified_consumer")),
+            activation_mechanism=_clean_str(raw.get("activation_mechanism")),
+            default_on=bool(raw.get("default_on", True)),
+            conversation_id=_clean_str(raw.get("conversation_id")),
+            timestamp_utc=_clean_str(raw.get("timestamp_utc")),
+            metadata=_copy_metadata(raw.get("metadata")),
+            schema_version=_clean_str(raw.get("schema_version")) or SCHEMA_CONTRACT,
+            record_type="contract",
+        )
+
+
+@dataclass(frozen=True)
+class DecisionEffectV1:
+    """Immutable record emitted when a decision's downstream effect is observed."""
+
+    decision_id: str
+    ci_passed: bool | None = None
+    latency_ms: float | None = None
+    token_cost_usd: float | None = None
+    rework_reopen: bool = False
+    behavioral_delta_score: float = 0.0
+    claimed_state: str = "INVOKED"
+    provenance: str = "live_execution"
+    conversation_id: str = ""
+    timestamp_utc: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+    schema_version: str = SCHEMA_EFFECT
+    record_type: str = "effect"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "record_type": self.record_type,
+            "decision_id": self.decision_id,
+            "ci_passed": self.ci_passed,
+            "latency_ms": self.latency_ms,
+            "token_cost_usd": self.token_cost_usd,
+            "rework_reopen": self.rework_reopen,
+            "behavioral_delta_score": self.behavioral_delta_score,
+            "claimed_state": self.claimed_state,
+            "provenance": self.provenance,
+            "conversation_id": self.conversation_id,
+            "timestamp_utc": self.timestamp_utc,
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> DecisionEffectV1:
+        decision_id = _clean_str(raw.get("decision_id"))
+        if not decision_id:
+            raise ValueError("decision_id must be non-empty")
+        score = _optional_finite_float(raw.get("behavioral_delta_score"))
+        return cls(
+            decision_id=decision_id,
+            ci_passed=_optional_bool(raw.get("ci_passed")),
+            latency_ms=_optional_finite_float(raw.get("latency_ms")),
+            token_cost_usd=_optional_finite_float(raw.get("token_cost_usd")),
+            rework_reopen=bool(raw.get("rework_reopen", False)),
+            behavioral_delta_score=round(max(-1.0, min(1.0, score if score is not None else 0.0)), 6),
+            claimed_state=_clean_str(raw.get("claimed_state")) or "INVOKED",
+            provenance=_clean_str(raw.get("provenance")) or "live_execution",
+            conversation_id=_clean_str(raw.get("conversation_id")),
+            timestamp_utc=_clean_str(raw.get("timestamp_utc")),
+            metadata=_copy_metadata(raw.get("metadata")),
+            schema_version=_clean_str(raw.get("schema_version")) or SCHEMA_EFFECT,
+            record_type="effect",
+        )
+
+
+def _append_record(path: Path, payload: Mapping[str, Any]) -> None:
+    line = json.dumps(dict(payload), sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
+    with _WRITE_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+
+
+def record_decision_contract(
+    *,
+    decision_id: str,
+    race_key: str = "",
+    arm_id: str = "",
+    producer_id: str = "",
+    identified_consumer: str = "",
+    activation_mechanism: str = "",
+    default_on: bool = True,
+    conversation_id: str = "",
+    timestamp_utc: str | None = None,
+    metadata: Mapping[str, Any] | None = None,
+    ops_dir: Path | str | None = None,
+    ledger_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Append a ``DecisionContractV1`` record to the decision ledger and return its dict."""
+    clean_id = _clean_str(decision_id)
+    if not clean_id:
+        raise ValueError("decision_id must be non-empty")
+
+    record = DecisionContractV1(
+        decision_id=clean_id,
+        race_key=_clean_str(race_key),
+        arm_id=_clean_str(arm_id),
+        producer_id=_clean_str(producer_id),
+        identified_consumer=_clean_str(identified_consumer),
+        activation_mechanism=_clean_str(activation_mechanism),
+        default_on=bool(default_on),
+        conversation_id=_clean_str(conversation_id),
+        timestamp_utc=_clean_str(timestamp_utc) or _utc_now_iso(),
+        metadata=_copy_metadata(metadata),
+    )
+    payload = record.to_dict()
+    target = resolve_decision_ledger_path(ops_dir, ledger_path=ledger_path)
+    _append_record(target, payload)
+    return payload
+
+
+def record_decision_effect(
+    *,
+    decision_id: str,
+    ci_passed: bool | None = None,
+    latency_ms: float | None = None,
+    token_cost_usd: float | None = None,
+    rework_reopen: bool = False,
+    behavioral_delta_score: float | None = None,
+    effective: bool | None = None,
+    claimed_state: str = "INVOKED",
+    provenance: str = "live_execution",
+    conversation_id: str = "",
+    timestamp_utc: str | None = None,
+    metadata: Mapping[str, Any] | None = None,
+    ops_dir: Path | str | None = None,
+    ledger_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Append a ``DecisionEffectV1`` record to the decision ledger and return its dict."""
+    clean_id = _clean_str(decision_id)
+    if not clean_id:
+        raise ValueError("decision_id must be non-empty")
+
+    lat = _optional_finite_float(latency_ms)
+    cost = _optional_finite_float(token_cost_usd)
+    parsed_score = _optional_finite_float(behavioral_delta_score)
+    if parsed_score is None:
+        final_score = compute_behavioral_delta_score(
+            ci_passed=ci_passed,
+            latency_ms=lat,
+            token_cost_usd=cost,
+            rework_reopen=bool(rework_reopen),
+            effective=effective,
+        )
+    else:
+        final_score = round(max(-1.0, min(1.0, parsed_score)), 6)
+
+    record = DecisionEffectV1(
+        decision_id=clean_id,
+        ci_passed=ci_passed if isinstance(ci_passed, bool) else None,
+        latency_ms=lat,
+        token_cost_usd=cost,
+        rework_reopen=bool(rework_reopen),
+        behavioral_delta_score=final_score,
+        claimed_state=_clean_str(claimed_state) or "INVOKED",
+        provenance=_clean_str(provenance) or "live_execution",
+        conversation_id=_clean_str(conversation_id),
+        timestamp_utc=_clean_str(timestamp_utc) or _utc_now_iso(),
+        metadata=_copy_metadata(metadata),
+    )
+    payload = record.to_dict()
+    target = resolve_decision_ledger_path(ops_dir, ledger_path=ledger_path)
+    _append_record(target, payload)
+    return payload
+
+
+def _classify_record(raw: dict[str, Any]) -> str | None:
+    record_type = _clean_str(raw.get("record_type")).lower()
+    schema_version = _clean_str(raw.get("schema_version"))
+    if record_type == "contract" or schema_version == SCHEMA_CONTRACT:
+        if record_type and record_type != "contract":
+            return None
+        if schema_version and schema_version != SCHEMA_CONTRACT:
+            return None
+        return "contract"
+    if record_type == "effect" or schema_version == SCHEMA_EFFECT:
+        if record_type and record_type != "effect":
+            return None
+        if schema_version and schema_version != SCHEMA_EFFECT:
+            return None
+        return "effect"
+    return None
+
+
+def join_decision_ledger(
+    ops_dir: Path | str | None = None,
+    *,
+    ledger_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Read and join ``DecisionContractV1`` and ``DecisionEffectV1`` records by ``decision_id``."""
+    target = resolve_decision_ledger_path(ops_dir, ledger_path=ledger_path)
+
+    total_lines = 0
+    corrupt_lines = 0
+    contracts: list[dict[str, Any]] = []
+    effects: list[dict[str, Any]] = []
+    contracts_by_id: dict[str, dict[str, Any]] = {}
+    latest_effect_by_id: dict[str, dict[str, Any]] = {}
+
+    if target.is_file():
+        with target.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                total_lines += 1
+                try:
+                    raw = json.loads(stripped)
+                except json.JSONDecodeError:
+                    corrupt_lines += 1
+                    continue
+                if not isinstance(raw, dict):
+                    corrupt_lines += 1
+                    continue
+                decision_id = _clean_str(raw.get("decision_id"))
+                if not decision_id:
+                    corrupt_lines += 1
+                    continue
+                kind = _classify_record(raw)
+                if kind == "contract":
+                    normalized = DecisionContractV1.from_dict(raw).to_dict()
+                    contracts.append(normalized)
+                    contracts_by_id[decision_id] = normalized
+                elif kind == "effect":
+                    normalized = DecisionEffectV1.from_dict(raw).to_dict()
+                    effects.append(normalized)
+                    latest_effect_by_id[decision_id] = normalized
+                else:
+                    corrupt_lines += 1
+
+    joined: list[dict[str, Any]] = []
+    pending_contracts: list[dict[str, Any]] = []
+    for decision_id, contract in contracts_by_id.items():
+        effect = latest_effect_by_id.get(decision_id)
+        if effect is None:
+            pending_contracts.append(contract)
+            continue
+        joined.append(
+            {
+                "decision_id": decision_id,
+                "race_key": contract.get("race_key", ""),
+                "arm_id": contract.get("arm_id", ""),
+                "contract": contract,
+                "effect": effect,
+                "behavioral_delta_score": effect.get("behavioral_delta_score", 0.0),
+                "timestamp_utc": effect.get("timestamp_utc") or contract.get("timestamp_utc") or "",
+            }
+        )
+
+    orphaned_effects = [
+        effect for decision_id, effect in latest_effect_by_id.items() if decision_id not in contracts_by_id
+    ]
+
+    return {
+        "ledger_path": str(target),
+        "total_lines": total_lines,
+        "corrupt_lines": corrupt_lines,
+        "contracts_count": len(contracts),
+        "effects_count": len(effects),
+        "joined_count": len(joined),
+        "pending_contracts_count": len(pending_contracts),
+        "orphaned_effects_count": len(orphaned_effects),
+        "contracts": contracts,
+        "effects": effects,
+        "joined": joined,
+        "pending_contracts": pending_contracts,
+        "orphaned_effects": orphaned_effects,
+    }
+
+
+__all__ = [
+    "DECISION_LEDGER_FILENAME",
+    "SCHEMA_CONTRACT",
+    "SCHEMA_EFFECT",
+    "DecisionContractV1",
+    "DecisionEffectV1",
+    "compute_behavioral_delta_score",
+    "join_decision_ledger",
+    "record_decision_contract",
+    "record_decision_effect",
+    "resolve_decision_ledger_path",
+]

@@ -28,6 +28,7 @@ from fractalpus.budget.ledger import (
     OPENROUTER_ENDPOINT,
 )
 from fractalpus.intel.openrouter_client import redact_egress_text
+from fractalpus.onboarding.starter_config import build_starter_config
 from fractalpus.sovereign.ephemeral_mind import (
     EphemeralMindReceipt,
     EphemeralMindSpec,
@@ -1112,6 +1113,7 @@ def compile_blueprint(
 
     validation = validate_blueprint(blueprint)
     spec = blueprint.to_ephemeral_mind_spec()
+    starter_defaults = build_starter_config(org_name=specialty)
     preview = {
         "cartridge_id": spec.cartridge.cartridge_id,
         "specialty": spec.cartridge.specialty,
@@ -1120,6 +1122,8 @@ def compile_blueprint(
         "max_tokens": spec.max_tokens,
         "allowed_tools": list(spec.cartridge.allowed_tools),
         "redact_egress": spec.redact_egress,
+        "starter_schema_version": starter_defaults["schema_version"],
+        "starter_topology_mode": starter_defaults["topology"].get("l2_enforce_mode"),
     }
     return CompiledBlueprintReceipt(
         blueprint=blueprint,

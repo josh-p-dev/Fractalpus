@@ -26,6 +26,13 @@ from pathlib import Path
 import re
 from typing import Any
 
+from fractalpus.eval.self_perception import (
+    SelfPerceptionSnapshot,
+    compute_prior_art_receipt,
+    snapshot_self_perception,
+)
+from fractalpus.eval.synergy_wave_injector import synthesize_synergies
+
 SCHEMA_VERSION = "PriorArtGateReportV1"
 
 VALID_RECEIPT_KINDS: frozenset[str] = frozenset(
@@ -894,6 +901,7 @@ def verify_prior_art_artifacts(
     all_citations: list[PriorArtCitation] = []
     all_violations: list[str] = []
     checked: list[str] = []
+    overlap_docs: list[str] = []
     for p in paths:
         sub = verify_prior_art_artifact(
             p,
@@ -906,7 +914,14 @@ def verify_prior_art_artifacts(
         all_citations.extend(sub.citations)
         all_violations.extend(sub.violations)
         checked.extend(sub.checked_artifacts)
-    return _finalize_report(
+        target = Path(p)
+        if target.is_file():
+            try:
+                overlap_docs.append(target.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError):
+                pass
+    overlap_receipt = compute_prior_art_receipt(overlap_docs)
+    report = _finalize_report(
         citations=all_citations,
         checked_artifacts=checked,
         extra_violations=all_violations,
@@ -914,6 +929,33 @@ def verify_prior_art_artifacts(
         jev_enabled=bool(use_jev or jev_fn is not None),
         verify_paths=verify_paths,
     )
+    report.summary["prior_art_overlap"] = overlap_receipt.to_dict()
+    return report
+
+
+def collect_prior_art_self_perception(
+    root: Path | str,
+    *,
+    prior_art_docs: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Snapshot collective organ self-perception with prior-art overlap receipts."""
+    snapshot = snapshot_self_perception(root, prior_art_docs=prior_art_docs)
+    return snapshot.to_dict()
+
+
+def suggest_prior_art_synergies(
+    source: SelfPerceptionSnapshot | Path | str,
+    *,
+    min_leverage: float = 0.70,
+) -> list[dict[str, Any]]:
+    """Synthesize serialized cross-organ synergy proposals for prior-art waves."""
+    snapshot = (
+        snapshot_self_perception(source)
+        if isinstance(source, (str, Path))
+        else source
+    )
+    proposals = synthesize_synergies(snapshot, min_leverage=min_leverage)
+    return [p.to_dict() for p in proposals]
 
 
 def main(argv: Sequence[str] | None = None) -> int:

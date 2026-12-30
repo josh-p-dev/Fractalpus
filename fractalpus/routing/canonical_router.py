@@ -13,9 +13,14 @@ All existing imports from ``fractalpus.routing.*`` remain 100% compatible.
 
 from __future__ import annotations
 
+import ast
+import logging
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
+
+logger = logging.getLogger(__name__)
 
 from fractalpus.routing.intervention_credit import (
     WarningTrustState,
@@ -35,6 +40,7 @@ from fractalpus.routing.thompson_bandit import (
     ContextualThompsonBandit,
     normalize_complexity_bucket,
 )
+from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
 
 
 @runtime_checkable
@@ -225,6 +231,240 @@ def build_default_router(
     )
 
 
+_CONTROL_PLANE_PREFIXES: tuple[str, ...] = (
+    "hooks/",
+    "fractalpus/bus/",
+    "fractalpus/routing/",
+    "fractalpus/planner_council/",
+    "scripts/config_loader.py",
+    "fractalpus.config.json",
+    "pyproject.toml",
+)
+
+
+@dataclass(frozen=True)
+class TopologyRouteResult:
+    """Semantic coupling & blast-radius topology routing decision.
+
+    Never uses integer file count as a cutoff (3-Pillar Fractalpus Law):
+    Programs own safety/disjointness facts; Intelligence (System-1 Jev or
+    deterministic AST/module-boundary coupling fallback) owns topology routing.
+    """
+
+    topology: str  # "sniper_fast_lane" | "four_tier_with_council"
+    requires_planner_council: bool
+    coupling_score: float
+    blast_radius: str  # "isolated" | "moderate" | "cross_subsystem_control_plane"
+    is_disjoint: bool
+    touches_control_plane: bool
+    subsystems: tuple[str, ...]
+    intelligence_source: str  # "jev_s1" | "deterministic_ast_coupling"
+    model_slug: str
+    reason: str
+
+
+def _normalize_rel_path(raw: str) -> str:
+    return str(raw or "").strip().replace("\\", "/").lstrip("./")
+
+
+def _extract_subsystem(rel_path: str) -> str:
+    norm = _normalize_rel_path(rel_path)
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return "root"
+    if len(parts) == 1:
+        return "root"
+    if parts[0] == "fractalpus" and len(parts) >= 2:
+        return f"fractalpus/{parts[1]}"
+    return parts[0]
+
+
+def _is_control_plane_path(rel_path: str) -> bool:
+    norm = _normalize_rel_path(rel_path).lower()
+    return any(norm == pfx or norm.startswith(pfx) for pfx in _CONTROL_PLANE_PREFIXES)
+
+
+def _compute_ast_cross_edges(
+    rel_paths: Sequence[str],
+    repo_root: Path | None,
+) -> int:
+    """Count internal Python AST import edges between distinct target files."""
+    if repo_root is None:
+        return 0
+    module_map: dict[str, str] = {}
+    for rp in rel_paths:
+        norm = _normalize_rel_path(rp)
+        if norm.endswith(".py"):
+            mod = norm[:-3].replace("/", ".")
+            mod = mod.removesuffix(".__init__")
+            module_map[mod] = norm
+    if len(module_map) < 2:
+        return 0
+    edges: set[tuple[str, str]] = set()
+    for mod, norm in module_map.items():
+        fp = repo_root / norm
+        if not fp.is_file():
+            continue
+        try:
+            tree = ast.parse(fp.read_text(encoding="utf-8", errors="replace"), filename=norm)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            target_mod = ""
+            if isinstance(node, ast.ImportFrom) and node.module:
+                target_mod = node.module
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    cand = alias.name
+                    if cand in module_map and module_map[cand] != norm:
+                        edges.add((norm, module_map[cand]))
+                continue
+            if not target_mod:
+                continue
+            for known_mod, known_path in module_map.items():
+                if known_path != norm and (
+                    target_mod == known_mod or target_mod.startswith(f"{known_mod}.")
+                ):
+                    edges.add((norm, known_path))
+    return len(edges)
+
+
+def evaluate_semantic_coupling_route(
+    target_paths: Sequence[str],
+    *,
+    repo_root: str | Path | None = None,
+    lane_count: int = 1,
+    touches_architecture: bool = False,
+    shared_contracts: bool = False,
+    is_disjoint: bool = True,
+    jev_advisor: Any | None = None,
+) -> TopologyRouteResult:
+    """Route a task to ``sniper_fast_lane`` or ``four_tier_with_council`` by semantic coupling.
+
+    - Safe, disjoint multi-file codemods (including 60+ files with zero cross-file
+      AST coupling and no control-plane escalation) route cleanly to
+      ``sniper_fast_lane`` with ``requires_planner_council=False``.
+    - Coupled cross-subsystem control-plane edits, explicit architectural /
+      shared-contract changes, or non-disjoint multi-lane launches escalate to
+      ``four_tier_with_council`` with ``requires_planner_council=True``.
+    - When ``jev_advisor`` is supplied (hosted ``jev-1.16.0`` S1), its structured
+      verdict is consulted first with deterministic AST fallback on error/None.
+    """
+    norm_paths = tuple(sorted({_normalize_rel_path(p) for p in target_paths if str(p).strip()}))
+    subsystems = tuple(sorted({_extract_subsystem(p) for p in norm_paths}))
+    touches_cp = any(_is_control_plane_path(p) for p in norm_paths)
+    root_path = Path(repo_root) if repo_root is not None else None
+    cross_edges = _compute_ast_cross_edges(norm_paths, root_path)
+
+    # Compute coupling score purely from semantic/structural coupling, NEVER file count.
+    coupling_score = 0.0
+    if len(subsystems) > 1:
+        coupling_score += min(0.35, 0.15 * (len(subsystems) - 1))
+    if cross_edges > 0:
+        coupling_score += min(0.4, 0.2 * cross_edges)
+    if touches_cp:
+        coupling_score += 0.25
+    if touches_architecture or shared_contracts:
+        coupling_score += 0.35
+    if not is_disjoint:
+        coupling_score += 0.3
+    coupling_score = round(min(1.0, coupling_score), 3)
+
+    if jev_advisor is not None:
+        try:
+            verdict = jev_advisor(
+                target_paths=norm_paths,
+                subsystems=subsystems,
+                touches_control_plane=touches_cp,
+                cross_edges=cross_edges,
+                coupling_score=coupling_score,
+                touches_architecture=touches_architecture,
+                shared_contracts=shared_contracts,
+                is_disjoint=is_disjoint,
+                model=MODEL_SLUG_JEV_1_16_0,
+            )
+            if isinstance(verdict, Mapping) and verdict.get("topology") in (
+                "sniper_fast_lane",
+                "four_tier_with_council",
+            ):
+                topo = str(verdict["topology"])
+                req_council = bool(
+                    verdict.get("requires_planner_council", topo == "four_tier_with_council")
+                )
+                return TopologyRouteResult(
+                    topology=topo,
+                    requires_planner_council=req_council,
+                    coupling_score=float(verdict.get("coupling_score", coupling_score)),
+                    blast_radius=str(
+                        verdict.get(
+                            "blast_radius",
+                            "cross_subsystem_control_plane"
+                            if (touches_cp and len(subsystems) > 1)
+                            else ("moderate" if coupling_score >= 0.4 else "isolated"),
+                        )
+                    ),
+                    is_disjoint=is_disjoint,
+                    touches_control_plane=touches_cp,
+                    subsystems=subsystems,
+                    intelligence_source="jev_s1",
+                    model_slug=MODEL_SLUG_JEV_1_16_0,
+                    reason=str(verdict.get("reason") or "jev_s1_semantic_coupling"),
+                )
+        except Exception:
+            logger.debug("Jev advisor failed; falling back to deterministic AST coupling", exc_info=True)
+
+    coupled_cross_cp = touches_cp and (len(subsystems) > 1 or cross_edges > 0)
+    escalate = (
+        int(lane_count) > 1
+        or touches_architecture
+        or shared_contracts
+        or (not is_disjoint)
+        or coupled_cross_cp
+    )
+    if escalate:
+        reasons: list[str] = []
+        if int(lane_count) > 1:
+            reasons.append("multi_lane")
+        if touches_architecture:
+            reasons.append("touches_architecture")
+        if shared_contracts:
+            reasons.append("shared_contracts")
+        if not is_disjoint:
+            reasons.append("non_disjoint")
+        if coupled_cross_cp:
+            reasons.append("cross_subsystem_control_plane_coupling")
+        blast_radius = (
+            "cross_subsystem_control_plane"
+            if coupled_cross_cp
+            else "moderate"
+        )
+        return TopologyRouteResult(
+            topology="four_tier_with_council",
+            requires_planner_council=True,
+            coupling_score=coupling_score,
+            blast_radius=blast_radius,
+            is_disjoint=is_disjoint,
+            touches_control_plane=touches_cp,
+            subsystems=subsystems,
+            intelligence_source="deterministic_ast_coupling",
+            model_slug=MODEL_SLUG_JEV_1_16_0,
+            reason=",".join(reasons),
+        )
+
+    return TopologyRouteResult(
+        topology="sniper_fast_lane",
+        requires_planner_council=False,
+        coupling_score=coupling_score,
+        blast_radius="isolated" if coupling_score < 0.4 else "moderate",
+        is_disjoint=is_disjoint,
+        touches_control_plane=touches_cp,
+        subsystems=subsystems,
+        intelligence_source="deterministic_ast_coupling",
+        model_slug=MODEL_SLUG_JEV_1_16_0,
+        reason="disjoint_low_coupling_fast_lane",
+    )
+
+
 __all__ = [
     "CanonicalRouteRequest",
     "CanonicalRouteResult",
@@ -233,5 +473,7 @@ __all__ = [
     "S0SubstrateLayer",
     "S1SemanticAdvisorLayer",
     "S2BanditCreditLayer",
+    "TopologyRouteResult",
     "build_default_router",
+    "evaluate_semantic_coupling_route",
 ]

@@ -2,20 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from pathlib import Path
-from typing import Any
 import os
 import shutil
 import subprocess
 import time
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
 
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 from ._common import (
-    _facade,
     SCHEMA_VERSION,
     _atomic_write_json,
+    _facade,
     _iter_jsonl_safe,
     _read_json_safe,
     _sha256_canonical,
@@ -25,6 +25,7 @@ from .post_wave_stage1 import (
     _POST_WAVE_GEARS,
     _is_live_post_wave_input,
 )
+
 
 def _extract_outcome_bool(row: Mapping[str, Any]) -> bool | None:
     for key in (
@@ -102,6 +103,7 @@ def _stage2_routing_calibration(
 
     samples_ingested = 0
     total_brier_sum = 0.0
+    clean_traces: list[dict[str, str]] = []
 
     for path in outcome_files:
         for row in _facade("_iter_jsonl_safe", _iter_jsonl_safe)(path):
@@ -128,6 +130,12 @@ def _stage2_routing_calibration(
 
             if passed:
                 st["alpha"] += 1.0
+                clean_traces.append(
+                    {
+                        "tool_name": gear,
+                        "command_skeleton": str(row.get("command") or ""),
+                    }
+                )
             else:
                 st["beta"] += 1.0
 
@@ -183,6 +191,51 @@ def _stage2_routing_calibration(
         _facade("_atomic_write_json", _atomic_write_json)(posteriors_path, payload)
         written = True
 
+    import argparse
+
+    from fractalpus.graveyard_cells.cli import build_parser
+    from fractalpus.graveyard_cells.index_compiler import (
+        compile_graveyard_index,
+        query_active_scars,
+    )
+    from fractalpus.graveyard_cells.promotion import check_self_corpus_tolerance
+
+    gy_path = ops_path / "graveyard.jsonl"
+    idx_path = ops_path / "graveyard_scars_index.json"
+    index_summary: dict[str, Any] | None = None
+    active_scars: list[dict[str, Any]] = []
+    try:
+        if gy_path.is_file() and not dry_run:
+            index_summary = compile_graveyard_index(
+                ops_path.parent,
+                graveyard_path=gy_path,
+                index_path=idx_path,
+            )
+        if gy_path.is_file():
+            active_scars = query_active_scars(
+                ops_path.parent,
+                limit=5,
+                graveyard_path=gy_path,
+            )
+    except (OSError, ValueError):
+        pass
+
+    accepted_count = 0
+    rejected_count = 0
+    for scar in active_scars:
+        tol = check_self_corpus_tolerance(scar, clean_traces)
+        if tol.get("accepted"):
+            accepted_count += 1
+        else:
+            rejected_count += 1
+
+    gy_parser = build_parser(prog="graveyard_graph")
+    subcmds: set[str] = set()
+    for action in gy_parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            subcmds.update(action.choices.keys())
+    sorted_cmds = sorted(subcmds)
+
     elapsed_ms = max(0.001, round((_facade("time", time).perf_counter() - t0) * 1000.0, 3))
     return {
         "status": "ok",
@@ -194,6 +247,21 @@ def _stage2_routing_calibration(
         "recommended_gear": selection.selected_gear,
         "posteriors_path": str(posteriors_path),
         "written": written,
+        "graveyard_active_scars": {
+            "active_count": len(active_scars),
+            "index_refreshed": bool(index_summary is not None),
+            "index_active_count": (
+                int(index_summary.get("active_count", len(active_scars)))
+                if index_summary is not None
+                else len(active_scars)
+            ),
+        },
+        "graveyard_tolerance": {
+            "checked_count": len(active_scars),
+            "accepted_count": accepted_count,
+            "rejected_count": rejected_count,
+        },
+        "graveyard_cli_commands": sorted_cmds,
     }
 
 

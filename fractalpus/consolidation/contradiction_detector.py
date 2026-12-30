@@ -22,17 +22,39 @@ Pipeline:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
-from typing import Any
 import urllib.error
 import urllib.request
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from fractalpus.consolidation.auto_retraction_engine import (
+    BeliefDependencyGraph,
+    TransitiveAutoRetractionEngine,
+)
+from fractalpus.consolidation.belief_retraction import TTLBeliefRetractionManager
+from fractalpus.consolidation.belief_transaction import (
+    BeliefTransactionCoordinator,
+    sha256_bytes,
+    sha256_file,
+)
+from fractalpus.consolidation.invariant_extractor import (
+    extract_concepts,
+    extract_invariant,
+    normalize_polarity,
+)
+from fractalpus.consolidation.supersession_graph import (
+    BeliefSupersessionGraph,
+    format_utc_iso,
+    record_supersession,
+    resolve_active_belief,
+)
 
 SCHEMA_VERSION = "ContradictionReportV1"
 DEFAULT_REPORT_RELPATH = ".ops/contradiction_report.json"
@@ -496,6 +518,7 @@ class ContradictionReportV1:
     all_pairs: tuple[ContradictionPair, ...]
     warnings: tuple[str, ...] = ()
     philosophy_violations: tuple[dict[str, Any], ...] = ()
+    belief_engine: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -513,6 +536,7 @@ class ContradictionReportV1:
             "all_pairs": [p.to_dict() for p in self.all_pairs],
             "warnings": list(self.warnings),
             "philosophy_violations": list(self.philosophy_violations),
+            "belief_engine": dict(self.belief_engine),
         }
 
 
@@ -1176,6 +1200,236 @@ def _has_openrouter_key() -> bool:
     return bool(os.environ.get("OPENROUTER_API_KEY", "").strip())
 
 
+def _extract_candidate_invariants(candidates: Sequence[BeliefAnchor]) -> tuple[list[Any], list[dict[str, Any]]]:
+    """Extract normalized causal invariants and concept/polarity profiles for candidates."""
+    invariants: list[Any] = []
+    profiles: list[dict[str, Any]] = []
+    for cand in candidates:
+        polarity = normalize_polarity(None, cand.text)
+        concepts = extract_concepts(cand.text)
+        inv = extract_invariant(
+            {
+                "claim_id": cand.belief_id,
+                "statement": cand.text,
+                "scope": cand.surface,
+                "polarity": polarity,
+                "concepts": list(concepts),
+            }
+        )
+        invariants.append(inv)
+        profiles.append(
+            {
+                "claim_id": inv.claim_id,
+                "polarity": inv.polarity,
+                "scope": inv.scope,
+                "concepts": list(inv.concepts[:8]),
+                "evidence_hash": inv.evidence_hash,
+            }
+        )
+    return invariants, profiles
+
+
+def _run_semantic_fanout_summary(
+    invariants: Sequence[Any],
+    indexed: Sequence[BeliefAnchor],
+    *,
+    supersession_graph: BeliefSupersessionGraph | None = None,
+) -> dict[str, Any]:
+    """Discover cross-vocabulary applicability across indexed belief surfaces."""
+    from fractalpus.consolidation.semantic_fanout import (
+        SemanticFanoutEngine,
+        SurfaceEntry,
+        expand_concepts,
+    )
+
+    entries: list[SurfaceEntry] = []
+    for belief in indexed:
+        concepts = extract_concepts(belief.text)
+        if not concepts:
+            continue
+        expanded = tuple(sorted(expand_concepts(concepts, belief.text)))
+        entries.append(
+            SurfaceEntry(
+                entry_id=belief.belief_id,
+                surface_type=belief.surface,
+                file_path=belief.file,
+                line_number=belief.line,
+                excerpt=belief.text,
+                concepts=concepts,
+                expanded_concepts=expanded,
+            )
+        )
+
+    engine = SemanticFanoutEngine(entries, supersession_graph=supersession_graph)
+    total_matches = 0
+    matched_surfaces: set[str] = set()
+    plan_hashes: list[str] = []
+    for inv in invariants:
+        plan = engine.plan_fanout(inv, threshold=0.25)
+        total_matches += len(plan.matches)
+        for m in plan.matches:
+            matched_surfaces.add(m.entry.surface_type)
+        plan_hashes.append(plan.plan_hash)
+
+    return {
+        "entries_indexed": len(entries),
+        "total_matches": total_matches,
+        "matched_surfaces": sorted(matched_surfaces),
+        "plan_hashes": plan_hashes,
+    }
+
+
+def _resolve_supersession_and_ttl(
+    indexed: Sequence[BeliefAnchor],
+    conflicts: Sequence[ContradictionPair],
+    *,
+    repo_root: Path,
+    dry_run: bool,
+    record_supersessions: bool,
+) -> dict[str, Any]:
+    """Resolve active belief lineage and check TTL/supersession retraction status."""
+    dag_path = repo_root / ".ops" / "belief_supersession_dag.jsonl"
+    dag_exists = dag_path.is_file()
+    graph = BeliefSupersessionGraph(dag_path)
+    retraction_mgr = TTLBeliefRetractionManager(supersession_graph=graph)
+
+    superseded_ids: list[str] = []
+    for belief in indexed:
+        retraction_mgr.register_belief(belief.belief_id, belief.text)
+        if dag_exists:
+            resolved = resolve_active_belief(belief.belief_id, dag_path=dag_path)
+            if resolved != belief.belief_id:
+                superseded_ids.append(belief.belief_id)
+
+    sweep = retraction_mgr.retract_expired()
+    recorded_edges: list[str] = []
+    if record_supersessions and not dry_run:
+        expiry_iso = format_utc_iso(datetime.now(timezone.utc) + timedelta(days=30))
+        for pair in conflicts:
+            if (
+                pair.classification == "direct_contradiction"
+                and pair.recommended_action == "supersede_with_reason_and_expiry"
+            ):
+                edge = record_supersession(
+                    pair.existing.belief_id,
+                    pair.candidate.belief_id,
+                    reason=pair.reason,
+                    expiry_utc=expiry_iso,
+                    evidence_digest=sha256_bytes(pair.pair_id.encode("utf-8")),
+                    dag_path=dag_path,
+                )
+                recorded_edges.append(f"{edge.belief_id}->{edge.superseded_by}")
+
+    return {
+        "dag_exists": dag_exists,
+        "superseded_count": len(superseded_ids),
+        "expired_roots": list(sweep["expired_roots"]),
+        "superseded_roots": list(sweep["superseded_roots"]),
+        "transitively_retracted": list(sweep["transitively_retracted"]),
+        "active_survivors_count": len(sweep["active_survivors"]),
+        "recorded_edges": recorded_edges,
+    }
+
+
+def _compute_retraction_blast_radius(
+    indexed: Sequence[BeliefAnchor],
+    conflicts: Sequence[ContradictionPair],
+) -> dict[str, Any]:
+    """Compute in-memory transitive retraction blast radius for direct contradictions."""
+    dep_graph = BeliefDependencyGraph()
+    engine = TransitiveAutoRetractionEngine(graph=dep_graph)
+    for belief in indexed:
+        engine.register_claim(belief.belief_id, belief.text)
+
+    direct_pairs = [p for p in conflicts if p.classification == "direct_contradiction"]
+    for pair in direct_pairs:
+        if dep_graph.get_claim(pair.candidate.belief_id) is None:
+            engine.register_claim(
+                pair.candidate.belief_id,
+                pair.candidate.text,
+                premise_ids=(pair.existing.belief_id,),
+            )
+
+    impacted: set[str] = set()
+    cycles = 0
+    for pair in direct_pairs:
+        if dep_graph.get_claim(pair.existing.belief_id) is None:
+            continue
+        blast = engine.preview_blast_radius(pair.existing.belief_id)
+        impacted.update(blast["affected_claim_ids"])
+        cycles += int(blast["cycles_encountered"])
+
+    return {
+        "direct_contradictions_analyzed": len(direct_pairs),
+        "impacted_claims_count": len(impacted),
+        "cycles_encountered": cycles,
+    }
+
+
+def _compute_surface_provenance(
+    repo_root: Path,
+    indexed: Sequence[BeliefAnchor],
+) -> dict[str, Any]:
+    """Compute read-only SHA-256 snapshot provenance across scanned belief surfaces."""
+    unique_paths: list[Path] = []
+    seen: set[Path] = set()
+    for belief in indexed:
+        if belief.file == "<candidate>":
+            continue
+        candidate_path = (repo_root / belief.file).resolve()
+        if candidate_path not in seen and candidate_path.is_file():
+            seen.add(candidate_path)
+            unique_paths.append(candidate_path)
+
+    coordinator = BeliefTransactionCoordinator()
+    manifest = coordinator.capture_snapshot(unique_paths)
+    file_digests = {str(p.relative_to(repo_root).as_posix()): sha256_file(p) for p in unique_paths[:200]}
+    corpus_payload = "\n".join(f"{b.anchor}:{b.text}" for b in indexed).encode("utf-8", errors="replace")
+    return {
+        "manifest_sha256": manifest.manifest_sha256,
+        "corpus_sha256": sha256_bytes(corpus_payload),
+        "files_snapshotted": len(manifest.entries),
+        "file_digests_count": len(file_digests),
+    }
+
+
+def _run_zombie_gate_summary(
+    candidates: Sequence[BeliefAnchor],
+    conflicts: Sequence[ContradictionPair],
+) -> dict[str, Any]:
+    """Evaluate detected contradicted beliefs with the zombie-belief PR hygiene gate."""
+    from fractalpus.consolidation.belief_pr_gate import (
+        ZombieBeliefRecord,
+        evaluate_zombie_belief_gate,
+    )
+
+    registry: list[ZombieBeliefRecord] = []
+    for pair in conflicts:
+        if pair.classification == "direct_contradiction":
+            registry.append(
+                ZombieBeliefRecord(
+                    claim_id=pair.existing.belief_id,
+                    statement=pair.existing.text,
+                    status="superseded",
+                    replacement_claim_id=pair.candidate.belief_id,
+                    replacement_statement=pair.candidate.text,
+                )
+            )
+    file_contents = {
+        f"candidate_{idx}.md": cand.text for idx, cand in enumerate(candidates, start=1)
+    }
+    gate_report = evaluate_zombie_belief_gate(
+        registry=registry,
+        file_contents=file_contents,
+    )
+    return {
+        "ok": gate_report.ok,
+        "registry_size": gate_report.registry_size,
+        "violations_count": len(gate_report.violations),
+        "report_hash": gate_report.report_hash,
+    }
+
+
 def detect_contradictions(
     candidates: Sequence[BeliefAnchor | Mapping[str, Any] | str],
     *,
@@ -1186,6 +1440,8 @@ def detect_contradictions(
     s1_client: Callable[[dict[str, Any]], Mapping[str, Any]] | None = None,
     s2_client: Callable[[dict[str, Any]], Mapping[str, Any]] | None = None,
     include_philosophy_audit: bool = True,
+    dry_run: bool = True,
+    record_supersessions: bool = False,
 ) -> ContradictionReportV1:
     """Detect semantic contradictions between candidate invariants and active beliefs.
 
@@ -1330,6 +1586,39 @@ def detect_contradictions(
 
     summary["philosophy_violations"] = len(philosophy_violations)
 
+    invariants, invariant_profiles = _extract_candidate_invariants(norm_candidates)
+    dag_path = root / ".ops" / "belief_supersession_dag.jsonl"
+    fanout_graph = BeliefSupersessionGraph(dag_path) if dag_path.is_file() else None
+    fanout_summary = _run_semantic_fanout_summary(
+        invariants, indexed, supersession_graph=fanout_graph
+    )
+    supersession_ttl = _resolve_supersession_and_ttl(
+        indexed,
+        conflicts,
+        repo_root=root,
+        dry_run=dry_run,
+        record_supersessions=record_supersessions,
+    )
+    auto_retraction = _compute_retraction_blast_radius(indexed, conflicts)
+    provenance = _compute_surface_provenance(root, indexed)
+    zombie_gate = _run_zombie_gate_summary(norm_candidates, conflicts)
+
+    summary["fanout_matches"] = fanout_summary["total_matches"]
+    summary["superseded_or_expired"] = (
+        supersession_ttl["superseded_count"] + len(supersession_ttl["expired_roots"])
+    )
+    summary["blast_radius_claims"] = auto_retraction["impacted_claims_count"]
+    summary["zombie_gate_violations"] = zombie_gate["violations_count"]
+
+    belief_engine = {
+        "invariants": invariant_profiles,
+        "semantic_fanout": fanout_summary,
+        "supersession_ttl": supersession_ttl,
+        "auto_retraction": auto_retraction,
+        "provenance": provenance,
+        "zombie_pr_gate": zombie_gate,
+    }
+
     # Deduplicate warnings while preserving order.
     dedup_warnings = tuple(dict.fromkeys(warnings))
 
@@ -1348,6 +1637,7 @@ def detect_contradictions(
         all_pairs=tuple(all_pairs),
         warnings=dedup_warnings,
         philosophy_violations=philosophy_violations,
+        belief_engine=belief_engine,
     )
 
 

@@ -827,6 +827,32 @@ def compile_graveyard_scars(
             sources_loaded=(),
         )
 
+    from fractalpus.graveyard_cells.recall import load_graveyard_entries
+
+    recalled_entries: list[dict[str, Any]] = []
+    recall_warnings: list[str] = []
+    try:
+        recalled_entries, recall_warnings = load_graveyard_entries(path)
+    except (OSError, ValueError):
+        recalled_entries = []
+        recall_warnings = []
+
+    recalled_superseded_ids: set[str] = set()
+    for _entry in recalled_entries:
+        if not isinstance(_entry, dict):
+            continue
+        _eid = str(_entry.get("scar_id") or _entry.get("id") or _entry.get("rule_id") or "").strip()
+        if not _eid:
+            continue
+        _status = str(_entry.get("status") or "").strip().lower()
+        _ab_state = str(_entry.get("antibody_state") or "").strip().lower()
+        if (
+            _status in _INACTIVE_LIFECYCLE_STATES
+            or _ab_state in _INACTIVE_LIFECYCLE_STATES
+            or bool(_entry.get("superseded_by"))
+        ):
+            recalled_superseded_ids.add(_eid)
+
     # Pass 1: parse JSONL and materialize append-only lifecycle events (matches scar_store.py).
     scars_by_id: dict[str, dict[str, Any]] = {}
     nested_rule_to_scar: dict[str, str] = {}
@@ -915,6 +941,11 @@ def compile_graveyard_scars(
                 )
         else:
             anonymous_records.append(merged_rec)
+
+    if malformed_skipped == 0 and any(
+        "corrupt" in str(w).lower() for w in recall_warnings
+    ):
+        malformed_skipped = max(malformed_skipped, 1)
 
     for ev in pending_events:
         event = str(ev.get("event") or "").strip().lower()
@@ -1014,6 +1045,12 @@ def compile_graveyard_scars(
             continue
 
         if merged.get("superseded_by"):
+            continue
+
+        recalled_id = str(
+            merged.get("scar_id") or merged.get("id") or merged.get("rule_id") or ""
+        ).strip()
+        if recalled_id and recalled_id in recalled_superseded_ids:
             continue
 
         invalid_at_raw = merged.get("invalid_at")
@@ -1693,11 +1730,44 @@ def evaluate_antibodies(
                         )
                     )
 
+    from fractalpus.graveyard_cells.intervention_credit import (
+        GraveyardInterventionCreditLedger,
+    )
+
+    tracked_scars = 0
+    promotion_ready = 0
+    demotion_ready = 0
+    try:
+        credit_ledger_path: Path | None = None
+        if root_path is not None:
+            credit_path = root_path / ".ops" / "graveyard_credit.jsonl"
+            credit_ledger_path = credit_path if credit_path.is_file() else None
+        credit_ledger = GraveyardInterventionCreditLedger(
+            ledger_path=credit_ledger_path
+        )
+        all_credit = credit_ledger.all_scars()
+        tracked_scars = len(all_credit)
+        promotion_ready = sum(
+            1 for rec in all_credit.values() if rec.get("promotion_ready")
+        )
+        demotion_ready = sum(
+            1 for rec in all_credit.values() if rec.get("demotion_ready")
+        )
+    except (OSError, ValueError, json.JSONDecodeError):
+        tracked_scars = 0
+        promotion_ready = 0
+        demotion_ready = 0
+
     return {
         "findings": [f.to_dict() for f in findings],
         "active_rules_evaluated": len(active_rules),
         "expired_rules_skipped": expired_skipped,
         "files_scanned": files_scanned,
+        "intervention_credit_summary": {
+            "tracked_scars": tracked_scars,
+            "promotion_ready": promotion_ready,
+            "demotion_ready": demotion_ready,
+        },
     }
 
 

@@ -85,6 +85,11 @@ MODEL_SLUG_ORCHESTRATOR_CARBON: str = "Orchestrator (Carbon)"
 MODEL_SLUG_ORCHESTRATOR_NEON: str = "Orchestrator (Neon)"
 MODEL_SLUG_GEMINI_4_CARBON_HIGH: str = "gemini-4-carbon-high"
 MODEL_SLUG_GEMINI_4_NEON_XHIGH: str = "gemini-4-neon-xhigh"
+MODEL_SLUG_GEMINI_4_NEON_HIGH: str = "gemini-4-neon-high"
+MODEL_SLUG_GEMINI_HELIUM_LOW: str = "gemini-helium-low"
+MODEL_SLUG_GEMINI_HELIUM_MEDIUM: str = "gemini-helium-medium"
+MODEL_SLUG_GPT_6_3_ASTRA: str = "gpt-6.3-astra"
+MODEL_SLUG_JEV_1_16_0: str = "jev-1.16.0"
 
 CANONICAL_UNIVERSAL_BANNED_SUBSTRINGS: tuple[str, ...] = (
     "flash_lite",
@@ -1698,6 +1703,12 @@ def resolve_topology(
     cwd: str | Path | None = None,
     cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Return normalized topology config.
+
+    Legacy integer file-count cap keys are silently ignored so older user
+    configs load cleanly without re-imposing numeric file-count cutoffs;
+    semantic coupling routing governs sniper vs. 4-tier escalation.
+    """
     loaded = cfg if cfg is not None else load_config(cwd)
     base = copy.deepcopy(_FALLBACK_DEFAULTS["topology"])
     ov = loaded.get("topology")

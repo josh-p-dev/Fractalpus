@@ -1637,6 +1637,27 @@ def _verify_anchors_against_capsule(
     return result
 
 
+def enrich_with_session_harvest(
+    source_cid: str,
+    *,
+    transcript_dir: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Optionally enrich handoff context via Gear S0 full-session harvest.
+
+    Uses a function-scoped static import to avoid circular top-level imports
+    with ``full_session_handoff_organ``, which imports anchor helpers here.
+    """
+    from fractalpus.consolidation.full_session_handoff_organ import (
+        discover_transcript_dir,
+        harvest_session_s0,
+    )
+
+    resolved_dir = discover_transcript_dir(source_cid, transcript_dir=transcript_dir)
+    if resolved_dir is None:
+        return None
+    return harvest_session_s0(source_cid, transcript_dir=resolved_dir)
+
+
 def compress_handoff(
     source: str | bytes | Path | Mapping[str, Any],
     *,
@@ -1648,6 +1669,8 @@ def compress_handoff(
     offline: bool = False,
     jev_ask_pack_fn: Any = None,
     openrouter_fn: Any = None,
+    source_cid: str | None = None,
+    transcript_dir: Path | str | None = None,
 ) -> CompressedHandoffCapsuleV1:
     """Compress ``source`` into a ``CompressedHandoffCapsuleV1`` with 100% anchor retention."""
     if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
@@ -1806,6 +1829,27 @@ def compress_handoff(
         capsule.distilled_summary = ""
         final_bytes = _converge_capsule_metrics(capsule)
 
+    session_harvest_summary: dict[str, Any] | None = None
+    effective_cid = str(source_cid or "").strip()
+    if effective_cid or transcript_dir is not None:
+        harvest = enrich_with_session_harvest(
+            effective_cid,
+            transcript_dir=transcript_dir,
+        )
+        if harvest is not None:
+            session_harvest_summary = {
+                "outgoing_cid": harvest.get("outgoing_cid"),
+                "transcript_dir": harvest.get("transcript_dir"),
+                "total_records_harvested": harvest.get("total_records_harvested", 0),
+                "truncated_fields_resolved_count": harvest.get(
+                    "truncated_fields_resolved_count", 0
+                ),
+                "media_count": len(harvest.get("media_ledger") or []),
+                "tool_error_count": len(harvest.get("tool_errors") or []),
+                "anchor_digest": harvest.get("anchor_digest"),
+                "s0_ms": harvest.get("s0_ms"),
+            }
+
     capsule.three_gear_receipt = {
         "engine": "smartscript.v2",
         "dag_path": DAG_PATH,
@@ -1821,6 +1865,8 @@ def compress_handoff(
         "tool_calls_count": tool_calls_count,
         "context_files_count": context_files_count,
     }
+    if session_harvest_summary is not None:
+        capsule.three_gear_receipt["session_harvest_s0"] = session_harvest_summary
     if s1_status in {"live_ok"} or s2_status in {"live_ok", "cache_hit"}:
         capsule._serialize_receipt = True
         if _converge_capsule_metrics(capsule) > max_bytes:

@@ -64,6 +64,22 @@ from fractalpus.ghost_hands.gta1_grounding_judge import (
     roi_norm_milli_to_px_box,
     verify_redacted_regions_black,
 )
+from fractalpus.ghost_hands.a11y_cells import (
+    A11yExtractorCell,
+    A11yNode,
+    A11yTreeSnapshot,
+    discover_a11y_cells,
+    get_active_a11y_cell,
+    register_a11y_cell,
+)
+from fractalpus.ghost_hands.grounding_fusion import (
+    GROUNDING_SOURCE_A11Y,
+    GROUNDING_SOURCE_JEV_FUSION,
+    GroundingFusionConfig,
+    GroundingFusionEngine,
+    HybridGroundingReceipt,
+    ground_target_hybrid,
+)
 from fractalpus.ghost_hands.ghost_hands import (
     GhostHands,
     GhostHandsConfig,
@@ -284,6 +300,19 @@ __all__ = [
     "TierPolicy",
     "fence_untrusted_web_content",
     "is_fenced_web_content",
+    # a11y_cells & grounding_fusion
+    "A11yNode",
+    "A11yTreeSnapshot",
+    "A11yExtractorCell",
+    "discover_a11y_cells",
+    "get_active_a11y_cell",
+    "register_a11y_cell",
+    "GROUNDING_SOURCE_A11Y",
+    "GROUNDING_SOURCE_JEV_FUSION",
+    "GroundingFusionConfig",
+    "GroundingFusionEngine",
+    "HybridGroundingReceipt",
+    "ground_target_hybrid",
     # ghost_hands
     "GhostHandsConfig",
     "GhostHands",

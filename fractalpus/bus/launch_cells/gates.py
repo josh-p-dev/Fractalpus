@@ -93,9 +93,29 @@ def _enforce_plan_contract_gate(
     is_multi_lane = int(lane_count) > 1
     has_repo_tree = (repo_root / "fractalpus").is_dir() or (repo_root / ".git").exists()
     has_new_organ = any(is_new_package_or_organ(p, repo_root=repo_root) for p in norm_paths) if has_repo_tree else False
-    needs_contract = is_multi_lane or has_new_organ or (touches_architecture is True)
+    from fractalpus.routing.canonical_router import evaluate_semantic_coupling_route
+
+    semantic_route = evaluate_semantic_coupling_route(
+        norm_paths,
+        repo_root=repo_root if has_repo_tree else None,
+        lane_count=lane_count,
+        touches_architecture=(touches_architecture is True),
+    )
+    needs_contract = (
+        is_multi_lane
+        or has_new_organ
+        or (touches_architecture is True)
+        or semantic_route.requires_planner_council
+    )
     if not needs_contract:
-        return {"ok": True, "skipped": True, "reason": "fast_path_within_threshold"}
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "fast_path_within_threshold",
+            "semantic_route": semantic_route.topology,
+            "coupling_score": semantic_route.coupling_score,
+            "intelligence_source": semantic_route.intelligence_source,
+        }
 
     eff_contract_path: pathlib.Path
     if contract_path is not None and str(contract_path).strip():

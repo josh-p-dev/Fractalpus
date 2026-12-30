@@ -20,7 +20,10 @@ from pathlib import Path
 import threading
 from typing import Any
 
+from fractalpus.calibration.intervention_metrics import compute_dual_axis_calibration
 from fractalpus.eval.consequential_perturbation import score_intervention_outcome
+from fractalpus.eval.memory_intervention_credit import MemoryInterventionCreditUpdater
+from fractalpus.eval.plan_delta_detector import classify_intervention, detect_plan_delta
 
 __all__ = [
     "DEFAULT_HIGH_RISK_PROB",
@@ -33,7 +36,9 @@ __all__ = [
     "evaluate_intervention_record",
     "query_interventions",
     "record_intervention",
+    "record_plan_delta_intervention",
     "resolve_interventions_path",
+    "update_memory_credit_from_records",
 ]
 
 SCHEMA_VERSION: str = "InterventionRecordV1"
@@ -174,9 +179,11 @@ class InterventionMetrics:
     intervention_denominator: int
     credit_class_counts: dict[str, int]
     by_warning_source: dict[str, dict[str, Any]]
+    dual_axis_calibration: dict[str, Any] | None = None
+    memory_credit: dict[str, dict[str, Any]] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "total_records": self.total_records,
             "warnings_issued": self.warnings_issued,
             "interventions_taken": self.interventions_taken,
@@ -208,6 +215,11 @@ class InterventionMetrics:
             "credit_class_counts": dict(self.credit_class_counts),
             "by_warning_source": {k: dict(v) for k, v in self.by_warning_source.items()},
         }
+        if self.dual_axis_calibration is not None:
+            payload["dual_axis_calibration"] = dict(self.dual_axis_calibration)
+        if self.memory_credit is not None:
+            payload["memory_credit"] = {k: dict(v) for k, v in self.memory_credit.items()}
+        return payload
 
 
 def evaluate_intervention_record(
@@ -283,6 +295,63 @@ def record_intervention(
     target = resolve_interventions_path(ops_dir=ops_dir, ledger_path=ledger_path)
     _atomic_append_jsonl(target, record.to_dict())
     return record
+
+
+def record_plan_delta_intervention(
+    *,
+    warning_id: str | None,
+    warning_source: str,
+    pre_plan: Any,
+    post_plan: Any,
+    outcome: str | bool,
+    lane_cid: str,
+    predicted_risk: float | None = None,
+    delta_threshold: float = 0.0,
+    timestamp_utc: str | None = None,
+    context: Mapping[str, Any] | None = None,
+    ops_dir: str | Path | None = None,
+    ledger_path: str | Path | None = None,
+) -> InterventionRecord:
+    """Detect behavioral plan delta and atomically record the resulting intervention."""
+    resolved_risk = (
+        _clamp_risk(float(predicted_risk))
+        if predicted_risk is not None
+        else (DEFAULT_HIGH_RISK_PROB if warning_id else DEFAULT_LOW_RISK_PROB)
+    )
+    receipt = detect_plan_delta(
+        pre_plan=pre_plan,
+        post_plan=post_plan,
+        outcome=outcome,
+        warning_id=warning_id,
+        source=warning_source,
+        predicted_risk=resolved_risk,
+        delta_threshold=delta_threshold,
+        provenance=context,
+    )
+    merged_context = dict(context) if context is not None else {}
+    merged_context.update(
+        {
+            "plan_delta_classification": receipt.classification,
+            "plan_delta_score": receipt.plan_delta_score,
+            "changed_fields": list(receipt.changed_fields),
+            "pre_fingerprint": receipt.pre_fingerprint,
+            "post_fingerprint": receipt.post_fingerprint,
+            "detection_latency_ms": round(receipt.latency_ms, 6),
+        }
+    )
+    return record_intervention(
+        warning_id=str(receipt.warning_id or ""),
+        warning_source=receipt.source,
+        warning_issued=receipt.warning_emitted,
+        plan_delta_detected=receipt.plan_delta_detected,
+        outcome=receipt.outcome,
+        lane_cid=lane_cid,
+        timestamp_utc=timestamp_utc,
+        predicted_risk=receipt.predicted_risk,
+        context=merged_context,
+        ops_dir=ops_dir,
+        ledger_path=ledger_path,
+    )
 
 
 def _load_records_from_path(path: Path) -> list[InterventionRecord]:
@@ -401,11 +470,44 @@ def _compute_bucket_metrics(records: Sequence[InterventionRecord]) -> dict[str, 
     }
 
 
+def _record_to_plan_delta_mapping(rec: InterventionRecord) -> dict[str, Any]:
+    return {
+        "warning_id": rec.warning_id,
+        "source": rec.warning_source,
+        "classification": classify_intervention(
+            warning_emitted=rec.warning_issued,
+            plan_delta_detected=rec.plan_delta_detected,
+            outcome=rec.outcome,
+        ),
+        "predicted_risk": rec.predicted_risk,
+        "outcome": rec.outcome,
+    }
+
+
+def update_memory_credit_from_records(
+    records: Iterable[InterventionRecord | Mapping[str, Any]],
+    *,
+    credit_updater: MemoryInterventionCreditUpdater | None = None,
+    baseline_failure_risk: float = 0.70,
+) -> dict[str, dict[str, Any]]:
+    """Update per-source memory-cone trust states from intervention records."""
+    updater = credit_updater if credit_updater is not None else MemoryInterventionCreditUpdater()
+    for item in records:
+        rec = _coerce_record(item)
+        updater.update(
+            _record_to_plan_delta_mapping(rec),
+            source_id=rec.warning_source,
+            baseline_failure_risk=baseline_failure_risk,
+        )
+    return updater.snapshot()
+
+
 def compute_intervention_metrics(
     records: Iterable[InterventionRecord | Mapping[str, Any]] | None = None,
     *,
     ops_dir: str | Path | None = None,
     ledger_path: str | Path | None = None,
+    credit_updater: MemoryInterventionCreditUpdater | None = None,
 ) -> InterventionMetrics:
     """Compute separated ``predictive_accuracy`` vs. ``intervention_effectiveness`` metrics."""
     if records is None:
@@ -421,6 +523,9 @@ def compute_intervention_metrics(
         src: _compute_bucket_metrics(bucket)
         for src, bucket in sorted(grouped.items())
     }
+    delta_rows = [_record_to_plan_delta_mapping(rec) for rec in loaded]
+    dual_axis_calibration = compute_dual_axis_calibration(delta_rows)
+    memory_credit = update_memory_credit_from_records(loaded, credit_updater=credit_updater)
 
     return InterventionMetrics(
         total_records=overall["total_records"],
@@ -441,4 +546,6 @@ def compute_intervention_metrics(
         intervention_denominator=overall["intervention_denominator"],
         credit_class_counts=overall["credit_class_counts"],
         by_warning_source=by_source,
+        dual_axis_calibration=dual_axis_calibration,
+        memory_credit=memory_credit,
     )

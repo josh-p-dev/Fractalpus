@@ -49,7 +49,7 @@ def _emit_bus_decision_effect(
         },
     }
     try:
-        return record_organ_activation(
+        res = record_organ_activation(
             organ_id,
             phase=f"bus:{action}",
             invoked=True,
@@ -62,6 +62,31 @@ def _emit_bus_decision_effect(
         )
     except Exception:
         return None
+    try:
+        from fractalpus.routing.decision_ledger import record_decision_effect
+
+        eff_rec = record_decision_effect(
+            decision_id=str(receipt_id or "").strip() or f"retire:{action}",
+            ci_passed=(detail or {}).get("ci_passed") if isinstance((detail or {}).get("ci_passed"), bool) else None,
+            latency_ms=(detail or {}).get("latency_ms"),
+            token_cost_usd=(detail or {}).get("token_cost_usd"),
+            rework_reopen=bool((detail or {}).get("rework_reopen", False)),
+            effective=bool(effective),
+            claimed_state="EFFECTIVE" if effective else "INVOKED",
+            provenance="live_execution",
+            conversation_id=str((detail or {}).get("conversation_id") or ""),
+            metadata={"organ_id": organ_id, "action": action, "before": str(before), "after": str(after), **(detail or {})},
+            ops_dir=eff_ops,
+        )
+        if eff_rec is not None:
+            from fractalpus.routing.bandit_cells.thompson_bai import (
+                record_decision_effect_to_bai,
+            )
+
+            record_decision_effect_to_bai(eff_rec, ops_dir=eff_ops)
+    except (ImportError, OSError, TypeError, ValueError):
+        return res
+    return res
 
 
 def _resolve_retire_wave_id(

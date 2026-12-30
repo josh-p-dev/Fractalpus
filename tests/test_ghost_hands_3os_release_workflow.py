@@ -443,3 +443,12 @@ class TestBinaryInstaller3OsArchives:
         assert report["verified_in_sha256sums"] is True
         reported_names = {entry["name"] for entry in report["assets"]}
         assert set(files).issubset(reported_names)
+
+    def test_downstream_transfer_gate_binary_security_passes_on_linux_host(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(bi.sys, "platform", "linux")
+        monkeypatch.setattr(bi.platform, "machine", lambda: "x86_64")
+        check = dtg._check_binary_installer_fail_closed_security(tmp_path)
+        assert check["ok"] is True, f"Failed on simulated Linux host: {check}"
+        assert check["evidence"]["sub_checks"]["valid_atomic_install"] is True

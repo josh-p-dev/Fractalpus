@@ -541,7 +541,9 @@ def _check_binary_installer_fail_closed_security(tmp_root: Path) -> dict[str, An
             sys_platform="win32",
             machine="AMD64",
         )
-        verify_res = bi.verify_installed_binaries(valid_dir)
+        verify_res = bi.verify_installed_binaries(
+            valid_dir, expected_names=_WINDOWS_BINARIES
+        )
         valid_ok = (
             install_res.get("ok") is True
             and install_res.get("status") == "installed"

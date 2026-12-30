@@ -1,0 +1,518 @@
+namespace speculative_conflict_detector
+
+/// Optimistic lease entry tracked by the S0 speculative conflict detector.
+@derive(std.Json)
+pub struct LeaseEntry {
+    pub lease_id: str
+    pub surface_id: str
+    pub control_key: str
+    pub agent_id: str
+    pub expected_epoch: u64
+    pub mode: str
+    pub ttl_ms: u64
+    pub acquired_at_ms: u64
+    pub expires_at_ms: u64
+}
+
+/// Standard decision response returned by acquire, check, commit, rollback, and release.
+@derive(std.Json)
+pub struct DecisionResponse {
+    pub status: str
+    pub decision: str
+    pub lease_id: str
+    pub surface_id: str
+    pub control_key: str
+    pub agent_id: str
+    pub holder_agent_id: str
+    pub current_epoch: u64
+    pub expected_epoch: u64
+    pub reason: str
+}
+
+/// Response returned by `inspect`.
+@derive(std.Json)
+pub struct InspectResponse {
+    pub status: str
+    pub current_epoch: u64
+    pub active_leases: u64
+    pub total_commits: u64
+    pub total_serializes: u64
+    pub total_rollbacks: u64
+}
+
+/// Deterministic S0 optimistic-lease conflict detector.
+/// Enforces `std.SecureMap` on all untrusted keys and zero `std.Unsafe`.
+pub struct ConflictDetector {
+    priv epochs: std.SecureMap<str, u64>
+    priv leases: std.SecureMap<str, LeaseEntry>
+    priv next_lease_seq: u64
+    priv total_commits: u64
+    priv total_serializes: u64
+    priv total_rollbacks: u64
+}
+
+priv fn surface_key(surface_id: str, control_key: str) -> str {
+    return "$surface_id:$control_key"
+}
+
+priv fn is_write_mode(mode: str) -> bool {
+    return mode == "write" || mode == "mutate"
+}
+
+pub fn ConflictDetector.new() -> ConflictDetector {
+    return ConflictDetector {
+        epochs: std.SecureMap.new<str, u64>()
+        leases: std.SecureMap.new<str, LeaseEntry>()
+        next_lease_seq: 0
+        total_commits: 0
+        total_serializes: 0
+        total_rollbacks: 0
+    }
+}
+
+priv fn ConflictDetector.get_epoch(det: ConflictDetector, surface_id: str, control_key: str) -> u64 {
+    let key = surface_key(surface_id, control_key)
+    let .Some(ep) = det.epochs.get_cloned(key) else {
+        return 0
+    }
+    return ep
+}
+
+priv fn ConflictDetector.purge_expired(mut det: ConflictDetector, now_ms: u64) {
+    let expired: Vec<str> = []
+    det.leases.for_each { k, v =>
+        if v.expires_at_ms <= now_ms {
+            expired.push(k.clone())
+        }
+    }
+    for k in expired {
+        let _ = det.leases.remove(k)
+    }
+}
+
+priv fn ConflictDetector.find_overlapping_writer(
+    det: ConflictDetector,
+    surface_id: str,
+    control_key: str,
+    agent_id: str,
+    now_ms: u64,
+    check_expiry: bool,
+) -> str {
+    let holder: str = ""
+    det.leases.for_each { _, v =>
+        if holder == ""
+            && v.surface_id == surface_id
+            && v.control_key == control_key
+            && v.agent_id != agent_id
+            && is_write_mode(v.mode)
+        {
+            let active = if check_expiry { v.expires_at_ms > now_ms } else { true }
+            if active {
+                holder = v.agent_id.clone()
+            }
+        }
+    }
+    return holder
+}
+
+priv fn make_decision(
+    status: str,
+    decision: str,
+    lease_id: str,
+    surface_id: str,
+    control_key: str,
+    agent_id: str,
+    holder_agent_id: str,
+    current_epoch: u64,
+    expected_epoch: u64,
+    reason: str,
+) -> DecisionResponse {
+    return DecisionResponse {
+        status: status.clone()
+        decision: decision.clone()
+        lease_id: lease_id.clone()
+        surface_id: surface_id.clone()
+        control_key: control_key.clone()
+        agent_id: agent_id.clone()
+        holder_agent_id: holder_agent_id.clone()
+        current_epoch: current_epoch
+        expected_epoch: expected_epoch
+        reason: reason.clone()
+    }
+}
+
+/// Acquire an optimistic lease on `(surface_id, control_key)`.
+/// Purges expired leases (`expires_at_ms <= now_ms`).
+pub fn ConflictDetector.acquire(
+    mut det: ConflictDetector,
+    surface_id: str,
+    control_key: str,
+    agent_id: str,
+    expected_epoch: u64,
+    mode: str,
+    ttl_ms: u64,
+    now_ms: u64,
+    requested_lease_id: str,
+) -> DecisionResponse {
+    det.purge_expired(now_ms)
+    let cur_epoch = det.get_epoch(surface_id, control_key)
+
+    if expected_epoch != cur_epoch {
+        det.total_rollbacks += 1
+        return make_decision(
+            "ROLLBACK",
+            "ROLLBACK",
+            requested_lease_id,
+            surface_id,
+            control_key,
+            agent_id,
+            "",
+            cur_epoch,
+            expected_epoch,
+            "epoch_diverged",
+        )
+    }
+
+    if is_write_mode(mode) {
+        let holder = det.find_overlapping_writer(surface_id, control_key, agent_id, now_ms, false)
+        if holder != "" {
+            det.total_serializes += 1
+            return make_decision(
+                "SERIALIZE",
+                "SERIALIZE",
+                requested_lease_id,
+                surface_id,
+                control_key,
+                agent_id,
+                holder,
+                cur_epoch,
+                expected_epoch,
+                "overlapping_write_lease",
+            )
+        }
+    }
+
+    det.next_lease_seq += 1
+    let seq = det.next_lease_seq
+    let lid = if requested_lease_id != "" {
+        requested_lease_id.clone()
+    } else {
+        "lease-$seq-$surface_id-$control_key-$agent_id"
+    }
+    let entry = LeaseEntry {
+        lease_id: lid.clone()
+        surface_id: surface_id.clone()
+        control_key: control_key.clone()
+        agent_id: agent_id.clone()
+        expected_epoch: expected_epoch
+        mode: mode.clone()
+        ttl_ms: ttl_ms
+        acquired_at_ms: now_ms
+        expires_at_ms: now_ms + ttl_ms
+    }
+    det.leases.insert(lid.clone(), move entry)
+    det.total_commits += 1
+    return make_decision(
+        "COMMIT",
+        "COMMIT",
+        lid,
+        surface_id,
+        control_key,
+        agent_id,
+        agent_id,
+        cur_epoch,
+        expected_epoch,
+        "lease_acquired",
+    )
+}
+
+/// Read-only conflict check returning COMMIT / SERIALIZE / ROLLBACK without mutating state.
+pub fn ConflictDetector.check(
+    det: ConflictDetector,
+    surface_id: str,
+    control_key: str,
+    agent_id: str,
+    expected_epoch: u64,
+    mode: str,
+    now_ms: u64,
+    lease_id: str,
+) -> DecisionResponse {
+    let cur_epoch = det.get_epoch(surface_id, control_key)
+
+    if expected_epoch != cur_epoch {
+        return make_decision(
+            "ROLLBACK",
+            "ROLLBACK",
+            lease_id,
+            surface_id,
+            control_key,
+            agent_id,
+            "",
+            cur_epoch,
+            expected_epoch,
+            "epoch_diverged",
+        )
+    }
+
+    if is_write_mode(mode) {
+        let holder = det.find_overlapping_writer(surface_id, control_key, agent_id, now_ms, true)
+        if holder != "" {
+            return make_decision(
+                "SERIALIZE",
+                "SERIALIZE",
+                lease_id,
+                surface_id,
+                control_key,
+                agent_id,
+                holder,
+                cur_epoch,
+                expected_epoch,
+                "overlapping_write_lease",
+            )
+        }
+    }
+
+    return make_decision(
+        "COMMIT",
+        "COMMIT",
+        lease_id,
+        surface_id,
+        control_key,
+        agent_id,
+        agent_id,
+        cur_epoch,
+        expected_epoch,
+        "no_conflict",
+    )
+}
+
+/// Commit a held lease. If write/mutate, increments `current_epoch` by 1 and removes the lease.
+pub fn ConflictDetector.commit(
+    mut det: ConflictDetector,
+    lease_id: str,
+    surface_id: str,
+    control_key: str,
+    agent_id: str,
+    expected_epoch: u64,
+) -> DecisionResponse {
+    let cur_epoch = det.get_epoch(surface_id, control_key)
+    let .Some(entry) = det.leases.get_cloned(lease_id) else {
+        det.total_rollbacks += 1
+        return make_decision(
+            "ROLLBACK",
+            "ROLLBACK",
+            lease_id,
+            surface_id,
+            control_key,
+            agent_id,
+            "",
+            cur_epoch,
+            expected_epoch,
+            "lease_not_held",
+        )
+    }
+
+    if entry.agent_id != agent_id {
+        det.total_rollbacks += 1
+        return make_decision(
+            "ROLLBACK",
+            "ROLLBACK",
+            lease_id,
+            entry.surface_id,
+            entry.control_key,
+            agent_id,
+            entry.agent_id,
+            cur_epoch,
+            expected_epoch,
+            "lease_not_held",
+        )
+    }
+
+    let eff_surface = entry.surface_id.clone()
+    let eff_control = entry.control_key.clone()
+    let eff_epoch = det.get_epoch(eff_surface, eff_control)
+
+    if expected_epoch != eff_epoch {
+        let _ = det.leases.remove(lease_id)
+        det.total_rollbacks += 1
+        return make_decision(
+            "ROLLBACK",
+            "ROLLBACK",
+            lease_id,
+            eff_surface,
+            eff_control,
+            agent_id,
+            entry.agent_id,
+            eff_epoch,
+            expected_epoch,
+            "epoch_diverged",
+        )
+    }
+
+    let _ = det.leases.remove(lease_id)
+    let new_epoch = if is_write_mode(entry.mode) {
+        let next = eff_epoch + 1
+        det.epochs.insert(surface_key(eff_surface, eff_control), next)
+        next
+    } else {
+        eff_epoch
+    }
+    det.total_commits += 1
+    return make_decision(
+        "COMMIT",
+        "COMMIT",
+        lease_id,
+        eff_surface,
+        eff_control,
+        agent_id,
+        agent_id,
+        new_epoch,
+        expected_epoch,
+        "committed",
+    )
+}
+
+/// Roll back a lease held by `agent_id` without advancing epoch.
+pub fn ConflictDetector.rollback(
+    mut det: ConflictDetector,
+    lease_id: str,
+    surface_id: str,
+    control_key: str,
+    agent_id: str,
+    expected_epoch: u64,
+) -> DecisionResponse {
+    let cur_epoch = det.get_epoch(surface_id, control_key)
+    let .Some(entry) = det.leases.get_cloned(lease_id) else {
+        det.total_rollbacks += 1
+        return make_decision(
+            "ROLLBACK",
+            "ROLLBACK",
+            lease_id,
+            surface_id,
+            control_key,
+            agent_id,
+            "",
+            cur_epoch,
+            expected_epoch,
+            "lease_not_held",
+        )
+    }
+
+    if entry.agent_id != agent_id {
+        det.total_rollbacks += 1
+        return make_decision(
+            "ROLLBACK",
+            "ROLLBACK",
+            lease_id,
+            entry.surface_id,
+            entry.control_key,
+            agent_id,
+            entry.agent_id,
+            cur_epoch,
+            expected_epoch,
+            "lease_not_held",
+        )
+    }
+
+    let eff_surface = entry.surface_id.clone()
+    let eff_control = entry.control_key.clone()
+    let eff_epoch = det.get_epoch(eff_surface, eff_control)
+    let _ = det.leases.remove(lease_id)
+    det.total_rollbacks += 1
+    return make_decision(
+        "ROLLBACK",
+        "ROLLBACK",
+        lease_id,
+        eff_surface,
+        eff_control,
+        agent_id,
+        agent_id,
+        eff_epoch,
+        expected_epoch,
+        "rolled_back",
+    )
+}
+
+/// Release a lease held by `agent_id`.
+pub fn ConflictDetector.release(
+    mut det: ConflictDetector,
+    lease_id: str,
+    surface_id: str,
+    control_key: str,
+    agent_id: str,
+    expected_epoch: u64,
+) -> DecisionResponse {
+    let cur_epoch = det.get_epoch(surface_id, control_key)
+    let .Some(entry) = det.leases.get_cloned(lease_id) else {
+        return make_decision(
+            "RELEASED",
+            "COMMIT",
+            lease_id,
+            surface_id,
+            control_key,
+            agent_id,
+            "",
+            cur_epoch,
+            expected_epoch,
+            "lease_not_held",
+        )
+    }
+
+    if entry.agent_id != agent_id {
+        return make_decision(
+            "ROLLBACK",
+            "ROLLBACK",
+            lease_id,
+            entry.surface_id,
+            entry.control_key,
+            agent_id,
+            entry.agent_id,
+            cur_epoch,
+            expected_epoch,
+            "lease_not_held",
+        )
+    }
+
+    let eff_surface = entry.surface_id.clone()
+    let eff_control = entry.control_key.clone()
+    let eff_epoch = det.get_epoch(eff_surface, eff_control)
+    let _ = det.leases.remove(lease_id)
+    return make_decision(
+        "RELEASED",
+        "COMMIT",
+        lease_id,
+        eff_surface,
+        eff_control,
+        agent_id,
+        agent_id,
+        eff_epoch,
+        expected_epoch,
+        "lease_released",
+    )
+}
+
+/// Inspect current epoch for `(surface_id, control_key)` and detector counters.
+pub fn ConflictDetector.inspect(
+    det: ConflictDetector,
+    surface_id: str,
+    control_key: str,
+) -> InspectResponse {
+    return InspectResponse {
+        status: "OK"
+        current_epoch: det.get_epoch(surface_id, control_key)
+        active_leases: det.leases.len()
+        total_commits: det.total_commits
+        total_serializes: det.total_serializes
+        total_rollbacks: det.total_rollbacks
+    }
+}
+
+/// Reset all leases, epochs, and counters.
+pub fn ConflictDetector.reset(mut det: ConflictDetector) {
+    det.epochs = std.SecureMap.new<str, u64>()
+    det.leases = std.SecureMap.new<str, LeaseEntry>()
+    det.next_lease_seq = 0
+    det.total_commits = 0
+    det.total_serializes = 0
+    det.total_rollbacks = 0
+}

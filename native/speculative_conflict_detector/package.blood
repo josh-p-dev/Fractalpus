@@ -1,0 +1,5 @@
+Package {
+    name: "speculative_conflict_detector"
+    version: "0.1.0"
+    entry: "speculative_conflict_detector.main"
+}

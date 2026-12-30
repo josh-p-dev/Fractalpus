@@ -534,6 +534,15 @@ def run_local_main_with_full_sync(
     if rc != 0:
         upgrade_ok = False
 
+    upgrade_deferred = isinstance(upgrade_result, dict) and bool(
+        upgrade_result.get("deferred")
+    )
+    deferred_reason = (
+        str(upgrade_result.get("reason") or "active_shifts_running")
+        if upgrade_deferred
+        else ""
+    )
+
     extra_calls = evict_ctx.get("calls") or []
     for call_res in extra_calls:
         if isinstance(call_res, dict) and not call_res.get("ok", True):
@@ -594,7 +603,7 @@ def run_local_main_with_full_sync(
         "results": [],
         "error": "",
     }
-    if rc == 0 and not dry_run and python_prober is None:
+    if rc == 0 and not dry_run and not upgrade_deferred and python_prober is None:
         stale_interpreters = [
             interp
             for interp, res in python_site_packages.items()
@@ -663,6 +672,8 @@ def run_local_main_with_full_sync(
                 wheel_sync["error"] = f"{type(exc).__name__}: {exc}"
     elif dry_run:
         wheel_sync["skipped"] = "dry_run"
+    elif upgrade_deferred:
+        wheel_sync["skipped"] = "deferred_active_shifts"
     elif rc != 0:
         wheel_sync["skipped"] = "upgrade_failed"
     elif python_prober is not None:
@@ -672,10 +683,20 @@ def run_local_main_with_full_sync(
     fresh_bin = find_fresh_native_binary(root)
     skip_native = bool(getattr(args, "skip_native", False))
     dest_native = default_user_local_bin_native_path(home_dir=home)
-    if rc == 0 and not dry_run and not skip_native and fresh_bin is not None:
+    if (
+        rc == 0
+        and not dry_run
+        and not upgrade_deferred
+        and not skip_native
+        and fresh_bin is not None
+    ):
         native_sync = sync_native_binary_to_local_bin(fresh_bin, home_dir=home)
-    elif dry_run or skip_native:
-        skip_reason = "dry_run" if dry_run else "skip_native"
+    elif dry_run or skip_native or upgrade_deferred:
+        skip_reason = (
+            "dry_run"
+            if dry_run
+            else ("deferred_active_shifts" if upgrade_deferred else "skip_native")
+        )
         native_sync = {
             "ok": True,
             "source": str(fresh_bin) if fresh_bin is not None else "",
@@ -705,7 +726,11 @@ def run_local_main_with_full_sync(
 
     # Step 7: Gather metadata and evaluate strict sync outcomes.
     wheel_ok = bool(wheel_sync.get("ok", True))
-    native_skipped = native_sync.get("skipped") in ("dry_run", "skip_native")
+    native_skipped = native_sync.get("skipped") in (
+        "dry_run",
+        "skip_native",
+        "deferred_active_shifts",
+    )
     native_ok = bool(native_sync.get("ok", False)) or native_skipped
     if (native_sync.get("ok") and not native_sync.get("skipped")) or native_skipped:
         native_sha = str(native_sync.get("sha256") or "")
@@ -731,7 +756,7 @@ def run_local_main_with_full_sync(
     receipt_paths: dict[str, Any] = {}
     write_errors: Any = None
     lockfile_sync: dict[str, Any] = {"ok": True, "updated": False, "reason": "skipped"}
-    if not dry_run and overall_ok:
+    if not dry_run and overall_ok and not upgrade_deferred:
         receipt_paths = write_activation_receipts(receipt, repo_root=root, plugins_dir=p_dir)
         if receipt_paths.get("write_errors"):
             write_errors = receipt_paths["write_errors"]
@@ -741,6 +766,12 @@ def run_local_main_with_full_sync(
             installed_version=target_version,
             commit_sha=target_sha,
         )
+    elif upgrade_deferred:
+        lockfile_sync = {
+            "ok": True,
+            "updated": False,
+            "reason": "deferred_active_shifts",
+        }
 
     failed_steps: list[str] = []
     if rc != 0:
@@ -802,6 +833,12 @@ def run_local_main_with_full_sync(
         "receipt": receipt,
         "receipt_paths": receipt_paths,
     }
+    if upgrade_deferred:
+        result["deferred"] = True
+        result["deferred_reason"] = deferred_reason
+        result["hint"] = (
+            "plugin swap deferred due to active shifts; re-run with --force to swap live"
+        )
     if not overall_ok:
         result["error"] = "; ".join(failed_steps) or "local_main sync failed"
     if upgrade_result is not None:

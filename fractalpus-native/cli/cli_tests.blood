@@ -427,3 +427,10 @@ test "property fuzz route_args 250 random argv trials" {
         }
     }
 }
+
+test "bus_dispatch wired entrypoint health check" {
+    provide { std.sys.Host, std.sys.Stdio.Capture } {
+        let code = bus_dispatch.run_cli(["health"])
+        assert(code == 0u8)
+    }
+}

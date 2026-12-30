@@ -291,6 +291,7 @@ priv fn run_cli(args: [str]) -> u8 needs { AuditedCrypto, std.sys.Clock, std.sys
         }
         "bus-s0" => bus_s0.run_cli(tail),
         "bus-comms" | "bus" | "comms" => bus_comms.run_cli_full_args(tail.view_of()),
+        "bus-dispatch" => bus_dispatch.run_cli(tail),
         "jev" | "astra" => bus_comms.run_cli_full_args(args),
         "autopilot" | "heartbeat" => autopilot.run_cli_args(tail.view_of()),
         "smartscripts" => smartscripts.run_cli_args(tail.view_of()),

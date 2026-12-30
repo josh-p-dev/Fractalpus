@@ -3,7 +3,7 @@
 /// Zero `std.Unsafe`, zero `std.crypto`.
 namespace bus_dispatch
 
-priv const VERSION_STR: str = "fractalpus-bus-dispatch 0.1.0 (blood 0.0.23)"
+priv const VERSION_STR: str = "fractalpus-bus-dispatch (native)"
 priv const HEALTH_JSON: str = "{\"ok\":true,\"package\":\"bus_dispatch\",\"unsafe_used\":false,\"crypto_std_used\":false,\"secure_map_enforced\":true}"
 
 pub struct Card {
@@ -38,6 +38,7 @@ pub struct RouteResult {
     pub elapsed_us: u64
 }
 
+@derive(Copy)
 pub struct BenchResult {
     pub count: u64
     pub iterations: u64

@@ -44,7 +44,7 @@ def _fake_docker_runner(
                 stdout="{}" if tag in images else "",
                 stderr="" if tag in images else "No such image",
             )
-        if args[:2] == ["run", "--rm"] and "--probe" in args:
+        if args[:2] == ["run", "--rm"] and "probe" in args and "--probe" not in args:
             return SimpleNamespace(returncode=probe_rc, stdout="probe ok", stderr="")
         return SimpleNamespace(returncode=1, stdout="", stderr="unexpected")
 

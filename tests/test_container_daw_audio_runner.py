@@ -267,3 +267,36 @@ def test_cli_command_spec_and_exit_codes(tmp_path: Path, capsys: pytest.CaptureF
     tracked_bad = _REPO_ROOT / "fractalpus" / "bad_cli_out"
     rc_bad_dir = gh_container_daw_cmd.main(["--output-dir", str(tracked_bad)])
     assert rc_bad_dir == 2
+
+
+def test_live_docker_daw_uses_python3_entrypoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from fractalpus.ghost_hands.crucibles import container_daw_audio_runner as runner
+
+    captured: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+        captured.append(cmd)
+        (tmp_path / "daw_score.wav").write_bytes(b"RIFF" + b"\x00" * 64)
+        (tmp_path / "daw_pre.png").write_bytes(b"\x89PNGpre")
+        (tmp_path / "daw_post.png").write_bytes(b"\x89PNGpost")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(runner.subprocess, "run", _fake_run)
+    ok, msg = runner._run_live_docker_daw(
+        out_dir=tmp_path,
+        image="fractalpus/ghost-seat:latest",
+        display=99,
+        duration_s=6.0,
+    )
+    assert ok is True
+    assert msg == "ok"
+    assert len(captured) == 1
+    cmd = captured[0]
+    assert cmd[:5] == ["docker", "run", "--rm", "--entrypoint", "python3"]
+    assert f"{tmp_path.resolve()}:/workspace/output" in cmd
+    assert "DISPLAY=:99" in cmd
+    assert "--display" in cmd and "99" in cmd
+    assert "--duration-s" in cmd and "6.0" in cmd
+    assert "--out" in cmd and "/workspace/output" in cmd

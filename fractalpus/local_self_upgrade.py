@@ -108,6 +108,15 @@ _PLUGIN_COPY_EXCLUDES: frozenset[str] = frozenset(
         "benchmarks",
     }
 )
+PLUGIN_COPY_EXCLUDED_DIRS: frozenset[str] = _PLUGIN_COPY_EXCLUDES | frozenset(
+    {
+        "worktrees",
+        ".worktrees",
+        "crates",
+        "fractalpus-native",
+        ".fractalpus-plugin-state",
+    }
+)
 _PLUGIN_COPY_EXCLUDE_SUFFIXES: frozenset[str] = frozenset({".pyc", ".pyo", ".pyd"})
 
 
@@ -1889,16 +1898,19 @@ def _sync_tree_in_place(src_dir: Path, dst_dir: Path) -> None:
     Top-level runtime state directories (``RUNTIME_STATE_DIRS``, e.g. ``.ops``) are
     explicitly skipped in both copy and prune passes so live runtime state such as
     ``live_plugin/.ops/intel_cache/intel_cache.sqlite`` is never overwritten or deleted.
+    Excluded build/VCS/cache directories (``PLUGIN_COPY_EXCLUDED_DIRS``) are skipped at
+    all levels during copy and best-effort pruned at top-level if previously leaked.
     """
     dst_dir.mkdir(parents=True, exist_ok=True)
     src_files: set[Path] = set()
     src_dirs: set[Path] = set()
+    excluded_dirs = PLUGIN_COPY_EXCLUDED_DIRS | RUNTIME_STATE_DIRS
+    prunable_excluded_dirs = PLUGIN_COPY_EXCLUDED_DIRS - RUNTIME_STATE_DIRS
 
     for dirpath, dirnames, filenames in os.walk(src_dir, topdown=True, followlinks=False):
         rel_dir = Path(dirpath).relative_to(src_dir)
-        if rel_dir == Path("."):
-            dirnames[:] = [d for d in dirnames if d not in RUNTIME_STATE_DIRS]
-        else:
+        dirnames[:] = [d for d in dirnames if d not in excluded_dirs]
+        if rel_dir != Path("."):
             src_dirs.add(rel_dir)
             target_dir = dst_dir / rel_dir
             if target_dir.exists() and (is_link(target_dir) or not target_dir.is_dir()):
@@ -1922,17 +1934,30 @@ def _sync_tree_in_place(src_dir: Path, dst_dir: Path) -> None:
                 dst_file.unlink()
             _atomic_copy_file(src_file, dst_file)
 
+    for leaked_name in prunable_excluded_dirs:
+        leaked_path = dst_dir / leaked_name
+        try:
+            if is_link(leaked_path) or leaked_path.is_file():
+                leaked_path.unlink()
+            elif leaked_path.is_dir():
+                shutil.rmtree(leaked_path, ignore_errors=True)
+        except OSError:
+            pass
+
     for dirpath, dirnames, filenames in os.walk(dst_dir, topdown=False, followlinks=False):
         rel_dir = Path(dirpath).relative_to(dst_dir)
-        if rel_dir != Path(".") and rel_dir.parts[0] in RUNTIME_STATE_DIRS:
+        if rel_dir != Path(".") and rel_dir.parts[0] in excluded_dirs:
             continue
         for fname in filenames:
             file_rel = rel_dir / fname if rel_dir != Path(".") else Path(fname)
             if file_rel not in src_files:
-                (dst_dir / file_rel).unlink()
+                try:
+                    (dst_dir / file_rel).unlink()
+                except OSError:
+                    pass
         for dname in dirnames:
             sub_rel = rel_dir / dname if rel_dir != Path(".") else Path(dname)
-            if sub_rel.parts and sub_rel.parts[0] in RUNTIME_STATE_DIRS:
+            if sub_rel.parts and sub_rel.parts[0] in excluded_dirs:
                 continue
             if sub_rel not in src_dirs:
                 sub_path = dst_dir / sub_rel

@@ -30,6 +30,8 @@ from fractalpus.ghost_hands.universal_apps import (
 def _create_fake_exe(path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"MZ-fake-executable")
+    if os.name != "nt":
+        path.chmod(0o755)
     return path
 
 

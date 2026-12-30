@@ -1,0 +1,188 @@
+namespace autopilot_ipc
+
+pub const MAGIC: str = "FP_HB_V1"
+priv const FNV1A_OFFSET_BASIS: u64 = 14695981039346656037u64
+priv const FNV1A_PRIME: u64 = 1099511628211u64
+
+@derive(Eq, Show, std.Json)
+pub struct EncodeResult {
+    pub ok: bool,
+    pub backend: str,
+    pub frame: str,
+    pub checksum: str,
+    pub bytes: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EncodeError {
+    pub ok: bool,
+    pub backend: str,
+    pub error: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DecodeResult {
+    pub ok: bool,
+    pub valid: bool,
+    pub backend: str,
+    pub error: str,
+    pub seq: u64,
+    pub ts_ms: u64,
+    pub worker_id: str,
+    pub state: str,
+    pub payload: str,
+    pub checksum: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DecodeError {
+    pub ok: bool,
+    pub valid: bool,
+    pub backend: str,
+    pub error: str,
+}
+
+@overflow(wrap)
+pub fn fnv1a_64_bytes(data: [u8]) -> u64 {
+    let h: u64 = FNV1A_OFFSET_BASIS
+    for i in 0u64..data.len() {
+        h = (h ^ data[i].to_u64()) * FNV1A_PRIME
+    }
+    h
+}
+
+pub fn fnv1a_64_str(s: str) -> u64 {
+    let bytes = std.bytes.of_str(s)
+    fnv1a_64_bytes(bytes.view_of())
+}
+
+priv fn hex_nibble(n: u64) -> u8 {
+    let v = (n & 15u64).to_u8()
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+pub fn format_hex_u64(val: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let shift = (15u64 - i) * 4u64
+        out.push_byte(hex_nibble(val >> shift))
+        i += 1u64
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "0000000000000000",
+    }
+}
+
+pub fn fnv1a_64_hex(s: str) -> str {
+    format_hex_u64(fnv1a_64_str(s))
+}
+
+priv fn has_invalid_field_chars(s: str) -> bool {
+    s.contains("|") || s.contains("\n") || s.contains("\r")
+}
+
+pub fn encode_frame(
+    seq: u64,
+    ts_ms: u64,
+    worker_id: str,
+    state: str,
+    payload: str,
+) -> Result<EncodeResult, EncodeError> {
+    if has_invalid_field_chars(worker_id) || has_invalid_field_chars(state) || has_invalid_field_chars(payload) {
+        return .Err(EncodeError {
+            ok: false,
+            backend: "blood_native",
+            error: "invalid_field_chars",
+        })
+    }
+
+    let payload_len = payload.len()
+    let body = "$MAGIC|$seq|$ts_ms|$worker_id|$state|$payload_len|$payload"
+    let checksum = fnv1a_64_hex(body)
+    let frame = "$body|$checksum"
+    let frame_bytes = frame.len()
+
+    .Ok(EncodeResult {
+        ok: true,
+        backend: "blood_native",
+        frame: frame,
+        checksum: checksum,
+        bytes: frame_bytes,
+    })
+}
+
+priv fn decode_err(reason: str) -> Result<DecodeResult, DecodeError> {
+    .Err(DecodeError {
+        ok: false,
+        valid: false,
+        backend: "blood_native",
+        error: reason.clone(),
+    })
+}
+
+pub fn decode_frame(frame: str) -> Result<DecodeResult, DecodeError> {
+    if !frame.starts_with("FP_HB_V1|") {
+        return decode_err("bad_magic")
+    }
+
+    let parts = frame.split("|")
+    if parts.len() < 8u64 {
+        return decode_err("truncated")
+    }
+    if parts.len() > 8u64 {
+        return decode_err("malformed")
+    }
+
+    let seq = try {
+        std.num.parse_u64(parts[1])?
+    } catch {
+        std.Malformed { .. } => return decode_err("malformed"),
+        std.Overflow { .. } => return decode_err("malformed"),
+    }
+
+    let ts_ms = try {
+        std.num.parse_u64(parts[2])?
+    } catch {
+        std.Malformed { .. } => return decode_err("malformed"),
+        std.Overflow { .. } => return decode_err("malformed"),
+    }
+
+    let worker_id = parts[3].clone()
+    let state = parts[4].clone()
+
+    let payload_len = try {
+        std.num.parse_u64(parts[5])?
+    } catch {
+        std.Malformed { .. } => return decode_err("malformed"),
+        std.Overflow { .. } => return decode_err("malformed"),
+    }
+
+    let payload = parts[6].clone()
+    let given_checksum = parts[7].clone()
+
+    if payload_len != payload.len() {
+        return decode_err("length_mismatch")
+    }
+
+    let body = "${parts[0]}|${parts[1]}|${parts[2]}|$worker_id|$state|${parts[5]}|$payload"
+    let expected_checksum = fnv1a_64_hex(body)
+    if given_checksum != expected_checksum {
+        return decode_err("checksum_mismatch")
+    }
+
+    .Ok(DecodeResult {
+        ok: true,
+        valid: true,
+        backend: "blood_native",
+        error: "",
+        seq: seq,
+        ts_ms: ts_ms,
+        worker_id: worker_id,
+        state: state,
+        payload: payload,
+        checksum: given_checksum,
+    })
+}

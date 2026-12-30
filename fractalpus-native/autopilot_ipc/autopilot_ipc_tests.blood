@@ -1,0 +1,160 @@
+namespace autopilot_ipc
+
+test "tick_first_run_due" {
+    let r = compute_tick(
+        TickInput {
+            now_ms: 5000u64,
+            last_tick_ms: 0u64,
+            interval_ms: 1000u64,
+            pending: 25u64,
+            batch_limit: 10u64,
+        },
+        3u64,
+    )
+    assert(r.ok)
+    assert(r.due)
+    assert(r.elapsed_ms == 5000u64)
+    assert(r.dispatched_count == 10u64)
+    assert(r.remaining == 15u64)
+    assert(r.next_tick_ms == 6000u64)
+    assert(r.batch_limit == 10u64)
+    assert(r.tick_latency_us == 3u64)
+}
+
+test "tick_not_due_yet" {
+    let r = compute_tick(
+        TickInput {
+            now_ms: 1050u64,
+            last_tick_ms: 1000u64,
+            interval_ms: 100u64,
+            pending: 12u64,
+            batch_limit: 8u64,
+        },
+        1u64,
+    )
+    assert(!r.due)
+    assert(r.elapsed_ms == 50u64)
+    assert(r.dispatched_count == 0u64)
+    assert(r.remaining == 12u64)
+    assert(r.next_tick_ms == 1100u64)
+}
+
+test "tick_zero_interval_treated_as_one_and_clock_skew" {
+    let r = compute_tick(
+        TickInput {
+            now_ms: 900u64,
+            last_tick_ms: 1000u64,
+            interval_ms: 0u64,
+            pending: 3u64,
+            batch_limit: 10u64,
+        },
+        0u64,
+    )
+    assert(!r.due)
+    assert(r.elapsed_ms == 0u64)
+    assert(r.dispatched_count == 0u64)
+    assert(r.remaining == 3u64)
+    assert(r.next_tick_ms == 1001u64)
+}
+
+test "frame_encode_decode_roundtrip" {
+    let enc = encode_frame(42u64, 1700000000000u64, "w-01", "running", "ok:ready")
+    let .Ok(e) = enc else {
+        assert(false)
+        return
+    }
+    assert(e.ok)
+    assert(e.checksum.len() == 16u64)
+    assert(e.bytes == e.frame.len())
+
+    let dec = decode_frame(e.frame)
+    let .Ok(d) = dec else {
+        assert(false)
+        return
+    }
+    assert(d.ok)
+    assert(d.valid)
+    assert(d.error == "")
+    assert(d.seq == 42u64)
+    assert(d.ts_ms == 1700000000000u64)
+    assert(d.worker_id == "w-01")
+    assert(d.state == "running")
+    assert(d.payload == "ok:ready")
+    assert(d.checksum == e.checksum)
+}
+
+test "frame_encode_rejects_invalid_field_chars" {
+    let e1 = encode_frame(1u64, 100u64, "bad|id", "ok", "p")
+    let .Err(err1) = e1 else {
+        assert(false)
+        return
+    }
+    assert(err1.error == "invalid_field_chars")
+
+    let e2 = encode_frame(1u64, 100u64, "id", "bad\nstate", "p")
+    let .Err(err2) = e2 else {
+        assert(false)
+        return
+    }
+    assert(err2.error == "invalid_field_chars")
+
+    let e3 = encode_frame(1u64, 100u64, "id", "ok", "bad\rpayload")
+    let .Err(err3) = e3 else {
+        assert(false)
+        return
+    }
+    assert(err3.error == "invalid_field_chars")
+}
+
+test "frame_decode_detects_bad_magic_truncation_length_and_bitflip" {
+    let bad_magic = decode_frame("BAD_V1|1|2|w|s|1|a|0000000000000000")
+    let .Err(bm) = bad_magic else {
+        assert(false)
+        return
+    }
+    assert(bm.error == "bad_magic")
+
+    let trunc = decode_frame("FP_HB_V1|1|2|w|s")
+    let .Err(tr) = trunc else {
+        assert(false)
+        return
+    }
+    assert(tr.error == "truncated")
+
+    let extra = decode_frame("FP_HB_V1|1|2|w|s|1|a|0000000000000000|extra")
+    let .Err(ex) = extra else {
+        assert(false)
+        return
+    }
+    assert(ex.error == "malformed")
+
+    let len_bad = decode_frame("FP_HB_V1|1|2|w|s|99|a|0000000000000000")
+    let .Err(lb) = len_bad else {
+        assert(false)
+        return
+    }
+    assert(lb.error == "length_mismatch")
+
+    let enc = encode_frame(7u64, 999u64, "w-7", "idle", "hello")
+    let .Ok(e) = enc else {
+        assert(false)
+        return
+    }
+    let corrupted = e.frame.replace("hello", "hellx")
+    let bitflip = decode_frame(corrupted)
+    let .Err(bf) = bitflip else {
+        assert(false)
+        return
+    }
+    assert(bf.error == "checksum_mismatch")
+}
+
+test "bench_runs_and_verifies_all_frames" {
+    provide { std.sys.Host } {
+        let b = run_bench(50u64, 8u64)
+        assert(b.ok)
+        assert(b.iterations == 50u64)
+        assert(b.frames_verified == 50u64)
+        assert(b.sub_ms)
+    }
+}

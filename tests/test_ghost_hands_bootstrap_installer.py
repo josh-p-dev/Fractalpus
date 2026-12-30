@@ -9,6 +9,7 @@ import os
 import shutil
 import stat
 import sys
+import tarfile
 import types
 import zipfile
 from pathlib import Path
@@ -26,6 +27,18 @@ def _make_zip_bytes(entries: dict[str, bytes]) -> bytes:
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for name, content in entries.items():
             zf.writestr(name, content)
+    return buf.getvalue()
+
+
+def _make_tar_gz_bytes(entries: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, content in entries.items():
+            info = tarfile.TarInfo(name=name)
+            info.size = len(content)
+            info.mode = 0o755
+            info.type = tarfile.REGTYPE
+            tf.addfile(info, io.BytesIO(content))
     return buf.getvalue()
 
 
@@ -425,12 +438,12 @@ class TestBinaryInstaller:
 
         linux = bi.resolve_platform_support(sys_platform="linux", machine="x86_64")
         assert linux["supported"] is True
-        assert linux["asset_name"] == "fractalpus-ghost-hands-linux-x86_64.zip"
+        assert linux["asset_name"] == "fractalpus-ghost-hands-linux-x86_64.tar.gz"
         assert linux["binaries"] == ["ghost-hands-cli", "ghost-handsd"]
 
         darwin_arm = bi.resolve_platform_support(sys_platform="darwin", machine="arm64")
         assert darwin_arm["supported"] is True
-        assert darwin_arm["asset_name"] == "fractalpus-ghost-hands-macos-arm64.zip"
+        assert darwin_arm["asset_name"] == "fractalpus-ghost-hands-macos-arm64.tar.gz"
         assert darwin_arm["binaries"] == ["ghost-hands-cli", "ghost-handsd"]
 
         unsupported = bi.resolve_platform_support(sys_platform="freebsd14", machine="riscv64")
@@ -528,14 +541,14 @@ class TestBinaryInstaller:
 
         cli_bytes = b"#!/bin/sh\necho ghost-hands-cli\n"
         daemon_bytes = b"#!/bin/sh\necho ghost-handsd\n"
-        zip_bytes = _make_zip_bytes(
+        tar_bytes = _make_tar_gz_bytes(
             {"ghost-hands-cli": cli_bytes, "ghost-handsd": daemon_bytes}
         )
-        zip_sha = _sha256_hex(zip_bytes)
+        tar_sha = _sha256_hex(tar_bytes)
         cli_sha = _sha256_hex(cli_bytes)
         daemon_sha = _sha256_hex(daemon_bytes)
         sums_text = (
-            f"{zip_sha}  fractalpus-ghost-hands-linux-x86_64.zip\n"
+            f"{tar_sha}  fractalpus-ghost-hands-linux-x86_64.tar.gz\n"
             f"{cli_sha}  ghost-hands-cli\n"
             f"{daemon_sha}  ghost-handsd\n"
         ).encode()
@@ -543,8 +556,8 @@ class TestBinaryInstaller:
         def fake_fetch(url: str) -> bytes:
             if url.endswith("/SHA256SUMS.txt"):
                 return sums_text
-            if url.endswith("/fractalpus-ghost-hands-linux-x86_64.zip"):
-                return zip_bytes
+            if url.endswith("/fractalpus-ghost-hands-linux-x86_64.tar.gz"):
+                return tar_bytes
             raise AssertionError(f"Unexpected URL fetched: {url}")
 
         target = tmp_path / "posix_bin"

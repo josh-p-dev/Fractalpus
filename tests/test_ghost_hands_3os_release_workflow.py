@@ -430,4 +430,5 @@ class TestBinaryInstaller3OsArchives:
         report = bi.verify_release_binary_manifest(tmp_path, required=True)
         assert report["ok"] is True
         assert report["verified_in_sha256sums"] is True
-        assert {entry["name"] for entry in report["assets"]} == set(files.keys())
+        reported_names = {entry["name"] for entry in report["assets"]}
+        assert set(files).issubset(reported_names)

@@ -1,0 +1,742 @@
+/// Standalone S0 native bus inbox & card dispatch engine (`bus_dispatch`).
+/// Zero-GIL sub-millisecond routing with `std.SecureMap` HashDoS protection.
+/// Zero `std.Unsafe`, zero `std.crypto`.
+namespace bus_dispatch
+
+priv const VERSION_STR: str = "fractalpus-bus-dispatch (native)"
+priv const HEALTH_JSON: str = "{\"ok\":true,\"package\":\"bus_dispatch\",\"unsafe_used\":false,\"crypto_std_used\":false,\"secure_map_enforced\":true}"
+
+pub struct Card {
+    pub cid: str
+    pub slot: str
+    pub level: str
+    pub status: str
+    pub parent_cid: str
+    pub priority: i64
+}
+
+pub struct InboxMessage {
+    pub id: str
+    pub target_cid: str
+    pub sender_cid: str
+    pub priority: i64
+    pub seq: u64
+    pub payload: str
+}
+
+pub struct IndexResult {
+    pub indexed_count: u64
+    pub lookup_found: bool
+    pub lookup_cid: str
+    pub elapsed_us: u64
+}
+
+pub struct RouteResult {
+    pub total_messages: u64
+    pub routed_count: u64
+    pub routed: Vec<InboxMessage>
+    pub elapsed_us: u64
+}
+
+@derive(Copy)
+pub struct BenchResult {
+    pub count: u64
+    pub iterations: u64
+    pub avg_lookup_us: u64
+    pub avg_route_us: u64
+    pub sub_ms: bool
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    out.push_str(s)
+    out.push_byte(10u8)
+    match try std.sys.Stdio.write_out(out.view_of()) {
+        .Ok(_) => (),
+        .Err(_) => std.sys.Stdio.eprintln("bus_dispatch: stdout write failed"),
+    }
+}
+
+priv fn write_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn usage_text() -> str {
+    "usage: bus_dispatch <health|index-cards|route-inbox|bench> [options]"
+}
+
+priv fn parse_u64_opt(raw: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(raw.trim())?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_i64_opt(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    if s.byte(0u64) == 45u8 {
+        let rest = s[1u64..s.len()]
+        match parse_u64_opt(rest) {
+            .Some(v) => .Some(0i64 - v.to_i64()),
+            .None => .None,
+        }
+    } else {
+        match parse_u64_opt(s) {
+            .Some(v) => .Some(v.to_i64()),
+            .None => .None,
+        }
+    }
+}
+
+priv fn read_stdin_all() -> str needs { std.sys.Stdio } {
+    let raw_opt: Option<std.bytes.Bytes> = try std.sys.Stdio.read_all_bytes(4194304u64)
+    match raw_opt {
+        .Some(b) => b.to_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn read_input_text(input_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    if !input_path.is_empty() {
+        let txt: Option<str> = try std.sys.Fs.read_text(input_path)
+        txt
+    } else {
+        .Some(read_stdin_all())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Minimal Self-Contained JSON Escape / Parser (HashDoS-safe SecureMap)
+// ---------------------------------------------------------------------------
+
+priv fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else if b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if b == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else if b == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn skip_ws(src: str, pos: u64) -> u64 {
+    let p = pos
+    let n = src.len()
+    while p < n && is_ws(src.byte(p)) {
+        p = p + 1u64
+    }
+    p
+}
+
+priv struct StrParse {
+    pub val: str
+    pub next: u64
+    pub ok: bool
+}
+
+priv fn parse_json_string(src: str, pos: u64) -> StrParse {
+    let n = src.len()
+    let p = skip_ws(src, pos)
+    if p >= n || src.byte(p) != 34u8 {
+        return StrParse { val: "", next: p, ok: false }
+    }
+    p = p + 1u64
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    while p < n {
+        let b = src.byte(p)
+        if b == 34u8 {
+            return StrParse { val: out.to_str() ?? "", next: p + 1u64, ok: true }
+        }
+        if b == 92u8 && p + 1u64 < n {
+            let esc = src.byte(p + 1u64)
+            if esc == 34u8 { out.push_byte(34u8) }
+            else if esc == 92u8 { out.push_byte(92u8) }
+            else if esc == 47u8 { out.push_byte(47u8) }
+            else if esc == 110u8 { out.push_byte(10u8) }
+            else if esc == 114u8 { out.push_byte(13u8) }
+            else if esc == 116u8 { out.push_byte(9u8) }
+            else { out.push_byte(esc) }
+            p = p + 2u64
+        } else {
+            out.push_byte(b)
+            p = p + 1u64
+        }
+    }
+    StrParse { val: "", next: p, ok: false }
+}
+
+priv fn parse_json_value_raw(src: str, pos: u64) -> StrParse {
+    let n = src.len()
+    let p = skip_ws(src, pos)
+    if p >= n {
+        return StrParse { val: "", next: p, ok: false }
+    }
+    let b = src.byte(p)
+    if b == 34u8 {
+        return parse_json_string(src, p)
+    }
+    if b == 123u8 || b == 91u8 {
+        let start = p
+        let depth: u64 = 0u64
+        let in_str: bool = false
+        while p < n {
+            let c = src.byte(p)
+            if in_str {
+                if c == 92u8 && p + 1u64 < n {
+                    p = p + 2u64
+                    continue
+                }
+                if c == 34u8 {
+                    in_str = false
+                }
+            } else {
+                if c == 34u8 {
+                    in_str = true
+                } else if c == 123u8 || c == 91u8 {
+                    depth = depth + 1u64
+                } else if c == 125u8 || c == 93u8 {
+                    if depth > 0u64 {
+                        depth = depth - 1u64
+                    }
+                    if depth == 0u64 {
+                        return StrParse { val: src[start..p + 1u64].clone(), next: p + 1u64, ok: true }
+                    }
+                }
+            }
+            p = p + 1u64
+        }
+        return StrParse { val: "", next: p, ok: false }
+    }
+    let start = p
+    while p < n {
+        let c = src.byte(p)
+        if c == 44u8 || c == 125u8 || c == 93u8 || is_ws(c) {
+            break
+        }
+        p = p + 1u64
+    }
+    let raw = src[start..p].clone()
+    if raw == "null" {
+        StrParse { val: "", next: p, ok: true }
+    } else {
+        StrParse { val: raw, next: p, ok: true }
+    }
+}
+
+priv struct ObjParse {
+    pub fields: std.SecureMap<str, str>
+    pub next: u64
+    pub ok: bool
+}
+
+priv fn parse_json_object(src: str, pos: u64) -> Option<ObjParse> needs { std.sys.Random } {
+    let fields_opt: Option<std.SecureMap<str, str>> = try std.SecureMap.new<str, str>()
+    let fields = match fields_opt {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    let n = src.len()
+    let p = skip_ws(src, pos)
+    if p >= n || src.byte(p) != 123u8 {
+        return .Some(ObjParse { fields: fields, next: p, ok: false })
+    }
+    p = skip_ws(src, p + 1u64)
+    if p < n && src.byte(p) == 125u8 {
+        return .Some(ObjParse { fields: fields, next: p + 1u64, ok: true })
+    }
+    while p < n {
+        let kp = parse_json_string(src, p)
+        if !kp.ok {
+            return .Some(ObjParse { fields: fields, next: kp.next, ok: false })
+        }
+        p = skip_ws(src, kp.next)
+        if p >= n || src.byte(p) != 58u8 {
+            return .Some(ObjParse { fields: fields, next: p, ok: false })
+        }
+        let vp = parse_json_value_raw(src, p + 1u64)
+        if !vp.ok {
+            return .Some(ObjParse { fields: fields, next: vp.next, ok: false })
+        }
+        fields.insert(kp.val, vp.val)
+        p = skip_ws(src, vp.next)
+        if p < n && src.byte(p) == 44u8 {
+            p = skip_ws(src, p + 1u64)
+            continue
+        }
+        if p < n && src.byte(p) == 125u8 {
+            return .Some(ObjParse { fields: fields, next: p + 1u64, ok: true })
+        }
+        break
+    }
+    .Some(ObjParse { fields: fields, next: p, ok: false })
+}
+
+pub fn parse_cards_json(src: str) -> Vec<Card> needs { std.sys.Random } {
+    let out: Vec<Card> = []
+    let n = src.len()
+    let p = skip_ws(src, 0u64)
+    if p >= n || src.byte(p) != 91u8 {
+        return out
+    }
+    p = skip_ws(src, p + 1u64)
+    while p < n && src.byte(p) != 93u8 {
+        let obj = match parse_json_object(src, p) {
+            .Some(o) => o,
+            .None => break,
+        }
+        if !obj.ok {
+            break
+        }
+        let cid = obj.fields.get("cid") ?? ""
+        let slot = obj.fields.get("slot") ?? ""
+        let level = obj.fields.get("level") ?? ""
+        let status = obj.fields.get("status") ?? ""
+        let parent_cid = obj.fields.get("parent_cid") ?? ""
+        let prio_str = obj.fields.get("priority") ?? "0"
+        let prio = parse_i64_opt(prio_str) ?? 0i64
+        out.push(Card {
+            cid: cid.clone(),
+            slot: slot.clone(),
+            level: level.clone(),
+            status: status.clone(),
+            parent_cid: parent_cid.clone(),
+            priority: prio,
+        })
+        p = skip_ws(src, obj.next)
+        if p < n && src.byte(p) == 44u8 {
+            p = skip_ws(src, p + 1u64)
+        }
+    }
+    out
+}
+
+pub fn parse_inbox_json(src: str) -> Vec<InboxMessage> needs { std.sys.Random } {
+    let out: Vec<InboxMessage> = []
+    let n = src.len()
+    let p = skip_ws(src, 0u64)
+    if p >= n || src.byte(p) != 91u8 {
+        return out
+    }
+    p = skip_ws(src, p + 1u64)
+    while p < n && src.byte(p) != 93u8 {
+        let obj = match parse_json_object(src, p) {
+            .Some(o) => o,
+            .None => break,
+        }
+        if !obj.ok {
+            break
+        }
+        let id = obj.fields.get("id") ?? ""
+        let target_cid = obj.fields.get("target_cid") ?? ""
+        let sender_cid = obj.fields.get("sender_cid") ?? ""
+        let prio_str = obj.fields.get("priority") ?? "0"
+        let seq_str = obj.fields.get("seq") ?? "0"
+        let payload = obj.fields.get("payload") ?? ""
+        let prio = parse_i64_opt(prio_str) ?? 0i64
+        let seq = parse_u64_opt(seq_str) ?? 0u64
+        out.push(InboxMessage {
+            id: id.clone(),
+            target_cid: target_cid.clone(),
+            sender_cid: sender_cid.clone(),
+            priority: prio,
+            seq: seq,
+            payload: payload.clone(),
+        })
+        p = skip_ws(src, obj.next)
+        if p < n && src.byte(p) == 44u8 {
+            p = skip_ws(src, p + 1u64)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 2. Card Indexing & Lookup (std.SecureMap)
+// ---------------------------------------------------------------------------
+
+priv fn clone_card(c: Card) -> Card {
+    Card {
+        cid: c.cid.clone(),
+        slot: c.slot.clone(),
+        level: c.level.clone(),
+        status: c.status.clone(),
+        parent_cid: c.parent_cid.clone(),
+        priority: c.priority,
+    }
+}
+
+priv fn clone_inbox_msg(m: InboxMessage) -> InboxMessage {
+    InboxMessage {
+        id: m.id.clone(),
+        target_cid: m.target_cid.clone(),
+        sender_cid: m.sender_cid.clone(),
+        priority: m.priority,
+        seq: m.seq,
+        payload: m.payload.clone(),
+    }
+}
+
+pub fn index_and_lookup_cards(cards: Vec<Card>, lookup_cid: str) -> IndexResult needs { std.sys.Clock, std.sys.Random } {
+    let t0_ns = std.sys.Clock.now()
+    let map_opt: Option<std.SecureMap<str, Card>> = try std.SecureMap.new<str, Card>()
+    let map = match map_opt {
+        .Some(m) => m,
+        .None => return IndexResult {
+            indexed_count: 0u64,
+            lookup_found: false,
+            lookup_cid: lookup_cid.clone(),
+            elapsed_us: (std.sys.Clock.now() - t0_ns) / 1000u64,
+        },
+    }
+    for i in 0u64..cards.len() {
+        let c = clone_card(cards[i])
+        map.insert(c.cid.clone(), move c)
+    }
+    let found = if lookup_cid.is_empty() {
+        false
+    } else {
+        try {
+            let _ = map.get(lookup_cid)?
+            true
+        } catch {
+            std.NotFound { .. } => false,
+        }
+    }
+    let elapsed_ns = std.sys.Clock.now() - t0_ns
+    IndexResult {
+        indexed_count: map.len(),
+        lookup_found: found,
+        lookup_cid: lookup_cid.clone(),
+        elapsed_us: elapsed_ns / 1000u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Deterministic Priority Inbox Routing (priority DESC, seq ASC, id ASC)
+// ---------------------------------------------------------------------------
+
+priv fn inbox_comes_before(a: InboxMessage, b: InboxMessage) -> bool {
+    if a.priority != b.priority {
+        return a.priority > b.priority
+    }
+    if a.seq != b.seq {
+        return a.seq < b.seq
+    }
+    a.id < b.id
+}
+
+priv fn merge_sort_inbox(items: Vec<InboxMessage>) -> Vec<InboxMessage> {
+    let n = items.len()
+    if n <= 1u64 {
+        let out: Vec<InboxMessage> = []
+        for i in 0u64..n {
+            out.push(clone_inbox_msg(items[i]))
+        }
+        return out
+    }
+    let mid = n / 2u64
+    let left: Vec<InboxMessage> = []
+    let right: Vec<InboxMessage> = []
+    for i in 0u64..mid {
+        left.push(clone_inbox_msg(items[i]))
+    }
+    for i in mid..n {
+        right.push(clone_inbox_msg(items[i]))
+    }
+    let sl = merge_sort_inbox(left)
+    let sr = merge_sort_inbox(right)
+    let merged: Vec<InboxMessage> = []
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < sl.len() && j < sr.len() {
+        if inbox_comes_before(sl[i], sr[j]) {
+            merged.push(clone_inbox_msg(sl[i]))
+            i = i + 1u64
+        } else {
+            merged.push(clone_inbox_msg(sr[j]))
+            j = j + 1u64
+        }
+    }
+    while i < sl.len() {
+        merged.push(clone_inbox_msg(sl[i]))
+        i = i + 1u64
+    }
+    while j < sr.len() {
+        merged.push(clone_inbox_msg(sr[j]))
+        j = j + 1u64
+    }
+    merged
+}
+
+pub fn route_inbox_messages(messages: Vec<InboxMessage>, batch_size: u64) -> RouteResult needs { std.sys.Clock, std.sys.Random } {
+    let t0_ns = std.sys.Clock.now()
+    let total = messages.len()
+    // Track unique message ids in SecureMap (HashDoS-safe deduplication/indexing)
+    let seen_opt: Option<std.SecureMap<str, u64>> = try std.SecureMap.new<str, u64>()
+    if seen_opt is .Some(seen) {
+        for i in 0u64..total {
+            seen.insert(messages[i].id.clone(), i)
+        }
+    }
+    let sorted = merge_sort_inbox(messages)
+    let limit = if batch_size > 0u64 && batch_size < sorted.len() {
+        batch_size
+    } else {
+        sorted.len()
+    }
+    let routed: Vec<InboxMessage> = []
+    for i in 0u64..limit {
+        routed.push(clone_inbox_msg(sorted[i]))
+    }
+    let elapsed_ns = std.sys.Clock.now() - t0_ns
+    RouteResult {
+        total_messages: total,
+        routed_count: routed.len(),
+        routed: routed,
+        elapsed_us: elapsed_ns / 1000u64,
+    }
+}
+
+priv fn format_inbox_message_json(m: InboxMessage) -> str {
+    let id_e = json_escape(m.id)
+    let tgt_e = json_escape(m.target_cid)
+    let snd_e = json_escape(m.sender_cid)
+    let pay_e = json_escape(m.payload)
+    let prio = m.priority
+    let seq = m.seq
+    "{\"id\":\"$id_e\",\"target_cid\":\"$tgt_e\",\"sender_cid\":\"$snd_e\",\"priority\":$prio,\"seq\":$seq,\"payload\":\"$pay_e\"}"
+}
+
+priv fn format_route_result_json(r: RouteResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let total = r.total_messages
+    let count = r.routed_count
+    let elapsed = r.elapsed_us
+    out.push_str("{\"ok\":true,\"total_messages\":$total,\"routed_count\":$count,\"routed\":[")
+    for i in 0u64..r.routed.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str(format_inbox_message_json(r.routed[i]))
+    }
+    out.push_str("],\"elapsed_us\":$elapsed}")
+    out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// 4. Sub-Millisecond Benchmark
+// ---------------------------------------------------------------------------
+
+pub fn run_bench(count: u64, iterations: u64) -> BenchResult needs { std.sys.Clock, std.sys.Random } {
+    let n = if count == 0u64 { 256u64 } else { count }
+    let iters = if iterations == 0u64 { 50u64 } else { iterations }
+
+    let cards: Vec<Card> = []
+    let msgs: Vec<InboxMessage> = []
+    for i in 0u64..n {
+        let cid = "card-$i"
+        let prio = (i % 10u64).to_i64()
+        cards.push(Card {
+            cid: cid.clone(),
+            slot: "slot-$i",
+            level: "L3",
+            status: "active",
+            parent_cid: "root",
+            priority: prio,
+        })
+        msgs.push(InboxMessage {
+            id: "msg-$i",
+            target_cid: cid.clone(),
+            sender_cid: "coord",
+            priority: prio,
+            seq: n - i,
+            payload: "ping-$i",
+        })
+    }
+
+    let half = n / 2u64
+    let target_cid = "card-$half"
+    let total_lookup_ns: u64 = 0u64
+    let total_route_ns: u64 = 0u64
+
+    for _ in 0u64..iters {
+        let t0 = std.sys.Clock.now()
+        let map_opt: Option<std.SecureMap<str, Card>> = try std.SecureMap.new<str, Card>()
+        if map_opt is .Some(map) {
+            for i in 0u64..cards.len() {
+                let c = clone_card(cards[i])
+                map.insert(c.cid.clone(), move c)
+            }
+            let _ = try {
+                let _ = map.get(target_cid)?
+                true
+            } catch {
+                std.NotFound { .. } => false,
+            }
+        }
+        total_lookup_ns = total_lookup_ns + (std.sys.Clock.now() - t0)
+
+        let t1 = std.sys.Clock.now()
+        let _ = merge_sort_inbox(msgs)
+        total_route_ns = total_route_ns + (std.sys.Clock.now() - t1)
+    }
+
+    let avg_lookup_us = (total_lookup_ns / iters) / 1000u64
+    let avg_route_us = (total_route_ns / iters) / 1000u64
+    let sub_ms = avg_lookup_us < 1000u64 && avg_route_us < 1000u64
+
+    BenchResult {
+        count: n,
+        iterations: iters,
+        avg_lookup_us: avg_lookup_us,
+        avg_route_us: avg_route_us,
+        sub_ms: sub_ms,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. CLI Entrypoint
+// ---------------------------------------------------------------------------
+
+priv fn cmd_index_cards(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let input_path: str = ""
+    let lookup_cid: str = ""
+    let i: u64 = 1u64
+    while i < args.len() {
+        if args[i] == "--input" && i + 1u64 < args.len() {
+            input_path = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if args[i] == "--lookup" && i + 1u64 < args.len() {
+            lookup_cid = args[i + 1u64].clone()
+            i = i + 2u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    let raw = match read_input_text(input_path) {
+        .Some(t) => t,
+        .None => {
+            write_err("bus_dispatch: failed to read input file: $input_path")
+            return 1u8
+        },
+    }
+    let cards = parse_cards_json(raw)
+    let res = index_and_lookup_cards(cards, lookup_cid)
+    let count = res.indexed_count
+    let found = res.lookup_found
+    let lcid = json_escape(res.lookup_cid)
+    let elapsed = res.elapsed_us
+    write_line("{\"ok\":true,\"indexed_count\":$count,\"lookup_found\":$found,\"lookup_cid\":\"$lcid\",\"elapsed_us\":$elapsed}")
+    0u8
+}
+
+priv fn cmd_route_inbox(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let input_path: str = ""
+    let batch_size: u64 = 0u64
+    let i: u64 = 1u64
+    while i < args.len() {
+        if args[i] == "--input" && i + 1u64 < args.len() {
+            input_path = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if args[i] == "--batch-size" && i + 1u64 < args.len() {
+            batch_size = parse_u64_opt(args[i + 1u64]) ?? 0u64
+            i = i + 2u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    let raw = match read_input_text(input_path) {
+        .Some(t) => t,
+        .None => {
+            write_err("bus_dispatch: failed to read input file: $input_path")
+            return 1u8
+        },
+    }
+    let msgs = parse_inbox_json(raw)
+    let res = route_inbox_messages(msgs, batch_size)
+    write_line(format_route_result_json(res))
+    0u8
+}
+
+priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let count: u64 = 256u64
+    let iterations: u64 = 50u64
+    let i: u64 = 1u64
+    while i < args.len() {
+        if args[i] == "--count" && i + 1u64 < args.len() {
+            count = parse_u64_opt(args[i + 1u64]) ?? 256u64
+            i = i + 2u64
+        } else if args[i] == "--iterations" && i + 1u64 < args.len() {
+            iterations = parse_u64_opt(args[i + 1u64]) ?? 50u64
+            i = i + 2u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    let res = run_bench(count, iterations)
+    let c = res.count
+    let it = res.iterations
+    let al = res.avg_lookup_us
+    let ar = res.avg_route_us
+    let sm = res.sub_ms
+    write_line("{\"ok\":true,\"count\":$c,\"iterations\":$it,\"avg_lookup_us\":$al,\"avg_route_us\":$ar,\"sub_ms\":$sm}")
+    0u8
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    if args.is_empty() {
+        write_err(usage_text())
+        return 2u8
+    }
+    let cmd = args[0u64]
+    if cmd == "--help" || cmd == "-h" {
+        write_line(usage_text())
+        0u8
+    } else if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        write_line(VERSION_STR)
+        0u8
+    } else if cmd == "health" {
+        write_line(HEALTH_JSON)
+        0u8
+    } else if cmd == "index-cards" {
+        cmd_index_cards(args)
+    } else if cmd == "route-inbox" {
+        cmd_route_inbox(args)
+    } else if cmd == "bench" {
+        cmd_bench(args)
+    } else {
+        write_err("bus_dispatch: unknown command: $cmd")
+        write_err(usage_text())
+        2u8
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let args = std.os.args()
+    run_cli(args)
+}

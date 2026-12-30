@@ -11,6 +11,7 @@ priv fn assert_valid_health(out: str) needs {} {
     assert(std.text.contains(out, "\"hooks\""))
     assert(std.text.contains(out, "\"bus\""))
     assert(std.text.contains(out, "\"bus_comms\""))
+    assert(std.text.contains(out, "\"bus_dispatch\""))
     assert(std.text.contains(out, "\"autopilot\""))
     assert(std.text.contains(out, "\"smartscripts\""))
     assert(std.text.contains(out, "\"architect\""))
@@ -45,6 +46,7 @@ priv fn assert_valid_capabilities(out: str) needs {} {
     assert(std.text.contains(out, "\"hooks\""))
     assert(std.text.contains(out, "\"status\""))
     assert(std.text.contains(out, "\"bus-comms\""))
+    assert(std.text.contains(out, "\"bus-dispatch\""))
     assert(std.text.contains(out, "\"autopilot\""))
     assert(std.text.contains(out, "\"smartscripts\""))
     assert(std.text.contains(out, "\"architect\""))
@@ -67,6 +69,7 @@ priv fn assert_valid_capabilities(out: str) needs {} {
     assert(std.text.contains(out, "\"hooks\""))
     assert(std.text.contains(out, "\"bus\""))
     assert(std.text.contains(out, "\"bus_comms\""))
+    assert(std.text.contains(out, "\"bus_dispatch\""))
     assert(std.text.contains(out, "\"autopilot\""))
     assert(std.text.contains(out, "\"smartscripts\""))
     assert(std.text.contains(out, "\"architect\""))
@@ -290,6 +293,7 @@ test "stdio capture run_cli self-test json" {
                 assert(std.text.contains(out, "\"passed\":$n"))
                 assert(std.text.contains(out, "\"total\":$n"))
                 assert(std.text.contains(out, "\"autopilot_ipc\""))
+                assert(std.text.contains(out, "\"bus_dispatch\""))
                 assert(std.text.contains(out, "\"kernel\""))
                 assert(std.text.contains(out, "\"hooks\""))
                 assert(std.text.contains(out, "\"bus\""))
@@ -427,6 +431,19 @@ test "property fuzz route_args 250 random argv trials" {
         } else {
             assert(!res.stdout.is_empty())
             assert(res.stderr.is_empty())
+        }
+    }
+}
+
+priv fn test_bus_dispatch_health() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    bus_dispatch.run_cli(["health"])
+}
+
+test "bus_dispatch wired entrypoint health check" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let code = test_bus_dispatch_health()
+            assert(code == 0u8)
         }
     }
 }

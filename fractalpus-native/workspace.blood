@@ -9,6 +9,7 @@ Workspace {
     "hooks",
     "bus",
     "bus_comms",
+    "bus_dispatch",
     "autopilot",
     "autopilot_ipc",
     "smartscripts",

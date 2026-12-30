@@ -139,6 +139,77 @@ def test_per_file_wiring_gate_blood_orphan_then_wired(tmp_path: Path) -> None:
     assert report_wired["passed"] is True
 
 
+def test_blood_package_sibling_symbol_wiring_passes_without_filename_stem(tmp_path: Path) -> None:
+    from scripts.check_organ_wiring import audit_organ_wiring
+
+    pkg_dir = tmp_path / "demo_pkg"
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / "package.blood").write_text(
+        'Package {\n    name: "demo_pkg"\n    version: "0.1.0"\n    entry: "demo_pkg.main"\n}\n',
+        encoding="utf-8",
+    )
+    (pkg_dir / "helper_impl.blood").write_text(
+        "namespace demo_pkg\n\npriv fn foo_helper() -> i32 {\n    42\n}\n",
+        encoding="utf-8",
+    )
+    (pkg_dir / "main.blood").write_text(
+        "namespace demo_pkg\n\npub fn main() -> i32 {\n    foo_helper()\n}\n",
+        encoding="utf-8",
+    )
+
+    report = audit_organ_wiring(
+        tmp_path,
+        changed_files=["demo_pkg/helper_impl.blood"],
+        emit_ledger=False,
+    )
+    assert report["passed"] is True
+    assert report["findings"] == []
+
+
+def test_blood_package_dead_unreferenced_module_fails_closed(tmp_path: Path) -> None:
+    from scripts.check_organ_wiring import audit_organ_wiring
+
+    pkg_dir = tmp_path / "demo_pkg"
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / "package.blood").write_text(
+        'Package {\n    name: "demo_pkg"\n    version: "0.1.0"\n    entry: "demo_pkg.main"\n}\n',
+        encoding="utf-8",
+    )
+    (pkg_dir / "dead_orphan.blood").write_text(
+        "namespace demo_pkg\n\npub fn unused_dead_fn() -> i32 {\n    99\n}\n",
+        encoding="utf-8",
+    )
+    # Comment-only mention in main.blood and test-only call in *_tests.blood must NOT satisfy wiring.
+    (pkg_dir / "main.blood").write_text(
+        "namespace demo_pkg\n\n// unused_dead_fn() is commented out\npub fn main() -> i32 {\n    0\n}\n",
+        encoding="utf-8",
+    )
+    (pkg_dir / "dead_orphan_tests.blood").write_text(
+        "namespace demo_pkg\n\npub fn test_unused_dead_fn() -> i32 {\n    unused_dead_fn()\n}\n",
+        encoding="utf-8",
+    )
+
+    report = audit_organ_wiring(
+        tmp_path,
+        changed_files=["demo_pkg/dead_orphan.blood"],
+        emit_ledger=False,
+    )
+    assert report["passed"] is False
+    assert any(f["rule"] == "unwired_blood_module" for f in report["findings"])
+
+
+def test_live_repo_staleness_guard_blood_passes_wiring_audit() -> None:
+    from scripts.check_organ_wiring import audit_organ_wiring
+
+    report = audit_organ_wiring(
+        REPO_ROOT,
+        changed_files=["fractalpus-native/hooks/staleness_guard.blood"],
+        emit_ledger=False,
+    )
+    assert report["passed"] is True
+    assert report["findings"] == []
+
+
 def test_channel_lint_rejects_post_tool_use_additional_context_only(tmp_path: Path) -> None:
     bad_hook = tmp_path / "bad_advisory_hook.py"
     bad_hook.write_text(

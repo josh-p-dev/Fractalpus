@@ -199,6 +199,19 @@ def cmd_podcast(args: argparse.Namespace) -> int:
         print(json.dumps(receipt, indent=2, sort_keys=True))
         return 0 if receipt.get("ok") else 1
 
+    if subcmd == "wave-wrap":
+        from fractalpus.podcast.wave_wrap import generate_wave_wrap_briefing
+
+        receipt = generate_wave_wrap_briefing(
+            repo_root=str(getattr(args, "repo_root", ".")),
+            out_dir=getattr(args, "out_dir", None),
+            since_ref=getattr(args, "since_ref", None),
+            tts_provider=str(getattr(args, "tts_provider", "auto")),
+            dry_run=bool(getattr(args, "dry_run", False)),
+        )
+        print(json.dumps(receipt, indent=2, sort_keys=True))
+        return 0 if receipt.get("ok") else 1
+
     print(json.dumps({"ok": False, "error": f"unknown podcast subcommand: {subcmd}"}))
     return 2
 
@@ -297,6 +310,17 @@ def register_parser(subparsers: argparse._SubParsersAction) -> argparse.Argument
     p_commute.add_argument("--audio-out-dir", default=None)
     p_commute.add_argument("--tts-provider", default="auto")
     p_commute.add_argument("--no-render", action="store_true")
+
+    p_wrap = sub.add_parser(
+        "wave-wrap",
+        help="Generate an executive wave-wrap briefing grounded in real wave receipts",
+    )
+    p_wrap.add_argument("--repo-root", default=".")
+    p_wrap.add_argument("--out-dir", default=None)
+    p_wrap.add_argument("--since-ref", default=None)
+    p_wrap.add_argument("--tts-provider", default="auto")
+    p_wrap.add_argument("--dry-run", action="store_true")
+    p_wrap.add_argument("--json", action="store_true")
 
     p.set_defaults(func=cmd_podcast)
     return p

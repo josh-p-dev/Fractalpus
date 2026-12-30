@@ -39,6 +39,12 @@ from fractalpus.podcast.tts_providers.router import (
     select_tts_provider,
     synthesize_with_router,
 )
+from fractalpus.podcast.wave_wrap import (
+    WaveReceiptSnapshot,
+    build_wave_wrap_script,
+    collect_wave_receipts,
+    generate_wave_wrap_briefing,
+)
 
 __all__ = [
     "BACKEND_RANK_CPU",
@@ -51,12 +57,16 @@ __all__ = [
     "EBU_R128_TARGET_LRA_LU",
     "EBU_R128_TARGET_TP_DBTP",
     "KOKORO_SAMPLE_RATE",
+    "WaveReceiptSnapshot",
     "build_ebu_r128_ffmpeg_cmd",
+    "build_wave_wrap_script",
+    "collect_wave_receipts",
     "compile_cues",
     "discover_accelerator_runtime",
     "discover_espeak_ng_path",
     "discover_kokoro_runtime",
     "generate_show_notes",
+    "generate_wave_wrap_briefing",
     "has_leaked_speaker_prefix",
     "master_audio_ebu_r128",
     "normalize_spoken_text",

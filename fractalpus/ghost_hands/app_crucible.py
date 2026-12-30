@@ -44,6 +44,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fractalpus.creative_packs.hands import (
+    discover_registered_heavy_app_packs,
+)
 from fractalpus.ghost_hands.delta_verifier import (
     DeltaVerificationResult,
     DeltaVerifier,
@@ -2294,12 +2297,14 @@ def run_heavy_app_crucible(
     passed = sum(1 for r in results if r.ok)
     total = len(results)
     ok = passed == total and total > 0
+    registered_packs = discover_registered_heavy_app_packs()
 
     return {
         "ok": ok,
         "execution_mode": execution_mode,
         "live_verified": live_verified,
         "os_app_state_delta": os_app_state_delta,
+        "registered_packs": registered_packs,
         "results": [r.to_dict() for r in results],
         "summary": {
             "total": total,

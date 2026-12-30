@@ -16,6 +16,7 @@ import pytest
 
 from fractalpus.podcast.tts_providers import ensure_wav_bytes, stitch_wav_files_stdlib
 from fractalpus.podcast.tts_providers.gemini_tts import (
+    DEFAULT_GEMINI_TTS_MODEL,
     GEMINI_INTERACTIONS_URL,
     GeminiTTSProvider,
     _default_http_post,
@@ -262,7 +263,7 @@ def test_b1_20_non_object_json_response_raises_value_error_and_router_catches(
         _default_http_post(
             GEMINI_INTERACTIONS_URL,
             {"Content-Type": "application/json", "x-goog-api-key": "dummy_unit_key_123456"},
-            {"model": "gemini-3.8-flash-tts"},
+            {"model": DEFAULT_GEMINI_TTS_MODEL},
             10.0,
         )
 

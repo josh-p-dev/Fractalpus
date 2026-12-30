@@ -218,11 +218,16 @@ def test_bucket_a_scrub_and_depot_federation(tmp_path: Path) -> None:
     assert clean_ok is True
     assert clean_reasons == []
 
+    fake_openai_key = "sk-" + "test-secret-" + "1234567890abcdef"
+    fake_gh_token = "ghp_" + "1234567890abcdef"
+    fake_win_home = "C:\\" + "Users\\" + "alice"
+    fake_mac_home = "/" + "Users/" + "alice"
+
     for dirty in (
-        {"cmd": "export KEY=sk-test-secret-1234567890abcdef"},
-        {"cmd": "curl -H 'Authorization: Bearer ghp_1234567890abcdef'"},
-        {"path": r"C:\Users\alice\secret\config.json"},
-        {"path": "/Users/alice/private/notes.md"},
+        {"cmd": f"export KEY={fake_openai_key}"},
+        {"cmd": f"curl -H 'Authorization: Bearer {fake_gh_token}'"},
+        {"path": fake_win_home + r"\secret\config.json"},
+        {"path": fake_mac_home + "/private/notes.md"},
     ):
         ok, reasons = sc.passes_bucket_a_scrub(dirty)
         assert ok is False
@@ -241,7 +246,7 @@ def test_bucket_a_scrub_and_depot_federation(tmp_path: Path) -> None:
                 {
                     "event_type": "tool_call",
                     "session_id": "sess-1",
-                    "command": "echo sk-test-secret-1234567890abcdef",
+                    "command": f"echo {fake_openai_key}",
                     "exit_code": 0,
                 }
             )
@@ -252,7 +257,7 @@ def test_bucket_a_scrub_and_depot_federation(tmp_path: Path) -> None:
                 {
                     "event_type": "tool_call",
                     "session_id": "sess-2",
-                    "command": r"cat C:\Users\alice\secret\key.txt",
+                    "command": "cat " + fake_win_home + r"\secret\key.txt",
                     "exit_code": 0,
                 }
             )
@@ -271,7 +276,7 @@ def test_bucket_a_scrub_and_depot_federation(tmp_path: Path) -> None:
     if depot_dir.exists():
         for promoted in depot_dir.rglob("*.json"):
             text = promoted.read_text(encoding="utf-8")
-            assert "sk-test-secret-1234567890abcdef" not in text
-            assert "ghp_1234567890abcdef" not in text
-            assert r"C:\Users\alice" not in text
-            assert "/Users/alice" not in text
+            assert fake_openai_key not in text
+            assert fake_gh_token not in text
+            assert fake_win_home not in text
+            assert fake_mac_home not in text

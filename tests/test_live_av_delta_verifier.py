@@ -353,3 +353,30 @@ def test_cli_command_cell_exit_codes(tmp_path: Path, capsys) -> None:
     impure = _make_healthy_bundle(tmp_path / "impure", backend="pyautogui")
     args_imp = parser.parse_args(["gh-av-delta", "--candidate", str(impure), "--json"])
     assert cmd_gh_av_delta(args_imp) == INPUT_PURITY_EXIT_CODE
+
+
+def test_live_commands_registry_entrypoint(tmp_path: Path, capsys) -> None:
+    """Exercise the live `fractalpus.commands` cellular registry entrypoint end-to-end."""
+    from fractalpus.commands import discover_commands, register_all_commands
+
+    registry = discover_commands()
+    assert "gh-av-delta" in registry
+
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    register_all_commands(subparsers)
+
+    baseline = _make_healthy_bundle(tmp_path / "baseline_live")
+    candidate = _make_healthy_bundle(tmp_path / "candidate_live")
+
+    args = parser.parse_args(
+        ["gh-av-delta", "--baseline", str(baseline), "--candidate", str(candidate), "--json"]
+    )
+    rc = args.func(args)
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["schema_version"] == SCHEMA_VERSION
+    assert payload["passed"] is True
+    assert payload["exit_code"] == 0
+    assert payload["delta"]["purity_passed"] is True
+

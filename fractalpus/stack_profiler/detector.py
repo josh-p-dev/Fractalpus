@@ -206,6 +206,7 @@ class StackProfileReport:
     smartscripts: list[str] = field(default_factory=list)
     recommended_specialists: list[str] = field(default_factory=list)
     onboarding_readiness: dict[str, Any] = field(default_factory=dict)
+    detection_receipt: dict[str, Any] = field(default_factory=dict)
 
     def onboarding_hints(self) -> dict[str, Any]:
         """Return zero-ceremony Ghost Hands, Automatic Transmission, MCP, and /exorcise hints."""
@@ -234,6 +235,7 @@ class StackProfileReport:
             "recommended_specialists": list(self.recommended_specialists),
             "mcp_hint": MCP_SERVER_HINT,
             "onboarding_readiness": readiness,
+            "detection_receipt": dict(self.detection_receipt),
         }
 
     def to_init_overlay(self) -> dict[str, Any]:
@@ -254,6 +256,7 @@ class StackProfileReport:
                 "discovered_rule_files": list(self.discovered_rule_files),
                 "mcp_hint": MCP_SERVER_HINT,
                 "onboarding_readiness": readiness,
+                "detection_receipt": dict(self.detection_receipt),
             }
         }
 
@@ -501,7 +504,12 @@ def profile_repo(
 
     session_ops = Path(ops_dir) if ops_dir is not None else root / ".ops"
     record_session = emit_ledger and (ops_dir is not None or session_ops.is_dir())
-    detections = detect_registered_stacks(snapshot, ops_dir=session_ops if record_session else None)
+    detection_receipt: dict[str, Any] = {}
+    detections = detect_registered_stacks(
+        snapshot,
+        ops_dir=session_ops if record_session else None,
+        receipt_out=detection_receipt,
+    )
 
     hotspots = _compute_hotspots(root, source_sizes)
     brownfield_signals, discovered_rule_files = _detect_brownfield_signals(snapshot)
@@ -553,6 +561,7 @@ def profile_repo(
         smartscripts=_dedupe_preserve(smartscripts),
         recommended_specialists=_dedupe_preserve(specialists),
         onboarding_readiness=readiness,
+        detection_receipt=detection_receipt,
     )
     if record_session:
         selected_commands = {

@@ -206,6 +206,7 @@ class MicroMindBlueprintV1:
     source_trace_digest: str = ""
     compiled_from_turns: int = 0
     evolved_scars: tuple[str, ...] = field(default_factory=tuple)
+    falsification_criteria: tuple[str, ...] = field(default_factory=tuple)
     version: str = "1.0.0"
     created_at: str = ""
     name: str | None = None
@@ -359,6 +360,7 @@ class MicroMindBlueprintV1:
             "source_trace_digest": self.source_trace_digest,
             "compiled_from_turns": self.compiled_from_turns,
             "evolved_scars": list(self.evolved_scars),
+            "falsification_criteria": list(self.falsification_criteria),
             "version": self.version,
             "created_at": self.created_at,
         }
@@ -426,6 +428,11 @@ class MicroMindBlueprintV1:
             source_trace_digest=str(data.get("source_trace_digest", "")),
             compiled_from_turns=int(data.get("compiled_from_turns", 0)),
             evolved_scars=tuple(str(s) for s in raw_scars),
+            falsification_criteria=tuple(
+                str(c).strip()
+                for c in (data.get("falsification_criteria") or ())
+                if str(c).strip()
+            ),
             version=str(data.get("version", "1.0.0")),
             created_at=str(data.get("created_at", "")),
         )
@@ -592,6 +599,37 @@ _TASK_PRESETS: dict[str, dict[str, Any]] = {
                 instructions=(
                     "Is every reported doc-drift item grounded in both a doc claim and "
                     "a contradicting source fact?"
+                ),
+                threshold=0.75,
+            ),
+        ),
+    },
+    "reopen_idea_revival": {
+        "specialty": "reopen-idea-revival",
+        "default_max_turns": 4,
+        "instructions": (
+            "Evaluate a reopened engineering idea against its trigger conditions and "
+            "falsification criteria. Verify each criterion with concrete evidence before "
+            "recommending whether to revive, defer, or archive the idea."
+        ),
+        "output_schema": {
+            "type": "object",
+            "properties": {
+                "verdict": {"type": "string", "enum": ["revive", "defer", "archive"]},
+                "summary": {"type": "string"},
+                "falsification_checks": {"type": "array", "items": {"type": "string"}},
+                "recommended_action": {"type": "string"},
+            },
+            "required": ["verdict", "summary", "falsification_checks", "recommended_action"],
+            "additionalProperties": False,
+        },
+        "jev_gates": (
+            JevVerificationGateV1(
+                gate_id="reopen_idea_falsification",
+                question_type="noul",
+                instructions=(
+                    "Are the reopen idea verdict and recommended action strictly supported by "
+                    "evidence-backed falsification checks against the trigger conditions?"
                 ),
                 threshold=0.75,
             ),
@@ -791,6 +829,29 @@ def _normalize_output_schema(raw_outputs: Any) -> dict[str, Any] | None:
     return None
 
 
+def _format_condition_criterion(cond: Any) -> str:
+    """Format a TriggerCondition object or mapping as an explicit falsification criterion."""
+    if isinstance(cond, Mapping):
+        metric_key = str(cond.get("metric_key") or "").strip()
+        operator = str(cond.get("operator") or "").strip()
+        threshold = cond.get("threshold")
+        unit = str(cond.get("unit") or "").strip()
+        description = str(cond.get("description") or "").strip()
+    else:
+        metric_key = str(getattr(cond, "metric_key", "") or "").strip()
+        operator = str(getattr(cond, "operator", "") or "").strip()
+        threshold = getattr(cond, "threshold", None)
+        unit = str(getattr(cond, "unit", "") or "").strip()
+        description = str(getattr(cond, "description", "") or "").strip()
+    parts = [p for p in (metric_key, operator, "" if threshold is None else str(threshold), unit) if p]
+    expr = " ".join(parts)
+    if expr and description:
+        return f"condition:{expr} ({description})"
+    if expr:
+        return f"condition:{expr}"
+    return description
+
+
 def _compile_system_prompt(
     *,
     title: str,
@@ -799,6 +860,7 @@ def _compile_system_prompt(
     goal: str = "",
     spec_inputs: Sequence[str] = (),
     constraints: Sequence[str] = (),
+    falsification_criteria: Sequence[str] = (),
     preset_instructions: str,
     explicit_prompt: str,
     trace_notes: Sequence[str],
@@ -824,6 +886,9 @@ def _compile_system_prompt(
     if constraints:
         constraint_lines = "\n".join(f"- {item}" for item in constraints)
         sections.append(f"Constraints:\n{constraint_lines}")
+    if falsification_criteria:
+        criteria_lines = "\n".join(f"- {item}" for item in falsification_criteria)
+        sections.append(f"Falsification Criteria:\n{criteria_lines}")
     if trace_notes:
         distilled = "\n".join(f"- {note}" for note in trace_notes[:6])
         sections.append(f"Distilled Recurring Rules:\n{distilled}")
@@ -857,7 +922,11 @@ def _extract_trace_notes(task_spec: Mapping[str, Any], *, redact: bool) -> list[
     return notes
 
 
-def validate_blueprint(blueprint_or_data: MicroMindBlueprintV1 | Mapping[str, Any]) -> BlueprintValidationResult:
+def validate_blueprint(
+    blueprint_or_data: MicroMindBlueprintV1 | Mapping[str, Any],
+    *,
+    require_falsification_criteria: bool = False,
+) -> BlueprintValidationResult:
     """Fail-closed validation of a ``MicroMindBlueprintV1`` or raw mapping."""
     errors: list[str] = []
     warnings: list[str] = []
@@ -932,6 +1001,17 @@ def validate_blueprint(blueprint_or_data: MicroMindBlueprintV1 | Mapping[str, An
             errors.append(
                 f"jev gate {gate.gate_id!r} must target hosted {DEFAULT_JEV_MODEL!r}, got {gate.model!r}"
             )
+
+    if bp.falsification_criteria:
+        for idx, entry in enumerate(bp.falsification_criteria):
+            if not isinstance(entry, str) or not entry.strip():
+                errors.append(f"falsification_criteria[{idx}] must be a non-empty string")
+    elif require_falsification_criteria:
+        errors.append("falsification_criteria must be non-empty")
+    else:
+        warnings.append(
+            "no falsification_criteria attached; attach explicit criteria for fail-closed verification"
+        )
 
     if not bp.standalone_outside_ide:
         errors.append("standalone_outside_ide must be True")
@@ -1017,6 +1097,33 @@ def compile_blueprint(
             f"got {resolved_max_turns}"
         )
 
+    if jev_gates is not None:
+        resolved_gates = tuple(jev_gates)
+    elif task_spec.get("jev_gates"):
+        resolved_gates = tuple(
+            g if isinstance(g, JevVerificationGateV1) else JevVerificationGateV1.from_dict(g)
+            for g in task_spec["jev_gates"]
+        )
+    else:
+        resolved_gates = tuple(preset["jev_gates"])
+
+    raw_criteria = task_spec.get("falsification_criteria")
+    if raw_criteria:
+        derived_criteria = [str(c).strip() for c in raw_criteria if str(c).strip()]
+    else:
+        derived_criteria = []
+        for cond in task_spec.get("conditions") or ():
+            formatted = _format_condition_criterion(cond)
+            if formatted:
+                derived_criteria.append(formatted)
+        for gate in resolved_gates:
+            derived_criteria.append(
+                f"jev_gate:{gate.gate_id} ({gate.question_type} >= {gate.threshold}): {gate.instructions}"
+            )
+    falsification_criteria = tuple(
+        redact_egress_text(c) if redact_egress else c for c in derived_criteria
+    )
+
     allowed_tools = _extract_tools(task_spec)
     spec_inputs = _format_spec_items(task_spec.get("inputs"), redact=redact_egress)
     constraints = _format_spec_items(task_spec.get("constraints"), redact=redact_egress)
@@ -1029,6 +1136,7 @@ def compile_blueprint(
         goal=goal,
         spec_inputs=spec_inputs,
         constraints=constraints,
+        falsification_criteria=falsification_criteria,
         preset_instructions=str(preset["instructions"]),
         explicit_prompt=explicit_prompt,
         trace_notes=trace_notes,
@@ -1046,16 +1154,6 @@ def compile_blueprint(
             if normalized_outputs is not None
             else json.loads(json.dumps(preset["output_schema"]))
         )
-
-    if jev_gates is not None:
-        resolved_gates = tuple(jev_gates)
-    elif task_spec.get("jev_gates"):
-        resolved_gates = tuple(
-            g if isinstance(g, JevVerificationGateV1) else JevVerificationGateV1.from_dict(g)
-            for g in task_spec["jev_gates"]
-        )
-    else:
-        resolved_gates = tuple(preset["jev_gates"])
 
     raw_scars = task_spec.get("evolved_scars") or ()
     evolved_scars = tuple(
@@ -1107,6 +1205,7 @@ def compile_blueprint(
         source_trace_digest=trace_digest_already_set,
         compiled_from_turns=source_turns,
         evolved_scars=evolved_scars,
+        falsification_criteria=falsification_criteria,
         version=str(task_spec.get("version") or "1.0.0"),
         created_at=_utc_now_iso(),
     )
@@ -1305,3 +1404,74 @@ def list_blueprints(store_dir: Path | str = DEFAULT_BLUEPRINTS_REL_DIR) -> list[
                 }
             )
     return entries
+
+
+def compile_blueprint_from_reopen_idea(
+    idea: Any,
+    *,
+    max_turns: int | None = None,
+    blueprint_id: str | None = None,
+    redact_egress: bool = True,
+) -> CompiledBlueprintReceipt:
+    """Compile a ``ReopenIdeaV1`` object or mapping into a ``MicroMindBlueprintV1``."""
+    is_mapping = isinstance(idea, Mapping)
+    getter = (lambda k, d=None: idea.get(k, d)) if is_mapping else (lambda k, d=None: getattr(idea, k, d))
+
+    idea_id = str(getter("idea_id", "") or "").strip()
+    title = str(getter("title", "") or idea_id or "Reopen Idea Revival").strip()
+    description = str(getter("description", "") or getter("summary", "") or "").strip()
+    conditions = list(getter("conditions", None) or ())
+    explicit_criteria = [
+        str(c).strip() for c in (getter("falsification_criteria", None) or ()) if str(c).strip()
+    ]
+
+    criteria: list[str] = list(explicit_criteria)
+    for cond in conditions:
+        formatted = _format_condition_criterion(cond)
+        if formatted and formatted not in criteria:
+            criteria.append(formatted)
+
+    preset_gates = tuple(_TASK_PRESETS["reopen_idea_revival"]["jev_gates"])
+    for gate in preset_gates:
+        gate_criterion = (
+            f"jev_gate:{gate.gate_id} ({gate.question_type} >= {gate.threshold}): {gate.instructions}"
+        )
+        if gate_criterion not in criteria:
+            criteria.append(gate_criterion)
+
+    task_spec: dict[str, Any] = {
+        "title": title,
+        "description": description,
+        "conditions": conditions,
+        "falsification_criteria": criteria,
+        "jev_gates": preset_gates,
+    }
+    if idea_id and not blueprint_id:
+        blueprint_id = f"reopen-{idea_id}"
+
+    return compile_blueprint(
+        task_spec,
+        blueprint_id=blueprint_id,
+        max_turns=max_turns,
+        task_kind="reopen_idea_revival",
+        redact_egress=redact_egress,
+        jev_gates=preset_gates,
+    )
+
+
+def compile_from_intake_report(
+    report: Any,
+    *,
+    max_turns: int | None = None,
+    redact_egress: bool = True,
+) -> list[CompiledBlueprintReceipt]:
+    """Compile all ideas from an ``IntakeReport`` or mapping with zero invented caps."""
+    ideas = report.get("ideas") if isinstance(report, Mapping) else getattr(report, "ideas", None)
+    return [
+        compile_blueprint_from_reopen_idea(
+            idea,
+            max_turns=max_turns,
+            redact_egress=redact_egress,
+        )
+        for idea in (ideas or ())
+    ]

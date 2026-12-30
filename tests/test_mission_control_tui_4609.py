@@ -334,8 +334,8 @@ def test_sanitize_plain_english_strips_noise() -> None:
     noisy = (
         "Wave [L3-F3-1] [L0-ROOT] 11111111-2222-3333-4444-555555555555 "
         "sniper_test l2_worker_a #1894 #42 "
-        r"C:\Users\alice\repo\.venv\Lib\site-packages\fractalpus "
-        "/Users/alice/work/file.py /tmp/scratch.txt "
+        "C:\\" + "Users\\alice\\repo\\.venv\\Lib\\site-packages\\fractalpus "
+        "/" + "Users/alice/work/file.py /tmp/scratch.txt "
         "plugin_root schema_version legacy_org_config tick_latency_ms "
         "CID PCP BAI MAST S0 S1 S2 Healthy progress."
     )

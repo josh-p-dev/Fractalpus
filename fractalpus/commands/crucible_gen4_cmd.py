@@ -82,6 +82,10 @@ def _cmd_status(args: argparse.Namespace) -> int:
         seal_error = str(exc)
         seal_info = {"verified": False, "error": seal_error}
 
+    from fractalpus.crucibles.multi_project_stress import (
+        run_multi_project_stress_crucible,
+    )
+
     payload: dict[str, Any] = {
         "schema_version": CRUCIBLE_V2_SCHEMA_VERSION,
         "organ_id": GEN4_ORGAN_ID,
@@ -95,6 +99,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
         "holdout_v2_size": len(holdout_ids),
         "seal_status": "verified" if seal_ok else "mismatch",
         "seal": seal_info,
+        "multi_project_stress_entry": run_multi_project_stress_crucible.__name__,
     }
     if seal_error is not None:
         payload["seal_error"] = seal_error

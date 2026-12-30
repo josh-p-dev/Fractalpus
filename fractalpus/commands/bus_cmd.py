@@ -357,8 +357,23 @@ def _dispatch_bus(forwarded: list[str]) -> int:
     return cli._dispatch_script_main("org_bus", normalized, prog_label="fractalpus bus", pass_argv=False)
 
 
+def _bus_transport_status() -> dict[str, object]:
+    from fractalpus.bus.native_dispatch import resolve_native_bus_binary
+    from fractalpus.bus.s0_ipc_client import S0IpcClient
+
+    binary = resolve_native_bus_binary()
+    return {
+        "native_bus_binary": str(binary) if binary is not None else None,
+        "s0_ipc_client": S0IpcClient.__name__,
+    }
+
+
 def cmd_bus(args: argparse.Namespace) -> int:
-    return _dispatch_bus(list(getattr(args, "bus_args", []) or []))
+    bus_args = list(getattr(args, "bus_args", []) or [])
+    if bus_args and bus_args[0] == "transport-status":
+        print(json.dumps(_bus_transport_status(), indent=2))
+        return 0
+    return _dispatch_bus(bus_args)
 
 
 def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> argparse.ArgumentParser:

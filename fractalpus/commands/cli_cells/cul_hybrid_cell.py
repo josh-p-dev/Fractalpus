@@ -1,4 +1,4 @@
-"""Self-registering CLI cell for ``fractalpus cul-hybrid``."""
+"""Self-registering CLI cell for ``fractalpus ghost-hands hybrid``."""
 
 from __future__ import annotations
 
@@ -119,14 +119,14 @@ def _add_json_flag(parser: argparse.ArgumentParser) -> None:
 def register_parser(
     subparsers: Any, skip_cmds: set[str] | frozenset[str] | None = None
 ) -> None:
-    """Register ``fractalpus cul-hybrid`` subparser."""
+    """Register ``fractalpus ghost-hands hybrid`` subparser."""
     skip = set(skip_cmds or ())
     if "cul-hybrid" in skip:
         return
 
     p_ch = subparsers.add_parser(
         "cul-hybrid",
-        help="Inspect, demo, and verify CUL hybrid desktop isolation sessions.",
+        help="Inspect, demo, and verify Ghost Hands hybrid desktop isolation sessions.",
     )
     ch_sub = p_ch.add_subparsers(dest="cul_hybrid_command", required=True)
 

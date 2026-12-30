@@ -1,4 +1,4 @@
-"""Self-registering CLI cell for ``fractalpus cul-benchmark``."""
+"""Self-registering CLI cell for ``fractalpus ghost-hands benchmark``."""
 
 from __future__ import annotations
 
@@ -139,18 +139,18 @@ def cmd_cul_benchmark(args: argparse.Namespace) -> int:
 
 
 def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None = None) -> None:
-    """Register ``fractalpus cul-benchmark`` subparser."""
+    """Register ``fractalpus ghost-hands benchmark`` subparser."""
     skip = set(skip_cmds or ())
     if "cul-benchmark" in skip:
         return
 
     p_cb = subparsers.add_parser(
         "cul-benchmark",
-        help="Run the CUL Benchmark Crucible suite and inspect anonymized scorecards.",
+        help="Run the Ghost Hands Benchmark Crucible suite and inspect anonymized scorecards.",
     )
     cb_sub = p_cb.add_subparsers(dest="cul_benchmark_command", required=True)
 
-    p_run = cb_sub.add_parser("run", help="Execute CUL benchmark scenarios and write scorecards.")
+    p_run = cb_sub.add_parser("run", help="Execute Ghost Hands benchmark scenarios and write scorecards.")
     p_run.add_argument(
         "--scenario",
         action="append",

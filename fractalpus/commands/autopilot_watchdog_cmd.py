@@ -75,11 +75,14 @@ def _cmd_ensure(args: argparse.Namespace) -> int:
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
+    from fractalpus.autopilot.fast_boot_watchdog import scan_boot_stalls
     from fractalpus.autopilot.immortality import AutopilotWatchdog
 
     repo_root = _resolve_repo_root(args.repo_root)
     watchdog = AutopilotWatchdog(repo_root)
     report = watchdog.status(limit=args.limit)
+    boot_report = scan_boot_stalls(repo_root)
+    report["fast_boot_watchdog"] = boot_report.to_dict() if hasattr(boot_report, "to_dict") else dict(boot_report)
 
     if args.json:
         print(json.dumps(report, indent=2))

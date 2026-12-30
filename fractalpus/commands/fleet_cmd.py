@@ -255,6 +255,22 @@ def cmd_fleet(args: argparse.Namespace) -> int:
             print(_format_rollback(result))
         return 0 if result["ok"] else 1
 
+    if action == "organs":
+        from fractalpus.federation.bridge import list_imported_smartscripts
+        from fractalpus.federation.compounding_crucible import run_compounding_crucible
+        from fractalpus.federation.consent import check_repo_consent
+        from fractalpus.fleet.cross_project_handoff import TaskHandoffEnvelope
+        from fractalpus.fleet.self_healer import classify_ci_failure
+
+        _emit_json({
+            "federation_bridge": list_imported_smartscripts.__name__,
+            "federation_compounding_crucible": run_compounding_crucible.__name__,
+            "federation_consent": check_repo_consent.__name__,
+            "fleet_cross_project_handoff": TaskHandoffEnvelope.__name__,
+            "fleet_self_healer": classify_ci_failure.__name__,
+        })
+        return 0
+
     print(f"Error: unknown fleet subcommand '{action}'", file=sys.stderr)
     return 2
 

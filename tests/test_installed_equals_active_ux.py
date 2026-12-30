@@ -345,7 +345,7 @@ def test_retire_outcome_hook_auto_ingests_merged_pr_without_explicit_candidates(
 
 
 def test_l0_pcp_mandates_human_first_plain_english_communication() -> None:
-    l0_text = (REPO_ROOT / "pcp" / "levels" / "L0.md").read_text(encoding="utf-8")
+    l0_text = (REPO_ROOT / "pcp" / "levels" / "l0.md").read_text(encoding="utf-8")
     assert "Human-First Communication" in l0_text
     assert "plain-English" in l0_text
     assert "Goose" in l0_text

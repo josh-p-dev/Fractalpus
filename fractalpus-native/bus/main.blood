@@ -450,7 +450,7 @@ priv fn cmd_shatter_graph(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     0u8
 }
 
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     if args.is_empty() {
         write_err(usage_text())
         return 2u8

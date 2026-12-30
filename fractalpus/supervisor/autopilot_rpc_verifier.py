@@ -8,16 +8,16 @@ NEVER kills, stops, or restarts any process.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from datetime import datetime, timezone
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import subprocess
 import time
-from typing import Any, Callable
+from collections.abc import Callable, Mapping
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 from fractalpus.doctor_cells._common import _sha256_file
 from fractalpus.doctor_cells.native_blood import (
@@ -199,11 +199,7 @@ def _parse_timestamp_value(raw: Any) -> tuple[float | None, str | None]:
 
 def _is_timestamp_or_duration_key(key: str) -> bool:
     low = key.lower()
-    return (
-        low in _NUMERIC_TIMESTAMP_EXACT_KEYS
-        or low.endswith("_ts")
-        or low.endswith("_at")
-    )
+    return low in _NUMERIC_TIMESTAMP_EXACT_KEYS or low.endswith(("_ts", "_at"))
 
 
 def _find_invalid_numeric_fields(
@@ -228,11 +224,10 @@ def _find_invalid_numeric_fields(
                         bad.append(path)
                 elif isinstance(val, str) and val.strip():
                     low = key.lower()
-                    if low in _NUMERIC_TIMESTAMP_EXACT_KEYS or low.endswith("_ts"):
+                    if low in _NUMERIC_TIMESTAMP_EXACT_KEYS or low.endswith("_ts") or (
+                        low.endswith("_at") or low in _HEARTBEAT_LANE_TIMESTAMP_KEYS
+                    ) and _parse_iso_ts(val) is None:
                         bad.append(path)
-                    elif low.endswith("_at") or low in _HEARTBEAT_LANE_TIMESTAMP_KEYS:
-                        if _parse_iso_ts(val) is None:
-                            bad.append(path)
             if isinstance(val, (Mapping, list)):
                 bad.extend(_find_invalid_numeric_fields(val, prefix=path))
     elif isinstance(obj, list):
@@ -346,9 +341,12 @@ def check_pid_lock_liveness(
     base["repo_dir"] = repo_dir
 
     invalid_ts_fields = _find_invalid_numeric_fields(data)
-    if "started_utc" in data and data.get("started_utc") not in (None, ""):
-        if _parse_iso_ts(data.get("started_utc")) is None:
-            invalid_ts_fields.append("started_utc")
+    if (
+        "started_utc" in data
+        and data.get("started_utc") not in (None, "")
+        and _parse_iso_ts(data.get("started_utc")) is None
+    ):
+        invalid_ts_fields.append("started_utc")
     if invalid_ts_fields:
         issues.append("pid_lock_invalid_timestamp")
 
@@ -1339,7 +1337,7 @@ def verify_workspace_parity(
             )
 
             eff_shifts_dir = Path(resolve_default_shifts_dir(root))
-        except Exception:
+        except (ImportError, OSError, AttributeError, TypeError, ValueError):
             eff_shifts_dir = root / ".ops" / "shifts"
 
     pid_lock = check_pid_lock_liveness(pid_path, pid_alive_fn=pid_alive_fn)

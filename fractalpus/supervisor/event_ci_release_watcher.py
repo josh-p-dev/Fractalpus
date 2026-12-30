@@ -20,9 +20,9 @@ import random
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from fractalpus.supervisor.common import (
     TERMINAL_SHIFT_STATUSES,
@@ -643,7 +643,7 @@ def _default_urllib_fetcher(
         try:
             if exc.code != 304:
                 body = exc.read()
-        except Exception:
+        except (OSError, ValueError):
             body = b""
         return int(exc.code), resp_headers, body
 
@@ -891,8 +891,8 @@ def resolve_level_shift_budgets(
                     if key != "by_level" and _is_real_number(val):
                         out[str(key)] = float(val)
                 return out
-        except Exception:
-            pass
+        except (ImportError, OSError, AttributeError, TypeError, ValueError):
+            return dict(DEFAULT_SHIFT_BUDGETS)
         return dict(DEFAULT_SHIFT_BUDGETS)
 
     root = Path(repo_root)
@@ -949,8 +949,7 @@ def _extract_record_tokens(rec: Mapping[str, Any]) -> tuple[int, int, int, int]:
                 val = src.get(alt_key)
                 if _is_real_number(val):
                     cand = max(0, int(val))
-                    if cand > ctx_tok:
-                        ctx_tok = cand
+                    ctx_tok = max(ctx_tok, cand)
     return in_tok, cache_tok, out_tok, ctx_tok
 
 
@@ -1068,9 +1067,12 @@ def scan_transcript_metrics(
 
         record_count += 1
         step_idx = obj.get("step_index")
-        if isinstance(step_idx, int) and not isinstance(step_idx, bool):
-            if max_step_index is None or step_idx > max_step_index:
-                max_step_index = step_idx
+        if (
+            isinstance(step_idx, int)
+            and not isinstance(step_idx, bool)
+            and (max_step_index is None or step_idx > max_step_index)
+        ):
+            max_step_index = step_idx
 
         if _is_user_turn_record(obj):
             turns += 1
@@ -1085,8 +1087,7 @@ def scan_transcript_metrics(
         total_out += out_tok
         if ctx_tok > 0:
             latest_ctx = ctx_tok
-            if ctx_tok > peak_ctx:
-                peak_ctx = ctx_tok
+            peak_ctx = max(peak_ctx, ctx_tok)
 
         ts_raw, ts_val = _extract_record_timestamp(obj)
         if ts_val is not None:

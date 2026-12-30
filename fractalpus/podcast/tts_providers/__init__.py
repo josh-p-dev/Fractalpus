@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -79,11 +80,26 @@ def ensure_wav_bytes(
     sampwidth: int = 2,
 ) -> bytes:
     """Return valid RIFF/WAVE bytes; wraps raw PCM16 if RIFF header is absent."""
-    if len(raw_audio) >= 12 and raw_audio[:4] == b"RIFF" and raw_audio[8:12] == b"WAVE":
-        return raw_audio
-    data_size = len(raw_audio)
+    if sample_rate <= 0 or channels <= 0 or sampwidth <= 0:
+        raise ValueError("tts_invalid_wav_params")
+    if not isinstance(raw_audio, (bytes, bytearray)) or len(raw_audio) == 0:
+        raise ValueError("tts_empty_audio_payload")
+    raw_bytes = bytes(raw_audio)
+    if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WAVE":
+        try:
+            with wave.open(io.BytesIO(raw_bytes), "rb") as wf:
+                if wf.getnframes() <= 0:
+                    raise ValueError("tts_empty_audio_payload")
+                if wf.getframerate() <= 0 or wf.getnchannels() <= 0 or wf.getsampwidth() <= 0:
+                    raise ValueError("tts_invalid_wav_params")
+        except (wave.Error, EOFError, RuntimeError, OSError) as exc:
+            raise ValueError(f"tts_invalid_wav_payload: {exc}") from exc
+        return raw_bytes
+    data_size = len(raw_bytes)
     byte_rate = sample_rate * channels * sampwidth
     block_align = channels * sampwidth
+    if data_size % block_align != 0:
+        raise ValueError(f"tts_incomplete_pcm_frame: len={data_size} block_align={block_align}")
     header = struct.pack(
         "<4sI4s4sIHHIIHH4sI",
         b"RIFF",
@@ -100,7 +116,7 @@ def ensure_wav_bytes(
         b"data",
         data_size,
     )
-    return header + raw_audio
+    return header + raw_bytes
 
 
 def measure_wav_duration(path: Path) -> float:
@@ -116,25 +132,47 @@ def measure_wav_duration(path: Path) -> float:
 
 def stitch_wav_files_stdlib(wav_paths: Sequence[Path], out_wav: Path) -> float:
     """Concatenate PCM WAV files into ``out_wav`` using pure stdlib ``wave``."""
-    valid = [Path(p) for p in wav_paths if Path(p).is_file() and Path(p).stat().st_size > 44]
-    if not valid:
-        return 0.0
-    with wave.open(str(valid[0]), "rb") as first:
-        params = first.getparams()
+    paths = [Path(p) for p in wav_paths]
+    if not paths:
+        raise ValueError("tts_no_wav_files_to_stitch")
+    for p in paths:
+        if not p.is_file() or p.stat().st_size <= 44:
+            raise ValueError(f"tts_missing_or_empty_wav: {p.name}")
+    try:
+        with wave.open(str(paths[0]), "rb") as first:
+            params = first.getparams()
+            if (
+                params.nframes <= 0
+                or params.framerate <= 0
+                or params.nchannels <= 0
+                or params.sampwidth <= 0
+            ):
+                raise ValueError(f"tts_invalid_wav_params: {paths[0].name}")
+    except (OSError, wave.Error, EOFError, RuntimeError) as exc:
+        raise ValueError(f"tts_invalid_wav_payload: {paths[0].name}: {exc}") from exc
     out_wav.parent.mkdir(parents=True, exist_ok=True)
     with wave.open(str(out_wav), "wb") as out_wf:
         out_wf.setnchannels(params.nchannels)
         out_wf.setsampwidth(params.sampwidth)
         out_wf.setframerate(params.framerate)
-        for p in valid:
-            with wave.open(str(p), "rb") as in_wf:
-                if (
-                    in_wf.getnchannels() == params.nchannels
-                    and in_wf.getsampwidth() == params.sampwidth
-                    and in_wf.getframerate() == params.framerate
-                ):
+        for p in paths:
+            try:
+                with wave.open(str(p), "rb") as in_wf:
+                    if in_wf.getnframes() <= 0:
+                        raise ValueError(f"tts_empty_wav_file: {p.name}")
+                    if (
+                        in_wf.getnchannels() != params.nchannels
+                        or in_wf.getsampwidth() != params.sampwidth
+                        or in_wf.getframerate() != params.framerate
+                    ):
+                        raise ValueError(f"tts_incompatible_wav_params: {p.name}")
                     out_wf.writeframes(in_wf.readframes(in_wf.getnframes()))
-    return round(measure_wav_duration(out_wav), 3)
+            except (OSError, wave.Error, EOFError, RuntimeError) as exc:
+                raise ValueError(f"tts_invalid_wav_payload: {p.name}: {exc}") from exc
+    dur = measure_wav_duration(out_wav)
+    if dur <= 0.0:
+        raise ValueError("tts_empty_stitched_wav")
+    return round(dur, 3)
 
 
 @runtime_checkable

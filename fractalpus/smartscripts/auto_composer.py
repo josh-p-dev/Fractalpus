@@ -570,35 +570,89 @@ def infer_goal_ports(
             _bump(p_canon, 3.0)
 
     # 3. Score live catalog pack descriptions, tags, names, and produced port metadata.
+    _weak_catalog_tokens: frozenset[str] = frozenset(
+        {
+            "brief",
+            "summary",
+            "report",
+            "page",
+            "morning",
+            "sync",
+            "pr",
+            "pull",
+            "request",
+            "merge",
+            "verify",
+            "check",
+            "review",
+            "test",
+            "tests",
+            "change",
+            "changes",
+            "code",
+            "file",
+            "files",
+            "work",
+            "note",
+            "notes",
+            "draft",
+            "status",
+            "update",
+        }
+    )
+    goal_len = max(len(token_set), 1)
     for pack in catalog:
-        pack_text_parts = [
-            pack.pack_id.replace("-", " ").replace("_", " "),
-            pack.name.replace("-", " ").replace("_", " "),
-            pack.category.replace("-", " ").replace("_", " "),
-            pack.description,
-            " ".join(pack.tags),
-        ]
-        pack_tokens = set(_tokenize(" ".join(pack_text_parts)))
+        id_name_tags_tokens = set(
+            _tokenize(
+                " ".join(
+                    [
+                        pack.pack_id.replace("-", " ").replace("_", " "),
+                        pack.name.replace("-", " ").replace("_", " "),
+                        " ".join(pack.tags),
+                    ]
+                )
+            )
+        )
+        desc_tokens = set(_tokenize(f"{pack.category.replace('-', ' ').replace('_', ' ')} {pack.description}"))
+        pack_tokens = id_name_tags_tokens | desc_tokens
         overlap = token_set & pack_tokens
         if not overlap:
             continue
-        # Weight by fraction of goal tokens matched + raw overlap.
-        relevance = len(overlap) * 1.1
+        specific_overlap = overlap - _weak_catalog_tokens
+        identity_overlap = token_set & id_name_tags_tokens
+        # Avoid single weak-token collisions in pack descriptions pulling in unrelated packs.
+        if len(overlap) < 2 and not (specific_overlap and identity_overlap):
+            continue
+        precision = len(overlap) / goal_len
+        relevance = (
+            len(specific_overlap) * 1.1
+            + len(overlap & _weak_catalog_tokens) * 0.25
+            + len(identity_overlap & specific_overlap) * 0.6
+        ) * (0.6 + 0.4 * precision)
+        if relevance < 0.8:
+            continue
         for prod in pack.produces:
             prod_tokens = set(
                 _tokenize(
                     f"{prod.port.replace('_', ' ')} {prod.schema_type} {prod.description}"
                 )
             )
-            prod_overlap = len(token_set & prod_tokens)
-            _bump(prod.schema_type, relevance + prod_overlap * 1.4)
+            prod_overlap = len((token_set & prod_tokens) - _weak_catalog_tokens)
+            _bump(prod.schema_type, relevance + prod_overlap * 1.2)
 
-    # 4. Select top scoring semantic goal outputs.
+    # 4. Select top scoring semantic goal outputs with relative-score pruning.
     ranked_outputs = sorted(
-        ((score, p_type) for p_type, score in port_scores.items() if score >= 1.1),
+        ((score, p_type) for p_type, score in port_scores.items() if score >= 1.5),
         key=lambda item: (-item[0], item[1]),
     )
-    goal_outputs: list[str] = [p_type for _, p_type in ranked_outputs]
+    if ranked_outputs:
+        top_score = ranked_outputs[0][0]
+        min_rel_score = max(1.5, top_score * 0.45)
+        goal_outputs: list[str] = [
+            p_type for score, p_type in ranked_outputs if score >= min_rel_score
+        ]
+    else:
+        goal_outputs = []
 
     # If nothing crossed the strong threshold, fall back to the highest non-zero match.
     if not goal_outputs and port_scores:
@@ -1061,6 +1115,8 @@ def _maybe_run_openrouter_s2(
     *,
     inferred_goals: list[str],
     use_s2: bool,
+    jev_tri_state: str | None = None,
+    s2_client: Any | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """Optionally invoke OpenRouter ``:floor`` S2 planner when keyed and needed."""
     if not use_s2:
@@ -1070,8 +1126,10 @@ def _maybe_run_openrouter_s2(
             "s2_reason": "disabled_by_caller",
         }
 
+    jev_escalated = str(jev_tri_state or "").strip().lower() == "escalate"
     needs_s2 = (
-        best_plan is None
+        jev_escalated
+        or best_plan is None
         or not best_plan.nodes
         or bool(best_plan.unsatisfied_outputs)
         or _requests_novel_planning(goal)
@@ -1083,7 +1141,7 @@ def _maybe_run_openrouter_s2(
             "s2_reason": "s0_sufficient",
         }
 
-    if not _has_openrouter_api_key():
+    if s2_client is None and not _has_openrouter_api_key():
         return None, {
             "s2_used": False,
             "s2_model": None,
@@ -1104,9 +1162,10 @@ def _maybe_run_openrouter_s2(
             "goal": goal,
             "inferred_goals": inferred_goals,
             "unsatisfied_outputs": best_plan.unsatisfied_outputs if best_plan else inferred_goals,
+            "jev_tri_state": jev_tri_state,
             "available_packs": catalog_brief,
             "task": (
-                "Suggest additional semantic goal_outputs (port type names) or "
+                "Suggest a tight surgical set of semantic goal_outputs (port type names) or "
                 "ordered pack_ids to satisfy the goal. Respond with JSON object: "
                 "{\"suggested_outputs\": [...], \"suggested_packs\": [...], \"notes\": \"...\"}."
             ),
@@ -1114,19 +1173,52 @@ def _maybe_run_openrouter_s2(
         ensure_ascii=False,
     )
     try:
-        client = OpenRouterClient(
-            fast_model=OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL,
-            auto_provider_routing=True,
-            fail_open=True,
-            allow_registry_fallback=False,
+        client = (
+            s2_client
+            if s2_client is not None
+            else OpenRouterClient(
+                fast_model=OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL,
+                auto_provider_routing=True,
+                fail_open=True,
+                allow_registry_fallback=False,
+            )
         )
-        res = client.ask_json(
-            prompt,
-            system="You are a concise SmartScript DAG planner. Return valid JSON only.",
-            model=OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL,
-            fast=True,
-            temperature=0.0,
-        )
+        system_msg = "You are a concise SmartScript DAG planner. Return valid JSON only."
+        if hasattr(client, "ask_json") and callable(client.ask_json):
+            res = client.ask_json(
+                prompt,
+                system=system_msg,
+                model=OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL,
+                fast=True,
+                temperature=0.0,
+            )
+        elif hasattr(client, "complete") and callable(client.complete):
+            res = client.complete(
+                prompt,
+                system=system_msg,
+                model=OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL,
+                temperature=0.0,
+            )
+        elif hasattr(client, "chat") and callable(client.chat):
+            res = client.chat(
+                prompt,
+                system=system_msg,
+                model=OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL,
+                temperature=0.0,
+            )
+        elif callable(client):
+            res = client(
+                prompt,
+                system=system_msg,
+                model=OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL,
+                temperature=0.0,
+            )
+        else:
+            return None, {
+                "s2_used": False,
+                "s2_model": None,
+                "s2_reason": "error_fallback:unsupported_s2_client",
+            }
     except Exception as exc:
         return None, {
             "s2_used": False,
@@ -1134,25 +1226,46 @@ def _maybe_run_openrouter_s2(
             "s2_reason": f"error_fallback:{type(exc).__name__}",
         }
 
-    if not res.ok or not res.text:
+    if isinstance(res, str):
+        res_ok, res_text, res_error = bool(res.strip()), res, None
+        res_model = OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL
+        res_cache_hit, res_latency_ms, res_cost_usd = False, 0.0, 0.0
+    elif isinstance(res, Mapping):
+        res_text = str(res.get("text") or res.get("content") or json.dumps(res))
+        res_ok = bool(res.get("ok", bool(res_text)))
+        res_error = res.get("error")
+        res_model = str(res.get("model") or OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL)
+        res_cache_hit = bool(res.get("cache_hit", False))
+        res_latency_ms = float(res.get("latency_ms", 0.0))
+        res_cost_usd = float(res.get("estimated_cost_usd", 0.0))
+    else:
+        res_ok = bool(getattr(res, "ok", False))
+        res_text = getattr(res, "text", "") or ""
+        res_error = getattr(res, "error", None)
+        res_model = getattr(res, "model", None) or OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL
+        res_cache_hit = bool(getattr(res, "cache_hit", False))
+        res_latency_ms = float(getattr(res, "latency_ms", 0.0))
+        res_cost_usd = float(getattr(res, "estimated_cost_usd", 0.0))
+
+    if not res_ok or not res_text:
         return None, {
             "s2_used": False,
             "s2_model": None,
-            "s2_reason": f"error_fallback:{res.error or 'empty_response'}",
+            "s2_reason": f"error_fallback:{res_error or 'empty_response'}",
         }
 
     try:
-        parsed = json.loads(res.text)
+        parsed = json.loads(res_text)
     except json.JSONDecodeError:
-        parsed = {"raw_text": res.text}
+        parsed = {"raw_text": res_text}
 
     return parsed if isinstance(parsed, dict) else {"value": parsed}, {
         "s2_used": True,
-        "s2_model": res.model or OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL,
-        "s2_reason": "ok",
-        "s2_cache_hit": res.cache_hit,
-        "s2_latency_ms": res.latency_ms,
-        "s2_cost_usd": res.estimated_cost_usd,
+        "s2_model": res_model,
+        "s2_reason": "jev_s1_escalate" if jev_escalated else "ok",
+        "s2_cache_hit": res_cache_hit,
+        "s2_latency_ms": res_latency_ms,
+        "s2_cost_usd": res_cost_usd,
     }
 
 
@@ -1179,6 +1292,7 @@ def compose_goal(
     pack_registry: Mapping[str, Any] | None = None,
     use_jev: bool = True,
     use_s2: bool = True,
+    s2_client: Any | None = None,
     initial_inputs: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compose a natural-language *goal* into a typed ``smartscript.v2`` DAG plan.
@@ -1238,13 +1352,15 @@ def compose_goal(
     plans, jev_prov = _maybe_run_jev_s1(clean_goal, plans, use_jev=use_jev)
     best_plan: CompositionPlan | None = plans[0] if plans else None
 
-    # Tier S2: optional OpenRouter :floor planning when unsatisfied or novel.
+    # Tier S2: optional OpenRouter :floor planning when unsatisfied, novel, or S1 escalated.
     s2_suggestion, s2_prov = _maybe_run_openrouter_s2(
         clean_goal,
         best_plan,
         active_catalog,
         inferred_goals=inferred_goals,
         use_s2=use_s2,
+        jev_tri_state=jev_prov.get("jev_tri_state"),
+        s2_client=s2_client,
     )
 
     # If S2 suggested additional known goal outputs, re-solve deterministically.

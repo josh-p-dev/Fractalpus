@@ -373,12 +373,13 @@ def test_live_driver_starts_openbox_and_captures_before_after_final_frames(
 
     ffmpeg_cmds = [c for c in commands if "ffmpeg" in c and "x11grab" in c]
     captured_names = [Path(c[-1]).name for c in ffmpeg_cmds]
-    assert captured_names == [
+    assert captured_names[:3] == [
         "blender_before.png",
         "blender_after.png",
         "blender_final.png",
     ]
-    assert len(receipt["output_artifacts"]) == 3
+    assert captured_names[3:] == [f"anim_frame_{i:04d}.png" for i in range(1, 17)]
+    assert len(receipt["output_artifacts"]) == 19
 
 
 def test_live_driver_dismisses_shading_pie_menu_and_sleeps_before_after_capture(

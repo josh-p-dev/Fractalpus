@@ -264,3 +264,23 @@ def test_eval_release_pipeline_has_no_frontier_arena_v2_references() -> None:
     )
     text = pipeline_path.read_text(encoding="utf-8")
     assert "frontier_arena_v2" not in text
+
+
+def test_commands_release_train_plan_exposes_clean_room_field(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from fractalpus.commands import dispatch_passthrough
+
+    repo = _init_git_repo_with_commit(tmp_path)
+    rc = dispatch_passthrough(
+        "release-train",
+        ["plan", "--repo-root", str(repo), "--branch", "main", "--json"],
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["branch"] == "main"
+    assert payload["unreleased_commit_count"] == 1
+    assert "clean_room" in payload
+    assert isinstance(payload["ready"], bool)

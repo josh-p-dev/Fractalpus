@@ -878,6 +878,153 @@ def count_active_shifts(
     return len(active_ids), active_ids
 
 
+def sync_ops_lockfile_version(
+    repo_root: Path | str,
+    installed_version: str,
+) -> dict[str, Any]:
+    """Atomically sync ``.ops/fractalpus.lock.json`` ``installed_version`` when present."""
+    root = Path(repo_root)
+    lock_path = root / ".ops" / "fractalpus.lock.json"
+    ver = str(installed_version or "").strip().lstrip("vV")
+    if not lock_path.is_file():
+        return {
+            "ok": True,
+            "present": False,
+            "updated": False,
+            "path": str(lock_path),
+            "installed_version": ver,
+        }
+    if not ver:
+        return {
+            "ok": False,
+            "present": True,
+            "updated": False,
+            "path": str(lock_path),
+            "error": "empty_installed_version",
+        }
+    try:
+        data = _read_json_dict_strict(lock_path)
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "present": True,
+            "updated": False,
+            "path": str(lock_path),
+            "error": str(exc),
+        }
+    old_ver = data.get("installed_version")
+    if str(old_ver or "").strip().lstrip("vV") == ver:
+        return {
+            "ok": True,
+            "present": True,
+            "updated": False,
+            "path": str(lock_path),
+            "installed_version": ver,
+        }
+    stamp = _format_utc(_utc_now())
+    data["installed_version"] = ver
+    data["updated_utc"] = stamp
+    data["updated_at"] = stamp
+    try:
+        _atomic_write_json(lock_path, data)
+    except OSError as exc:
+        return {
+            "ok": False,
+            "present": True,
+            "updated": False,
+            "path": str(lock_path),
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    return {
+        "ok": True,
+        "present": True,
+        "updated": True,
+        "path": str(lock_path),
+        "old_version": old_ver,
+        "installed_version": ver,
+        "updated_utc": stamp,
+    }
+
+
+def verify_live_install_health(
+    python_executable: str | None = None,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Verify the live install can import ``fractalpus._paths`` and run ``--version``."""
+    py = python_executable or sys.executable
+    kwargs = windows_silent_subprocess_kwargs()
+    import_code = (
+        "import fractalpus, fractalpus._paths; "
+        "print(getattr(fractalpus, '__version__', ''))"
+    )
+    try:
+        imp_proc = subprocess.run(
+            [py, "-I", "-B", "-c", import_code],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            shell=False,
+            check=False,
+            **kwargs,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "import_ok": False,
+            "cli_ok": False,
+            "version": "",
+            "error": f"import_probe_failed:{type(exc).__name__}: {exc}",
+        }
+    if imp_proc.returncode != 0:
+        err = (imp_proc.stderr or imp_proc.stdout or f"exit_{imp_proc.returncode}").strip()[:500]
+        return {
+            "ok": False,
+            "import_ok": False,
+            "cli_ok": False,
+            "version": "",
+            "error": f"import_probe_failed:{err}",
+        }
+    imp_ver = (
+        (imp_proc.stdout or "").strip().splitlines()[-1].strip()
+        if (imp_proc.stdout or "").strip()
+        else ""
+    )
+    try:
+        cli_proc = subprocess.run(
+            [py, "-m", "fractalpus", "--version"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            shell=False,
+            check=False,
+            **kwargs,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "import_ok": True,
+            "cli_ok": False,
+            "version": imp_ver,
+            "error": f"cli_probe_failed:{type(exc).__name__}: {exc}",
+        }
+    if cli_proc.returncode != 0:
+        err = (cli_proc.stderr or cli_proc.stdout or f"exit_{cli_proc.returncode}").strip()[:500]
+        return {
+            "ok": False,
+            "import_ok": True,
+            "cli_ok": False,
+            "version": imp_ver,
+            "error": f"cli_probe_failed:{err}",
+        }
+    return {
+        "ok": True,
+        "import_ok": True,
+        "cli_ok": True,
+        "version": imp_ver,
+        "error": "",
+    }
+
+
 def verify_staged_wheel_canary(
     stage_or_wheel: Path | str,
     *,
@@ -1199,6 +1346,8 @@ def run_downstream_auto_upgrade(
                 receipt["status"] = "metadata_sync_only"
                 receipt["skipped_reason"] = "no_op_installer_unchanged"
                 receipt["error"] = ""
+                if root is not None and actual_installed:
+                    receipt["lockfile_sync"] = sync_ops_lockfile_version(root, actual_installed)
             elif cfg.get("verify_canary", True) and receipt["canary_ok"] is not True:
                 receipt["status"] = "failed"
                 receipt["error"] = "canary_not_verified"
@@ -1211,6 +1360,8 @@ def run_downstream_auto_upgrade(
                 receipt["upgraded_to"] = actual_installed
                 receipt["installed_version"] = actual_installed
                 receipt["error"] = ""
+                if root is not None and root.is_dir():
+                    receipt["lockfile_sync"] = sync_ops_lockfile_version(root, actual_installed)
                 # Seam 3: sync .ops/CAPABILITY_PLAYBOOK.md, run non-destructive capability migration & write pending consent marker
                 if root is not None and root.is_dir():
                     try:
@@ -1299,6 +1450,8 @@ __all__ = [
     "resolve_state_path",
     "run_downstream_auto_upgrade",
     "save_auto_upgrade_config",
+    "sync_ops_lockfile_version",
+    "verify_live_install_health",
     "verify_staged_wheel_canary",
     "write_state",
 ]

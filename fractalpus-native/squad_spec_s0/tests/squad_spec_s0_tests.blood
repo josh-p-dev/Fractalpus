@@ -1,0 +1,168 @@
+namespace squad_spec_s0
+
+test "score_catalog matches primary vs specialist overlay weights and fallback" {
+    let req = ScoreCatalogRequest {
+        extensions: [".py", ".py"]
+        filenames: ["pyproject.toml"]
+        path_tokens: ["auth", "api"]
+        title_tokens: ["jwt", "security"]
+        epic_tokens: ["security"]
+        stack_tokens: ["python"]
+        task_family_norm: "security_audit"
+        candidates: [
+            CatalogCandidate {
+                squad_id: "python-core"
+                is_specialist_overlay: false
+                extensions: [".py"]
+                filenames: ["pyproject.toml"]
+                path_tokens: ["api"]
+                title_tokens: ["jwt"]
+                stack_tokens: ["python"]
+                task_families: ["backend"]
+            }
+            CatalogCandidate {
+                squad_id: "sec-overlay"
+                is_specialist_overlay: true
+                extensions: []
+                filenames: []
+                path_tokens: ["auth"]
+                title_tokens: ["jwt", "security"]
+                stack_tokens: ["python"]
+                task_families: ["security_audit"]
+            }
+        ]
+    }
+    let resp = score_catalog(req)
+    assert(resp.ok)
+    assert(resp.backend == "blood_s0")
+    // python-core: 1*10 + 1*9 + 0 + 1*2.5 + 1*3.0 + 0*1.0 + 1*2.0 = 26.5
+    // sec-overlay: 0 + 0 + 8.5 + 1*5.5 + 2*6.0 + 1*2.0 + 1*2.5 = 30.5
+    assert(resp.best_squad_id == "sec-overlay")
+    assert(resp.best_score == 30.5)
+    assert(resp.ranked.len() == 2)
+    assert(resp.ranked[0].squad_id == "sec-overlay")
+    assert(resp.ranked[1].squad_id == "python-core")
+    assert(resp.ranked[1].score == 26.5)
+
+    // Fallback when best_score <= 0.0
+    let empty_req = ScoreCatalogRequest {
+        extensions: []
+        filenames: []
+        path_tokens: []
+        title_tokens: []
+        epic_tokens: []
+        stack_tokens: []
+        task_family_norm: ""
+        candidates: [
+            CatalogCandidate {
+                squad_id: "rust-core"
+                is_specialist_overlay: false
+                extensions: [".rs"]
+                filenames: []
+                path_tokens: []
+                title_tokens: []
+                stack_tokens: []
+                task_families: []
+            }
+        ]
+    }
+    let fallback = score_catalog(empty_req)
+    assert(fallback.ok)
+    assert(fallback.best_squad_id == "polyglot-swe-squad")
+    assert(fallback.best_score == 1.0)
+}
+
+test "resolve_task filters states and scores token plus glob overlap" {
+    let req = ResolveTaskRequest {
+        query_tokens: ["blood", "compiler", "blood"]
+        owned_globs: ["fractalpus-native/squad_spec_s0/src/main.blood"]
+        include_shadow: false
+        squads: [
+            SquadCandidate {
+                squad_id: "retired-sq"
+                state: "RETIRED"
+                squad_tokens: ["blood", "compiler"]
+                member_globs: ["fractalpus-native/**"]
+                causal_synergy_score: 0.5
+                squad_pass_rate: 1.0
+            }
+            SquadCandidate {
+                squad_id: "shadow-sq"
+                state: "SHADOW_EVAL"
+                squad_tokens: ["blood", "compiler"]
+                member_globs: ["fractalpus-native/**"]
+                causal_synergy_score: 0.5
+                squad_pass_rate: 1.0
+            }
+            SquadCandidate {
+                squad_id: "active-sq"
+                state: "ACTIVE"
+                squad_tokens: ["blood"]
+                member_globs: ["fractalpus-native/squad_spec_s0/**"]
+                causal_synergy_score: 0.9
+                squad_pass_rate: 0.8
+            }
+            SquadCandidate {
+                squad_id: "nomatch-sq"
+                state: "ACTIVE"
+                squad_tokens: ["frontend"]
+                member_globs: ["web/**"]
+                causal_synergy_score: 0.5
+                squad_pass_rate: 1.0
+            }
+        ]
+    }
+    let resp = resolve_task(req)
+    assert(resp.ok)
+    assert(resp.backend == "blood_s0")
+    assert(resp.ranked.len() == 1)
+    assert(resp.best_squad_id == "active-sq")
+    // overlap=1 (1.0) + glob_hits=1 (2.5) + active (0.5) + clamp(0.9,-0.5,0.5)=0.5 + clamp(0.8*0.25,0,0.25)=0.2 = 4.7
+    assert(resp.best_score == 4.7)
+}
+
+test "select_roster greedy complementary chemistry with no size cap" {
+    let req = SelectRosterRequest {
+        required_skills: ["blood", "python", "testing"]
+        candidates: [
+            RosterCandidate {
+                member_id: "m1"
+                role: "author"
+                skills: ["blood", "cli"]
+                synergy_tags: ["native", "s0"]
+                owned_globs: ["fractalpus-native/**"]
+                base_fitness: 0.5
+            }
+            RosterCandidate {
+                member_id: "m2"
+                role: "verifier"
+                skills: ["python", "testing"]
+                synergy_tags: ["s0", "qa"]
+                owned_globs: ["tests/**"]
+                base_fitness: 0.5
+            }
+            RosterCandidate {
+                member_id: "m3"
+                role: "author"
+                skills: ["blood", "cli"]
+                synergy_tags: []
+                owned_globs: ["fractalpus-native/**"]
+                base_fitness: 0.0
+            }
+        ]
+    }
+    let resp = select_roster(req)
+    assert(resp.ok)
+    assert(resp.backend == "blood_s0")
+    // Round 1: m2 has 2 req skills (20) + role(6) + syn(2) + fit(2) = 30.0; m1 has 1 req(10)+1 extra(2)+role(6)+syn(2)+fit(2)=22.0
+    // Round 2: m1 has 1 req(10)+1 extra(2)+role(6)+syn(3*1)+fit(2)=23.0
+    // Round 3: m3 has 0 req, 0 extra, 2 redundant (-3.0) + 0 role + 0 syn + 0 fit = -3.0 <= 0 -> stopped
+    assert(resp.selected.len() == 2)
+    assert(resp.selected[0].member_id == "m2")
+    assert(resp.selected[0].marginal_score == 30.0)
+    assert(resp.selected[1].member_id == "m1")
+    assert(resp.selected[1].marginal_score == 23.0)
+    assert(resp.total_chemistry_score == 53.0)
+    assert(resp.role_diversity_count == 2)
+    assert(resp.required_skill_coverage == 1.0)
+}

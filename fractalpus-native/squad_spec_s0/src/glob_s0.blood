@@ -1,0 +1,109 @@
+namespace squad_spec_s0
+
+priv fn normalize_glob_bytes(s: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    for b in raw {
+        if (b == 92u8) {
+            out.push(47u8)
+        } else {
+            out.push(b)
+        }
+    }
+    out
+}
+
+/// Returns true iff there exists a string matched by both glob patterns `a` and `b`.
+/// Supports exact paths as well as `*`, `**`, and `?` wildcards.
+pub fn globs_overlap(a: str, b: str) -> bool {
+    if (a == b) {
+        return true
+    }
+    let ab = normalize_glob_bytes(a)
+    let bb = normalize_glob_bytes(b)
+    let m = ab.len()
+    let n = bb.len()
+    let cols = n + 1
+    let dp: Vec<bool> = Vec.filled((m + 1) * cols, false)
+    dp[m * cols + n] = true
+
+    let i: u64 = m
+    loop {
+        let j: u64 = n
+        loop {
+            if (!(i == m && j == n)) {
+                let matched = false
+                if (i < m && ab[i] == 42u8) {
+                    if (dp[(i + 1) * cols + j]) {
+                        matched = true
+                    } else if (j < n && dp[i * cols + (j + 1)]) {
+                        matched = true
+                    }
+                }
+                if (!matched && j < n && bb[j] == 42u8) {
+                    if (dp[i * cols + (j + 1)]) {
+                        matched = true
+                    } else if (i < m && dp[(i + 1) * cols + j]) {
+                        matched = true
+                    }
+                }
+                if (!matched && i < m && j < n) {
+                    if (ab[i] == 63u8 || bb[j] == 63u8 || ab[i] == bb[j]) {
+                        matched = dp[(i + 1) * cols + (j + 1)]
+                    }
+                }
+                dp[i * cols + j] = matched
+            }
+            if (j == 0) {
+                break
+            }
+            j -= 1
+        }
+        if (i == 0) {
+            break
+        }
+        i -= 1
+    }
+
+    dp[0]
+}
+
+pub fn vec_contains_str(items: Vec<str>, needle: str) -> bool {
+    for s in items {
+        if (s == needle) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn unique_strings_preserve_order(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for s in items {
+        if (!vec_contains_str(out, s)) {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+pub fn count_distinct_hits(query: Vec<str>, target: Vec<str>) -> u64 {
+    let uniq = unique_strings_preserve_order(query)
+    let hits: u64 = 0
+    for q in uniq {
+        if (vec_contains_str(target, q)) {
+            hits += 1
+        }
+    }
+    hits
+}
+
+pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if (x < lo) {
+        lo
+    } else if (x > hi) {
+        hi
+    } else {
+        x
+    }
+}

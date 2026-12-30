@@ -1,0 +1,6 @@
+Package {
+    name: "squad_spec_s0"
+    version: "0.1.0"
+    entry: "squad_spec_s0.main"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+}

@@ -1,0 +1,119 @@
+namespace squad_spec_s0
+
+@derive(std.Json)
+pub struct CatalogCandidate {
+    pub squad_id: str
+    pub is_specialist_overlay: bool
+    pub extensions: Vec<str>
+    pub filenames: Vec<str>
+    pub path_tokens: Vec<str>
+    pub title_tokens: Vec<str>
+    pub stack_tokens: Vec<str>
+    pub task_families: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ScoreCatalogRequest {
+    pub extensions: Vec<str>
+    pub filenames: Vec<str>
+    pub path_tokens: Vec<str>
+    pub title_tokens: Vec<str>
+    pub epic_tokens: Vec<str>
+    pub stack_tokens: Vec<str>
+    pub task_family_norm: str
+    pub candidates: Vec<CatalogCandidate>
+}
+
+@derive(std.Json)
+pub struct RankedSquad {
+    pub squad_id: str
+    pub score: f64
+}
+
+@derive(std.Json)
+pub struct ScoreCatalogResponse {
+    pub ok: bool
+    pub backend: str
+    pub best_squad_id: str
+    pub best_score: f64
+    pub ranked: Vec<RankedSquad>
+    pub error: str
+    pub error_code: str
+}
+
+pub fn sort_ranked_desc(items: Vec<RankedSquad>) -> Vec<RankedSquad> {
+    let n = items.len()
+    let work: Vec<RankedSquad> = Vec.with_capacity(n)
+    for item in items {
+        work.push(RankedSquad { squad_id: item.squad_id.clone(), score: item.score })
+    }
+    let i: u64 = 1
+    while (i < work.len()) {
+        let key_id = work[i].squad_id.clone()
+        let key_score = work[i].score
+        let j = i
+        while (j > 0 && work[j - 1].score < key_score) {
+            work[j] = RankedSquad { squad_id: work[j - 1].squad_id.clone(), score: work[j - 1].score }
+            j -= 1
+        }
+        work[j] = RankedSquad { squad_id: key_id, score: key_score }
+        i += 1
+    }
+    work
+}
+
+pub fn score_catalog(req: ScoreCatalogRequest) -> ScoreCatalogResponse {
+    let q_ext = unique_strings_preserve_order(req.extensions)
+    let q_files = unique_strings_preserve_order(req.filenames)
+    let q_path = unique_strings_preserve_order(req.path_tokens)
+    let q_title = unique_strings_preserve_order(req.title_tokens)
+    let q_epic = unique_strings_preserve_order(req.epic_tokens)
+    let q_stack = unique_strings_preserve_order(req.stack_tokens)
+
+    let ranked_raw: Vec<RankedSquad> = Vec.with_capacity(req.candidates.len())
+    let best_squad_id = ""
+    let best_score: f64 = 0.0
+
+    for cand in req.candidates {
+        let ext_hits = count_distinct_hits(q_ext, cand.extensions).to_f64()
+        let file_hits = count_distinct_hits(q_files, cand.filenames).to_f64()
+        let tf_bonus: f64 = if (!req.task_family_norm.is_empty() && vec_contains_str(cand.task_families, req.task_family_norm)) {
+            8.5
+        } else {
+            0.0
+        }
+        let path_hits = count_distinct_hits(q_path, cand.path_tokens).to_f64()
+        let title_hits = count_distinct_hits(q_title, cand.title_tokens).to_f64()
+        let epic_hits = count_distinct_hits(q_epic, cand.title_tokens).to_f64()
+        let stack_hits = count_distinct_hits(q_stack, cand.stack_tokens).to_f64()
+
+        let score: f64 = ext_hits * 10.0 + file_hits * 9.0 + tf_bonus
+        if (cand.is_specialist_overlay) {
+            score = score + path_hits * 5.5 + title_hits * 6.0 + epic_hits * 2.0 + stack_hits * 2.5
+        } else {
+            score = score + path_hits * 2.5 + title_hits * 3.0 + epic_hits * 1.0 + stack_hits * 2.0
+        }
+
+        ranked_raw.push(RankedSquad { squad_id: cand.squad_id.clone(), score: score })
+        if (score > best_score) {
+            best_score = score
+            best_squad_id = cand.squad_id.clone()
+        }
+    }
+
+    let ranked = sort_ranked_desc(ranked_raw)
+    if (best_score <= 0.0) {
+        best_squad_id = "polyglot-swe-squad"
+        best_score = 1.0
+    }
+
+    ScoreCatalogResponse {
+        ok: true
+        backend: "blood_s0"
+        best_squad_id: best_squad_id
+        best_score: best_score
+        ranked: ranked
+        error: ""
+        error_code: ""
+    }
+}

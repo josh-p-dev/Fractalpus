@@ -71,7 +71,7 @@ def _make_sniper_args(
     return argparse.Namespace(
         slot=slot,
         title="Sniper Test",
-        model="gemini-4-neon-medium",
+        model="test-model",
         tags="l2,sniper",
         brief_file=str(brief_file),
         handoff_from_cid="",
@@ -150,7 +150,7 @@ def test_prepare_launch_one_context_sniper_auto_provisions_worktree_and_injects_
 
     monkeypatch.setattr(bus_launch, "_resolve_lane_worktree_pool", lambda *a, **kw: None)
     monkeypatch.setattr(bus_launch, "_enforce_prelaunch_disk_guard", lambda *a, **kw: (True, {}))
-    monkeypatch.setattr(bus_launch, "_route_launch_model", lambda *a, **kw: ("gemini-4-neon-medium", {}))
+    monkeypatch.setattr(bus_launch, "_route_launch_model", lambda *a, **kw: ("test-model", {}))
 
     args = _make_sniper_args(repo, brief, slot="wave_sniper", no_worktree=False)
     ctx = prepare_launch_one_context(args, ob=_make_fake_ob(repo))
@@ -177,7 +177,7 @@ def test_prepare_launch_one_context_sniper_no_worktree_flag_disables_provisionin
 
     monkeypatch.setattr(bus_launch, "_resolve_lane_worktree_pool", lambda *a, **kw: None)
     monkeypatch.setattr(bus_launch, "_enforce_prelaunch_disk_guard", lambda *a, **kw: (True, {}))
-    monkeypatch.setattr(bus_launch, "_route_launch_model", lambda *a, **kw: ("gemini-4-neon-medium", {}))
+    monkeypatch.setattr(bus_launch, "_route_launch_model", lambda *a, **kw: ("test-model", {}))
 
     args = _make_sniper_args(repo, brief, slot="in_place_sniper", no_worktree=True)
     ctx = prepare_launch_one_context(args, ob=_make_fake_ob(repo))
@@ -198,7 +198,7 @@ def test_provision_sniper_worktree_fails_open_on_non_git_dir(
     brief.write_text("# Non git\n", encoding="utf-8")
     monkeypatch.setattr(bus_launch, "_resolve_lane_worktree_pool", lambda *a, **kw: None)
     monkeypatch.setattr(bus_launch, "_enforce_prelaunch_disk_guard", lambda *a, **kw: (True, {}))
-    monkeypatch.setattr(bus_launch, "_route_launch_model", lambda *a, **kw: ("gemini-4-neon-medium", {}))
+    monkeypatch.setattr(bus_launch, "_route_launch_model", lambda *a, **kw: ("test-model", {}))
 
     args = _make_sniper_args(non_git, brief, slot="non_git_sniper", no_worktree=False)
     ctx = prepare_launch_one_context(args, ob=_make_fake_ob(non_git))

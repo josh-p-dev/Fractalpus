@@ -1,3 +1,4 @@
+# ruff: noqa: BLE001, S112, TRY004
 """Dynamic, fail-open, 100%-lazy-import bridge for ``smartscript-depot`` v0.3.0+ frontier pillars.
 
 Exposes four frontier capabilities from ``smartscript_depot`` without any top-level
@@ -18,12 +19,21 @@ while already shipping all four submodules.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, is_dataclass
-import importlib
-import json
 from pathlib import Path
 from typing import Any
+
+from fractalpus.bridges.ssdepot_v040_adapter import (
+    get_depot_version as _adapter_get_depot_version,
+)
+from fractalpus.bridges.ssdepot_v040_adapter import (
+    probe_v040_capabilities as _adapter_probe_v040_capabilities,
+)
+from fractalpus.bridges.ssdepot_v040_adapter import (
+    safe_import_subpackage as _adapter_safe_import,
+)
 
 MISSING_FRONTIER_HINT = (
     "Install smartscript-depot with frontier modules "
@@ -77,11 +87,8 @@ FRONTIER_CAPABILITY_PROBES: dict[str, tuple[str, tuple[str, ...]]] = {
 
 
 def _safe_import(module_name: str) -> Any | None:
-    """Import ``module_name`` lazily and fail-open, returning ``None`` if unavailable."""
-    try:
-        return importlib.import_module(module_name)
-    except Exception:
-        return None
+    """Import ``module_name`` lazily and fail-open via ``ssdepot_v040_adapter``."""
+    return _adapter_safe_import(module_name)
 
 
 def _to_plain(value: Any) -> Any:
@@ -104,7 +111,7 @@ def _to_plain(value: Any) -> Any:
 def _get_version(root: Any | None) -> str | None:
     if root is None:
         return None
-    raw = getattr(root, "__version__", None)
+    raw = _adapter_get_depot_version() or getattr(root, "__version__", None)
     return str(raw) if raw else "unknown"
 
 
@@ -315,6 +322,7 @@ def probe_optimizer_replay_capabilities() -> dict[str, Any]:
         "version": version,
         "package_path": str(Path(pkg_file).parent) if pkg_file else None,
         "capabilities": capabilities,
+        "v040_capabilities": _adapter_probe_v040_capabilities(),
         "missing_hint": "" if all_available else MISSING_FRONTIER_HINT,
     }
 

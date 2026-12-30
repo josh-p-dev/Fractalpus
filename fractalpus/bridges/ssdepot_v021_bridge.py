@@ -1,3 +1,4 @@
+# ruff: noqa: BLE001
 """Dynamic, fail-open capability bridge for ``smartscript-depot`` (v0.2.0 / v0.2.1+).
 
 Introspects the installed ``smartscript_depot`` package at runtime with zero
@@ -10,13 +11,22 @@ JSON-serializable dictionary containing ``installed: False`` and an actionable
 
 from __future__ import annotations
 
+import json
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, is_dataclass
-import importlib
-import json
 from pathlib import Path
-import time
 from typing import Any
+
+from fractalpus.bridges.ssdepot_v040_adapter import (
+    get_depot_version as _adapter_get_depot_version,
+)
+from fractalpus.bridges.ssdepot_v040_adapter import (
+    probe_v040_capabilities as _adapter_probe_v040_capabilities,
+)
+from fractalpus.bridges.ssdepot_v040_adapter import (
+    safe_import_subpackage as _adapter_safe_import,
+)
 
 MISSING_DEPOT_HINT = (
     "Install smartscript-depot (for example `pip install smartscript-depot` "
@@ -81,11 +91,8 @@ CAPABILITY_PROBES: dict[str, tuple[str, tuple[str, ...], str]] = {
 
 
 def _safe_import(module_name: str) -> Any | None:
-    """Import ``module_name`` fail-open, returning ``None`` if unavailable."""
-    try:
-        return importlib.import_module(module_name)
-    except Exception:
-        return None
+    """Import ``module_name`` fail-open via ``ssdepot_v040_adapter``."""
+    return _adapter_safe_import(module_name)
 
 
 def _to_plain(value: Any) -> Any:
@@ -194,7 +201,7 @@ def probe_depot_capabilities() -> dict[str, Any]:
             }
         )
 
-    version = str(getattr(root, "__version__", "") or "unknown")
+    version = _adapter_get_depot_version() or str(getattr(root, "__version__", "") or "unknown")
     capabilities: dict[str, dict[str, Any]] = {}
     for key, (mod_name, symbols, tier) in CAPABILITY_PROBES.items():
         mod = _safe_import(mod_name)
@@ -240,6 +247,7 @@ def probe_depot_capabilities() -> dict[str, Any]:
         "uri_schemes": uri_schemes,
         "v020_unlocked": all(capabilities[k]["available"] for k in v020_keys),
         "v021_unlocked": any(capabilities[k]["available"] for k in v021_keys),
+        "v040_capabilities": _adapter_probe_v040_capabilities(),
         "s0_fastpath_available": s0_available,
         "missing_hint": "",
     }
@@ -258,7 +266,7 @@ def explain_dag(spec: str | Path | Mapping[str, Any] | None = None) -> dict[str,
             }
         )
 
-    version = str(getattr(root, "__version__", "") or "unknown")
+    version = _adapter_get_depot_version() or str(getattr(root, "__version__", "") or "unknown")
     explain_mod = _safe_import("smartscript_depot.explain")
     viz_mod = _safe_import("smartscript_depot.frontier.visualize")
     if explain_mod is None:
@@ -338,7 +346,7 @@ def descend_context(
             }
         )
 
-    version = str(getattr(root, "__version__", "") or "unknown")
+    version = _adapter_get_depot_version() or str(getattr(root, "__version__", "") or "unknown")
     descend_mod = _safe_import("smartscript_depot.context.descend")
     contracts_mod = _safe_import("smartscript_depot.context.contracts")
     store_mod = _safe_import("smartscript_depot.context.obsidian_store")
@@ -484,7 +492,7 @@ def run_race(
             }
         )
 
-    version = str(getattr(root, "__version__", "") or "unknown")
+    version = _adapter_get_depot_version() or str(getattr(root, "__version__", "") or "unknown")
     spec_mod = _safe_import("smartscript_depot.frontier.speculative")
     if spec_mod is None:
         return {

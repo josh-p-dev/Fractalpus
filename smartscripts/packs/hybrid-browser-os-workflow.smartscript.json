@@ -1,0 +1,258 @@
+{
+  "schema": "smartscript.v2",
+  "schema_version": "smartscript.v2",
+  "id": "hybrid-browser-os-workflow",
+  "name": "Hybrid Browser CDP + Native OS SmartScript Workflow",
+  "version": "1.0.0",
+  "category": "hands",
+  "entrypoint": "fractalpus.smartscripts.hybrid_workflows:run_hybrid_workflow_pack",
+  "cost_tier": "s1-micro",
+  "enabled": true,
+  "description": "Hybrid browser CDP and native OS SmartScript workflow coordinating page navigation, selector-migrating extraction, clipboard/file/window handoffs, hosted jev-1.16.0 visual verification gating, CDP submission, and audited HybridWorkflowReceipt emission with explicit deopt policies.",
+  "tags": [
+    "ghost-hands",
+    "hybrid",
+    "browser",
+    "cdp",
+    "native-os",
+    "clipboard",
+    "file-handoff",
+    "window-handoff",
+    "jev-1.16.0",
+    "selector-migration",
+    "deopt-policy"
+  ],
+  "consumes": [],
+  "produces": [
+    "HybridWorkflowReceipt",
+    "ArtifactReceipt"
+  ],
+  "visual_verification_gate": {
+    "enabled": true,
+    "model": "jev-1.16.0",
+    "execution_kind": "hosted_api",
+    "endpoint": "hosted_jev_ssot",
+    "pricing_basis": "typesafe_std_2027_0.042_per_1M_in_0_out",
+    "local_zero_cost": false,
+    "require_receipt": true,
+    "min_confidence": 0.72
+  },
+  "deopt_policy": {
+    "on_selector_drift": "attempt_selector_migration_then_hosted_jev_visual_gate",
+    "on_visual_mismatch": "bail_to_manual_review_with_receipt",
+    "on_native_os_error": "bail_and_preserve_handoff_artifact",
+    "on_missing_fallback_selector": "bail_with_deopt_receipt",
+    "max_consecutive_failures": 3,
+    "rollback_to_previous": true,
+    "emit_receipt": true,
+    "allow_silent_heuristic_ok": false
+  },
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "target_url",
+      "primary_selector"
+    ],
+    "properties": {
+      "target_url": {
+        "type": "string",
+        "format": "uri",
+        "description": "Initial browser URL to navigate to over CDP."
+      },
+      "submit_url": {
+        "type": "string",
+        "format": "uri",
+        "description": "Destination browser URL for final CDP submission."
+      },
+      "primary_selector": {
+        "type": "string",
+        "description": "Primary CSS or ARIA selector used during CDP extraction."
+      },
+      "fallback_selectors": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "default": [],
+        "description": "Ordered fallback selectors tried during selector migration on drift."
+      },
+      "handoff_dir": {
+        "type": "string",
+        "description": "Local directory for native OS file handoff artifacts (kept strictly outside git)."
+      },
+      "receipt_path": {
+        "type": "string",
+        "description": "Destination path for the emitted HybridWorkflowReceipt JSON artifact."
+      },
+      "use_system_clipboard": {
+        "type": "boolean",
+        "default": true,
+        "description": "Whether to bridge extracted payloads through the native OS clipboard."
+      },
+      "expected_window_title": {
+        "type": "string",
+        "description": "Expected native OS window title or substring for window handoff verification."
+      }
+    },
+    "additionalProperties": true
+  },
+  "stages": [
+    {
+      "id": "cdp_navigate",
+      "tier": "S0",
+      "kind": "browser_cdp",
+      "entrypoint": "fractalpus.smartscripts.hybrid_workflows:run_hybrid_workflow_pack",
+      "depends_on": [],
+      "description": "Open and navigate the target page over browser CDP and wait for stable document readiness."
+    },
+    {
+      "id": "cdp_extract",
+      "tier": "S0_S1",
+      "kind": "browser_cdp_extract",
+      "entrypoint": "fractalpus.smartscripts.hybrid_workflows:run_hybrid_workflow_pack",
+      "depends_on": [
+        "cdp_navigate"
+      ],
+      "description": "Extract target payload via primary_selector with ordered fallback_selectors and selector migration on drift."
+    },
+    {
+      "id": "os_clipboard_handoff",
+      "tier": "S0",
+      "kind": "native_os_clipboard",
+      "entrypoint": "fractalpus.smartscripts.hybrid_workflows:run_hybrid_workflow_pack",
+      "depends_on": [
+        "cdp_extract"
+      ],
+      "description": "Bridge extracted payload through the native OS clipboard when use_system_clipboard is enabled."
+    },
+    {
+      "id": "os_file_handoff",
+      "tier": "S0",
+      "kind": "native_os_file",
+      "entrypoint": "fractalpus.smartscripts.hybrid_workflows:run_hybrid_workflow_pack",
+      "depends_on": [
+        "os_clipboard_handoff"
+      ],
+      "description": "Persist the handoff payload into handoff_dir as an auditable local artifact outside git."
+    },
+    {
+      "id": "os_window_handoff",
+      "tier": "S0",
+      "kind": "native_os_window",
+      "entrypoint": "fractalpus.smartscripts.hybrid_workflows:run_hybrid_workflow_pack",
+      "depends_on": [
+        "os_file_handoff"
+      ],
+      "description": "Focus and validate the target native OS window matching expected_window_title."
+    },
+    {
+      "id": "jev_visual_verify",
+      "tier": "S1",
+      "kind": "hosted_jev_visual_gate",
+      "entrypoint": "fractalpus.smartscripts.hybrid_workflows:run_hybrid_workflow_pack",
+      "depends_on": [
+        "os_window_handoff"
+      ],
+      "description": "Verify visual state using hosted jev-1.16.0 System-1 API (not local/zero-cost) with min_confidence 0.72 and required receipt."
+    },
+    {
+      "id": "cdp_submit",
+      "tier": "S0",
+      "kind": "browser_cdp_submit",
+      "entrypoint": "fractalpus.smartscripts.hybrid_workflows:run_hybrid_workflow_pack",
+      "depends_on": [
+        "jev_visual_verify"
+      ],
+      "description": "Submit the verified payload to submit_url over browser CDP with selector migration fallbacks."
+    },
+    {
+      "id": "emit_receipt",
+      "tier": "S0",
+      "kind": "receipt_emitter",
+      "entrypoint": "fractalpus.smartscripts.hybrid_workflows:run_hybrid_workflow_pack",
+      "depends_on": [
+        "cdp_submit"
+      ],
+      "description": "Emit audited HybridWorkflowReceipt and ArtifactReceipt to receipt_path including deopt metadata if any fallback triggered."
+    }
+  ],
+  "steps": [
+    {
+      "id": "cdp_navigate_target",
+      "modality": "browser_cdp",
+      "action": "navigate",
+      "title": "Navigate browser tab to target_url via CDP",
+      "input_ref": "target_url",
+      "on_failure": "bail_with_deopt_receipt"
+    },
+    {
+      "id": "cdp_extract_payload",
+      "modality": "browser_cdp",
+      "action": "extract_with_selector_migration",
+      "title": "Extract payload using primary_selector with fallback_selectors migration",
+      "selector_ref": "primary_selector",
+      "fallback_selectors_ref": "fallback_selectors",
+      "on_selector_drift": "attempt_selector_migration_then_hosted_jev_visual_gate",
+      "on_missing_fallback_selector": "bail_with_deopt_receipt"
+    },
+    {
+      "id": "os_clipboard_bridge",
+      "modality": "native_os",
+      "action": "clipboard_handoff",
+      "title": "Write and verify payload on native OS clipboard",
+      "enabled_ref": "use_system_clipboard",
+      "on_native_os_error": "bail_and_preserve_handoff_artifact"
+    },
+    {
+      "id": "os_file_persist",
+      "modality": "native_os",
+      "action": "file_handoff",
+      "title": "Persist handoff artifact into handoff_dir outside git",
+      "handoff_dir_ref": "handoff_dir",
+      "produces": "ArtifactReceipt",
+      "on_native_os_error": "bail_and_preserve_handoff_artifact"
+    },
+    {
+      "id": "os_window_focus",
+      "modality": "native_os",
+      "action": "window_handoff",
+      "title": "Focus native OS window matching expected_window_title",
+      "window_title_ref": "expected_window_title",
+      "on_native_os_error": "bail_and_preserve_handoff_artifact"
+    },
+    {
+      "id": "jev_visual_verification_gate",
+      "modality": "visual_verification",
+      "action": "jev_verify",
+      "title": "Run hosted jev-1.16.0 visual verification gate",
+      "model": "jev-1.16.0",
+      "execution_kind": "hosted_api",
+      "local_zero_cost": false,
+      "min_confidence": 0.72,
+      "require_receipt": true,
+      "on_visual_mismatch": "bail_to_manual_review_with_receipt"
+    },
+    {
+      "id": "cdp_submit_payload",
+      "modality": "browser_cdp",
+      "action": "submit",
+      "title": "Submit verified payload to submit_url via browser CDP",
+      "input_ref": "submit_url",
+      "selector_ref": "primary_selector",
+      "fallback_selectors_ref": "fallback_selectors",
+      "on_selector_drift": "attempt_selector_migration_then_hosted_jev_visual_gate"
+    },
+    {
+      "id": "emit_hybrid_workflow_receipt",
+      "modality": "receipt",
+      "action": "emit_receipt",
+      "title": "Emit audited HybridWorkflowReceipt and ArtifactReceipt",
+      "receipt_path_ref": "receipt_path",
+      "produces": [
+        "HybridWorkflowReceipt",
+        "ArtifactReceipt"
+      ],
+      "allow_silent_heuristic_ok": false
+    }
+  ]
+}

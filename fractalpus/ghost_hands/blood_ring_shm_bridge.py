@@ -18,8 +18,10 @@ import os
 import shutil
 import struct
 import subprocess
+import threading
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
 
@@ -33,6 +35,8 @@ __all__ = [
     "SLOT_FORMAT",
     "SLOT_STRIDE_BYTES",
     "WORLD_RING_SHM_ENV_VAR",
+    "DirtyTileRect",
+    "SharedMemoryRingCursor",
     "SharedMemoryTileRing",
     "benchmark_ring_throughput",
     "compute_shm_layout",
@@ -53,8 +57,10 @@ SHM_FLAGS_PERCEPTION_ONLY: int = 1
 HEADER_FORMAT: str = "<8sIIQQQQQQ"
 HEADER_SIZE: int = struct.calcsize(HEADER_FORMAT)  # 64 bytes
 
-SLOT_FORMAT: str = "<QQiiIIQQB7x16s56s"
+SLOT_FORMAT: str = "<QQiiIIQQB3xI16s56s"
 SLOT_STRIDE_BYTES: int = struct.calcsize(SLOT_FORMAT)  # 128 bytes
+_SEQLOCK_OFFSET_IN_SLOT: int = struct.calcsize("<QQiiIIQQB3x")  # 52 bytes
+_SEQLOCK_FORMAT: str = "<I"
 
 _FNV1A_OFFSET_BASIS: int = 0xCBF29CE484222325
 _FNV1A_PRIME: int = 0x100000001B3
@@ -384,6 +390,21 @@ def verify_epoch_order(
     return result
 
 
+@dataclass(frozen=True)
+class DirtyTileRect:
+    """Immutable read-only dirty-tile perception descriptor."""
+
+    x: int
+    y: int
+    w: int
+    h: int
+    seat_id: str = "seat-0"
+    delta_digest: str = ""
+    payload_bytes: int = 0
+    timestamp_us: int | None = None
+    perception_only: bool = True
+
+
 class SharedMemoryTileRing:
     """Deterministic binary ``mmap`` shared-memory ring buffer for read-only perception deltas."""
 
@@ -398,6 +419,7 @@ class SharedMemoryTileRing:
         self._path: Path | None = Path(path) if path is not None else None
         self._fh: Any = None
         self._mm: mmap.mmap
+        self._write_lock = threading.RLock()
 
         if self._path is not None:
             self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -501,6 +523,7 @@ class SharedMemoryTileRing:
             "tail_seq": tail_seq,
             "epoch": epoch,
             "reserved": reserved,
+            "evicted_count": reserved,
         }
 
     def _write_header(
@@ -510,6 +533,7 @@ class SharedMemoryTileRing:
         head_seq: int,
         tail_seq: int,
         epoch: int,
+        evicted_count: int = 0,
     ) -> None:
         packed = struct.pack(
             HEADER_FORMAT,
@@ -521,7 +545,7 @@ class SharedMemoryTileRing:
             int(head_seq),
             int(tail_seq),
             int(epoch),
-            0,
+            int(evicted_count),
         )
         self._mm[0:HEADER_SIZE] = packed
 
@@ -549,76 +573,89 @@ class SharedMemoryTileRing:
         enforce_monotonic: bool = True,
     ) -> dict[str, Any]:
         """Push a read-only perception dirty-tile delta into the shared-memory ring."""
-        _check_canon_law_1(perception_only=perception_only, event_kind=event_kind)
+        with self._write_lock:
+            _check_canon_law_1(perception_only=perception_only, event_kind=event_kind)
 
-        hdr = self.header()
-        head_seq = int(hdr["head_seq"])
-        tail_seq = int(hdr["tail_seq"])
-        cur_epoch = int(hdr["epoch"])
+            hdr = self.header()
+            head_seq = int(hdr["head_seq"])
+            tail_seq = int(hdr["tail_seq"])
+            cur_epoch = int(hdr["epoch"])
+            evicted_count = int(hdr["evicted_count"])
 
-        next_epoch = cur_epoch + 1 if epoch is None else int(epoch)
-        if enforce_monotonic and next_epoch < cur_epoch:
-            raise ValueError(
-                f"Non-monotonic epoch: {next_epoch} < current epoch {cur_epoch}"
+            next_epoch = cur_epoch + 1 if epoch is None else int(epoch)
+            if enforce_monotonic and next_epoch < cur_epoch:
+                raise ValueError(
+                    f"Non-monotonic epoch: {next_epoch} < current epoch {cur_epoch}"
+                )
+
+            ts_us = int(time.time() * 1_000_000) if timestamp_us is None else int(timestamp_us)
+            dirty_hash = fnv1a_64_hex(
+                f"{seat_id}|{int(tile_x)}|{int(tile_y)}|{int(tile_w)}|{int(tile_h)}|{delta_digest}"
             )
 
-        ts_us = int(time.time() * 1_000_000) if timestamp_us is None else int(timestamp_us)
-        dirty_hash = fnv1a_64_hex(
-            f"{seat_id}|{int(tile_x)}|{int(tile_y)}|{int(tile_w)}|{int(tile_h)}|{delta_digest}"
-        )
+            seat_bytes = seat_id.encode("utf-8")[:56].ljust(56, b"\x00")
+            hash_bytes = dirty_hash.encode("ascii")[:16].ljust(16, b"0")
 
-        seat_bytes = seat_id.encode("utf-8")[:56].ljust(56, b"\x00")
-        hash_bytes = dirty_hash.encode("ascii")[:16].ljust(16, b"0")
+            slot_index = head_seq
+            offset = self._slot_offset(slot_index)
+            seq_offset = offset + _SEQLOCK_OFFSET_IN_SLOT
 
-        slot_index = head_seq
-        offset = self._slot_offset(slot_index)
-        packed_slot = struct.pack(
-            SLOT_FORMAT,
-            slot_index,
-            next_epoch,
-            int(tile_x),
-            int(tile_y),
-            int(tile_w),
-            int(tile_h),
-            int(payload_bytes),
-            ts_us,
-            1,
-            hash_bytes,
-            seat_bytes,
-        )
-        self._mm[offset : offset + SLOT_STRIDE_BYTES] = packed_slot
+            # Mark write-in-progress with an odd seqlock before mutating slot payload.
+            wip_seqlock = (slot_index * 2 + 1) & 0xFFFFFFFF
+            struct.pack_into(_SEQLOCK_FORMAT, self._mm, seq_offset, wip_seqlock)
 
-        new_head = head_seq + 1
-        new_tail = max(tail_seq, new_head - self._capacity)
-        self._write_header(
-            capacity=self._capacity,
-            head_seq=new_head,
-            tail_seq=new_tail,
-            epoch=next_epoch,
-        )
+            # Publish full 128-byte slot with even seqlock.
+            published_seqlock = ((slot_index + 1) * 2) & 0xFFFFFFFF
+            packed_slot = struct.pack(
+                SLOT_FORMAT,
+                slot_index,
+                next_epoch,
+                int(tile_x),
+                int(tile_y),
+                int(tile_w),
+                int(tile_h),
+                int(payload_bytes),
+                ts_us,
+                1,
+                published_seqlock,
+                hash_bytes,
+                seat_bytes,
+            )
+            self._mm[offset : offset + SLOT_STRIDE_BYTES] = packed_slot
 
-        return {
-            "ok": True,
-            "slot_index": slot_index,
-            "physical_slot": slot_index % self._capacity,
-            "epoch": next_epoch,
-            "seat_id": seat_bytes.rstrip(b"\x00").decode("utf-8", errors="replace"),
-            "tile_x": int(tile_x),
-            "tile_y": int(tile_y),
-            "tile_w": int(tile_w),
-            "tile_h": int(tile_h),
-            "payload_bytes": int(payload_bytes),
-            "timestamp_us": ts_us,
-            "perception_only": True,
-            "dirty_hash": dirty_hash,
-            "head_seq": new_head,
-            "tail_seq": new_tail,
-        }
+            new_head = head_seq + 1
+            new_tail = max(tail_seq, new_head - self._capacity)
+            evicted_delta = max(0, new_tail - tail_seq)
+            new_evicted = evicted_count + evicted_delta
+            self._write_header(
+                capacity=self._capacity,
+                head_seq=new_head,
+                tail_seq=new_tail,
+                epoch=next_epoch,
+                evicted_count=new_evicted,
+            )
 
-    def read(self, slot_index: int) -> dict[str, Any]:
-        """Read and decode a single slot by logical or physical index."""
-        offset = self._slot_offset(slot_index)
-        raw = bytes(self._mm[offset : offset + SLOT_STRIDE_BYTES])
+            return {
+                "ok": True,
+                "slot_index": slot_index,
+                "physical_slot": slot_index % self._capacity,
+                "epoch": next_epoch,
+                "seat_id": seat_bytes.rstrip(b"\x00").decode("utf-8", errors="replace"),
+                "tile_x": int(tile_x),
+                "tile_y": int(tile_y),
+                "tile_w": int(tile_w),
+                "tile_h": int(tile_h),
+                "payload_bytes": int(payload_bytes),
+                "timestamp_us": ts_us,
+                "perception_only": True,
+                "dirty_hash": dirty_hash,
+                "seqlock": published_seqlock,
+                "evicted_count": new_evicted,
+                "head_seq": new_head,
+                "tail_seq": new_tail,
+            }
+
+    def _decode_slot(self, raw: bytes, slot_index: int) -> dict[str, Any]:
         (
             stored_index,
             epoch,
@@ -629,6 +666,7 @@ class SharedMemoryTileRing:
             payload_bytes,
             timestamp_us,
             perception_flag,
+            seqlock,
             dirty_hash_bytes,
             seat_id_bytes,
         ) = struct.unpack(SLOT_FORMAT, raw)
@@ -643,9 +681,93 @@ class SharedMemoryTileRing:
             "payload_bytes": payload_bytes,
             "timestamp_us": timestamp_us,
             "perception_only": bool(perception_flag),
+            "seqlock": seqlock,
             "dirty_hash": dirty_hash_bytes.decode("ascii", errors="replace"),
             "seat_id": seat_id_bytes.rstrip(b"\x00").decode("utf-8", errors="replace"),
         }
+
+    def read(self, slot_index: int) -> dict[str, Any]:
+        """Read and decode a single slot by logical or physical index."""
+        offset = self._slot_offset(slot_index)
+        raw = bytes(self._mm[offset : offset + SLOT_STRIDE_BYTES])
+        return self._decode_slot(raw, slot_index)
+
+    def read_consistent(
+        self,
+        slot_index: int,
+        *,
+        max_retries: int = 8,
+    ) -> dict[str, Any]:
+        """Lock-free seqlock reader verifying slot consistency without acquiring the write lock."""
+        offset = self._slot_offset(slot_index)
+        seq_offset = offset + _SEQLOCK_OFFSET_IN_SLOT
+        seq_after = 0
+        attempts = max(1, int(max_retries))
+        for _ in range(attempts):
+            seq_before = struct.unpack_from(_SEQLOCK_FORMAT, self._mm, seq_offset)[0]
+            seq_after = seq_before
+            if seq_before & 1:
+                continue
+            raw = bytes(self._mm[offset : offset + SLOT_STRIDE_BYTES])
+            seq_after = struct.unpack_from(_SEQLOCK_FORMAT, self._mm, seq_offset)[0]
+            if seq_before != seq_after or (seq_after & 1):
+                continue
+            decoded = self._decode_slot(raw, slot_index)
+            stored_index = int(decoded["slot_index"])
+            if stored_index != int(slot_index):
+                return {
+                    "ok": False,
+                    "torn_read": False,
+                    "overwritten": True,
+                    "requested_slot_index": int(slot_index),
+                    "stored_slot_index": stored_index,
+                    "seqlock": seq_after,
+                }
+            decoded["ok"] = True
+            decoded["torn_read"] = False
+            decoded["overwritten"] = False
+            return decoded
+
+        return {
+            "ok": False,
+            "torn_read": True,
+            "overwritten": False,
+            "requested_slot_index": int(slot_index),
+            "seqlock": seq_after,
+        }
+
+    def backpressure_status(self) -> dict[str, Any]:
+        """Return live ring occupancy, wrap/eviction metrics, and OS RAM headroom."""
+        hdr = self.header()
+        head_seq = int(hdr["head_seq"])
+        tail_seq = int(hdr["tail_seq"])
+        evicted_count = int(hdr["evicted_count"])
+        retained = max(0, head_seq - tail_seq)
+        return {
+            "capacity": self._capacity,
+            "head_seq": head_seq,
+            "tail_seq": tail_seq,
+            "retained_slots": retained,
+            "occupancy_ratio": round(retained / self._capacity, 6),
+            "evicted_count": evicted_count,
+            "wrapped": evicted_count > 0 or head_seq > self._capacity,
+            "available_ram_bytes": get_available_ram_bytes(),
+        }
+
+    def create_cursor(
+        self,
+        reader_id: str = "reader",
+        *,
+        start_at: str = "tail",
+        recovery_policy: str = "oldest_valid",
+    ) -> SharedMemoryRingCursor:
+        """Create an independent MPMC consumer cursor with stale-reader recovery."""
+        return SharedMemoryRingCursor(
+            self,
+            reader_id=reader_id,
+            start_at=start_at,
+            recovery_policy=recovery_policy,
+        )
 
     def read_all(self) -> list[dict[str, Any]]:
         """Read all currently retained slots from ``tail_seq`` to ``head_seq`` (oldest first)."""
@@ -653,6 +775,186 @@ class SharedMemoryTileRing:
         tail_seq = int(hdr["tail_seq"])
         head_seq = int(hdr["head_seq"])
         return [self.read(idx) for idx in range(tail_seq, head_seq)]
+
+
+class SharedMemoryRingCursor:
+    """Lock-free MPMC consumer cursor with stale-reader lap detection and recovery."""
+
+    def __init__(
+        self,
+        ring: SharedMemoryTileRing,
+        reader_id: str = "reader",
+        *,
+        start_at: str = "tail",
+        recovery_policy: str = "oldest_valid",
+    ) -> None:
+        if recovery_policy not in ("oldest_valid", "latest"):
+            raise ValueError(
+                f"Invalid recovery_policy {recovery_policy!r}; expected 'oldest_valid' or 'latest'"
+            )
+        self._ring = ring
+        self._reader_id = reader_id
+        self._recovery_policy = recovery_policy
+        hdr = ring.header()
+        self._next_seq = int(hdr["tail_seq"]) if start_at == "tail" else int(hdr["head_seq"])
+        self._total_read = 0
+        self._total_dropped = 0
+        self._recovery_count = 0
+
+    @property
+    def reader_id(self) -> str:
+        return self._reader_id
+
+    @property
+    def recovery_policy(self) -> str:
+        return self._recovery_policy
+
+    @property
+    def next_seq(self) -> int:
+        return self._next_seq
+
+    @property
+    def total_read(self) -> int:
+        return self._total_read
+
+    @property
+    def total_dropped(self) -> int:
+        return self._total_dropped
+
+    @property
+    def recovery_count(self) -> int:
+        return self._recovery_count
+
+    def read_next(self) -> dict[str, Any]:
+        """Read the next available slot, recovering automatically if the ring lapped this cursor."""
+        hdr = self._ring.header()
+        tail_seq = int(hdr["tail_seq"])
+        head_seq = int(hdr["head_seq"])
+
+        lapped = False
+        dropped = 0
+        recovered_to: int | None = None
+
+        if self._next_seq < tail_seq:
+            lapped = True
+            if self._recovery_policy == "latest" and head_seq > tail_seq:
+                target_seq = max(tail_seq, head_seq - 1)
+                dropped = max(0, head_seq - 1 - self._next_seq)
+            else:
+                target_seq = tail_seq
+                dropped = tail_seq - self._next_seq
+            self._next_seq = target_seq
+            recovered_to = target_seq
+            self._total_dropped += dropped
+            self._recovery_count += 1
+
+        if self._next_seq >= head_seq:
+            return {
+                "ok": True,
+                "has_data": False,
+                "slot": None,
+                "lapped": lapped,
+                "dropped_count": dropped,
+                "recovered_to_seq": recovered_to,
+                "next_seq": self._next_seq,
+                "total_read": self._total_read,
+                "total_dropped": self._total_dropped,
+                "recovery_count": self._recovery_count,
+            }
+
+        result = self._ring.read_consistent(self._next_seq)
+        if not result.get("ok") and result.get("overwritten"):
+            hdr2 = self._ring.header()
+            tail2 = int(hdr2["tail_seq"])
+            head2 = int(hdr2["head_seq"])
+            if self._next_seq < tail2:
+                extra_dropped = tail2 - self._next_seq
+                self._next_seq = tail2
+                lapped = True
+                dropped += extra_dropped
+                recovered_to = self._next_seq
+                self._total_dropped += extra_dropped
+                self._recovery_count += 1
+            if self._next_seq >= head2:
+                return {
+                    "ok": True,
+                    "has_data": False,
+                    "slot": None,
+                    "lapped": lapped,
+                    "dropped_count": dropped,
+                    "recovered_to_seq": recovered_to,
+                    "next_seq": self._next_seq,
+                    "total_read": self._total_read,
+                    "total_dropped": self._total_dropped,
+                    "recovery_count": self._recovery_count,
+                }
+            result = self._ring.read_consistent(self._next_seq)
+
+        if not result.get("ok"):
+            return {
+                "ok": False,
+                "has_data": False,
+                "slot": None,
+                "torn_read": bool(result.get("torn_read", False)),
+                "overwritten": bool(result.get("overwritten", False)),
+                "lapped": lapped,
+                "dropped_count": dropped,
+                "recovered_to_seq": recovered_to,
+                "next_seq": self._next_seq,
+                "total_read": self._total_read,
+                "total_dropped": self._total_dropped,
+                "recovery_count": self._recovery_count,
+            }
+
+        self._next_seq += 1
+        self._total_read += 1
+        return {
+            "ok": True,
+            "has_data": True,
+            "slot": result,
+            "lapped": lapped,
+            "dropped_count": dropped,
+            "recovered_to_seq": recovered_to,
+            "next_seq": self._next_seq,
+            "total_read": self._total_read,
+            "total_dropped": self._total_dropped,
+            "recovery_count": self._recovery_count,
+        }
+
+    def read_batch(self, max_items: int | None = None) -> dict[str, Any]:
+        """Read up to ``max_items`` (or all currently available if ``None``) slots."""
+        if max_items is not None and max_items < 0:
+            raise ValueError("max_items must be >= 0 or None")
+
+        slots: list[dict[str, Any]] = []
+        lapped = False
+        dropped_count = 0
+        recovered_to_seq: int | None = None
+
+        while max_items is None or len(slots) < max_items:
+            step = self.read_next()
+            if step.get("lapped"):
+                lapped = True
+                dropped_count += int(step.get("dropped_count", 0))
+                recovered_to_seq = step.get("recovered_to_seq")
+            if not step.get("ok") or not step.get("has_data"):
+                break
+            slot = step.get("slot")
+            if slot is not None:
+                slots.append(slot)
+
+        return {
+            "ok": True,
+            "slots": slots,
+            "count": len(slots),
+            "lapped": lapped,
+            "dropped_count": dropped_count,
+            "recovered_to_seq": recovered_to_seq,
+            "next_seq": self._next_seq,
+            "total_read": self._total_read,
+            "total_dropped": self._total_dropped,
+            "recovery_count": self._recovery_count,
+        }
 
 
 def benchmark_ring_throughput(

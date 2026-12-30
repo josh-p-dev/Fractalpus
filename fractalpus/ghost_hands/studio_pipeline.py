@@ -24,6 +24,17 @@ from fractalpus.ghost_hands.mosaic_pip_v2 import (
     MosaicPipControlCenter,
     resolve_airlocked_capture_path,
 )
+from fractalpus.ghost_hands.visual_recovery.deopt_recovery_loop import (
+    DeoptRecoveryLoop,
+    RecoveryPolicy,
+    RecoveryResult,
+)
+from fractalpus.ghost_hands.visual_recovery.modal_interrupt_detector import (
+    ModalInterruptDetector,
+)
+from fractalpus.ghost_hands.visual_recovery.pixel_assertion_gate import (
+    PixelAssertionGate,
+)
 from fractalpus.ghost_hands.watch_server import WatchServer
 
 LUFS_TARGET_MIN: float = -14.0
@@ -483,6 +494,7 @@ class StudioPipeline:
         seat_id: str | None = None,
         seat_kind: str = "hdesk",
         register_default_audio_mixer: bool = False,
+        visual_recovery: DeoptRecoveryLoop | None = None,
     ) -> None:
         self.pipeline_id = pipeline_id
         self._stages: dict[str, StudioStage] = {
@@ -495,6 +507,11 @@ class StudioPipeline:
             repo_root=repo_root,
             seat_id=seat_id or pipeline_id,
             seat_kind=seat_kind,
+        )
+        self.visual_recovery = visual_recovery or DeoptRecoveryLoop(
+            pixel_gate=PixelAssertionGate(),
+            modal_detector=ModalInterruptDetector(),
+            policy=RecoveryPolicy(),
         )
         if register_default_audio_mixer:
             self.register_daw_orchestral_mixer()
@@ -509,6 +526,42 @@ class StudioPipeline:
         adapter = DawOrchestralMixerAdapter(spec=spec, backend=backend)
         self.register_adapter(adapter, role="audio_render")
         return adapter
+
+    def recover_stage_visual_drift(
+        self,
+        *,
+        pre_png: bytes,
+        post_png: bytes,
+        capture_frame: Callable[[], bytes],
+        hardware_executor: Callable[[dict[str, Any]], Mapping[str, Any]],
+        reground_target: Callable[[bytes, str], Mapping[str, Any] | None] | None = None,
+        target_query: str = "",
+        target_roi: tuple[int, int, int, int] | None = None,
+        sensitive_regions: Sequence[tuple[int, int, int, int]] = (),
+        policy: RecoveryPolicy | None = None,
+        expected_png: bytes | None = None,
+        max_mismatch_ratio: float = 0.02,
+        read_uia_metadata: (
+            Callable[[], Mapping[str, Any] | Sequence[Mapping[str, Any]] | None] | None
+        ) = None,
+        seat_id: str | None = None,
+    ) -> RecoveryResult:
+        """Run Canon Law 1 hardware-only visual drift / modal interrupt recovery for a stage."""
+        return self.visual_recovery.recover(
+            pre_png=pre_png,
+            post_png=post_png,
+            capture_frame=capture_frame,
+            hardware_executor=hardware_executor,
+            reground_target=reground_target,
+            target_query=target_query,
+            target_roi=target_roi,
+            sensitive_regions=sensitive_regions,
+            policy=policy,
+            expected_png=expected_png,
+            max_mismatch_ratio=max_mismatch_ratio,
+            read_uia_metadata=read_uia_metadata,
+            seat_id=seat_id or self.mission_control.seat_id,
+        )
 
     @property
     def stages(self) -> dict[str, StudioStage]:

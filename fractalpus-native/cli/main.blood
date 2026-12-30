@@ -241,6 +241,13 @@ priv fn smoke_disjoint_glob_s0() -> bool needs { std.sys.Fs, std.sys.Random } {
     }
 }
 
+priv fn smoke_release_verify_s0() -> bool needs { std.sys.Fs, std.sys.Random } {
+    provide { std.sys.Stdio.Capture } {
+        let code = release_verify_s0.run_cli_args(["self-test"])
+        code == 0u8
+    }
+}
+
 priv fn sys_ffi_self_check() -> bool needs { AuditedCrypto } {
     let digest = try sha256_bytes(std.bytes.of_str("abc"))
     match digest {
@@ -314,6 +321,7 @@ priv fn run_self_test(json: bool) -> u8 needs { AuditedCrypto, std.sys.Clock, st
     if smoke_input_lease_arbiter() { passed_crates.push("input_lease_arbiter") }
     if smoke_memory_cone_s0() { passed_crates.push("memory_cone_s0") }
     if smoke_disjoint_glob_s0() { passed_crates.push("disjoint_glob_s0") }
+    if smoke_release_verify_s0() { passed_crates.push("release_verify_s0") }
     if smoke_sys_ffi() { passed_crates.push("sys_ffi") }
     if smoke_cli() { passed_crates.push("cli") }
 

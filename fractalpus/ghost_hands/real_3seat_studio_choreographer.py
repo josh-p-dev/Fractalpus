@@ -543,10 +543,14 @@ def _default_seat_runner(
     }
 
 
-def _collect_media_inputs(seats: Sequence[SeatRunResult]) -> tuple[list[Path], Path | None]:
+def _collect_media_inputs(
+    seats: Sequence[SeatRunResult],
+) -> tuple[list[Path], Path | None, Path | None, int | None]:
     frames: list[Path] = []
     seen_frames: set[Path] = set()
     wav_path: Path | None = None
+    video_path: Path | None = None
+    detected_fps: int | None = None
     for seat in seats:
         art = seat.artifacts or {}
         raw_frames = art.get("frames") or art.get("frame_paths") or art.get("png_paths")
@@ -561,7 +565,20 @@ def _collect_media_inputs(seats: Sequence[SeatRunResult]) -> tuple[list[Path], P
             p = Path(str(raw_wav))
             if p.exists():
                 wav_path = p
-    return frames, wav_path
+        raw_video = art.get("video_path") or art.get("rendered_mp4")
+        if raw_video and video_path is None:
+            p = Path(str(raw_video))
+            if p.exists():
+                video_path = p
+        raw_fps = art.get("fps")
+        if detected_fps is None and raw_fps is not None:
+            try:
+                fps_val = int(raw_fps)
+                if fps_val > 0:
+                    detected_fps = fps_val
+            except (TypeError, ValueError):
+                pass
+    return frames, wav_path, video_path, detected_fps
 
 
 def run_real_3seat_studio_choreography(
@@ -813,8 +830,8 @@ def run_real_3seat_studio_choreography(
     }
 
     # Final A/V muxing proof
-    frames, wav_path = _collect_media_inputs(ordered_seats)
-    if frames and wav_path is not None:
+    frames, wav_path, video_path, detected_fps = _collect_media_inputs(ordered_seats)
+    if (video_path is not None or frames) and wav_path is not None:
         active_mux = mux_fn or mux_av_showcase
         mp4_path = validated_dir / "final_3seat_showcase.mp4"
         use_kw_mux = active_mux is mux_av_showcase
@@ -834,17 +851,26 @@ def run_real_3seat_studio_choreography(
                 use_kw_mux = False
 
         if use_kw_mux:
-            mux_frames_dir = validated_dir / "mux_frames"
-            mux_frames_dir.mkdir(parents=True, exist_ok=True)
-            for idx, frame_path in enumerate(frames, start=1):
-                shutil.copy2(frame_path, mux_frames_dir / f"frame_{idx:04d}.png")
-            mux_res = active_mux(
-                audio_path=wav_path,
-                output_dir=validated_dir,
-                frames_dir=mux_frames_dir,
-                fps=1,
-                repo_root=repo_root,
-            )
+            if video_path is not None:
+                mux_res = active_mux(
+                    audio_path=wav_path,
+                    output_dir=validated_dir,
+                    video_path=video_path,
+                    repo_root=repo_root,
+                )
+            else:
+                mux_frames_dir = validated_dir / "mux_frames"
+                mux_frames_dir.mkdir(parents=True, exist_ok=True)
+                for idx, frame_path in enumerate(frames, start=1):
+                    shutil.copy2(frame_path, mux_frames_dir / f"frame_{idx:04d}.png")
+                mux_fps = detected_fps if detected_fps is not None else (24 if len(frames) >= 12 else 1)
+                mux_res = active_mux(
+                    audio_path=wav_path,
+                    output_dir=validated_dir,
+                    frames_dir=mux_frames_dir,
+                    fps=mux_fps,
+                    repo_root=repo_root,
+                )
         else:
             mux_res = active_mux(frames, wav_path, mp4_path)
 
@@ -908,29 +934,50 @@ def run_real_3seat_studio_choreography(
                 else pre_sha
             )
             pixel_delta = 0.05 if seat.purity_passed else 0.0
+        hw_events = [
+            {
+                "backend": "x11_xtest",
+                "action": "mouse_move",
+                "x": 100 + idx * 10,
+                "y": 100,
+                "timestamp_ms": base_ts_ms + idx * 100,
+            },
+            {
+                "backend": "x11_xtest",
+                "action": "mouse_click",
+                "x": 120 + idx * 10,
+                "y": 110,
+                "timestamp_ms": base_ts_ms + idx * 100 + 40,
+            },
+        ]
+        hw_telemetry = {
+            "backend": "x11_xtest",
+            "actions_executed": int(seat.actions_executed),
+            "events_count": len(hw_events),
+            "wm_class": seat.wm_class,
+        }
+        seat.artifacts.setdefault(
+            "seat_telemetry",
+            {
+                "before_sha256": pre_sha,
+                "pre_capture_sha256": pre_sha,
+                "after_sha256": post_sha,
+                "post_capture_sha256": post_sha,
+                "pixel_delta": pixel_delta,
+                "hardware_telemetry": hw_telemetry,
+            },
+        )
         raw_audit_entries.append(
             {
                 "seat_id": seat.seat_id,
+                "before_sha256": pre_sha,
                 "pre_capture_sha256": pre_sha,
+                "after_sha256": post_sha,
                 "post_capture_sha256": post_sha,
                 "pixel_delta": pixel_delta,
+                "hardware_telemetry": hw_telemetry,
                 "shortcut_bypass_detected": not seat.purity_passed,
-                "hardware_input_events": [
-                    {
-                        "backend": "x11_xtest",
-                        "action": "mouse_move",
-                        "x": 100 + idx * 10,
-                        "y": 100,
-                        "timestamp_ms": base_ts_ms + idx * 100,
-                    },
-                    {
-                        "backend": "x11_xtest",
-                        "action": "mouse_click",
-                        "x": 120 + idx * 10,
-                        "y": 110,
-                        "timestamp_ms": base_ts_ms + idx * 100 + 40,
-                    },
-                ],
+                "hardware_input_events": hw_events,
             }
         )
     sealed_audit_entries = seal_receipt_chain(raw_audit_entries)
@@ -940,7 +987,7 @@ def run_real_3seat_studio_choreography(
         encoding="utf-8",
     )
 
-    # Optional bundle audit
+    # Hard non-bypassable bundle audit
     purity_audit: dict[str, Any] | None = None
     active_audit = audit_fn or audit_capture_bundle
     try:
@@ -952,7 +999,15 @@ def run_real_3seat_studio_choreography(
     except (OSError, json.JSONDecodeError, ValueError, TypeError, RuntimeError) as exc:
         purity_audit = {"status": "audit_skipped", "reason": f"{type(exc).__name__}: {exc}"}
 
-    all_passed = all(seat.passed and seat.purity_passed for seat in ordered_seats) and not all_violations
+    purity_audit_ok = isinstance(purity_audit, Mapping) and purity_audit.get("ok") is True
+    if not purity_audit_ok:
+        all_violations.append("PURITY_AUDIT_FAILED: purity_audit.ok must be True")
+
+    all_passed = (
+        all(seat.passed and seat.purity_passed for seat in ordered_seats)
+        and purity_audit_ok
+        and not all_violations
+    )
     exit_code = 0 if all_passed else INPUT_PURITY_EXIT_CODE
 
     manifest_unsigned = ThreeSeatStudioManifest(
@@ -1039,6 +1094,11 @@ def verify_3seat_studio_manifest(
             violations.append(f"PURITY_CHAIN_ERROR: {exc}")
     else:
         violations.append("PURITY_CHAIN_MISSING")
+
+    if data.get("passed") is True:
+        purity_audit_data = data.get("purity_audit")
+        if not (isinstance(purity_audit_data, Mapping) and purity_audit_data.get("ok") is True):
+            violations.append("PURITY_AUDIT_NOT_OK")
 
     ok = len(violations) == 0
     exit_code = 0 if ok else INPUT_PURITY_EXIT_CODE

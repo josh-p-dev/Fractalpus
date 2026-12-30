@@ -1,0 +1,164 @@
+namespace seat_lease_broker
+
+test "atomic_all_or_nothing_conflict_has_no_partial_writes" {
+    provide { std.sys.Host } {
+    let broker = SeatLeaseBroker.new()?
+
+    let g1 = broker.acquire_lease("seat-a", "0x100", "profile-a", "agent-1", 1000, 100)
+    assert(g1.ok)
+    assert(g1.status == "GRANTED")
+    let .Some(l1) = g1.lease else {
+        assert(false)
+        return
+    }
+    assert(l1.generation == 1)
+    assert(l1.expires_at_ms == 1100)
+
+    // Attempt to acquire new seat + new hwnd + conflicting profile.
+    let c_prof = broker.acquire_lease("seat-b", "0x200", "profile-a", "agent-2", 1000, 200)
+    assert(!c_prof.ok)
+    assert(c_prof.status == "LEASE_CONFLICT")
+    assert(c_prof.conflict_resource_kind == "profile")
+    assert(c_prof.conflict_resource_id == "profile-a")
+    assert(c_prof.holder_agent_id == "agent-1")
+    assert(c_prof.expires_at_ms == 1100)
+    assert(c_prof.generation == 1)
+
+    // Conflict on hwnd with free seat.
+    let c_hwnd = broker.acquire_lease("seat-b", "0x100", "profile-b", "agent-2", 1000, 200)
+    assert(!c_hwnd.ok)
+    assert(c_hwnd.conflict_resource_kind == "hwnd")
+    assert(c_hwnd.conflict_resource_id == "0x100")
+
+    // Conflict on seat with free hwnd & profile.
+    let c_seat = broker.acquire_lease("seat-a", "0x200", "profile-b", "agent-2", 1000, 200)
+    assert(!c_seat.ok)
+    assert(c_seat.conflict_resource_kind == "seat")
+    assert(c_seat.conflict_resource_id == "seat-a")
+
+    // Because all three conflicts rejected atomically, seat-b / 0x200 / profile-b remain free.
+    let g2 = broker.acquire_lease("seat-b", "0x200", "profile-b", "agent-2", 1000, 250)
+    assert(g2.ok)
+    assert(g2.status == "GRANTED")
+
+    let st = broker.status(250)
+    assert(st.active_count == 2)
+    assert(st.total_granted == 2)
+    assert(st.total_conflicts == 3)
+    }
+}
+
+test "subset_and_empty_resource_acquisition" {
+    provide { std.sys.Host } {
+    let broker = SeatLeaseBroker.new()?
+
+    let empty = broker.acquire_lease("", "", "", "agent-1", 500, 10)
+    assert(!empty.ok)
+    assert(empty.status == "EMPTY_RESOURCES")
+
+    let only_seat = broker.acquire_lease("seat-only", "", "", "agent-1", 500, 10)
+    assert(only_seat.ok)
+
+    let only_hwnd = broker.acquire_lease("", "0x999", "", "agent-2", 500, 10)
+    assert(only_hwnd.ok)
+
+    let only_prof = broker.acquire_lease("", "", "prof-only", "agent-3", 500, 10)
+    assert(only_prof.ok)
+
+    let listed = broker.list_leases(10)
+    assert(listed.ok)
+    assert(listed.active_count == 3)
+    }
+}
+
+test "expiry_purges_and_allows_takeover" {
+    provide { std.sys.Host } {
+    let broker = SeatLeaseBroker.new()?
+
+    let g1 = broker.acquire_lease("seat-1", "0x1", "prof-1", "agent-a", 500, 100)
+    assert(g1.ok)
+
+    // Still active at 599.
+    let c1 = broker.acquire_lease("seat-1", "", "", "agent-b", 500, 599)
+    assert(!c1.ok)
+    assert(c1.status == "LEASE_CONFLICT")
+
+    // Exact boundary: expires_at_ms == now_ms (600) counts as expired and purges.
+    let g2 = broker.acquire_lease("seat-1", "0x1", "prof-1", "agent-b", 500, 600)
+    assert(g2.ok)
+    let .Some(l2) = g2.lease else {
+        assert(false)
+        return
+    }
+    assert(l2.agent_id == "agent-b")
+    assert(l2.generation == 2)
+
+    let st = broker.status(600)
+    assert(st.active_count == 1)
+    assert(st.total_expired == 1)
+    assert(st.total_granted == 2)
+    assert(st.total_conflicts == 1)
+    }
+}
+
+test "renew_and_release_lifecycle_and_errors" {
+    provide { std.sys.Host } {
+    let broker = SeatLeaseBroker.new()?
+
+    let miss_renew = broker.renew_lease("nope", "agent-a", 1000, 100)
+    assert(!miss_renew.ok)
+    assert(miss_renew.status == "NOT_FOUND")
+
+    let miss_rel = broker.release_lease("nope", "agent-a")
+    assert(!miss_rel.ok)
+    assert(miss_rel.status == "NOT_FOUND")
+
+    let g1 = broker.acquire_lease("seat-1", "0x1", "prof-1", "agent-a", 1000, 100)
+    let .Some(l1) = g1.lease else {
+        assert(false)
+        return
+    }
+
+    let wrong_owner_renew = broker.renew_lease(l1.lease_token, "agent-b", 1000, 200)
+    assert(!wrong_owner_renew.ok)
+    assert(wrong_owner_renew.status == "TOKEN_MISMATCH")
+
+    let ok_renew = broker.renew_lease(l1.lease_token, "agent-a", 1000, 500)
+    assert(ok_renew.ok)
+    assert(ok_renew.status == "RENEWED")
+    let .Some(r1) = ok_renew.lease else {
+        assert(false)
+        return
+    }
+    assert(r1.expires_at_ms == 1500)
+
+    let wrong_owner_rel = broker.release_lease(l1.lease_token, "agent-b")
+    assert(!wrong_owner_rel.ok)
+    assert(wrong_owner_rel.status == "TOKEN_MISMATCH")
+
+    let ok_rel = broker.release_lease(l1.lease_token, "agent-a")
+    assert(ok_rel.ok)
+    assert(ok_rel.status == "RELEASED")
+    assert(ok_rel.lease_token == l1.lease_token)
+
+    // Resources are freed immediately after release.
+    let g2 = broker.acquire_lease("seat-1", "0x1", "prof-1", "agent-b", 500, 600)
+    assert(g2.ok)
+    let .Some(l2) = g2.lease else {
+        assert(false)
+        return
+    }
+
+    // Renewing an expired lease returns EXPIRED and purges it.
+    let exp_renew = broker.renew_lease(l2.lease_token, "agent-b", 500, 1100)
+    assert(!exp_renew.ok)
+    assert(exp_renew.status == "EXPIRED")
+
+    let st = broker.status(1100)
+    assert(st.active_count == 0)
+    assert(st.total_granted == 2)
+    assert(st.total_renewed == 1)
+    assert(st.total_released == 1)
+    assert(st.total_expired == 1)
+    }
+}

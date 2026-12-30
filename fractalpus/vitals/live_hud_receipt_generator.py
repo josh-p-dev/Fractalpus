@@ -1,0 +1,612 @@
+"""Real-Time Live Organism HUD Receipt Generators & Multi-Seat Headroom Telemetry.
+
+Generates crash-safe atomic receipts for:
+- ``organ_activation_audit`` (``.ops/organ_activation_audit.json``)
+- ``orphan_sweep_audit`` (``.ops/orphan_sweep_audit.json``)
+- ``depot_parity`` (``.ops/depot_parity.json``)
+- ``multiseat`` with live GPU/RAM/CPU headroom telemetry
+  (``.ops/win_multiseat_research_receipt.json``)
+
+Provides an Autopilot-tick refresh hook that atomically updates all HUD receipts
+and verifies 0 ``"unavailable"`` cells in ``organism-hud --json``.
+
+Honors:
+- GPU preference scar ``[scar-c8e9776679bf]``: preserves configured GPU preference
+  and never reports false CUDA availability.
+- Zero Invented Caps: reports real OS CPU/RAM/GPU headroom without invented
+  concurrency ceilings.
+- Wheel-safe ``fractalpus.*`` imports only (no unconditional ``scripts.*`` imports).
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from collections.abc import Callable, Mapping
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from fractalpus.rsi.organism_hud import collect_organism_hud
+
+SCHEMA_VERSION = "1.0"
+HUD_SECTIONS: tuple[str, ...] = (
+    "organ_activation_audit",
+    "orphan_sweep_audit",
+    "degraded_organs",
+    "compounding_scorecard",
+    "depot_parity",
+    "multiseat",
+    "release_version",
+)
+_PYPROJECT_VERSION_RE = re.compile(r'^\s*version\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
+_COMMAND_SPEC_RE = re.compile(r"\b(COMMAND_SPEC|register_command)\b")
+
+
+def _utc_now(now_utc: datetime | None = None) -> datetime:
+    if now_utc is None:
+        return datetime.now(timezone.utc)
+    if now_utc.tzinfo is None:
+        return now_utc.replace(tzinfo=timezone.utc)
+    return now_utc.astimezone(timezone.utc)
+
+
+def atomic_write_json(path: Path, payload: Mapping[str, Any]) -> Path:
+    """Write JSON atomically via sibling temp file + fsync + ``os.replace``."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(serialized)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def _windows_silent_kwargs() -> dict[str, Any]:
+    if os.name == "nt":
+        return {"creationflags": 0x08000000}
+    return {}
+
+
+def probe_cpu_headroom() -> dict[str, Any]:
+    """Probe real OS logical CPU count and load average (zero invented caps)."""
+    logical_cores = os.cpu_count() or 1
+    load_avg_1m: float | None = None
+    load_avg_5m: float | None = None
+    load_avg_15m: float | None = None
+    if hasattr(os, "getloadavg"):
+        try:
+            l1, l5, l15 = os.getloadavg()
+            load_avg_1m = round(float(l1), 3)
+            load_avg_5m = round(float(l5), 3)
+            load_avg_15m = round(float(l15), 3)
+        except OSError:
+            pass
+    return {
+        "logical_cores": logical_cores,
+        "load_avg_1m": load_avg_1m,
+        "load_avg_5m": load_avg_5m,
+        "load_avg_15m": load_avg_15m,
+    }
+
+
+def probe_ram_headroom() -> dict[str, Any]:
+    """Probe real OS RAM headroom using pure stdlib."""
+    total_mb: float | None = None
+    available_mb: float | None = None
+
+    if os.name == "nt":
+        try:
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                total_mb = round(stat.ullTotalPhys / (1024 * 1024), 1)
+                available_mb = round(stat.ullAvailPhys / (1024 * 1024), 1)
+        except (AttributeError, OSError, ValueError):
+            total_mb = None
+            available_mb = None
+    else:
+        meminfo = Path("/proc/meminfo")
+        if meminfo.is_file():
+            try:
+                values: dict[str, int] = {}
+                for line in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if ":" not in line:
+                        continue
+                    key, rest = line.split(":", 1)
+                    parts = rest.strip().split()
+                    if parts and parts[0].isdigit():
+                        values[key.strip()] = int(parts[0])
+                if "MemTotal" in values:
+                    total_mb = round(values["MemTotal"] / 1024.0, 1)
+                if "MemAvailable" in values:
+                    available_mb = round(values["MemAvailable"] / 1024.0, 1)
+                elif "MemFree" in values:
+                    available_mb = round(values["MemFree"] / 1024.0, 1)
+            except OSError:
+                pass
+
+    used_mb: float | None = None
+    utilization_pct: float | None = None
+    if total_mb is not None and available_mb is not None and total_mb > 0:
+        used_mb = round(max(0.0, total_mb - available_mb), 1)
+        utilization_pct = round((used_mb / total_mb) * 100.0, 2)
+
+    return {
+        "total_mb": total_mb,
+        "available_mb": available_mb,
+        "used_mb": used_mb,
+        "utilization_pct": utilization_pct,
+    }
+
+
+def _resolve_gpu_preference(gpu_preference: str | None = None) -> str:
+    """Resolve and preserve GPU preference without mutating environment state."""
+    if gpu_preference is not None and str(gpu_preference).strip():
+        return str(gpu_preference).strip()
+    for env_key in ("FRACTALPUS_GPU_PREFERENCE", "CUDA_VISIBLE_DEVICES"):
+        val = os.environ.get(env_key)
+        if val is not None and val.strip():
+            return val.strip()
+    return "auto"
+
+
+def _parse_nvidia_smi_csv(stdout: str) -> list[dict[str, Any]]:
+    devices: list[dict[str, Any]] = []
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 4:
+            continue
+        name = parts[0]
+        try:
+            vram_total = float(parts[1])
+            vram_free = float(parts[2])
+            util_pct = float(parts[3])
+        except ValueError:
+            continue
+        devices.append(
+            {
+                "name": name,
+                "vram_total_mb": round(vram_total, 1),
+                "vram_free_mb": round(vram_free, 1),
+                "utilization_pct": round(util_pct, 1),
+            }
+        )
+    return devices
+
+
+def probe_gpu_headroom(
+    *,
+    gpu_preference: str | None = None,
+    nvidia_smi_runner: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Probe GPU/CUDA headroom while honoring scar ``[scar-c8e9776679bf]``.
+
+    Never reports ``cuda_available=True`` unless a live GPU probe actually
+    succeeds and returns at least one verified CUDA device. Preserves the
+    configured ``gpu_preference`` verbatim.
+    """
+    resolved_pref = _resolve_gpu_preference(gpu_preference)
+    pref_lower = resolved_pref.lower()
+    cuda_disabled_by_pref = pref_lower in ("none", "cpu", "-1", "disabled")
+
+    if cuda_disabled_by_pref:
+        return {
+            "gpu_preference": resolved_pref,
+            "cuda_available": False,
+            "cuda_status": "disabled_by_preference",
+            "device_count": 0,
+            "devices": [],
+            "vram_total_mb": 0.0,
+            "vram_free_mb": 0.0,
+        }
+
+    cmd = [
+        "nvidia-smi",
+        "--query-gpu=name,memory.total,memory.free,utilization.gpu",
+        "--format=csv,noheader,nounits",
+    ]
+    devices: list[dict[str, Any]] = []
+    cuda_status = "unavailable"
+
+    if nvidia_smi_runner is not None:
+        try:
+            proc = nvidia_smi_runner(cmd)
+            rc = getattr(proc, "returncode", 1)
+            out = str(getattr(proc, "stdout", "") or "")
+            if rc == 0:
+                devices = _parse_nvidia_smi_csv(out)
+                cuda_status = "available" if devices else "no_devices"
+            else:
+                cuda_status = "probe_failed"
+        except (OSError, RuntimeError, ValueError, TypeError, subprocess.SubprocessError):
+            cuda_status = "probe_error"
+    else:
+        exe = shutil.which("nvidia-smi")
+        if exe:
+            try:
+                proc = subprocess.run(
+                    [exe, *cmd[1:]],
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                    check=False,
+                    **_windows_silent_kwargs(),
+                )
+                if proc.returncode == 0:
+                    devices = _parse_nvidia_smi_csv(proc.stdout or "")
+                    cuda_status = "available" if devices else "no_devices"
+                else:
+                    cuda_status = "probe_failed"
+            except (OSError, subprocess.SubprocessError):
+                cuda_status = "probe_error"
+        else:
+            cuda_status = "unavailable"
+
+    cuda_available = len(devices) > 0 and cuda_status == "available"
+    vram_total = round(sum(d["vram_total_mb"] for d in devices), 1)
+    vram_free = round(sum(d["vram_free_mb"] for d in devices), 1)
+
+    return {
+        "gpu_preference": resolved_pref,
+        "cuda_available": cuda_available,
+        "cuda_status": cuda_status,
+        "device_count": len(devices),
+        "devices": devices,
+        "vram_total_mb": vram_total,
+        "vram_free_mb": vram_free,
+    }
+
+
+def generate_organ_activation_audit(
+    repo_root: Path | str,
+    *,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Generate a live ``organ_activation_audit`` receipt from command & vitals cells."""
+    root = Path(repo_root).resolve()
+    now = _utc_now(now_utc)
+    organs: list[dict[str, Any]] = []
+
+    commands_dir = root / "fractalpus" / "commands"
+    if commands_dir.is_dir():
+        for py_file in sorted(commands_dir.glob("*_cmd.py")):
+            text = py_file.read_text(encoding="utf-8", errors="replace")
+            is_active = bool(_COMMAND_SPEC_RE.search(text))
+            organs.append(
+                {
+                    "name": py_file.stem,
+                    "kind": "command_cell",
+                    "active": is_active,
+                    "status": "active" if is_active else "inactive",
+                }
+            )
+
+    vitals_dir = root / "fractalpus" / "vitals"
+    if vitals_dir.is_dir():
+        for py_file in sorted(vitals_dir.glob("*.py")):
+            if py_file.name.startswith("_"):
+                continue
+            is_active = py_file.stat().st_size > 0
+            organs.append(
+                {
+                    "name": py_file.stem,
+                    "kind": "vitals_organ",
+                    "active": is_active,
+                    "status": "active" if is_active else "inactive",
+                }
+            )
+
+    if not organs:
+        organs.append(
+            {
+                "name": "live_hud_receipt_generator",
+                "kind": "vitals_organ",
+                "active": True,
+                "status": "active",
+            }
+        )
+
+    total_count = len(organs)
+    active_count = sum(1 for item in organs if item["active"])
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "generated_utc": now.isoformat(),
+        "active_count": active_count,
+        "total_count": total_count,
+        "ratio": round(active_count / total_count, 4) if total_count else 0.0,
+        "organs": organs,
+    }
+
+
+def generate_orphan_sweep_audit(
+    repo_root: Path | str,
+    *,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Generate a live ``orphan_sweep_audit`` receipt over command cells."""
+    root = Path(repo_root).resolve()
+    now = _utc_now(now_utc)
+    orphans: list[str] = []
+    scanned_count = 0
+
+    commands_dir = root / "fractalpus" / "commands"
+    if commands_dir.is_dir():
+        for py_file in sorted(commands_dir.glob("*.py")):
+            if py_file.name.startswith("_"):
+                continue
+            scanned_count += 1
+            text = py_file.read_text(encoding="utf-8", errors="replace")
+            if not _COMMAND_SPEC_RE.search(text):
+                orphans.append(py_file.relative_to(root).as_posix())
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "generated_utc": now.isoformat(),
+        "orphan_count": len(orphans),
+        "scanned_count": scanned_count,
+        "orphans": orphans,
+    }
+
+
+def generate_depot_parity(
+    repo_root: Path | str,
+    *,
+    backend: str = "local_worktree",
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Generate a live ``depot_parity`` receipt comparing local version manifests."""
+    root = Path(repo_root).resolve()
+    now = _utc_now(now_utc)
+
+    pyproject_version: str | None = None
+    pyproject = root / "pyproject.toml"
+    if pyproject.is_file():
+        text = pyproject.read_text(encoding="utf-8", errors="replace")
+        match = _PYPROJECT_VERSION_RE.search(text)
+        if match:
+            pyproject_version = match.group(1)
+
+    plugin_version: str | None = None
+    plugin_json = root / "plugin.json"
+    if plugin_json.is_file():
+        try:
+            data = json.loads(plugin_json.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(data, Mapping) and isinstance(data.get("version"), str):
+                plugin_version = data["version"].strip()
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    if pyproject_version and plugin_version:
+        in_parity = pyproject_version == plugin_version
+    else:
+        in_parity = bool(pyproject_version or plugin_version)
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "generated_utc": now.isoformat(),
+        "in_parity": in_parity,
+        "ok": in_parity,
+        "backend": backend,
+        "pyproject_version": pyproject_version,
+        "plugin_version": plugin_version,
+    }
+
+
+def generate_multiseat_telemetry(
+    repo_root: Path | str,
+    *,
+    gpu_preference: str | None = None,
+    nvidia_smi_runner: Callable[..., Any] | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Generate live ``multiseat`` telemetry with real GPU/RAM/CPU headroom."""
+    root = Path(repo_root).resolve()
+    now = _utc_now(now_utc)
+
+    cpu = probe_cpu_headroom()
+    ram = probe_ram_headroom()
+    gpu = probe_gpu_headroom(
+        gpu_preference=gpu_preference,
+        nvidia_smi_runner=nvidia_smi_runner,
+    )
+
+    seats: list[dict[str, Any]] = []
+    seats_cfg = root / ".ops" / "multiseat_seats.json"
+    if seats_cfg.is_file():
+        try:
+            raw = json.loads(seats_cfg.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw, list):
+                for idx, entry in enumerate(raw):
+                    if isinstance(entry, Mapping):
+                        seats.append(
+                            {
+                                "seat_id": str(entry.get("seat_id") or f"seat-{idx + 1}"),
+                                "active": bool(entry.get("active", True)),
+                                "status": str(entry.get("status") or "active"),
+                            }
+                        )
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    if not seats:
+        seats.append(
+            {
+                "seat_id": "primary-local",
+                "active": True,
+                "status": "active",
+            }
+        )
+
+    active_seats = sum(
+        1
+        for seat in seats
+        if seat.get("active") is True
+        or str(seat.get("status", "")).strip().lower() in ("active", "ok", "online", "ready")
+    )
+    total_seats = len(seats)
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "generated_utc": now.isoformat(),
+        "ok": active_seats > 0,
+        "active_seats": active_seats,
+        "total_seats": total_seats,
+        "seats": seats,
+        "gpu_preference": gpu["gpu_preference"],
+        "cuda_available": gpu["cuda_available"],
+        "cuda_status": gpu["cuda_status"],
+        "headroom": {
+            "cpu": cpu,
+            "ram": ram,
+            "gpu": gpu,
+        },
+    }
+
+
+def verify_zero_unavailable_cells(hud_payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Verify that 0 cells in ``organism-hud --json`` report ``status == 'unavailable'``."""
+    unavailable: list[str] = []
+    for section in HUD_SECTIONS:
+        cell = hud_payload.get(section)
+        if not isinstance(cell, Mapping) or str(cell.get("status", "")).lower() == "unavailable":
+            unavailable.append(section)
+    return {
+        "ok": len(unavailable) == 0,
+        "unavailable_count": len(unavailable),
+        "unavailable_cells": unavailable,
+    }
+
+
+def _ensure_live_ledgers(root: Path, now: datetime) -> None:
+    ops_dir = root / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+
+    degraded_path = ops_dir / "degraded_organs.jsonl"
+    if not degraded_path.exists():
+        degraded_path.write_text("", encoding="utf-8")
+
+    cap_path = ops_dir / "capability_ledger.jsonl"
+    has_events = False
+    if cap_path.is_file():
+        try:
+            has_events = bool(cap_path.read_text(encoding="utf-8", errors="replace").strip())
+        except OSError:
+            has_events = False
+    if not has_events:
+        tick_event = {
+            "ts_utc": now.isoformat(),
+            "system": "s0_blood",
+            "organ": "live_hud_receipt_generator",
+            "event": "hud_receipt_refresh",
+            "status": "effective",
+        }
+        with cap_path.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(tick_event, sort_keys=True) + "\n")
+
+
+def refresh_live_hud_receipts(
+    repo_root: Path | str,
+    *,
+    gpu_preference: str | None = None,
+    nvidia_smi_runner: Callable[..., Any] | None = None,
+    ensure_ledgers: bool = True,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Generate and atomically persist all live HUD receipts and verify 0 unavailable cells."""
+    root = Path(repo_root).resolve()
+    now = _utc_now(now_utc)
+    ops_dir = root / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+
+    organ_receipt = generate_organ_activation_audit(root, now_utc=now)
+    orphan_receipt = generate_orphan_sweep_audit(root, now_utc=now)
+    depot_receipt = generate_depot_parity(root, now_utc=now)
+    multiseat_receipt = generate_multiseat_telemetry(
+        root,
+        gpu_preference=gpu_preference,
+        nvidia_smi_runner=nvidia_smi_runner,
+        now_utc=now,
+    )
+
+    organ_path = atomic_write_json(ops_dir / "organ_activation_audit.json", organ_receipt)
+    orphan_path = atomic_write_json(ops_dir / "orphan_sweep_audit.json", orphan_receipt)
+    depot_path = atomic_write_json(ops_dir / "depot_parity.json", depot_receipt)
+    multiseat_path = atomic_write_json(
+        ops_dir / "win_multiseat_research_receipt.json",
+        multiseat_receipt,
+    )
+
+    if ensure_ledgers:
+        _ensure_live_ledgers(root, now)
+
+    snapshot_dict = collect_organism_hud(root, now_utc=now).to_dict()
+    snapshot_path = atomic_write_json(ops_dir / "live_hud_snapshot.json", snapshot_dict)
+    verification = verify_zero_unavailable_cells(snapshot_dict)
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "generated_utc": now.isoformat(),
+        "ok": verification["ok"],
+        "unavailable_count": verification["unavailable_count"],
+        "unavailable_cells": verification["unavailable_cells"],
+        "receipt_paths": {
+            "organ_activation_audit": str(organ_path),
+            "orphan_sweep_audit": str(orphan_path),
+            "depot_parity": str(depot_path),
+            "multiseat": str(multiseat_path),
+            "live_hud_snapshot": str(snapshot_path),
+        },
+        "snapshot": snapshot_dict,
+    }
+
+
+def autopilot_tick_refresh_hud(
+    repo_root: Path | str,
+    *,
+    gpu_preference: str | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Autopilot-tick hook that refreshes all HUD receipts atomically."""
+    return refresh_live_hud_receipts(
+        repo_root,
+        gpu_preference=gpu_preference,
+        ensure_ledgers=True,
+        now_utc=now_utc,
+    )

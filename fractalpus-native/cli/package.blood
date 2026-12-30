@@ -29,6 +29,8 @@ Package {
         Dep { name: "fractalpus_intel", source: .Path { path: "../intel" }, caps: [.Env, .Fs, .Stdio] }
         Dep { name: "fractalpus_lifecycle", source: .Path { path: "../lifecycle" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
         Dep { name: "world_ring_shm", source: .Path { path: "../world_ring_shm" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
+        Dep { name: "cli_doctor_fast", source: .Path { path: "../cli_doctor_fast" }, caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "bus_status_fast", source: .Path { path: "../bus_status_fast" }, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "sys_ffi", source: .Path { path: "../sys_ffi" }, caps: [.Fs, .Process], allow_ffi: true }
     ]
 }

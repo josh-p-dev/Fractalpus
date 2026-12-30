@@ -1,0 +1,166 @@
+namespace smartscript_dag_s0
+
+@derive(std.Json)
+pub struct CrystallizeRequest {
+    pub tokens: Vec<str>
+    pub min_ngram: u64
+    pub max_ngram: u64
+    pub min_support: u64
+    pub top: u64
+}
+
+@derive(std.Json)
+pub struct MotifEntry {
+    pub ngram: Vec<str>
+    pub key: str
+    pub count: u64
+    pub length: u64
+    pub score_x1000: u64
+    pub steps_saved_per_run: u64
+    pub total_steps_saved: u64
+}
+
+@derive(std.Json)
+pub struct CrystallizeResponse {
+    pub ok: bool
+    pub backend: str
+    pub motif_count: u64
+    pub motifs: Vec<MotifEntry>
+    pub error: str
+    pub error_code: str
+}
+
+priv fn crystallize_err(code: str, msg: str) -> CrystallizeResponse {
+    CrystallizeResponse {
+        ok: false
+        backend: "blood_s0"
+        motif_count: 0
+        motifs: []
+        error: msg.clone()
+        error_code: code.clone()
+    }
+}
+
+priv fn join_tokens(tokens: [str], start: u64, length: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for offset in 0..length {
+        if (offset > 0) {
+            out.push_str(" -> ")
+        }
+        out.push_str(tokens[start + offset])
+    }
+    out.to_str() catch { std.Malformed { .. } => tokens[start].clone() }
+}
+
+priv fn motif_comes_before(a: MotifEntry, b: MotifEntry) -> bool {
+    if (a.count != b.count) {
+        return a.count > b.count
+    }
+    if (a.length != b.length) {
+        return a.length > b.length
+    }
+    a.key < b.key
+}
+
+pub fn crystallize_motifs(req: CrystallizeRequest) -> CrystallizeResponse needs { std.sys.Random } {
+    if (req.min_ngram == 0 || req.max_ngram < req.min_ngram) {
+        return crystallize_err("INVALID_NGRAM_RANGE", "min_ngram must be >= 1 and <= max_ngram")
+    }
+
+    let counts: std.SecureMap<str, u64> = std.SecureMap.new() catch {
+        std.sys.IoError { .. } => return crystallize_err("RNG_ERROR", "failed to initialize secure map")
+    }
+
+    let unique_keys: Vec<str> = []
+    let unique_ngrams: Vec<Vec<str>> = []
+    let unique_lengths: Vec<u64> = []
+
+    let n_tokens = req.tokens.len()
+    let tokens_view = req.tokens.view_of()
+
+    let ng_len = req.min_ngram
+    while (ng_len <= req.max_ngram) {
+        if (ng_len <= n_tokens) {
+            let max_start = n_tokens - ng_len
+            let start: u64 = 0
+            while (start <= max_start) {
+                let key = join_tokens(tokens_view, start, ng_len)
+                if (counts.contains(key)) {
+                    let prev = counts.get(key) catch { NotFound { .. } => 0u64 }
+                    counts.insert(key, prev + 1)
+                } else {
+                    counts.insert(key.clone(), 1)
+                    unique_keys.push(key)
+                    let ngram_vec: Vec<str> = Vec.with_capacity(ng_len)
+                    for offset in 0..ng_len {
+                        ngram_vec.push(req.tokens[start + offset].clone())
+                    }
+                    unique_ngrams.push(ngram_vec)
+                    unique_lengths.push(ng_len)
+                }
+                start += 1
+            }
+        }
+        ng_len += 1
+    }
+
+    let min_sup = if (req.min_support == 0) { 1u64 } else { req.min_support }
+    let motifs: Vec<MotifEntry> = []
+
+    for i in 0..unique_keys.len() {
+        let key = unique_keys[i]
+        let count = counts.get(key) catch { NotFound { .. } => 0u64 }
+        if (count >= min_sup) {
+            let length = unique_lengths[i]
+            let score_x1000 = count * length * 1000u64
+            let steps_saved_per_run = if (length > 1) { length - 1 } else { 1u64 }
+            let total_steps_saved = steps_saved_per_run * count
+            motifs.push(MotifEntry {
+                ngram: unique_ngrams[i].clone()
+                key: key.clone()
+                count: count
+                length: length
+                score_x1000: score_x1000
+                steps_saved_per_run: steps_saved_per_run
+                total_steps_saved: total_steps_saved
+            })
+        }
+    }
+
+    // Deterministic insertion sort: count desc, length desc, key asc
+    let m_len = motifs.len()
+    let i: u64 = 1
+    while (i < m_len) {
+        let j = i
+        while (j > 0) {
+            if (motif_comes_before(motifs[j], motifs[j - 1])) {
+                let tmp = motifs[j - 1].clone()
+                motifs[j - 1] = motifs[j].clone()
+                motifs[j] = tmp
+                j -= 1
+            } else {
+                break
+            }
+        }
+        i += 1
+    }
+
+    let final_motifs: Vec<MotifEntry> = if (req.top > 0 && req.top < motifs.len()) {
+        let sliced: Vec<MotifEntry> = Vec.with_capacity(req.top)
+        for k in 0..req.top {
+            sliced.push(motifs[k].clone())
+        }
+        sliced
+    } else {
+        motifs
+    }
+
+    CrystallizeResponse {
+        ok: true
+        backend: "blood_s0"
+        motif_count: final_motifs.len()
+        motifs: final_motifs
+        error: ""
+        error_code: ""
+    }
+}

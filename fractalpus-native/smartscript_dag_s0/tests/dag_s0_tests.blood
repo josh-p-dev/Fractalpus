@@ -1,0 +1,130 @@
+namespace smartscript_dag_s0
+
+priv fn make_node(id: str, kind: str, deps: Vec<str>, spec_json: str) -> DagNodeInput {
+    DagNodeInput {
+        id: id.clone()
+        kind: kind.clone()
+        depends_on: deps.clone()
+        spec_json: spec_json.clone()
+    }
+}
+
+test "diamond dag produces topological waves and deterministic dep hashes" {
+    provide { std.sys.Host } {
+        let req1 = DagTopoRequest {
+            plan_id: "plan-diamond"
+            nodes: [
+                make_node("a", "noop", [], "{}")
+                make_node("b", "echo", ["a"], "{\"msg\":\"b\"}")
+                make_node("c", "echo", ["a"], "{\"msg\":\"c\"}")
+                make_node("d", "merge", ["b", "c"], "{}")
+            ]
+        }
+        let req2 = DagTopoRequest {
+            plan_id: "plan-diamond"
+            nodes: [
+                make_node("a", "noop", [], "{}")
+                make_node("b", "echo", ["a"], "{\"msg\":\"b\"}")
+                make_node("c", "echo", ["a"], "{\"msg\":\"c\"}")
+                make_node("d", "merge", ["b", "c"], "{}")
+            ]
+        }
+        let r1 = resolve_dag_topo(req1)
+        let r2 = resolve_dag_topo(req2)
+        assert(r1.ok)
+        assert(r1.backend == "blood_s0")
+        assert(r1.plan_id == "plan-diamond")
+        assert(r1.topo_order.len() == 4)
+        assert(r1.topo_order[0] == "a")
+        assert(r1.topo_order[1] == "b")
+        assert(r1.topo_order[2] == "c")
+        assert(r1.topo_order[3] == "d")
+        assert(r1.waves.len() == 3)
+        assert(r1.waves[0].len() == 1)
+        assert(r1.waves[0][0] == "a")
+        assert(r1.waves[1].len() == 2)
+        assert(r1.waves[1][0] == "b")
+        assert(r1.waves[1][1] == "c")
+        assert(r1.waves[2].len() == 1)
+        assert(r1.waves[2][0] == "d")
+        assert(r1.node_dep_hashes.len() == 4)
+        assert(r1.node_dep_hashes[0].dep_hash.len() == 16)
+        assert(r1.plan_dep_hash.len() == 16)
+        assert(r1.plan_dep_hash == r2.plan_dep_hash)
+        assert(r1.node_dep_hashes[3].dep_hash == r2.node_dep_hashes[3].dep_hash)
+    }
+}
+
+test "cycle detection rejects cyclic dag" {
+    provide { std.sys.Host } {
+        let req = DagTopoRequest {
+            plan_id: "plan-cycle"
+            nodes: [
+                make_node("a", "noop", ["b"], "{}")
+                make_node("b", "noop", ["a"], "{}")
+            ]
+        }
+        let resp = resolve_dag_topo(req)
+        assert(!resp.ok)
+        assert(resp.error_code == "CYCLE_DETECTED")
+    }
+}
+
+test "missing dependency is rejected" {
+    provide { std.sys.Host } {
+        let req = DagTopoRequest {
+            plan_id: "plan-missing"
+            nodes: [
+                make_node("a", "noop", ["ghost"], "{}")
+            ]
+        }
+        let resp = resolve_dag_topo(req)
+        assert(!resp.ok)
+        assert(resp.error_code == "MISSING_DEPENDENCY")
+    }
+}
+
+test "duplicate node id is rejected" {
+    provide { std.sys.Host } {
+        let req = DagTopoRequest {
+            plan_id: "plan-dup"
+            nodes: [
+                make_node("a", "noop", [], "{}")
+                make_node("a", "noop", [], "{}")
+            ]
+        }
+        let resp = resolve_dag_topo(req)
+        assert(!resp.ok)
+        assert(resp.error_code == "DUPLICATE_NODE_ID")
+    }
+}
+
+test "motif crystallization scores sorts and truncates top-k" {
+    provide { std.sys.Host } {
+        let req = CrystallizeRequest {
+            tokens: ["open", "click", "type", "open", "click", "type", "open", "click"]
+            min_ngram: 2
+            max_ngram: 3
+            min_support: 2
+            top: 2
+        }
+        let resp = crystallize_motifs(req)
+        assert(resp.ok)
+        assert(resp.backend == "blood_s0")
+        assert(resp.motif_count == 2)
+        assert(resp.motifs.len() == 2)
+        // "open -> click" appears 3 times (len 2); "click -> type -> open" appears 2 times (len 3, alphabetically before "open -> click -> type")
+        assert(resp.motifs[0].key == "open -> click")
+        assert(resp.motifs[0].count == 3)
+        assert(resp.motifs[0].length == 2)
+        assert(resp.motifs[0].score_x1000 == 6000)
+        assert(resp.motifs[0].steps_saved_per_run == 1)
+        assert(resp.motifs[0].total_steps_saved == 3)
+        assert(resp.motifs[1].key == "click -> type -> open")
+        assert(resp.motifs[1].count == 2)
+        assert(resp.motifs[1].length == 3)
+        assert(resp.motifs[1].score_x1000 == 6000)
+        assert(resp.motifs[1].steps_saved_per_run == 2)
+        assert(resp.motifs[1].total_steps_saved == 4)
+    }
+}

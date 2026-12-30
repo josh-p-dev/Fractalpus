@@ -1,0 +1,135 @@
+namespace smartscript_dag_s0
+
+priv fn read_input_json(input_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (!input_path.is_empty()) {
+        let text = std.sys.Fs.read_text(input_path) catch {
+            std.sys.IoError { .. } => return .None
+            std.Malformed { .. } => return .None
+        }
+        .Some(text)
+    } else {
+        let buf = std.bytes.Bytes.new()
+        let _ = std.sys.Stdio.read_in(mut buf)?
+        let text = buf.to_str() catch {
+            std.Malformed { .. } => return .None
+        }
+        .Some(text)
+    }
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = if (args.len() > 0) { args[0].clone() } else { "--version" }
+    if (cmd == "--version" || cmd == "-V" || cmd == "version") {
+        std.sys.Stdio.write_out("smartscript_dag_s0 0.1.0\n")?
+        return 0
+    }
+
+    let input_path = ""
+    let i: u64 = 1
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "--input" && i + 1 < args.len()) {
+            input_path = args[i + 1].clone()
+            i += 1
+        }
+        i += 1
+    }
+
+    if (cmd == "topo") {
+        let raw_opt = read_input_json(input_path)?
+        if (raw_opt is .Some(raw_json)) {
+            let req = std.json.decode<DagTopoRequest>(raw_json) catch {
+                std.json.Bad { .. } => {
+                    let err_out = std.json.encode(DagTopoResponse {
+                        ok: false
+                        backend: "blood_s0"
+                        plan_id: ""
+                        topo_order: []
+                        waves: []
+                        node_dep_hashes: []
+                        plan_dep_hash: ""
+                        error: "failed to decode DagTopoRequest JSON"
+                        error_code: "INVALID_JSON"
+                    })
+                    std.sys.Stdio.write_out(err_out)?
+                    std.sys.Stdio.write_out("\n")?
+                    return 1
+                }
+            }
+            let resp = resolve_dag_topo(req)
+            let out = std.json.encode(resp)
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            if (resp.ok) { 0 } else { 1 }
+        } else {
+            let err_out = std.json.encode(DagTopoResponse {
+                ok: false
+                backend: "blood_s0"
+                plan_id: ""
+                topo_order: []
+                waves: []
+                node_dep_hashes: []
+                plan_dep_hash: ""
+                error: "failed to read input"
+                error_code: "IO_ERROR"
+            })
+            std.sys.Stdio.write_out(err_out)?
+            std.sys.Stdio.write_out("\n")?
+            1
+        }
+    } else if (cmd == "crystallize") {
+        let raw_opt = read_input_json(input_path)?
+        if (raw_opt is .Some(raw_json)) {
+            let req = std.json.decode<CrystallizeRequest>(raw_json) catch {
+                std.json.Bad { .. } => {
+                    let err_out = std.json.encode(CrystallizeResponse {
+                        ok: false
+                        backend: "blood_s0"
+                        motif_count: 0
+                        motifs: []
+                        error: "failed to decode CrystallizeRequest JSON"
+                        error_code: "INVALID_JSON"
+                    })
+                    std.sys.Stdio.write_out(err_out)?
+                    std.sys.Stdio.write_out("\n")?
+                    return 1
+                }
+            }
+            let resp = crystallize_motifs(req)
+            let out = std.json.encode(resp)
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            if (resp.ok) { 0 } else { 1 }
+        } else {
+            let err_out = std.json.encode(CrystallizeResponse {
+                ok: false
+                backend: "blood_s0"
+                motif_count: 0
+                motifs: []
+                error: "failed to read input"
+                error_code: "IO_ERROR"
+            })
+            std.sys.Stdio.write_out(err_out)?
+            std.sys.Stdio.write_out("\n")?
+            1
+        }
+    } else {
+        std.sys.Stdio.write_out("unknown subcommand\n")?
+        1
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

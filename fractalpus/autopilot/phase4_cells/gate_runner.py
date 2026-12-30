@@ -228,6 +228,7 @@ def run_phase4_semantic_gate(
     command_runner: Callable[..., Any] | None = None,
     pytest_runner: Callable[..., Any] | None = None,
     timeout_s: float = 60.0,
+    allow_gpu_in_eval_worktrees: bool | None = None,
 ) -> Phase4GateResult:
     """Execute the 3-stage fail-closed Phase-4 Semantic Verification Gate."""
     t0 = time.perf_counter()
@@ -403,7 +404,13 @@ def run_phase4_semantic_gate(
             else:
                 pytest_env: dict[str, str] | None = None
                 if command_runner is None:
-                    pytest_env = dict(os.environ)
+                    from fractalpus.autopilot.merge_train_v2 import build_eval_subprocess_env
+
+                    pytest_env = build_eval_subprocess_env(
+                        root,
+                        os.environ,
+                        allow_gpu=allow_gpu_in_eval_worktrees,
+                    )
                     pp_entries: list[str] = [str(root)]
                     src_dir = root / "src"
                     if src_dir.is_dir() and not (src_dir / "__init__.py").is_file():

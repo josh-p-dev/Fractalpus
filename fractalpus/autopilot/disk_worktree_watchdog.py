@@ -57,9 +57,11 @@ def collect_active_shift_worktree_info(
                 if entry.is_file() and entry.suffix == ".json":
                     card_files.append(entry)
                 elif entry.is_dir():
-                    card_json = entry / "card.json"
-                    if card_json.is_file():
-                        card_files.append(card_json)
+                    for card_name in ("card.json", "pcp_card.json"):
+                        card_json = entry / card_name
+                        if card_json.is_file():
+                            card_files.append(card_json)
+                            break
         except OSError:
             continue
 
@@ -73,7 +75,7 @@ def collect_active_shift_worktree_info(
             status = str(data.get("status") or "active").strip().lower()
             if status in _RETIRED_SHIFT_STATUSES:
                 continue
-            for key in ("worktree", "worktree_path", "cwd", "workspace"):
+            for key in ("worktree", "worktree_path", "workspace_root", "cwd", "workspace"):
                 val = data.get(key)
                 if isinstance(val, str) and val.strip():
                     active_paths.add(_normalize_path(val.strip()))

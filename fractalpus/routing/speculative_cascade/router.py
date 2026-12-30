@@ -29,6 +29,10 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from fractalpus.routing._model_slugs import (
+    MODEL_SLUG_GEMINI_4_NEON_HIGH,
+    MODEL_SLUG_JEV_1_16_0,
+)
 from fractalpus.routing.subscription_arbitrage import (
     OPENROUTER_FLOOR_INPUT_USD_PER_1M,
     OPENROUTER_FLOOR_MODEL_ID,
@@ -41,10 +45,6 @@ from fractalpus.routing.thompson_bandit import (
     TYPESAFE_STD_2027_INPUT_USD_PER_1M,
     TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
     estimate_hosted_jev_cost_usd,
-)
-from scripts.config_loader import (
-    MODEL_SLUG_GEMINI_4_NEON_HIGH,
-    MODEL_SLUG_JEV_1_16_0,
 )
 
 from .pareto_meter import ParetoMeter

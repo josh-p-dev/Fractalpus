@@ -434,3 +434,85 @@ def test_live_cli_command_entrypoint_record_metrics_and_trust(
     trust_payload = json.loads(capsys.readouterr().out)
     assert trust_payload["replay_count"] == 1
     assert trust_payload["warnings"]["scar-cli-save"]["prevented_disaster_count"] == 1
+
+
+def test_routing_and_cli_modules_import_without_repo_root_scripts_package(
+    tmp_path: Path,
+) -> None:
+    """B3B-17: routing and CLI modules must not rely on bare `scripts.*` imports."""
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parent.parent
+    probe = """
+import importlib
+import json
+import os
+import sys
+
+repo_root_raw = sys.argv[1]
+repo_root = os.path.normcase(os.path.realpath(repo_root_raw))
+# Bind `fractalpus` from this checkout (not an older site-packages wheel),
+# then immediately strip repo_root and "" from sys.path before loading submodules.
+sys.path.insert(0, repo_root_raw)
+import fractalpus  # noqa: E402, F401
+expected_pkg = os.path.normcase(os.path.realpath(os.path.join(repo_root_raw, "fractalpus")))
+actual_pkg = os.path.normcase(os.path.realpath(os.path.dirname(fractalpus.__file__ or "")))
+assert actual_pkg == expected_pkg, f"Expected {expected_pkg}, got {actual_pkg}"
+
+for mod_name in [k for k in list(sys.modules) if k == "scripts" or k.startswith("scripts.")]:
+    del sys.modules[mod_name]
+sys.path[:] = [
+    entry
+    for entry in sys.path
+    if entry != "" and os.path.normcase(os.path.realpath(entry)) != repo_root
+]
+assert "scripts" not in sys.modules
+
+for mod_name in (
+    "fractalpus.commands.intervention_credit_cmd",
+    "fractalpus.routing.canonical_router",
+    "fractalpus.commands.cli_cells.cascade_router_cell",
+    "fractalpus.routing.speculative_cascade.router",
+):
+    importlib.import_module(mod_name)
+
+assert "scripts.config_loader" not in sys.modules
+if "scripts" in sys.modules:
+    # A `try: from scripts.summary_emitter` fallback in config_loader.py can bind
+    # an unrelated namespace package (e.g. win32/scripts); ensure it is NOT repo scripts/.
+    scripts_mod = sys.modules["scripts"]
+    scripts_paths = [
+        os.path.normcase(os.path.realpath(p))
+        for p in getattr(scripts_mod, "__path__", ())
+    ]
+    repo_scripts = os.path.normcase(os.path.realpath(os.path.join(repo_root_raw, "scripts")))
+    assert repo_scripts not in scripts_paths, f"Repo scripts loaded: {scripts_paths}"
+from fractalpus.routing._model_slugs import (
+    MODEL_SLUG_GEMINI_4_NEON_HIGH,
+    MODEL_SLUG_JEV_1_16_0,
+)
+
+assert isinstance(MODEL_SLUG_JEV_1_16_0, str) and MODEL_SLUG_JEV_1_16_0.strip()
+assert isinstance(MODEL_SLUG_GEMINI_4_NEON_HIGH, str) and MODEL_SLUG_GEMINI_4_NEON_HIGH.strip()
+print(
+    json.dumps(
+        {
+            "MODEL_SLUG_JEV_1_16_0": MODEL_SLUG_JEV_1_16_0,
+            "MODEL_SLUG_GEMINI_4_NEON_HIGH": MODEL_SLUG_GEMINI_4_NEON_HIGH,
+        }
+    )
+)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", probe, str(repo_root)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
+    payload = json.loads(proc.stdout.strip())
+    assert payload["MODEL_SLUG_JEV_1_16_0"]
+    assert payload["MODEL_SLUG_GEMINI_4_NEON_HIGH"]
+

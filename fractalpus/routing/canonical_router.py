@@ -22,6 +22,7 @@ from typing import Any, Protocol, runtime_checkable
 
 logger = logging.getLogger(__name__)
 
+from fractalpus.routing._model_slugs import MODEL_SLUG_JEV_1_16_0
 from fractalpus.routing.intervention_credit import (
     WarningTrustState,
     apply_intervention_credit_to_bandit,
@@ -40,7 +41,6 @@ from fractalpus.routing.thompson_bandit import (
     ContextualThompsonBandit,
     normalize_complexity_bucket,
 )
-from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
 
 
 @runtime_checkable

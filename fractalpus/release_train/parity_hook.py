@@ -88,12 +88,38 @@ def run_pre_tag_parity_gate(
             }
         )
 
-    ok = bool(base_res.ok and mirror_report.ok)
+    incomplete_strict_checks = bool(strict_mirror and not mirror_report.checks)
+    if incomplete_strict_checks:
+        merged_mismatches.append(
+            {
+                "file": "release_parity_mirror",
+                "label": "parity_mirror.incomplete_inspection",
+                "line": 1,
+                "found": "strict parity mirror returned zero checks",
+                "expected": "non-empty completed parity mirror checks",
+                "source": "release_parity_mirror",
+            }
+        )
+    elif mirror_report.ok is not True and not mirror_report.failures:
+        merged_mismatches.append(
+            {
+                "file": "release_parity_mirror",
+                "label": "parity_mirror.failure",
+                "line": 1,
+                "found": f"parity mirror reported ok={mirror_report.ok!r} status={mirror_report.status!r}",
+                "expected": "passing pre-release parity mirror invariant",
+                "source": "release_parity_mirror",
+            }
+        )
+
+    ok = bool(base_res.ok and (mirror_report.ok is True) and not incomplete_strict_checks)
     exit_code = 0 if ok else (int(mirror_report.exit_code) or int(base_res.exit_code) or 1)
     if ok:
         status = "ok"
-    elif not mirror_report.ok:
-        status = mirror_report.status
+    elif incomplete_strict_checks:
+        status = "failed"
+    elif mirror_report.ok is not True:
+        status = mirror_report.status or "failed"
     else:
         status = base_res.status
 

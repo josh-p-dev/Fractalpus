@@ -1297,6 +1297,14 @@ def _run_post_native_autonomic_guards(
     """Run post-native autonomic anti-bypass guards (fail-safe on import/runtime errors)."""
     merged_adv: dict[str, Any] | None = None
     try:
+        gh_mod = _load_guard_cell("github_mention_guard")
+        gh_res = gh_mod.evaluate_pre_tool_use(payload, event=event)
+        if _is_deny_response(gh_res):
+            return gh_res
+    except Exception as exc:
+        _log_stderr("github_mention_guard degraded", f"{type(exc).__name__}: {exc}")
+
+    try:
         auto_mod = _load_guard_cell("autonomic_organ_bypass_guard")
         auto_res = auto_mod.evaluate_pre_tool_use(payload, event=event)
         if _is_deny_response(auto_res):

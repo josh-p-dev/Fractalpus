@@ -35,7 +35,7 @@ pub struct CachedHitOutput {
     pub grounding_json: str
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct RegionBbox {
     pub x: u64
     pub y: u64
@@ -43,7 +43,7 @@ pub struct RegionBbox {
     pub h: u64
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct TileCoord {
     pub col: u64
     pub row: u64

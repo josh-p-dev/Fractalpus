@@ -24,6 +24,7 @@ _METRIC_KEYS = (
     "smartscript_hit_rate",
     "smartscript_zero_token_hit_rate",
     "four_system_cost_roi",
+    "live_cost_latency_governor",
     "worktree_hygiene",
     "organ_activations",
     "live_desktop_proof_pass_rate",
@@ -34,6 +35,7 @@ _METRIC_LABELS = {
     "smartscript_hit_rate": "SmartScript $0 hit rate",
     "smartscript_zero_token_hit_rate": "SmartScript zero-token hit rate",
     "four_system_cost_roi": "Four-system cost ROI",
+    "live_cost_latency_governor": "Live cost/latency/hit-rate governor",
     "worktree_hygiene": "Worktree hygiene",
     "organ_activations": "Organ activations",
     "live_desktop_proof_pass_rate": "Live desktop proof pass rate",
@@ -379,6 +381,29 @@ def _metric_smartscript_zero_token_hit_rate(ops_dir: Path) -> dict[str, Any]:
     }
 
 
+_TIER_TO_BREAKDOWN = {
+    "s0": "s0_blood",
+    "s1": "s1_jev",
+    "s2": "s2_embedded",
+}
+
+
+def _is_live_tier_receipt(record: dict[str, Any]) -> bool:
+    if _is_dry_run_receipt(record):
+        return False
+    if record.get("schema_version") == "live_tier_receipt.v1":
+        return True
+    return str(record.get("tier", "")).strip().lower() in _TIER_TO_BREAKDOWN
+
+
+def _is_live_tier_hit(record: dict[str, Any]) -> bool:
+    if isinstance(record.get("hit"), bool):
+        return bool(record["hit"])
+    if isinstance(record.get("cache_hit"), bool):
+        return bool(record["cache_hit"])
+    return _is_receipt_success(record)
+
+
 def _metric_four_system_cost_roi(ops_dir: Path) -> dict[str, Any]:
     records = _load_records_from_dir(ops_dir, "cost")
     records.extend(_load_records_from_dir(ops_dir, "cascade"))
@@ -397,6 +422,9 @@ def _metric_four_system_cost_roi(ops_dir: Path) -> dict[str, Any]:
             val = rec.get(key)
             if isinstance(val, (int, float)) and not isinstance(val, bool):
                 breakdown[key] += int(val)
+        tier_key = _TIER_TO_BREAKDOWN.get(str(rec.get("tier", "")).strip().lower())
+        if tier_key is not None and not _is_dry_run_receipt(rec):
+            breakdown[tier_key] += 1
 
     has_breakdown = any(v > 0 for v in breakdown.values())
     if not rois and not has_breakdown and savings_usd is None:
@@ -423,6 +451,197 @@ def _metric_four_system_cost_roi(ops_dir: Path) -> dict[str, Any]:
         "savings_usd": savings_usd,
         "breakdown": breakdown,
         "samples": len(records),
+    }
+
+
+def _compute_routing_weights_fail_open(live_receipts: list[dict[str, Any]]) -> dict[str, Any]:
+    try:
+        from fractalpus.intel.hook_accelerators import (
+            compute_compounding_routing_weights,
+        )
+
+        weights = compute_compounding_routing_weights(live_receipts)
+        if isinstance(weights, dict):
+            return weights
+    except (ImportError, AttributeError, TypeError, ValueError, RuntimeError):
+        return {"s0": 1.0, "s1": 1.0, "s2": 1.0}
+    return {"s0": 1.0, "s1": 1.0, "s2": 1.0}
+
+
+def _metric_live_cost_latency_governor(ops_dir: Path) -> dict[str, Any]:
+    records = _load_records_from_dir(ops_dir, "cost")
+    records.extend(_load_records_from_dir(ops_dir, "cascade"))
+    live_receipts = [rec for rec in records if _is_live_tier_receipt(rec)]
+
+    empty_tiers = {
+        tier: {
+            "count": 0,
+            "hit_rate_pct": None,
+            "avg_latency_ms": None,
+            "cost_per_task_usd": None,
+            "before_latency_ms": None,
+            "after_latency_ms": None,
+            "delta_latency_ms": None,
+            "before_cost_usd": None,
+            "after_cost_usd": None,
+            "delta_cost_usd": None,
+        }
+        for tier in ("s0", "s1", "s2")
+    }
+
+    if not live_receipts:
+        return {
+            "evidence_level": "unmeasured",
+            "current": None,
+            "before": None,
+            "after": None,
+            "delta": None,
+            "unit": "%",
+            "hit_rate_pct": {
+                "before": None,
+                "after": None,
+                "delta": None,
+                "current": None,
+            },
+            "latency_ms": {
+                "before": None,
+                "after": None,
+                "delta": None,
+                "avg": None,
+            },
+            "cost_per_task_usd": {
+                "before": None,
+                "after": None,
+                "delta": None,
+                "avg": None,
+                "total_usd": 0.0,
+            },
+            "tiers": empty_tiers,
+            "routing_weights": _compute_routing_weights_fail_open([]),
+            "hosted_jev_provenance": {
+                "observed": False,
+                "count": 0,
+                "models": [],
+                "provenances": [],
+                "local_only_claimed": False,
+            },
+            "samples": 0,
+        }
+
+    running_hits = 0
+    running_hit_rates: list[float] = []
+    latencies: list[float] = []
+    costs: list[float] = []
+
+    tier_hits: dict[str, int] = {"s0": 0, "s1": 0, "s2": 0}
+    tier_counts: dict[str, int] = {"s0": 0, "s1": 0, "s2": 0}
+    tier_latencies: dict[str, list[float]] = {"s0": [], "s1": [], "s2": []}
+    tier_costs: dict[str, list[float]] = {"s0": [], "s1": [], "s2": []}
+
+    jev_count = 0
+    jev_models: list[str] = []
+    jev_provenances: list[str] = []
+
+    for idx, rec in enumerate(live_receipts, start=1):
+        tier = str(rec.get("tier", "")).strip().lower()
+        is_hit = _is_live_tier_hit(rec)
+        if is_hit:
+            running_hits += 1
+        running_hit_rates.append(round((running_hits / idx) * 100.0, 2))
+
+        lat = _extract_float(rec, ("latency_ms", "elapsed_ms", "duration_ms"))
+        if lat is not None and lat >= 0:
+            latencies.append(lat)
+
+        cost = _extract_float(rec, ("cost_usd", "actual_cost_usd", "estimated_cost_usd"))
+        if cost is not None and cost >= 0:
+            costs.append(cost)
+
+        if tier in tier_counts:
+            tier_counts[tier] += 1
+            if is_hit:
+                tier_hits[tier] += 1
+            if lat is not None and lat >= 0:
+                tier_latencies[tier].append(lat)
+            if cost is not None and cost >= 0:
+                tier_costs[tier].append(cost)
+
+        model_val = str(rec.get("model", "")).strip()
+        prov_val = str(rec.get("provenance") or rec.get("provider") or "").strip()
+        engine_val = str(rec.get("engine", "")).strip()
+        is_jev = (
+            tier == "s1"
+            or "jev" in model_val.lower()
+            or "jev" in prov_val.lower()
+            or "jev" in engine_val.lower()
+        )
+        if is_jev:
+            jev_count += 1
+            if model_val and model_val not in jev_models:
+                jev_models.append(model_val)
+            if prov_val and prov_val not in jev_provenances:
+                jev_provenances.append(prov_val)
+
+    hit_before, hit_after, hit_delta = _compute_before_after(running_hit_rates)
+    lat_before, lat_after, lat_delta = _compute_before_after(latencies)
+    cost_before, cost_after, cost_delta = _compute_before_after(costs)
+
+    tiers_summary: dict[str, dict[str, Any]] = {}
+    for tier in ("s0", "s1", "s2"):
+        cnt = tier_counts[tier]
+        t_lats = tier_latencies[tier]
+        t_costs = tier_costs[tier]
+        t_lat_before, t_lat_after, t_lat_delta = _compute_before_after(t_lats)
+        t_cost_before, t_cost_after, t_cost_delta = _compute_before_after(t_costs)
+        tiers_summary[tier] = {
+            "count": cnt,
+            "hit_rate_pct": round((tier_hits[tier] / cnt) * 100.0, 2) if cnt > 0 else None,
+            "avg_latency_ms": round(sum(t_lats) / len(t_lats), 2) if t_lats else None,
+            "cost_per_task_usd": round(sum(t_costs) / len(t_costs), 6) if t_costs else None,
+            "before_latency_ms": round(t_lat_before, 2) if t_lat_before is not None else None,
+            "after_latency_ms": round(t_lat_after, 2) if t_lat_after is not None else None,
+            "delta_latency_ms": round(t_lat_delta, 2) if t_lat_delta is not None else None,
+            "before_cost_usd": round(t_cost_before, 6) if t_cost_before is not None else None,
+            "after_cost_usd": round(t_cost_after, 6) if t_cost_after is not None else None,
+            "delta_cost_usd": round(t_cost_delta, 6) if t_cost_delta is not None else None,
+        }
+
+    return {
+        "evidence_level": "live_verified",
+        "current": hit_after,
+        "before": hit_before,
+        "after": hit_after,
+        "delta": hit_delta,
+        "unit": "%",
+        "hit_rate_pct": {
+            "before": hit_before,
+            "after": hit_after,
+            "delta": hit_delta,
+            "current": hit_after,
+        },
+        "latency_ms": {
+            "before": round(lat_before, 2) if lat_before is not None else None,
+            "after": round(lat_after, 2) if lat_after is not None else None,
+            "delta": round(lat_delta, 2) if lat_delta is not None else None,
+            "avg": round(sum(latencies) / len(latencies), 2) if latencies else None,
+        },
+        "cost_per_task_usd": {
+            "before": round(cost_before, 6) if cost_before is not None else None,
+            "after": round(cost_after, 6) if cost_after is not None else None,
+            "delta": round(cost_delta, 6) if cost_delta is not None else None,
+            "avg": round(sum(costs) / len(costs), 6) if costs else None,
+            "total_usd": round(sum(costs), 6) if costs else 0.0,
+        },
+        "tiers": tiers_summary,
+        "routing_weights": _compute_routing_weights_fail_open(live_receipts),
+        "hosted_jev_provenance": {
+            "observed": jev_count > 0,
+            "count": jev_count,
+            "models": jev_models,
+            "provenances": jev_provenances,
+            "local_only_claimed": False,
+        },
+        "samples": len(live_receipts),
     }
 
 
@@ -565,6 +784,7 @@ def collect_compounding_scorecard(repo_root: str | Path | None = None) -> dict[s
         "smartscript_hit_rate": _metric_smartscript_hit_rate(ops_dir),
         "smartscript_zero_token_hit_rate": _metric_smartscript_zero_token_hit_rate(ops_dir),
         "four_system_cost_roi": _metric_four_system_cost_roi(ops_dir),
+        "live_cost_latency_governor": _metric_live_cost_latency_governor(ops_dir),
         "worktree_hygiene": _metric_worktree_hygiene(common_dir, ops_dir),
         "organ_activations": _metric_organ_activations(ops_dir),
         "live_desktop_proof_pass_rate": _metric_live_desktop_proof_pass_rate(ops_dir),
@@ -646,6 +866,15 @@ def format_compounding_scorecard(report: dict[str, Any]) -> str:
             receipt_count = entry.get("receipt_count", 0)
             native_text = f", native .blood: {native_rate}%" if native_rate is not None else ""
             detail = f"{current} {unit} ({receipt_count} receipts{native_text})".strip()
+        elif key == "live_cost_latency_governor":
+            lat_avg = (entry.get("latency_ms") or {}).get("avg")
+            cost_avg = (entry.get("cost_per_task_usd") or {}).get("avg")
+            parts = [f"hit rate {current}{unit}"]
+            if lat_avg is not None:
+                parts.append(f"avg latency {lat_avg} ms")
+            if cost_avg is not None:
+                parts.append(f"avg cost/task ${cost_avg:.6f}")
+            detail = ", ".join(parts)
         else:
             detail = f"{current} {unit}".strip()
 

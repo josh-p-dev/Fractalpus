@@ -368,6 +368,52 @@ class TestMultimodalCriticAndPurityAuditorGating:
         assert rich_m.active_frequency_bands >= 3
         assert rich_m.dynamic_range_db >= 3.0
 
+    def test_active_frequency_bands_handles_leading_silence_and_long_orchestral_wav(
+        self, tmp_path: Path
+    ) -> None:
+        """Multi-band audio with 2s leading silence & 8s duration reports >= 3 bands;
+        pure silence reports 0; single-tone sine reports 1."""
+        import math
+        import struct
+        import wave
+
+        sr = 44100
+
+        def _write_wav(path: Path, samples: list[float]) -> Path:
+            raw = struct.pack(
+                f"<{len(samples)}h",
+                *[max(-32767, min(32767, int(s * 32767.0))) for s in samples],
+            )
+            with wave.open(str(path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(raw)
+            return path
+
+        # 1. Pure silence -> 0 bands
+        silent_wav = _write_wav(tmp_path / "pure_silence.wav", [0.0] * (sr * 2))
+        silent_m = analyze_wav_audio(silent_wav, enforce_privacy_rail=False)
+        assert silent_m.active_frequency_bands == 0
+
+        # 2. Single-tone 440 Hz sine (8s) -> 1 band
+        sine_samples = [0.25 * math.sin(2.0 * math.pi * 440.0 * i / sr) for i in range(sr * 8)]
+        sine_wav = _write_wav(tmp_path / "single_sine_8s.wav", sine_samples)
+        sine_m = analyze_wav_audio(sine_wav, enforce_privacy_rail=False)
+        assert sine_m.active_frequency_bands == 1
+
+        # 3. 2s leading silence + 6s multi-band orchestral chord (non-exact-center musical notes)
+        lead_silence = [0.0] * (sr * 2)
+        notes_hz = (130.81, 261.63, 523.25, 1318.51, 2637.02)  # C3, C4, C5, E6, E7
+        chord = [
+            sum(0.08 * math.sin(2.0 * math.pi * f * i / sr) for f in notes_hz)
+            for i in range(sr * 6)
+        ]
+        orch_wav = _write_wav(tmp_path / "leading_silence_orch.wav", lead_silence + chord)
+        orch_m = analyze_wav_audio(orch_wav, enforce_privacy_rail=False)
+        assert orch_m.is_silent is False
+        assert orch_m.active_frequency_bands >= 3
+
     def test_critic_and_sequence_verifier_reject_defects_and_pass_valid(self, tmp_path: Path) -> None:
         silent_wav = _make_silent_wav(tmp_path / "silent.wav")
         flat_wav = _make_flat_sine_wav(tmp_path / "flat.wav")

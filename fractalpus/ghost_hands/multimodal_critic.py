@@ -8,6 +8,7 @@ and fail-closed mutation/audio gating.
 
 from __future__ import annotations
 
+import cmath
 import dataclasses
 import datetime as _dt
 import hashlib
@@ -678,55 +679,141 @@ def analyze_wav_audio(
     )
 
 
+def _radix2_fft(samples: Sequence[float]) -> list[complex]:
+    """Iterative radix-2 Cooley-Tukey FFT (pure stdlib, len(samples) must be power of 2)."""
+    n = len(samples)
+    a = [complex(x, 0.0) for x in samples]
+    j = 0
+    for i in range(1, n):
+        bit = n >> 1
+        while j & bit:
+            j ^= bit
+            bit >>= 1
+        j ^= bit
+        if i < j:
+            a[i], a[j] = a[j], a[i]
+
+    length = 2
+    while length <= n:
+        half = length >> 1
+        angle = -2.0 * math.pi / float(length)
+        wlen = cmath.exp(complex(0.0, angle))
+        for start in range(0, n, length):
+            w = 1.0 + 0.0j
+            for k in range(half):
+                u = a[start + k]
+                v = a[start + k + half] * w
+                a[start + k] = u + v
+                a[start + k + half] = u - v
+                w *= wlen
+        length <<= 1
+    return a
+
+
+def _octave_band_edges_hz(centers_hz: Sequence[float]) -> list[tuple[float, float]]:
+    """Derive contiguous geometric octave-band edges around band center frequencies."""
+    if not centers_hz:
+        return []
+    edges: list[tuple[float, float]] = []
+    for idx, center in enumerate(centers_hz):
+        lo = center * 0.5 if idx == 0 else math.sqrt(centers_hz[idx - 1] * center)
+        hi = center * 2.0 if idx == len(centers_hz) - 1 else math.sqrt(center * centers_hz[idx + 1])
+        edges.append((lo, hi))
+    return edges
+
+
 def _compute_active_frequency_bands(
     ch0_samples: Sequence[float],
     sample_rate: int,
     rms_linear: float,
 ) -> int:
-    """Count active multi-octave bands via Hann-windowed Goertzel DFT (pure stdlib)."""
+    """Count active octave bands via Hann-windowed radix-2 FFT over active frames (pure stdlib).
+
+    Evaluates contiguous native-sample-rate frames sampled across non-silent regions
+    of the audio so that:
+    - high-frequency bands are never destroyed by naive decimation/aliasing,
+    - leading or trailing silence never dilutes the active spectrum,
+    - musical notes anywhere within an octave band register energy (not just 0.1 Hz point bins),
+    - genuine silence returns 0 bands and single-tone sine waves return 1 band.
+    """
     n_total = len(ch0_samples)
     if n_total < 16 or sample_rate <= 0 or rms_linear <= 0.0:
         return 0
 
-    max_n = 16384
-    if n_total > max_n:
-        stride = max(1, n_total // max_n)
-        buf = ch0_samples[::stride][:max_n]
-        eff_rate = sample_rate / float(stride)
-    else:
-        buf = ch0_samples
-        eff_rate = float(sample_rate)
-
-    n = len(buf)
-    if n < 16:
+    # Choose largest power-of-2 frame size <= min(1024, n_total)
+    frame_n = 1024
+    while frame_n > n_total and frame_n > 16:
+        frame_n >>= 1
+    if frame_n < 16:
         return 0
 
-    # Apply Hann window once to suppress spectral leakage from single-tone sines
-    denom = float(n - 1)
-    windowed = [
-        buf[i] * (0.5 - 0.5 * math.cos(2.0 * math.pi * i / denom))
-        for i in range(n)
-    ]
-    # Hann coherent gain is 0.5 -> divide magnitude by (n * 0.25) to recover sine amplitude
-    norm = max(1.0, n * 0.25)
-    threshold = max(0.015, rms_linear * 0.08)
-    nyquist = eff_rate * 0.5
-    active = 0
+    # Sample up to 32 candidate frame offsets across the full clip, keeping non-silent frames
+    max_candidates = 32
+    if n_total <= frame_n:
+        offsets = [0]
+    else:
+        span = n_total - frame_n
+        step = max(1, span // max(1, max_candidates - 1))
+        offsets = list(range(0, span + 1, step))[:max_candidates]
 
-    for freq_hz in _AUDIO_FORENSIC_BANDS_HZ:
-        if freq_hz >= nyquist:
+    active_frames: list[tuple[int, float]] = []
+    for off in offsets:
+        seg = ch0_samples[off : off + frame_n]
+        seg_rms = math.sqrt(sum(s * s for s in seg) / float(frame_n))
+        if seg_rms > _SILENCE_RMS_LINEAR_THRESHOLD:
+            active_frames.append((off, seg_rms))
+
+    if not active_frames:
+        return 0
+
+    # Cap to at most 16 evenly spaced active frames for fast deterministic runtime
+    max_eval = 16
+    if len(active_frames) > max_eval:
+        pick_step = len(active_frames) / float(max_eval)
+        active_frames = [active_frames[int(i * pick_step)] for i in range(max_eval)]
+
+    denom = float(frame_n - 1)
+    hann = [0.5 - 0.5 * math.cos(2.0 * math.pi * i / denom) for i in range(frame_n)]
+    norm = max(1.0, frame_n * 0.25)
+    bin_hz = float(sample_rate) / float(frame_n)
+    half_bins = frame_n // 2
+    nyquist = float(sample_rate) * 0.5
+
+    band_edges = _octave_band_edges_hz(_AUDIO_FORENSIC_BANDS_HZ)
+    band_bin_ranges: list[tuple[int, int]] = []
+    for lo_hz, hi_hz in band_edges:
+        if lo_hz >= nyquist:
+            band_bin_ranges.append((0, 0))
             continue
-        omega = 2.0 * math.pi * freq_hz / eff_rate
-        coeff = 2.0 * math.cos(omega)
-        s_prev = 0.0
-        s_prev2 = 0.0
-        for x in windowed:
-            s = x + coeff * s_prev - s_prev2
-            s_prev2 = s_prev
-            s_prev = s
-        power = s_prev2 * s_prev2 + s_prev * s_prev - coeff * s_prev * s_prev2
-        mag = math.sqrt(max(0.0, power)) / norm
-        if mag >= threshold:
+        k_lo = max(1, math.ceil(lo_hz / bin_hz))
+        k_hi = min(half_bins, math.floor(min(hi_hz, nyquist) / bin_hz) + 1)
+        band_bin_ranges.append((k_lo, max(k_lo, k_hi)))
+
+    band_energy_sq_sum = [0.0] * len(band_bin_ranges)
+    active_rms_sq_sum = 0.0
+
+    for off, seg_rms in active_frames:
+        active_rms_sq_sum += seg_rms * seg_rms
+        windowed = [ch0_samples[off + i] * hann[i] for i in range(frame_n)]
+        spectrum = _radix2_fft(windowed)
+        for b_idx, (k_lo, k_hi) in enumerate(band_bin_ranges):
+            if k_hi <= k_lo:
+                continue
+            power = 0.0
+            for k in range(k_lo, k_hi):
+                c = spectrum[k]
+                power += c.real * c.real + c.imag * c.imag
+            amp = math.sqrt(power) / norm
+            band_energy_sq_sum[b_idx] += amp * amp
+
+    n_eval = float(len(active_frames))
+    active_rms = math.sqrt(active_rms_sq_sum / n_eval)
+    threshold = max(0.015, max(rms_linear, active_rms) * 0.08)
+
+    active = 0
+    for sq_sum in band_energy_sq_sum:
+        band_rms_amp = math.sqrt(sq_sum / n_eval)
+        if band_rms_amp >= threshold:
             active += 1
 
     return active

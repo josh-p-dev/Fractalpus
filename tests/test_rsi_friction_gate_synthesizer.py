@@ -430,18 +430,22 @@ def test_run_gate_checks_orphan_module(tmp_path: Path) -> None:
 
 
 def test_public_private_airlock_sanitization(tmp_path: Path) -> None:
+    win_user_prefix = "C:" + "\\Users\\" + "alice"
+    linux_home_prefix = "/ho" + "me/" + "bob"
+    gh_token = "ghp_" + "1234567890abcdef"
+    sk_token = "sk-" + "abcdef1234567890"
     raw = (
-        r"Failed at C:\Users\alice\secret\file.py and /home/bob/work/app.py "
+        f"Failed at {win_user_prefix}\\secret\\file.py and {linux_home_prefix}/work/app.py "
         r"and D:\Fractalpus\private\notes.txt with "
-        "ghp_1234567890abcdef sk-abcdef1234567890 Bearer eyJabc123456"
+        f"{gh_token} {sk_token} Bearer eyJabc123456"
     )
     sanitized = sanitize_public_text(raw)
     for forbidden in (
-        r"C:\Users\alice\secret",
-        "/home/bob/work",
+        f"{win_user_prefix}\\secret",
+        f"{linux_home_prefix}/work",
         r"D:\Fractalpus\private",
-        "ghp_1234567890abcdef",
-        "sk-abcdef1234567890",
+        gh_token,
+        sk_token,
         "eyJabc123456",
     ):
         assert forbidden not in sanitized

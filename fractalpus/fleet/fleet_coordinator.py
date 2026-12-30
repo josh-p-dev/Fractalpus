@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -26,6 +28,7 @@ from fractalpus.fleet.fleet_manifest import (
 )
 from fractalpus.resource_lease import (
     LeaseContentionError,
+    LeaseError,
     LeaseOwnershipError,
     ResourceLeaseManager,
 )
@@ -275,12 +278,115 @@ def _normalize_runner_result(raw: Any) -> dict[str, Any]:
     return {"ok": bool(raw)}
 
 
+def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Terminate ``proc`` and its entire child process tree on Windows and POSIX."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                check=False,
+                timeout=10.0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        return
+
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    deadline = time.monotonic() + 0.5
+    while proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.02)
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+
+def _run_supervised_subprocess(
+    cmd: list[str],
+    *,
+    cwd: str | None,
+    fencing_lost_event: threading.Event | None = None,
+) -> tuple[int, str, str, bool]:
+    """Run ``cmd`` under fencing supervision; kill process tree immediately if fencing is lost."""
+    popen_kwargs: dict[str, Any] = {
+        "cwd": cwd,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+
+    def _drain(stream: Any, bucket: list[str]) -> None:
+        if stream is None:
+            return
+        try:
+            bucket.append(stream.read())
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    terminated_for_fencing = False
+    while proc.poll() is None:
+        if fencing_lost_event is not None and fencing_lost_event.is_set():
+            terminated_for_fencing = True
+            _terminate_process_tree(proc)
+            break
+        time.sleep(0.02)
+
+    try:
+        proc.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        _terminate_process_tree(proc)
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+    t_out.join(timeout=2.0)
+    t_err.join(timeout=2.0)
+    returncode = proc.returncode if proc.returncode is not None else -1
+    return returncode, "".join(stdout_chunks), "".join(stderr_chunks), terminated_for_fencing
+
+
 def _execute_rollback(
     repo: FleetRepo,
     *,
     fencing_tokens: dict[str, int],
     rollback_runner: RollbackRunner | None,
     reason: str,
+    fencing_lost_event: threading.Event | None = None,
 ) -> dict[str, Any] | None:
     if rollback_runner is not None:
         try:
@@ -293,24 +399,32 @@ def _execute_rollback(
 
     if repo.rollback_command:
         try:
-            proc = subprocess.run(
+            rc, out, err, terminated_for_fencing = _run_supervised_subprocess(
                 list(repo.rollback_command),
                 cwd=repo.path or None,
-                capture_output=True,
-                text=True,
-                check=False,
+                fencing_lost_event=fencing_lost_event,
             )
         except OSError as exc:
             return {"ok": False, "error": str(exc), "reason": reason}
+        if terminated_for_fencing:
+            return {
+                "ok": False,
+                "outcome": "fencing_lost",
+                "returncode": rc,
+                "stdout": out,
+                "stderr": err,
+                "reason": reason,
+                "error": "rollback terminated due to lease fencing loss",
+            }
         receipt = {
-            "ok": proc.returncode == 0,
-            "returncode": proc.returncode,
-            "stdout": proc.stdout,
-            "stderr": proc.stderr,
+            "ok": rc == 0,
+            "returncode": rc,
+            "stdout": out,
+            "stderr": err,
             "reason": reason,
         }
-        if proc.returncode != 0:
-            receipt["error"] = (proc.stderr or proc.stdout or f"rollback exited {proc.returncode}").strip()
+        if rc != 0:
+            receipt["error"] = (err or out or f"rollback exited {rc}").strip()
         return receipt
 
     return None
@@ -337,10 +451,19 @@ def _run_lane(
         "status": "running",
         "outcome": "",
         "ok": False,
+        "executed": False,
+        "rolled_back": False,
+        "rollback_completed": False,
         "fencing_tokens": {},
         "released_leases": {},
         "error": "",
     }
+
+    if repo.status == "blocked":
+        lane_result["status"] = "blocked"
+        lane_result["outcome"] = "blocked"
+        lane_result["error"] = f"Repository '{repo.name}' is marked blocked in manifest"
+        return lane_result
 
     if repo.required_leases:
         try:
@@ -351,7 +474,7 @@ def _run_lane(
                 owner_repo=repo.name,
                 metadata={"wave": wave_idx, "repo": repo.name},
             )
-        except LeaseContentionError as exc:
+        except (LeaseContentionError, LeaseError) as exc:
             lane_result["status"] = "failed"
             lane_result["outcome"] = "lease_contention"
             lane_result["error"] = str(exc)
@@ -380,7 +503,7 @@ def _run_lane(
                             ttl_seconds=effective_ttl,
                             owner_cid=lane_cid,
                         )
-                    except (LeaseOwnershipError, LeaseContentionError, OSError, ValueError) as exc:
+                    except (LeaseOwnershipError, LeaseContentionError, LeaseError, OSError, ValueError) as exc:
                         heartbeat_errors.append(f"renew failed for '{res}' (token={tok}): {exc}")
                         fencing_lost_event.set()
                         return
@@ -392,6 +515,7 @@ def _run_lane(
         exec_ok = True
         exec_outcome = "passed"
         exec_error = ""
+        lane_result["executed"] = True
 
         try:
             if runner is not None:
@@ -399,26 +523,28 @@ def _run_lane(
                 details = _normalize_runner_result(raw)
                 exec_ok = bool(details.get("ok", False))
                 for key, val in details.items():
-                    if key not in {"ok", "status", "fencing_tokens", "released_leases"}:
+                    if key not in {"ok", "status", "fencing_tokens", "released_leases", "executed", "rolled_back", "rollback_completed"}:
                         lane_result[key] = val
                 if not exec_ok:
                     exec_outcome = str(details.get("outcome") or "runner_failed")
                     exec_error = str(details.get("error") or f"runner returned ok=False for '{repo.name}'")
             elif repo.ci_command:
-                proc = subprocess.run(
+                rc, out, err, terminated_for_fencing = _run_supervised_subprocess(
                     list(repo.ci_command),
                     cwd=repo.path or None,
-                    capture_output=True,
-                    text=True,
-                    check=False,
+                    fencing_lost_event=fencing_lost_event if fencing_tokens else None,
                 )
-                lane_result["returncode"] = proc.returncode
-                lane_result["stdout"] = proc.stdout
-                lane_result["stderr"] = proc.stderr
-                if proc.returncode != 0:
+                lane_result["returncode"] = rc
+                lane_result["stdout"] = out
+                lane_result["stderr"] = err
+                if terminated_for_fencing:
+                    exec_ok = False
+                    exec_outcome = "fencing_lost"
+                    exec_error = "; ".join(heartbeat_errors) or "subprocess terminated after lease fencing loss"
+                elif rc != 0:
                     exec_ok = False
                     exec_outcome = "command_failed"
-                    exec_error = (proc.stderr or proc.stdout or f"command exited {proc.returncode}").strip()
+                    exec_error = (err or out or f"command exited {rc}").strip()
             else:
                 exec_outcome = "no_command"
         except Exception as exc:  # noqa: BLE001
@@ -435,7 +561,7 @@ def _run_lane(
                 for res, tok in fencing_tokens.items():
                     try:
                         check = mgr.verify(res, tok, owner_cid=lane_cid)
-                    except (LeaseOwnershipError, LeaseContentionError, OSError, ValueError) as exc:
+                    except (LeaseOwnershipError, LeaseContentionError, LeaseError, OSError, ValueError) as exc:
                         exec_ok = False
                         exec_outcome = "fencing_lost"
                         exec_error = f"fencing verify raised for '{res}' (token={tok}): {exc}"
@@ -456,16 +582,23 @@ def _run_lane(
             lane_result["status"] = "failed"
             lane_result["outcome"] = exec_outcome
             lane_result["error"] = exec_error
-            rollback_receipt = _execute_rollback(
-                repo,
-                fencing_tokens=fencing_tokens,
-                rollback_runner=rollback_runner,
-                reason=exec_outcome,
-            )
-            if rollback_receipt is not None:
-                lane_result["rollback"] = rollback_receipt
-                if rollback_receipt.get("ok"):
-                    lane_result["status"] = "rolled_back"
+            if exec_outcome == "fencing_lost":
+                # Prohibit rollback with obsolete/lost fencing tokens.
+                lane_result["rollback_skipped_reason"] = "fencing_lost"
+            else:
+                rollback_receipt = _execute_rollback(
+                    repo,
+                    fencing_tokens=fencing_tokens,
+                    rollback_runner=rollback_runner,
+                    reason=exec_outcome,
+                    fencing_lost_event=fencing_lost_event if fencing_tokens else None,
+                )
+                if rollback_receipt is not None:
+                    lane_result["rollback"] = rollback_receipt
+                    if rollback_receipt.get("ok"):
+                        lane_result["status"] = "rolled_back"
+                        lane_result["rolled_back"] = True
+                        lane_result["rollback_completed"] = True
     finally:
         stop_event.set()
         if hb_thread is not None:
@@ -477,7 +610,7 @@ def _run_lane(
                     fencing_tokens=fencing_tokens,
                     owner_cid=lane_cid,
                 )
-            except (LeaseOwnershipError, OSError, ValueError):
+            except (LeaseOwnershipError, LeaseError, OSError, ValueError):
                 released_leases = {res: False for res in fencing_tokens}
             lane_result["released_leases"] = released_leases
 
@@ -499,6 +632,7 @@ def _build_wave_receipt(
     rolled_back_set: set[str],
     skipped_set: set[str],
     merged_set: set[str],
+    blocked_set: set[str] | None = None,
     state_path: str | Path | None,
 ) -> dict[str, Any]:
     failed_repos = sorted(failed_set)
@@ -506,7 +640,8 @@ def _build_wave_receipt(
     rolled_back_repos = sorted(rolled_back_set)
     skipped_repos = sorted(skipped_set)
     merged_repos = sorted(merged_set)
-    ok = True if dry_run else not (failed_repos or halted_repos or rolled_back_repos or skipped_repos)
+    blocked_repos = sorted(blocked_set or ())
+    ok = True if dry_run else not (failed_repos or halted_repos or rolled_back_repos or skipped_repos or blocked_repos)
     return {
         "ok": ok,
         "run_id": run_id,
@@ -518,6 +653,7 @@ def _build_wave_receipt(
         "waves": waves,
         "repos": repo_results,
         "failed_repos": failed_repos,
+        "blocked_repos": blocked_repos,
         "halted_repos": halted_repos,
         "rolled_back_repos": rolled_back_repos,
         "skipped_repos": skipped_repos,
@@ -560,6 +696,7 @@ def run_wave(
 
     repo_results: dict[str, dict[str, Any]] = {}
     failed_set: set[str] = set()
+    blocked_set: set[str] = set()
     halted_set: set[str] = set()
     rolled_back_set: set[str] = set()
     skipped_set: set[str] = set()
@@ -580,6 +717,7 @@ def run_wave(
             rolled_back_set=rolled_back_set,
             skipped_set=skipped_set,
             merged_set=merged_set,
+            blocked_set=blocked_set,
             state_path=state_path,
         )
         _write_state_atomic(state_path, payload)
@@ -588,8 +726,9 @@ def run_wave(
     _snapshot()
 
     for wave_idx, wave_repos in enumerate(waves):
-        bad_upstream = failed_set | halted_set | rolled_back_set | skipped_set
+        bad_upstream = failed_set | halted_set | rolled_back_set | skipped_set | blocked_set
         runnable: list[FleetRepo] = []
+        wave_failed = False
 
         for repo_name in wave_repos:
             repo = by_name[repo_name]
@@ -602,6 +741,9 @@ def run_wave(
                     "status": "halted",
                     "outcome": "halted_by_upstream",
                     "ok": False,
+                    "executed": False,
+                    "rolled_back": False,
+                    "rollback_completed": False,
                     "halted_by": blocking,
                     "fencing_tokens": {},
                     "released_leases": {},
@@ -615,9 +757,28 @@ def run_wave(
                     "status": "merged",
                     "outcome": "already_merged",
                     "ok": True,
+                    "executed": False,
+                    "rolled_back": False,
+                    "rollback_completed": False,
                     "fencing_tokens": {},
                     "released_leases": {},
                     "error": "",
+                }
+            elif repo.status == "blocked":
+                blocked_set.add(repo.name)
+                wave_failed = True
+                repo_results[repo.name] = {
+                    "name": repo.name,
+                    "wave": wave_idx,
+                    "status": "blocked",
+                    "outcome": "blocked",
+                    "ok": False,
+                    "executed": False,
+                    "rolled_back": False,
+                    "rollback_completed": False,
+                    "fencing_tokens": {},
+                    "released_leases": {},
+                    "error": f"Repository '{repo.name}' is marked blocked in manifest",
                 }
             elif dry_run:
                 repo_results[repo.name] = {
@@ -626,6 +787,9 @@ def run_wave(
                     "status": "planned",
                     "outcome": "dry_run",
                     "ok": True,
+                    "executed": False,
+                    "rolled_back": False,
+                    "rollback_completed": False,
                     "required_leases": list(repo.required_leases),
                     "fencing_tokens": {},
                     "released_leases": {},
@@ -634,7 +798,6 @@ def run_wave(
             else:
                 runnable.append(repo)
 
-        wave_failed = False
         if runnable:
             lane_kwargs: dict[str, Any] = {
                 "wave_idx": wave_idx,
@@ -661,13 +824,16 @@ def run_wave(
                 elif outcome["status"] == "rolled_back":
                     rolled_back_set.add(rname)
                     wave_failed = True
+                elif outcome["status"] == "blocked":
+                    blocked_set.add(rname)
+                    wave_failed = True
 
-        # Mark transitive downstream dependents of failed/rolled_back repos as halted.
-        roots = failed_set | rolled_back_set
+        # Mark transitive downstream dependents of failed/rolled_back/blocked repos as halted.
+        roots = failed_set | rolled_back_set | blocked_set
         if roots:
             downstreams = transitive_dependents(manifest, roots)
             for ds_name in downstreams:
-                if ds_name in failed_set or ds_name in rolled_back_set or ds_name in halted_set:
+                if ds_name in failed_set or ds_name in rolled_back_set or ds_name in halted_set or ds_name in blocked_set:
                     continue
                 if ds_name in merged_set:
                     continue
@@ -679,6 +845,9 @@ def run_wave(
                     "status": "halted",
                     "outcome": "halted_by_upstream",
                     "ok": False,
+                    "executed": False,
+                    "rolled_back": False,
+                    "rollback_completed": False,
                     "halted_by": blocking_roots or sorted(roots),
                     "fencing_tokens": {},
                     "released_leases": {},
@@ -698,6 +867,9 @@ def run_wave(
                             "status": "skipped",
                             "outcome": "fail_fast_skipped",
                             "ok": False,
+                            "executed": False,
+                            "rolled_back": False,
+                            "rollback_completed": False,
                             "fencing_tokens": {},
                             "released_leases": {},
                             "error": "Skipped due to fail_fast after earlier wave failure",
@@ -705,6 +877,23 @@ def run_wave(
             break
 
     return _snapshot(finished_at=_utc_now_iso())
+
+
+def _is_entry_already_rolled_back(entry: dict[str, Any]) -> bool:
+    if entry.get("rollback_completed") is True or entry.get("rolled_back") is True:
+        return True
+    if entry.get("status") == "rolled_back":
+        rb = entry.get("rollback")
+        if isinstance(rb, dict) and rb.get("ok") is True:
+            return True
+    return False
+
+
+def _is_entry_never_executed(entry: dict[str, Any]) -> bool:
+    executed = entry.get("executed")
+    if executed is False:
+        return True
+    return bool(executed is None and entry.get("status") in {"halted", "skipped", "blocked", "planned", "merged"})
 
 
 def rollback_wave(
@@ -715,12 +904,21 @@ def rollback_wave(
     lease_dir: str | Path | None = None,
     owner_cid: str = "fleet-rollback",
     rollback_runner: RollbackRunner | None = None,
+    lease_ttl_seconds: float = 300.0,
+    heartbeat_interval_seconds: float | None = None,
 ) -> dict[str, Any]:
-    """Roll back failed fleet repos and halt/roll back downstream dependents in reverse order."""
+    """Roll back failed fleet repos and halt/roll back executed downstream dependents in reverse order.
+
+    Acquires fresh fenced leases for every repo's required resources before
+    executing rollback, maintains heartbeat renewal throughout rollback, and
+    releases them in ``finally``. Excludes already-compensated and never-executed
+    lanes during state-driven recovery.
+    """
     validate_dag(manifest)
     by_name = manifest.by_name()
     waves = plan_waves(manifest)
     state = _load_state(state_path)
+    mgr = ResourceLeaseManager(lease_dir)
 
     if failed_repos is not None:
         roots: list[str] = []
@@ -757,33 +955,172 @@ def rollback_wave(
 
     rollback_results: dict[str, dict[str, Any]] = {}
     rolled_back_repos: list[str] = []
+    already_rolled_back_repos: list[str] = []
+    skipped_never_executed_repos: list[str] = []
     halted_repos: list[str] = []
     all_rollbacks_ok = True
+    has_state = isinstance(state, dict)
 
     for repo_name in reverse_order:
         repo = by_name[repo_name]
         existing_entry = dict(run_repos.get(repo_name, {"name": repo_name}))
-        raw_tokens = existing_entry.get("fencing_tokens", {})
-        fencing_tokens = dict(raw_tokens) if isinstance(raw_tokens, dict) else {}
-        reason = f"rollback:{owner_cid}" if repo_name in root_set else f"upstream_failed:{','.join(roots)}"
 
-        receipt = _execute_rollback(
-            repo,
-            fencing_tokens=fencing_tokens,
-            rollback_runner=rollback_runner,
-            reason=reason,
-        )
+        if has_state and repo_name in run_repos:
+            if _is_entry_already_rolled_back(existing_entry):
+                already_rolled_back_repos.append(repo_name)
+                run_repos[repo_name] = existing_entry
+                continue
+            if _is_entry_never_executed(existing_entry):
+                skipped_never_executed_repos.append(repo_name)
+                if repo_name in affected_set:
+                    if existing_entry.get("status") != "halted":
+                        existing_entry["status"] = "halted"
+                        existing_entry["outcome"] = "halted_by_rollback"
+                        existing_entry["halted_by"] = list(roots)
+                    halted_repos.append(repo_name)
+                run_repos[repo_name] = existing_entry
+                continue
+
+        reason = f"rollback:{owner_cid}" if repo_name in root_set else f"upstream_failed:{','.join(roots)}"
+        needs_execution = rollback_runner is not None or bool(repo.rollback_command)
+
+        if not needs_execution:
+            if repo_name in affected_set:
+                existing_entry["status"] = "halted"
+                existing_entry["outcome"] = "halted_by_rollback"
+                existing_entry["halted_by"] = list(roots)
+                halted_repos.append(repo_name)
+            run_repos[repo_name] = existing_entry
+            continue
+
+        rb_cid = f"{owner_cid}:{repo.name}"
+        effective_ttl = float(repo.lease_ttl_seconds if repo.lease_ttl_seconds is not None else lease_ttl_seconds)
+        fresh_tokens: dict[str, int] = {}
+
+        if repo.required_leases:
+            try:
+                leases = mgr.acquire_many(
+                    list(repo.required_leases),
+                    ttl_seconds=effective_ttl,
+                    owner_cid=rb_cid,
+                    owner_repo=repo.name,
+                    metadata={"action": "rollback", "repo": repo.name},
+                )
+            except (LeaseContentionError, LeaseError) as exc:
+                receipt = {
+                    "ok": False,
+                    "outcome": "lease_contention",
+                    "error": str(exc),
+                    "reason": reason,
+                }
+                rollback_results[repo_name] = receipt
+                all_rollbacks_ok = False
+                existing_entry["status"] = "failed"
+                existing_entry["outcome"] = "rollback_lease_contention"
+                existing_entry["rollback"] = receipt
+                existing_entry["rollback_completed"] = False
+                existing_entry["error"] = str(exc)
+                if repo_name in affected_set:
+                    halted_repos.append(repo_name)
+                run_repos[repo_name] = existing_entry
+                continue
+            fresh_tokens = {lease.resource: int(lease.fencing_token) for lease in leases}
+
+        stop_event = threading.Event()
+        fencing_lost_event = threading.Event()
+        heartbeat_errors: list[str] = []
+        hb_thread: threading.Thread | None = None
+
+        if fresh_tokens:
+            if heartbeat_interval_seconds is not None:
+                hb_interval = max(float(heartbeat_interval_seconds), 0.01)
+            else:
+                hb_interval = min(max(effective_ttl / 3.0, 0.05), 30.0)
+
+            def _rb_heartbeat(
+                _tokens: dict[str, int] = fresh_tokens,
+                _stop: threading.Event = stop_event,
+                _lost: threading.Event = fencing_lost_event,
+                _errs: list[str] = heartbeat_errors,
+                _cid: str = rb_cid,
+                _ttl: float = effective_ttl,
+                _interval: float = hb_interval,
+            ) -> None:
+                while not _stop.wait(_interval):
+                    for res, tok in list(_tokens.items()):
+                        try:
+                            mgr.renew(
+                                res,
+                                fencing_token=tok,
+                                ttl_seconds=_ttl,
+                                owner_cid=_cid,
+                            )
+                        except (LeaseOwnershipError, LeaseContentionError, LeaseError, OSError, ValueError) as exc:
+                            _errs.append(f"rollback renew failed for '{res}' (token={tok}): {exc}")
+                            _lost.set()
+                            return
+
+            hb_thread = threading.Thread(target=_rb_heartbeat, name=f"fleet-rb-hb-{repo.name}", daemon=True)
+            hb_thread.start()
+
+        try:
+            receipt = _execute_rollback(
+                repo,
+                fencing_tokens=fresh_tokens,
+                rollback_runner=rollback_runner,
+                reason=reason,
+                fencing_lost_event=fencing_lost_event if fresh_tokens else None,
+            )
+            if receipt is not None and fresh_tokens:
+                if fencing_lost_event.is_set():
+                    receipt["ok"] = False
+                    receipt["outcome"] = "fencing_lost"
+                    receipt["error"] = "; ".join(heartbeat_errors) or "lease fencing lost during rollback"
+                else:
+                    for res, tok in fresh_tokens.items():
+                        try:
+                            check = mgr.verify(res, tok, owner_cid=rb_cid)
+                        except (LeaseOwnershipError, LeaseContentionError, LeaseError, OSError, ValueError) as exc:
+                            receipt["ok"] = False
+                            receipt["outcome"] = "fencing_lost"
+                            receipt["error"] = f"rollback fencing verify raised for '{res}' (token={tok}): {exc}"
+                            break
+                        if not isinstance(check, dict) or not check.get("ok", False):
+                            check_reason = check.get("reason", "unknown") if isinstance(check, dict) else "invalid_response"
+                            receipt["ok"] = False
+                            receipt["outcome"] = "fencing_lost"
+                            receipt["error"] = f"rollback fencing verification failed for '{res}' (token={tok}): {check_reason}"
+                            break
+        finally:
+            stop_event.set()
+            if hb_thread is not None:
+                hb_thread.join(timeout=2.0)
+            if fresh_tokens:
+                try:
+                    mgr.release_many(
+                        list(fresh_tokens),
+                        fencing_tokens=fresh_tokens,
+                        owner_cid=rb_cid,
+                    )
+                except (LeaseOwnershipError, LeaseError, OSError, ValueError):
+                    pass
+
         if receipt is not None:
             rollback_results[repo_name] = receipt
+            if fresh_tokens:
+                existing_entry["rollback_fencing_tokens"] = dict(fresh_tokens)
             if receipt.get("ok"):
                 rolled_back_repos.append(repo_name)
                 existing_entry["status"] = "rolled_back"
                 existing_entry["outcome"] = "rolled_back"
+                existing_entry["rolled_back"] = True
+                existing_entry["rollback_completed"] = True
                 existing_entry["rollback"] = receipt
             else:
                 all_rollbacks_ok = False
                 existing_entry["status"] = "failed"
-                existing_entry["outcome"] = "rollback_failed"
+                existing_entry["outcome"] = str(receipt.get("outcome") or "rollback_failed")
+                existing_entry["rollback_completed"] = False
                 existing_entry["rollback"] = receipt
                 if receipt.get("error"):
                     existing_entry["error"] = receipt["error"]
@@ -798,9 +1135,10 @@ def rollback_wave(
         run_repos[repo_name] = existing_entry
 
     rolled_back_repos = sorted(set(rolled_back_repos))
+    already_rolled_back_repos = sorted(set(already_rolled_back_repos))
+    skipped_never_executed_repos = sorted(set(skipped_never_executed_repos))
     halted_repos = sorted(set(halted_repos))
 
-    mgr = ResourceLeaseManager(lease_dir)
     reclaimed_leases = mgr.reclaim()
 
     result: dict[str, Any] = {
@@ -808,6 +1146,8 @@ def rollback_wave(
         "failed_repos": roots,
         "halted_repos": halted_repos,
         "rolled_back_repos": rolled_back_repos,
+        "already_rolled_back_repos": already_rolled_back_repos,
+        "skipped_never_executed_repos": skipped_never_executed_repos,
         "reclaimed_leases": reclaimed_leases,
         "rollback_results": rollback_results,
         "state_path": str(state_path) if state_path is not None else None,
@@ -816,9 +1156,9 @@ def rollback_wave(
     if state_path is not None:
         updated_state = dict(state) if isinstance(state, dict) else {"name": manifest.name, "waves": waves}
         updated_state["repos"] = run_repos
-        updated_state["failed_repos"] = roots
+        updated_state["failed_repos"] = [r for r in roots if r not in set(rolled_back_repos) | set(already_rolled_back_repos)]
         updated_state["halted_repos"] = halted_repos
-        updated_state["rolled_back_repos"] = rolled_back_repos
+        updated_state["rolled_back_repos"] = sorted(set(already_rolled_back_repos) | set(rolled_back_repos))
         updated_state["reclaimed_leases"] = reclaimed_leases
         updated_state["last_rollback_at"] = _utc_now_iso()
         _write_state_atomic(state_path, updated_state)

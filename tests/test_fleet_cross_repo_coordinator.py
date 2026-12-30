@@ -237,8 +237,12 @@ def test_lease_acquire_many_abba_no_deadlock_and_partial_rollback(tmp_path: Path
     assert {item.owner_cid for item in held} == {winners[0][0]}
     assert {item.resource for item in held} == {"res-a", "res-b"}
 
-    # Clean up AB-BA leases
-    mgr.release_many(["res-a", "res-b"], owner_cid=winners[0][0])
+    # Clean up AB-BA leases with their fencing tokens
+    mgr.release_many(
+        ["res-a", "res-b"],
+        fencing_tokens={item.resource: item.fencing_token for item in held},
+        owner_cid=winners[0][0],
+    )
     assert mgr.list_leases() == []
 
     # Partial rollback: pre-hold res-2, attempt [res-1, res-2, res-3]
@@ -398,7 +402,11 @@ def test_lease_no_invented_hard_caps_over_30_resources(tmp_path: Path) -> None:
     assert len(leases) == 36
     assert mgr.status()["active_count"] == 36
 
-    released = mgr.release_many(names, owner_cid="bulk-owner")
+    released = mgr.release_many(
+        names,
+        fencing_tokens={item.resource: item.fencing_token for item in leases},
+        owner_cid="bulk-owner",
+    )
     assert all(released.values())
     assert mgr.status()["active_count"] == 0
 
@@ -497,10 +505,12 @@ def test_lease_cli_full_roundtrip(tmp_path: Path) -> None:
     assert rel.returncode == 0, rel.stderr
     assert json.loads(rel.stdout)["released"] is True
 
-    # Acquire a short-lived dead-pid lease (subprocess PID exits immediately) and reclaim
+    # Acquire a lease owned by a confirmed dead PID and reclaim it via CLI
+    dead_pid = str(_spawn_dead_pid())
     dead_acq = _run_cli(
         "lease", "acquire", "cli-dead",
         "--ttl", "60",
+        "--owner-pid", dead_pid,
         "--owner-cid", "dead-cid",
         "--lease-dir", lease_dir,
         "--json",
@@ -512,14 +522,17 @@ def test_lease_cli_full_roundtrip(tmp_path: Path) -> None:
     assert len(rec_data["reclaimed"]) == 1
     assert rec_data["reclaimed"][0]["resource"] == "cli-dead"
 
-    # Clean up remaining leases
-    _run_cli(
+    # Clean up remaining leases using per-resource fencing tokens
+    tok_pairs = ",".join(f"{item['resource']}={item['fencing_token']}" for item in macq_data["leases"])
+    rel_multi = _run_cli(
         "lease", "release", "cli-m1", "cli-m2",
+        "--fencing-tokens", tok_pairs,
         "--owner-pid", alive_pid,
         "--owner-cid", "cid-m",
         "--lease-dir", lease_dir,
         "--json",
     )
+    assert rel_multi.returncode == 0, rel_multi.stderr
 
 
 # ---------------------------------------------------------------------------
@@ -920,7 +933,7 @@ def test_fleet_state_persistence_status_overlay_and_reverse_rollback_wave(tmp_pa
     assert st["repos"]["mid"]["halted_by"] == ["root"]
     assert "run_state" in st
 
-    # rollback_wave executes in reverse topological order: leaf -> mid -> root
+    # rollback_wave compensates executed 'root' and skips never-executed 'mid'/'leaf'
     rb_order: list[str] = []
 
     def _rb(repo: FleetRepo, tokens: dict[str, int], reason: str) -> dict[str, Any]:
@@ -934,10 +947,23 @@ def test_fleet_state_persistence_status_overlay_and_reverse_rollback_wave(tmp_pa
         rollback_runner=_rb,
     )
     assert rb_receipt["ok"] is True
-    assert rb_order == ["leaf", "mid", "root"]
-    assert rb_receipt["rolled_back_repos"] == ["leaf", "mid", "root"]
+    assert rb_order == ["root"]
+    assert rb_receipt["rolled_back_repos"] == ["root"]
+    assert sorted(rb_receipt["skipped_never_executed_repos"]) == ["leaf", "mid"]
     assert len(rb_receipt["reclaimed_leases"]) == 1
     assert rb_receipt["reclaimed_leases"][0]["resource"] == "stale-wave-lock"
+
+    # Without state file, explicit failed_repos rolls back in reverse topological order: leaf -> mid -> root
+    rb_order_all: list[str] = []
+    rb_all = fleet_rollback_wave(
+        manifest,
+        failed_repos=["root"],
+        lease_dir=lease_dir,
+        rollback_runner=lambda repo, tokens, reason: (rb_order_all.append(repo.name) or {"ok": True}),
+    )
+    assert rb_all["ok"] is True
+    assert rb_order_all == ["leaf", "mid", "root"]
+    assert rb_all["rolled_back_repos"] == ["leaf", "mid", "root"]
 
 
 def test_fleet_cli_full_roundtrip(tmp_path: Path) -> None:
@@ -1055,7 +1081,9 @@ def test_fleet_cli_full_roundtrip(tmp_path: Path) -> None:
     assert rb.returncode == 0, rb.stderr
     rb_data = json.loads(rb.stdout)
     assert rb_data["ok"] is True
-    assert "up" in rb_data["rolled_back_repos"]
+    # 'up' was already compensated during fleet run, so halt does not replay it.
+    assert "up" in rb_data["already_rolled_back_repos"]
+    assert rb_data["rolled_back_repos"] == []
 
     # Cycle & airgap return exit code 1
     cycle_manifest = tmp_path / "cycle.json"

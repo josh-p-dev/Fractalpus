@@ -1,0 +1,52 @@
+namespace cli_doctor_fast
+
+test "compute_exit_code_rules" {
+    assert(compute_exit_code(0u64, 0u64, 0u64, false) == 0u64)
+    assert(compute_exit_code(2u64, 0u64, 0u64, false) == 0u64)
+    assert(compute_exit_code(2u64, 0u64, 0u64, true) == 1u64)
+    assert(compute_exit_code(0u64, 0u64, 1u64, false) == 3u64)
+    assert(compute_exit_code(1u64, 0u64, 1u64, true) == 3u64)
+    assert(compute_exit_code(0u64, 1u64, 0u64, false) == 2u64)
+    assert(compute_exit_code(2u64, 1u64, 3u64, true) == 2u64)
+}
+
+test "run_summarize_payload" {
+    let r = run_summarize(10u64, 2u64, 0u64, 0u64, 1u64, true)
+    assert(r.ok)
+    assert(r.engine == "blood_s0")
+    assert(r.exit_code == 1u64)
+    assert(r.summary.ok == 10u64)
+    assert(r.summary.warn == 2u64)
+    assert(r.summary.error == 0u64)
+    assert(r.summary.confirm_required == 0u64)
+    assert(r.summary.fixed == 1u64)
+}
+
+test "preflight_missing_repo_returns_zero_passed" {
+    provide { std.sys.Host } {
+        let r = run_preflight("d:/Fractalpus/nonexistent_dir_for_test_xyz")
+        assert(r.ok)
+        assert(r.engine == "blood_s0")
+        assert(r.package == "cli_doctor_fast")
+        assert(r.passed_count == 0u64)
+        assert(r.total_count == 6u64)
+        assert(!r.checks.has_git)
+        assert(!r.checks.has_ops)
+        assert(!r.checks.has_current_md)
+        assert(!r.checks.has_mission_json)
+        assert(!r.checks.has_config)
+        assert(!r.checks.has_pyproject)
+    }
+}
+
+priv fn test_cli_health_helper() -> u8 needs { std.sys.Fs } {
+    provide { std.sys.Stdio.Capture } {
+        run_cli(["health"])
+    }
+}
+
+test "cli_health_exit_zero" {
+    provide { std.sys.Host } {
+        assert(test_cli_health_helper() == 0u8)
+    }
+}

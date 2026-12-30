@@ -11,11 +11,13 @@ import argparse
 import json
 import os
 import pathlib
+import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
 
 from fractalpus.bus import register_bus_command, resolve_org_bus
+from fractalpus.bus.directory import list_bus_directory
 from fractalpus.bus.retire_cells.attribution import (
     _attribute_and_record_causal_blame_on_retire,
     _classify_five_state_outcome,
@@ -439,6 +441,97 @@ def _cmd_prune_cards(args: argparse.Namespace) -> int:
     return _cmd_prune_cards_impl(args, resolve_org_bus_fn=resolve_org_bus)
 
 
+def _silent_subprocess_kwargs() -> dict[str, Any]:
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    return {}
+
+
+def find_bus_status_fast_binary(
+    repo_root: pathlib.Path | str | None = None,
+) -> pathlib.Path | None:
+    """Locate the native ``bus_status_fast`` Blood S0 binary if built."""
+    root = (
+        pathlib.Path(repo_root).resolve()
+        if repo_root is not None
+        else pathlib.Path(__file__).resolve().parents[2]
+    )
+    target_dir = root / "fractalpus-native" / "bus_status_fast" / "target"
+    for name in ("bus_status_fast.exe", "bus_status_fast"):
+        candidate = target_dir / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def parse_batch_cids_fast(
+    raw_values: Sequence[str] | None,
+    *,
+    binary_path: pathlib.Path | str | None = None,
+) -> tuple[list[str], bool]:
+    """Parse and deduplicate batch CIDs via Blood S0 binary with Python fallback."""
+    if not raw_values:
+        return ([], False)
+    joined = ",".join(str(v) for v in raw_values if v is not None)
+    if not joined.strip():
+        return ([], False)
+
+    bin_path: pathlib.Path | None = (
+        pathlib.Path(binary_path)
+        if binary_path is not None
+        else find_bus_status_fast_binary()
+    )
+    if bin_path is not None and bin_path.is_file():
+        try:
+            proc = subprocess.run(
+                [str(bin_path), "parse-cids", joined],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                **_silent_subprocess_kwargs(),
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                data = json.loads(proc.stdout)
+                if (
+                    isinstance(data, dict)
+                    and data.get("ok") is True
+                    and isinstance(data.get("cids"), list)
+                ):
+                    return ([str(cid) for cid in data["cids"]], True)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+
+    return (parse_batch_cids(raw_values), False)
+
+
+def resolve_retire_targets_fast(
+    args: argparse.Namespace,
+    *,
+    binary_path: pathlib.Path | str | None = None,
+) -> dict[str, Any]:
+    """Resolve retire targets, normalizing batch CIDs via Blood S0 when available."""
+    result = resolve_retire_targets(args)
+    if (
+        isinstance(result, dict)
+        and result.get("ok")
+        and result.get("mode") == "batch"
+        and result.get("cids")
+    ):
+        normalized, used_native = parse_batch_cids_fast(
+            result["cids"],
+            binary_path=binary_path,
+        )
+        result["cids"] = normalized
+        result["used_native"] = used_native
+        result["engine"] = "blood_s0" if used_native else "python_fallback"
+        return result
+    if isinstance(result, dict):
+        result["used_native"] = False
+        result["engine"] = "python_fallback"
+    return result
+
+
 @register_bus_command(
     ("retire", "prune-cards"),
     help="Retire completed conversations and prune shift cards",
@@ -513,11 +606,15 @@ __all__ = [
     "cmd_rotate_shift",
     "execute_batch_retire",
     "fast_retire_conversation",
+    "find_bus_status_fast_binary",
     "get_keepalive_cs_client",
+    "list_bus_directory",
     "normalize_loopback_address",
     "parse_batch_cids",
+    "parse_batch_cids_fast",
     "register_bus_command",
     "register_retire_commands",
     "resolve_org_bus",
     "resolve_retire_targets",
+    "resolve_retire_targets_fast",
 ]

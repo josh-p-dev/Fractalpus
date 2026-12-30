@@ -134,6 +134,24 @@ priv fn route_args(args: [str]) -> RouteResult needs {} {
             }
         }
         "kernel" => run_kernel_cli(args),
+        "doctor-fast" => {
+            let code = cli_doctor_fast.compute_exit_code(0u64, 0u64, 0u64, false)
+            RouteResult {
+                exit_code: 0,
+                stdout: "{\"ok\":true,\"crate\":\"cli_doctor_fast\",\"exit_code\":$code}\n",
+                stderr: "",
+            }
+        }
+        "bus-status-fast" => {
+            let raw = if args.len() > 1u64 { args[1] } else { "" }
+            let parsed = bus_status_fast.parse_cids(raw)
+            let count = parsed.len()
+            RouteResult {
+                exit_code: 0,
+                stdout: "{\"ok\":true,\"crate\":\"bus_status_fast\",\"count\":$count}\n",
+                stderr: "",
+            }
+        }
         "--help" | "-h" | "help" => {
             RouteResult {
                 exit_code: 0,

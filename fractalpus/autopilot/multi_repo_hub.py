@@ -199,13 +199,16 @@ def _try_blood_s0_tick(repo_dir: Path, entry: Mapping[str, Any]) -> dict[str, An
                         "dry_run": bool(entry.get("dry_run", False)),
                     }
                 ],
-                use_native=True,
+                disable_native=False,
                 repo_root=repo_dir,
             )
             if isinstance(res, dict) and res.get("used_native") is True:
                 return res
-    except (ImportError, OSError, ValueError, RuntimeError) as exc:
-        LOGGER.debug("Blood native hub bridge unavailable for %s: %s", repo_dir, exc)
+    except (ImportError, OSError, ValueError, RuntimeError, TypeError) as exc:
+        if isinstance(exc, TypeError):
+            LOGGER.warning("Blood native hub bridge signature mismatch for %s: %s", repo_dir, exc)
+        else:
+            LOGGER.debug("Blood native hub bridge unavailable for %s: %s", repo_dir, exc)
 
     try:
         from fractalpus.autopilot.native_tick_bridge import (
@@ -218,12 +221,15 @@ def _try_blood_s0_tick(repo_dir: Path, entry: Mapping[str, Any]) -> dict[str, An
                 repo_root=repo_dir,
                 shifts_dir=entry.get("shifts_dir"),
                 dry_run=bool(entry.get("dry_run", False)),
-                use_native=True,
+                prefer_native=True,
             )
             if isinstance(res, dict) and res.get("used_native") is True:
                 return res
-    except (ImportError, OSError, ValueError, RuntimeError) as exc:
-        LOGGER.debug("Blood native tick bridge unavailable for %s: %s", repo_dir, exc)
+    except (ImportError, OSError, ValueError, RuntimeError, TypeError) as exc:
+        if isinstance(exc, TypeError):
+            LOGGER.warning("Blood native tick bridge signature mismatch for %s: %s", repo_dir, exc)
+        else:
+            LOGGER.debug("Blood native tick bridge unavailable for %s: %s", repo_dir, exc)
 
     return None
 
@@ -318,6 +324,34 @@ def unenroll_repo(
             "ok": True,
             "removed": removed is not None,
             "repo_dir": str(Path(repo_dir).expanduser().resolve()),
+            "remaining_count": len(repos),
+        }
+
+
+def prune_stale_repos(
+    *,
+    state_path: Path | str | None = None,
+    hub_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Atomically remove enrolled repositories whose ``repo_dir`` no longer exists on disk."""
+    paths = resolve_hub_paths(state_path=state_path, hub_dir=hub_dir)
+    with interprocess_file_lock(paths["lock"]):
+        registry = _load_registry(paths["state"])
+        repos = registry.setdefault("repos", {})
+        pruned: list[str] = []
+        for key in list(repos.keys()):
+            entry = repos.get(key)
+            raw_repo = entry.get("repo_dir") if isinstance(entry, dict) else None
+            if not raw_repo or not Path(str(raw_repo)).is_dir():
+                repos.pop(key, None)
+                pruned.append(str(raw_repo) if raw_repo else str(key))
+        if pruned:
+            _save_registry(paths["state"], registry)
+            LOGGER.info("Pruned %d stale enrolled repo(s): %s", len(pruned), pruned)
+        return {
+            "ok": True,
+            "pruned_count": len(pruned),
+            "pruned_repos": pruned,
             "remaining_count": len(repos),
         }
 
@@ -672,10 +706,9 @@ class MultiRepoAutopilotHub:
             pass
 
     def _default_tick(self, repo_dir: Path, entry: Mapping[str, Any]) -> dict[str, Any]:
-        # Optional Blood S0 native fast-path
+        # Optional Blood S0 native fast-path; always continue to Python supervisor
+        # so Python-only subsystems (e.g. downstream_auto_upgrade) are never starved.
         fast = _try_blood_s0_tick(repo_dir, entry)
-        if fast is not None:
-            return fast
 
         key = _normalize_repo_key(repo_dir)
         sup = self._supervisors.get(key)
@@ -695,12 +728,40 @@ class MultiRepoAutopilotHub:
                 interval_seconds=float(entry.get("interval") or 5.0),
                 shifts_dir=entry.get("shifts_dir"),
                 subsystems=subsystems,
+                subsystem_timeouts={"downstream_auto_upgrade": 240.0},
                 force_merge_train=bool(entry.get("force_merge_train", False)),
             )
             self._supervisors[key] = sup
 
         res = sup.tick(dry_run=bool(entry.get("dry_run", False)))
-        return res if isinstance(res, dict) else {"status": "running"}
+        sup_res: dict[str, Any] = res if isinstance(res, dict) else {"status": "running"}
+        if fast is None:
+            return sup_res
+
+        merged_errors: list[str] = []
+        for source in (fast, sup_res):
+            errs = source.get("last_errors")
+            if isinstance(errs, list):
+                for err in errs:
+                    err_s = str(err)
+                    if err_s not in merged_errors:
+                        merged_errors.append(err_s)
+
+        fast_status = str(fast.get("status") or "running")
+        sup_status = str(sup_res.get("status") or "running")
+        degraded_states = {"degraded", "error", "failed"}
+        merged_status = (
+            "degraded"
+            if merged_errors or fast_status in degraded_states or sup_status in degraded_states
+            else "running"
+        )
+        return {
+            **sup_res,
+            "used_native": True,
+            "native_tick": fast,
+            "status": merged_status,
+            "last_errors": merged_errors,
+        }
 
     def _update_repo_telemetry(
         self,
@@ -724,6 +785,13 @@ class MultiRepoAutopilotHub:
 
     def run_once(self) -> list[dict[str, Any]]:
         """Execute one due round-robin pass across all enrolled repositories with fault isolation."""
+        if self._tick_fn is None:
+            prune_res = prune_stale_repos(state_path=self.paths["state"], hub_dir=self.paths["dir"])
+            if prune_res.get("pruned_count"):
+                for raw_pruned in prune_res.get("pruned_repos", ()):
+                    pruned_key = _normalize_repo_key(raw_pruned)
+                    self._supervisors.pop(pruned_key, None)
+                    self._next_due.pop(pruned_key, None)
         repos = list_enrolled_repos(state_path=self.paths["state"], hub_dir=self.paths["dir"])
         active_keys = {_normalize_repo_key(r["repo_dir"]) for r in repos if r.get("repo_dir")}
         # Prune cached supervisors for unenrolled repos to free RAM

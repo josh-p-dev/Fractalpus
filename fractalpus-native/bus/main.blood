@@ -1,0 +1,486 @@
+/// Standalone S0 native bus kernel for `bus_s0`.
+/// Provides deterministic task state transition validation, atomic lease/fence
+/// monotonicity checks, FIPS 180-4 SHA-256 hashing & binary Merkle chain
+/// verification, and disjoint dependency-graph Union-Find wave shattering.
+/// Zero `std.Unsafe`, zero `std.crypto`, `std.SecureMap`-safe.
+namespace bus_s0
+
+priv const VERSION_STR: str = "fractalpus-bus-s0 0.1.0 (blood 0.0.23)"
+priv const HEALTH_JSON: str = "{\"ok\":true,\"package\":\"bus_s0\",\"unsafe_used\":false,\"crypto_std_used\":false,\"secure_map_enforced\":true}"
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    out.push_str(s)
+    out.push_byte(10u8)
+    match try std.sys.Stdio.write_out(out.view_of()) {
+        .Ok(_) => (),
+        .Err(_) => std.sys.Stdio.eprintln("bus_s0: stdout write failed"),
+    }
+}
+
+priv fn write_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn usage_text() -> str {
+    "usage: bus_s0 <health|merkle-hash|merkle-verify|lease-transition|shatter-graph> [options]"
+}
+
+priv fn parse_u64_opt(raw: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(raw.trim())?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn split_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.trim().is_empty() {
+        return out
+    }
+    let parts = raw.split(",")
+    for p in parts {
+        let t = p.trim()
+        if !t.is_empty() {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 1. Deterministic Bus State Transition & Atomic Lease/Fence Monotonicity
+// ---------------------------------------------------------------------------
+
+pub fn is_valid_state(s: str) -> bool {
+    s == "pending"
+        || s == "claimed"
+        || s == "in_progress"
+        || s == "in_review"
+        || s == "completed"
+        || s == "failed"
+        || s == "retired"
+}
+
+pub fn validate_transition(from_state: str, to_state: str) -> bool {
+    if !is_valid_state(from_state) || !is_valid_state(to_state) {
+        return false
+    }
+    if from_state == "pending" {
+        return to_state == "claimed" || to_state == "retired"
+    }
+    if from_state == "claimed" {
+        return to_state == "in_progress" || to_state == "pending" || to_state == "retired"
+    }
+    if from_state == "in_progress" {
+        return to_state == "in_review" || to_state == "failed" || to_state == "retired"
+    }
+    if from_state == "in_review" {
+        return to_state == "completed" || to_state == "in_progress" || to_state == "failed" || to_state == "retired"
+    }
+    false
+}
+
+pub fn validate_lease_acquire(current_holder: str, current_fence: u64, next_fence: u64) -> bool {
+    if !current_holder.is_empty() {
+        return false
+    }
+    next_fence > current_fence
+}
+
+pub fn validate_lease_release(current_holder: str, caller_holder: str, current_fence: u64, caller_fence: u64) -> bool {
+    if current_holder.is_empty() {
+        return false
+    }
+    if current_holder != caller_holder {
+        return false
+    }
+    current_fence == caller_fence
+}
+
+// ---------------------------------------------------------------------------
+// 2. Deterministic FIPS 180-4 SHA-256 & Binary Merkle Tree / Provenance Chain
+// ---------------------------------------------------------------------------
+
+priv fn rotr32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+priv fn sha256_k(i: u64) -> u32 {
+    if i == 0u64 { 0x428a2f98u32 }
+    else if i == 1u64 { 0x71374491u32 }
+    else if i == 2u64 { 0xb5c0fbcfu32 }
+    else if i == 3u64 { 0xe9b5dba5u32 }
+    else if i == 4u64 { 0x3956c25bu32 }
+    else if i == 5u64 { 0x59f111f1u32 }
+    else if i == 6u64 { 0x923f82a4u32 }
+    else if i == 7u64 { 0xab1c5ed5u32 }
+    else if i == 8u64 { 0xd807aa98u32 }
+    else if i == 9u64 { 0x12835b01u32 }
+    else if i == 10u64 { 0x243185beu32 }
+    else if i == 11u64 { 0x550c7dc3u32 }
+    else if i == 12u64 { 0x72be5d74u32 }
+    else if i == 13u64 { 0x80deb1feu32 }
+    else if i == 14u64 { 0x9bdc06a7u32 }
+    else if i == 15u64 { 0xc19bf174u32 }
+    else if i == 16u64 { 0xe49b69c1u32 }
+    else if i == 17u64 { 0xefbe4786u32 }
+    else if i == 18u64 { 0x0fc19dc6u32 }
+    else if i == 19u64 { 0x240ca1ccu32 }
+    else if i == 20u64 { 0x2de92c6fu32 }
+    else if i == 21u64 { 0x4a7484aau32 }
+    else if i == 22u64 { 0x5cb0a9dcu32 }
+    else if i == 23u64 { 0x76f988dau32 }
+    else if i == 24u64 { 0x983e5152u32 }
+    else if i == 25u64 { 0xa831c66du32 }
+    else if i == 26u64 { 0xb00327c8u32 }
+    else if i == 27u64 { 0xbf597fc7u32 }
+    else if i == 28u64 { 0xc6e00bf3u32 }
+    else if i == 29u64 { 0xd5a79147u32 }
+    else if i == 30u64 { 0x06ca6351u32 }
+    else if i == 31u64 { 0x14292967u32 }
+    else if i == 32u64 { 0x27b70a85u32 }
+    else if i == 33u64 { 0x2e1b2138u32 }
+    else if i == 34u64 { 0x4d2c6dfcu32 }
+    else if i == 35u64 { 0x53380d13u32 }
+    else if i == 36u64 { 0x650a7354u32 }
+    else if i == 37u64 { 0x766a0abbu32 }
+    else if i == 38u64 { 0x81c2c92eu32 }
+    else if i == 39u64 { 0x92722c85u32 }
+    else if i == 40u64 { 0xa2bfe8a1u32 }
+    else if i == 41u64 { 0xa81a664bu32 }
+    else if i == 42u64 { 0xc24b8b70u32 }
+    else if i == 43u64 { 0xc76c51a3u32 }
+    else if i == 44u64 { 0xd192e819u32 }
+    else if i == 45u64 { 0xd6990624u32 }
+    else if i == 46u64 { 0xf40e3585u32 }
+    else if i == 47u64 { 0x106aa070u32 }
+    else if i == 48u64 { 0x19a4c116u32 }
+    else if i == 49u64 { 0x1e376c08u32 }
+    else if i == 50u64 { 0x2748774cu32 }
+    else if i == 51u64 { 0x34b0bcb5u32 }
+    else if i == 52u64 { 0x391c0cb3u32 }
+    else if i == 53u64 { 0x4ed8aa4au32 }
+    else if i == 54u64 { 0x5b9cca4fu32 }
+    else if i == 55u64 { 0x682e6ff3u32 }
+    else if i == 56u64 { 0x748f82eeu32 }
+    else if i == 57u64 { 0x78a5636fu32 }
+    else if i == 58u64 { 0x84c87814u32 }
+    else if i == 59u64 { 0x8cc70208u32 }
+    else if i == 60u64 { 0x90befffau32 }
+    else if i == 61u64 { 0xa4506cebu32 }
+    else if i == 62u64 { 0xbef9a3f7u32 }
+    else { 0xc67178f2u32 }
+}
+
+priv fn hex_nibble(v: u32) -> u8 {
+    let n = v & 0xfu32
+    if n < 10u32 { (48u32 + n).to_u8() } else { (87u32 + n).to_u8() }
+}
+
+priv fn push_u32_hex(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(hex_nibble(v >> 28u32))
+    out.push_byte(hex_nibble(v >> 24u32))
+    out.push_byte(hex_nibble(v >> 20u32))
+    out.push_byte(hex_nibble(v >> 16u32))
+    out.push_byte(hex_nibble(v >> 12u32))
+    out.push_byte(hex_nibble(v >> 8u32))
+    out.push_byte(hex_nibble(v >> 4u32))
+    out.push_byte(hex_nibble(v))
+}
+
+pub fn sha256_hex(msg: str) -> str {
+    let data: Vec<u8> = []
+    let msg_len = msg.len()
+    for i in 0u64..msg_len {
+        data.push(msg.byte(i))
+    }
+    let bit_len: u64 = msg_len * 8u64
+    data.push(0x80u8)
+    while (data.len() % 64u64) != 56u64 {
+        data.push(0u8)
+    }
+    for shift in [56u64, 48u64, 40u64, 32u64, 24u64, 16u64, 8u64, 0u64] {
+        data.push(((bit_len >> shift) & 0xffu64).to_u8())
+    }
+
+    let h0: u32 = 0x6a09e667u32
+    let h1: u32 = 0xbb67ae85u32
+    let h2: u32 = 0x3c6ef372u32
+    let h3: u32 = 0xa54ff53au32
+    let h4: u32 = 0x510e527fu32
+    let h5: u32 = 0x9b05688cu32
+    let h6: u32 = 0x1f83d9abu32
+    let h7: u32 = 0x5be0cd19u32
+
+    let offset: u64 = 0u64
+    while offset < data.len() {
+        let w: Vec<u32> = []
+        for t in 0u64..16u64 {
+            let b0 = data[offset + t * 4u64].to_u32()
+            let b1 = data[offset + t * 4u64 + 1u64].to_u32()
+            let b2 = data[offset + t * 4u64 + 2u64].to_u32()
+            let b3 = data[offset + t * 4u64 + 3u64].to_u32()
+            w.push((b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3)
+        }
+        for t in 16u64..64u64 {
+            let s0 = rotr32(w[t - 15u64], 7u32) ^ rotr32(w[t - 15u64], 18u32) ^ (w[t - 15u64] >> 3u32)
+            let s1 = rotr32(w[t - 2u64], 17u32) ^ rotr32(w[t - 2u64], 19u32) ^ (w[t - 2u64] >> 10u32)
+            w.push(w[t - 16u64].wrapping_add(s0).wrapping_add(w[t - 7u64]).wrapping_add(s1))
+        }
+
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        let f = h5
+        let g = h6
+        let h = h7
+
+        for t in 0u64..64u64 {
+            let s1 = rotr32(e, 6u32) ^ rotr32(e, 11u32) ^ rotr32(e, 25u32)
+            let ch = (e & f) ^ ((e ^ 0xffffffffu32) & g)
+            let temp1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(sha256_k(t)).wrapping_add(w[t])
+            let s0 = rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let temp2 = s0.wrapping_add(maj)
+
+            h = g
+            g = f
+            f = e
+            e = d.wrapping_add(temp1)
+            d = c
+            c = b
+            b = a
+            a = temp1.wrapping_add(temp2)
+        }
+
+        h0 = h0.wrapping_add(a)
+        h1 = h1.wrapping_add(b)
+        h2 = h2.wrapping_add(c)
+        h3 = h3.wrapping_add(d)
+        h4 = h4.wrapping_add(e)
+        h5 = h5.wrapping_add(f)
+        h6 = h6.wrapping_add(g)
+        h7 = h7.wrapping_add(h)
+        offset = offset + 64u64
+    }
+
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    push_u32_hex(mut out, h0)
+    push_u32_hex(mut out, h1)
+    push_u32_hex(mut out, h2)
+    push_u32_hex(mut out, h3)
+    push_u32_hex(mut out, h4)
+    push_u32_hex(mut out, h5)
+    push_u32_hex(mut out, h6)
+    push_u32_hex(mut out, h7)
+    out.to_str() ?? ""
+}
+
+pub fn merkle_root_hex(leaves: Vec<str>) -> str {
+    if leaves.is_empty() {
+        return sha256_hex("")
+    }
+    let layer: Vec<str> = []
+    for i in 0u64..leaves.len() {
+        layer.push(sha256_hex(leaves[i]))
+    }
+    while layer.len() > 1u64 {
+        let next: Vec<str> = []
+        let i: u64 = 0u64
+        while i < layer.len() {
+            let left = layer[i]
+            let right = if i + 1u64 < layer.len() { layer[i + 1u64] } else { left }
+            next.push(sha256_hex("$left|$right"))
+            i = i + 2u64
+        }
+        layer = next
+    }
+    layer[0u64].clone()
+}
+
+pub fn verify_merkle_chain(leaves: Vec<str>, expected_root: str) -> bool {
+    merkle_root_hex(leaves) == expected_root.trim()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Disjoint Dependency Graph Union-Find Clustering & Wave Shattering
+// ---------------------------------------------------------------------------
+
+priv fn uf_find(mut parent: Vec<u64>, x: u64) -> u64 {
+    let r = x
+    while parent[r] != r {
+        r = parent[r]
+    }
+    let cur = x
+    while parent[cur] != r {
+        let nxt = parent[cur]
+        parent[cur] = r
+        cur = nxt
+    }
+    r
+}
+
+priv fn uf_union(mut parent: Vec<u64>, a: u64, b: u64) {
+    let ra = uf_find(mut parent, a)
+    let rb = uf_find(mut parent, b)
+    if ra != rb {
+        if ra < rb {
+            parent[rb] = ra
+        } else {
+            parent[ra] = rb
+        }
+    }
+}
+
+priv fn find_or_add_node(mut nodes: Vec<str>, mut parent: Vec<u64>, name: str) -> u64 {
+    for i in 0u64..nodes.len() {
+        if nodes[i] == name {
+            return i
+        }
+    }
+    let idx = nodes.len()
+    nodes.push(name.clone())
+    parent.push(idx)
+    idx
+}
+
+pub fn shatter_graph_clusters(edges_csv: str) -> Vec<Vec<str>> {
+    let nodes: Vec<str> = []
+    let parent: Vec<u64> = []
+    let edges = split_csv(edges_csv)
+    for i in 0u64..edges.len() {
+        let e = edges[i]
+        let sep = e.split(":")
+        if sep.len() == 2u64 {
+            let u = find_or_add_node(mut nodes, mut parent, sep[0u64].trim())
+            let v = find_or_add_node(mut nodes, mut parent, sep[1u64].trim())
+            uf_union(mut parent, u, v)
+        } else {
+            let _ = find_or_add_node(mut nodes, mut parent, e.trim())
+        }
+    }
+    let roots: Vec<u64> = []
+    let clusters: Vec<Vec<str>> = []
+    for i in 0u64..nodes.len() {
+        let r = uf_find(mut parent, i)
+        let found: bool = false
+        let cidx: u64 = 0u64
+        for j in 0u64..roots.len() {
+            if roots[j] == r {
+                found = true
+                cidx = j
+                break
+            }
+        }
+        if !found {
+            roots.push(r)
+            let c: Vec<str> = []
+            c.push(nodes[i].clone())
+            clusters.push(c)
+        } else {
+            clusters[cidx].push(nodes[i].clone())
+        }
+    }
+    clusters
+}
+
+// ---------------------------------------------------------------------------
+// 4. CLI Entrypoint
+// ---------------------------------------------------------------------------
+
+priv fn cmd_merkle_hash(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.len() < 2u64 {
+        write_err("bus_s0: merkle-hash requires <input>")
+        return 2u8
+    }
+    let digest = sha256_hex(args[1u64])
+    write_line("{\"ok\":true,\"sha256\":\"$digest\"}")
+    0u8
+}
+
+priv fn cmd_merkle_verify(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.len() < 3u64 {
+        write_err("bus_s0: merkle-verify requires <csv-leaves> <expected-root>")
+        return 2u8
+    }
+    let leaves = split_csv(args[1u64])
+    let ok = verify_merkle_chain(leaves, args[2u64])
+    let computed = merkle_root_hex(leaves)
+    write_line("{\"ok\":$ok,\"root\":\"$computed\"}")
+    if ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_lease_transition(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.len() < 2u64 {
+        write_err("bus_s0: lease-transition requires <state|acquire|release> ...")
+        return 2u8
+    }
+    let mode = args[1u64]
+    if mode == "state" && args.len() >= 4u64 {
+        let ok = validate_transition(args[2u64], args[3u64])
+        write_line("{\"ok\":$ok,\"mode\":\"state\"}")
+        return if ok { 0u8 } else { 1u8 }
+    } else if mode == "acquire" && args.len() >= 5u64 {
+        let cur_f = parse_u64_opt(args[3u64]) ?? 0u64
+        let nxt_f = parse_u64_opt(args[4u64]) ?? 0u64
+        let ok = validate_lease_acquire(args[2u64], cur_f, nxt_f)
+        write_line("{\"ok\":$ok,\"mode\":\"acquire\"}")
+        return if ok { 0u8 } else { 1u8 }
+    } else if mode == "release" && args.len() >= 6u64 {
+        let cur_f = parse_u64_opt(args[4u64]) ?? 0u64
+        let cal_f = parse_u64_opt(args[5u64]) ?? 0u64
+        let ok = validate_lease_release(args[2u64], args[3u64], cur_f, cal_f)
+        write_line("{\"ok\":$ok,\"mode\":\"release\"}")
+        return if ok { 0u8 } else { 1u8 }
+    }
+    write_err("bus_s0: invalid lease-transition arguments")
+    2u8
+}
+
+priv fn cmd_shatter_graph(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let raw = if args.len() >= 2u64 { args[1u64] } else { "" }
+    let clusters = shatter_graph_clusters(raw)
+    let count = clusters.len()
+    write_line("{\"ok\":true,\"waves\":$count}")
+    0u8
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.is_empty() {
+        write_err(usage_text())
+        return 2u8
+    }
+    let cmd = args[0u64]
+    if cmd == "--help" || cmd == "-h" {
+        write_line(usage_text())
+        0u8
+    } else if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        write_line(VERSION_STR)
+        0u8
+    } else if cmd == "health" {
+        write_line(HEALTH_JSON)
+        0u8
+    } else if cmd == "merkle-hash" {
+        cmd_merkle_hash(args)
+    } else if cmd == "merkle-verify" {
+        cmd_merkle_verify(args)
+    } else if cmd == "lease-transition" {
+        cmd_lease_transition(args)
+    } else if cmd == "shatter-graph" {
+        cmd_shatter_graph(args)
+    } else {
+        write_err("bus_s0: unknown command: $cmd")
+        write_err(usage_text())
+        2u8
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    run_cli(args)
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "bus_s0"
+    version: "0.1.0"
+    entry: "bus_s0.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    test_caps: [.Scheduler]
+}

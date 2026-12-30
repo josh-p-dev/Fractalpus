@@ -7,6 +7,7 @@ Workspace {
     "cli",
     "kernel",
     "hooks",
+    "bus",
     "bus_comms",
     "autopilot",
     "smartscripts",

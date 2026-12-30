@@ -1,8 +1,8 @@
-# Fractalpus (`v5.8.0`) — Agent-Native Setup & Configuration Reference
+# Fractalpus (`v5.8.1`) — Agent-Native Setup & Configuration Reference
 
 **Plain-English intro:** If you've ever watched a single AI coding session lose the plot halfway through a big feature, overwrite its own work, or burn tokens re-explaining the repo, Fractalpus fixes that. It turns any repository into a coordinated multi-agent team with strict file ownership, automatic context recovery, built-in safety guardrails, and GitHub Issues as shared memory — using pure Python 3.10+ stdlib with zero third-party dependencies.
 
-This guide is for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v5.8.0`** (*Octopus fractalis agenticus*).
+This guide is for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v5.8.1`** (*Octopus fractalis agenticus*).
 
 > **For Agents Reading This Repo:** If a user asks you to set up, onboard, configure, tune, or upgrade Fractalpus in their repository, **follow [`AGENT-ONBOARDING-INTERVIEW.md`](guide/AGENT-ONBOARDING-INTERVIEW.md) first**. It provides the Phase 0 auto-inspection checklist, Day-1 branching setup interview, and Day-2+ lifecycle routing table, linking back here only for deep schema/CLI details. Humans can also kick off a dedicated `[L0]` project lead from any normal Antigravity chat with `/fractalpus <goal>`.
 
@@ -25,10 +25,10 @@ This guide is for both human maintainers and autonomous AI agents (Antigravity, 
 
 Fractalpus packages a collision-free `fractalpus/` Python namespace (`fractalpus.cli`, `fractalpus.org_bus`, `fractalpus.gh_board`, `fractalpus.config_loader`, `fractalpus.migrations`, `fractalpus.hooks`) with the complete plugin tree bundled inside `fractalpus/_plugin_root/` via the in-tree PEP 517 backend (`fractalpus/_build_backend.py`) and wheel data files including `share/fractalpus/assets/logo.svg` (sourced from `assets/logo.svg`). Top-level `scripts/` and `hooks/` packages are never installed into downstream `site-packages/`.
 
-**Option A — Pinned `v5.8.0` Release Wheel (One-Liner):**
+**Option A — Pinned `v5.8.1` Release Wheel (One-Liner):**
 
 ```bash
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v5.8.0/fractalpus-5.8.0-py3-none-any.whl
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v5.8.1/fractalpus-5.8.1-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus doctor --repo /path/to/your-repo
 ```
@@ -128,16 +128,16 @@ fractalpus keys set --both --prompt --whitelist-recommended --verify-live
 - **Hosted-Jev Honesty:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional); only local deterministic tiers (UIA/DXGI/DOM/SmartScripts) run at `$0` local. See [`JEV-SETUP.md`](guide/JEV-SETUP.md).
 
 <!-- FRACTALPUS:AUTOGEN:START -->
-> **Live Release Summary (`v5.8.0` — Auto-Synced):**
+> **Live Release Summary (`v5.8.1` — Auto-Synced):**
 > - **Parallelism & Adaptive Topology:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) plus coupling-based 1-hop sniper fast path — zero arbitrary slot or file-count caps; bounded only by disjoint file ownership and physical backpressure.
 > - **Model Tier Defaults (`fractalpus.config.json`):** L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` (`models.peer_sniper_enabled: false`).
 > - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
 > - **Verified Surface Parity:** `162` top-level `fractalpus` CLI commands · `5` PCP levels × `16` core PCP roles · `29` bundled skills · `77` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
-> - **Latest Highlights (`v5.8.0` from `CHANGELOG.md`):**
->   - **Clean-Room Release Gate Unblock (`fractalpus/live_probes.py`, `scripts/clean_room_acceptance.py`):** Fixed `organ.runtime_activation` in `fractalpus capabilities --verify-live` to pass `strict_wiring=True`…
->   - **Ghost Hands Awakened & 3-OS Parity:** Full `windows_live` + macOS/Linux parity, `#unlimited` multi-desktop (`HDESK`/Xvfb/Spaces) fleet stress & AIMD backpressure, watchable mosaic PiP v2, spatial drift…
->   - **Living MCP & Smartscript-Depot Ecosystem v2:** Multi-IDE Living MCP installer with Resources/Prompts and `core8` profile, plus 26 creative composable SmartScripts across 6 domains packaged directly in the…
->   - **`$0` Mission Control v2, Cost Meter & Fleet Coordinator:** Live cross-repo wave coordinator, fenced lease broker, chained CI, and real-time `$0` Mission Control cost/telemetry dashboard.
+> - **Latest Highlights (`v5.8.1` from `CHANGELOG.md`):**
+>   - **Permanent `doc_missing_cli_command` Root-Cause Cure (`fractalpus/docs_sync/s0_facts.py`, `docs/LIVING_DOCS_MANIFEST.json`, `llms.txt`, `docs/AGENT-SETUP.md`):** Added the `cli_commands_index` autogen block…
+>   - **418x CLI Cold-Start Fastpath & Pure-Blood S0 Hook Cutover:** Shipped lazy CLI dispatch, Pure-Blood S0 hook cutover, and native Blood bus-shatter S0 acceleration.
+>   - **Continuous Micro-Release Train, Nightly RSI Loop & Epistemic Federation:** Shipped autonomous continuous micro-release train (`fractalpus release-train`), nightly RSI loop (`fractalpus rsi-loop`)…
+>   - **Zero-Shelfware `0/1172` Wiring Ratchet & Downstream Mega-Swarm Friction Fixes:** Enforced zero-shelfware organ wiring, installed=active profile activation, boot dashboard, auto-memory ingest, human-first…
 > - **Single-Source Sync Gate:** `python -B scripts/sync_living_docs.py --write` (deterministic, offline-safe CI parity check).
 <!-- FRACTALPUS:AUTOGEN:END -->
 
@@ -145,9 +145,9 @@ fractalpus keys set --both --prompt --whitelist-recommended --verify-live
 
 ---
 
-## 4. Native CLI Reference (All 162 Top-Level Commands — v5.8.0)
+## 4. Native CLI Reference (All 162 Top-Level Commands — v5.8.1)
 
-Fractalpus `v5.8.0` exposes **162 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v5.8.1` exposes **162 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
 
 ### Unified Living CLI — 15 Domain Verbs (`fractalpus --help`)
 
@@ -383,9 +383,36 @@ Key nested v3 surfaces:
 | `fractalpus fault-taxonomy` | `classify\|verify-receipt\|taxonomy` | 4-way contested-failure fault taxonomy classifier with blind-witness isolation |
 | `fractalpus shatter` | `partition\|dispatch\|status\|handoff\|mcp` | Optional override CLI for AST-disjoint wave shattering |
 
+<!-- FRACTALPUS:AUTOGEN:CLI_COMMANDS:START -->
+### Complete Auto-Generated CLI Command Index (`162` Commands)
+
+`fractalpus arch-svg` · `fractalpus architect` · `fractalpus auction` · `fractalpus auto-upgrade` · `fractalpus autocurriculum` · `fractalpus autophagy-bot` · `fractalpus autopilot`
+`fractalpus autopilot-verify` · `fractalpus autopilot-watchdog` · `fractalpus benchmark` · `fractalpus blackboard` · `fractalpus board` · `fractalpus bon-mav` · `fractalpus btw` · `fractalpus bus`
+`fractalpus capabilities` · `fractalpus capsule` · `fractalpus cartridge` · `fractalpus catalog` · `fractalpus causal-replay` · `fractalpus ci` · `fractalpus ci-local` · `fractalpus ci-triage`
+`fractalpus ci-watcher` · `fractalpus commute` · `fractalpus compose` · `fractalpus config` · `fractalpus connect` · `fractalpus consent-onboarding` · `fractalpus contradiction-scan`
+`fractalpus contribute` · `fractalpus cost` · `fractalpus crosscheck` · `fractalpus crucible-gen4` · `fractalpus crucible-gen4-live` · `fractalpus daemon-watchdog` · `fractalpus deliverable-qa`
+`fractalpus demo` · `fractalpus depot` · `fractalpus discover` · `fractalpus distill-mind` · `fractalpus do` · `fractalpus doctor` · `fractalpus doctrine` · `fractalpus dogfood`
+`fractalpus epistemic` · `fractalpus epistemic-cal` · `fractalpus eval` · `fractalpus exorcise` · `fractalpus experiment-scientist` · `fractalpus fault-taxonomy` · `fractalpus feature-bench`
+`fractalpus federate` · `fractalpus fleet` · `fractalpus gear` · `fractalpus genius-capsule` · `fractalpus gh-browser-farm` · `fractalpus gh-cerebellum` · `fractalpus gh-gauntlet`
+`fractalpus gh-portal` · `fractalpus gh-screenspot` · `fractalpus gh-som-zoom` · `fractalpus ghost-hands` · `fractalpus graveyard` · `fractalpus gravity-well` · `fractalpus handoff-capsule`
+`fractalpus handoff-compress` · `fractalpus hands` · `fractalpus hands-record` · `fractalpus hands-swarm` · `fractalpus hardware-probe` · `fractalpus headless-audit` · `fractalpus hemorrhage-audit`
+`fractalpus humanizer` · `fractalpus hunt-smartscripts` · `fractalpus init` · `fractalpus install` · `fractalpus intel` · `fractalpus intervention-credit` · `fractalpus jev` · `fractalpus jev-craft`
+`fractalpus jev-tune` · `fractalpus jit` · `fractalpus keys` · `fractalpus lab` · `fractalpus lease` · `fractalpus lifecycle-audit` · `fractalpus live-probes` · `fractalpus mcp`
+`fractalpus meld-sync` · `fractalpus memory` · `fractalpus merkle` · `fractalpus metrics` · `fractalpus models` · `fractalpus native-cutover` · `fractalpus new` · `fractalpus octopus-census`
+`fractalpus onboard` · `fractalpus oss-shield` · `fractalpus peer-review` · `fractalpus perturbation` · `fractalpus plan-council` · `fractalpus playbook` · `fractalpus podcast` · `fractalpus preset`
+`fractalpus prior-art-gate` · `fractalpus profile` · `fractalpus projects` · `fractalpus prompt-audit` · `fractalpus proof-verify` · `fractalpus proprioception` · `fractalpus quorum`
+`fractalpus race` · `fractalpus recover-intent` · `fractalpus release-train` · `fractalpus reopen-ideas` · `fractalpus reopen-radar` · `fractalpus replay` · `fractalpus replay-card`
+`fractalpus replay-vault` · `fractalpus route` · `fractalpus routing` · `fractalpus rsi` · `fractalpus rsi-loop` · `fractalpus rubric-antibodies` · `fractalpus sale-dala` · `fractalpus scar`
+`fractalpus screenspot-bench` · `fractalpus script` · `fractalpus script-hunt` · `fractalpus shadow-rsi` · `fractalpus shatter` · `fractalpus ship` · `fractalpus ship-sharded`
+`fractalpus skill-config` · `fractalpus smartscripts` · `fractalpus specialization` · `fractalpus speculative` · `fractalpus stack-profile` · `fractalpus start` · `fractalpus status`
+`fractalpus studio` · `fractalpus supervisor-daemon` · `fractalpus tablets` · `fractalpus team` · `fractalpus top` · `fractalpus topology` · `fractalpus train` · `fractalpus truth-check`
+`fractalpus ui` · `fractalpus upgrade` · `fractalpus v3-doctor` · `fractalpus v3-status` · `fractalpus verify-falsify` · `fractalpus vitals` · `fractalpus voi-plan` · `fractalpus watch`
+`fractalpus wire` · `fractalpus wire-mesh` · `fractalpus witness-audit` · `fractalpus work-market` · `fractalpus worktree`
+<!-- FRACTALPUS:AUTOGEN:CLI_COMMANDS:END -->
+
 > **Merge-train crosscheck:** `fractalpus train run --branches feature-a feature-b --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` runs the 4-variant behavioral crosscheck during train execution (`--branches` is required; defaults to enabled with `gate_p0` for 2+ branches, `advisory` otherwise) and attaches `crosscheck_result` to the receipt (see [`docs/wave11_cli.md`](archive/research/wave11_cli.md)).
 
-### Fleet Lifecycle & Upgrade (`v5.8.0`)
+### Fleet Lifecycle & Upgrade (`v5.8.1`)
 
 See [`UPGRADING.md`](reference/UPGRADING.md) or invoke `/upgrade` ([`skills/upgrade/SKILL.md`](../skills/upgrade/SKILL.md)) for full upgrade & `SessionStart` auto-sync details.
 
@@ -469,7 +496,7 @@ fractalpus board close --repo owner/name --issue <M> --comment "Merged in #<PR> 
 
 ## 5. Strict 4-Tier Topology, 5×16 PCP Matrix & 29 Bundled Skills
 
-Fractalpus `v5.8.0` enforces the **strict 4-tier architecture** (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`):
+Fractalpus `v5.8.1` enforces the **strict 4-tier architecture** (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`):
 
 ```text
 L0 (org_bus:L1) -> L1 (org_bus:L2) -> L2 (org_bus:L3) -> Top-Level Mode A L3 -> Native /swarm Atomic Subagents
@@ -597,7 +624,7 @@ Controls the strict 4-tier fan-out contract enforced by `hooks/fractal_topology_
 | `routing` | `mode` (`"balanced"` \| `"budget-fast"` \| `"frontier-heavy"`), `allow_fallback` (`true`), `respect_role_overrides` (`true`) |
 | `chief_of_staff` | `enabled` (`true`), `role` (`"chief_of_staff"`), `default_model_tier` (`"worker"`), `allow_at_levels` (`["L0", "L1", "L2", "L3"]`) |
 
-### Control Plane & Runtime Config Sections (Live in `v5.8.0`)
+### Control Plane & Runtime Config Sections (Live in `v5.8.1`)
 
 All six configuration sections below are schema-validated in `fractalpus.config.json` / `fractalpus.config.schema.json` and backed by live bundled modules in `scripts/` (`org_bus_supervisor.py`, `graveyard_graph.py`, `merge_train.py`, `routing_bandit.py`, `rsi_propose.py`, `org_vitals.py`, `ci_router.py`) and native CLI commands (`fractalpus top`, `fractalpus train`, `fractalpus crosscheck`, `fractalpus hands`, `fractalpus gear`, `fractalpus vitals`, `fractalpus watch`).
 

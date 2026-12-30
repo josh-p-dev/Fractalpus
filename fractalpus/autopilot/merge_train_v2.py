@@ -62,6 +62,17 @@ _LINKED_ISSUE_RE = re.compile(
 _SEMVER_RE = re.compile(r"^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$")
 _MERGE_SHA_RE = re.compile(r"\b([0-9a-f]{7,40})\b", re.IGNORECASE)
 
+WINDOWS_WORKTREE_REMOVE_TIMEOUT_S: float = 60.0
+_LOCAL_VERIFY_PASS_VERDICTS: frozenset[str] = frozenset(
+    {"pass", "passed", "ok", "success", "succeeded", "verified", "approved"}
+)
+_COS_ROLE_KEYS: frozenset[str] = frozenset({"@cos", "@chief_of_staff", "cos", "chief_of_staff"})
+_COS_ROLES: frozenset[str] = frozenset({"chief_of_staff", "cos"})
+_RETIRED_AGENT_STATUSES: frozenset[str] = frozenset(
+    {"retired", "archived", "completed", "closed", "done", "stopped"}
+)
+_COS_SLOT_RE = re.compile(r"(?:^|[_-])cos(?:[_-]|\d|$)", re.IGNORECASE)
+
 PEER_REVIEW_FILE_COUNT_THRESHOLD = 5
 _PEER_REVIEW_FAIL_VERDICTS: frozenset[str] = frozenset(
     {"fail", "failed", "request_changes", "changes_requested", "reject", "rejected", "block", "blocked"}
@@ -88,6 +99,419 @@ def _normalize_pr_id(value: Any) -> str:
     if text.startswith("#"):
         text = text[1:].strip()
     return text
+
+
+def _exact_sha_matches(candidate: str, current: str) -> bool:
+    """Return True only when both SHAs are non-empty and match exactly (case-insensitive)."""
+    cand = str(candidate or "").strip().lower()
+    curr = str(current or "").strip().lower()
+    return bool(cand and curr and cand == curr)
+
+
+def load_allow_gpu_in_eval_worktrees(repo_dir: Path | str) -> bool:
+    """Resolve ``autopilot.allow_gpu_in_eval_worktrees`` from repo config (default False)."""
+    root = Path(repo_dir).resolve()
+    for rel in (".ops/fractalpus.json", "fractalpus.config.json"):
+        cfg_path = root / rel
+        if not cfg_path.is_file():
+            continue
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        if not isinstance(data, Mapping):
+            continue
+        ap_cfg = data.get("autopilot")
+        if isinstance(ap_cfg, Mapping) and "allow_gpu_in_eval_worktrees" in ap_cfg:
+            return bool(ap_cfg["allow_gpu_in_eval_worktrees"])
+    return False
+
+
+def build_eval_subprocess_env(
+    repo_dir: Path | str,
+    base_env: Mapping[str, str] | None = None,
+    *,
+    allow_gpu: bool | None = None,
+) -> dict[str, str]:
+    """Return subprocess env for PR eval worktrees (defaults CUDA/HIP_VISIBLE_DEVICES='')."""
+    env = dict(os.environ if base_env is None else base_env)
+    gpu_allowed = load_allow_gpu_in_eval_worktrees(repo_dir) if allow_gpu is None else bool(allow_gpu)
+    if not gpu_allowed:
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        env["HIP_VISIBLE_DEVICES"] = ""
+    return env
+
+
+def _record_is_local_verify_pass(record: Mapping[str, Any]) -> bool:
+    if record.get("local_verified") is True or record.get("tests_passed") is True:
+        return True
+    if record.get("ok") is True or record.get("passed") is True:
+        return True
+    for key in ("status", "verdict", "result", "local_verify_status"):
+        val = str(record.get(key) or "").strip().lower()
+        if val in _LOCAL_VERIFY_PASS_VERDICTS:
+            return True
+    return False
+
+
+def _record_has_inline_peer_review_pass(record: Mapping[str, Any]) -> bool:
+    if record.get("peer_review_passed") is True or record.get("peer_reviewed") is True:
+        return True
+    for key in ("peer_review_verdict", "peer_review_status"):
+        val = str(record.get(key) or "").strip().lower()
+        if val in _PEER_REVIEW_PASS_VERDICTS:
+            return True
+    nested = record.get("peer_review")
+    if isinstance(nested, Mapping):
+        if _classify_peer_review_record(nested) == "pass":
+            return True
+    return False
+
+
+def _discover_local_verify_files(ops_dir: Path, pr_number: int, head_sha: str) -> list[Path]:
+    pr_str = str(pr_number)
+    sha_prefix = head_sha.strip().lower()[:8] if len(head_sha.strip()) >= 7 else ""
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+
+    def _matches_name(path: Path) -> bool:
+        name_low = path.name.lower()
+        for match in _PEER_REVIEW_PR_NUM_RE.finditer(name_low):
+            if match.group(1) == pr_str:
+                return True
+        if sha_prefix and sha_prefix in name_low:
+            return True
+        return False
+
+    for subdir_name in ("local_verify_receipts", "pr_verify_receipts", "verify_receipts"):
+        subdir = ops_dir / subdir_name
+        if not subdir.is_dir():
+            continue
+        try:
+            for item in sorted(subdir.iterdir()):
+                if item.is_file() and item.suffix.lower() == ".json" and _matches_name(item) and item not in seen:
+                    seen.add(item)
+                    candidates.append(item)
+        except OSError:
+            continue
+
+    return candidates
+
+
+def has_verified_local_and_peer_review_receipt(
+    pr: Mapping[str, Any],
+    repo_dir: Path | str | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Verify an explicit local-verification + peer-review receipt for the exact ``HEAD`` SHA.
+
+    Required when a PR has zero executed passing GitHub CI checks.
+    """
+    pr_number = int(pr.get("number") or pr.get("pr_number") or 0)
+    pr_str = str(pr_number)
+    head_sha = str(pr.get("headRefOid") or pr.get("head_sha") or "").strip()
+    details: dict[str, Any] = {
+        "pr_number": pr_number,
+        "head_sha": head_sha,
+        "local_verified": False,
+        "peer_review_verified": False,
+        "local_sources": [],
+        "peer_sources": [],
+    }
+    if not head_sha:
+        details["reason"] = "missing_head_sha"
+        return False, details
+
+    local_ok = False
+    peer_ok = False
+    peer_blocked = False
+
+    # 1. Inline receipts attached on the PR object (used by callers/tests/wrappers)
+    for field_name in ("local_verification_receipt", "verification_receipt"):
+        rec = pr.get(field_name)
+        if not isinstance(rec, Mapping):
+            continue
+        rec_sha = str(rec.get("head_sha") or rec.get("commit_sha") or rec.get("sha") or "").strip()
+        if not _exact_sha_matches(rec_sha, head_sha):
+            continue
+        if _record_is_local_verify_pass(rec):
+            local_ok = True
+            details["local_sources"].append(f"pr:{field_name}")
+        if _record_has_inline_peer_review_pass(rec):
+            peer_ok = True
+            details["peer_sources"].append(f"pr:{field_name}")
+
+    inline_pr_rec = pr.get("peer_review_receipt")
+    if isinstance(inline_pr_rec, Mapping):
+        rec_sha = str(
+            inline_pr_rec.get("head_sha") or inline_pr_rec.get("commit_sha") or inline_pr_rec.get("sha") or ""
+        ).strip()
+        if _exact_sha_matches(rec_sha, head_sha):
+            cls = _classify_peer_review_record(inline_pr_rec)
+            if cls in {"fail", "pending"}:
+                peer_blocked = True
+            elif cls == "pass":
+                peer_ok = True
+                details["peer_sources"].append("pr:peer_review_receipt")
+
+    # 2. PR reviews & comments matching exact HEAD SHA
+    for idx, review in enumerate(pr.get("reviews") or ()):
+        if not isinstance(review, Mapping):
+            continue
+        rev_sha = str(review.get("commit_oid") or review.get("head_sha") or review.get("sha") or "").strip()
+        if not _exact_sha_matches(rev_sha, head_sha):
+            continue
+        state = str(review.get("state") or "").strip().upper()
+        body = str(review.get("body") or "")
+        if state == "CHANGES_REQUESTED" or _PEER_REVIEW_VERDICT_FAIL_RE.search(body):
+            peer_blocked = True
+        elif state == "APPROVED" or _PEER_REVIEW_VERDICT_PASS_RE.search(body):
+            peer_ok = True
+            details["peer_sources"].append(f"pr_review:{idx}")
+
+    for idx, comment in enumerate(pr.get("comments") or ()):
+        if not isinstance(comment, Mapping):
+            continue
+        cmt_sha = str(comment.get("head_sha") or comment.get("commit_sha") or comment.get("sha") or "").strip()
+        if not _exact_sha_matches(cmt_sha, head_sha):
+            continue
+        body = str(comment.get("body") or "")
+        if _PEER_REVIEW_VERDICT_FAIL_RE.search(body):
+            peer_blocked = True
+        elif _PEER_REVIEW_VERDICT_PASS_RE.search(body):
+            peer_ok = True
+            details["peer_sources"].append(f"pr_comment:{idx}")
+
+    # 3. On-disk receipts under .ops/ (when repo_dir is available)
+    if repo_dir is not None:
+        ops_dir = Path(repo_dir).resolve() / ".ops"
+        # 3a. Local verification ledger + per-PR receipt files
+        local_ledger = ops_dir / "local_verify_ledger.jsonl"
+        if local_ledger.is_file():
+            try:
+                for idx, line in enumerate(local_ledger.read_text(encoding="utf-8-sig").splitlines(), start=1):
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        rec = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(rec, Mapping):
+                        continue
+                    rec_pr = _normalize_pr_id(rec.get("pr") or rec.get("pr_number"))
+                    rec_sha = str(rec.get("head_sha") or rec.get("commit_sha") or rec.get("sha") or "").strip()
+                    if rec_pr and pr_number and rec_pr != pr_str:
+                        continue
+                    if not _exact_sha_matches(rec_sha, head_sha):
+                        continue
+                    if _record_is_local_verify_pass(rec):
+                        local_ok = True
+                        details["local_sources"].append(f"{local_ledger.name}:L{idx}")
+                    if _record_has_inline_peer_review_pass(rec):
+                        peer_ok = True
+                        details["peer_sources"].append(f"{local_ledger.name}:L{idx}")
+            except OSError:
+                pass
+
+        for rec_path in _discover_local_verify_files(ops_dir, pr_number, head_sha):
+            try:
+                rec = json.loads(rec_path.read_text(encoding="utf-8-sig"))
+            except Exception:
+                continue
+            if not isinstance(rec, Mapping):
+                continue
+            rec_pr = _normalize_pr_id(rec.get("pr") or rec.get("pr_number"))
+            rec_sha = str(rec.get("head_sha") or rec.get("commit_sha") or rec.get("sha") or "").strip()
+            if rec_pr and pr_number and rec_pr != pr_str:
+                continue
+            if not _exact_sha_matches(rec_sha, head_sha):
+                continue
+            if _record_is_local_verify_pass(rec):
+                local_ok = True
+                details["local_sources"].append(rec_path.name)
+            if _record_has_inline_peer_review_pass(rec):
+                peer_ok = True
+                details["peer_sources"].append(rec_path.name)
+
+        # 3b. Peer-review ledger + per-PR receipt files (exact HEAD SHA required)
+        pr_ledger = ops_dir / "peer_review_ledger.jsonl"
+        if pr_ledger.is_file():
+            try:
+                for idx, line in enumerate(pr_ledger.read_text(encoding="utf-8-sig").splitlines(), start=1):
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        rec = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(rec, Mapping):
+                        continue
+                    rec_pr = _normalize_pr_id(rec.get("pr") or rec.get("pr_number"))
+                    rec_sha = str(rec.get("head_sha") or rec.get("commit_sha") or rec.get("sha") or "").strip()
+                    if rec_pr and pr_number and rec_pr != pr_str:
+                        continue
+                    if not _exact_sha_matches(rec_sha, head_sha):
+                        continue
+                    cls = _classify_peer_review_record(rec)
+                    if cls in {"fail", "pending"}:
+                        peer_blocked = True
+                    elif cls == "pass":
+                        peer_ok = True
+                        details["peer_sources"].append(f"{pr_ledger.name}:L{idx}")
+            except OSError:
+                pass
+
+        for rec_path in _discover_peer_review_files(ops_dir, pr_number, head_sha):
+            try:
+                rec = json.loads(rec_path.read_text(encoding="utf-8-sig"))
+            except Exception:
+                if rec_path.suffix.lower() == ".lock":
+                    peer_blocked = True
+                continue
+            if not isinstance(rec, Mapping):
+                continue
+            rec_pr = _normalize_pr_id(rec.get("pr") or rec.get("pr_number"))
+            rec_sha = str(rec.get("head_sha") or rec.get("commit_sha") or rec.get("sha") or "").strip()
+            if rec_pr and pr_number and rec_pr != pr_str:
+                continue
+            if not _exact_sha_matches(rec_sha, head_sha):
+                continue
+            cls = _classify_peer_review_record(rec)
+            if cls is None and rec_path.suffix.lower() == ".lock":
+                cls = "pending"
+            if cls in {"fail", "pending"}:
+                peer_blocked = True
+            elif cls == "pass":
+                peer_ok = True
+                details["peer_sources"].append(rec_path.name)
+
+    details["local_verified"] = local_ok
+    details["peer_review_verified"] = peer_ok and not peer_blocked
+    details["peer_review_blocked"] = peer_blocked
+    return (local_ok and peer_ok and not peer_blocked), details
+
+
+def detect_active_cos_agent(
+    repo_dir: Path | str,
+    *,
+    shifts_dir: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Detect an active live ``@cos`` / ``@cos-*`` / ``chief_of_staff`` conversation.
+
+    Inspects ``.ops/bus_directory.json`` and active non-retired shift cards.
+    Returns metadata for the first active CoS agent found, or ``None``.
+    """
+    root = Path(repo_dir).resolve()
+    candidate_shift_dirs: list[Path] = []
+    if shifts_dir is not None:
+        candidate_shift_dirs.append(Path(shifts_dir).expanduser())
+    default_shifts = root / ".ops" / "shifts"
+    if default_shifts not in candidate_shift_dirs:
+        candidate_shift_dirs.append(default_shifts)
+
+    # Index shift card status by conversation_id so retired cards override stale directory entries.
+    card_status_by_cid: dict[str, str] = {}
+    active_cos_card: dict[str, Any] | None = None
+
+    for sdir in candidate_shift_dirs:
+        if not sdir.is_dir():
+            continue
+        card_files: list[Path] = []
+        try:
+            for entry in sorted(sdir.iterdir()):
+                if entry.name == "archive":
+                    continue
+                if entry.is_file() and entry.suffix.lower() == ".json":
+                    card_files.append(entry)
+                elif entry.is_dir():
+                    for fname in ("card.json", "pcp_card.json"):
+                        cf = entry / fname
+                        if cf.is_file():
+                            card_files.append(cf)
+                            break
+        except OSError:
+            continue
+
+        for card_path in card_files:
+            try:
+                data = json.loads(card_path.read_text(encoding="utf-8-sig"))
+            except Exception:
+                continue
+            if not isinstance(data, Mapping):
+                continue
+            cid = str(data.get("conversation_id") or data.get("cid") or "").strip()
+            status = str(data.get("status") or "active").strip().lower()
+            is_retired = bool(data.get("retired")) or data.get("active") is False or status in _RETIRED_AGENT_STATUSES
+            if cid:
+                card_status_by_cid[cid] = "retired" if is_retired else "active"
+            if is_retired or not cid:
+                continue
+            role_low = str(data.get("role") or "").strip().lower()
+            slot = str(data.get("slot") or "").strip()
+            if role_low in _COS_ROLES or (slot and _COS_SLOT_RE.search(slot)):
+                if active_cos_card is None:
+                    active_cos_card = {
+                        "role_key": f"@{role_low or 'cos'}",
+                        "conversation_id": cid,
+                        "slot": slot,
+                        "role": role_low or "chief_of_staff",
+                        "source": "shift_card",
+                    }
+
+    # Inspect .ops/bus_directory.json
+    bus_dir_path = root / ".ops" / "bus_directory.json"
+    if bus_dir_path.is_file():
+        try:
+            raw_dir = json.loads(bus_dir_path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            raw_dir = {}
+        if isinstance(raw_dir, Mapping):
+            entries_map: dict[str, Mapping[str, Any]] = {}
+            for container_key in ("entries", "roles"):
+                sub = raw_dir.get(container_key)
+                if isinstance(sub, Mapping):
+                    for k, v in sub.items():
+                        if isinstance(v, Mapping):
+                            entries_map[str(k)] = v
+            for k, v in raw_dir.items():
+                if k not in {"entries", "roles", "topics"} and isinstance(v, Mapping):
+                    entries_map.setdefault(str(k), v)
+
+            for key, entry in entries_map.items():
+                key_low = key.strip().lower()
+                role_key_low = str(entry.get("role_key") or key).strip().lower()
+                role_low = str(entry.get("role") or "").strip().lower()
+                is_cos = (
+                    key_low in _COS_ROLE_KEYS
+                    or key_low.startswith("@cos-")
+                    or role_key_low in _COS_ROLE_KEYS
+                    or role_key_low.startswith("@cos-")
+                    or role_low in _COS_ROLES
+                )
+                if not is_cos:
+                    continue
+                status = str(entry.get("status") or "active").strip().lower()
+                if (
+                    entry.get("retired") is True
+                    or entry.get("active") is False
+                    or status in _RETIRED_AGENT_STATUSES
+                ):
+                    continue
+                cid = str(entry.get("conversation_id") or entry.get("cid") or "").strip()
+                if not cid:
+                    continue
+                if card_status_by_cid.get(cid) == "retired":
+                    continue
+                return {
+                    "role_key": str(entry.get("role_key") or key).strip(),
+                    "conversation_id": cid,
+                    "slot": str(entry.get("slot") or "").strip(),
+                    "role": role_low or "chief_of_staff",
+                    "source": "bus_directory",
+                }
+
+    return active_cos_card
 
 
 def _sha_matches(candidate: str, current: str) -> bool:
@@ -467,6 +891,7 @@ def _run_optional_semantic_gate(
     repo_dir: Path,
     *,
     ci_verified_head_sha: str | None = None,
+    allow_gpu_in_eval_worktrees: bool | None = None,
 ) -> tuple[bool, str]:
     """Optional lazy semantic AST merge gate; gracefully skips when unavailable."""
     try:
@@ -482,20 +907,30 @@ def _run_optional_semantic_gate(
                 include_always_on_invariants=has_py and not bool(ci_verified_head_sha),
                 ci_verified_head_sha=ci_verified_head_sha,
                 head_sha=pr_ev.head_sha or None,
+                allow_gpu_in_eval_worktrees=allow_gpu_in_eval_worktrees,
             )
         except TypeError:
             try:
-                res = verify_ast_merge(repo_dir, list(pr_ev.files))
+                res = verify_ast_merge(
+                    repo_dir,
+                    list(pr_ev.files),
+                    include_always_on_invariants=has_py and not bool(ci_verified_head_sha),
+                    ci_verified_head_sha=ci_verified_head_sha,
+                    head_sha=pr_ev.head_sha or None,
+                )
             except TypeError:
                 try:
-                    res = verify_ast_merge(
-                        pr_number=pr_ev.pr_number,
-                        head_ref=pr_ev.head_ref,
-                        files=list(pr_ev.files),
-                        repo_dir=repo_dir,
-                    )
+                    res = verify_ast_merge(repo_dir, list(pr_ev.files))
                 except TypeError:
-                    res = verify_ast_merge(pr_ev)
+                    try:
+                        res = verify_ast_merge(
+                            pr_number=pr_ev.pr_number,
+                            head_ref=pr_ev.head_ref,
+                            files=list(pr_ev.files),
+                            repo_dir=repo_dir,
+                        )
+                    except TypeError:
+                        res = verify_ast_merge(pr_ev)
     except Exception as exc:
         return False, f"semantic_gate_exception:{type(exc).__name__}: {exc}"
     return _evaluate_semantic_gate_verdict(res)
@@ -796,6 +1231,8 @@ class PREligibilityResult:
 def evaluate_pr_eligibility(
     pr: dict[str, Any],
     forbidden_patterns: Sequence[str] | None = None,
+    *,
+    repo_dir: Path | str | None = None,
 ) -> PREligibilityResult:
     """Evaluate whether a PR is eligible for deterministic autonomous merge."""
     pr_number = int(pr["number"])
@@ -917,6 +1354,43 @@ def evaluate_pr_eligibility(
             head_sha=head_sha,
         )
 
+    executed_success_checks = [c for c in checks if _is_executed_success_check(c)]
+    if not executed_success_checks:
+        receipt_ok, _receipt_details = has_verified_local_and_peer_review_receipt(pr, repo_dir=repo_dir)
+        if not receipt_ok:
+            return PREligibilityResult(
+                pr_number=pr_number,
+                head_ref=head_ref,
+                eligible=False,
+                reason="zero_required_checks_unverified",
+                escalate=True,
+                files=files,
+                created_at=created_at,
+                title=title,
+                body=body,
+                head_sha=head_sha,
+                ci_green=False,
+                ci_invariants_verified=False,
+                reviews=reviews,
+                comments=comments,
+            )
+        return PREligibilityResult(
+            pr_number=pr_number,
+            head_ref=head_ref,
+            eligible=True,
+            reason="eligible_local_verified_receipt",
+            escalate=False,
+            files=files,
+            created_at=created_at,
+            title=title,
+            body=body,
+            head_sha=head_sha,
+            ci_green=False,
+            ci_invariants_verified=False,
+            reviews=reviews,
+            comments=comments,
+        )
+
     return PREligibilityResult(
         pr_number=pr_number,
         head_ref=head_ref,
@@ -928,7 +1402,7 @@ def evaluate_pr_eligibility(
         title=title,
         body=body,
         head_sha=head_sha,
-        ci_green=any(_is_executed_success_check(c) for c in checks),
+        ci_green=True,
         ci_invariants_verified=_has_verified_invariant_ci_checks(checks, files),
         reviews=reviews,
         comments=comments,
@@ -1609,6 +2083,7 @@ class MergeVerifyPipeline:
                         include_always_on_invariants=eff_invariants,
                         ci_verified_head_sha=ci_sha,
                         head_sha=pr_ev.head_sha or None,
+                        allow_gpu_in_eval_worktrees=load_allow_gpu_in_eval_worktrees(self.repo_dir),
                     )
             except Exception as exc:
                 err_detail = f"{type(exc).__name__}: {exc}"
@@ -1787,6 +2262,8 @@ class MergeCycleResult:
     duration_ms: float
     dry_run: bool
     scanned_count: int
+    status: str = "completed"
+    yielded_to_cos: dict[str, Any] | None = None
     merged_prs: list[int] = field(default_factory=list)
     planned_prs: list[int] = field(default_factory=list)
     skipped_prs: list[dict[str, Any]] = field(default_factory=list)
@@ -1828,10 +2305,14 @@ class MergeTrainDaemonV2:
         conflict_resolver_fn: Callable[..., Any] | None = None,
         emit_comms: bool = True,
         comms_emitter: Callable[..., Any] | None = None,
+        force_merge_train: bool = False,
+        shifts_dir: Path | str | None = None,
     ) -> None:
         self.repo_dir = Path(repo_dir).resolve() if repo_dir is not None else Path.cwd().resolve()
         self.dry_run = dry_run
         self.interval_seconds = float(interval_seconds)
+        self.force_merge_train = bool(force_merge_train)
+        self.shifts_dir = Path(shifts_dir).expanduser() if shifts_dir is not None else None
         self.audit_log_path = audit_log_path or (self.repo_dir / ".ops" / "autopilot" / "merge_train_v2.jsonl")
         self.escalations_log_path = escalations_log_path or (
             self.repo_dir / ".ops" / "autopilot" / "escalations.jsonl"
@@ -2058,26 +2539,48 @@ class MergeTrainDaemonV2:
         wt_dir: Path,
         *,
         max_attempts: int = 3,
-        retry_delay_s: float = 0.15,
+        retry_delay_s: float = 0.25,
+        timeout: float = WINDOWS_WORKTREE_REMOVE_TIMEOUT_S,
     ) -> bool:
-        """Remove an ephemeral PR eval worktree with retry + prune fallback for Windows locks."""
+        """Remove an ephemeral PR eval worktree with resilient Windows timeout & bounded backoff."""
+        try:
+            from fractalpus.autopilot.disk_worktree_watchdog import (
+                _normalize_path,
+                collect_active_shift_worktree_info,
+            )
+
+            active_paths, _ = collect_active_shift_worktree_info(
+                self.repo_dir, shifts_dir=self.shifts_dir
+            )
+            if _normalize_path(wt_dir) in active_paths:
+                return False
+        except Exception:
+            pass
+
         attempts = max(1, int(max_attempts))
+        eff_timeout = max(15.0, float(timeout))
         removed = False
         for attempt in range(1, attempts + 1):
-            rm_proc = self.runner(
-                ["git", "worktree", "remove", "--force", str(wt_dir)],
-                cwd=self.repo_dir,
-                timeout=15.0,
-            )
-            if rm_proc.returncode == 0:
-                removed = True
-                break
+            try:
+                rm_proc = self.runner(
+                    ["git", "worktree", "remove", "--force", str(wt_dir)],
+                    cwd=self.repo_dir,
+                    timeout=eff_timeout,
+                )
+                if rm_proc.returncode == 0:
+                    removed = True
+                    break
+            except (subprocess.TimeoutExpired, OSError):
+                pass
             if attempt < attempts and retry_delay_s > 0:
-                time.sleep(retry_delay_s * attempt)
+                time.sleep(min(2.0, retry_delay_s * (2 ** (attempt - 1))))
         if wt_dir.exists():
             shutil.rmtree(wt_dir, ignore_errors=True)
         if not removed or wt_dir.exists():
-            self.runner(["git", "worktree", "prune"], cwd=self.repo_dir, timeout=15.0)
+            try:
+                self.runner(["git", "worktree", "prune"], cwd=self.repo_dir, timeout=eff_timeout)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
         return removed
 
     def _reap_stale_pr_eval_worktrees(
@@ -2175,7 +2678,14 @@ class MergeTrainDaemonV2:
         finally:
             self._remove_pr_eval_worktree(wt_dir)
 
-    def _cleanup_worktrees_for_branch(self, branch_name: str) -> list[str]:
+    def _cleanup_worktrees_for_branch(
+        self,
+        branch_name: str,
+        *,
+        max_attempts: int = 3,
+        retry_delay_s: float = 0.25,
+        timeout: float = WINDOWS_WORKTREE_REMOVE_TIMEOUT_S,
+    ) -> list[str]:
         if not branch_name:
             return []
         proc = self.runner(["git", "worktree", "list", "--porcelain"], cwd=self.repo_dir)
@@ -2187,25 +2697,55 @@ class MergeTrainDaemonV2:
                 collect_active_shift_worktree_info,
             )
 
-            active_paths, _active_branches = collect_active_shift_worktree_info(self.repo_dir)
+            active_paths, _active_branches = collect_active_shift_worktree_info(
+                self.repo_dir, shifts_dir=self.shifts_dir
+            )
         except Exception:
             active_paths = set()
             _normalize_path = lambda p: os.path.normcase(os.path.realpath(str(p)))  # noqa: E731
 
+        # Identify locked worktrees from porcelain output so we never touch locked shift worktrees.
+        locked_paths: set[str] = set()
+        cur_wt: str | None = None
+        for raw_line in (proc.stdout or "").splitlines():
+            line = raw_line.strip()
+            if not line:
+                cur_wt = None
+            elif line.startswith("worktree "):
+                cur_wt = line[len("worktree ") :].strip()
+            elif cur_wt and (line == "locked" or line.startswith("locked ")):
+                locked_paths.add(_normalize_path(cur_wt))
+
         removed: list[str] = []
+        attempts = max(1, int(max_attempts))
+        eff_timeout = max(15.0, float(timeout))
         for wt_path in match_worktree_for_branch(proc.stdout, branch_name, repo_root=self.repo_dir):
-            if _normalize_path(wt_path) in active_paths:
+            norm_wt = _normalize_path(wt_path)
+            if norm_wt in active_paths or norm_wt in locked_paths:
                 continue
             if wt_path.exists():
                 status_proc = self.runner(["git", "status", "--porcelain"], cwd=wt_path)
                 if status_proc.returncode != 0 or (status_proc.stdout or "").strip():
                     continue
-            rm_proc = self.runner(
-                ["git", "worktree", "remove", str(wt_path)],
-                cwd=self.repo_dir,
-            )
-            if rm_proc.returncode == 0:
-                removed.append(str(wt_path))
+            for attempt in range(1, attempts + 1):
+                try:
+                    rm_proc = self.runner(
+                        ["git", "worktree", "remove", str(wt_path)],
+                        cwd=self.repo_dir,
+                        timeout=eff_timeout,
+                    )
+                except TypeError:
+                    rm_proc = self.runner(
+                        ["git", "worktree", "remove", str(wt_path)],
+                        cwd=self.repo_dir,
+                    )
+                except (subprocess.TimeoutExpired, OSError):
+                    rm_proc = subprocess.CompletedProcess(args=[], returncode=124, stdout="", stderr="timeout")
+                if rm_proc.returncode == 0:
+                    removed.append(str(wt_path))
+                    break
+                if attempt < attempts and retry_delay_s > 0:
+                    time.sleep(min(2.0, retry_delay_s * (2 ** (attempt - 1))))
         return removed
 
     def _ensure_linked_issues_closed(self, body: str) -> list[int]:
@@ -2240,6 +2780,15 @@ class MergeTrainDaemonV2:
             scanned_count=0,
         )
 
+        if not self.force_merge_train:
+            active_cos = detect_active_cos_agent(self.repo_dir, shifts_dir=self.shifts_dir)
+            if active_cos is not None:
+                result.status = "yielded_to_cos"
+                result.yielded_to_cos = active_cos
+                result.duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+                _append_jsonl(self.audit_log_path, {"event": "merge_train_cycle", **result.to_dict()})
+                return result
+
         try:
             open_prs = self._poll_open_prs()
         except Exception as exc:
@@ -2259,7 +2808,11 @@ class MergeTrainDaemonV2:
         eligible: list[PREligibilityResult] = []
         pre_verified_prs: set[int] = set()
         for pr in open_prs:
-            ev = evaluate_pr_eligibility(pr, forbidden_patterns=forbidden_patterns)
+            ev = evaluate_pr_eligibility(
+                pr,
+                forbidden_patterns=forbidden_patterns,
+                repo_dir=self.repo_dir,
+            )
             if ev.eligible:
                 eligible.append(ev)
                 continue
@@ -2547,12 +3100,16 @@ class MergeTrainDaemonV2:
                         sha_cache_dirty = True
                 else:
                     ci_sha = pr_ev.head_sha if (pr_ev.ci_invariants_verified and pr_ev.head_sha) else None
+                    allow_gpu_eval = load_allow_gpu_in_eval_worktrees(self.repo_dir)
                     transient_exc = False
                     try:
                         gate_ok, gate_reason = self._evaluate_pr_in_isolated_worktree(
                             pr_ev,
                             eval_fn=lambda eval_root: _run_optional_semantic_gate(
-                                pr_ev, eval_root, ci_verified_head_sha=ci_sha
+                                pr_ev,
+                                eval_root,
+                                ci_verified_head_sha=ci_sha,
+                                allow_gpu_in_eval_worktrees=allow_gpu_eval,
                             ),
                         )
                     except Exception as exc:

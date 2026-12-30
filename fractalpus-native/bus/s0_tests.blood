@@ -1,0 +1,48 @@
+/// Unit tests for `bus_s0` standalone S0 native bus kernel.
+namespace bus_s0
+
+test "state_transitions" {
+    assert(validate_transition("pending", "claimed"))
+    assert(validate_transition("claimed", "in_progress"))
+    assert(validate_transition("in_progress", "in_review"))
+    assert(validate_transition("in_review", "completed"))
+    assert(validate_transition("in_progress", "failed"))
+    assert(validate_transition("pending", "retired"))
+
+    assert(!validate_transition("pending", "completed"))
+    assert(!validate_transition("completed", "pending"))
+    assert(!validate_transition("retired", "claimed"))
+    assert(!validate_transition("unknown", "claimed"))
+}
+
+test "lease_fence_monotonicity" {
+    assert(validate_lease_acquire("", 0u64, 1u64))
+    assert(validate_lease_acquire("", 5u64, 6u64))
+    assert(!validate_lease_acquire("worker-a", 5u64, 6u64))
+    assert(!validate_lease_acquire("", 5u64, 5u64))
+    assert(!validate_lease_acquire("", 5u64, 4u64))
+
+    assert(validate_lease_release("worker-a", "worker-a", 6u64, 6u64))
+    assert(!validate_lease_release("worker-a", "worker-b", 6u64, 6u64))
+    assert(!validate_lease_release("worker-a", "worker-a", 6u64, 5u64))
+    assert(!validate_lease_release("", "worker-a", 6u64, 6u64))
+}
+
+test "sha256_fips_vector_abc" {
+    let digest = sha256_hex("abc")
+    assert(digest == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+}
+
+test "merkle_chain_verify_and_tamper" {
+    let leaves: Vec<str> = ["tx1", "tx2", "tx3"]
+    let root = merkle_root_hex(leaves)
+    assert(verify_merkle_chain(leaves, root))
+
+    let tampered: Vec<str> = ["tx1", "tx2-evil", "tx3"]
+    assert(!verify_merkle_chain(tampered, root))
+}
+
+test "disjoint_wave_shattering" {
+    let clusters = shatter_graph_clusters("a:b,b:c,d:e,f")
+    assert(clusters.len() == 3u64)
+}

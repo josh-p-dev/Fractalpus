@@ -539,6 +539,36 @@ def _extract_cli_cell_register_parser_subcommands_ast(cells_dir: Path) -> list[s
                                         cmd = elt.elts[idx].value
                                         if cmd and not cmd.startswith("_"):
                                             commands.add(cmd)
+
+        for sub_node in ast.walk(tree):
+            if not isinstance(sub_node, ast.Call):
+                continue
+            func = sub_node.func
+            func_name = (
+                func.id
+                if isinstance(func, ast.Name)
+                else (func.attr if isinstance(func, ast.Attribute) else "")
+            )
+            if func_name not in ("CommandSpec", "register_cli_cell", "register_command"):
+                continue
+            cmd_val: str | None = None
+            if (
+                sub_node.args
+                and isinstance(sub_node.args[0], ast.Constant)
+                and isinstance(sub_node.args[0].value, str)
+            ):
+                cmd_val = sub_node.args[0].value
+            else:
+                for kw in sub_node.keywords:
+                    if (
+                        kw.arg == "name"
+                        and isinstance(kw.value, ast.Constant)
+                        and isinstance(kw.value.value, str)
+                    ):
+                        cmd_val = kw.value.value
+                        break
+            if cmd_val and not cmd_val.startswith("_"):
+                commands.add(cmd_val)
     return sorted(commands)
 
 
@@ -1870,6 +1900,32 @@ def _render_slash_commands(facts: dict[str, Any]) -> str:
     return " · ".join(f"`/{skill}`" for skill in skills)
 
 
+def _render_cli_commands_index(facts: dict[str, Any]) -> str:
+    """Dynamically render all discovered top-level ``fractalpus <cmd>`` CLI subcommands."""
+    raw_cmds = facts.get("cli_commands") or []
+    cmds = sorted(
+        {
+            str(cmd).strip()
+            for cmd in raw_cmds
+            if isinstance(cmd, str) and cmd.strip() and not cmd.strip().startswith("_")
+        }
+    )
+    if not cmds:
+        return "_No top-level `fractalpus` CLI commands discovered._"
+    lines = [
+        f"### Complete Auto-Generated CLI Command Index (`{len(cmds)}` Commands)",
+        "",
+        *_wrap_inventory_items(
+            "",
+            [f"`fractalpus {cmd}`" for cmd in cmds],
+            max_width=200,
+            continuation_indent="",
+            sep=" · ",
+        ),
+    ]
+    return "\n".join(lines)
+
+
 _GENERATORS = {
     "capabilities_and_roadmap": _render_capabilities_and_roadmap,
     "architecture_runtime_snapshot": _render_architecture_runtime_snapshot,
@@ -1880,6 +1936,7 @@ _GENERATORS = {
     "readme_live_metrics": _render_readme_live_metrics,
     "config_defaults": _render_config_defaults,
     "slash_commands": _render_slash_commands,
+    "cli_commands_index": _render_cli_commands_index,
 }
 
 

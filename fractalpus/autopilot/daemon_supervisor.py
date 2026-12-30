@@ -64,6 +64,31 @@ SUBSYSTEM_NAMES: tuple[str, ...] = (
     "restart_reviver",
 )
 
+AUTOPILOT_PRESETS: dict[str, tuple[str, ...] | None] = {
+    "watchdog": ("heartbeat", "cerebellum"),
+    "safe": ("heartbeat", "cerebellum", "merge_train"),
+    "full": None,
+}
+
+
+def resolve_preset_subsystems(
+    preset: str | None,
+    subsystems: Sequence[str] | None = None,
+) -> list[str] | None:
+    """Resolve ``--preset <watchdog|safe|full>`` and optional ``--subsystems`` into a subsystem list."""
+    if preset is not None and str(preset).strip():
+        key = str(preset).strip().lower()
+        if key not in AUTOPILOT_PRESETS:
+            valid = ", ".join(sorted(AUTOPILOT_PRESETS))
+            raise ValueError(f"Unknown autopilot preset: {preset!r}. Valid presets: {valid}.")
+        if subsystems is not None:
+            raise ValueError("Cannot specify both --preset and --subsystems.")
+        preset_val = AUTOPILOT_PRESETS[key]
+        return list(preset_val) if preset_val is not None else None
+    if subsystems is None:
+        return None
+    return [str(item).strip() for item in subsystems if str(item).strip()]
+
 DEFAULT_SUBSYSTEM_CADENCES: dict[str, float] = {
     "merge_train": 5.0,
     "heartbeat": 15.0,
@@ -463,9 +488,11 @@ class AutopilotDaemonSupervisor:
         clock: Callable[[], float] = _now_ts,
         sleep_fn: Callable[[float], None] = time.sleep,
         pid_alive_checker: Callable[[int], bool] = is_pid_alive,
+        force_merge_train: bool = False,
     ) -> None:
         self.repo_dir = Path(repo_dir).expanduser().resolve() if repo_dir else Path.cwd().resolve()
         self.interval_seconds = max(0.05, float(interval_seconds))
+        self.force_merge_train = bool(force_merge_train)
         self.pid_path = Path(pid_path) if pid_path else (self.repo_dir / ".ops" / "autopilot_daemon.pid")
         self.status_path = (
             Path(status_path) if status_path else (self.repo_dir / ".ops" / "autopilot_daemon.json")
@@ -823,6 +850,8 @@ class AutopilotDaemonSupervisor:
             repo_dir=self.repo_dir,
             dry_run=False,
             interval_seconds=self.cadences["merge_train"],
+            force_merge_train=self.force_merge_train,
+            shifts_dir=self.shifts_dir,
         )
         cycle = daemon.run_once()
         return cycle.to_dict()
@@ -2429,6 +2458,8 @@ class AutopilotDaemonSupervisor:
             ]
             if self.active_subsystems != self._all_subsystem_names:
                 cmd.extend(["--subsystems", ",".join(self.active_subsystems)])
+            if self.force_merge_train:
+                cmd.append("--force-merge-train")
             if dry_run:
                 cmd.append("--dry-run")
             if max_ticks is not None:
@@ -2629,6 +2660,7 @@ class AutopilotDaemonSupervisor:
 
 
 __all__ = [
+    "AUTOPILOT_PRESETS",
     "AutopilotDaemonSupervisor",
     "DEFAULT_SUBSYSTEM_CADENCES",
     "DEFAULT_SUBSYSTEM_LEASE_MULTIPLIER",
@@ -2642,4 +2674,5 @@ __all__ = [
     "WIN32_DETACHED_PROCESS",
     "discover_autopilot_subsystems",
     "is_pid_alive",
+    "resolve_preset_subsystems",
 ]

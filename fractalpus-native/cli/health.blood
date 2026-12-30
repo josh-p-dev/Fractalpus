@@ -44,6 +44,7 @@ priv fn canonical_crates() -> Vec<str> needs {} {
     [
         "kernel",
         "hooks",
+        "bus",
         "bus_comms",
         "autopilot",
         "smartscripts",

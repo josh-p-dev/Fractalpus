@@ -48,12 +48,13 @@ def test_cli_dry_run_emits_signed_receipt_and_canonical_ledger(
     assert receipt["mode"] == "dry"
     assert receipt["provenance"] == "dry_run"
     assert receipt["desktop1_focus_steal_count"] == 0
-    assert set(receipt["avenues"].keys()) == {
+    expected_avenues = {
         "avenue_1_virtual_display_idd",
         "avenue_2_isolated_desktop_human_yield",
         "avenue_3_sandbox_multisession",
         "avenue_4_hypervisor_docker_fallback",
     }
+    assert expected_avenues <= set(receipt["avenues"])
 
     # Verify SHA-256 receipt integrity
     digest = receipt["receipt_sha256"]

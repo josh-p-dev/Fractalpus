@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import json
 import os
 import re
 import urllib.error
 import urllib.request
+import wave
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -258,6 +260,20 @@ def build_gemini_tts_payload(
     }
 
 
+def _decode_audio_base64(raw_b64: str) -> bytes:
+    """Strictly decode a base64 audio payload, rejecting empty or invalid data."""
+    compact = "".join(raw_b64.split())
+    if not compact:
+        raise ValueError("gemini_tts_empty_audio_payload")
+    try:
+        decoded = base64.b64decode(compact, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"gemini_tts_invalid_base64_audio: {exc}") from exc
+    if not decoded:
+        raise ValueError("gemini_tts_empty_audio_payload")
+    return decoded
+
+
 def extract_gemini_audio_bytes(response: Mapping[str, Any]) -> bytes:
     """Decode base64 audio bytes from a Gemini Interactions TTS response.
 
@@ -266,6 +282,9 @@ def extract_gemini_audio_bytes(response: Mapping[str, Any]) -> bytes:
     2. SDK convenience ``output_audio.data``.
     3. Legacy ``outputs[].data`` / ``outputs[].output_audio.data``.
     """
+    if not isinstance(response, Mapping):
+        raise ValueError("gemini_tts_non_object_response")  # noqa: TRY004
+
     steps = response.get("steps")
     if isinstance(steps, list):
         last_audio_b64: str | None = None
@@ -283,11 +302,11 @@ def extract_gemini_audio_bytes(response: Mapping[str, Any]) -> bytes:
                 ):
                     last_audio_b64 = item["data"]
         if last_audio_b64 is not None:
-            return base64.b64decode(last_audio_b64)
+            return _decode_audio_base64(last_audio_b64)
 
     out_audio = response.get("output_audio")
     if isinstance(out_audio, Mapping) and isinstance(out_audio.get("data"), str):
-        return base64.b64decode(out_audio["data"])
+        return _decode_audio_base64(out_audio["data"])
 
     outputs = response.get("outputs")
     if isinstance(outputs, list):
@@ -295,10 +314,10 @@ def extract_gemini_audio_bytes(response: Mapping[str, Any]) -> bytes:
             if not isinstance(item, Mapping):
                 continue
             if item.get("type") in {"audio", "output_audio"} and isinstance(item.get("data"), str):
-                return base64.b64decode(item["data"])
+                return _decode_audio_base64(item["data"])
             nested = item.get("output_audio")
             if isinstance(nested, Mapping) and isinstance(nested.get("data"), str):
-                return base64.b64decode(nested["data"])
+                return _decode_audio_base64(nested["data"])
 
     raise ValueError("gemini_tts_response_missing_output_audio")
 
@@ -348,7 +367,7 @@ def _default_http_post(
         raise GeminiTTSHTTPError(exc.code, str(exc.reason or ""), detail) from exc
     parsed = json.loads(raw)
     if not isinstance(parsed, Mapping):
-        raise TypeError("gemini_tts_non_object_response")
+        raise ValueError("gemini_tts_non_object_response")  # noqa: TRY004
     return dict(parsed)
 
 
@@ -496,12 +515,50 @@ class GeminiTTSProvider:
                         "actual_duration_seconds": round(total_duration, 3),
                     }
 
+            if len(chunk_wavs) != len(batches):
+                missing_segments += len(segments)
+                return {
+                    "ok": False,
+                    "provider_id": self.provider_id,
+                    "provider_kind": self.kind,
+                    "error": "gemini_tts_incomplete_batches",
+                    "chapters": chapter_results,
+                    "missing_segments": missing_segments,
+                    "voice_counts": voice_counts,
+                    "actual_duration_seconds": round(total_duration, 3),
+                }
+
             ch_wav = out / f"{ch_id}.wav"
-            if len(chunk_wavs) == 1:
-                ch_wav.write_bytes(chunk_wavs[0].read_bytes())
-                dur = measure_wav_duration(ch_wav)
-            else:
-                dur = stitch_wav_files_stdlib(chunk_wavs, ch_wav)
+            try:
+                if len(chunk_wavs) == 1:
+                    ch_wav.write_bytes(chunk_wavs[0].read_bytes())
+                    dur = measure_wav_duration(ch_wav)
+                else:
+                    dur = stitch_wav_files_stdlib(chunk_wavs, ch_wav)
+            except (OSError, ValueError, wave.Error) as exc:
+                missing_segments += len(segments)
+                return {
+                    "ok": False,
+                    "provider_id": self.provider_id,
+                    "provider_kind": self.kind,
+                    "error": redact_secrets(f"{type(exc).__name__}: {exc}", (api_key,)),
+                    "chapters": chapter_results,
+                    "missing_segments": missing_segments,
+                    "voice_counts": voice_counts,
+                    "actual_duration_seconds": round(total_duration, 3),
+                }
+            if dur <= 0.0:
+                missing_segments += len(segments)
+                return {
+                    "ok": False,
+                    "provider_id": self.provider_id,
+                    "provider_kind": self.kind,
+                    "error": f"gemini_tts_empty_chapter_audio:{ch_id}",
+                    "chapters": chapter_results,
+                    "missing_segments": missing_segments,
+                    "voice_counts": voice_counts,
+                    "actual_duration_seconds": round(total_duration, 3),
+                }
             total_duration += dur
             chapter_results.append(
                 {
@@ -514,7 +571,7 @@ class GeminiTTSProvider:
             )
 
         return {
-            "ok": missing_segments == 0 and len(chapter_results) > 0,
+            "ok": missing_segments == 0 and len(chapter_results) > 0 and total_duration > 0.0,
             "provider_id": self.provider_id,
             "provider_kind": self.kind,
             "model": self._model or os.environ.get("FRACTALPUS_GEMINI_TTS_MODEL", DEFAULT_GEMINI_TTS_MODEL),

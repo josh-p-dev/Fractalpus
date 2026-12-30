@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from fractalpus.podcast.tts_providers import TTSProvider
+from fractalpus.podcast.tts_providers import TTSProvider, redact_secrets
 from fractalpus.podcast.tts_providers.elevenlabs_tts import ElevenLabsTTSProvider
 from fractalpus.podcast.tts_providers.gemini_tts import GeminiTTSProvider
 from fractalpus.podcast.tts_providers.kokoro_local import KokoroLocalProvider
@@ -211,13 +211,35 @@ def synthesize_with_router(
 
     provider = registry[selected_id]
     extra = dict(tts_kwargs) if isinstance(tts_kwargs, Mapping) else {}
-    manifest = provider.synthesize_cues(
-        cues,
-        out_dir,
-        voice_map,
-        speed=speed,
-        **extra,
-    )
+    try:
+        manifest = provider.synthesize_cues(
+            cues,
+            out_dir,
+            voice_map,
+            speed=speed,
+            **extra,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "provider_id": selected_id,
+            "provider_kind": routing.get("selected_kind"),
+            "error": redact_secrets(f"{type(exc).__name__}: {exc}"),
+            "chapters": [],
+            "missing_segments": 1,
+            "actual_duration_seconds": 0.0,
+        }, routing
+    if not isinstance(manifest, Mapping):
+        return {
+            "ok": False,
+            "provider_id": selected_id,
+            "provider_kind": routing.get("selected_kind"),
+            "error": f"invalid_provider_manifest:{type(manifest).__name__}",
+            "chapters": [],
+            "missing_segments": 1,
+            "actual_duration_seconds": 0.0,
+        }, routing
+    manifest = dict(manifest)
     manifest.setdefault("provider_id", selected_id)
     manifest.setdefault("provider_kind", routing.get("selected_kind"))
     return manifest, routing

@@ -21,9 +21,11 @@ from typing import Any
 
 __all__ = [
     "WORLD_MERKLE_ENV_VAR",
+    "WORLD_STATE_DELTA_S0_ENV_VAR",
     "benchmark_100_seats",
     "compute_merkle_root",
     "compute_seat_hash",
+    "diff_dirty_tiles",
     "diff_world_state",
     "discover_native_binary",
     "fnv1a_64_hex",
@@ -33,6 +35,7 @@ __all__ = [
 ]
 
 WORLD_MERKLE_ENV_VAR: str = "FRACTALPUS_WORLD_MERKLE_BIN"
+WORLD_STATE_DELTA_S0_ENV_VAR: str = "FRACTALPUS_WORLD_STATE_DELTA_S0_BIN"
 
 _FNV1A_OFFSET_BASIS: int = 0xCBF29CE484222325
 _FNV1A_PRIME: int = 0x100000001B3
@@ -54,16 +57,47 @@ def _repo_root() -> Path:
 
 
 def discover_native_binary() -> Path | None:
-    """Dynamically locate the compiled ``world_state_merkle`` binary if available.
+    """Dynamically locate ``world_state_delta_s0`` or ``world_state_merkle`` if available.
 
     Search order:
-    1. ``FRACTALPUS_WORLD_MERKLE_BIN`` environment variable
-    2. ``native/world_state_merkle/target/...`` and ``build/...`` under repo root
-    3. ``shutil.which("world_state_merkle")``
+    1. ``FRACTALPUS_WORLD_STATE_DELTA_S0_BIN`` environment variable
+    2. ``FRACTALPUS_WORLD_MERKLE_BIN`` environment variable
+    3. ``fractalpus-native/world_state_delta_s0/{target/release,target/debug,target,build/release,build/debug,build,.}``
+    4. ``shutil.which("world_state_delta_s0")``
+    5. ``native/world_state_merkle/{.,target/...,build/...}``
+    6. ``shutil.which("world_state_merkle")``
     """
-    env_override = os.environ.get(WORLD_MERKLE_ENV_VAR, "").strip()
-    if env_override:
-        cand = Path(env_override)
+    for env_var in (WORLD_STATE_DELTA_S0_ENV_VAR, WORLD_MERKLE_ENV_VAR):
+        env_override = os.environ.get(env_var, "").strip()
+        if env_override:
+            cand = Path(env_override)
+            if cand.is_file():
+                return cand
+
+    delta_exe_names = (
+        ("world_state_delta_s0.exe", "world_state_delta_s0")
+        if os.name == "nt"
+        else ("world_state_delta_s0",)
+    )
+    delta_base = _repo_root() / "fractalpus-native" / "world_state_delta_s0"
+    delta_subdirs = (
+        Path("target") / "release",
+        Path("target") / "debug",
+        Path("target"),
+        Path("build") / "release",
+        Path("build") / "debug",
+        Path("build"),
+        Path("."),
+    )
+    for subdir in delta_subdirs:
+        for exe in delta_exe_names:
+            cand = delta_base / subdir / exe
+            if cand.is_file():
+                return cand
+
+    delta_which = shutil.which("world_state_delta_s0")
+    if delta_which:
+        cand = Path(delta_which)
         if cand.is_file():
             return cand
 
@@ -174,8 +208,23 @@ def verify_merkle_proof(
     seat_hash: str,
     proof: Sequence[Mapping[str, Any]],
     expected_root: str,
+    *,
+    prefer_native: bool = True,
 ) -> bool:
     """Verify a leaf-to-root Merkle sibling proof (supports native and Python keys)."""
+    if prefer_native:
+        native = _invoke_native(
+            {
+                "op": "verify_proof",
+                "seat_hash": str(seat_hash),
+                "proof": [dict(step) for step in proof],
+                "expected_root": str(expected_root),
+            },
+            require_root_hash=False,
+        )
+        if native is not None and isinstance(native.get("valid"), bool):
+            return bool(native["valid"])
+
     current = str(seat_hash)
     for step in proof:
         side = str(step.get("side", step.get("position", "right")))
@@ -187,7 +236,12 @@ def verify_merkle_proof(
     return current == str(expected_root)
 
 
-def _invoke_native(payload: dict[str, Any], *, timeout_s: float = 15.0) -> dict[str, Any] | None:
+def _invoke_native(
+    payload: dict[str, Any],
+    *,
+    timeout_s: float = 15.0,
+    require_root_hash: bool = True,
+) -> dict[str, Any] | None:
     binary = discover_native_binary()
     if binary is None:
         return None
@@ -211,7 +265,9 @@ def _invoke_native(payload: dict[str, Any], *, timeout_s: float = 15.0) -> dict[
         data = json.loads(lines[-1])
     except json.JSONDecodeError:
         return None
-    if not isinstance(data, dict) or data.get("ok") is not True or not isinstance(data.get("root_hash"), str):
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        return None
+    if require_root_hash and not isinstance(data.get("root_hash"), str):
         return None
     data.setdefault("backend", "blood_s0")
     return data
@@ -337,6 +393,59 @@ def _count_tile_diff(before_tiles: list[dict[str, str]], after_tiles: list[dict[
     a_map = {t["tile_id"]: t["hash"] for t in after_tiles}
     keys = set(b_map) | set(a_map)
     return sum(1 for k in keys if b_map.get(k) != a_map.get(k))
+
+
+def diff_dirty_tiles(
+    prev_tiles: Any,
+    curr_tiles: Any,
+    *,
+    prefer_native: bool = True,
+) -> dict[str, Any]:
+    """Diff two tile maps/sequences via ``world_state_delta_s0`` with Python fallback."""
+    norm_prev = _normalize_tiles(prev_tiles)
+    norm_curr = _normalize_tiles(curr_tiles)
+    if prefer_native:
+        native = _invoke_native(
+            {"op": "diff_tiles", "prev_tiles": norm_prev, "curr_tiles": norm_curr},
+            require_root_hash=False,
+        )
+        if native is not None:
+            return native
+
+    start_ns = time.perf_counter_ns()
+    prev_map = {t["tile_id"]: t["hash"] for t in norm_prev}
+    curr_map = {t["tile_id"]: t["hash"] for t in norm_curr}
+
+    dirty_tiles: list[str] = []
+    unchanged_count = 0
+    for tid in sorted(curr_map):
+        if tid in prev_map and prev_map[tid] == curr_map[tid]:
+            unchanged_count += 1
+        else:
+            dirty_tiles.append(tid)
+
+    removed_tiles = [tid for tid in sorted(prev_map) if tid not in curr_map]
+    total_tiles = len(curr_map)
+    dirty_count = len(dirty_tiles)
+    dirty_ratio = 0.0 if total_tiles == 0 else dirty_count / total_tiles
+
+    dirty_part = ",".join(f"{tid}={curr_map[tid]}" for tid in dirty_tiles)
+    removed_part = ",".join(removed_tiles)
+    delta_hash = fnv1a_64_hex(f"dirty:{dirty_part}|removed:{removed_part}")
+
+    return {
+        "ok": True,
+        "op": "diff_tiles",
+        "backend": "python_fallback",
+        "dirty_tiles": dirty_tiles,
+        "removed_tiles": removed_tiles,
+        "unchanged_count": unchanged_count,
+        "dirty_count": dirty_count,
+        "total_tiles": total_tiles,
+        "dirty_ratio": dirty_ratio,
+        "delta_hash": delta_hash,
+        "elapsed_ms": _elapsed_ms(start_ns),
+    }
 
 
 def diff_world_state(

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 
 import pytest
 
+from fractalpus import commands
 from fractalpus.cli import main
 from fractalpus.upgrade_cells.fleet_upgrade_convergence import (
     SCHEMA_VERSION,
@@ -251,3 +253,36 @@ def test_cli_fleet_upgrade_verify_entrypoint(
     assert fail_payload["ok"] is False
     assert fail_payload["drifted_count"] >= 1
     assert output_fail.is_file()
+
+
+def test_commands_discovery_registers_and_runs_fleet_upgrade_verify(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    discovered = commands.discover_commands()
+    assert "fleet-upgrade-verify" in discovered
+
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = parser.add_subparsers(dest="command")
+    commands.register_all_commands(subparsers)
+
+    repo = _create_repo(tmp_path, "discovered-repo")
+    args = parser.parse_args(
+        [
+            "fleet-upgrade-verify",
+            "--repo",
+            str(repo),
+            "--target-version",
+            "v2.4.0",
+            "--skip-cli-probe",
+            "--json",
+        ]
+    )
+
+    rc = args.func(args)
+    captured = capsys.readouterr()
+
+    assert rc == 0
+    payload = json.loads(captured.out)
+    assert payload["ok"] is True
+    assert payload["fleet_size"] == 1
+    assert payload["converged_count"] == 1

@@ -1,7 +1,7 @@
 namespace doctrine_gate_s0
 
 test "health receipt reports pure blood s0 posture" {
-    let h = health_receipt()
+    let h = doctrine_gate_s0.health_receipt()
     assert(h.ok)
     assert(h.package == "doctrine_gate_s0")
     assert(h.engine == "pure_blood_s0")

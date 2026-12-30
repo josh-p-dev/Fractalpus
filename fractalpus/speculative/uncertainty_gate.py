@@ -11,9 +11,9 @@ hosted Jev is unconfigured, unreachable, or returns unusable data.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-import math
 from typing import Any
 
 from fractalpus import jev_adapter
@@ -145,7 +145,7 @@ def _is_banned(slug: str, cfg: dict[str, Any], *, allow_l0: bool = False) -> boo
     try:
         banned, _reason = _config_loader.is_model_banned(slug, allow_l0=allow_l0, cfg=cfg)
         return bool(banned)
-    except Exception:
+    except Exception:  # noqa: BLE001
         return False
 
 
@@ -176,14 +176,14 @@ def _collect_safe_model_candidates(cfg: dict[str, Any]) -> list[tuple[str, str]]
     for tier in ("l2", "l1", "worker", "l3"):
         try:
             resolved = _config_loader.resolve_model(tier, cfg=cfg)
-        except Exception:
+        except Exception:  # noqa: BLE001
             resolved = models_cfg.get(tier)
         _add_candidate(pool, seen_slugs, resolved, cfg, allow_l0=False)
 
     # Cross-family peer sniper / openrouter / peer reviewer models.
     try:
         ps_resolved = _config_loader.resolve_model("peer_sniper", cfg=cfg)
-    except Exception:
+    except Exception:  # noqa: BLE001
         ps_resolved = models_cfg.get("peer_sniper")
     _add_candidate(pool, seen_slugs, ps_resolved, cfg, allow_l0=False)
 
@@ -216,7 +216,7 @@ def _build_diverse_arms(k: int) -> list[SpeculationArmV1]:
     """Build ``k`` arms with guaranteed distinct ``model_family`` and ``prompt_strategy``."""
     try:
         cfg = _config_loader.load_config()
-    except Exception:
+    except Exception:  # noqa: BLE001
         cfg = {}
     candidates = _collect_safe_model_candidates(cfg)
     if not candidates:
@@ -449,9 +449,9 @@ def _invoke_jev(
         except TypeError:
             try:
                 return ask_fn(state, list(questions)), None
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 return None, f"jev_client_exception:{type(exc).__name__}"
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return None, f"jev_client_exception:{type(exc).__name__}"
 
     if not jev_adapter.is_configured():
@@ -465,7 +465,7 @@ def _invoke_jev(
             caller_scope=_CALLER_SCOPE,
         )
         return decision, None
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return None, f"jev_exception:{type(exc).__name__}"
 
 
@@ -487,21 +487,27 @@ def _decide_k(
     ):
         return (
             3,
-            f"High speculation pressure (uncertainty={epistemic_uncertainty:.2f}, "
-            f"coupling={coupling_risk:.2f}, failure_streak={streak}): dispatching k=3 diverse arms.",
+            (
+                f"High speculation pressure (uncertainty={epistemic_uncertainty:.2f}, "
+                f"coupling={coupling_risk:.2f}, failure_streak={streak}): dispatching k=3 diverse arms."
+            ),
         )
 
     if epistemic_uncertainty >= 0.40 or coupling_risk >= 0.55 or streak >= 1:
         return (
             2,
-            f"Elevated speculation pressure (uncertainty={epistemic_uncertainty:.2f}, "
-            f"coupling={coupling_risk:.2f}, failure_streak={streak}): dispatching k=2 diverse arms.",
+            (
+                f"Elevated speculation pressure (uncertainty={epistemic_uncertainty:.2f}, "
+                f"coupling={coupling_risk:.2f}, failure_streak={streak}): dispatching k=2 diverse arms."
+            ),
         )
 
     return (
         1,
-        f"Low epistemic uncertainty and coupling (uncertainty={epistemic_uncertainty:.2f}, "
-        f"coupling={coupling_risk:.2f}, failure_streak={streak}): single clear path k=1.",
+        (
+            f"Low epistemic uncertainty and coupling (uncertainty={epistemic_uncertainty:.2f}, "
+            f"coupling={coupling_risk:.2f}, failure_streak={streak}): single clear path k=1."
+        ),
     )
 
 

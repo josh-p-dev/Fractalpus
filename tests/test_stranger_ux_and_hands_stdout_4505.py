@@ -120,24 +120,42 @@ def test_status_standalone_git_repo_without_ops_ignores_parent_ops(tmp_path: Pat
 # 3. Ghost Hands binary resolution prefers ghost-hands / ghost-handsd over cul_cli / culd
 # ---------------------------------------------------------------------------
 
+def _is_windows() -> bool:
+    return sys.platform == "win32" or os.name == "nt"
+
+
 def _bin_name(base: str) -> str:
-    return f"{base}.exe" if (sys.platform == "win32" or os.name == "nt") else base
+    return f"{base}.exe" if _is_windows() else base
+
+
+def _user_bin_dir(fake_home: Path, fake_local_app: Path) -> Path:
+    if _is_windows():
+        return fake_local_app / "fractalpus" / "bin"
+    return fake_home / ".local" / "share" / "fractalpus" / "bin"
+
+
+def _write_fake_bin(directory: Path, base: str, payload: bytes) -> Path:
+    path = directory / _bin_name(base)
+    path.write_bytes(payload)
+    if not _is_windows():
+        path.chmod(0o755)
+    return path
 
 
 def test_discover_cul_binaries_prefers_modern_over_legacy_across_dirs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Modern ghost-hands/ghost-handsd in repo target/release must beat legacy cul_cli/culd in LOCALAPPDATA."""
+    """Modern ghost-hands/ghost-handsd in repo target/release must beat legacy cul_cli/culd in user bin dir."""
     monkeypatch.delenv("FRACTALPUS_GHOST_HANDS_BIN", raising=False)
     monkeypatch.delenv("FRACTALPUS_CUL_BIN", raising=False)
 
-    # Put legacy cul_cli + culd in the higher-priority LOCALAPPDATA/fractalpus/bin dir
+    # Put legacy cul_cli + culd in the higher-priority platform user bin dir
     fake_local_app = tmp_path / "localappdata"
-    local_bin = fake_local_app / "fractalpus" / "bin"
+    local_bin = _user_bin_dir(tmp_path, fake_local_app)
     local_bin.mkdir(parents=True)
-    (local_bin / _bin_name("cul_cli")).write_bytes(b"legacy")
-    (local_bin / _bin_name("culd")).write_bytes(b"legacy")
+    _write_fake_bin(local_bin, "cul_cli", b"legacy")
+    _write_fake_bin(local_bin, "culd", b"legacy")
     monkeypatch.setenv("LOCALAPPDATA", str(fake_local_app))
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("PATH", "")
@@ -146,10 +164,8 @@ def test_discover_cul_binaries_prefers_modern_over_legacy_across_dirs(
     repo_root = tmp_path / "repo"
     rel_dir = repo_root / "target" / "release"
     rel_dir.mkdir(parents=True)
-    modern_cli = rel_dir / _bin_name("ghost-hands")
-    modern_daemon = rel_dir / _bin_name("ghost-handsd")
-    modern_cli.write_bytes(b"modern")
-    modern_daemon.write_bytes(b"modern")
+    modern_cli = _write_fake_bin(rel_dir, "ghost-hands", b"modern")
+    modern_daemon = _write_fake_bin(rel_dir, "ghost-handsd", b"modern")
 
     cli_path, daemon_path = _discover_cul_binaries(repo_root)
     assert cli_path is not None and Path(cli_path) == modern_cli
@@ -168,12 +184,10 @@ def test_discover_cul_binaries_falls_back_to_legacy_when_modern_absent(
     monkeypatch.delenv("FRACTALPUS_CUL_BIN", raising=False)
 
     fake_local_app = tmp_path / "localappdata"
-    local_bin = fake_local_app / "fractalpus" / "bin"
+    local_bin = _user_bin_dir(tmp_path, fake_local_app)
     local_bin.mkdir(parents=True)
-    legacy_cli = local_bin / _bin_name("cul_cli")
-    legacy_daemon = local_bin / _bin_name("culd")
-    legacy_cli.write_bytes(b"legacy")
-    legacy_daemon.write_bytes(b"legacy")
+    legacy_cli = _write_fake_bin(local_bin, "cul_cli", b"legacy")
+    legacy_daemon = _write_fake_bin(local_bin, "culd", b"legacy")
     monkeypatch.setenv("LOCALAPPDATA", str(fake_local_app))
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("PATH", "")

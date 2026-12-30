@@ -8,6 +8,12 @@ import subprocess
 from pathlib import Path
 
 import pytest
+
+from fractalpus.commands.fleet_pack_heal_cmd import (
+    COMMAND_SPEC,
+    cmd_fleet_pack_heal,
+    register_parser,
+)
 from fractalpus.smartscripts.fleet_pack_healer import (
     FLEET_HEAL_RECEIPTS_FILENAME,
     PROVENANCE_SYNTHETIC,
@@ -15,12 +21,6 @@ from fractalpus.smartscripts.fleet_pack_healer import (
     run_autopilot_smartscript_heal_tick,
     sanitize_worktree_for_merge_closeout,
     verify_merge_closeout_post_commit,
-)
-
-from fractalpus.commands.fleet_pack_heal_cmd import (
-    COMMAND_SPEC,
-    cmd_fleet_pack_heal,
-    register_parser,
 )
 
 
@@ -214,3 +214,46 @@ def test_cli_fleet_heal_json_and_verify_zero_degraded(
     assert rc_clean == 0
     clean_payload = json.loads(capsys.readouterr().out)
     assert clean_payload["degraded_after"] == []
+
+
+def test_fleet_heal_discovered_and_dispatched_via_commands_registry(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify fleet-heal is auto-discovered and executable via fractalpus.commands."""
+    from fractalpus.commands import discover_commands
+
+    commands = discover_commands()
+    assert "fleet-heal" in commands
+
+    spec = commands["fleet-heal"]
+    assert spec.name == "fleet-heal"
+    assert "smartscripts-heal" in spec.aliases
+    assert spec.register_parser is not None
+
+    repo_root, worktree = _init_repo_with_worktree(tmp_path)
+    done_file = worktree / "DONE.json"
+    done_file.write_text('{"status": "done"}\n', encoding="utf-8")
+    _plant_degraded_merge_closeout(repo_root)
+
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers(dest="cmd")
+    spec.register_parser(subparsers)
+    args = parser.parse_args(
+        [
+            "fleet-heal",
+            "--repo",
+            str(repo_root),
+            "--worktree",
+            str(worktree),
+            "--json",
+            "--verify-zero-degraded",
+        ]
+    )
+
+    rc = args.func(args)
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["healed"] == ["merge-closeout"]
+    assert payload["degraded_after"] == []
+    assert not done_file.exists()

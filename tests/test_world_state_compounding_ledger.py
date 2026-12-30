@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+import fractalpus.commands
 from fractalpus.commands.world_compounding_cmd import COMMAND_SPEC
 from fractalpus.ghost_hands.world_state_compounding_ledger import (
     PERCEPTION_MODE,
@@ -365,3 +366,66 @@ class TestWorldCompoundingCLI:
         assert out_check_fail["command"] == "check-regressions"
         assert out_check_fail["has_regressions"] is True
         assert len(out_check_fail["regressions"]) == 5
+
+    def test_live_commands_entrypoint_dispatches_world_compounding(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        spec = fractalpus.commands.get_command_spec("world-compounding")
+        assert spec is not None
+        assert spec.name == "world-compounding"
+
+        parser = argparse.ArgumentParser(prog="fractalpus")
+        subparsers = parser.add_subparsers(dest="command")
+        registered = fractalpus.commands.register_all_commands(subparsers)
+        assert "world-compounding" in registered
+
+        ledger_file = tmp_path / "live_entrypoint.jsonl"
+        args_record = parser.parse_args(
+            [
+                "world-compounding",
+                "record",
+                "--ledger-path",
+                str(ledger_file),
+                "--window-id",
+                "live-ep-1",
+                "--concurrent-seats",
+                "50",
+                "--cache-hit-rate",
+                "0.88",
+                "--freshness-ms",
+                "11.5",
+                "--visual-grounding-accuracy",
+                "0.96",
+                "--cost-per-action-usd",
+                "0.0035",
+                "--throughput-actions-per-sec",
+                "250.0",
+                "--verification-tier",
+                "unit_verified",
+                "--json",
+            ]
+        )
+        assert args_record.func(args_record) == 0
+        out_record = json.loads(capsys.readouterr().out)
+        assert out_record["command"] == "record"
+        assert out_record["record"]["window_id"] == "live-ep-1"
+        assert ledger_file.exists()
+
+        args_report = parser.parse_args(
+            ["world-compounding", "report", "--ledger-path", str(ledger_file), "--json"]
+        )
+        assert args_report.func(args_report) == 0
+        out_report = json.loads(capsys.readouterr().out)
+        assert out_report["command"] == "report"
+        assert out_report["record_count"] == 1
+        assert out_report["has_regressions"] is False
+
+        args_check = parser.parse_args(
+            ["world-compounding", "check-regressions", "--ledger-path", str(ledger_file), "--json"]
+        )
+        assert args_check.func(args_check) == 0
+        out_check = json.loads(capsys.readouterr().out)
+        assert out_check["command"] == "check-regressions"
+        assert out_check["has_regressions"] is False

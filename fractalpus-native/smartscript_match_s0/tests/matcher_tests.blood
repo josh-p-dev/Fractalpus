@@ -1,6 +1,6 @@
 namespace smartscript_match_s0
 
-test "query_index empty intent filters by required_tags and sorts by capability_id" {
+priv fn test_query_index_entrypoint() {
     let entries: Vec<IndexEntry> = [
         IndexEntry {
             capability_id: "cap.zeta"
@@ -22,7 +22,7 @@ test "query_index empty intent filters by required_tags and sorts by capability_
         }
     ]
     let req_tags: Vec<str> = ["GIT"]
-    let resp = query_index("", req_tags.view_of(), entries.view_of())
+    let resp = smartscript_match_s0.query_index("", req_tags.view_of(), entries.view_of())
     assert(resp.ok)
     assert(resp.op == "query_index")
     assert(resp.engine == "blood_s0")
@@ -31,6 +31,10 @@ test "query_index empty intent filters by required_tags and sorts by capability_
     assert(resp.matches[0u64].score == 0.0)
     assert(resp.matches[1u64].capability_id == "cap.zeta")
     assert(resp.matches[1u64].score == 0.0)
+}
+
+test "query_index empty intent filters by required_tags and sorts by capability_id" {
+    test_query_index_entrypoint()
 }
 
 test "query_index scoring and descending sort" {

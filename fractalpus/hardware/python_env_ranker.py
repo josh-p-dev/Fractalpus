@@ -8,8 +8,8 @@ import platform
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Callable, Mapping, Sequence
 
 from fractalpus.hardware.accelerator_probe import (
     GPU_BACKENDS,
@@ -31,7 +31,6 @@ from fractalpus.hardware.accelerator_probe import (
     probe_interpreter,
     probe_rocm_driver,
 )
-
 
 # ---------------------------------------------------------------------------
 # Multi-Python Candidate Discovery
@@ -252,6 +251,32 @@ def discover_python_candidates(
 # ---------------------------------------------------------------------------
 
 
+_EXTENDED_DEVICE_PREFERENCES = frozenset(VALID_DEVICE_PREFERENCES) | {
+    "directml",
+    "metal",
+}
+_EXTENDED_GPU_BACKENDS = tuple(dict.fromkeys((*GPU_BACKENDS, "directml", "metal")))
+
+
+def _parse_python_version(version_str: str | None) -> tuple[int, ...]:
+    """Parse a Python version string (e.g. '3.12.4') into a comparable int tuple."""
+    if not version_str:
+        return ()
+    parts: list[int] = []
+    for token in str(version_str).strip().split("."):
+        digits = ""
+        for ch in token:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        if digits:
+            parts.append(int(digits))
+        else:
+            break
+    return tuple(parts)
+
+
 def _effective_onnx_verified(probe: InterpreterProbe) -> bool:
     """Enforce non-CPU ONNX provider invariant even on synthetic InterpreterProbe objects."""
     if not probe.runtime_onnx_verified and not probe.onnx_accelerator_providers:
@@ -263,11 +288,40 @@ def _effective_onnx_verified(probe: InterpreterProbe) -> bool:
     return bool(probe.runtime_onnx_verified)
 
 
-def _backend_verified(probe: InterpreterProbe, backend: str) -> bool:
+def _directml_verified(probe: InterpreterProbe, *, allow_onnx_dml: bool = False) -> bool:
+    if bool(getattr(probe, "runtime_directml_verified", False)):
+        return True
+    if not allow_onnx_dml:
+        return False
+    providers = probe.onnx_accelerator_providers or probe.onnx_providers
+    if not providers:
+        return False
+    accel = filter_onnx_accelerator_providers(providers)
+    return any(p.lower() == "dmlexecutionprovider" for p in accel)
+
+
+def _metal_verified(probe: InterpreterProbe) -> bool:
+    return bool(
+        getattr(probe, "runtime_metal_verified", False)
+        or probe.runtime_mps_verified
+        or probe.runtime_mlx_verified
+    )
+
+
+def _backend_verified(
+    probe: InterpreterProbe,
+    backend: str,
+    *,
+    explicit_preference: bool = False,
+) -> bool:
     if backend == "cuda":
         return bool(probe.runtime_cuda_verified)
     if backend == "rocm":
         return bool(probe.runtime_rocm_verified)
+    if backend == "directml":
+        return _directml_verified(probe, allow_onnx_dml=explicit_preference)
+    if backend == "metal":
+        return _metal_verified(probe)
     if backend == "mps":
         return bool(probe.runtime_mps_verified)
     if backend == "mlx":
@@ -279,19 +333,92 @@ def _backend_verified(probe: InterpreterProbe, backend: str) -> bool:
     return False
 
 
+def rank_python_interpreters(
+    probes: Sequence[InterpreterProbe],
+    *,
+    prefer_gpu: bool = True,
+    device_preference: str = "auto",
+    backend_order: Sequence[str] | None = None,
+    current_python: Path | str | None = None,
+    is_windows: bool | None = None,
+) -> list[InterpreterProbe]:
+    """Rank probed Python interpreters by live capability.
+
+    Ranking priority (highest to lowest):
+    1. Healthy interpreter (resilient to broken/unhealthy interpreters)
+    2. Required packages satisfied (and fewer missing packages)
+    3. Verified GPU backend matching preference (when ``prefer_gpu=True`` and
+       ``device_preference != 'cpu'``)
+    4. Newer Python version tuple
+    5. Current interpreter tie-break
+    6. Original discovery order
+    """
+    win = (sys.platform == "win32") if is_windows is None else bool(is_windows)
+    cur_py = str(sys.executable if current_python is None else current_python)
+    cur_key = _norm_key(Path(cur_py), is_windows=win) if cur_py else ""
+    norm_pref = (device_preference or "auto").strip().lower()
+    base_order = list(backend_order if backend_order is not None else _EXTENDED_GPU_BACKENDS)
+
+    if norm_pref in _EXTENDED_GPU_BACKENDS:
+        effective_order = [norm_pref, *[b for b in base_order if b != norm_pref]]
+    else:
+        effective_order = base_order
+
+    use_gpu = bool(prefer_gpu) and norm_pref != "cpu"
+
+    def _gpu_score(probe: InterpreterProbe) -> int:
+        if not use_gpu or not probe.healthy:
+            return 0
+        for idx, backend in enumerate(effective_order):
+            if _backend_verified(probe, backend, explicit_preference=(backend == norm_pref)):
+                return len(effective_order) - idx
+        return 0
+
+    indexed = list(enumerate(probes))
+    indexed.sort(
+        key=lambda item: (
+            1 if item[1].healthy else 0,
+            1 if not item[1].missing_packages else 0,
+            -len(item[1].missing_packages),
+            _gpu_score(item[1]),
+            _parse_python_version(item[1].python_version),
+            1 if cur_key and _norm_key(Path(item[1].python), is_windows=win) == cur_key else 0,
+            -item[0],
+        ),
+        reverse=True,
+    )
+    return [probe for _, probe in indexed]
+
+
 def _pick_best_gpu(
     eligible: list[InterpreterProbe],
     backend_order: Sequence[str],
     current_key: str,
     is_windows: bool,
+    *,
+    explicit_preference: bool = False,
 ) -> tuple[InterpreterProbe | None, str | None]:
     for backend in backend_order:
-        matches = [p for p in eligible if _backend_verified(p, backend)]
+        matches = [
+            (idx, p)
+            for idx, p in enumerate(eligible)
+            if p.healthy
+            and not p.missing_packages
+            and _backend_verified(p, backend, explicit_preference=explicit_preference)
+        ]
         if matches:
-            for m in matches:
-                if _norm_key(Path(m.python), is_windows=is_windows) == current_key:
-                    return m, backend
-            return matches[0], backend
+            matches.sort(
+                key=lambda item: (
+                    _parse_python_version(item[1].python_version),
+                    1
+                    if current_key
+                    and _norm_key(Path(item[1].python), is_windows=is_windows) == current_key
+                    else 0,
+                    -item[0],
+                ),
+                reverse=True,
+            )
+            return matches[0][1], backend
     return None, None
 
 
@@ -331,7 +458,7 @@ def discover_hardware(
     if raw_pref is None:
         raw_pref = env_map.get("FRACTALPUS_DEVICE_PREFERENCE", "").strip() or "auto"
     norm_pref = raw_pref.strip().lower()
-    if norm_pref not in VALID_DEVICE_PREFERENCES:
+    if norm_pref not in _EXTENDED_DEVICE_PREFERENCES:
         msg = (
             f"Invalid device preference '{raw_pref}'; falling back to 'auto' "
             f"(preserving prefer_gpu={prefer_gpu})."
@@ -400,13 +527,19 @@ def discover_hardware(
             warnings_list.append(msg)
             diagnostics_list.append(msg)
 
-    # Normalize ONNX accelerator invariant across all probes
+    # Normalize ONNX accelerator & CUDA honesty invariants across all probes
     for p in probes:
         if p.onnx_providers:
             p.onnx_accelerator_providers = filter_onnx_accelerator_providers(p.onnx_providers)
             p.runtime_onnx_verified = bool(p.onnx_accelerator_providers) if deep_import else False
         elif not deep_import:
             p.runtime_onnx_verified = False
+        if not deep_import:
+            p.runtime_cuda_verified = False
+            p.cuda_available = None
+        elif p.torch_hip_version:
+            p.runtime_cuda_verified = False
+            p.cuda_available = False
 
     # Global multi-Python truth
     any_cuda = any(p.healthy and p.runtime_cuda_verified for p in probes)
@@ -415,8 +548,23 @@ def discover_hardware(
     any_mlx = any(p.healthy and p.runtime_mlx_verified for p in probes)
     any_coreml = any(p.healthy and p.runtime_coreml_verified for p in probes)
     any_onnx = any(p.healthy and _effective_onnx_verified(p) for p in probes)
-    any_gpu = any_cuda or any_rocm or any_mps or any_mlx or any_coreml or any_onnx
-    gpu_interpreters = [p.python for p in probes if p.healthy and p.any_gpu_verified]
+    any_directml = any(p.healthy and _directml_verified(p) for p in probes)
+    any_metal = any(p.healthy and _metal_verified(p) for p in probes)
+    any_gpu = (
+        any_cuda
+        or any_rocm
+        or any_mps
+        or any_mlx
+        or any_coreml
+        or any_onnx
+        or any_directml
+        or any_metal
+    )
+    gpu_interpreters = [
+        p.python
+        for p in probes
+        if p.healthy and (p.any_gpu_verified or _directml_verified(p) or _metal_verified(p))
+    ]
 
     apple_cap.runtime_mps_verified = any_mps
     apple_cap.runtime_mlx_verified = any_mlx
@@ -452,16 +600,24 @@ def discover_hardware(
     )
 
     def _pick_cpu_fallback() -> InterpreterProbe | None:
-        for p in eligible:
-            if _norm_key(Path(p.python), is_windows=is_windows) == cur_key:
-                return p
-        return eligible[0] if eligible else None
+        if not eligible:
+            return None
+        ranked = rank_python_interpreters(
+            eligible,
+            prefer_gpu=False,
+            device_preference="cpu",
+            current_python=cur_py,
+            is_windows=is_windows,
+        )
+        return ranked[0] if ranked else None
 
     if override_probe is not None:
         selected = override_probe
         if not prefer_gpu or norm_pref == "cpu" or not deep_import:
             selected_device = "cpu"
-        elif norm_pref in GPU_BACKENDS and _backend_verified(selected, norm_pref):
+        elif norm_pref in _EXTENDED_GPU_BACKENDS and _backend_verified(
+            selected, norm_pref, explicit_preference=True
+        ):
             selected_device = norm_pref
         else:
             for b in backend_order:
@@ -480,8 +636,10 @@ def discover_hardware(
     elif not prefer_gpu or norm_pref == "cpu":
         selected = _pick_cpu_fallback()
         selected_device = "cpu"
-    elif norm_pref in GPU_BACKENDS:
-        chosen, chosen_backend = _pick_best_gpu(eligible, (norm_pref,), cur_key, is_windows)
+    elif norm_pref in _EXTENDED_GPU_BACKENDS:
+        chosen, chosen_backend = _pick_best_gpu(
+            eligible, (norm_pref,), cur_key, is_windows, explicit_preference=True
+        )
         if chosen is not None and chosen_backend is not None:
             selected = chosen
             selected_device = chosen_backend
@@ -552,7 +710,14 @@ def discover_hardware(
     sel_rt_mlx = bool(selected.runtime_mlx_verified) if (selected and deep_import) else False
     sel_rt_coreml = bool(selected.runtime_coreml_verified) if (selected and deep_import) else False
     sel_rt_onnx = bool(_effective_onnx_verified(selected)) if (selected and deep_import) else False
+    sel_rt_directml = (
+        bool(_directml_verified(selected, allow_onnx_dml=(norm_pref == "directml")))
+        if (selected and deep_import)
+        else False
+    )
+    sel_rt_metal = bool(_metal_verified(selected)) if (selected and deep_import) else False
     sel_gpu_name = selected.gpu_name if selected else None
+    sel_gpu_vram_mb = getattr(selected, "gpu_vram_mb", None) if selected else None
 
     return HardwareDiscoveryReport(
         schema_version=SCHEMA_VERSION,
@@ -567,13 +732,18 @@ def discover_hardware(
         cuda_available=sel_cuda_avail,
         runtime_cuda_verified=sel_rt_cuda,
         runtime_rocm_verified=sel_rt_rocm,
+        runtime_directml_verified=sel_rt_directml,
+        runtime_metal_verified=sel_rt_metal,
         runtime_mps_verified=sel_rt_mps,
         runtime_mlx_verified=sel_rt_mlx,
         runtime_coreml_verified=sel_rt_coreml,
         runtime_onnx_verified=sel_rt_onnx,
         gpu_name=sel_gpu_name,
+        gpu_vram_mb=sel_gpu_vram_mb,
         any_runtime_cuda_verified=any_cuda,
         any_runtime_rocm_verified=any_rocm,
+        any_runtime_directml_verified=any_directml,
+        any_runtime_metal_verified=any_metal,
         any_runtime_mps_verified=any_mps,
         any_runtime_mlx_verified=any_mlx,
         any_runtime_coreml_verified=any_coreml,
@@ -626,4 +796,5 @@ __all__ = [
     "discover_hardware",
     "discover_python_candidates",
     "format_human",
+    "rank_python_interpreters",
 ]

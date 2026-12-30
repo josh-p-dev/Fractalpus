@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -107,6 +108,306 @@ _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _STILL_ACTIVE = 259
 _ERROR_ACCESS_DENIED = 5
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+_WORKTREE_DIFF_S0_BIN_NAMES = ("worktree_diff_s0.exe", "worktree_diff_s0")
+_DIFF_GATE_ORDER = ("python", "blood", "rust", "ts", "docs", "workflow")
+
+
+def find_worktree_diff_s0_binary(repo_root: Path | str | None = None) -> Path | None:
+    """Locate the native ``worktree_diff_s0`` Blood S0 binary if built."""
+    root = (
+        Path(repo_root).resolve()
+        if repo_root is not None
+        else Path(__file__).resolve().parents[1]
+    )
+    target_dir = root / "fractalpus-native" / "worktree_diff_s0" / "target"
+    for name in _WORKTREE_DIFF_S0_BIN_NAMES:
+        candidate = target_dir / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _run_worktree_diff_s0(
+    subcommand: str,
+    stdin_text: str,
+    *,
+    repo_root: Path | str | None = None,
+    use_native: bool = True,
+    timeout_s: float = 5.0,
+) -> dict[str, Any] | None:
+    if not use_native:
+        return None
+    bin_path = find_worktree_diff_s0_binary(repo_root)
+    if bin_path is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [os.fspath(bin_path), subcommand],
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            data = json.loads(proc.stdout)
+            if isinstance(data, dict) and data.get("ok") is True:
+                return data
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
+        return None
+    return None
+
+
+def classify_worktree_s0(
+    *,
+    path: str = "",
+    is_main: bool = False,
+    is_current: bool = False,
+    is_locked: bool = False,
+    is_dirty: bool = False,
+    is_shift_bound: bool = False,
+    is_manifest_bound: bool = False,
+    is_active_pool: bool = False,
+    matches_protect_glob: bool = False,
+    age_hours: float | None = None,
+    stale_hours: float = DEFAULT_STALE_HOURS,
+    has_ambiguity: bool = False,
+    repo_root: Path | str | None = None,
+    use_native: bool = True,
+) -> dict[str, Any]:
+    """Classify worktree prune safety via Blood S0 accelerator with 100% parity Python fallback."""
+    payload = {
+        "path": str(path),
+        "is_main": bool(is_main),
+        "is_current": bool(is_current),
+        "is_locked": bool(is_locked),
+        "is_dirty": bool(is_dirty),
+        "is_shift_bound": bool(is_shift_bound),
+        "is_manifest_bound": bool(is_manifest_bound),
+        "is_active_pool": bool(is_active_pool),
+        "matches_protect_glob": bool(matches_protect_glob),
+        "age_hours": float(age_hours) if age_hours is not None else 0.0,
+        "stale_hours": float(stale_hours),
+        "has_ambiguity": bool(has_ambiguity),
+    }
+    native = _run_worktree_diff_s0(
+        "classify-worktree",
+        json.dumps(payload),
+        repo_root=repo_root,
+        use_native=use_native,
+    )
+    if native is not None and isinstance(native.get("reasons"), list):
+        return {
+            "ok": True,
+            "safe_to_prune": bool(native.get("safe_to_prune", False)),
+            "protected": bool(native.get("protected", True)),
+            "reasons": [str(r) for r in native["reasons"]],
+        }
+
+    reasons: list[str] = []
+    if is_main:
+        reasons.append("main_worktree")
+    if is_current:
+        reasons.append("current_worktree")
+    if is_locked:
+        reasons.append("locked_worktree")
+    if is_dirty:
+        reasons.append("dirty_worktree")
+    if is_shift_bound:
+        reasons.append("active_shift_bound")
+    if is_manifest_bound:
+        reasons.append("manifest_bound")
+    if is_active_pool:
+        reasons.append("active_pool_lane")
+    if matches_protect_glob:
+        reasons.append("protected_glob")
+    if has_ambiguity:
+        reasons.append("ambiguous_state_fail_closed")
+    effective_age = float(age_hours) if age_hours is not None else 0.0
+    if effective_age < float(stale_hours):
+        reasons.append("below_stale_threshold")
+    protected = len(reasons) > 0
+    return {
+        "ok": True,
+        "safe_to_prune": not protected,
+        "protected": protected,
+        "reasons": reasons,
+    }
+
+
+def classify_lockfile_s0(
+    *,
+    exists: bool = False,
+    corrupt: bool = False,
+    pid: int = 0,
+    pid_alive: bool = False,
+    age_seconds: float = 0.0,
+    stale_threshold_seconds: float = _STALE_CORRUPT_LOCK_AGE_S,
+    repo_root: Path | str | None = None,
+    use_native: bool = True,
+) -> dict[str, Any]:
+    """Classify lockfile staleness via Blood S0 accelerator with 100% parity Python fallback."""
+    payload = {
+        "exists": bool(exists),
+        "corrupt": bool(corrupt),
+        "pid": int(pid),
+        "pid_alive": bool(pid_alive),
+        "age_seconds": float(age_seconds),
+        "stale_threshold_seconds": float(stale_threshold_seconds),
+    }
+    native = _run_worktree_diff_s0(
+        "classify-lockfile",
+        json.dumps(payload),
+        repo_root=repo_root,
+        use_native=use_native,
+    )
+    if native is not None and isinstance(native.get("status"), str):
+        return {
+            "ok": True,
+            "status": str(native["status"]),
+            "stale": bool(native.get("stale", False)),
+            "reason": str(native.get("reason", "")),
+        }
+
+    if not exists:
+        return {"ok": True, "status": "absent", "stale": False, "reason": "lockfile_absent"}
+    if corrupt:
+        if float(age_seconds) > float(stale_threshold_seconds):
+            return {
+                "ok": True,
+                "status": "stale",
+                "stale": True,
+                "reason": "corrupt_lock_expired",
+            }
+        return {
+            "ok": True,
+            "status": "active",
+            "stale": False,
+            "reason": "corrupt_lock_recent_fail_closed",
+        }
+    if int(pid) > 0:
+        if pid_alive:
+            return {"ok": True, "status": "active", "stale": False, "reason": "pid_alive"}
+        return {"ok": True, "status": "stale", "stale": True, "reason": "dead_pid"}
+    if float(age_seconds) > float(stale_threshold_seconds):
+        return {"ok": True, "status": "stale", "stale": True, "reason": "no_pid_expired"}
+    return {
+        "ok": True,
+        "status": "active",
+        "stale": False,
+        "reason": "no_pid_recent_fail_closed",
+    }
+
+
+def parse_porcelain_s0(
+    porcelain_text: str,
+    *,
+    repo_root: Path | str | None = None,
+    use_native: bool = True,
+) -> dict[str, Any]:
+    """Parse ``git status --porcelain`` output via Blood S0 accelerator with 100% parity fallback."""
+    native = _run_worktree_diff_s0(
+        "parse-porcelain",
+        porcelain_text,
+        repo_root=repo_root,
+        use_native=use_native,
+    )
+    if native is not None and "total_entries" in native:
+        return {
+            "ok": True,
+            "dirty": bool(native.get("dirty", False)),
+            "staged_count": int(native.get("staged_count", 0)),
+            "modified_count": int(native.get("modified_count", 0)),
+            "untracked_count": int(native.get("untracked_count", 0)),
+            "conflict_count": int(native.get("conflict_count", 0)),
+            "total_entries": int(native.get("total_entries", 0)),
+        }
+
+    staged_count = 0
+    modified_count = 0
+    untracked_count = 0
+    conflict_count = 0
+    total_entries = 0
+    for line in porcelain_text.splitlines():
+        if not line:
+            continue
+        if line.startswith("!! "):
+            continue
+        total_entries += 1
+        if len(line) < 2:
+            modified_count += 1
+            continue
+        x, y = line[0], line[1]
+        if x == "?" and y == "?":
+            untracked_count += 1
+            continue
+        if x == "U" or y == "U" or (x, y) in {("A", "A"), ("D", "D")}:
+            conflict_count += 1
+            continue
+        if x != " ":
+            staged_count += 1
+        if y != " ":
+            modified_count += 1
+    return {
+        "ok": True,
+        "dirty": total_entries > 0,
+        "staged_count": staged_count,
+        "modified_count": modified_count,
+        "untracked_count": untracked_count,
+        "conflict_count": conflict_count,
+        "total_entries": total_entries,
+    }
+
+
+def select_diff_gates_s0(
+    changed_paths: Sequence[str],
+    *,
+    repo_root: Path | str | None = None,
+    use_native: bool = True,
+) -> dict[str, Any]:
+    """Select diff-scoped verification gates via Blood S0 accelerator with 100% parity fallback."""
+    normalized = [str(p).strip() for p in changed_paths if str(p).strip()]
+    native = _run_worktree_diff_s0(
+        "select-gates",
+        "\n".join(normalized),
+        repo_root=repo_root,
+        use_native=use_native,
+    )
+    if native is not None and isinstance(native.get("gates"), list):
+        return {
+            "ok": True,
+            "gates": [str(g) for g in native["gates"]],
+            "file_count": int(native.get("file_count", len(normalized))),
+        }
+
+    found: set[str] = set()
+    for raw in normalized:
+        p = raw.replace("\\", "/").lower()
+        name = p.rsplit("/", 1)[-1]
+        if p.startswith(".github/workflows/") or p.endswith((".yml", ".yaml")):
+            found.add("workflow")
+        if p.endswith(".py") or name in {"pyproject.toml", "pytest.ini", "requirements.txt"}:
+            found.add("python")
+        if p.endswith(".bld"):
+            found.add("blood")
+        if p.endswith(".rs") or name in {"cargo.toml", "cargo.lock"}:
+            found.add("rust")
+        if p.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")) or name in {
+            "package.json",
+            "tsconfig.json",
+        }:
+            found.add("ts")
+        if p.endswith((".md", ".rst", ".txt")) or p.startswith("docs/"):
+            found.add("docs")
+    gates = [g for g in _DIFF_GATE_ORDER if g in found]
+    return {
+        "ok": True,
+        "gates": gates,
+        "file_count": len(normalized),
+    }
 
 # Resolved dir -> {filepath: (mtime_ns, size, parsed_record)}
 _SHIFT_CARD_CACHE: dict[str, dict[str, tuple[int, int, dict[str, Any]]]] = {}
@@ -676,15 +977,28 @@ def _acquire_lock(lock_path: Path) -> tuple[bool, str]:
                 raw = lock_path.read_text(encoding="utf-8", errors="replace")
                 data = json.loads(raw)
                 pid = int(data.get("pid", 0))
-                if pid > 0 and not _is_pid_alive(pid):
-                    stale = True
-                elif pid <= 0:
-                    age = time.time() - os.stat(lock_path).st_mtime
-                    stale = age > _STALE_CORRUPT_LOCK_AGE_S
+                age = max(0.0, time.time() - os.stat(lock_path).st_mtime)
+                lf_state = classify_lockfile_s0(
+                    exists=True,
+                    corrupt=False,
+                    pid=pid,
+                    pid_alive=(pid > 0 and _is_pid_alive(pid)),
+                    age_seconds=age,
+                    stale_threshold_seconds=_STALE_CORRUPT_LOCK_AGE_S,
+                )
+                stale = bool(lf_state["stale"])
             except (OSError, json.JSONDecodeError, ValueError, TypeError):
                 try:
-                    age = time.time() - os.stat(lock_path).st_mtime
-                    stale = age > _STALE_CORRUPT_LOCK_AGE_S
+                    age = max(0.0, time.time() - os.stat(lock_path).st_mtime)
+                    lf_state = classify_lockfile_s0(
+                        exists=True,
+                        corrupt=True,
+                        pid=0,
+                        pid_alive=False,
+                        age_seconds=age,
+                        stale_threshold_seconds=_STALE_CORRUPT_LOCK_AGE_S,
+                    )
+                    stale = bool(lf_state["stale"])
                 except OSError:
                     stale = False
             if not stale:
@@ -814,15 +1128,20 @@ def _evaluate_worktree_safety(
     )
     if status_proc.returncode != 0:
         return "git_status_failed", status_proc.stderr.strip() or "git status failed"
-    for line in status_proc.stdout.splitlines():
-        if not line:
-            continue
-        if line.startswith("!! "):
-            paths = _extract_status_paths(line)
-            if paths and all(_is_disposable_cache_path(p) for p in paths):
+    porcelain_summary = parse_porcelain_s0(status_proc.stdout, repo_root=repo_path)
+    if porcelain_summary["dirty"]:
+        for line in status_proc.stdout.splitlines():
+            if not line or line.startswith("!! "):
                 continue
-            return "dirty_tree", f"non-disposable ignored file: {line[3:].strip()}"
-        return "dirty_tree", f"worktree has uncommitted or untracked changes: {line.strip()}"
+            return "dirty_tree", f"worktree has uncommitted or untracked changes: {line.strip()}"
+        return "dirty_tree", "worktree has uncommitted or untracked changes"
+    for line in status_proc.stdout.splitlines():
+        if not line or not line.startswith("!! "):
+            continue
+        paths = _extract_status_paths(line)
+        if paths and all(_is_disposable_cache_path(p) for p in paths):
+            continue
+        return "dirty_tree", f"non-disposable ignored file: {line[3:].strip()}"
 
     if not remote_ref:
         return "base_ref_missing", "remote-tracking base_ref not found"

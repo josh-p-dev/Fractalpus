@@ -14,14 +14,16 @@ Pure Python 3.10+ stdlib pipeline that:
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
+import tempfile
 import time
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from fractalpus.reopen_radar.models import (
@@ -41,6 +43,10 @@ from fractalpus.reopen_radar.telemetry import (
 
 DEFAULT_GRAVEYARD_REL = ".ops/graveyard.jsonl"
 DEFAULT_WISDOM_RECEIPTS_REL = ".ops/graveyard_wisdom_receipts.jsonl"
+DEFAULT_WISDOM_CARDS_REL = ".ops/graveyard_wisdom_cards.jsonl"
+
+_SEVERITY_ORDER: tuple[str, ...] = ("P3", "P2", "P1", "P0")
+_SEVERITY_RANK: dict[str, int] = {sev: idx for idx, sev in enumerate(_SEVERITY_ORDER)}
 
 FAST_IGNORED_DIRS: frozenset[str] = frozenset(
     {
@@ -650,9 +656,8 @@ def _extract_repo_candidates(
         rel = str(path.relative_to(root)).replace("\\", "/")
         rel_lower = rel.lower()
 
-        is_adr = (
-            suffix in _DOC_EXTENSIONS
-            and (rel_lower.startswith("docs/adr/") or rel_lower.startswith("docs/decisions/"))
+        is_adr = suffix in _DOC_EXTENSIONS and rel_lower.startswith(
+            ("docs/adr/", "docs/decisions/")
         )
         if is_adr and _DEFERRED_STATUS_RE.search(text):
             conds = _extract_conditions_from_text(text)
@@ -1079,17 +1084,422 @@ def verify_reopen_wisdom_invariants(
     }
 
 
+def _normalize_severity(severity: Any, default: str = "P2") -> str:
+    cand = str(severity or "").strip().upper()
+    return cand if cand in _SEVERITY_RANK else default
+
+
+def _normalize_sig_text(value: Any) -> str:
+    return re.sub(r"\s+", " ", str(value or "").strip().lower())
+
+
+def _parse_utc_iso(raw: str) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _format_utc_iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _coerce_str_tuple(raw: Any) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        val = raw.strip()
+        return (val,) if val else ()
+    if isinstance(raw, Iterable):
+        items = [str(item).strip() for item in raw if str(item).strip()]
+        return tuple(dict.fromkeys(items))
+    val = str(raw).strip()
+    return (val,) if val else ()
+
+
+def _pick_later_expiry(existing_expiry: str, incoming_expiry: str) -> str:
+    if not existing_expiry:
+        return incoming_expiry
+    if not incoming_expiry:
+        return existing_expiry
+    dt_existing = _parse_utc_iso(existing_expiry)
+    dt_incoming = _parse_utc_iso(incoming_expiry)
+    if dt_existing is not None and dt_incoming is not None:
+        return existing_expiry if dt_existing >= dt_incoming else incoming_expiry
+    return max(existing_expiry, incoming_expiry)
+
+
+@dataclass(frozen=True)
+class GraveyardWisdomCard:
+    """Bounded, deduplicated wisdom card synthesized from graveyard/failure records."""
+
+    card_id: str
+    signature: str
+    title: str
+    summary: str
+    source_kind: str
+    source_ref: str
+    reason: str
+    expiry_utc: str
+    severity: str
+    reopen_count: int = 1
+    provenance_links: tuple[str, ...] = ()
+    tags: tuple[str, ...] = ()
+    updated_at_utc: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "card_id": self.card_id,
+            "signature": self.signature,
+            "title": self.title,
+            "summary": self.summary,
+            "source_kind": self.source_kind,
+            "source_ref": self.source_ref,
+            "reason": self.reason,
+            "expiry_utc": self.expiry_utc,
+            "severity": self.severity,
+            "reopen_count": self.reopen_count,
+            "provenance_links": list(self.provenance_links),
+            "tags": list(self.tags),
+            "updated_at_utc": self.updated_at_utc,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> GraveyardWisdomCard:
+        raw_reopen = data.get("reopen_count", 1)
+        try:
+            reopen_count = max(1, int(raw_reopen))
+        except (TypeError, ValueError):
+            reopen_count = 1
+        return cls(
+            card_id=str(data["card_id"]),
+            signature=str(data["signature"]),
+            title=str(data.get("title", "")),
+            summary=str(data.get("summary", "")),
+            source_kind=str(data.get("source_kind", "")),
+            source_ref=str(data.get("source_ref", "")),
+            reason=str(data.get("reason", "")),
+            expiry_utc=str(data.get("expiry_utc", "")),
+            severity=_normalize_severity(data.get("severity")),
+            reopen_count=reopen_count,
+            provenance_links=_coerce_str_tuple(data.get("provenance_links")),
+            tags=_coerce_str_tuple(data.get("tags")),
+            updated_at_utc=str(data.get("updated_at_utc", "")),
+        )
+
+
+def compute_wisdom_card_signature(
+    source_kind: str,
+    title: str,
+    reason: str,
+    source_ref: str = "",
+) -> str:
+    """Compute a deterministic SHA-256 content-hash signature for a wisdom card."""
+    return _sha256_hex(
+        {
+            "kind": "graveyard_wisdom_card.v1",
+            "source_kind": _normalize_sig_text(source_kind),
+            "title": _normalize_sig_text(title),
+            "reason": _normalize_sig_text(reason),
+            "source_ref": _normalize_sig_text(source_ref),
+        }
+    )
+
+
+def escalate_wisdom_severity(current_severity: str, reopen_count: int) -> str:
+    """Monotonically elevate wisdom severity on repeated reopenings without downgrading."""
+    normalized = _normalize_severity(current_severity)
+    idx = _SEVERITY_RANK[normalized]
+    if reopen_count <= 1:
+        return normalized
+    elevated_idx = min(len(_SEVERITY_ORDER) - 1, idx + (reopen_count - 1))
+    return _SEVERITY_ORDER[elevated_idx]
+
+
+def synthesize_wisdom_cards(
+    records: Iterable[Mapping[str, Any]],
+    *,
+    existing_cards: Iterable[GraveyardWisdomCard] = (),
+    now_utc: str | None = None,
+    default_ttl_days: int = 30,
+) -> list[GraveyardWisdomCard]:
+    """Synthesize and deduplicate wisdom cards from graveyard/failure records."""
+    now = now_utc or utc_now_iso()
+    now_dt = _parse_utc_iso(now) or datetime.now(timezone.utc)
+    default_expiry = _format_utc_iso(now_dt + timedelta(days=max(0, int(default_ttl_days))))
+
+    cards_by_sig: dict[str, GraveyardWisdomCard] = {}
+    sig_by_card_id: dict[str, str] = {}
+    for card in existing_cards:
+        cards_by_sig[card.signature] = card
+        sig_by_card_id[card.card_id] = card.signature
+
+    for rec in records:
+        if not isinstance(rec, Mapping):
+            continue
+
+        title = str(
+            rec.get("title")
+            or rec.get("summary")
+            or rec.get("symptom")
+            or rec.get("symptom_pattern")
+            or ""
+        ).strip()
+        summary = str(
+            rec.get("summary")
+            or rec.get("symptom")
+            or rec.get("symptom_pattern")
+            or title
+        ).strip()
+        reason = str(
+            rec.get("reason")
+            or rec.get("reason_deferred")
+            or rec.get("description")
+            or ""
+        ).strip()
+        if not (title or summary or reason):
+            continue
+
+        source_kind = str(rec.get("source_kind") or rec.get("source") or "graveyard").strip()
+        source_ref = str(rec.get("source_ref") or rec.get("evidence_path") or "").strip()
+
+        raw_sig = str(rec.get("signature") or "").strip()
+        signature = raw_sig or compute_wisdom_card_signature(
+            source_kind=source_kind,
+            title=title,
+            reason=reason,
+            source_ref=source_ref,
+        )
+        raw_card_id = str(rec.get("card_id") or "").strip()
+        card_id = raw_card_id or f"gwc-{signature[:16]}"
+
+        raw_reopen = rec.get("reopen_count", 1)
+        try:
+            incoming_reopen = max(1, int(raw_reopen))
+        except (TypeError, ValueError):
+            incoming_reopen = 1
+
+        incoming_severity = _normalize_severity(rec.get("severity"))
+        incoming_expiry = str(
+            rec.get("expiry_utc") or rec.get("expires_utc") or default_expiry
+        ).strip() or default_expiry
+
+        raw_links = rec.get("provenance_links")
+        if raw_links is None:
+            raw_links = rec.get("provenance")
+        if raw_links is None:
+            raw_links = rec.get("links")
+        incoming_links = _coerce_str_tuple(raw_links)
+        if not incoming_links and source_ref:
+            incoming_links = (source_ref,)
+
+        incoming_tags = _coerce_str_tuple(rec.get("tags"))
+
+        existing_sig: str | None = None
+        if signature in cards_by_sig:
+            existing_sig = signature
+        elif card_id in sig_by_card_id:
+            existing_sig = sig_by_card_id[card_id]
+
+        if existing_sig is not None:
+            existing = cards_by_sig[existing_sig]
+            new_reopen_count = existing.reopen_count + incoming_reopen
+            escalated = escalate_wisdom_severity(existing.severity, new_reopen_count)
+            if _SEVERITY_RANK[incoming_severity] > _SEVERITY_RANK[escalated]:
+                escalated = incoming_severity
+            merged_links = tuple(
+                dict.fromkeys((*existing.provenance_links, *incoming_links))
+            )
+            merged_tags = tuple(dict.fromkeys((*existing.tags, *incoming_tags)))
+            merged_expiry = _pick_later_expiry(existing.expiry_utc, incoming_expiry)
+            updated = GraveyardWisdomCard(
+                card_id=existing.card_id,
+                signature=existing.signature,
+                title=existing.title or title,
+                summary=existing.summary or summary,
+                source_kind=existing.source_kind or source_kind,
+                source_ref=existing.source_ref or source_ref,
+                reason=existing.reason or reason,
+                expiry_utc=merged_expiry,
+                severity=escalated,
+                reopen_count=new_reopen_count,
+                provenance_links=merged_links,
+                tags=merged_tags,
+                updated_at_utc=now,
+            )
+            cards_by_sig[existing_sig] = updated
+            sig_by_card_id[updated.card_id] = existing_sig
+        else:
+            severity = (
+                escalate_wisdom_severity(incoming_severity, incoming_reopen)
+                if incoming_reopen > 1
+                else incoming_severity
+            )
+            new_card = GraveyardWisdomCard(
+                card_id=card_id,
+                signature=signature,
+                title=title,
+                summary=summary,
+                source_kind=source_kind,
+                source_ref=source_ref,
+                reason=reason,
+                expiry_utc=incoming_expiry,
+                severity=severity,
+                reopen_count=incoming_reopen,
+                provenance_links=incoming_links,
+                tags=incoming_tags,
+                updated_at_utc=str(rec.get("updated_at_utc") or now),
+            )
+            cards_by_sig[signature] = new_card
+            sig_by_card_id[card_id] = signature
+
+    return list(cards_by_sig.values())
+
+
+def load_wisdom_cards(cards_path: Path) -> list[GraveyardWisdomCard]:
+    """Load persisted :class:`GraveyardWisdomCard` entries from a JSONL file."""
+    path = Path(cards_path)
+    if not path.is_file():
+        return []
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return []
+
+    cards: list[GraveyardWisdomCard] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, Mapping):
+            continue
+        try:
+            cards.append(GraveyardWisdomCard.from_dict(obj))
+        except KeyError:
+            continue
+    return cards
+
+
+def save_wisdom_cards(
+    cards_path: Path,
+    cards: Iterable[GraveyardWisdomCard],
+) -> None:
+    """Atomically rewrite ``cards_path`` with the given wisdom cards as JSONL."""
+    path = Path(cards_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=path.parent,
+            prefix=".wisdom_cards_",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            for card in cards:
+                fh.write(
+                    json.dumps(card.to_dict(), sort_keys=True, ensure_ascii=False) + "\n"
+                )
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def format_wisdom_cards_for_cone(
+    cards: Iterable[GraveyardWisdomCard],
+    *,
+    char_budget: int = 2400,
+    now_utc: str | None = None,
+    include_expired: bool = False,
+) -> str:
+    """Format active wisdom cards for Context Cone injection within ``char_budget``."""
+    if char_budget <= 0:
+        return ""
+
+    now_dt = _parse_utc_iso(now_utc or utc_now_iso())
+    active: list[GraveyardWisdomCard] = []
+    for card in cards:
+        if not include_expired and now_dt is not None and card.expiry_utc:
+            exp_dt = _parse_utc_iso(card.expiry_utc)
+            if exp_dt is not None and exp_dt <= now_dt:
+                continue
+        active.append(card)
+
+    if not active:
+        return ""
+
+    active.sort(
+        key=lambda c: (
+            -_SEVERITY_RANK.get(_normalize_severity(c.severity), 1),
+            -c.reopen_count,
+            c.card_id,
+        )
+    )
+
+    header = "## Graveyard Wisdom Cards\n"
+    if len(header) >= char_budget:
+        return header[:char_budget]
+
+    parts: list[str] = [header]
+    used = len(header)
+
+    for card in active:
+        links_str = ", ".join(card.provenance_links) if card.provenance_links else (card.source_ref or "none")
+        block = (
+            f"- [{card.severity} | reopens={card.reopen_count}] **{card.title}** (`{card.card_id}`)\n"
+            f"  - Reason: {card.reason or card.summary}\n"
+            f"  - Expiry: {card.expiry_utc}\n"
+            f"  - Provenance: {links_str}\n"
+        )
+        if used + len(block) > char_budget:
+            break
+        parts.append(block)
+        used += len(block)
+
+    if len(parts) == 1:
+        return ""
+    return "".join(parts).rstrip("\n")
+
+
 __all__ = [
     "DEFAULT_GRAVEYARD_REL",
+    "DEFAULT_WISDOM_CARDS_REL",
     "DEFAULT_WISDOM_RECEIPTS_REL",
     "FAST_IGNORED_DIRS",
     "DecisionContractV1",
     "DecisionEffectV1",
+    "GraveyardWisdomCard",
     "GraveyardWisdomPipeline",
     "GraveyardWisdomSyncReport",
+    "compute_wisdom_card_signature",
+    "escalate_wisdom_severity",
     "fast_iter_repo_files",
+    "format_wisdom_cards_for_cone",
+    "load_wisdom_cards",
+    "save_wisdom_cards",
     "sign_trigger_receipt",
     "sync_graveyard_wisdom",
+    "synthesize_wisdom_cards",
     "verify_decision_contract",
     "verify_decision_effect",
     "verify_reopen_wisdom_invariants",

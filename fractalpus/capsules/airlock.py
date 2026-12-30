@@ -13,18 +13,20 @@ Pure Python 3.10+ stdlib only. ``python -I`` safe, zero network calls.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import contextlib
 import copy
-from dataclasses import dataclass
 import getpass
 import hashlib
 import json
 import os
 import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 __all__ = [
     "REDACTED_PATH_TOKEN",
+    "REDACTED_PII_TOKEN",
     "REDACTED_SECRET_TOKEN",
     "AirlockAuditReport",
     "AirlockFinding",
@@ -36,11 +38,13 @@ __all__ = [
 
 REDACTED_SECRET_TOKEN = "[REDACTED_SECRET]"
 REDACTED_PATH_TOKEN = "[REDACTED_PATH]"
+REDACTED_PII_TOKEN = "[REDACTED_PII]"
 
 _REDACTED_MARKERS: frozenset[str] = frozenset(
     {
         REDACTED_SECRET_TOKEN,
         REDACTED_PATH_TOKEN,
+        REDACTED_PII_TOKEN,
         "[REDACTED]",
     }
 )
@@ -81,6 +85,43 @@ _SENSITIVE_KEY_NAMES: frozenset[str] = frozenset(
         "seed_phrase",
         "mnemonic",
     }
+)
+
+_SENSITIVE_PII_KEY_NAMES: frozenset[str] = frozenset(
+    {
+        "email",
+        "personal_email",
+        "phone",
+        "phone_number",
+        "ssn",
+        "home_address",
+    }
+)
+
+_SAFE_EMAIL_DOMAINS: frozenset[str] = frozenset(
+    {
+        "example.com",
+        "example.org",
+        "example.net",
+        "test.local",
+        "localhost",
+        "users.noreply.github.com",
+    }
+)
+
+_SAFE_EMAIL_LOCAL_PARTS: frozenset[str] = frozenset(
+    {
+        "noreply",
+        "no-reply",
+    }
+)
+
+_EMAIL_PII_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])"
+    + r"([A-Za-z0-9._%+-]{1,64})"
+    + "@"
+    + r"([A-Za-z0-9.-]+\.[A-Za-z]{2,})"
+    + r"(?![A-Za-z0-9.-])"
 )
 
 # All sensitive prefixes are assembled dynamically via string concatenation so
@@ -333,14 +374,22 @@ def _is_placeholder_user(username: str) -> bool:
     return stripped.strip("<>").lower() in _PLACEHOLDER_USERS
 
 
+def _is_safe_email(local_part: str, domain: str) -> bool:
+    local_norm = local_part.strip().lower()
+    domain_norm = domain.strip().lower()
+    if local_norm in _SAFE_EMAIL_LOCAL_PARTS:
+        return True
+    if domain_norm in _SAFE_EMAIL_DOMAINS:
+        return True
+    return any(domain_norm.endswith("." + safe) for safe in _SAFE_EMAIL_DOMAINS)
+
+
 def _detect_active_os_usernames() -> tuple[str, ...]:
     names: set[str] = set()
-    try:
+    with contextlib.suppress(OSError, KeyError, ImportError):
         gu = getpass.getuser()
         if gu:
             names.add(gu)
-    except Exception:
-        pass
     for env_key in ("USERNAME", "USER"):
         val = os.environ.get(env_key, "").strip()
         if val:
@@ -367,9 +416,7 @@ def _is_non_empty_unredacted_value(value: Any) -> bool:
         return False
     if isinstance(value, str):
         stripped = value.strip()
-        if not stripped or stripped in _REDACTED_MARKERS:
-            return False
-        return True
+        return bool(stripped) and stripped not in _REDACTED_MARKERS
     if isinstance(value, (bytes, bytearray)):
         return len(value) > 0
     if isinstance(value, (list, tuple, set, frozenset, Mapping)):
@@ -414,6 +461,11 @@ def _scan_text(
     for code, pattern, detail in _SECRET_RULES:
         if pattern.search(text):
             _add(code, "secret", detail)
+
+    for match in _EMAIL_PII_RE.finditer(text):
+        if not _is_safe_email(match.group(1), match.group(2)):
+            _add("pii_email", "pii", "Personal email address detected")
+            break
 
     for match in _WINDOWS_USER_PATH_RE.finditer(text):
         if not _is_placeholder_user(match.group(1)):
@@ -504,19 +556,35 @@ def _walk_audit(
                 active_user_patterns=active_user_patterns,
                 extra_compiled=extra_compiled,
             )
+            key_norm = key_str.strip().lower()
             if (
-                key_str.strip().lower() in _SENSITIVE_KEY_NAMES
+                key_norm in _SENSITIVE_KEY_NAMES
                 and _is_non_empty_unredacted_value(v)
             ):
-                fkey = (f"sensitive_key:{key_str.strip().lower()}", child_path)
+                fkey = (f"sensitive_key:{key_norm}", child_path)
                 if fkey not in seen:
                     seen.add(fkey)
                     findings.append(
                         AirlockFinding(
-                            code=f"sensitive_key:{key_str.strip().lower()}",
+                            code=f"sensitive_key:{key_norm}",
                             category="secret",
                             field_path=child_path,
                             detail=f"Sensitive key {key_str!r} carries an unredacted value",
+                        )
+                    )
+            elif (
+                key_norm in _SENSITIVE_PII_KEY_NAMES
+                and _is_non_empty_unredacted_value(v)
+            ):
+                fkey = (f"sensitive_pii_key:{key_norm}", child_path)
+                if fkey not in seen:
+                    seen.add(fkey)
+                    findings.append(
+                        AirlockFinding(
+                            code=f"sensitive_pii_key:{key_norm}",
+                            category="pii",
+                            field_path=child_path,
+                            detail=f"Sensitive PII key {key_str!r} carries an unredacted value",
                         )
                     )
             _walk_audit(
@@ -594,6 +662,15 @@ def _redact_text(
     for _, pattern, _ in _SECRET_RULES:
         result = pattern.sub(REDACTED_SECRET_TOKEN, result)
 
+    result = _EMAIL_PII_RE.sub(
+        lambda m: (
+            m.group(0)
+            if _is_safe_email(m.group(1), m.group(2))
+            else REDACTED_PII_TOKEN
+        ),
+        result,
+    )
+
     result = _WINDOWS_USER_PATH_RE.sub(REDACTED_PATH_TOKEN, result)
     result = _WINDOWS_DRIVE_PATH_RE.sub(REDACTED_PATH_TOKEN, result)
     result = _UNC_PATH_RE.sub(REDACTED_PATH_TOKEN, result)
@@ -633,14 +710,28 @@ def _walk_redact(
     if isinstance(value, Mapping):
         out: dict[Any, Any] = {}
         for k, v in value.items():
-            key_str = str(k)
+            redacted_k = (
+                _redact_text(
+                    k,
+                    active_user_patterns=active_user_patterns,
+                    extra_compiled=extra_compiled,
+                )
+                if isinstance(k, str)
+                else k
+            )
+            key_norm = str(k).strip().lower()
             if (
-                key_str.strip().lower() in _SENSITIVE_KEY_NAMES
+                key_norm in _SENSITIVE_KEY_NAMES
                 and _is_non_empty_unredacted_value(v)
             ):
-                out[k] = REDACTED_SECRET_TOKEN
+                out[redacted_k] = REDACTED_SECRET_TOKEN
+            elif (
+                key_norm in _SENSITIVE_PII_KEY_NAMES
+                and _is_non_empty_unredacted_value(v)
+            ):
+                out[redacted_k] = REDACTED_PII_TOKEN
             else:
-                out[k] = _walk_redact(
+                out[redacted_k] = _walk_redact(
                     v,
                     active_user_patterns=active_user_patterns,
                     extra_compiled=extra_compiled,
@@ -657,6 +748,24 @@ def _walk_redact(
         ]
     if isinstance(value, tuple):
         return tuple(
+            _walk_redact(
+                item,
+                active_user_patterns=active_user_patterns,
+                extra_compiled=extra_compiled,
+            )
+            for item in value
+        )
+    if isinstance(value, set):
+        return {
+            _walk_redact(
+                item,
+                active_user_patterns=active_user_patterns,
+                extra_compiled=extra_compiled,
+            )
+            for item in value
+        }
+    if isinstance(value, frozenset):
+        return frozenset(
             _walk_redact(
                 item,
                 active_user_patterns=active_user_patterns,

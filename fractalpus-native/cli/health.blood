@@ -83,6 +83,7 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "train_queue_s0",
         "world_state_delta_s0",
         "cutover_oracle_s0",
+        "worktree_diff_s0",
         "sys_ffi",
         "cli",
     ]
@@ -167,6 +168,7 @@ priv fn capabilities_json() -> str needs {} {
             "multi-repo-hub-s0",
             "stigmergy-s0",
             "cutover-oracle-s0",
+            "worktree-diff-s0",
             "sys-ffi",
         ],
         linked_crates: canonical_crates(),

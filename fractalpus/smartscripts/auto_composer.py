@@ -29,6 +29,7 @@ overwrites unless ``overwrite=True``, and writes atomically under
 from __future__ import annotations
 
 import graphlib
+import hashlib
 import importlib
 import json
 import os
@@ -79,13 +80,16 @@ __all__ = [
     "_validate_save_slug",
     "build_plan_depot_expr",
     "compose_goal",
+    "compose_motifs_to_smartscript_v2",
     "compose_multimodal_s0_s1_s2_dag",
     "crystallize_composition",
     "execute_plan_via_ssdepot",
     "infer_goal_ports",
     "load_crystallized_composition",
+    "seal_smartscript_manifest",
     "synthesize_jev_question_pack",
     "validate_manifest_via_ssdepot",
+    "verify_smartscript_manifest_seal",
 ]
 
 AUTO_COMPOSER_SCHEMA_VERSION = PLAN_SCHEMA_VERSION
@@ -1186,6 +1190,137 @@ def _validate_manifest_dag(manifest: Mapping[str, Any]) -> None:
     list(sorter.static_order())
 
 
+def seal_smartscript_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of *manifest* with a canonical ``content_sha256`` seal."""
+    sealed = dict(manifest)
+    payload = {k: v for k, v in sealed.items() if k != "content_sha256"}
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    sealed["content_sha256"] = hashlib.sha256(canonical).hexdigest()
+    return sealed
+
+
+def verify_smartscript_manifest_seal(manifest: Mapping[str, Any]) -> bool:
+    """Return True iff *manifest* carries a valid ``content_sha256`` seal."""
+    if not isinstance(manifest, Mapping):
+        return False
+    recorded = manifest.get("content_sha256")
+    if not isinstance(recorded, str) or not recorded.strip():
+        return False
+    payload = {k: v for k, v in manifest.items() if k != "content_sha256"}
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    expected = hashlib.sha256(canonical).hexdigest()
+    return recorded == expected
+
+
+def compose_motifs_to_smartscript_v2(
+    motifs_or_candidates: Sequence[Mapping[str, Any]],
+    *,
+    workflow_id: str = "motif_composed_v2",
+    description: str | None = None,
+) -> dict[str, Any]:
+    """Compose raw motifs or graduation candidates into a sealed ``smartscript.v2`` DAG."""
+    slug = _validate_save_slug(workflow_id)
+    steps: list[dict[str, Any]] = []
+    edges: list[dict[str, Any]] = []
+    layers_by_idx: dict[int, list[str]] = {}
+
+    for m_idx, item in enumerate(motifs_or_candidates):
+        if not isinstance(item, Mapping):
+            continue
+        tokens: list[str] = []
+        raw_ngram = item.get("ngram")
+        if isinstance(raw_ngram, Sequence) and not isinstance(raw_ngram, (str, bytes)):
+            tokens = [str(tok).strip() for tok in raw_ngram if str(tok).strip()]
+        if not tokens and isinstance(item.get("manifest_stub"), Mapping):
+            stub_steps = item["manifest_stub"].get("steps")
+            if isinstance(stub_steps, Sequence) and not isinstance(stub_steps, (str, bytes)):
+                for st in stub_steps:
+                    if isinstance(st, Mapping):
+                        tok = str(
+                            st.get("payload") or st.get("pack_id") or st.get("id") or ""
+                        ).strip()
+                        if tok:
+                            tokens.append(tok)
+        if not tokens:
+            continue
+
+        for s_idx, token in enumerate(tokens):
+            step_id = f"m{m_idx}_s{s_idx}"
+            prev_id = f"m{m_idx}_s{s_idx - 1}" if s_idx > 0 else None
+            depends_on = [prev_id] if prev_id is not None else []
+            steps.append(
+                {
+                    "id": step_id,
+                    "pack_id": token,
+                    "kind": "noop",
+                    "layer": s_idx,
+                    "depends_on": depends_on,
+                    "payload": token,
+                    "command": "",
+                    "consumes": [],
+                    "produces": [],
+                    "inputs": {},
+                    "cost_tier": "s0_deterministic",
+                    "estimated_cost_usd": 0.0,
+                    "estimated_latency_ms": 1.0,
+                }
+            )
+            if prev_id is not None:
+                edges.append(
+                    {
+                        "from_node": prev_id,
+                        "to_node": step_id,
+                        "port": "sequence",
+                    }
+                )
+            layers_by_idx.setdefault(s_idx, []).append(step_id)
+
+    if not steps:
+        raise ValueError("No valid motif steps could be extracted")
+
+    layers = [layers_by_idx[idx] for idx in sorted(layers_by_idx)]
+    manifest: dict[str, Any] = {
+        "schema_version": PLAN_SCHEMA_VERSION,
+        "id": slug,
+        "name": slug,
+        "workflow_id": slug,
+        "description": description
+        or f"Auto-composed SmartScript v2 from {len(motifs_or_candidates)} motif(s)",
+        "strategy": "motif_s0_auto_composed",
+        "steps": steps,
+        "edges": edges,
+        "layers": layers,
+        "goal_outputs": [],
+        "available_inputs": [],
+        "unsatisfied_outputs": [],
+        "estimates": {
+            "cost_usd": 0.0,
+            "latency_ms": float(len(steps)),
+            "solve_ms": 0.0,
+        },
+    }
+    _validate_manifest_dag(manifest)
+    from fractalpus.smartscripts.blood_runner_bridge import validate_smartscript_dag
+
+    bridge_check = validate_smartscript_dag(manifest)
+    if not bridge_check.get("ok"):
+        raise ValueError(
+            f"Blood runner DAG validation failed: {bridge_check.get('error') or bridge_check.get('error_code')}"
+        )
+    manifest.setdefault("expr", build_plan_depot_expr(manifest))
+    return seal_smartscript_manifest(manifest)
+
+
 def _composition_manifest_path(save_as: str, store_dir: Path | str) -> Path:
     slug = _validate_save_slug(save_as)
     return Path(store_dir) / "compositions" / f"{slug}.smartscript.json"
@@ -1274,6 +1409,7 @@ def crystallize_composition(
     _validate_manifest_dag(manifest)
     manifest.setdefault("expr", build_plan_depot_expr(manifest))
     validate_manifest_via_ssdepot(manifest)
+    manifest = seal_smartscript_manifest(manifest)
 
     target = _composition_manifest_path(slug, store_dir)
     if target.exists() and not overwrite:
@@ -1319,6 +1455,8 @@ def load_crystallized_composition(
     data = json.loads(target.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Crystallized composition must be a JSON object: {target}")  # noqa: TRY004
+    if "content_sha256" in data and not verify_smartscript_manifest_seal(data):
+        raise ValueError("Crystallized composition SHA-256 seal mismatch")
     _validate_manifest_dag(data)
     validate_manifest_via_ssdepot(data)
     return data

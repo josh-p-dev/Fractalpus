@@ -250,10 +250,19 @@ def _build_graduation_candidates(
                 "source_backend": backend,
                 "manifest_stub": {
                     "schema": "smartscripts.v2",
+                    "schema_version": "smartscript.v2",
+                    "workflow_id": skill_id,
                     "skill_id": skill_id,
                     "min_support": min_support,
                     "steps": [
-                        {"index": idx, "action": token}
+                        {
+                            "index": idx,
+                            "action": token,
+                            "id": f"step_{idx}",
+                            "kind": "noop",
+                            "depends_on": [f"step_{idx - 1}"] if idx > 0 else [],
+                            "payload": token,
+                        }
                         for idx, token in enumerate(ngram)
                     ],
                 },

@@ -3,7 +3,8 @@
 Supports:
 - NVIDIA CUDA (Windows/Linux) via ``nvidia-smi`` + verified ``torch.cuda``
 - AMD ROCm (Linux) via ``rocm-smi`` + verified ``torch.version.hip``
-- Apple Silicon (macOS ``arm64``/``aarch64``) MPS, MLX / ``mlx_audio``, CoreML
+- DirectML (Windows) via verified ``torch_directml`` and/or ONNX ``DmlExecutionProvider``
+- Apple Silicon / Metal (macOS ``arm64``/``aarch64``) Metal, MPS, MLX / ``mlx_audio``, CoreML
 - ONNX Runtime **only** when a non-CPU accelerator execution provider is present
   (``CPUExecutionProvider`` alone is treated as CPU fallback, never as an accelerator)
 - Honest CPU fallback with logical cores, RAM, and SIMD flags
@@ -28,19 +29,33 @@ import platform
 import shutil
 import subprocess
 import sys
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 SCHEMA_VERSION = "HardwareDiscoveryReportV1"
 ERROR_SCHEMA_VERSION = "HardwareDiscoveryErrorV1"
 VALID_DEVICE_PREFERENCES = frozenset(
-    {"auto", "gpu", "cuda", "mps", "mlx", "rocm", "coreml", "onnx", "cpu"}
+    {
+        "auto",
+        "gpu",
+        "cuda",
+        "rocm",
+        "directml",
+        "metal",
+        "mps",
+        "mlx",
+        "coreml",
+        "onnx",
+        "cpu",
+    }
 )
-GPU_BACKENDS = ("cuda", "rocm", "mlx", "mps", "coreml", "onnx")
+GPU_BACKENDS = ("cuda", "rocm", "directml", "mlx", "mps", "metal", "coreml", "onnx")
 ONNX_CPU_PROVIDERS = frozenset({"CPUExecutionProvider"})
+ONNX_DIRECTML_PROVIDER = "DmlExecutionProvider"
 
 _MACOS_GUI_EXTRA_PATHS = ("/opt/homebrew/bin", "/usr/local/bin")
 
@@ -93,9 +108,21 @@ class AppleSiliconCapability:
     chip_name: str | None = None
     memory_mb: int | None = None
     cpu_count: int | None = None
+    runtime_metal_verified: bool = False
     runtime_mps_verified: bool = False
     runtime_mlx_verified: bool = False
     runtime_coreml_verified: bool = False
+    error: str | None = None
+
+
+@dataclass
+class DirectMLCapability:
+    torch_directml_installed: bool = False
+    onnx_dml_provider_available: bool = False
+    runtime_directml_verified: bool = False
+    device_name: str | None = None
+    device_count: int = 0
+    vram_mb: int | None = None
     error: str | None = None
 
 
@@ -137,6 +164,7 @@ class InterpreterProbe:
     torch_version: str | None = None
     torch_cuda_version: str | None = None
     torch_hip_version: str | None = None
+    torch_directml_installed: bool = False
     mlx_installed: bool = False
     mlx_audio_installed: bool = False
     coreml_installed: bool = False
@@ -146,12 +174,15 @@ class InterpreterProbe:
     cuda_available: bool | None = False
     runtime_cuda_verified: bool = False
     runtime_rocm_verified: bool = False
+    runtime_directml_verified: bool = False
+    runtime_metal_verified: bool = False
     runtime_mps_verified: bool = False
     runtime_mlx_verified: bool = False
     runtime_coreml_verified: bool = False
     runtime_onnx_verified: bool = False
     gpu_name: str | None = None
     gpu_count: int = 0
+    gpu_vram_mb: int | None = None
     required_packages: list[str] = field(default_factory=list)
     missing_packages: list[str] = field(default_factory=list)
     error: str | None = None
@@ -161,6 +192,8 @@ class InterpreterProbe:
         return bool(
             self.runtime_cuda_verified
             or self.runtime_rocm_verified
+            or self.runtime_directml_verified
+            or self.runtime_metal_verified
             or self.runtime_mps_verified
             or self.runtime_mlx_verified
             or self.runtime_coreml_verified
@@ -174,10 +207,14 @@ class InterpreterProbe:
             backends.append("cuda")
         if self.runtime_rocm_verified:
             backends.append("rocm")
+        if self.runtime_directml_verified:
+            backends.append("directml")
         if self.runtime_mlx_verified:
             backends.append("mlx")
         if self.runtime_mps_verified:
             backends.append("mps")
+        if self.runtime_metal_verified:
+            backends.append("metal")
         if self.runtime_coreml_verified:
             backends.append("coreml")
         if self.runtime_onnx_verified:
@@ -199,13 +236,18 @@ class HardwareDiscoveryReport:
     cuda_available: bool | None = False
     runtime_cuda_verified: bool = False
     runtime_rocm_verified: bool = False
+    runtime_directml_verified: bool = False
+    runtime_metal_verified: bool = False
     runtime_mps_verified: bool = False
     runtime_mlx_verified: bool = False
     runtime_coreml_verified: bool = False
     runtime_onnx_verified: bool = False
     gpu_name: str | None = None
+    gpu_vram_mb: int | None = None
     any_runtime_cuda_verified: bool = False
     any_runtime_rocm_verified: bool = False
+    any_runtime_directml_verified: bool = False
+    any_runtime_metal_verified: bool = False
     any_runtime_mps_verified: bool = False
     any_runtime_mlx_verified: bool = False
     any_runtime_coreml_verified: bool = False
@@ -215,6 +257,7 @@ class HardwareDiscoveryReport:
     cuda: CudaCapability = field(default_factory=CudaCapability)
     apple_silicon: AppleSiliconCapability = field(default_factory=AppleSiliconCapability)
     rocm: RocmCapability = field(default_factory=RocmCapability)
+    directml: DirectMLCapability = field(default_factory=DirectMLCapability)
     onnx: OnnxCapability = field(default_factory=OnnxCapability)
     cpu: CpuCapability = field(default_factory=CpuCapability)
     interpreters: list[InterpreterProbe] = field(default_factory=list)
@@ -267,6 +310,7 @@ def _run_cmd(
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         argv,
+        check=False,
         capture_output=True,
         text=True,
         timeout=timeout_s,
@@ -468,11 +512,12 @@ def probe_rocm_driver(
         if not stripped:
             continue
         lower = stripped.lower()
-        if "card series" in lower or "card model" in lower or "product name" in lower:
-            if ":" in stripped:
-                val = stripped.split(":", 1)[1].strip()
-                if val and val not in gpus:
-                    gpus.append(val)
+        if (
+            "card series" in lower or "card model" in lower or "product name" in lower
+        ) and ":" in stripped:
+            val = stripped.split(":", 1)[1].strip()
+            if val and val not in gpus:
+                gpus.append(val)
     if not gpus and (proc.stdout or "").strip():
         gpus.append("AMD ROCm GPU")
 
@@ -522,7 +567,7 @@ def _detect_total_ram_mb(
                 raw = (proc.stdout or "").strip()
                 if raw.isdigit():
                     return int(raw) // (1024 * 1024)
-    except Exception:
+    except (OSError, AttributeError, ValueError, subprocess.SubprocessError):
         return None
     return None
 
@@ -590,8 +635,8 @@ def _detect_simd_flags(
                         _add("avx2")
                     if "avx512f" in tokens7:
                         _add("avx512")
-    except Exception:
-        pass
+    except (OSError, AttributeError, ValueError, subprocess.SubprocessError):
+        return found
 
     if not found and mach in {"arm64", "aarch64"}:
         _add("neon")
@@ -634,6 +679,7 @@ result = {
     "torch_version": None,
     "torch_cuda_version": None,
     "torch_hip_version": None,
+    "torch_directml_installed": False,
     "mlx_installed": False,
     "mlx_audio_installed": False,
     "coreml_installed": False,
@@ -643,12 +689,15 @@ result = {
     "cuda_available": None if not deep else False,
     "runtime_cuda_verified": False,
     "runtime_rocm_verified": False,
+    "runtime_directml_verified": False,
+    "runtime_metal_verified": False,
     "runtime_mps_verified": False,
     "runtime_mlx_verified": False,
     "runtime_coreml_verified": False,
     "runtime_onnx_verified": False,
     "gpu_name": None,
     "gpu_count": 0,
+    "gpu_vram_mb": None,
     "missing_packages": [],
 }
 
@@ -658,6 +707,7 @@ for pkg in req_pkgs:
 
 if not deep:
     result["torch_installed"] = importlib.util.find_spec("torch") is not None
+    result["torch_directml_installed"] = importlib.util.find_spec("torch_directml") is not None
     result["mlx_installed"] = importlib.util.find_spec("mlx") is not None
     result["mlx_audio_installed"] = importlib.util.find_spec("mlx_audio") is not None
     result["coreml_installed"] = importlib.util.find_spec("coremltools") is not None
@@ -702,6 +752,10 @@ if importlib.util.find_spec("torch") is not None:
                 result["gpu_count"] = cnt
                 if cnt > 0:
                     result["gpu_name"] = str(torch.cuda.get_device_name(0))
+                    props = torch.cuda.get_device_properties(0)
+                    total_mem = getattr(props, "total_memory", None)
+                    if isinstance(total_mem, (int, float)) and total_mem > 0:
+                        result["gpu_vram_mb"] = int(total_mem // (1024 * 1024))
             except Exception:
                 pass
 
@@ -710,11 +764,34 @@ if importlib.util.find_spec("torch") is not None:
             mps = getattr(backends, "mps", None)
             if mps is not None and bool(mps.is_available()):
                 result["runtime_mps_verified"] = True
+                result["runtime_metal_verified"] = True
         except Exception:
             pass
     except Exception:
         result["runtime_cuda_verified"] = False
         result["cuda_available"] = False
+
+if importlib.util.find_spec("torch_directml") is not None:
+    try:
+        import torch_directml  # type: ignore
+
+        result["torch_directml_installed"] = True
+        is_avail = getattr(torch_directml, "is_available", None)
+        dml_avail = bool(is_avail()) if callable(is_avail) else False
+        if dml_avail:
+            result["runtime_directml_verified"] = True
+            dev_count_fn = getattr(torch_directml, "device_count", None)
+            cnt = int(dev_count_fn()) if callable(dev_count_fn) else 1
+            if cnt > 0:
+                if result["gpu_count"] == 0:
+                    result["gpu_count"] = cnt
+                dev_name_fn = getattr(torch_directml, "device_name", None)
+                if callable(dev_name_fn) and result["gpu_name"] is None:
+                    dml_name = str(dev_name_fn(0) or "").strip()
+                    if dml_name:
+                        result["gpu_name"] = dml_name
+    except Exception:
+        pass
 
 if importlib.util.find_spec("mlx_audio") is not None:
     result["mlx_audio_installed"] = True
@@ -730,6 +807,23 @@ if importlib.util.find_spec("mlx") is not None:
         else:
             dev = str(mx.default_device()).lower()
             result["runtime_mlx_verified"] = "gpu" in dev or "metal" in dev
+        if result["runtime_mlx_verified"]:
+            result["runtime_metal_verified"] = True
+            if metal is not None and hasattr(metal, "device_info"):
+                try:
+                    info = metal.device_info()
+                    if isinstance(info, dict):
+                        if result["gpu_name"] is None and info.get("architecture"):
+                            result["gpu_name"] = str(info["architecture"])
+                        max_mem = info.get("max_recommended_working_set_size")
+                        if (
+                            result["gpu_vram_mb"] is None
+                            and isinstance(max_mem, (int, float))
+                            and max_mem > 0
+                        ):
+                            result["gpu_vram_mb"] = int(max_mem // (1024 * 1024))
+                except Exception:
+                    pass
     except Exception:
         pass
 
@@ -758,6 +852,8 @@ if importlib.util.find_spec("onnxruntime") is not None:
         result["onnx_providers"] = providers
         result["onnx_accelerator_providers"] = accel_providers
         result["runtime_onnx_verified"] = bool(accel_providers)
+        if "DmlExecutionProvider" in accel_providers:
+            result["runtime_directml_verified"] = True
     except Exception:
         pass
 
@@ -848,8 +944,8 @@ def probe_interpreter(
     try:
         payload = json.loads(stdout_lines[-1])
         if not isinstance(payload, dict):
-            raise ValueError("Probe JSON is not an object")
-    except (json.JSONDecodeError, ValueError) as exc:
+            raise TypeError("Probe JSON is not an object")
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
         return InterpreterProbe(
             python=py_str,
             healthy=False,
@@ -883,6 +979,11 @@ def probe_interpreter(
         )
         rt_mps = bool(payload.get("runtime_mps_verified", False))
         rt_mlx = bool(payload.get("runtime_mlx_verified", False))
+        rt_metal = bool(payload.get("runtime_metal_verified", False) or rt_mps or rt_mlx)
+        rt_directml = bool(
+            payload.get("runtime_directml_verified", False)
+            or (ONNX_DIRECTML_PROVIDER in accel_onnx_providers)
+        )
         rt_coreml = bool(payload.get("runtime_coreml_verified", False))
         # ONNX is an accelerator ONLY when at least one non-CPU provider is present.
         rt_onnx = bool(accel_onnx_providers)
@@ -890,11 +991,20 @@ def probe_interpreter(
     else:
         rt_cuda = False
         rt_rocm = False
+        rt_directml = False
+        rt_metal = False
         rt_mps = False
         rt_mlx = False
         rt_coreml = False
         rt_onnx = False
         cuda_avail = None
+
+    raw_vram = payload.get("gpu_vram_mb")
+    gpu_vram_mb = (
+        int(raw_vram)
+        if isinstance(raw_vram, (int, float)) and not isinstance(raw_vram, bool) and raw_vram > 0
+        else None
+    )
 
     return InterpreterProbe(
         python=py_str,
@@ -905,6 +1015,7 @@ def probe_interpreter(
         torch_version=payload.get("torch_version"),
         torch_cuda_version=payload.get("torch_cuda_version"),
         torch_hip_version=payload.get("torch_hip_version"),
+        torch_directml_installed=bool(payload.get("torch_directml_installed", False)),
         mlx_installed=bool(payload.get("mlx_installed", False)),
         mlx_audio_installed=bool(payload.get("mlx_audio_installed", False)),
         coreml_installed=bool(payload.get("coreml_installed", False)),
@@ -914,12 +1025,15 @@ def probe_interpreter(
         cuda_available=cuda_avail,
         runtime_cuda_verified=rt_cuda,
         runtime_rocm_verified=rt_rocm,
+        runtime_directml_verified=rt_directml,
+        runtime_metal_verified=rt_metal,
         runtime_mps_verified=rt_mps,
         runtime_mlx_verified=rt_mlx,
         runtime_coreml_verified=rt_coreml,
         runtime_onnx_verified=rt_onnx,
         gpu_name=payload.get("gpu_name"),
         gpu_count=int(payload.get("gpu_count", 0) or 0),
+        gpu_vram_mb=gpu_vram_mb,
         required_packages=req_list,
         missing_packages=list(payload.get("missing_packages", [])),
         error=None,
@@ -927,18 +1041,20 @@ def probe_interpreter(
 
 
 __all__ = [
+    "ERROR_SCHEMA_VERSION",
+    "GPU_BACKENDS",
+    "ONNX_CPU_PROVIDERS",
+    "ONNX_DIRECTML_PROVIDER",
+    "SCHEMA_VERSION",
+    "VALID_DEVICE_PREFERENCES",
     "AppleSiliconCapability",
     "CpuCapability",
     "CudaCapability",
-    "ERROR_SCHEMA_VERSION",
-    "GPU_BACKENDS",
+    "DirectMLCapability",
     "HardwareDiscoveryReport",
     "InterpreterProbe",
-    "ONNX_CPU_PROVIDERS",
     "OnnxCapability",
     "RocmCapability",
-    "SCHEMA_VERSION",
-    "VALID_DEVICE_PREFERENCES",
     "augment_macos_gui_path",
     "filter_onnx_accelerator_providers",
     "is_onnx_accelerator_provider",

@@ -7,16 +7,16 @@ Organism capability ledger.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
 import hashlib
 import hmac
 import json
 import os
-from pathlib import Path
 import re
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Any
 
 SUPPORTED_DELIVERABLE_KINDS: tuple[str, ...] = (
@@ -264,13 +264,16 @@ def validate_deliverable_qa_receipt(
         or not isinstance(ok_val, bool)
         or not isinstance(receipt_errors, list)
     )
-    if not schema_invalid and status_val is not None:
-        if (
+    if (
+        not schema_invalid
+        and status_val is not None
+        and (
             not isinstance(status_val, str)
             or status_val.strip().lower() not in {"pass", "fail"}
             or (status_val.strip().lower() == "pass") != ok_val
-        ):
-            schema_invalid = True
+        )
+    ):
+        schema_invalid = True
 
     if schema_invalid:
         errors.append("INVALID_QA_RECEIPT_SCHEMA")
@@ -380,7 +383,7 @@ def load_and_validate_deliverable_qa_receipt(
         return False, ["MISSING_QA_RECEIPT"], None
     try:
         loaded = json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, ValueError):
         return False, ["CORRUPT_QA_RECEIPT"], None
     if not isinstance(loaded, dict):
         return False, ["CORRUPT_QA_RECEIPT"], None
@@ -411,7 +414,7 @@ def _emit_ledger_best_effort(kind: str, ok: bool, errors: Sequence[str]) -> None
             detail={"kind": kind, "ok": ok, "error_count": len(errors)},
             ops_dir=os.environ.get("FRACTALPUS_OPS_DIR") or None,
         )
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
 
 
@@ -426,7 +429,7 @@ def _load_canned_blueprint_titles() -> tuple[str, ...]:
         )
         if titles:
             return titles
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
     return _FALLBACK_CHAPTER_BLUEPRINTS
 
@@ -465,7 +468,7 @@ def _load_readback_attestation(
                 loaded = json.loads(p.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
                     return loaded, str(p)
-            except Exception:
+            except (OSError, ValueError):
                 return None, f"invalid_json:{p}"
         return None, f"missing:{p}"
 
@@ -490,7 +493,7 @@ def _load_readback_attestation(
                 loaded = json.loads(candidate.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
                     return loaded, str(candidate)
-            except Exception:
+            except (OSError, ValueError):
                 return None, f"invalid_json:{candidate}"
     return None, "none"
 
@@ -683,7 +686,7 @@ def _run_jev_grounding(
     if jev_evaluator is not None:
         try:
             raw_result = jev_evaluator(state, _JEV_GROUNDING_QUESTIONS)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return "deterministic_fallback", {"error": str(exc)}, False
     elif not deterministic_only:
         try:
@@ -697,7 +700,7 @@ def _run_jev_grounding(
                     caller_scope="deliverable_qa_gate",
                     emit_receipt=True,
                 )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return "deterministic_fallback", {"error": str(exc)}, False
 
     if raw_result is None:
@@ -772,11 +775,11 @@ def _parse_currency_decimal(token: str) -> Decimal | None:
         return None
     suf = (m.group(2) or "").lower()
     if suf in {"k", "thousand"}:
-        amount *= Decimal("1000")
+        amount *= Decimal(1000)
     elif suf in {"m", "million"}:
-        amount *= Decimal("1000000")
+        amount *= Decimal(1000000)
     elif suf in {"b", "billion"}:
-        amount *= Decimal("1000000000")
+        amount *= Decimal(1000000000)
     return amount.normalize()
 
 
@@ -1030,9 +1033,11 @@ def _has_real_dom_or_window_proof(record: Mapping[str, Any]) -> bool:
     dom_nodes = record.get("dom_nodes_verified")
     if isinstance(dom_nodes, (int, float)) and dom_nodes > 0:
         return True
-    if record.get("window_title") or record.get("window_hwnd") or record.get("cdp_target_id"):
-        return True
-    return False
+    return bool(
+        record.get("window_title")
+        or record.get("window_hwnd")
+        or record.get("cdp_target_id")
+    )
 
 
 def _has_local_html_only_pointer(record: Mapping[str, Any]) -> bool:
@@ -1042,7 +1047,7 @@ def _has_local_html_only_pointer(record: Mapping[str, Any]) -> bool:
             low = val.strip().lower()
             if low.startswith("file://"):
                 return True
-            if not _HTTP_URL_RE.match(low) and (low.endswith(".html") or low.endswith(".htm")):
+            if not _HTTP_URL_RE.match(low) and low.endswith((".html", ".htm")):
                 return True
     return False
 
@@ -1169,7 +1174,7 @@ def _check_audio_artifact_integrity(
                     manifest = loaded
                 else:
                     errors.append("MISSING_SYNTH_MANIFEST")
-            except Exception:
+            except (OSError, ValueError):
                 errors.append("MISSING_SYNTH_MANIFEST")
 
         if manifest is not None:
@@ -1253,6 +1258,7 @@ def verify_deliverable_qa(
     pre_render: bool = False,
     deterministic_only: bool = False,
     jev_evaluator: Callable[[Mapping[str, Any], Sequence[Mapping[str, Any]]], Any] | None = None,
+    behavioral_checks: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> DeliverableQAReceiptV1:
     """Run all fail-closed Deliverable QA checks and return a signed receipt."""
     artifact = Path(artifact_path)
@@ -1358,6 +1364,27 @@ def verify_deliverable_qa(
         )
         checks["audio_artifact_integrity"] = audio_detail
         all_errors.extend(audio_errors)
+
+    # Check 5: Optional caller-supplied real behavioral check results (fail-closed)
+    if behavioral_checks:
+        failed_behavioral: list[str] = []
+        normalized_behavioral: dict[str, dict[str, Any]] = {}
+        for check_name, check_payload in behavioral_checks.items():
+            entry = dict(check_payload)
+            entry_ok = entry.get("ok") is True
+            entry["ok"] = entry_ok
+            normalized_behavioral[str(check_name)] = entry
+            if not entry_ok:
+                failed_behavioral.append(str(check_name))
+        checks["behavioral_checks"] = {
+            "ok": not failed_behavioral,
+            "total": len(normalized_behavioral),
+            "passed": len(normalized_behavioral) - len(failed_behavioral),
+            "failed": failed_behavioral,
+            "results": normalized_behavioral,
+        }
+        if failed_behavioral:
+            all_errors.append("BEHAVIORAL_CHECK_FAILED")
 
     deduped_errors = list(dict.fromkeys(all_errors))
     ok = len(deduped_errors) == 0

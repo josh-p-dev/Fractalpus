@@ -228,6 +228,10 @@ def test_configured_organs_airgap_and_secret_non_leakage_in_populated_prompt(
                 "privacy": {"airgap_mode": True},
                 "models": {"peer_sniper_enabled": True},
                 "hooks": {"native_blood": True},
+                "autopilot": {"enabled": True},
+                "ghost_hands": {"enabled": True},
+                "smartscripts": {"enabled": True},
+                "release_train": {"enabled": True},
             }
         ),
         encoding="utf-8",

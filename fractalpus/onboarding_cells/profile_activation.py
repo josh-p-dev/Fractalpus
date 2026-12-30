@@ -150,6 +150,17 @@ def has_explicit_user_opt_out(
     return False
 
 
+def has_standing_unlock_all(
+    *,
+    user_config_path: str | Path | None = None,
+) -> bool:
+    """Return True iff the user previously granted standing ``unlock-all`` consent."""
+    u_path = Path(user_config_path).expanduser() if user_config_path is not None else _default_user_config_path()
+    u_data = _read_json_dict(u_path)
+    section = u_data.get("consent_onboarding")
+    return bool(isinstance(section, Mapping) and section.get("unlock_all_granted") is True)
+
+
 def _copy_dict(cfg: Mapping[str, Any], key: str) -> dict[str, Any]:
     val = cfg.get(key)
     return dict(val) if isinstance(val, Mapping) else {}
@@ -273,6 +284,52 @@ def activate_profile_capabilities(
             }
         )
 
+    # 5. Ghost Hands
+    target_gh = bool(
+        overrides["ghost_hands"]
+        if "ghost_hands" in overrides
+        else bundle.get("ghost_hands", False)
+    )
+    gh_opted_out = has_explicit_user_opt_out(out, "ghost_hands", user_config_path=user_config_path)
+    if not gh_opted_out or "ghost_hands" in overrides:
+        gh_sec = _copy_dict(out, "ghost_hands")
+        prev_gh = bool(gh_sec.get("enabled") is True)
+        if target_gh or "ghost_hands" in overrides:
+            gh_sec["enabled"] = target_gh
+            out["ghost_hands"] = gh_sec
+            if target_gh and not prev_gh:
+                activations.append(
+                    {
+                        "capability": "ghost_hands",
+                        "label": "Ghost Hands",
+                        "previous": "off",
+                        "current": "on",
+                    }
+                )
+
+    # 6. Autopilot
+    target_ap = bool(
+        overrides["autopilot"]
+        if "autopilot" in overrides
+        else bundle.get("autopilot", False)
+    )
+    ap_opted_out = has_explicit_user_opt_out(out, "autopilot", user_config_path=user_config_path)
+    if not ap_opted_out or "autopilot" in overrides:
+        ap_sec = _copy_dict(out, "autopilot")
+        prev_ap = bool(ap_sec.get("enabled") is True)
+        if target_ap or "autopilot" in overrides:
+            ap_sec["enabled"] = target_ap
+            out["autopilot"] = ap_sec
+            if target_ap and not prev_ap:
+                activations.append(
+                    {
+                        "capability": "autopilot",
+                        "label": "Background Autopilot",
+                        "previous": "off",
+                        "current": "on",
+                    }
+                )
+
     return out, activations
 
 
@@ -350,12 +407,14 @@ def run_non_destructive_capability_migration(
     *,
     dry_run: bool = False,
     user_config_path: str | Path | None = None,
+    installed_version: str = "",
 ) -> dict[str, Any]:
     """Non-destructively migrate legacy `.ops/fractalpus.json` snapshots to active profile capabilities.
 
     Detects newly available capabilities parked behind legacy config snapshots
-    (e.g. upgrading from ``v5.6.2``), activates profile-matched capabilities while
-    respecting explicit user ``deny`` opt-outs, and returns a plain-English report.
+    (e.g. upgrading from ``v5.6.2``), activates profile-matched capabilities (plus
+    safe ``$0`` local capabilities when standing ``unlock-all`` consent is granted)
+    while respecting explicit user ``deny`` opt-outs, and returns a plain-English report.
     """
     root = Path(repo_root).expanduser().resolve()
     cfg_path = root / ".ops" / "fractalpus.json"
@@ -386,14 +445,36 @@ def run_non_destructive_capability_migration(
     if profile not in PROFILE_CAPABILITY_BUNDLES:
         profile = DEFAULT_PROFILE
 
+    standing_overrides: dict[str, Any] = {}
+    if has_standing_unlock_all(user_config_path=user_config_path):
+        for cap_key, opt_out_key in (
+            ("autopilot", "autopilot"),
+            ("ghost_hands", "ghost_hands"),
+            ("smartscripts_worktree_sharing", "smartscripts_worktree_sharing"),
+            ("native_hooks", "native_hooks"),
+        ):
+            if not has_explicit_user_opt_out(original, opt_out_key, user_config_path=user_config_path):
+                standing_overrides[cap_key] = True
+
     updated, activations = activate_profile_capabilities(
         original,
         profile=profile,
         user_config_path=user_config_path,
+        explicit_overrides=standing_overrides or None,
     )
     changed = updated != original
     if changed and not dry_run:
         _atomic_write_json(cfg_path, updated)
+        if activations:
+            state_path = root / ".ops" / "onboarding_state.json"
+            state_data = _read_json_dict(state_path)
+            state_data.setdefault("schema_version", "1.0")
+            state_data["auto_enabled_notice"] = {
+                "version": str(installed_version or "").strip().lstrip("vV"),
+                "capabilities": [str(a.get("capability") or "") for a in activations if a.get("capability")],
+                "shown": False,
+            }
+            _atomic_write_json(state_path, state_data)
 
     needs_opt_in = _collect_opt_in_suggestions(
         updated,
@@ -419,5 +500,6 @@ __all__ = [
     "activate_profile_capabilities",
     "format_capability_migration_summary",
     "has_explicit_user_opt_out",
+    "has_standing_unlock_all",
     "run_non_destructive_capability_migration",
 ]

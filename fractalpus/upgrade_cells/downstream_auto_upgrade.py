@@ -1173,6 +1173,7 @@ def run_downstream_auto_upgrade(
                             root,
                             dry_run=False,
                             user_config_path=user_config_path,
+                            installed_version=actual_installed,
                         )
                         pb_res = sync_playbook_safe(root)
                         marker_res = write_pending_consent_marker(

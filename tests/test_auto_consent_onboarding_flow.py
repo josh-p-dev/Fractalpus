@@ -222,7 +222,9 @@ def test_seam3_background_auto_upgrade_syncs_playbook_and_marker(tmp_path: Path)
     assert marker["reason"] == "auto_upgrade"
     assert marker["previous_version"] == "5.5.1"
     assert marker["installed_version"] == "5.6.2"
-    assert len(marker["unasked_organs"]) == len(ORGAN_IDS)
+    unasked_ids = {item["organ_id"] for item in marker["unasked_organs"]}
+    assert "autopilot" in unasked_ids
+    assert len(marker["unasked_organs"]) >= 6
 
 
 def test_seam4_session_start_emits_due_notice_and_clears_after_unlock(

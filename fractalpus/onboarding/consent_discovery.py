@@ -419,6 +419,34 @@ def _build_organ_catalog() -> tuple[OrganDescriptor, ...]:
             cost_summary="$0 local-only exchange (zero cloud uploads)",
             setup_hint="python -m fractalpus.federation_consent --grant-all",
         ),
+        OrganDescriptor(
+            organ_id="autopilot",
+            display_name="Background Autopilot",
+            benefit="Autonomous background watchdog, merge-train, and crash-rescue daemon for hands-free repo operations.",
+            cost_summary="$0 local background daemon",
+            setup_hint="fractalpus autopilot start --background (or set autopilot.enabled=true in .ops/fractalpus.json)",
+        ),
+        OrganDescriptor(
+            organ_id="ghost_hands",
+            display_name="Ghost Hands",
+            benefit="Autonomous parallel browser & desktop automation with fail-closed Tier B confirmation pauses.",
+            cost_summary="$0 local automation",
+            setup_hint="fractalpus init --ghost-hands (or set ghost_hands.enabled=true in .ops/fractalpus.json)",
+        ),
+        OrganDescriptor(
+            organ_id="smartscripts",
+            display_name="SmartScripts",
+            benefit="Reusable $0 deterministic + System-1 workflow scripts shared across worktrees.",
+            cost_summary="$0 local execution",
+            setup_hint="Set smartscripts.worktree_sharing.enabled=true in .ops/fractalpus.json",
+        ),
+        OrganDescriptor(
+            organ_id="release_train",
+            display_name="Release Train",
+            benefit="Automated green-PR stream-merging and continuous micro-release pipeline.",
+            cost_summary="$0 local/CI automation",
+            setup_hint="Set release_train.enabled=true in .ops/fractalpus.json",
+        ),
     )
 
 
@@ -581,6 +609,36 @@ def _check_organ_configured(
             if isinstance(fed_block, Mapping) and _is_decided_federation_state(fed_block.get("consent_state")):
                 return True, True, f"federation_{fed_block['consent_state']}"
         return False, True, "unconfigured"
+
+    if organ_id == "autopilot":
+        if isinstance(repo_cfg, Mapping):
+            ap = repo_cfg.get("autopilot")
+            if isinstance(ap, Mapping) and ap.get("enabled") is True:
+                return True, True, "enabled_in_repo_config"
+        return False, True, "disabled_in_repo_config"
+
+    if organ_id == "ghost_hands":
+        if isinstance(repo_cfg, Mapping):
+            gh = repo_cfg.get("ghost_hands")
+            if isinstance(gh, Mapping) and gh.get("enabled") is True:
+                return True, True, "enabled_in_repo_config"
+        return False, True, "disabled_in_repo_config"
+
+    if organ_id == "smartscripts":
+        if isinstance(repo_cfg, Mapping):
+            ss = repo_cfg.get("smartscripts")
+            if isinstance(ss, Mapping):
+                ws = ss.get("worktree_sharing")
+                if ss.get("enabled") is True or (isinstance(ws, Mapping) and ws.get("enabled") is True):
+                    return True, True, "enabled_in_repo_config"
+        return False, True, "disabled_in_repo_config"
+
+    if organ_id == "release_train":
+        if isinstance(repo_cfg, Mapping):
+            rt = repo_cfg.get("release_train")
+            if isinstance(rt, Mapping) and rt.get("enabled") is True:
+                return True, True, "enabled_in_repo_config"
+        return False, True, "disabled_in_repo_config"
 
     return False, False, "unknown_organ"
 

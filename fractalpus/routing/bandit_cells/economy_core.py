@@ -181,8 +181,14 @@ class RoutingEconomy:
         self.dual = LagrangianBudgetDual(total_budget=total_budget)
         self._racer = NormalMixtureBAIRacer([a.arm_id for a in self.arms])
         self._state_path = Path(state_path) if state_path is not None else None
-        if self._state_path is not None and self._state_path.is_file():
-            self._load_into_self(self._state_path)
+        if self._state_path is not None:
+            if self._state_path.is_file():
+                self._load_into_self(self._state_path)
+            else:
+                try:
+                    self.save(self._state_path)
+                except OSError:
+                    pass
 
     def _load_into_self(self, path: Path) -> None:
         try:

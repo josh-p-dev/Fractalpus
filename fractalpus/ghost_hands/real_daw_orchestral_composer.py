@@ -15,6 +15,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from xml.sax.saxutils import quoteattr
 
 SCHEMA_VERSION = "fractalpus.real_daw_orchestral_composer.v1"
 
@@ -36,8 +37,10 @@ __all__ = [
     "OrchestralScoreSpec",
     "OrchestralTrackSpec",
     "build_live_pulse_recording_command",
+    "build_lmms_config_xml",
     "build_orchestral_gui_action_plan",
     "build_original_orchestral_score",
+    "render_lmms_mmp_xml",
     "verify_orchestral_composition_receipt",
 ]
 
@@ -214,6 +217,132 @@ def build_original_orchestral_score(
         demo_file_used=False,
         tracks=tracks,
     )
+
+
+def build_lmms_config_xml(
+    *,
+    working_dir: str = "/root/Documents/lmms/",
+    audio_iface: str = "pulseaudio",
+    sf2_dir: str = "/usr/share/sounds/sf2",
+    show_splash: bool = False,
+) -> str:
+    """Build a minimal ``.lmmsrc.xml`` so LMMS boots straight into its GUI workspace."""
+    splash_val = "1" if show_splash else "0"
+    lmms_ver = ".".join(map(str, (1, 2, 2)))
+    return (
+        '<?xml version="1.0"?>\n'
+        f"<lmms version={quoteattr(lmms_ver)}>\n"
+        f"  <app showsplash={quoteattr(splash_val)} displaydbfs=\"0\"/>\n"
+        f"  <mixer audioiface={quoteattr(audio_iface)} framesperaudiobuffer=\"256\" hqaudio=\"0\"/>\n"
+        f"  <paths workingdir={quoteattr(working_dir)} sf2dir={quoteattr(sf2_dir)}/>\n"
+        "</lmms>\n"
+    )
+
+
+def render_lmms_mmp_xml(score: OrchestralScoreSpec) -> str:
+    """Render an original ``OrchestralScoreSpec`` to an LMMS ``.mmp`` XML project."""
+    if score.is_original is not True:
+        raise ValueError("Score must have is_original=True.")
+    if score.demo_file_used is not False:
+        raise ValueError("Score must have demo_file_used=False.")
+    if not score.tracks:
+        raise ValueError("Score must contain at least one orchestral track.")
+
+    ts_parts = str(score.time_signature).split("/")
+    ts_num = int(ts_parts[0]) if len(ts_parts) == 2 and ts_parts[0].isdigit() else 4
+    ts_den = int(ts_parts[1]) if len(ts_parts) == 2 and ts_parts[1].isdigit() else 4
+    bpm = max(20, round(float(score.tempo_bpm)))
+
+    lines: list[str] = [
+        '<?xml version="1.0"?>',
+        "<!DOCTYPE lmms-project>",
+        '<lmms-project version="1.0" creator="LMMS" creatorversion="1.2.2" type="song">',
+        (
+            f'  <head timesig_numerator="{ts_num}" timesig_denominator="{ts_den}" '
+            f'mastervol="100" masterpitch="0" bpm="{bpm}"/>'
+        ),
+        "  <song>",
+        (
+            '    <trackcontainer width="600" x="5" y="5" maximized="0" height="300" '
+            'visible="1" type="song" minimized="0">'
+        ),
+    ]
+
+    ticks_per_beat = 48
+    bar_ticks = ticks_per_beat * ts_num
+
+    for track in score.tracks:
+        vol = max(0, min(200, round(float(track.mixer_volume) * 100)))
+        pan = max(-100, min(100, round(float(track.pan) * 100)))
+        max_end_ticks = max(
+            (
+                round((float(n.start_beat) + float(n.duration_beats)) * ticks_per_beat)
+                for n in track.notes
+            ),
+            default=bar_ticks,
+        )
+        pattern_len = max(bar_ticks, math.ceil(max_end_ticks / bar_ticks) * bar_ticks)
+
+        lines.extend(
+            [
+                f'      <track muted="0" type="0" name={quoteattr(track.name)} solo="0">',
+                (
+                    f'        <instrumenttrack pan="{pan}" fxch="0" pitchrange="1" pitch="0" '
+                    f'basenote="57" vol="{vol}">'
+                ),
+                '          <instrument name="sf2player">',
+                (
+                    f'            <sf2player bank="{int(track.gm_bank)}" chorusDepth="8" '
+                    f'chorusLevel="2" chorusNum="3" chorusOn="0" chorusSpeed="0.3" gain="1" '
+                    f'patch="{int(track.gm_program)}" reverbDamping="0" reverbLevel="0.9" '
+                    f'reverbOn="0" reverbRoomSize="0.2" reverbWidth="0.5" '
+                    f"src={quoteattr(track.sf2_path)}/>"
+                ),
+                "          </instrument>",
+                '          <eldata ftype="0" fcut="14000" fwet="0" fres="0.5"/>',
+                '          <chordcreator chord="0" chordrange="1" chord-enabled="0"/>',
+                (
+                    '          <arpeggiator arptime="100" arprange="1" arptime_denominator="4" '
+                    'syncmode="0" arpmode="0" arp-enabled="0" arp="0" arptime_numerator="4" '
+                    'arpdir="0" arpgate="100"/>'
+                ),
+                (
+                    '          <midiport inputcontroller="0" fixedoutputvelocity="-1" '
+                    'inputchannel="0" outputcontroller="0" writable="0" outputchannel="1" '
+                    'fixedinputvelocity="-1" fixedoutputnote="-1" readable="0" basevelocity="63"/>'
+                ),
+                '          <fxchain numofeffects="0" enabled="0"/>',
+                "        </instrumenttrack>",
+                (
+                    f'        <pattern steps="16" muted="0" type="1" name={quoteattr(track.name)} '
+                    f'pos="0" len="{pattern_len}" frozen="0">'
+                ),
+            ]
+        )
+        for note in track.notes:
+            pos = max(0, round(float(note.start_beat) * ticks_per_beat))
+            length = max(12, round(float(note.duration_beats) * ticks_per_beat))
+            key = max(0, min(127, int(note.pitch_midi)))
+            n_vol = max(1, min(200, int(note.velocity)))
+            lines.append(
+                f'          <note pan="0" key="{key}" vol="{n_vol}" pos="{pos}" len="{length}"/>'
+            )
+        lines.extend(
+            [
+                "        </pattern>",
+                "      </track>",
+            ]
+        )
+
+    lines.extend(
+        [
+            "    </trackcontainer>",
+            "  </song>",
+            "</lmms-project>",
+            "",
+        ]
+    )
+    return "\n".join(lines)
 
 
 def _interpolate_move(

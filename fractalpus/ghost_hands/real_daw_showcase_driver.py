@@ -56,8 +56,10 @@ from fractalpus.ghost_hands.purity_auditor import (
 )
 from fractalpus.ghost_hands.real_daw_orchestral_composer import (
     OrchestralScoreSpec,
+    build_lmms_config_xml,
     build_orchestral_gui_action_plan,
     build_original_orchestral_score,
+    render_lmms_mmp_xml,
     verify_orchestral_composition_receipt,
 )
 
@@ -618,15 +620,34 @@ def run_real_daw_docker_seat(
     xtest_script_path = out_dir / "xtest_actions.sh"
     xtest_script_path.write_text(_render_xtest_xdotool_script(xtest_actions), encoding="utf-8")
 
+    sf_str = str(soundfont_path) if soundfont_path is not None else None
+    active_score = orchestral_score or build_original_orchestral_score(soundfont_path=sf_str)
+    lmmsrc_path = out_dir / "lmmsrc.xml"
+    lmmsrc_path.write_text(build_lmms_config_xml(), encoding="utf-8")
+    mmp_project_path = out_dir / "original_orchestral_score.mmp"
+    mmp_project_path.write_text(render_lmms_mmp_xml(active_score), encoding="utf-8")
+
     before_png_path = out_dir / f"{daw_name}_before.png"
     after_png_path = out_dir / f"{daw_name}_after.png"
     wav_path = out_dir / f"{daw_name}_orchestral_live.wav"
     rec_duration = max(1, round(float(duration_s)))
 
-    # Boot Xvfb + Openbox + PulseAudio virtual null sink, launch real DAW,
-    # wait up to 15s (30 x 0.5s) for WM_CLASS, capture before/after PNGs via x11grab,
-    # execute Canon Law 1 XTest actions, and record live PulseAudio monitor output.
-    daw_launch_cmd = "lmms --allowroot" if daw_name == "lmms" else daw_name
+    # Boot Xvfb + Openbox + PulseAudio virtual null sink, pre-seed LMMS workingdir
+    # & .lmmsrc.xml (avoiding first-run modal dialog), launch real DAW with our
+    # original 3-track orchestral .mmp project, wait up to 15s (30 x 0.5s) for
+    # WM_CLASS, capture before/after PNGs via x11grab, execute Canon Law 1 XTest
+    # actions, and record live PulseAudio monitor output.
+    lmms_preseed_cmd = (
+        "mkdir -p /root/Documents/lmms/projects /root/Documents/lmms/samples; "
+        "cp /workspace/out/lmmsrc.xml /root/.lmmsrc.xml; "
+        if daw_name == "lmms"
+        else ""
+    )
+    daw_launch_cmd = (
+        "lmms --allowroot /workspace/out/original_orchestral_score.mmp"
+        if daw_name == "lmms"
+        else daw_name
+    )
     container_script = (
         f"Xvfb :{display} -screen 0 1280x720x24 >/dev/null 2>&1 & "
         "sleep 1; "
@@ -634,6 +655,7 @@ def run_real_daw_docker_seat(
         "pulseaudio --start --exit-idle-time=-1 >/dev/null 2>&1 || true; "
         "pactl load-module module-null-sink sink_name=studio_out >/dev/null 2>&1 || true; "
         "pactl set-default-sink studio_out >/dev/null 2>&1 || true; "
+        f"{lmms_preseed_cmd}"
         f"{daw_launch_cmd} >/dev/null 2>&1 & "
         "wid=''; "
         "for i in $(seq 1 30); do "
@@ -649,9 +671,11 @@ def run_real_daw_docker_seat(
         "else "
         "xprop -root _NET_ACTIVE_WINDOW WM_CLASS 2>/dev/null || true; "
         "fi; "
+        "sleep 1; "
         f"ffmpeg -y -f x11grab -video_size 1280x720 -i :{display}.0 -frames:v 1 "
         f"/workspace/out/{daw_name}_before.png >/dev/null 2>&1 || true; "
         "sh /workspace/out/xtest_actions.sh >/dev/null 2>&1 || true; "
+        '[ -n "$wid" ] && xdotool windowactivate --sync "$wid" >/dev/null 2>&1 || true; '
         "xdotool key space >/dev/null 2>&1 || true; "
         f"ffmpeg -y -f pulse -i studio_out.monitor -t {rec_duration} -ac 2 -ar 44100 "
         f"/workspace/out/{daw_name}_orchestral_live.wav >/dev/null 2>&1 || true; "
@@ -718,6 +742,8 @@ def run_real_daw_docker_seat(
         "after_png_path": str(after_png_path),
         "after_png_exists": after_png_path.exists(),
         "xtest_script_path": str(xtest_script_path),
+        "lmmsrc_path": str(lmmsrc_path),
+        "mmp_project_path": str(mmp_project_path),
         "wav_quality": wav_quality,
         "plan": plan,
         "timestamp_utc": _utc_now_iso(),

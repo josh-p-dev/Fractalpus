@@ -8,6 +8,7 @@ import math
 import struct
 import subprocess
 import wave
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -23,8 +24,10 @@ from fractalpus.ghost_hands.purity_auditor import (
 from fractalpus.ghost_hands.real_daw_orchestral_composer import (
     DEFAULT_GM_SOUNDFONT_PATHS,
     build_live_pulse_recording_command,
+    build_lmms_config_xml,
     build_orchestral_gui_action_plan,
     build_original_orchestral_score,
+    render_lmms_mmp_xml,
     verify_orchestral_composition_receipt,
 )
 from fractalpus.ghost_hands.real_daw_showcase_driver import (
@@ -195,6 +198,44 @@ def test_build_original_orchestral_score_structure() -> None:
     for track in score.tracks:
         assert len(track.notes) > 0
         assert track.sf2_path in DEFAULT_GM_SOUNDFONT_PATHS
+
+
+def test_build_lmms_config_xml_structure() -> None:
+    xml_text = build_lmms_config_xml()
+    root = ET.fromstring(xml_text)
+    assert root.tag == "lmms"
+    app = root.find("app")
+    mixer = root.find("mixer")
+    paths = root.find("paths")
+    assert app is not None and app.attrib["showsplash"] == "0"
+    assert mixer is not None and mixer.attrib["audioiface"] == "pulseaudio"
+    assert paths is not None
+    assert paths.attrib["workingdir"] == "/root/Documents/lmms/"
+    assert paths.attrib["sf2dir"] == "/usr/share/sounds/sf2"
+
+
+def test_render_lmms_mmp_xml_original_three_track_score() -> None:
+    score = build_original_orchestral_score()
+    mmp_xml = render_lmms_mmp_xml(score)
+
+    root = ET.fromstring(mmp_xml)
+    assert root.tag == "lmms-project"
+    assert root.attrib["type"] == "song"
+
+    sf2_nodes = root.findall(".//sf2player")
+    assert len(sf2_nodes) == 3
+    patches = {int(node.attrib["patch"]) for node in sf2_nodes}
+    assert patches == {48, 61, 47}
+    for node in sf2_nodes:
+        assert node.attrib["src"] == "/usr/share/sounds/sf2/FluidR3_GM.sf2"
+
+    note_nodes = root.findall(".//note")
+    expected_notes = sum(len(t.notes) for t in score.tracks)
+    assert len(note_nodes) == expected_notes
+
+    lower_xml = mmp_xml.lower()
+    for token in BANNED_SHORTCUT_TOKENS:
+        assert token.lower() not in lower_xml
 
 
 # ---------------------------------------------------------------------------

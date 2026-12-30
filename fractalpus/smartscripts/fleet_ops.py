@@ -1,7 +1,7 @@
-"""Fleet-Ops SmartScripts: 6 deterministic, SHA-256-sealed, $0-token workflows.
+"""Fleet-Ops SmartScripts: 8 deterministic, SHA-256-sealed, $0-token workflows.
 
 Pure Python 3.10+ stdlib implementation providing:
-- ``FLEET_SKILL_IDS``: canonical 6-skill fleet catalog.
+- ``FLEET_SKILL_IDS``: canonical 8-skill fleet catalog.
 - ``FleetScriptSpec``: frozen specification for each fleet SmartScript.
 - ``get_fleet_catalog``, ``get_fleet_spec``, ``build_fleet_manifest``,
   ``materialize_fleet_skill``, ``materialize_fleet_scripts``.
@@ -82,6 +82,8 @@ FLEET_SKILL_IDS: tuple[str, ...] = (
     "retire-and-prune",
     "pre-pr-verify",
     "shift-rotate",
+    "worktree-forge",
+    "issue-and-link",
 )
 
 
@@ -2104,6 +2106,162 @@ def _fleet_shift_rebind_and_retire(
     }
 
 
+def _fleet_worktree_forge(
+    *,
+    repo_root: str = "",
+    branch: str = "",
+    worktree_path: str = "",
+    base: str = "origin/main",
+    reason: str = "",
+    junction_dirs: list[Any] | None = None,
+    existing_branch: bool = False,
+    dry_run: bool = False,
+    **_: Any,
+) -> dict[str, Any]:
+    root_path: Path | None = None
+    if repo_root:
+        root_path, err = _validate_repo_root(repo_root)
+        if err:
+            return err
+    clean_branch = str(branch or "").strip()
+    clean_path = str(worktree_path or "").strip()
+    if not clean_branch:
+        return {"exit_code": 2, "error": "branch must be a non-empty string", "dry_run": bool(dry_run)}
+    if not clean_path:
+        return {"exit_code": 2, "error": "worktree_path must be a non-empty string", "dry_run": bool(dry_run)}
+    jdirs = [str(d) for d in (junction_dirs or []) if str(d).strip()] or None
+    try:
+        from fractalpus.worktree_forge import create_worktree
+
+        res = create_worktree(
+            clean_branch,
+            path=clean_path,
+            base=str(base or "origin/main").strip() or "origin/main",
+            reason=str(reason).strip() or None if reason is not None else None,
+            repo_root=root_path,
+            junction_dirs=jdirs,
+            dry_run=bool(dry_run),
+            existing_branch=bool(existing_branch),
+        )
+        return {"exit_code": 0, **res}
+    except (ValueError, TypeError) as exc:
+        return {"exit_code": 2, "ok": False, "error": str(exc), "dry_run": bool(dry_run)}
+    except (RuntimeError, OSError) as exc:
+        return {"exit_code": 1, "ok": False, "error": str(exc), "dry_run": bool(dry_run)}
+
+
+def _fleet_issue_and_link(
+    *,
+    repo_root: str,
+    repo: str = "",
+    title: str = "",
+    body: str = "",
+    labels: list[Any] | None = None,
+    parent_epic: int | str | None = None,
+    dry_run: bool = False,
+    **_: Any,
+) -> dict[str, Any]:
+    root, err = _validate_repo_root(repo_root)
+    if err:
+        return err
+    assert root is not None
+
+    clean_title = str(title or "").strip()
+    clean_repo = str(repo or "").strip()
+    clean_body = str(body or "")
+    lbls = [str(lbl).strip() for lbl in (labels or []) if str(lbl).strip()]
+    epic_str = str(parent_epic).strip() if parent_epic not in (None, "", 0) else ""
+
+    if not clean_title:
+        return {"exit_code": 2, "ok": False, "error": "title must be a non-empty string", "dry_run": bool(dry_run)}
+
+    create_cmd = ["gh", "issue", "create"]
+    if clean_repo:
+        create_cmd.extend(["--repo", clean_repo])
+    create_cmd.extend(["--title", clean_title, "--body", clean_body])
+    for lbl in lbls:
+        create_cmd.extend(["--label", lbl])
+
+    planned_commands: list[list[str]] = [create_cmd]
+    if epic_str:
+        link_cmd = [
+            sys.executable,
+            "-m",
+            "fractalpus",
+            "board",
+            "link",
+            "--epic",
+            epic_str,
+            "--issue",
+            "<created_issue>",
+        ]
+        if clean_repo:
+            link_cmd.extend(["--repo", clean_repo])
+        planned_commands.append(link_cmd)
+
+    if dry_run:
+        return {
+            "exit_code": 0,
+            "ok": True,
+            "dry_run": True,
+            "repo": clean_repo,
+            "title": clean_title,
+            "labels": lbls,
+            "parent_epic": epic_str or None,
+            "linked": False,
+            "planned_commands": planned_commands,
+            "planned_actions": [" ".join(cmd) for cmd in planned_commands],
+        }
+
+    rc, out, err_txt = _run_cmd(create_cmd, cwd=root)
+    if rc != 0:
+        return {"exit_code": rc, "ok": False, "error": err_txt or out, "dry_run": False}
+
+    issue_url = out.strip()
+    issue_ref = issue_url.rstrip("/").split("/")[-1] or issue_url
+    linked = False
+    if epic_str:
+        link_cmd = [
+            sys.executable,
+            "-m",
+            "fractalpus",
+            "board",
+            "link",
+            "--epic",
+            epic_str,
+            "--issue",
+            issue_ref,
+        ]
+        if clean_repo:
+            link_cmd.extend(["--repo", clean_repo])
+        rc_link, out_link, err_link = _run_cmd(link_cmd, cwd=root)
+        if rc_link != 0:
+            return {
+                "exit_code": rc_link,
+                "ok": False,
+                "error": err_link or out_link,
+                "issue_url": issue_url,
+                "issue_ref": issue_ref,
+                "parent_epic": epic_str,
+                "linked": False,
+                "dry_run": False,
+            }
+        linked = True
+
+    return {
+        "exit_code": 0,
+        "ok": True,
+        "dry_run": False,
+        "repo": clean_repo,
+        "title": clean_title,
+        "labels": lbls,
+        "issue_url": issue_url,
+        "issue_ref": issue_ref,
+        "parent_epic": epic_str or None,
+        "linked": linked,
+    }
+
+
 def get_fleet_callable_registry() -> dict[str, Callable[..., Any]]:
     """Return the mapping of ``fleet.*`` callable names to implementations."""
     return {
@@ -2119,6 +2277,8 @@ def get_fleet_callable_registry() -> dict[str, Callable[..., Any]]:
         "fleet.pre_pr.run_checks": _fleet_pre_pr_checks,
         "fleet.shift.validate_handoff": _fleet_shift_validate_handoff,
         "fleet.shift.rebind_and_retire": _fleet_shift_rebind_and_retire,
+        "fleet.worktree_forge": _fleet_worktree_forge,
+        "fleet.issue_and_link": _fleet_issue_and_link,
     }
 
 
@@ -2175,12 +2335,115 @@ def _spec_from_manifest(data: dict[str, Any]) -> FleetScriptSpec:
     )
 
 
+def _build_fleet_specs() -> dict[str, FleetScriptSpec]:
+    """Return built-in ``FleetScriptSpec`` definitions not backed by JSON pack files."""
+    return {
+        "worktree-forge": FleetScriptSpec(
+            skill_id="worktree-forge",
+            workflow_name="Fleet Worktree Forge",
+            description=(
+                "Create, auto-lock, integrity-verify, and junction-wire a linked git worktree "
+                "using pure-stdlib primary repo resolution and declarative worktree.junction_dirs."
+            ),
+            category="worktree",
+            mutating=True,
+            input_schema=(
+                InputParamSpec(name="repo_root", param_type="str", required=False, default=""),
+                InputParamSpec(name="branch", param_type="str", required=True),
+                InputParamSpec(name="worktree_path", param_type="str", required=True),
+                InputParamSpec(name="base", param_type="str", required=False, default="origin/main"),
+                InputParamSpec(name="reason", param_type="str", required=False, default=""),
+                InputParamSpec(name="junction_dirs", param_type="list", required=False, default=[]),
+                InputParamSpec(name="existing_branch", param_type="bool", required=False, default=False),
+                InputParamSpec(name="dry_run", param_type="bool", required=False, default=False),
+            ),
+            preconditions=(
+                SkillCondition(name="branch_non_empty", field_path="inputs.branch", operator="non_empty"),
+                SkillCondition(
+                    name="worktree_path_non_empty",
+                    field_path="inputs.worktree_path",
+                    operator="non_empty",
+                ),
+            ),
+            steps=(
+                SmartScriptStep(
+                    step_index=0,
+                    step_kind="python_callable",
+                    modality="cli",
+                    action="fleet.worktree_forge",
+                    params={
+                        "repo_root": "{{repo_root}}",
+                        "branch": "{{branch}}",
+                        "worktree_path": "{{worktree_path}}",
+                        "base": "{{base}}",
+                        "reason": "{{reason}}",
+                        "junction_dirs": "{{junction_dirs}}",
+                        "existing_branch": "{{existing_branch}}",
+                        "dry_run": "{{dry_run}}",
+                    },
+                ),
+            ),
+            postconditions=(
+                SkillCondition(name="worktree_ok", field_path="outputs.ok", operator="equals", expected=True),
+            ),
+            default_flag_hints={"--worktree-path": "--path"},
+        ),
+        "issue-and-link": FleetScriptSpec(
+            skill_id="issue-and-link",
+            workflow_name="Fleet Issue And Link",
+            description=(
+                "Create a GitHub issue via gh (shell=False) and optionally link it as a native "
+                "sub-issue to a parent epic via fractalpus board link."
+            ),
+            category="board",
+            mutating=True,
+            input_schema=(
+                InputParamSpec(name="repo_root", param_type="str", required=True),
+                InputParamSpec(name="repo", param_type="str", required=False, default=""),
+                InputParamSpec(name="title", param_type="str", required=True),
+                InputParamSpec(name="body", param_type="str", required=False, default=""),
+                InputParamSpec(name="labels", param_type="list", required=False, default=[]),
+                InputParamSpec(name="parent_epic", param_type="str", required=False, default=""),
+                InputParamSpec(name="dry_run", param_type="bool", required=False, default=False),
+            ),
+            preconditions=(
+                SkillCondition(name="repo_root_non_empty", field_path="inputs.repo_root", operator="non_empty"),
+                SkillCondition(name="title_non_empty", field_path="inputs.title", operator="non_empty"),
+            ),
+            steps=(
+                SmartScriptStep(
+                    step_index=0,
+                    step_kind="python_callable",
+                    modality="cli",
+                    action="fleet.issue_and_link",
+                    params={
+                        "repo_root": "{{repo_root}}",
+                        "repo": "{{repo}}",
+                        "title": "{{title}}",
+                        "body": "{{body}}",
+                        "labels": "{{labels}}",
+                        "parent_epic": "{{parent_epic}}",
+                        "dry_run": "{{dry_run}}",
+                    },
+                ),
+            ),
+            postconditions=(
+                SkillCondition(name="issue_ok", field_path="outputs.ok", operator="equals", expected=True),
+            ),
+            default_flag_hints={"--labels": "--label"},
+        ),
+    }
+
+
 def _build_catalog() -> dict[str, FleetScriptSpec]:
     raw_packs = load_declarative_packs_in_category("fleet")
+    builtin_specs = _build_fleet_specs()
     catalog: dict[str, FleetScriptSpec] = {}
     for skill_id in FLEET_SKILL_IDS:
         if skill_id in raw_packs:
             catalog[skill_id] = _spec_from_manifest(raw_packs[skill_id])
+        elif skill_id in builtin_specs:
+            catalog[skill_id] = builtin_specs[skill_id]
     for skill_id, data in raw_packs.items():
         if skill_id not in catalog:
             catalog[skill_id] = _spec_from_manifest(data)
@@ -2198,7 +2461,7 @@ def _get_catalog() -> dict[str, FleetScriptSpec]:
 
 
 def get_fleet_catalog() -> dict[str, FleetScriptSpec]:
-    """Return a copy of the 6-skill Fleet-Ops catalog."""
+    """Return a copy of the 8-skill Fleet-Ops catalog."""
     return dict(_get_catalog())
 
 
@@ -2585,7 +2848,7 @@ def heal_fleet_scripts(
     store_dir: Path | str | None = None,
     heal: bool = True,
 ) -> dict[str, Any]:
-    """Run deterministic SmartScriptCanary recovery across the 6 built-in fleet skills."""
+    """Run deterministic SmartScriptCanary recovery across the 8 built-in fleet skills."""
     from fractalpus.smartscripts.canary import run_smartscript_canary
 
     return run_smartscript_canary(

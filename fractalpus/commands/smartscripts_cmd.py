@@ -67,8 +67,8 @@ Runtime commands (forwarded to fractalpus.smartscripts.__main__):
       Roll back a SmartScript to a previous version.
   record-start --workflow <name> [--wal PATH] [--session-dir PATH] [--input K=V] [--json]
       Start a multi-step recording session.
-  record-step --session <id> [--session-dir PATH] -- <command>
-      Append and execute a shell step in an active session.
+  record-step --session <id> [--session-dir PATH] [--cmd "<command>" | --argv-json '[...]'] -- <command>
+      Append and execute a shell step in an active session (use --cmd or --argv-json on PowerShell 5.1).
   record-finish --session <id> [--session-dir PATH] [--json]
       Finish a recording session and commit to the WAL.
   compile [--workflow <name> | --motif-id <id>] [--require-live] [--json]

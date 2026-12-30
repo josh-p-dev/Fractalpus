@@ -1,0 +1,43 @@
+{
+  "skill_id": "worktree-forge",
+  "workflow_name": "Fleet Worktree Forge",
+  "description": "Create, auto-lock, integrity-verify, and junction-wire a linked git worktree using pure-stdlib primary repo resolution and declarative worktree.junction_dirs.",
+  "category": "worktree",
+  "mutating": true,
+  "input_schema": [
+    {"name": "repo_root", "param_type": "str", "required": false, "default": ""},
+    {"name": "branch", "param_type": "str", "required": true},
+    {"name": "worktree_path", "param_type": "str", "required": true},
+    {"name": "base", "param_type": "str", "required": false, "default": "origin/main"},
+    {"name": "reason", "param_type": "str", "required": false, "default": ""},
+    {"name": "junction_dirs", "param_type": "list", "required": false, "default": []},
+    {"name": "existing_branch", "param_type": "bool", "required": false, "default": false},
+    {"name": "dry_run", "param_type": "bool", "required": false, "default": false}
+  ],
+  "preconditions": [
+    {"name": "branch_non_empty", "field_path": "inputs.branch", "operator": "non_empty"},
+    {"name": "worktree_path_non_empty", "field_path": "inputs.worktree_path", "operator": "non_empty"}
+  ],
+  "steps": [
+    {
+      "step_index": 0,
+      "step_kind": "python_callable",
+      "modality": "cli",
+      "action": "fleet.worktree_forge",
+      "params": {
+        "repo_root": "{{repo_root}}",
+        "branch": "{{branch}}",
+        "worktree_path": "{{worktree_path}}",
+        "base": "{{base}}",
+        "reason": "{{reason}}",
+        "junction_dirs": "{{junction_dirs}}",
+        "existing_branch": "{{existing_branch}}",
+        "dry_run": "{{dry_run}}"
+      }
+    }
+  ],
+  "postconditions": [
+    {"name": "worktree_ok", "field_path": "outputs.ok", "operator": "equals", "expected": true}
+  ],
+  "default_flag_hints": {"--worktree-path": "--path"}
+}

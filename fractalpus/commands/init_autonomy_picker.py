@@ -23,7 +23,7 @@ AUTONOMY_PROFILES: dict[str, dict[str, Any]] = {
     "careful": {
         "description": (
             "Safe & quiet — cruise gear, conservative parallelism (default 2 slots), "
-            "background automation & Ghost Hands OFF, adhoc interceptor OFF."
+            "background automation & Ghost Hands OFF, adhoc interceptor ADVISORY."
         ),
         "gear": "cruise",
         "parallelism": "conservative",
@@ -32,7 +32,7 @@ AUTONOMY_PROFILES: dict[str, dict[str, Any]] = {
         "auto_upgrade": False,
         "release_train": False,
         "ghost_hands": False,
-        "adhoc_mode": "off",
+        "adhoc_mode": "advisory",
     },
     "balanced": {
         "description": (
@@ -51,7 +51,7 @@ AUTONOMY_PROFILES: dict[str, dict[str, Any]] = {
     "high": {
         "description": (
             "Proactive — high gear, unlimited fan-out, autopilot & Ghost Hands ON, "
-            "advisory adhoc interceptor, auto-upgrade & release-train OFF."
+            "enforced adhoc interceptor, auto-upgrade & release-train OFF."
         ),
         "gear": "high",
         "parallelism": "unlimited",
@@ -60,12 +60,12 @@ AUTONOMY_PROFILES: dict[str, dict[str, Any]] = {
         "auto_upgrade": False,
         "release_train": False,
         "ghost_hands": True,
-        "adhoc_mode": "advisory",
+        "adhoc_mode": "enforce",
     },
     "ultra-aggro": {
         "description": (
             "Full fan-out autopilot — overdrive gear, unlimited fan-out, autopilot / "
-            "auto-upgrade / release-train / Ghost Hands ON, adhoc interceptor OFF."
+            "auto-upgrade / release-train / Ghost Hands ON, adhoc interceptor ENFORCE."
         ),
         "gear": "overdrive",
         "parallelism": "unlimited",
@@ -74,7 +74,7 @@ AUTONOMY_PROFILES: dict[str, dict[str, Any]] = {
         "auto_upgrade": True,
         "release_train": True,
         "ghost_hands": True,
-        "adhoc_mode": "off",
+        "adhoc_mode": "enforce",
     },
 }
 

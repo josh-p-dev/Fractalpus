@@ -267,6 +267,80 @@ def _coerce_harness_enum(env: Any, harness_str: str) -> Any:
     return env.Harness.CODEX
 
 
+def _resolve_primary_repo_root(start_path: Path) -> Path | None:
+    """Pure-stdlib ``.git`` walk to locate primary repo root (zero subprocesses)."""
+    try:
+        current = start_path.resolve()
+    except OSError:
+        return None
+    if current.is_file():
+        current = current.parent
+    for directory in (current, *current.parents):
+        dot_git = directory / ".git"
+        if dot_git.is_dir():
+            return directory
+        if dot_git.is_file():
+            try:
+                content = dot_git.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return directory
+            gitdir_raw = ""
+            for line in content.splitlines():
+                stripped = line.strip()
+                if stripped.lower().startswith("gitdir:"):
+                    gitdir_raw = stripped.split(":", 1)[1].strip()
+                    break
+            if not gitdir_raw:
+                return directory
+            gitdir_path = Path(gitdir_raw)
+            gitdir_path = (
+                gitdir_path.resolve()
+                if gitdir_path.is_absolute()
+                else (directory / gitdir_path).resolve()
+            )
+            commondir_file = gitdir_path / "commondir"
+            if commondir_file.is_file():
+                try:
+                    common_raw = commondir_file.read_text(
+                        encoding="utf-8", errors="replace"
+                    ).strip()
+                except OSError:
+                    common_raw = ""
+                if common_raw:
+                    common_path = Path(common_raw)
+                    common_path = (
+                        common_path.resolve()
+                        if common_path.is_absolute()
+                        else (gitdir_path / common_path).resolve()
+                    )
+                    return (
+                        common_path.parent
+                        if common_path.name == ".git"
+                        else common_path
+                    )
+            if gitdir_path.name == ".git":
+                return gitdir_path.parent
+            for parent in gitdir_path.parents:
+                if parent.name == ".git":
+                    return parent.parent
+            return gitdir_path.parent
+    return None
+
+
+def _has_ops_or_config(ws_path: Path, *, allow_config: bool = False) -> bool:
+    """Return True if ``ws_path`` or its primary git repo root has ``.ops`` (or config)."""
+    if (ws_path / ".ops").is_dir() or (
+        allow_config and (ws_path / "fractalpus.config.json").is_file()
+    ):
+        return True
+    primary = _resolve_primary_repo_root(ws_path)
+    if primary is not None:
+        return (primary / ".ops").is_dir() or (
+            allow_config and (primary / "fractalpus.config.json").is_file()
+        )
+    return False
+
+
 def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     """Standalone PreToolUse entrypoint for SmartScript ad-hoc shell interception."""
     harness_str = "antigravity"
@@ -283,7 +357,7 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
             return _format_allow(harness_str)
 
         ws_root = _resolve_ws_root(payload, tool_args)
-        if not ((ws_root / ".ops").is_dir() or (ws_root / "fractalpus.config.json").is_file()):
+        if not _has_ops_or_config(ws_root, allow_config=True):
             return _format_allow(harness_str)
 
         interceptor = _get_interceptor()
@@ -338,7 +412,7 @@ def _handle_pre_tool_use(ctx: Any) -> dict[str, Any] | None:
             ws_path = ws_root if isinstance(ws_root, Path) else Path(str(ws_root))
         else:
             return None
-        if not (ws_path / ".ops").is_dir():
+        if not _has_ops_or_config(ws_path, allow_config=False):
             return None
 
         interceptor = _get_interceptor()

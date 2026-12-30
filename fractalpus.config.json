@@ -411,5 +411,19 @@
     "immune_loop": true,
     "signed_leaderboard": true
   },
+  "release_train": {
+    "enabled": false,
+    "auto_merge_disjoint_green": true,
+    "require_ci_green": true,
+    "max_batch_size": 6
+  },
+  "adhoc_interceptor": {
+    "mode": "advisory"
+  },
+  "smartscripts": {
+    "adhoc_interceptor": {
+      "mode": "advisory"
+    }
+  },
   "constraints": []
 }

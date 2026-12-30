@@ -13,11 +13,15 @@
 //!   with epistemic verification boundaries.
 //! - [`vision_adapter`]: Dirty-tile crop [`VisionClient`] adapter with explicit confidence-gated
 //!   abstention and batch integration.
+//! - [`hausdorff_edt`]: Exact sparse-column Felzenszwalb-Huttenlocher 2D L2 EDT Hausdorff,
+//!   L1-resident `[f32; 256]` BGR projection LUTs, full-resolution `i32` CCL, and `f64` integral
+//!   images preserving `G1–G6` low-watermark invariants.
 
 pub mod batcher;
 pub mod dirty_tiles;
 pub mod fast_path;
 pub mod feature_bank;
+pub mod hausdorff_edt;
 pub mod semantic_registry;
 pub mod snapshot;
 pub mod vision_adapter;
@@ -29,18 +33,23 @@ pub use batcher::{
     SubscriptionKey, SubscriptionRequest, TileSubscriptionBatcher,
 };
 pub use dirty_tiles::{
-    coalesce_dirty_tiles, compute_dhash_rgba8, hamming_distance, is_perceptually_unchanged,
-    CoalescedDirtyRegion, DirtyTileIndex, TileCoord, TileDiffDecision, TileDiffGate,
-    TileUpdateSummary,
+    coalesce_dirty_tiles, compute_dhash_rgba8, hamming_distance, hash_strided_tile_fast,
+    is_perceptually_unchanged, CoalescedDirtyRegion, DirtyTileIndex, TileCoord, TileDiffDecision,
+    TileDiffGate, TileUpdateSummary,
 };
 pub use fast_path::{
-    compute_strided_tile_dhash_rgba8, decode_base64, decode_hex, parse_ax_nodes, AxNode,
-    AxNodeModification, AxTreeDeltaEngine, AxTreeDeltaResult, BatchTileDhashEngine,
-    BatchTileDiffResult, CoalescedRegionDto, DirtyTileEntry,
+    compute_strided_tile_dhash_rgba8, decode_base64, decode_hex, parse_ax_nodes,
+    wait_for_region_settle, wait_for_visual_change, AxNode, AxNodeModification, AxTreeDeltaEngine,
+    AxTreeDeltaResult, BatchTileDhashEngine, BatchTileDiffResult, CoalescedRegionDto,
+    DirtyTileEntry, VisualReadinessOutcome,
 };
 pub use feature_bank::{
     benchmark_shared_vs_private, AuthorizedVisit, FeatureBank, FeatureBankBenchmark,
     FeatureDescriptor, PrivateApproval,
+};
+pub use hausdorff_edt::{
+    connected_components_i32, exact_hausdorff_l2, fh_edt_1d, fh_edt_2d, fh_edt_2d_sq,
+    BgrProjectionLut, CclResult, HausdorffResult, IntegralImageF64,
 };
 pub use semantic_registry::{LayoutAnchor, SemanticTargetEntry, SemanticTargetKey, SemanticTargetRegistry};
 pub use snapshot::{

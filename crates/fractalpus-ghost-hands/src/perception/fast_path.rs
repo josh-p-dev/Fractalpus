@@ -810,6 +810,108 @@ impl AxTreeDeltaEngine {
     }
 }
 
+/// Outcome returned by event-driven visual readiness waits.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VisualReadinessOutcome {
+    pub satisfied: bool,
+    pub frames_observed: u64,
+    pub elapsed_ms: f64,
+    pub last_dirty_tiles: usize,
+    pub timed_out: bool,
+}
+
+/// Cooperatively waits until `observe_dirty_count()` reports a frame with
+/// `dirty_tiles > 0` or `deadline` expires.
+///
+/// Uses `std::thread::yield_now()` instead of fixed sleep polling.
+/// If `observe_dirty_count()` returns `None`, no new frame was available yet.
+pub fn wait_for_visual_change<F>(
+    deadline: std::time::Duration,
+    mut observe_dirty_count: F,
+) -> VisualReadinessOutcome
+where
+    F: FnMut() -> Option<usize>,
+{
+    let start = Instant::now();
+    let mut frames_observed = 0u64;
+    let mut last_dirty_tiles = 0usize;
+
+    loop {
+        if let Some(dirty) = observe_dirty_count() {
+            frames_observed = frames_observed.saturating_add(1);
+            last_dirty_tiles = dirty;
+            if dirty > 0 {
+                return VisualReadinessOutcome {
+                    satisfied: true,
+                    frames_observed,
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                    last_dirty_tiles,
+                    timed_out: false,
+                };
+            }
+        }
+        if start.elapsed() >= deadline {
+            return VisualReadinessOutcome {
+                satisfied: false,
+                frames_observed,
+                elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                last_dirty_tiles,
+                timed_out: true,
+            };
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// Cooperatively waits until no dirty tiles are observed continuously for
+/// `settle_window`, or `deadline` expires.
+///
+/// Any observed frame with `dirty_tiles > 0` resets the settle timer.
+/// If `observe_dirty_count()` returns `None`, no new frame was available yet.
+pub fn wait_for_region_settle<F>(
+    settle_window: std::time::Duration,
+    deadline: std::time::Duration,
+    mut observe_dirty_count: F,
+) -> VisualReadinessOutcome
+where
+    F: FnMut() -> Option<usize>,
+{
+    let start = Instant::now();
+    let mut last_dirty_at = start;
+    let mut frames_observed = 0u64;
+    let mut last_dirty_tiles = 0usize;
+
+    loop {
+        if let Some(dirty) = observe_dirty_count() {
+            frames_observed = frames_observed.saturating_add(1);
+            last_dirty_tiles = dirty;
+            if dirty > 0 {
+                last_dirty_at = Instant::now();
+            }
+        }
+        let now = Instant::now();
+        if now.duration_since(last_dirty_at) >= settle_window {
+            return VisualReadinessOutcome {
+                satisfied: true,
+                frames_observed,
+                elapsed_ms: now.duration_since(start).as_secs_f64() * 1000.0,
+                last_dirty_tiles,
+                timed_out: false,
+            };
+        }
+        if now.duration_since(start) >= deadline {
+            return VisualReadinessOutcome {
+                satisfied: false,
+                frames_observed,
+                elapsed_ms: now.duration_since(start).as_secs_f64() * 1000.0,
+                last_dirty_tiles,
+                timed_out: true,
+            };
+        }
+        std::thread::yield_now();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1057,5 +1159,67 @@ mod tests {
         );
         assert_eq!(d3.unchanged_count, 0);
         assert!(d3.elapsed_ms < 5.0);
+    }
+
+    #[test]
+    fn wait_for_visual_change_immediate() {
+        let outcome = wait_for_visual_change(std::time::Duration::from_millis(50), || Some(3));
+        assert!(outcome.satisfied);
+        assert!(!outcome.timed_out);
+        assert_eq!(outcome.frames_observed, 1);
+        assert_eq!(outcome.last_dirty_tiles, 3);
+    }
+
+    #[test]
+    fn wait_for_visual_change_delayed() {
+        let mut sequence = vec![None, Some(0), None, Some(2)].into_iter();
+        let outcome =
+            wait_for_visual_change(std::time::Duration::from_millis(50), || sequence.next().flatten());
+        assert!(outcome.satisfied);
+        assert!(!outcome.timed_out);
+        assert_eq!(outcome.frames_observed, 2);
+        assert_eq!(outcome.last_dirty_tiles, 2);
+    }
+
+    #[test]
+    fn wait_for_visual_change_timeout() {
+        let outcome = wait_for_visual_change(std::time::Duration::from_millis(10), || Some(0));
+        assert!(!outcome.satisfied);
+        assert!(outcome.timed_out);
+        assert!(outcome.frames_observed >= 1);
+        assert_eq!(outcome.last_dirty_tiles, 0);
+    }
+
+    #[test]
+    fn wait_for_region_settle_after_burst() {
+        let mut calls = 0usize;
+        let outcome = wait_for_region_settle(
+            std::time::Duration::from_millis(5),
+            std::time::Duration::from_millis(200),
+            || {
+                calls += 1;
+                if calls <= 2 {
+                    Some(4)
+                } else {
+                    Some(0)
+                }
+            },
+        );
+        assert!(outcome.satisfied);
+        assert!(!outcome.timed_out);
+        assert_eq!(outcome.last_dirty_tiles, 0);
+        assert!(outcome.frames_observed >= 3);
+    }
+
+    #[test]
+    fn wait_for_region_settle_times_out_on_churn() {
+        let outcome = wait_for_region_settle(
+            std::time::Duration::from_millis(15),
+            std::time::Duration::from_millis(30),
+            || Some(1),
+        );
+        assert!(!outcome.satisfied);
+        assert!(outcome.timed_out);
+        assert_eq!(outcome.last_dirty_tiles, 1);
     }
 }

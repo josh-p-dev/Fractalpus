@@ -9,6 +9,12 @@ use super::snapshot::{PerceptionError, Rect, SurfaceSnapshot};
 const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
 
+const WY_SEED: u64 = 0x243f_6a88_85a3_08d3;
+const WY_PRIME0: u64 = 0x9e37_79b9_7f4a_7c15;
+const WY_PRIME1: u64 = 0xbf58_476d_1ce4_e5b9;
+const WY_PRIME2: u64 = 0x94d0_49bb_1331_11eb;
+const WY_PRIME3: u64 = 0xd6e8_feb8_6659_fd93;
+
 /// Grid coordinate identifying a single tile in a partitioned frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TileCoord {
@@ -126,6 +132,107 @@ impl DirtyTileIndex {
         })
     }
 
+    /// Indexes a strided BGRA (4 bytes/pixel) frame directly without copying,
+    /// swapping channels, or cloning a `SurfaceSnapshot`.
+    ///
+    /// When `hint_dirty_rects` is `Some(rects)` and the frame dimensions match the
+    /// cached frame size, only tiles intersecting at least one rectangle in `rects`
+    /// are hashed; all other tiles are skipped without reading their pixels.
+    /// An empty `Some(&[])` hint skips every tile when dimensions are unchanged.
+    /// On the first frame or after a resize, the cache is reset and the full frame
+    /// is scanned regardless of `hint_dirty_rects`.
+    pub fn index_strided_bgra(
+        &mut self,
+        width: u32,
+        height: u32,
+        stride_bytes: usize,
+        bgra_pixels: &[u8],
+        hint_dirty_rects: Option<&[Rect]>,
+    ) -> Result<TileUpdateSummary, PerceptionError> {
+        if width == 0 || height == 0 {
+            return Err(PerceptionError::InvalidDimensions);
+        }
+        let row_bytes = (width as usize)
+            .checked_mul(4)
+            .ok_or(PerceptionError::InvalidDimensions)?;
+        if stride_bytes < row_bytes {
+            return Err(PerceptionError::InvalidDimensions);
+        }
+        let min_len = (height as usize - 1)
+            .checked_mul(stride_bytes)
+            .and_then(|s| s.checked_add(row_bytes))
+            .ok_or(PerceptionError::InvalidDimensions)?;
+        if bgra_pixels.len() < min_len {
+            return Err(PerceptionError::InvalidDimensions);
+        }
+
+        let dims = (width, height);
+        let full_scan = if self.frame_size != Some(dims) {
+            self.tile_hashes.clear();
+            self.frame_size = Some(dims);
+            true
+        } else {
+            hint_dirty_rects.is_none()
+        };
+
+        let cols = dims.0.div_ceil(self.tile_size);
+        let rows = dims.1.div_ceil(self.tile_size);
+
+        let mut dirty_tiles = Vec::new();
+        let mut dirty_rects = Vec::new();
+        let mut last_dirty = HashSet::new();
+        let mut skipped_tiles = 0usize;
+        let mut total_tiles = 0usize;
+
+        for row in 0..rows {
+            for col in 0..cols {
+                let coord = TileCoord { col, row };
+                let rect = self.tile_rect(dims.0, dims.1, coord)?;
+                total_tiles += 1;
+
+                if !full_scan {
+                    if let Some(hints) = hint_dirty_rects {
+                        if !hints.iter().any(|h| rect.intersects(h)) {
+                            skipped_tiles += 1;
+                            continue;
+                        }
+                    }
+                }
+
+                let hash = hash_strided_tile_fast(
+                    bgra_pixels,
+                    stride_bytes,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                );
+
+                match self.tile_hashes.insert(coord, hash) {
+                    Some(prev) if prev == hash => {
+                        skipped_tiles += 1;
+                    }
+                    _ => {
+                        dirty_tiles.push(coord);
+                        dirty_rects.push(rect);
+                        last_dirty.insert(coord);
+                    }
+                }
+            }
+        }
+
+        self.last_dirty = last_dirty;
+        self.generation = self.generation.saturating_add(1);
+
+        Ok(TileUpdateSummary {
+            total_tiles,
+            dirty_tiles,
+            dirty_rects,
+            skipped_tiles,
+            generation: self.generation,
+        })
+    }
+
     /// Computes the pixel-space rectangle for `coord` within a `width x height` frame,
     /// clamping edge tiles to the frame boundary.
     pub fn tile_rect(&self, width: u32, height: u32, coord: TileCoord) -> Result<Rect, PerceptionError> {
@@ -199,6 +306,121 @@ fn hash_tile_rgba(pixels: &[u8], stride: usize, rect: Rect) -> u64 {
         }
     }
     hash
+}
+
+#[inline]
+fn wy_mix(a: u64, b: u64) -> u64 {
+    let wide = u128::from(a).wrapping_mul(u128::from(b));
+    (wide as u64) ^ ((wide >> 64) as u64)
+}
+
+#[inline]
+fn read_u64_le(bytes: &[u8]) -> u64 {
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(&bytes[..8]);
+    u64::from_le_bytes(buf)
+}
+
+/// Fast SIMD-friendly chunked 64-bit tile hasher (32-byte 4-lane unrolled + 8-byte
+/// + trailing bytes with WYHASH-style folded mixing and avalanche finalizer)
+/// operating directly on strided `&[u8]` BGRA/RGBA buffers (4 bytes per pixel).
+///
+/// Pure `std`, zero allocations, deterministic, and independent of row padding
+/// bytes outside `[x..x+w]`. Out-of-bounds rows terminate safely without panicking.
+pub fn hash_strided_tile_fast(
+    pixels: &[u8],
+    stride_bytes: usize,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+) -> u64 {
+    let dims_seed = (u64::from(w) << 32) | u64::from(h);
+    let mut acc0 = WY_SEED ^ wy_mix(dims_seed, WY_PRIME0);
+    let mut acc1 = WY_SEED.rotate_left(17) ^ wy_mix(dims_seed, WY_PRIME1);
+    let mut acc2 = WY_SEED.rotate_left(31) ^ wy_mix(dims_seed, WY_PRIME2);
+    let mut acc3 = WY_SEED.rotate_left(47) ^ wy_mix(dims_seed, WY_PRIME3);
+
+    if w == 0 || h == 0 {
+        let mut out = wy_mix(acc0 ^ acc1, acc2 ^ acc3);
+        out ^= out >> 30;
+        out = out.wrapping_mul(WY_PRIME1);
+        out ^= out >> 27;
+        out = out.wrapping_mul(WY_PRIME2);
+        out ^= out >> 31;
+        return out;
+    }
+
+    let Some(x_start) = (x as usize).checked_mul(4) else {
+        return 0;
+    };
+    let Some(row_bytes) = (w as usize).checked_mul(4) else {
+        return 0;
+    };
+    let y_start = y as usize;
+    let Some(y_end) = y_start.checked_add(h as usize) else {
+        return 0;
+    };
+
+    for row_idx in y_start..y_end {
+        let Some(offset) = row_idx
+            .checked_mul(stride_bytes)
+            .and_then(|base| base.checked_add(x_start))
+        else {
+            break;
+        };
+        let Some(end) = offset.checked_add(row_bytes) else {
+            break;
+        };
+        let Some(row_slice) = pixels.get(offset..end) else {
+            break;
+        };
+
+        let mut chunks32 = row_slice.chunks_exact(32);
+        for chunk in &mut chunks32 {
+            let w0 = read_u64_le(&chunk[0..8]);
+            let w1 = read_u64_le(&chunk[8..16]);
+            let w2 = read_u64_le(&chunk[16..24]);
+            let w3 = read_u64_le(&chunk[24..32]);
+
+            acc0 = wy_mix(acc0 ^ w0, WY_PRIME0).rotate_left(27);
+            acc1 = wy_mix(acc1 ^ w1, WY_PRIME1).rotate_left(31);
+            acc2 = wy_mix(acc2 ^ w2, WY_PRIME2).rotate_left(29);
+            acc3 = wy_mix(acc3 ^ w3, WY_PRIME3).rotate_left(33);
+        }
+
+        let mut chunks8 = chunks32.remainder().chunks_exact(8);
+        let mut toggle = false;
+        for chunk in &mut chunks8 {
+            let word = read_u64_le(chunk);
+            if toggle {
+                acc1 = wy_mix(acc1 ^ word, WY_PRIME1).rotate_left(23);
+            } else {
+                acc0 = wy_mix(acc0 ^ word, WY_PRIME0).rotate_left(19);
+            }
+            toggle = !toggle;
+        }
+
+        let tail = chunks8.remainder();
+        if !tail.is_empty() {
+            let mut tail_word = 0u64;
+            for (i, &b) in tail.iter().enumerate() {
+                tail_word |= u64::from(b) << (i * 8);
+            }
+            acc2 = wy_mix(acc2 ^ tail_word, WY_PRIME2 ^ (tail.len() as u64)).rotate_left(17);
+        }
+
+        // Row separator fold so row transpositions produce distinct hashes.
+        acc3 = wy_mix(acc3.wrapping_add(row_idx as u64), WY_PRIME3).rotate_left(13);
+    }
+
+    let mut out = wy_mix(acc0 ^ acc2, acc1 ^ acc3) ^ wy_mix(dims_seed, acc0.wrapping_add(acc1));
+    out ^= out >> 30;
+    out = out.wrapping_mul(WY_PRIME1);
+    out ^= out >> 27;
+    out = out.wrapping_mul(WY_PRIME2);
+    out ^= out >> 31;
+    out
 }
 
 fn validate_rgba8_buffer(
@@ -603,5 +825,175 @@ mod tests {
         idx.clear();
         assert_eq!(idx.tile_hash(TileCoord { col: 0, row: 0 }), None);
         assert!(!idx.is_dirty_in_last(TileCoord { col: 0, row: 0 }));
+    }
+
+    #[test]
+    fn hash_strided_tile_fast_deterministic_and_boundary_sensitive() {
+        // 11 pixels wide => 44 bytes per row (one 32-byte chunk + one 8-byte chunk + 4-byte tail).
+        let w = 11u32;
+        let h = 3u32;
+        let stride = 64usize;
+        let mut buf = vec![0x3au8; stride * (h as usize)];
+
+        let base = hash_strided_tile_fast(&buf, stride, 0, 0, w, h);
+        assert_eq!(base, hash_strided_tile_fast(&buf, stride, 0, 0, w, h));
+
+        // Flip a byte at head (0), 32-byte chunk boundary (31, 32),
+        // 8-byte chunk boundary (39, 40), and tail (43).
+        for byte_pos in [0usize, 31, 32, 39, 40, 43] {
+            let mut mutated = buf.clone();
+            mutated[byte_pos] ^= 0x01;
+            let h_mut = hash_strided_tile_fast(&mutated, stride, 0, 0, w, h);
+            assert_ne!(
+                base, h_mut,
+                "expected hash change when flipping byte {byte_pos}"
+            );
+        }
+
+        // Flip a byte on the last row's tail as well.
+        buf[2 * stride + 43] ^= 0x80;
+        assert_ne!(base, hash_strided_tile_fast(&buf, stride, 0, 0, w, h));
+    }
+
+    #[test]
+    fn hash_strided_tile_fast_ignores_strided_padding() {
+        let w = 10u32;
+        let h = 4u32;
+        let row_bytes = (w as usize) * 4;
+        let stride = row_bytes + 24;
+        let mut buf_a = vec![0x11u8; stride * (h as usize)];
+        let mut buf_b = vec![0x11u8; stride * (h as usize)];
+
+        for row in 0..(h as usize) {
+            for p in row_bytes..stride {
+                buf_a[row * stride + p] = 0x00;
+                buf_b[row * stride + p] = 0xff;
+            }
+        }
+
+        assert_eq!(
+            hash_strided_tile_fast(&buf_a, stride, 0, 0, w, h),
+            hash_strided_tile_fast(&buf_b, stride, 0, 0, w, h)
+        );
+    }
+
+    #[test]
+    fn index_strided_bgra_full_unchanged_and_padding() {
+        let mut idx = DirtyTileIndex::new(4).unwrap();
+        let w = 8u32;
+        let h = 4u32;
+        let row_bytes = (w as usize) * 4;
+        let stride = row_bytes + 16;
+        let mut frame = vec![0x20u8; stride * (h as usize)];
+
+        let first = idx
+            .index_strided_bgra(w, h, stride, &frame, None)
+            .unwrap();
+        assert_eq!(first.total_tiles, 2);
+        assert_eq!(first.dirty_tiles.len(), 2);
+        assert_eq!(first.skipped_tiles, 0);
+        assert_eq!(first.generation, 1);
+
+        // Mutate only row padding bytes outside width * 4.
+        for row in 0..(h as usize) {
+            for p in row_bytes..stride {
+                frame[row * stride + p] = 0xee;
+            }
+        }
+
+        let second = idx
+            .index_strided_bgra(w, h, stride, &frame, None)
+            .unwrap();
+        assert_eq!(second.total_tiles, 2);
+        assert!(second.dirty_tiles.is_empty());
+        assert_eq!(second.skipped_tiles, 2);
+        assert_eq!(second.generation, 2);
+    }
+
+    #[test]
+    fn index_strided_bgra_hint_dirty_rects_skips_untouched_tiles() {
+        let mut idx = DirtyTileIndex::new(4).unwrap();
+        let w = 8u32;
+        let h = 4u32;
+        let stride = (w as usize) * 4 + 12;
+        let mut frame = vec![0x42u8; stride * (h as usize)];
+
+        let _ = idx.index_strided_bgra(w, h, stride, &frame, None).unwrap();
+
+        // Empty hint skips every tile without hashing.
+        let empty = idx
+            .index_strided_bgra(w, h, stride, &frame, Some(&[]))
+            .unwrap();
+        assert_eq!(empty.total_tiles, 2);
+        assert!(empty.dirty_tiles.is_empty());
+        assert_eq!(empty.skipped_tiles, 2);
+
+        // Mutate pixel (0, 0) in tile (0, 0) AND pixel (5, 0) in tile (1, 0).
+        // Pass a hint covering ONLY tile (0, 0).
+        frame[0] = 0x99;
+        frame[5 * 4] = 0x99;
+        let hinted = idx
+            .index_strided_bgra(
+                w,
+                h,
+                stride,
+                &frame,
+                Some(&[Rect {
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                }]),
+            )
+            .unwrap();
+        // Only tile (0, 0) is reported dirty; tile (1, 0) was skipped without hashing.
+        assert_eq!(hinted.dirty_tiles, vec![TileCoord { col: 0, row: 0 }]);
+        assert_eq!(hinted.skipped_tiles, 1);
+
+        // Now a full scan picks up the previously skipped mutation in tile (1, 0).
+        let full = idx.index_strided_bgra(w, h, stride, &frame, None).unwrap();
+        assert_eq!(full.dirty_tiles, vec![TileCoord { col: 1, row: 0 }]);
+        assert_eq!(full.skipped_tiles, 1);
+    }
+
+    #[test]
+    fn index_strided_bgra_resize_resets_cache_ignoring_empty_hint() {
+        let mut idx = DirtyTileIndex::new(4).unwrap();
+        let frame1 = vec![0x10u8; 8 * 4 * 4];
+        let _ = idx.index_strided_bgra(8, 4, 8 * 4, &frame1, None).unwrap();
+
+        let frame2 = vec![0x10u8; 12 * 4 * 4];
+        let resized = idx
+            .index_strided_bgra(12, 4, 12 * 4, &frame2, Some(&[]))
+            .unwrap();
+        assert_eq!(resized.total_tiles, 3);
+        assert_eq!(resized.dirty_tiles.len(), 3);
+        assert_eq!(resized.skipped_tiles, 0);
+    }
+
+    #[test]
+    fn index_strided_bgra_rejects_invalid_inputs() {
+        let mut idx = DirtyTileIndex::new(4).unwrap();
+        let buf = vec![0u8; 64];
+
+        // Zero dimensions.
+        assert_eq!(
+            idx.index_strided_bgra(0, 4, 16, &buf, None).unwrap_err(),
+            PerceptionError::InvalidDimensions
+        );
+        assert_eq!(
+            idx.index_strided_bgra(4, 0, 16, &buf, None).unwrap_err(),
+            PerceptionError::InvalidDimensions
+        );
+        // Stride smaller than width * 4.
+        assert_eq!(
+            idx.index_strided_bgra(4, 2, 12, &buf, None).unwrap_err(),
+            PerceptionError::InvalidDimensions
+        );
+        // Buffer shorter than (height - 1) * stride + width * 4.
+        assert_eq!(
+            idx.index_strided_bgra(4, 4, 32, &buf, None).unwrap_err(),
+            PerceptionError::InvalidDimensions
+        );
     }
 }

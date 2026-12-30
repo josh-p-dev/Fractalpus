@@ -32,7 +32,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fractalpus.autopilot.multi_repo_hub import aggregate_hub_state_s0
 from fractalpus.rsi.organism_hud import collect_organism_hud
 
 SCHEMA_VERSION = "1.0"
@@ -510,6 +509,8 @@ def generate_multi_repo_hub_telemetry(
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Generate a live multi-repo hub telemetry receipt via ``aggregate_hub_state_s0``."""
+    from fractalpus.autopilot.multi_repo_hub import aggregate_hub_state_s0
+
     root = Path(repo_root).resolve()
     now = _utc_now(now_utc)
     agg = aggregate_hub_state_s0(

@@ -50,6 +50,8 @@ from fractalpus.federation_v2.types import (
 HUB_SCHEMA_VERSION = "1.0"
 DEPOT_PROTOCOL_VERSION = "smartscript-depot/0.4.0"
 VALID_PACK_KINDS: tuple[str, ...] = ("scar", "heuristic", "smartscript")
+SMARTSCRIPT_V2_FORMAT = "smartscript.v2"
+VALID_CAPSULE_KINDS: tuple[str, ...] = ("smartscript.v2", "operational_pattern")
 
 _HEX64_CHARS = frozenset("0123456789abcdef")
 
@@ -553,6 +555,181 @@ def verify_pack(
 
 
 @dataclass(frozen=True)
+class SmartScriptV2Capsule:
+    """Signed cross-repo SmartScript v2 knowledge or operational pattern capsule."""
+
+    schema_version: str
+    capsule_format: str
+    capsule_id: str
+    capsule_kind: str
+    name: str
+    summary: str
+    payload: dict[str, Any]
+    source_repo_hash: str
+    published_at: str
+    tags: tuple[str, ...]
+    redaction_summary: dict[str, int]
+    content_digest: str
+    signature: str
+
+    def unsigned_body(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "capsule_format": self.capsule_format,
+            "capsule_id": self.capsule_id,
+            "capsule_kind": self.capsule_kind,
+            "name": self.name,
+            "summary": self.summary,
+            "payload": self.payload,
+            "source_repo_hash": self.source_repo_hash,
+            "published_at": self.published_at,
+            "tags": list(self.tags),
+            "redaction_summary": dict(self.redaction_summary),
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        body = self.unsigned_body()
+        body["content_digest"] = self.content_digest
+        body["signature"] = self.signature
+        return body
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SmartScriptV2Capsule:
+        if not isinstance(data, dict):
+            raise IntegrityError("SmartScript v2 capsule must be a JSON object.")
+        required = (
+            "schema_version",
+            "capsule_format",
+            "capsule_id",
+            "capsule_kind",
+            "name",
+            "summary",
+            "payload",
+            "source_repo_hash",
+            "published_at",
+            "content_digest",
+            "signature",
+        )
+        missing = [k for k in required if k not in data]
+        if missing:
+            raise IntegrityError(
+                f"SmartScript v2 capsule missing required fields: {', '.join(missing)}."
+            )
+        if not isinstance(data["payload"], dict):
+            raise IntegrityError("SmartScript v2 capsule 'payload' must be a JSON object.")
+        tags_raw = data.get("tags", ())
+        if not isinstance(tags_raw, (list, tuple)):
+            raise IntegrityError("SmartScript v2 capsule 'tags' must be a list of strings.")
+        red_raw = data.get("redaction_summary", {})
+        if not isinstance(red_raw, dict):
+            raise IntegrityError(
+                "SmartScript v2 capsule 'redaction_summary' must be a JSON object."
+            )
+        return cls(
+            schema_version=str(data["schema_version"]),
+            capsule_format=str(data["capsule_format"]),
+            capsule_id=str(data["capsule_id"]),
+            capsule_kind=str(data["capsule_kind"]),
+            name=str(data["name"]),
+            summary=str(data["summary"]),
+            payload=data["payload"],
+            source_repo_hash=str(data["source_repo_hash"]),
+            published_at=str(data["published_at"]),
+            tags=tuple(str(t) for t in tags_raw),
+            redaction_summary={str(k): int(v) for k, v in red_raw.items()},
+            content_digest=str(data["content_digest"]),
+            signature=str(data["signature"]),
+        )
+
+
+def verify_smartscript_capsule(
+    capsule_data: dict[str, Any] | SmartScriptV2Capsule,
+    *,
+    signing_key: str | None = None,
+    forbidden_identifiers: Iterable[str] = (),
+) -> SmartScriptV2Capsule:
+    """Verify SmartScript v2 capsule schema, SHA-256 digest, signature, and Bucket-A cleanliness."""
+    capsule = (
+        capsule_data
+        if isinstance(capsule_data, SmartScriptV2Capsule)
+        else SmartScriptV2Capsule.from_dict(capsule_data)
+    )
+    if capsule.capsule_format != SMARTSCRIPT_V2_FORMAT:
+        raise IntegrityError(
+            f"Unsupported capsule_format '{capsule.capsule_format}'; expected '{SMARTSCRIPT_V2_FORMAT}'."
+        )
+    if capsule.capsule_kind not in VALID_CAPSULE_KINDS:
+        raise IntegrityError(
+            f"Invalid capsule_kind '{capsule.capsule_kind}'; expected one of {VALID_CAPSULE_KINDS}."
+        )
+    if len(capsule.content_digest) != 64 or not set(capsule.content_digest).issubset(_HEX64_CHARS):
+        raise IntegrityError("content_digest must be a 64-char lowercase SHA-256 hex digest.")
+
+    recomputed_digest = compute_content_hash(capsule.unsigned_body())
+    if not hmac.compare_digest(recomputed_digest, capsule.content_digest):
+        raise IntegrityError("Cryptographic content_digest mismatch (capsule tampered).")
+
+    expected_sig = compute_pack_signature(
+        depot_version=capsule.capsule_format,
+        pack_id=capsule.capsule_id,
+        source_repo_hash=capsule.source_repo_hash,
+        content_digest=capsule.content_digest,
+        signing_key=signing_key,
+    )
+    if not hmac.compare_digest(expected_sig, capsule.signature):
+        raise IntegrityError(
+            "Cryptographic capsule signature mismatch (capsule tampered or wrong key)."
+        )
+
+    capture_violations = _detect_desktop_captures(capsule.to_dict())
+    if capture_violations:
+        raise BucketAViolationError(
+            SanitizerReport(
+                passed=False,
+                violations=tuple(capture_violations),
+                scanned_fields=len(capture_violations),
+            ),
+            stage="verify_capture_rail",
+        )
+
+    airlock = sanitize_item(capsule.to_dict(), forbidden_identifiers=forbidden_identifiers)
+    if not airlock.passed:
+        raise BucketAViolationError(airlock, stage="verify_airlock")
+
+    return capsule
+
+
+@dataclass(frozen=True)
+class CapsulePublishReceipt:
+    ok: bool
+    capsule_id: str
+    capsule_kind: str
+    name: str
+    capsule_format: str
+    content_digest: str
+    signature: str
+    source_repo_hash: str
+    redaction_summary: dict[str, int]
+    hub_path: str
+    published_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "capsule_id": self.capsule_id,
+            "capsule_kind": self.capsule_kind,
+            "name": self.name,
+            "capsule_format": self.capsule_format,
+            "content_digest": self.content_digest,
+            "signature": self.signature,
+            "source_repo_hash": self.source_repo_hash,
+            "redaction_summary": dict(self.redaction_summary),
+            "hub_path": self.hub_path,
+            "published_at": self.published_at,
+        }
+
+
+@dataclass(frozen=True)
 class PackPublishReceipt:
     ok: bool
     pack_id: str
@@ -613,6 +790,278 @@ class CrossRepoCompoundingHub:
         self.hub_dir = resolve_hub_dir(hub_dir)
         self.packs_dir = self.hub_dir / "compounding_packs"
         self.ledger_path = self.hub_dir / "compounding_ledger.jsonl"
+        self.capsules_dir = self.hub_dir / "smartscript_v2_capsules"
+        self.capsule_ledger_path = self.hub_dir / "smartscript_v2_capsule_ledger.jsonl"
+        self.enrolled_repos_path = self.hub_dir / "enrolled_repos.json"
+
+    def _load_enrolled_repos_map(self) -> dict[str, dict[str, Any]]:
+        if not self.enrolled_repos_path.is_file():
+            return {}
+        try:
+            raw = json.loads(self.enrolled_repos_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        return {str(k): v for k, v in raw.items() if isinstance(v, dict)}
+
+    def enroll_repo(
+        self,
+        repo_path: str | Path,
+        *,
+        repo_id: str | None = None,
+        capabilities: Iterable[str] = (),
+    ) -> dict[str, Any]:
+        """Atomically enroll a repository in the compounding hub (zero hardcoded repo caps)."""
+        repo = Path(repo_path)
+        repo_hash = compute_repo_hash(repo)
+        enrolled = self._load_enrolled_repos_map()
+        entry: dict[str, Any] = {
+            "repo_hash": repo_hash,
+            "repo_id": str(repo_id).strip() if repo_id else repo_hash[:12],
+            "capabilities": sorted({str(c).strip() for c in capabilities if str(c).strip()}),
+            "enrolled_at": _utc_now_iso(),
+        }
+        enrolled[repo_hash] = entry
+        _atomic_write_bytes(self.enrolled_repos_path, canonical_json_bytes(enrolled))
+        return entry
+
+    def is_repo_enrolled(self, repo_path: str | Path) -> bool:
+        """Return True if ``repo_path`` is enrolled in the compounding hub."""
+        repo_hash = compute_repo_hash(Path(repo_path))
+        return repo_hash in self._load_enrolled_repos_map()
+
+    def list_enrolled_repos(self) -> list[dict[str, Any]]:
+        """List all enrolled repositories sorted by ``repo_hash``."""
+        enrolled = self._load_enrolled_repos_map()
+        return [dict(enrolled[k]) for k in sorted(enrolled)]
+
+    def publish_smartscript_capsule(
+        self,
+        repo_path: str | Path,
+        capsule_input: dict[str, Any],
+        *,
+        redact: bool = True,
+        signing_key: str | None = None,
+        forbidden_identifiers: Iterable[str] = (),
+        require_enrolled: bool = True,
+    ) -> CapsulePublishReceipt:
+        """Sanitize, sign, verify, and atomically publish a SmartScript v2 capsule to the hub."""
+        repo = Path(repo_path)
+        if require_enrolled and not self.is_repo_enrolled(repo):
+            raise IntegrityError("Repository is not enrolled in the compounding hub.")
+
+        capsule_kind = str(capsule_input.get("capsule_kind", SMARTSCRIPT_V2_FORMAT)).strip()
+        if not capsule_kind:
+            capsule_kind = SMARTSCRIPT_V2_FORMAT
+        if capsule_kind not in VALID_CAPSULE_KINDS:
+            raise IntegrityError(
+                f"Invalid capsule_kind '{capsule_kind}'; expected one of {VALID_CAPSULE_KINDS}."
+            )
+        name = str(capsule_input.get("name", "")).strip()
+        if not name:
+            raise IntegrityError("Capsule 'name' must be a non-empty string.")
+        summary = str(capsule_input.get("summary", "")).strip()
+        payload = capsule_input.get("payload")
+        if not isinstance(payload, dict):
+            raise IntegrityError("Capsule 'payload' must be a JSON object.")
+        tags_raw = capsule_input.get("tags", ())
+        if not isinstance(tags_raw, (list, tuple)):
+            raise IntegrityError("Capsule 'tags' must be a list of strings.")
+
+        raw_sanitizable = {
+            "name": name,
+            "summary": summary,
+            "payload": payload,
+            "tags": [str(t) for t in tags_raw],
+        }
+        cleaned, redaction_summary = sanitize_and_redact_payload(
+            raw_sanitizable,
+            source_repo_path=repo,
+            forbidden_identifiers=forbidden_identifiers,
+            redact=redact,
+        )
+
+        capsule_id = str(capsule_input.get("capsule_id") or f"cap-{uuid.uuid4().hex[:16]}")
+        source_repo_hash = compute_repo_hash(repo)
+        published_at = _utc_now_iso()
+
+        unsigned_body = {
+            "schema_version": HUB_SCHEMA_VERSION,
+            "capsule_format": SMARTSCRIPT_V2_FORMAT,
+            "capsule_id": capsule_id,
+            "capsule_kind": capsule_kind,
+            "name": str(cleaned["name"]),
+            "summary": str(cleaned["summary"]),
+            "payload": cleaned["payload"],
+            "source_repo_hash": source_repo_hash,
+            "published_at": published_at,
+            "tags": list(cleaned["tags"]),
+            "redaction_summary": redaction_summary,
+        }
+        content_digest = compute_content_hash(unsigned_body)
+        signature = compute_pack_signature(
+            depot_version=SMARTSCRIPT_V2_FORMAT,
+            pack_id=capsule_id,
+            source_repo_hash=source_repo_hash,
+            content_digest=content_digest,
+            signing_key=signing_key,
+        )
+
+        capsule = SmartScriptV2Capsule(
+            schema_version=HUB_SCHEMA_VERSION,
+            capsule_format=SMARTSCRIPT_V2_FORMAT,
+            capsule_id=capsule_id,
+            capsule_kind=capsule_kind,
+            name=str(cleaned["name"]),
+            summary=str(cleaned["summary"]),
+            payload=cleaned["payload"],
+            source_repo_hash=source_repo_hash,
+            published_at=published_at,
+            tags=tuple(str(t) for t in cleaned["tags"]),
+            redaction_summary=redaction_summary,
+            content_digest=content_digest,
+            signature=signature,
+        )
+        verify_smartscript_capsule(
+            capsule,
+            signing_key=signing_key,
+            forbidden_identifiers=forbidden_identifiers,
+        )
+
+        capsule_path = self.capsules_dir / f"{content_digest}.json"
+        _atomic_write_bytes(capsule_path, canonical_json_bytes(capsule.to_dict()))
+
+        receipt = CapsulePublishReceipt(
+            ok=True,
+            capsule_id=capsule_id,
+            capsule_kind=capsule_kind,
+            name=capsule.name,
+            capsule_format=SMARTSCRIPT_V2_FORMAT,
+            content_digest=content_digest,
+            signature=signature,
+            source_repo_hash=source_repo_hash,
+            redaction_summary=redaction_summary,
+            hub_path=str(capsule_path),
+            published_at=published_at,
+        )
+        _append_jsonl(self.capsule_ledger_path, receipt.to_dict())
+        return receipt
+
+    def import_smartscript_capsules(
+        self,
+        target_repo_path: str | Path,
+        *,
+        kinds: Iterable[str] | None = None,
+        signing_key: str | None = None,
+        forbidden_identifiers: Iterable[str] = (),
+        require_enrolled: bool = True,
+        requested_concurrency: int | None = None,
+    ) -> PackPullReport:
+        """Scan, verify, and import SmartScript v2 capsules into ``target_repo_path``."""
+        target_repo = Path(target_repo_path)
+        if require_enrolled and not self.is_repo_enrolled(target_repo):
+            raise IntegrityError("Target repository is not enrolled in the compounding hub.")
+
+        target_repo_hash = compute_repo_hash(target_repo)
+        kinds_filter = {str(k).strip() for k in kinds if str(k).strip()} if kinds else None
+        concurrency = compute_dynamic_concurrency(requested_concurrency)
+
+        imported_dir = target_repo / ".ops" / "smartscripts" / "imported_capsules"
+        imported_jsonl = imported_dir / "imported_capsules.jsonl"
+        existing_digests = {
+            str(rec.get("content_digest"))
+            for rec in _read_jsonl(imported_jsonl)
+            if rec.get("content_digest")
+        }
+
+        imported: list[dict[str, Any]] = []
+        skipped_duplicate: list[dict[str, Any]] = []
+        rejected_tampered: list[dict[str, Any]] = []
+        rejected_violations: list[dict[str, Any]] = []
+        total_scanned = 0
+
+        if self.capsules_dir.is_dir():
+            for path in sorted(self.capsules_dir.glob("*.json")):
+                total_scanned += 1
+                try:
+                    raw_data = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+                    rejected_tampered.append(
+                        {"file": path.name, "reason": f"Invalid JSON: {type(exc).__name__}"}
+                    )
+                    continue
+
+                if not isinstance(raw_data, dict):
+                    rejected_tampered.append(
+                        {"file": path.name, "reason": "Capsule JSON is not an object."}
+                    )
+                    continue
+
+                if raw_data.get("content_digest") != path.stem:
+                    rejected_tampered.append(
+                        {"file": path.name, "reason": "Filename stem does not match content_digest."}
+                    )
+                    continue
+
+                try:
+                    capsule = verify_smartscript_capsule(
+                        raw_data,
+                        signing_key=signing_key,
+                        forbidden_identifiers=forbidden_identifiers,
+                    )
+                except IntegrityError as exc:
+                    rejected_tampered.append({"file": path.name, "reason": str(exc)})
+                    continue
+                except BucketAViolationError as exc:
+                    rejected_violations.append(
+                        {
+                            "file": path.name,
+                            "codes": sorted({v.code for v in exc.violations}),
+                        }
+                    )
+                    continue
+
+                if kinds_filter is not None and capsule.capsule_kind not in kinds_filter:
+                    continue
+
+                if capsule.content_digest in existing_digests:
+                    skipped_duplicate.append(
+                        {
+                            "capsule_id": capsule.capsule_id,
+                            "content_digest": capsule.content_digest,
+                        }
+                    )
+                    continue
+
+                existing_digests.add(capsule.content_digest)
+                capsule_dict = capsule.to_dict()
+                capsule_dict["imported_at"] = _utc_now_iso()
+                _atomic_write_bytes(
+                    imported_dir / f"{capsule.capsule_id}.json",
+                    canonical_json_bytes(capsule_dict),
+                )
+                _append_jsonl(imported_jsonl, capsule_dict)
+                imported.append(
+                    {
+                        "capsule_id": capsule.capsule_id,
+                        "capsule_kind": capsule.capsule_kind,
+                        "name": capsule.name,
+                        "content_digest": capsule.content_digest,
+                        "capsule_format": capsule.capsule_format,
+                    }
+                )
+
+        return PackPullReport(
+            ok=len(rejected_tampered) == 0 and len(rejected_violations) == 0,
+            target_repo_hash=target_repo_hash,
+            imported=imported,
+            skipped_duplicate=skipped_duplicate,
+            rejected_tampered=rejected_tampered,
+            rejected_violations=rejected_violations,
+            total_scanned=total_scanned,
+            concurrency=concurrency,
+        )
 
     def publish_pack(
         self,
@@ -977,13 +1426,18 @@ class CrossRepoCompoundingHub:
 __all__ = [
     "DEPOT_PROTOCOL_VERSION",
     "HUB_SCHEMA_VERSION",
+    "SMARTSCRIPT_V2_FORMAT",
+    "VALID_CAPSULE_KINDS",
     "VALID_PACK_KINDS",
+    "CapsulePublishReceipt",
     "CompoundingPack",
     "CrossRepoCompoundingHub",
     "PackPublishReceipt",
     "PackPullReport",
+    "SmartScriptV2Capsule",
     "compute_dynamic_concurrency",
     "compute_pack_signature",
     "sanitize_and_redact_payload",
     "verify_pack",
+    "verify_smartscript_capsule",
 ]

@@ -18,16 +18,16 @@ import re
 import struct
 import wave
 import zlib
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
 from fractalpus.budget.ledger import (
     HOSTED_JEV_ENDPOINT,
-    HOSTED_JEV_MODEL_ID,
     HOSTED_JEV_PRICING_BASIS,
     OPENROUTER_DEEPSEEK_V41_1214_MODEL,
 )
+from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 from fractalpus.ghost_hands.input_purity_gate import _scan_banned_shortcuts
 from fractalpus.ghost_hands.privacy_rail import (
     PrivatePathViolationError,
@@ -44,17 +44,17 @@ from fractalpus.intel.openrouter_client import (
     build_multimodal_message,
 )
 
-try:
-    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
-except ImportError:
-    MODEL_SLUG_JEV_1_16_0 = HOSTED_JEV_MODEL_ID
-
 __all__ = [
     "HOLLOW_WINDOW_CLASSES",
+    "MODEL_SLUG_JEV_1_16_0",
     "AdversarialCriticVerdict",
     "AntiHollowingError",
     "AudioForensicsMetrics",
+    "DeltaCritique",
+    "DirectorTakeInput",
+    "DirectorTakeRecord",
     "FrameDiffMetrics",
+    "MultiTakeDirectorCriticResult",
     "MultimodalCriticReport",
     "analyze_frame_pair",
     "analyze_wav_audio",
@@ -64,6 +64,7 @@ __all__ = [
     "evaluate_multimodal_av",
     "reject_hollow_payload",
     "run_adversarial_anti_hollowing_critic",
+    "run_multitake_director_critic_loop",
     "validate_capture_path_local",
 ]
 
@@ -1168,4 +1169,626 @@ def run_adversarial_anti_hollowing_critic(
         stage1_jev=stage1_jev,
         stage2_s2=stage2_s2,
         evidence_hashes=evidence_hashes,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 44-3: Live Visual & Auditory Multi-Take Director-Critic Loop
+# ---------------------------------------------------------------------------
+
+_EXTRA_DIRECTOR_SHORTCUT_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    ("SHORTCUT_CDP_EVAL", re.compile(r"\bcdp_evaluate\b", re.IGNORECASE), "cdp_evaluate"),
+    ("SHORTCUT_CDP_EVAL", re.compile(r"\bpage\.evaluate\b", re.IGNORECASE), "page.evaluate"),
+    ("SHORTCUT_WIN_MSG", re.compile(r"\bSendMessageW\b", re.IGNORECASE), "SendMessageW"),
+    ("SHORTCUT_WIN_MSG", re.compile(r"\bPostMessageW\b", re.IGNORECASE), "PostMessageW"),
+    ("SHORTCUT_OSC_RPC", re.compile(r"\bpythonosc\b", re.IGNORECASE), "pythonosc"),
+    ("SHORTCUT_OSC_RPC", re.compile(r"\bxmlrpc\b", re.IGNORECASE), "xmlrpc"),
+    ("SHORTCUT_OSC_RPC", re.compile(r"\bjsonrpc\b", re.IGNORECASE), "jsonrpc"),
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class DirectorTakeInput:
+    """Domain-agnostic input bundle for a single take in the director-critic loop."""
+
+    take_index: int = 0
+    domain: str = "general"
+    before_frame: str | Path | None = None
+    after_frame: str | Path | None = None
+    before_png: bytes | None = None
+    after_png: bytes | None = None
+    audio_clip: str | Path | None = None
+    window_meta: Mapping[str, Any] | str | None = None
+    payload: Mapping[str, Any] | None = None
+    text_snapshot: str = ""
+    capture_provenance: str = "repo_static_asset"
+    sensitive_rois: tuple[tuple[int, int, int, int], ...] = ()
+    stop_requested: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class DeltaCritique:
+    """Structured visual + auditory delta critique for a single take."""
+
+    take_index: int
+    visual_score: float
+    audio_score: float
+    combined_score: float
+    score_delta: float
+    visual_delta: float
+    audio_delta: float
+    directives: tuple[str, ...]
+    defects: tuple[str, ...]
+    purity_violations: tuple[str, ...]
+    summary: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "take_index": int(self.take_index),
+            "visual_score": float(self.visual_score),
+            "audio_score": float(self.audio_score),
+            "combined_score": float(self.combined_score),
+            "score_delta": float(self.score_delta),
+            "visual_delta": float(self.visual_delta),
+            "audio_delta": float(self.audio_delta),
+            "directives": list(self.directives),
+            "defects": list(self.defects),
+            "purity_violations": list(self.purity_violations),
+            "summary": str(self.summary),
+        }
+
+
+@dataclasses.dataclass(frozen=True)
+class DirectorTakeRecord:
+    """Complete per-take record emitted by the multi-take director-critic loop."""
+
+    take_index: int
+    domain: str
+    visual_score: float
+    audio_score: float
+    combined_score: float
+    score_delta: float
+    delta_critique: DeltaCritique
+    purity_ok: bool
+    purity_violations: tuple[str, ...]
+    evidence_hashes: dict[str, str]
+    frame_diff: FrameDiffMetrics | None
+    audio_forensics: AudioForensicsMetrics | None
+    after_entropy_bits: float | None
+    ux_verdict: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "take_index": int(self.take_index),
+            "domain": str(self.domain),
+            "visual_score": float(self.visual_score),
+            "audio_score": float(self.audio_score),
+            "combined_score": float(self.combined_score),
+            "score_delta": float(self.score_delta),
+            "delta_critique": self.delta_critique.to_dict(),
+            "purity_ok": bool(self.purity_ok),
+            "purity_violations": list(self.purity_violations),
+            "evidence_hashes": {str(k): str(v) for k, v in self.evidence_hashes.items()},
+            "frame_diff": self.frame_diff.to_dict() if self.frame_diff is not None else None,
+            "audio_forensics": (
+                self.audio_forensics.to_dict() if self.audio_forensics is not None else None
+            ),
+            "after_entropy_bits": (
+                float(self.after_entropy_bits)
+                if self.after_entropy_bits is not None
+                else None
+            ),
+            "ux_verdict": dict(self.ux_verdict) if self.ux_verdict is not None else None,
+        }
+
+
+@dataclasses.dataclass(frozen=True)
+class MultiTakeDirectorCriticResult:
+    """Aggregated result of a live visual & auditory multi-take director-critic loop."""
+
+    converged: bool
+    stop_reason: str
+    purity_ok: bool
+    purity_violations: tuple[str, ...]
+    take_count: int
+    best_take_index: int | None
+    best_combined_score: float
+    final_combined_score: float
+    score_progression: tuple[float, ...]
+    takes: tuple[DirectorTakeRecord, ...]
+    final_directives: tuple[str, ...]
+    model_slug: str
+    receipt_sha256: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "converged": bool(self.converged),
+            "stop_reason": str(self.stop_reason),
+            "purity_ok": bool(self.purity_ok),
+            "purity_violations": list(self.purity_violations),
+            "take_count": int(self.take_count),
+            "best_take_index": self.best_take_index,
+            "best_combined_score": float(self.best_combined_score),
+            "final_combined_score": float(self.final_combined_score),
+            "score_progression": [float(s) for s in self.score_progression],
+            "takes": [t.to_dict() for t in self.takes],
+            "final_directives": list(self.final_directives),
+            "model_slug": str(self.model_slug),
+            "receipt_sha256": str(self.receipt_sha256),
+        }
+
+
+def _analyze_png_bytes_pair(
+    before_bytes: bytes,
+    after_bytes: bytes,
+) -> tuple[FrameDiffMetrics, float]:
+    """Pure-stdlib in-memory pixel-diff + Shannon entropy for PNG byte pairs."""
+    before_sha256 = hashlib.sha256(before_bytes).hexdigest()
+    after_sha256 = hashlib.sha256(after_bytes).hexdigest()
+    bw, bh, b_ch, b_pixels = _decode_png_rgb_or_rgba(before_bytes)
+    aw, ah, a_ch, a_pixels = _decode_png_rgb_or_rgba(after_bytes)
+    if bw != aw or bh != ah:
+        raise ValueError(
+            f"Frame dimensions do not match: before={bw}x{bh}, after={aw}x{ah}."
+        )
+    width, height = bw, bh
+    total_pixels = width * height
+    cmp_channels = min(b_ch, a_ch, 3)
+    changed_pixels = 0
+    total_abs_diff = 0
+    grid_changed = [[0] * 4 for _ in range(4)]
+    grid_total = [[0] * 4 for _ in range(4)]
+    first_after_rgb = tuple(a_pixels[c] for c in range(min(a_ch, 3)))
+    all_after_uniform = True
+    counts = [0] * 256
+    rgb_ch = 1 if a_ch == 2 else min(a_ch, 3)
+
+    for y in range(height):
+        gy = min(3, (y * 4) // height)
+        for x in range(width):
+            gx = min(3, (x * 4) // width)
+            grid_total[gy][gx] += 1
+            idx = y * width + x
+            b_off = idx * b_ch
+            a_off = idx * a_ch
+            pixel_changed = False
+            for c in range(cmp_channels):
+                bv = b_pixels[b_off + c]
+                av = a_pixels[a_off + c]
+                if bv != av:
+                    pixel_changed = True
+                    total_abs_diff += abs(bv - av)
+            for c in range(rgb_ch):
+                counts[a_pixels[a_off + c]] += 1
+            if all_after_uniform:
+                for c in range(len(first_after_rgb)):
+                    if a_pixels[a_off + c] != first_after_rgb[c]:
+                        all_after_uniform = False
+                        break
+            if pixel_changed:
+                changed_pixels += 1
+                grid_changed[gy][gx] += 1
+
+    diff_ratio = changed_pixels / total_pixels if total_pixels > 0 else 0.0
+    mean_abs_diff = (
+        total_abs_diff / (total_pixels * cmp_channels)
+        if total_pixels > 0 and cmp_channels > 0
+        else 0.0
+    )
+    heatmap_grid = [
+        [
+            round(grid_changed[r][c] / grid_total[r][c], 6) if grid_total[r][c] > 0 else 0.0
+            for c in range(4)
+        ]
+        for r in range(4)
+    ]
+    total_samples = total_pixels * rgb_ch
+    entropy = 0.0
+    if total_samples > 0:
+        inv_total = 1.0 / float(total_samples)
+        for count in counts:
+            if count > 0:
+                p = count * inv_total
+                entropy -= p * math.log2(p)
+    after_entropy = 0.0 if entropy <= 0.0 else round(entropy, 6)
+
+    diff_metrics = FrameDiffMetrics(
+        before_sha256=before_sha256,
+        after_sha256=after_sha256,
+        width=width,
+        height=height,
+        changed_pixel_count=changed_pixels,
+        total_pixel_count=total_pixels,
+        diff_ratio=round(diff_ratio, 6),
+        mean_abs_diff=round(mean_abs_diff, 6),
+        is_frozen=(diff_ratio == 0.0),
+        is_blank_after=all_after_uniform,
+        heatmap_grid=heatmap_grid,
+    )
+    return diff_metrics, after_entropy
+
+
+def _coerce_take_input(raw: DirectorTakeInput | Mapping[str, Any], idx: int) -> DirectorTakeInput:
+    if isinstance(raw, DirectorTakeInput):
+        return raw
+    if isinstance(raw, Mapping):
+        rois = raw.get("sensitive_rois", ())
+        return DirectorTakeInput(
+            take_index=int(raw.get("take_index", idx)),
+            domain=str(raw.get("domain", "general")),
+            before_frame=raw.get("before_frame"),
+            after_frame=raw.get("after_frame"),
+            before_png=raw.get("before_png"),
+            after_png=raw.get("after_png"),
+            audio_clip=raw.get("audio_clip"),
+            window_meta=raw.get("window_meta"),
+            payload=raw.get("payload"),
+            text_snapshot=str(raw.get("text_snapshot", "")),
+            capture_provenance=str(raw.get("capture_provenance", "repo_static_asset")),
+            sensitive_rois=tuple(tuple(r) for r in rois),
+            stop_requested=bool(raw.get("stop_requested", False)),
+        )
+    raise TypeError(f"Unsupported take input type: {type(raw).__name__}")
+
+
+def _check_take_purity(take: DirectorTakeInput) -> tuple[list[str], bool]:
+    """Enforce Canon Law 1 hardware-input purity & anti-hollowing on a single take.
+
+    Returns ``(violations, is_hollow_payload_abort)``.
+    """
+    violations: list[str] = []
+    hollow_abort = False
+
+    tk_detected, tk_reason = detect_tkinter_standin(
+        take.window_meta if take.window_meta is not None else take.payload
+    )
+    if tk_detected:
+        violations.append(f"TKINTER_STANDIN_DETECTED:{tk_reason or 'hollow_window'}")
+
+    if take.payload is not None and isinstance(take.payload, Mapping):
+        # Reject hollow stub payloads like {"ok": true} or malformed evidence_hashes.
+        if (
+            not take.payload
+            or set(take.payload.keys()).issubset(_HOLLOW_ONLY_KEYS)
+            or "evidence_hashes" in take.payload
+        ):
+            try:
+                reject_hollow_payload(take.payload)
+            except AntiHollowingError as exc:
+                violations.append(f"HOLLOW_PAYLOAD_REJECTED:{exc}")
+                hollow_abort = True
+
+        shortcut_hits = list(_scan_banned_shortcuts(take.payload))
+        seen_msgs = {msg for _, msg in shortcut_hits}
+        payload_blob = json.dumps(take.payload, default=str)
+        for code, pat, label in _EXTRA_DIRECTOR_SHORTCUT_PATTERNS:
+            msg = f"banned hollowing shortcut detected: '{label}'"
+            if msg not in seen_msgs and pat.search(payload_blob):
+                seen_msgs.add(msg)
+                shortcut_hits.append((code, msg))
+        for code, msg in shortcut_hits:
+            violations.append(f"{code}:{msg}")
+
+    return list(dict.fromkeys(violations)), hollow_abort
+
+
+def run_multitake_director_critic_loop(
+    takes: Iterable[DirectorTakeInput | Mapping[str, Any]],
+    *,
+    target_quality: float = 0.85,
+    min_improvement_delta: float = 0.01,
+    plateau_patience: int = 2,
+    require_visual: bool = True,
+    require_audio: bool = False,
+    visual_weight: float = 0.6,
+    audio_weight: float = 0.4,
+    min_entropy_bits: float = 0.05,
+    reject_clipping: bool = True,
+    enforce_privacy_rail: bool = True,
+    repo_root: str | Path | None = None,
+    ux_judge: Any | None = None,
+    expected_delta: Any | None = None,
+    stop_signal: Callable[[], bool] | None = None,
+) -> MultiTakeDirectorCriticResult:
+    """Run a live visual & auditory multi-take director-critic loop.
+
+    Grounded in live PNG pixels, WAV audio forensics, and optional hosted
+    ``MODEL_SLUG_JEV_1_16_0`` escalation via ``ux_judge``. Enforces Canon Law 1
+    hardware-input purity and anti-hollowing rejection on every take, and
+    converges dynamically via target-quality, plateau, or external stop-signal
+    rules without invented hard take caps.
+    """
+    records: list[DirectorTakeRecord] = []
+    score_progression: list[float] = []
+    all_purity_violations: list[str] = []
+
+    prev_combined = 0.0
+    prev_visual = 0.0
+    prev_audio = 0.0
+    plateau_streak = 0
+    best_take_index: int | None = None
+    best_combined_score = -1.0
+    converged = False
+    stop_reason = "takes_exhausted"
+    purity_ok = True
+
+    for idx, raw_take in enumerate(takes):
+        take = _coerce_take_input(raw_take, idx)
+        violations, hollow_abort = _check_take_purity(take)
+        if violations:
+            purity_ok = False
+            all_purity_violations.extend(violations)
+            critique = DeltaCritique(
+                take_index=take.take_index,
+                visual_score=0.0,
+                audio_score=0.0,
+                combined_score=0.0,
+                score_delta=round(0.0 - prev_combined, 6) if idx > 0 else 0.0,
+                visual_delta=round(0.0 - prev_visual, 6) if idx > 0 else 0.0,
+                audio_delta=round(0.0 - prev_audio, 6) if idx > 0 else 0.0,
+                directives=("abort_hollow_input",),
+                defects=tuple(violations),
+                purity_violations=tuple(violations),
+                summary=f"Take {take.take_index} aborted: Canon Law 1 / anti-hollowing violation.",
+            )
+            records.append(
+                DirectorTakeRecord(
+                    take_index=take.take_index,
+                    domain=take.domain,
+                    visual_score=0.0,
+                    audio_score=0.0,
+                    combined_score=0.0,
+                    score_delta=critique.score_delta,
+                    delta_critique=critique,
+                    purity_ok=False,
+                    purity_violations=tuple(violations),
+                    evidence_hashes={},
+                    frame_diff=None,
+                    audio_forensics=None,
+                    after_entropy_bits=None,
+                    ux_verdict=None,
+                )
+            )
+            score_progression.append(0.0)
+            stop_reason = (
+                "aborted_hollow_payload"
+                if hollow_abort
+                else "aborted_canon_law_1_violation"
+            )
+            converged = False
+            break
+
+        evidence_hashes: dict[str, str] = {}
+        defects: list[str] = []
+        directives: list[str] = []
+        frame_diff: FrameDiffMetrics | None = None
+        after_entropy: float | None = None
+        before_bytes_for_ux: bytes | None = take.before_png
+        after_bytes_for_ux: bytes | None = take.after_png
+
+        if take.before_frame is not None and take.after_frame is not None:
+            frame_diff = analyze_frame_pair(
+                take.before_frame,
+                take.after_frame,
+                repo_root=repo_root,
+                enforce_privacy_rail=enforce_privacy_rail,
+            )
+            after_entropy = compute_png_shannon_entropy(
+                take.after_frame,
+                repo_root=repo_root,
+                enforce_privacy_rail=enforce_privacy_rail,
+            )
+            evidence_hashes["before_frame_sha256"] = frame_diff.before_sha256
+            evidence_hashes["after_frame_sha256"] = frame_diff.after_sha256
+            if ux_judge is not None and before_bytes_for_ux is None:
+                before_bytes_for_ux = Path(take.before_frame).read_bytes()
+                after_bytes_for_ux = Path(take.after_frame).read_bytes()
+        elif take.before_png is not None and take.after_png is not None:
+            frame_diff, after_entropy = _analyze_png_bytes_pair(
+                take.before_png, take.after_png
+            )
+            evidence_hashes["before_frame_sha256"] = frame_diff.before_sha256
+            evidence_hashes["after_frame_sha256"] = frame_diff.after_sha256
+
+        if frame_diff is not None:
+            if frame_diff.is_frozen:
+                defects.append("FROZEN_VISUAL_FRAME")
+                directives.append("increase_visual_contrast_or_mutation")
+            if frame_diff.is_blank_after:
+                defects.append("FLAT_COLOR_FRAME")
+                directives.append("increase_visual_contrast_or_mutation")
+            if after_entropy is not None and after_entropy < min_entropy_bits:
+                defects.append("LOW_ENTROPY_RENDER")
+                directives.append("increase_visual_contrast_or_mutation")
+            if frame_diff.is_frozen or frame_diff.is_blank_after:
+                visual_score = 0.0
+            else:
+                entropy_factor = (
+                    min(1.0, (after_entropy or 0.0) / 4.0)
+                    if after_entropy is not None
+                    else 0.5
+                )
+                visual_score = round(
+                    min(1.0, 0.35 + 0.45 * min(1.0, frame_diff.diff_ratio * 2.0) + 0.20 * entropy_factor),
+                    6,
+                )
+        else:
+            visual_score = 0.0
+            if require_visual:
+                defects.append("MISSING_VISUAL_FRAMES")
+                directives.append("reobserve_or_zoom")
+
+        audio_forensics: AudioForensicsMetrics | None = None
+        if take.audio_clip is not None:
+            audio_forensics = analyze_wav_audio(
+                take.audio_clip,
+                repo_root=repo_root,
+                enforce_privacy_rail=enforce_privacy_rail,
+            )
+            evidence_hashes["audio_clip_sha256"] = audio_forensics.audio_sha256
+            if audio_forensics.is_silent:
+                defects.append("SILENT_AUDIO_CLIP")
+                directives.append("resolve_audio_silence")
+                audio_score = 0.0
+            elif reject_clipping and audio_forensics.clipping_detected:
+                defects.append("CLIPPED_AUDIO_CLIP")
+                directives.append("reduce_audio_clipping")
+                audio_score = 0.65
+            else:
+                audio_score = 1.0 if audio_forensics.duration_s > 0.0 else 0.0
+                if audio_score == 0.0:
+                    defects.append("ZERO_DURATION_AUDIO")
+                    directives.append("resolve_audio_silence")
+        else:
+            audio_score = 0.0
+            if require_audio:
+                defects.append("MISSING_AUDIO_CLIP")
+                directives.append("resolve_audio_silence")
+
+        ux_verdict_dict: dict[str, Any] | None = None
+        if (
+            ux_judge is not None
+            and expected_delta is not None
+            and before_bytes_for_ux is not None
+            and after_bytes_for_ux is not None
+        ):
+            verdict = ux_judge.evaluate_still(
+                before_bytes_for_ux,
+                after_bytes_for_ux,
+                expected_delta,
+                capture_provenance=take.capture_provenance,
+                sensitive_rois=take.sensitive_rois,
+                text_snapshot=take.text_snapshot,
+            )
+            ux_verdict_dict = verdict.to_dict()
+            if not verdict.passed:
+                defects.append(f"UX_JUDGE_{verdict.status.upper()}")
+                if verdict.replan.action in ("zoom_bbox", "reobserve"):
+                    directives.append("reobserve_or_zoom")
+                elif verdict.replan.action == "rollback":
+                    directives.append("increase_visual_contrast_or_mutation")
+            visual_score = round(0.5 * visual_score + 0.5 * float(verdict.confidence), 6)
+
+        has_visual = frame_diff is not None or require_visual
+        has_audio = audio_forensics is not None or require_audio
+        if has_visual and has_audio:
+            w_sum = max(1e-9, float(visual_weight) + float(audio_weight))
+            combined_score = round(
+                (float(visual_weight) * visual_score + float(audio_weight) * audio_score) / w_sum,
+                6,
+            )
+        elif has_audio:
+            combined_score = round(audio_score, 6)
+        else:
+            combined_score = round(visual_score, 6)
+
+        score_delta = round(combined_score - prev_combined, 6) if idx > 0 else 0.0
+        visual_delta = round(visual_score - prev_visual, 6) if idx > 0 else 0.0
+        audio_delta = round(audio_score - prev_audio, 6) if idx > 0 else 0.0
+
+        unique_defects = tuple(dict.fromkeys(defects))
+        if combined_score >= target_quality and not unique_defects:
+            directives.append("converged")
+        elif not directives and combined_score < target_quality:
+            directives.append("increase_visual_contrast_or_mutation")
+
+        unique_directives = tuple(dict.fromkeys(directives))
+        critique = DeltaCritique(
+            take_index=take.take_index,
+            visual_score=visual_score,
+            audio_score=audio_score,
+            combined_score=combined_score,
+            score_delta=score_delta,
+            visual_delta=visual_delta,
+            audio_delta=audio_delta,
+            directives=unique_directives,
+            defects=unique_defects,
+            purity_violations=(),
+            summary=(
+                f"Take {take.take_index} ({take.domain}): combined={combined_score:.3f} "
+                f"(delta={score_delta:+.3f}, visual={visual_score:.3f}, audio={audio_score:.3f})."
+            ),
+        )
+        record = DirectorTakeRecord(
+            take_index=take.take_index,
+            domain=take.domain,
+            visual_score=visual_score,
+            audio_score=audio_score,
+            combined_score=combined_score,
+            score_delta=score_delta,
+            delta_critique=critique,
+            purity_ok=True,
+            purity_violations=(),
+            evidence_hashes=evidence_hashes,
+            frame_diff=frame_diff,
+            audio_forensics=audio_forensics,
+            after_entropy_bits=after_entropy,
+            ux_verdict=ux_verdict_dict,
+        )
+        records.append(record)
+        score_progression.append(combined_score)
+
+        if combined_score > best_combined_score:
+            best_combined_score = combined_score
+            best_take_index = take.take_index
+
+        if take.stop_requested or (stop_signal is not None and stop_signal()):
+            stop_reason = "external_stop_signal"
+            converged = combined_score >= target_quality and not unique_defects
+            break
+
+        if combined_score >= target_quality and not unique_defects:
+            converged = True
+            stop_reason = "target_quality_met"
+            break
+
+        if idx > 0:
+            if score_delta < min_improvement_delta:
+                plateau_streak += 1
+            else:
+                plateau_streak = 0
+            if plateau_patience > 0 and plateau_streak >= plateau_patience:
+                converged = True
+                stop_reason = "score_plateau"
+                break
+
+        prev_combined = combined_score
+        prev_visual = visual_score
+        prev_audio = audio_score
+
+    final_score = score_progression[-1] if score_progression else 0.0
+    final_directives = (
+        records[-1].delta_critique.directives if records else ("reobserve_or_zoom",)
+    )
+    receipt_body = {
+        "converged": converged,
+        "stop_reason": stop_reason,
+        "purity_ok": purity_ok,
+        "purity_violations": list(dict.fromkeys(all_purity_violations)),
+        "take_count": len(records),
+        "best_take_index": best_take_index,
+        "best_combined_score": max(0.0, best_combined_score),
+        "final_combined_score": final_score,
+        "score_progression": score_progression,
+        "final_directives": list(final_directives),
+        "model_slug": MODEL_SLUG_JEV_1_16_0,
+    }
+    receipt_sha256 = hashlib.sha256(
+        json.dumps(receipt_body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+    return MultiTakeDirectorCriticResult(
+        converged=converged,
+        stop_reason=stop_reason,
+        purity_ok=purity_ok,
+        purity_violations=tuple(dict.fromkeys(all_purity_violations)),
+        take_count=len(records),
+        best_take_index=best_take_index,
+        best_combined_score=round(max(0.0, best_combined_score), 6),
+        final_combined_score=round(final_score, 6),
+        score_progression=tuple(score_progression),
+        takes=tuple(records),
+        final_directives=final_directives,
+        model_slug=MODEL_SLUG_JEV_1_16_0,
+        receipt_sha256=receipt_sha256,
     )

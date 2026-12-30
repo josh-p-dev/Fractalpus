@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 import sys
 from pathlib import Path
 
+from fractalpus import commands as fractalpus_commands
 from fractalpus.autopilot.multi_repo_flywheel_crucible import (
     CRUCIBLE_SCHEMA_VERSION,
     run_multi_repo_flywheel_crucible,
@@ -78,5 +80,29 @@ def test_multi_repo_flywheel_crucible_cli_entrypoint(tmp_path: Path) -> None:
     assert proc.returncode == 0, f"CLI failed (rc={proc.returncode}): {proc.stderr}\n{proc.stdout}"
     payload = json.loads(proc.stdout)
     assert payload["ok"] is True
+    assert payload["metrics"]["rss_under_budget"] is True
+    assert payload["metrics"]["timeouts"] == 0
+
+
+def test_multi_repo_flywheel_crucible_commands_entrypoint(
+    tmp_path: Path, capsys: object
+) -> None:
+    specs = fractalpus_commands.discover_commands()
+    assert "flywheel-crucible" in specs
+    spec = specs["flywheel-crucible"]
+
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = parser.add_subparsers(dest="command")
+    spec.register_parser(subparsers)
+
+    depot_dir = tmp_path / "commands_depot"
+    args = parser.parse_args(["flywheel-crucible", "--json", "--depot-dir", str(depot_dir)])
+    rc = spec.handler(args)
+
+    assert rc == 0
+    captured = capsys.readouterr()  # type: ignore[attr-defined]
+    payload = json.loads(captured.out)
+    assert payload["ok"] is True
+    assert payload["schema_version"] == CRUCIBLE_SCHEMA_VERSION
     assert payload["metrics"]["rss_under_budget"] is True
     assert payload["metrics"]["timeouts"] == 0

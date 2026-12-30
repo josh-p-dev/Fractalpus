@@ -515,7 +515,6 @@ def run_multi_repo_flywheel_crucible(
                 "package.json": json.dumps(
                     {
                         "name": "crucible-demo-node-rust",
-                        "version": "0.1.0",
                         "private": True,
                     },
                     indent=2,
@@ -523,7 +522,7 @@ def run_multi_repo_flywheel_crucible(
                 + "\n",
                 "Cargo.toml": (
                     '[package]\nname = "crucible_demo"\n'
-                    'version = "0.1.0"\nedition = "2021"\n'
+                    'edition = "2021"\n'
                 ),
                 "src/main.rs": 'fn main() {\n    println!("crucible");\n}\n',
             },

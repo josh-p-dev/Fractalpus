@@ -675,6 +675,18 @@ def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         default=False,
         help="Mint planned Epic/Sub-Issues and natively link Sub-Issues (ignored when --dry-run is set)",
     )
+    p_rp.add_argument(
+        "--fast",
+        action="store_true",
+        default=False,
+        help="Fast mode (<5s): skip slow repo-wide scans and run fast local harvesters concurrently",
+    )
+    p_rp.add_argument(
+        "--harvester-timeout",
+        type=float,
+        default=None,
+        help="Per-harvester timeout in seconds (default: 3.0)",
+    )
     p_rp.add_argument("--json", action="store_true", default=False, help="Emit structured JSON output")
     p_rp.set_defaults(func=cmd_replenish)
     return ap

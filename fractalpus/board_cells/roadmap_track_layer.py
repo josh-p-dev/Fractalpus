@@ -21,7 +21,10 @@ import pathlib
 import re
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from typing import Any
 
 from ._common import _facade_attr, resolve_repo, run_gh
@@ -44,12 +47,40 @@ except ImportError:
 SCHEMA_VERSION = "1.0"
 DEFAULT_LOW_WATER_MARK = 15
 DEFAULT_CLOSED_LIMIT = 100
+DEFAULT_HARVESTER_TIMEOUT_S = 3.0
 DEFAULT_SIGNAL_SOURCES: tuple[str, ...] = (
     "organ_wiring",
     "reopen_radar",
     "graveyard",
     "architect",
     "mission",
+)
+FAST_SIGNAL_SOURCES: tuple[str, ...] = (
+    "reopen_radar",
+    "graveyard",
+    "mission",
+)
+_MISSION_NON_ACTIONABLE_KEYS: frozenset[str] = frozenset(
+    {
+        "motto",
+        "tagline",
+        "slogan",
+        "mantra",
+        "quote",
+        "author",
+        "owner",
+        "updated_at",
+        "updated_utc",
+        "created_at",
+        "created_utc",
+        "version",
+        "schema_version",
+        "id",
+        "mission_id",
+        "status",
+        "scope_repo",
+        "superseded_by",
+    }
 )
 
 # Extra Bucket-A public airgap patterns beyond intake_guard S0 rules.
@@ -384,7 +415,7 @@ def harvest_organ_wiring_signals(
     repo_root: pathlib.Path,
     *,
     runner: Callable[[list[str]], str] | None = None,
-    timeout_s: int = 45,
+    timeout_s: float = DEFAULT_HARVESTER_TIMEOUT_S,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Harvest unwired / dormant organ gaps from ``scripts/check_organ_wiring.py --json``."""
     script_path = repo_root / "scripts" / "check_organ_wiring.py"
@@ -609,11 +640,12 @@ def harvest_graveyard_signals(
 
     candidates: list[dict[str, Any]] = []
     skipped_inactive = 0
+    skipped_zero_firing = 0
     for sid, scar in scars_by_id.items():
         if scar.get("superseded_by"):
             skipped_inactive += 1
             continue
-        if scar.get("active") is False:
+        if scar.get("active") is False or scar.get("resolved") is True:
             skipped_inactive += 1
             continue
         state = str(scar.get("state") or scar.get("status") or "").strip().lower()
@@ -625,11 +657,16 @@ def harvest_graveyard_signals(
             continue
         do_instead = str(scar.get("do_instead") or scar.get("antibody_advice") or "").strip()
         sev = str(scar.get("severity") or "").strip().upper()
-        firing_count = scar.get("firing_count") or scar.get("hit_count") or 0
+        firing_count = scar.get("firing_count")
+        if firing_count is None:
+            firing_count = scar.get("hit_count")
         try:
-            firing_num = int(firing_count)
+            firing_num = int(firing_count) if firing_count is not None else 0
         except (TypeError, ValueError):
             firing_num = 0
+        if firing_num <= 0:
+            skipped_zero_firing += 1
+            continue
         if sev in {"P0", "CRITICAL", "HIGH"} or firing_num >= 3:
             priority = "priority:P1"
         else:
@@ -663,6 +700,7 @@ def harvest_graveyard_signals(
         "status": "ok",
         "count": len(candidates),
         "skipped_inactive": skipped_inactive,
+        "skipped_zero_firing": skipped_zero_firing,
     }
 
 
@@ -671,11 +709,9 @@ def harvest_architect_signals(
     *,
     scanner: Callable[[pathlib.Path], Mapping[str, Any]] | None = None,
     top_n: int = 8,
-    timeout_s: float = 15.0,
+    timeout_s: float = DEFAULT_HARVESTER_TIMEOUT_S,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Harvest architectural god-files / contention hubs via ``fractalpus.architect``."""
-    from concurrent.futures import ThreadPoolExecutor
-    from concurrent.futures import TimeoutError as FuturesTimeoutError
 
     def _run_scan() -> Mapping[str, Any]:
         if scanner is not None:
@@ -778,18 +814,24 @@ def harvest_mission_signals(
 
     candidates: list[dict[str, Any]] = []
     north_star = mission.get("north_star")
+    tracks: list[str] = []
+    skipped_metadata = 0
     if isinstance(north_star, str) and north_star.strip():
         tracks = [north_star.strip()]
     elif isinstance(north_star, Mapping):
-        tracks = [
-            f"{k}: {v}"
-            for k, v in north_star.items()
-            if isinstance(v, str) and v.strip()
-        ]
+        for k, v in north_star.items():
+            key_norm = str(k).strip().lower()
+            if key_norm in _MISSION_NON_ACTIONABLE_KEYS:
+                skipped_metadata += 1
+                continue
+            if isinstance(v, str) and v.strip():
+                tracks.append(f"{k}: {v.strip()}")
+            elif isinstance(v, list):
+                for item in v:
+                    if isinstance(item, str) and item.strip():
+                        tracks.append(item.strip())
     elif isinstance(north_star, list):
         tracks = [str(item).strip() for item in north_star if str(item).strip()]
-    else:
-        tracks = []
 
     for idx, track_text in enumerate(tracks[:5]):
         key = f"north_star:{idx}:{_normalize_title(track_text)[:48]}"
@@ -809,7 +851,12 @@ def harvest_mission_signals(
                 evidence={"scope_repo": scope_repo or repo or None},
             )
         )
-    return candidates, {"status": "ok", "count": len(candidates), "scope_repo": scope_repo or None}
+    return candidates, {
+        "status": "ok",
+        "count": len(candidates),
+        "scope_repo": scope_repo or None,
+        "skipped_metadata": skipped_metadata,
+    }
 
 
 def deduplicate_candidates(
@@ -945,6 +992,9 @@ def build_replenishment_plan(
     parent_epic: int | None = None,
     closed_limit: int = DEFAULT_CLOSED_LIMIT,
     signals: Sequence[str] | None = None,
+    fast: bool = False,
+    harvester_timeout_s: float = DEFAULT_HARVESTER_TIMEOUT_S,
+    emit_progress: bool = False,
     open_issues: Sequence[Mapping[str, Any]] | None = None,
     closed_issues: Sequence[Mapping[str, Any]] | None = None,
     run_gh_fn: Callable[..., str] | None = None,
@@ -952,6 +1002,7 @@ def build_replenishment_plan(
     architect_scanner: Callable[[pathlib.Path], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build a Bucket-A-scrubbed, deduplicated roadmap replenishment plan."""
+    t_start = time.monotonic()
     eff_root = _resolve_repo_root(repo_root)
     eff_ops = _resolve_ops_dir(eff_root, ops_dir)
     gh_runner = run_gh_fn or _facade_attr("run_gh", run_gh)
@@ -967,22 +1018,51 @@ def build_replenishment_plan(
         if low_water_mark is not None
         else _read_config_low_water_mark(eff_ops)
     )
+    eff_timeout = max(0.25, float(harvester_timeout_s))
 
     gh_errors: list[str] = []
-    if open_issues is not None:
-        eff_open = [dict(i) for i in open_issues if isinstance(i, Mapping)]
-    elif eff_repo:
+    need_open = open_issues is None and bool(eff_repo)
+    need_closed = closed_issues is None and bool(eff_repo)
+    eff_open: list[dict[str, Any]] = (
+        [dict(i) for i in open_issues if isinstance(i, Mapping)]
+        if open_issues is not None
+        else []
+    )
+    eff_closed: list[dict[str, Any]] = (
+        [dict(i) for i in closed_issues if isinstance(i, Mapping)]
+        if closed_issues is not None
+        else []
+    )
+
+    if need_open and need_closed:
+        with ThreadPoolExecutor(max_workers=2) as gh_pool:
+            fut_open = gh_pool.submit(
+                _fetch_issues_by_state, eff_repo, state="open", limit=500, run_gh_fn=gh_runner
+            )
+            fut_closed = gh_pool.submit(
+                _fetch_issues_by_state,
+                eff_repo,
+                state="closed",
+                limit=closed_limit,
+                run_gh_fn=gh_runner,
+            )
+            try:
+                eff_open = fut_open.result()
+            except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
+                eff_open = []
+                gh_errors.append(f"open_issues:{type(exc).__name__}")
+            try:
+                eff_closed = fut_closed.result()
+            except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
+                eff_closed = []
+                gh_errors.append(f"closed_issues:{type(exc).__name__}")
+    elif need_open:
         try:
             eff_open = _fetch_issues_by_state(eff_repo, state="open", limit=500, run_gh_fn=gh_runner)
         except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
             eff_open = []
             gh_errors.append(f"open_issues:{type(exc).__name__}")
-    else:
-        eff_open = []
-
-    if closed_issues is not None:
-        eff_closed = [dict(i) for i in closed_issues if isinstance(i, Mapping)]
-    elif eff_repo:
+    elif need_closed:
         try:
             eff_closed = _fetch_issues_by_state(
                 eff_repo, state="closed", limit=closed_limit, run_gh_fn=gh_runner
@@ -990,39 +1070,104 @@ def build_replenishment_plan(
         except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
             eff_closed = []
             gh_errors.append(f"closed_issues:{type(exc).__name__}")
-    else:
-        eff_closed = []
 
     runway = compute_backlog_runway(eff_open, low_water_mark=lwm, repo=eff_repo)
+    if emit_progress:
+        gh_ms = int((time.monotonic() - t_start) * 1000)
+        print(
+            f"[replenish] runway: ready={runway['ready_count']}/{runway['low_water_mark']} "
+            f"deficit={runway['deficit']} ({gh_ms}ms)",
+            file=sys.stderr,
+        )
 
-    enabled_signals = (
-        [s.strip().lower() for s in signals if s.strip()]
-        if signals
-        else list(DEFAULT_SIGNAL_SOURCES)
-    )
+    if signals:
+        enabled_signals = [s.strip().lower() for s in signals if s.strip()]
+    elif fast:
+        enabled_signals = list(FAST_SIGNAL_SOURCES)
+    else:
+        enabled_signals = list(DEFAULT_SIGNAL_SOURCES)
+
     harvested: list[dict[str, Any]] = []
     signal_stats: dict[str, dict[str, Any]] = {}
 
+    if fast and not signals:
+        for skipped_name in DEFAULT_SIGNAL_SOURCES:
+            if skipped_name not in enabled_signals:
+                signal_stats[skipped_name] = {
+                    "status": "skipped",
+                    "reason": "fast_mode",
+                    "count": 0,
+                    "elapsed_ms": 0,
+                }
+
+    harvester_jobs: dict[str, Callable[[], tuple[list[dict[str, Any]], dict[str, Any]]]] = {}
     if "organ_wiring" in enabled_signals:
-        items, stats = harvest_organ_wiring_signals(eff_root, runner=wiring_runner)
-        harvested.extend(items)
-        signal_stats["organ_wiring"] = stats
+        harvester_jobs["organ_wiring"] = lambda: harvest_organ_wiring_signals(
+            eff_root, runner=wiring_runner, timeout_s=eff_timeout
+        )
     if "reopen_radar" in enabled_signals:
-        items, stats = harvest_reopen_radar_signals(eff_root, ops_dir=eff_ops)
-        harvested.extend(items)
-        signal_stats["reopen_radar"] = stats
+        harvester_jobs["reopen_radar"] = lambda: harvest_reopen_radar_signals(
+            eff_root, ops_dir=eff_ops
+        )
     if "graveyard" in enabled_signals:
-        items, stats = harvest_graveyard_signals(eff_root, ops_dir=eff_ops)
-        harvested.extend(items)
-        signal_stats["graveyard"] = stats
+        harvester_jobs["graveyard"] = lambda: harvest_graveyard_signals(
+            eff_root, ops_dir=eff_ops
+        )
     if "architect" in enabled_signals:
-        items, stats = harvest_architect_signals(eff_root, scanner=architect_scanner)
-        harvested.extend(items)
-        signal_stats["architect"] = stats
+        harvester_jobs["architect"] = lambda: harvest_architect_signals(
+            eff_root, scanner=architect_scanner, timeout_s=eff_timeout
+        )
     if "mission" in enabled_signals:
-        items, stats = harvest_mission_signals(eff_root, ops_dir=eff_ops, repo=eff_repo)
-        harvested.extend(items)
-        signal_stats["mission"] = stats
+        harvester_jobs["mission"] = lambda: harvest_mission_signals(
+            eff_root, ops_dir=eff_ops, repo=eff_repo
+        )
+
+    if harvester_jobs:
+        pool = ThreadPoolExecutor(max_workers=len(harvester_jobs))
+        start_times: dict[str, float] = {}
+        futures = {}
+        for name, fn in harvester_jobs.items():
+            start_times[name] = time.monotonic()
+            futures[name] = pool.submit(fn)
+        try:
+            for name, fut in futures.items():
+                remaining = max(0.05, eff_timeout - (time.monotonic() - start_times[name]))
+                try:
+                    items, stats = fut.result(timeout=remaining)
+                    elapsed_ms = int((time.monotonic() - start_times[name]) * 1000)
+                    stats_with_timing = dict(stats)
+                    stats_with_timing["elapsed_ms"] = elapsed_ms
+                    harvested.extend(items)
+                    signal_stats[name] = stats_with_timing
+                except FuturesTimeoutError:
+                    elapsed_ms = int((time.monotonic() - start_times[name]) * 1000)
+                    signal_stats[name] = {
+                        "status": "degraded",
+                        "reason": "timeout",
+                        "count": 0,
+                        "elapsed_ms": elapsed_ms,
+                    }
+                except (OSError, subprocess.SubprocessError, ValueError, TypeError, RuntimeError) as exc:
+                    elapsed_ms = int((time.monotonic() - start_times[name]) * 1000)
+                    signal_stats[name] = {
+                        "status": "degraded",
+                        "reason": type(exc).__name__,
+                        "count": 0,
+                        "elapsed_ms": elapsed_ms,
+                    }
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    if emit_progress:
+        parts = [
+            f"{k}={v.get('status')}({v.get('count', 0)},{v.get('elapsed_ms', 0)}ms)"
+            for k, v in signal_stats.items()
+        ]
+        total_ms = int((time.monotonic() - t_start) * 1000)
+        print(
+            f"[replenish] signals: {' '.join(parts)} | total={total_ms}ms",
+            file=sys.stderr,
+        )
 
     # Rank harvested items P0 -> P1 -> P2 before dedup so highest-priority wins collisions.
     harvested.sort(
@@ -1082,6 +1227,8 @@ def build_replenishment_plan(
         "schema_version": SCHEMA_VERSION,
         "generated_utc": _utc_now_iso(),
         "repo": eff_repo,
+        "fast_mode": bool(fast),
+        "elapsed_ms": int((time.monotonic() - t_start) * 1000),
         "runway": runway,
         "signals": signal_stats,
         "harvested_count": len(harvested),
@@ -1237,6 +1384,99 @@ def _render_markdown(plan: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def check_and_emit_runway_alert(
+    repo: str,
+    *,
+    open_issues: Sequence[Mapping[str, Any]] | None = None,
+    repo_root: pathlib.Path | None = None,
+    ops_dir: pathlib.Path | None = None,
+    run_gh_fn: Callable[..., str] | None = None,
+    low_water_mark: int | None = None,
+    timeout_s: float = 0.45,
+) -> dict[str, Any] | None:
+    """Fast, bounded runway check after board close.
+
+    Writes ``.ops/board_runway_alert.json`` and emits ``[BOARD_LOW_RUNWAY]`` on
+    stderr when open ready tickets drop below ``low_water_mark``. Never raises.
+    """
+    try:
+        eff_root = _resolve_repo_root(repo_root)
+        eff_ops = _resolve_ops_dir(eff_root, ops_dir)
+        lwm = (
+            max(0, int(low_water_mark))
+            if low_water_mark is not None
+            else _read_config_low_water_mark(eff_ops)
+        )
+        if open_issues is not None:
+            eff_open = [dict(i) for i in open_issues if isinstance(i, Mapping)]
+        else:
+            gh_runner = run_gh_fn or _facade_attr("run_gh", run_gh)
+            pool = ThreadPoolExecutor(max_workers=1)
+            fut = pool.submit(
+                gh_runner,
+                [
+                    "issue",
+                    "list",
+                    "-R",
+                    repo,
+                    "--state",
+                    "open",
+                    "--limit",
+                    "200",
+                    "--json",
+                    "number,labels",
+                ],
+            )
+            try:
+                raw = fut.result(timeout=max(0.05, float(timeout_s)))
+            except (FuturesTimeoutError, OSError, subprocess.SubprocessError, ValueError, TypeError, RuntimeError):
+                pool.shutdown(wait=False, cancel_futures=True)
+                return None
+            else:
+                pool.shutdown(wait=False)
+            if not raw or not str(raw).strip():
+                eff_open = []
+            else:
+                parsed = json.loads(raw)
+                eff_open = [dict(i) for i in parsed if isinstance(i, Mapping)] if isinstance(parsed, list) else []
+
+        runway = compute_backlog_runway(eff_open, low_water_mark=lwm, repo=repo)
+        alert_path = eff_ops / "board_runway_alert.json"
+        if runway["needs_replenishment"]:
+            alert: dict[str, Any] = {
+                "schema_version": SCHEMA_VERSION,
+                "signal": "BOARD_LOW_RUNWAY",
+                "generated_utc": _utc_now_iso(),
+                "repo": repo,
+                "ready_count": runway["ready_count"],
+                "low_water_mark": runway["low_water_mark"],
+                "deficit": runway["deficit"],
+                "open_total": runway["open_total"],
+                "in_progress_count": runway["in_progress_count"],
+                "epics_open": runway["epics_open"],
+                "action": "fractalpus board replenish --dry-run --fast",
+            }
+            try:
+                eff_ops.mkdir(parents=True, exist_ok=True)
+                alert_path.write_text(json.dumps(alert, indent=2, sort_keys=True), encoding="utf-8")
+            except OSError:
+                pass
+            print(
+                f"[BOARD_LOW_RUNWAY] repo={repo} ready={runway['ready_count']}/{runway['low_water_mark']} "
+                f"deficit={runway['deficit']} — run: fractalpus board replenish --dry-run --fast",
+                file=sys.stderr,
+            )
+            return alert
+        try:
+            if alert_path.is_file():
+                alert_path.unlink()
+        except OSError:
+            pass
+        return None
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, RuntimeError):
+        return None
+
+
 def cmd_replenish(args: argparse.Namespace) -> int:
     """CLI handler for ``fractalpus board replenish``."""
     repo_root = _resolve_repo_root(getattr(args, "repo_root", None))
@@ -1245,6 +1485,12 @@ def cmd_replenish(args: argparse.Namespace) -> int:
     epic_arg = int(getattr(args, "epic", 0) or 0) or None
     closed_limit = int(getattr(args, "closed_limit", DEFAULT_CLOSED_LIMIT) or DEFAULT_CLOSED_LIMIT)
     signals = getattr(args, "signal", None) or None
+    fast_mode = bool(getattr(args, "fast", False))
+    timeout_arg = getattr(args, "harvester_timeout", None)
+    harvester_timeout_s = (
+        float(timeout_arg) if timeout_arg is not None else DEFAULT_HARVESTER_TIMEOUT_S
+    )
+    json_mode = bool(getattr(args, "json", False))
     apply_mode = bool(getattr(args, "apply", False)) and not bool(getattr(args, "dry_run", False))
 
     plan = build_replenishment_plan(
@@ -1255,6 +1501,9 @@ def cmd_replenish(args: argparse.Namespace) -> int:
         parent_epic=epic_arg,
         closed_limit=closed_limit,
         signals=signals,
+        fast=fast_mode,
+        harvester_timeout_s=harvester_timeout_s,
+        emit_progress=not json_mode,
     )
 
     if apply_mode:
@@ -1266,7 +1515,7 @@ def cmd_replenish(args: argparse.Namespace) -> int:
         plan["mutated"] = bool(apply_result.get("applied"))
         plan["apply_result"] = apply_result
 
-    if bool(getattr(args, "json", False)):
+    if json_mode:
         print(json.dumps(plan, indent=2, sort_keys=True))
     else:
         print(_render_markdown(plan))
@@ -1275,11 +1524,14 @@ def cmd_replenish(args: argparse.Namespace) -> int:
 
 __all__ = [
     "DEFAULT_CLOSED_LIMIT",
+    "DEFAULT_HARVESTER_TIMEOUT_S",
     "DEFAULT_LOW_WATER_MARK",
     "DEFAULT_SIGNAL_SOURCES",
+    "FAST_SIGNAL_SOURCES",
     "SCHEMA_VERSION",
     "apply_replenishment_plan",
     "build_replenishment_plan",
+    "check_and_emit_runway_alert",
     "cmd_replenish",
     "compute_backlog_runway",
     "deduplicate_candidates",

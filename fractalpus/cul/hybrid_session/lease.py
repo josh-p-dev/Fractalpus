@@ -343,6 +343,11 @@ class HybridSessionLease:
             raise ValueError(
                 f"Invalid provenance {resolved_provenance!r}; expected one of {sorted(VALID_PROVENANCES)}"
             )
+        if self._simulated and resolved_provenance == "live_execution":
+            raise ValueError(
+                "Simulated adapters cannot produce provenance='live_execution'; "
+                "use 'dry_run' or 'synthetic_test'"
+            )
         self._provenance = resolved_provenance
 
         self._teardown = DeterministicTeardownRegistry()
@@ -370,6 +375,7 @@ class HybridSessionLease:
         self._focus_switches: list[FocusSwitchRecord] = []
         self._focus_stolen: int = 0
         self._last_error: str | None = None
+        self._last_handoff_cleanup: dict[str, Any] | None = None
         self._started_at: float = time.time()
         self._is_open: bool = False
         self._is_closed: bool = False
@@ -425,6 +431,14 @@ class HybridSessionLease:
                 f"HybridSessionLease {self._session_id!r} is not open"
             )
 
+    def _close_handoff(self) -> dict[str, Any]:
+        result = self._handoff.cleanup()
+        self._last_handoff_cleanup = result
+        errors = result.get("errors") or []
+        if errors:
+            raise HybridSessionError("; ".join(str(e) for e in errors))
+        return result
+
     def open(self) -> HybridSessionLease:
         """Open the isolated desktop, handoff channel, and browser CDP context."""
         if self._is_open:
@@ -434,34 +448,40 @@ class HybridSessionLease:
                 f"Cannot reopen closed HybridSessionLease {self._session_id!r}"
             )
 
-        self._started_at = time.time()
-        self._focus_guard.capture_baseline()
+        try:
+            self._started_at = time.time()
+            self._focus_guard.capture_baseline()
 
-        desktop_id = self._desktop_adapter.create_desktop(self._session_id)
-        self._desktop_id = desktop_id
-        desktop_kind = "hdesk" if self._backend == "hdesk" else "desktop"
-        self._teardown.register(
-            resource_id=f"{desktop_kind}:{desktop_id}",
-            kind=desktop_kind,
-            closer=lambda d=desktop_id: self._desktop_adapter.destroy_desktop(d),
-            metadata={"desktop_id": desktop_id, "backend": self._backend},
-        )
+            desktop_id = self._desktop_adapter.create_desktop(self._session_id)
+            self._desktop_id = desktop_id
+            desktop_kind = "hdesk" if self._backend == "hdesk" else "desktop"
+            self._teardown.register(
+                resource_id=f"{desktop_kind}:{desktop_id}",
+                kind=desktop_kind,
+                closer=lambda d=desktop_id: self._desktop_adapter.destroy_desktop(d),
+                metadata={"desktop_id": desktop_id, "backend": self._backend},
+            )
 
-        self._teardown.register(
-            resource_id=f"handoff:{self._session_id}",
-            kind="handoff_staging",
-            closer=self._handoff.cleanup,
-            metadata={"staging_root": str(self._handoff.staging_root)},
-        )
+            self._teardown.register(
+                resource_id=f"handoff:{self._session_id}",
+                kind="handoff_staging",
+                closer=self._close_handoff,
+                metadata={"staging_root": str(self._handoff.staging_root)},
+            )
 
-        context_id = self._cdp_adapter.open_context(self._session_id, desktop_id)
-        self._cdp_context_id = context_id
-        self._teardown.register_browser_tab(
-            target_id=context_id,
-            closer=lambda cid=context_id: self._cdp_adapter.close_context(cid),
-            managed_by_swarm=True,
-            tab_group_name=f"hybrid:{self._session_id}",
-        )
+            context_id = self._cdp_adapter.open_context(self._session_id, desktop_id)
+            self._cdp_context_id = context_id
+            self._teardown.register_browser_tab(
+                target_id=context_id,
+                closer=lambda cid=context_id: self._cdp_adapter.close_context(cid),
+                managed_by_swarm=True,
+                tab_group_name=f"hybrid:{self._session_id}",
+            )
+        except BaseException as exc:
+            if self._last_error is None:
+                self._last_error = f"{type(exc).__name__}: {exc}"
+            self.close(reason=f"open_failed:{type(exc).__name__}")
+            raise
 
         self._is_open = True
         return self
@@ -555,7 +575,22 @@ class HybridSessionLease:
         self._require_open()
         tid = target_id or self._cdp_context_id or f"cdp:{self._session_id}"
         from_surface = self._current_surface
-        self._cdp_adapter.focus_target(tid)
+        adapter_exc: BaseException | None = None
+        try:
+            self._cdp_adapter.focus_target(tid)
+        except BaseException as exc:
+            adapter_exc = exc
+            raise
+        finally:
+            if adapter_exc is not None:
+                try:
+                    self._verify_focus(
+                        from_surface=from_surface,
+                        to_surface="browser",
+                        target_id=tid,
+                    )
+                except FocusViolationError:
+                    pass
         record = self._verify_focus(
             from_surface=from_surface,
             to_surface="browser",
@@ -569,7 +604,22 @@ class HybridSessionLease:
         self._require_open()
         self.register_native_window(handle)
         from_surface = self._current_surface
-        self._native_adapter.focus_window(handle)
+        adapter_exc: BaseException | None = None
+        try:
+            self._native_adapter.focus_window(handle)
+        except BaseException as exc:
+            adapter_exc = exc
+            raise
+        finally:
+            if adapter_exc is not None:
+                try:
+                    self._verify_focus(
+                        from_surface=from_surface,
+                        to_surface="native",
+                        target_id=str(handle),
+                    )
+                except FocusViolationError:
+                    pass
         record = self._verify_focus(
             from_surface=from_surface,
             to_surface="native",
@@ -606,7 +656,22 @@ class HybridSessionLease:
         self._require_open()
         target_id = self._cdp_context_id or f"cdp:{self._session_id}"
         t0 = time.monotonic()
-        result = self._cdp_adapter.execute_action(target_id, action, params or {})
+        adapter_exc: BaseException | None = None
+        try:
+            result = self._cdp_adapter.execute_action(target_id, action, params or {})
+        except BaseException as exc:
+            adapter_exc = exc
+            raise
+        finally:
+            if adapter_exc is not None:
+                try:
+                    self._verify_focus(
+                        from_surface=self._current_surface,
+                        to_surface="browser",
+                        target_id=target_id,
+                    )
+                except FocusViolationError:
+                    pass
         elapsed_ms = (time.monotonic() - t0) * 1000.0
         self._verify_focus(
             from_surface=self._current_surface,
@@ -614,8 +679,12 @@ class HybridSessionLease:
             target_id=target_id,
         )
         self._current_surface = "browser"
-        step_ok = bool(result.get("ok", True))
+        step_ok = result.get("ok", True) is True
         step_error = result.get("error")
+        if not step_ok and self._last_error is None:
+            self._last_error = (
+                str(step_error) if step_error is not None else f"cdp step {action!r} failed"
+            )
         step = HybridActionStep(
             step_index=len(self._steps),
             surface="cdp",
@@ -641,7 +710,22 @@ class HybridSessionLease:
         self._require_open()
         self.register_native_window(handle)
         t0 = time.monotonic()
-        result = self._native_adapter.execute_action(handle, action, params or {})
+        adapter_exc: BaseException | None = None
+        try:
+            result = self._native_adapter.execute_action(handle, action, params or {})
+        except BaseException as exc:
+            adapter_exc = exc
+            raise
+        finally:
+            if adapter_exc is not None:
+                try:
+                    self._verify_focus(
+                        from_surface=self._current_surface,
+                        to_surface="native",
+                        target_id=str(handle),
+                    )
+                except FocusViolationError:
+                    pass
         elapsed_ms = (time.monotonic() - t0) * 1000.0
         self._verify_focus(
             from_surface=self._current_surface,
@@ -649,8 +733,14 @@ class HybridSessionLease:
             target_id=str(handle),
         )
         self._current_surface = "native"
-        step_ok = bool(result.get("ok", True))
+        step_ok = result.get("ok", True) is True
         step_error = result.get("error")
+        if not step_ok and self._last_error is None:
+            self._last_error = (
+                str(step_error)
+                if step_error is not None
+                else f"native step {action!r} failed"
+            )
         step = HybridActionStep(
             step_index=len(self._steps),
             surface="native",
@@ -671,76 +761,109 @@ class HybridSessionLease:
         if self._is_closed and self._receipt is not None:
             return self._receipt
 
-        report = self._teardown.teardown_all(reason=reason)
-        if self._handoff.staging_root.exists():
-            self._handoff.cleanup()
+        try:
+            report = self._teardown.teardown_all(reason=reason)
+            if self._last_handoff_cleanup is None or self._handoff.staging_root.exists():
+                self._last_handoff_cleanup = self._handoff.cleanup()
 
-        temp_dirs_remaining = 1 if self._handoff.staging_root.exists() else 0
-        processes_remaining = sum(
-            1
-            for e in report.entries
-            if e.status == "ERROR" and e.kind == "process"
-        )
-        desktops_remaining = sum(
-            1
-            for e in report.entries
-            if e.status == "ERROR" and e.kind in {"hdesk", "desktop"}
-        )
-        handles_remaining = sum(
-            1
-            for e in report.entries
-            if e.status == "ERROR" and e.kind not in {"process", "hdesk", "desktop"}
-        )
-        leaked_resources = report.errors + temp_dirs_remaining
-        leaked_details = tuple(
-            f"{e.resource_id}: {e.error}"
-            for e in report.entries
-            if e.status == "ERROR"
-        ) + (("staging_dir_still_exists",) if temp_dirs_remaining else ())
+            handoff_cleanup = self._last_handoff_cleanup or {}
+            handoff_errors = list(handoff_cleanup.get("errors") or [])
+            clipboard_cleared = bool(handoff_cleanup.get("clipboard_cleared", True))
 
-        teardown_audit = TeardownAudit(
-            reason=reason,
-            resources_registered=len(report.entries),
-            resources_closed=sum(1 for e in report.entries if e.status == "CLOSED"),
-            user_tabs_preserved=report.user_tabs_preserved,
-            errors=report.errors,
-            leaked_resources=leaked_resources,
-            leaked_details=leaked_details,
-            temp_dirs_remaining=temp_dirs_remaining,
-            processes_remaining=processes_remaining,
-            desktops_remaining=desktops_remaining,
-            handles_remaining=handles_remaining,
-            entries=tuple(e.to_dict() for e in report.entries),
-        )
+            temp_dirs_remaining = 1 if self._handoff.staging_root.exists() else 0
+            processes_remaining = sum(
+                1
+                for e in report.entries
+                if e.status == "ERROR" and e.kind == "process"
+            )
+            desktops_remaining = sum(
+                1
+                for e in report.entries
+                if e.status == "ERROR" and e.kind in {"hdesk", "desktop"}
+            )
+            handles_remaining = sum(
+                1
+                for e in report.entries
+                if e.status == "ERROR" and e.kind not in {"process", "hdesk", "desktop"}
+            )
+            extra_handoff_errors = (
+                len(handoff_errors)
+                if not any(
+                    e.status == "ERROR" and e.kind == "handoff_staging"
+                    for e in report.entries
+                )
+                else 0
+            )
+            total_errors = report.errors + extra_handoff_errors
+            leaked_resources = total_errors + temp_dirs_remaining
+            leaked_details = (
+                tuple(
+                    f"{e.resource_id}: {e.error}"
+                    for e in report.entries
+                    if e.status == "ERROR"
+                )
+                + (
+                    tuple(f"handoff:{self._session_id}: {err}" for err in handoff_errors)
+                    if extra_handoff_errors
+                    else ()
+                )
+                + (("staging_dir_still_exists",) if temp_dirs_remaining else ())
+            )
+            clean_teardown = (
+                total_errors == 0 and leaked_resources == 0 and clipboard_cleared
+            )
 
-        ok = (
-            self._focus_stolen == 0
-            and leaked_resources == 0
-            and self._last_error is None
-        )
-        self._receipt = build_receipt(
-            session_id=self._session_id,
-            backend=self._backend,
-            desktop_id=self._desktop_id or f"{self._backend}:unopened",
-            fencing_token=self._fencing_token,
-            provenance=self._provenance,
-            simulated=self._simulated,
-            ok=ok,
-            focus_stolen=self._focus_stolen,
-            focus_intact=(self._focus_stolen == 0),
-            steps=tuple(self._steps),
-            focus_switches=tuple(self._focus_switches),
-            handoffs=self._handoff.records,
-            teardown=teardown_audit,
-            started_at=self._started_at,
-            completed_at=time.time(),
-            error=self._last_error,
-        )
-        self._is_open = False
-        self._is_closed = True
+            teardown_audit = TeardownAudit(
+                reason=reason,
+                resources_registered=len(report.entries),
+                resources_closed=sum(1 for e in report.entries if e.status == "CLOSED"),
+                user_tabs_preserved=report.user_tabs_preserved,
+                errors=total_errors,
+                leaked_resources=leaked_resources,
+                leaked_details=leaked_details,
+                temp_dirs_remaining=temp_dirs_remaining,
+                processes_remaining=processes_remaining,
+                desktops_remaining=desktops_remaining,
+                handles_remaining=handles_remaining,
+                entries=tuple(e.to_dict() for e in report.entries),
+                clipboard_cleared=clipboard_cleared,
+                teardown_errors=leaked_details,
+                clean_teardown=clean_teardown,
+            )
 
-        if self._on_close_callback is not None:
-            self._on_close_callback(self._session_id)
+            has_failed_steps = any(s.status != "ok" for s in self._steps)
+            ok = (
+                self._focus_stolen == 0
+                and leaked_resources == 0
+                and clean_teardown
+                and not has_failed_steps
+                and self._last_error is None
+            )
+            self._receipt = build_receipt(
+                session_id=self._session_id,
+                backend=self._backend,
+                desktop_id=self._desktop_id or f"{self._backend}:unopened",
+                fencing_token=self._fencing_token,
+                provenance=self._provenance,
+                simulated=self._simulated,
+                ok=ok,
+                focus_stolen=self._focus_stolen,
+                focus_intact=(self._focus_stolen == 0),
+                steps=tuple(self._steps),
+                focus_switches=tuple(self._focus_switches),
+                handoffs=self._handoff.records,
+                teardown=teardown_audit,
+                started_at=self._started_at,
+                completed_at=time.time(),
+                error=self._last_error,
+            )
+            self._is_open = False
+            self._is_closed = True
+        finally:
+            self._is_open = False
+            self._is_closed = True
+            if self._on_close_callback is not None:
+                self._on_close_callback(self._session_id)
 
         return self._receipt
 
@@ -752,16 +875,13 @@ class HybridSessionManager:
         self._lock = threading.Lock()
         self._next_fencing_token: int = 1
         self._active_leases: dict[str, HybridSessionLease] = {}
+        self._reserved_ids: set[str] = set()
 
-    def _allocate_fencing_token(self) -> int:
+    def _on_lease_closed(self, session_id: str, fencing_token: int) -> None:
         with self._lock:
-            token = self._next_fencing_token
-            self._next_fencing_token += 1
-            return token
-
-    def _on_lease_closed(self, session_id: str) -> None:
-        with self._lock:
-            self._active_leases.pop(session_id, None)
+            current = self._active_leases.get(session_id)
+            if current is not None and current.fencing_token == fencing_token:
+                self._active_leases.pop(session_id, None)
 
     def acquire(
         self,
@@ -771,22 +891,41 @@ class HybridSessionManager:
         **kwargs: Any,
     ) -> HybridSessionLease:
         """Create a new :class:`HybridSessionLease` with a monotonic fencing token."""
-        token = self._allocate_fencing_token()
+        resolved_session_id = session_id or f"hybrid-{uuid.uuid4().hex[:12]}"
+        with self._lock:
+            if (
+                resolved_session_id in self._active_leases
+                or resolved_session_id in self._reserved_ids
+            ):
+                raise HybridSessionError(
+                    f"Duplicate active session_id {resolved_session_id!r}"
+                )
+            token = self._next_fencing_token
+            self._next_fencing_token += 1
+            self._reserved_ids.add(resolved_session_id)
+
         user_cb = kwargs.pop("on_close_callback", None)
 
         def _combined_cb(sid: str) -> None:
-            self._on_lease_closed(sid)
+            self._on_lease_closed(sid, token)
             if user_cb is not None:
                 user_cb(sid)
 
-        lease = HybridSessionLease(
-            session_id=session_id,
-            backend=backend,
-            fencing_token=token,
-            on_close_callback=_combined_cb,
-            **kwargs,
-        )
+        try:
+            lease = HybridSessionLease(
+                session_id=resolved_session_id,
+                backend=backend,
+                fencing_token=token,
+                on_close_callback=_combined_cb,
+                **kwargs,
+            )
+        except BaseException:
+            with self._lock:
+                self._reserved_ids.discard(resolved_session_id)
+            raise
+
         with self._lock:
+            self._reserved_ids.discard(resolved_session_id)
             self._active_leases[lease.session_id] = lease
         return lease
 

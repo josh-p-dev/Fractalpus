@@ -99,6 +99,182 @@ def _normalize_repo_key(repo_dir: Path | str) -> str:
     return os.path.normcase(resolved) if os.name == "nt" else resolved
 
 
+_INACTIVE_SHIFT_STATUSES: frozenset[str] = frozenset(
+    {
+        "archived",
+        "completed",
+        "retired",
+        "closed",
+        "failed",
+        "cancelled",
+        "canceled",
+        "stopped",
+        "superseded",
+        "rotated",
+        "done",
+        "expired",
+        "terminated",
+    }
+)
+
+_REPO_CARD_PATH_FIELDS: tuple[str, ...] = (
+    "repo_root",
+    "workspace_root",
+    "worktree",
+    "worktree_path",
+    "repo_dir",
+    "repo_path",
+    "cwd",
+)
+
+
+def _card_has_repo_binding(card: Mapping[str, Any]) -> bool:
+    for field in _REPO_CARD_PATH_FIELDS:
+        raw = card.get(field)
+        if isinstance(raw, (str, Path)) and str(raw).strip():
+            return True
+    return False
+
+
+def _card_matches_repo_key(card: Mapping[str, Any], target_repo_key: str) -> bool:
+    """Return True if any repo/workspace/worktree path field on ``card`` matches ``target_repo_key``."""
+    if not target_repo_key or not isinstance(card, Mapping):
+        return False
+    for field in _REPO_CARD_PATH_FIELDS:
+        raw = card.get(field)
+        if not isinstance(raw, (str, Path)):
+            continue
+        raw_str = str(raw).strip()
+        if not raw_str:
+            continue
+        try:
+            if _normalize_repo_key(raw_str) == target_repo_key:
+                return True
+        except (OSError, ValueError, TypeError):
+            continue
+    return False
+
+
+def _is_active_shift_card(card: Mapping[str, Any]) -> bool:
+    if bool(card.get("archived")):
+        return False
+    status = str(card.get("status") or "").strip().lower()
+    return status not in _INACTIVE_SHIFT_STATUSES
+
+
+def _is_l0_shift_card(card: Mapping[str, Any]) -> bool:
+    tier = str(card.get("tier") or "").strip().lower()
+    role = str(card.get("role") or "").strip().lower()
+    alias = str(card.get("alias") or "").strip().lower()
+    return tier in {"l0", "0"} or role in {"l0", "@l0", "l0_orchestrator", "orchestrator"} or alias == "@l0"
+
+
+def _load_shift_cards(shifts_path: Path) -> list[tuple[str, dict[str, Any], float]]:
+    cards: list[tuple[str, dict[str, Any], float]] = []
+    if not shifts_path.is_dir():
+        return cards
+    try:
+        entries = sorted(shifts_path.glob("*.json"))
+    except OSError:
+        return cards
+    for path in entries:
+        raw = _read_json(path, None)
+        if not isinstance(raw, dict):
+            continue
+        cid = str(raw.get("cid") or raw.get("conversation_id") or path.stem).strip()
+        if not cid:
+            continue
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        cards.append((cid, raw, mtime))
+    return cards
+
+
+def resolve_repo_scoped_parent_cid(
+    repo_dir: Path | str,
+    *,
+    shifts_dir: Path | str | None = None,
+    fallback_cid: str = "",
+) -> str:
+    """Resolve the active L0 parent CID scoped strictly to ``repo_dir``.
+
+    Checks ``<repo_dir>/.ops/bus_directory.json`` ``@l0`` first, then scans
+    ``shifts_dir`` (default ``<repo_dir>/.ops/shifts``) for active, non-archived
+    L0 cards matching ``repo_dir`` (preferring ``pinned=True``, then newest
+    timestamp). Falls back to ``fallback_cid`` only if not owned by another repo.
+    """
+    resolved_repo = Path(repo_dir).expanduser().resolve()
+    target_repo_key = _normalize_repo_key(resolved_repo)
+    resolved_shifts = (
+        Path(shifts_dir).expanduser().resolve()
+        if shifts_dir is not None
+        else (resolved_repo / ".ops" / "shifts")
+    )
+
+    loaded_cards = _load_shift_cards(resolved_shifts)
+    cards_by_cid: dict[str, dict[str, Any]] = {cid: card for cid, card, _ in loaded_cards}
+
+    bus_dir_path = resolved_repo / ".ops" / "bus_directory.json"
+    bus_directory = _read_json(bus_dir_path, None)
+    if isinstance(bus_directory, Mapping):
+        raw_l0 = bus_directory.get("@l0")
+        if raw_l0 is None and isinstance(bus_directory.get("aliases"), Mapping):
+            raw_l0 = bus_directory["aliases"].get("@l0")
+        candidate_cid = ""
+        if isinstance(raw_l0, str):
+            candidate_cid = raw_l0.strip()
+        elif isinstance(raw_l0, Mapping):
+            candidate_cid = str(raw_l0.get("cid") or raw_l0.get("conversation_id") or "").strip()
+
+        if candidate_cid:
+            card = cards_by_cid.get(candidate_cid)
+            if card is None:
+                return candidate_cid
+            if _is_active_shift_card(card) and (
+                not _card_has_repo_binding(card) or _card_matches_repo_key(card, target_repo_key)
+            ):
+                return candidate_cid
+
+    best_cid = ""
+    best_key: tuple[int, str, float] = (-1, "", -1.0)
+    for cid, card, mtime in loaded_cards:
+        if not _is_active_shift_card(card):
+            continue
+        if not _is_l0_shift_card(card):
+            continue
+        if not _card_matches_repo_key(card, target_repo_key):
+            continue
+        ts = str(
+            card.get("updated_utc")
+            or card.get("updated_at")
+            or card.get("last_active_utc")
+            or card.get("created_utc")
+            or card.get("started_utc")
+            or ""
+        )
+        sort_key = (1 if bool(card.get("pinned")) else 0, ts, mtime)
+        if sort_key > best_key:
+            best_key = sort_key
+            best_cid = cid
+
+    if best_cid:
+        return best_cid
+
+    fallback = str(fallback_cid or "").strip()
+    if fallback:
+        fallback_card = cards_by_cid.get(fallback)
+        if (
+            fallback_card is not None
+            and _card_has_repo_binding(fallback_card)
+            and not _card_matches_repo_key(fallback_card, target_repo_key)
+        ):
+            return ""
+        return fallback
+    return ""
+
+
 def get_process_rss_mb(pid: int | None = None) -> float | None:
     """Measure live resident set size (RSS) in MiB for ``pid`` (defaults to current process)."""
     target_pid = int(pid) if pid is not None else os.getpid()

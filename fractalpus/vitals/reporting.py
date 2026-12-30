@@ -14,14 +14,15 @@ from typing import Any
 
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.vitals.common import (
+    _ADVISORY_SEVERITY,
+    _WARNING_SEVERITIES,
     BOARD_AUDIT_CACHE_RELPATH,
     BOARD_AUDIT_CACHE_SCHEMA,
     SCRIPTS_DIR,
-    _ADVISORY_SEVERITY,
-    _WARNING_SEVERITIES,
     _read_json_object,
     get_remediation_hint,
 )
+
 
 def _emit_reporting_telemetry(
     *,
@@ -81,7 +82,7 @@ def _emit_reporting_telemetry(
                 **(extra_detail or {}),
             },
         )
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
 
 
@@ -130,13 +131,145 @@ def filter_report_warnings(report: Mapping[str, Any]) -> dict[str, Any]:
     return filtered_report
 
 
-def format_vitals_banner(report: Mapping[str, Any]) -> str:
+def _fmt_proof_val(value: Any) -> str:
+    if value is None or value == "":
+        return "UNMEASURED"
+    return str(value)
+
+
+def extract_compounding_proof_summary(
+    report: Mapping[str, Any],
+    *,
+    ops_dir: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Extract a compact redacted 4-axis compounding proof summary, or ``None``.
+
+    Returns ``None`` when neither ``report["compounding_proof"]`` nor ``ops_dir``
+    is provided so callers passing minimal reports experience zero output drift.
+    """
+    raw_proof: Mapping[str, Any] | None = None
+    candidate = report.get("compounding_proof")
+    if isinstance(candidate, Mapping):
+        raw_proof = candidate
+        try:
+            from fractalpus.vitals.scoreboard_publisher import redact_public_payload
+
+            redacted = redact_public_payload(dict(candidate))
+            if isinstance(redacted, Mapping):
+                raw_proof = redacted
+        except (ImportError, AttributeError, OSError, ValueError, TypeError, RuntimeError):
+            raw_proof = candidate
+    elif ops_dir is not None:
+        try:
+            from fractalpus.vitals.scoreboard_publisher import (
+                build_compounding_proof_payload,
+            )
+
+            built = build_compounding_proof_payload(ops_dir, redact=True)
+            if isinstance(built, Mapping):
+                raw_proof = built
+        except (ImportError, AttributeError, OSError, ValueError, TypeError, RuntimeError):
+            return None
+
+    if raw_proof is None:
+        return None
+
+    axes = raw_proof.get("axes") if isinstance(raw_proof.get("axes"), Mapping) else {}
+    freshness = axes.get("freshness") if isinstance(axes.get("freshness"), Mapping) else {}
+    accuracy = axes.get("accuracy") if isinstance(axes.get("accuracy"), Mapping) else {}
+    cost = axes.get("cost") if isinstance(axes.get("cost"), Mapping) else {}
+    speed = axes.get("speed") if isinstance(axes.get("speed"), Mapping) else {}
+    zero_cap = (
+        raw_proof.get("zero_cap_policy")
+        if isinstance(raw_proof.get("zero_cap_policy"), Mapping)
+        else {}
+    )
+
+    provenance = str(raw_proof.get("provenance") or "UNMEASURED").strip() or "UNMEASURED"
+
+    raw_measured = raw_proof.get("measured_axes_count")
+    if isinstance(raw_measured, int) and not isinstance(raw_measured, bool):
+        measured_axes_count = max(0, raw_measured)
+    else:
+        measured_axes_count = sum(
+            1
+            for ax in (freshness, accuracy, cost, speed)
+            if str(ax.get("status") or "").strip().upper() == "MEASURED"
+        )
+
+    raw_total = raw_proof.get("total_axes_count")
+    if isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total > 0:
+        total_axes_count = raw_total
+    else:
+        total_axes_count = 4
+
+    freshness_latest_utc = (
+        raw_proof.get("freshness_latest_utc")
+        or freshness.get("latest_timestamp_utc")
+        or freshness.get("latest_utc")
+        or None
+    )
+    if isinstance(freshness_latest_utc, str):
+        freshness_latest_utc = freshness_latest_utc.strip() or None
+
+    accuracy_effective_ratio = (
+        raw_proof.get("accuracy_effective_ratio")
+        if "accuracy_effective_ratio" in raw_proof
+        else accuracy.get("effective_ratio")
+    )
+    accuracy_perturbation_pass_rate = (
+        raw_proof.get("accuracy_perturbation_pass_rate")
+        if "accuracy_perturbation_pass_rate" in raw_proof
+        else accuracy.get("perturbation_pass_rate")
+    )
+    cost_total_measured_usd = (
+        raw_proof.get("cost_total_measured_usd")
+        if "cost_total_measured_usd" in raw_proof
+        else cost.get("total_measured_usd", cost.get("total_usd"))
+    )
+    cost_zero_dollar_s0_share = (
+        raw_proof.get("cost_zero_dollar_s0_share")
+        if "cost_zero_dollar_s0_share" in raw_proof
+        else cost.get("zero_dollar_s0_share", cost.get("s0_share"))
+    )
+    speed_s0_hit_rate = (
+        raw_proof.get("speed_s0_hit_rate")
+        if "speed_s0_hit_rate" in raw_proof
+        else speed.get("s0_hit_rate", speed.get("hit_rate"))
+    )
+
+    if "uncapped" in raw_proof and isinstance(raw_proof.get("uncapped"), bool):
+        uncapped = bool(raw_proof["uncapped"])
+    elif "openrouter_floor_uncapped" in zero_cap:
+        uncapped = bool(zero_cap.get("openrouter_floor_uncapped"))
+    else:
+        uncapped = zero_cap.get("daily_budget_usd") is None
+
+    return {
+        "provenance": provenance,
+        "measured_axes_count": measured_axes_count,
+        "total_axes_count": total_axes_count,
+        "freshness_latest_utc": freshness_latest_utc,
+        "accuracy_effective_ratio": accuracy_effective_ratio,
+        "accuracy_perturbation_pass_rate": accuracy_perturbation_pass_rate,
+        "cost_total_measured_usd": cost_total_measured_usd,
+        "cost_zero_dollar_s0_share": cost_zero_dollar_s0_share,
+        "speed_s0_hit_rate": speed_s0_hit_rate,
+        "uncapped": uncapped,
+    }
+
+
+def format_vitals_banner(
+    report: Mapping[str, Any],
+    *,
+    ops_dir: Path | str | None = None,
+) -> str:
     """Render a compact ``[META-RSI VITALS]`` banner, or ``''`` when there are no alarms."""
     alarms = report.get("alarms")
-    if not isinstance(alarms, list) or not alarms:
-        rendered = ""
-    else:
-        lines = ["[META-RSI VITALS]"]
+    summary = extract_compounding_proof_summary(report, ops_dir=ops_dir)
+    lines: list[str] = []
+    if isinstance(alarms, list) and alarms:
+        lines.append("[META-RSI VITALS]")
         for item in alarms:
             if not isinstance(item, Mapping):
                 continue
@@ -147,8 +280,19 @@ def format_vitals_banner(report: Mapping[str, Any]) -> str:
             hint = str(item.get("remediation") or get_remediation_hint(code)).strip()
             if hint:
                 lines.append(f"  -> Fix: {hint}")
-        rendered = "\n".join(lines)
+    if summary is not None:
+        lines.append(
+            f"[COMPOUNDING PROOF] provenance={summary['provenance']} "
+            f"measured={summary['measured_axes_count']}/{summary['total_axes_count']} "
+            f"freshness={_fmt_proof_val(summary['freshness_latest_utc'])} "
+            f"cost_usd={_fmt_proof_val(summary['cost_total_measured_usd'])} "
+            f"s0_share={_fmt_proof_val(summary['cost_zero_dollar_s0_share'])}"
+        )
+    rendered = "\n".join(lines)
     if os.environ.get("FRACTALPUS_OPS_DIR"):
+        extra: dict[str, Any] = {"format": "banner", "rendered_len": len(rendered)}
+        if summary is not None:
+            extra["compounding_provenance"] = summary["provenance"]
         _emit_reporting_telemetry(
             event="vitals.reporting.rendered",
             consumer_id="fractalpus.hooks.session_start",
@@ -157,7 +301,7 @@ def format_vitals_banner(report: Mapping[str, Any]) -> str:
             before="raw_report",
             after=f"banner_len={len(rendered)}",
             receipt_id=f"banner:{len(rendered)}",
-            extra_detail={"format": "banner", "rendered_len": len(rendered)},
+            extra_detail=extra,
         )
     return rendered
 
@@ -168,12 +312,42 @@ def _escape_md_cell(value: Any) -> str:
     return text.replace("|", "\\|")
 
 
-def format_vitals_markdown(report: Mapping[str, Any]) -> str:
+def _append_compounding_markdown(lines: list[str], summary: Mapping[str, Any]) -> None:
+    acc_eff = _fmt_proof_val(summary.get("accuracy_effective_ratio"))
+    acc_pert = _fmt_proof_val(summary.get("accuracy_perturbation_pass_rate"))
+    cost_usd = _fmt_proof_val(summary.get("cost_total_measured_usd"))
+    s0_share = _fmt_proof_val(summary.get("cost_zero_dollar_s0_share"))
+    speed_hit = _fmt_proof_val(summary.get("speed_s0_hit_rate"))
+    zero_cap = "uncapped" if summary.get("uncapped") else "capped"
+    lines.extend(
+        [
+            "",
+            "### 4-Axis Compounding Proof",
+            "",
+            "| Field | Value |",
+            "| :--- | :--- |",
+            f"| Provenance | `{_escape_md_cell(summary.get('provenance'))}` |",
+            f"| Measured Axes | `{summary.get('measured_axes_count', 0)}/{summary.get('total_axes_count', 4)}` |",
+            f"| Freshness | `{_escape_md_cell(_fmt_proof_val(summary.get('freshness_latest_utc')))}` |",
+            f"| Accuracy | `effective_ratio={_escape_md_cell(acc_eff)}, perturbation_pass_rate={_escape_md_cell(acc_pert)}` |",
+            f"| Cost | `total_usd={_escape_md_cell(cost_usd)}, zero_dollar_s0_share={_escape_md_cell(s0_share)}` |",
+            f"| Speed | `s0_hit_rate={_escape_md_cell(speed_hit)}` |",
+            f"| Zero-Cap | `{zero_cap}` |",
+        ]
+    )
+
+
+def format_vitals_markdown(
+    report: Mapping[str, Any],
+    *,
+    ops_dir: Path | str | None = None,
+) -> str:
     """Render a deterministic, single-screen Markdown vitals dashboard table."""
     status = str(report.get("status", "ok")).strip().upper() or "OK"
     health_state = str(report.get("health_state", "unknown")).strip() or "unknown"
     raw_alarms = report.get("alarms")
     alarms = [a for a in raw_alarms if isinstance(a, Mapping)] if isinstance(raw_alarms, list) else []
+    summary = extract_compounding_proof_summary(report, ops_dir=ops_dir)
 
     lines = [
         "## Meta-RSI Vitals",
@@ -190,6 +364,8 @@ def format_vitals_markdown(report: Mapping[str, Any]) -> str:
     lines.append("")
     if not alarms:
         lines.append("No active alarms.")
+        if summary is not None:
+            _append_compounding_markdown(lines, summary)
         return "\n".join(lines)
 
     lines.extend(
@@ -206,18 +382,36 @@ def format_vitals_markdown(report: Mapping[str, Any]) -> str:
         lines.append(
             f"| `{_escape_md_cell(severity)}` | `{_escape_md_cell(code)}` | {detail} | {hint} |"
         )
+    if summary is not None:
+        _append_compounding_markdown(lines, summary)
     return "\n".join(lines)
 
 
-def format_vitals_table(report: Mapping[str, Any]) -> str:
+def format_vitals_table(
+    report: Mapping[str, Any],
+    *,
+    ops_dir: Path | str | None = None,
+) -> str:
     """Render a compact aligned ASCII table summary for terminal output."""
     status = str(report.get("status", "ok")).strip().upper() or "OK"
     health_state = str(report.get("health_state", "unknown")).strip() or "unknown"
     raw_alarms = report.get("alarms")
     alarms = [a for a in raw_alarms if isinstance(a, Mapping)] if isinstance(raw_alarms, list) else []
+    summary = extract_compounding_proof_summary(report, ops_dir=ops_dir)
 
     def _sanitize(value: Any) -> str:
         return " ".join(str(value or "").splitlines()).strip()
+
+    def _compounding_line(proof: Mapping[str, Any]) -> str:
+        return (
+            f"Compounding Proof: provenance={_sanitize(proof.get('provenance'))} | "
+            f"axes={proof.get('measured_axes_count', 0)}/{proof.get('total_axes_count', 4)} | "
+            f"freshness={_fmt_proof_val(proof.get('freshness_latest_utc'))} | "
+            f"cost_usd={_fmt_proof_val(proof.get('cost_total_measured_usd'))} | "
+            f"s0_share={_fmt_proof_val(proof.get('cost_zero_dollar_s0_share'))} | "
+            f"s0_hit={_fmt_proof_val(proof.get('speed_s0_hit_rate'))} | "
+            f"uncapped={'yes' if proof.get('uncapped') else 'no'}"
+        )
 
     parts = [
         "META-RSI VITALS",
@@ -230,6 +424,8 @@ def format_vitals_table(report: Mapping[str, Any]) -> str:
     header = " | ".join(parts)
 
     if not alarms:
+        if summary is not None:
+            return f"{header}\nNo active alarms.\n{_compounding_line(summary)}"
         return f"{header}\nNo active alarms."
 
     headers = ("SEVERITY", "CODE", "DETAIL", "REMEDIATION")
@@ -251,10 +447,17 @@ def format_vitals_table(report: Mapping[str, Any]) -> str:
         "  ".join(row[i].ljust(widths[i]) for i in range(len(headers))).rstrip()
         for row in rows
     ]
-    return "\n".join([header, "", table_header, table_sep, *table_rows])
+    out_lines = [header, "", table_header, table_sep, *table_rows]
+    if summary is not None:
+        out_lines.append(_compounding_line(summary))
+    return "\n".join(out_lines)
 
 
-def format_vitals_oneline(report: Mapping[str, Any]) -> str:
+def format_vitals_oneline(
+    report: Mapping[str, Any],
+    *,
+    ops_dir: Path | str | None = None,
+) -> str:
     """Render a compact single-line KPI summary for hooks, headers, and CI logs."""
     def _sanitize(value: Any) -> str:
         return " ".join(str(value or "").splitlines()).strip()
@@ -268,6 +471,7 @@ def format_vitals_oneline(report: Mapping[str, Any]) -> str:
         for a in alarms
         if _sanitize(a.get("code", ""))
     })
+    summary = extract_compounding_proof_summary(report, ops_dir=ops_dir)
 
     parts = [
         f"vitals={status}",
@@ -278,15 +482,25 @@ def format_vitals_oneline(report: Mapping[str, Any]) -> str:
         parts.append(f"codes={','.join(codes)}")
     if report.get("elapsed_ms") is not None:
         parts.append(f"elapsed={_sanitize(report.get('elapsed_ms'))}ms")
+    if summary is not None:
+        parts.append(
+            f"compounding={_sanitize(summary['provenance'])}:"
+            f"{summary['measured_axes_count']}/{summary['total_axes_count']}"
+        )
     return " ".join(parts)
 
 
-def format_vitals_json_summary(report: Mapping[str, Any]) -> dict[str, Any]:
+def format_vitals_json_summary(
+    report: Mapping[str, Any],
+    *,
+    ops_dir: Path | str | None = None,
+) -> dict[str, Any]:
     """Return a compact deterministic JSON KPI summary for shift handoffs."""
     status = str(report.get("status", "ok")).strip().lower() or "ok"
     raw_alarms = report.get("alarms")
     alarms = [a for a in raw_alarms if isinstance(a, Mapping)] if isinstance(raw_alarms, list) else []
     alarm_codes = sorted({str(a.get("code", "")).strip() for a in alarms if str(a.get("code", "")).strip()})
+    summary = extract_compounding_proof_summary(report, ops_dir=ops_dir)
 
     raw_hints = report.get("remediation_hints")
     hints_map = raw_hints if isinstance(raw_hints, Mapping) else {}
@@ -311,6 +525,14 @@ def format_vitals_json_summary(report: Mapping[str, Any]) -> dict[str, Any]:
         recommended_action = "review_advisories"
 
     if os.environ.get("FRACTALPUS_OPS_DIR"):
+        extra_detail: dict[str, Any] = {
+            "format": "json_summary",
+            "status": status,
+            "alarms_count": len(alarms),
+            "recommended_action": recommended_action,
+        }
+        if summary is not None:
+            extra_detail["compounding_provenance"] = summary["provenance"]
         _emit_reporting_telemetry(
             event="vitals.reporting.rendered",
             consumer_id="fractalpus.shift_handoff",
@@ -319,21 +541,19 @@ def format_vitals_json_summary(report: Mapping[str, Any]) -> dict[str, Any]:
             before="raw_report",
             after=f"status={status}:alarms={len(alarms)}:action={recommended_action}",
             receipt_id=f"json_summary:{status}:{len(alarms)}:{recommended_action}",
-            extra_detail={
-                "format": "json_summary",
-                "status": status,
-                "alarms_count": len(alarms),
-                "recommended_action": recommended_action,
-            },
+            extra_detail=extra_detail,
         )
 
-    return {
+    result: dict[str, Any] = {
         "alarm_codes": alarm_codes,
         "alarm_count": len(alarms),
         "recommended_action": recommended_action,
         "remediation_count": len(remediation_codes),
         "status": status,
     }
+    if summary is not None:
+        result["compounding_proof"] = summary
+    return result
 
 
 def compute_baseline_diff(

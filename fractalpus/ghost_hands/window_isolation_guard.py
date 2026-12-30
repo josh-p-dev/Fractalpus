@@ -19,6 +19,7 @@ Provides:
 from __future__ import annotations
 
 import ctypes
+import re
 import subprocess
 import sys
 import time
@@ -46,6 +47,11 @@ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 SYNCHRONIZE = 0x00100000
 WAIT_OBJECT_0 = 0x00000000
 STILL_ACTIVE = 259
+HUMAN_INPUT_YIELD_BUDGET_US: float = 14.2
+_PRIVATE_OSC_RPC_BYPASS_RE = re.compile(
+    r"\b(?:osc_bypass|pythonosc|private_rpc|jsonrpc_bypass|xmlrpc\.client)\b",
+    re.IGNORECASE,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -90,6 +96,25 @@ class WindowSnapshot:
     pid: int
     title: str
     visible: bool = True
+    bounds: tuple[int, int, int, int] = (0, 0, 0, 0)
+
+    @property
+    def rect(self) -> tuple[int, int, int, int]:
+        return self.bounds
+
+
+@dataclass(frozen=True)
+class HumanInputYieldTelemetry:
+    """Telemetry recorded by the lock-free human-input yield fast path."""
+
+    yield_triggered: bool
+    elapsed_us: float
+    budget_us: float = HUMAN_INPUT_YIELD_BUDGET_US
+    within_budget: bool = True
+    human_input_seq: int = 0
+    last_input_tick_ms: int | None = None
+    source: str = "none"
+    reason: str = "clear"
 
 
 @dataclass(frozen=True)
@@ -763,13 +788,137 @@ class IsolatedDesktopSession:
 # ---------------------------------------------------------------------------
 
 from fractalpus.ghost_hands.win_hdesk_studio_bridge import (
+    CanonLaw1Verdict,
     CanonLaw1ViolationError,
     FocusStealAuditResult,
     HumanTakeoverActiveError,
     HumanYieldPreemptionGate,
     StudioBridgeReceipt,
     WinHdeskStudioBridge,
+    enforce_canon_law_1,
 )
+
+
+class AtomicHumanInputYieldProbe:
+    """Lock-free fast-path human-input preemption probe (<= 14.2us)."""
+
+    def __init__(
+        self,
+        *,
+        budget_us: float = HUMAN_INPUT_YIELD_BUDGET_US,
+        input_tick_provider: Callable[[], int | None] | None = None,
+    ) -> None:
+        self.budget_us = float(budget_us)
+        self._active: bool = False
+        self._seq: int = 0
+        self._source: str = "none"
+        self._input_tick_provider = input_tick_provider
+        self._baseline_tick_ms: int | None = (
+            input_tick_provider() if input_tick_provider is not None else None
+        )
+
+    def signal_human_input(self, source: str = "hardware_input") -> int:
+        self._active = True
+        self._source = source
+        self._seq += 1
+        return self._seq
+
+    def clear_human_input(self) -> None:
+        self._active = False
+        self._source = "none"
+        if self._input_tick_provider is not None:
+            self._baseline_tick_ms = self._input_tick_provider()
+
+    @property
+    def is_human_input_active(self) -> bool:
+        return self._active
+
+    def check_yield_fast_path(self) -> HumanInputYieldTelemetry:
+        t0 = time.perf_counter_ns()
+        active = self._active
+        seq = self._seq
+        source = self._source
+        tick_ms: int | None = None
+        reason = "clear"
+        yield_triggered = active
+        if active:
+            reason = f"human_input_active:{source}"
+        if self._input_tick_provider is not None:
+            tick_ms = self._input_tick_provider()
+            if (
+                tick_ms is not None
+                and self._baseline_tick_ms is not None
+                and tick_ms > self._baseline_tick_ms
+            ):
+                yield_triggered = True
+                if source == "none":
+                    source = "input_tick_advanced"
+                reason = "input_tick_advanced"
+        t1 = time.perf_counter_ns()
+        elapsed_us = (t1 - t0) / 1000.0
+        return HumanInputYieldTelemetry(
+            yield_triggered=yield_triggered,
+            elapsed_us=elapsed_us,
+            budget_us=self.budget_us,
+            within_budget=elapsed_us <= self.budget_us,
+            human_input_seq=seq,
+            last_input_tick_ms=tick_ms,
+            source=source,
+            reason=reason,
+        )
+
+    def assert_no_human_input_yield(
+        self,
+        *,
+        action: str = "hardware_input",
+    ) -> HumanInputYieldTelemetry:
+        telemetry = self.check_yield_fast_path()
+        if telemetry.yield_triggered:
+            raise HumanTakeoverActiveError(
+                f"Human input yield triggered during {action} "
+                f"(source={telemetry.source}, elapsed_us={telemetry.elapsed_us:.3f}, "
+                f"budget_us={telemetry.budget_us:.3f})",
+                details={
+                    "elapsed_us": telemetry.elapsed_us,
+                    "budget_us": telemetry.budget_us,
+                    "source": telemetry.source,
+                    "action": action,
+                    "human_input_seq": telemetry.human_input_seq,
+                    "reason": telemetry.reason,
+                },
+            )
+        return telemetry
+
+
+def enforce_canon_law_1_hardened(
+    command_or_action: Sequence[str] | str,
+    *,
+    action_kind: str = "hardware_input",
+    surface: str = "desktop",
+) -> CanonLaw1Verdict:
+    """Enforce Canon Law 1 and reject private OSC/RPC bypass attempts."""
+    verdict = enforce_canon_law_1(
+        command_or_action,
+        action_kind=action_kind,
+        surface=surface,
+    )
+    rendered = (
+        command_or_action
+        if isinstance(command_or_action, str)
+        else " ".join(str(part) for part in command_or_action)
+    )
+    match = _PRIVATE_OSC_RPC_BYPASS_RE.search(rendered)
+    if match is not None:
+        raise CanonLaw1ViolationError(
+            f"Canon Law 1 violation: private OSC/RPC bypass token {match.group(0)!r} detected",
+            details={
+                "violated_rule": "private_osc_rpc_bypass",
+                "matched_token": match.group(0),
+                "action_kind": action_kind,
+                "surface": surface,
+            },
+        )
+    return verdict
 
 
 class WindowIsolationGuard:
@@ -784,6 +933,7 @@ class WindowIsolationGuard:
         snapshot_fn: Callable[[], Desktop1Snapshot] | None = None,
         studio_bridge: WinHdeskStudioBridge | None = None,
         yield_gate: HumanYieldPreemptionGate | None = None,
+        human_input_probe: AtomicHumanInputYieldProbe | None = None,
     ) -> None:
         self.session = IsolatedDesktopSession(name=name, dry_run=dry_run)
         self.studio_bridge = studio_bridge or WinHdeskStudioBridge(
@@ -792,6 +942,8 @@ class WindowIsolationGuard:
             yield_gate=yield_gate,
         )
         self.yield_gate = self.studio_bridge.yield_gate
+        self.human_input_probe = human_input_probe or AtomicHumanInputYieldProbe()
+        self.last_yield_telemetry: HumanInputYieldTelemetry | None = None
         self.fail_on_leak = bool(fail_on_leak)
         self._snapshot_fn = snapshot_fn
         self.before_snapshot: Desktop1Snapshot = Desktop1Snapshot()
@@ -814,6 +966,20 @@ class WindowIsolationGuard:
         self.studio_bridge.acquire_lease()
         return self
 
+    def check_human_input_yield(
+        self,
+        *,
+        action: str = "hardware_input",
+        raise_on_yield: bool = False,
+    ) -> HumanInputYieldTelemetry:
+        """Run the lock-free human-input yield probe and record telemetry."""
+        if raise_on_yield:
+            telemetry = self.human_input_probe.assert_no_human_input_yield(action=action)
+        else:
+            telemetry = self.human_input_probe.check_yield_fast_path()
+        self.last_yield_telemetry = telemetry
+        return telemetry
+
     def launch(
         self,
         args: Sequence[str] | str,
@@ -823,6 +989,12 @@ class WindowIsolationGuard:
         hide_window: bool = False,
     ) -> IsolatedProcessHandle:
         """Spawn a child process strictly inside the isolated HDESK & Job Object."""
+        self.check_human_input_yield(action="process_launch", raise_on_yield=True)
+        enforce_canon_law_1_hardened(
+            args,
+            action_kind="process_launch",
+            surface="desktop",
+        )
         self.studio_bridge.validate_action(
             args,
             action_kind="process_launch",
@@ -857,6 +1029,25 @@ class WindowIsolationGuard:
             leak_report=report,
         )
         return report
+
+    def verify_zero_px_focus_invariance(
+        self,
+        *,
+        suspect_title_substrings: Iterable[str] = (),
+        raise_on_violation: bool | None = None,
+    ) -> FocusStealAuditResult:
+        """Run leak checks and verify zero-px Desktop-1 focus invariance."""
+        self.check_leaks(suspect_title_substrings=suspect_title_substrings)
+        audit = self.last_focus_audit
+        if audit is None:
+            raise DesktopLeakError("Focus-steal audit did not produce a result.")
+        should_raise = self.fail_on_leak if raise_on_violation is None else bool(raise_on_violation)
+        if should_raise and not audit.invariant_held:
+            raise DesktopLeakError(
+                "Zero-px Desktop-1 focus invariance violated.",
+                details={"invariant_held": False, "tracked_pids": sorted(self.tracked_pids)},
+            )
+        return audit
 
     def probe_window(
         self,
@@ -897,16 +1088,20 @@ class WindowIsolationGuard:
 __all__ = [
     "CREATE_SUSPENDED",
     "DESKTOP_ALL_ACCESS",
+    "HUMAN_INPUT_YIELD_BUDGET_US",
     "IS_WINDOWS",
     "JOB_OBJECT_EXTENDED_LIMIT_INFORMATION",
     "JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE",
     "SMTO_ABORTIFHUNG",
     "WM_NULL",
+    "AtomicHumanInputYieldProbe",
+    "CanonLaw1Verdict",
     "CanonLaw1ViolationError",
     "Desktop1Snapshot",
     "DesktopLeakError",
     "DesktopLeakReport",
     "FocusStealAuditResult",
+    "HumanInputYieldTelemetry",
     "HumanTakeoverActiveError",
     "HumanYieldPreemptionGate",
     "HungWindowError",
@@ -920,6 +1115,7 @@ __all__ = [
     "WindowIsolationGuard",
     "WindowSnapshot",
     "detect_desktop1_leaks",
+    "enforce_canon_law_1_hardened",
     "is_pid_alive",
     "probe_window_responsiveness",
     "snapshot_desktop1_windows",

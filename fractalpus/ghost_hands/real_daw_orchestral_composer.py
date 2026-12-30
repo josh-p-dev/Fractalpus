@@ -234,6 +234,7 @@ def build_lmms_config_xml(
         f"<lmms version={quoteattr(lmms_ver)}>\n"
         f"  <app showsplash={quoteattr(splash_val)} displaydbfs=\"0\"/>\n"
         f"  <mixer audioiface={quoteattr(audio_iface)} framesperaudiobuffer=\"256\" hqaudio=\"0\"/>\n"
+        '  <audiopulseaudio device="" channels="2"/>\n'
         f"  <paths workingdir={quoteattr(working_dir)} sf2dir={quoteattr(sf2_dir)}/>\n"
         "</lmms>\n"
     )

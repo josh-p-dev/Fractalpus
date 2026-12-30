@@ -73,6 +73,23 @@ _STANDALONE_HOOK_NAMES: frozenset[str] = frozenset({
     "fractalpus-native-hooks",
 })
 
+_MEMORY_CONE_S0_BIN_ENV = "FRACTALPUS_MEMORY_CONE_S0_BIN"
+_MEMORY_CONE_S0_REL_CANDIDATES: tuple[str, ...] = (
+    "fractalpus-native/memory_cone_s0/target/release",
+    "fractalpus-native/memory_cone_s0/target/debug",
+    "fractalpus-native/target/release",
+    ".ops/native",
+)
+
+_S1_S2_SMARTSCRIPTS_TRIGGER_KEYS: frozenset[str] = frozenset({
+    "s1_trigger",
+    "s2_trigger",
+    "smartscript",
+    "smartscripts",
+    "jev_rerank",
+    "require_s1_s2",
+})
+
 
 @dataclass(frozen=True)
 class HookDispatchResult:
@@ -196,6 +213,126 @@ def resolve_native_hooks_binary(
                     return candidate
 
     return None
+
+
+def resolve_memory_cone_s0_binary(repo_root: str | Path | None = None) -> Path | None:
+    """Resolve the Pure-Blood S0 ``memory_cone_s0`` binary, or return ``None``."""
+    if _is_truthy_env("FRACTALPUS_DISABLE_NATIVE_HOOKS") or _is_truthy_env(
+        "FRACTALPUS_DISABLE_NATIVE_BLOOD"
+    ):
+        return None
+
+    env_override = os.environ.get(_MEMORY_CONE_S0_BIN_ENV)
+    if env_override is not None and env_override.strip():
+        candidate = Path(env_override.strip()).expanduser()
+        if candidate.is_file():
+            try:
+                return candidate.resolve()
+            except OSError:
+                return candidate
+        return None
+
+    roots: list[Path] = []
+    if repo_root is not None:
+        roots.append(Path(repo_root))
+    if _PLUGIN_ROOT not in roots:
+        roots.append(_PLUGIN_ROOT)
+
+    for root in roots:
+        for rel_dir in _MEMORY_CONE_S0_REL_CANDIDATES:
+            for filename in _candidate_filenames("memory_cone_s0"):
+                candidate = root / rel_dir / filename
+                if candidate.is_file():
+                    try:
+                        return candidate.resolve()
+                    except OSError:
+                        return candidate
+
+    return None
+
+
+def _frame_hook_event_python(event_type: str, fallback_reason: str) -> dict[str, Any]:
+    canonical_event, phase = normalize_hook_event(event_type)
+    return {
+        "ok": True,
+        "engine": "python_fallback",
+        "native_used": False,
+        "event_type": canonical_event,
+        "phase": phase,
+        "preserve_s1_s2_smartscripts": True,
+        "fallback_reason": fallback_reason,
+    }
+
+
+def frame_hook_event_s0(
+    event_type: str,
+    *,
+    repo_root: str | Path | None = None,
+    timeout_s: float = 1.0,
+) -> dict[str, Any]:
+    """Frame a hook event via Pure-Blood S0 ``memory_cone_s0``, falling back to Python."""
+    if _is_truthy_env("FRACTALPUS_DISABLE_NATIVE_HOOKS") or _is_truthy_env(
+        "FRACTALPUS_DISABLE_NATIVE_BLOOD"
+    ):
+        return _frame_hook_event_python(event_type, "native_hooks_disabled")
+
+    bin_path = resolve_memory_cone_s0_binary(repo_root=repo_root)
+    if bin_path is None:
+        return _frame_hook_event_python(event_type, "memory_cone_s0_not_found")
+
+    cmd = [str(bin_path), "frame-hook", str(event_type)]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            shell=False,
+            check=False,
+            timeout=timeout_s,
+            creationflags=_WIN32_NO_WINDOW,
+        )
+    except Exception as exc:  # noqa: BLE001 - fail-closed fallback to Python
+        return _frame_hook_event_python(event_type, f"native_error:{type(exc).__name__}:{exc}")
+
+    if proc.returncode != 0:
+        return _frame_hook_event_python(event_type, f"native_exit:{proc.returncode}")
+
+    stdout = (proc.stdout or "").strip()
+    if not stdout:
+        return _frame_hook_event_python(event_type, "native_empty_stdout")
+
+    try:
+        parsed = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        return _frame_hook_event_python(event_type, f"native_invalid_json:{exc.msg}")
+
+    if not isinstance(parsed, dict):
+        return _frame_hook_event_python(event_type, "native_non_object_json")
+
+    raw_event = parsed.get("event_type") or event_type
+    try:
+        canonical_event, canonical_phase = normalize_hook_event(str(raw_event))
+    except ValueError:
+        return _frame_hook_event_python(event_type, "native_invalid_event_type")
+
+    phase = str(parsed.get("phase") or canonical_phase)
+    return {
+        "ok": True,
+        "engine": "blood_s0",
+        "native_used": True,
+        "event_type": canonical_event,
+        "phase": phase,
+        "preserve_s1_s2_smartscripts": True,
+    }
+
+
+def _payload_has_s1_s2_trigger(payload: dict[str, Any] | None) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    for key in _S1_S2_SMARTSCRIPTS_TRIGGER_KEYS:
+        if key in payload and payload[key] not in (None, False, "", [], {}):
+            return True
+    return False
 
 
 def build_native_command(bin_path: str | Path, event_type: str) -> list[str]:
@@ -359,17 +496,24 @@ def dispatch_hook_event(
             native_bin_str = str(native_bin)
             ok, resp, reason = _dispatch_native(native_bin, phase, payload, native_timeout_s)
             if ok:
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                return HookDispatchResult(
-                    ok=True,
-                    event_type=canonical_event,
-                    phase=phase,
-                    backend="native_s0",
-                    response=resp,
-                    elapsed_ms=elapsed_ms,
-                    native_bin=native_bin_str,
-                    fallback_reason="",
-                )
+                if (
+                    canonical_event in ("PreInvocation", "PreToolUse")
+                    and not resp
+                    and _payload_has_s1_s2_trigger(payload)
+                ):
+                    reasons.append("native_empty_s1_s2_passthrough")
+                else:
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    return HookDispatchResult(
+                        ok=True,
+                        event_type=canonical_event,
+                        phase=phase,
+                        backend="native_s0",
+                        response=resp,
+                        elapsed_ms=elapsed_ms,
+                        native_bin=native_bin_str,
+                        fallback_reason="",
+                    )
             if reason:
                 reasons.append(reason)
         else:

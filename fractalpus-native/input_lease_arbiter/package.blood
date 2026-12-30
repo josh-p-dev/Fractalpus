@@ -1,0 +1,6 @@
+Package {
+    name: "input_lease_arbiter"
+    version: "0.1.0"
+    entry: "input_lease_arbiter.main"
+    caps: [.Clock, .Env, .Random, .Stdio]
+}

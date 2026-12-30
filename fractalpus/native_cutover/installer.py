@@ -6,21 +6,24 @@ Zero hardcoded usernames or machine-local paths.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import errno
 import hmac
 import ipaddress
 import json
 import os
-from pathlib import Path
 import re
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
-from typing import Any, Callable, Sequence
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 from fractalpus.native_cutover.manifest import (
     ALL_NATIVE_TARGETS,
@@ -37,6 +40,7 @@ from fractalpus.native_cutover.manifest import (
     check_host_abi_preflight,
     installed_binary_name,
     parse_sha256sums,
+    refresh_dual_sha256sums,
     resolve_host_platform,
     sha256_file,
     verify_binary_sha256,
@@ -357,6 +361,295 @@ def _run_smoke_test(target: str, binary_path: Path, *, timeout: float = _SMOKE_T
     }
 
 
+def _is_locked_file_error(exc: BaseException) -> bool:
+    """Return True if ``exc`` indicates a locked/in-use file on Windows or POSIX."""
+    if isinstance(exc, PermissionError):
+        return True
+    if isinstance(exc, OSError):
+        winerror = getattr(exc, "winerror", None)
+        if winerror in (5, 32):
+            return True
+        if exc.errno in (errno.EACCES, errno.EBUSY):
+            return True
+    return False
+
+
+def replace_file_rename_aside(
+    src: Path | str,
+    dest: Path | str,
+    *,
+    make_executable: bool = True,
+) -> dict[str, Any]:
+    """Atomically replace ``dest`` with ``src``, using Windows-safe rename-aside if locked."""
+    src_path = Path(src)
+    dest_path = Path(dest)
+    tmp_path: Path | None = None
+    try:
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = dest_path.parent / f".tmp.{dest_path.name}.{os.getpid()}.{secrets.token_hex(4)}"
+        shutil.copy2(src_path, tmp_path)
+        if make_executable and os.name != "nt":
+            os.chmod(tmp_path, 0o755)
+        try:
+            os.replace(tmp_path, dest_path)
+            tmp_path = None
+            return {
+                "ok": True,
+                "path": str(dest_path),
+                "method": "atomic_replace",
+                "aside_path": None,
+            }
+        except OSError as exc:
+            if not _is_locked_file_error(exc) or not dest_path.exists():
+                raise
+            aside_path = (
+                dest_path.parent / f"{dest_path.name}.old.{os.getpid()}.{secrets.token_hex(4)}"
+            )
+            os.replace(dest_path, aside_path)
+            try:
+                os.replace(tmp_path, dest_path)
+                tmp_path = None
+            except Exception:
+                # Best-effort restore of the previous file if final replace fails.
+                if aside_path.exists() and not dest_path.exists():
+                    try:
+                        os.replace(aside_path, dest_path)
+                    except OSError:
+                        pass
+                raise
+            try:
+                aside_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return {
+                "ok": True,
+                "path": str(dest_path),
+                "method": "rename_aside",
+                "aside_path": str(aside_path),
+            }
+    except Exception as exc:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return {
+            "ok": False,
+            "path": str(dest_path),
+            "method": "failed",
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+
+def _slot_dedupe_key(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def discover_native_binary_slots(
+    *,
+    primary_dir: Path | str | None = None,
+    repo_root: Path | str | None = None,
+    home_dir: Path | str | None = None,
+    python_executable: Path | str | None = None,
+    binary_name: str | None = None,
+    extra_slots: Sequence[Path | str] | None = None,
+    include_ambient: bool = True,
+) -> list[Path]:
+    """Discover deduplicated native binary slot directories."""
+    slots: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(candidate: Path | str | None, *, require_exists: bool) -> None:
+        if candidate is None:
+            return
+        raw = str(candidate).strip()
+        if not raw:
+            return
+        p = Path(raw)
+        if require_exists and not p.is_dir():
+            return
+        key = _slot_dedupe_key(p)
+        if key in seen:
+            return
+        seen.add(key)
+        slots.append(p)
+
+    _add(primary_dir, require_exists=False)
+    if extra_slots is not None:
+        for extra in extra_slots:
+            _add(extra, require_exists=False)
+
+    if repo_root is not None:
+        _add(Path(repo_root) / ".ops" / "native", require_exists=True)
+
+    if include_ambient:
+        py_exe = Path(python_executable or sys.executable)
+        py_dir = py_exe.parent
+        _add(py_dir / ("Scripts" if os.name == "nt" else "bin"), require_exists=True)
+        _add(py_dir, require_exists=True)
+
+        home = Path(home_dir) if home_dir is not None else Path.home()
+        _add(home / ".local" / "bin", require_exists=True)
+        _add(home / ".config" / "fractalpus" / "bin", require_exists=True)
+
+        env_bin_dir = os.environ.get("FRACTALPUS_NATIVE_BIN_DIR", "").strip()
+        if env_bin_dir:
+            _add(env_bin_dir, require_exists=True)
+
+        if os.name == "nt":
+            local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+            if local_app_data:
+                _add(Path(local_app_data) / "Programs" / "Fractalpus" / "bin", require_exists=True)
+                _add(Path(local_app_data) / "fractalpus" / "bin", require_exists=True)
+
+        if binary_name:
+            found = shutil.which(binary_name)
+            if found:
+                _add(Path(found).parent, require_exists=True)
+
+    return slots
+
+
+def mirror_installed_native_binary(
+    source_binary: Path | str,
+    *,
+    target: str,
+    platform_name: str,
+    sha256: str | None = None,
+    slots: Sequence[Path | str] | None = None,
+    primary_dir: Path | str | None = None,
+    repo_root: Path | str | None = None,
+    home_dir: Path | str | None = None,
+    python_executable: Path | str | None = None,
+    extra_slots: Sequence[Path | str] | None = None,
+    include_ambient: bool = True,
+    ops_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Mirror an installed native binary across discovered slots with dual SHA256SUMS parity."""
+    src_path = Path(source_binary)
+    actual_sha = sha256 or sha256_file(src_path)
+    asset_name = asset_name_for(target, platform_name)
+    installed_name = installed_binary_name(target, platform_name)
+
+    if slots is not None:
+        resolved_slots: list[Path] = []
+        seen: set[str] = set()
+        for slot in slots:
+            p = Path(slot)
+            key = _slot_dedupe_key(p)
+            if key not in seen:
+                seen.add(key)
+                resolved_slots.append(p)
+    else:
+        resolved_slots = discover_native_binary_slots(
+            primary_dir=primary_dir,
+            repo_root=repo_root,
+            home_dir=home_dir,
+            python_executable=python_executable,
+            binary_name=installed_name,
+            extra_slots=extra_slots,
+            include_ambient=include_ambient,
+        )
+
+    slot_results: list[dict[str, Any]] = []
+    mirrored_slots: list[str] = []
+    unwritable_slots: list[str] = []
+    primary_ok = True
+    primary_key = _slot_dedupe_key(Path(primary_dir)) if primary_dir is not None else None
+
+    for slot in resolved_slots:
+        slot_key = _slot_dedupe_key(slot)
+        dest_path = slot / installed_name
+        try:
+            try:
+                is_self = src_path.resolve() == dest_path.resolve()
+            except OSError:
+                is_self = False
+
+            if is_self:
+                copy_res: dict[str, Any] = {
+                    "ok": True,
+                    "path": str(dest_path),
+                    "method": "self_skip",
+                    "aside_path": None,
+                }
+            else:
+                copy_res = replace_file_rename_aside(src_path, dest_path, make_executable=True)
+
+            if not copy_res.get("ok"):
+                err = str(copy_res.get("error") or "replace_failed")
+                entry: dict[str, Any] = {
+                    "slot": str(slot),
+                    "ok": False,
+                    "reason": "unwritable_slot",
+                    "error": err,
+                    "copy": copy_res,
+                }
+                slot_results.append(entry)
+                unwritable_slots.append(str(slot))
+                if primary_key is not None and slot_key == primary_key:
+                    primary_ok = False
+                continue
+
+            sums_receipt = refresh_dual_sha256sums(
+                slot,
+                target=target,
+                platform_name=platform_name,
+                sha256=actual_sha,
+                include_prefixed_file=True,
+            )
+            slot_results.append(
+                {
+                    "slot": str(slot),
+                    "ok": True,
+                    "method": copy_res.get("method"),
+                    "path": str(dest_path),
+                    "sha256sums": sums_receipt,
+                }
+            )
+            mirrored_slots.append(str(slot))
+        except (PermissionError, OSError) as exc:
+            slot_results.append(
+                {
+                    "slot": str(slot),
+                    "ok": False,
+                    "reason": "unwritable_slot",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+            unwritable_slots.append(str(slot))
+            if primary_key is not None and slot_key == primary_key:
+                primary_ok = False
+
+    any_ok_or_empty = bool(mirrored_slots) or not resolved_slots
+    _emit_installer_telemetry(
+        action="mirror_native_slots",
+        version=target,
+        platform=platform_name,
+        effective=any_ok_or_empty,
+        before=f"source:{src_path.name}",
+        after=f"mirrored:{len(mirrored_slots)}:unwritable:{len(unwritable_slots)}",
+        receipt_id=f"mirror:{target}:{platform_name}:{actual_sha[:12]}",
+        ops_dir=ops_dir,
+        extra_detail={
+            "mirrored_count": len(mirrored_slots),
+            "unwritable_count": len(unwritable_slots),
+            "asset_name": asset_name,
+            "installed_name": installed_name,
+        },
+    )
+    return {
+        "ok": any_ok_or_empty,
+        "primary_ok": primary_ok,
+        "mirrored_slots": mirrored_slots,
+        "unwritable_slots": unwritable_slots,
+        "slot_results": slot_results,
+        "sha256": actual_sha,
+        "asset_name": asset_name,
+        "installed_name": installed_name,
+    }
+
+
 @dataclass(frozen=True)
 class InstallResult:
     """Result record returned by ``NativeBinaryInstaller`` install operations."""
@@ -375,6 +668,7 @@ class InstallResult:
     rolled_back: bool = False
     binary_mode: str = "none"
     verified: bool = False
+    mirror_receipt: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -392,6 +686,7 @@ class InstallResult:
             "rolled_back": self.rolled_back,
             "binary_mode": self.binary_mode,
             "verified": self.verified,
+            "mirror_receipt": dict(self.mirror_receipt) if self.mirror_receipt is not None else None,
         }
 
 
@@ -428,6 +723,11 @@ class NativeBinaryInstaller:
         targets: Sequence[str] | None = None,
         smoke_test: bool = True,
         check_abi: bool = True,
+        mirror_slots: bool = False,
+        extra_mirror_slots: Sequence[Path | str] | None = None,
+        repo_root: Path | str | None = None,
+        home_dir: Path | str | None = None,
+        python_executable: Path | str | None = None,
     ) -> InstallResult:
         clean_version = _validate_version(version)
         resolved_platform = platform_name if platform_name is not None else resolve_host_platform()
@@ -603,11 +903,19 @@ class NativeBinaryInstaller:
                 use_installed_names=True,
             )
             staged_sums_path = staging_dir / SHA256SUMS_FILENAME
+            staged_main_sums_path = staging_dir / MAIN_RELEASE_SHA256SUMS_FILENAME
             staged_manifest_path = staging_dir / manifest_filename
             write_sha256sums(
                 staged_manifest.entries,
                 staged_sums_path,
                 use_installed_names=True,
+                include_dual_entries=True,
+            )
+            write_sha256sums(
+                staged_manifest.entries,
+                staged_main_sums_path,
+                use_installed_names=True,
+                include_dual_entries=True,
             )
             staged_manifest.write_json(staged_manifest_path)
 
@@ -619,22 +927,77 @@ class NativeBinaryInstaller:
                 if not vr.verified:
                     return _fail(f"staging_manifest_verification_failed:{name}:{vr.reason}")
 
+            promoted_in_place = False
             if target_dir.exists():
                 backup_dir = self.install_root / f".backup-{clean_version}-{token}"
-                os.replace(target_dir, backup_dir)
+                try:
+                    os.replace(target_dir, backup_dir)
+                except OSError as exc:
+                    if not _is_locked_file_error(exc):
+                        raise
+                    promoted_in_place = True
+                    backup_dir = None
+                    for target in selected_targets:
+                        dest_name = installed_binary_name(target, resolved_platform)
+                        res = replace_file_rename_aside(
+                            staged_paths[target],
+                            target_dir / dest_name,
+                            make_executable=True,
+                        )
+                        if not res.get("ok"):
+                            return _fail(f"in_place_promote_failed:{target}:{res.get('error')}")
+                    for meta_path in (staged_sums_path, staged_main_sums_path, staged_manifest_path):
+                        meta_res = replace_file_rename_aside(
+                            meta_path,
+                            target_dir / meta_path.name,
+                            make_executable=False,
+                        )
+                        if not meta_res.get("ok"):
+                            return _fail(
+                                f"in_place_promote_failed:{meta_path.name}:{meta_res.get('error')}"
+                            )
 
-            try:
-                os.replace(staging_dir, target_dir)
-            except Exception as exc:
-                if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
-                    try:
-                        os.replace(backup_dir, target_dir)
-                    except OSError:
-                        pass
-                return _fail(f"atomic_promote_failed:{exc}")
+            if not promoted_in_place:
+                try:
+                    os.replace(staging_dir, target_dir)
+                except Exception as exc:
+                    if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
+                        try:
+                            os.replace(backup_dir, target_dir)
+                        except OSError:
+                            pass
+                    return _fail(f"atomic_promote_failed:{exc}")
 
             if backup_dir is not None and backup_dir.exists():
                 shutil.rmtree(backup_dir, ignore_errors=True)
+
+            mirror_receipt: dict[str, Any] | None = None
+            if mirror_slots:
+                include_ambient = not (
+                    bool(os.environ.get("PYTEST_CURRENT_TEST"))
+                    and home_dir is None
+                    and extra_mirror_slots is None
+                )
+                per_target_receipts: dict[str, dict[str, Any]] = {}
+                for target in selected_targets:
+                    dest_name = installed_binary_name(target, resolved_platform)
+                    per_target_receipts[target] = mirror_installed_native_binary(
+                        target_dir / dest_name,
+                        target=target,
+                        platform_name=resolved_platform,
+                        sha256=verified_hashes.get(target),
+                        primary_dir=target_dir,
+                        repo_root=repo_root,
+                        home_dir=home_dir,
+                        python_executable=python_executable,
+                        extra_slots=extra_mirror_slots,
+                        include_ambient=include_ambient,
+                        ops_dir=self.ops_dir,
+                    )
+                mirror_receipt = {
+                    "ok": all(r.get("ok") for r in per_target_receipts.values()),
+                    "targets": per_target_receipts,
+                }
 
             _emit_installer_telemetry(
                 action="install_from_dist",
@@ -666,6 +1029,7 @@ class NativeBinaryInstaller:
                 rolled_back=False,
                 binary_mode=binary_mode,
                 verified=True,
+                mirror_receipt=mirror_receipt,
             )
         except Exception as exc:
             return _fail(f"install_error:{exc}")
@@ -684,6 +1048,11 @@ class NativeBinaryInstaller:
         smoke_test: bool = True,
         check_abi: bool = True,
         timeout: float = 60.0,
+        mirror_slots: bool = True,
+        extra_mirror_slots: Sequence[Path | str] | None = None,
+        repo_root: Path | str | None = None,
+        home_dir: Path | str | None = None,
+        python_executable: Path | str | None = None,
     ) -> InstallResult:
         clean_version = _validate_version(version)
         clean_repo = _validate_repo(repo)
@@ -766,6 +1135,11 @@ class NativeBinaryInstaller:
                 targets=selected_targets,
                 smoke_test=smoke_test,
                 check_abi=check_abi,
+                mirror_slots=mirror_slots,
+                extra_mirror_slots=extra_mirror_slots,
+                repo_root=repo_root,
+                home_dir=home_dir,
+                python_executable=python_executable,
             )
 
     def install_unified_from_github_release(
@@ -778,6 +1152,11 @@ class NativeBinaryInstaller:
         smoke_test: bool = True,
         check_abi: bool = True,
         timeout: float = 60.0,
+        mirror_slots: bool = True,
+        extra_mirror_slots: Sequence[Path | str] | None = None,
+        repo_root: Path | str | None = None,
+        home_dir: Path | str | None = None,
+        python_executable: Path | str | None = None,
     ) -> InstallResult:
         clean_version = _validate_version(version)
         clean_repo = _validate_repo(repo)
@@ -876,6 +1255,11 @@ class NativeBinaryInstaller:
                 targets=(UNIFIED_BINARY_TARGET,),
                 smoke_test=smoke_test,
                 check_abi=check_abi,
+                mirror_slots=mirror_slots,
+                extra_mirror_slots=extra_mirror_slots,
+                repo_root=repo_root,
+                home_dir=home_dir,
+                python_executable=python_executable,
             )
 
     def verify_installed(

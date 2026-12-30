@@ -11,6 +11,7 @@ import json
 import math
 import re
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -590,4 +591,90 @@ def audit_blood_conversion(
     }
 
 
-__all__ = ["audit_blood_conversion", "discover_blood_crates"]
+def pair_blood_coverage_with_scaling(
+    audit_report: Mapping[str, Any],
+    scaling_receipt: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Pair a Blood S0 conversion audit report with a superlinear scaling receipt."""
+    raw_summary = audit_report.get("summary")
+    summary: Mapping[str, Any] = raw_summary if isinstance(raw_summary, Mapping) else {}
+
+    raw_domains = audit_report.get("domains")
+    domains: Mapping[str, Any] = raw_domains if isinstance(raw_domains, Mapping) else {}
+
+    total_native_calls = 0
+    total_calls = 0
+    speedups: list[float] = []
+    rss_savings: list[float] = []
+
+    for metrics in domains.values():
+        if not isinstance(metrics, Mapping):
+            continue
+        total_native_calls += int(metrics.get("native_calls") or 0)
+        total_calls += int(metrics.get("total_calls") or 0)
+        sf = _as_float(metrics.get("speedup_factor"))
+        if sf is not None:
+            speedups.append(sf)
+        rss = _as_float(metrics.get("rss_savings_mb"))
+        if rss is not None:
+            rss_savings.append(rss)
+
+    active_native_hit_rate = round(total_native_calls / total_calls, 4) if total_calls > 0 else 0.0
+    mean_speedup_factor = _mean(speedups)
+    mean_rss_savings_mb = _mean(rss_savings)
+    gate_passed = bool(audit_report.get("gate_passed", False))
+
+    raw_verdict = scaling_receipt.get("verdict")
+    verdict: Mapping[str, Any] = raw_verdict if isinstance(raw_verdict, Mapping) else {}
+    verdict_passed = bool(verdict.get("passed", False))
+
+    raw_headroom = scaling_receipt.get("headroom_curve")
+    headroom: Mapping[str, Any] = raw_headroom if isinstance(raw_headroom, Mapping) else {}
+
+    scaling_tier = str(scaling_receipt.get("verification_tier") or "unit_verified")
+    blood_ledger_live = (
+        bool(audit_report.get("ledger_present", False))
+        and int(audit_report.get("terminal_event_count", 0)) > 0
+    )
+    combined_verification_tier = (
+        "live_verified" if scaling_tier == "live_verified" and blood_ledger_live else "unit_verified"
+    )
+
+    return {
+        "schema_version": "1.0",
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "verification_tier": combined_verification_tier,
+        "honesty_breakdown": {
+            "scaling_verification_tier": scaling_tier,
+            "blood_ledger_live": blood_ledger_live,
+        },
+        "blood_coverage": {
+            "total_crates": int(summary.get("total_crates", 0)),
+            "compiled_crates": int(summary.get("compiled_crates", 0)),
+            "active_native_crates": int(summary.get("active_native_crates", 0)),
+            "degraded_crates": int(summary.get("degraded_crates", 0)),
+            "compilation_coverage_ratio": float(summary.get("compilation_coverage_ratio", 0.0)),
+            "active_native_hit_rate": active_native_hit_rate,
+            "mean_speedup_factor": mean_speedup_factor,
+            "mean_rss_savings_mb": mean_rss_savings_mb,
+            "gate_passed": gate_passed,
+        },
+        "scaling_summary": {
+            "passed": verdict_passed,
+            "peak_seats": verdict.get("peak_seats"),
+            "hit_rate_gain": verdict.get("hit_rate_gain"),
+            "cost_reduction_ratio": verdict.get("cost_reduction_ratio"),
+            "state_age_delta_ms": verdict.get("state_age_delta_ms"),
+            "sustainable_seats": headroom.get("sustainable_seats"),
+            "limiting_resource": headroom.get("limiting_resource"),
+            "snapshot_sha256": scaling_receipt.get("snapshot_sha256"),
+        },
+        "paired_ok": bool(gate_passed and verdict_passed),
+    }
+
+
+__all__ = [
+    "audit_blood_conversion",
+    "discover_blood_crates",
+    "pair_blood_coverage_with_scaling",
+]

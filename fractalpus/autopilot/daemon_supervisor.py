@@ -77,6 +77,15 @@ try:
 except ImportError:  # pragma: no cover - optional dependency
     psutil = None
 
+try:
+    from fractalpus.autopilot.heartbeat_cells.fast_ticks import (
+        fast_heartbeat_check,
+        fast_smartscript_crystallizer_prefilter,
+    )
+except ImportError:  # pragma: no cover - optional fast-tick module
+    fast_heartbeat_check = None  # type: ignore[assignment]
+    fast_smartscript_crystallizer_prefilter = None  # type: ignore[assignment]
+
 SUBSYSTEM_NAMES: tuple[str, ...] = (
     "merge_train",
     "heartbeat",
@@ -149,7 +158,16 @@ SUBPROCESS_ISOLATED_SUBSYSTEMS: frozenset[str] = frozenset(
     {"local_self_upgrade", "release_train", "doctrine_capture"}
 )
 ASYNC_BACKGROUND_SUBSYSTEMS: frozenset[str] = frozenset(
-    {"local_self_upgrade", "orphan_reaper", "doctrine_capture", "proprioception", "rsi_living"}
+    {
+        "local_self_upgrade",
+        "orphan_reaper",
+        "doctrine_capture",
+        "proprioception",
+        "rsi_living",
+        "disk_worktree_watchdog",
+        "tick_organ_wiring",
+        "smartscript_crystallizer",
+    }
 )
 DEFAULT_ASYNC_GRACE_SECONDS: float = 0.05
 _CURRENT_IN_FLIGHT_STATE = threading.local()
@@ -809,13 +827,14 @@ class AutopilotDaemonSupervisor:
         cancel_evt = current_cancel_event()
         if cancel_evt is not None and cancel_evt.is_set():
             return {"status": "cancelled", "ok": True, "reason": "cancel_event_set"}
+        use_jev = False if self._tick_count <= 1 else (not dry_run)
         cached = getattr(self, "_heartbeat_daemon", None)
         if cached is None or type(cached) is not HeartbeatSupervisorDaemon:
             cached = HeartbeatSupervisorDaemon(
                 repo_root=self.repo_dir,
                 shifts_dir=self.shifts_dir,
                 dry_run=dry_run,
-                use_jev=not dry_run,
+                use_jev=use_jev,
                 governor=self.governor,
                 clock=self._clock,
             )
@@ -824,10 +843,34 @@ class AutopilotDaemonSupervisor:
             cached.repo_root = self.repo_dir
             cached.shifts_dir = self.shifts_dir
             cached.dry_run = dry_run
-            cached.use_jev = not dry_run
+            cached.use_jev = use_jev
             cached.governor = self.governor
             cached.clock = self._clock
-        return cached.run_once()
+        t0 = time.perf_counter()
+        result = cached.run_once()
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        if isinstance(result, dict) and callable(fast_heartbeat_check):
+            try:
+                active_lanes = int(
+                    result.get("active_lanes")
+                    or result.get("active_shifts")
+                    or result.get("scanned_shifts")
+                    or 0
+                )
+                raw_stalled = result.get("stalled_lanes")
+                if raw_stalled is None:
+                    raw_stalled = result.get("stalled_count")
+                if raw_stalled is None and isinstance(result.get("stalled"), (list, tuple)):
+                    raw_stalled = len(result["stalled"])
+                stalled_lanes = int(raw_stalled or 0)
+                result["fast_tick"] = fast_heartbeat_check(
+                    elapsed_ms=elapsed_ms,
+                    active_lanes=active_lanes,
+                    stalled_lanes=stalled_lanes,
+                )
+            except Exception as exc:  # noqa: BLE001 - fail-open fast-tick telemetry
+                logging.getLogger(__name__).debug("fast_heartbeat_check skipped: %s", exc)
+        return result
 
     def _run_ci_triage(self, *, dry_run: bool) -> dict[str, Any]:
         if dry_run:
@@ -1569,7 +1612,23 @@ class AutopilotDaemonSupervisor:
                     cwd=self.repo_dir,
                 )
             res = run_fn(self.repo_dir, context)
-            return res if isinstance(res, dict) else {"status": "ok", "result": res}
+            out = res if isinstance(res, dict) else {"status": "ok", "result": res}
+            if name == "smartscript_crystallizer" and callable(fast_smartscript_crystallizer_prefilter):
+                try:
+                    raw_candidates = out.get("candidates")
+                    candidates = (
+                        [c for c in raw_candidates if isinstance(c, dict)]
+                        if isinstance(raw_candidates, list)
+                        else []
+                    )
+                    out["fast_tick"] = fast_smartscript_crystallizer_prefilter(
+                        candidates=candidates
+                    )
+                except Exception as exc:  # noqa: BLE001 - fail-open fast-tick telemetry
+                    logging.getLogger(__name__).debug(
+                        "fast_smartscript_crystallizer_prefilter skipped: %s", exc
+                    )
+            return out
 
         return _handler
 

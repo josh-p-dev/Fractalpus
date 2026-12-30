@@ -24,6 +24,8 @@ DEFAULT_EXPIRES_AFTER_WAVES = 5
 DEFAULT_TABLET_EXPIRY_DAYS = 90
 COMPILED_RULES_RELPATH = Path(".ops/rsi/compiled_scar_rules.json")
 COMPILED_TABLETS_RELPATH = Path(".ops/rsi/compiled_arrival_tablets.json")
+COMPILED_GUARDS_RELPATH = Path(".ops/rsi/compiled_scar_guards.json")
+PRUNING_RECEIPTS_RELPATH = Path(".ops/rsi/scar_pruning_receipts.jsonl")
 GRAVEYARD_RELPATH = Path(".ops/graveyard.jsonl")
 _WIN32_NO_WINDOW = (
     getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
@@ -2044,4 +2046,553 @@ def evaluate_compiled_scar_rules(
         "rules_evaluated": len(rules),
         "files_checked": checked,
         "elapsed_ms": (time.perf_counter() - start) * 1000,
+    }
+
+
+def _read_guards(path: Path) -> list[dict[str, Any]]:
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return []
+    if not text.strip():
+        return []
+    data = json.loads(text)
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict) and isinstance(data.get("guards"), list):
+        return data["guards"]
+    return []
+
+
+def _merge_compiled_guards(
+    path: Path, guards: list[dict[str, Any]], now: str
+) -> list[dict[str, Any]]:
+    from fractalpus.rsi._io import atomic_write_json, file_lock
+
+    with file_lock(path):
+        existing = {
+            row["guard_id"]: row
+            for row in _read_guards(path)
+            if isinstance(row, dict) and row.get("guard_id")
+        }
+        added: list[dict[str, Any]] = []
+        for row in guards:
+            gid = row.get("guard_id")
+            if not gid:
+                continue
+            existing[gid] = row
+            added.append(row)
+        if added:
+            atomic_write_json(
+                path,
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "updated_utc": now,
+                    "guards": [existing[k] for k in sorted(existing)],
+                },
+            )
+    return added
+
+
+def _parse_utc_timestamp(value: Any) -> datetime | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def compile_rule_to_guard_descriptor(
+    rule: CompiledScarRule | Mapping[str, Any],
+    *,
+    guard_kind: str = "smartscript",
+    expiry_days: int = DEFAULT_TABLET_EXPIRY_DAYS,
+    now_utc: datetime | None = None,
+    clean_corpus: Sequence[tuple[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Compile a scar rule into a verified Blood or SmartScript guard descriptor."""
+    if guard_kind not in ("blood", "smartscript"):
+        raise ValueError(f"Unsupported guard_kind: {guard_kind!r}")
+    obj = rule if isinstance(rule, CompiledScarRule) else CompiledScarRule.from_dict(rule)
+    ref = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=timezone.utc)
+    else:
+        ref = ref.astimezone(timezone.utc)
+
+    test = self_test_scar_rule(obj, clean_corpus=clean_corpus)
+    has_reason = bool(str(obj.reason or "").strip())
+    has_expiry = int(obj.expires_after_waves) > 0
+    verified = bool(test["passed"]) and has_reason and has_expiry
+
+    expires_at_utc = (ref + timedelta(days=max(1, int(expiry_days)))).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    suffix = obj.rule_id.removeprefix("scar-rule-")
+    guard_id = f"guard-{'blood' if guard_kind == 'blood' else 'ss'}-{suffix}"
+    summary = (
+        obj.title
+        or (obj.reason.splitlines()[0] if obj.reason else obj.pattern_or_ast_predicate)
+    ).strip()
+
+    descriptor: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "guard_id": guard_id,
+        "guard_kind": guard_kind,
+        "rule_id": obj.rule_id,
+        "language": obj.language,
+        "kind": obj.kind,
+        "pattern_or_ast_predicate": obj.pattern_or_ast_predicate,
+        "affected_globs": list(obj.affected_globs),
+        "severity": obj.severity,
+        "reason": obj.reason,
+        "expires_after_waves": int(obj.expires_after_waves),
+        "created_wave_index": int(obj.created_wave_index),
+        "expires_at_utc": expires_at_utc,
+        "verification_condition": (
+            f"self_test_scar_rule({obj.rule_id}) -> passed=True & false_positive_count==0 "
+            "& reason_non_empty & expires_after_waves>0"
+        ),
+        "superseded_by": None,
+        "active": verified,
+        "verification_receipt": {
+            "verified": verified,
+            "caught_counterexample": bool(test["caught_counterexample"]),
+            "false_positive_count": int(test["false_positive_count"]),
+            "rejection_reason": str(
+                test["rejection_reason"]
+                or ("" if verified else "missing_reason_or_expiry")
+            ),
+            "verified_at_utc": ref.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        },
+    }
+    if guard_kind == "blood":
+        safe_ident = re.sub(r"[^a-zA-Z0-9_]", "_", suffix)
+        descriptor["blood_guard_expr"] = (
+            f"guard scar_{safe_ident} when match({obj.kind!r}, "
+            f"{obj.pattern_or_ast_predicate!r}) on {list(obj.affected_globs)!r} "
+            f"-> deny({obj.severity!r}, {summary!r})"
+        )
+    else:
+        descriptor["smartscript_step"] = {
+            "step_id": guard_id,
+            "op": "scar_guard_check",
+            "rule_id": obj.rule_id,
+            "language": obj.language,
+            "kind": obj.kind,
+            "pattern_or_ast_predicate": obj.pattern_or_ast_predicate,
+            "affected_globs": list(obj.affected_globs),
+            "severity": obj.severity,
+            "on_violation": "block" if obj.severity == "P0" else "warn",
+            "reason": obj.reason,
+        }
+    return descriptor
+
+
+def _should_prune_item(
+    item: Mapping[str, Any],
+    *,
+    id_key: str,
+    require_reason: bool,
+    current_wave_index: int | None,
+    now_dt: datetime,
+    superseded_rules: Mapping[str, str],
+) -> bool:
+    item_id = str(item.get(id_key) or "")
+    rule_id = str(item.get("rule_id") or "")
+    if item.get("superseded_by"):
+        return True
+    if (item_id and item_id in superseded_rules) or (
+        rule_id and rule_id in superseded_rules
+    ):
+        return True
+    if require_reason and not str(item.get("reason") or "").strip():
+        return True
+    raw_exp_waves = item.get("expires_after_waves")
+    if raw_exp_waves is not None:
+        try:
+            exp_waves = int(raw_exp_waves)
+        except (TypeError, ValueError):
+            return True
+        if exp_waves <= 0:
+            return True
+        if current_wave_index is not None:
+            created_wave = int(item.get("created_wave_index") or 0)
+            if current_wave_index - created_wave >= exp_waves:
+                return True
+    exp_ts = _parse_utc_timestamp(
+        item.get("expires_at_utc") or item.get("expiry_utc")
+    )
+    if exp_ts is not None and exp_ts <= now_dt:
+        return True
+    return item.get("active") is False
+
+
+def prune_compiled_scars_and_guards(
+    repo_root: str | Path,
+    *,
+    current_wave_index: int | None = None,
+    now_utc: datetime | None = None,
+    superseded_rules: Mapping[str, str] | None = None,
+    rules_path: Path | None = None,
+    guards_path: Path | None = None,
+    tablets_path: Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Audit and prune obsolete, expired, missing-reason, or superseded scars/guards."""
+    from fractalpus.rsi._io import append_jsonl_locked, atomic_write_json, file_lock
+
+    root = Path(repo_root)
+    ref = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=timezone.utc)
+    else:
+        ref = ref.astimezone(timezone.utc)
+    now_iso = ref.strftime("%Y-%m-%dT%H:%M:%SZ")
+    superseded = dict(superseded_rules or {})
+    eff_wave_idx = (
+        current_wave_index
+        if current_wave_index is not None
+        else _resolve_current_wave_index(root)
+    )
+
+    r_path = Path(rules_path) if rules_path else root / COMPILED_RULES_RELPATH
+    g_path = Path(guards_path) if guards_path else root / COMPILED_GUARDS_RELPATH
+    t_path = Path(tablets_path) if tablets_path else root / COMPILED_TABLETS_RELPATH
+
+    rules = _read_rules(r_path)
+    guards = _read_guards(g_path)
+    try:
+        tablets = _read_tablets(t_path)
+    except ValueError:
+        tablets = []
+
+    kept_rules: list[dict[str, Any]] = []
+    pruned_rules: list[str] = []
+    for row in rules:
+        if _should_prune_item(
+            row,
+            id_key="rule_id",
+            require_reason=True,
+            current_wave_index=eff_wave_idx,
+            now_dt=ref,
+            superseded_rules=superseded,
+        ):
+            pruned_rules.append(str(row.get("rule_id") or ""))
+        else:
+            kept_rules.append(row)
+
+    kept_guards: list[dict[str, Any]] = []
+    pruned_guards: list[str] = []
+    for row in guards:
+        if _should_prune_item(
+            row,
+            id_key="guard_id",
+            require_reason=True,
+            current_wave_index=eff_wave_idx,
+            now_dt=ref,
+            superseded_rules=superseded,
+        ):
+            pruned_guards.append(str(row.get("guard_id") or ""))
+        else:
+            kept_guards.append(row)
+
+    kept_tablets: list[dict[str, Any]] = []
+    pruned_tablets: list[str] = []
+    for row in tablets:
+        if _should_prune_item(
+            row,
+            id_key="tablet_id",
+            require_reason=False,
+            current_wave_index=eff_wave_idx,
+            now_dt=ref,
+            superseded_rules=superseded,
+        ):
+            pruned_tablets.append(str(row.get("tablet_id") or ""))
+        else:
+            kept_tablets.append(row)
+
+    harvested_pruning: dict[str, Any] = {
+        "before_count": 0,
+        "after_count": 0,
+        "pruned_ids": [],
+        "dry_run": bool(dry_run),
+    }
+    try:
+        from fractalpus.rsi.harvest import prune_expired_harvested_scars
+
+        harvested_pruning = prune_expired_harvested_scars(
+            root / ".ops",
+            current_wave_index=eff_wave_idx,
+            now_utc=ref,
+            superseded_map=superseded,
+            dry_run=dry_run,
+        )
+    except (ImportError, AttributeError):
+        pass
+
+    pruned_harvested_ids = [
+        str(x) for x in (harvested_pruning.get("pruned_ids") or []) if x
+    ]
+    pruned_ids = [
+        x
+        for x in (*pruned_rules, *pruned_guards, *pruned_tablets, *pruned_harvested_ids)
+        if x
+    ]
+
+    receipt = {
+        "schema_version": SCHEMA_VERSION,
+        "pruned_at_utc": now_iso,
+        "before_counts": {
+            "rules": len(rules),
+            "guards": len(guards),
+            "tablets": len(tablets),
+            "harvested_scars": int(harvested_pruning.get("before_count", 0) or 0),
+        },
+        "after_counts": {
+            "rules": len(kept_rules),
+            "guards": len(kept_guards),
+            "tablets": len(kept_tablets),
+            "harvested_scars": int(harvested_pruning.get("after_count", 0) or 0),
+        },
+        "pruned_ids": pruned_ids,
+        "pruned_rules": pruned_rules,
+        "pruned_guards": pruned_guards,
+        "pruned_tablets": pruned_tablets,
+        "harvested_pruning": harvested_pruning,
+        "reason": "strict_reason_and_expiry_pruning",
+        "superseded_by": superseded,
+        "dry_run": bool(dry_run),
+    }
+
+    if not dry_run:
+        if pruned_rules:
+            with file_lock(r_path):
+                atomic_write_json(
+                    r_path,
+                    {
+                        "schema_version": SCHEMA_VERSION,
+                        "updated_utc": now_iso,
+                        "rules": kept_rules,
+                    },
+                )
+        if pruned_guards:
+            with file_lock(g_path):
+                atomic_write_json(
+                    g_path,
+                    {
+                        "schema_version": SCHEMA_VERSION,
+                        "updated_utc": now_iso,
+                        "guards": kept_guards,
+                    },
+                )
+        if pruned_tablets:
+            with file_lock(t_path):
+                atomic_write_json(
+                    t_path,
+                    {
+                        "schema_version": SCHEMA_VERSION,
+                        "updated_utc": now_iso,
+                        "tablets": kept_tablets,
+                    },
+                )
+        append_jsonl_locked(root / PRUNING_RECEIPTS_RELPATH, receipt)
+
+    return receipt
+
+
+def distill_cross_shift_scars(
+    repo_root: str | Path,
+    *,
+    shift_id: str = "",
+    wave_id: str = "",
+    current_wave_index: int | None = None,
+    extra_signals: Sequence[Mapping[str, Any]] | None = None,
+    min_occurrences: int = 1,
+    guard_kind: str = "smartscript",
+    expires_after_waves: int = DEFAULT_EXPIRES_AFTER_WAVES,
+    ttl_days: int = DEFAULT_TABLET_EXPIRY_DAYS,
+    superseded_rules: Mapping[str, str] | None = None,
+    clean_corpus: Sequence[tuple[str, str]] | None = None,
+    offline: bool = True,
+    use_3gear: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """End-to-end cross-shift friction harvesting, scar compilation, guard synthesis, and pruning."""
+    from fractalpus.rsi.harvest import harvest_cross_shift_friction
+
+    root = Path(repo_root)
+    wave = resolve_wave_id(root, wave_id)
+    eff_wave_idx = (
+        current_wave_index
+        if current_wave_index is not None
+        else _derive_wave_index(wave, 0, root)
+    )
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    source_pr = f"shift:{shift_id or 'unknown'}"
+
+    harvest_receipt = harvest_cross_shift_friction(
+        root / ".ops",
+        shift_id=shift_id,
+        wave_id=wave,
+        wave_index=eff_wave_idx,
+        extra_signals=extra_signals,
+        expires_after_waves=expires_after_waves,
+        ttl_days=ttl_days,
+        dry_run=dry_run,
+    )
+
+    raw_scars = (
+        harvest_receipt.get("active_scars")
+        if isinstance(harvest_receipt.get("active_scars"), list)
+        else harvest_receipt.get("scars") or []
+    )
+    min_occ = max(1, int(min_occurrences))
+    findings: list[dict[str, Any]] = []
+    for scar in raw_scars:
+        if not isinstance(scar, Mapping):
+            continue
+        if int(scar.get("occurrence_count", 1) or 1) < min_occ:
+            continue
+        finding: dict[str, Any] = {
+            "verdict": "FAIL",
+            "severity": str(scar.get("severity") or "P1").upper(),
+            "title": str(
+                scar.get("title") or scar.get("symptom") or "Cross-shift friction scar"
+            ),
+            "reason": str(scar.get("reason") or scar.get("title") or ""),
+            "counterexample": str(scar.get("counterexample") or ""),
+            "affected_paths": list(
+                scar.get("affected_paths") or scar.get("affected_globs") or []
+            ),
+            "expires_after_waves": int(
+                scar.get("expires_after_waves", expires_after_waves)
+                or expires_after_waves
+            ),
+            "created_wave_index": int(
+                scar.get("created_wave_index", eff_wave_idx) or eff_wave_idx
+            ),
+            "source_pr": source_pr,
+        }
+        for opt_key in (
+            "pattern_or_ast_predicate",
+            "ast_predicate",
+            "regex",
+            "pattern",
+            "kind",
+            "language",
+        ):
+            if scar.get(opt_key):
+                finding[opt_key] = scar[opt_key]
+        findings.append(finding)
+
+    if dry_run:
+        promoted_rules: list[dict[str, Any]] = []
+        rejected_rules: list[dict[str, Any]] = []
+        for finding in findings:
+            candidate = synthesize_candidate_rule(
+                finding,
+                wave_id=wave,
+                source_pr=source_pr,
+                expires_after_waves=expires_after_waves,
+                created_wave_index=eff_wave_idx,
+                repo_root=root,
+            )
+            if candidate is None:
+                continue
+            test = self_test_scar_rule(candidate, clean_corpus=clean_corpus)
+            if test["passed"]:
+                promoted_rules.append(
+                    {
+                        **candidate.to_dict(),
+                        "created_at_utc": candidate.created_at_utc or now_iso,
+                    }
+                )
+            else:
+                rejected_rules.append({"rule_id": candidate.rule_id, **test})
+        compile_receipt: dict[str, Any] = {
+            "wave_id": wave,
+            "source_pr": source_pr,
+            "promoted_count": len(promoted_rules),
+            "compiled_tablets_count": 0,
+            "graveyard_count": 0,
+            "rejected_count": len(rejected_rules),
+            "promoted_rules": promoted_rules,
+            "compiled_tablets": [],
+            "compiled_tablet_ids": [],
+            "tablet_errors": [],
+            "graveyard_entries": [],
+            "rejected_rules": rejected_rules,
+            "dry_run": True,
+        }
+    else:
+        compile_receipt = compile_scars_from_findings(
+            findings,
+            repo_root=root,
+            source_pr=source_pr,
+            wave_id=wave,
+            clean_corpus=clean_corpus,
+            expires_after_waves=expires_after_waves,
+            created_wave_index=eff_wave_idx,
+            tablet_expiry_days=ttl_days,
+            offline=offline,
+            use_3gear=use_3gear,
+        )
+
+    compiled_guards: list[dict[str, Any]] = []
+    for row in compile_receipt.get("promoted_rules", []):
+        guard = compile_rule_to_guard_descriptor(
+            row,
+            guard_kind=guard_kind,
+            expiry_days=ttl_days,
+            now_utc=now_dt,
+            clean_corpus=clean_corpus,
+        )
+        compiled_guards.append(guard)
+
+    active_verified_guards = [g for g in compiled_guards if g.get("active")]
+    if not dry_run and active_verified_guards:
+        _merge_compiled_guards(
+            root / COMPILED_GUARDS_RELPATH, active_verified_guards, now_iso
+        )
+
+    pruning_receipt = prune_compiled_scars_and_guards(
+        root,
+        current_wave_index=eff_wave_idx,
+        now_utc=now_dt,
+        superseded_rules=superseded_rules,
+        dry_run=dry_run,
+    )
+
+    if dry_run:
+        active_rules_count = int(pruning_receipt["after_counts"]["rules"]) + len(
+            compile_receipt.get("promoted_rules", [])
+        )
+        active_guards_count = int(pruning_receipt["after_counts"]["guards"]) + len(
+            active_verified_guards
+        )
+    else:
+        active_rules_count = int(pruning_receipt["after_counts"]["rules"])
+        active_guards_count = int(pruning_receipt["after_counts"]["guards"])
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "wave_id": wave,
+        "shift_id": shift_id,
+        "distilled_at_utc": now_iso,
+        "dry_run": bool(dry_run),
+        "harvest_receipt": harvest_receipt,
+        "compile_receipt": compile_receipt,
+        "compiled_guards": compiled_guards,
+        "pruning_receipt": pruning_receipt,
+        "active_rules_count": active_rules_count,
+        "active_guards_count": active_guards_count,
     }

@@ -1,0 +1,94 @@
+namespace proc_hygiene_s0
+
+test "validate_pid rejects invalid and accepts valid pids" {
+    let r_empty = validate_pid_struct("", 100, 50)
+    assert(r_empty.ok && !r_empty.valid && r_empty.pid == 0 && r_empty.reason == "non_numeric")
+
+    let r_alpha = validate_pid_struct("abc12", 100, 50)
+    assert(r_alpha.ok && !r_alpha.valid && r_alpha.pid == 0 && r_alpha.reason == "non_numeric")
+
+    let r_zero = validate_pid_struct("0", 100, 50)
+    assert(r_zero.ok && !r_zero.valid && r_zero.pid == 0 && r_zero.reason == "non_positive")
+
+    let r_neg = validate_pid_struct("-42", 100, 50)
+    assert(r_neg.ok && !r_neg.valid && r_neg.pid == 0 && r_neg.reason == "non_positive")
+
+    let r_sys1 = validate_pid_struct("1", 100, 50)
+    assert(r_sys1.ok && !r_sys1.valid && r_sys1.pid == 1 && r_sys1.reason == "system_pid")
+
+    let r_sys4 = validate_pid_struct("4", 100, 50)
+    assert(r_sys4.ok && !r_sys4.valid && r_sys4.pid == 4 && r_sys4.reason == "system_pid")
+
+    let r_self = validate_pid_struct("100", 100, 50)
+    assert(r_self.ok && !r_self.valid && r_self.pid == 100 && r_self.reason == "self_pid")
+
+    let r_parent = validate_pid_struct("50", 100, 50)
+    assert(r_parent.ok && !r_parent.valid && r_parent.pid == 50 && r_parent.reason == "parent_pid")
+
+    let r_ok = validate_pid_struct("4242", 100, 50)
+    assert(r_ok.ok && r_ok.valid && r_ok.pid == 4242 && r_ok.reason == "ok")
+
+    let json = validate_pid("4242", 100, 50)
+    assert(std.text.contains(json, "\"ok\":true"))
+    assert(std.text.contains(json, "\"valid\":true"))
+    assert(std.text.contains(json, "\"pid\":4242"))
+    assert(std.text.contains(json, "\"reason\":\"ok\""))
+}
+
+test "analyze_tree detects zombies, orphans, cycles, stale locks, handle leaks, and protects self/parent" {
+    provide { std.sys.Host } {
+        let input_json = "{\"self_pid\":1000,\"parent_pid\":500,\"processes\":[{\"pid\":0,\"ppid\":500,\"state\":\"alive\",\"open_handles\":0,\"lock_stale\":false,\"expected_alive\":false},{\"pid\":1,\"ppid\":0,\"state\":\"alive\",\"open_handles\":0,\"lock_stale\":false,\"expected_alive\":false},{\"pid\":1000,\"ppid\":500,\"state\":\"zombie\",\"open_handles\":3,\"lock_stale\":false,\"expected_alive\":true},{\"pid\":2001,\"ppid\":1000,\"state\":\"zombie\",\"open_handles\":2,\"lock_stale\":false,\"expected_alive\":true},{\"pid\":2002,\"ppid\":9999,\"state\":\"alive\",\"open_handles\":0,\"lock_stale\":false,\"expected_alive\":true},{\"pid\":2003,\"ppid\":2004,\"state\":\"alive\",\"open_handles\":0,\"lock_stale\":false,\"expected_alive\":true},{\"pid\":2004,\"ppid\":2003,\"state\":\"alive\",\"open_handles\":0,\"lock_stale\":false,\"expected_alive\":true},{\"pid\":2005,\"ppid\":1000,\"state\":\"dead\",\"open_handles\":4,\"lock_stale\":false,\"expected_alive\":true},{\"pid\":2006,\"ppid\":1000,\"state\":\"alive\",\"open_handles\":1,\"lock_stale\":true,\"expected_alive\":true}]}"
+        let out = analyze_tree_json(input_json)
+        assert(std.text.contains(out, "\"ok\":true"))
+        assert(std.text.contains(out, "\"total_processes\":9"))
+        assert(std.text.contains(out, "\"hygiene_clean\":false"))
+
+        let parsed = std.json.decode<TreeAnalysisResponse>(out) catch {
+            std.json.Bad { .. } => {
+                assert(false)
+                return
+            }
+        }
+        assert(parsed.ok)
+        assert(parsed.total_processes == 9)
+        assert(parsed.invalid_pids.len() == 2)
+        assert(parsed.zombies.len() == 2)
+        assert(parsed.orphans.len() == 1 && parsed.orphans[0] == 2002)
+        assert(parsed.cycles.len() == 2)
+        assert(parsed.stale_locks.len() == 2)
+        assert(parsed.handle_leaks.len() == 4)
+        assert(parsed.protected_pids.len() == 2)
+
+        // Ensure self_pid (1000) is NOT in kill_candidates even though it's marked zombie
+        for i in 0u64..parsed.kill_candidates.len() {
+            assert(parsed.kill_candidates[i] != 1000)
+            assert(parsed.kill_candidates[i] != 500)
+            assert(parsed.kill_candidates[i] > 1)
+        }
+        // Expected kill candidates: 2001, 2002, 2003, 2004, 2005, 2006
+        assert(parsed.kill_candidates.len() == 6)
+    }
+}
+
+test "analyze_tree reports clean tree" {
+    provide { std.sys.Host } {
+        let input_json = "{\"self_pid\":1000,\"parent_pid\":500,\"processes\":[{\"pid\":1000,\"ppid\":500,\"state\":\"alive\",\"open_handles\":1,\"lock_stale\":false,\"expected_alive\":true},{\"pid\":2001,\"ppid\":1000,\"state\":\"alive\",\"open_handles\":2,\"lock_stale\":false,\"expected_alive\":true}]}"
+        let out = analyze_tree_json(input_json)
+        assert(std.text.contains(out, "\"ok\":true"))
+        assert(std.text.contains(out, "\"hygiene_clean\":true"))
+    }
+}
+
+test "cli version and self-test" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let c1 = run_cli_args(["--version"])
+            assert(c1 == 0u8)
+            let c2 = run_cli_args(["self-test"])
+            assert(c2 == 0u8)
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert(std.text.contains(out, "proc_hygiene_s0 0.1.0"))
+            assert(std.text.contains(out, "\"crate\":\"proc_hygiene_s0\""))
+        }
+    }
+}

@@ -17,12 +17,16 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Iterable, Mapping
+import sqlite3
+import threading
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from .jev_chain_lock import JevChainLock, append_jev_chain_record
 from .jev_receipt_lock import compute_receipt_hash
+from .jev_response_cache import JevResponseCache, compute_cache_key, get_default_cache
 
 SCHEMA_VERSION = "cost_arbitrage.v1"
 VALID_SINCE_WINDOWS: tuple[str, ...] = ("24h", "7d", "all")
@@ -494,6 +498,227 @@ def _finalize_bucket(bucket: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def append_jev_receipt_locked(
+    ledger_path: Path | str,
+    record: Mapping[str, Any],
+    *,
+    timeout_s: float = 15.0,
+    fsync: bool = True,
+) -> dict[str, Any]:
+    """Append a hash-chained Jev receipt under an exclusive cross-platform lock."""
+    return append_jev_chain_record(
+        ledger_path,
+        record,
+        timeout_s=timeout_s,
+        fsync=fsync,
+    )
+
+
+def cached_s1_jev_call(
+    payload: Mapping[str, Any] | str,
+    fetcher: Callable[[], Any],
+    *,
+    cache: JevResponseCache | None = None,
+    endpoint: str = "",
+    model: str = "",
+    ttl_seconds: float | None = None,
+    estimated_cost_usd: float | None = None,
+    ledger_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Execute an S1 Jev call through ``JevResponseCache`` and optionally log a chained receipt."""
+    active_cache = cache if cache is not None else get_default_cache()
+    result = active_cache.get_or_fetch(
+        payload,
+        fetcher,
+        endpoint=endpoint,
+        model=model,
+        ttl_seconds=ttl_seconds,
+        estimated_cost_usd=estimated_cost_usd,
+    )
+    if ledger_path is not None:
+        receipt: dict[str, Any] = {
+            "ts_utc": _format_iso_utc(_utc_now(None)),
+            "endpoint": endpoint,
+            "model": model,
+            "cache_key": result.get("cache_key", compute_cache_key(payload, endpoint=endpoint, model=model)),
+            "cache_hit": bool(result.get("cache_hit", False)),
+            "cache_savings_usd": float(result.get("cache_savings_usd", 0.0)),
+            "cached_tokens": int(result.get("cached_tokens", 0)),
+        }
+        if estimated_cost_usd is not None and not receipt["cache_hit"]:
+            receipt["cost_usd_est"] = float(estimated_cost_usd)
+        chained = append_jev_chain_record(ledger_path, receipt)
+        result["receipt"] = chained
+    return result
+
+
+def _empty_s2b_reservations() -> dict[str, Any]:
+    return {
+        "total": 0,
+        "reserved": 0,
+        "committed": 0,
+        "expired": 0,
+        "bus_expired": 0,
+        "committed_usd": 0.0,
+        "estimated_usd": 0.0,
+    }
+
+
+def _reconcile_reservation_records(
+    records: Iterable[Mapping[str, Any]],
+    *,
+    now: datetime | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Fold reservation records by ID, ensuring ``COMMITTED`` reconciles prior expiry leaks."""
+    ref_now = _utc_now(now)
+    by_id: dict[str, dict[str, Any]] = {}
+    anon_seq = 0
+
+    for raw in records:
+        if not isinstance(raw, Mapping):
+            continue
+        rec = dict(raw)
+        rid_raw = rec.get("reservation_id") or rec.get("id")
+        if rid_raw is None or not str(rid_raw).strip():
+            anon_seq += 1
+            rid = f"__anon_{anon_seq}"
+        else:
+            rid = str(rid_raw).strip()
+
+        status = str(rec.get("status") or rec.get("state") or "").strip().lower()
+        prev = by_id.get(rid)
+        if prev is not None:
+            prev_status = str(prev.get("status") or prev.get("state") or "").strip().lower()
+            # Keep COMMITTED sticky against stale/out-of-order EXPIRED or RESERVED rows.
+            if prev_status == "committed" and status != "committed":
+                continue
+            merged = dict(prev)
+            merged.update(rec)
+            by_id[rid] = merged
+        else:
+            by_id[rid] = rec
+
+    summary = _empty_s2b_reservations()
+    committed_rows: list[dict[str, Any]] = []
+    for rec in by_id.values():
+        summary["total"] += 1
+        status = str(rec.get("status") or rec.get("state") or "reserved").strip().lower()
+        est_usd = _safe_nonneg_float(rec.get("estimated_usd") or rec.get("reserved_usd"))
+        summary["estimated_usd"] += est_usd
+
+        if status == "committed":
+            actual_usd = _extract_first_amount(rec, ("actual_usd", "committed_usd", *_COST_KEYS))
+            summary["committed"] += 1
+            summary["committed_usd"] += actual_usd
+            committed_rows.append(rec)
+        elif status == "bus_expired":
+            summary["bus_expired"] += 1
+            summary["expired"] += 1
+        elif status == "expired":
+            summary["expired"] += 1
+        else:
+            expires_at = _parse_timestamp(rec.get("expires_at"))
+            if expires_at is not None and ref_now >= expires_at:
+                summary["expired"] += 1
+            else:
+                summary["reserved"] += 1
+
+    summary["committed_usd"] = round(float(summary["committed_usd"]), 8)
+    summary["estimated_usd"] = round(float(summary["estimated_usd"]), 8)
+    return summary, committed_rows
+
+
+class S2BSwarmReservationLedger:
+    """Thread-safe JSONL-backed budget reservation ledger for ``s2b_swarm``."""
+
+    def __init__(self, ledger_path: Path | str) -> None:
+        self.path = Path(ledger_path)
+        self._lock = threading.RLock()
+
+    def _append(self, record: Mapping[str, Any]) -> dict[str, Any]:
+        entry = dict(record)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(entry, sort_keys=True, separators=(",", ":")) + "\n"
+        with self.path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+            fh.flush()
+        return entry
+
+    def reserve(
+        self,
+        reservation_id: str,
+        *,
+        estimated_usd: float,
+        scope: str = "s2b_swarm",
+        ttl_seconds: float = 300.0,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        rid = str(reservation_id).strip()
+        if not rid:
+            raise ValueError("reservation_id must be non-empty")
+        ref_now = _utc_now(now)
+        expires_at = ref_now + timedelta(seconds=max(0.0, float(ttl_seconds)))
+        record: dict[str, Any] = {
+            "reservation_id": rid,
+            "scope": scope,
+            "status": "RESERVED",
+            "estimated_usd": _safe_nonneg_float(estimated_usd),
+            "ts_utc": _format_iso_utc(ref_now),
+            "expires_at": _format_iso_utc(expires_at),
+        }
+        with self._lock:
+            return self._append(record)
+
+    def commit(
+        self,
+        reservation_id: str,
+        *,
+        actual_usd: float,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        rid = str(reservation_id).strip()
+        if not rid:
+            raise ValueError("reservation_id must be non-empty")
+        ref_now = _utc_now(now)
+        record: dict[str, Any] = {
+            "reservation_id": rid,
+            "status": "COMMITTED",
+            "actual_usd": _safe_nonneg_float(actual_usd),
+            "ts_utc": _format_iso_utc(ref_now),
+        }
+        with self._lock:
+            return self._append(record)
+
+    def reconcile(self, now: datetime | None = None) -> dict[str, Any]:
+        with self._lock:
+            records = list(_iter_jsonl_records(self.path)) if self.path.is_file() else []
+        summary, _ = _reconcile_reservation_records(records, now=now)
+        return summary
+
+
+def _read_s2b_sqlite_reservations(db_path: Path) -> list[dict[str, Any]]:
+    """Read rows from a ``reservations`` table in an SQLite ledger, if present."""
+    if not db_path.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    try:
+        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+        try:
+            conn.row_factory = sqlite3.Row
+            cur = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='reservations'"
+            )
+            if cur.fetchone() is None:
+                return []
+            for row in conn.execute("SELECT * FROM reservations"):
+                rows.append(dict(row))
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        return []
+    return rows
+
+
 def collect_cost_arbitrage(
     repo_root: Path | str | None = None,
     *,
@@ -506,10 +731,14 @@ def collect_cost_arbitrage(
     root = Path(repo_root).expanduser().resolve() if repo_root is not None else Path.cwd().resolve()
     ops_dir = _resolve_ops_dir(root)
 
-    buckets: dict[str, dict[str, Any]] = {key: _empty_bucket() for key in SOURCE_KEYS}
-    scanned_sets: dict[str, set[str]] = {key: set() for key in SOURCE_KEYS}
+    all_source_keys = (*SOURCE_KEYS, "s2b_swarm")
+    buckets: dict[str, dict[str, Any]] = {key: _empty_bucket() for key in all_source_keys}
+    scanned_sets: dict[str, set[str]] = {key: set() for key in all_source_keys}
     jev_chain = _empty_jev_chain()
     s1_s2_cache_hits = 0
+    cache_stats_hits = 0
+    cache_stats_total = 0
+    s2b_reservation_records: list[dict[str, Any]] = []
 
     def _mark_scanned(source_key: str, path: Path) -> None:
         label = _rel_label(path, root)
@@ -522,6 +751,20 @@ def collect_cost_arbitrage(
         jev_ledger = ops_dir / "jev_receipts.jsonl"
         if jev_ledger.is_file():
             jev_chain = _verify_jev_hash_chain(jev_ledger)
+
+        # Optional Jev cache stats file.
+        cache_stats_path = ops_dir / "jev_cache_stats.json"
+        if cache_stats_path.is_file():
+            for stats_rec in _iter_json_records(cache_stats_path):
+                hits = int(_safe_nonneg_float(stats_rec.get("hits")))
+                misses = int(_safe_nonneg_float(stats_rec.get("misses")))
+                total = int(_safe_nonneg_float(stats_rec.get("total_requests"))) or (hits + misses)
+                cache_stats_hits += hits
+                cache_stats_total += total
+                savings = _safe_nonneg_float(stats_rec.get("cache_savings_usd"))
+                if savings > 0.0:
+                    buckets["jev_s1"]["cache_savings_usd"] += savings
+                    _mark_scanned("jev_s1", cache_stats_path)
 
         # 1. Hosted Jev S1 receipts
         jev_files = _discover_files(
@@ -628,10 +871,45 @@ def collect_cost_arbitrage(
                 if _is_cache_hit(rec):
                     s1_s2_cache_hits += 1
 
-    sources = {key: _finalize_bucket(buckets[key]) for key in SOURCE_KEYS}
+        # 7. s2b_swarm JSONL & SQLite reservation ledgers
+        s2b_files = _discover_files(
+            ops_dir,
+            direct_rels=("s2b_swarm_reservations.jsonl",),
+            globs=("telemetry/s2b_swarm*.jsonl",),
+        )
+        for path in s2b_files:
+            _mark_scanned("s2b_swarm", path)
+            for rec in _iter_jsonl_records(path):
+                if not _in_window(rec, cutoff):
+                    continue
+                s2b_reservation_records.append(rec)
+
+        for db_name in ("budget_ledger.db", "s2b_swarm_budget.db"):
+            db_path = ops_dir / db_name
+            if db_path.is_file():
+                sqlite_rows = _read_s2b_sqlite_reservations(db_path)
+                if sqlite_rows:
+                    _mark_scanned("s2b_swarm", db_path)
+                    for rec in sqlite_rows:
+                        if not _in_window(rec, cutoff):
+                            continue
+                        s2b_reservation_records.append(rec)
+
+    s2b_reservations, committed_s2b_rows = _reconcile_reservation_records(
+        s2b_reservation_records,
+        now=ref_now,
+    )
+    for rec in committed_s2b_rows:
+        _record_event(
+            buckets["s2b_swarm"],
+            rec,
+            cost_keys=("actual_usd", "committed_usd", *_COST_KEYS),
+        )
+
+    sources = {key: _finalize_bucket(buckets[key]) for key in all_source_keys}
     s0_events = int(sources["smartscripts"]["events"] + sources["blood_s0"]["events"])
     s1_events = int(sources["jev_s1"]["events"])
-    s2_events = int(sources["openrouter_s2"]["events"])
+    s2_events = int(sources["openrouter_s2"]["events"] + sources["s2b_swarm"]["events"])
     jev_calls = s1_events
     s0_blood_zero_cost_calls = int(sources["blood_s0"]["events"])
     total_events = s0_events + s1_events + s2_events
@@ -657,8 +935,12 @@ def collect_cost_arbitrage(
         usd_saved = 0.0
 
     s1_s2_events = s1_events + s2_events
+    total_cache_hits = s1_s2_cache_hits + cache_stats_hits
+    total_cache_denom = s1_s2_events + cache_stats_total
     cache_hit_rate = (
-        round(min(1.0, s1_s2_cache_hits / s1_s2_events), 6) if s1_s2_events > 0 else 0.0
+        round(min(1.0, total_cache_hits / total_cache_denom), 6)
+        if total_cache_denom > 0
+        else 0.0
     )
 
     return {
@@ -671,6 +953,7 @@ def collect_cost_arbitrage(
         "jev_calls": jev_calls,
         "s0_blood_zero_cost_calls": s0_blood_zero_cost_calls,
         "jev_chain": jev_chain,
+        "s2b_swarm_reservations": s2b_reservations,
         "totals": {
             "realized_spend_usd": realized_spend_usd,
             "cache_savings_usd": cache_savings_usd,
@@ -749,7 +1032,8 @@ def format_cost_summary(report: dict[str, Any]) -> str:
         )
 
     lines.append("Sources:")
-    for key in SOURCE_KEYS:
+    source_keys_to_show = (*SOURCE_KEYS, "s2b_swarm") if "s2b_swarm" in sources else SOURCE_KEYS
+    for key in source_keys_to_show:
         src = sources.get(key) or {}
         src_obs = "yes" if src.get("observed") else "no"
         src_events = int(src.get("events", 0))
@@ -761,6 +1045,18 @@ def format_cost_summary(report: dict[str, Any]) -> str:
             f"spend=${src_spend:.6f} savings=${src_savings:.6f} files={len(files)}"
         )
 
+    s2b_res = report.get("s2b_swarm_reservations") or {}
+    if int(s2b_res.get("total", 0)) > 0:
+        lines.append(
+            "s2b_swarm reservations: "
+            f"total={int(s2b_res.get('total', 0))} "
+            f"committed={int(s2b_res.get('committed', 0))} "
+            f"reserved={int(s2b_res.get('reserved', 0))} "
+            f"expired={int(s2b_res.get('expired', 0))} "
+            f"bus_expired={int(s2b_res.get('bus_expired', 0))} "
+            f"committed_usd=${float(s2b_res.get('committed_usd', 0.0)):.6f}"
+        )
+
     return "\n".join(lines)
 
 
@@ -768,6 +1064,13 @@ __all__ = [
     "SCHEMA_VERSION",
     "SOURCE_KEYS",
     "VALID_SINCE_WINDOWS",
+    "JevChainLock",
+    "JevResponseCache",
+    "S2BSwarmReservationLedger",
+    "append_jev_receipt_locked",
+    "cached_s1_jev_call",
     "collect_cost_arbitrage",
+    "compute_cache_key",
     "format_cost_summary",
+    "get_default_cache",
 ]

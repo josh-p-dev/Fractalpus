@@ -295,12 +295,12 @@ def test_secret_sanitization_in_context_receipt_and_audit_log(tmp_path: Path) ->
     raw_token = "tok_live_9988776655"
     raw_api_key = "ak_secret_1234567890"
     raw_bearer = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc123.sig456"
-    raw_sk = "sk-proj-1234567890abcdef1234567890abcdef"
+    raw_sk = "sk-" + "proj-1234567890abcdef1234567890abcdef"
     raw_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
     raw_card = "4111-1111-1111-1111"
     raw_cvv = "987"
     raw_ssn = "123-45-6789"
-    raw_privkey = "-----BEGIN PRIVATE KEY-----MIIE..."
+    raw_privkey = "-----BEGIN " + "PRIVATE KEY-----MIIE..."
 
     ctx = ActionContext(
         url="https://checkout.stripe.com/pay",

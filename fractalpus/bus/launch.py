@@ -101,6 +101,7 @@ from fractalpus.bus.launch_cells.telemetry import (
 )
 from fractalpus.bus.launch_cells.worktree_and_gh import (
     _format_lane_pool_brief_section as _format_lane_pool_brief_section,
+    _provision_sniper_worktree as _provision_sniper_worktree,
     _resolve_lane_worktree_pool as _resolve_lane_worktree_pool,
     _worker_setup as _worker_setup,
     _write_cold_start_shift_card as _write_cold_start_shift_card,
@@ -129,6 +130,7 @@ __all__ = [
     "_format_lane_pool_brief_section",
     "_is_worktree_pool_disabled",
     "_launch_io_memo_scope",
+    "_provision_sniper_worktree",
     "_record_launch_capability_events",
     "_register_launch_card_hint",
     "_resolve_lane_worktree_pool",

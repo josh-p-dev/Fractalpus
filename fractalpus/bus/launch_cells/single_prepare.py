@@ -55,6 +55,16 @@ def prepare_launch_one_context(
         disabled=pool_disabled,
     )
     worktree_pool_meta = lf._extract_worktree_pool_metadata(lane_pool_plan)
+    sniper_worktree: dict[str, Any] | None = None
+    if (
+        is_sniper_preview
+        and lane_pool_plan is None
+        and not bool(getattr(args, "no_worktree", False))
+    ):
+        sniper_worktree = lf._provision_sniper_worktree(
+            resolved_cwd or pathlib.Path.cwd(),
+            slot=str(getattr(args, "slot", "") or "sniper"),
+        )
     dg_ok, _ = lf._enforce_prelaunch_disk_guard(
         [resolved_cwd, getattr(args, "output_dir", "") or None, pathlib.Path.cwd()],
         warn_gb=getattr(args, "disk_warn_gb", None),
@@ -247,6 +257,10 @@ def prepare_launch_one_context(
         pool_brief = lf._format_lane_pool_brief_section(lane_pool_plan) + "\n" + lf._worker_setup(lane_pool_plan)
         if pool_brief:
             brief_text = f"{brief_text.rstrip()}\n\n{pool_brief}\n"
+    elif isinstance(sniper_worktree, dict) and sniper_worktree:
+        sniper_wt_brief = lf._format_lane_pool_brief_section(sniper_worktree) + "\n" + lf._worker_setup(sniper_worktree)
+        if sniper_wt_brief:
+            brief_text = f"{brief_text.rstrip()}\n\n{sniper_wt_brief}\n"
     brief_text = lf._append_push_closeout_mandate(brief_text, parent_cid=one_parent_cid)
 
     parent_issue_val = str(getattr(args, "parent_issue", "") or "").strip()
@@ -325,6 +339,7 @@ def prepare_launch_one_context(
         "resolved_cwd": resolved_cwd,
         "lane_pool_plan": lane_pool_plan,
         "worktree_pool_meta": worktree_pool_meta,
+        "sniper_worktree": sniper_worktree,
         "proj_id": proj_id,
         "out_dir": out_dir,
         "brief_text": brief_text,

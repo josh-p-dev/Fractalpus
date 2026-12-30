@@ -101,6 +101,7 @@ def register_launch_commands(subparsers, org_bus_mod=None):
     p_one.add_argument("--disk-block-gb", type=float, default=None, help="Override disk guard block threshold in GB")
     p_one.add_argument("--ignore-disk-guard", action="store_true", default=False, help="Downgrade disk guard block to a warning and proceed")
     p_one.add_argument("--no-worktree-pool", action="store_true", default=False, help="Disable multi-drive disk-aware worktree and cache pool spillover")
+    p_one.add_argument("--no-worktree", "--in-place", dest="no_worktree", action="store_true", default=False, help="Disable automatic linked git worktree provisioning for sniper launches (run in-place in repo root)")
     p_one.add_argument("--fast-spawn", action="store_true", default=False, help="Explicit opt-in alias for default-on daemon/warm-pool fast-spawn path")
     p_one.add_argument("--no-fast-spawn", action="store_true", default=False, help="Disable default-on fast-spawn path and always use standard CreateConversation")
     p_one.set_defaults(func=_cmd_launch_one)
@@ -141,4 +142,5 @@ def register_launch_commands(subparsers, org_bus_mod=None):
     p_sniper.add_argument("--disk-block-gb", type=float, default=None, help="Override disk guard block threshold in GB")
     p_sniper.add_argument("--ignore-disk-guard", action="store_true", default=False, help="Downgrade disk guard block to a warning and proceed")
     p_sniper.add_argument("--no-worktree-pool", action="store_true", default=False, help="Disable multi-drive disk-aware worktree and cache pool spillover")
+    p_sniper.add_argument("--no-worktree", "--in-place", dest="no_worktree", action="store_true", default=False, help="Disable automatic linked git worktree provisioning for sniper launches (run in-place in repo root)")
     p_sniper.set_defaults(func=_cmd_launch_one, sniper=True, allow_l0_model=False)

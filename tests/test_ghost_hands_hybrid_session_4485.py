@@ -439,3 +439,19 @@ def test_validate_receipt_dict_round_trip_and_malformed_rejections() -> None:
     missing_key.pop("teardown")
     with pytest.raises(ValueError, match="teardown"):
         validate_receipt_dict(missing_key)
+
+
+def test_cli_live_entrypoint_in_process_verify(capsys: pytest.CaptureFixture[str]) -> None:
+    """Invoke fractalpus.cli.main directly to exercise the live CLI entrypoint."""
+    from fractalpus import cli as fractalpus_cli
+
+    rc = fractalpus_cli.main(["cul-hybrid", "verify", "--json"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    payload = json.loads(out)
+    validated = validate_receipt_dict(payload)
+    assert validated.schema_version == SCHEMA_VERSION
+    assert validated.ok is True
+    assert validated.focus_stolen == 0
+    assert validated.teardown.leaked_resources == 0
+

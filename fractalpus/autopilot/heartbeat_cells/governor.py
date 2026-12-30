@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
+from fractalpus import subprocess_utils
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 from ._common import (
@@ -88,24 +89,147 @@ def _get_cpu_percent() -> float:
     return 0.0
 
 
-def _count_active_worktrees(repo_root: Path) -> int:
-    """Count active git worktrees for ``repo_root``."""
-    sub = _f("subprocess", subprocess)
-    silent_kwargs = _f("windows_silent_subprocess_kwargs", windows_silent_subprocess_kwargs)
+def _resolve_windowless_executable(executable: str) -> str:
+    """Resolve console executables to windowless siblings on Windows if present."""
+    helper = getattr(subprocess_utils, "resolve_windowless_executable", None)
+    if callable(helper):
+        return str(helper(executable))
+    if os.name != "nt" or not executable:
+        return executable
+    p = Path(executable)
+    stem_lower = p.name.lower()
+    if stem_lower == "python.exe":
+        sibling = p.with_name("pythonw.exe")
+        if sibling.is_file():
+            return str(sibling)
+    elif stem_lower == "fractalpus-native.exe":
+        sibling = p.with_name("fractalpus-nativew.exe")
+        if sibling.is_file():
+            return str(sibling)
+    return executable
+
+
+def _resolve_git_dirs(repo_root: Path) -> tuple[Path | None, Path | None]:
+    """Return ``(git_dir, common_dir)`` for ``repo_root`` without spawning git."""
+    dot_git = repo_root / ".git"
     try:
-        proc = sub.run(
-            ["git", "-C", str(repo_root), "worktree", "list", "--porcelain"],
-            **silent_kwargs(),
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        if proc.returncode == 0:
-            return sum(1 for line in proc.stdout.splitlines() if line.startswith("worktree "))
-    except Exception:
+        if dot_git.is_dir():
+            return dot_git, dot_git
+        if dot_git.is_file():
+            raw = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+            if raw.lower().startswith("gitdir:"):
+                gd_raw = raw.split(":", 1)[1].strip()
+                gd = Path(gd_raw)
+                if not gd.is_absolute():
+                    gd = (repo_root / gd).resolve()
+                common = gd
+                commondir_file = gd / "commondir"
+                if commondir_file.is_file():
+                    cd_raw = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+                    if cd_raw:
+                        cd = Path(cd_raw)
+                        if not cd.is_absolute():
+                            cd = (gd / cd).resolve()
+                        common = cd
+                return gd, common
+    except OSError:
         pass
-    return 0
+    return None, None
+
+
+def _stat_fp_entry(label: str, path: Path, out: list[tuple[str, int, int]]) -> None:
+    """Append ``(label, mtime_ns, size)`` to ``out`` if ``path`` can be statted."""
+    try:
+        st = os.stat(path)
+        out.append((label, st.st_mtime_ns, st.st_size))
+    except OSError:
+        pass
+
+
+def compute_repo_activity_fingerprint(
+    repo_root: Path, shifts_dir: Path | None = None
+) -> tuple[tuple[str, int, int], ...]:
+    """Compute a pure in-process ``(label, mtime_ns, size)`` activity fingerprint.
+
+    Uses only ``os.stat`` / ``os.scandir`` (0 subprocess spawns).
+    """
+    root = Path(repo_root)
+    ops_dir = root / ".ops"
+    eff_shifts = Path(shifts_dir) if shifts_dir is not None else (ops_dir / "shifts")
+    entries: list[tuple[str, int, int]] = []
+
+    _stat_fp_entry("shifts_dir", eff_shifts, entries)
+    try:
+        with os.scandir(eff_shifts) as it:
+            for de in it:
+                try:
+                    st = de.stat(follow_symlinks=False)
+                    entries.append((f"shifts/{de.name}", st.st_mtime_ns, st.st_size))
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+    bus_inbox = ops_dir / "bus_inbox"
+    _stat_fp_entry("bus_inbox", bus_inbox, entries)
+    try:
+        with os.scandir(bus_inbox) as it:
+            for de in it:
+                try:
+                    st = de.stat(follow_symlinks=False)
+                    entries.append((f"bus_inbox/{de.name}", st.st_mtime_ns, st.st_size))
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+    _stat_fp_entry("autopilot_daemon.pid", ops_dir / "autopilot_daemon.pid", entries)
+    try:
+        with os.scandir(ops_dir) as it:
+            for de in it:
+                name = de.name
+                if name.endswith((".lock", ".pid")):
+                    try:
+                        st = de.stat(follow_symlinks=False)
+                        entries.append((f"ops/{name}", st.st_mtime_ns, st.st_size))
+                    except OSError:
+                        continue
+    except OSError:
+        pass
+
+    git_dir, _common_dir = _resolve_git_dirs(root)
+    if git_dir is not None:
+        _stat_fp_entry("git/HEAD", git_dir / "HEAD", entries)
+        _stat_fp_entry("git/index", git_dir / "index", entries)
+
+    entries.sort()
+    return tuple(entries)
+
+
+def _count_active_worktrees_in_process(repo_root: Path) -> int:
+    """Count active git worktrees via pure in-process ``os.scandir`` (0 subprocess spawns)."""
+    git_dir, common_dir = _resolve_git_dirs(Path(repo_root))
+    if git_dir is None:
+        return 0
+    count = 1
+    wt_root = (common_dir or git_dir) / "worktrees"
+    try:
+        if wt_root.is_dir():
+            with os.scandir(wt_root) as it:
+                for de in it:
+                    try:
+                        if de.is_dir(follow_symlinks=False):
+                            count += 1
+                    except OSError:
+                        continue
+    except OSError:
+        pass
+    return count
+
+
+def _count_active_worktrees(repo_root: Path) -> int:
+    """Count active git worktrees for ``repo_root`` without spawning subprocesses."""
+    return _count_active_worktrees_in_process(repo_root)
 
 
 class DynamicResourceGovernor:

@@ -9,14 +9,21 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-from datetime import datetime, timezone
+import errno
+import inspect
 import io
 import json
+import logging
 import os
-from pathlib import Path
+import shutil
+import stat
 import subprocess
 import tempfile
-from typing import Any, Callable
+import time
+from collections.abc import Callable, Iterator
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 from fractalpus.local_self_upgrade import (
     _RECEIPT_REL_PATH,
@@ -43,6 +50,138 @@ from fractalpus.upgrade_cells.shadow_eviction import (
     evict_shadow_plugin_dirs_resilient,
     resilient_shadow_eviction_context,
 )
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def _is_retryable_rmtree_error(exc: OSError) -> bool:
+    """Return True when ``exc`` is a transient Windows/POSIX file-lock or permission error."""
+    if isinstance(exc, PermissionError):
+        return True
+    if getattr(exc, "winerror", None) in (5, 32):
+        return True
+    return getattr(exc, "errno", None) in (errno.EACCES, errno.EBUSY)
+
+
+def _chmod_and_retry(func: Callable[..., Any], target_path: str) -> None:
+    """Clear read-only attributes on ``target_path`` and retry ``func``."""
+    try:
+        os.chmod(target_path, stat.S_IWRITE | stat.S_IREAD)
+    except OSError:
+        pass
+    func(target_path)
+
+
+def _call_rmtree(rmtree_fn: Callable[..., Any], target: Path) -> None:
+    """Invoke ``rmtree_fn`` with ``onexc``/``onerror`` read-only handling when supported."""
+    kwargs: dict[str, Any] = {}
+    try:
+        params = inspect.signature(rmtree_fn).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "onexc" in params:
+        kwargs["onexc"] = lambda func, p, _exc: _chmod_and_retry(func, p)
+    elif "onerror" in params:
+        kwargs["onerror"] = lambda func, p, _exc_info: _chmod_and_retry(func, p)
+    rmtree_fn(target, **kwargs)
+
+
+def resilient_rmtree(
+    path: Path | str,
+    *,
+    max_attempts: int = 5,
+    base_delay_s: float = 0.1,
+    sleep_fn: Callable[[float], Any] = time.sleep,
+    rmtree_fn: Callable[..., Any] = shutil.rmtree,
+) -> dict[str, Any]:
+    """Remove a directory tree with read-only handling and bounded exponential backoff.
+
+    Never raises on ``OSError``; returns a structured result dict and logs a warning
+    if the directory cannot be removed.
+    """
+    target = Path(path)
+    total_attempts = max(1, int(max_attempts))
+    last_exc: OSError | None = None
+    attempts_made = 0
+
+    for attempt in range(total_attempts):
+        attempts_made = attempt + 1
+        if not target.exists():
+            return {
+                "ok": True,
+                "path": str(path),
+                "attempts": attempts_made,
+                "warning": None,
+            }
+        try:
+            _call_rmtree(rmtree_fn, target)
+            return {
+                "ok": True,
+                "path": str(path),
+                "attempts": attempts_made,
+                "warning": None,
+            }
+        except FileNotFoundError:
+            return {
+                "ok": True,
+                "path": str(path),
+                "attempts": attempts_made,
+                "warning": None,
+            }
+        except OSError as exc:
+            last_exc = exc
+            if _is_retryable_rmtree_error(exc) and attempt < total_attempts - 1:
+                sleep_fn(base_delay_s * (2**attempt))
+                continue
+            break
+
+    warning: dict[str, Any] = {
+        "path": str(path),
+        "attempts": attempts_made,
+        "error": f"{type(last_exc).__name__}: {last_exc}" if last_exc is not None else "unknown error",
+        "winerror": getattr(last_exc, "winerror", None),
+        "errno": getattr(last_exc, "errno", None),
+    }
+    _LOGGER.warning(
+        "resilient_rmtree failed after %d attempt(s) for %s (winerror=%s, errno=%s): %s",
+        attempts_made,
+        warning["path"],
+        warning["winerror"],
+        warning["errno"],
+        warning["error"],
+    )
+    return {
+        "ok": False,
+        "path": str(path),
+        "attempts": attempts_made,
+        "warning": warning,
+    }
+
+
+@contextlib.contextmanager
+def resilient_temp_dir(
+    *,
+    prefix: str = "fractalpus-mg15-whl-",
+    max_attempts: int = 5,
+    base_delay_s: float = 0.1,
+    sleep_fn: Callable[[float], Any] = time.sleep,
+    rmtree_fn: Callable[..., Any] = shutil.rmtree,
+    on_cleanup_warning: Callable[[dict[str, Any]], Any] | None = None,
+) -> Iterator[str]:
+    """Create a temporary directory and clean it up resiliently without raising on failure."""
+    temp_dir = tempfile.mkdtemp(prefix=prefix)
+    try:
+        yield temp_dir
+    finally:
+        cleanup_res = resilient_rmtree(
+            temp_dir,
+            max_attempts=max_attempts,
+            base_delay_s=base_delay_s,
+            sleep_fn=sleep_fn,
+            rmtree_fn=rmtree_fn,
+        )
+        if not cleanup_res["ok"] and on_cleanup_warning is not None:
+            on_cleanup_warning(cleanup_res["warning"])
 
 
 def sync_ops_lockfile(
@@ -222,7 +361,7 @@ def sync_native_binary_to_local_bin(
             "sha256": sha,
             "error": "",
         }
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return {
             "ok": False,
             "source": str(src),
@@ -485,7 +624,14 @@ def run_local_main_with_full_sync(
                 else:
                     all_interpreters = discover_local_python_interpreters(repo_root=root)
                     build_exe = all_interpreters[0] if all_interpreters else stale_interpreters[0]
-                    with tempfile.TemporaryDirectory(prefix="fractalpus-mg15-whl-") as wheel_dir:
+
+                    def _record_cleanup_warning(warning: dict[str, Any]) -> None:
+                        wheel_sync["cleanup_warning"] = warning
+
+                    with resilient_temp_dir(
+                        prefix="fractalpus-mg15-whl-",
+                        on_cleanup_warning=_record_cleanup_warning,
+                    ) as wheel_dir:
                         wheel_info = build_wheel_once(root, wheel_dir, python_exe=build_exe)
                         install_results = install_wheel_across_interpreters(
                             wheel_info["wheel_path"],
@@ -512,7 +658,7 @@ def run_local_main_with_full_sync(
                 wheel_sync["wheel_name"] = wheel_info.get("wheel_name", "")
                 wheel_sync["wheel_sha256"] = wheel_info.get("wheel_sha256", "")
                 python_site_packages = probe_all_local_pythons(repo_root=root, prober=None)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 wheel_sync["ok"] = False
                 wheel_sync["error"] = f"{type(exc).__name__}: {exc}"
     elif dry_run:
@@ -561,9 +707,7 @@ def run_local_main_with_full_sync(
     wheel_ok = bool(wheel_sync.get("ok", True))
     native_skipped = native_sync.get("skipped") in ("dry_run", "skip_native")
     native_ok = bool(native_sync.get("ok", False)) or native_skipped
-    if native_sync.get("ok") and not native_sync.get("skipped"):
-        native_sha = str(native_sync.get("sha256") or "")
-    elif native_skipped:
+    if (native_sync.get("ok") and not native_sync.get("skipped")) or native_skipped:
         native_sha = str(native_sync.get("sha256") or "")
     else:
         native_sha = ""

@@ -453,12 +453,19 @@ def _apply_post_init_keys_and_playbook(repo_dir: Path, *, is_json: bool) -> None
         status = check_recommended_keys_presence(repo_dir)
         or_ok = bool(status["openrouter"]["configured"])
         jev_ok = bool(status["jev"]["configured"])
-        state_word = "ready" if (or_ok and jev_ok) else "missing"
-        print(
-            f"[4-System Keys] [HIGHLY RECOMMENDED] ({state_word}: "
-            f"OPENROUTER_API_KEY={or_ok}, JEV_API_KEY={jev_ok}) — "
-            f"setup/verify: {RECOMMENDED_KEYS_SETUP_COMMAND}"
-        )
+        if or_ok and jev_ok:
+            print("[Keys] Ready — OpenRouter and Jev API keys are configured.")
+        else:
+            missing_names = [
+                name
+                for name, ok in (("OPENROUTER_API_KEY", or_ok), ("JEV_API_KEY", jev_ok))
+                if not ok
+            ]
+            print(
+                f"[Keys] Optional: {', '.join(missing_names)} not set yet "
+                f"(offline fallback works out of the box). To add keys later, run: "
+                f"{RECOMMENDED_KEYS_SETUP_COMMAND}"
+            )
     except Exception:
         pass
 
@@ -582,8 +589,8 @@ def cmd_init_with_smartscripts(args: argparse.Namespace) -> int:
             )
         elif status == "deferred_day0_budget" and not is_json:
             print(
-                f"[NativeBin] deferred remote fetch for {native_info.get('native_binaries_tag', '')} "
-                f"(Day-0 <3.0s budget); {native_info.get('native_binaries_hint', '')}"
+                f"[Native] Optional speed-up ({native_info.get('native_binaries_tag', '')}) skipped "
+                f"to keep setup fast; {native_info.get('native_binaries_hint', '')}"
             )
         elif status == "blocked_checksum_mismatch":
             print(
@@ -623,8 +630,8 @@ def cmd_init_with_smartscripts(args: argparse.Namespace) -> int:
                 budget_seconds=0.0,
             )
             print(
-                "[Day-0] deferred optional stages (day0_awakening) "
-                "(Day-0 budget exhausted; report=.ops/day0_awakening.json)"
+                "[Setup] Core onboarding complete! Optional background indexing was deferred "
+                "to keep setup fast (details saved in .ops/day0_awakening.json)."
             )
         else:
             try:

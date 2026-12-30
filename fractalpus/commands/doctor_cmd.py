@@ -159,19 +159,22 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         else:
             # Generous safety ceiling so real v3/legacy checks never get guillotined
             # behind a 1.4s cliff; v3 already enforces per-check isolation.
-            total_timeout_s = 30.0
+            total_timeout_s = 40.0
 
         had_check_timeout = "FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S" in os.environ
         prev_check_timeout = os.environ.get("FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S")
         if not had_check_timeout:
-            os.environ["FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S"] = "60.0" if all_mode else "15.0"
+            # Keep default check timeout above hooks_canary's 20.0s internal floor
+            # so hooks.stripped_path_canary is not prematurely guillotined on cold runs.
+            os.environ["FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S"] = "60.0" if all_mode else "25.0"
 
         had_extra_timeout = "FRACTALPUS_DOCTOR_EXTRA_TIMEOUT_S" in os.environ
         prev_extra_timeout = os.environ.get("FRACTALPUS_DOCTOR_EXTRA_TIMEOUT_S")
         if not had_extra_timeout:
-            # Avoid premature 1.2s guillotining of vitals/peer_reviewers/accelerators
-            # during cold module load while keeping a bounded ceiling.
-            os.environ["FRACTALPUS_DOCTOR_EXTRA_TIMEOUT_S"] = "30.0" if all_mode else "5.0"
+            # Avoid premature 5.0s guillotining of vitals/compiled_code_guards,
+            # peer_reviewers, and accelerators on fresh downstream repos while
+            # keeping a bounded fail-closed ceiling.
+            os.environ["FRACTALPUS_DOCTOR_EXTRA_TIMEOUT_S"] = "30.0" if all_mode else "15.0"
 
         box: dict[str, Any] = {}
         errs: dict[str, BaseException] = {}

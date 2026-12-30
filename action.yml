@@ -1,0 +1,112 @@
+name: "Fractalpus PR Bot"
+description: "Run @fractalpus review | triage | fix on pull requests with strict permission gating and Bucket-A hygiene enforcement."
+author: "josh-p-dev"
+
+branding:
+  icon: "shield"
+  color: "purple"
+
+inputs:
+  command:
+    description: "Explicit command override (review, triage, or fix). Optional when comment-body contains @fractalpus <cmd>."
+    required: false
+    default: ""
+  comment-body:
+    description: "Pull request or issue comment body to parse for @fractalpus commands."
+    required: false
+    default: ""
+  author:
+    description: "GitHub login of the comment or event author."
+    required: false
+    default: ""
+  author-association:
+    description: "GitHub author_association value (e.g. OWNER, MEMBER, COLLABORATOR, NONE)."
+    required: false
+    default: ""
+  pr-number:
+    description: "Pull request number associated with the event."
+    required: false
+    default: ""
+  allowed-associations:
+    description: "Comma-separated list of author associations permitted to invoke commands."
+    required: false
+    default: "OWNER,MEMBER,COLLABORATOR"
+  dry-run:
+    description: "Run in dry-run mode without mutating repository state or posting comments."
+    required: false
+    default: "true"
+  post-comment:
+    description: "Whether to post the generated response markdown back to the pull request."
+    required: false
+    default: "false"
+  github-token:
+    description: "GitHub token used when posting comments or reading repository metadata."
+    required: false
+    default: ""
+  python-version:
+    description: "Python version to configure with actions/setup-python."
+    required: false
+    default: "3.12"
+  working-directory:
+    description: "Working directory in which to run the bot."
+    required: false
+    default: "."
+
+outputs:
+  triggered:
+    description: "Whether a @fractalpus command was triggered ('true' or 'false')."
+    value: ${{ steps.bot.outputs.triggered }}
+  command:
+    description: "Parsed command name (e.g. review, triage, fix), or empty if ignored."
+    value: ${{ steps.bot.outputs.command }}
+  authorized:
+    description: "Whether the author passed permission gating ('true' or 'false')."
+    value: ${{ steps.bot.outputs.authorized }}
+  status:
+    description: "Execution status (e.g. completed, denied, ignored)."
+    value: ${{ steps.bot.outputs.status }}
+  hygiene-passed:
+    description: "Whether Bucket-A hygiene checks passed ('true' or 'false')."
+    value: ${{ steps.bot.outputs.hygiene-passed }}
+  response-markdown:
+    description: "Rendered markdown response produced by the bot."
+    value: ${{ steps.bot.outputs.response-markdown }}
+  response-json:
+    description: "Structured JSON response payload produced by the bot."
+    value: ${{ steps.bot.outputs.response-json }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Run Fractalpus PR Bot
+      id: bot
+      shell: bash
+      env:
+        FRACTALPUS_COMMAND: ${{ inputs.command }}
+        FRACTALPUS_COMMENT_BODY: ${{ inputs.comment-body }}
+        FRACTALPUS_AUTHOR: ${{ inputs.author }}
+        FRACTALPUS_AUTHOR_ASSOCIATION: ${{ inputs.author-association }}
+        FRACTALPUS_PR_NUMBER: ${{ inputs.pr-number }}
+        FRACTALPUS_ALLOWED_ASSOCIATIONS: ${{ inputs.allowed-associations }}
+        FRACTALPUS_DRY_RUN: ${{ inputs.dry-run }}
+        FRACTALPUS_POST_COMMENT: ${{ inputs.post-comment }}
+        FRACTALPUS_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_COMMENT_BODY: ${{ inputs.comment-body }}
+        INPUT_AUTHOR: ${{ inputs.author }}
+        INPUT_AUTHOR_ASSOCIATION: ${{ inputs.author-association }}
+        INPUT_PR_NUMBER: ${{ inputs.pr-number }}
+        INPUT_ALLOWED_ASSOCIATIONS: ${{ inputs.allowed-associations }}
+        INPUT_DRY_RUN: ${{ inputs.dry-run }}
+        INPUT_POST_COMMENT: ${{ inputs.post-comment }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        PYTHONPATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        python -m fractalpus.github_bot

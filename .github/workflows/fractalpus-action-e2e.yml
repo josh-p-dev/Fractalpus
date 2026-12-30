@@ -1,0 +1,105 @@
+name: "Fractalpus Action E2E"
+
+on:
+  pull_request:
+    paths:
+      - "action.yml"
+      - "fractalpus/github_bot/**"
+      - ".github/workflows/fractalpus-action-e2e.yml"
+      - "tests/test_fractalpus_action_pr_bot.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Case 1 - Authorized review command
+        id: case_review
+        uses: ./
+        with:
+          comment-body: "@fractalpus review --dry-run"
+          author: "maintainer"
+          author-association: "OWNER"
+          dry-run: "true"
+
+      - name: Case 2 - Authorized triage command
+        id: case_triage
+        uses: ./
+        with:
+          comment-body: "@fractalpus triage"
+          author: "member"
+          author-association: "MEMBER"
+          dry-run: "true"
+
+      - name: Case 3 - Denied unauthorized fix command
+        id: case_denied
+        uses: ./
+        with:
+          comment-body: "@fractalpus fix"
+          author: "outside-user"
+          author-association: "NONE"
+          dry-run: "true"
+
+      - name: Case 4 - Ignored non-command comment
+        id: case_ignored
+        uses: ./
+        with:
+          comment-body: "Looks good to me!"
+          author: "maintainer"
+          author-association: "OWNER"
+          dry-run: "true"
+
+      - name: Assert action E2E outputs
+        shell: bash
+        env:
+          REVIEW_TRIGGERED: ${{ steps.case_review.outputs.triggered }}
+          REVIEW_COMMAND: ${{ steps.case_review.outputs.command }}
+          REVIEW_AUTHORIZED: ${{ steps.case_review.outputs.authorized }}
+          REVIEW_HYGIENE_PASSED: ${{ steps.case_review.outputs.hygiene-passed }}
+          REVIEW_RESPONSE_MARKDOWN: ${{ steps.case_review.outputs.response-markdown }}
+          TRIAGE_COMMAND: ${{ steps.case_triage.outputs.command }}
+          TRIAGE_AUTHORIZED: ${{ steps.case_triage.outputs.authorized }}
+          DENIED_AUTHORIZED: ${{ steps.case_denied.outputs.authorized }}
+          DENIED_STATUS: ${{ steps.case_denied.outputs.status }}
+          IGNORED_TRIGGERED: ${{ steps.case_ignored.outputs.triggered }}
+          IGNORED_STATUS: ${{ steps.case_ignored.outputs.status }}
+        run: |
+          set -euo pipefail
+
+          test "$REVIEW_TRIGGERED" = "true"
+          test "$REVIEW_COMMAND" = "review"
+          test "$REVIEW_AUTHORIZED" = "true"
+          test "$REVIEW_HYGIENE_PASSED" = "true"
+          test -n "$REVIEW_RESPONSE_MARKDOWN"
+
+          test "$TRIAGE_COMMAND" = "triage"
+          test "$TRIAGE_AUTHORIZED" = "true"
+
+          test "$DENIED_AUTHORIZED" = "false"
+          test "$DENIED_STATUS" = "denied"
+
+          test "$IGNORED_TRIGGERED" = "false"
+          test "$IGNORED_STATUS" = "ignored"
+
+      - name: Ensure pytest and pyyaml are available
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=()
+          python -c "import pytest" 2>/dev/null || missing+=("pytest")
+          python -c "import yaml" 2>/dev/null || missing+=("pyyaml")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            python -m pip install --quiet "${missing[@]}"
+          fi
+
+      - name: Run unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pytest tests/test_fractalpus_action_pr_bot.py

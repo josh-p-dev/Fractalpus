@@ -26,6 +26,12 @@ DEFAULT_MIN_AGE_SECONDS: float = 1800.0
 _RETIRED_SHIFT_STATUSES: frozenset[str] = frozenset(
     {"retired", "archived", "completed", "closed", "done"}
 )
+_SAFE_EPHEMERAL_FILENAMES: frozenset[str] = frozenset(
+    {"DONE.json", "deliverable.md", "SHIFT_HANDOFF.md", "SHIFT_HANDOFF.json"}
+)
+_SAFE_EPHEMERAL_DIRS: frozenset[str] = frozenset(
+    {".ops", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
+)
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, threading.RLock] = {}
 _THREAD_LOCK_STATE = threading.local()
@@ -33,6 +39,40 @@ _THREAD_LOCK_STATE = threading.local()
 
 def _normalize_path(path: str | Path) -> str:
     return os.path.normcase(os.path.realpath(str(path)))
+
+
+def _is_safe_ephemeral_worktree_path(rel_path: str) -> bool:
+    """Return True iff *rel_path* is a safe ephemeral untracked worktree artifact."""
+    cleaned = rel_path.strip().strip('"').replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.rstrip("/")
+    if not cleaned:
+        return False
+    parts = [p for p in cleaned.split("/") if p]
+    if not parts or any(p == ".." for p in parts):
+        return False
+    if len(parts) == 1 and parts[0] in _SAFE_EPHEMERAL_FILENAMES:
+        return True
+    if parts[0] == ".ops":
+        return True
+    return any(part in _SAFE_EPHEMERAL_DIRS for part in parts)
+
+
+def _classify_worktree_status(status_output: str) -> str:
+    """Classify ``git status --porcelain`` output as clean, ephemeral_only, or dirty."""
+    non_empty_lines = [
+        line for line in (raw.rstrip("\r\n") for raw in status_output.splitlines()) if line
+    ]
+    if not non_empty_lines:
+        return "clean"
+    for line in non_empty_lines:
+        if len(line) < 4 or line[:2] != "??":
+            return "dirty"
+        rel_path = line[3:]
+        if not _is_safe_ephemeral_worktree_path(rel_path):
+            return "dirty"
+    return "ephemeral_only"
 
 
 def _get_thread_lock(key: str) -> threading.RLock:
@@ -156,13 +196,37 @@ def worktree_claim_lock(
                     pass
 
 
-def collect_active_shift_worktree_info(
+def _extract_shift_card_paths_and_branch(
+    data: dict[str, Any],
+    worktrees_root: Path,
+) -> tuple[set[str], set[str]]:
+    paths: set[str] = set()
+    branches: set[str] = set()
+    for key in ("worktree", "worktree_path", "workspace_root", "cwd", "workspace"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            paths.add(_normalize_path(val.strip()))
+    slot = data.get("slot")
+    if isinstance(slot, str) and slot.strip():
+        slot_wt = worktrees_root / slot.strip()
+        paths.add(_normalize_path(slot_wt))
+    branch = data.get("branch")
+    if isinstance(branch, str) and branch.strip():
+        b = branch.strip().removeprefix("refs/heads/")
+        branches.add(b)
+    return paths, branches
+
+
+def _collect_shift_worktree_sets(
     repo_root: str | Path,
     shifts_dir: str | Path | None = None,
     *,
     raise_on_error: bool = False,
-) -> tuple[set[str], set[str]]:
-    """Collect normalized worktree paths and branch names from non-retired shift cards."""
+) -> tuple[set[str], set[str], set[str], set[str]]:
+    """Collect active and retired shift worktree paths and branch names.
+
+    Active paths/branches always take precedence over retired ones.
+    """
     root = Path(repo_root).resolve()
     candidate_dirs: list[Path] = []
     seen_dirs: set[str] = set()
@@ -189,64 +253,94 @@ def collect_active_shift_worktree_info(
 
     active_paths: set[str] = set()
     active_branches: set[str] = set()
+    retired_paths: set[str] = set()
+    retired_branches: set[str] = set()
     worktrees_root = root / ".worktrees"
 
     for sdir in candidate_dirs:
         if not sdir.is_dir():
             continue
-        card_files: list[Path] = []
+        card_entries: list[tuple[Path, bool]] = []
         try:
             for entry in sdir.iterdir():
-                if entry.name == "archive":
+                if entry.name == "archive" and entry.is_dir():
+                    try:
+                        for archived_entry in entry.iterdir():
+                            if archived_entry.is_file() and archived_entry.suffix == ".json":
+                                card_entries.append((archived_entry, True))
+                            elif archived_entry.is_dir():
+                                for card_name in ("card.json", "pcp_card.json"):
+                                    card_json = archived_entry / card_name
+                                    if card_json.is_file():
+                                        card_entries.append((card_json, True))
+                                        break
+                    except OSError:
+                        if raise_on_error:
+                            raise
+                        continue
+                elif entry.name == "archive":
                     continue
-                if entry.name == "active" and entry.is_dir():
+                elif entry.name == "active" and entry.is_dir():
                     try:
                         for active_entry in entry.iterdir():
                             if active_entry.is_file() and active_entry.suffix == ".json":
-                                card_files.append(active_entry)
+                                card_entries.append((active_entry, False))
                     except OSError:
                         if raise_on_error:
                             raise
                         continue
                 elif entry.is_file() and entry.suffix == ".json":
-                    card_files.append(entry)
+                    card_entries.append((entry, False))
                 elif entry.is_dir() and entry.name not in {"archive", "active"}:
                     for card_name in ("card.json", "pcp_card.json"):
                         card_json = entry / card_name
                         if card_json.is_file():
-                            card_files.append(card_json)
+                            card_entries.append((card_json, False))
                             break
         except OSError:
             if raise_on_error:
                 raise
             continue
 
-        for card_path in card_files:
+        for card_path, in_archive in card_entries:
             try:
                 data = json.loads(card_path.read_text(encoding="utf-8", errors="replace"))
             except (OSError, ValueError, TypeError):
                 continue
             if not isinstance(data, dict):
                 continue
-            if data.get("retired") is True or data.get("active") is False:
-                continue
             status = str(data.get("status") or "active").strip().lower()
-            if status in _RETIRED_SHIFT_STATUSES:
-                continue
-            for key in ("worktree", "worktree_path", "workspace_root", "cwd", "workspace"):
-                val = data.get(key)
-                if isinstance(val, str) and val.strip():
-                    active_paths.add(_normalize_path(val.strip()))
-            slot = data.get("slot")
-            if isinstance(slot, str) and slot.strip():
-                slot_wt = worktrees_root / slot.strip()
-                active_paths.add(_normalize_path(slot_wt))
-            branch = data.get("branch")
-            if isinstance(branch, str) and branch.strip():
-                b = branch.strip()
-                b = b.removeprefix("refs/heads/")
-                active_branches.add(b)
+            is_retired = (
+                in_archive
+                or data.get("retired") is True
+                or data.get("active") is False
+                or status in _RETIRED_SHIFT_STATUSES
+            )
+            paths, branches = _extract_shift_card_paths_and_branch(data, worktrees_root)
+            if is_retired:
+                retired_paths.update(paths)
+                retired_branches.update(branches)
+            else:
+                active_paths.update(paths)
+                active_branches.update(branches)
 
+    retired_paths -= active_paths
+    retired_branches -= active_branches
+    return active_paths, active_branches, retired_paths, retired_branches
+
+
+def collect_active_shift_worktree_info(
+    repo_root: str | Path,
+    shifts_dir: str | Path | None = None,
+    *,
+    raise_on_error: bool = False,
+) -> tuple[set[str], set[str]]:
+    """Collect normalized worktree paths and branch names from non-retired shift cards."""
+    active_paths, active_branches, _retired_paths, _retired_branches = _collect_shift_worktree_sets(
+        repo_root,
+        shifts_dir=shifts_dir,
+        raise_on_error=raise_on_error,
+    )
     return active_paths, active_branches
 
 
@@ -264,6 +358,7 @@ class WorktreeRecord:
     protected_reason: str | None = None
     is_locked: bool = False
     age_seconds: float | None = None
+    ephemeral_only_dirty: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -377,14 +472,17 @@ class DiskWorktreeWatchdog:
             status=status,
         )
 
-    def _is_worktree_dirty(self, wt_path: Path) -> bool:
+    def _classify_worktree_dirty(self, wt_path: Path) -> str:
         if not wt_path.exists():
-            return False
+            return "clean"
         proc = self._run_git(["status", "--porcelain"], cwd=wt_path)
         if proc.returncode != 0:
             # Fail closed: if git status fails, treat worktree as dirty so it is not removed.
-            return True
-        return bool(proc.stdout.strip())
+            return "dirty"
+        return _classify_worktree_status(proc.stdout)
+
+    def _is_worktree_dirty(self, wt_path: Path) -> bool:
+        return self._classify_worktree_dirty(wt_path) == "dirty"
 
     def _is_commit_merged(self, head: str, base_ref: str) -> bool:
         if not head:
@@ -447,7 +545,12 @@ class DiskWorktreeWatchdog:
 
         ownership_error = False
         try:
-            shift_active_paths, shift_active_branches = collect_active_shift_worktree_info(
+            (
+                shift_active_paths,
+                shift_active_branches,
+                shift_retired_paths,
+                shift_retired_branches,
+            ) = _collect_shift_worktree_sets(
                 self.repo_root,
                 shifts_dir=self.shifts_dir,
                 raise_on_error=True,
@@ -456,6 +559,8 @@ class DiskWorktreeWatchdog:
             ownership_error = True
             shift_active_paths = set()
             shift_active_branches = set()
+            shift_retired_paths = set()
+            shift_retired_branches = set()
         all_active_paths = self.active_worktree_paths | shift_active_paths
         base_head = self._resolve_ref(base_ref)
         now_ts = time.time()
@@ -466,14 +571,24 @@ class DiskWorktreeWatchdog:
             if not wt_path_str:
                 continue
             wt_path = Path(wt_path_str)
+            norm_wt_path = _normalize_path(wt_path_str)
             head = entry.get("head", "")
             branch = entry.get("branch", "")
             is_main = idx == 0
             is_locked = entry.get("locked") == "1"
             exists = wt_path.exists()
-            is_dirty = self._is_worktree_dirty(wt_path) if exists else False
+            dirty_state = self._classify_worktree_dirty(wt_path) if exists else "clean"
+            is_dirty = dirty_state == "dirty"
+            ephemeral_only_dirty = dirty_state == "ephemeral_only"
             is_merged = self._is_commit_merged(head, base_ref)
             age_seconds = self._worktree_age_seconds(wt_path, now_ts) if exists else None
+            is_active = norm_wt_path in all_active_paths or (
+                bool(branch) and branch in shift_active_branches
+            )
+            is_retired_shift = (not is_active) and (
+                norm_wt_path in shift_retired_paths
+                or (bool(branch) and branch in shift_retired_branches)
+            )
 
             protected_reason: str | None = None
             if is_main:
@@ -484,9 +599,7 @@ class DiskWorktreeWatchdog:
                 protected_reason = "locked_worktree"
             elif branch and branch in self.protected_branches:
                 protected_reason = f"protected_branch:{branch}"
-            elif _normalize_path(wt_path_str) in all_active_paths or (
-                branch and branch in shift_active_branches
-            ):
+            elif is_active:
                 protected_reason = "active_worktree"
             elif not exists:
                 protected_reason = "missing_directory"
@@ -495,7 +608,8 @@ class DiskWorktreeWatchdog:
             elif not is_merged:
                 protected_reason = "unmerged_worktree"
             elif (
-                self.min_age_seconds > 0.0
+                not is_retired_shift
+                and self.min_age_seconds > 0.0
                 and age_seconds is not None
                 and age_seconds < self.min_age_seconds
             ):
@@ -515,6 +629,7 @@ class DiskWorktreeWatchdog:
                     protected_reason=protected_reason,
                     is_locked=is_locked,
                     age_seconds=age_seconds,
+                    ephemeral_only_dirty=ephemeral_only_dirty,
                 )
             )
         return records
@@ -574,7 +689,12 @@ class DiskWorktreeWatchdog:
                             skipped_protected[wt_path] = fresh_rec.protected_reason
                             continue
 
-                        proc = self._run_git(["worktree", "remove", wt_path])
+                        remove_args = (
+                            ["worktree", "remove", "--force", wt_path]
+                            if fresh_rec.ephemeral_only_dirty
+                            else ["worktree", "remove", wt_path]
+                        )
+                        proc = self._run_git(remove_args)
                         if proc.returncode == 0:
                             removed.append(wt_path)
                         else:

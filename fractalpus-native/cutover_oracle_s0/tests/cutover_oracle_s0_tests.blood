@@ -85,12 +85,16 @@ test "parity_eval exact match and tripwire fallback" {
     assert(std.text.contains(out_drift, "\"mismatched_vector_ids\":[\"v1\"]"))
 }
 
+fn test_cli_health_entrypoint() -> u8 needs { std.sys.Stdio } {
+    run_cli_args(["health"])
+}
+
 test "cli version and health" {
     provide { std.sys.Host } {
         provide { std.sys.Stdio.Capture } {
             let c1 = run_cli_args(["--version"])
             assert(c1 == 0u8)
-            let c2 = run_cli_args(["health"])
+            let c2 = test_cli_health_entrypoint()
             assert(c2 == 0u8)
             let c3 = run_cli_args(["--health"])
             assert(c3 == 0u8)

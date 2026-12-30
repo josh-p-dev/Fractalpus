@@ -1419,6 +1419,367 @@ class DiskPressureReaper:
         )
 
 
+# ---------------------------------------------------------------------------
+# Subsystem D: Zero-Poll Event-Driven Crash-Rescue Watchdog
+# ---------------------------------------------------------------------------
+
+
+def _is_valid_numeric_pid(pid: Any) -> bool:
+    return isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+
+
+def _collect_preserved_worktrees(
+    repo_root: Path | None,
+    protected_worktrees: Sequence[Path | str],
+) -> tuple[str, ...]:
+    seen: set[str] = set()
+    collected: list[str] = []
+    candidates: list[Path] = []
+    if repo_root is not None:
+        candidates.extend(discover_active_git_worktrees(Path(repo_root)))
+    for wt in protected_worktrees:
+        candidates.append(Path(wt).resolve())
+    for wt_path in candidates:
+        resolved_str = str(wt_path.resolve())
+        key = _norm_path_for_compare(resolved_str)
+        if key and key not in seen:
+            seen.add(key)
+            collected.append(resolved_str)
+    return tuple(sorted(collected))
+
+
+@dataclass(frozen=True)
+class CrashRescueReceipt:
+    """Immutable receipt for a crash-rescue watchdog action."""
+
+    daemon_name: str
+    target_pid: int | None
+    action: str
+    reason: str
+    new_pid: int | None
+    worktrees_preserved: tuple[str, ...]
+    receipt_hash: str
+    timestamp_utc: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "daemon_name": self.daemon_name,
+            "target_pid": self.target_pid,
+            "action": self.action,
+            "reason": self.reason,
+            "new_pid": self.new_pid,
+            "worktrees_preserved": list(self.worktrees_preserved),
+            "receipt_hash": self.receipt_hash,
+            "timestamp_utc": self.timestamp_utc,
+        }
+
+
+def rescue_wedged_or_dead_daemon(
+    daemon_name: str,
+    audit_log: Path,
+    *,
+    target_pid: int | None = None,
+    pid_lock: SingletonPidLock | None = None,
+    inspector: ProcessInspector | None = None,
+    repo_root: Path | None = None,
+    protected_worktrees: Sequence[Path | str] = (),
+    wedged: bool = False,
+    reason: str = "",
+    restart_argv: Sequence[str] | None = None,
+    restart_cwd: Path | None = None,
+    restart_env: dict[str, str] | None = None,
+    restart_log_path: Path | None = None,
+    popen_factory: Callable[..., Any] | None = None,
+) -> CrashRescueReceipt:
+    """Inspect, safely terminate (exact PID only), and optionally restart a wedged/dead daemon."""
+    worktrees_preserved = _collect_preserved_worktrees(repo_root, protected_worktrees)
+    audit_path = Path(audit_log)
+    name_str = str(daemon_name)
+
+    def _emit(
+        action: str,
+        effective_pid: int | None,
+        effective_reason: str,
+        new_pid: int | None = None,
+    ) -> CrashRescueReceipt:
+        record = append_audit_receipt(
+            audit_path,
+            "crash_rescue",
+            {
+                "daemon_name": name_str,
+                "target_pid": effective_pid,
+                "action": action,
+                "reason": effective_reason,
+                "new_pid": new_pid,
+                "worktrees_preserved": list(worktrees_preserved),
+            },
+        )
+        return CrashRescueReceipt(
+            daemon_name=name_str,
+            target_pid=effective_pid,
+            action=action,
+            reason=effective_reason,
+            new_pid=new_pid,
+            worktrees_preserved=worktrees_preserved,
+            receipt_hash=str(record["hash"]),
+            timestamp_utc=str(record["timestamp_utc"]),
+        )
+
+    if target_pid is not None and not _is_valid_numeric_pid(target_pid):
+        return _emit("skipped_invalid_pid", None, reason or "invalid_target_pid")
+
+    active_inspector: ProcessInspector = (
+        inspector
+        if inspector is not None
+        else (pid_lock.inspector if pid_lock is not None else DefaultProcessInspector())
+    )
+    lock_record = pid_lock.read_lock() if pid_lock is not None else None
+
+    if lock_record is not None:
+        if target_pid is not None and target_pid != lock_record.pid:
+            return _emit(
+                "skipped_pid_mismatch",
+                target_pid,
+                reason or "target_pid_differs_from_lock",
+            )
+
+        assert pid_lock is not None
+        matched, verify_reason = pid_lock.verify_owner(lock_record)
+        if verify_reason in ("pid_mismatch", "unverifiable_identity"):
+            return _emit(
+                "skipped_pid_mismatch",
+                lock_record.pid,
+                reason or verify_reason,
+            )
+
+        if matched:
+            if not wedged:
+                return _emit("already_healthy", lock_record.pid, reason or "active_match")
+            active_inspector.terminate(lock_record.pid)
+            pid_lock.lock_path.unlink(missing_ok=True)
+            if restart_argv:
+                launch_receipt = pid_lock.launch_or_attach(
+                    list(restart_argv),
+                    cwd=restart_cwd,
+                    env=restart_env,
+                    log_path=restart_log_path,
+                    popen_factory=popen_factory,
+                )
+                return _emit(
+                    "restarted",
+                    lock_record.pid,
+                    reason or "wedged_restarted",
+                    new_pid=launch_receipt.pid,
+                )
+            return _emit("rescued", lock_record.pid, reason or "wedged_terminated")
+
+        # Process is dead
+        pid_lock.lock_path.unlink(missing_ok=True)
+        if restart_argv:
+            launch_receipt = pid_lock.launch_or_attach(
+                list(restart_argv),
+                cwd=restart_cwd,
+                env=restart_env,
+                log_path=restart_log_path,
+                popen_factory=popen_factory,
+            )
+            return _emit(
+                "restarted",
+                lock_record.pid,
+                reason or "dead_restarted",
+                new_pid=launch_receipt.pid,
+            )
+        return _emit("rescued", lock_record.pid, reason or "dead_stale_lock_cleaned")
+
+    # No lock record present
+    if target_pid is None:
+        if restart_argv and pid_lock is not None:
+            launch_receipt = pid_lock.launch_or_attach(
+                list(restart_argv),
+                cwd=restart_cwd,
+                env=restart_env,
+                log_path=restart_log_path,
+                popen_factory=popen_factory,
+            )
+            return _emit(
+                "restarted",
+                None,
+                reason or "missing_lock_restarted",
+                new_pid=launch_receipt.pid,
+            )
+        return _emit("rescued", None, reason or "no_active_pid")
+
+    identity = active_inspector.inspect(target_pid)
+    if identity.alive:
+        if not wedged:
+            return _emit("already_healthy", target_pid, reason or "process_alive")
+        active_inspector.terminate(target_pid)
+        if pid_lock is not None:
+            pid_lock.lock_path.unlink(missing_ok=True)
+        if restart_argv and pid_lock is not None:
+            launch_receipt = pid_lock.launch_or_attach(
+                list(restart_argv),
+                cwd=restart_cwd,
+                env=restart_env,
+                log_path=restart_log_path,
+                popen_factory=popen_factory,
+            )
+            return _emit(
+                "restarted",
+                target_pid,
+                reason or "wedged_restarted",
+                new_pid=launch_receipt.pid,
+            )
+        return _emit("rescued", target_pid, reason or "wedged_terminated")
+
+    if pid_lock is not None:
+        pid_lock.lock_path.unlink(missing_ok=True)
+    if restart_argv and pid_lock is not None:
+        launch_receipt = pid_lock.launch_or_attach(
+            list(restart_argv),
+            cwd=restart_cwd,
+            env=restart_env,
+            log_path=restart_log_path,
+            popen_factory=popen_factory,
+        )
+        return _emit(
+            "restarted",
+            target_pid,
+            reason or "dead_restarted",
+            new_pid=launch_receipt.pid,
+        )
+    return _emit("rescued", target_pid, reason or "dead_process_cleaned")
+
+
+class ZeroPollCrashRescueWatchdog:
+    """Event-driven zero-poll crash-rescue watchdog using threading.Event and observers."""
+
+    def __init__(
+        self,
+        daemon_name: str,
+        audit_log: Path,
+        *,
+        pid_lock: SingletonPidLock | None = None,
+        inspector: ProcessInspector | None = None,
+        repo_root: Path | None = None,
+        protected_worktrees: Sequence[Path | str] = (),
+        on_rescue: Callable[[CrashRescueReceipt], None] | None = None,
+    ) -> None:
+        self.daemon_name = str(daemon_name)
+        self.audit_log = Path(audit_log)
+        self.pid_lock = pid_lock
+        self.inspector = inspector
+        self.repo_root = Path(repo_root) if repo_root is not None else None
+        self.protected_worktrees = tuple(protected_worktrees)
+
+        self._lock = threading.Lock()
+        self._event = threading.Event()
+        self._pending_events: list[dict[str, Any]] = []
+        self._receipts: list[CrashRescueReceipt] = []
+        self._observers: list[Callable[[CrashRescueReceipt], None]] = []
+        if on_rescue is not None:
+            self._observers.append(on_rescue)
+
+    @property
+    def receipts(self) -> tuple[CrashRescueReceipt, ...]:
+        with self._lock:
+            return tuple(self._receipts)
+
+    def register_observer(self, callback: Callable[[CrashRescueReceipt], None]) -> None:
+        with self._lock:
+            self._observers.append(callback)
+
+    def notify_event(
+        self,
+        event_kind: str,
+        *,
+        target_pid: int | None = None,
+        wedged: bool = False,
+        reason: str = "",
+        restart_argv: Sequence[str] | None = None,
+        restart_cwd: Path | None = None,
+        restart_env: dict[str, str] | None = None,
+        restart_log_path: Path | None = None,
+        popen_factory: Callable[..., Any] | None = None,
+    ) -> None:
+        effective_reason = reason or str(event_kind)
+        with self._lock:
+            self._pending_events.append(
+                {
+                    "event_kind": str(event_kind),
+                    "target_pid": target_pid,
+                    "wedged": bool(wedged),
+                    "reason": effective_reason,
+                    "restart_argv": list(restart_argv) if restart_argv is not None else None,
+                    "restart_cwd": restart_cwd,
+                    "restart_env": restart_env,
+                    "restart_log_path": restart_log_path,
+                    "popen_factory": popen_factory,
+                }
+            )
+            self._event.set()
+
+    def wait_for_event(self, timeout_s: float | None = None) -> bool:
+        return self._event.wait(timeout=timeout_s)
+
+    def rescue_now(
+        self,
+        *,
+        target_pid: int | None = None,
+        wedged: bool = False,
+        reason: str = "",
+        restart_argv: Sequence[str] | None = None,
+        restart_cwd: Path | None = None,
+        restart_env: dict[str, str] | None = None,
+        restart_log_path: Path | None = None,
+        popen_factory: Callable[..., Any] | None = None,
+    ) -> CrashRescueReceipt:
+        receipt = rescue_wedged_or_dead_daemon(
+            self.daemon_name,
+            self.audit_log,
+            target_pid=target_pid,
+            pid_lock=self.pid_lock,
+            inspector=self.inspector,
+            repo_root=self.repo_root,
+            protected_worktrees=self.protected_worktrees,
+            wedged=wedged,
+            reason=reason,
+            restart_argv=restart_argv,
+            restart_cwd=restart_cwd,
+            restart_env=restart_env,
+            restart_log_path=restart_log_path,
+            popen_factory=popen_factory,
+        )
+        with self._lock:
+            self._receipts.append(receipt)
+            observers = list(self._observers)
+        for observer in observers:
+            observer(receipt)
+        return receipt
+
+    def drain_and_rescue(self) -> list[CrashRescueReceipt]:
+        with self._lock:
+            events = list(self._pending_events)
+            self._pending_events.clear()
+            self._event.clear()
+
+        results: list[CrashRescueReceipt] = []
+        for evt in events:
+            results.append(
+                self.rescue_now(
+                    target_pid=evt["target_pid"],
+                    wedged=evt["wedged"],
+                    reason=evt["reason"],
+                    restart_argv=evt["restart_argv"],
+                    restart_cwd=evt["restart_cwd"],
+                    restart_env=evt["restart_env"],
+                    restart_log_path=evt["restart_log_path"],
+                    popen_factory=evt["popen_factory"],
+                )
+            )
+        return results
+
+
 __all__ = [
     "DEFAULT_PROBE_TIMEOUT_S",
     "DEFAULT_WATCHDOG_INTERVAL_S",
@@ -1427,6 +1788,7 @@ __all__ = [
     "WIN32_CREATE_NEW_CONSOLE",
     "WIN32_CREATE_NO_WINDOW",
     "WIN32_DETACHED_PROCESS",
+    "CrashRescueReceipt",
     "DefaultProcessInspector",
     "DiskPressureReaper",
     "DriveStatus",
@@ -1438,9 +1800,11 @@ __all__ = [
     "ReaperReport",
     "SingletonPidLock",
     "WatchdogProbeResult",
+    "ZeroPollCrashRescueWatchdog",
     "append_audit_receipt",
     "build_breakaway_subprocess_kwargs",
     "compute_receipt_hash",
     "discover_active_git_worktrees",
+    "rescue_wedged_or_dead_daemon",
     "verify_audit_chain",
 ]

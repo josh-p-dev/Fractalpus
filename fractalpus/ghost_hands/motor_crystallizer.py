@@ -18,13 +18,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 from fractalpus.ghost_hands.input_purity_gate import (
     INPUT_PURITY_EXIT_CODE,
     InputPurityVerdict,
     InputPurityViolation,
     verify_input_purity,
 )
-from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
 
 SMARTSCRIPT_SCHEMA_VERSION: str = "smartscript.v2"
 DEFAULT_WAL_PATH: Path = Path(".ops/trajectory_wal.jsonl")

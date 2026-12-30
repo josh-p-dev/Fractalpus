@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import _REGISTRY, _REGISTRY_LOCK, CommandSpec
-from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 
 _DEFAULT_TRIAD_PACKS_REL = Path("smartscripts") / "packs" / "triad"
 _S2_DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1214:floor"

@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 
 VALID_EDGE_RELATIONS: frozenset[str] = frozenset(
     {"parent", "child", "sibling", "triggers", "contains"}

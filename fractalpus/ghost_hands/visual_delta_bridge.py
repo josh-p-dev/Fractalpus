@@ -18,8 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 from fractalpus.ghost_hands.shared_world_state import SharedWorldStateFabric
-from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
 
 __all__ = [
     "DEFAULT_TTL_MS",

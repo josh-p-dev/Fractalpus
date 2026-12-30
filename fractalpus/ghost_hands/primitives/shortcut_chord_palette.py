@@ -11,6 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 from fractalpus.ghost_hands.input_purity_gate import (
     INPUT_PURITY_EXIT_CODE,
     InputPurityVerdict,
@@ -26,7 +27,6 @@ from fractalpus.ghost_hands.primitives.hotkeys import (
     parse_hotkey_tokens,
     resolve_accelerator,
 )
-from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
 
 __all__ = [
     "ShortcutChordPalette",

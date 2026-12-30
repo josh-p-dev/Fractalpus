@@ -19,8 +19,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 from fractalpus.ghost_hands.shared_world_state import SharedWorldStateFabric
-from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
 
 __all__ = [
     "CALIBRATED_HOSTED_JEV_CALL_COST_USD",

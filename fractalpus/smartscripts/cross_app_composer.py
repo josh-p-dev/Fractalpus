@@ -18,6 +18,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 from fractalpus.ghost_hands.universal_apps import (
     DiscoveredApp,
     DiscoveryReceipt,
@@ -30,7 +31,6 @@ from fractalpus.smartscripts.dag import (
     canonical_hash,
     compile_dag,
 )
-from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
 
 DEFAULT_S2_PLANNER_MODEL: str = "deepseek/deepseek-v4.1-flash-1214:floor"
 

@@ -21,6 +21,13 @@ from fractalpus.smartscripts.jev_s1_adapter import ask_s1_pack
 
 ModalKind = Literal["error_modal", "popup", "focus_shift", "none"]
 _VALID_MODAL_KINDS: frozenset[str] = frozenset({"error_modal", "popup", "focus_shift", "none"})
+_UIA_MODAL_ROLES: frozenset[str] = frozenset(
+    {"dialog", "alertdialog", "modal", "popup", "window", "sheet"}
+)
+_UIA_BUTTON_ROLES: frozenset[str] = frozenset({"button", "pushbutton", "menuitem"})
+_UIA_DISMISS_LABELS: frozenset[str] = frozenset(
+    {"dismiss", "close", "ok", "okay", "cancel", "got it", "not now", "skip", "x", "×"}
+)
 
 
 def _read_png_bytes(image: bytes | bytearray | str | Path) -> bytes:
@@ -84,6 +91,134 @@ def _parse_dismiss_box_px(
         if w > 0 and h > 0:
             return (x, y, w, h)
     return None
+
+
+def _iter_uia_nodes(
+    uia_metadata: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+) -> list[Mapping[str, Any]]:
+    """Flatten read-only UIA/AX metadata into a list of node mappings."""
+    if uia_metadata is None:
+        return []
+    nodes: list[Mapping[str, Any]] = []
+    if isinstance(uia_metadata, Mapping):
+        nodes.append(uia_metadata)
+        for key in ("nodes", "windows", "controls", "children"):
+            child = uia_metadata.get(key)
+            if isinstance(child, Sequence) and not isinstance(child, (str, bytes, bytearray)):
+                for item in child:
+                    if isinstance(item, Mapping):
+                        nodes.append(item)
+    elif isinstance(uia_metadata, Sequence) and not isinstance(
+        uia_metadata, (str, bytes, bytearray)
+    ):
+        for item in uia_metadata:
+            if isinstance(item, Mapping):
+                nodes.append(item)
+    return nodes
+
+
+def _extract_uia_dismiss_box(
+    node: Mapping[str, Any],
+    img_w: int,
+    img_h: int,
+) -> tuple[int, int, int, int] | None:
+    """Extract a hardware-safe dismiss button bounding box from a UIA/AX node."""
+    for key in ("dismiss_box_px", "dismiss_bounds", "close_bounds"):
+        box = _parse_dismiss_box_px(node.get(key), img_w, img_h)
+        if box is not None:
+            return box
+    for btn_key in ("dismiss_button", "close_button"):
+        btn = node.get(btn_key)
+        if isinstance(btn, Mapping):
+            box = _parse_dismiss_box_px(
+                btn.get("bounds", btn.get("rect", btn.get("box"))), img_w, img_h
+            )
+            if box is not None:
+                return box
+    for child_key in ("children", "controls", "buttons"):
+        children = node.get(child_key)
+        if not isinstance(children, Sequence) or isinstance(children, (str, bytes, bytearray)):
+            continue
+        for child in children:
+            if not isinstance(child, Mapping):
+                continue
+            role = str(child.get("role") or child.get("control_type") or "").strip().lower()
+            if role and role not in _UIA_BUTTON_ROLES:
+                continue
+            label = (
+                str(child.get("name") or child.get("label") or child.get("title") or "")
+                .strip()
+                .lower()
+            )
+            if label in _UIA_DISMISS_LABELS or any(
+                tok in label for tok in ("dismiss", "close", "cancel")
+            ):
+                box = _parse_dismiss_box_px(
+                    child.get("bounds", child.get("rect", child.get("box"))), img_w, img_h
+                )
+                if box is not None:
+                    return box
+    return None
+
+
+def _inspect_uia_modal_metadata(
+    uia_metadata: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+    img_w: int,
+    img_h: int,
+) -> tuple[bool, ModalKind, float, tuple[int, int, int, int] | None, str]:
+    """Read-only inspection of UIA/AX metadata for modals, popups, or focus shifts."""
+    nodes = _iter_uia_nodes(uia_metadata)
+    if not nodes:
+        return (False, "none", 0.0, None, "")
+
+    fallback_box: tuple[int, int, int, int] | None = None
+    for node in nodes:
+        if fallback_box is None:
+            fallback_box = _extract_uia_dismiss_box(node, img_w, img_h)
+
+    for node in nodes:
+        dismiss_box = _extract_uia_dismiss_box(node, img_w, img_h) or fallback_box
+        name = str(node.get("name") or node.get("title") or node.get("label") or "").strip()
+        suffix = f" ({name})" if name else ""
+
+        if bool(
+            node.get("focus_stolen")
+            or node.get("focus_stealing")
+            or node.get("active_window_changed")
+        ):
+            return (
+                True,
+                "focus_shift",
+                0.85,
+                dismiss_box,
+                f"uia_metadata detected focus shift{suffix}",
+            )
+
+        explicit_kind = _normalize_modal_kind(node.get("modal_kind") or node.get("kind"))
+        if explicit_kind != "none":
+            return (
+                True,
+                explicit_kind,
+                0.88,
+                dismiss_box,
+                f"uia_metadata detected {explicit_kind}{suffix}",
+            )
+
+        role = str(node.get("role") or node.get("control_type") or "").strip().lower()
+        is_modal_flag = bool(
+            node.get("is_modal") or node.get("modal") or node.get("unexpected")
+        )
+        if role in _UIA_MODAL_ROLES and is_modal_flag:
+            inferred_kind: ModalKind = "popup" if role == "popup" else "error_modal"
+            return (
+                True,
+                inferred_kind,
+                0.82,
+                dismiss_box,
+                f"uia_metadata detected modal {role}{suffix}",
+            )
+
+    return (False, "none", 0.0, fallback_box, "")
 
 
 @dataclass(frozen=True)
@@ -297,6 +432,7 @@ class ModalInterruptDetector:
         sensitive_regions: Sequence[tuple[int, int, int, int]] = (),
         pre_png: bytes | bytearray | str | Path | None = None,
         context_hint: str = "",
+        uia_metadata: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
     ) -> ModalInterruptVerdict:
         """Inspect ``post_png`` for blocking modals, popups, or focus shifts."""
         post_bytes = _read_png_bytes(post_png)
@@ -341,7 +477,7 @@ class ModalInterruptDetector:
                     timeout_s=self.timeout_s,
                 )
         except Exception as exc:  # noqa: BLE001
-            return ModalInterruptVerdict(
+            verdict = ModalInterruptVerdict(
                 interrupted=False,
                 modal_kind="none",
                 confidence=0.0,
@@ -352,5 +488,38 @@ class ModalInterruptDetector:
                 cost_usd=0.0,
                 reason=f"hosted_jev_error: {type(exc).__name__}: {exc}",
             )
+        else:
+            verdict = self._parse_response(raw, img_w, img_h)
 
-        return self._parse_response(raw, img_w, img_h)
+        if uia_metadata is not None:
+            uia_hit, uia_kind, uia_conf, uia_box, uia_reason = _inspect_uia_modal_metadata(
+                uia_metadata, img_w, img_h
+            )
+            if verdict.interrupted:
+                if verdict.dismiss_box_px is None and uia_box is not None:
+                    return ModalInterruptVerdict(
+                        interrupted=verdict.interrupted,
+                        modal_kind=verdict.modal_kind,
+                        confidence=verdict.confidence,
+                        dismiss_box_px=uia_box,
+                        model_id=verdict.model_id,
+                        execution_kind=verdict.execution_kind,
+                        hosted_jev_available=verdict.hosted_jev_available,
+                        cost_usd=verdict.cost_usd,
+                        reason=verdict.reason,
+                    )
+                return verdict
+            if uia_hit:
+                return ModalInterruptVerdict(
+                    interrupted=True,
+                    modal_kind=uia_kind,
+                    confidence=uia_conf,
+                    dismiss_box_px=uia_box,
+                    model_id=verdict.model_id,
+                    execution_kind="hybrid_uia_pixel",
+                    hosted_jev_available=verdict.hosted_jev_available,
+                    cost_usd=verdict.cost_usd,
+                    reason=uia_reason,
+                )
+
+        return verdict

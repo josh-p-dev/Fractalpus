@@ -26,6 +26,7 @@ from fractalpus.ghost_hands.visual_recovery.modal_interrupt_detector import (
 from fractalpus.ghost_hands.visual_recovery.pixel_assertion_gate import (
     PixelAssertionGate,
     PixelAssertionVerdict,
+    VisualDriftTelemetry,
 )
 
 
@@ -101,6 +102,26 @@ class RecoveryResult:
             ),
             "receipt": dict(self.receipt),
             "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class SeatRecoveryOutcome:
+    """Isolated outcome for a single seat in :meth:`DeoptRecoveryLoop.recover_multi_seat`."""
+
+    seat_id: str
+    recovered: bool
+    status: str
+    result: RecoveryResult | None
+    error: str | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "seat_id": self.seat_id,
+            "recovered": self.recovered,
+            "status": self.status,
+            "result": self.result.to_dict() if self.result is not None else None,
+            "error": self.error,
         }
 
 
@@ -220,17 +241,47 @@ class DeoptRecoveryLoop:
         target_roi: tuple[int, int, int, int] | None = None,
         sensitive_regions: Sequence[tuple[int, int, int, int]] = (),
         policy: RecoveryPolicy | None = None,
+        expected_png: bytes | None = None,
+        max_mismatch_ratio: float = 0.02,
+        read_uia_metadata: (
+            Callable[[], Mapping[str, Any] | Sequence[Mapping[str, Any]] | None] | None
+        ) = None,
+        seat_id: str | None = None,
     ) -> RecoveryResult:
         """Verify ``pre_png`` -> ``post_png`` and run hardware-only recovery on anomaly."""
         active_policy = policy if policy is not None else self.policy
 
-        initial_verdict = self.pixel_gate.assert_delta(
+        drift_telemetry: VisualDriftTelemetry = self.pixel_gate.detect_layout_drift(
             pre_png,
             post_png,
-            target_roi=target_roi,
             sensitive_regions=sensitive_regions,
         )
+
+        if expected_png is not None:
+            initial_verdict = self.pixel_gate.assert_expected_frame(
+                expected_png,
+                post_png,
+                target_roi=target_roi,
+                max_mismatch_ratio=max_mismatch_ratio,
+                sensitive_regions=sensitive_regions,
+            )
+        else:
+            initial_verdict = self.pixel_gate.assert_delta(
+                pre_png,
+                post_png,
+                target_roi=target_roi,
+                sensitive_regions=sensitive_regions,
+            )
         if initial_verdict.ok:
+            already_receipt: dict[str, Any] = {
+                "ok": True,
+                "pre_capture_sha256": initial_verdict.pre_capture_sha256,
+                "post_capture_sha256": initial_verdict.post_capture_sha256,
+                "pixel_delta": initial_verdict.full_frame_changed_ratio,
+                "drift_telemetry": drift_telemetry.to_dict(),
+            }
+            if seat_id is not None:
+                already_receipt["seat_id"] = seat_id
             return RecoveryResult(
                 recovered=True,
                 status="already_passed",
@@ -239,12 +290,7 @@ class DeoptRecoveryLoop:
                 final_verdict=initial_verdict,
                 steps=(),
                 input_purity_verdict=None,
-                receipt={
-                    "ok": True,
-                    "pre_capture_sha256": initial_verdict.pre_capture_sha256,
-                    "post_capture_sha256": initial_verdict.post_capture_sha256,
-                    "pixel_delta": initial_verdict.full_frame_changed_ratio,
-                },
+                receipt=already_receipt,
                 reason="initial pixel assertion passed; no recovery needed",
             )
 
@@ -266,11 +312,13 @@ class DeoptRecoveryLoop:
 
             # Step A: Check for blocking modal / popup interrupt and dismiss via hardware input
             if active_policy.enable_modal_dismiss:
+                uia_metadata = read_uia_metadata() if read_uia_metadata is not None else None
                 modal_verdict = self.modal_detector.detect(
                     current_frame,
                     sensitive_regions=sensitive_regions,
                     pre_png=pre_png,
                     context_hint=target_query,
+                    uia_metadata=uia_metadata,
                 )
                 if modal_verdict.interrupted:
                     dismiss_spec: dict[str, Any] | None = None
@@ -391,18 +439,39 @@ class DeoptRecoveryLoop:
                 exec_res = hardware_executor(action_spec)
                 events, extras = _extract_exec_events_and_extras(exec_res)
                 post_action_frame = capture_frame()
-                step_verdict = self.pixel_gate.assert_delta(
-                    current_frame,
-                    post_action_frame,
-                    target_roi=current_roi,
-                    sensitive_regions=sensitive_regions,
-                )
+                if expected_png is not None:
+                    action_delta = self.pixel_gate.assert_delta(
+                        current_frame,
+                        post_action_frame,
+                        target_roi=current_roi,
+                        sensitive_regions=sensitive_regions,
+                    )
+                    step_verdict = self.pixel_gate.assert_expected_frame(
+                        expected_png,
+                        post_action_frame,
+                        target_roi=current_roi,
+                        max_mismatch_ratio=max_mismatch_ratio,
+                        sensitive_regions=sensitive_regions,
+                    )
+                    purity_pre_sha = action_delta.pre_capture_sha256
+                    purity_post_sha = action_delta.post_capture_sha256
+                    purity_pixel_delta = action_delta.full_frame_changed_ratio
+                else:
+                    step_verdict = self.pixel_gate.assert_delta(
+                        current_frame,
+                        post_action_frame,
+                        target_roi=current_roi,
+                        sensitive_regions=sensitive_regions,
+                    )
+                    purity_pre_sha = step_verdict.pre_capture_sha256
+                    purity_post_sha = step_verdict.post_capture_sha256
+                    purity_pixel_delta = step_verdict.full_frame_changed_ratio
                 steps.append(
                     RecoveryStepReceipt(
                         cycle=cycle,
                         action_kind=action_kind,
-                        pre_capture_sha256=step_verdict.pre_capture_sha256,
-                        post_capture_sha256=step_verdict.post_capture_sha256,
+                        pre_capture_sha256=purity_pre_sha,
+                        post_capture_sha256=purity_post_sha,
                         pixel_verdict=step_verdict,
                         modal_verdict=None,
                         hardware_events=tuple(events),
@@ -412,11 +481,14 @@ class DeoptRecoveryLoop:
 
                 receipt = _build_purity_receipt(
                     steps=steps,
-                    pre_sha=step_verdict.pre_capture_sha256,
-                    post_sha=step_verdict.post_capture_sha256,
-                    pixel_delta=step_verdict.full_frame_changed_ratio,
+                    pre_sha=purity_pre_sha,
+                    post_sha=purity_post_sha,
+                    pixel_delta=purity_pixel_delta,
                     ok_claim=step_verdict.ok,
                 )
+                receipt["drift_telemetry"] = drift_telemetry.to_dict()
+                if seat_id is not None:
+                    receipt["seat_id"] = seat_id
                 purity_verdict: InputPurityVerdict | None = None
                 if active_policy.verify_input_purity:
                     purity_verdict = assert_input_purity(receipt)
@@ -459,6 +531,9 @@ class DeoptRecoveryLoop:
             pixel_delta=last_verdict.full_frame_changed_ratio,
             ok_claim=False,
         )
+        final_receipt["drift_telemetry"] = drift_telemetry.to_dict()
+        if seat_id is not None:
+            final_receipt["seat_id"] = seat_id
         final_purity: InputPurityVerdict | None = None
         if steps:
             if active_policy.verify_input_purity:
@@ -478,6 +553,49 @@ class DeoptRecoveryLoop:
             reason=final_reason,
         )
 
+    def recover_multi_seat(
+        self,
+        seat_tasks: Sequence[Mapping[str, Any]],
+    ) -> list[SeatRecoveryOutcome]:
+        """Run :meth:`recover` across all ``seat_tasks`` with non-halting seat isolation."""
+        outcomes: list[SeatRecoveryOutcome] = []
+        for idx, task in enumerate(seat_tasks):
+            seat_id = str(task.get("seat_id") or f"seat-{idx + 1}")
+            kwargs = dict(task)
+            kwargs["seat_id"] = seat_id
+            try:
+                result = self.recover(**kwargs)
+                outcomes.append(
+                    SeatRecoveryOutcome(
+                        seat_id=seat_id,
+                        recovered=result.recovered,
+                        status=result.status,
+                        result=result,
+                        error=None,
+                    )
+                )
+            except InputPurityViolation as exc:
+                outcomes.append(
+                    SeatRecoveryOutcome(
+                        seat_id=seat_id,
+                        recovered=False,
+                        status="input_purity_violation",
+                        result=None,
+                        error=str(exc),
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                outcomes.append(
+                    SeatRecoveryOutcome(
+                        seat_id=seat_id,
+                        recovered=False,
+                        status="seat_error",
+                        result=None,
+                        error=str(exc),
+                    )
+                )
+        return outcomes
+
 
 __all__ = [
     "DeoptRecoveryLoop",
@@ -486,4 +604,5 @@ __all__ = [
     "RecoveryPolicy",
     "RecoveryResult",
     "RecoveryStepReceipt",
+    "SeatRecoveryOutcome",
 ]

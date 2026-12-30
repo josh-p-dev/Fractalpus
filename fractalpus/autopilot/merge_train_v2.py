@@ -961,16 +961,17 @@ def match_worktree_for_branch(
     branch_name: str,
     repo_root: Path | None = None,
 ) -> list[Path]:
-    """Return non-main worktree paths checked out to ``branch_name``."""
+    """Return non-main, unlocked worktree paths checked out to ``branch_name``."""
     target_ref = f"refs/heads/{branch_name}"
     resolved_root = repo_root.resolve() if repo_root is not None else None
     matches: list[Path] = []
 
     current_path: Path | None = None
     current_branch: str | None = None
+    current_locked = False
 
     def _flush() -> None:
-        if current_path is None or current_branch != target_ref:
+        if current_path is None or current_branch != target_ref or current_locked:
             return
         if resolved_root is not None and current_path.resolve() == resolved_root:
             return
@@ -982,11 +983,14 @@ def match_worktree_for_branch(
             _flush()
             current_path = None
             current_branch = None
+            current_locked = False
             continue
         if line.startswith("worktree "):
             current_path = Path(line[len("worktree ") :].strip())
         elif line.startswith("branch "):
             current_branch = line[len("branch ") :].strip()
+        elif line == "locked" or line.startswith("locked "):
+            current_locked = True
     _flush()
     return matches
 
@@ -2177,10 +2181,27 @@ class MergeTrainDaemonV2:
         proc = self.runner(["git", "worktree", "list", "--porcelain"], cwd=self.repo_dir)
         if proc.returncode != 0:
             return []
+        try:
+            from fractalpus.autopilot.disk_worktree_watchdog import (
+                _normalize_path,
+                collect_active_shift_worktree_info,
+            )
+
+            active_paths, _active_branches = collect_active_shift_worktree_info(self.repo_dir)
+        except Exception:
+            active_paths = set()
+            _normalize_path = lambda p: os.path.normcase(os.path.realpath(str(p)))  # noqa: E731
+
         removed: list[str] = []
         for wt_path in match_worktree_for_branch(proc.stdout, branch_name, repo_root=self.repo_dir):
+            if _normalize_path(wt_path) in active_paths:
+                continue
+            if wt_path.exists():
+                status_proc = self.runner(["git", "status", "--porcelain"], cwd=wt_path)
+                if status_proc.returncode != 0 or (status_proc.stdout or "").strip():
+                    continue
             rm_proc = self.runner(
-                ["git", "worktree", "remove", "--force", str(wt_path)],
+                ["git", "worktree", "remove", str(wt_path)],
                 cwd=self.repo_dir,
             )
             if rm_proc.returncode == 0:

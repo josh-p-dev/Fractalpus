@@ -1,0 +1,171 @@
+namespace speculative_conflict_detector
+
+const VERSION: str = "speculative_conflict_detector 0.1.0 (blood v0.0.23)"
+
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+priv fn cursor_str_or_empty(cur: std.json.Cursor, field: str) -> str {
+    let fallback: str = ""
+    let v = cur.field(field) catch { std.json.Bad { .. } => return fallback }
+    return v.as_str() catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn cursor_u64_or_zero(cur: std.json.Cursor, field: str) -> u64 {
+    let v = cur.field(field) catch { std.json.Bad { .. } => return 0 }
+    return v.as_u64() catch { std.json.Bad { .. } => 0 }
+}
+
+priv fn run_self_test() -> u8 needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+    let det = ConflictDetector.new()?
+    let a1 = det.acquire("hwnd:1", "btn:submit", "agent-a", 0, "write", 1000, 100, "l-1")
+    if a1.decision != "COMMIT" || a1.reason != "lease_acquired" {
+        write_line("{\"status\":\"FAIL\",\"step\":\"acquire_1\"}")?
+        return 1
+    }
+    let s1 = det.acquire("hwnd:1", "btn:submit", "agent-b", 0, "write", 1000, 200, "l-2")
+    if s1.decision != "SERIALIZE" || s1.holder_agent_id != "agent-a" {
+        write_line("{\"status\":\"FAIL\",\"step\":\"serialize\"}")?
+        return 1
+    }
+    let chk = det.check("hwnd:1", "btn:submit", "agent-b", 0, "write", 200, "")
+    if chk.decision != "SERIALIZE" {
+        write_line("{\"status\":\"FAIL\",\"step\":\"check\"}")?
+        return 1
+    }
+    let c1 = det.commit("l-1", "hwnd:1", "btn:submit", "agent-a", 0)
+    if c1.decision != "COMMIT" || c1.current_epoch != 1 {
+        write_line("{\"status\":\"FAIL\",\"step\":\"commit\"}")?
+        return 1
+    }
+    let d1 = det.acquire("hwnd:1", "btn:submit", "agent-b", 0, "write", 1000, 300, "l-3")
+    if d1.decision != "ROLLBACK" || d1.reason != "epoch_diverged" {
+        write_line("{\"status\":\"FAIL\",\"step\":\"epoch_diverged\"}")?
+        return 1
+    }
+    let a2 = det.acquire("hwnd:1", "btn:submit", "agent-b", 1, "write", 1000, 300, "l-4")
+    if a2.decision != "COMMIT" {
+        write_line("{\"status\":\"FAIL\",\"step\":\"acquire_2\"}")?
+        return 1
+    }
+    let rb = det.rollback("l-4", "hwnd:1", "btn:submit", "agent-b", 1)
+    if rb.decision != "ROLLBACK" || rb.current_epoch != 1 {
+        write_line("{\"status\":\"FAIL\",\"step\":\"rollback\"}")?
+        return 1
+    }
+    let a3 = det.acquire("hwnd:1", "btn:submit", "agent-b", 1, "read", 1000, 400, "l-5")
+    let rel = det.release(a3.lease_id, "hwnd:1", "btn:submit", "agent-b", 1)
+    if rel.status != "RELEASED" || rel.decision != "COMMIT" {
+        write_line("{\"status\":\"FAIL\",\"step\":\"release\"}")?
+        return 1
+    }
+    let ins = det.inspect("hwnd:1", "btn:submit")
+    write_line(std.json.encode(ins))?
+    return 0
+}
+
+priv fn dispatch_line(mut det: ConflictDetector, line: str) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+    let op = cursor_str_or_empty(cur, "op")
+    match op {
+        "acquire" => {
+            let res = det.acquire(
+                cursor_str_or_empty(cur, "surface_id"),
+                cursor_str_or_empty(cur, "control_key"),
+                cursor_str_or_empty(cur, "agent_id"),
+                cursor_u64_or_zero(cur, "expected_epoch"),
+                cursor_str_or_empty(cur, "mode"),
+                cursor_u64_or_zero(cur, "ttl_ms"),
+                cursor_u64_or_zero(cur, "now_ms"),
+                cursor_str_or_empty(cur, "lease_id"),
+            )
+            return std.json.encode(res)
+        }
+        "check" => {
+            let res = det.check(
+                cursor_str_or_empty(cur, "surface_id"),
+                cursor_str_or_empty(cur, "control_key"),
+                cursor_str_or_empty(cur, "agent_id"),
+                cursor_u64_or_zero(cur, "expected_epoch"),
+                cursor_str_or_empty(cur, "mode"),
+                cursor_u64_or_zero(cur, "now_ms"),
+                cursor_str_or_empty(cur, "lease_id"),
+            )
+            return std.json.encode(res)
+        }
+        "commit" => {
+            let res = det.commit(
+                cursor_str_or_empty(cur, "lease_id"),
+                cursor_str_or_empty(cur, "surface_id"),
+                cursor_str_or_empty(cur, "control_key"),
+                cursor_str_or_empty(cur, "agent_id"),
+                cursor_u64_or_zero(cur, "expected_epoch"),
+            )
+            return std.json.encode(res)
+        }
+        "rollback" => {
+            let res = det.rollback(
+                cursor_str_or_empty(cur, "lease_id"),
+                cursor_str_or_empty(cur, "surface_id"),
+                cursor_str_or_empty(cur, "control_key"),
+                cursor_str_or_empty(cur, "agent_id"),
+                cursor_u64_or_zero(cur, "expected_epoch"),
+            )
+            return std.json.encode(res)
+        }
+        "release" => {
+            let res = det.release(
+                cursor_str_or_empty(cur, "lease_id"),
+                cursor_str_or_empty(cur, "surface_id"),
+                cursor_str_or_empty(cur, "control_key"),
+                cursor_str_or_empty(cur, "agent_id"),
+                cursor_u64_or_zero(cur, "expected_epoch"),
+            )
+            return std.json.encode(res)
+        }
+        "inspect" => {
+            let res = det.inspect(
+                cursor_str_or_empty(cur, "surface_id"),
+                cursor_str_or_empty(cur, "control_key"),
+            )
+            return std.json.encode(res)
+        }
+        "reset" => {
+            det.reset()?
+            return "{\"status\":\"OK\"}"
+        }
+        _ => {
+            return "{\"status\":\"ERROR\",\"error\":\"unknown_op\"}"
+        }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() > 0 {
+            if args[0] == "--version" {
+                write_line(VERSION)?
+                return 0
+            }
+            if args[0] == "--self-test" {
+                return run_self_test()?
+            }
+        }
+
+        let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+        let det = ConflictDetector.new()?
+        for line in input.lines() {
+            let out = dispatch_line(mut det, line)?
+            if !out.is_empty() {
+                write_line(out)?
+            }
+        }
+        return 0
+    }
+}

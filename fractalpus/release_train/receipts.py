@@ -61,3 +61,68 @@ def load_latest_receipt(
         return loaded if isinstance(loaded, dict) else None
     except (OSError, json.JSONDecodeError, ValueError):
         return None
+
+
+def write_latest_notification(
+    repo_root: Path,
+    payload: dict[str, Any],
+    *,
+    relative_path: str = ".ops/release_train_latest.json",
+) -> Path:
+    """Atomically write the local auto-upgrade notification receipt."""
+    target = Path(repo_root) / relative_path
+    _atomic_write_json(target, payload)
+    return target
+
+
+def record_clean_micro_release(
+    repo_root: Path,
+    *,
+    tag: str,
+    rolled_back: bool = False,
+    verified: bool = True,
+    state_relative_path: str = ".ops/release_train_state.json",
+) -> dict[str, Any]:
+    """Monotonically update `clean_micro_releases` in `.ops/release_train_state.json`."""
+    state_path = Path(repo_root) / state_relative_path
+    existing: dict[str, Any] = {}
+    if state_path.is_file():
+        try:
+            loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except (OSError, json.JSONDecodeError, ValueError):
+            existing = {}
+
+    prev_clean = existing.get("clean_micro_releases", 0)
+    if not isinstance(prev_clean, int) or isinstance(prev_clean, bool):
+        prev_clean = 0
+    prev_rollbacks = existing.get("rollbacks", 0)
+    if not isinstance(prev_rollbacks, int) or isinstance(prev_rollbacks, bool):
+        prev_rollbacks = 0
+
+    recorded_tags = existing.get("recorded_tags", [])
+    if not isinstance(recorded_tags, list):
+        recorded_tags = []
+
+    already_recorded = tag in recorded_tags
+    clean_count = prev_clean
+    rollbacks_count = prev_rollbacks
+    if rolled_back:
+        rollbacks_count += 1
+    elif verified and not already_recorded:
+        clean_count += 1
+        recorded_tags = [*recorded_tags, tag]
+
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    updated: dict[str, Any] = {
+        **existing,
+        "clean_micro_releases": clean_count,
+        "rollbacks": rollbacks_count,
+        "last_tag": tag,
+        "last_verified": bool(verified),
+        "last_release_timestamp": now_iso,
+        "recorded_tags": recorded_tags,
+    }
+    _atomic_write_json(state_path, updated)
+    return updated

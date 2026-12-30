@@ -15,6 +15,8 @@ Key guarantees:
   ``.ops/captures/`` (Hard Privacy Rail via ``resolve_crucible_capture_dir``).
 """
 
+# cli-only-intentional: reason=Live studio hardware workflow entrypoint invoked via CLI/crucible; runner/studio_pipeline wiring deferred to Phase 34 expiry=2027-06-30
+
 from __future__ import annotations
 
 import datetime as _dt

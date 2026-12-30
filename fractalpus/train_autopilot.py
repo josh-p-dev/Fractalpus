@@ -3,15 +3,11 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import importlib.util
 import inspect
 import json
 import math
 import os
-from pathlib import Path
 import random
 import re
 import shutil
@@ -20,7 +16,12 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Sequence
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 from fractalpus.autopilot.phase4_semantic_gate import (
     AST_MERGE_DRIVERS,
@@ -28,7 +29,6 @@ from fractalpus.autopilot.phase4_semantic_gate import (
     run_phase4_semantic_gate,
     run_semistructured_ast_merge,
 )
-
 
 SUCCESS_CONCLUSIONS = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
 FAILURE_CONCLUSIONS = frozenset({"FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "CANCELLED"})
@@ -407,7 +407,7 @@ class TrainGraph:
         self._build_edges()
 
     @classmethod
-    def from_prs(cls, prs: Sequence[dict[str, Any]]) -> "TrainGraph":
+    def from_prs(cls, prs: Sequence[dict[str, Any]]) -> TrainGraph:
         return cls(prs)
 
     def find(self, x: int) -> int:
@@ -1603,6 +1603,15 @@ class AutopilotEngine:
                 self.sleep_fn(self.interval)
         return all_events
 
+    def run_convergence_proof(self, spec: dict[str, Any]) -> dict[str, Any]:
+        """Run the 6-stage autonomous release-train convergence proof verifier."""
+        from fractalpus.release_train.autonomous_convergence_proof import (
+            verify_autonomous_convergence,
+        )
+
+        report = verify_autonomous_convergence(spec)
+        return report.to_dict()
+
 
 def _extract_run_id(details_url: str) -> str | None:
     match = re.search(r"/actions/runs/(\d+)", details_url or "")
@@ -1642,12 +1651,14 @@ def _parse_failed_log(log_text: str) -> tuple[list[str], list[str], list[str]]:
             if file_part:
                 affected_files.add(file_part)
 
-        if any(
-            tok in stripped
-            for tok in ("AssertionError", "Exception:", "Error:", "Traceback (most recent call last)")
+        if (
+            any(
+                tok in stripped
+                for tok in ("AssertionError", "Exception:", "Error:", "Traceback (most recent call last)")
+            )
+            and stripped not in error_lines
         ):
-            if stripped not in error_lines:
-                error_lines.append(stripped)
+            error_lines.append(stripped)
 
         m_tb = re.search(r'File "([^"]+)", line \d+', stripped)
         if m_tb:
@@ -1773,7 +1784,7 @@ def _validate_git_ref(ref: str) -> str:
         raise ValueError(f"Git ref must not start with '-': {ref!r}")
     if any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in ref):
         raise ValueError(f"Git ref contains invalid control or whitespace characters: {ref!r}")
-    if ".." in ref or "@{" in ref or "//" in ref or ref.endswith(".") or ref.endswith("/"):
+    if ".." in ref or "@{" in ref or "//" in ref or ref.endswith((".", "/")):
         raise ValueError(f"Git ref contains invalid sequence: {ref!r}")
     if any(ch in ref for ch in ("~", "^", ":", "?", "*", "[", "\\")):
         raise ValueError(f"Git ref contains forbidden character: {ref!r}")
@@ -2403,7 +2414,7 @@ def release_cut(
     try:
         ctrl.cut_branch()
         return _release_result_from_ctrl(ctrl, ok=True)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return _release_result_from_ctrl(ctrl, ok=False, error=str(exc))
     finally:
         ctrl._cleanup_worktree()
@@ -2438,7 +2449,7 @@ def release_verify(
         ctrl.build_and_attest()
         ctrl.run_cold_canary()
         return _release_result_from_ctrl(ctrl, ok=True)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return _release_result_from_ctrl(ctrl, ok=False, error=str(exc))
     finally:
         ctrl._cleanup_worktree()
@@ -2468,7 +2479,7 @@ def release_publish(
     try:
         ctrl.publish_tag()
         return _release_result_from_ctrl(ctrl, ok=True)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return _release_result_from_ctrl(ctrl, ok=False, error=str(exc))
     finally:
         ctrl._cleanup_worktree()
@@ -2679,7 +2690,7 @@ def _load_org_vitals(repo_root: str | Path | None = None) -> Any | None:
     sys.modules["org_vitals"] = module
     try:
         spec.loader.exec_module(module)
-    except Exception:
+    except Exception:  # noqa: BLE001
         sys.modules.pop("org_vitals", None)
         return None
     return module
@@ -2866,6 +2877,50 @@ def run_friction_radar_cli(argv: list[str] | None = None) -> int:
     return 0
 
 
+def build_convergence_proof_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="fractalpus.train_autopilot convergence-proof",
+        description="Run the 6-stage autonomous release-train convergence proof verifier.",
+    )
+    parser.add_argument("--spec", default=None, help="Path to convergence proof spec JSON file.")
+    parser.add_argument("--spec-json", default=None, help="Inline JSON string for convergence proof spec.")
+    parser.add_argument("--output", default=None, help="Optional path to write the sealed JSON proof bundle.")
+    parser.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
+    return parser
+
+
+def run_convergence_proof_cli(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for the autonomous release-train convergence proof verifier."""
+    from fractalpus.release_train.autonomous_convergence_proof import (
+        EXIT_AIRLOCK_VIOLATION,
+        EXIT_FAIL,
+        EXIT_PASS,
+        verify_autonomous_convergence,
+    )
+
+    parser = build_convergence_proof_parser()
+    args = parser.parse_args(argv)
+    if args.spec_json is not None:
+        spec = json.loads(args.spec_json)
+    elif args.spec is not None:
+        spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+    else:
+        parser.error("one of --spec or --spec-json is required")
+        return EXIT_FAIL
+
+    report = verify_autonomous_convergence(spec)
+    bundle = report.to_dict()
+    rendered = json.dumps(bundle, indent=2 if args.pretty else None)
+    if args.output is not None:
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered + "\n", encoding="utf-8")
+    print(rendered, flush=True)
+    if report.airlock_violated:
+        return EXIT_AIRLOCK_VIOLATION
+    return EXIT_PASS if report.passed else EXIT_FAIL
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="fractalpus.train_autopilot")
     parser.add_argument("--self-test", action="store_true", help="Run offline self-tests")
@@ -2944,6 +2999,15 @@ def main(argv: list[str] | None = None) -> int:
     p_fr.add_argument("--dry-run", action="store_true")
     p_fr.add_argument("--fail-on-friction", action="store_true")
     p_fr.add_argument("--json", action="store_true")
+
+    p_cp = sub.add_parser(
+        "convergence-proof",
+        help="Run the 6-stage autonomous release-train convergence proof verifier",
+    )
+    p_cp.add_argument("--spec", default=None)
+    p_cp.add_argument("--spec-json", default=None)
+    p_cp.add_argument("--output", default=None)
+    p_cp.add_argument("--pretty", action="store_true")
 
     args = parser.parse_args(argv)
     if args.self_test:
@@ -3049,6 +3113,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.json:
             fwd_fr.append("--json")
         return run_friction_radar_cli(fwd_fr)
+
+    if args.command == "convergence-proof":
+        fwd_cp: list[str] = []
+        if args.spec is not None:
+            fwd_cp.extend(["--spec", args.spec])
+        if args.spec_json is not None:
+            fwd_cp.extend(["--spec-json", args.spec_json])
+        if args.output is not None:
+            fwd_cp.extend(["--output", args.output])
+        if args.pretty:
+            fwd_cp.append("--pretty")
+        return run_convergence_proof_cli(fwd_cp)
 
     parser.print_help()
     return 0

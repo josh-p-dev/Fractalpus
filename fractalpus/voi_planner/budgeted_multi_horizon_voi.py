@@ -8,11 +8,12 @@ and deterministic content-addressed plan receipts.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import hashlib
 import json
 import math
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
 
 _PROB_SUM_TOL = 1e-6
 _BUDGET_EPS = 1e-12
@@ -28,7 +29,7 @@ def _validate_non_empty_str(value: Any, name: str) -> str:
 
 def _validate_finite_float(value: Any, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be a finite number (not bool)")
+        raise ValueError(f"{name} must be a finite number (not bool)")  # noqa: TRY004
     result = float(value)
     if not math.isfinite(result):
         raise ValueError(f"{name} must be finite, got {value!r}")
@@ -44,10 +45,25 @@ def _validate_non_negative_float(value: Any, name: str) -> float:
 
 def _validate_non_negative_int(value: Any, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{name} must be a non-negative int (not bool)")
+        raise ValueError(f"{name} must be a non-negative int (not bool)")  # noqa: TRY004
     if value < 0:
         raise ValueError(f"{name} must be >= 0, got {value!r}")
     return value
+
+
+def _validate_positive_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be a positive int (not bool)")
+    if value < 1:
+        raise ValueError(f"{name} must be >= 1, got {value!r}")
+    return value
+
+
+def _validate_probability(value: Any, name: str) -> float:
+    result = _validate_finite_float(value, name)
+    if result < 0.0 or result > 1.0:
+        raise ValueError(f"{name} must be in [0.0, 1.0], got {result!r}")
+    return result
 
 
 def _canonical_json(payload: Any) -> str:
@@ -218,6 +234,121 @@ class MultiHorizonVOIPlanReceiptV1:
         }
 
 
+@dataclass(frozen=True)
+class EngineeringBet:
+    """Candidate engineering bet evaluated for multi-horizon VOI ranking."""
+
+    bet_id: str
+    horizon: int
+    expected_info_gain: float
+    cost_usd: float
+    duration_seconds: float
+    prior_success_prob: float = 0.5
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        _validate_non_empty_str(self.bet_id, "bet_id")
+        object.__setattr__(self, "horizon", _validate_positive_int(self.horizon, "horizon"))
+        object.__setattr__(
+            self,
+            "expected_info_gain",
+            _validate_non_negative_float(self.expected_info_gain, "expected_info_gain"),
+        )
+        object.__setattr__(
+            self,
+            "cost_usd",
+            _validate_non_negative_float(self.cost_usd, "cost_usd"),
+        )
+        object.__setattr__(
+            self,
+            "duration_seconds",
+            _validate_non_negative_float(self.duration_seconds, "duration_seconds"),
+        )
+        object.__setattr__(
+            self,
+            "prior_success_prob",
+            _validate_probability(self.prior_success_prob, "prior_success_prob"),
+        )
+        object.__setattr__(self, "metadata", dict(self.metadata))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "bet_id": self.bet_id,
+            "horizon": self.horizon,
+            "expected_info_gain": self.expected_info_gain,
+            "cost_usd": self.cost_usd,
+            "duration_seconds": self.duration_seconds,
+            "prior_success_prob": self.prior_success_prob,
+            "metadata": dict(self.metadata),
+        }
+
+
+@dataclass(frozen=True)
+class RankedBetEvaluation:
+    """Evaluation outcome for a single engineering bet under VOI ranking."""
+
+    bet_id: str
+    horizon: int
+    expected_info_gain: float
+    cost_usd: float
+    duration_seconds: float
+    voi_per_dollar: float
+    voi_per_second: float
+    voi_per_dollar_second: float
+    pruned: bool
+    prune_reason: str
+    selected: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "bet_id": self.bet_id,
+            "horizon": self.horizon,
+            "expected_info_gain": self.expected_info_gain,
+            "cost_usd": self.cost_usd,
+            "duration_seconds": self.duration_seconds,
+            "voi_per_dollar": self.voi_per_dollar,
+            "voi_per_second": self.voi_per_second,
+            "voi_per_dollar_second": self.voi_per_dollar_second,
+            "pruned": self.pruned,
+            "prune_reason": self.prune_reason,
+            "selected": self.selected,
+        }
+
+
+@dataclass(frozen=True)
+class MultiHorizonBetRankingReceipt:
+    """Immutable, content-addressed receipt for multi-horizon engineering bet ranking."""
+
+    budget_usd: float
+    budget_seconds: float | None
+    min_voi_per_dollar_second: float
+    ranked_bets: list[RankedBetEvaluation]
+    selected_bets: list[RankedBetEvaluation]
+    pruned_bets: list[RankedBetEvaluation]
+    total_cost_usd: float
+    total_duration_seconds: float
+    total_expected_info_gain: float
+    stop_reason: str
+    receipt_id: str
+    schema_version: str = "MultiHorizonBetRankingReceiptV1"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "receipt_id": self.receipt_id,
+            "budget_usd": self.budget_usd,
+            "budget_seconds": self.budget_seconds,
+            "min_voi_per_dollar_second": self.min_voi_per_dollar_second,
+            "ranked_bets": [ev.to_dict() for ev in self.ranked_bets],
+            "selected_bets": [ev.to_dict() for ev in self.selected_bets],
+            "pruned_bets": [ev.to_dict() for ev in self.pruned_bets],
+            "total_cost_usd": self.total_cost_usd,
+            "total_duration_seconds": self.total_duration_seconds,
+            "total_expected_info_gain": self.total_expected_info_gain,
+            "stop_reason": self.stop_reason,
+        }
+
+
 class BudgetedMultiHorizonVOI:
     """Exact backward-induction expectimax planner for budgeted sequential VOI."""
 
@@ -231,7 +362,7 @@ class BudgetedMultiHorizonVOI:
         self.horizon = _validate_non_negative_int(horizon, "horizon")
         self.risk_aversion = _validate_non_negative_float(risk_aversion, "risk_aversion")
         if not isinstance(allow_repeat_probes, bool):
-            raise ValueError("allow_repeat_probes must be a bool")
+            raise ValueError("allow_repeat_probes must be a bool")  # noqa: TRY004
         self.allow_repeat_probes = allow_repeat_probes
 
     def _validate_inputs(
@@ -264,7 +395,7 @@ class BudgetedMultiHorizonVOI:
         validated_actions: list[TerminalAction] = []
         for action in actions:
             if not isinstance(action, TerminalAction):
-                raise ValueError("all actions must be TerminalAction instances")
+                raise ValueError("all actions must be TerminalAction instances")  # noqa: TRY004
             if action.action_id in seen_action_ids:
                 raise ValueError(f"duplicate action_id: {action.action_id!r}")
             seen_action_ids.add(action.action_id)
@@ -280,7 +411,7 @@ class BudgetedMultiHorizonVOI:
         validated_probes: list[ProbeSpec] = []
         for probe in probes:
             if not isinstance(probe, ProbeSpec):
-                raise ValueError("all probes must be ProbeSpec instances")
+                raise ValueError("all probes must be ProbeSpec instances")  # noqa: TRY004
             if probe.probe_id in seen_probe_ids:
                 raise ValueError(f"duplicate probe_id: {probe.probe_id!r}")
             seen_probe_ids.add(probe.probe_id)
@@ -326,10 +457,7 @@ class BudgetedMultiHorizonVOI:
                 if belief[s] > 0.0
             ]
             value = _cara_certainty_equivalent(weighted_vals, self.risk_aversion)
-            if best_action is None or value > best_value + _TIE_EPS:
-                best_action = action
-                best_value = value
-            elif (
+            if best_action is None or value > best_value + _TIE_EPS or (
                 abs(value - best_value) <= _TIE_EPS
                 and action.action_id < best_action.action_id
             ):
@@ -424,8 +552,7 @@ class BudgetedMultiHorizonVOI:
                         branches[outcome] = child
                         weighted_child_values.append((p_outcome, child.expected_net_value))
                         total_outcome_prob += p_outcome
-                        if child.max_path_cost > max_child_cost:
-                            max_child_cost = child.max_path_cost
+                        max_child_cost = max(max_child_cost, child.max_path_cost)
                         expected_child_cost += p_outcome * child.expected_path_cost
 
                     if not branches or total_outcome_prob <= 0.0:
@@ -446,23 +573,27 @@ class BudgetedMultiHorizonVOI:
                     if max_path_cost > remaining_budget + _BUDGET_EPS:
                         continue
 
-                    should_replace = False
-                    if probe_ce > best_node.expected_net_value + _TIE_EPS:
-                        should_replace = True
-                    elif (
+                    is_tie_better = (
                         abs(probe_ce - best_node.expected_net_value) <= _TIE_EPS
                         and best_node.node_type == "probe"
-                    ):
-                        if probe.cost + _TIE_EPS < best_node.probe_cost:
-                            should_replace = True
-                        elif abs(probe.cost - best_node.probe_cost) <= _TIE_EPS:
-                            if expected_path_cost + _TIE_EPS < best_node.expected_path_cost:
-                                should_replace = True
-                            elif (
-                                abs(expected_path_cost - best_node.expected_path_cost) <= _TIE_EPS
-                                and probe.probe_id < best_node.chosen_action
-                            ):
-                                should_replace = True
+                        and (
+                            probe.cost + _TIE_EPS < best_node.probe_cost
+                            or (
+                                abs(probe.cost - best_node.probe_cost) <= _TIE_EPS
+                                and (
+                                    expected_path_cost + _TIE_EPS < best_node.expected_path_cost
+                                    or (
+                                        abs(expected_path_cost - best_node.expected_path_cost)
+                                        <= _TIE_EPS
+                                        and probe.probe_id < best_node.chosen_action
+                                    )
+                                )
+                            )
+                        )
+                    )
+                    should_replace = (
+                        probe_ce > best_node.expected_net_value + _TIE_EPS or is_tie_better
+                    )
 
                     if should_replace:
                         best_node = DecisionTreeNode(
@@ -605,6 +736,262 @@ class BudgetedMultiHorizonVOI:
             )
         return results
 
+    def rank_engineering_bets(
+        self,
+        bets: Sequence[EngineeringBet],
+        *,
+        budget_usd: float,
+        budget_seconds: float | None = None,
+        min_voi_per_dollar_second: float = 0.0,
+    ) -> MultiHorizonBetRankingReceipt:
+        """Rank engineering bets by VOI/(dollar*second) with dynamic pruning and budget stopping."""
+        validated_budget_usd = _validate_non_negative_float(budget_usd, "budget_usd")
+        validated_budget_seconds: float | None = None
+        if budget_seconds is not None:
+            validated_budget_seconds = _validate_non_negative_float(
+                budget_seconds, "budget_seconds"
+            )
+        validated_min_voi = _validate_non_negative_float(
+            min_voi_per_dollar_second, "min_voi_per_dollar_second"
+        )
+
+        seen_ids: set[str] = set()
+        scored: list[tuple[EngineeringBet, float, float, float]] = []
+        for bet in bets:
+            if not isinstance(bet, EngineeringBet):
+                raise TypeError("all bets must be EngineeringBet instances")
+            if bet.bet_id in seen_ids:
+                raise ValueError(f"duplicate bet_id: {bet.bet_id!r}")
+            seen_ids.add(bet.bet_id)
+
+            eff_cost = max(bet.cost_usd, 1e-6)
+            eff_duration = max(bet.duration_seconds, 1e-6)
+            voi_per_dollar = bet.expected_info_gain / eff_cost
+            voi_per_second = bet.expected_info_gain / eff_duration
+            voi_per_dollar_second = bet.expected_info_gain / max(
+                eff_cost * eff_duration, 1e-12
+            )
+            scored.append((bet, voi_per_dollar, voi_per_second, voi_per_dollar_second))
+
+        scored.sort(
+            key=lambda item: (
+                -item[3],
+                -item[0].expected_info_gain,
+                item[0].cost_usd,
+                item[0].duration_seconds,
+                item[0].bet_id,
+            )
+        )
+
+        ranked_bets: list[RankedBetEvaluation] = []
+        selected_bets: list[RankedBetEvaluation] = []
+        pruned_bets: list[RankedBetEvaluation] = []
+
+        total_cost_usd = 0.0
+        total_duration_seconds = 0.0
+        total_expected_info_gain = 0.0
+        any_budget_skipped = False
+
+        for bet, voi_per_dollar, voi_per_second, voi_per_dollar_second in scored:
+            if bet.expected_info_gain <= 0.0:
+                ev = RankedBetEvaluation(
+                    bet_id=bet.bet_id,
+                    horizon=bet.horizon,
+                    expected_info_gain=bet.expected_info_gain,
+                    cost_usd=bet.cost_usd,
+                    duration_seconds=bet.duration_seconds,
+                    voi_per_dollar=voi_per_dollar,
+                    voi_per_second=voi_per_second,
+                    voi_per_dollar_second=voi_per_dollar_second,
+                    pruned=True,
+                    prune_reason="non_positive_info_gain",
+                    selected=False,
+                )
+                ranked_bets.append(ev)
+                pruned_bets.append(ev)
+                continue
+
+            if voi_per_dollar_second < validated_min_voi:
+                ev = RankedBetEvaluation(
+                    bet_id=bet.bet_id,
+                    horizon=bet.horizon,
+                    expected_info_gain=bet.expected_info_gain,
+                    cost_usd=bet.cost_usd,
+                    duration_seconds=bet.duration_seconds,
+                    voi_per_dollar=voi_per_dollar,
+                    voi_per_second=voi_per_second,
+                    voi_per_dollar_second=voi_per_dollar_second,
+                    pruned=True,
+                    prune_reason="below_min_voi_threshold",
+                    selected=False,
+                )
+                ranked_bets.append(ev)
+                pruned_bets.append(ev)
+                continue
+
+            exceeds_usd = total_cost_usd + bet.cost_usd > validated_budget_usd + _BUDGET_EPS
+            exceeds_sec = (
+                validated_budget_seconds is not None
+                and total_duration_seconds + bet.duration_seconds
+                > validated_budget_seconds + _BUDGET_EPS
+            )
+            if exceeds_usd or exceeds_sec:
+                any_budget_skipped = True
+                ev = RankedBetEvaluation(
+                    bet_id=bet.bet_id,
+                    horizon=bet.horizon,
+                    expected_info_gain=bet.expected_info_gain,
+                    cost_usd=bet.cost_usd,
+                    duration_seconds=bet.duration_seconds,
+                    voi_per_dollar=voi_per_dollar,
+                    voi_per_second=voi_per_second,
+                    voi_per_dollar_second=voi_per_dollar_second,
+                    pruned=True,
+                    prune_reason="budget_exceeded",
+                    selected=False,
+                )
+                ranked_bets.append(ev)
+                pruned_bets.append(ev)
+                continue
+
+            total_cost_usd += bet.cost_usd
+            total_duration_seconds += bet.duration_seconds
+            total_expected_info_gain += bet.expected_info_gain
+            ev = RankedBetEvaluation(
+                bet_id=bet.bet_id,
+                horizon=bet.horizon,
+                expected_info_gain=bet.expected_info_gain,
+                cost_usd=bet.cost_usd,
+                duration_seconds=bet.duration_seconds,
+                voi_per_dollar=voi_per_dollar,
+                voi_per_second=voi_per_second,
+                voi_per_dollar_second=voi_per_dollar_second,
+                pruned=False,
+                prune_reason="",
+                selected=True,
+            )
+            ranked_bets.append(ev)
+            selected_bets.append(ev)
+
+        if any_budget_skipped:
+            stop_reason = "budget_exhausted"
+        elif not selected_bets:
+            stop_reason = "all_bets_pruned"
+        else:
+            stop_reason = "all_viable_bets_selected"
+
+        payload_for_id = {
+            "schema_version": "MultiHorizonBetRankingReceiptV1",
+            "budget_usd": validated_budget_usd,
+            "budget_seconds": validated_budget_seconds,
+            "min_voi_per_dollar_second": validated_min_voi,
+            "ranked_bets": [ev.to_dict() for ev in ranked_bets],
+            "selected_bets": [ev.to_dict() for ev in selected_bets],
+            "pruned_bets": [ev.to_dict() for ev in pruned_bets],
+            "total_cost_usd": total_cost_usd,
+            "total_duration_seconds": total_duration_seconds,
+            "total_expected_info_gain": total_expected_info_gain,
+            "stop_reason": stop_reason,
+        }
+        receipt_id = _sha256_hex(payload_for_id)
+
+        return MultiHorizonBetRankingReceipt(
+            budget_usd=validated_budget_usd,
+            budget_seconds=validated_budget_seconds,
+            min_voi_per_dollar_second=validated_min_voi,
+            ranked_bets=ranked_bets,
+            selected_bets=selected_bets,
+            pruned_bets=pruned_bets,
+            total_cost_usd=total_cost_usd,
+            total_duration_seconds=total_duration_seconds,
+            total_expected_info_gain=total_expected_info_gain,
+            stop_reason=stop_reason,
+            receipt_id=receipt_id,
+        )
+
+    def prune_low_voi_branches(
+        self,
+        tree: DecisionTreeNode,
+        *,
+        min_branch_net_voi: float = 0.0,
+        baseline_value: float | None = None,
+    ) -> tuple[DecisionTreeNode, list[str]]:
+        """Recursively prune decision-tree branches below ``min_branch_net_voi``."""
+        validated_min_voi = _validate_finite_float(min_branch_net_voi, "min_branch_net_voi")
+        validated_baseline: float | None = None
+        if baseline_value is not None:
+            validated_baseline = _validate_finite_float(baseline_value, "baseline_value")
+
+        pruned_paths: list[str] = []
+
+        def _prune_node(node: DecisionTreeNode, prefix: str) -> DecisionTreeNode:
+            ref_baseline = (
+                node.expected_net_value
+                if validated_baseline is None
+                else validated_baseline
+            )
+            surviving: dict[str, DecisionTreeNode] = {}
+            for outcome in sorted(node.branches):
+                child = node.branches[outcome]
+                branch_path = f"{prefix}/{outcome}" if prefix else outcome
+                if (child.expected_net_value - ref_baseline) < validated_min_voi:
+                    pruned_paths.append(branch_path)
+                    continue
+                surviving[outcome] = _prune_node(child, branch_path)
+
+            return DecisionTreeNode(
+                node_type=node.node_type,
+                belief=dict(node.belief),
+                remaining_budget=node.remaining_budget,
+                remaining_horizon=node.remaining_horizon,
+                expected_net_value=node.expected_net_value,
+                chosen_action=node.chosen_action,
+                probe_cost=node.probe_cost,
+                max_path_cost=node.max_path_cost,
+                expected_path_cost=node.expected_path_cost,
+                branches=surviving,
+            )
+
+        pruned_tree = _prune_node(tree, "")
+        return pruned_tree, pruned_paths
+
+    def design_falsifiable_experiments_for_bets(
+        self,
+        bets: Sequence[EngineeringBet],
+        *,
+        budget_usd: float,
+        budget_seconds: float | None = None,
+        min_voi_per_dollar_second: float = 0.0,
+        domain: str = "default",
+    ) -> dict[str, Any]:
+        """Rank bets and design minimal falsifiable experiments for each selected bet."""
+        ranking = self.rank_engineering_bets(
+            bets,
+            budget_usd=budget_usd,
+            budget_seconds=budget_seconds,
+            min_voi_per_dollar_second=min_voi_per_dollar_second,
+        )
+        from fractalpus.voi_planner.active_experiment_designer import (
+            ActiveExperimentDesigner,
+        )
+
+        bet_map = {bet.bet_id: bet for bet in bets}
+        designer = ActiveExperimentDesigner()
+        experiments = [
+            designer.design_minimal_experiment(
+                target_id=ev.bet_id,
+                risk_prob=1.0 - bet_map[ev.bet_id].prior_success_prob,
+                budget_usd=ev.cost_usd,
+                horizon=ev.horizon,
+                domain=domain,
+            )
+            for ev in ranking.selected_bets
+        ]
+        return {
+            "ranking": ranking.to_dict(),
+            "experiments": [exp.to_dict() for exp in experiments],
+        }
+
 
 def canonical_two_stage_diagnostic_scenario() -> dict[str, Any]:
     """Return the canonical two-stage diagnostic VOI benchmark scenario."""
@@ -665,8 +1052,7 @@ def run_canonical_multi_horizon_check() -> dict[str, Any]:
 
     max_plan_cost = 0.0
     for h, receipt in receipts.items():
-        if receipt.max_plan_cost > max_plan_cost:
-            max_plan_cost = receipt.max_plan_cost
+        max_plan_cost = max(max_plan_cost, receipt.max_plan_cost)
         if receipt.max_plan_cost > budget + _BUDGET_EPS:
             violations.append(
                 f"Horizon {h} max_plan_cost ({receipt.max_plan_cost}) exceeds budget ({budget})"
@@ -688,8 +1074,11 @@ def run_canonical_multi_horizon_check() -> dict[str, Any]:
 __all__ = [
     "BudgetedMultiHorizonVOI",
     "DecisionTreeNode",
+    "EngineeringBet",
+    "MultiHorizonBetRankingReceipt",
     "MultiHorizonVOIPlanReceiptV1",
     "ProbeSpec",
+    "RankedBetEvaluation",
     "TerminalAction",
     "canonical_two_stage_diagnostic_scenario",
     "run_canonical_multi_horizon_check",

@@ -34,32 +34,70 @@ def _default_launch_successor(
     repo_root: str,
     shifts_dir: str,
     from_cid: str,
+    project_id: str = "",
+    tags: str = "",
+    no_gh_issue: bool = False,
 ) -> dict[str, Any]:
-    """Launch a successor conversation via ``org_bus.cmd_launch_one``."""
+    """Launch a successor conversation via ``org_bus.cmd_launch_one`` using the canonical parser."""
     import io
-    from contextlib import redirect_stdout
+    import tempfile
+    from contextlib import nullcontext, redirect_stdout
+
+    from fractalpus.bus.launch_cells.cli import register_launch_commands
 
     eff_slot = slot.strip() or f"{level.lower()}-rotated"
     eff_title = title.strip() or f"[{level}] Rotated successor of {from_cid[:8]}"
-    ns = argparse.Namespace(
-        level=level,
-        role=role,
-        slot=eff_slot,
-        title=eff_title,
-        brief_file=brief_file,
-        brief=brief,
-        model=model,
-        repo_root=repo_root,
-        shifts_dir=shifts_dir,
-        parent_cid="",
-        epic=None,
-        issue=None,
-        dry_run=False,
-        allow_l0_model=(level.upper() == "L0"),
-    )
-    buf = io.StringIO()
-    with redirect_stdout(buf):
-        rc = int(ob.cmd_launch_one(ns) or 0)
+    eff_level = str(level or "L0").strip() or "L0"
+
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    subparsers = parser.add_subparsers(dest="_cmd")
+    register_launch_commands(subparsers, org_bus_mod=ob)
+
+    tmp_ctx: Any = nullcontext(None)
+    eff_brief_file = str(brief_file or "").strip()
+    if not eff_brief_file and str(brief or "").strip():
+        tmp_ctx = tempfile.TemporaryDirectory(prefix="fractalpus_rotate_brief_")
+
+    with tmp_ctx as tmp_dir:
+        if tmp_dir is not None:
+            import pathlib
+
+            bp = pathlib.Path(tmp_dir) / "rotate_brief.md"
+            bp.write_text(str(brief), encoding="utf-8")
+            eff_brief_file = str(bp)
+
+        argv = [
+            "launch-one",
+            "--level",
+            eff_level,
+            "--slot",
+            eff_slot,
+            "--title",
+            eff_title,
+        ]
+        if str(role or "").strip():
+            argv.extend(["--role", str(role).strip()])
+        if eff_brief_file:
+            argv.extend(["--brief-file", eff_brief_file])
+        if str(model or "").strip():
+            argv.extend(["--model", str(model).strip()])
+        if str(repo_root or "").strip():
+            argv.extend(["--repo-root", str(repo_root).strip()])
+        if str(shifts_dir or "").strip():
+            argv.extend(["--shifts-dir", str(shifts_dir).strip()])
+        if str(project_id or "").strip():
+            argv.extend(["--project-id", str(project_id).strip()])
+        if str(tags or "").strip():
+            argv.extend(["--tags", str(tags).strip()])
+        if no_gh_issue:
+            argv.append("--no-gh-issue")
+        if eff_level.upper() == "L0":
+            argv.append("--allow-l0-model")
+
+        ns = parser.parse_args(argv)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = int(ob.cmd_launch_one(ns) or 0)
     raw = buf.getvalue().strip()
     parsed: dict[str, Any] = {}
     if raw:
@@ -148,6 +186,7 @@ def run_atomic_rotate(
     manifest_path: str = "",
     shifts_dir: str = "",
     repo_root: str = "",
+    project_id: str = "",
     prefix: str = "[SHIFT-ENDED]",
     archive: bool = True,
     recursive: bool = False,
@@ -236,6 +275,7 @@ def run_atomic_rotate(
             repo_root=repo_root,
             shifts_dir=shifts_dir,
             from_cid=cleaned_from,
+            project_id=project_id,
         )
         cleaned_new = str(launch_res.get("conversation_id") or "").strip()
         steps.append(
@@ -313,6 +353,44 @@ def run_atomic_rotate(
             },
             1,
         )
+    if not dry_run and isinstance(rebind_res, dict):
+        discovered_raw = rebind_res.get("discovered_count")
+        discovered_count = int(discovered_raw) if isinstance(discovered_raw, int) else 0
+        unchanged_list = (
+            rebind_res.get("unchanged")
+            if isinstance(rebind_res.get("unchanged"), list)
+            else []
+        )
+        skipped_list = (
+            rebind_res.get("skipped")
+            if isinstance(rebind_res.get("skipped"), list)
+            else []
+        )
+        notify_errors = (
+            rebind_res.get("notify_errors")
+            if isinstance(rebind_res.get("notify_errors"), list)
+            else []
+        )
+        accounted_count = len(rebound_list) + len(unchanged_list) + len(skipped_list)
+        if notify_errors or discovered_count > accounted_count:
+            return (
+                {
+                    "ok": False,
+                    "mode": "atomic_rotate",
+                    "dry_run": False,
+                    "from_cid": cleaned_from,
+                    "new_cid": cleaned_new,
+                    "level": norm_level,
+                    "trigger": cleaned_trigger,
+                    "error": (
+                        f"incomplete rebind reconciliation "
+                        f"(discovered={discovered_count}, accounted={accounted_count}, "
+                        f"notify_errors={len(notify_errors)}); aborted before retire."
+                    ),
+                    "steps": steps,
+                },
+                1,
+            )
 
     # Step 3: retire outgoing from_cid (--no-recursive by default!)
     if no_retire:
@@ -426,6 +504,7 @@ def cmd_atomic_rotate(args: argparse.Namespace) -> int:
         manifest_path=str(getattr(args, "manifest", "") or ""),
         shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
         repo_root=str(getattr(args, "repo_root", "") or ""),
+        project_id=str(getattr(args, "project_id", "") or ""),
         prefix=str(getattr(args, "prefix", "[SHIFT-ENDED]") or "[SHIFT-ENDED]"),
         archive=effective_archive,
         recursive=effective_recursive,

@@ -191,14 +191,16 @@ def _add_configured_ops_dirs(od: Path, ops_dirs: list[Path]) -> None:
         return
     base_root = od.parent
     candidates: list[str] = []
-    top_ops = raw.get("ops_dir")
-    if isinstance(top_ops, str) and top_ops.strip():
-        candidates.append(top_ops.strip())
+    for key in ("ops_dir", "ops_runtime_dir"):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            candidates.append(val.strip())
     paths_cfg = raw.get("paths")
     if isinstance(paths_cfg, dict):
-        p_ops = paths_cfg.get("ops_dir")
-        if isinstance(p_ops, str) and p_ops.strip():
-            candidates.append(p_ops.strip())
+        for key in ("ops_dir", "ops_runtime_dir"):
+            val = paths_cfg.get(key)
+            if isinstance(val, str) and val.strip():
+                candidates.append(val.strip())
         p_shifts = paths_cfg.get("shifts_dir")
         if isinstance(p_shifts, str) and p_shifts.strip():
             s_path = Path(p_shifts.strip()).expanduser()
@@ -277,7 +279,7 @@ def _iter_ops_dirs(payload: dict[str, Any]) -> list[Path]:
 
 
 def _resolve_level_from_shift_cards(payload: dict[str, Any], conv_id: str) -> str | None:
-    """Resolve conversation tier directly from `<ops_dir>/shifts/<cid>.json` across all discovered ops dirs."""
+    """Resolve conversation tier directly from `<ops_dir>/shifts/active/<cid>.json` or `<ops_dir>/shifts/<cid>.json` across all discovered ops dirs."""
     target_cid = _hook_envelope._normalize_cid_for_cmp(conv_id)
     if not target_cid or target_cid.lower() in ("default", "unknown"):
         return None
@@ -285,38 +287,45 @@ def _resolve_level_from_shift_cards(payload: dict[str, Any], conv_id: str) -> st
         shifts_dir = od / "shifts"
         if not shifts_dir.is_dir():
             continue
-        direct_candidates = [shifts_dir / f"{conv_id}.json"]
-        if target_cid != conv_id:
-            direct_candidates.append(shifts_dir / f"{target_cid}.json")
-        for card_path in direct_candidates:
-            if not card_path.is_file():
+        search_dirs = [shifts_dir / "active", shifts_dir]
+        for sdir in search_dirs:
+            if not sdir.is_dir():
+                continue
+            direct_candidates = [sdir / f"{conv_id}.json"]
+            if target_cid != conv_id:
+                direct_candidates.append(sdir / f"{target_cid}.json")
+            for card_path in direct_candidates:
+                if not card_path.is_file():
+                    continue
+                try:
+                    card = json.loads(card_path.read_text(encoding="utf-8-sig"))
+                except (OSError, ValueError):
+                    continue
+                if isinstance(card, dict) and card.get("level"):
+                    norm = config_loader.normalize_shift_budget_level(card.get("level"))
+                    if norm is not None:
+                        return norm
+        for sdir in search_dirs:
+            if not sdir.is_dir():
                 continue
             try:
-                card = json.loads(card_path.read_text(encoding="utf-8-sig"))
-            except (OSError, ValueError):
+                card_files = list(sdir.glob("*.json"))
+            except OSError:
                 continue
-            if isinstance(card, dict) and card.get("level"):
-                norm = config_loader.normalize_shift_budget_level(card.get("level"))
-                if norm is not None:
-                    return norm
-        try:
-            card_files = list(shifts_dir.glob("*.json"))
-        except OSError:
-            continue
-        for card_path in card_files:
-            try:
-                card = json.loads(card_path.read_text(encoding="utf-8-sig"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(card, dict):
-                continue
-            card_cid = _hook_envelope._normalize_cid_for_cmp(
-                str(card.get("conversation_id") or card.get("cid") or "")
-            )
-            if card_cid and card_cid == target_cid and card.get("level"):
-                norm = config_loader.normalize_shift_budget_level(card.get("level"))
-                if norm is not None:
-                    return norm
+            for card_path in card_files:
+                try:
+                    card = json.loads(card_path.read_text(encoding="utf-8-sig"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(card, dict):
+                    continue
+                card_cid = _hook_envelope._normalize_cid_for_cmp(
+                    str(card.get("conversation_id") or card.get("cid") or "")
+                )
+                if card_cid and card_cid == target_cid and card.get("level"):
+                    norm = config_loader.normalize_shift_budget_level(card.get("level"))
+                    if norm is not None:
+                        return norm
     return None
 
 

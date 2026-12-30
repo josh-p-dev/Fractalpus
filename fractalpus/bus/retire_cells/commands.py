@@ -24,6 +24,37 @@ def _get_org_bus(resolve_org_bus_fn: Any = None) -> Any:
 
 
 def cmd_rotate(args: argparse.Namespace, *, resolve_org_bus_fn: Any = None) -> int:
+    if bool(getattr(args, "no_retire", False)):
+        from_cid = str(getattr(args, "from_cid", "") or "").strip()
+        new_cid = str(getattr(args, "new_cid", "") or "").strip()
+        if not from_cid:
+            print(
+                json.dumps({"ok": False, "error": "Provide --from-cid to rotate."}),
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
+        if new_cid and new_cid == from_cid:
+            print(
+                json.dumps({"ok": False, "error": "new_cid must be distinct from from_cid."}),
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
+        result = {
+            "ok": True,
+            "action": "rotate",
+            "dry_run": bool(getattr(args, "dry_run", False)),
+            "from_cid": from_cid,
+            "new_cid": new_cid,
+            "trigger": str(getattr(args, "trigger", "yellow") or "yellow"),
+            "handoff_dir": str(getattr(args, "handoff_dir", "") or ""),
+            "no_retire": True,
+            "retire_skipped": True,
+            "reason": "no_retire_flag",
+        }
+        print(json.dumps(result, indent=2), flush=True)
+        return 0
     ob = _get_org_bus(resolve_org_bus_fn)
     try:
         result = ob.org_bus_supervisor.rotate_conversation(

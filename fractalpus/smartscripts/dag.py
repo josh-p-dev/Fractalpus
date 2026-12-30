@@ -670,22 +670,33 @@ class DagNode:
                     raise DagValidationError(
                         f"jev_s1 node '{self.id}': 'questions'/'question_pack' must be a non-empty sequence"
                     )
+                node_wt = spec.get("wire_type")
+                if "wire_type" in spec and node_wt is not None and node_wt not in ALLOWED_JEV_WIRE_TYPES:
+                    raise DagValidationError(
+                        f"jev_s1 node '{self.id}': invalid wire_type {node_wt!r}; "
+                        f"allowed={sorted(ALLOWED_JEV_WIRE_TYPES)} ('json' is forbidden)"
+                    )
                 for idx, entry in enumerate(raw_pack):
-                    if not isinstance(entry, Mapping):
-                        raise DagValidationError(
-                            f"jev_s1 node '{self.id}': packed question at index {idx} must be a mapping"
+                    if isinstance(entry, Mapping):
+                        entry_wt = (
+                            entry.get("wire_type") if "wire_type" in entry else entry.get("type")
                         )
-                    entry_wt = entry.get("wire_type") if "wire_type" in entry else entry.get("type")
-                    if entry_wt not in ALLOWED_JEV_WIRE_TYPES:
+                        if entry_wt not in ALLOWED_JEV_WIRE_TYPES:
+                            raise DagValidationError(
+                                f"jev_s1 node '{self.id}': packed question[{idx}] invalid wire_type "
+                                f"{entry_wt!r}; allowed={sorted(ALLOWED_JEV_WIRE_TYPES)} ('json' is forbidden)"
+                            )
+                    elif isinstance(entry, str) and entry.strip():
+                        if node_wt not in ALLOWED_JEV_WIRE_TYPES:
+                            raise DagValidationError(
+                                f"jev_s1 node '{self.id}': string question at index {idx} requires a valid "
+                                f"node-level wire_type; got {node_wt!r}, allowed={sorted(ALLOWED_JEV_WIRE_TYPES)} "
+                                "('json' is forbidden)"
+                            )
+                    else:
                         raise DagValidationError(
-                            f"jev_s1 node '{self.id}': packed question[{idx}] invalid wire_type "
-                            f"{entry_wt!r}; allowed={sorted(ALLOWED_JEV_WIRE_TYPES)} ('json' is forbidden)"
-                        )
-                if "wire_type" in spec and spec["wire_type"] is not None:
-                    if spec["wire_type"] not in ALLOWED_JEV_WIRE_TYPES:
-                        raise DagValidationError(
-                            f"jev_s1 node '{self.id}': invalid wire_type {spec['wire_type']!r}; "
-                            f"allowed={sorted(ALLOWED_JEV_WIRE_TYPES)} ('json' is forbidden)"
+                            f"jev_s1 node '{self.id}': packed question at index {idx} must be a mapping "
+                            "or non-empty string"
                         )
             else:
                 wire_type = spec.get("wire_type")

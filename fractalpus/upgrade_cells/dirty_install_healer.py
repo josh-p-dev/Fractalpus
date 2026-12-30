@@ -1077,6 +1077,7 @@ def reconcile_ops_lockfile(
     *,
     dry_run: bool = False,
     plugins_dir: Path | str | None = None,
+    installed_version: str | None = None,
 ) -> dict[str, Any]:
     """Compare and reconcile ``.ops/fractalpus.lock.json`` against verified Fractalpus provenance."""
     root = Path(repo_root)
@@ -1126,6 +1127,7 @@ def reconcile_ops_lockfile(
             lock_path=lock_path,
             dry_run=dry_run,
             plugins_dir=plugins_dir,
+            installed_version=installed_version,
         )
 
 
@@ -1135,6 +1137,7 @@ def _reconcile_ops_lockfile_unlocked(
     lock_path: Path,
     dry_run: bool,
     plugins_dir: Path | str | None,
+    installed_version: str | None = None,
 ) -> dict[str, Any]:
     if not lock_path.is_file():
         return {
@@ -1233,6 +1236,9 @@ def _reconcile_ops_lockfile_unlocked(
     elif repo_scoped_receipt and isinstance(receipt, dict) and receipt.get("activated_version"):
         auth_version = str(receipt.get("activated_version") or "").strip()
         head_sha = str(receipt.get("activated_commit_sha") or "").strip()
+    elif installed_version and str(installed_version).strip().lstrip("vV"):
+        auth_version = str(installed_version).strip().lstrip("vV")
+        head_sha = ""
     else:
         return {
             "ok": True,

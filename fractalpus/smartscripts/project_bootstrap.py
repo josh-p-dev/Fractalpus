@@ -1,6 +1,10 @@
 """Zero-config end-user project SmartScripts bootstrap & consent helper.
 
-Pure Python 3.10+ stdlib ($0 local execution, zero external dependencies).
+Integrates ``smartscript_depot`` 0.4.0 (``PackRegistry``, ``Depot``,
+``verify_manifest_static``, ``StaticProofCertificateV1``) via
+``fractalpus.bridges.ssdepot_v040_adapter`` when available (with direct
+``smartscript_depot`` fallback, and sterile stdlib JSON fallback when
+``smartscript_depot`` is not installed).
 Consolidates the 5 drop-in polyglot stack adapter cells under
 ``fractalpus/onboarding_cells/adapters/`` (Python, Rust, Node/TS, Go, Blood)
 plus Godot (``project.godot``) and generic Git fallback to seed portable,
@@ -77,6 +81,149 @@ _STACK_VERIFY_COMMANDS: dict[str, tuple[str, list[str], list[str]]] = {
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _load_ssdepot_backend() -> dict[str, Any]:
+    """Resolve the smartscript_depot 0.4.0 backend.
+
+    Prefers ``fractalpus.bridges.ssdepot_v040_adapter`` when present, falls back
+    to importing ``smartscript_depot`` directly, and returns an unavailable
+    descriptor only when ``smartscript_depot`` itself is not installed.
+    """
+    try:
+        from fractalpus.bridges import ssdepot_v040_adapter as _adapter
+
+        is_avail = getattr(_adapter, "is_depot_available", None)
+        if callable(is_avail) and is_avail():
+            version = getattr(_adapter, "DEPOT_VERSION", None)
+            if version is None:
+                try:
+                    import smartscript_depot as _ssd
+
+                    version = getattr(_ssd, "__version__", None)
+                except ImportError:
+                    version = None
+            return {
+                "available": True,
+                "mode": "adapter",
+                "adapter": _adapter,
+                "version": str(version) if version is not None else None,
+            }
+    except ImportError:
+        pass
+
+    try:
+        from smartscript_depot import (
+            Depot,
+            PackRegistry,
+            StaticProofCertificateV1,
+            VerificationPolicy,
+            __version__,
+            verify_manifest_static,
+        )
+
+        return {
+            "available": True,
+            "mode": "direct",
+            "PackRegistry": PackRegistry,
+            "Depot": Depot,
+            "verify_manifest_static": verify_manifest_static,
+            "VerificationPolicy": VerificationPolicy,
+            "StaticProofCertificateV1": StaticProofCertificateV1,
+            "version": str(__version__),
+        }
+    except ImportError:
+        return {
+            "available": False,
+            "mode": "sterile",
+            "version": None,
+        }
+
+
+def _compact_proof_certificate(pack_id: str, cert_or_report: Any) -> dict[str, Any] | None:
+    """Extract a compact, JSON-serializable certificate summary dict."""
+    if cert_or_report is None:
+        return None
+    if isinstance(cert_or_report, dict):
+        return {
+            "pack_id": pack_id,
+            "schema_version": str(cert_or_report.get("schema_version", "")),
+            "verified": bool(cert_or_report.get("verified", False)),
+            "verdict": str(cert_or_report.get("verdict", "")),
+            "certificate_sha256": str(cert_or_report.get("certificate_sha256", "")),
+            "manifest_sha256": str(cert_or_report.get("manifest_sha256", "")),
+        }
+    cert = getattr(cert_or_report, "certificate", cert_or_report)
+    if cert is None:
+        return None
+    if isinstance(cert, dict):
+        return _compact_proof_certificate(pack_id, cert)
+    return {
+        "pack_id": pack_id,
+        "schema_version": str(getattr(cert, "schema_version", "")),
+        "verified": bool(getattr(cert, "verified", False)),
+        "verdict": str(getattr(cert, "verdict", "")),
+        "certificate_sha256": str(getattr(cert, "certificate_sha256", "")),
+        "manifest_sha256": str(getattr(cert, "manifest_sha256", "")),
+    }
+
+
+def _verify_and_register_with_depot(
+    store_dir: Path,
+    packs: list[dict[str, Any]],
+) -> tuple[bool, str | None, list[dict[str, Any]], list[str]]:
+    """Verify seeded packs and register *store_dir* with ``smartscript_depot`` 0.4.0.
+
+    Returns ``(calls_ssdepot, depot_version, proof_certificates, depot_discovered_packs)``.
+    """
+    backend = _load_ssdepot_backend()
+    if not backend.get("available"):
+        return False, None, [], []
+
+    depot_version: str | None = backend.get("version")
+    certificates: list[dict[str, Any]] = []
+    discovered_ids: list[str] = []
+
+    if backend["mode"] == "adapter":
+        adapter = backend["adapter"]
+        registry = adapter.create_pack_registry(include_defaults=False, discover_plugins=False)
+        registry.register_root("project", store_dir)
+        adapter.create_depot(registry=registry, verify=False, discover_plugins=False)
+        for item in registry.list_packs():
+            if isinstance(item, dict):
+                discovered_ids.append(str(item.get("id") or item.get("uri") or ""))
+            else:
+                discovered_ids.append(str(getattr(item, "id", item)))
+        for pack in packs:
+            pack_id = str(pack["capability_id"])
+            cert_res = adapter.verify_manifest_certificate(pack)
+            compact = _compact_proof_certificate(pack_id, cert_res)
+            if compact is not None:
+                certificates.append(compact)
+    else:
+        PackRegistry = backend["PackRegistry"]
+        Depot = backend["Depot"]
+        verify_manifest_static = backend["verify_manifest_static"]
+        VerificationPolicy = backend["VerificationPolicy"]
+
+        registry = PackRegistry(include_defaults=False, discover_plugins=False)
+        registry.register_root("project", store_dir)
+        Depot(registry=registry, verify=False, discover_plugins=False)
+        for item in registry.list_packs():
+            if isinstance(item, dict):
+                discovered_ids.append(str(item.get("id") or item.get("uri") or ""))
+            else:
+                discovered_ids.append(str(getattr(item, "id", item)))
+
+        policy = VerificationPolicy(initial_taint=())
+        for pack in packs:
+            pack_id = str(pack["capability_id"])
+            report = verify_manifest_static(pack, policy=policy)
+            compact = _compact_proof_certificate(pack_id, report)
+            if compact is not None:
+                certificates.append(compact)
+
+    return True, depot_version, certificates, discovered_ids
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -414,6 +561,10 @@ def ensure_project_smartscripts(
                 "capability_index_path": str(index_path),
                 "auto_activate": auto_activate,
                 "consent_notice": consent_notice,
+                "calls_ssdepot": bool(marker.get("calls_ssdepot", False)),
+                "depot_version": marker.get("depot_version"),
+                "proof_certificates": list(marker.get("proof_certificates") or []),
+                "depot_discovered_packs": list(marker.get("depot_discovered_packs") or []),
                 "elapsed_ms": elapsed_ms,
             }
 
@@ -433,7 +584,7 @@ def ensure_project_smartscripts(
     seeded_ids: list[str] = []
     for pack in packs:
         pack_id = str(pack["capability_id"])
-        pack_filename = f"{pack_id}.json"
+        pack_filename = f"{pack_id}.smartscript.json"
         pack_path = store_dir / pack_filename
         _atomic_write_json(pack_path, pack)
         # Store relative artifact_path inside capability_index.json so zero absolute paths leak.
@@ -449,12 +600,20 @@ def ensure_project_smartscripts(
 
     cap_index.save()
 
+    calls_ssdepot, depot_version, proof_certificates, depot_discovered_packs = (
+        _verify_and_register_with_depot(store_dir, packs)
+    )
+
     stack_ids = [d.stack_id for d in detections]
     marker_payload = {
         "schema_version": BOOTSTRAP_SCHEMA_VERSION,
         "fingerprint": fingerprint,
         "stacks": stack_ids,
         "seeded_packs": seeded_ids,
+        "calls_ssdepot": calls_ssdepot,
+        "depot_version": depot_version,
+        "proof_certificates": proof_certificates,
+        "depot_discovered_packs": depot_discovered_packs,
         "updated_utc": _utc_now_iso(),
     }
     _atomic_write_json(marker_path, marker_payload)
@@ -470,5 +629,9 @@ def ensure_project_smartscripts(
         "capability_index_path": str(index_path),
         "auto_activate": auto_activate,
         "consent_notice": consent_notice,
+        "calls_ssdepot": calls_ssdepot,
+        "depot_version": depot_version,
+        "proof_certificates": proof_certificates,
+        "depot_discovered_packs": depot_discovered_packs,
         "elapsed_ms": elapsed_ms,
     }

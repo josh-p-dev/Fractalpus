@@ -323,6 +323,38 @@ def test_module_helpers_smoke() -> None:
     assert bench["ok"] is True
 
 
+def test_live_commands_registry_discovers_and_dispatches_gh_fabric_wire(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from fractalpus.commands import (
+        discover_commands,
+        get_command_spec,
+        register_all_commands,
+    )
+
+    discovered = discover_commands()
+    assert "gh-fabric-wire" in discovered
+    spec = get_command_spec("gh-fabric-wire")
+    assert spec is not None
+    assert spec.name == "gh-fabric-wire"
+
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    register_all_commands(subparsers)
+
+    args = parser.parse_args(["gh-fabric-wire", "verify", "--force-fallback", "--json"])
+    rc = args.func(args)
+    assert rc == 0
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["ok"] is True
+    assert "bridges" in payload
+    for key in ("seat_lease", "world_merkle", "world_ring_shm"):
+        assert key in payload["bridges"]
+        assert payload["bridges"][key] in VALID_BACKENDS
+
+
 def test_clean_wheel_imports_no_scripts() -> None:
     for path in (FABRIC_MODULE_PATH, CLI_MODULE_PATH):
         roots = _collect_imported_roots(path)

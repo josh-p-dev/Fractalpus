@@ -1,9 +1,10 @@
-"""Clean-room end-user lifecycle crucible (Paths A, B, and C).
+"""Clean-room end-user lifecycle crucible (Paths A, B, C, and D).
 
 Exercises real Fractalpus onboarding, SmartScripts consent opt-in/opt-out,
-``SessionStart`` and ``PreInvocation`` hook subprocesses, and 5-point canary
-auto-upgrade with injected-failure automatic rollback inside isolated temporary
-directories outside the source checkout.
+``SessionStart`` and ``PreInvocation`` hook subprocesses, 5-point canary
+auto-upgrade with injected-failure automatic rollback, and multi-stack
+(Python, Rust, TypeScript, Blood) discovery/consent/living-arch/CLI validation
+inside isolated temporary directories outside the source checkout.
 
 Pure Python 3.10+ stdlib + real Fractalpus modules (zero mocks, zero fake
 receipts, zero machine-local hardcoded paths or secrets).
@@ -36,10 +37,18 @@ from fractalpus.upgrade_cells.canary_rollback import (
 )
 
 CRUCIBLE_SCHEMA_VERSION = "1.0"
+DEFAULT_MULTISTACK_CRUCIBLE_STACKS: tuple[str, ...] = (
+    "python",
+    "rust",
+    "typescript",
+    "blood",
+)
 
 __all__ = [
     "CRUCIBLE_SCHEMA_VERSION",
+    "DEFAULT_MULTISTACK_CRUCIBLE_STACKS",
     "run_clean_room_onboarding_crucible",
+    "run_multistack_clean_room_crucible",
 ]
 
 
@@ -99,6 +108,30 @@ def _parse_json_output(raw: str) -> dict[str, Any] | None:
         return None
 
 
+def _parse_json_value(raw: str) -> dict[str, Any] | list[Any] | None:
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    try:
+        parsed = json.loads(stripped)
+        return parsed if isinstance(parsed, (dict, list)) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _git_init_and_commit(repo_dir: Path, commit_message: str = "chore: initial baseline") -> None:
+    for git_cmd in (
+        ["git", "init"],
+        ["git", "config", "user.email", "crucible@example.invalid"],
+        ["git", "config", "user.name", "Fractalpus Crucible"],
+        ["git", "add", "."],
+        ["git", "commit", "-m", commit_message],
+    ):
+        rc, out, err = _run_subprocess(git_cmd, cwd=repo_dir, timeout=30.0)
+        if rc != 0:
+            raise RuntimeError(f"git command failed ({' '.join(git_cmd)}): rc={rc} {err or out}")
+
+
 def _init_sterile_git_repo(repo_dir: Path, project_name: str) -> None:
     repo_dir.mkdir(parents=True, exist_ok=True)
     (repo_dir / "pyproject.toml").write_text(
@@ -109,16 +142,162 @@ def _init_sterile_git_repo(repo_dir: Path, project_name: str) -> None:
         f"# {project_name}\n\nClean-room crucible fixture repository.\n",
         encoding="utf-8",
     )
-    for git_cmd in (
-        ["git", "init"],
-        ["git", "config", "user.email", "crucible@example.invalid"],
-        ["git", "config", "user.name", "Fractalpus Crucible"],
-        ["git", "add", "."],
-        ["git", "commit", "-m", "chore: initial baseline"],
-    ):
-        rc, out, err = _run_subprocess(git_cmd, cwd=repo_dir, timeout=30.0)
-        if rc != 0:
-            raise RuntimeError(f"git command failed ({' '.join(git_cmd)}): rc={rc} {err or out}")
+    _git_init_and_commit(repo_dir)
+
+
+def _init_python_fixture(repo_dir: Path, project_name: str) -> None:
+    (repo_dir / "src" / "app").mkdir(parents=True, exist_ok=True)
+    (repo_dir / "tests").mkdir(parents=True, exist_ok=True)
+    (repo_dir / "pyproject.toml").write_text(
+        (
+            "[build-system]\n"
+            'requires = ["setuptools>=68"]\n'
+            'build-backend = "setuptools.build_meta"\n\n'
+            "[project]\n"
+            f'name = "{project_name}"\n'
+            'version = "0.1.0"\n'
+            'requires-python = ">=3.10"\n'
+        ),
+        encoding="utf-8",
+    )
+    (repo_dir / "README.md").write_text(
+        f"# {project_name}\n\nClean-room Python fixture repository.\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "src" / "app" / "__init__.py").write_text(
+        '"""Application package."""\n\n__version__ = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    (repo_dir / "src" / "app" / "main.py").write_text(
+        (
+            "from __future__ import annotations\n\n\n"
+            "def greet(name: str) -> str:\n"
+            '    return f"hello {name}"\n\n\n'
+            'if __name__ == "__main__":\n'
+            '    print(greet("world"))\n'
+        ),
+        encoding="utf-8",
+    )
+    (repo_dir / "tests" / "test_app.py").write_text(
+        (
+            "from src.app.main import greet\n\n\n"
+            "def test_greet() -> None:\n"
+            '    assert greet("crucible") == "hello crucible"\n'
+        ),
+        encoding="utf-8",
+    )
+
+
+def _init_rust_fixture(repo_dir: Path, project_name: str) -> None:
+    (repo_dir / "src").mkdir(parents=True, exist_ok=True)
+    (repo_dir / "tests").mkdir(parents=True, exist_ok=True)
+    (repo_dir / "Cargo.toml").write_text(
+        (
+            "[package]\n"
+            f'name = "{project_name}"\n'
+            'version = "0.1.0"\n'
+            'edition = "2021"\n'
+        ),
+        encoding="utf-8",
+    )
+    (repo_dir / "README.md").write_text(
+        f"# {project_name}\n\nClean-room Rust fixture repository.\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "src" / "lib.rs").write_text(
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "src" / "main.rs").write_text(
+        'fn main() {\n    println!("{}", 2 + 2);\n}\n',
+        encoding="utf-8",
+    )
+    (repo_dir / "tests" / "integration_test.rs").write_text(
+        "#[test]\nfn it_adds() {\n    assert_eq!(2 + 2, 4);\n}\n",
+        encoding="utf-8",
+    )
+
+
+def _init_typescript_fixture(repo_dir: Path, project_name: str) -> None:
+    (repo_dir / "src").mkdir(parents=True, exist_ok=True)
+    package_json = {
+        "name": project_name,
+        "version": "0.1.0",
+        "private": True,
+        "scripts": {
+            "build": "tsc --noEmit",
+            "test": "node --test",
+        },
+    }
+    (repo_dir / "package.json").write_text(
+        json.dumps(package_json, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    tsconfig = {
+        "compilerOptions": {
+            "target": "ES2022",
+            "module": "ESNext",
+            "strict": True,
+            "noEmit": True,
+        },
+        "include": ["src"],
+    }
+    (repo_dir / "tsconfig.json").write_text(
+        json.dumps(tsconfig, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "README.md").write_text(
+        f"# {project_name}\n\nClean-room TypeScript fixture repository.\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "src" / "util.ts").write_text(
+        "export function add(a: number, b: number): number {\n  return a + b;\n}\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "src" / "index.ts").write_text(
+        'import { add } from "./util";\n\nexport function main(): number {\n  return add(2, 2);\n}\n',
+        encoding="utf-8",
+    )
+    (repo_dir / "src" / "index.test.ts").write_text(
+        'import { main } from "./index";\n\nif (main() !== 4) {\n  throw new Error("expected 4");\n}\n',
+        encoding="utf-8",
+    )
+
+
+def _init_blood_fixture(repo_dir: Path, project_name: str) -> None:
+    (repo_dir / "src").mkdir(parents=True, exist_ok=True)
+    (repo_dir / "tests").mkdir(parents=True, exist_ok=True)
+    (repo_dir / "package.blood").write_text(
+        f'package "{project_name}"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    (repo_dir / "README.md").write_text(
+        f"# {project_name}\n\nClean-room Blood fixture repository.\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "src" / "main.blood").write_text(
+        "fn main() -> Int {\n    0\n}\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "tests" / "test_main.blood").write_text(
+        "fn test_main() -> Bool {\n    true\n}\n",
+        encoding="utf-8",
+    )
+
+
+def _init_multistack_fixture(repo_dir: Path, stack: str) -> None:
+    project_name = f"crucible-{stack}-fixture"
+    if stack == "python":
+        _init_python_fixture(repo_dir, project_name)
+    elif stack == "rust":
+        _init_rust_fixture(repo_dir, project_name)
+    elif stack == "typescript":
+        _init_typescript_fixture(repo_dir, project_name)
+    elif stack == "blood":
+        _init_blood_fixture(repo_dir, project_name)
+    else:
+        raise ValueError(f"Unsupported clean-room stack fixture: {stack!r}")
+    _git_init_and_commit(repo_dir)
 
 
 def _read_json_dict(path: Path) -> dict[str, Any]:
@@ -469,8 +648,148 @@ def _rmtree_force(path: Path, *, retries: int = 5) -> None:
         time.sleep(0.05 * (attempt + 1))
 
 
+def run_multistack_clean_room_crucible(
+    *,
+    stacks: tuple[str, ...] | list[str] | None = None,
+    keep_temp: bool = False,
+) -> dict[str, Any]:
+    """Execute Path D multi-stack clean-room validation across fresh git repos."""
+    from fractalpus.onboarding.consent_discovery import (
+        capture_autonomy_consent,
+        discover_repo_stacks,
+    )
+    from fractalpus.onboarding.living_arch_map import (
+        check_living_architecture_map,
+        detect_stale_template_cruft,
+        write_living_architecture_map,
+    )
+
+    t0 = time.perf_counter()
+    selected = tuple(
+        str(s).strip().lower()
+        for s in (DEFAULT_MULTISTACK_CRUCIBLE_STACKS if stacks is None else stacks)
+    )
+    invalid = [s for s in selected if s not in DEFAULT_MULTISTACK_CRUCIBLE_STACKS]
+    if invalid:
+        raise ValueError(
+            f"Unsupported stack(s) {invalid!r}; expected subset of {DEFAULT_MULTISTACK_CRUCIBLE_STACKS!r}."
+        )
+
+    plugin_root = _resolve_plugin_root()
+    env = _subprocess_env(plugin_root)
+    temp_roots: list[Path] = []
+    results: dict[str, dict[str, Any]] = {}
+
+    try:
+        for stack in selected:
+            root = Path(tempfile.mkdtemp(prefix=f"fractalpus-crucible-path-d-{stack}-"))
+            temp_roots.append(root)
+            repo = root / f"sterile-{stack}-repo"
+            user_cfg = root / "user-config" / "config.json"
+            _init_multistack_fixture(repo, stack)
+
+            discovery = discover_repo_stacks(repo)
+            discovery_ok = bool(
+                stack in discovery.stacks
+                and len(discovery.build_commands) >= 1
+                and len(discovery.test_commands) >= 1
+                and len(discovery.stale_cruft_filtered) == 0
+            )
+
+            fail_closed_rejected = False
+            try:
+                capture_autonomy_consent(
+                    repo,
+                    profile="balanced",
+                    explicit_consent=False,
+                    actor="crucible",
+                    harness="antigravity",
+                    user_config_path=user_cfg,
+                )
+            except ValueError:
+                fail_closed_rejected = True
+
+            consent_receipt = capture_autonomy_consent(
+                repo,
+                profile="balanced",
+                feature_toggles={"living_arch_map": True},
+                explicit_consent=True,
+                actor="crucible",
+                harness="antigravity",
+                user_config_path=user_cfg,
+            )
+            consent_ok = bool(
+                fail_closed_rejected
+                and consent_receipt.explicit_consent is True
+                and user_cfg.is_file()
+                and stack in consent_receipt.repo_stacks
+            )
+
+            write_res = write_living_architecture_map(repo)
+            check_res = check_living_architecture_map(repo)
+            arch_md = Path(write_res.output_path).read_text(encoding="utf-8")
+            stale_cruft = detect_stale_template_cruft(arch_md, repo_root=repo)
+            living_arch_ok = bool(check_res.up_to_date is True and stale_cruft == ())
+
+            cli_rc, cli_out, cli_err = _run_subprocess(
+                [
+                    sys.executable,
+                    "-m",
+                    "fractalpus",
+                    "consent-onboarding",
+                    "status",
+                    "--repo-root",
+                    str(repo),
+                    "--user-config",
+                    str(user_cfg),
+                    "--json",
+                ],
+                cwd=plugin_root,
+                env=env,
+                timeout=60.0,
+            )
+            cli_json = _parse_json_value(cli_out)
+            cli_ok = bool(cli_rc == 0 and cli_json is not None)
+
+            stack_ok = bool(discovery_ok and consent_ok and living_arch_ok and cli_ok)
+            results[stack] = {
+                "ok": stack_ok,
+                "discovery_ok": discovery_ok,
+                "detected_stacks": list(discovery.stacks),
+                "build_commands": list(discovery.build_commands),
+                "test_commands": list(discovery.test_commands),
+                "stale_cruft_filtered": list(discovery.stale_cruft_filtered),
+                "consent_ok": consent_ok,
+                "fail_closed_rejected": fail_closed_rejected,
+                "consent_profile": consent_receipt.profile,
+                "living_arch_ok": living_arch_ok,
+                "living_arch_up_to_date": bool(check_res.up_to_date),
+                "living_arch_stale_cruft": list(stale_cruft),
+                "cli_ok": cli_ok,
+                "cli_rc": cli_rc,
+                "cli_json_valid": cli_json is not None,
+                "cli_stderr": cli_err.strip()[:300] if cli_rc != 0 else "",
+            }
+    finally:
+        if not keep_temp:
+            for tmp_root in temp_roots:
+                _rmtree_force(tmp_root)
+
+    cleaned_up = bool(not keep_temp and all(not p.exists() for p in temp_roots))
+    all_ok = bool(results) and all(bool(item["ok"]) for item in results.values())
+    return {
+        "schema_version": CRUCIBLE_SCHEMA_VERSION,
+        "ok": all_ok,
+        "stacks": list(selected),
+        "results": results,
+        "temp_roots": [str(p) for p in temp_roots],
+        "cleaned_up": cleaned_up,
+        "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
 def run_clean_room_onboarding_crucible(*, keep_temp: bool = False) -> dict[str, Any]:
-    """Execute Paths A, B, and C in fresh sterile temp directories and return receipts."""
+    """Execute Paths A, B, C, and D in fresh sterile temp directories and return receipts."""
     t0 = time.perf_counter()
     plugin_root = _resolve_plugin_root()
     env = _subprocess_env(plugin_root)
@@ -479,21 +798,27 @@ def run_clean_room_onboarding_crucible(*, keep_temp: bool = False) -> dict[str, 
         path_a = _run_path_a_opt_in(plugin_root=plugin_root, temp_roots=temp_roots, env=env)
         path_b = _run_path_b_opt_out(plugin_root=plugin_root, temp_roots=temp_roots, env=env)
         path_c = _run_path_c_upgrade_canary_rollback(temp_roots=temp_roots)
+        path_d = run_multistack_clean_room_crucible(keep_temp=keep_temp)
     finally:
         if not keep_temp:
             for tmp_root in temp_roots:
                 _rmtree_force(tmp_root)
 
-    cleaned_up = bool(not keep_temp and all(not p.exists() for p in temp_roots))
+    cleaned_up = bool(
+        not keep_temp
+        and all(not p.exists() for p in temp_roots)
+        and bool(path_d.get("cleaned_up"))
+    )
     return {
         "schema_version": CRUCIBLE_SCHEMA_VERSION,
-        "ok": bool(path_a["ok"] and path_b["ok"] and path_c["ok"]),
+        "ok": bool(path_a["ok"] and path_b["ok"] and path_c["ok"] and path_d["ok"]),
         "paths": {
             "path_a": path_a,
             "path_b": path_b,
             "path_c": path_c,
+            "path_d": path_d,
         },
-        "temp_roots": [str(p) for p in temp_roots],
+        "temp_roots": [str(p) for p in temp_roots] + list(path_d.get("temp_roots") or []),
         "cleaned_up": cleaned_up,
         "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }

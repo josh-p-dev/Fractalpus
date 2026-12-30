@@ -518,7 +518,10 @@ def cmd_status(args: argparse.Namespace) -> int:
             }
             print(json.dumps(tree_payload, indent=2), flush=True)
         else:
-            print(ob._render_status_tree_ascii(tree), flush=True)
+            rendered_tree = ob._render_status_tree_ascii(tree)
+            if not str(rendered_tree or "").strip():
+                rendered_tree = "(no shift lanes found)"
+            print(rendered_tree, flush=True)
         total_nodes = tree.get("total_nodes", 0)
         _emit_bus_decision_effect(
             action="cmd_status",
@@ -672,7 +675,10 @@ def cmd_status(args: argparse.Namespace) -> int:
         )
         return 0
     if str(getattr(args, "format", "json") or "json") == "table":
-        print(ob._render_status_table(rows), flush=True)
+        rendered_table = ob._render_status_table(rows)
+        if not str(rendered_table or "").strip():
+            rendered_table = "(no shift lanes found)"
+        print(rendered_table, flush=True)
         _emit_bus_decision_effect(
             action="cmd_status",
             effective=True,

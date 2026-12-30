@@ -1,0 +1,176 @@
+namespace bus_status_fast
+
+@derive(Eq, Show, std.Json)
+pub struct HealthReceipt {
+    pub ok: bool,
+    pub package: str,
+    pub unsafe_used: bool,
+    pub crypto_std_used: bool,
+    pub secure_map_enforced: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ParseCidsReceipt {
+    pub ok: bool,
+    pub engine: str,
+    pub cids: Vec<str>,
+    pub count: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DirectoryReceipt {
+    pub ok: bool,
+    pub engine: str,
+    pub exists: bool,
+    pub entries: Vec<str>,
+    pub count: u64,
+}
+
+priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+    let out = "$line\n"
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout_write_failed"),
+    }
+}
+
+priv fn contains_str(items: [str], target: str) -> bool {
+    for item in items {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+pub fn parse_cids(raw: str) -> Vec<str> {
+    let normalized = raw.replace(",", " ").replace("\t", " ").replace("\r", " ").replace("\n", " ")
+    let parts = normalized.split(" ")
+    let out: Vec<str> = []
+    for p in parts {
+        let trimmed = p.trim()
+        if trimmed.len() > 0u64 {
+            if !contains_str(out.view_of(), trimmed) {
+                out.push(trimmed.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn sort_strings_inplace(mut items: Vec<str>) {
+    let n = items.len()
+    if n < 2u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let j: u64 = i + 1u64
+        while j < n {
+            if items[j] < items[i] {
+                let tmp = items[i].clone()
+                items[i] = items[j].clone()
+                items[j] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+pub fn list_shift_json_entries(shifts_dir: str) -> DirectoryReceipt needs { std.sys.Fs } {
+    let exists = try {
+        std.sys.Fs.exists(shifts_dir)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return DirectoryReceipt {
+            ok: true,
+            engine: "blood_s0",
+            exists: false,
+            entries: [],
+            count: 0u64,
+        }
+    }
+
+    let raw_entries = try {
+        std.sys.Fs.list(shifts_dir)?
+    } catch {
+        std.sys.IoError { .. } => [],
+    }
+    let filtered: Vec<str> = []
+    for entry in raw_entries {
+        let name = entry.name
+        if name.ends_with(".json") && name != "DONE.json" && !name.starts_with(".") {
+            filtered.push(name.clone())
+        }
+    }
+    sort_strings_inplace(mut filtered)
+    let count = filtered.len()
+    DirectoryReceipt {
+        ok: true,
+        engine: "blood_s0",
+        exists: true,
+        entries: filtered,
+        count: count,
+    }
+}
+
+pub fn format_parse_cids_json(raw: str) -> str {
+    let cids = parse_cids(raw)
+    let count = cids.len()
+    std.json.encode(ParseCidsReceipt {
+        ok: true,
+        engine: "blood_s0",
+        cids: cids,
+        count: count,
+    })
+}
+
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() == 0u64 {
+        write_stdout_line("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"missing_subcommand\"}")
+        return 1u8
+    }
+
+    let cmd = args[0]
+
+    if cmd == "health" {
+        write_stdout_line(std.json.encode(HealthReceipt {
+            ok: true,
+            package: "bus_status_fast",
+            unsafe_used: false,
+            crypto_std_used: false,
+            secure_map_enforced: true,
+        }))
+        return 0u8
+    }
+
+    if cmd == "parse-cids" {
+        let raw = if args.len() >= 2u64 { args[1] } else { "" }
+        write_stdout_line(format_parse_cids_json(raw))
+        return 0u8
+    }
+
+    if cmd == "directory" {
+        if args.len() < 2u64 {
+            write_stdout_line("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"missing_shifts_dir\"}")
+            return 1u8
+        }
+        let receipt = list_shift_json_entries(args[1])
+        write_stdout_line(std.json.encode(receipt))
+        return 0u8
+    }
+
+    write_stdout_line("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"unknown_subcommand\"}")
+    1u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args.view_of())
+    }
+}

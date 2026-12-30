@@ -19,16 +19,21 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
+
+from fractalpus.ghost_hands.browser_farm_v2 import (
+    PrivateProfilePartitionManager,
+    SeatProfilePartition,
+)
 
 _LOG = logging.getLogger(__name__)
 
@@ -456,6 +461,7 @@ class ParallelAssetBrowser:
         headless: bool = True,
         aimd_initial: int = 4,
         use_chrome: bool = True,
+        profile_manager: PrivateProfilePartitionManager | None = None,
     ) -> None:
         self.output_dir = Path(output_dir)
         self.chrome_path = _find_chrome_executable(chrome_path)
@@ -464,26 +470,36 @@ class ParallelAssetBrowser:
         self._aimd = _AIMDController(initial=aimd_initial)
         self.manifest_path = self.output_dir / "assets_manifest.json"
         self._chrome_proc: subprocess.Popen[bytes] | None = None
+        self._owns_profile_manager = profile_manager is None
+        self._profile_manager = (
+            profile_manager if profile_manager is not None else PrivateProfilePartitionManager()
+        )
+        self._chrome_seat_id: str | None = None
+        self._chrome_partition: SeatProfilePartition | None = None
         self._user_data_dir: Path | None = None
         self._cdp_port: int | None = None
 
     def _start_chrome(self) -> bool:
         if not self.use_chrome or not self.chrome_path:
             return False
-        user_data_dir = Path(tempfile.mkdtemp(prefix="fractalpus_asset_chrome_"))
+        seat_id = f"asset-chrome-{uuid.uuid4().hex[:12]}"
+        partition = self._profile_manager.allocate_seat(seat_id)
+        self._chrome_seat_id = seat_id
+        self._chrome_partition = partition
+        user_data_dir = partition.user_data_dir
         self._user_data_dir = user_data_dir
         args = [
             self.chrome_path,
-            f"--user-data-dir={user_data_dir}",
-            "--remote-debugging-port=0",
-            "--no-first-run",
-            "--disable-default-apps",
-            "--disable-extensions",
-            "--disable-background-networking",
-            "about:blank",
+            *partition.build_chrome_launch_args(
+                headless=self.headless,
+                remote_debugging_port=0,
+                extra_args=[
+                    "--disable-extensions",
+                    "--disable-background-networking",
+                    "about:blank",
+                ],
+            ),
         ]
-        if self.headless:
-            args.insert(1, "--headless=new")
         try:
             self._chrome_proc = subprocess.Popen(
                 args,
@@ -522,9 +538,12 @@ class ParallelAssetBrowser:
                     proc.kill()
                 except OSError as exc:
                     _LOG.debug("Chrome kill failed: %s", exc)
-        if self._user_data_dir is not None:
-            shutil.rmtree(self._user_data_dir, ignore_errors=True)
-            self._user_data_dir = None
+        seat_id = self._chrome_seat_id
+        self._chrome_seat_id = None
+        self._chrome_partition = None
+        self._user_data_dir = None
+        if seat_id is not None:
+            self._profile_manager.release_seat(seat_id)
 
     def _cdp_open_and_close_tab(self, url: str) -> str:
         """Open a CDP tab for the given URL, read its title metadata, and close it."""
@@ -677,8 +696,11 @@ class ParallelAssetBrowser:
                 fetched_utc=_utc_now_iso(),
             )
 
-        dest = self.output_dir / self._resolve_filename(req)
-        tmp_dest = dest.with_suffix(dest.suffix + ".part")
+        filename = self._resolve_filename(req)
+        dest = self.output_dir / filename
+        seat_id = f"asset-seat-{req.asset_id}-{uuid.uuid4().hex[:8]}"
+        partition = self._profile_manager.allocate_seat(seat_id)
+        tmp_dest = partition.download_dir / (filename + ".part")
         try:
             http_req = urllib.request.Request(req.download_url, headers={"User-Agent": _USER_AGENT})
             with urllib.request.urlopen(http_req, timeout=60) as resp:
@@ -717,7 +739,7 @@ class ParallelAssetBrowser:
                 with tmp_dest.open("wb") as out_fh:
                     shutil.copyfileobj(resp, out_fh, length=1024 * 1024)
 
-            tmp_dest.replace(dest)
+            shutil.move(str(tmp_dest), str(dest))
             sha256 = compute_sha256(dest)
             size_bytes = dest.stat().st_size
             self._aimd.on_success()
@@ -785,6 +807,8 @@ class ParallelAssetBrowser:
                 error=str(exc),
                 fetched_utc=_utc_now_iso(),
             )
+        finally:
+            self._profile_manager.release_seat(seat_id)
 
     def _write_manifest_atomic(self, result: AcquisitionRunResult) -> None:
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -812,6 +836,8 @@ class ParallelAssetBrowser:
                     receipts.append(fut.result())
         finally:
             self._stop_chrome()
+            if self._owns_profile_manager:
+                self._profile_manager.cleanup_all()
 
         order = {req.asset_id: idx for idx, req in enumerate(requests)}
         receipts.sort(key=lambda r: order.get(r.asset_id, len(order)))

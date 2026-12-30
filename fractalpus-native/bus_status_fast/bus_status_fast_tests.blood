@@ -1,0 +1,43 @@
+namespace bus_status_fast
+
+test "parse_cids_splits_trims_and_dedups_preserving_order" {
+    let cids = parse_cids("  a, b\tc\nb, a  \r\n  d ,b ")
+    assert(cids.len() == 4u64)
+    assert(cids[0] == "a")
+    assert(cids[1] == "b")
+    assert(cids[2] == "c")
+    assert(cids[3] == "d")
+}
+
+test "parse_cids_empty_input" {
+    let cids = parse_cids(" , \t\n ")
+    assert(cids.len() == 0u64)
+}
+
+test "format_parse_cids_json_output" {
+    let json = format_parse_cids_json("a,b,a")
+    assert(json == "{\"ok\":true,\"engine\":\"blood_s0\",\"cids\":[\"a\",\"b\"],\"count\":2}")
+}
+
+test "directory_missing_returns_exists_false" {
+    provide { std.sys.Host } {
+        let r = list_shift_json_entries("d:/Fractalpus/nonexistent_shifts_dir_xyz")
+        assert(r.ok)
+        assert(r.engine == "blood_s0")
+        assert(!r.exists)
+        assert(r.entries.len() == 0u64)
+        assert(r.count == 0u64)
+    }
+}
+
+priv fn test_cli_health_helper() -> u8 needs { std.sys.Fs } {
+    provide { std.sys.Stdio.Capture } {
+        run_cli(["health"])
+    }
+}
+
+test "cli_health_exit_zero" {
+    provide { std.sys.Host } {
+        assert(test_cli_health_helper() == 0u8)
+    }
+}

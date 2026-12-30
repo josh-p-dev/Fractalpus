@@ -9,17 +9,21 @@ unless ``--fix`` is passed without ``--dry-run``.
 
 from __future__ import annotations
 
+import json
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
 
 from fractalpus.doctor_cells import CELL_CHECKS, build_check_registry
 from fractalpus.doctor_cells._common import (
+    _RUN_CACHE,
     CHECK_IDS,
     COMMAND_NAME,
     DEFAULT_STALE_TTL_SECONDS,
     DEFAULT_UPGRADE_LOCK_NAME,
     DEFAULT_WORKTREE_ALERT_THRESHOLD,
     SCHEMA_VERSION,
-    _RUN_CACHE,
     _atomic_write_json,
     _is_pid_alive,
     _make_check,
@@ -154,6 +158,82 @@ _CHECK_REGISTRY = {
     "sovereign.mojo_provenance": _check_sovereign_mojo_provenance,
     **build_check_registry(),
 }
+
+_PREFLIGHT_REL_PATHS = (
+    (".git", "has_git"),
+    (".ops", "has_ops"),
+    (".ops/CURRENT.md", "has_current_md"),
+    (".ops/MISSION.json", "has_mission_json"),
+    ("fractalpus.config.json", "has_config"),
+    ("pyproject.toml", "has_pyproject"),
+)
+
+
+def find_cli_doctor_fast_binary(repo_root: Path | str | None = None) -> Path | None:
+    """Locate the native ``cli_doctor_fast`` Blood S0 binary if built."""
+    root = (
+        Path(repo_root).resolve()
+        if repo_root is not None
+        else Path(__file__).resolve().parents[1]
+    )
+    target_dir = root / "fractalpus-native" / "cli_doctor_fast" / "target"
+    for name in ("cli_doctor_fast.exe", "cli_doctor_fast"):
+        candidate = target_dir / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def run_doctor_preflight_fast(
+    repo_root: Path | str | None = None,
+    *,
+    binary_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Run fast doctor preflight checks via Blood S0 binary with Python fallback."""
+    root = (
+        Path(repo_root).resolve()
+        if repo_root is not None
+        else Path(__file__).resolve().parents[1]
+    )
+    bin_path: Path | None = (
+        Path(binary_path)
+        if binary_path is not None
+        else find_cli_doctor_fast_binary(root)
+    )
+    if bin_path is not None and bin_path.is_file():
+        try:
+            proc = subprocess.run(
+                [str(bin_path), "preflight", str(root)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                **windows_silent_subprocess_kwargs(),
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                data = json.loads(proc.stdout)
+                if isinstance(data, dict) and data.get("ok") is True:
+                    result = dict(data)
+                    result["used_native"] = True
+                    result["engine"] = "blood_s0"
+                    result["binary_path"] = str(bin_path)
+                    return result
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+
+    checks: dict[str, bool] = {}
+    for rel, key in _PREFLIGHT_REL_PATHS:
+        exists = (root / rel).exists()
+        checks[key] = exists
+    return {
+        "ok": True,
+        "engine": "python_fallback",
+        "used_native": False,
+        "repo_root": str(root),
+        "checks": checks,
+        **checks,
+    }
+
 
 if __name__ == "__main__":
     raise SystemExit(main())

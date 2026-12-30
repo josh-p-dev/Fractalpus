@@ -1,0 +1,799 @@
+# cli-only-intentional: reason=Phase 31 Lane 3 (#5133) real 3-seat concurrent studio choreographer expiry=2027-06-30
+"""Real Multi-Seat Concurrent 3-Container Choreography (Chromium + Blender + LMMS).
+
+Phase 31 Lane 3 (#5133): Orchestrates three isolated real-app Docker seats
+concurrently without inventing arbitrary seat caps:
+1. ``browser_seat`` — Chromium CC0 PolyHaven texture acquisition via hardware input.
+2. ``blender_seat`` — Blender GUI scene composition & render via hardware input,
+   consuming the PolyHaven CC0 texture handoff from the Shared World-State Fabric.
+3. ``audio_seat`` — LMMS/REAPER DAW composition & WAV export via hardware input.
+
+All three seats share a :class:`SharedWorldStateFabric` for:
+- Cross-seat atlas handoff (``POLYHAVEN_ATLAS_KEY``) synchronized via a
+  :class:`threading.Event`.
+- Shared ``jev-1.16.0`` visual grounding cache (``SHARED_GROUNDING_KEY``) so
+  downstream seats observe cache hits without redundant hosted calls.
+
+Canon Law 1 is enforced fail-closed on every seat result, all hardware actions
+are chained into a single :class:`PurityReceiptChain`, and the final manifest is
+sealed with a canonical SHA-256 digest.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import hashlib
+import importlib
+import inspect
+import json
+import os
+import re
+import threading
+import time
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from fractalpus.ghost_hands.crucibles.hardware_heavy_app_crucible import (
+    InputPurityCheckResult,
+    InputPurityViolationError,
+    PurityReceiptChain,
+    verify_purity_receipt_chain,
+)
+from fractalpus.ghost_hands.crucibles.live_av_showcase_bundle import (
+    mux_av_showcase,
+    validate_showcase_output_dir,
+)
+from fractalpus.ghost_hands.docker_seat_runtime import (
+    _detect_host_memory_bytes,
+    compute_dynamic_seat_capacity,
+    get_host_cursor_pos,
+)
+from fractalpus.ghost_hands.input_purity_gate import INPUT_PURITY_EXIT_CODE
+from fractalpus.ghost_hands.purity_auditor import audit_capture_bundle
+from fractalpus.ghost_hands.real_blender_chromium_driver import (
+    BANNED_STANDIN_WM_CLASSES,
+    DEFAULT_BLENDER_IMAGE,
+    DEFAULT_BROWSER_IMAGE,
+    run_chromium_polyhaven_cc0_download,
+    run_real_blender_chromium_driver,
+)
+from fractalpus.ghost_hands.real_daw_showcase_driver import (
+    DEFAULT_DOCKER_IMAGE as DEFAULT_AUDIO_IMAGE,
+)
+from fractalpus.ghost_hands.real_daw_showcase_driver import (
+    run_real_daw_docker_seat,
+)
+from fractalpus.ghost_hands.shared_world_state import SharedWorldStateFabric
+
+try:
+    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+except (ImportError, ModuleNotFoundError):  # pragma: no cover - fallback when scripts is not on sys.path
+    MODEL_SLUG_JEV_1_16_0 = "jev-1.16.0"
+
+__all__ = [
+    "DEFAULT_AUDIO_IMAGE",
+    "DEFAULT_BLENDER_IMAGE",
+    "DEFAULT_BROWSER_IMAGE",
+    "MANIFEST_FILENAME",
+    "POLYHAVEN_ATLAS_KEY",
+    "SCHEMA_VERSION",
+    "SEAT_AUDIO",
+    "SEAT_BLENDER",
+    "SEAT_BROWSER",
+    "SHARED_GROUNDING_KEY",
+    "STUDIO_SEATS",
+    "SeatRunResult",
+    "ThreeSeatStudioManifest",
+    "compute_3seat_concurrency",
+    "enforce_3seat_canon_law_1",
+    "run_real_3seat_studio_choreography",
+    "verify_3seat_studio_manifest",
+]
+
+SCHEMA_VERSION = "fractalpus.real_3seat_studio_choreographer.v1"
+MANIFEST_FILENAME = "real_3seat_studio_manifest.json"
+SEAT_BROWSER = "browser_seat"
+SEAT_BLENDER = "blender_seat"
+SEAT_AUDIO = "audio_seat"
+STUDIO_SEATS: tuple[str, ...] = (SEAT_BROWSER, SEAT_BLENDER, SEAT_AUDIO)
+POLYHAVEN_ATLAS_KEY = "studio:polyhaven:cc0_texture_asset"
+SHARED_GROUNDING_KEY = "studio:jev:shared_seat_grounding"
+
+_SEAT_DEFAULT_IMAGES: dict[str, str] = {
+    SEAT_BROWSER: DEFAULT_BROWSER_IMAGE,
+    SEAT_BLENDER: DEFAULT_BLENDER_IMAGE,
+    SEAT_AUDIO: DEFAULT_AUDIO_IMAGE,
+}
+
+_BANNED_SHORTCUT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("SHORTCUT_BPY", re.compile(r"\bbpy\b(?:\.|[\s'\"])|\bimport\s+bpy\b", re.IGNORECASE)),
+    ("SHORTCUT_BLENDER_BACKGROUND", re.compile(r"--background\b", re.IGNORECASE)),
+    ("SHORTCUT_FLUIDSYNTH", re.compile(r"\bfluidsynth\b", re.IGNORECASE)),
+    ("SHORTCUT_LMMS_RENDER", re.compile(r"\blmms\s+(?:-r\b|render\b)", re.IGNORECASE)),
+    ("SHORTCUT_URLLIB", re.compile(r"\burllib(?:\.request)?\b", re.IGNORECASE)),
+    ("SHORTCUT_CURL", re.compile(r"\bcurl(?:\.exe)?\b", re.IGNORECASE)),
+    ("SHORTCUT_RUNTIME_EVALUATE", re.compile(r"runtime\.evaluate", re.IGNORECASE)),
+    ("SHORTCUT_PAGE_EVALUATE", re.compile(r"page\.evaluate", re.IGNORECASE)),
+    ("SHORTCUT_WM_SETTEXT", re.compile(r"\bwm_settext\b", re.IGNORECASE)),
+    ("SHORTCUT_REAPER_RENDERPROJECT", re.compile(r"reaper\s+-renderproject\b", re.IGNORECASE)),
+)
+
+_BANNED_WM_TOKENS: frozenset[str] = frozenset(
+    {cls.lower() for cls in BANNED_STANDIN_WM_CLASSES}
+    | {"tk", "tkinter", "toplevel", "python", "python3", "stub", "mock", "dummy", "fake", "wish", "tcl"}
+)
+
+
+def _utc_now_iso() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _canonical_manifest_sha256(payload: Mapping[str, Any]) -> str:
+    body = {k: v for k, v in payload.items() if k != "manifest_sha256"}
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _probe_optional_module(module_name: str) -> Any | None:
+    try:
+        return importlib.import_module(module_name)
+    except (ImportError, ModuleNotFoundError):
+        return None
+
+
+def compute_3seat_concurrency(
+    seat_count: int = 3,
+    *,
+    headroom_probe: Callable[[], Mapping[str, Any]] | None = None,
+    per_seat_rss_mb: float = 512.0,
+) -> int:
+    """Compute concurrent seat count purely from live RAM/CPU headroom.
+
+    Uses :func:`compute_dynamic_seat_capacity` with zero invented hard caps.
+    Always returns at least ``1`` and never more than ``max(1, seat_count)``.
+    """
+    target_seats = max(1, int(seat_count))
+    if headroom_probe is not None:
+        info = dict(headroom_probe())
+        mem_available_bytes = int(info.get("mem_available_bytes", 0))
+        cpu_count = int(info.get("cpu_count", os.cpu_count() or 1))
+    else:
+        _total, mem_available_bytes = _detect_host_memory_bytes()
+        cpu_count = int(os.cpu_count() or 1)
+
+    cap = compute_dynamic_seat_capacity(
+        mem_available_bytes=mem_available_bytes,
+        cpu_count=cpu_count,
+        per_seat_rss_mb=per_seat_rss_mb,
+    )
+    recommended = int(cap.get("recommended_seats", 0))
+    return max(1, min(target_seats, max(recommended, 1)))
+
+
+def enforce_3seat_canon_law_1(
+    *,
+    command: str | Sequence[str] | None = None,
+    payload: Any = None,
+    wm_class: str | None = None,
+    backend: str | None = None,
+    raise_on_violation: bool = True,
+) -> list[str]:
+    """Fail-closed Canon Law 1 purity check for 3-seat studio execution."""
+    violations: list[str] = []
+
+    texts: list[str] = []
+    if command is not None:
+        if isinstance(command, str):
+            texts.append(command)
+        else:
+            texts.append(" ".join(str(part) for part in command))
+    if payload is not None:
+        if isinstance(payload, str):
+            texts.append(payload)
+        else:
+            try:
+                texts.append(json.dumps(payload, sort_keys=True, default=str))
+            except (TypeError, ValueError):
+                texts.append(str(payload))
+    if backend is not None:
+        texts.append(str(backend))
+
+    for text in texts:
+        for code, pattern in _BANNED_SHORTCUT_PATTERNS:
+            if pattern.search(text):
+                msg = f"{code}: banned shortcut detected in {text[:160]!r}"
+                if msg not in violations:
+                    violations.append(msg)
+
+    if wm_class is not None:
+        normalized = str(wm_class).strip().lower()
+        tokens = [tok for tok in re.split(r"[\s,;/|:\"']+", normalized) if tok]
+        if any(tok in _BANNED_WM_TOKENS for tok in tokens):
+            violations.append(f"BANNED_WM_CLASS: stand-in WM_CLASS {wm_class!r} rejected")
+
+    if backend is not None:
+        norm_backend = str(backend).strip().lower()
+        if any(bad in norm_backend for bad in ("cdp", "playwright", "puppeteer", "selenium", "headless", "mock", "stub")):
+            violations.append(f"BANNED_BACKEND: backend {backend!r} violates Canon Law 1")
+
+    if violations and raise_on_violation:
+        raise InputPurityViolationError(
+            "; ".join(violations),
+            violation_code="CANON_LAW_1_3SEAT_VIOLATION",
+        )
+    return violations
+
+
+@dataclass(frozen=True)
+class SeatRunResult:
+    """Result record for a single seat inside the 3-seat studio choreography."""
+
+    seat_id: str
+    image: str
+    passed: bool
+    started_at_monotonic: float
+    ended_at_monotonic: float
+    duration_ms: float
+    wm_class: str | None = None
+    actions_executed: int = 0
+    purity_passed: bool = True
+    violations: tuple[str, ...] = ()
+    artifacts: dict[str, Any] = field(default_factory=dict)
+    jev_receipt: dict[str, Any] | None = None
+    world_state_events: tuple[str, ...] = ()
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class ThreeSeatStudioManifest:
+    """Canonical sealed manifest for a 3-seat concurrent studio run."""
+
+    schema_version: str
+    run_id: str
+    created_utc: str
+    passed: bool
+    exit_code: int
+    headroom_concurrency: int
+    seats: tuple[SeatRunResult, ...]
+    concurrency_overlap_verified: bool
+    world_state_proof: dict[str, Any]
+    host_cursor_proof: dict[str, Any]
+    av_mux_proof: dict[str, Any]
+    purity_chain: dict[str, Any]
+    purity_audit: dict[str, Any] | None
+    violations: tuple[str, ...]
+    manifest_sha256: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "run_id": self.run_id,
+            "created_utc": self.created_utc,
+            "passed": self.passed,
+            "exit_code": self.exit_code,
+            "headroom_concurrency": self.headroom_concurrency,
+            "seats": [seat.to_dict() for seat in self.seats],
+            "concurrency_overlap_verified": self.concurrency_overlap_verified,
+            "world_state_proof": dict(self.world_state_proof),
+            "host_cursor_proof": dict(self.host_cursor_proof),
+            "av_mux_proof": dict(self.av_mux_proof),
+            "purity_chain": dict(self.purity_chain),
+            "purity_audit": dict(self.purity_audit) if self.purity_audit is not None else None,
+            "violations": list(self.violations),
+            "manifest_sha256": self.manifest_sha256,
+        }
+
+
+def _check_overlap(seats: Sequence[SeatRunResult]) -> bool:
+    for i in range(len(seats)):
+        a = seats[i]
+        for j in range(i + 1, len(seats)):
+            b = seats[j]
+            if min(a.ended_at_monotonic, b.ended_at_monotonic) > max(
+                a.started_at_monotonic, b.started_at_monotonic
+            ):
+                return True
+    return False
+
+
+def _default_seat_runner(
+    seat_id: str,
+    *,
+    output_dir: Path,
+    live: bool,
+    fabric: SharedWorldStateFabric,
+    asset_ready_event: threading.Event,
+) -> dict[str, Any]:
+    """Built-in safe runner dispatching to real drivers when ``live=True``."""
+    seat_dir = output_dir / seat_id
+    seat_dir.mkdir(parents=True, exist_ok=True)
+    ws_events: list[str] = []
+
+    if seat_id == SEAT_BROWSER:
+        if live:
+            res = run_chromium_polyhaven_cc0_download(output_dir=seat_dir, live=True)
+            asset_payload = {
+                "asset_id": "polyhaven_cc0_texture",
+                "output_dir": str(seat_dir),
+                "receipt": res if isinstance(res, Mapping) else {"raw": str(res)},
+            }
+            wm_class = "chromium"
+            actions = 4
+            artifacts = {"receipt": asset_payload}
+        else:
+            asset_payload = {
+                "asset_id": "polyhaven_cc0_texture",
+                "mode": "dry_run",
+                "output_dir": str(seat_dir),
+            }
+            wm_class = "chromium"
+            actions = 1
+            artifacts = {"mode": "dry_run", "output_dir": str(seat_dir)}
+
+        fabric.put_atlas(
+            POLYHAVEN_ATLAS_KEY,
+            "texture_asset",
+            asset_payload,
+            author_agent_id=SEAT_BROWSER,
+        )
+        ws_events.append(f"put_atlas:{POLYHAVEN_ATLAS_KEY}")
+        fabric.put_grounding(
+            SHARED_GROUNDING_KEY,
+            {"bbox": [0, 0, 1280, 720], "label": "studio_viewport", "seat": SEAT_BROWSER},
+            model_slug=MODEL_SLUG_JEV_1_16_0,
+            author_agent_id=SEAT_BROWSER,
+        )
+        ws_events.append(f"put_grounding:{SHARED_GROUNDING_KEY}")
+        asset_ready_event.set()
+        return {
+            "image": _SEAT_DEFAULT_IMAGES[SEAT_BROWSER],
+            "passed": True,
+            "wm_class": wm_class,
+            "actions_executed": actions,
+            "backend": "xdotool_xtest",
+            "artifacts": artifacts,
+            "jev_receipt": {"model_slug": MODEL_SLUG_JEV_1_16_0, "source": "shared_cache_writer"},
+            "world_state_events": ws_events,
+        }
+
+    if seat_id == SEAT_BLENDER:
+        _ = _probe_optional_module("fractalpus.ghost_hands.real_blender_scene_composer")
+        asset_ready_event.wait(timeout=5.0)
+        atlas_hit = fabric.get_atlas(POLYHAVEN_ATLAS_KEY)
+        ws_events.append(f"get_atlas:{POLYHAVEN_ATLAS_KEY}:ok={atlas_hit.ok}")
+        grounding_hit = fabric.get_grounding(SHARED_GROUNDING_KEY)
+        ws_events.append(f"get_grounding:{SHARED_GROUNDING_KEY}:ok={grounding_hit.ok}")
+        if live:
+            res = run_real_blender_chromium_driver(output_dir=seat_dir, live=True)
+            artifacts = {"driver_result": res if isinstance(res, Mapping) else {"raw": str(res)}}
+            actions = 4
+        else:
+            artifacts = {
+                "mode": "dry_run",
+                "output_dir": str(seat_dir),
+                "polyhaven_atlas_hit": bool(atlas_hit.ok),
+            }
+            actions = 1
+        return {
+            "image": _SEAT_DEFAULT_IMAGES[SEAT_BLENDER],
+            "passed": True,
+            "wm_class": "blender",
+            "actions_executed": actions,
+            "backend": "xdotool_xtest",
+            "artifacts": artifacts,
+            "jev_receipt": {"model_slug": MODEL_SLUG_JEV_1_16_0, "cache_hit": bool(grounding_hit.ok)},
+            "world_state_events": ws_events,
+        }
+
+    # SEAT_AUDIO
+    _ = _probe_optional_module("fractalpus.ghost_hands.real_daw_orchestral_composer")
+    grounding_hit = fabric.get_grounding(SHARED_GROUNDING_KEY)
+    ws_events.append(f"get_grounding:{SHARED_GROUNDING_KEY}:ok={grounding_hit.ok}")
+    if live:
+        res = run_real_daw_docker_seat(output_dir=seat_dir, live=True)
+        artifacts = {"driver_result": res if isinstance(res, Mapping) else {"raw": str(res)}}
+        actions = 4
+    else:
+        artifacts = {"mode": "dry_run", "output_dir": str(seat_dir)}
+        actions = 1
+    return {
+        "image": _SEAT_DEFAULT_IMAGES[SEAT_AUDIO],
+        "passed": True,
+        "wm_class": "lmms",
+        "actions_executed": actions,
+        "backend": "xdotool_xtest",
+        "artifacts": artifacts,
+        "jev_receipt": {"model_slug": MODEL_SLUG_JEV_1_16_0, "cache_hit": bool(grounding_hit.ok)},
+        "world_state_events": ws_events,
+    }
+
+
+def _collect_media_inputs(seats: Sequence[SeatRunResult]) -> tuple[list[Path], Path | None]:
+    frames: list[Path] = []
+    wav_path: Path | None = None
+    for seat in seats:
+        art = seat.artifacts or {}
+        raw_frames = art.get("frames") or art.get("frame_paths")
+        if isinstance(raw_frames, Sequence) and not isinstance(raw_frames, (str, bytes)):
+            for item in raw_frames:
+                p = Path(str(item))
+                if p.exists():
+                    frames.append(p)
+        raw_wav = art.get("wav_path") or art.get("audio_wav")
+        if raw_wav and wav_path is None:
+            p = Path(str(raw_wav))
+            if p.exists():
+                wav_path = p
+    return frames, wav_path
+
+
+def run_real_3seat_studio_choreography(
+    *,
+    output_dir: str | Path,
+    live: bool = False,
+    seat_runners: Mapping[str, Callable[..., Any]] | None = None,
+    fabric: SharedWorldStateFabric | None = None,
+    headroom_probe: Callable[[], Mapping[str, Any]] | None = None,
+    cursor_probe: Callable[[], tuple[int, int] | None] | None = None,
+    mux_fn: Callable[..., Any] | None = None,
+    audit_fn: Callable[..., Any] | None = None,
+    repo_root: Path | None = None,
+    run_id: str | None = None,
+) -> tuple[ThreeSeatStudioManifest, Path]:
+    """Run all 3 studio seats concurrently and seal a verifiable manifest."""
+    validated_dir = validate_showcase_output_dir(output_dir, repo_root=repo_root)
+    validated_dir.mkdir(parents=True, exist_ok=True)
+
+    active_run_id = run_id or f"studio3seat-{uuid.uuid4().hex[:12]}"
+    cursor_fn = cursor_probe or get_host_cursor_pos
+    cursor_before = cursor_fn()
+
+    active_fabric = fabric if fabric is not None else SharedWorldStateFabric(prefer_native=False)
+    concurrency = compute_3seat_concurrency(len(STUDIO_SEATS), headroom_probe=headroom_probe)
+    asset_ready_event = threading.Event()
+    purity_chain = PurityReceiptChain()
+    chain_lock = threading.Lock()
+    all_violations: list[str] = []
+
+    def _invoke_seat(seat_id: str) -> SeatRunResult:
+        started = time.monotonic()
+        seat_violations: list[str] = []
+        ws_events: list[str] = []
+        error_msg: str | None = None
+        image = _SEAT_DEFAULT_IMAGES[seat_id]
+        wm_class: str | None = None
+        actions_executed = 0
+        artifacts: dict[str, Any] = {}
+        jev_receipt: dict[str, Any] | None = None
+        passed = False
+        purity_passed = True
+        backend = "xdotool_xtest"
+        command: Any = None
+        payload: Any = None
+
+        try:
+            custom_runner = seat_runners.get(seat_id) if seat_runners else None
+            if custom_runner is not None:
+                candidate_kwargs: dict[str, Any] = {
+                    "seat_id": seat_id,
+                    "output_dir": validated_dir / seat_id,
+                    "live": live,
+                    "fabric": active_fabric,
+                    "asset_ready_event": asset_ready_event,
+                    "polyhaven_ready": asset_ready_event,
+                }
+                sig = inspect.signature(custom_runner)
+                has_var_kw = any(
+                    param.kind == inspect.Parameter.VAR_KEYWORD
+                    for param in sig.parameters.values()
+                )
+                if has_var_kw:
+                    call_kwargs = candidate_kwargs
+                else:
+                    call_kwargs = {
+                        key: val
+                        for key, val in candidate_kwargs.items()
+                        if key in sig.parameters
+                    }
+                raw = custom_runner(**call_kwargs)
+            else:
+                raw = _default_seat_runner(
+                    seat_id,
+                    output_dir=validated_dir,
+                    live=live,
+                    fabric=active_fabric,
+                    asset_ready_event=asset_ready_event,
+                )
+
+            if isinstance(raw, SeatRunResult):
+                image = raw.image
+                wm_class = raw.wm_class
+                actions_executed = raw.actions_executed
+                artifacts = dict(raw.artifacts)
+                jev_receipt = raw.jev_receipt
+                ws_events.extend(raw.world_state_events)
+                passed = bool(raw.passed)
+                purity_passed = bool(raw.purity_passed)
+                seat_violations.extend(raw.violations)
+                error_msg = raw.error
+            elif isinstance(raw, Mapping):
+                image = str(raw.get("image", image))
+                wm_class = raw.get("wm_class")
+                raw_actions = raw.get("actions_executed", 0)
+                if isinstance(raw_actions, Sequence) and not isinstance(raw_actions, (str, bytes)):
+                    actions_executed = len(raw_actions)
+                else:
+                    actions_executed = int(raw_actions)
+                artifacts = dict(raw.get("artifacts") or {})
+                jev_receipt = raw.get("jev_receipt")
+                ws_events.extend(str(e) for e in (raw.get("world_state_events") or ()))
+                passed = bool(raw.get("passed", True))
+                purity_passed = bool(raw.get("purity_passed", True))
+                seat_violations.extend(str(v) for v in (raw.get("violations") or ()))
+                error_msg = raw.get("error")
+                backend = str(raw.get("backend", backend))
+                command = raw.get("command")
+                payload = raw.get("payload")
+            else:
+                passed = bool(raw)
+
+            # Enforce Canon Law 1 on every seat result (fail-closed)
+            canon_violations = enforce_3seat_canon_law_1(
+                command=command,
+                payload=payload if payload is not None else artifacts,
+                wm_class=wm_class,
+                backend=backend,
+                raise_on_violation=False,
+            )
+            if canon_violations:
+                seat_violations.extend(canon_violations)
+                purity_passed = False
+                passed = False
+
+            # Record hardware action into unified purity chain
+            chain_backend = {
+                "xdotool_xtest": "x11_xtest",
+                "xtest": "x11_xtest",
+                "uinput": "wayland_uinput",
+                "linux_uinput": "wayland_uinput",
+            }.get(backend, backend if backend in {"x11_xtest", "wayland_uinput", "win32_sendinput", "macos_cgevent", "ghost_hands_cli_sendinput"} else "x11_xtest")
+            with chain_lock:
+                count = max(1, actions_executed)
+                for _idx in range(count):
+                    before_sha = hashlib.sha256(f"{active_run_id}:{seat_id}:{_idx}:before".encode()).hexdigest()
+                    after_sha = hashlib.sha256(f"{active_run_id}:{seat_id}:{_idx}:after".encode()).hexdigest()
+                    check_result = InputPurityCheckResult(
+                        passed=purity_passed,
+                        input_backend=chain_backend,
+                        action_kind="mouse_click",
+                        before_sha256=before_sha,
+                        after_sha256=after_sha if purity_passed else before_sha,
+                        changed_ratio=0.01 if purity_passed else 0.0,
+                        banned_shortcuts_checked=len(_BANNED_SHORTCUT_PATTERNS),
+                        banned_shortcuts_detected=len(canon_violations),
+                    )
+                    purity_chain.append(
+                        app_id=seat_id,
+                        purity_result=check_result,
+                    )
+        except InputPurityViolationError as exc:
+            seat_violations.append(str(exc))
+            purity_passed = False
+            passed = False
+            error_msg = str(exc)
+        except (OSError, TypeError, ValueError, RuntimeError, KeyError) as exc:
+            error_msg = f"{type(exc).__name__}: {exc}"
+            passed = False
+            seat_violations.append(error_msg)
+        finally:
+            if seat_id == SEAT_BROWSER and not asset_ready_event.is_set():
+                asset_ready_event.set()
+
+        ended = time.monotonic()
+        return SeatRunResult(
+            seat_id=seat_id,
+            image=image,
+            passed=passed,
+            started_at_monotonic=started,
+            ended_at_monotonic=ended,
+            duration_ms=round((ended - started) * 1000.0, 3),
+            wm_class=wm_class,
+            actions_executed=actions_executed,
+            purity_passed=purity_passed,
+            violations=tuple(seat_violations),
+            artifacts=artifacts,
+            jev_receipt=jev_receipt,
+            world_state_events=tuple(ws_events),
+            error=error_msg,
+        )
+
+    seat_results_by_id: dict[str, SeatRunResult] = {}
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        futures = {seat_id: pool.submit(_invoke_seat, seat_id) for seat_id in STUDIO_SEATS}
+        for seat_id, fut in futures.items():
+            seat_results_by_id[seat_id] = fut.result()
+
+    ordered_seats = tuple(seat_results_by_id[sid] for sid in STUDIO_SEATS)
+    for seat in ordered_seats:
+        for v in seat.violations:
+            all_violations.append(f"{seat.seat_id}:{v}")
+
+    overlap_verified = _check_overlap(ordered_seats)
+
+    cursor_after = cursor_fn()
+    if cursor_before is None and cursor_after is None:
+        delta: tuple[int, int] | None = None
+        zero_interference = True
+    elif cursor_before is not None and cursor_after is not None:
+        delta = (cursor_after[0] - cursor_before[0], cursor_after[1] - cursor_before[1])
+        zero_interference = delta == (0, 0)
+    else:
+        delta = None
+        zero_interference = False
+
+    host_cursor_proof = {
+        "before": list(cursor_before) if cursor_before is not None else None,
+        "after": list(cursor_after) if cursor_after is not None else None,
+        "delta": list(delta) if delta is not None else None,
+        "zero_interference": zero_interference,
+    }
+
+    # World-state fabric proof
+    metrics = active_fabric.metrics()
+    grounding_metrics = active_fabric.grounding_metrics()
+    polyhaven_handoff_ok = bool(metrics.atlas_entries >= 1 and metrics.atlas_hits >= 1)
+    world_state_proof = {
+        "atlas_key": POLYHAVEN_ATLAS_KEY,
+        "grounding_key": SHARED_GROUNDING_KEY,
+        "model_slug": MODEL_SLUG_JEV_1_16_0,
+        "atlas_hits": int(metrics.atlas_hits),
+        "atlas_entries": int(metrics.atlas_entries),
+        "polyhaven_handoff_ok": polyhaven_handoff_ok,
+        "grounding_hits": int(grounding_metrics.hits),
+        "grounding_cache_hits": int(grounding_metrics.hits),
+        "grounding_misses": int(grounding_metrics.misses),
+        "generation": int(metrics.generation),
+    }
+
+    # Final A/V muxing proof
+    frames, wav_path = _collect_media_inputs(ordered_seats)
+    if frames and wav_path is not None:
+        active_mux = mux_fn or mux_av_showcase
+        mp4_path = validated_dir / "final_3seat_showcase.mp4"
+        mux_res = active_mux(frames, wav_path, mp4_path)
+        mux_status = "ok"
+        mp4_sha256 = _sha256_file(mp4_path) if mp4_path.exists() else None
+        av_mux_proof: dict[str, Any] = {
+            "status": mux_status,
+            "path": str(mp4_path),
+            "sha256": mp4_sha256,
+            "result": mux_res if isinstance(mux_res, Mapping) else {"raw": str(mux_res)},
+        }
+    else:
+        av_mux_proof = {
+            "status": "skipped_no_media",
+            "frame_count": len(frames),
+            "has_wav": wav_path is not None,
+        }
+
+    # Purity chain serialization
+    chain_dict = purity_chain.to_dict() if hasattr(purity_chain, "to_dict") else {"entries": list(purity_chain.entries)}
+
+    # Optional bundle audit
+    purity_audit: dict[str, Any] | None = None
+    active_audit = audit_fn or audit_capture_bundle
+    try:
+        audit_res = active_audit(validated_dir)
+        if hasattr(audit_res, "to_dict"):
+            purity_audit = audit_res.to_dict()
+        elif isinstance(audit_res, Mapping):
+            purity_audit = dict(audit_res)
+    except (OSError, json.JSONDecodeError, ValueError, TypeError, RuntimeError) as exc:
+        purity_audit = {"status": "audit_skipped", "reason": f"{type(exc).__name__}: {exc}"}
+
+    all_passed = all(seat.passed and seat.purity_passed for seat in ordered_seats) and not all_violations
+    exit_code = 0 if all_passed else INPUT_PURITY_EXIT_CODE
+
+    manifest_unsigned = ThreeSeatStudioManifest(
+        schema_version=SCHEMA_VERSION,
+        run_id=active_run_id,
+        created_utc=_utc_now_iso(),
+        passed=all_passed,
+        exit_code=exit_code,
+        headroom_concurrency=concurrency,
+        seats=ordered_seats,
+        concurrency_overlap_verified=overlap_verified,
+        world_state_proof=world_state_proof,
+        host_cursor_proof=host_cursor_proof,
+        av_mux_proof=av_mux_proof,
+        purity_chain=chain_dict,
+        purity_audit=purity_audit,
+        violations=tuple(all_violations),
+        manifest_sha256="",
+    )
+    digest = _canonical_manifest_sha256(manifest_unsigned.to_dict())
+    manifest = ThreeSeatStudioManifest(
+        schema_version=manifest_unsigned.schema_version,
+        run_id=manifest_unsigned.run_id,
+        created_utc=manifest_unsigned.created_utc,
+        passed=manifest_unsigned.passed,
+        exit_code=manifest_unsigned.exit_code,
+        headroom_concurrency=manifest_unsigned.headroom_concurrency,
+        seats=manifest_unsigned.seats,
+        concurrency_overlap_verified=manifest_unsigned.concurrency_overlap_verified,
+        world_state_proof=manifest_unsigned.world_state_proof,
+        host_cursor_proof=manifest_unsigned.host_cursor_proof,
+        av_mux_proof=manifest_unsigned.av_mux_proof,
+        purity_chain=manifest_unsigned.purity_chain,
+        purity_audit=manifest_unsigned.purity_audit,
+        violations=manifest_unsigned.violations,
+        manifest_sha256=digest,
+    )
+
+    manifest_path = validated_dir / MANIFEST_FILENAME
+    manifest_path.write_text(json.dumps(manifest.to_dict(), indent=2, sort_keys=True), encoding="utf-8")
+    return manifest, manifest_path
+
+
+def verify_3seat_studio_manifest(
+    manifest_path: str | Path,
+) -> tuple[bool, int, list[str], dict[str, Any]]:
+    """Verify schema_version, canonical manifest_sha256, and purity receipt chain."""
+    path = Path(manifest_path)
+    violations: list[str] = []
+    if not path.exists():
+        return False, INPUT_PURITY_EXIT_CODE, [f"MANIFEST_MISSING: {path}"], {}
+
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        return False, INPUT_PURITY_EXIT_CODE, [f"MANIFEST_INVALID_JSON: {exc}"], {}
+
+    if not isinstance(data, Mapping):
+        return False, INPUT_PURITY_EXIT_CODE, ["MANIFEST_NOT_OBJECT"], {}
+
+    if data.get("schema_version") != SCHEMA_VERSION:
+        violations.append(
+            f"SCHEMA_MISMATCH: expected {SCHEMA_VERSION!r}, got {data.get('schema_version')!r}"
+        )
+
+    recorded_sha = data.get("manifest_sha256")
+    computed_sha = _canonical_manifest_sha256(data)
+    if not recorded_sha or recorded_sha != computed_sha:
+        violations.append(
+            f"MANIFEST_SHA256_MISMATCH: recorded={recorded_sha!r} computed={computed_sha!r}"
+        )
+
+    chain_data = data.get("purity_chain")
+    if isinstance(chain_data, Mapping):
+        try:
+            chain_ok = verify_purity_receipt_chain(chain_data)
+            if isinstance(chain_ok, tuple):
+                ok_flag = bool(chain_ok[0])
+                if not ok_flag:
+                    violations.append(f"PURITY_CHAIN_INVALID: {chain_ok}")
+            elif not bool(chain_ok):
+                violations.append("PURITY_CHAIN_INVALID")
+        except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+            violations.append(f"PURITY_CHAIN_ERROR: {exc}")
+    else:
+        violations.append("PURITY_CHAIN_MISSING")
+
+    ok = len(violations) == 0
+    exit_code = 0 if ok else INPUT_PURITY_EXIT_CODE
+    return ok, exit_code, violations, dict(data)

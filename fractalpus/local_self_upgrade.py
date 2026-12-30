@@ -356,33 +356,44 @@ def _is_exact_mcp_serve_cmdline(cmdline: str) -> bool:
     return False
 
 
+def _read_tail_lines(path: Path, *, max_bytes: int = 512 * 1024) -> list[str]:
+    """Read at most the last ``max_bytes`` of a text file with bounded memory."""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+                fh.readline()  # discard partial first line
+            raw = fh.read()
+        return raw.decode("utf-8-sig", errors="replace").splitlines()
+    except OSError:
+        return []
+
+
 def _read_last_receipt_sha(repo_root: Path, *, require_native_rebuilt: bool = False) -> str | None:
     receipt_file = repo_root / _RECEIPT_REL_PATH
     if not receipt_file.is_file():
         return None
     last_sha: str | None = None
-    try:
-        for line in receipt_file.read_text(encoding="utf-8-sig", errors="replace").splitlines():
-            stripped = line.strip()
-            if not stripped:
+    for line in _read_tail_lines(receipt_file):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            row = json.loads(stripped)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not (isinstance(row, dict) and row.get("ok") is True):
+            continue
+        if require_native_rebuilt:
+            if row.get("native_rebuilt") is not True:
                 continue
-            try:
-                row = json.loads(stripped)
-            except (json.JSONDecodeError, ValueError):
+            native_sha = str(row.get("native_sha256") or "").strip()
+            if not _HEX64_RE.match(native_sha):
                 continue
-            if not (isinstance(row, dict) and row.get("ok") is True):
-                continue
-            if require_native_rebuilt:
-                if row.get("native_rebuilt") is not True:
-                    continue
-                native_sha = str(row.get("native_sha256") or "").strip()
-                if not _HEX64_RE.match(native_sha):
-                    continue
-            sha = str(row.get("merge_commit_sha") or "").strip()
-            if sha:
-                last_sha = sha
-    except OSError:
-        return None
+        sha = str(row.get("merge_commit_sha") or "").strip()
+        if sha:
+            last_sha = sha
     return last_sha
 
 
@@ -666,10 +677,7 @@ def _read_cached_wheel_info(
         return None
     matched_name: str | None = None
     matched_sha256: str | None = None
-    try:
-        lines = receipt_file.read_text(encoding="utf-8-sig", errors="replace").splitlines()
-    except OSError:
-        return None
+    lines = _read_tail_lines(receipt_file)
     for line in reversed(lines):
         stripped = line.strip()
         if not stripped:
@@ -810,7 +818,15 @@ def _collect_new_capabilities(
     """Summarize newly changed top-level subsystems/skills since previous verified SHA."""
     if not previous_sha or previous_sha == current_sha:
         return []
-    proc = _run_git(repo_root, "diff", "--name-only", previous_sha, current_sha)
+    proc = _run_git(
+        repo_root,
+        "diff",
+        "--no-renames",
+        "--name-only",
+        previous_sha,
+        current_sha,
+        timeout=5.0,
+    )
     if proc.returncode != 0 or not proc.stdout:
         return []
     areas: set[str] = set()

@@ -17,7 +17,42 @@ from typing import Any
 from ._common import _load_disk_cache, _make_check, _read_json, _save_disk_cache
 
 _HOOK_SCRIPT_RE = re.compile(r"hooks[\\/]+([A-Za-z0-9_.-]+\.py)")
+_HOOK_HELPER_MARKER_RE = re.compile(
+    r"(?:FRACTALPUS_HOOK_HELPER\s*=\s*True|#\s*fractalpus:\s*hook-helper\b)"
+)
 _STRIPPED_PATH_CANARY_TIMEOUT_FLOOR = 20.0
+
+
+def _is_non_hook_helper_script(path: Path) -> bool:
+    """Return True for background IPC daemons or helper modules in ``hooks/``.
+
+    Background daemons like ``hooks/hook_daemon.py`` are spawned *by* hooks
+    rather than registered as Antigravity hook entrypoints in ``hooks.json``.
+    """
+    name = path.name
+    if name == "hook_daemon.py":
+        return True
+    try:
+        src = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    if _HOOK_HELPER_MARKER_RE.search(src):
+        return True
+    if name.endswith("_daemon.py"):
+        try:
+            tree = ast.parse(src, filename=str(path))
+        except (SyntaxError, ValueError):
+            return False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                if any(a.name in ("socketserver", "socket") for a in node.names):
+                    return True
+            elif isinstance(node, ast.ImportFrom) and (node.module or "").split(".", 1)[0] in (
+                "socketserver",
+                "socket",
+            ):
+                return True
+    return False
 
 
 def _collect_hook_script_refs(
@@ -265,7 +300,11 @@ def _check_hooks_registration(repo_root: Path, ctx: dict[str, Any]) -> dict[str,
                 disabled.append(f"{name}:{m.group(1)}")
 
     on_disk = (
-        sorted(p.name for p in hooks_dir.glob("*.py") if not p.name.startswith("_"))
+        sorted(
+            p.name
+            for p in hooks_dir.glob("*.py")
+            if not p.name.startswith("_") and not _is_non_hook_helper_script(p)
+        )
         if hooks_dir.is_dir()
         else []
     )

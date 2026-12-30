@@ -26,6 +26,7 @@ Safety & Privacy invariants:
 from __future__ import annotations
 
 import hashlib
+import inspect
 import ipaddress
 import json
 import os
@@ -37,6 +38,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlparse
+from urllib.request import url2pathname
 
 from fractalpus.mcp_server.tools import (
     _TOOL_REGISTRY,
@@ -109,6 +112,77 @@ _IMMUTABLE_WALL_RULES: frozenset[str] = frozenset(
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _parse_uri_or_path(raw: str | Path) -> Path | None:
+    """Parse a filesystem path or ``file://`` URI into a ``Path``."""
+    if isinstance(raw, Path):
+        return raw.expanduser()
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.lower().startswith("file://"):
+        parsed = urlparse(text)
+        if parsed.scheme.lower() != "file":
+            return None
+        path_str = url2pathname(unquote(parsed.path))
+        if parsed.netloc and parsed.netloc.lower() != "localhost":
+            path_str = f"//{parsed.netloc}{path_str}"
+        if not path_str:
+            return None
+        return Path(path_str).expanduser()
+    return Path(text).expanduser()
+
+
+def resolve_default_workspace_root(
+    repo_root: str | Path | None = None,
+    *,
+    client_roots: list[str | Path] | tuple[str | Path, ...] | None = None,
+    env: dict[str, str] | None = None,
+    cwd: Path | None = None,
+) -> Path:
+    """Resolve the workspace root with deterministic precedence.
+
+    Precedence:
+      (a) explicit ``repo_root``
+      (b) first valid directory in ``client_roots`` (supports ``file://`` URIs)
+      (c) ``FRACTALPUS_REPO_ROOT`` or ``FRACTALPUS_WORKSPACE_ROOT`` env vars
+      (d) ``cwd`` or ``Path.cwd()``
+    """
+    if repo_root is not None:
+        parsed = _parse_uri_or_path(repo_root)
+        if parsed is not None:
+            return parsed.resolve()
+
+    if client_roots:
+        for entry in client_roots:
+            parsed = _parse_uri_or_path(entry)
+            if parsed is None:
+                continue
+            try:
+                resolved = parsed.resolve()
+                if resolved.is_dir():
+                    return resolved
+            except OSError:
+                continue
+
+    env_map = env if env is not None else os.environ
+    for env_key in ("FRACTALPUS_REPO_ROOT", "FRACTALPUS_WORKSPACE_ROOT"):
+        raw_env = env_map.get(env_key)
+        if isinstance(raw_env, str) and raw_env.strip():
+            parsed = _parse_uri_or_path(raw_env)
+            if parsed is not None:
+                try:
+                    resolved = parsed.resolve()
+                    if resolved.is_dir():
+                        return resolved
+                except OSError:
+                    continue
+
+    fallback = cwd if cwd is not None else Path.cwd()
+    return Path(fallback).resolve()
 
 
 def _lazy_bootstrap() -> Any:
@@ -427,7 +501,7 @@ def _read_watch_session(root: Path) -> dict[str, Any] | None:
 
 
 def _handle_status(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
-    root = Path(repo_root).resolve()
+    root = resolve_default_workspace_root(repo_root)
     probe_cdp = _validate_optional_bool(args, "probe_cdp", True)
     use_cache = _validate_optional_bool(args, "use_cache", True)
     cdp_host = _validate_loopback_host(args, "cdp_host", DEFAULT_CDP_HOST)
@@ -549,7 +623,7 @@ def _handle_status(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
 
 
 def _handle_run_goal(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
-    root = Path(repo_root).resolve()
+    root = resolve_default_workspace_root(repo_root)
     goal = _require_non_empty_str(args, "goal")
     target = _validate_optional_str(args, "target", "")
     surface = _validate_enum(args, "surface", VALID_SURFACES, default="auto")
@@ -725,7 +799,7 @@ def _handle_run_goal(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
 
 
 def _handle_observe(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
-    root = Path(repo_root).resolve()
+    root = resolve_default_workspace_root(repo_root)
     desktop_tier = _validate_enum(args, "desktop_tier", VALID_DESKTOP_TIERS, default="isolated_hdesk")
     query = _validate_optional_str(args, "query", "")
     app = _validate_optional_str(args, "app", "")
@@ -831,7 +905,7 @@ def _handle_observe(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
 
 
 def _handle_act(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
-    root = Path(repo_root).resolve()
+    root = resolve_default_workspace_root(repo_root)
     action = _validate_enum(args, "action", VALID_ACT_ACTIONS, required=True)
     target = _validate_optional_str(args, "target", "")
     app = _validate_optional_str(args, "app", "")
@@ -839,6 +913,7 @@ def _handle_act(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
     desktop_tier = _validate_enum(args, "desktop_tier", VALID_DESKTOP_TIERS, default="isolated_hdesk")
     dry_run = _validate_optional_bool(args, "dry_run", False)
     copilot_armed = _validate_optional_bool(args, "copilot_armed", False)
+    verify_windows = _validate_optional_bool(args, "verify_windows", False)
 
     keys = args.get("keys")
     if keys is not None and not isinstance(keys, (str, list)):
@@ -846,10 +921,23 @@ def _handle_act(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
     if isinstance(keys, list) and not all(isinstance(k, str) for k in keys):
         raise MCPToolError("Field 'keys' array elements must be strings.")
 
+    coords: dict[str, int] = {}
     for coord_name in ("x", "y", "dx", "dy"):
         val = args.get(coord_name)
-        if val is not None and (isinstance(val, bool) or not isinstance(val, int)):
-            raise MCPToolError(f"Field '{coord_name}' must be an integer when provided.")
+        if val is not None:
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise MCPToolError(f"Field '{coord_name}' must be an integer when provided.")
+            coords[coord_name] = val
+
+    forwarded_args: dict[str, Any] = {}
+    if "target" in args and args.get("target") is not None:
+        forwarded_args["target"] = target
+    for coord_name, val in coords.items():
+        forwarded_args[coord_name] = val
+    if keys is not None:
+        forwarded_args["keys"] = keys
+    if "text" in args and args.get("text") is not None:
+        forwarded_args["text"] = text
 
     if _kill_switch_engaged(root):
         return _sanitize_payload(
@@ -910,22 +998,45 @@ def _handle_act(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
             }
         )
 
+    before_obs: dict[str, Any] = {}
+    before_hash: str | None = None
+    if verify_windows:
+        try:
+            before_obs = bs.discover_desktop_windows(root, desktop_tier=desktop_tier)
+            before_hash = _snapshot_hash(before_obs.get("windows", []))
+        except Exception:  # noqa: BLE001 - best-effort pre-action snapshot hash
+            before_obs = {}
+            before_hash = _snapshot_hash([])
+
+    dispatch_kwargs: dict[str, Any] = {
+        "app": app or target or "active_window",
+        "actions": [action],
+        "desktop_tier": desktop_tier,
+        "repo_root": root,
+        "dry_run": dry_run,
+        "copilot_armed": copilot_armed,
+    }
     try:
-        before_obs = bs.discover_desktop_windows(root, desktop_tier=desktop_tier)
-        before_hash = _snapshot_hash(before_obs.get("windows", []))
-    except Exception:  # noqa: BLE001 - best-effort pre-action snapshot hash
-        before_obs = {}
-        before_hash = _snapshot_hash([])
+        sig = inspect.signature(bs.dispatch_hands_desktop)
+        params = sig.parameters
+        accepts_var_kw = any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        accepted_kw_names = {
+            name
+            for name, p in params.items()
+            if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        }
+        for key, val in forwarded_args.items():
+            if accepts_var_kw or key in accepted_kw_names:
+                dispatch_kwargs[key] = val
+        if accepts_var_kw or "action_specs" in accepted_kw_names:
+            dispatch_kwargs["action_specs"] = [{"action": action, **forwarded_args}]
+    except (TypeError, ValueError):
+        pass
 
     try:
-        dispatch_res = bs.dispatch_hands_desktop(
-            app=app or target or "active_window",
-            actions=[action],
-            desktop_tier=desktop_tier,
-            repo_root=root,
-            dry_run=dry_run,
-            copilot_armed=copilot_armed,
-        )
+        dispatch_res = bs.dispatch_hands_desktop(**dispatch_kwargs)
     except Exception as exc:  # noqa: BLE001 - fail-closed MCP JSON error response
         return _sanitize_payload(
             {
@@ -946,14 +1057,21 @@ def _handle_act(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
             }
         )
 
-    try:
-        after_obs = bs.discover_desktop_windows(root, desktop_tier=desktop_tier)
-        after_hash = _snapshot_hash(after_obs.get("windows", []))
-    except Exception:  # noqa: BLE001 - best-effort post-action snapshot hash
-        after_obs = before_obs
-        after_hash = before_hash
+    after_obs: dict[str, Any] = {}
+    after_hash: str | None = None
+    if verify_windows:
+        try:
+            after_obs = bs.discover_desktop_windows(root, desktop_tier=desktop_tier)
+            after_hash = _snapshot_hash(after_obs.get("windows", []))
+        except Exception:  # noqa: BLE001 - best-effort post-action snapshot hash
+            after_obs = before_obs
+            after_hash = before_hash
+        delta_detected = before_hash != after_hash
+    else:
+        before_hash = dispatch_res.get("before_hash")
+        after_hash = dispatch_res.get("after_hash")
+        delta_detected = bool(dispatch_res.get("delta_detected", False))
 
-    delta_detected = before_hash != after_hash
     focus_stolen = bool(dispatch_res.get("focus_stolen", False))
     paused = bool(dispatch_res.get("paused_tier_b"))
     handoff_id: str | None = None
@@ -973,6 +1091,23 @@ def _handle_act(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
         )
         handoff_id = handoff["handoff_id"]
 
+    receipt: dict[str, Any] = {
+        "backend": dispatch_res.get("backend"),
+        "executed": dispatch_res.get("executed"),
+        "forwarded_args": forwarded_args,
+    }
+    if verify_windows:
+        receipt["before_window_count"] = (
+            len(before_obs.get("windows") or []) if isinstance(before_obs.get("windows"), list) else 0
+        )
+        receipt["after_window_count"] = (
+            len(after_obs.get("windows") or []) if isinstance(after_obs.get("windows"), list) else 0
+        )
+    else:
+        for opt_key in ("dirty_tiles", "dirty_count", "encoded_messages", "dispatched"):
+            if opt_key in dispatch_res:
+                receipt[opt_key] = dispatch_res.get(opt_key)
+
     return _sanitize_payload(
         _json_safe(
             {
@@ -988,12 +1123,7 @@ def _handle_act(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
                 "tier": tier,
                 "handoff_required": paused,
                 "handoff_id": handoff_id,
-                "receipt": {
-                    "backend": dispatch_res.get("backend"),
-                    "executed": dispatch_res.get("executed"),
-                    "before_window_count": len(before_obs.get("windows") or []) if isinstance(before_obs.get("windows"), list) else 0,
-                    "after_window_count": len(after_obs.get("windows") or []) if isinstance(after_obs.get("windows"), list) else 0,
-                },
+                "receipt": receipt,
                 "error": dispatch_res.get("error"),
             }
         )
@@ -1001,7 +1131,7 @@ def _handle_act(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
 
 
 def _handle_watch(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
-    root = Path(repo_root).resolve()
+    root = resolve_default_workspace_root(repo_root)
     host = _validate_loopback_host(args, "host", DEFAULT_WATCH_HOST)
     port = _validate_port(args, "port", _resolve_watch_port(root))
     ensure_running = _validate_optional_bool(args, "ensure_running", False)
@@ -1048,7 +1178,7 @@ def _handle_watch(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
 
 
 def _handle_handoff(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
-    root = Path(repo_root).resolve()
+    root = resolve_default_workspace_root(repo_root)
     action = _validate_enum(args, "action", VALID_HANDOFF_ACTIONS, required=True)
     handoff_id = _validate_optional_str(args, "handoff_id", "").strip()
     note = _redact_secrets(_validate_optional_str(args, "note", ""))
@@ -1361,6 +1491,11 @@ _ACT_SPEC = MCPToolSpec(
                 "default": False,
                 "description": "Whether foreground_copilot mutations are explicitly armed.",
             },
+            "verify_windows": {
+                "type": "boolean",
+                "default": False,
+                "description": "When true, enumerate desktop windows before and after the action for hash delta verification.",
+            },
         },
         "required": ["action"],
         "additionalProperties": False,
@@ -1480,6 +1615,7 @@ def call_ghost_hands_tool(
     arguments: dict[str, Any] | None = None,
     *,
     repo_root: str | Path | None = None,
+    client_roots: list[str | Path] | tuple[str | Path, ...] | None = None,
 ) -> dict[str, Any]:
     """Invoke a Ghost Hands MCP tool by name with fail-closed validation and JSON-safe output."""
     spec = _GHOST_HANDS_TOOL_MAP.get(name)
@@ -1487,7 +1623,7 @@ def call_ghost_hands_tool(
         raise MCPToolError(f"Unknown Ghost Hands MCP tool: '{name}'.")
     if arguments is not None and not isinstance(arguments, dict):
         raise MCPToolError("Tool arguments must be a JSON object.")
-    root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
+    root = resolve_default_workspace_root(repo_root, client_roots=client_roots)
     result = spec.handler(dict(arguments or {}), root)
     safe_result = _sanitize_payload(_json_safe(result))
     json.dumps(safe_result)

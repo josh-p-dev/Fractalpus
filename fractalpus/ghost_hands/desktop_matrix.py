@@ -31,6 +31,13 @@ _DEFAULT_KILL_SWITCH_RELATIVE_PATH = Path(".ops/ghost_hands_kill_switch")
 _LEGACY_KILL_SWITCH_RELATIVE_PATH = Path(".ops/cul_kill_switch")
 _DEFAULT_PROBE_TIMEOUT_SECONDS = 15
 _CULD_RPC_VERSION = 1
+_CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+
+
+def _subprocess_creation_kwargs() -> dict[str, Any]:
+    if sys.platform == "win32":
+        return {"creationflags": _CREATE_NO_WINDOW}
+    return {}
 
 
 class DesktopTier(str, Enum):
@@ -1007,6 +1014,7 @@ def verify_cul_binary(
                 text=True,
                 timeout=timeout,
                 check=False,
+                **_subprocess_creation_kwargs(),
             )
         except (OSError, subprocess.SubprocessError) as exc:
             return BinaryVerificationReceipt(
@@ -1218,6 +1226,7 @@ def detect_desktop_capabilities(
             text=True,
             timeout=_DEFAULT_PROBE_TIMEOUT_SECONDS,
             check=False,
+            **_subprocess_creation_kwargs(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return _finish(
@@ -1486,6 +1495,7 @@ class DesktopMatrix:
                 text=True,
                 timeout=self._timeout,
                 check=False,
+                **_subprocess_creation_kwargs(),
             )
         except (OSError, subprocess.SubprocessError) as exc:
             raise CulError(_redact_user_paths(f"failed to execute cul_cli: {exc}")) from exc
@@ -2013,6 +2023,62 @@ class DesktopMatrix:
             effective=bool(receipt.ok and receipt.dispatched),
         )
         return receipt
+
+    def dispatch_input_batch(
+        self,
+        specs: Sequence[InputActionSpec],
+        *,
+        channel: str = "post_message",
+        arm_foreground_copilot: bool = False,
+        binary: bool = True,
+    ) -> dict[str, Any]:
+        """Dispatch a batch of validated input actions directly through ``culd``."""
+        self._check_kill_switch("dispatch_input_batch")
+        _require_non_empty_str(channel, "channel")
+        _require_bool(arm_foreground_copilot, "arm_foreground_copilot")
+        _require_bool(binary, "binary")
+        if isinstance(specs, (str, bytes)) or not isinstance(specs, Sequence):
+            raise ValueError(
+                f"specs must be a sequence of InputActionSpec, got {type(specs).__name__}"
+            )
+
+        actions: list[dict[str, Any]] = []
+        for idx, spec in enumerate(specs):
+            if not isinstance(spec, InputActionSpec):
+                raise ValueError(
+                    f"specs[{idx}] must be an InputActionSpec, got {type(spec).__name__}"
+                )
+            if (
+                spec.tier == DesktopTier.FOREGROUND_COPILOT
+                or spec.mode == "foreground_copilot"
+            ) and not arm_foreground_copilot:
+                raise PermissionDeniedError(
+                    "foreground_copilot_not_armed",
+                    code="foreground_copilot_not_armed",
+                    details={"action": spec.action.value, "hwnd": spec.hwnd},
+                )
+            actions.append(spec.to_dict())
+
+        if self._culd_client is None:
+            raise CulError("dispatch_input_batch requires a persistent culd connection")
+
+        try:
+            result = self._culd_client.input_batch(
+                actions,
+                channel=channel,
+                binary=binary,
+            )
+        except CuldError as exc:
+            raise _map_culd_error("input_batch", _redact_user_paths(str(exc))) from exc
+
+        if not isinstance(result, dict):
+            raise CulError(
+                _redact_user_paths(
+                    f"expected dict result from culd for input_batch, got {type(result).__name__}"
+                ),
+                details={"op": "input_batch"},
+            )
+        return dict(result)
 
     def move(
         self,

@@ -1,0 +1,256 @@
+namespace wal_motif_miner
+
+/// Configuration for incremental n-gram motif mining over JSONL WAL bytes.
+/// `top == 0` means unlimited results (no hard cap).
+@derive(Copy)
+pub struct MineConfig {
+    pub offset: u64
+    pub min_ngram: u64
+    pub max_ngram: u64
+    pub min_support: u64
+    pub top: u64
+}
+
+/// A mined n-gram motif with frequency and score metadata.
+@derive(std.Json)
+pub struct MotifEntry {
+    pub ngram: Vec<str>
+    pub key: str
+    pub count: u64
+    pub length: u64
+    pub score: f64
+}
+
+/// A motif that meets `min_support` and is eligible for SmartScript graduation.
+@derive(std.Json)
+pub struct GraduationCandidate {
+    pub ngram: Vec<str>
+    pub key: str
+    pub count: u64
+    pub length: u64
+    pub score: f64
+    pub min_support: u64
+    pub status: str
+    pub suggested_kind: str
+}
+
+/// JSON output emitted by the WAL motif miner.
+@derive(std.Json)
+pub struct MineResult {
+    pub next_offset: u64
+    pub bytes_scanned: u64
+    pub lines_scanned: u64
+    pub events_extracted: u64
+    pub motifs: Vec<MotifEntry>
+    pub graduation_candidates: Vec<GraduationCandidate>
+}
+
+priv struct MotifAccum {
+    pub ngram: Vec<str>
+    pub count: u64
+    pub length: u64
+}
+
+priv fn cursor_str_opt(cur: std.json.Cursor, field: str) -> Option<str> {
+    let v = cur.field(field) catch { std.json.Bad { .. } => return .None }
+    let s = v.as_str() catch { std.json.Bad { .. } => return .None }
+    return .Some(s)
+}
+
+priv fn decode_utf8_opt(slice: [u8]) -> Option<str> {
+    let s = std.text.from_utf8_slice(slice) catch { Malformed { .. } => return .None }
+    return .Some(s)
+}
+
+/// Extract a tool/action token from a single JSONL line.
+/// Checks fields in order: "tool", "action", "step", "name", "cmd".
+/// Returns an empty string if the line is empty, malformed, or lacks those fields.
+pub fn extract_event_token(line: str) -> str {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+    let fields: Vec<str> = ["tool", "action", "step", "name", "cmd"]
+    for f in fields {
+        if cursor_str_opt(cur, f) is .Some(raw_val) {
+            let val = raw_val.trim()
+            if !val.is_empty() {
+                return val
+            }
+        }
+    }
+    return ""
+}
+
+priv fn join_ngram(parts: [str]) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 {
+            out.push(" -> ")
+        }
+        out.push(parts[i])
+    }
+    return out
+}
+
+priv fn compare_motifs_desc(a: MotifEntry, b: MotifEntry) -> Ordering {
+    if a.score > b.score {
+        return .Less
+    }
+    if a.score < b.score {
+        return .Greater
+    }
+    if a.count > b.count {
+        return .Less
+    }
+    if a.count < b.count {
+        return .Greater
+    }
+    if a.length > b.length {
+        return .Less
+    }
+    if a.length < b.length {
+        return .Greater
+    }
+    if a.key < b.key {
+        return .Less
+    }
+    if a.key > b.key {
+        return .Greater
+    }
+    return .Equal
+}
+
+/// Incrementally scan raw JSONL bytes starting at `cfg.offset`, stopping at the
+/// last complete newline-terminated line so partial trailing writes are deferred
+/// until the next scan.
+pub fn mine_bytes(raw: [u8], cfg: MineConfig) -> MineResult needs { std.sys.Random } fails { std.sys.IoError } {
+    let total_len = raw.len()
+    if cfg.offset >= total_len {
+        return MineResult {
+            next_offset: cfg.offset
+            bytes_scanned: 0
+            lines_scanned: 0
+            events_extracted: 0
+            motifs: []
+            graduation_candidates: []
+        }
+    }
+
+    let events: Vec<str> = []
+    let lines_scanned: u64 = 0
+    let last_complete_end = cfg.offset
+    let line_start = cfg.offset
+    let i = cfg.offset
+
+    while i < total_len {
+        if raw[i] == 10 {
+            let line_end = if i > line_start && raw[i - 1] == 13 { i - 1 } else { i }
+            let slice = raw[line_start..line_end]
+            lines_scanned += 1
+            if decode_utf8_opt(slice) is .Some(decoded) {
+                let tok = extract_event_token(decoded)
+                if !tok.is_empty() {
+                    events.push(tok)
+                }
+            }
+            last_complete_end = i + 1
+            line_start = i + 1
+        }
+        i += 1
+    }
+
+    let bytes_scanned = last_complete_end - cfg.offset
+    let min_n = if cfg.min_ngram < 1 { 1 } else { cfg.min_ngram }
+    let max_n = cfg.max_ngram
+    let min_sup = if cfg.min_support < 1 { 1 } else { cfg.min_support }
+
+    let counts = std.SecureMap.new<str, MotifAccum>()?
+    let ev_len = events.len()
+
+    if max_n >= min_n && ev_len >= min_n {
+        let n = min_n
+        while n <= max_n && n <= ev_len {
+            let start: u64 = 0
+            let limit = ev_len - n + 1
+            while start < limit {
+                let parts: Vec<str> = []
+                let j: u64 = 0
+                while j < n {
+                    parts.push(events[start + j].clone())
+                    j += 1
+                }
+                let key = join_ngram(parts.view_of())
+                if counts.get_cloned(key) is .Some(existing) {
+                    let updated = MotifAccum {
+                        ngram: existing.ngram
+                        count: existing.count + 1
+                        length: existing.length
+                    }
+                    counts.insert(move key, move updated)
+                } else {
+                    let accum = MotifAccum {
+                        ngram: parts
+                        count: 1
+                        length: n
+                    }
+                    counts.insert(move key, move accum)
+                }
+                start += 1
+            }
+            n += 1
+        }
+    }
+
+    let all_motifs: Vec<MotifEntry> = []
+    counts.for_each { k, acc =>
+        if acc.count >= 2 || min_sup == 1 {
+            let score = acc.count.to_f64() * acc.length.to_f64()
+            all_motifs.push(MotifEntry {
+                ngram: acc.ngram.clone()
+                key: k.clone()
+                count: acc.count
+                length: acc.length
+                score: score
+            })
+        }
+    }
+
+    all_motifs.sort_by(compare_motifs_desc)
+
+    let out_motifs: Vec<MotifEntry> = []
+    let out_candidates: Vec<GraduationCandidate> = []
+    let cap = if cfg.top == 0 || cfg.top > all_motifs.len() { all_motifs.len() } else { cfg.top }
+
+    let idx: u64 = 0
+    while idx < cap {
+        let m = all_motifs[idx].clone()
+        out_motifs.push(m)
+        idx += 1
+    }
+
+    for m in all_motifs {
+        if m.count >= min_sup {
+            out_candidates.push(GraduationCandidate {
+                ngram: m.ngram.clone()
+                key: m.key.clone()
+                count: m.count
+                length: m.length
+                score: m.score
+                min_support: min_sup
+                status: "candidate"
+                suggested_kind: "smartscript.v2"
+            })
+        }
+    }
+
+    return MineResult {
+        next_offset: last_complete_end
+        bytes_scanned: bytes_scanned
+        lines_scanned: lines_scanned
+        events_extracted: ev_len
+        motifs: out_motifs
+        graduation_candidates: out_candidates
+    }
+}

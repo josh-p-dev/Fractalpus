@@ -1,0 +1,160 @@
+namespace wal_motif_miner
+
+const VERSION: str = "wal_motif_miner 0.1.0 (blood v0.0.23)"
+
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+priv fn usage() -> str {
+    return "usage: wal_motif_miner [--wal <path> | <path>] [--offset <u64>] [--min-ngram <u64>] [--max-ngram <u64>] [--min-support <u64>] [--top <u64>] [--version] [--self-test]"
+}
+
+priv fn parse_u64_arg(flag: str, raw: str) -> u64 needs { std.sys.Stdio } fails { std.Malformed } {
+    let v = std.num.parse_u64(raw) catch {
+        Malformed { at: at } => {
+            std.sys.Stdio.eprintln("invalid integer for $flag: $raw")
+            fail Malformed { at: at }
+        }
+        std.Overflow { .. } => {
+            std.sys.Stdio.eprintln("integer overflow for $flag: $raw")
+            fail Malformed { at: 0 }
+        }
+    }
+    return v
+}
+
+priv fn run_self_test() -> u8 needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+    let sample = "{\"tool\":\"read\"}\n{\"tool\":\"edit\"}\n{\"tool\":\"test\"}\n{\"tool\":\"read\"}\n{\"tool\":\"edit\"}\n{\"tool\":\"test\"}\n"
+    let cfg = MineConfig {
+        offset: 0
+        min_ngram: 2
+        max_ngram: 3
+        min_support: 2
+        top: 10
+    }
+    let res = mine_bytes(std.bytes.of_str(sample).view_of(), cfg)?
+    if res.lines_scanned != 6 || res.events_extracted != 6 || res.graduation_candidates.is_empty() {
+        write_line("{\"status\":\"FAIL\",\"error\":\"self_test_mismatch\"}")?
+        return 1
+    }
+    write_line(std.json.encode(res))?
+    return 0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let wal_path = ""
+        let offset: u64 = 0
+        let min_ngram: u64 = 2
+        let max_ngram: u64 = 4
+        let min_support: u64 = 2
+        let top: u64 = 20
+
+        let i: u64 = 0
+        while i < args.len() {
+            let arg = args[i]
+            match arg {
+                "--version" => {
+                    write_line(VERSION)?
+                    return 0
+                }
+                "--self-test" => {
+                    return run_self_test()?
+                }
+                "--help" => {
+                    write_line(usage())?
+                    return 0
+                }
+                "-h" => {
+                    write_line(usage())?
+                    return 0
+                }
+                "--wal" => {
+                    if i + 1 >= args.len() {
+                        std.sys.Stdio.eprintln("missing value for --wal")
+                        return 2
+                    }
+                    wal_path = args[i + 1].clone()
+                    i += 2
+                    continue
+                }
+                "--offset" => {
+                    if i + 1 >= args.len() {
+                        std.sys.Stdio.eprintln("missing value for --offset")
+                        return 2
+                    }
+                    offset = parse_u64_arg("--offset", args[i + 1])?
+                    i += 2
+                    continue
+                }
+                "--min-ngram" => {
+                    if i + 1 >= args.len() {
+                        std.sys.Stdio.eprintln("missing value for --min-ngram")
+                        return 2
+                    }
+                    min_ngram = parse_u64_arg("--min-ngram", args[i + 1])?
+                    i += 2
+                    continue
+                }
+                "--max-ngram" => {
+                    if i + 1 >= args.len() {
+                        std.sys.Stdio.eprintln("missing value for --max-ngram")
+                        return 2
+                    }
+                    max_ngram = parse_u64_arg("--max-ngram", args[i + 1])?
+                    i += 2
+                    continue
+                }
+                "--min-support" => {
+                    if i + 1 >= args.len() {
+                        std.sys.Stdio.eprintln("missing value for --min-support")
+                        return 2
+                    }
+                    min_support = parse_u64_arg("--min-support", args[i + 1])?
+                    i += 2
+                    continue
+                }
+                "--top" => {
+                    if i + 1 >= args.len() {
+                        std.sys.Stdio.eprintln("missing value for --top")
+                        return 2
+                    }
+                    top = parse_u64_arg("--top", args[i + 1])?
+                    i += 2
+                    continue
+                }
+                _ => {
+                    if arg.starts_with("--") {
+                        std.sys.Stdio.eprintln("unknown flag: $arg")
+                        return 2
+                    }
+                    if wal_path.is_empty() {
+                        wal_path = arg.clone()
+                    }
+                    i += 1
+                    continue
+                }
+            }
+        }
+
+        let raw: Vec<u8> = if !wal_path.is_empty() {
+            std.sys.Fs.read(wal_path)?
+        } else {
+            let b = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+            std.bytes.Bytes.into_vec(move b)
+        }
+
+        let cfg = MineConfig {
+            offset: offset
+            min_ngram: min_ngram
+            max_ngram: max_ngram
+            min_support: min_support
+            top: top
+        }
+        let result = mine_bytes(raw.view_of(), cfg)?
+        write_line(std.json.encode(result))?
+        return 0
+    }
+}

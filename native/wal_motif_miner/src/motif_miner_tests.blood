@@ -1,0 +1,108 @@
+namespace wal_motif_miner
+
+test "extracts_supported_event_fields" {
+    assert(extract_event_token("{\"tool\":\"read_file\"}") == "read_file")
+    assert(extract_event_token("{\"action\":\"click\"}") == "click")
+    assert(extract_event_token("{\"step\":\"verify\"}") == "verify")
+    assert(extract_event_token("{\"name\":\"lint\"}") == "lint")
+    assert(extract_event_token("{\"cmd\":\"git status\"}") == "git status")
+    assert(extract_event_token("not json") == "")
+    assert(extract_event_token("   ") == "")
+}
+
+test "mines_recurring_ngrams_and_ranks_candidates" {
+    provide { std.sys.Random.Fixed } {
+        let wal = "{\"tool\":\"read\"}\n{\"tool\":\"edit\"}\n{\"tool\":\"test\"}\n{\"tool\":\"read\"}\n{\"tool\":\"edit\"}\n{\"tool\":\"test\"}\n"
+        let cfg = MineConfig {
+            offset: 0
+            min_ngram: 2
+            max_ngram: 3
+            min_support: 2
+            top: 10
+        }
+        let res = mine_bytes(std.bytes.of_str(wal).view_of(), cfg)?
+        assert(res.lines_scanned == 6)
+        assert(res.events_extracted == 6)
+        assert(res.next_offset == std.bytes.of_str(wal).len())
+        assert(res.bytes_scanned == res.next_offset)
+        assert(res.motifs.len() == 3)
+        // Highest score is 3-gram "read -> edit -> test" (count=2 * len=3 = 6.0)
+        assert(res.motifs[0].key == "read -> edit -> test")
+        assert(res.motifs[0].count == 2)
+        assert(res.motifs[0].length == 3)
+        assert(res.graduation_candidates.len() == 3)
+        assert(res.graduation_candidates[0].status == "candidate")
+    }
+}
+
+test "incremental_offset_defers_partial_trailing_line" {
+    provide { std.sys.Random.Fixed } {
+        let part1 = "{\"tool\":\"a\"}\n{\"tool\":\"b\"}\n{\"tool\":\"partial"
+        let part1_bytes = std.bytes.of_str(part1)
+        let cfg1 = MineConfig {
+            offset: 0
+            min_ngram: 2
+            max_ngram: 2
+            min_support: 2
+            top: 0
+        }
+        let r1 = mine_bytes(part1_bytes.view_of(), cfg1)?
+        assert(r1.lines_scanned == 2)
+        assert(r1.events_extracted == 2)
+        let expected_first_offset: u64 = 26
+        assert(r1.next_offset == expected_first_offset)
+
+        // Complete the trailing line and append another a -> b sequence.
+        let full = "{\"tool\":\"a\"}\n{\"tool\":\"b\"}\n{\"tool\":\"partial\"}\n{\"tool\":\"a\"}\n{\"tool\":\"b\"}\n"
+        let full_bytes = std.bytes.of_str(full)
+        let cfg2 = MineConfig {
+            offset: r1.next_offset
+            min_ngram: 2
+            max_ngram: 2
+            min_support: 1
+            top: 0
+        }
+        let r2 = mine_bytes(full_bytes.view_of(), cfg2)?
+        assert(r2.lines_scanned == 3)
+        assert(r2.events_extracted == 3)
+        assert(r2.next_offset == full_bytes.len())
+        assert(r2.bytes_scanned == full_bytes.len() - r1.next_offset)
+    }
+}
+
+test "offset_at_or_past_eof_returns_empty_delta" {
+    provide { std.sys.Random.Fixed } {
+        let wal = "{\"tool\":\"x\"}\n"
+        let raw = std.bytes.of_str(wal)
+        let cfg = MineConfig {
+            offset: raw.len()
+            min_ngram: 2
+            max_ngram: 4
+            min_support: 2
+            top: 20
+        }
+        let res = mine_bytes(raw.view_of(), cfg)?
+        assert(res.next_offset == raw.len())
+        assert(res.bytes_scanned == 0)
+        assert(res.lines_scanned == 0)
+        assert(res.events_extracted == 0)
+        assert(res.motifs.is_empty())
+        assert(res.graduation_candidates.is_empty())
+    }
+}
+
+test "top_zero_means_unlimited_results" {
+    provide { std.sys.Random.Fixed } {
+        let wal = "{\"tool\":\"a\"}\n{\"tool\":\"b\"}\n{\"tool\":\"c\"}\n{\"tool\":\"a\"}\n{\"tool\":\"b\"}\n{\"tool\":\"c\"}\n"
+        let raw = std.bytes.of_str(wal)
+        let cfg = MineConfig {
+            offset: 0
+            min_ngram: 2
+            max_ngram: 3
+            min_support: 2
+            top: 0
+        }
+        let res = mine_bytes(raw.view_of(), cfg)?
+        assert(res.motifs.len() == 3)
+    }
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "disjoint_glob_s0"
+    version: "0.1.0"
+    entry: "disjoint_glob_s0.main"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+}

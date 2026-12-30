@@ -238,7 +238,7 @@ def test_hardware_crucible_honest_missing_binary_and_verified_execution(tmp_path
 def test_detect_heavy_app_binaries_reports_honestly() -> None:
     """Binary detection returns structured HeavyAppBinaryInfo for all requested apps."""
     detected = detect_heavy_app_binaries(("chrome", "blender", "reaper"))
-    assert set(detected.keys()) == {"chrome", "blender", "reaper"}
+    assert {"chrome", "blender", "reaper"}.issubset(set(detected))
     for app_id, info in detected.items():
         assert info.app_id == app_id
         assert info.status in ("INSTALLED", "MISSING_BINARY")

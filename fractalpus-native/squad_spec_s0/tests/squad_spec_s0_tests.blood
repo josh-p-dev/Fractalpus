@@ -166,3 +166,68 @@ test "select_roster greedy complementary chemistry with no size cap" {
     assert(resp.role_diversity_count == 2)
     assert(resp.required_skill_coverage == 1.0)
 }
+
+priv fn test_namespace_entrypoints() {
+    let cat_resp = squad_spec_s0.score_catalog(ScoreCatalogRequest {
+        extensions: [".blood"]
+        filenames: ["package.blood"]
+        path_tokens: ["fractalpus-native"]
+        title_tokens: ["blood"]
+        epic_tokens: []
+        stack_tokens: ["blood"]
+        task_family_norm: ""
+        candidates: [
+            CatalogCandidate {
+                squad_id: "blood-native-squad"
+                is_specialist_overlay: false
+                extensions: [".blood"]
+                filenames: ["package.blood"]
+                path_tokens: ["fractalpus-native"]
+                title_tokens: ["blood"]
+                stack_tokens: ["blood"]
+                task_families: []
+            }
+        ]
+    })
+    assert(cat_resp.ok)
+    assert(cat_resp.best_squad_id == "blood-native-squad")
+
+    let res_resp = squad_spec_s0.resolve_task(ResolveTaskRequest {
+        query_tokens: ["blood"]
+        owned_globs: ["fractalpus-native/squad_spec_s0/**"]
+        include_shadow: false
+        squads: [
+            SquadCandidate {
+                squad_id: "blood-native-squad"
+                state: "ACTIVE"
+                squad_tokens: ["blood"]
+                member_globs: ["fractalpus-native/squad_spec_s0/**"]
+                causal_synergy_score: 0.4
+                squad_pass_rate: 1.0
+            }
+        ]
+    })
+    assert(res_resp.ok)
+    assert(res_resp.best_squad_id == "blood-native-squad")
+
+    let ros_resp = squad_spec_s0.select_roster(SelectRosterRequest {
+        required_skills: ["blood"]
+        candidates: [
+            RosterCandidate {
+                member_id: "b1"
+                role: "builder"
+                skills: ["blood"]
+                synergy_tags: ["native"]
+                owned_globs: ["fractalpus-native/squad_spec_s0/**"]
+                base_fitness: 0.8
+            }
+        ]
+    })
+    assert(ros_resp.ok)
+    assert(ros_resp.selected.len() == 1)
+    assert(ros_resp.selected[0].member_id == "b1")
+}
+
+test "namespace-qualified crate entrypoints dispatch cleanly without Host" {
+    test_namespace_entrypoints()
+}
